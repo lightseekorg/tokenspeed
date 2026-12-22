@@ -33,7 +33,6 @@ pytest.importorskip("tokenspeed_kernel_amd")
 
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
     PUT_RECORD_BYTES,
-    REGION_ALIGN_PAIRS,
     Plan,
     Stage,
     placement,
@@ -443,15 +442,30 @@ def test_plan_without_fixed_regions_rejects_rearms():
         )
 
 
-def test_plan_scratch_stays_within_a_branch_free_put():
-    """A branch-free put's buffer descriptor reaches PUT_RECORD_BYTES: a
-    plan whose last pair is past it would have that pair's stores
-    dropped."""
-    largest = PUT_RECORD_BYTES // 8 // REGION_ALIGN_PAIRS * REGION_ALIGN_PAIRS
-    plan = Plan(grid=1, stages=(), regions=(("x", largest),), rows=1, chain=1)
-    assert 8 * plan.scratch_pairs <= PUT_RECORD_BYTES
-    with pytest.raises(ValueError, match="branch-free put"):
-        Plan(grid=1, stages=(), regions=(("x", largest + 1),), rows=1, chain=1)
+def test_plan_put_reach_counts_from_the_region_base():
+    """A branch-free put's descriptor starts at the region's base, so its
+    reach is that region's rows (and an 8-byte store), not the whole
+    scratch: two regions of 1 GB each fit; a region whose last row's pair
+    ends past PUT_RECORD_BYTES does not."""
+    big = 2**27
+    plan = Plan(grid=1, stages=(), regions=(("x", big), ("y", big)), rows=1, chain=1)
+    assert 8 * plan.scratch_pairs > PUT_RECORD_BYTES
+    assert plan.put_reach("x") == plan.put_reach("y") == 8 * big
+    assert plan.put_reach("y") <= PUT_RECORD_BYTES
+    two = replace(plan, rows=2)
+    assert two.put_reach("x") == 8 * (two.row_pairs + big)
+    assert two.put_reach("x") > PUT_RECORD_BYTES
+    fixed = Plan(
+        grid=2,
+        stages=(Stage("w", 1, 0, writes=("z",)), Stage("r", 1, 1, reads=("z",))),
+        regions=(("x", 8),),
+        rows=4,
+        chain=1,
+        fixed=(("z", 3),),
+        fixed_base=1024,
+    )
+    assert fixed.put_reach("z") == 8 * 3
+    assert fixed.put_reach("x") == 8 * (3 * fixed.row_pairs + 8)
 
 
 @pytest.mark.parametrize(
