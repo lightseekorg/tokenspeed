@@ -26,14 +26,13 @@ ent, exa and emx) against a reference Engram of the plain tail's streams."""
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -307,11 +306,11 @@ def _front_mixes(rows, chain, scale, base, boundary, device):
     )
 
 
-def _worker(rank, port, rows, chain, same, tail):
+def _worker(rank, init_method, rows, chain, same, tail):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=600),
@@ -463,20 +462,23 @@ def _worker(rank, port, rows, chain, same, tail):
 def test_ffn_launch_matches_regular_path(rows, chain, same, tail):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, rows, chain, same, tail), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _worker,
+            args=(init_method, rows, chain, same, tail),
+            nprocs=WORLD,
+            join=True,
+        )
 
 
 ENGRAM_ROWS = 1000  # rows of the Engram table (sharded over the ranks)
 
 
-def _engram_worker(rank, port, rows):
+def _engram_worker(rank, init_method, rows):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=300),
@@ -665,7 +667,5 @@ def _engram_worker(rank, port, rows):
 def test_engram_tail_matches_reference(rows):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_engram_worker, args=(port, rows), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_engram_worker, args=(init_method, rows), nprocs=WORLD, join=True)
