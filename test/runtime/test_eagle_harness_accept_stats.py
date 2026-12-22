@@ -54,6 +54,10 @@ def _stats() -> AcceptStats:
 
 def test_counterfactual_curve():
     stats = _stats()
+    # The batch's round before, at the same width (settled: the next round
+    # books its time).
+    stats.open_round(2, extends=False, skip=False)
+    stats.verify_width(8)
     stats.open_round(2, extends=False, skip=False)
     stats.verify_width(8)
     # Request 0 accepts slots 0, 2, 5; request 1 slots 0, 1 (flat indices b * 8 + slot).
@@ -101,12 +105,14 @@ def test_a_single_request_calibration_builds_its_row(tmp_path, monkeypatch):
     # One request's tree rounds rank flat (the policy's tiny batch): its
     # flattened scores are its own, so the curve counts them, and the
     # offline build makes the batch size's row from the logged curve.
-    clock = iter(0.02 * i for i in range(MIN_ROUNDS + 1))
+    clock = iter(0.02 * i for i in range(MIN_ROUNDS + 2))
     monkeypatch.setattr(
         accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
     )
     stats = _stats()
     ranked = torch.arange(1, 9, dtype=torch.float32)
+    stats.open_round(1, extends=False, skip=False)
+    stats.verify_width(8)
     for _ in range(MIN_ROUNDS):
         stats.open_round(1, extends=False, skip=False)
         stats.verify_width(8)
@@ -147,7 +153,7 @@ def test_rounds_book_under_the_row_their_batch_reads():
 def test_a_calibrated_batch_reads_its_own_row(tmp_path, monkeypatch):
     # 15 requests, cost data at 12 and 16: the rounds build row 12, which
     # 15 requests read (row 16 starts at 16).
-    clock = iter(0.02 * i for i in range(MIN_ROUNDS + 1))
+    clock = iter(0.02 * i for i in range(MIN_ROUNDS + 2))
     monkeypatch.setattr(
         accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
     )
@@ -157,6 +163,8 @@ def test_a_calibrated_batch_reads_its_own_row(tmp_path, monkeypatch):
     # Every request accepts slots 0, 2, 5 (flat indices b * 8 + slot).
     slots = torch.tensor([0, 2, 5, -1, -1, -1, -1, -1], dtype=torch.int32)
     path = torch.where(slots >= 0, slots + 8 * torch.arange(15)[:, None], -1)
+    stats.open_round(15, extends=False, skip=False)
+    stats.verify_width(8)
     for _ in range(MIN_ROUNDS):
         stats.open_round(15, extends=False, skip=False)
         stats.verify_width(8)
@@ -216,6 +224,8 @@ def test_w0_rounds_book_time_and_no_curve():
     roots = torch.tensor([[0] + [-1] * 7, [8] + [-1] * 7], dtype=torch.int32)
     for width in (1, 4):
         stats = _stats()
+        stats.open_round(2, extends=False, skip=False)
+        stats.verify_width(width)
         stats.open_round(2, extends=False, skip=True)
         stats.verify_width(width)
         stats.path[:2] = roots
@@ -225,3 +235,75 @@ def test_w0_rounds_book_time_and_no_curve():
         assert text.startswith(f"bs2 w{width} 1r ") and text.endswith("ms"), text
         assert "q [" not in text, text
         assert not stats._all_sums.any()
+
+
+def _clocked(monkeypatch, opens: list[tuple[int, bool, float]]) -> AcceptStats:
+    """Stats over rounds opened at ``(batch size, extends, ms since the last
+    open)``, each verified at width 8."""
+    times = []
+    for _, _, ms in opens:
+        times.append((times[-1] if times else 0.0) + ms / 1000)
+    clock = iter(times)
+    monkeypatch.setattr(
+        accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
+    )
+    stats = _stats()
+    for bs, extends, _ in opens:
+        stats.open_round(bs, extends=extends, skip=False)
+        stats.verify_width(8)
+    return stats
+
+
+def test_the_round_after_a_batch_change_books_no_time(monkeypatch):
+    """The host runs a forward ahead of the device: the first clean round
+    after a prefill joined the batch also holds the device time of the
+    join's verify (the full window), so it books nothing; nor does the
+    round after a batch size change or the join itself."""
+    steady = [(3, False, 10.0)] * 3
+    join = [(1, True, 12.0), (3, False, 6.0), (3, False, 40.0)]
+    stats = _clocked(monkeypatch, steady + join + steady)
+    # The 10 ms rounds alone book (3 requests book under row 4): not the
+    # first (nothing settled before it), the join, the round it joined nor
+    # the 40 ms one holding the join's verify.
+    assert stats.summary() == "bs4 w8 4r 10.00ms"
+    shrink = [(3, False, 10.0)] * 3 + [(2, False, 30.0), (2, False, 30.0)]
+    stats = _clocked(monkeypatch, shrink + [(2, False, 10.0)] * 2)
+    assert stats.summary() == "bs2 w8 2r 10.00ms | bs4 w8 1r 10.00ms"
+
+
+def test_the_round_after_a_width_change_books_no_time(monkeypatch):
+    """A round's time holds the verify before it: a round verified at
+    another width than the round before it books nothing."""
+    clock = iter(0.01 * i for i in range(6))
+    monkeypatch.setattr(
+        accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
+    )
+    stats = _stats()
+    for width in (8, 8, 8, 4, 4, 4):
+        stats.open_round(2, extends=False, skip=False)
+        stats.verify_width(width)
+    # The first round has no clean round before it; of the rest, all but the
+    # first width 4 round book.
+    assert stats.summary() == "bs2 w4 1r 10.00ms | bs2 w8 2r 10.00ms"
+
+
+def test_an_interrupted_round_books_no_time(monkeypatch):
+    """A forward that opens no round (a prefill-only forward of mid-chunk
+    extends) or a host sync logging the curves inside a round: neither the
+    round nor the next books its time; the curve still books."""
+    clock = iter(0.01 * i for i in range(7))
+    monkeypatch.setattr(
+        accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
+    )
+    stats = _stats()
+    flat = torch.zeros(1, dtype=torch.int32)
+    stats.path[:2] = torch.tensor([[0] + [-1] * 7, [8] + [-1] * 7], dtype=torch.int32)
+    for i in range(7):
+        stats.accepted(2, 0, torch.ones(8), flat)
+        stats.open_round(2, extends=False, skip=False)
+        stats.verify_width(8)
+        if i == 2:
+            stats.interrupt()
+    # Opens 0-6: the round opened at 2 is interrupted, the one at 3 unsettled.
+    text = stats.summary()
+    assert text.startswith("bs2 w8 3r 10.00ms 12q "), text

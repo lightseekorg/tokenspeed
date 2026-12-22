@@ -906,6 +906,9 @@ class EagleHarness(Eagle4):
         launched, self._launched_rows = self._launched_rows, None
         kv_only, self._kv_only_round = self._kv_only_round, False
         if bs == 0 or self.input_buffers.all_extends_mid_chunk:
+            if self._accept_stats is not None:
+                # Its forward ran inside the pending round's time.
+                self._accept_stats.interrupt()
             return
         skip = False
         if launched is None:
@@ -1000,6 +1003,7 @@ class EagleHarness(Eagle4):
                         with allow_host_sync("acceptance curve log line"):
                             summary = self._accept_stats.summary()
                         logger.info(f"EAGLE-Harness accept curves: {summary}")
+                        self._accept_stats.interrupt()
         state = self._round
         if bs != self._live_rows:
             state["live_rows"].fill_(bs)

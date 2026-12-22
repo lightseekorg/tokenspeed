@@ -2937,7 +2937,9 @@ def test_acceptance_curves_book_each_verify_at_the_width_it_forwarded(
         drafter.finish_round(rounds.decode_ctx(1), 1 if graph else None)
         drafter.complete_round()
 
-    # A round's open books the verify of the forward before it.
+    # A round's open books the verify of the forward before it, once a clean
+    # round settled the batch.
+    round_(graph=True)
     round_(graph=True)
     booked = []
     for kind in ("graph", "graph", "single", "eager", "graph", "eager"):
@@ -2956,13 +2958,37 @@ def test_acceptance_curves_book_each_verify_at_the_width_it_forwarded(
         round_(kind != "eager")
     assert booked[1] < NODES and booked[3] < NODES
     bucket = booked_bs[1]
+    # A round's time holds the verify before it: it books only at that width.
     rounds_at = {}
-    for width in booked:
-        rounds_at[width] = rounds_at.get(width, 0) + 1
+    for before, width in zip(booked, booked[1:]):
+        if width == before:
+            rounds_at[width] = rounds_at.get(width, 0) + 1
     assert {(bucket, w) for w in booked} == set(stats._sums)
     assert {key: t[0] for key, t in stats._times.items()} == {
         (bucket, w): n for w, n in rounds_at.items()
     }
+
+    def booked_rounds(mid_chunk: int | None) -> int:
+        before = sum(t[0] for t in stats._times.values())
+        with monkeypatch.context() as m:
+            # One full-window capacity: every round verifies at one width.
+            m.setattr(
+                drafter, "decode_graph_query_capacities", lambda bs: (bs * NODES,)
+            )
+            for i in range(5):
+                assert _verify_width(rounds, 0) == NODES
+                round_(graph=True)
+                if i == mid_chunk:
+                    # A prefill-only forward of mid-chunk extends opens no round.
+                    drafter.input_buffers.all_extends_mid_chunk = True
+                    drafter.finish_round(rounds.decode_ctx(1), None)
+                    drafter.input_buffers.all_extends_mid_chunk = False
+        return sum(t[0] for t in stats._times.values()) - before
+
+    booked_rounds(None)
+    assert booked_rounds(None) == 5
+    # Neither the round it ran in nor the next books its time.
+    assert booked_rounds(2) == 3
 
 
 if __name__ == "__main__":

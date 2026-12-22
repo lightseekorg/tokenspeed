@@ -31,9 +31,9 @@ requests of clean rounds (same batch as the round that drafted the tree, no
 prefill; not ranked flat across requests, unless there is only one), the
 actual accepted length at each width ``w <= W`` next to the policy's
 prediction (its ranked scores' prefix sums, which size the verify), and the
-rounds' host time. W=0 rounds (the root alone) book their host time at
-width 1 (``bs<B> w1``), which ``offline_w build`` reads as the W=0 round
-cost.
+settled rounds' host time (:meth:`AcceptStats.open_round`). W=0 rounds (the
+root alone) book their host time at width 1 (``bs<B> w1``), which
+``offline_w build`` reads as the W=0 round cost.
 """
 
 from __future__ import annotations
@@ -102,26 +102,51 @@ class AcceptStats:
         self._widths = torch.arange(1, window + 1, device=device)
         self._tree_bs: int | None = None
         self._verify_width: int | None = None
-        self._last: tuple[float, int, int | None] | None = None
+        # The last open: (time, its batch size; None: a prefill round or an
+        # interrupted one, whose time books nothing; the width it consumed).
+        self._last: tuple[float, int | None, int | None] | None = None
+        # Whether the round before the pending one was clean (its open and
+        # the next at the same batch size, no prefill): the pending round, if
+        # clean too, may book its time.
+        self._settled = False
 
     def open_round(self, bs: int, extends: bool, skip: bool) -> None:
         """At a round's start (the tree it drafts is verified by the next
         forward); books the last round's host time at its verify width and
         clears the pending width. A W=0 round (``skip``) drafts no tree: the
         next verify forwards its roots alone, at whatever width, so it books
-        its time but no curve."""
+        its time but no curve.
+
+        A round books its time when it is settled: it and the round before it
+        are clean (their open and the next at the same batch size, no
+        prefill) and verify at one width. The host runs a forward ahead of
+        the device, so a round's time also holds the device time of the
+        verify before it: after a batch change, the change's verify (a wider
+        one when requests joined, which a calibration at a large batch would
+        book as a round of two to three times the time); after a width
+        change, the verify at the old width."""
         now = time.perf_counter()
-        last, self._last = self._last, (now, bs, None if extends else bs)
-        if last is not None and last[2] == bs and not extends:
-            width = self._verify_width
+        # Consumed: a verify that sets no width books nothing, not a stale one.
+        width, self._verify_width = self._verify_width, None
+        last, self._last = self._last, (now, None if extends else bs, width)
+        clean = last is not None and last[1] == bs and not extends
+        if clean and self._settled and width == last[2]:
             if width is not None and self.cost_batch_size[bs]:
                 key = (self.cost_batch_size[bs], width)
                 t = self._times.setdefault(key, [0, 0.0])
                 t[0] += 1
                 t[1] += now - last[0]
-        # Consumed: a verify that sets no width books nothing, not a stale one.
-        self._verify_width = None
+        self._settled = clean
         self._tree_bs = None if extends or skip else bs
+
+    def interrupt(self) -> None:
+        """Host work the round's time must not hold ran since its open: a
+        forward that opens no round (a prefill-only forward of mid-chunk
+        extends, whose chunk would read as a slow decode round) or a host
+        sync logging the curves. The round books no time, nor (unsettled)
+        the next; its curve (the next verify's) still books."""
+        if self._last is not None:
+            self._last = (self._last[0], None, self._last[2])
 
     def verify_width(self, width: int) -> None:
         """The width the pending tree is verified at."""

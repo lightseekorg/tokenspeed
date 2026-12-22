@@ -243,6 +243,11 @@ run directory that serving reads (`--speculative-data-path RUN`):
        --speculative-data-path RUN --sampling-backend triton > acc_c64.log 2>&1
    ```
 
+   It books the host time of settled rounds only: the batch size held, with
+   no prefill, from the round before to the round after, at one verify width
+   (the host runs a forward ahead of the device, so a round's time also holds
+   the verify before it).
+
    For W=0, also log W=0 rounds' time: the same runs with every round W=0
    (`TOKENSPEED_EAGLE_HARNESS_W_TABLE='{"step": 1024, "caps": {"1": [0]}}'`),
    at the same concurrencies (`acc_w0_c128.log`, ...) and capture size: a
@@ -253,7 +258,7 @@ run directory that serving reads (`--speculative-data-path RUN`):
 3. Build the table into `RUN/w_table_h16.json` (`h<W>` is the verify window,
    `--speculative-num-draft-tokens`). It scores each width by the
    accepted tokens per round millisecond and prints the table: the
-   acceptance curves and the round times come from the logs, and
+   acceptance curves and the settled round times come from the logs, and
    measure_run's costs only add the verify cost differences between widths
    and contexts (W=0 accepts the root alone in its logged round time; its
    context cost is the one-row root decode that measure_run times under

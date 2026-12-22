@@ -29,7 +29,7 @@ round time: ``AL(W) / t(W, L)``, where
   first ``W`` ranked nodes: the acceptance curves
   ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` logs (exact counterfactuals:
   a tree lists its nodes in rank order);
-* ``t(W, L)`` is the round's host time logged with the curves at width
+* ``t(W, L)`` is a settled round's host time logged with the curves at width
   ``R`` (``W`` itself when well measured, else the widest well-measured
   width), plus the target's verify cost difference (measure_run's cost
   data) ``cost(W, L) - cost(R, 0)``. The reference is taken at the first
@@ -39,7 +39,7 @@ round time: ``AL(W) / t(W, L)``, where
 
 ``W = 0`` is a width too: the round drafts nothing and verifies each
 request's root alone, so ``AL(0) = 1``, and ``t(0, L)`` is a W=0 round's
-host time (logged at width 1 by a calibration with every round W=0) plus the
+host time (settled; logged at width 1 by an all-W=0 calibration) plus the
 root verify's cost difference to ``L``: the one-row root decode measure_run
 times under the ``mha`` attention backend (``root_llm``), else, on cost data
 without it, the cost data's width 1 (timed on the batch's narrowest verify).
