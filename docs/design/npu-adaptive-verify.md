@@ -61,9 +61,13 @@ A slot restore discards stale feedback on the restoring rank. All ranks retain
 the same policy timing history until a coordinated calibration reset. Replay
 publishes the live request mask even without request-token history, so padding
 neither reserves query rows nor contributes observations.
-For diagnostics, `TOKENSPEED_VERIFY_STATS=1` (default `0`) records per-tier
-selection counts and unknown-request totals on rank 0 and logs a JSON
-`verify_window_stats` summary at normal exit, and
+For diagnostics, `TOKENSPEED_VERIFY_STATS=1` (default `0`) enables rank-0
+in-memory counters readable via `snapshot_stats()` for multi-rank budget
+exchanges (and early-native short-circuits), tracking per-tier selection
+counts and unknown-request totals; single-rank runs without a budget transport
+do not record capacity selections, and the `atexit`-registered
+`verify_window_stats` summary runs only on normal Python finalization (not
+when the Rust host terminates via `std::process::exit`).
 `TOKENSPEED_VERIFY_TRACE_EVERY=N` (default `0`, nonnegative integer) logs a
 JSON `verify_trace` record every `N` non-early-native selection steps.
 
