@@ -162,9 +162,10 @@ run on the draft-tree path and share its requirements, with these limits:
   The harness samples siblings without replacement from the parent's
   conditional distribution and records the probabilities for recursive tree
   rejection sampling. Mode 2 measures execution costs; under `triton` or
-  `flashinfer` its rounds sample and verify as serving's do (`measure_run`
-  runs `--sampling-backend triton` by default, within the same row limit;
-  `greedy` times argmax rounds). Its engine takes
+  `flashinfer` its rounds verify by tree rejection sampling as serving's
+  greedy requests' do (`measure_run` sends greedy requests and runs
+  `--sampling-backend triton` by default, within the same row limit, checked
+  before its engine starts; `greedy` times argmax rounds). Its engine takes
   `--gpu-memory-utilization` 0.80 of the GPU by default: `triton`'s engine
   holds more than `greedy`'s, and at 0.85 a 27B target's 256-request
   attention microbenchmark (8k context) runs out of memory on MI355X; lower
@@ -231,7 +232,8 @@ run directory that serving reads (`--speculative-data-path RUN`):
        --speculative-draft-model-path DRAFT --speculative-exec-mode 0 \
        --speculative-compute-intensity high_intensity \
        --speculative-eagle-topk 4 --speculative-num-steps 12 \
-       --speculative-data-path RUN --sampling-backend triton > acc_c64.log 2>&1
+       --speculative-num-draft-tokens 16 --speculative-data-path RUN \
+       --sampling-backend triton > acc_c64.log 2>&1
    ```
 
    It books the host time of settled rounds only: the batch size held, with
@@ -263,8 +265,9 @@ run directory that serving reads (`--speculative-data-path RUN`):
 
    `--max-context` limits the table's contexts to those up to it (default:
    as far as the cost data measured). The shipped Qwen3.8-27B tables are
-   such builds from chat (c1-c256) and 8k-prefix (c32, c64) curves (192 and
-   256 requests measured to 8k). H16 is built with the capture size equal
+   such builds, on cost data measured with `--sampling-backend greedy`, from
+   chat (c1-c256) and 8k-prefix (c32, c64) curves (192 and 256 requests
+   measured to 8k). H16 is built with the capture size equal
    to `--max-num-seqs` (`--max-num-seqs 256 --max-cudagraph-capture-size
    256`, every batch on decode graphs): width 16 below 12 requests, 8 from
    12. H32 is built at the default capture size of 80 (window 32 runs out

@@ -29,13 +29,14 @@
 For each sampled batch size the driver writes ``config/measure_config.json``,
 serves that many identical greedy requests on an exec-mode-2 engine (whose
 rounds record the draft and verify stage samples, see :mod:`measurement`;
-under ``--sampling-backend`` triton or flashinfer, serving's sampler path),
+under ``--sampling-backend`` triton or flashinfer, the tree rejection
+sampler serving verifies greedy requests with),
 then times one attention layer of the target's verify and of the draft's
 lanes over the context range with the kernels serving runs
 (:func:`attention_samples`), at the rows the engine's verifies forwarded
-(its full-window record: chains, rounds chained on the device and engines
-without decode graphs verify the full window; batches past the decode graph
-sizes verify eagerly at the graphs' widths), and processes everything
+(its full-window record: chains and rounds chained on the device verify
+the full window; batches no decode graph serves verify eagerly at the
+graphs' widths), and processes everything
 into ``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`), keeping the record
 there for ``offline_w``. A batch whose averages do not converge is measured
 again (three retries).
@@ -505,9 +506,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="triton",
         choices=["triton", "flashinfer", "greedy"],
         help="the engine's sampling backend, as serving runs it: under triton "
-        "or flashinfer the measured rounds draw their children and verify by "
-        "tree rejection sampling, as serving's do (greedy requests included); "
-        "greedy times argmax drafts and verifies",
+        "or flashinfer the measured (greedy) requests' rounds verify by tree "
+        "rejection sampling, as serving's greedy requests' do; greedy times "
+        "argmax verifies",
     )
     parser.add_argument("--context-step", type=int, default=64)
     parser.add_argument("--context-stop", type=int, default=8192)

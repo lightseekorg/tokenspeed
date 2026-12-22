@@ -193,7 +193,7 @@ class TestEagleHarnessConfig:
     def test_measurement_samples_trees_as_serving(self):
         """Serving rounds always sample; a measurement's do under a tree
         rejection sampling backend, so it times serving's sampler path."""
-        harness = {"speculative_data_path": "/cost/data", "max_num_seqs": 64}
+        harness = {"speculative_data_path": "/cost/data", "max_num_seqs": 32}
         assert samples_trees(
             self._resolve_tree("EAGLE4", 4, 12, 16, **harness, speculative_exec_mode=0)
         )

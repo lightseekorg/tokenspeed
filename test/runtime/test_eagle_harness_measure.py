@@ -313,10 +313,10 @@ def test_a_full_window_batch_measures_full_window_verifies() -> None:
 
 def test_measure_run_engine_samples_as_serving() -> None:
     """measure_run's engine runs serving's tree rejection sampler (triton by
-    default), so its rounds sample and its verifies time that sampler;
-    --sampling-backend greedy keeps argmax rounds. The engine takes 0.80 of
-    the GPU: a triton engine leaves a 256-request attention microbenchmark
-    too little at 0.85."""
+    default), so its rounds' verifies time that sampler on the greedy
+    requests it sends; --sampling-backend greedy keeps argmax rounds. The
+    engine takes 0.80 of the GPU: a triton engine leaves a 256-request
+    attention microbenchmark too little at 0.85."""
     from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
     from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
         samples_trees,

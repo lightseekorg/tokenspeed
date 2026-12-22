@@ -2355,7 +2355,8 @@ def test_rank_0_logs_its_round_counts(tmp_path, caplog) -> None:
 @torch.inference_mode()
 def test_acceptance_curves_turn_the_round_stats_on(tmp_path) -> None:
     """``ACCEPT_STATS`` logs with the round stats: every 200 rounds unless
-    ``ROUND_STATS`` sets the interval."""
+    ``ROUND_STATS`` sets the interval. It books acceptance curves where the
+    rounds narrow their verify, not where they chain on the device."""
     root = str(tmp_path)
     _write_cost_data(root)
     for interval, logged in ((0, 200), (3, 3)):
@@ -2365,7 +2366,9 @@ def test_acceptance_curves_turn_the_round_stats_on(tmp_path) -> None:
         ):
             rounds = _rounds(root, late=None, forward_cycles=0, shape=_TREE)
         assert rounds.drafter._round_stats.interval == logged
-        assert rounds.drafter._accept_stats is not None
+        assert (rounds.drafter._accept_stats is not None) == (
+            not eagle_harness_device_chain_available()
+        )
 
 
 @needs_host_chain
