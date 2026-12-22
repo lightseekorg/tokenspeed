@@ -555,15 +555,19 @@ def test_paged_attention_backend_capture_forwards_packed_kwargs():
     assert leaf.calls == [(2, 0, True, layout, indptr)]
 
 
-def test_sink_positions_uses_cloned_adaptive_verify_positions_surviving_context_exit():
+def test_packed_sink_survives_context_exit_until_graph_release():
     """DFlash.prepare_target_forward must bind _sink_positions to cloned adaptive_verify_positions.
 
     target_forward_context restores input_buffers.positions_buf in its finally block
     before deferred target verification runs; binding a view of positions_buf would
     silently compute RoPE with restored unpacked positions.
     """
-    from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLayout
-    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    import weakref
+    from test.runtime.test_dflash2 import cpu_dflash
+
+    class DraftBackend:
+        def draft_write_locations_uniform(self, out, starts, width):
+            out.copy_((starts[:, None] + torch.arange(width)).flatten())
 
     bs, width, extent = 4, 8, 16
     orig_positions = torch.arange(100, 100 + bs * width, dtype=torch.long)
@@ -586,18 +590,15 @@ def test_sink_positions_uses_cloned_adaptive_verify_positions_surviving_context_
         input_start_offsets_buf=torch.zeros(bs + 1, dtype=torch.int32),
         ngram_model_kwargs=lambda _n: {},
     )
-    d = object.__new__(DFlash)
-    d._adaptive_npu = None
-    d._adaptive_verify = None
-    d._native_bs1 = False
+    d = cpu_dflash()
+    d.attn_backend = DraftBackend()
+    d.context_starts_buf = torch.empty(bs, dtype=torch.long)
+    d.context_locs_buf = torch.empty(bs * width, dtype=torch.long)
     d._adaptive_query_extent = extent
-    d._adaptive_layout = layout
     d.spec_num_tokens = width
     d.input_buffers = ib
     d._tap_rows = torch.empty((bs * width, 16), dtype=torch.bfloat16)
     d.target_model = SimpleNamespace(stores_capture_taps=lambda _ctx: False)
-    d._context_cache_locations = lambda _ctx: torch.arange(extent, dtype=torch.long)
-
     ctx = SimpleNamespace(
         bs=bs,
         num_extends=0,
@@ -609,20 +610,28 @@ def test_sink_positions_uses_cloned_adaptive_verify_positions_surviving_context_
         adaptive_verify_positions=None,
         decode_query_indptr=None,
         target_capture_sink=None,
-        forward_mode=SimpleNamespace(is_idle=lambda: False),
+        forward_mode=ForwardMode.DECODE,
     )
 
     expected_packed_pos = orig_positions.index_select(0, source_rows)
-    with d.target_forward_context(ctx):
-        d.prepare_target_forward(ctx)
-        assert d._sink_positions is ctx.adaptive_verify_positions
-        assert torch.equal(d._sink_positions, expected_packed_pos)
+    for _ in range(2):
+        d._adaptive_layout = layout
+        with d.target_forward_context(ctx):
+            d.prepare_target_forward(ctx)
+            positions = weakref.ref(ctx.adaptive_verify_positions)
+            locations = weakref.ref(d._sink_cache_locs)
 
-    # After target_forward_context exits, positions_buf is restored to unpacked values,
-    # while d._sink_positions MUST still hold the packed positions untouched!
-    assert torch.equal(ib.positions_buf, orig_positions)
-    assert torch.equal(d._sink_positions, expected_packed_pos)
-    assert not torch.equal(d._sink_positions, ib.positions_buf[:extent])
+        # Deferred taps still need the packed rows after the input is restored.
+        assert torch.equal(ib.positions_buf, orig_positions)
+        assert torch.equal(d._sink_positions, expected_packed_pos)
+        assert torch.equal(d._sink_cache_locs, expected_packed_pos)
+        assert d._sink_tokens == extent
+        ctx.adaptive_verify_positions = None
+        d.release_round_graphs()
+        assert d._sink_positions is None and d._sink_cache_locs is None
+        assert positions() is None
+        assert locations() is None
+        assert d._sink_tokens == 0
 
 
 def test_ascend_admission_accepts_builtin_chain_verifier():

@@ -514,6 +514,10 @@ class DFlash(BaseDrafter):
         if self._adaptive_verify is not None:
             self._adaptive_verify.costs.clear()
         self._adaptive_layout = None
+        # Deferred taps need these past context exit, but never past graph release.
+        self._sink_cache_locs = None
+        self._sink_positions = None
+        self._sink_tokens = 0
 
     @property
     def requires_full_target_logits(self) -> bool:
