@@ -297,8 +297,11 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
     materialize(batch_size)
     before = base.clone()
     if batch_size > 2:
-        # Compile the small launch tier before sweeping from the wide tier.
+        # Compile the launch tiers of the smaller batches swept below. Which
+        # tier a batch selects depends on the SM count, so one row fewer can
+        # select another tier than the full batch.
         verify(1, 0, scale=None)
+        verify(batch_size - 1, 0, scale=None)
     with kernel_warmup(enabled=check_gate_alignment):
         verify(batch_size, initial_accept, scale=None)
     platform = current_platform()
