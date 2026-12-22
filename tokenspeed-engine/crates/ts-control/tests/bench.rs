@@ -34,10 +34,10 @@ use ts_control::batch_log::BatchLogConfig;
 use ts_control::control::ControlConfig;
 use ts_control::event_loop::{
     DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig, Ranks,
-    Subsystems,
+    SpeculativeLanding, Subsystems,
 };
 use ts_control::ingress::{Admission, IngressLimits, LogprobServability};
-use ts_control::output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput};
+use ts_control::output::{ForwardResult, OutputProcessor, RequestLogConfig, Role, StreamedOutput};
 use ts_control::request::RequestState;
 use ts_scheduler::{CacheEvent, ExecutionPlan, ForwardBatchView, Scheduler};
 use ts_wire::{
@@ -49,10 +49,9 @@ use ts_wire::{
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const NO_FINISH_LOG: FinishLog = FinishLog {
-    enabled: false,
-    request_stats: false,
-    ttft_percentage: 0,
+const NO_REQUEST_LOG: RequestLogConfig = RequestLogConfig {
+    is_reporting_rank: false,
+    include_finish_stats: false,
 };
 
 /// (rid, input_length, extend_prefix_len, prefill_length)
@@ -70,6 +69,7 @@ fn batch(rows: &[(&str, i32, i32, i32)], num_extends: usize) -> ForwardBatchView
 
 fn result(tokens: &[i32], lengths: &[i32]) -> ForwardResult {
     ForwardResult {
+        full_vocab_topk: None,
         output_tokens: tokens.to_vec(),
         output_lengths: lengths.to_vec(),
         output_logprobs: None,
@@ -77,6 +77,7 @@ fn result(tokens: &[i32], lengths: &[i32]) -> ForwardResult {
         nan_flags: None,
         request_ends: None,
         next_input_ids: None,
+        draft_bootstrap_rows: Default::default(),
         serving_compiles: None,
         grammar_terminated_at: None,
         input_token_logprobs: None,
@@ -100,7 +101,7 @@ fn bench_commit_decode() {
         Some(1 << 24),
         Role::Plain,
         false,
-        NO_FINISH_LOG,
+        NO_REQUEST_LOG,
         false,
         None,
     );
@@ -110,7 +111,7 @@ fn bench_commit_decode() {
         let mut state = RequestState::new(vec![0; 16], 1 << 30, BTreeSet::new(), true, None, false);
         p.assign_admission(&mut state);
         p.assign_admission(&mut state);
-        p.register(rid.clone(), state);
+        p.register(rid.clone(), state, &SamplingParams::default());
         let _ = p
             .commit(
                 &batch(&[(rid.as_str(), 16, 0, 16)], 1),
@@ -262,6 +263,14 @@ impl DataPlane for InstantDevice {
         }))
     }
 
+    fn wait_for_completion(
+        &self,
+        _pending: &ForwardResult,
+        _timeout: Duration,
+    ) -> Result<bool, DataPlaneError> {
+        Ok(true)
+    }
+
     fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
         Ok(pending)
     }
@@ -282,7 +291,11 @@ impl DataPlane for InstantDevice {
         Ok(())
     }
 
-    fn land(&mut self, _: Option<(i32, Vec<i32>)>, _: Option<i32>) -> Result<(), DataPlaneError> {
+    fn land(
+        &mut self,
+        _: Option<SpeculativeLanding>,
+        _: Option<i32>,
+    ) -> Result<(), DataPlaneError> {
         unreachable!("no PD in the benchmark")
     }
 
@@ -312,6 +325,14 @@ impl DataPlane for InstantDevice {
         unreachable!("no control operation in the benchmark")
     }
 
+    fn check_memory_transition(
+        &mut self,
+        _: &[String],
+        _: bool,
+    ) -> Result<(bool, String), DataPlaneError> {
+        unreachable!("no control operation in the benchmark")
+    }
+
     fn release_memory(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
         unreachable!("no control operation in the benchmark")
     }
@@ -328,8 +349,7 @@ impl DataPlane for InstantDevice {
         unreachable!("no control operation in the benchmark")
     }
 
-    #[allow(clippy::type_complexity)]
-    fn snapshot_expert_load(&mut self) -> Result<(Vec<Vec<i64>>, Vec<Vec<i32>>), DataPlaneError> {
+    fn snapshot_expert_load(&mut self) -> Result<ts_control::eplb::ExpertLoad, DataPlaneError> {
         unreachable!("no expert rebalance in the benchmark")
     }
 
@@ -337,12 +357,20 @@ impl DataPlane for InstantDevice {
         unreachable!("no grammar in the benchmark")
     }
 
-    fn epd_publish(&mut self, _: &[ts_pd::LandedRequest]) -> Result<(), DataPlaneError> {
+    fn epd_publish(&mut self, _: &[ts_pd::LandedItems]) -> Result<(), DataPlaneError> {
+        unreachable!("no EPD in the benchmark")
+    }
+
+    fn epd_rebuild(&mut self, _: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError> {
         unreachable!("no EPD in the benchmark")
     }
 
     fn epd_released(&mut self) -> Result<Vec<usize>, DataPlaneError> {
         unreachable!("no EPD in the benchmark")
+    }
+
+    fn set_expert_recording(&mut self, _: bool) -> Result<(), DataPlaneError> {
+        unreachable!("no expert rebalance in the benchmark")
     }
 
     fn apply_expert_placement(
@@ -413,6 +441,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
     LoopConfig {
         in_flight_depth: 1,
         prefill_delay: None,
+        required_draft_width: None,
         limits: IngressLimits {
             vocab_size: 1 << 17,
             eos_token_ids: vec![2],
@@ -426,11 +455,12 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
             reasoning: None,
             reasoning_usage: None,
             logprobs: LogprobServability {
+                full_vocab_top_k: 0,
                 supports_prompt_logprobs: true,
                 logprob_order: "torch".to_owned(),
+                blockwise_logprob_order: false,
                 pipeline_parallel: false,
                 disaggregated: false,
-                lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: true,
             },
         },
@@ -440,7 +470,11 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
         request_token_history: false,
         request_token_history_lookback: None,
         controls: ControlConfig {
+            backup_device_kv: false,
+            release_host_cache_on_sleep: false,
+            release_snapshot_on_sleep: false,
             memory_saver: false,
+            replica_memory_transitions: false,
             memory_regions: Vec::new(),
             shared_weight_version: None,
             allow_reload_forward: false,
@@ -456,6 +490,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
             log_spec_accept_lengths: false,
         },
         kv_events: false,
+        epd_admission: None,
         epd_receive_enabled: false,
         eager_grammar: false,
     }
@@ -511,7 +546,7 @@ fn bench_rounds(name: &str, shape: RoundShape) {
             Some(1 << 24),
             Role::Plain,
             false,
-            NO_FINISH_LOG,
+            NO_REQUEST_LOG,
             false,
             None,
         ),

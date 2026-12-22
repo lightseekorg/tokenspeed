@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import json
@@ -36,7 +37,7 @@ import sys
 import tempfile
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import (
@@ -47,13 +48,18 @@ from typing import (
 )
 
 import numpy as np
-import psutil
 import torch
 import torch.distributed
 import torch.distributed as dist
 from starlette.routing import Mount
+from tokenspeed_kernel.host_memory import host_numa_node
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.cache.host_allocation import (
+    bind_pages_to_node,
+    numa_binding_available,
+    pages_on_node,
+)
 from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.utils.network import (  # noqa: F401
     get_free_port,
@@ -108,35 +114,63 @@ def maybe_inference_mode():
         return torch.no_grad()
 
 
-def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
-    """Pin the current process to ``device_id``'s NUMA-local CPU set.
+def _bindable_node(device_id: int, numa_node: int | None) -> int | None:
+    """``numa_node`` if this process may bind memory to it; warns when the
+    device reports a node it may not bind to."""
+    if numa_node is None or numa_binding_available():
+        return numa_node
+    logger.warning(
+        f"Device {device_id}'s worker cannot bind its memory to host node "
+        f"{numa_node}: libnuma is missing or memory-policy calls are not permitted."
+    )
+    return None
 
-    NVIDIA-only optimization. No-op if the env var is False, the platform is not
-    NVIDIA, or the process already has a constrained affinity (e.g., taskset).
+
+@contextlib.contextmanager
+def numa_bound_worker_start(device_id: int, numa_node: int | None) -> Iterator[None]:
+    """Start ``device_id``'s worker process with its memory already bound to
+    ``numa_node``, its host node as the launcher's placement probe found it in
+    the worker's own device order (``prepare_worker_cpu_affinity``).
+
+    While the child is created, this thread takes the node's memory policy,
+    and the child inherits it before its first allocation. Bound only in the
+    worker, its imports would place its heap and its libraries' private pages
+    on the launcher's node. The policy is restored afterwards.
     """
-    from tokenspeed.runtime.utils.env import envs
+    numa_node = _bindable_node(device_id, numa_node)
+    with pages_on_node(numa_node):
+        yield
+    if numa_node is not None:
+        logger.info(
+            f"Device {device_id!s}'s worker started with its memory on host node "
+            f"{numa_node!s}."
+        )
 
-    if not envs.TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY.get():
-        return
-    platform = current_platform()
-    if not platform.is_nvidia:
-        return
 
-    proc = psutil.Process()
-    if proc.cpu_affinity() != list(range(psutil.cpu_count())):
-        return
+def maybe_bind_worker_memory(device_id: int) -> None:
+    """Bind the memory this thread and the threads it starts later allocate
+    to ``device_id``'s host NUMA node (:func:`bind_pages_to_node`), for a
+    worker its launcher did not start bound.
 
-    if device_id >= len(platform.numa_cpu_affinity):
-        return
+    No-op, keeping the inherited policy, unless the worker affinity switch is
+    on, the platform is NVIDIA and this thread may run on every online CPU
+    (``worker_cpus_unrestricted``): a worker its launcher placed already has
+    its CPUs constrained.
+    """
+    from tokenspeed_kernel.platform import worker_cpus_unrestricted
+    from tokenspeed_kernel.worker_affinity import AFFINITY_SWITCH, affinity_enabled
 
-    cpu_affinity = platform.numa_cpu_affinity[device_id]
-    if not cpu_affinity:
+    if not affinity_enabled(AFFINITY_SWITCH) or not current_platform().is_nvidia:
         return
-
-    proc.cpu_affinity(list(cpu_affinity))
+    if not worker_cpus_unrestricted():
+        return
+    numa_node = _bindable_node(device_id, host_numa_node(device_id))
+    if numa_node is None:
+        return
+    bind_pages_to_node(numa_node)
     logger.info(
-        f"Worker process {proc.pid!s} pinned to {len(cpu_affinity)!s} NUMA-local CPUs "
-        f"for device {device_id!s}.",
+        f"Worker process {os.getpid()!s} bound its memory to host node "
+        f"{numa_node!s} for device {device_id!s}."
     )
 
 
@@ -175,6 +209,8 @@ def get_available_gpu_memory(
 
 
 def is_pin_memory_available() -> bool:
+    if hasattr(torch, "accelerator"):
+        return torch.accelerator.is_available()
     return torch.cuda.is_available()
 
 
@@ -263,13 +299,26 @@ def prepare_model_and_tokenizer(model_path: str, tokenizer_path: str):
     from tokenspeed.runtime.utils.env import envs
 
     if envs.TOKENSPEED_USE_MODELSCOPE.get():
-        if not os.path.exists(model_path):
-            from modelscope import snapshot_download
+        from tokenspeed.runtime.model_loader.object_store import is_object_store_uri
+        from tokenspeed.runtime.model_loader.weight_utils import get_lock
 
-            from tokenspeed.runtime.model_loader.weight_utils import get_lock
+        # An object-store model is streamed by the loader, never fetched from
+        # ModelScope, but it is still remote: a separate ModelScope tokenizer
+        # id must be downloaded here rather than left to the Hugging Face hub.
+        model_is_remote = is_object_store_uri(model_path)
+        if not model_is_remote and not os.path.exists(model_path):
+            from modelscope import snapshot_download
 
             with get_lock(model_path):
                 model_path = snapshot_download(model_path)
+            model_is_remote = True
+        if (
+            model_is_remote
+            and not is_object_store_uri(tokenizer_path)
+            and not os.path.exists(tokenizer_path)
+        ):
+            from modelscope import snapshot_download
+
             with get_lock(tokenizer_path):
                 tokenizer_path = snapshot_download(
                     tokenizer_path, ignore_patterns=["*.bin", "*.safetensors"]
@@ -381,10 +430,12 @@ def set_prometheus_multiproc_dir():
 
 def add_prometheus_middleware(app):
     # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
-    from prometheus_client import CollectorRegistry, make_asgi_app, multiprocess
+    from prometheus_client import CollectorRegistry, make_asgi_app
+
+    from tokenspeed.runtime.metrics.multiprocess import MultiProcessCollector
 
     registry = CollectorRegistry()
-    multiprocess.MultiProcessCollector(registry)
+    MultiProcessCollector(registry, path=os.environ["PROMETHEUS_MULTIPROC_DIR"])
     metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
 
     # Workaround for 307 Redirect for /metrics
@@ -413,7 +464,55 @@ def get_amdgpu_memory_capacity():
     return min(memory_values)
 
 
+def _get_nvgpu_memory_capacity_nvml() -> float | None:
+    """Query minimum GPU total memory in MiB via NVML without spawning nvidia-smi.
+
+    Returns ``None`` when ``pynvml`` is unavailable, when any GPU has MIG
+    enabled (preserving the existing ``nvidia-smi`` / ``torch.cuda.mem_get_info``
+    MIG slice capacity path), or when NVML raises ``NVMLError``.
+    """
+    try:
+        import pynvml
+    except ImportError:
+        return None
+    try:
+        pynvml.nvmlInit()
+        try:
+            count = pynvml.nvmlDeviceGetCount()
+            if count <= 0:
+                return None
+            memory_values: list[int] = []
+            for i in range(count):
+                handle = pynvml.nvmlDeviceGetHandleByIndex(i)
+                try:
+                    current_mig_mode, _ = pynvml.nvmlDeviceGetMigMode(handle)
+                except pynvml.NVMLError_NotSupported:
+                    current_mig_mode = pynvml.NVML_DEVICE_MIG_DISABLE
+                if current_mig_mode == pynvml.NVML_DEVICE_MIG_ENABLE:
+                    logger.info(
+                        "MIG mode is enabled on GPU; falling back from NVML "
+                        "to nvidia-smi / torch.cuda.mem_get_info for slice capacity."
+                    )
+                    return None
+                memory_values.append(
+                    pynvml.nvmlDeviceGetMemoryInfo(handle).total // (1024 * 1024)
+                )
+            return float(min(memory_values))
+        finally:
+            pynvml.nvmlShutdown()
+    except pynvml.NVMLError as e:
+        logger.warning(
+            f"Failed to query GPU memory capacity via NVML ({e}); "
+            "falling back to nvidia-smi."
+        )
+        return None
+
+
 def get_nvgpu_memory_capacity():
+    nvml_mem = _get_nvgpu_memory_capacity_nvml()
+    if nvml_mem is not None:
+        return nvml_mem
+
     try:
         # Run nvidia-smi and capture the output
         result = subprocess.run(

@@ -35,6 +35,7 @@ if not (torch.cuda.is_available() and platform.is_nvidia and platform.is_hopper_
     pytest.skip("the DeepGEMM DSA top-k needs a Hopper+ GPU", allow_module_level=True)
 
 from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
+    DSADecodeTopKConfig,
     dsa_decode_topk,
     dsa_plan,
     dsa_prefill_topk,
@@ -63,19 +64,24 @@ def _expected(length: int) -> set[int]:
     return forced | set(rest[: max(0, min(_TOPK, length) - len(forced))])
 
 
-def _prefill(lengths: list[int], max_logits_bytes: int) -> list[set[int]]:
-    total = max(lengths)
+def _prefill(
+    lengths: list[int], max_logits_bytes: int, starts: list[int] | None = None
+) -> tuple[list[set[int]], list[int]]:
+    if starts is None:
+        starts = [0] * len(lengths)
+    total = max(start + length for start, length in zip(starts, lengths))
     pages = -(-total // _PAGE)
     cache = torch.zeros(pages * _PAGE, _ROW_BYTES, dtype=torch.uint8, device="cuda")
     tokens = len(lengths)
     q = torch.randn(tokens, _HEADS, _DIM, device="cuda", dtype=torch.bfloat16)
     weights = torch.randn(tokens, _HEADS, device="cuda")
-    ends = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    row_starts = torch.tensor(starts, dtype=torch.int32, device="cuda")
+    ends = row_starts + torch.tensor(lengths, dtype=torch.int32, device="cuda")
     rows, lens = dsa_prefill_topk(
         q,
         weights,
         torch.arange(total, dtype=torch.int64, device="cuda"),
-        torch.zeros(tokens, dtype=torch.int32, device="cuda"),
+        row_starts,
         ends,
         topk=_TOPK,
         softmax_scale=1.0,
@@ -87,6 +93,7 @@ def _prefill(lengths: list[int], max_logits_bytes: int) -> list[set[int]]:
         initial_tokens=_INITIAL,
         local_tokens=_LOCAL,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
     rows, lens = rows.cpu(), lens.cpu()
     return [
@@ -105,6 +112,16 @@ def test_prefill_selection_ignores_the_rest_of_the_batch() -> None:
         assert selection == _expected(length)
 
 
+@pytest.mark.parametrize("max_logits_bytes", [4 * 4096, 4 * 4096 * 8])
+def test_prefill_selection_uses_each_requests_history(max_logits_bytes: int) -> None:
+    lengths = [3000, 1700, 2500, 4000]
+    starts = [0, 0, 4096, 8192]
+    selected, counts = _prefill(lengths, max_logits_bytes, starts)
+    for selection, count, length in zip(selected, counts, lengths):
+        assert count == min(length, _TOPK)
+        assert selection == _expected(length)
+
+
 def _decode(seq_lens: list[int]) -> list[set[int]]:
     reqs = len(seq_lens)
     max_pages = -(-max(seq_lens) // _PAGE)
@@ -119,21 +136,32 @@ def _decode(seq_lens: list[int]) -> list[set[int]]:
     )
     lens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
     seq_lens_2d = lens.unsqueeze(1).contiguous()
+    decode_config = DSADecodeTopKConfig(
+        page_size=_PAGE,
+        index_k_format="fp8_scaled",
+        index_k_layout="packed",
+        index_heads=_HEADS,
+        head_dim=_DIM,
+        topk=_TOPK,
+        logits_dtype=torch.float32,
+        q_dtype=torch.bfloat16,
+        weights_dtype=torch.float32,
+        slot_order="selection",
+        batch_invariant=True,
+        forced_initial_local=True,
+        topk_layout="global_slots",
+    )
     slots, counts = dsa_decode_topk(
         torch.randn(reqs, _HEADS, _DIM, device="cuda", dtype=torch.bfloat16),
         torch.randn(reqs, _HEADS, device="cuda"),
         lens,
         block_table,
-        page_size=_PAGE,
-        topk=_TOPK,
         softmax_scale=1.0,
-        batch_invariant=True,
         index_k_cache=cache,
         seq_lens_2d=seq_lens_2d,
-        plan=dsa_plan(page_size=_PAGE, seq_lens_2d=seq_lens_2d),
+        plan=dsa_plan(config=decode_config, seq_lens_2d=seq_lens_2d),
         initial_tokens=_INITIAL,
         local_tokens=_LOCAL,
-        slot_order="selection",
     )
     slots, counts = slots.cpu(), counts.cpu()
     base = [r * max_pages * _PAGE for r in range(reqs)]

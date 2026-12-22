@@ -23,6 +23,13 @@
 use super::*;
 use crate::tests_support::NativeLibrary;
 
+mod prometheus_test {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/prometheus.rs"
+    ));
+}
+
 fn layout(base: Option<u64>) -> String {
     let mut value: serde_json::Value =
         serde_json::from_str(&crate::layout::contract::tests::wire()).unwrap();
@@ -62,7 +69,6 @@ fn shared(native: &NativeLibrary) -> Shared {
         },
         state: Mutex::new(State::default()),
         status_rank: 0,
-        failed_session_ttl: Duration::from_secs(30),
         metrics: None,
         layerwise: None,
         deferred: false,
@@ -112,6 +118,46 @@ fn identical_registration_remains_idempotent() {
     register(&peer, "cache-a", "127.0.0.1:41001", 42001);
     register(&peer, "cache-a", "127.0.0.1:41001", 42001);
     assert_eq!(preallocate(&peer, "cache-a", 1), Ok(()));
+}
+
+#[test]
+fn local_sender_replacement_errors_leave_the_decode_route_available() {
+    let native = NativeLibrary::new();
+    let mut peer = shared(&native);
+    let session = "127.0.0.1:41001";
+    register(&peer, "old", session, 42001);
+    preallocate(&peer, "old", 7).unwrap();
+    let old = peer.state().registrations["old"].clone();
+    peer.write_copies(7, &old, &[]).unwrap();
+    register(&peer, "new", session, 42002);
+    preallocate(&peer, "new", 8).unwrap();
+    let new = peer.state().registrations["new"].clone();
+    let destinations = peer.state().destinations[&8].clone();
+
+    let mut engines = Vec::new();
+    while let Ok(engine) =
+        ts_mooncake::Engine::start(peer.transport.library.clone(), "local", "rdma", "")
+    {
+        engines.push(engine);
+    }
+    assert!(peer
+        .write_copies(8, &new, &[])
+        .unwrap_err()
+        .contains("did not start"));
+    assert!(peer.live_registrations(&destinations).is_ok());
+    drop(engines);
+
+    // The fixture supports eight regions per engine. A local failure to
+    // register the replacement sender's source must also leave D available.
+    Arc::get_mut(&mut peer.transport).unwrap().regions =
+        (0..9).map(|i| (0x1000 + i * 8, 8)).collect();
+    assert!(peer
+        .write_copies(8, &new, &[])
+        .unwrap_err()
+        .contains("registering"));
+    assert!(peer.live_registrations(&destinations).is_ok());
+    Arc::get_mut(&mut peer.transport).unwrap().regions.clear();
+    peer.write_copies(8, &new, &[]).unwrap();
 }
 
 #[test]
@@ -319,8 +365,18 @@ fn deferred_allocation_peer(
     native: &NativeLibrary,
     bootstrap_timeout: Duration,
 ) -> (PrefillPeer, PrefillOutbox, Mesh, Group) {
+    allocation_peer(native, bootstrap_timeout, true)
+}
+
+/// [`deferred_allocation_peer`] under the decode allocation policy
+/// `deferred` selects.
+fn allocation_peer(
+    native: &NativeLibrary,
+    bootstrap_timeout: Duration,
+    deferred: bool,
+) -> (PrefillPeer, PrefillOutbox, Mesh, Group) {
     let mut shared = shared(native);
-    shared.deferred = true;
+    shared.deferred = deferred;
     // What it counts lands in the native library's directory (`timeouts`).
     let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
         prometheus_dir: native.path().parent().map(std::path::Path::to_path_buf),
@@ -334,9 +390,16 @@ fn deferred_allocation_peer(
     let listener = ts_collective::Listener::bind("127.0.0.1").unwrap();
     let address = format!("127.0.0.1:{}", listener.port().unwrap());
     let mesh = Mesh::connect(0, listener, &[address], Duration::from_secs(2)).unwrap();
+    let queues = Arc::new(Vec::new());
+    let outbox = PrefillOutbox {
+        shared: shared.clone(),
+        queues: queues.clone(),
+        armed_steps: Arc::new(Mutex::new(0)),
+    };
     (
         PrefillPeer {
-            shared: shared.clone(),
+            shared,
+            queues,
             stop: Arc::new(AtomicBool::new(false)),
             bootstrap_timeout,
             order: Vec::new(),
@@ -345,13 +408,9 @@ fn deferred_allocation_peer(
             stall_logged_at: None,
             drain_logged_at: None,
             timeout_logged: false,
+            progress_reported_at: None,
         },
-        PrefillOutbox {
-            shared,
-            queues: Arc::new(Vec::new()),
-            staged: Staged::default(),
-            armed_steps: Arc::new(Mutex::new(0)),
-        },
+        outbox,
         mesh,
         Group::new(0, vec![0], 0).unwrap(),
     )
@@ -365,15 +424,15 @@ fn decode_socket() -> (crate::net::Sockets, mpsc::Receiver<Vec<Bytes>>) {
     )
 }
 
-/// The next message other than a registration acknowledgment that a Decode
-/// rank's socket receives within `timeout`.
+/// The next message other than a registration acknowledgment or a progress
+/// report that a Decode rank's socket receives within `timeout`.
 fn next_status(received: &mpsc::Receiver<Vec<Bytes>>, timeout: Duration) -> Option<Vec<Bytes>> {
     let deadline = Instant::now() + timeout;
     loop {
         let frames = received
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .ok()?;
-        if !wire::is_registration_ack(&frames) {
+        if !wire::is_registration_ack(&frames) && !wire::is_prefill_progress(&frames) {
             return Some(frames);
         }
     }
@@ -411,9 +470,7 @@ fn announce_until_answered(
 /// length, then per series its key's length, the key padded to 8 bytes, its
 /// value and a timestamp).
 fn timeouts(native: &NativeLibrary) -> Vec<(String, f64)> {
-    let file = native
-        .path()
-        .with_file_name(format!("counter_{}.db", std::process::id()));
+    let file = prometheus_test::unique_process_file(native.path().parent().unwrap(), "counter");
     let Ok(bytes) = std::fs::read(file) else {
         return Vec::new();
     };
@@ -784,4 +841,197 @@ fn an_identical_registration_is_acknowledged_while_its_cache_is_written() {
     native.release_writes();
     writer.join().unwrap().unwrap();
     assert_eq!(*destination, *source);
+}
+
+/// Poll `peer` for `span`, every few milliseconds, running `beat` before
+/// each poll; returns every event seen.
+fn poll_prefill_for(
+    peer: &mut PrefillPeer,
+    mesh: &mut Mesh,
+    group: &Group,
+    span: Duration,
+    mut beat: impl FnMut(&PrefillPeer),
+) -> Vec<PdEvent> {
+    let deadline = Instant::now() + span;
+    let mut events = Vec::new();
+    while Instant::now() < deadline {
+        beat(peer);
+        events.extend(peer.poll(mesh, group).unwrap());
+        thread::sleep(Duration::from_millis(5));
+    }
+    events
+}
+
+/// A Decode rank's waiting reports on `room`, at most every 100 ms.
+fn waiting_beat(cache: &'static str, room: u64) -> impl FnMut(&PrefillPeer) {
+    let mut sent: Option<Instant> = None;
+    move |peer| {
+        if sent.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+            sent = Some(Instant::now());
+            peer.shared
+                .handle(&wire::decode_waiting_frames(cache, &[room]));
+        }
+    }
+}
+
+#[test]
+fn decode_waiting_reports_keep_a_request_bootstrapping_past_the_timeout_under_either_policy() {
+    for deferred in [false, true] {
+        let native = NativeLibrary::new();
+        let (mut peer, outbox, mut mesh, group) =
+            allocation_peer(&native, Duration::from_millis(300), deferred);
+        let (decode, received) = decode_socket();
+        register(&peer.shared, "cache-a", "127.0.0.1:41001", decode.port());
+        peer.register("r", &room(7)).unwrap();
+        if deferred {
+            peer.shared.handle(&wire::announce_frames(7, "cache-a"));
+            outbox.mark_pages_held(&["r".to_owned()]);
+            assert_eq!(status(&received), (7, TransferPoll::Bootstrapped));
+        }
+        // The Decode node's admission queue is long: no destination for
+        // five timeouts, but a waiting report every 100 ms.
+        let events = poll_prefill_for(
+            &mut peer,
+            &mut mesh,
+            &group,
+            Duration::from_millis(1500),
+            waiting_beat("cache-a", 7),
+        );
+        assert_eq!(events, [], "deferred={deferred}");
+        // The reports stop: the request fails one timeout after the last,
+        // and a later report of the room is answered with its failure.
+        let silent = Instant::now();
+        let events = poll_prefill_for(
+            &mut peer,
+            &mut mesh,
+            &group,
+            Duration::from_millis(600),
+            |_| {},
+        );
+        assert_eq!(
+            events,
+            [
+                PdEvent::Failed("r".to_owned()),
+                PdEvent::Stopped("r".to_owned())
+            ],
+            "deferred={deferred}"
+        );
+        assert!(silent.elapsed() >= Duration::from_millis(250));
+        while received.try_recv().is_ok() {}
+        peer.shared
+            .handle(&wire::decode_waiting_frames("cache-a", &[7]));
+        assert_eq!(status(&received), (7, TransferPoll::Failed));
+    }
+}
+
+#[test]
+fn a_decode_waiting_report_restarts_an_unclaimed_rooms_clock_and_creates_no_room() {
+    let native = NativeLibrary::new();
+    let peer = shared(&native);
+    let (decode, _received) = decode_socket();
+    register(&peer, "cache-a", "127.0.0.1:41001", decode.port());
+    peer.handle(&wire::decode_waiting_frames("cache-a", &[5]));
+    assert!(peer.state().unclaimed.is_empty());
+    peer.state().touch(6);
+    let touched = peer.state().unclaimed[&6];
+    thread::sleep(Duration::from_millis(20));
+    peer.handle(&wire::decode_waiting_frames("cache-a", &[6]));
+    assert!(peer.state().unclaimed[&6] > touched);
+}
+
+/// The rooms of the prefill progress reports in `frames`.
+fn progress_reports(frames: impl IntoIterator<Item = Vec<Bytes>>) -> Vec<(i64, Vec<u64>)> {
+    frames
+        .into_iter()
+        .filter(|frames| wire::is_prefill_progress(frames))
+        .map(|frames| wire::prefill_progress(&frames).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_request_reports_progress_to_its_destination_until_it_holds_its_pages() {
+    let native = NativeLibrary::new();
+    let (mut peer, outbox, mut mesh, group) =
+        deferred_allocation_peer(&native, Duration::from_secs(60));
+    let (decode, received) = decode_socket();
+    register(&peer.shared, "cache-a", "127.0.0.1:41001", decode.port());
+    peer.register("r", &room(7)).unwrap();
+    peer.shared.handle(&wire::announce_frames(7, "cache-a"));
+    // Queued or computing: its announcer hears about once a second.
+    poll_prefill_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(2300),
+        |_| {},
+    );
+    let reports = progress_reports(received.try_iter());
+    assert!(reports.len() >= 2, "{reports:?}");
+    assert!(reports.iter().all(|report| *report == (0, vec![7])));
+    // Holding its pages it waits for its destination: no more reports.
+    outbox.mark_pages_held(&["r".to_owned()]);
+    thread::sleep(Duration::from_millis(100));
+    while received.try_recv().is_ok() {}
+    poll_prefill_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1300),
+        |_| {},
+    );
+    assert_eq!(progress_reports(received.try_iter()), []);
+}
+
+#[test]
+fn a_room_writes_every_destination_at_once() {
+    let native = NativeLibrary::new();
+    let peer = Arc::new(shared(&native));
+    let source = Arc::new(vec![73u8; 32]);
+    peer.transport
+        .engine()
+        .register(source.as_ptr() as usize, source.len())
+        .unwrap();
+    // Two decode ranks of one room, as a TP1 prefill rank writes a TP2
+    // decode node: the same blocks to each.
+    let mut destinations = Vec::new();
+    let mut receivers = Vec::new();
+    for (cache, port) in [("cache-a", 42001), ("cache-b", 42002)] {
+        let destination = Arc::new(vec![0u8; 32]);
+        let receiver =
+            ts_mooncake::Engine::start(peer.transport.library.clone(), "127.0.0.1", "rdma", "")
+                .unwrap();
+        receiver
+            .register(destination.as_ptr() as usize, destination.len())
+            .unwrap();
+        let session = receiver.session_id();
+        register(&peer, cache, session, port);
+        let registration = peer
+            .plan_registration(&registration(cache, session, port))
+            .unwrap();
+        let copies = vec![Copy::Spans {
+            sources: vec![source.as_ptr() as u64],
+            destinations: vec![destination.as_ptr() as u64],
+            lengths: vec![32],
+        }];
+        destinations.push(destination);
+        receivers.push((receiver, (registration, copies)));
+    }
+    // The room is live: its first destination pre-allocated.
+    preallocate(&peer, "cache-a", 1).unwrap();
+    let prepared: Vec<_> = receivers
+        .iter()
+        .map(|(_, prepared)| prepared.clone())
+        .collect();
+    // The first write does not return: the second is under way meanwhile.
+    native.block_writes();
+    let writer = {
+        let peer = peer.clone();
+        thread::spawn(move || peer.write_destinations(1, &prepared))
+    };
+    assert!(native.wait_writes_entered(2, Duration::from_secs(2)));
+    native.release_writes();
+    writer.join().unwrap().unwrap();
+    for destination in &destinations {
+        assert_eq!(**destination, *source);
+    }
 }

@@ -264,7 +264,9 @@ def test_expert_placement_moves_routes_to_replicas_without_changing_output(
     placement = ExpertLocationMetadata.from_physical_to_logical_map(
         torch.tensor([[2, 0, 3, 1, 2, 0]]), 4, ep_size=1, ep_rank=0, ep_rank_nodes=(0,)
     )
-    placement.enable_load_recording(Mapping(rank=0, world_size=1))
+    placement.enable_load_recording(
+        Mapping(rank=0, world_size=1), local_rows=False, windowed=False
+    )
     placement.reserve_load_rows(16)
     monkeypatch.setitem(global_server_args_dict, "ep_dispatch_algorithm", "static")
     checkpoint = _checkpoint()

@@ -104,6 +104,148 @@ fn a_draft_walk_masks_each_position_and_leaves_the_matcher() {
     assert!(matcher.accept_token(B));
 }
 
+/// The closer of the toy vocabulary's reasoning block: the "," token.
+const CLOSER: i32 = 7;
+/// Every token of the vocabulary but the stop token.
+const EVERY_TOKEN: [i32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+/// The closer's spelling in the toy vocabulary (the "," token).
+const CLOSER_TEXT: &str = ",";
+
+/// The shape of the host's bounded tag: at most `budget` tokens of free text
+/// that never spell the closer, `CLOSER`, then a JSON object.
+fn bounded_block(budget: u32) -> String {
+    format!(
+        r#"{{"type":"structural_tag","format":{{"type":"sequence","elements":[
+            {{"type":"tag","begin":"","content":{{"type":"any_text",
+              "excludes":["{CLOSER_TEXT}"],"max_tokens":{budget}}},
+              "end":{{"type":"token","token":{CLOSER}}}}},
+            {{"type":"json_schema","json_schema":{{"type":"object"}},"style":"json",
+              "any_order":false,"max_whitespace_cnt":null,"excludes":[]}}]}}}}"#
+    )
+}
+
+/// The tokens `matcher` allows next.
+fn next_tokens(matcher: &mut ts_grammar::Matcher) -> Vec<i32> {
+    let mut bitmask = [0i32; 1];
+    // SAFETY: one row of one word.
+    unsafe {
+        matcher
+            .fill_bitmask(bitmask.as_mut_ptr() as usize, 1, 1, 0)
+            .unwrap()
+    };
+    allowed(&bitmask, 1, 0)
+}
+
+#[test]
+fn a_token_budget_in_a_structural_tag_leaves_only_the_closer_once_it_is_spent() {
+    let compiler = compiler();
+    let compile = |budget| {
+        compiler
+            .compile(GrammarKind::StructuralTag, &bounded_block(budget), true)
+            .unwrap()
+    };
+    let mut matcher = compile(2).matcher(200).unwrap();
+    assert_eq!(next_tokens(&mut matcher), EVERY_TOKEN);
+    assert!(matcher.accept_token(A));
+    assert_eq!(next_tokens(&mut matcher), EVERY_TOKEN);
+    assert!(matcher.accept_token(B));
+    assert_eq!(next_tokens(&mut matcher), [CLOSER]);
+    assert!(!matcher.accept_token(X));
+    assert!(matcher.accept_token(CLOSER));
+    assert_eq!(next_tokens(&mut matcher), [2]);
+    assert!(matcher.accept_token(2));
+    matcher.rollback(2).unwrap();
+    assert_eq!(next_tokens(&mut matcher), [CLOSER]);
+    matcher.rollback(1).unwrap();
+    assert_eq!(next_tokens(&mut matcher), EVERY_TOKEN);
+    assert!(matcher.accept_token(X));
+    assert_eq!(next_tokens(&mut matcher), [CLOSER]);
+
+    let mut zero = compile(0).matcher(200).unwrap();
+    assert_eq!(next_tokens(&mut zero), [CLOSER]);
+    assert!(zero.accept_token(CLOSER));
+    assert_eq!(next_tokens(&mut zero), [2]);
+
+    let mut early = compile(5).matcher(200).unwrap();
+    assert!(early.accept_token(A));
+    assert!(early.accept_token(CLOSER));
+    assert_eq!(next_tokens(&mut early), [2]);
+}
+
+#[test]
+fn a_draft_walk_counts_the_budget_at_each_position() {
+    let compiled = compiler()
+        .compile(GrammarKind::StructuralTag, &bounded_block(3), true)
+        .unwrap();
+    let mut matcher = compiled.matcher(200).unwrap();
+    assert!(matcher.accept_token(A));
+    let drafts = [i64::from(A), 1, 5, i64::from(CLOSER), 2];
+    let next = [1i64, 2, 3, 4, -1];
+    let sibling = [-1i64; 5];
+    let mut bitmask = vec![0i32; 5];
+    // SAFETY: one row of one word per node.
+    unsafe {
+        matcher
+            .traverse_draft_tree(&next, &sibling, &drafts, bitmask.as_mut_ptr() as usize, 1)
+            .unwrap();
+    }
+    assert_eq!(allowed(&bitmask, 1, 0), EVERY_TOKEN);
+    assert_eq!(allowed(&bitmask, 1, 1), EVERY_TOKEN);
+    assert_eq!(allowed(&bitmask, 1, 2), [CLOSER]);
+    assert_eq!(allowed(&bitmask, 1, 3), [2]);
+    assert_eq!(next_tokens(&mut matcher), EVERY_TOKEN);
+    assert!(matcher.accept_token(B));
+    assert!(matcher.accept_token(X));
+    assert_eq!(next_tokens(&mut matcher), [CLOSER]);
+}
+
+#[test]
+fn an_early_closer_in_a_draft_chain_starts_the_answer_and_the_walk_leaves_the_budget() {
+    let compiled = compiler()
+        .compile(GrammarKind::StructuralTag, &bounded_block(5), true)
+        .unwrap();
+    let mut matcher = compiled.matcher(200).unwrap();
+    assert!(matcher.accept_token(A));
+    let drafts = [i64::from(A), 1, i64::from(CLOSER), 2, 3];
+    let next = [1i64, 2, 3, 4, -1];
+    let sibling = [-1i64; 5];
+    let mut bitmask = vec![0i32; 5];
+    // SAFETY: one row of one word per node.
+    unsafe {
+        matcher
+            .traverse_draft_tree(&next, &sibling, &drafts, bitmask.as_mut_ptr() as usize, 1)
+            .unwrap();
+    }
+    assert_eq!(allowed(&bitmask, 1, 0), EVERY_TOKEN);
+    assert_eq!(allowed(&bitmask, 1, 1), EVERY_TOKEN);
+    assert_eq!(allowed(&bitmask, 1, 2), [2]);
+    assert_eq!(allowed(&bitmask, 1, 3), [3, 4]);
+    assert_eq!(allowed(&bitmask, 1, 4), [STOP]);
+    // The walk left the committed state inside the block.
+    assert_eq!(next_tokens(&mut matcher), EVERY_TOKEN);
+    for token in [B, X, A, B] {
+        assert!(matcher.accept_token(token));
+    }
+    assert_eq!(next_tokens(&mut matcher), [CLOSER]);
+}
+
+#[test]
+fn a_rejected_draft_closer_leaves_the_budget_binding_after_the_rollback() {
+    let compiled = compiler()
+        .compile(GrammarKind::StructuralTag, &bounded_block(3), true)
+        .unwrap();
+    let mut matcher = compiled.matcher(200).unwrap();
+    assert!(matcher.accept_token(A));
+    assert!(matcher.accept_token(B));
+    assert!(matcher.accept_token(CLOSER));
+    assert!(matcher.accept_token(2));
+    matcher.rollback(2).unwrap();
+    assert_eq!(next_tokens(&mut matcher), EVERY_TOKEN);
+    assert!(matcher.accept_token(X));
+    assert_eq!(next_tokens(&mut matcher), [CLOSER]);
+}
+
 #[test]
 fn compile_failures_carry_xgrammar_s_reason() {
     let compiler = compiler();

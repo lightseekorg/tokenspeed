@@ -25,8 +25,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
-from torch.profiler import ProfilerActivity, profile
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, is_cdna4, recorded_triton_launches
 
 if not is_cdna4():
     pytest.skip(
@@ -48,6 +47,11 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (  # noqa: E402
     sorted_route_capacity,
+)
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (  # noqa: E402
+    _mxfp4_quantize_sorted_scale_kernel,
+    _quantize_mxfp4_activation,
+    quantize_mxfp4_sorted_scale,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (  # noqa: E402
     empty_swizzled_cdna4_mxfp4_scale,
@@ -160,6 +164,7 @@ def test_deterministic_sort_is_the_stable_expert_order(
             use_minimum_route_chunks=minimum,
             runtime_rows=runtime_rows,
             deterministic_order=True,
+            single_chunk=False,
             expert_start=start,
         )
 
@@ -188,6 +193,157 @@ def test_deterministic_sort_is_the_stable_expert_order(
     ]
     again = sort()[0]
     assert torch.equal(again[: len(expected)], sorted_ids[: len(expected)])
+
+
+def _decode_routes(rows: int, top_k: int, global_experts: int, seed: int):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    ids = torch.rand(rows, global_experts, device="cuda", generator=g).topk(top_k)
+    ids = ids.indices.to(torch.int32).contiguous()
+    weights = torch.rand(rows, top_k, device="cuda", generator=g)
+    return ids, weights
+
+
+def _decode_sort(ids, weights, experts, start, deterministic, single_chunk, route_rank):
+    return moe_sorting.gluon_moe_sorting(
+        ids,
+        weights,
+        experts,
+        HIDDEN,
+        torch.bfloat16,
+        32,
+        use_minimum_route_chunks=False,
+        runtime_rows=False,
+        deterministic_order=deterministic,
+        single_chunk=single_chunk,
+        expert_start=start,
+        route_rank=route_rank,
+    )
+
+
+@pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.parametrize(
+    "rows, experts, start",
+    [
+        (9, 256, 0),  # 72 routes: 256-route histogram tile
+        (40, 256, 0),  # 320 routes: 512-route tile
+        (100, 32, 32),  # an EP shard: routes outside it get no slot
+        (383, 256, 0),  # 3064 routes: the largest one-chunk sort served
+    ],
+)
+def test_single_chunk_sort_matches_the_chunked_sort_and_records_slots(
+    rows, experts, start, deterministic
+) -> None:
+    ids, weights = _decode_routes(rows, TOP_K, 256, rows)
+    rank = torch.full((rows * TOP_K,), 7, device="cuda", dtype=torch.int32)
+    ids1, weights1, blocks1, valid1, _ = _decode_sort(
+        ids, weights, experts, start, deterministic, True, rank
+    )
+    ids0, weights0, blocks0, valid0, _ = _decode_sort(
+        ids, weights, experts, start, deterministic, False, None
+    )
+
+    n = int(valid0[0])
+    assert torch.equal(valid1, valid0)
+    assert torch.equal(blocks1[: n // 32], blocks0[: n // 32])
+    if deterministic:
+        assert torch.equal(ids1[:n], ids0[:n])
+    else:
+        # Atomics may order an expert's routes differently, but its slot
+        # range holds the same routes.
+        def keys(sorted_ids, blocks):
+            expert = blocks[: n // 32].repeat_interleave(32).long()
+            return ((expert << 32) | sorted_ids[:n].long()).sort().values
+
+        assert torch.equal(keys(ids1, blocks1), keys(ids0, blocks0))
+    routed = (ids1[:n] & 0xFFFFFF) < rows
+    tokens = (ids1[:n][routed] & 0xFFFFFF).long()
+    slots = (ids1[:n][routed] >> 24).long()
+    assert torch.equal(weights1[:n][routed], weights[tokens, slots])
+
+    # Each local route's rank is its sorted slot; other routes have none.
+    flat = ids.flatten()
+    local = (flat >= start) & (flat < start + experts)
+    route = torch.arange(rows * TOP_K, device="cuda", dtype=torch.int32)
+    packed = ((route % TOP_K) << 24) | (route // TOP_K)
+    assert torch.all(rank[~local] == -1)
+    assert torch.equal(ids1[rank[local].long()], packed[local])
+
+
+@pytest.mark.parametrize("zero_out", [False, True])
+@pytest.mark.parametrize(
+    "rows, top_k, global_experts, experts, start, hidden",
+    [
+        (12, 6, 384, 384, 0, 5120),  # V4.1 target layer
+        (132, 3, 128, 128, 0, 5120),  # V4.1 draft layer
+        (300, TOP_K, 256, 32, 32, HIDDEN),  # an EP shard
+    ],
+)
+def test_sorted_scale_quantize_writes_the_quantize_and_gather_bytes(
+    rows, top_k, global_experts, experts, start, hidden, zero_out
+) -> None:
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    x = 3 * torch.randn(rows, hidden, device="cuda", generator=g)
+    x = x.to(torch.bfloat16)
+    x[0, :64] = 0  # an all-zero scale group
+    ids, weights = _decode_routes(rows, top_k, global_experts, rows + 1)
+    rank = torch.empty((rows * top_k,), device="cuda", dtype=torch.int32)
+    sorted_ids, _, _, valid, _ = _decode_sort(
+        ids, weights, experts, start, True, True, rank
+    )
+    out = torch.full((rows, hidden), 7.0, device="cuda", dtype=torch.bfloat16)
+
+    codes, scales = quantize_mxfp4_sorted_scale(
+        x, rank, sorted_ids, valid, top_k, out if zero_out else None
+    )
+
+    want_codes, token_scales = _quantize_mxfp4_activation(x)
+    want_scales = scale.gather_package_cdna4_scale(
+        token_scales,
+        sorted_ids,
+        source_rows=rows,
+        cols=hidden,
+        top_k=top_k,
+        flatten_topk=False,
+    )
+    assert torch.equal(codes, want_codes)
+    # Whole 32-row scale blocks up to the valid extent, padding slots included.
+    extent = int(valid[0]) // 32 * 32 * hidden // 32
+    assert torch.equal(scales.view(-1)[:extent], want_scales.view(-1)[:extent])
+    assert torch.all(out == (0.0 if zero_out else 7.0))
+
+
+def test_decode_sort_and_sorted_scale_quantize_reuse_their_compilations() -> None:
+    """Decode row counts reuse the sort and sorted-scale quantize binaries.
+
+    Row counts and the zeroing choice are runtime values: after one call per
+    histogram tile, every row count of the one-chunk sort reuses the compiled
+    kernels.
+    """
+    hidden = 5120
+    x = torch.randn(512, hidden, device="cuda").to(torch.bfloat16)
+    out = torch.empty((512, hidden), device="cuda", dtype=torch.bfloat16)
+
+    def run(rows: int, zero_out: bool) -> None:
+        ids, weights = _decode_routes(rows, 6, 384, rows)
+        rank = torch.empty((rows * 6,), device="cuda", dtype=torch.int32)
+        sorted_ids, _, _, valid, _ = _decode_sort(
+            ids, weights, 384, 0, False, True, rank
+        )
+        quantize_mxfp4_sorted_scale(
+            x[:rows], rank, sorted_ids, valid, 6, out[:rows] if zero_out else None
+        )
+
+    # 6-route rows: 256-, 512- and 1024-route histogram tiles.
+    for rows in (9, 43, 100):
+        run(rows, True)
+    with assert_no_triton_compile(
+        moe_sorting.gluon_mxfp4_moe_sort_histogram_prefix_gfx950,
+        moe_sorting._moe_sorting_stage4_kernel,
+        _mxfp4_quantize_sorted_scale_kernel,
+    ):
+        for rows in (12, 16, 32, 48, 64, 85, 96, 128, 200, 256, 384, 500):
+            run(rows, rows % 2 == 0)
+    torch.cuda.synchronize()
 
 
 @pytest.mark.parametrize("rows", [9, 300, 1100])
@@ -233,7 +389,6 @@ def test_stage1_rejects_rows_past_32_bit_offsets() -> None:
         prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
             torch.empty((rows, k_packed), device="cuda", dtype=torch.uint8),
             _codes(g, 1, 128, k_packed),
-            None,
             torch.zeros(64, device="cuda", dtype=torch.int32),
             torch.zeros(1, device="cuda", dtype=torch.int32),
             torch.zeros(1, device="cuda", dtype=torch.int32),
@@ -288,7 +443,6 @@ def _stage1(
     prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
         packed,
         w13,
-        None,
         sorted_ids,
         expert_ids,
         valid,
@@ -334,6 +488,7 @@ def _sort(ids, weights, hidden: int, block_m: int):
         use_minimum_route_chunks=False,
         runtime_rows=False,
         deterministic_order=True,
+        single_chunk=False,
     )
     return sorted_ids, sorted_weights, expert_ids, valid
 
@@ -363,16 +518,24 @@ _CLAMPED = {"swiglu_alpha": 1.702, "swiglu_limit": 7.0, "swiglu_beta": 1.0}
 _SITU = {"swiglu_alpha": 1.0, "situ_linear_beta": 4.0}
 
 
-@pytest.mark.parametrize("routing", ["uniform", "zipf"])
-@pytest.mark.parametrize("block_m", [64, 128])
+# Each row count runs both sort blocks, each with a different routing.
 @pytest.mark.parametrize(
-    "rows",
+    "rows, block_m, routing",
     [
-        200,  # small round: most blocks end in padding
-        1031,  # ragged tail
-        4099,
-        8193,  # past 8,192 rows, where serving takes 128-row sort blocks
-        16391,  # 16k round with a ragged tail
+        # Small round: most blocks end in padding.
+        (200, 64, "uniform"),
+        (200, 128, "zipf"),
+        # Ragged tail.
+        (1031, 64, "zipf"),
+        (1031, 128, "uniform"),
+        (4099, 64, "uniform"),
+        (4099, 128, "zipf"),
+        # Past 8,192 rows, where serving takes 128-row sort blocks.
+        (8193, 64, "zipf"),
+        (8193, 128, "uniform"),
+        # 16k round with a ragged tail.
+        (16391, 64, "uniform"),
+        (16391, 128, "zipf"),
     ],
 )
 def test_wide_stage1_tile_writes_the_general_tile_bits(
@@ -393,15 +556,19 @@ def test_wide_stage1_tile_writes_the_general_tile_bits(
     assert torch.equal(wide[1], general[1])
 
 
+# Every K-loop shape with SiLU; each other epilogue on one K-loop shape.
 @pytest.mark.parametrize(
-    "hidden",
+    "hidden, activation",
     [
-        512,  # two K tiles: no steady-state loop
-        1280,  # five K tiles: an odd steady count takes the single-tile step
-        2048,
+        # Two K tiles: no steady-state loop.
+        pytest.param(512, _SILU, id="silu-512"),
+        # Five K tiles: an odd steady count takes the single-tile step.
+        pytest.param(1280, _SILU, id="silu-1280"),
+        pytest.param(2048, _SILU, id="silu-2048"),
+        pytest.param(512, _CLAMPED, id="clamped-512"),
+        pytest.param(1280, _SITU, id="situ-1280"),
     ],
 )
-@pytest.mark.parametrize("activation", [_SILU, _CLAMPED, _SITU])
 def test_wide_stage1_tile_bits_hold_across_k_tiles_and_activations(
     hidden: int, activation: dict
 ) -> None:
@@ -513,7 +680,6 @@ def test_wide_stage1_tile_rejects_what_it_does_not_serve(
         prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
             _codes(g, rows, HIDDEN // 2),
             _codes(g, 1, 2 * INTER, HIDDEN // 2),
-            None,
             torch.zeros(rows, device="cuda", dtype=torch.int32),
             torch.zeros(rows // block_m, device="cuda", dtype=torch.int32),
             torch.tensor([rows], device="cuda", dtype=torch.int32),
@@ -579,7 +745,6 @@ def _stage2(
         out = deferred.view(tokens, TOP_K * HIDDEN)[:, :HIDDEN]
     result = prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2(
         inter,
-        None,
         w2,
         sorted_ids,
         expert_ids,
@@ -600,6 +765,7 @@ def _stage2(
         input_sorted=True,
         a_format="e2m1",
         wide_tile=wide_tile,
+        out_initialized=False,
     )
     return result.view(torch.int16)
 
@@ -622,9 +788,24 @@ def _sorted_stage2_inputs(rows: int, k: int, sort_block_m: int, routing: str):
     return inter, inter_scale, sorted_ids, sorted_weights, expert_ids, valid
 
 
-@pytest.mark.parametrize("routing", ["uniform", "zipf"])
-@pytest.mark.parametrize("sort_block_m", [64, 128])
-@pytest.mark.parametrize("rows", [200, 1031, 3072, 8193, 16391, 24576])
+# Each row count runs both sort blocks, each with a different routing.
+@pytest.mark.parametrize(
+    "rows, sort_block_m, routing",
+    [
+        (200, 64, "uniform"),
+        (200, 128, "zipf"),
+        (1031, 64, "zipf"),
+        (1031, 128, "uniform"),
+        (3072, 64, "uniform"),
+        (3072, 128, "zipf"),
+        (8193, 64, "zipf"),
+        (8193, 128, "uniform"),
+        (16391, 64, "uniform"),
+        (16391, 128, "zipf"),
+        (24576, 64, "zipf"),
+        (24576, 128, "uniform"),
+    ],
+)
 def test_wide_stage2_tile_writes_the_general_tile_bits(
     rows: int, sort_block_m: int, routing: str
 ) -> None:
@@ -643,14 +824,16 @@ def test_wide_stage2_tile_writes_the_general_tile_bits(
 
 
 @pytest.mark.parametrize(
-    "k",
+    "k, do_finalize",
     [
-        512,  # two K tiles: no steady-state loop
-        1280,  # five K tiles: an odd steady count takes the single-tile step
-        2048,
+        # Two K tiles: no steady-state loop.
+        (512, False),
+        # Five K tiles: an odd steady count takes the single-tile step.
+        (1280, False),
+        (1280, True),
+        (2048, False),
     ],
 )
-@pytest.mark.parametrize("do_finalize", [False, True])
 def test_wide_stage2_tile_bits_hold_across_k_tiles_and_finalize(
     k: int, do_finalize: bool
 ) -> None:
@@ -679,8 +862,17 @@ def _by_route(routes, data, scales, count: int) -> torch.Tensor:
     return rows
 
 
-@pytest.mark.parametrize("routing", ["uniform", "zipf"])
-@pytest.mark.parametrize("rows", [200, 1031, 3072, 8193, 16391, 24576])
+@pytest.mark.parametrize(
+    "rows, routing",
+    [
+        (200, "uniform"),
+        (1031, "zipf"),
+        (3072, "uniform"),
+        (8193, "zipf"),
+        (16391, "uniform"),
+        (24576, "zipf"),
+    ],
+)
 def test_wide_tiles_write_every_route_as_the_general_kernels(
     monkeypatch, rows: int, routing: str
 ) -> None:
@@ -730,16 +922,14 @@ def test_wide_tiles_write_every_route_as_the_general_kernels(
     )
     key = (HIDDEN, INTER, INTER, EXPERTS, EXPERTS, TOP_K)
     monkeypatch.setitem(tuning._GROUPED_MOE_CONFIGS, key, ((1, 1 << 20, wide),))
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with recorded_triton_launches() as launched:
         block, inter, out = layer()
-        torch.cuda.synchronize()
-    launched = {event.name for event in prof.events()}
     # Both stages ran their wide kernels, not a silent general-kernel fallback.
     for name in (
         "gluon_mxfp4_moe_stage1_e2m1_wide_gfx950",
         "gluon_mxfp4_moe_stage2_e2m1_wide_gfx950",
     ):
-        assert any(event.startswith(name) for event in launched), name
+        assert any(launch.startswith(name) for launch in launched), name
     assert block == 64
     assert today_block == (128 if rows > 1280 else 64)
     assert torch.equal(inter, today_inter)
@@ -833,7 +1023,6 @@ def test_wide_stage2_tile_rejects_what_it_does_not_serve(
     with pytest.raises(ValueError, match="wide stage-2 tile"):
         prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2(
             inter,
-            None,
             w2,
             sorted_ids,
             expert_ids,
@@ -853,6 +1042,7 @@ def test_wide_stage2_tile_rejects_what_it_does_not_serve(
             input_sorted=True,
             a_format="e2m1",
             wide_tile=True,
+            out_initialized=False,
         )
 
 

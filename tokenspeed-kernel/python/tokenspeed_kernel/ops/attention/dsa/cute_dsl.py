@@ -18,33 +18,17 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CuTe DSL top-k for the DSA decode indexer.
+"""Kimi K3.1 fused decode front and KV-parallel index selection.
 
-``cute_dsl_decode_topk`` wraps the vendored TensorRT-LLM CuTe DSL radix runners
-as a length-aware per-row top-k over a ``[num_rows, num_cols]`` indexer-logits
-matrix, matching the ``deterministic_decode_topk(..., lengths=seq_lens,
-q_len_per_req=next_n)`` contract it replaces (returned int32 column indices are
-the "local offsets" that ``local_topk_to_global_slots`` maps to KV slots).
-Cluster-first: falls back to the non-cluster runner when the problem exceeds
-cluster capacity. NVIDIA Blackwell (sm_100+) only; gate on
-:func:`has_cute_dsl_decode_topk`.
-
-``cute_dsl_dsa_decode_topk`` is the registered fused ``dsa_decode_topk`` leaf
-(README, "Fused decode top-k"): the paged FP32 logits and the exact top-k of a
-decode step in two launches, selected only by ``solution="cute_dsl"``.
-
-``cute_dsl_dsa_decode_front`` is the registered ``dsa_decode_front`` leaf
-(README, "Fused decode front"): a Kimi-K3.1 TP8 decode round's q_a / kv_a
-RMSNorm, stacked [q_b; wq_b] projection, index query quantization and index-K
-write in one cluster launch.
+The decode front normalizes the inputs, projects queries, quantizes the
+index query and writes the index keys. The KVP kernels score compact
+local pages and select the candidates owned by each rank.
 """
 
 from __future__ import annotations
 
 import torch
-
-# The package defines SLOT_ORDERS before importing its leaves.
-from tokenspeed_kernel.ops.attention.dsa import SLOT_ORDERS
+from tokenspeed_kernel.ops.attention.dsa import DSAIndexCandidatePages
 from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
     quantize_index_query_weights,
 )
@@ -58,12 +42,7 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
-__all__ = [
-    "DECODE_FRONT_MAX_ROWS",
-    "cute_dsl_decode_topk",
-    "decode_front_rows_supported",
-    "has_cute_dsl_decode_topk",
-]
+__all__ = ["DECODE_FRONT_MAX_ROWS", "decode_front_rows_supported"]
 
 
 if current_platform().is_hopper:
@@ -78,7 +57,7 @@ if current_platform().is_hopper:
 
 
 def _ts_supported_arch() -> bool:
-    """Gate: the CuTe DSL multi-CTA / cluster radix top-k needs NVIDIA sm_100+.
+    """Whether the fused Blackwell DSA kernels can run.
 
     Returns False if platform detection raises (e.g. CPU-only host) so callers
     fall back transparently.
@@ -93,138 +72,7 @@ def _ts_supported_arch() -> bool:
     return sm >= 100
 
 
-_CUTE_DSL_TOPK_AVAILABLE = False
-_ClusterRunner = None
-_BaseRunner = None
-_topk_runner = None
-
-if _ts_supported_arch():
-    try:
-        import cutlass  # noqa: F401  (import probe: kernels JIT via cutlass-dsl)
-        import cutlass.cute  # noqa: F401
-        from tokenspeed_kernel.thirdparty.cute_dsl.topk import (
-            CuteDSLTopKDecodeSinglePassMultiCTAClusterRunner as _ClusterRunner,
-        )
-        from tokenspeed_kernel.thirdparty.cute_dsl.topk import (
-            CuteDSLTopKDecodeSinglePassMultiCTARunner as _BaseRunner,
-        )
-        from tokenspeed_kernel.thirdparty.cute_dsl.topk import runner as _topk_runner
-
-        _CUTE_DSL_TOPK_AVAILABLE = True
-    except ImportError:
-        _CUTE_DSL_TOPK_AVAILABLE = False
-
-
-def has_cute_dsl_decode_topk() -> bool:
-    """Whether the CuTe DSL decode top-k kernel can run on this platform."""
-    return _CUTE_DSL_TOPK_AVAILABLE
-
-
-_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-
-
-def cute_dsl_decode_topk(
-    logits: torch.Tensor,
-    seq_lens: torch.Tensor,
-    topk: int,
-    *,
-    next_n: int = 1,
-    out: torch.Tensor | None = None,
-    scan_cols: int | None = None,
-) -> torch.Tensor:
-    """Length-aware per-row top-k over a dense indexer-logits matrix.
-
-    Args:
-        logits: 2-D row-major contiguous CUDA tensor ``[num_rows, num_cols]``
-            (``num_rows = num_reqs * next_n``), fp16/bf16/fp32. No pre-masking
-            needed; the causal window is derived in-kernel from seq_lens/next_n.
-        seq_lens: Per-request candidate length, int32 ``[num_reqs]``. Row ``r``'s
-            window is ``seq_lens[r // next_n] - next_n + (r % next_n) + 1`` cols.
-        topk: Candidates to select per row (1..2048).
-        next_n: Query rows per request (speculative ``q_len_per_req``); 1 for decode.
-        out: Optional int32 ``[num_rows, topk]`` buffer, written in place and returned.
-        scan_cols: Columns any row can read, when ``logits`` carries allocation
-            padding past them (DeepGEMM pads rows to its KV split). The CTA
-            split then follows these columns, not the padded width, whose
-            rounding would otherwise halve the CTAs per row.
-
-    Returns:
-        int32 ``[num_rows, topk]`` of per-row selected column indices (unsorted).
-        Rows with window < topk have surplus slots filled by the radix collection;
-        track valid count separately (``min(window, topk)``), as with
-        ``deterministic_decode_topk``.
-
-    Raises:
-        RuntimeError: if the kernel is unavailable on this platform.
-    """
-    if not _CUTE_DSL_TOPK_AVAILABLE:
-        raise RuntimeError(
-            "cute_dsl_decode_topk is unavailable on this platform "
-            "(requires NVIDIA Blackwell sm_100+ with nvidia-cutlass-dsl)."
-        )
-    if logits.dim() != 2:
-        raise ValueError(
-            f"logits must be 2-D [num_rows, num_cols], got {tuple(logits.shape)}"
-        )
-    if logits.dtype not in _SUPPORTED_DTYPES:
-        raise ValueError(
-            f"logits dtype must be one of {_SUPPORTED_DTYPES}, got {logits.dtype}"
-        )
-    num_rows = logits.shape[0]
-    topk = int(topk)
-    next_n = int(next_n)
-
-    logits = logits.contiguous()
-    seq_lens = seq_lens.to(device=logits.device, dtype=torch.int32).contiguous()
-    chunk_size = None
-    num_cols = logits.shape[1]
-    if scan_cols is not None and 0 < scan_cols < num_cols:
-        # The base heuristic's split for the real width; the cluster runner
-        # clamps an explicit chunk to its capacity the same way for both.
-        dtype = _topk_runner._TORCH_TO_CUTLASS_DTYPE[logits.dtype]
-        _, ctas, vec = _BaseRunner._get_chunk_config(
-            dtype, int(scan_cols), None, num_rows=num_rows
-        )
-        chunk_size = -(-num_cols // ctas)
-        chunk_size = -(-chunk_size // vec) * vec
-
-    if out is not None:
-        if out.shape != (num_rows, topk):
-            raise ValueError(
-                f"out must have shape {(num_rows, topk)}, got {tuple(out.shape)}"
-            )
-        if out.dtype != torch.int32:
-            raise ValueError(f"out dtype must be int32, got {out.dtype}")
-        out = out.contiguous()
-
-    # Cluster-first. Re-zero the shared ``row_states`` scratch every call: the
-    # kernels self-clean it, but that reuse races under tight CUDA-graph scheduling.
-    _ClusterRunner._row_states_initialized = False
-    indices, _ = _ClusterRunner.forward(
-        logits,
-        seq_lens,
-        topk,
-        next_n,
-        return_val=False,
-        chunk_size=chunk_size,
-        output_indices=out,
-    )
-    if indices is None:
-        # Exceeds cluster capacity: fall back to the non-cluster runner.
-        _BaseRunner._row_states_initialized = False
-        indices, _ = _BaseRunner.forward(
-            logits,
-            seq_lens,
-            topk,
-            next_n,
-            return_val=False,
-            chunk_size=chunk_size,
-            output_indices=out,
-        )
-    return indices
-
-
-# Fused decode top-k: paged FP32 logits and the exact top-k in two launches.
+# KVP candidates use the K3 indexer over each rank's compact local pages.
 
 _fused_indexer = None
 if _ts_supported_arch():
@@ -235,310 +83,14 @@ if _ts_supported_arch():
     except ImportError:
         _fused_indexer = None
 
-# Requests one fused decode round schedules (the scorer's tile prefix sum), 0 without it.
-FUSED_DECODE_TOPK_MAX_REQUESTS = (
-    0 if _fused_indexer is None else _fused_indexer.MAX_REQUESTS
-)
+# The KVP scorer keeps its request prefix sum in shared memory.
+KVP_MAX_REQUESTS = 0 if _fused_indexer is None else _fused_indexer.MAX_REQUESTS
 
 # Index-K page: 64 keys of 128 FP8 bytes, then their 64 FP32 scales.
 _FUSED_PAGE = 64
 _FUSED_ROW_BYTES = 128 + 4
 _FUSED_HEADS = 32
 _FUSED_TILE = 128
-
-
-def _fused_outputs(
-    out: torch.Tensor | None,
-    lens_out: torch.Tensor | None,
-    *,
-    tokens: int,
-    topk: int,
-    device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The caller's slot rows and counts, or new ones.
-
-    The slot rows are int32 ``[tokens, topk]`` with unit column stride and the
-    counts int32 ``[tokens]``.
-    """
-    if out is None:
-        out = torch.empty((tokens, topk), dtype=torch.int32, device=device)
-    elif (
-        out.shape != (tokens, topk)
-        or out.dtype != torch.int32
-        or out.device != device
-        or out.stride(1) != 1
-    ):
-        raise ValueError(
-            f"out must be int32 [{tokens}, {topk}] with unit column stride on "
-            f"{device}, got {tuple(out.shape)} {out.dtype} {out.device} "
-            f"strides {out.stride()}"
-        )
-    if lens_out is None:
-        lens_out = torch.empty((tokens,), dtype=torch.int32, device=device)
-    elif (
-        lens_out.shape != (tokens,)
-        or lens_out.dtype != torch.int32
-        or lens_out.device != device
-        or lens_out.stride(0) != 1
-    ):
-        raise ValueError(
-            f"lens_out must be contiguous int32 [{tokens}] on {device}, got "
-            f"{tuple(lens_out.shape)} {lens_out.dtype} {lens_out.device}"
-        )
-    return out, lens_out
-
-
-def fused_decode_topk_scores(
-    q_fp8: torch.Tensor,
-    weights: torch.Tensor,
-    seq_lens: torch.Tensor,
-    block_table: torch.Tensor,
-    index_k_cache: torch.Tensor,
-    *,
-    q_len_per_req: int,
-    topk: int,
-    out: torch.Tensor,
-    lens_out: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score and select a decode step with the fused CuTe DSL kernels.
-
-    Args:
-        q_fp8: ``[tokens, 32, 128]`` contiguous E4M3 index queries.
-        weights: ``[tokens, 32]`` contiguous FP32 head weights with the query
-            scales and the score scale folded in (``quantize_index_query_weights``).
-        seq_lens: int32 ``[requests]`` request lengths, unit stride
-            (``requests = tokens / q_len_per_req``).
-        block_table: int32 ``[requests, pages]`` page table, unit column stride.
-        index_k_cache: contiguous packed uint8 index-K plane ``[slots, 132]``.
-        q_len_per_req: Query rows per request (1-8).
-        topk: Keys selected per row.
-        out: int32 ``[tokens, topk]`` slot rows, unit column stride; written.
-        lens_out: int32 ``[tokens]`` counts; written.
-
-    Returns:
-        ``(logits, tops)``: the request-compact FP32 logits scratch and its
-        int32 8-key maxima (indexer.py describes the layout). Rows of requests
-        no longer than ``topk`` are not scored.
-    """
-    tokens = q_fp8.shape[0]
-    device = q_fp8.device
-    width = block_table.shape[1]
-    # Request-compact rows: at most every row the whole block table's keys.
-    row_capacity = -(-width * _FUSED_PAGE // _FUSED_TILE) * _FUSED_TILE
-    elements = tokens * row_capacity
-    # The scratch's size is a 32-bit runtime extent; offsets into it are 64-bit.
-    if elements >= 1 << 31:
-        raise ValueError(
-            f"fused DSA decode top-k scratch of {elements} logits exceeds 2**31 "
-            f"(tokens={tokens}, block-table width={width})"
-        )
-    logits = torch.empty(elements, dtype=torch.float32, device=device)
-    tops = torch.empty(elements // 8, dtype=torch.int32, device=device)
-    score, select = _fused_indexer.compile_indexer(
-        int(q_len_per_req), int(topk), current_platform().sm_count, pdl_enabled()
-    )
-    score(
-        q_fp8.view(torch.uint8).view(tokens * _FUSED_HEADS, 128),
-        weights.view(-1),
-        index_k_cache,
-        block_table,
-        seq_lens,
-        seq_lens,  # row ends: the decode window's, from the request length
-        seq_lens,  # global ends: read under KVP only
-        logits,
-        tops,
-    )
-    select(logits, tops, seq_lens, block_table, out, lens_out)
-    return logits, tops
-
-
-if _fused_indexer is not None:
-
-    @register_kernel(
-        "attention",
-        "dsa_decode_topk",
-        name="cute_dsl_dsa_decode_topk",
-        solution="cute_dsl",
-        # Row-local and deterministic: ties go to the lowest key.
-        features=frozenset({"batch_invariant"}),
-        capability=CapabilityRequirement(
-            min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
-            vendors=frozenset({"nvidia"}),
-        ),
-        signatures=frozenset(
-            {
-                format_signature(
-                    q=dense_tensor_format(torch.bfloat16),
-                    weights=dense_tensor_format(weights_dtype),
-                )
-                for weights_dtype in (torch.float32, torch.bfloat16)
-            }
-            | {
-                # Queries quantized ahead: unit scales, folded into the weights.
-                format_signature(
-                    q=dense_tensor_format(torch.float8_e4m3fn),
-                    weights=dense_tensor_format(torch.float32),
-                )
-            }
-        ),
-        traits={
-            "q_len": frozenset({1, 2, 3, 4, 5, 6, 7, 8}),
-            "index_heads": frozenset({_FUSED_HEADS}),
-            "head_dim": frozenset({128}),
-            "page_size": frozenset({_FUSED_PAGE}),
-            "topk": frozenset({2048}),
-            "index_k_format": frozenset({"fp8_scaled"}),
-            "index_k_layout": frozenset({"packed"}),
-            "slot_order": frozenset({"selection", "sorted"}),
-        },
-        # Opt-in: below every other leaf, so only solution="cute_dsl" selects it.
-        priority=Priority.PORTABLE - 1,
-    )
-    def cute_dsl_dsa_decode_topk(
-        q: torch.Tensor,
-        weights: torch.Tensor,
-        seq_lens: torch.Tensor,
-        block_table: torch.Tensor,
-        *,
-        page_size: int,
-        topk: int,
-        softmax_scale: float,
-        q_len_per_req: int,
-        slot_order: str,
-        index_k_cache: torch.Tensor | None,
-        seq_lens_2d: torch.Tensor | None,
-        plan: object | None,
-        out: torch.Tensor | None = None,
-        lens_out: torch.Tensor | None = None,
-        batch_invariant: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fused DSA decode top-k: the paged logits and each row's exact top-k.
-
-        The FP32 logits are bit-identical to DeepGEMM's paged MQA logits, with
-        NaN and +inf scored -inf. The exact top-k of each row's causal window
-        comes in ascending position order (ties at the threshold to the lowest
-        positions), as global slots with a ``-1`` tail.
-
-        Args:
-            q: ``[tokens, 32, 128]`` BF16 index queries, unit last stride, or
-                contiguous E4M3 ones with unit scales
-                (``index_k_layernorm_fp8_scatter_and_quantize_query``).
-            weights: ``[tokens, 32]`` FP32 or BF16 head weights, unit last
-                stride; with E4M3 queries contiguous FP32 weights carrying
-                each query's scale and the score scale.
-            seq_lens: int32 ``[requests]`` request lengths; verify row ``j``
-                sees ``seq_lens[req] - (q_len_per_req - 1) + j`` keys.
-            block_table: int32 ``[requests, pages]`` page table of the index-K
-                plane and the latent cache, unit column stride.
-            page_size: Keys per page (64).
-            topk: Keys selected per row (2048).
-            softmax_scale: Score scale folded into the head weights; 1 with
-                E4M3 queries, whose weights carry it.
-            q_len_per_req: Query rows per request (1-8).
-            slot_order: ``"selection"`` or ``"sorted"``; both emit ascending
-                positions, which is this leaf's selection order.
-            index_k_cache: Contiguous packed uint8 index-K plane ``[slots, 132]``.
-            seq_lens_2d: The DeepGEMM scoring extent of other leaves; unused, the
-                scorer schedules from ``seq_lens`` on the device.
-            plan: The DeepGEMM schedule of other leaves; unused, as above.
-            out: Optional int32 ``[tokens, topk]`` slots, unit column stride.
-            lens_out: Optional contiguous int32 ``[tokens]`` counts.
-            batch_invariant: Accepted for the facade; every selection is
-                already a function of its own row.
-
-        Returns:
-            ``(slots, lens)``: ``[tokens, topk]`` global slots, ``-1`` past
-            each row's count, and the counts ``min(window, topk)``.
-        """
-        del seq_lens_2d, plan, batch_invariant
-        if slot_order not in SLOT_ORDERS:
-            raise ValueError(
-                f"slot_order must be one of {list(SLOT_ORDERS)}, got {slot_order!r}"
-            )
-        tokens = q.shape[0]
-        q_len_per_req = int(q_len_per_req)
-        if not 1 <= q_len_per_req <= 8 or tokens % q_len_per_req:
-            raise ValueError(
-                f"q_len_per_req={q_len_per_req} must be 1-8 and divide tokens={tokens}"
-            )
-        requests = tokens // q_len_per_req
-        if requests > FUSED_DECODE_TOPK_MAX_REQUESTS:
-            raise ValueError(
-                f"the fused DSA decode top-k schedules at most "
-                f"{FUSED_DECODE_TOPK_MAX_REQUESTS} requests, got {requests}"
-            )
-        if int(page_size) != _FUSED_PAGE or q.shape[1:] != (_FUSED_HEADS, 128):
-            raise ValueError(
-                "the fused DSA decode top-k takes [tokens, 32, 128] queries over "
-                f"64-key pages, got {tuple(q.shape)} and page_size={page_size}"
-            )
-        if (
-            index_k_cache is None
-            or index_k_cache.dtype != torch.uint8
-            or index_k_cache.dim() != 2
-            or index_k_cache.shape[1] != _FUSED_ROW_BYTES
-            or index_k_cache.shape[0] % _FUSED_PAGE
-            or not index_k_cache.is_contiguous()
-            or index_k_cache.data_ptr() % 16
-        ):
-            raise ValueError(
-                "the fused DSA decode top-k reads a contiguous, 16-byte aligned "
-                "packed uint8 index-K plane [slots, 132] of whole pages"
-            )
-        if (
-            seq_lens.dtype != torch.int32
-            or seq_lens.dim() != 1
-            or seq_lens.shape[0] < requests
-            or seq_lens.stride(0) != 1
-        ):
-            raise ValueError(
-                f"seq_lens must be int32 with unit stride and {requests} entries"
-            )
-        if (
-            block_table.dtype != torch.int32
-            or block_table.dim() != 2
-            or block_table.shape[0] < requests
-            or block_table.shape[1] < 1
-            or block_table.stride(1) != 1
-        ):
-            raise ValueError(
-                "block_table must be int32 [requests, pages] with unit column stride"
-            )
-        prequantized = q.dtype == torch.float8_e4m3fn
-        if prequantized and (
-            softmax_scale != 1.0
-            or weights.dtype != torch.float32
-            or weights.shape != (tokens, _FUSED_HEADS)
-            or not (q.is_contiguous() and weights.is_contiguous())
-        ):
-            raise ValueError(
-                "E4M3 queries take unit scales: contiguous FP32 [tokens, 32] "
-                "weights carrying the query scales and the score scale, and "
-                f"softmax_scale 1, got softmax_scale={softmax_scale} and "
-                f"{weights.dtype} weights {tuple(weights.shape)}"
-            )
-        out, lens_out = _fused_outputs(
-            out, lens_out, tokens=tokens, topk=int(topk), device=q.device
-        )
-        if tokens == 0:
-            return out, lens_out
-        if prequantized:
-            q_fp8, folded = q, weights
-        else:
-            q_fp8, folded = quantize_index_query_weights(q, weights, softmax_scale)
-        fused_decode_topk_scores(
-            q_fp8,
-            folded,
-            seq_lens[:requests],
-            block_table[:requests],
-            index_k_cache,
-            q_len_per_req=q_len_per_req,
-            topk=int(topk),
-            out=out,
-            lens_out=lens_out,
-        )
-        return out, lens_out
 
 
 # Fused decode front: a decode round's q_a / kv_a RMSNorm, the stacked [q_b; wq_b]
@@ -558,6 +110,7 @@ DECODE_FRONT_MAX_ROWS = 0 if _decode_front is None else _decode_front.MAX_ROWS
 _FRONT_Q_LORA = 1536
 _FRONT_LATENT = 512
 _FRONT_WQ_B_ROWS = _FUSED_HEADS * 128
+_FRONT_MXFP4_ROW_BYTES = 68
 # quantize_index_query_weights' amax floor: 1e-10 rounded to the BF16 query dtype.
 _FRONT_AMAX_FLOOR = float(torch.tensor(1e-10, dtype=torch.bfloat16))
 _FRONT_FP8_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
@@ -610,7 +163,7 @@ if _decode_front is not None:
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=frozenset(
@@ -628,7 +181,7 @@ if _decode_front is not None:
             "index_heads": frozenset({_FUSED_HEADS}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({_FUSED_PAGE}),
-            "index_k_format": frozenset({"fp8_scaled"}),
+            "index_k_format": frozenset({"fp8_scaled", "mxfp4"}),
             "index_k_layout": frozenset({"packed"}),
         },
         priority=Priority.SPECIALIZED,
@@ -652,7 +205,11 @@ if _decode_front is not None:
         slot_owner: tuple[int, int, int, int] | None,
         page_size: int,
         softmax_scale: float,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        index_k_format: str = "fp8_scaled",
+        weights_dtype: torch.dtype = torch.float32,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor
+    ]:
         """A decode round's attention front, one cluster launch.
 
         It produces, bit for bit unless noted:
@@ -662,10 +219,13 @@ if _decode_front is not None:
         - ``projected = q_norm @ query_weight.T`` in FP32, rounded to BF16
           (the K accumulation order differs from a GEMM library's, so a
           value may differ from it by one BF16 step);
-        - ``quantize_index_query_weights(projected[:, q_b_rows:], head_weights,
-          softmax_scale)`` of those projected rows;
-        - ``index_k_layernorm_fp8_scatter(index_k_cache, index_key,
-          key_norm_weight, key_norm_bias, slots, ...)``'s plane bytes.
+        - for ``fp8_scaled``: ``quantize_index_query_weights(projected[:,
+          q_b_rows:], head_weights, softmax_scale)`` and
+          ``index_k_layernorm_fp8_scatter(...)``'s plane bytes;
+        - for ``mxfp4``: ``dsa_quantize_index_query_mxfp4(projected[:,
+          q_b_rows:], query_weights=head_weights, weights_out=...,
+          softmax_scale=softmax_scale)`` and
+          ``index_k_layernorm_scatter_and_pack_query(...)``'s mxfp4 plane bytes.
 
         Args:
             q_a: ``[rows, 1536]`` BF16 q latent rows (``decode_front_rows_supported``).
@@ -682,8 +242,9 @@ if _decode_front is not None:
             key_norm_weight: ``[128]`` FP32 or BF16 index-key LayerNorm weight.
             key_norm_bias: ``[128]`` index-key LayerNorm bias, same dtype.
             key_norm_eps: The index-key LayerNorm epsilon.
-            index_k_cache: Contiguous packed uint8 ``fp8_scaled`` plane
-                ``[slots, 132]`` of whole pages, 16-byte aligned.
+            index_k_cache: Contiguous packed uint8 plane ``[slots, 132]``
+                (``fp8_scaled``) or ``[slots, 68]`` (``mxfp4``) of whole pages,
+                16-byte aligned.
             slots: Contiguous int64 or int32 ``[rows]`` non-negative plane
                 slots, or virtual slots under ``slot_owner``.
             slot_owner: None, or ``virtual_slots_to_local``'s ``(rows_per_page,
@@ -692,14 +253,29 @@ if _decode_front is not None:
                 local plane slots.
             page_size: Slots per plane page (64).
             softmax_scale: Score scale folded into the head weights.
+            index_k_format: ``"fp8_scaled"`` or ``"mxfp4"``.
+            weights_dtype: Output dtype of the folded head weights, FP32 or BF16.
 
         Returns:
-            ``(q_norm, projected, q_fp8, weights)``: ``[rows, 1536]`` BF16,
-            ``[rows, q_b_rows + 4096]`` BF16 (the q_b rows, then the BF16
-            index query), ``[rows, 32, 128]`` E4M3 index queries and ``[rows,
-            32]`` FP32 head weights carrying each query's scale and
-            ``softmax_scale``, all contiguous.
+            ``(q_norm, projected, q_quant, q_scales, weights)``: ``[rows,
+            1536]`` BF16, ``[rows, q_b_rows + 4096]`` BF16 (the q_b rows, then
+            the BF16 index query), the quantized index queries (``[rows, 32,
+            128]`` E4M3 for ``fp8_scaled`` or ``[rows, 32, 64]`` uint8 E2M1
+            codes for ``mxfp4``), ``None`` (``fp8_scaled``) or ``[rows, 32]``
+            int32 UE8M0 scale words (``mxfp4``), and ``[rows, 32]`` contiguous
+            folded head weights in ``weights_dtype``.
         """
+        if index_k_format not in ("fp8_scaled", "mxfp4"):
+            raise ValueError(
+                "index_k_format must be 'fp8_scaled' or 'mxfp4', got "
+                f"{index_k_format!r}"
+            )
+        mxfp4 = index_k_format == "mxfp4"
+        if weights_dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(
+                f"weights_dtype must be float32 or bfloat16, got {weights_dtype}"
+            )
+        expected_row_bytes = _FRONT_MXFP4_ROW_BYTES if mxfp4 else _FUSED_ROW_BYTES
         if not decode_front_rows_supported(q_a, kv_a, index_key, head_weights):
             raise ValueError(
                 "the fused decode front takes 1-"
@@ -750,14 +326,15 @@ if _decode_front is not None:
             int(page_size) != _FUSED_PAGE
             or index_k_cache.dtype != torch.uint8
             or index_k_cache.dim() != 2
-            or index_k_cache.shape[1] != _FUSED_ROW_BYTES
+            or index_k_cache.shape[1] != expected_row_bytes
             or index_k_cache.shape[0] % _FUSED_PAGE
             or not index_k_cache.is_contiguous()
             or index_k_cache.data_ptr() % 16
         ):
             raise ValueError(
                 "the fused decode front writes a contiguous, 16-byte aligned packed "
-                "uint8 index-K plane [slots, 132] of whole 64-slot pages"
+                f"uint8 index-K plane [slots, {expected_row_bytes}] of whole "
+                f"{_FUSED_PAGE}-slot pages"
             )
         if (
             slots.shape != (rows,)
@@ -784,16 +361,32 @@ if _decode_front is not None:
                 )
         q_norm = torch.empty((rows, _FRONT_Q_LORA), dtype=torch.bfloat16, device=device)
         projected = torch.empty((rows, width), dtype=torch.bfloat16, device=device)
-        q_fp8 = torch.empty(
-            (rows, _FUSED_HEADS, 128), dtype=torch.float8_e4m3fn, device=device
-        )
-        weights = torch.empty((rows, _FUSED_HEADS), dtype=torch.float32, device=device)
+        weights = torch.empty((rows, _FUSED_HEADS), dtype=weights_dtype, device=device)
+        if mxfp4:
+            q_quant = torch.empty(
+                (rows, _FUSED_HEADS, 64), dtype=torch.uint8, device=device
+            )
+            q_scales: torch.Tensor | None = torch.empty(
+                (rows, _FUSED_HEADS), dtype=torch.int32, device=device
+            )
+            q_flat = q_quant.view(rows, _FUSED_HEADS * 64)
+            scales_arg = q_scales
+        else:
+            q_quant = torch.empty(
+                (rows, _FUSED_HEADS, 128), dtype=torch.float8_e4m3fn, device=device
+            )
+            q_scales = None
+            q_flat = q_quant.view(torch.uint8).view(rows, _FRONT_WQ_B_ROWS)
+            # Unused in FP8's compiled kernel; pass ``weights`` to satisfy the slot's type.
+            scales_arg = weights
         front = _decode_front.compile_front(
             -(-rows // 16),
             int(q_b_rows),
             slots.dtype == torch.int64,
             norm_dtype == torch.float32,
             pdl_enabled(),
+            mxfp4=mxfp4,
+            weights_bf16=weights_dtype == torch.bfloat16,
         )
         front(
             q_a,
@@ -809,7 +402,8 @@ if _decode_front is not None:
             slots,
             q_norm,
             projected,
-            q_fp8.view(torch.uint8).view(rows, _FRONT_WQ_B_ROWS),
+            q_flat,
+            scales_arg,
             weights,
             _FRONT_Q_LORA,
             _FRONT_LATENT,
@@ -823,7 +417,7 @@ if _decode_front is not None:
             degree,
             rank,
         )
-        return q_norm, projected, q_fp8, weights
+        return q_norm, projected, q_quant, q_scales, weights
 
 
 # Owned selection: a KVP rank's share of the merged top-k in one launch.
@@ -841,11 +435,12 @@ if _fused_indexer is not None:
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=frozenset(
-            {format_signature(scores=dense_tensor_format(torch.float32))}
+            format_signature(scores=dense_tensor_format(dtype))
+            for dtype in (torch.float32, torch.bfloat16)
         ),
         traits={
             "topk": frozenset({512, 1024, 2048}),
@@ -880,7 +475,7 @@ if _fused_indexer is not None:
         Serves the sizes ``dsa_select_owned_candidates_supported`` admits.
 
         Args:
-            scores: FP32 ``[ranks, rows, topk]`` every rank's gathered
+            scores: BF16 or FP32 ``[ranks, rows, topk]`` every rank's gathered
                 candidate scores (``-inf`` invalid), rows contiguous; the rank
                 stride may be wider.
             positions: Int32 ``[rows, topk]`` logical positions of this
@@ -907,7 +502,7 @@ if _fused_indexer is not None:
             )
         ):
             raise ValueError(
-                "owned selection needs FP32 [ranks, rows, topk] scores with "
+                "owned selection needs BF16 or FP32 [ranks, rows, topk] scores with "
                 "contiguous rows, power-of-two ranks and topk, and every rank's "
                 f"row in registers; got {tuple(scores.shape)} strided "
                 f"{scores.stride()} for top-{topk}"
@@ -950,10 +545,159 @@ if _fused_indexer is not None:
         )
 
 
+# Owned selection from every rank's best scores: the same share, fewer bytes gathered.
+
+if _fused_indexer is not None:
+    from tokenspeed_kernel.ops.attention.dsa._cute_dsl.owned_topm import (
+        cute_dsl_select_owned_topm,
+        cute_dsl_send_owned_topm,
+        owned_topm_supported,
+    )
+
+    _OWNED_TOPM_CAPABILITY = CapabilityRequirement(
+        min_arch_version=ArchVersion(10, 0),
+        max_arch_version=ArchVersion(10, 7),
+        vendors=frozenset({"nvidia"}),
+    )
+    _OWNED_TOPM_TRAITS = {
+        "problem_filter": frozenset(
+            {traits_problem_filter(owned_topm_supported, "ranks", "topk", "sent")}
+        ),
+    }
+
+    @register_kernel(
+        "attention",
+        "dsa_send_owned_topm",
+        name="cute_dsl_dsa_send_owned_topm",
+        solution="cute_dsl",
+        capability=_OWNED_TOPM_CAPABILITY,
+        signatures=frozenset(
+            {format_signature(scores=dense_tensor_format(torch.float32))}
+        ),
+        traits=_OWNED_TOPM_TRAITS,
+        priority=Priority.SPECIALIZED,
+    )
+    def cute_dsl_dsa_send_owned_topm(
+        scores: torch.Tensor, *, out: torch.Tensor
+    ) -> torch.Tensor:
+        """Run ``dsa_send_owned_topm`` in one launch, one CTA per row.
+
+        Args:
+            scores: FP32 ``[rows, topk]`` candidate scores, rows contiguous.
+            out: FP32 ``[rows, sent]`` output, rows contiguous.
+
+        Returns:
+            ``out``: each row's best live scores, ``-inf`` after.
+        """
+        if (
+            scores.dtype != torch.float32
+            or out.dtype != torch.float32
+            or scores.dim() != 2
+            or out.shape[0] != scores.shape[0]
+            or scores.stride(1) != 1
+            or out.stride(1) != 1
+            or scores.data_ptr() % 16
+            or out.data_ptr() % 16
+        ):
+            raise ValueError(
+                "the best-scores pass needs FP32 [rows, topk] scores and a "
+                f"[rows, sent] output with 16-byte aligned contiguous rows; got "
+                f"{tuple(scores.shape)} and {tuple(out.shape)}"
+            )
+        return cute_dsl_send_owned_topm(scores, out)
+
+    @register_kernel(
+        "attention",
+        "dsa_select_owned_topm",
+        name="cute_dsl_dsa_select_owned_topm",
+        solution="cute_dsl",
+        capability=_OWNED_TOPM_CAPABILITY,
+        signatures=frozenset(
+            {format_signature(scores=dense_tensor_format(torch.float32))}
+        ),
+        traits=_OWNED_TOPM_TRAITS,
+        priority=Priority.SPECIALIZED,
+    )
+    def cute_dsl_dsa_select_owned_topm(
+        gathered: torch.Tensor,
+        peers: torch.Tensor,
+        positions: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        *,
+        rank: int,
+        topk: int,
+        page_size: int,
+        out: torch.Tensor,
+        lens_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run ``dsa_select_owned_topm`` in one launch, one CTA per row.
+
+        Args:
+            gathered: FP32 ``[ranks, rows, sent]`` every rank's best scores,
+                rows contiguous; the rank stride may be wider.
+            peers: Int64 ``[ranks]`` addresses of every rank's FP32
+                ``[rows, topk]`` scores.
+            positions: Int32 ``[rows, topk]`` this rank's candidate positions.
+            local_page_table: Int32 ``[requests, pages]`` this rank's pages.
+            query_requests: Int32 ``[rows]`` request of every row.
+            rank: This rank's index in ``gathered``.
+            topk: Entries selected per row over all ranks.
+            page_size: Tokens per page of ``local_page_table``.
+            out: Contiguous int32 ``[rows, topk]`` output.
+            lens_out: Contiguous int32 ``[rows]`` output.
+
+        Returns:
+            ``(out, lens_out)``: this rank's kept candidates as local slots in
+            candidate order, ``-1`` after, and their count per row.
+        """
+        degree, rows, sent = gathered.shape
+        if gathered.dtype != torch.float32 or gathered.stride()[1:] != (sent, 1):
+            raise ValueError(
+                "the best-scores selection needs FP32 [ranks, rows, sent] "
+                f"scores with contiguous rows; got {tuple(gathered.shape)} "
+                f"strided {gathered.stride()}"
+            )
+        if not 0 <= rank < degree:
+            raise ValueError(f"rank {rank} is outside {degree} ranks")
+        if peers.dtype != torch.int64 or peers.shape != (degree,):
+            raise ValueError("every rank needs the int64 address of its scores")
+        if any(
+            value.dtype != torch.int32
+            for value in (positions, local_page_table, query_requests)
+        ):
+            raise TypeError(
+                "candidate positions, local pages, and requests must be int32"
+            )
+        if positions.shape != (rows, topk) or positions.stride(1) != 1:
+            raise ValueError(
+                "this rank's candidate positions need contiguous [rows, topk] rows"
+            )
+        if local_page_table.stride(1) != 1:
+            raise ValueError("local pages need contiguous rows")
+        if query_requests.shape != (rows,) or not query_requests.is_contiguous():
+            raise ValueError("every row needs its request")
+        if out.shape != (rows, topk) or not out.is_contiguous():
+            raise ValueError("owned slots need a contiguous [rows, topk] output")
+        if lens_out.shape != (rows,) or not lens_out.is_contiguous():
+            raise ValueError("owned counts need a contiguous [rows] output")
+        return cute_dsl_select_owned_topm(
+            gathered,
+            peers,
+            positions,
+            local_page_table,
+            query_requests,
+            rank=rank,
+            topk=topk,
+            page_size=page_size,
+            out=out,
+            lens_out=lens_out,
+        )
+
+
 # KVP decode candidates: a rank's local index candidates in two launches.
 
 if _fused_indexer is not None:
-    from tokenspeed_kernel.ops.attention.dsa import DSAIndexCandidatePages
 
     @register_kernel(
         "attention",
@@ -962,13 +706,14 @@ if _fused_indexer is not None:
         solution="cute_dsl",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(10, 0),
-            max_arch_version=ArchVersion(10, 3),
+            max_arch_version=ArchVersion(10, 7),
             vendors=frozenset({"nvidia"}),
         ),
         signatures=frozenset({format_signature(q=dense_tensor_format(torch.bfloat16))}),
         traits={
             # The scorer's tile prefix sum holds this many requests.
-            "requests_max": frozenset({FUSED_DECODE_TOPK_MAX_REQUESTS}),
+            "requests_max": frozenset({KVP_MAX_REQUESTS}),
+            "logits_dtype": frozenset({torch.float32}),
             "index_heads": frozenset({_FUSED_HEADS}),
             "head_dim": frozenset({128}),
             "page_size": frozenset({_FUSED_PAGE}),
@@ -986,6 +731,8 @@ if _fused_indexer is not None:
         pages: DSAIndexCandidatePages,
         *,
         row_lengths: torch.Tensor,
+        logits_dtype: torch.dtype,
+        q_scales: torch.Tensor | None,
         query_group_size: int,
         page_size: int,
         topk: int,
@@ -1006,6 +753,8 @@ if _fused_indexer is not None:
                 132]`` of whole 64-slot pages.
             pages: The rows' compact owned pages and local lengths.
             row_lengths: Int32 ``[rows]`` keys each row sees over every rank.
+            logits_dtype: The K3 scorer requires FP32.
+            q_scales: None for BF16 queries.
             query_group_size: Consecutive rows of one request (1-8).
             page_size: Tokens per plane page (64).
             topk: Candidates per row.
@@ -1017,6 +766,8 @@ if _fused_indexer is not None:
             ``(positions, scores)``: int32 and FP32 ``[rows, topk]``, ``-1``
             and ``-inf`` for invalid candidates.
         """
+        if logits_dtype != torch.float32 or q_scales is not None:
+            raise ValueError("K3 candidates require FP32 logits and BF16 queries")
         rows, device = q.shape[0], q.device
         group = int(query_group_size)
         if (
@@ -1037,10 +788,10 @@ if _fused_indexer is not None:
                 f"{rows} decode rows need {group}-row request groups and their "
                 "[rows, 1] local lengths"
             )
-        if rows // group > FUSED_DECODE_TOPK_MAX_REQUESTS:
+        if rows // group > KVP_MAX_REQUESTS:
             raise ValueError(
                 f"KVP decode candidates schedule at most "
-                f"{FUSED_DECODE_TOPK_MAX_REQUESTS} requests, got {rows // group}"
+                f"{KVP_MAX_REQUESTS} requests, got {rows // group}"
             )
         if scores_out is not None and (
             scores_out.shape != (rows, topk)

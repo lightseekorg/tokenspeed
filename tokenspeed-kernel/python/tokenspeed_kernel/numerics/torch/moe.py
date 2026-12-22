@@ -30,8 +30,14 @@ from typing import Callable, Sequence
 
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel.numerics.torch.activation import torch_situ_and_mul
-from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
+from tokenspeed_kernel.numerics.torch.activation import (
+    torch_silu_and_mul,
+    torch_situ_and_mul,
+)
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_fp8_blocks,
+    dequantize_mxfp4,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
     dense_tensor_format,
@@ -197,6 +203,110 @@ def mxfp4_situ_moe_experts(
         round_expert_output=round_output,
         first_expert=0,
     ).to(dtype)
+
+
+def mxfp4_silu_moe_experts(
+    hidden_states: torch.Tensor,
+    w13_packed: torch.Tensor,
+    w13_scales: torch.Tensor,
+    w2_packed: torch.Tensor,
+    w2_scales: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    limit: float | None,
+) -> torch.Tensor:
+    """:func:`torch_moe_experts` of MXFP4 experts with a clamped SwiGLU.
+
+    A ``limit`` clips ``gate`` from above only and ``up`` on both sides
+    before ``silu(gate) * up`` (DeepSeek-V4.1's ``Expert.forward``). The
+    ``fc1`` output and each expert's output round to BF16; the sum returns in
+    ``hidden_states``'s dtype.
+    """
+    return torch_moe_experts(
+        hidden_states,
+        DequantizedExperts(dequantize_mxfp4, w13_packed, w13_scales),
+        DequantizedExperts(dequantize_mxfp4, w2_packed, w2_scales),
+        topk_ids,
+        topk_weights,
+        activation=lambda gate_up: torch_silu_and_mul(gate_up.bfloat16(), limit),
+        w13_bias=None,
+        w2_bias=None,
+        quantize_input=None,
+        quantize_intermediate=None,
+        round_expert_output=torch.Tensor.bfloat16,
+        first_expert=0,
+    ).to(hidden_states.dtype)
+
+
+def fake_quantize_fp8_rows_128(x: torch.Tensor) -> torch.Tensor:
+    """FP32 round trip of 2-D ``x`` through FP8 with one scale per 128 columns,
+    as the gfx950 FP8 MoE quantizes activations: the scale is ``amax * (1 /
+    448)`` (``amax`` floored at ``1e-10``) and the codes ``x * (1 / scale)``,
+    both products rather than quotients."""
+    groups = x.float().reshape(x.shape[0], -1, 128)
+    scales = groups.abs().amax(dim=-1).clamp_min(1.0e-10) * (1.0 / 448.0)
+    codes = (groups * scales.reciprocal()[..., None]).clamp(-448.0, 448.0)
+    codes = codes.to(torch.float8_e4m3fn).reshape_as(x)
+    return codes.float() * scales.repeat_interleave(128, dim=1)
+
+
+def fp8_block_scaled_moe_routes(
+    hidden_states: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_scales: torch.Tensor,
+    w2_scales: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    first_expert: int,
+    limit: float,
+    quantized_activations: bool,
+) -> tuple[torch.Tensor, bool]:
+    """Routed experts over 128x128 block-scaled FP8 weights with a clamped
+    SwiGLU, summed per token from per-route partials.
+
+    Each route's ``fc2`` output times its weight is one partial, rounded to
+    BF16 when ``quantized_activations`` (else kept in FP32); a token's
+    partials then sum in FP32 and round to BF16. With
+    ``quantized_activations`` the input and the BF16 intermediate take the
+    :func:`fake_quantize_fp8_rows_128` round trip.
+
+    Returns:
+        ``(out [tokens, hidden] BF16, clamp_active)``, where ``clamp_active``
+        tells whether ``limit`` clipped any routed gate or up value.
+    """
+    if quantized_activations:
+        x = fake_quantize_fp8_rows_128(hidden_states)
+    else:
+        x = hidden_states.float()
+    partials = torch.zeros(
+        (*topk_ids.shape, hidden_states.shape[1]),
+        device=hidden_states.device,
+        dtype=torch.bfloat16 if quantized_activations else torch.float32,
+    )
+    clamp_active = False
+    for expert in range(w13.shape[0]):
+        tokens, slots = torch.where(topk_ids == first_expert + expert)
+        if tokens.numel() == 0:
+            continue
+        gate_up = dequantize_fp8_blocks(w13[expert], w13_scales[expert], 128, 128)
+        gate, up = F.linear(x[tokens], gate_up).chunk(2, dim=-1)
+        clamp_active |= bool(((gate > limit) | (up.abs() > limit)).any().item())
+        intermediate = (F.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)).to(
+            torch.bfloat16
+        )
+        if quantized_activations:
+            intermediate = fake_quantize_fp8_rows_128(intermediate)
+        else:
+            intermediate = intermediate.float()
+        down_weight = dequantize_fp8_blocks(w2[expert], w2_scales[expert], 128, 128)
+        down = F.linear(intermediate, down_weight)
+        partials[tokens, slots] = (down * topk_weights[tokens, slots, None]).to(
+            partials.dtype
+        )
+    return partials.float().sum(dim=1).to(torch.bfloat16), clamp_active
 
 
 @register_kernel(

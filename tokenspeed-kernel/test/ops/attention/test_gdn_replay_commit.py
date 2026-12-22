@@ -20,6 +20,8 @@
 
 """Correctness coverage for Qwen GDN ReplaySSM accepted-prefix commits."""
 
+from contextlib import ExitStack
+
 import pytest
 import tokenspeed_kernel.ops.attention.gdn.triton as gdn_triton
 import torch
@@ -29,18 +31,631 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
     torch_gdn_recurrence,
 )
 from tokenspeed_kernel.ops.attention.gdn import (
+    GdnRetainedReplay,
     gdn_decode_mtp,
     gdn_replay_commit,
+    gdn_retained_commit,
+    gdn_retained_conv_update,
+    gdn_retained_conv_writeback,
+    gdn_retained_replay_supported,
+    gdn_retained_round,
 )
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify import (
+    gdn_chain_verify_kernel,
+)
+from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
+    gdn_retained_commit_kernel,
+    gdn_retained_round_kernel,
+)
+from tokenspeed_kernel.ops.tuning import kernel_warmup
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.registry import KernelRegistry
-from utils import assert_no_triton_compile, compiled_kernels
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from utils import (
+    assert_no_cute_compile,
+    assert_no_triton_compile,
+    compiled_kernels,
+    kernel_supported,
+)
 
 _STATE_TOLERANCES = {
     torch.bfloat16: {"rtol": 2e-2, "atol": 1e-3},
     torch.float16: {"rtol": 1e-3, "atol": 1e-6},
     torch.float32: {"rtol": 1e-5, "atol": 1e-6},
 }
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+@pytest.mark.parametrize(
+    "state_dtype,far_slot,far_checkpoint,verify_width,capacity,initial_accept,geometry,offsets",
+    [
+        (torch.float32, False, False, 1, 16, 1, (2, 1, 2, 32, 24), (0, 0)),
+        (torch.bfloat16, False, False, 1, 16, 1, (2, 1, 2, 128, 128), (0, 0)),
+        (torch.float32, False, False, 4, 28, 3, (2, 1, 2, 32, 24), (0, 0)),
+        (torch.float32, True, False, 4, 28, 3, (2, 1, 2, 32, 24), (0, 0)),
+        (torch.float32, True, False, 3, 24, 3, (2, 1, 2, 64, 64), (0, 0)),
+        (torch.float32, False, False, 2, 16, 2, (2, 1, 2, 64, 64), (1, 0)),
+        (torch.float32, False, True, 3, 16, 2, (2, 1, 2, 128, 128), (0, 0)),
+        (torch.float32, False, False, 4, 16, 4, (8, 8, 24, 128, 128), (0, 0)),
+        (torch.float32, False, False, 4, 16, 4, (8, 16, 48, 128, 128), (0, 0)),
+        (torch.float32, False, False, 4, 16, 4, (8, 16, 32, 128, 128), (0, 0)),
+        (torch.float32, False, False, 4, 16, 3, (8, 2, 6, 128, 128), (1, 1)),
+        (torch.float32, True, False, 4, 16, 4, (4, 2, 4, 128, 128), (0, 0)),
+        (torch.float32, False, False, 4, 16, 4, (128, 8, 24, 128, 128), (0, 0)),
+        (torch.float32, False, False, 4, 32, 4, (8, 8, 24, 128, 128), (0, 0)),
+        (torch.float32, False, False, 6, 32, 6, (8, 8, 24, 128, 128), (0, 0)),
+        (torch.float32, False, False, 8, 32, 8, (8, 8, 24, 128, 128), (0, 0)),
+        (torch.float32, False, False, 8, 32, 7, (32, 8, 24, 128, 128), (1, 0)),
+        (torch.float32, False, False, 4, 16, 3, (2, 1, 2, 256, 256), (0, 0)),
+        (torch.float16, False, False, 4, 16, 3, (2, 1, 2, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 3, 24, 2, (2, 1, 2, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 4, 16, 3, (2, 1, 2, 128, 128), (0, 0)),
+        (torch.bfloat16, False, True, 4, 16, 3, (2, 1, 2, 128, 128), (0, 0)),
+        (torch.bfloat16, True, False, 4, 16, 4, (2, 1, 2, 128, 128), (0, 0)),
+        (torch.bfloat16, True, False, 4, 28, 3, (2, 1, 2, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 6, 16, 6, (8, 8, 24, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 6, 32, 6, (32, 8, 24, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 8, 16, 8, (8, 8, 24, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 8, 32, 8, (32, 8, 24, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 8, 32, 7, (64, 8, 24, 128, 128), (1, 1)),
+        (torch.bfloat16, False, False, 8, 40, 7, (2, 1, 2, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 2, 16, 2, (8, 16, 48, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 4, 16, 4, (8, 8, 24, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 4, 16, 4, (8, 16, 48, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 4, 16, 4, (32, 8, 24, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 4, 16, 4, (32, 8, 24, 128, 128), (1, 0)),
+        (torch.bfloat16, True, False, 4, 16, 4, (32, 8, 24, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 4, 16, 3, (64, 8, 24, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 4, 16, 4, (64, 8, 24, 128, 128), (1, 0)),
+        (torch.bfloat16, False, False, 4, 16, 4, (64, 8, 24, 128, 128), (0, 1)),
+        (torch.bfloat16, False, False, 4, 16, 4, (128, 8, 24, 128, 128), (0, 0)),
+        # Chains wider than 16 tokens, where the chunked tree verify holds them (gfx950).
+        (torch.bfloat16, False, False, 17, 68, 16, (2, 1, 2, 128, 128), (0, 0)),
+        (torch.float32, False, False, 24, 72, 5, (2, 1, 2, 32, 24), (0, 0)),
+        (torch.bfloat16, False, False, 32, 96, 31, (2, 1, 2, 128, 128), (0, 0)),
+        (torch.bfloat16, False, False, 32, 64, 1, (32, 8, 24, 128, 128), (0, 0)),
+    ],
+)
+def test_gdn_retained_history_matches_recurrence_across_rounds(
+    state_dtype,
+    far_slot,
+    far_checkpoint,
+    verify_width,
+    capacity,
+    initial_accept,
+    geometry,
+    offsets,
+):
+    if not gdn_retained_replay_supported(
+        torch.bfloat16,
+        state_dtype=state_dtype,
+        verify_width=verify_width,
+        num_householder=1,
+        decay_lower_bound=None,
+    ):
+        pytest.skip(f"no retained verify of {verify_width} tokens on this platform")
+    batch_size, heads, value_heads, key_dim, value_dim = geometry
+    record_offset, value_offset = offsets
+    full_rounds = (capacity - initial_accept - verify_width) // verify_width
+    check_gate_alignment = (
+        state_dtype == torch.bfloat16 and verify_width == 4 and capacity == 16
+    )
+    record_width = heads * key_dim + value_heads * (value_dim + 1)
+    slot_stride = capacity * record_width
+    last_slot = (1 << 31) // slot_stride + 1 if far_slot else batch_size
+    slot_count = last_slot + 2
+    if far_slot and torch.cuda.mem_get_info()[0] < slot_count * slot_stride * 4 + 2**26:
+        pytest.skip("requires room for a record offset above 2**31 FP32 elements")
+    records = torch.empty(
+        slot_count * slot_stride + record_offset, device="cuda", dtype=torch.float32
+    )[record_offset:].view(1, slot_count, capacity, record_width)
+    if far_slot:
+        slots = torch.arange(batch_size, device="cuda")
+        slots[0] = last_slot
+    else:
+        slots = torch.arange(1, batch_size + 1, device="cuda")
+    previous_rows = torch.arange(batch_size, device="cuda", dtype=torch.int32)
+    previous_lengths = torch.zeros((2, batch_size), device="cuda", dtype=torch.int32)
+    generator = torch.Generator(device="cuda").manual_seed(2718)
+    base = (
+        torch.randn(
+            (batch_size + 1, value_heads, value_dim, key_dim),
+            device="cuda",
+            generator=generator,
+        )
+        * 0.02
+    )
+    base = base.to(state_dtype)
+    if far_checkpoint:
+        page_stride = (1 << 31) + value_heads * value_dim * key_dim
+        storage_elements = batch_size * page_stride + base[0].numel()
+        if (
+            torch.cuda.mem_get_info()[0]
+            < storage_elements * base.element_size() + 2**26
+        ):
+            pytest.skip("requires room for a checkpoint offset above 2**31 elements")
+        padded_base = torch.empty_strided(
+            base.shape,
+            (page_stride, *base.stride()[1:]),
+            device=base.device,
+            dtype=state_dtype,
+        )
+        padded_base.copy_(base)
+        base = padded_base
+    reference = base[1:].float().clone()
+    pages = torch.arange(1, batch_size + 1, device="cuda", dtype=torch.int32)
+    state_addresses = torch.tensor([base.data_ptr()], device="cuda", dtype=torch.uint64)
+    state_strides = torch.tensor([base.stride(0)], device="cuda", dtype=torch.int64)
+    A_log = torch.full((value_heads,), -3.0, device="cuda")
+    dt_bias = torch.zeros_like(A_log)
+    mask = torch.ones(batch_size, device="cuda", dtype=torch.bool)
+    selection = torch.empty(batch_size + 1, device="cuda", dtype=torch.int32)
+
+    def verify(batch, accepted, *, scale, pad_last=False):
+        def inputs(heads, dim):
+            return (
+                torch.randn(
+                    (batch, verify_width, heads, dim),
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    generator=generator,
+                )
+                * 0.2
+            )
+
+        q, k, v = (
+            inputs(heads, key_dim),
+            inputs(heads, key_dim),
+            inputs(value_heads, value_dim),
+        )
+        if value_offset:
+            storage = v.new_empty(v.numel() + value_offset)
+            v = storage[value_offset:].view(v.shape).copy_(v)
+        a, b = inputs(value_heads, 1).squeeze(-1), inputs(value_heads, 1).squeeze(-1)
+        if check_gate_alignment and batch == 1:
+            # Projection views can start at a two-byte offset after warmup.
+            a, b = (
+                gate.new_empty(gate.numel() + 1)[1:].view(gate.shape).copy_(gate)
+                for gate in (a, b)
+            )
+        checkpoint_pages = pages[:batch]
+        replay_rows = previous_rows[:batch]
+        if pad_last:
+            checkpoint_pages = checkpoint_pages.clone()
+            checkpoint_pages[-1] = -1
+            replay_rows = replay_rows.clone()
+            replay_rows[-1] = torch.iinfo(replay_rows.dtype).max
+            padded_records = records[0, slots[batch - 1]].clone()
+        actual = gdn_decode_mtp(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=base,
+            initial_state_indices=checkpoint_pages,
+            scale=scale,
+            tree_ancestors=None,
+            pending_replay=GdnRetainedReplay(
+                records[0], slots[:batch], replay_rows, previous_lengths
+            ),
+            num_householder=1,
+            decay_lower_bound=None,
+        )
+        default_scale = key_dim**-0.5
+        expected_scale = default_scale if scale is None else scale
+        expected, states = torch_gdn_recurrence(
+            gdn_l2norm(q.float(), 1e-6),
+            gdn_l2norm(k.float(), 1e-6),
+            v,
+            gdn_gate(a.float(), dt_bias, A_log),
+            b.float().sigmoid(),
+            reference[:batch],
+            scale=expected_scale,
+            parents=None,
+            compute_dtype=torch.float32,
+        )
+        if pad_last:
+            expected[-1].zero_()
+            torch.testing.assert_close(
+                records[0, slots[batch - 1]],
+                padded_records,
+                atol=0,
+                rtol=0,
+                equal_nan=True,
+            )
+        torch.testing.assert_close(
+            actual,
+            expected.to(actual.dtype),
+            rtol=1e-2,
+            atol=2e-4 * abs(expected_scale) / default_scale,
+        )
+        if accepted:
+            reference[:batch].copy_(states[:, accepted - 1])
+            previous_lengths[0, :batch].add_(accepted)
+
+    def materialize(batch):
+        gdn_retained_commit(
+            records,
+            slots=slots[:batch],
+            lengths=previous_lengths[0, :batch],
+            state_addresses=state_addresses,
+            state_row_strides=state_strides,
+            read_indices=pages[None, :batch],
+            write_indices=pages[None, :batch],
+            request_mask=mask[:batch],
+            request_workspace=selection[: batch + 1],
+            geometry=(heads, value_heads, key_dim, value_dim),
+            state_dtype=base.dtype,
+        )
+
+    # Compile using the same layouts before checking that live counts do not
+    # create a new binary. A zero-record fold leaves the dense base intact.
+    materialize(batch_size)
+    before = base.clone()
+    if batch_size > 2:
+        # Compile the small launch tier before sweeping from the wide tier.
+        verify(1, 0, scale=None)
+    with kernel_warmup(enabled=check_gate_alignment):
+        verify(batch_size, initial_accept, scale=None)
+    platform = current_platform()
+    full_wave_batch = 6 * platform.sm_count // value_heads
+    rolling_wave_batch = 11 * platform.sm_count // value_heads
+    if (
+        check_gate_alignment
+        and platform.arch_version == ArchVersion(10, 3)
+        and full_wave_batch < batch_size <= rolling_wave_batch
+        and record_offset == value_offset == 0
+    ):
+        verify(batch_size, 0, scale=-0.125)
+        verify(batch_size, 0, scale=2.0**-40)
+    with ExitStack() as stack:
+        stack.enter_context(
+            assert_no_triton_compile(
+                gdn_triton._gdn_tree_verify_chunked_kernel,
+                gdn_chain_verify_kernel,
+                gdn_retained_commit_kernel,
+            )
+        )
+        if kernel_supported("cute_dsl_gdn_decode_mtp_retained"):
+            stack.enter_context(assert_no_cute_compile())
+        if batch_size > 2:
+            verify(batch_size - 1, 0, scale=None)
+        if (
+            check_gate_alignment
+            and platform.arch_version == ArchVersion(10, 3)
+            and 1 < full_wave_batch < batch_size
+        ):
+            verify(full_wave_batch, 0, scale=None)
+            verify(full_wave_batch + 1, 0, scale=None)
+        for _ in range(full_rounds):
+            verify(1, verify_width, scale=None)
+        if state_dtype == torch.float32 and capacity == 16:
+            # Cover signed gains and very small scales with live history.
+            verify(batch_size, 0, scale=-0.125)
+            verify(batch_size, 0, scale=2.0**-40)
+        # Verify different live history lengths in the same launch.
+        if batch_size > 2:
+            verify(batch_size, 0, scale=None, pad_last=True)
+        verify(batch_size, 1, scale=None)
+        torch.testing.assert_close(base, before, atol=0, rtol=0)
+        materialize(1)
+    if state_dtype == torch.float32:
+        torch.testing.assert_close(base[1], reference[0], atol=6e-6, rtol=2e-4)
+    else:
+        actual = base[1]
+        expected = reference[0].to(state_dtype)
+        if state_dtype == torch.bfloat16:
+            # Replay can round to either adjacent BF16 value at a midpoint.
+            neighbor = torch.nextafter(expected, actual)
+            expected = torch.where(actual == neighbor, neighbor, expected)
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=6e-3)
+    torch.testing.assert_close(base[2:], before[2:], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+def test_retained_verify_takes_explicit_singleton_householder_axes():
+    """num_householder=1 accepts k, v and b with an explicit size-1
+    Householder axis; retained verify reads them as the classic layout."""
+    width, capacity, heads, dim = 4, 16, 2, 128
+    if not gdn_retained_replay_supported(
+        torch.bfloat16,
+        state_dtype=torch.bfloat16,
+        verify_width=width,
+        num_householder=1,
+        decay_lower_bound=None,
+    ):
+        pytest.skip(f"no retained verify of {width} tokens on this platform")
+    generator = torch.Generator(device="cuda").manual_seed(31)
+
+    def randn(*shape):
+        return (
+            torch.randn(shape, device="cuda", generator=generator).to(torch.bfloat16)
+            * 0.2
+        )
+
+    q, k, v = (
+        randn(1, width, heads, dim),
+        randn(1, width, heads, dim),
+        randn(1, width, heads, dim),
+    )
+    a, b = randn(1, width, heads), randn(1, width, heads)
+    base = randn(2, heads, dim, dim) * 0.1
+    records = torch.zeros((2, capacity, heads * dim + heads * (dim + 1)), device="cuda")
+    A_log = torch.full((heads,), -3.0, device="cuda")
+
+    def verify(k, v, b):
+        state, arena = base.clone(), records.clone()
+        out = gdn_decode_mtp(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=torch.zeros_like(A_log),
+            b=b,
+            initial_state=state,
+            initial_state_indices=torch.ones(1, device="cuda", dtype=torch.int32),
+            scale=None,
+            tree_ancestors=None,
+            pending_replay=GdnRetainedReplay(
+                arena,
+                torch.ones(1, device="cuda", dtype=torch.int64),
+                torch.zeros(1, device="cuda", dtype=torch.int32),
+                torch.zeros((2, 1), device="cuda", dtype=torch.int32),
+            ),
+            num_householder=1,
+            decay_lower_bound=None,
+        )
+        return out, arena
+
+    classic = verify(k, v, b)
+    explicit = verify(k.unsqueeze(-2), v.unsqueeze(-2), b.unsqueeze(-1))
+    for got, want in zip(explicit, classic, strict=True):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+def test_retained_round_reuses_kernels_for_different_batch_sizes():
+    def round_state(batch, *, far_pages):
+        width, capacity, taps, dim, channels = 4, 9, 3, 32, 96
+        slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int64)
+        slot_state = torch.zeros((batch + 2, 2), device="cuda", dtype=torch.int32)
+        slot_state[1 : batch + 1, 0] = 3
+        slot_state[1 : batch + 1, 1] = 7
+        # The second row's previous history needs folding to make room.
+        if batch > 1:
+            slot_state[2, 0] = 6
+            slot_state[2, 1] = 3
+        read = torch.ones((1, batch + 31), device="cuda", dtype=torch.int32)[:, :batch]
+        write = torch.empty_like(read, memory_format=torch.contiguous_format)
+        write[0].copy_(slots + 1)
+        stopped = torch.zeros(batch + 2, device="cuda", dtype=torch.bool)
+        stopped[-2] = True
+        reqs = slots.to(torch.int32)
+        accepted = torch.full_like(reqs, 2)
+        lengths = torch.empty_like(reqs)
+        heads = torch.empty_like(reqs)
+        page_count = batch + 2
+        page_span = dim * dim + channels * taps
+        # The last recurrent and convolution pages are past int32 element offsets.
+        stride = 2**29 + page_span if far_pages else page_span
+        if far_pages:
+            assert (page_count - 1) * stride > 2**31
+        storage = torch.empty(
+            (page_count - 1) * stride + page_span, device="cuda", dtype=torch.bfloat16
+        )
+        states = storage.as_strided(
+            (page_count, 1, dim, dim), (stride, dim * dim, dim, 1)
+        )
+        conv = storage.as_strided(
+            (page_count, channels, taps), (stride, taps, 1), storage_offset=dim * dim
+        )
+        states[1].fill_(3)
+        conv.zero_()
+        records = torch.zeros(1, batch + 2, capacity, 2 * dim + 1, device="cuda")
+        ring = torch.ones(
+            1, batch + 2, width + taps, channels, device="cuda", dtype=torch.bfloat16
+        )
+
+        def address(tensor):
+            return torch.tensor([tensor.data_ptr()], device="cuda", dtype=torch.uint64)
+
+        args = dict(
+            slot_state=slot_state,
+            slots=slots,
+            write_pages=write,
+            request_slots=reqs,
+            prepared_lengths=lengths,
+            prepared_heads=heads,
+            state_addresses=address(states),
+            state_strides=torch.tensor([states.stride(0)], device="cuda"),
+            conv_addresses=address(conv),
+            conv_strides=torch.tensor([conv.stride()], device="cuda"),
+            group_indices=torch.zeros(1, device="cuda", dtype=torch.int64),
+            geometry=(1, 1, dim, dim),
+            state_dtype=states.dtype,
+            verify_width=width,
+            taps=taps,
+        )
+        gdn_retained_round(
+            records, ring, read_pages=read, stopped=None, accepted=None, **args
+        )
+        gdn_retained_round(
+            records, ring, read_pages=write, stopped=stopped, accepted=accepted, **args
+        )
+        return lengths, slot_state, states, conv
+
+    round_state(1, far_pages=False)
+    with assert_no_triton_compile(gdn_retained_round_kernel):
+        lengths, slot_state, states, conv = round_state(3, far_pages=True)
+    assert lengths.tolist() == [3, 0, 3]
+    assert slot_state[1:4].tolist() == [[5, 2], [2, 5], [0, 0]]
+    torch.testing.assert_close(states[2:], torch.full_like(states[2:], 3))
+    torch.testing.assert_close(conv[:4], torch.zeros_like(conv[:4]))
+    torch.testing.assert_close(conv[4], torch.ones_like(conv[4]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+@pytest.mark.parametrize("width", [4, 17])
+def test_retained_convolution_seeds_and_writes_back_a_far_page(width):
+    channels, taps = 32, 3
+    page_stride = 2**30 + 64
+    storage = torch.empty(
+        2 * page_stride + channels * taps, device="cuda", dtype=torch.bfloat16
+    )
+    conv_state = storage.as_strided((3, channels, taps), (page_stride, 1, channels))
+    generator = torch.Generator(device="cuda").manual_seed(4103)
+    initial = torch.randn(channels, taps, device="cuda", generator=generator).bfloat16()
+    raw = torch.randn(width, channels, device="cuda", generator=generator).bfloat16()
+    weights = torch.randn(
+        channels, taps + 1, device="cuda", generator=generator
+    ).bfloat16()
+    conv_state[1].zero_()
+    conv_state[2].copy_(initial)
+    ring = torch.empty((1, 3, taps + width, channels), device="cuda", dtype=raw.dtype)
+    slots = torch.tensor([1], device="cuda", dtype=torch.int64)
+    page = torch.tensor([2], device="cuda", dtype=torch.int32)
+    actual = gdn_retained_conv_update(
+        raw,
+        weights,
+        conv_state=conv_state,
+        ring=ring[0],
+        heads=torch.zeros_like(page),
+        slots=slots,
+        read_indices=page,
+        write_indices=page,
+        query_start_loc=torch.tensor([0, width], device="cuda", dtype=torch.int32),
+        verify_width=width,
+        activation="silu",
+        bias=None,
+    )
+    inputs = torch.cat((initial.T, raw))
+    expected = torch.nn.functional.conv1d(
+        inputs.T[None].float(), weights[:, None].float(), groups=channels
+    )
+    expected = torch.nn.functional.silu(expected[0].T).to(raw.dtype)
+    torch.testing.assert_close(actual, expected, rtol=8e-3, atol=1e-4)
+    torch.testing.assert_close(conv_state[2], initial, atol=0, rtol=0)
+
+    accepted = 2
+    gdn_retained_conv_writeback(
+        ring,
+        slots=slots,
+        heads=torch.tensor([taps + accepted + 1], device="cuda", dtype=torch.int32),
+        pages=page[None],
+        selected=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+        conv_addresses=torch.tensor(
+            [conv_state.data_ptr()], device="cuda", dtype=torch.uint64
+        ),
+        conv_strides=torch.tensor(
+            [conv_state.stride()], device="cuda", dtype=torch.int64
+        ),
+        group_indices=torch.zeros(1, device="cuda", dtype=torch.int64),
+        taps=taps,
+    )
+    torch.testing.assert_close(
+        conv_state[2], inputs[accepted : accepted + taps].T, atol=0, rtol=0
+    )
+    torch.testing.assert_close(conv_state[1], torch.zeros_like(initial), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+@pytest.mark.parametrize("capacity", [16, 24])
+def test_retained_commit_graph_folds_selected_pages_across_layers(capacity):
+    layers, pages, batch = 2, 9, 4
+    heads, value_heads, dim = 1, 2, 128
+    state_elements = value_heads * dim * dim
+    width = heads * dim + value_heads * (dim + 1)
+    generator = torch.Generator(device="cuda").manual_seed(1618)
+    storage = (
+        torch.randn(
+            (layers, pages, state_elements + 2), device="cuda", generator=generator
+        )
+        .mul_(0.02)
+        .to(torch.bfloat16)
+    )
+    # The state view starts off alignment and has padding between pages.
+    states = storage[..., 1:-1].view(layers, pages, value_heads, dim, dim)
+    before = storage.clone()
+    records = torch.randn(
+        (layers, batch + 1, capacity, width), device="cuda", generator=generator
+    ).mul_(0.03)
+    records[..., -value_heads:] -= 0.2
+    slots = torch.tensor([4, 3, 2, 1], device="cuda", dtype=torch.int64)
+    lengths = torch.tensor([0, capacity, 7, 4], device="cuda", dtype=torch.int32)
+    reads = torch.tensor([[1, 2, 3, 0], [4, 0, 2, 3]], device="cuda", dtype=torch.int32)
+    writes = torch.tensor(
+        [[5, 6, 7, 8], [8, 7, 6, -1]], device="cuda", dtype=torch.int32
+    )
+    addresses = torch.tensor(
+        [layer.data_ptr() for layer in states], device="cuda", dtype=torch.uint64
+    )
+    strides = torch.full((layers,), states.stride(1), device="cuda", dtype=torch.int64)
+    mask = torch.zeros(batch, device="cuda", dtype=torch.bool)
+    workspace = torch.empty(batch + 1, device="cuda", dtype=torch.int32)
+
+    def commit():
+        gdn_retained_commit(
+            records,
+            slots=slots,
+            lengths=lengths,
+            state_addresses=addresses,
+            state_row_strides=strides,
+            read_indices=reads,
+            write_indices=writes,
+            request_mask=mask,
+            request_workspace=workspace,
+            geometry=(heads, value_heads, dim, dim),
+            state_dtype=states.dtype,
+        )
+
+    commit()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        commit()
+    graph.replay()
+    torch.testing.assert_close(storage, before, rtol=0, atol=0)
+
+    selected = [True, True, False, True]
+    mask.copy_(torch.tensor(selected, device="cuda"))
+    graph.replay()
+
+    expected = before.clone()
+    expected_states = expected[..., 1:-1].view_as(states)
+    written = torch.zeros((layers, pages), device="cuda", dtype=torch.bool)
+    for layer, (sources, destinations) in enumerate(
+        zip(reads.tolist(), writes.tolist(), strict=True)
+    ):
+        for slot, length, source, destination, keep in zip(
+            slots.tolist(),
+            lengths.tolist(),
+            sources,
+            destinations,
+            selected,
+            strict=True,
+        ):
+            if not keep or destination <= 0:
+                continue
+            state = expected_states[layer, source].float()
+            if source == 0:
+                state.zero_()
+            for record in records[layer, slot, :length]:
+                key = record[:dim]
+                correction = record[dim:-value_heads].view(value_heads, dim)
+                decay = record[-value_heads:].exp()
+                state = state * decay[:, None, None] + correction[..., None] * key
+            expected_states[layer, destination].copy_(state)
+            written[layer, destination] = True
+
+    torch.testing.assert_close(states, expected_states, rtol=2e-2, atol=1e-4)
+    torch.testing.assert_close(storage[~written], before[~written], rtol=0, atol=0)
+    torch.testing.assert_close(storage[..., 0], before[..., 0], rtol=0, atol=0)
+    torch.testing.assert_close(storage[..., -1], before[..., -1], rtol=0, atol=0)
 
 
 def test_gdn_replay_commit_registration_stays_portable():
@@ -181,6 +796,8 @@ def _replay(
         rows_aligned=rows_aligned,
         request_mask=None,
         selected_requests=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
 
@@ -489,6 +1106,8 @@ def test_gdn_replay_commit_batch_window_and_capacity_do_not_recompile(
                 torch.ones(batch, device=device, dtype=torch.bool) if masked else None
             ),
             selected_requests=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
         torch.cuda.synchronize()
 
@@ -571,6 +1190,8 @@ def test_gdn_replay_commit_tp4_graph_refresh(
             rows_aligned=rows_aligned,
             request_mask=None,
             selected_requests=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     commit()
@@ -748,6 +1369,8 @@ def test_gdn_replay_commit_matches_flashinfer_qwen_geometry(device: str, require
         solution="flashinfer",
         tree_ancestors=None,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     _replay(
         k,
@@ -881,6 +1504,8 @@ def test_gdn_replay_commit_replays_disjoint_layer_pools_in_one_launch(
         rows_aligned=False,
         request_mask=None,
         selected_requests=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     for layer_pool, layer_write, layer_expected in zip(pools, writes, expected):
@@ -964,6 +1589,8 @@ def test_gdn_replay_commit_layer_offsets_beyond_int32(device: str, require):
             rows_aligned=False,
             request_mask=None,
             selected_requests=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     commit(payload, parameters, pools)
@@ -1019,6 +1646,8 @@ def test_selected_replay_skips_unselected_state_reads(
             [state.data_ptr() for state in pools], device=device, dtype=torch.uint64
         ),
         **args,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     original[write[mask].long()] = expected[mask].bfloat16()
     for state in pools:
@@ -1031,6 +1660,614 @@ def test_selected_replay_skips_unselected_state_reads(
         parameters,
         state_addresses=torch.zeros(layers, device=device, dtype=torch.uint64),
         **args,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     for state in pools:
         torch.testing.assert_close(state, original, rtol=2e-2, atol=1e-3)
+
+
+@pytest.mark.skipif(
+    not kernel_supported("cute_dsl_gdn_decode_mtp_retained"),
+    reason="requires Blackwell CuTe DSL retained GDN kernel",
+)
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_retained_cute_dsl_selection_and_edge_cases(state_dtype: torch.dtype):
+    """Verify Blackwell BF16/FP32 CuTe DSL selection, fallbacks, warmup, and B=8/B=128 sweeps."""
+    sig = format_signature(
+        q=dense_tensor_format(torch.bfloat16),
+        k=dense_tensor_format(torch.bfloat16),
+        v=dense_tensor_format(torch.bfloat16),
+    )
+    base_traits = {
+        "state_dtype": state_dtype,
+        "verify_tokens": 4,
+        "head_dim": 128,
+        "value_head_dim": 128,
+        "history_capacity_32": True,
+        "dense_chain_rows": True,
+        "aligned_tma_state": True,
+        "aligned_qk": True,
+        "supported_gate_params": True,
+    }
+    for tokens in (2, 3, 4, 5, 6, 7, 8):
+        selected = select_kernel(
+            "attention",
+            "gdn_decode_mtp_retained",
+            sig,
+            traits={**base_traits, "verify_tokens": tokens},
+        )
+        assert selected.name == "cute_dsl_gdn_decode_mtp_retained"
+
+    for fallback_override in (
+        {"state_dtype": torch.float16},
+        {"verify_tokens": 9},
+        {"head_dim": 64, "value_head_dim": 64},
+        {"history_capacity_32": False},
+        {"dense_chain_rows": False},
+        {"aligned_tma_state": False},
+        {"aligned_qk": False},
+        {"supported_gate_params": False},
+    ):
+        selected = select_kernel(
+            "attention",
+            "gdn_decode_mtp_retained",
+            sig,
+            traits={**base_traits, **fallback_override},
+        )
+        assert selected.name == "triton_gdn_decode_mtp_retained"
+
+    # Warmup from a single large batch must cover both launch tiers without
+    # recompiling when serving sweeps across B=1, B=8, and B=128. Also cover
+    # use_qk_l2norm=False/True, empty batch, and parity with solution="triton".
+    from tokenspeed_kernel.ops.attention.gdn._cute_dsl import retained_chain
+
+    retained_chain._COMPILED.clear()
+    platform = current_platform()
+    H, HV, D, T, capacity = 8, 24, 128, 4, 16
+    large_batch = max(6 * platform.sm_count // HV + 2, 128)
+    width = H * D + HV * (D + 1)
+    gen = torch.Generator(device="cuda").manual_seed(919)
+
+    def make_inputs(batch: int, history_len: int = 0):
+        q = (
+            torch.randn(
+                (batch, T, H, D), device="cuda", dtype=torch.bfloat16, generator=gen
+            )
+            * 0.2
+        )
+        k = (
+            torch.randn(
+                (batch, T, H, D), device="cuda", dtype=torch.bfloat16, generator=gen
+            )
+            * 0.2
+        )
+        v = (
+            torch.randn(
+                (batch, T, HV, D), device="cuda", dtype=torch.bfloat16, generator=gen
+            )
+            * 0.2
+        )
+        a = (
+            torch.randn(
+                (batch, T, HV), device="cuda", dtype=torch.bfloat16, generator=gen
+            )
+            * 0.2
+        )
+        b = (
+            torch.randn(
+                (batch, T, HV), device="cuda", dtype=torch.bfloat16, generator=gen
+            )
+            * 0.2
+        )
+        A_log = torch.full((HV,), -3.0, device="cuda")
+        dt_bias = torch.zeros_like(A_log)
+        state = (
+            torch.randn((max(batch, 1) + 1, HV, D, D), device="cuda", generator=gen)
+            * 0.02
+        ).to(state_dtype)
+        indices = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+        records = (
+            torch.randn(
+                (max(batch, 1) + 2, capacity, width),
+                device="cuda",
+                dtype=torch.float32,
+                generator=gen,
+            )
+            * 0.05
+        )
+        records[..., -HV:] -= 0.2
+        slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int64)
+        prev_rows = torch.arange(batch, device="cuda", dtype=torch.int32)
+        prev_lens = torch.full(
+            (2, max(batch, 1)), history_len, device="cuda", dtype=torch.int32
+        )
+        replay = GdnRetainedReplay(records, slots, prev_rows, prev_lens)
+        return q, k, v, A_log, a, dt_bias, b, state, indices, replay
+
+    # Empty batch check.
+    q0, k0, v0, A_log0, a0, dt0, b0, st0, idx0, rep0 = make_inputs(0)
+    out0 = gdn_decode_mtp(
+        q0,
+        k0,
+        v0,
+        A_log=A_log0,
+        a=a0,
+        dt_bias=dt0,
+        b=b0,
+        initial_state=st0,
+        initial_state_indices=idx0,
+        use_qk_l2norm=False,
+        tree_ancestors=None,
+        pending_replay=rep0,
+        num_householder=1,
+        decay_lower_bound=None,
+    )
+    assert out0.shape == (0, T, HV, D)
+
+    # Single large-batch warmup for both use_qk_l2norm settings, then sweep
+    # B=1, B=8, and B=128 across history lengths with zero new compilations.
+    qL, kL, vL, A_logL, aL, dtL, bL, stL, idxL, repL = make_inputs(large_batch)
+    for norm_flag in (False, True):
+        with kernel_warmup(enabled=True):
+            out_large = gdn_decode_mtp(
+                qL,
+                kL,
+                vL,
+                A_log=A_logL,
+                a=aL,
+                dt_bias=dtL,
+                b=bL,
+                initial_state=stL,
+                initial_state_indices=idxL,
+                use_qk_l2norm=norm_flag,
+                tree_ancestors=None,
+                pending_replay=repL,
+                num_householder=1,
+                decay_lower_bound=None,
+            )
+        assert out_large.shape == (large_batch, T, HV, D)
+
+    for sweep_batch, hist_len, norm_flag in (
+        (1, 0, False),
+        (8, 8, True),
+        (128, 8, True),
+        (128, 12, True),
+    ):
+        qs, ks, vs, A_logs, as_, dts, bs, sts, idxs, reps = make_inputs(
+            sweep_batch, history_len=hist_len
+        )
+        reps_triton = GdnRetainedReplay(
+            reps.records.clone(), reps.slots, reps.previous_rows, reps.previous_lengths
+        )
+        with assert_no_cute_compile():
+            out_cute = gdn_decode_mtp(
+                qs,
+                ks,
+                vs,
+                A_log=A_logs,
+                a=as_,
+                dt_bias=dts,
+                b=bs,
+                initial_state=sts,
+                initial_state_indices=idxs,
+                use_qk_l2norm=norm_flag,
+                tree_ancestors=None,
+                pending_replay=reps,
+                num_householder=1,
+                decay_lower_bound=None,
+            )
+        out_triton = gdn_decode_mtp(
+            qs,
+            ks,
+            vs,
+            A_log=A_logs,
+            a=as_,
+            dt_bias=dts,
+            b=bs,
+            initial_state=sts,
+            initial_state_indices=idxs,
+            use_qk_l2norm=norm_flag,
+            tree_ancestors=None,
+            pending_replay=reps_triton,
+            solution="triton",
+            num_householder=1,
+            decay_lower_bound=None,
+        )
+        if hist_len == 0:
+            q_ref = gdn_l2norm(qs.float(), 1e-6) if norm_flag else qs.float()
+            k_ref = gdn_l2norm(ks.float(), 1e-6) if norm_flag else ks.float()
+            expected, _ = torch_gdn_recurrence(
+                q_ref,
+                k_ref,
+                vs,
+                gdn_gate(as_.float(), dts, A_logs),
+                bs.float().sigmoid(),
+                sts[1:].float(),
+                scale=D**-0.5,
+                parents=None,
+                compute_dtype=torch.float32,
+            )
+            torch.testing.assert_close(
+                out_cute, expected.to(out_cute.dtype), rtol=1e-2, atol=2e-4
+            )
+        torch.testing.assert_close(out_cute, out_triton, rtol=1e-2, atol=2e-4)
+        torch.testing.assert_close(
+            reps.records[1 : sweep_batch + 1, : hist_len + T],
+            reps_triton.records[1 : sweep_batch + 1, : hist_len + T],
+            rtol=1e-2,
+            atol=5e-4,
+        )
+
+
+@pytest.mark.skipif(
+    not kernel_supported("cute_dsl_gdn_decode_mtp_retained"),
+    reason="requires Blackwell CuTe DSL retained GDN kernel",
+)
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_retained_cute_dsl_wide_window_and_cap32_bucketing(
+    state_dtype: torch.dtype,
+):
+    """Verify static (max_tokens=8, max_hist=32) covers T=5..8 and cap<=32 with zero recompiles."""
+    from tokenspeed_kernel.ops.attention.gdn._cute_dsl import retained_chain
+
+    retained_chain._COMPILED.clear()
+    platform = current_platform()
+    H, HV, D = 8, 24, 128
+    large_batch = max(6 * platform.sm_count // HV + 2, 128)
+    width = H * D + HV * (D + 1)
+    gen = torch.Generator(device="cuda").manual_seed(1423)
+
+    def run_pair(
+        batch: int, tokens: int, capacity: int, hist_len: int, norm_flag: bool
+    ):
+        q = (
+            torch.randn(
+                (batch, tokens, H, D),
+                device="cuda",
+                dtype=torch.bfloat16,
+                generator=gen,
+            )
+            * 0.2
+        )
+        k = (
+            torch.randn(
+                (batch, tokens, H, D),
+                device="cuda",
+                dtype=torch.bfloat16,
+                generator=gen,
+            )
+            * 0.2
+        )
+        v = (
+            torch.randn(
+                (batch, tokens, HV, D),
+                device="cuda",
+                dtype=torch.bfloat16,
+                generator=gen,
+            )
+            * 0.2
+        )
+        a = (
+            torch.randn(
+                (batch, tokens, HV), device="cuda", dtype=torch.bfloat16, generator=gen
+            )
+            * 0.2
+        )
+        b = (
+            torch.randn(
+                (batch, tokens, HV), device="cuda", dtype=torch.bfloat16, generator=gen
+            )
+            * 0.2
+        )
+        A_log = torch.full((HV,), -3.0, device="cuda")
+        dt_bias = torch.zeros_like(A_log)
+        state = (
+            torch.randn((batch + 1, HV, D, D), device="cuda", generator=gen) * 0.02
+        ).to(state_dtype)
+        indices = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+        records = (
+            torch.randn(
+                (batch + 2, capacity, width),
+                device="cuda",
+                dtype=torch.float32,
+                generator=gen,
+            )
+            * 0.04
+        )
+        records[..., -HV:] -= 0.2
+        slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int64)
+        prev_rows = torch.arange(batch, device="cuda", dtype=torch.int32)
+        prev_lens = torch.full((2, batch), hist_len, device="cuda", dtype=torch.int32)
+        rep_cute = GdnRetainedReplay(records, slots, prev_rows, prev_lens)
+        rep_triton = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+        out_cute = gdn_decode_mtp(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=state,
+            initial_state_indices=indices,
+            use_qk_l2norm=norm_flag,
+            tree_ancestors=None,
+            pending_replay=rep_cute,
+            num_householder=1,
+            decay_lower_bound=None,
+        )
+        out_triton = gdn_decode_mtp(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=state,
+            initial_state_indices=indices,
+            use_qk_l2norm=norm_flag,
+            tree_ancestors=None,
+            pending_replay=rep_triton,
+            solution="triton",
+            num_householder=1,
+            decay_lower_bound=None,
+        )
+        return out_cute, out_triton, rep_cute.records, rep_triton.records
+
+    # Warm all tiers of static bucket (max_tokens=8, max_hist=32) once.
+    with kernel_warmup(enabled=True):
+        run_pair(large_batch, tokens=8, capacity=32, hist_len=24, norm_flag=True)
+
+    # Varying T in {5, 6, 7, 8}, capacity in {24, 32}, batch in {8, 32, 128},
+    # and history length across all 4 chunks (0, 12, 20, 24) must not recompile.
+    with assert_no_cute_compile():
+        for batch, tokens, capacity, hist_len in (
+            (8, 6, 24, 18),
+            (8, 8, 32, 24),
+            (32, 6, 32, 20),
+            (32, 8, 32, 12),
+            (128, 6, 32, 24),
+            (128, 8, 32, 24),
+            (8, 5, 24, 0),
+            (8, 7, 32, 25),
+        ):
+            out_cute, out_triton, rec_cute, rec_triton = run_pair(
+                batch, tokens, capacity, hist_len, norm_flag=True
+            )
+            torch.testing.assert_close(out_cute, out_triton, rtol=1e-2, atol=3e-4)
+            torch.testing.assert_close(
+                rec_cute[1 : batch + 1, : hist_len + tokens],
+                rec_triton[1 : batch + 1, : hist_len + tokens],
+                rtol=1e-2,
+                atol=5e-4,
+            )
+
+
+@pytest.mark.skipif(
+    not kernel_supported("cute_dsl_gdn_decode_mtp_retained"),
+    reason="requires Blackwell CuTe DSL retained GDN kernel",
+)
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_retained_cute_dsl_extreme_gates_int64_padding_and_expanded_state(
+    state_dtype: torch.dtype,
+):
+    """Cover extreme log-gate suffix sums, int64 INT64_MIN padding, and stride-0 state fallback."""
+    B, T, H, HV, D, capacity = 2, 4, 2, 4, 128, 16
+    width = H * D + HV * (D + 1)
+    gen = torch.Generator(device="cuda").manual_seed(2029)
+    q = torch.randn((B, T, H, D), device="cuda", dtype=torch.bfloat16, generator=gen)
+    k = torch.randn((B, T, H, D), device="cuda", dtype=torch.bfloat16, generator=gen)
+    v = torch.randn((B, T, HV, D), device="cuda", dtype=torch.bfloat16, generator=gen)
+    a = torch.randn((B, T, HV), device="cuda", dtype=torch.bfloat16, generator=gen)
+    b = torch.randn((B, T, HV), device="cuda", dtype=torch.bfloat16, generator=gen)
+    A_log = torch.full((HV,), -3.0, device="cuda")
+    dt_bias = torch.zeros_like(A_log)
+    state = (torch.randn((B + 1, HV, D, D), device="cuda", generator=gen) * 0.02).to(
+        state_dtype
+    )
+
+    # 1. Extreme log gates [-1e8, -1.0]: exclusive suffix must give exp(-1.0)
+    #    for record 0 rather than cancelling suf - g_val to 0.0.
+    records = torch.randn((B + 2, capacity, width), device="cuda", generator=gen) * 0.05
+    records[1, 0, -HV:] = -1e8
+    records[1, 1, -HV:] = -1.0
+    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int64)
+    prev_rows = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    prev_lens = torch.tensor([[2, 0], [0, 0]], device="cuda", dtype=torch.int32)
+
+    # 2. Row 1 uses INT64_MIN (low 32 bits == 0) as a padded int64 page index
+    #    with a live slot; verify must zero its output and leave slot 2 intact.
+    indices = torch.tensor(
+        [1, torch.iinfo(torch.int64).min], device="cuda", dtype=torch.int64
+    )
+    slot2_before = records[2].clone()
+    rep_cute = GdnRetainedReplay(records, slots, prev_rows, prev_lens)
+    rep_triton = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+
+    out_cute = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=state,
+        initial_state_indices=indices,
+        tree_ancestors=None,
+        pending_replay=rep_cute,
+        num_householder=1,
+        decay_lower_bound=None,
+    )
+    out_triton = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=state,
+        initial_state_indices=indices,
+        tree_ancestors=None,
+        pending_replay=rep_triton,
+        solution="triton",
+        num_householder=1,
+        decay_lower_bound=None,
+    )
+    torch.testing.assert_close(out_cute[0], out_triton[0], rtol=1e-2, atol=2e-4)
+    assert out_cute[1].count_nonzero() == 0
+    assert torch.equal(rep_cute.records[2], slot2_before)
+
+    # 3. Zero-stride expanded read-only state must fall back cleanly to Triton.
+    expanded_state = state[:1].expand(B + 1, HV, D, D)
+    assert expanded_state.stride(0) == 0
+    live_indices = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    rep_exp = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+    rep_exp_ref = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+    out_exp = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=expanded_state,
+        initial_state_indices=live_indices,
+        tree_ancestors=None,
+        pending_replay=rep_exp,
+        num_householder=1,
+        decay_lower_bound=None,
+    )
+    out_exp_ref = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=expanded_state,
+        initial_state_indices=live_indices,
+        tree_ancestors=None,
+        pending_replay=rep_exp_ref,
+        solution="triton",
+        num_householder=1,
+        decay_lower_bound=None,
+    )
+    torch.testing.assert_close(out_exp, out_exp_ref, rtol=1e-2, atol=2e-4)
+
+    # 4. Overflowing exp(A_log) * 0 softplus (A_log=89, a+dt_bias=-20) must
+    #    clamp via fmax to -1e30 instead of producing NaN in outputs or records.
+    a_nan = a.clone()
+    a_nan[0, 1, :] = -20.0
+    A_log_hi = torch.full((HV,), 89.0, device="cuda")
+    rep_nan = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+    out_nan = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log_hi,
+        a=a_nan,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=state,
+        initial_state_indices=live_indices,
+        tree_ancestors=None,
+        pending_replay=rep_nan,
+        num_householder=1,
+        decay_lower_bound=None,
+    )
+    assert torch.isfinite(out_nan).all()
+    assert torch.isfinite(rep_nan.records[1, : 2 + T]).all()
+
+    # 5. FP64 gate parameters must fall back to Triton cleanly rather than raising.
+    rep_fp64 = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+    rep_fp64_ref = GdnRetainedReplay(records.clone(), slots, prev_rows, prev_lens)
+    A_log_fp64 = A_log.double()
+    out_fp64 = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log_fp64,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=state,
+        initial_state_indices=live_indices,
+        tree_ancestors=None,
+        pending_replay=rep_fp64,
+        num_householder=1,
+        decay_lower_bound=None,
+    )
+    out_fp64_ref = gdn_decode_mtp(
+        q,
+        k,
+        v,
+        A_log=A_log_fp64,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=state,
+        initial_state_indices=live_indices,
+        tree_ancestors=None,
+        pending_replay=rep_fp64_ref,
+        solution="triton",
+        num_householder=1,
+        decay_lower_bound=None,
+    )
+    torch.testing.assert_close(out_fp64, out_fp64_ref, rtol=1e-2, atol=2e-4)
+
+    # 6. CPU initial_state_indices must raise ValueError instead of reading host memory.
+    with pytest.raises(ValueError, match="same CUDA device"):
+        gdn_decode_mtp(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=state,
+            initial_state_indices=live_indices.cpu(),
+            tree_ancestors=None,
+            pending_replay=GdnRetainedReplay(
+                records.clone(), slots, prev_rows, prev_lens
+            ),
+            solution="cute_dsl",
+            num_householder=1,
+            decay_lower_bound=None,
+        )
+
+    # 7. Strided A_log or dt_bias must raise ValueError before dispatch,
+    #    including on the FP32 T=6 chunked Triton fallback that skips the chain launcher.
+    strided_A_log = torch.repeat_interleave(A_log, 2)[::2]
+    assert not strided_A_log.is_contiguous()
+    T6 = 6
+    q6 = torch.randn((B, T6, H, D), device="cuda", dtype=torch.bfloat16, generator=gen)
+    k6 = torch.randn((B, T6, H, D), device="cuda", dtype=torch.bfloat16, generator=gen)
+    v6 = torch.randn((B, T6, HV, D), device="cuda", dtype=torch.bfloat16, generator=gen)
+    a6 = torch.randn((B, T6, HV), device="cuda", dtype=torch.bfloat16, generator=gen)
+    b6 = torch.randn((B, T6, HV), device="cuda", dtype=torch.bfloat16, generator=gen)
+    with pytest.raises(ValueError, match="contiguous"):
+        gdn_decode_mtp(
+            q6,
+            k6,
+            v6,
+            A_log=strided_A_log,
+            a=a6,
+            dt_bias=dt_bias,
+            b=b6,
+            initial_state=state.float(),
+            initial_state_indices=live_indices,
+            tree_ancestors=None,
+            pending_replay=GdnRetainedReplay(
+                records.clone(), slots, prev_rows, prev_lens
+            ),
+            solution="triton",
+            num_householder=1,
+            decay_lower_bound=None,
+        )

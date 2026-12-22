@@ -23,7 +23,9 @@ back as the next hidden, a sliding-window draft layer (all config-driven in
 the EAGLE-3 model) and a low-rank candidate LM head. Its layer may also merge
 its two inputs through ``eh_proj`` (``attn_norm``), attend without rotary
 embeddings (``use_rope`` false) and route a latent squared-ReLU MoE, the
-Nemotron-H block (``moe_architecture`` ``nemotron_latent_relu2``)."""
+Nemotron-H block (``moe_architecture`` ``nemotron_latent_relu2``). That
+block lives in ``eagle4_latent_moe``, imported only for a draft with
+``enable_moe``, so a dense draft does not import the Nemotron-H model."""
 
 from __future__ import annotations
 
@@ -59,11 +61,6 @@ from tokenspeed.runtime.models.llama_eagle3 import (
     LlamaAttention,
     LlamaForCausalLMEagle3,
     _draft_window_left,
-)
-from tokenspeed.runtime.models.nemotron_h import (
-    NemotronHMoE,
-    expert_checkpoint_loader,
-    load_weight,
 )
 from tokenspeed.runtime.utils import add_prefix
 
@@ -117,6 +114,8 @@ _STRUCTURAL_KEYS = frozenset(
         "efficient_lm_head_config",
         # set on every draft config at startup (rank_setup); EAGLE-4 has no decode monokernel
         "decode_monokernel",
+        # set on every draft config at startup (rank_setup); EAGLE-4 has no MXFP4 draft experts
+        "draft_moe_quantization",
         # retired structures, accepted only when off
         "enable_2hs",
         "enable_defa",
@@ -236,6 +235,7 @@ def validate_draft_config(config: LlamaConfig) -> None:
     _expect(config, "input_fuse_type", ("concat",))
     _expect(config, "num_aux_hidden_states", (3,))
     _expect(config, "decode_monokernel", (False,))
+    _expect(config, "draft_moe_quantization", ("none",))
     # The candidate head scores the target vocabulary.
     _expect(config, "draft_vocab_size", (None, config.vocab_size))
     # fc_norm is read (enable_fc_norm is its alias); the fc input is three draft-width aux states.
@@ -313,89 +313,6 @@ def _module_name(checkpoint_name: str) -> str:
     return "model." + checkpoint_name
 
 
-@dataclasses.dataclass(frozen=True)
-class LatentMoEConfig:
-    """The fields ``NemotronHMoE`` reads, from a latent-MoE draft config."""
-
-    hidden_size: int
-    mlp_hidden_act: str
-    mlp_bias: bool
-    moe_latent_size: int
-    n_routed_experts: int
-    num_experts_per_tok: int
-    moe_intermediate_size: int
-    moe_shared_expert_intermediate_size: int
-    n_group: int
-    topk_group: int
-    routed_scaling_factor: float
-    norm_topk_prob: bool
-
-    @classmethod
-    def from_draft_config(cls, config: LlamaConfig) -> LatentMoEConfig:
-        """Read a config ``validate_draft_config`` accepted (one shared expert)."""
-        return cls(
-            hidden_size=config.hidden_size,
-            mlp_hidden_act=config.hidden_act,
-            mlp_bias=False,
-            moe_latent_size=config.moe_latent_size,
-            n_routed_experts=config.n_routed_experts,
-            num_experts_per_tok=config.num_experts_per_tok,
-            moe_intermediate_size=config.moe_intermediate_size,
-            moe_shared_expert_intermediate_size=(
-                config.moe_shared_expert_intermediate_size
-            ),
-            n_group=config.n_group,
-            topk_group=config.topk_group,
-            routed_scaling_factor=float(config.routed_scaling_factor),
-            norm_topk_prob=config.norm_topk_prob,
-        )
-
-
-class LatentMoEMLP(NemotronHMoE):
-    """The latent MoE of an EAGLE-4 draft layer: the Nemotron-H block in BF16.
-
-    Every rank holds every expert and splits their intermediate size over the
-    dense TP group, so the routed and shared halves are partial sums over the
-    group a dense MLP's down projection reduces over, and the draft layer
-    reduces their sum the same way.
-    """
-
-    def __init__(
-        self, config: LlamaConfig, mapping: Mapping, layer_index: int, prefix: str
-    ) -> None:
-        if (
-            mapping.moe.ep_size != 1
-            or mapping.moe.tp_size != mapping.dense.tp_size
-            or mapping.moe.tp_group != mapping.dense.tp_group
-        ):
-            raise NotImplementedError(
-                "a latent MoE draft splits its experts over the dense TP group "
-                f"without expert parallelism; got moe tp={mapping.moe.tp_size} "
-                f"ep={mapping.moe.ep_size}, dense tp={mapping.dense.tp_size}"
-            )
-        super().__init__(
-            LatentMoEConfig.from_draft_config(config),
-            mapping,
-            layer_index,
-            None,
-            prefix,
-            torch.cuda.Stream(),
-        )
-        # The draft layer's post-attention norm quantizes nothing for it.
-        self.gateup_unquanted = True
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        block_scale: torch.Tensor | None,
-        ctx: ForwardContext,
-    ) -> torch.Tensor:
-        """This rank's partial output, routed plus shared; ``block_scale`` is
-        None since the layer quantizes nothing ahead of an unquantized MLP."""
-        first, second = super().forward(hidden_states, None, ctx)
-        return first if second is None else first + second
-
-
 class Eagle4Attention(LlamaAttention):
     """The draft attention, without rotary embeddings when the config says so."""
 
@@ -453,6 +370,8 @@ class Eagle4DecoderLayer(Eagle3DecoderLayer):
     def resolve_mlp(self, prefix: str) -> nn.Module:
         config = self._eagle3_config
         if getattr(config, "enable_moe", False):
+            from tokenspeed.runtime.models.eagle4_latent_moe import LatentMoEMLP
+
             return LatentMoEMLP(
                 config, self._eagle3_mapping, self.layer_id, add_prefix("mlp", prefix)
             )
@@ -672,12 +591,15 @@ class LlamaForCausalLMEagle4(LlamaForCausalLMEagle3):
         fills all of the non-gated w13 and every expert must arrive.
         """
         params = dict(self.named_parameters())
-        latent_moe = isinstance(self.model.midlayer.mlp, LatentMoEMLP)
-        experts = (
-            expert_checkpoint_loader(params, self.config, self.mapping)
-            if latent_moe
-            else None
-        )
+        latent_moe = getattr(self.config, "enable_moe", False)
+        experts = None
+        if latent_moe:
+            from tokenspeed.runtime.models.eagle4_latent_moe import (
+                expert_checkpoint_loader,
+                load_weight,
+            )
+
+            experts = expert_checkpoint_loader(params, self.config, self.mapping)
         expert_tensors: set[str] = set()
         # (parameter, shard): a fused parameter is filled once each of its shards arrived.
         loaded: set[tuple[str, str | int | None]] = set()

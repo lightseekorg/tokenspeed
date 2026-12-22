@@ -136,8 +136,9 @@ def test_larger_rows_leave_the_joint_gemm(m):
         n=N,
         k=K,
         weight_bytes=w.numel() * w.element_size(),
-        arch=fi.platform.arch_version,
         sm_count=fi.platform.sm_count,
+        smem_bytes=fi._flashinfer_tgv().smem_bytes,
+        l2_bytes=fi._flashinfer_tgv().l2_bytes,
         pdl=pdl_enabled(),
     )
     assert (tactic is None) == (tile is None)

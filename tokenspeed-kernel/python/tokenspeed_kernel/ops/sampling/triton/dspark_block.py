@@ -42,13 +42,18 @@ logits' dtype, then its sum with the base logits.
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.platform import current_platform
 
 __all__ = [
     "dspark_block_candidate_tiles",
+    "dspark_block_greedy_ascend_supported",
+    "dspark_block_greedy_ascend",
     "dspark_block_greedy_resolve",
     "dspark_block_greedy_step",
     "dspark_markov_shard_logits",
+    "verify_chain_greedy_triton",
 ]
 
 _INT64_MIN = tl.constexpr(-(1 << 63))
@@ -79,7 +84,7 @@ def _orderable_key(values):
 @triton.jit
 def _resolve_rows(
     candidates_ptr,
-    rows,
+    rank_stride,
     row_offsets,
     row_mask,
     TP: tl.constexpr,
@@ -87,12 +92,15 @@ def _resolve_rows(
     N_TILES: tl.constexpr,
     N_TILES_PAD: tl.constexpr,
 ):
-    """Reduce ``[TP, rows, N_TILES]`` packed candidates to token ids."""
+    """Reduce ``[TP, rows, N_TILES]`` packed candidates, ranks ``rank_stride``
+    words apart, to token ids."""
     tp_offsets = tl.arange(0, TP_PAD)
     tile_offsets = tl.arange(0, N_TILES_PAD)
     offsets = (
-        tp_offsets[:, None, None].to(tl.int64) * rows + row_offsets[None, :, None]
-    ) * N_TILES + tile_offsets[None, None, :]
+        tp_offsets[:, None, None].to(tl.int64) * rank_stride
+        + row_offsets[None, :, None] * N_TILES
+        + tile_offsets[None, None, :]
+    )
     mask = (
         (tp_offsets < TP)[:, None, None]
         & row_mask[None, :, None]
@@ -110,6 +118,7 @@ def _block_step_kernel(
     anchor_ptr,
     anchor_stride,
     candidates_ptr,
+    candidates_rank_stride,
     previous_out_ptr,
     out_row_stride,
     embedding_ptr,
@@ -136,7 +145,7 @@ def _block_step_kernel(
     if RESOLVE_PREVIOUS:
         previous = _resolve_rows(
             candidates_ptr,
-            rows,
+            candidates_rank_stride,
             row_offsets,
             row_mask,
             TP,
@@ -189,6 +198,7 @@ def _block_step_kernel(
 @triton.jit
 def _block_resolve_kernel(
     candidates_ptr,
+    candidates_rank_stride,
     out_ptr,
     out_row_stride,
     rows,
@@ -202,7 +212,7 @@ def _block_resolve_kernel(
     row_mask = row_offsets < rows
     tokens = _resolve_rows(
         candidates_ptr,
-        rows,
+        candidates_rank_stride,
         row_offsets,
         row_mask,
         TP,
@@ -219,9 +229,22 @@ def _check_candidates(candidates: torch.Tensor, rows: int, n_tiles: int) -> int:
             f"candidates shape {tuple(candidates.shape)} must be "
             f"[tp, {rows}, {n_tiles}]"
         )
-    if candidates.dtype != torch.int64 or not candidates.is_contiguous():
-        raise ValueError("candidates must be a contiguous int64 tensor")
+    # Ranks may lie further apart than ``rows`` rows: a gather padded to an
+    # aligned row count leaves each rank's padding row between them.
+    if (
+        candidates.dtype != torch.int64
+        or candidates.stride(2) != 1
+        or candidates.stride(1) != n_tiles
+        or candidates.stride(0) < rows * n_tiles
+    ):
+        raise ValueError("candidates must be an int64 tensor with contiguous ranks")
     return candidates.shape[0]
+
+
+def _span_bytes(candidates: torch.Tensor) -> int:
+    """Bytes from the first to past the last element of ``candidates``."""
+    tp, rows, n_tiles = candidates.shape
+    return ((tp - 1) * candidates.stride(0) + rows * n_tiles) * 8
 
 
 def _check_output_column(output: torch.Tensor, rows: int, block: int) -> None:
@@ -253,8 +276,8 @@ def dspark_block_greedy_step(
             stride (the drafters pass a column of their token table); read
             only when ``step == 0``.
         candidates: ``[tp, rows, n_tiles]`` int64 candidates gathered after
-            the previous step; read only when ``step > 0``, and then disjoint
-            from ``partials``.
+            the previous step, each rank's rows contiguous; read only when
+            ``step > 0``, and then disjoint from ``partials``.
         embedding: ``[vocab, rank]`` BF16 replicated bigram table.
         projection: ``[padded_local_vocab, rank]`` BF16 projection shard whose
             row ``v`` belongs to token ``vocab_start + v``.
@@ -313,7 +336,7 @@ def dspark_block_greedy_step(
     # tile; the two buffers must not share memory.
     if step > 0 and (
         candidates.data_ptr() < partials.data_ptr() + partials.numel() * 8
-        and partials.data_ptr() < candidates.data_ptr() + candidates.numel() * 8
+        and partials.data_ptr() < candidates.data_ptr() + _span_bytes(candidates)
     ):
         raise ValueError("candidates and partials must not overlap")
     _check_output_column(output, rows, block)
@@ -328,6 +351,7 @@ def dspark_block_greedy_step(
         anchor_ids,
         anchor_ids.stride(0),
         candidates,
+        candidates.stride(0),
         previous_out,
         output.stride(0),
         embedding,
@@ -341,7 +365,7 @@ def dspark_block_greedy_step(
         RANK_PAD=max(16, triton.next_power_of_2(rank)),
         ROWS=_ROWS,
         BLOCK_V=_BLOCK_V,
-        SUB_V=_SUB_V,
+        SUB_V=64 if base_logits.device.type == "npu" else _SUB_V,
         TP=tp,
         TP_PAD=triton.next_power_of_2(tp),
         N_TILES=n_tiles,
@@ -360,7 +384,7 @@ def dspark_block_greedy_resolve(
 
     Args:
         candidates: ``[tp, rows, n_tiles]`` int64 candidates gathered after
-            step ``step``.
+            step ``step``, each rank's rows contiguous.
         output: ``[rows, block]`` int32 block tokens.
         step: Column of ``output`` to fill, normally the last block step.
 
@@ -382,6 +406,7 @@ def dspark_block_greedy_resolve(
         return
     _block_resolve_kernel[(triton.cdiv(rows, _ROWS),)](
         candidates,
+        candidates.stride(0),
         output[:, step],
         output.stride(0),
         rows,
@@ -391,6 +416,215 @@ def dspark_block_greedy_resolve(
         N_TILES=n_tiles,
         N_TILES_PAD=triton.next_power_of_2(n_tiles),
         num_warps=4,
+    )
+
+
+def _dspark_block_greedy_ascend_weights_supported(
+    device: torch.device,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    local_vocab: int,
+    num_valid: int,
+    tp_size: int,
+) -> bool:
+    """Shared eligibility checks for Ascend 950 DeepGEMM greedy DSpark walks."""
+    return (
+        tp_size == 1
+        and device.type == "npu"
+        and current_platform().is_ascend_950
+        and has_optional_package("deep_gemm")
+        and local_vocab > 0
+        and local_vocab % 32 == 0
+        and embedding.ndim == 2
+        and projection.ndim == 2
+        and embedding.dtype == torch.bfloat16
+        and projection.dtype == torch.bfloat16
+        and embedding.is_contiguous()
+        and projection.is_contiguous()
+        and num_valid > 0
+        and num_valid <= local_vocab
+        and num_valid <= projection.shape[0]
+        and num_valid % 32 == 0
+        and embedding.shape[1] == projection.shape[1]
+        and embedding.shape[1] % 64 == 0
+    )
+
+
+def dspark_block_greedy_ascend_prefers_step_major(
+    device: torch.device,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    local_vocab: int,
+    num_valid: int,
+    tp_size: int,
+) -> bool:
+    """Whether callers should produce step-major logits for Ascend greedy walks.
+
+    Uses the exact same capability/weight checks as
+    :func:`dspark_block_greedy_ascend_supported` so step-major logits are only
+    materialized when the Ascend DeepGEMM path is guaranteed to accept them.
+    """
+    return _dspark_block_greedy_ascend_weights_supported(
+        device, embedding, projection, local_vocab, num_valid, tp_size
+    )
+
+
+def dspark_block_greedy_ascend_supported(
+    base_logits: torch.Tensor,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    num_valid: int,
+    tp_size: int,
+) -> bool:
+    """Whether Ascend 950 DeepGEMM BF16 accumulation can run the greedy walk."""
+    return (
+        base_logits.ndim == 3
+        and base_logits.dtype == torch.float32
+        and base_logits.stride(2) == 1
+        and base_logits.stride(0) % 32 == 0
+        and _dspark_block_greedy_ascend_weights_supported(
+            base_logits.device,
+            embedding,
+            projection,
+            base_logits.shape[2],
+            num_valid,
+            tp_size,
+        )
+    )
+
+
+def dspark_block_greedy_ascend(
+    base_logits: torch.Tensor,
+    anchor_ids: torch.Tensor,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    vocab_start: int,
+    num_valid: int,
+    output: torch.Tensor,
+    *,
+    mutate_logits: bool = False,
+) -> None:
+    """Run TP1 greedy DSpark block sampling via Ascend DeepGEMM BF16 accumulation."""
+    from tokenspeed_kernel_npu.ops.fp8_projection import ascend_deepgemm_bf16_add_fp32
+
+    rows, block, _ = base_logits.shape
+    _check_output_column(output, rows, block)
+    if rows == 0:
+        return
+    vocab_size = embedding.shape[0]
+    proj_slice = projection[:num_valid]
+    previous_idx = anchor_ids.clamp(0, vocab_size - 1).to(torch.int64)
+    for step in range(block):
+        bigram = embedding.index_select(0, previous_idx)
+        step_logits = base_logits[:, step, :num_valid]
+        if not mutate_logits:
+            step_logits = step_logits.clone()
+        ascend_deepgemm_bf16_add_fp32(bigram, proj_slice, step_logits)
+        winner = torch.argmax(step_logits, dim=-1)
+        if vocab_start:
+            winner = winner + vocab_start
+        output[:, step].copy_(winner)
+        if step + 1 < block:
+            previous_idx = (
+                winner
+                if vocab_start == 0 and num_valid <= vocab_size
+                else winner.clamp(0, vocab_size - 1)
+            )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "BS",
+        "N",
+        "C0",
+        "C1",
+        "T0",
+        "T1",
+        "P0",
+        "AI0",
+        "AI1",
+        "AN0",
+        "AM0",
+    ]
+)
+def _verify_chain_greedy_triton_kernel(
+    Predicts,
+    AcceptIndex,
+    AcceptNum,
+    Candidates,
+    TargetPredict,
+    ActiveMask,
+    BS,
+    N,
+    C0,
+    C1,
+    T0,
+    T1,
+    P0,
+    AI0,
+    AI1,
+    AN0,
+    AM0,
+    HAS_MASK: tl.constexpr,
+    TILE_N: tl.constexpr,
+):
+    b = tl.program_id(0).to(tl.int64)
+    in_bs = b < BS
+    if HAS_MASK:
+        active = in_bs & (tl.load(ActiveMask + b * AM0, mask=in_bs, other=0) != 0)
+    else:
+        active = in_bs
+    j = tl.arange(0, TILE_N)
+    in_n = (j < N) & active
+    t = tl.load(TargetPredict + b * T0 + j * T1, mask=in_n, other=0).to(tl.int32)
+    c_next = tl.load(
+        Candidates + b * C0 + (j + 1) * C1, mask=(j < (N - 1)) & active, other=-1
+    ).to(tl.int32)
+    is_mismatch = (j < (N - 1)) & (c_next != t)
+    prefix_mismatch = tl.cumsum(is_mismatch.to(tl.int32), 0)
+    leading = (j < (N - 1)) & (prefix_mismatch == 0)
+    num_accepted = tl.sum(leading.to(tl.int32), 0)
+    flat = b * N + j.to(tl.int64)
+    tl.store(Predicts + flat * P0, t, mask=in_n)
+    idx_val = tl.where(j <= num_accepted, flat.to(tl.int32), -1)
+    tl.store(AcceptIndex + b * AI0 + j * AI1, idx_val, mask=in_n)
+    tl.store(AcceptNum + b * AN0, num_accepted, mask=active)
+
+
+def verify_chain_greedy_triton(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    target_predict: torch.Tensor,
+    batch_size: int,
+    num_draft_tokens: int,
+    active_mask: torch.Tensor | None = None,
+) -> None:
+    """Verify greedy draft chains in one Triton pass (avoids AICPU ops on NPU)."""
+    if batch_size <= 0 or num_draft_tokens <= 0:
+        return
+    tile_n = max(4, triton.next_power_of_2(num_draft_tokens))
+    _verify_chain_greedy_triton_kernel[(batch_size,)](
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        target_predict,
+        active_mask if active_mask is not None else candidates,
+        batch_size,
+        num_draft_tokens,
+        candidates.stride(0),
+        candidates.stride(1),
+        target_predict.stride(0),
+        target_predict.stride(1),
+        predicts.stride(0),
+        accept_index.stride(0),
+        accept_index.stride(1),
+        accept_token_num.stride(0),
+        active_mask.stride(0) if active_mask is not None else 0,
+        HAS_MASK=active_mask is not None,
+        TILE_N=tile_n,
     )
 
 

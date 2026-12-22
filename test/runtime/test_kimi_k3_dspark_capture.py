@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Kimi-K3 target hidden-state capture for the DSpark draft."""
 
 from __future__ import annotations
@@ -244,3 +264,32 @@ def test_attnres_capture_runs_at_owner_entry_across_pipeline_boundaries(
     assert len(writes) == 1
     torch.testing.assert_close(writes[0][0], torch.full((2, 3), 1315.0))
     torch.testing.assert_close(writes[0][1], torch.tensor([9, 10]))
+
+
+def test_a_padded_prefill_writes_the_context_of_its_real_rows() -> None:
+    """Filler rows past the extend span (an eager extend padded to the row
+    tile) have no draft cache slot, so only the real rows are written."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.models import kimi_k3
+
+    writes = []
+    ctx = SimpleNamespace(
+        num_extends=1,
+        bs=1,
+        input_num_tokens=4,
+        attn_backend=SimpleNamespace(
+            extend_span_locations=lambda: torch.tensor([9, 10])
+        ),
+        dspark_context_producer=SimpleNamespace(
+            write_context=lambda *args: writes.append(args)
+        ),
+    )
+    projected = torch.arange(12.0).view(4, 3)
+    kimi_k3.KimiLinearModel._write_dspark_context(
+        SimpleNamespace(), ctx, torch.tensor([7, 8, 0, 0]), projected
+    )
+    ((rows, positions, locations),) = writes
+    torch.testing.assert_close(rows, projected[:2])
+    torch.testing.assert_close(positions, torch.tensor([7, 8]))
+    torch.testing.assert_close(locations, torch.tensor([9, 10]))

@@ -144,7 +144,9 @@ class TestL3FlatKvRoundTripTest:
                 self.layout = layout
                 self.arena = SimpleNamespace(
                     runtime_contract=contract,
-                    memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False),
+                    memory_saver_adapter=TorchMemorySaverAdapter.create(
+                        enable=False, device="cpu"
+                    ),
                 )
                 self.load_tracker = None
 
@@ -188,6 +190,10 @@ class TestL3FlatKvRoundTripTest:
                 )
                 executor = self.executor_module.HostCacheExecutor(
                     Pool(layout),
+                    host_register_chunk_bytes=0,
+                    host_register_serialize=False,
+                    release_host_cache_on_sleep=False,
+                    release_snapshot_on_sleep=False,
                     draft_pool=None,
                     l2_tier=True,
                     host_ratio=1.0,
@@ -200,6 +206,7 @@ class TestL3FlatKvRoundTripTest:
                     ),
                     slot_state_exporters=None,
                     io_backend="direct",
+                    huffman_config=None,
                     attn_tp_rank=rank,
                     kvp_rank=rank,
                     nprocs_per_node=1,
@@ -345,6 +352,10 @@ class TestL3FlatKvRoundTripTest:
 
         return self.executor_module.HostCacheExecutor(
             pool,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
             draft_pool=draft_pool,
             l2_tier=True,
             snapshot_pool=RetractionPoolRequest(
@@ -358,6 +369,7 @@ class TestL3FlatKvRoundTripTest:
             host_ratio=host_ratio,
             host_size_gb=0,
             io_backend=io_backend,
+            huffman_config=None,
             attn_tp_rank=0,
             nprocs_per_node=1,
             world_cpu_group=None,
@@ -374,6 +386,7 @@ class TestL3FlatKvRoundTripTest:
             library=store_library(),
             tp_size=1,
             pp_size=1,
+            gpu_id=0,
         )
 
     def _exercise_qwen(self, *, phase, namespace, mooncake, io_backend, layout_kind):

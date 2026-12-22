@@ -28,9 +28,7 @@ import torch
 from tokenspeed_kernel.ops.attention.dsa.ascend import (
     ascend_dsa_kernels,
 )
-from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.ascend_qcp_prefill import (
     AscendQCPPrefill,
@@ -50,7 +48,6 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
     CachePlacement,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
-from tokenspeed.runtime.layers.attention.registry import register_backend
 
 # Fixed page geometry of Ascend SparseFlashAttentionDecode.
 ASCEND_SFAD_PAGE_SIZE = 128
@@ -396,11 +393,3 @@ class AscendDSABackend(AscendQCPPrefillBackend, DSABackend):
             **kwargs,
         )
         return output
-
-
-if current_platform().is_npu:
-    register_backend(
-        "dsa",
-        {AttentionArch.DSA},
-        AscendDSABackend,
-    )

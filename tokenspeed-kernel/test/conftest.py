@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
 from kernel_test_selection import selection_from_env
+from tokenspeed_kernel import selection
 from tokenspeed_kernel.platform import (
     ArchVersion,
     InterconnectInfo,
@@ -317,10 +318,12 @@ def fresh_registry(monkeypatch: pytest.MonkeyPatch):
     # Isolate tests with an empty singleton while preserving the built-in
     # registry for later integration tests in the same pytest process.
     monkeypatch.setattr(KernelRegistry, "_instance", None)
+    selection.set_selection_policy(selection.SelectionPolicy())
     _oracles.clear()
     _global_overrides.clear()
     _logged_overrides.clear()
     yield
+    selection.set_selection_policy(selection.SelectionPolicy())
     KernelRegistry.reset()
     _oracles.clear()
     _global_overrides.clear()

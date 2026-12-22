@@ -80,7 +80,9 @@ class HistoryGatherWorkspace:
 
     Attributes:
         rows: Row capacity, a whole number of kernel pages.
-        kv: ``[rows, kv_cache_dim]`` latent rows in the KV cache dtype.
+        kv: ``[rows, kv_row_elements]`` latent rows in the KV cache dtype,
+            with physical storage width including packed scales and padding
+            (608 uint8 elements for a 576-channel packed MXFP8 row).
         index_k: ``[rows, row_bytes]`` uint8 index-K rows packed in the
             plane's format, ``row_bytes`` being
             ``configs.dsa.index_k_row_bytes(index_head_dim, index_k_format)``

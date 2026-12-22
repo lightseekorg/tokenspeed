@@ -31,13 +31,16 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_nvfp4_blocks,
+    fake_quantize_block_scaled_nvfp4,
+)
 from utils import is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from monokernel_testing import fill, fill_words, words  # noqa: E402
-from test_inkling2_attention_gfx950 import _nvfp4_reference  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -55,6 +58,7 @@ from tokenspeed_kernel.ops.moe._triton.common import _routing  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (  # noqa: E402
+    GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
     gluon_block_scaled_moe_routes_mm_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
@@ -81,6 +85,16 @@ SMALL_ROWS = [(1, 1), (8, 8), (16, 8), (32, 8), (64, 8)]
 HALF_ROWS = [(1, 1), (4, 4), (8, 4), (16, 4), (32, 4), (64, 4)]
 CASES = [(SMALL, r, c) for r, c in SMALL_ROWS] + [(HALF, r, c) for r, c in HALF_ROWS]
 IDS = [f"h{dims.hidden}-r{rows}-c{chain}" for dims, rows, chain in CASES]
+# The one-GPU stage tests leave out the row counts whose tiles and swiglu
+# placement (8 tasks a row from CTA 128: within the grid up to 16 rows, a
+# wrap at 32, two rounds at 64) a kept count already takes: Small's 32
+# rows, the half width's 8 and 16.
+STAGE_CASES = [
+    case
+    for case in CASES
+    if (case[0], case[1]) not in ((SMALL, 32), (HALF, 8), (HALF, 16))
+]
+STAGE_IDS = [f"h{dims.hidden}-r{rows}-c{chain}" for dims, rows, chain in STAGE_CASES]
 RANK = 1
 
 
@@ -133,9 +147,6 @@ def _experts_kernel(scratch, step, up, down, PLAN: gl.constexpr, RANK: gl.conste
         )
 
 
-_E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
-
-
 def _bank(local, n, k, g):
     """A random NVFP4 bank of ``local`` experts ``[n, k]`` on the GPU and a
     function giving one expert's BF16 values."""
@@ -145,13 +156,9 @@ def _bank(local, n, k, g):
     )
     wa = (torch.rand(local, generator=g) + 0.5).cuda()
     wd = torch.tensor([2.0], device="cuda")
-    table = _E2M1.cuda()
 
     def values(e):
-        c = codes[e].int()
-        v = torch.stack([table[c & 15], table[c >> 4]], -1).view(n, k)
-        s = scales[e].float().repeat_interleave(16, dim=1)
-        return (v * s).bfloat16().float()
+        return dequantize_nvfp4_blocks(codes[e], scales[e]).bfloat16().float()
 
     return (codes, scales, wa, wd), values
 
@@ -225,6 +232,7 @@ def _regular_expert_mm(local, x, xa, bank, ids, per_token):
         num_warps=4,
         num_stages=2,
         enable_fp_fusion=False,
+        **GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
     )
     return y.float().cpu()
 
@@ -262,6 +270,12 @@ def _regular_swiglu(dims, gate_up, weights, ids):
 
 
 def _swiglu(gu, gamma):
+    """Inkling's capped SwiGLU of interleaved FP32 ``gu``, times ``gamma``,
+    rounded to BF16."""
+    # Keep the strided views: on CPU, ATen's sigmoid takes a scalar loop for
+    # them, whose FP32 results the kernels match bit for bit. A contiguous
+    # copy (as torch_situ_and_mul's [gate | up] input) takes the SIMD loop,
+    # which differs by an ulp in about 3% of values and flips BF16 roundings.
     g, u = gu[0::2], gu[1::2]
     sg = torch.sigmoid(g)
     return (
@@ -271,7 +285,7 @@ def _swiglu(gu, gamma):
     )
 
 
-@pytest.mark.parametrize("dims,rows,chain", CASES, ids=IDS)
+@pytest.mark.parametrize("dims,rows,chain", STAGE_CASES, ids=STAGE_IDS)
 def test_expert_stages_match_tokenspeed_routes(dims, rows, chain):
     g = torch.Generator().manual_seed(rows)
     plan = ip.local_layer_plan(dims, rows, chain, "nvfp4", False, False).only(
@@ -287,7 +301,7 @@ def test_expert_stages_match_tokenspeed_routes(dims, rows, chain):
     ids = _route_ids(dims, RANK, rows, g)
     weights = torch.rand(rows, 8, generator=g) + 0.2
     x = torch.randn(rows, H, generator=g)
-    xq, xa = _nvfp4_reference(x)
+    xq, xa = fake_quantize_block_scaled_nvfp4(x)
     for r in range(rows):
         route = torch.cat([ids[r], weights[r].view(torch.int32)])
         fill(scratch, plan, "route", route.cuda(), tag, row=r)
@@ -346,24 +360,29 @@ def test_expert_stages_match_tokenspeed_routes(dims, rows, chain):
     assert torch.equal(got_hq, regular_hq[local].view(torch.int16))
     got_ha = ha_routes[local].view(torch.int32)
     assert torch.equal(got_ha, regular_ha[local].view(torch.int32))
+    # Every route has the regular GEMMs' bits; the GEMMs' torch math (an
+    # expert's dequantized weights a route) is checked on the first and last
+    # rows' routes, which cover the shared and the varying experts.
+    math_rows = (0, rows - 1)
     for r in range(rows):
         for k in range(8):
             e = int(ids[r, k]) - base
             if not 0 <= e < LOCAL:
                 continue
-            w13 = up_values(e).cpu()
-            want_gu = (xq[r].double() @ w13.double().T).float()
-            want_gu = (
-                (want_gu * ((xa[r] * up_wa[e]) * (1 / (1536.0 * up_wd[0]))))
-                .bfloat16()
-                .float()
-            )
             gate_up = _route_pairs(scratch, plan, "gate_up", r, k, INTER, tag)
-            torch.testing.assert_close(gate_up, want_gu, rtol=2**-7, atol=1e-5)
+            if r in math_rows:
+                w13 = up_values(e).cpu()
+                want_gu = (xq[r].double() @ w13.double().T).float()
+                want_gu = (
+                    (want_gu * ((xa[r] * up_wa[e]) * (1 / (1536.0 * up_wd[0]))))
+                    .bfloat16()
+                    .float()
+                )
+                torch.testing.assert_close(gate_up, want_gu, rtol=2**-7, atol=1e-5)
             assert torch.equal(gate_up, regular_up[r * 8 + k]), (r, k)
             # From the kernel's gate_up on: h, its quantization and w2.
             h = _swiglu(gate_up, weights[r, k])
-            hq, ha = _nvfp4_reference(h.view(1, -1))
+            hq, ha = fake_quantize_block_scaled_nvfp4(h.view(1, -1))
             got_hq = words(scratch, plan, "hq", 8 * INTER // 2, row=r).view(
                 torch.bfloat16
             )
@@ -375,15 +394,16 @@ def test_expert_stages_match_tokenspeed_routes(dims, rows, chain):
             got_ha = (scratch[at : at + 1] & 0xFFFFFFFF).to(torch.int32)
             got_ha = got_ha.view(torch.float32).cpu()[0]
             torch.testing.assert_close(got_ha, ha[0], rtol=2**-7, atol=0)
-            w2 = down_values(e).cpu()
-            want = (got_hq.double() @ w2.double().T).float()
-            want = (
-                (want * ((got_ha * down_wa[e]) * (1 / (1536.0 * down_wd[0]))))
-                .bfloat16()
-                .float()
-            )
             got = _route_pairs(scratch, plan, "ex2", r, k, H // 2, tag)
-            torch.testing.assert_close(got, want, rtol=2**-7, atol=1e-5)
+            if r in math_rows:
+                w2 = down_values(e).cpu()
+                want = (got_hq.double() @ w2.double().T).float()
+                want = (
+                    (want * ((got_ha * down_wa[e]) * (1 / (1536.0 * down_wd[0]))))
+                    .bfloat16()
+                    .float()
+                )
+                torch.testing.assert_close(got, want, rtol=2**-7, atol=1e-5)
             assert torch.equal(got, regular_down[r * 8 + k]), (r, k)
 
 
@@ -407,7 +427,7 @@ def _swiglu_kernel(scratch, step, PLAN: gl.constexpr, RANK: gl.constexpr):
         )
 
 
-@pytest.mark.parametrize("dims,rows,chain", CASES, ids=IDS)
+@pytest.mark.parametrize("dims,rows,chain", STAGE_CASES, ids=STAGE_IDS)
 def test_swiglu_equals_regular_swiglu(dims, rows, chain):
     """``swiglu`` on gate / up values of a trained layer's range (both caps'
     polynomial and exponential tanh branches, saturated sigmoids, zeros of
@@ -461,7 +481,7 @@ def test_swiglu_equals_regular_swiglu(dims, rows, chain):
             assert torch.equal(got_ha, want_ha[route : route + 1].view(torch.int32))
             # And the torch reference of the math.
             h = _swiglu(gate_up[route].float(), weights[r, k])
-            hq, ha = _nvfp4_reference(h.view(1, -1))
+            hq, ha = fake_quantize_block_scaled_nvfp4(h.view(1, -1))
             close = (got_hq[k].view(torch.bfloat16).float() == hq[0]).float().mean()
             assert close > 0.995, f"row {r} route {k}: {close:.4f} of hq agree"
             torch.testing.assert_close(want_ha[route], ha[0], rtol=2**-7, atol=0)

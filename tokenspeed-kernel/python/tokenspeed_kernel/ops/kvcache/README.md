@@ -45,6 +45,12 @@ outputs below `2**-126` can differ. The AMD per-layer chain normalizes with the
 Triton RMSNorm, whose reduction order differs, so the fused write there matches
 it to rounding only.
 
+## MLA latent writes
+
+`set_mla_kv_buffer_triton` picks its launch shape, and so its kernel, from
+the row count. A prefill writes as many rows as it commits, so under kernel
+warmup (`warm_variants`) one write compiles every shape.
+
 ## Range clearing
 
 `kvcache.zero_byte_ranges` dispatches by physical placement. Device allocations
@@ -67,41 +73,74 @@ metadata pointer in a graph. Model forward graph replay is unchanged.
 The private `_cute_dsl` Python package ships in both wheels and source archives.
 NVIDIA tests check the GPU vendor before importing CuTe; ROCm also exposes
 `torch.cuda`, so GPU availability alone does not identify this backend.
-It accepts physical history IDs (positive int32; zero/negative are invalid),
+It accepts physical history IDs (positive int64; zero/negative are invalid),
 request IDs (int32 or scheduler int64), persistent hot tags/LRU, and preallocated
 scratch. An invocation resolves the whole request's Q×K selection union.
 Original order, duplicate references, and invalid masks survive in the output.
 
-One CTA per request constructs an open-addressed selection hash. Atomic minimum
-of original indices makes duplicate ownership deterministic. After a CTA barrier,
-resident scanning selects the minimum physical slot for duplicate tags, protects
-selected/current ordinary rows, and stably partitions the old LRU. Unique misses
-use first-occurrence order and the oldest unprotected slots. Before publishing
-tags, an unconditional device trap rejects capacity overflow; probes are bounded.
+One 1024-thread CTA per request constructs an open-addressed selection hash.
+Atomic minimum of original indices makes duplicate ownership deterministic.
+After a CTA barrier, resident scanning selects the minimum physical slot for
+duplicate tags, protects selected/current ordinary rows, and stably partitions
+the old LRU. Unique misses use first-occurrence order and the oldest unprotected
+slots. Before publishing tags, an unconditional device trap rejects capacity
+overflow; probes are bounded.
 The new LRU is remaining old slots, installed misses, then protected old slots.
 Reserved/ring rows participate in lookup but cannot be victims.
 
-The hash uses two int32 arrays at a load factor ≤0.5. `hash_geometry` selects
-shared tables up to 128 KiB, and budgeted global tables above that threshold.
-Global `entry_dest` separates canonical destinations from the final output.
-Miss pairs occupy their canonical input positions, with other entries masked;
-the static copy grid therefore requires no CPU read of the miss count.
+History tags, hash keys, miss/writeback history IDs, and complete hot row
+addresses use int64 throughout lookup, seeding and accepted-prefix writeback.
+The final Top-K read mapping remains int32 for attention's read ABI, so the
+bound configuration rejects hot partitions whose row addresses exceed int32.
+This does not limit authoritative Host history addresses. Page IDs, logical
+positions, request IDs, counts, and per-request LRU slot indices retain their
+types. Runtime-scaled address products widen before multiplication.
+The allocator and budget planner share per-entry widths, including int64
+`entry_dest` scratch and int32 final read mappings.
 
-A separate row-parallel CuTe kernel copies mapped pinned host bytes. Integer
-32-bit transfers are used for aligned rows, with a byte path for arbitrary tails.
-Current/seed/accepted/reset helpers also use CuTe. The caller records ready only
-after both resolver and payload copy, and joins write-through before reusing
-current slots. Shared tables are rebuilt on every replay; padding rows never
-write persistent tags or LRU.
+Shared tables pack a positive 47-bit history ID and a 16-bit owner into a
+64-bit slot. A per-selection cache records the hash slot for miss detection and
+output mapping. `hash_geometry` prefers a single power-of-two or 1.5x table
+(capped at 24,576 slots) when the full CTA scratch fits the device's opt-in
+SMEM limit (229,568 bytes for W8 with Top-K 2048). When a single table would
+overflow SMEM (for example W16 on SM90 or smaller-SMEM GPUs) and a bounded
+reserved/ring region is present, `HashResolve` switches to a two-tier SMEM plan
+that first indexes reserved/ring tags in a small power-of-two SMEM table so
+ring hits short-circuit before main-table insertion and the main table only
+needs to size for `hot` ordinary keys. If neither SMEM plan fits, the storage
+planner budgets a global table with int64 keys and int32 owners.
+Global `entry_dest` separates canonical destinations from the final output.
+Each request's first `miss_counts` pairs hold the compact miss list in
+first-occurrence order. A persistent copy grid reads those counts on the GPU
+and exits early for requests with no misses.
+
+CuTe row copies and seeding use 16-byte L1-bypassing PTX transfers
+(`ld.global.cv.v2.b64` + `st.global.cg.v2.b64` for Host-to-device and
+`ld.global.cg.v2.b64` + `st.global.wt.v2.b64` for writeback) when both base
+addresses and row sizes are 16-byte aligned, falling back to 4-byte and byte
+transfers for smaller alignments. Current/seed/accepted/reset helpers also use CuTe. With prefetch enabled, the
+prefetch stream seeds the consumer, prepares its current-token write slots, and
+resolves and copies misses before recording readiness. The execution stream
+can run the intervening projections before joining that event. The caller joins
+write-through before reusing current slots. Shared tables are rebuilt on every
+replay; padding rows never write persistent tags or LRU.
 
 Compiled executors are cached by device, static geometry, and pointer element
 types. Batch size, pointers, table width/stride, and sequence/accept counts remain
 runtime values. Warmup precedes graph capture; an unwarmed capture fails explicitly.
 The runtime also warms admission's int64 request reset before serving.
-The residency path uses only CuTe DSL. The former resident/selection sorting,
-binary-search lookup, and adjacent-entry miss deduplication have been removed.
-Hash ownership merges duplicate loads while preserving all attention references;
-upstream top-k ordering remains part of the attention numerical contract.
+The residency path uses only CuTe DSL. Hash ownership merges duplicate loads
+while preserving all attention references; upstream top-k ordering remains part
+of the attention numerical contract.
+
+## KVP page tables
+
+Under KV parallelism (KVP), `virtual_pages_to_local_table` translates a
+virtual page table to one rank's local pages in one launch. A page lies in
+virtual block `page // pages_per_block`, which the cyclic block rule of
+`virtual_slots_to_local` places with the page's offset kept; pages the rank
+does not hold become -1 rather than a safe 0, so the table needs no owner
+mask.
 
 ## Ascend KVP page compaction
 
@@ -135,17 +174,21 @@ stride and payload-tile stride, including partial tiles and unselected pages.
 split along logical rows while retaining global layer indices and physical row
 strides. CUDA keeps one launch. The start row is a runtime argument.
 
-### Ascend recurrent Prefill state
+### Ascend recurrent prefill state
 
 The common `prepare_prefill_state_inputs` and `store_state_rows` entry points
 use Triton on Ascend as well as CUDA. They honor strided convolution and
 recurrent arena views, preserve shared input snapshots, and mask fresh
-recurrent rows to zero without reading the null page. Stores accept padded
-negative destinations and require contiguous integer destination indices.
+recurrent rows to zero without reading the null page. Stores require
+contiguous integer destination indices and write only destinations in
+`(0, num_blocks)`, where `num_blocks` is the slab's block count: the null
+page `0`, negative padding such as `-1`, and ids at or past `num_blocks` skip
+the row without touching any slab memory.
 Model plugins use these common operations through the state backend.
 
 State scatter tiles each request independently and specializes the fixed state
-shape and inner strides; changing the request count does not recompile it.
+shape and inner strides; changing the request count or the slab's block count
+does not recompile it.
 
 Prefill source/destination index slices are runtime metadata. Both gather and
 scatter kernels ignore their pointer alignment when choosing a specialization,
@@ -158,3 +201,105 @@ so moving a slice within a request-index buffer does not compile another kernel.
 a slot resolves to its page at the field's page stride, then its row at the
 row stride. K and V keep separate pointers and strides so sibling fields
 and padding remain untouched.
+
+## Ascend NPU host cache transfers
+
+`host_transfer.transfer_cache_blocks` supports compact Host L2 and retraction
+snapshot transfers on Ascend NPU without mapped-Host zero-copy kernels:
+
+* Under `backend="auto"` (`--kvstore-io-backend kernel`, the default), NPU
+  selects `HostTransferMode("staged_dma", layer_ready=False)`. For each active
+  cache group in `(geometry_offset, num_geometry_rows)`, `HostTransferGeometry`
+  merges contiguous Host field intervals into minimal disjoint spans once per
+  slice. On D2H, `stage_cache_blocks` gathers a chunk of scattered Device
+  fields into a bounded HBM `StagingBuffer` (default 32 MiB per stream via
+  `TOKENSPEED_NPU_HOST_STAGING_BYTES`, grown only if a single block exceeds
+  that floor) in the exact compact Host block layout, then submits one batched
+  SDMA copy (`aclrtMemcpyBatchAsync` via `libascendcl.so`, chunked to 4096
+  entries with `aclrtMemcpyAsync` fallback when the batch symbol is absent).
+  H2D reverses the order per chunk.
+* Under `backend="dma"` (`--kvstore-io-backend direct`), NPU submits expanded
+  ranges directly through `ascend_memcpy_batch_async` instead of per-range
+  PyTorch tensor slicing, using zero AI Cores.
+* `stage_cache_blocks` keeps slice bounds, group ids, chunk offsets, block
+  counts, and block strides as runtime `do_not_specialize` arguments with
+  64-bit scalar base offsets plus 32-bit in-tile lanes and a bounded program
+  grid (`TOKENSPEED_NPU_HOST_CACHE_GRID_CAP`, default 32). Only `DIRECTION`,
+  `USE_WORDS`, and `BLOCK_SIZE` (16 KiB for 4-byte aligned word copies, 4 KiB
+  for the unaligned byte fallback) are compile-time constants; alignment is
+  resolved on the host per geometry slice so the hot path has no inner-loop
+  alignment branch and varying batch sizes, layer slices, or cache recipes do
+  not trigger recompilation after startup warmup.
+* In `HostCacheExecutor`, one `StagingBuffer` is shared per transfer stream
+  (`write_stream` and `load_stream`) and allocated inside
+  `memory_saver_adapter.region(tag="kv_cache", enable_cpu_backup=False)` so
+  colocated RL `pause("kv_cache")` releases staging HBM without CPU backup,
+  while static geometry and block-ID metadata remain in
+  `named_region("cache_transfer")`.
+
+
+On Ascend 950, monolithic arena clears across groups share one launch.
+A step uploads validated page IDs and per-group field-table addresses, then
+tiles over just those pages on the clearing stream. All offsets are in bytes.
+The arena owns the field tables for the lifetime of its backing allocation.
+
+## Huffman coding for byte pages
+
+`kvcache.huffman` provides three registered operations for packed KV batches.
+The caller owns all device buffers, including table storage. Each operation
+uses the current stream. Complete a write before publishing its slot and
+retain the writer's table and any raw tail until the last reader finishes.
+
+* `kv_byte_histogram` **adds** one count per byte to an `int64` tensor shaped
+  `[2, layers, channels, 256]`. Zero the counts before the first batch.
+* `huffman_lookups` builds CPU `int32` tables from right-aligned `uint16` codes and
+  `uint8` widths, with one complete prefix code per group. Each encoding entry
+  stores the length above bit 15 and the code below it. Each 11-bit lookup
+  yields the length above bit 7 and the symbol below it.
+* `huffman_encode` writes a slot and, on overflow, a raw tail.
+  `huffman_decode` restores both keys and values in the requested layer range.
+  It leaves the other layers untouched.
+
+A `uint8` page has shape `[2, layers, tokens, channels]` in contiguous K then V
+order. The leading batch dimension may have a larger stride. Channel groups
+have shape `[2, layers, channels]`. The group IDs, tables and stored pages are
+trusted inputs and must belong to the same pool. All buffers are disjoint.
+Pages and slots use 64-bit base offsets. The kernels allocate no GPU tensors.
+
+Each layer of keys or values forms an independent field. A field of B bytes
+uses W = ceil(B / 512) streams. Stream j codes positions j, j + W, ... in
+most-significant-bit order with zero padding to a 32-bit word. The encoder
+appends up to two symbols per stream at a time. An unpaired final symbol
+contributes only its own bits. The decoder checks for a refill once per pair,
+then advances by the actual code length after each lookup. The first
+`int32` in a slot is the total number of used words, followed by the start
+word of each stream relative to the slot base. The directory doubles as
+temporary space for the length scan. The slot must hold the directory, and
+one page must fit a single scan with at most 65,535 streams.
+
+A zero first word marks raw storage. All bytes after that word hold the
+beginning of the page, up to the page size. For slots shaped `[pages, words]`,
+reserve contiguous `uint8` tails of shape
+`[pages, max(0, page_bytes - 4 * (words - 1))]`. Only raw pages use them.
+This representation has no embedded pointers or device-specific addresses.
+
+### Moving Huffman pages
+
+`huffman_fields` gathers one cache group's byte fields by Device block ID.
+Its input descriptor lists each field's block-zero offset and stride in bytes
+in K then V order. The inverse operation scatters only the requested layers.
+A Device block holds the same number of codec pages as a Host block.
+Wide fields use larger tiles to share each field address lookup across
+more bytes. The tile size depends only on the field layout.
+
+`huffman_host` copies the used words of each slot and accesses a separate
+tail only for a raw page. A write program copies the same tile index in
+the slot and, for a raw page, the tail. The larger region determines the
+number of tiles per page. Reads use the stream directory to fetch just
+the selected layers. Keep slot-relative offsets intact through decoding.
+Parent rows and tails can have trailing padding. The tail ID slice can start
+at any block boundary without specializing on its pointer alignment.
+The Host block ID is one-based and the tail index is zero-based. The pool
+owner validates and pins the mappings for the lifetime of the transfer.
+Do not read the marker as a completion flag. Wait for stream completion
+before consuming a slot or recycling its tail.

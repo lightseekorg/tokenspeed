@@ -32,11 +32,14 @@ from collections.abc import Iterable
 
 import torch
 from tokenspeed_kernel.ops.activation import relu2
-from tokenspeed_kernel.ops.gemm.cute_dsl import (
+from tokenspeed_kernel.ops.gemm import (
     cute_dsl_ll_bf16_router,
     ll_bf16_router_supported,
+    warm_ll_bf16_splitk,
 )
 from tokenspeed_kernel.ops.layernorm import add_rmsnorm
+from tokenspeed_kernel.ops.tuning import is_warming_up
+from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
 
 from tokenspeed.runtime.configs.nemotron_h_config import NemotronHConfig
@@ -79,6 +82,7 @@ from tokenspeed.runtime.model_loader.weight_utils import (
 )
 from tokenspeed.runtime.models.base import BaseCausalLM
 from tokenspeed.runtime.models.base.decoder_layer import capture_layer_input
+from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.utils import validate_attention_partition
 from tokenspeed.runtime.utils import set_weight_attrs
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
@@ -508,6 +512,17 @@ class NemotronHRouter(nn.Module):
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # NemotronHRouter invokes cute_dsl_ll_bf16_router directly for its
+        # BF16-in/FP32-out path instead of select_kernel, so pair the split-K
+        # warmup here.
+        if is_warming_up():
+            warm_ll_bf16_splitk(
+                hidden_states,
+                self.weight,
+                out_dtype=torch.float32,
+                has_bias=False,
+                enable_pdl=pdl_enabled(),
+            )
         if ll_bf16_router_supported(hidden_states, self.weight, hidden_states.shape[0]):
             return cute_dsl_ll_bf16_router(hidden_states, self.weight)
         return torch.mm(hidden_states, self.weight.t(), out_dtype=torch.float32)
@@ -634,6 +649,7 @@ class NemotronHMoE(nn.Module):
             correction_bias=self.gate.e_score_correction_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=self.experts.topk_output_format,
+            router_bias_space="score",
         )
         self.shared_experts = NemotronHSharedExpert(
             config, mapping, quant_config, f"{prefix}.shared_experts"
@@ -705,6 +721,7 @@ class NemotronHMoE(nn.Module):
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            routing_staged=False,
         )
         return (
             routed if self.fc2_latent_proj is None else self._latent_to_hidden(routed)
@@ -811,8 +828,10 @@ class NemotronHModel(nn.Module):
             mapping,
             config.num_hidden_layers,
         )
-        # Ascending blocks whose input a draft reads; num_hidden_layers means the final norm's.
+        # Ascending blocks whose input a draft reads; num_hidden_layers + 1 means the final norm's.
         self.layers_to_capture: list[int] = []
+        # DFLASH: each capture's positional tap index; set_dflash_layers_to_capture().
+        self._dflash_capture_idx_map: dict[int, int] = {}
 
     def forward(
         self,
@@ -831,20 +850,39 @@ class NemotronHModel(nn.Module):
         for index, layer in enumerate(self.layers):
             previous, residual = layer(previous, residual, ctx)
             # After the norm's TP all-reduce and add, residual is this block's full input.
-            capture_layer_input(
-                layer.norm.comm_manager,
-                residual,
-                ctx,
-                aux_hidden_states if index in self.layers_to_capture else None,
+            self._capture(
+                layer.norm.comm_manager, residual, ctx, index, aux_hidden_states
             )
         hidden_states, _, residual = self.norm.add_norm(previous, residual, None, ctx)
-        capture_layer_input(
+        self._capture(
             self.norm.comm_manager,
             residual,
             ctx,
-            aux_hidden_states if len(self.layers) in self.layers_to_capture else None,
+            len(self.layers) + 1,
+            aux_hidden_states,
         )
         return hidden_states, aux_hidden_states
+
+    def _capture(
+        self,
+        comm_manager: CommManager,
+        residual: torch.Tensor,
+        ctx: ForwardContext,
+        capture_index: int,
+        aux_hidden_states: list[torch.Tensor] | None,
+    ) -> None:
+        """Tap the stream at ``capture_index`` if a draft reads it, and hand
+        the tap to the forward's capture sink."""
+        if capture_index not in self.layers_to_capture:
+            return
+        capture_layer_input(comm_manager, residual, ctx, aux_hidden_states)
+        if ctx.target_capture_sink is not None:
+            notify_target_capture(
+                ctx.target_capture_sink,
+                self._dflash_capture_idx_map,
+                capture_index,
+                aux_hidden_states,
+            )
 
 
 class NemotronHForCausalLM(BaseCausalLM):

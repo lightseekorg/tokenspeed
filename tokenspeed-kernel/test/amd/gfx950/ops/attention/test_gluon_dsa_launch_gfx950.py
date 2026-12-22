@@ -36,21 +36,48 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
     launch_gluon_dsa_prefill_gfx950,
 )
 
+_LAUNCHES = {
+    "decode": (launch_gluon_dsa_decode_gfx950, 8),
+    # From 32 rows a native-FP8 decode with RoPE takes the decode core.
+    "decode32": (launch_gluon_dsa_decode_gfx950, 32),
+    "prefill": (launch_gluon_dsa_prefill_gfx950, 16),
+}
+_DTYPE_IDS = {
+    torch.bfloat16: "bf16",
+    torch.float8_e4m3fn: "e4m3",
+    torch.float8_e5m2: "e5m2",
+}
 
+
+# Matching FP8 inputs run every launch and rope width (with rope, prefill takes
+# the FP8 prefill kernel and a decode of 32 rows the decode core). BF16, mixed
+# and mismatched FP8 inputs take the dense kernel and run one launch and rope
+# width each.
 @pytest.mark.parametrize(
-    ("launch", "tokens"),
-    (
-        pytest.param(launch_gluon_dsa_decode_gfx950, 8, id="decode"),
-        pytest.param(launch_gluon_dsa_prefill_gfx950, 16, id="prefill"),
-    ),
+    ("launch", "tokens", "q_dtype", "kv_dtype", "rope_dim"),
+    [
+        pytest.param(
+            *_LAUNCHES[name],
+            q_dtype,
+            kv_dtype,
+            rope_dim,
+            id=f"{name}-{_DTYPE_IDS[q_dtype]}x{_DTYPE_IDS[kv_dtype]}-rope{rope_dim}",
+        )
+        for name, q_dtype, kv_dtype, rope_dim in [
+            *(
+                (name, dtype, dtype, rope_dim)
+                for dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                for name in _LAUNCHES
+                for rope_dim in (0, 64)
+            ),
+            ("decode", torch.bfloat16, torch.bfloat16, 64),
+            ("prefill", torch.bfloat16, torch.bfloat16, 0),
+            ("prefill", torch.bfloat16, torch.float8_e4m3fn, 64),
+            ("decode", torch.float8_e5m2, torch.bfloat16, 0),
+            ("prefill", torch.float8_e4m3fn, torch.float8_e5m2, 64),
+        ]
+    ],
 )
-@pytest.mark.parametrize(
-    "q_dtype", (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2)
-)
-@pytest.mark.parametrize(
-    "kv_dtype", (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2)
-)
-@pytest.mark.parametrize("rope_dim", (0, 64))
 def test_dense_launch_parameters_ignore_live_length(
     monkeypatch: pytest.MonkeyPatch,
     launch: Callable[..., torch.Tensor],
@@ -88,6 +115,9 @@ def test_dense_launch_parameters_ignore_live_length(
     )
     monkeypatch.setattr(
         attention, "_dsa_sparse_prefill_fp8_kernel", CaptureKernel("prefill_fp8")
+    )
+    monkeypatch.setattr(
+        attention, "_dsa_sparse_decode_fp8_kernel", CaptureKernel("decode_fp8")
     )
     monkeypatch.setattr(attention, "_dsa_dense_mfma_reduce_kernel", IgnoreReduce())
 
@@ -128,6 +158,13 @@ def test_dense_launch_parameters_ignore_live_length(
     assert constants["SPLIT_KV"] == (grid[2] > 1)
     native_fp8 = q_dtype == kv_dtype and q_dtype in attention._FP8_DTYPES
     is_prefill = launch is launch_gluon_dsa_prefill_gfx950
+    if not is_prefill and tokens >= 32 and native_fp8 and rope_dim == 64:
+        assert kernel == "decode_fp8"
+        assert constants["NATIVE_E5M2"] == (q_dtype == torch.float8_e5m2)
+        # One program a CU with two KV stages over 32-head blocks.
+        assert grid == (tokens, 1, 8)
+        assert constants["KV_STAGES"] == 2 and constants["waves_per_eu"] == 1
+        return
     if is_prefill and native_fp8 and rope_dim == 64:
         assert kernel == "prefill_fp8"
         assert constants["NATIVE_E5M2"] == (q_dtype == torch.float8_e5m2)

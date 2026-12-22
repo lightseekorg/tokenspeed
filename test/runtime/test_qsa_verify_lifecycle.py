@@ -30,6 +30,7 @@ the counts only for layouts where every rank stages its whole batch.
 import os
 import sys
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -42,12 +43,16 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution import forward_step
 from tokenspeed.runtime.execution.drafter.dummy import DummyDrafter
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import (
+    CapturedDecodeGraph,
     ForwardStepRunner,
     mega_moe_stages_whole_batches,
 )
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
@@ -57,6 +62,7 @@ from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
 )
 from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
 from tokenspeed.runtime.sampling.backends.base import CUDA_GRAPH_VARIANT_DEFAULT
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
 def _runner(
@@ -65,7 +71,7 @@ def _runner(
     has_drafter: bool,
     consumers: tuple[str, ...],
     fail_forward: bool,
-    packed_query_tokens: int | None = None,
+    packed_query_indptr: tuple[int, ...] | None = None,
 ):
     events = []
     commits = {"recurrent": [], "ple": [], "qsa": []}
@@ -74,7 +80,7 @@ def _runner(
     wrapper.dp_local_graph = False
     wrapper.runtime_states = None
     wrapper.config = SimpleNamespace(
-        spec_algo="MTP", max_req_pool_size=8, spec_draft_tree=False
+        spec_algo="MTP", max_req_pool_size=8, spec_draft_tree=False, spec_num_tokens=4
     )
     wrapper.device = "cpu"
     full_backend = object.__new__(AttentionBackend)
@@ -141,9 +147,14 @@ def _runner(
         drafter.spec_num_tokens = 4
         drafter.decode_overlap = None
         drafter.attn_backend = draft_backend
-        if packed_query_tokens is not None:
+        if packed_query_indptr is not None:
             drafter.prepare_decode_graph_token_layout = lambda ctx, **kwargs: (
-                packed_query_tokens
+                packed_query_indptr[-1]
+            )
+            drafter.mark_packed_verify_rows = lambda mask, *, bs: torch.lt(
+                torch.arange(mask.numel(), device=mask.device),
+                packed_query_indptr[bs],
+                out=mask,
             )
         wrapper.drafter = drafter
     wrapper.max_tokens_per_req = 4
@@ -182,27 +193,34 @@ def _runner(
 
     wrapper._forward_func = lambda **kwargs: execute()
     graph_key = (CUDA_GRAPH_VARIANT_DEFAULT, 4)
-    wrapper.graphs = {graph_key: SimpleNamespace(replay=execute)}
-    wrapper.output_buffers = {graph_key: result}
+    wrapper.graphs = {
+        graph_key: CapturedDecodeGraph(
+            SimpleNamespace(replay=execute), result, state_commit=None
+        )
+    }
     return wrapper, events, commits
 
 
-def _run(wrapper, mode):
+def _run(wrapper, mode, *, bs=2):
     ctx = SimpleNamespace(
         attn_backend=wrapper.attn_backend,
-        bs=2,
-        num_extends=1 if mode.is_mixed() else (2 if mode.is_extend() else 0),
+        bs=bs,
+        num_extends=1 if mode.is_mixed() else (bs if mode.is_extend() else 0),
         forward_mode=mode,
         global_num_tokens=None,
         all_decode_or_idle=mode.is_decode(),
         capture_hidden_mode=None,
-        input_num_tokens=8,
-        output_layout=None,
+        input_num_tokens=bs * wrapper.max_tokens_per_req,
+        output_layout=(
+            ForwardOutputLayout(0, 0, bs, wrapper.max_tokens_per_req)
+            if mode.is_decode()
+            else None
+        ),
         query_shard=None,
     )
     empty = torch.empty(0, dtype=torch.int32)
     result = wrapper(
-        2,
+        bs,
         ctx,
         None,
         extend_with_prefix=False,
@@ -217,8 +235,46 @@ def _run(wrapper, mode):
         block_tables_cpu={},
         settle=lambda: None,
     )
-    assert ctx.bs == 2
+    assert ctx.bs == bs
     return result
+
+
+def test_npu_host_length_updates_follow_the_captured_bucket():
+    class Graph:
+        auto_dispatch_capture = True
+
+        def __init__(self, callbacks):
+            self.graph_dispatch_mode = SimpleNamespace(graph_dispatch_records=callbacks)
+            self.lengths = []
+            self.replays = 0
+
+        def update(self, cpu_update_input):
+            self.lengths.append(cpu_update_input[0]["actual_seq_lengths_kv"])
+
+        def replay(self):
+            self.replays += 1
+
+    runner, _, _ = _runner(
+        use_graph=True, has_drafter=False, consumers=(), fail_forward=False
+    )
+    runner._padded_bs = lambda bs, ctx: bs
+    runner.device = "npu"
+    captures = {1: Graph([]), 2: Graph([object()]), 3: Graph(None), 4: Graph([])}
+    captures[4].auto_dispatch_capture = False
+    outputs = runner.graphs[(CUDA_GRAPH_VARIANT_DEFAULT, 4)].outputs
+    for bs, graph in captures.items():
+        key = (CUDA_GRAPH_VARIANT_DEFAULT, bs)
+        runner.graphs[key] = CapturedDecodeGraph(graph, outputs, state_commit=None)
+        for offset in (10, 20):
+            lengths = torch.arange(bs) + offset
+            if bs == 1:
+                # A meta tensor fails if replay tries to materialize CPU lengths.
+                lengths = lengths.to("meta")
+            runner.input_buffers.seq_lens_buf = lengths
+            _run(runner, ForwardMode.DECODE, bs=bs)
+        expected = [] if bs == 1 else [list(range(n, n + bs)) for n in (10, 20)]
+        assert graph.lengths == expected
+        assert graph.replays == 2
 
 
 @pytest.mark.parametrize(
@@ -299,19 +355,21 @@ def test_padded_replay_marks_filler_rows_then_restores(fail_forward, has_drafter
     live_requests = torch.ones(2, dtype=torch.int32)
     wrapper._mega_moe_live_requests = live_requests
     # One rank's expert load row mask: 4 padded requests of 4 rows each.
-    load_rows = ExpertLoadRowMask(Mapping(rank=0, world_size=1))
+    load_rows = ExpertLoadRowMask(Mapping(rank=0, world_size=1), local_rows=False)
     load_rows.reserve(16, "cpu")
     wrapper._expert_load_rows = load_rows
     wrapper.world_size = 1
     seen = []
     graph_key = (CUDA_GRAPH_VARIANT_DEFAULT, 4)
-    replay = wrapper.graphs[graph_key].replay
+    replay = wrapper.graphs[graph_key].graph.replay
 
     def recording_replay():
         seen.append((live_requests.tolist(), load_rows.rows(16).tolist()))
         return replay()
 
-    wrapper.graphs[graph_key] = SimpleNamespace(replay=recording_replay)
+    wrapper.graphs[graph_key] = replace(
+        wrapper.graphs[graph_key], graph=SimpleNamespace(replay=recording_replay)
+    )
     with (
         pytest.raises(RuntimeError, match="forward failed")
         if fail_forward
@@ -333,24 +391,26 @@ def test_packed_replay_does_not_apply_uniform_request_count_mask(fail_forward):
         has_drafter=True,
         consumers=(),
         fail_forward=fail_forward,
-        packed_query_tokens=6,
+        packed_query_indptr=(0, 4, 6),
     )
     live_requests = torch.ones(2, dtype=torch.int32)
     wrapper._mega_moe_live_requests = live_requests
-    load_rows = ExpertLoadRowMask(Mapping(rank=0, world_size=1))
+    load_rows = ExpertLoadRowMask(Mapping(rank=0, world_size=1), local_rows=False)
     load_rows.reserve(16, "cpu")
     load_rows.mask.zero_()
     wrapper._expert_load_rows = load_rows
     wrapper.world_size = 1
     seen = []
     graph_key = (CUDA_GRAPH_VARIANT_DEFAULT, 4)
-    replay = wrapper.graphs[graph_key].replay
+    replay = wrapper.graphs[graph_key].graph.replay
 
     def recording_replay():
         seen.append((live_requests.tolist(), load_rows.rows(16).tolist()))
         return replay()
 
-    wrapper.graphs[graph_key] = SimpleNamespace(replay=recording_replay)
+    wrapper.graphs[graph_key] = replace(
+        wrapper.graphs[graph_key], graph=SimpleNamespace(replay=recording_replay)
+    )
     with (
         pytest.raises(RuntimeError, match="forward failed")
         if fail_forward
@@ -444,10 +504,10 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         model_is_mrope=False,
         autotune_cache_key=None,
         prefill_only=False,
+        full_vocab_top_k=0,
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
-        enable_speculative_sampling=False,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,
@@ -456,6 +516,7 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         attention_tp_size=attn_tp_size,
         moe_tp_ep_size=moe_ep_size,
         world_size=world_size,
+        acl_graph_memory_policy="discard",
     )
     runner = ForwardStepRunner(
         forward_func=lambda *args, **kwargs: None,
@@ -470,6 +531,178 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
     # staging reads; otherwise it writes none and MegaMoE routes every row.
     expected = mega_moe_live_requests(config.device) if armed else None
     assert runner._mega_moe_live_requests is expected
+
+
+@pytest.mark.parametrize("mode", ["chain", "packed", "tree", "overlap", "dependent"])
+def test_only_the_recorded_independent_chain_owns_the_state_commit(monkeypatch, mode):
+    runner, _, _ = _runner(
+        use_graph=True, has_drafter=True, consumers=(), fail_forward=False
+    )
+    binding = object()
+    prepared = []
+    forwards = []
+
+    class RecordingBackend(AttentionBackend):
+        def __init__(self):
+            self._init_pool_binding()
+
+        def refresh_decode_metadata(self, *args, **kwargs):
+            pass
+
+        def prepare_graph_state_commit(self, bs):
+            prepared.append((bs, len(forwards)))
+            return binding
+
+    def forward(*, bs, ctx, sampling_info):
+        # The warmups and capture reuse the same context. Snapshot each value.
+        forwards.append((forward_step.get_is_capture_mode(), ctx.graph_state_commit))
+        return ()
+
+    # Run the real capture loop on CPU without device graphs or a process group.
+    class Graph:
+        def pool(self):
+            return None
+
+    monkeypatch.setattr(forward_step, "global_graph_memory_pool", None)
+    monkeypatch.setattr(torch.cpu, "CUDAGraph", Graph, raising=False)
+    monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
+    runner.device_module = torch.cpu
+    runner.stream = torch.cpu.Stream()
+    runner.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
+    runner._capture_barrier = lambda: None
+    runner.deepep_adapter = forward_step.DeepEPCudaGraphRunnerAdapter()
+    runner.dp_size = 1
+    runner.vocab_size = 32
+    runner.grammar_backend = "none"
+    runner.capturable_grammar = runner.eager_grammar_buffers = None
+    runner.draft_attn_backend = runner.sampling_backend = None
+    runner._placeholder_tables = {}
+    runner.attn_backend = RecordingBackend()
+    runner._forward_func = forward
+    runner.config.spec_draft_tree = mode == "tree"
+    runner.draft_overlap = (
+        SimpleNamespace(capture=nullcontext) if mode == "overlap" else None
+    )
+    runner.drafter.supports_concurrent_state_commit = mode != "dependent"
+    if mode == "packed":
+        runner.drafter.decode_graph_query_capacities = lambda bs: (bs * 3,)
+        runner.drafter.prepare_decode_graph_token_capture_layout = lambda **kw: None
+
+    (plan,) = runner._cuda_graph_capture_plans(bs=2)
+    recorded = runner._capture_one(plan, observer=nullcontext())
+
+    expected = binding if mode == "chain" else None
+    assert prepared == ([(plan.bs, 4)] if mode == "chain" else [])
+    assert forwards == [(False, None)] * 4 + [(True, expected)]
+    assert recorded.state_commit is expected
+
+
+def _runner_with_graph_commit():
+    runner, _, commits = _runner(
+        use_graph=True, has_drafter=True, consumers=("recurrent",), fail_forward=False
+    )
+    runner.attn_backend = runner.attn_backend.attention_backend
+    key = (CUDA_GRAPH_VARIANT_DEFAULT, 4)
+    serial = runner.graphs[key]
+    lengths = torch.tensor([0, 2, 99, 99], dtype=torch.int32)
+    writes = commits["recurrent"]
+
+    class Binding:
+        stale = False
+
+        def prepare_replay(self):
+            if self.stale:
+                raise RuntimeError("stale pages")
+
+    class Graph:
+        fail_after_write = False
+
+        def replay(self):
+            writes.append(lengths[:2].tolist())
+            if self.fail_after_write:
+                raise RuntimeError("failed after publication")
+
+    recorded = CapturedDecodeGraph(
+        Graph(),
+        (serial.outputs[0], lengths, *serial.outputs[2:]),
+        state_commit=Binding(),
+    )
+    runner.graphs[key] = recorded
+    runner.graphs[(f"{CUDA_GRAPH_VARIANT_DEFAULT}:query6", 4)] = serial
+    # Use the runner's own query layout selection for the two same-size graphs.
+    del runner._cuda_graph_key
+    runner.sampling_backend = None
+    return runner, recorded, writes
+
+
+def test_startup_profile_cannot_bypass_state_commit_preparation():
+    runner, _, writes = _runner_with_graph_commit()
+
+    def profile(query_tokens):
+        return runner.decode_graph_for_profile(
+            bs=4, query_tokens=query_tokens, variant=CUDA_GRAPH_VARIANT_DEFAULT
+        )
+
+    assert profile(16) is None
+    serial = profile(6)
+    assert serial is not None
+    serial.replay()
+    assert writes == []
+
+
+def test_state_commit_belongs_to_the_selected_graph():
+    runner, _, writes = _runner_with_graph_commit()
+    states = runner.runtime_states = RuntimeStates(8, 32, 32, 4, device="cpu")
+    slots = runner.input_buffers.req_pool_indices_buf[:2]
+
+    # Serial publication consumes the frontier prepared for this round.
+    # A graph-owned round must not leave a pending acceptance behind.
+    class SerialState:
+        def __init__(self):
+            self.pending = None
+            self.published = []
+
+        def prepare_recurrent_state_acceptance(self, stopped, frontier, *, allow_defer):
+            assert self.pending is None
+            self.pending = frontier[slots]
+
+        def commit_state_after_acceptance(
+            self, accepted, *, num_extends, accepted_path
+        ):
+            assert self.pending is not None
+            self.published.append((self.pending + accepted).tolist())
+            writes.append(accepted.tolist())
+            self.pending = None
+
+    serial = runner.attn_backend.linear_attn_backend = SerialState()
+    capacities = iter((16, 6, 16))
+    runner.drafter.prepare_decode_graph_token_layout = lambda *a, **kw: next(capacities)
+    expected = [[0, 2], [3, 1], [0, 2], [3, 1]]
+    for step, counts in enumerate(expected):
+        if step == len(expected) - 1:
+            runner._can_use_graph = lambda bs, ctx: False
+        accepted = _run(runner, ForwardMode.DECODE)[1]
+        assert accepted.tolist() == counts
+        assert serial.pending is None
+        states.valid_cache_lengths[slots] += accepted
+    assert writes == expected
+    assert serial.published == [[3, 3], [6, 6]]
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_graph_commit_failure_never_retries_or_suppresses_next_eager(stale):
+    runner, recorded, writes = _runner_with_graph_commit()
+    recorded.state_commit.stale = stale
+    recorded.graph.fail_after_write = True
+    message = "stale pages" if stale else "failed after publication"
+    with pytest.raises(RuntimeError, match=message):
+        _run(runner, ForwardMode.DECODE)
+    expected = [] if stale else [[0, 2]]
+    assert writes == expected
+
+    runner._can_use_graph = lambda bs, ctx: False
+    _run(runner, ForwardMode.DECODE)
+    assert writes == [*expected, [3, 1]]
 
 
 if __name__ == "__main__":

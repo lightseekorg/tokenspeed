@@ -267,6 +267,8 @@ class CacheGroupRouter(AttentionBackend):
     def validate_cache_pool(self, cache_pool: CachePool) -> None:
         super().validate_cache_pool(cache_pool)
         self._learn(cache_pool)
+        for gid, leaf in self.leaves.items():
+            leaf.validate_cache_group_read_range(cache_pool, gid)
 
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         """A first bind builds and binds the leaves; every bind drops the tables."""
@@ -275,13 +277,13 @@ class CacheGroupRouter(AttentionBackend):
             self._geometry = geometry
             self._forget_bound_pool_state()
         else:
-            self.bind(
-                geometry,
-                {
-                    gid: self._leaf_factory(gid, geometry.granularity_of(gid))
-                    for gid in group_ids
-                },
-            )
+            leaves = {
+                gid: self._leaf_factory(gid, geometry.granularity_of(gid))
+                for gid in group_ids
+            }
+            for gid, leaf in leaves.items():
+                leaf.validate_cache_group_read_range(cache_pool, gid)
+            self.bind(geometry, leaves)
             for leaf in self.leaves.values():
                 leaf.set_cache_pool(cache_pool)
         super()._publish_cache_pool(cache_pool)
@@ -567,7 +569,13 @@ class CacheGroupRouter(AttentionBackend):
     def writeback_accepted_kv(self, accept_lengths):
         """Write accepted offloaded KV to Host and join before completion."""
         if self._offload_adapter is not None:
-            self._offload_adapter.engine.commit(accept_lengths)
+            self._offload_adapter.commit(accept_lengths)
+
+    def prepare_kv_release(self) -> None:
+        """Drop per-step write slots and offload tensors before kv_cache sleep."""
+        self.sparse_topk.write_slots.clear()
+        if self._offload_adapter is not None:
+            self._offload_adapter.clear_step_state()
 
     def invalidate_cache_residency(self, request_slots, *, stream):
         """Fence offloading streams and discard recycled slots' hot tags."""
@@ -593,6 +601,19 @@ class CacheGroupRouter(AttentionBackend):
         """
         if self._offload_adapter is not None:
             self._offload_adapter.prefetch(layer, selection, positions)
+
+    def offloads_sparse_kv(self, layer) -> bool:
+        """Whether this layer reads and writes through sparse KV offloading."""
+        return (
+            self._offload_adapter is not None
+            and self._offload_adapter.offloads_layer(layer.layer_id)
+        )
+
+    def sparse_kv_read_indices(self, layer, selection):
+        """Return prepared hot-buffer read slots for an offloaded layer."""
+        if self._offload_adapter is not None:
+            return self._offload_adapter.read_indices(layer, selection)
+        return selection
 
     def write_locations(
         self, layer: PagedAttention, forward_mode: ForwardMode
@@ -630,11 +651,18 @@ class CacheGroupRouter(AttentionBackend):
         """The forward's rows padded with the dummy slot 0 to the rows a
         graph-padded forward carries: the extend span, then a MIXED round's
         decode rows, then the stack buffer's zero tail; decode rows carry their
-        own slots. A forward wider than the buffer runs eager and gets a fresh
-        tensor."""
+        own slots, and a narrower tree verify of one request its window's
+        first ``rows`` (``_tree_verify_rows``). A forward wider than the buffer
+        runs eager and gets a fresh tensor."""
         locations = self.forward_write_locations(layer, forward_mode)
         if locations.numel() == rows:
             return locations
+        if (
+            forward_mode.is_decode()
+            and self._tree_verify_armed
+            and rows < locations.numel() == self._decode_tokens_per_req
+        ):
+            return locations[:rows]
         if not forward_mode.is_extend_or_mixed():
             raise ValueError(
                 f"{locations.numel()} {forward_mode.name.lower()} write slots for {rows} rows"
@@ -942,8 +970,10 @@ class CacheGroupRouter(AttentionBackend):
     ) -> torch.Tensor:
         """Scratch-buffer slot resolve over the full-history table (side
         writes that must not clobber the published step window)."""
+        if out.dtype != GROUP_WRITE_SLOT_DTYPE:
+            raise ValueError("draft write slots require an int64 destination")
         view = self.draft_history_view()
-        if view.table.is_cuda:
+        if view.table.is_cuda or view.table.device.type == "npu":
             from tokenspeed.runtime.execution.cache_loc_kernel import (
                 compute_out_cache_loc_uniform,
             )
@@ -966,7 +996,7 @@ class CacheGroupRouter(AttentionBackend):
         pages = view.table[:bs].to(torch.int64).gather(1, page_idx)
         locs = pages * view.page_size + pos % view.page_size
         locs = torch.where(overflow | (pages <= 0), torch.zeros_like(locs), locs)
-        out[: bs * num_tokens].copy_(locs.reshape(-1).to(out.dtype))
+        out[: bs * num_tokens].copy_(locs.reshape(-1))
         return out
 
     def publish_draft_step_locations(
@@ -986,12 +1016,17 @@ class CacheGroupRouter(AttentionBackend):
         block drafters hand it to their fused prep kernels).
         """
         bs = cache_start.shape[0]
-        # Window positions run cache_start .. cache_start+n-1.
+        # The device kernel rewrites the slots without bumping their Torch version.
+        self.sparse_topk.write_slots.clear()
         self.stacks.compute_window_locations(bs, cache_start, num_tokens)
         self._decode_request_offset = 0
         self._publish_decode_locations(bs, num_tokens)
         i = self._draft_history_index()
         return self.stacks.decode_locs[i, : bs * num_tokens]
+
+    def mask_draft_write_locations(self, missing: torch.Tensor) -> None:
+        # All published group views alias this stack, including index-K writers.
+        self.stacks.decode_locs[:, : missing.numel()].masked_fill_(missing[None, :], 0)
 
     def advance_draft_forward_metadata(self, seq_lens: torch.Tensor) -> None:
         """Eagle chain step: republish the leaves' seq_lens, in-graph.
@@ -1210,6 +1245,14 @@ class CacheGroupRouter(AttentionBackend):
         # A sink dropped by any leaf is a sink dropped, as for the window.
         return bool(self.leaves) and all(
             leaf.supports_layer_window_sink for leaf in self.leaves.values()
+        )
+
+    @property
+    def supports_draft_forward_batch_invariance(self) -> bool:
+        # Bitwise DFLASH requires invariant decode in every cache group.
+        return bool(self.leaves) and all(
+            leaf.supports_draft_forward_batch_invariance
+            for leaf in self.leaves.values()
         )
 
     @property

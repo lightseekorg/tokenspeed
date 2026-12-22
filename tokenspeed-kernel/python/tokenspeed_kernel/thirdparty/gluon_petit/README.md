@@ -30,20 +30,55 @@ when selecting a kernel plan.
 Select the backend with both `--moe-backend gluon_petit` and
 `--all2all-backend gluon_petit`. It requires one GFX950 node, EP8/TP1 (EP4/TP1
 is also accepted for the DeepSeek V4.1 Flash and DSpark geometries), BF16 model
-activations, serialized MXFP4 expert weights, trivial expert placement, and no
-more than 1024 tokens per rank. The registered profiles are GPT-OSS 120B, Kimi
-K3, Muse Spark, the DeepSeek V4 expert geometry with unclamped SiLU, and
-DeepSeek V4.1 Flash (with its DSpark draft) with SiLU clamped at 10. Muse Spark
-and DeepSeek V4 checkpoints that declare a SiLU activation clamp are rejected,
-because Petit registers only unclamped SiLU for those geometries. Explicit FP8
-activation requests are also rejected; this backend quantizes activations to
-MXFP4.
+activations, serialized MXFP4 expert weights, and trivial expert placement. Its
+workspace is sized for the most tokens one rank sends per call (the
+`persistent_max_num_tokens_per_gpu` plan field), up to the largest capacity the
+workspace layout allows for the profile and EP size. The registered profiles
+are GPT-OSS 120B, Kimi K3, Muse Spark, the DeepSeek V4 expert geometry with
+unclamped SiLU, and DeepSeek V4.1 Flash (with its DSpark draft) with SiLU
+clamped at 10. Muse Spark and DeepSeek V4 checkpoints that declare a SiLU
+activation clamp are rejected, because Petit registers only unclamped SiLU for
+those geometries. Explicit FP8 activation requests are also rejected; this
+backend quantizes activations to MXFP4.
 
 EP4 reuses the EP8 tiles. Measured on MI350X for DeepSeek V4.1 Flash with DSpark
 at about 50K tokens of context, EP4 decodes faster than TP4 at batch 32 and
 above and slower at batch 16 and below (0.62-0.85x). With prompts of 32K tokens
 or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 0.3x with a single prompt.
+
+## Workspace addressing
+
+The symmetric heap holds every rank's control record, every rank's receive slot
+(mapped in each process at the same offsets) and this rank's private area. No
+buffer resource spans it, so it has no 4 GiB limit. A rank slot's base is a
+64-bit address computed in scalar registers
+(`MegaMoEWorkspace.RankSlotResource`), and the receive areas that grow past
+4 GiB first take a buffer resource per row: the dispatch builds one for each L1
+token row it writes, stage one for each tile of rows it reads, stage two for
+each route-output row it writes, and the combine for each token's route rows.
+Lanes keep 32-bit offsets inside the row. The receive counters, arrival masks,
+token metadata and route weights take one resource per destination slot, the
+control records one at the heap base, and the private area one at its base.
+Every resource's destination is wave-uniform: the dispatch copies one row per
+wave (or per CTA), its producers serve one destination each, and the stage-two
+write-back reads each row's source rank with `readfirstlane`. Only the
+dispatch's receive-count publication, whose lanes hold experts of up to several
+destination ranks, is split: it stores once per destination rank among a wave's
+64 experts.
+
+Each area addressed through one resource must stay below 2^32 bytes, and the
+solution id carries the capacity as an 11-bit count of 32-row blocks (at most
+65,504 tokens per rank). `MegaMoEWorkspaceTooLarge` names the area that binds,
+and `gluon_petit_capacity` reports the largest capacity: 65,504 tokens per rank
+for DeepSeek V4.1 Flash at EP4, its DSpark draft at EP4 and EP8, and GPT-OSS
+120B; at EP8 the private (local) area binds for DeepSeek V4.1 Flash (61,664),
+DeepSeek V4 (51,232), Muse Spark (30,112) and Kimi K3 (19,968). The rank's
+own slot and private area are backed by device memory: for DeepSeek V4.1 Flash
+at 32,768 tokens per rank, 5.4 GB per GPU at EP4 and 8.6 GB at EP8. Each
+expert's receive count is a 32-bit word beside its first pool block, bounded
+by the receive pool the capacity sizes: every token of every rank may route to
+one expert.
 
 ## Route outputs
 
@@ -56,17 +91,17 @@ never read peer-written workspace memory.
 
 ## Retained API
 
-The vendored runtime exposes MegaMoE only. Unused non-MegaMoE launchers and
-their FP8 paths are removed; `Moe2StageConfig` and `fmoe_matmul_2stage_*` are
-no longer exported. The registered Gluon Petit backend is unchanged.
+The vendored runtime exposes only MegaMoE and the registered Gluon Petit
+backend. It doesn't export `Moe2StageConfig` or `fmoe_matmul_2stage_*`.
 
 ## Tensor execution
 
 Dispatch, scheduling, both matrix stages, and combine use distributed Gluon
 values with explicit masks for memory side effects. Wave-local polling does
-not require other waves to participate in a reduction. The thread compiler
-and its scalar stage ABI are removed. Matrix tiles use `amd.cdna4.mfma_scaled` with explicit operand and scale
-layouts. The per-wave register contract and K accumulation order are preserved.
+not require other waves to participate in a reduction. Matrix tiles use
+`amd.cdna4.mfma_scaled` with explicit operand and scale layouts. The per-wave
+register contract and K accumulation order are preserved. The implementation
+uses no separate thread compiler or scalar stage ABI.
 
 Prefix sums, subgroup gathers, quantization maxima, and packed scale-byte
 transposes use Gluon tensor operations. Their group axes fit within a wave,
@@ -91,7 +126,7 @@ comparisons to guard performance.
 Run the GFX950 helper tests and the EP8 sparse-weight numerical reference:
 
 ```bash
-pytest tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_tensor.py \
+python -m pytest tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_tensor.py \
   tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_mfma.py
 torchrun --standalone --nproc-per-node=8 -m pytest --import-mode=importlib \
   tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py
@@ -100,7 +135,8 @@ torchrun --standalone --nproc-per-node=8 -m pytest --import-mode=importlib \
 The MFMA test compares all supported tile shapes and wave counts bit for bit
 against the original native instruction sequence.
 The distributed test covers balanced and uneven input counts, empty ranks,
-partial scale tiles, capacity, skewed destinations, and refreshed CUDA graphs.
+partial scale tiles, capacity, skewed destinations, refreshed CUDA graphs, and
+a 32,768-token prefill step on every rank with one expert receiving all of them.
 Set `PETIT_OUTPUT_DIR` to save outputs for exact cross-version comparisons.
 `check_gluon_petit_ep8.py` in the same directory additionally compares dense
 nonzero weights and records compiled kernel resources; its `--action write`

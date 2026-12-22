@@ -25,7 +25,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from enum import Enum, auto
 from typing import Any
 
@@ -106,11 +106,10 @@ def resolve_mm_pad_substitute_ids(config: Any) -> dict[Modality, int]:
 
     sources = [config]
     # Composite multimodal configs do not consistently forward their media
-    # token IDs. Qwen3-Omni, for example, keeps all three on thinker_config.
-    for nested_name in ("thinker_config", "text_config"):
-        nested = getattr(config, nested_name, None)
-        if nested is not None and all(nested is not source for source in sources):
-            sources.append(nested)
+    # token IDs.
+    nested = getattr(config, "text_config", None)
+    if nested is not None and nested is not config:
+        sources.append(nested)
 
     def first_configured(*names: str) -> int | None:
         for name in names:
@@ -299,6 +298,19 @@ class MultimodalForwardContext:
     extend_seq_lens: list[int]
     # The forward token bound, which caps each encoder call; a larger item runs alone.
     max_encoder_tokens: int
+    # The EPD publisher verifies the source and transfers its rebuild proof
+    # when a model projects received codes into the embeddings later chunks read.
+    on_embedding_replaced: Callable[[MultimodalDataItem, torch.Tensor], None] | None = (
+        None
+    )
+
+    def replace_received_encoding(
+        self, item: MultimodalDataItem, encoded: torch.Tensor
+    ) -> None:
+        """Install a model projection of this item's received tensor."""
+        if self.on_embedding_replaced is not None:
+            self.on_embedding_replaced(item, encoded)
+        item.encoded = encoded
 
     def has_inputs(self) -> bool:
         return bool(self.mm_inputs and any(x is not None for x in self.mm_inputs))

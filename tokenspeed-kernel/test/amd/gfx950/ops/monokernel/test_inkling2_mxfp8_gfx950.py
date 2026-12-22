@@ -26,6 +26,10 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_fp8_groups,
+    fake_quantize_block_scaled_mxfp8,
+)
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -46,6 +50,7 @@ from tokenspeed_kernel.ops.moe._triton.common import _routing  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (  # noqa: E402
+    GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
     gluon_block_scaled_moe_routes_mm_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
@@ -71,27 +76,16 @@ H = DIMS.hidden
 INTER = DIMS.inter
 # (geometry, rows, chain) of the expert stage tests: Inkling 2 Small's verify
 # blocks of 8 tokens, the half-width geometry's of 4 (w2's K 1152 ends in a
-# partial ring block).
-EXPERT_CASES = [(ip.GEOMETRIES[0], rows, chain) for rows, chain in ROWS] + [
+# partial ring block). Each geometry runs one row, a row count whose swiglu
+# tasks (8 a row from CTA 128) fit the grid, and 64 rows (two rounds); the
+# half width also runs 32 rows, whose swiglu tasks wrap around the grid.
+EXPERT_CASES = [
+    (ip.GEOMETRIES[0], rows, chain) for rows, chain in ROWS if rows != 32
+] + [
     (ip.GEOMETRIES[1], rows, chain)
-    for rows, chain in [(1, 1), (4, 4), (8, 4), (16, 4), (32, 4), (64, 4)]
+    for rows, chain in [(1, 1), (4, 4), (32, 4), (64, 4)]
 ]
 EXPERT_IDS = [f"h{d.hidden}-r{rows}-c{chain}" for d, rows, chain in EXPERT_CASES]
-
-
-def _mxfp8_reference(x):
-    """``bf16(v s)`` of rows ``x [R, N]`` (FP32) through TokenSpeed's MXFP8
-    quantizer (``_mxfp8_chunk_codes``) and the expert GEMMs' decode."""
-    groups = x.view(x.shape[0], -1, 32)
-    raw = groups.abs().amax(-1) * torch.tensor(1.0 / 448.0)
-    bits = raw.view(torch.int32)
-    exponent = ((bits + 0x007FFFFF) & 0x7F800000) >> 23
-    exponent = torch.where(raw <= 2.0**-127, 0, exponent.clamp(max=254))
-    scale = torch.exp2(exponent.double() - 127).float().clamp(min=2.0**-127)
-    inverse = torch.where(exponent == 0, torch.tensor(2.0**127), 1.0 / scale)
-    values = (groups * inverse[..., None]).clamp(-448.0, 448.0)
-    codes = values.to(torch.float8_e4m3fn).float()
-    return (codes * scale[..., None]).view(x.shape).bfloat16().float()
 
 
 def _words(x):
@@ -115,11 +109,18 @@ def _quant_kernel(scratch, step, PLAN: gl.constexpr, N: gl.constexpr):
         quant.mxfp8_quant_stage(mb.row(task), "x_mlp", "xq", "xq_flag", N, "quant")
 
 
+# The stage takes a task a row from CTA 240, the same at both geometries:
+# one row, rows within the grid (up to 16) and rows that wrap around it.
 @pytest.mark.parametrize(
-    "dims", ip.GEOMETRIES, ids=[f"h{d.hidden}" for d in ip.GEOMETRIES]
-)
-@pytest.mark.parametrize(
-    "rows,chain", [(1, 1), (4, 4), (8, 8), (16, 8), (32, 8), (64, 8)]
+    "dims,rows,chain",
+    [
+        pytest.param(d, rows, chain, id=f"{rows}-{chain}-h{d.hidden}")
+        for d, cases in (
+            (ip.GEOMETRIES[0], [(1, 1), (16, 8), (64, 8)]),
+            (ip.GEOMETRIES[1], [(4, 4), (8, 8), (32, 8)]),
+        )
+        for rows, chain in cases
+    ],
 )
 def test_mxfp8_quant_equals_regular_quantizer(dims, rows, chain):
     """``quant`` publishes the BF16 values of the regular MXFP8 quantizer's
@@ -159,7 +160,7 @@ def test_mxfp8_quant_equals_regular_quantizer(dims, rows, chain):
         "mxfp8",
         dequant,
     )
-    want = _mxfp8_reference(x.float())
+    want = fake_quantize_block_scaled_mxfp8(x.float())
     for r in range(rows):
         assert payloads(scratch, plan, "xq_flag", 1, tag, row=r).item() == 1
         got = words(scratch, plan, "xq", H // 2, row=r).cpu()
@@ -228,8 +229,7 @@ def _bank(local, n, k, g):
     exps = exps.cuda()
 
     def values(e):
-        s = torch.exp2(exps[e].float() - 127).repeat_interleave(32, dim=1)
-        return (codes[e].float() * s).bfloat16().float()
+        return dequantize_fp8_groups(codes[e], exps[e], 32).bfloat16().float()
 
     return (codes, exps), values
 
@@ -270,6 +270,7 @@ def _regular_expert_mm(local, x, bank, ids, per_token):
         num_warps=4,
         num_stages=2,
         enable_fp_fusion=False,
+        **GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
     )
     return y.float().cpu()
 
@@ -322,7 +323,7 @@ def test_mxfp8_expert_stages_equal_regular_routes(dims, rows, chain):
     ids = _route_ids(dims, RANK, rows, g)
     weights = torch.rand(rows, 8, generator=g) + 0.2
     x = torch.randn(rows, H, generator=g) * 4
-    xq = _mxfp8_reference(x)
+    xq = fake_quantize_block_scaled_mxfp8(x)
     for r in range(rows):
         route = torch.cat([ids[r], weights[r].view(torch.int32)])
         fill(scratch, plan, "route", route.cuda(), tag, row=r)
@@ -364,6 +365,10 @@ def test_mxfp8_expert_stages_equal_regular_routes(dims, rows, chain):
     local = ((ids >= base) & (ids < base + LOCAL)).view(-1)
     got_hq = hq_routes.bfloat16()[local].view(torch.int16)
     assert torch.equal(got_hq, regular_hq[local].view(torch.int16))
+    # Every route has the regular GEMMs' bits; the GEMMs' torch math (an
+    # expert's dequantized weights a route) is checked on the first and last
+    # rows' routes, which cover the shared and the varying experts.
+    math_rows = (0, rows - 1)
     for r in range(rows):
         for k in range(8):
             e = int(ids[r, k]) - base
@@ -372,16 +377,18 @@ def test_mxfp8_expert_stages_equal_regular_routes(dims, rows, chain):
             assert (
                 scratch[plan.offset("hq_flag") + r * plan.row_pairs + k] >> 32
             ) == tag
-            w13 = up_values(e).cpu()
             gate_up = _route_pairs(scratch, plan, "gate_up", r, k, INTER, tag)
-            _assert_dot_close(gate_up, xq[r : r + 1], w13)
+            if r in math_rows:
+                _assert_dot_close(gate_up, xq[r : r + 1], up_values(e).cpu())
             assert torch.equal(gate_up, regular_up[r * 8 + k]), (r, k)
             # From the kernel's gate_up on: h, its quantization and w2.
-            hq = _mxfp8_reference(_swiglu(gate_up, weights[r, k]).view(1, -1))[0]
+            hq = fake_quantize_block_scaled_mxfp8(
+                _swiglu(gate_up, weights[r, k]).view(1, -1)
+            )[0]
             assert torch.equal(hq_routes[r * 8 + k], hq), (r, k)
-            w2 = down_values(e).cpu()
             got = _route_pairs(scratch, plan, "ex2", r, k, H // 2, tag)
-            _assert_dot_close(got, hq.view(1, -1), w2)
+            if r in math_rows:
+                _assert_dot_close(got, hq.view(1, -1), down_values(e).cpu())
             assert torch.equal(got, regular_down[r * 8 + k]), (r, k)
 
 
@@ -454,5 +461,5 @@ def test_mxfp8_swiglu_equals_regular_swiglu(dims, rows, chain):
             route = r * 8 + k
             assert torch.equal(got_hq[k], want_hq[route].view(torch.int16)), (r, k)
             h = _swiglu(gate_up[route].float(), weights[r, k])
-            hq = _mxfp8_reference(h.view(1, -1))[0]
+            hq = fake_quantize_block_scaled_mxfp8(h.view(1, -1))[0]
             assert torch.equal(got_hq[k].view(torch.bfloat16).float(), hq), (r, k)

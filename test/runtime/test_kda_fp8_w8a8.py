@@ -146,6 +146,7 @@ def _kda_attention(projection: torch.nn.Module):
     torch.nn.Module.__init__(attention)
     attention.local_num_heads, attention.head_dim = NUM_HEADS // TP_SIZE, HEAD_DIM
     attention.qkvgb_proj = projection
+    attention.qkv_parallel = None
     return attention
 
 

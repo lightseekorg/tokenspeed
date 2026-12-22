@@ -5,10 +5,13 @@
 are rebound at execution, and the side stream joins before the tail."""
 
 import torch
-
-from ..common.policy import batch_table
-from .experts_runtime import scratch as expert_scratch
-from .shared import scratch as shared_scratch
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.policy import batch_table
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.experts_runtime import (
+    scratch as expert_scratch,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.shared import (
+    scratch as shared_scratch,
+)
 
 
 class MoEScratch:
@@ -79,9 +82,11 @@ class PreparedMoE:
             if table is not None and experts.ahead[b]:
                 self.ahead[b] = table
 
-    def run(self, x, out, *, consume=None):
+    def run(self, x, out, live, *, consume=None):
+        """``live``: [1] INT32 count of ``x``'s leading rows that take experts."""
         state, b = self.state, x.shape[0]
         if self.small_batch is not None and b in self.small_batch.batches:
+            # The small-batch chain takes no live count, so it routes every row.
             return self.small_batch.run(out, consume)
         main = torch.cuda.current_stream(state.device)
         # The shared expert runs on the side stream beside the routed experts, or, when
@@ -98,8 +103,8 @@ class PreparedMoE:
                 shared, beside = self.front.shared_expert(x, self.tail)
                 beside()
                 state.shared_done.record(state.stream)
-            self.experts.group(ids)
-            return self.finish(b, out, latent, ids, weights, shared, consume)
+            self.experts.group(ids, live)
+            return self.finish(b, out, latent, ids, live, weights, shared, consume)
         state.begin.record(main)
         side = state.urgent if self.front.gated(b) else state.stream
         with torch.cuda.stream(side):
@@ -110,12 +115,12 @@ class PreparedMoE:
                 beside()
             state.shared_done.record(side)
         ids, weights, latent = self.front.route(x)
-        self.experts.group(ids)  # pregrouped unit table, beside the shared expert
+        self.experts.group(ids, live)  # pregrouped unit table, beside the shared expert
         if before or (beside is not None and self.join.get(b, 1)):
             main.wait_event(state.shared_done if before else state.gate_done)
-        return self.finish(b, out, latent, ids, weights, shared, consume, before)
+        return self.finish(b, out, latent, ids, live, weights, shared, consume, before)
 
-    def finish(self, b, out, latent, ids, weights, shared, consume, before=False):
+    def finish(self, b, out, latent, ids, live, weights, shared, consume, before=False):
         """The routed experts, the next layer's prefetch fork, then the tail once the
         shared expert's side stream is done. Early-released batches skip that join:
         their tail Lamport-polls the shared rows the side stream's last kernel pushes,
@@ -125,7 +130,7 @@ class PreparedMoE:
         (``MoEScratch.join``)."""
         main = torch.cuda.current_stream(self.state.device)
         ahead = self.ahead.get(b)
-        expanded = self.experts.run(latent, ids, weights, ahead)
+        expanded = self.experts.run(latent, ids, live, weights, ahead)
         if ahead is None and self.prefetch is not None:
             self.prefetch.fork("next_attention", self.layer_idx, b)
         if self.front.gated(b):

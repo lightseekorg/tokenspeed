@@ -25,9 +25,9 @@ It is checked through checkpoint loading, the concatenated and the per-tap
 """
 
 import os
-import socket
 import sys
 import traceback
+from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
 
 import pytest
@@ -38,7 +38,7 @@ import torch.multiprocessing as mp
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=120, suite="runtime-4gpu")
+register_cuda_ci(est_time=120, suite="runtime-4gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.configs.kimi_k3_dspark_config import (  # noqa: E402
     KimiK3DSparkConfig,
@@ -161,7 +161,7 @@ def _write(model, rows, positions, slots):
     return torch.stack([plane.view(torch.uint8) for plane in planes])
 
 
-def _check(rank: int, world_size: int, port: int, fc_norm: bool) -> None:
+def _check(rank: int, world_size: int, rendezvous: str, fc_norm: bool) -> None:
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager as pg_manager,
     )
@@ -172,7 +172,7 @@ def _check(rank: int, world_size: int, port: int, fc_norm: bool) -> None:
     mapping = Mapping(rank=rank, world_size=world_size, attn_tp_size=world_size)
     pg_manager.init_distributed(
         mapping=mapping,
-        distributed_init_method=f"tcp://localhost:{port}",
+        distributed_init_method=rendezvous,
         backend="nccl",
     )
     pg_manager.init_process_group(mapping.attn.tp_group)
@@ -238,15 +238,9 @@ def _check(rank: int, world_size: int, port: int, fc_norm: bool) -> None:
     assert _same_on_every_rank(written)
 
 
-def _open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def _worker(rank, world_size, port, fc_norm, error_dict):
+def _worker(rank, world_size, rendezvous, fc_norm, error_dict):
     try:
-        _check(rank, world_size, port, fc_norm)
+        _check(rank, world_size, rendezvous, fc_norm)
     except Exception:
         error_dict[rank] = traceback.format_exc()
     finally:
@@ -263,7 +257,7 @@ def test_split_context_projection_matches_the_replicated_one(world_size, fc_norm
     error_dict = mp.Manager().dict()
     mp.spawn(
         _worker,
-        args=(world_size, _open_port(), fc_norm, error_dict),
+        args=(world_size, file_rendezvous(), fc_norm, error_dict),
         nprocs=world_size,
         join=True,
     )

@@ -34,10 +34,12 @@ from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.distributed.mapping import Group
-from tokenspeed.runtime.layers.activation import SiluAndMul
+from tokenspeed.runtime.layers.activation import ClampedRelu2, SiluAndMul
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows, apply_on_rows
 from tokenspeed.runtime.layers.dense.mxfp4 import Mxfp4LinearMethod
 from tokenspeed.runtime.layers.dense.nvfp4 import Nvfp4LinearMethod
 from tokenspeed.runtime.layers.linear import (
+    ColumnParallelLinear,
     LinearBase,
     MergedColumnParallelLinear,
     RowParallelLinear,
@@ -177,10 +179,19 @@ class GatedMLP(nn.Module):
         self,
         x: torch.Tensor,
         x_nvfp4: tuple[torch.Tensor, torch.Tensor] | None = None,
+        x_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
-        """Run the MLP; ``x_nvfp4`` is gate_up_proj's input when its producer quantized ``x``."""
+        """Run the MLP; ``x_nvfp4`` or ``x_fp8`` is gate_up_proj's input when
+        its producer quantized ``x`` (NVFP4, or block-FP8 rows that
+        ``takes_group_fp8_rows`` selected)."""
         if x.shape[0] == 0:
             return x
+        if x_fp8 is not None and (
+            x_nvfp4 is not None or self.fusion != GatedMLPFusion.NONE
+        ):
+            raise ValueError(
+                "block-FP8 input rows feed only the unfused gate/up projection"
+            )
         if self.fusion.is_nvfp4_gemm_swiglu_quant:
             if x_nvfp4 is None:
                 x_nvfp4 = fp4_quantize(x, self.gate_up_proj.input_scale_inv)
@@ -198,6 +209,91 @@ class GatedMLP(nn.Module):
             )
             output, _ = self.down_proj(activated)
         else:
-            gate_up, _ = self.gate_up_proj(x if x_nvfp4 is None else x_nvfp4)
+            gate_up = (
+                self.gate_up_proj(x_nvfp4)[0]
+                if x_nvfp4 is not None
+                else apply_on_rows(self.gate_up_proj, x, x_fp8)
+            )
             output, _ = self.down_proj.forward_with_activation(gate_up, self.act_fn)
+        return output
+
+
+class ClampedRelu2MLP(nn.Module):
+    """Non-gated dense MLP with tanh-clamped squared-ReLU activation.
+
+    Computes ``w2(clamped_relu2(w1(x), clamp_scale))`` where
+    ``clamped_relu2(z) = relu(clamp_scale * tanh(z / clamp_scale)) ** 2``,
+    keeping FP32 through the square before rounding to the input dtype.
+
+    Checkpoint tensor mapping (dense ``-`` sublayers ``layers.<N>.ffn.ffn.*``
+    and MoE shared experts ``layers.<N>.shared_experts.*``):
+      - ``<ckpt_prefix>.w1.weight`` -> ``w1.weight``
+      - ``<ckpt_prefix>.w1.qscale_weight`` -> ``w1.weight_scale_inv`` (Nano MXFP8,
+        converted via :func:`preprocess_mxfp8_mxfp4_weights`)
+      - ``<ckpt_prefix>.w2.weight`` -> ``w2.weight``
+      - ``<ckpt_prefix>.w2.qscale_weight`` -> ``w2.weight_scale_inv`` (Nano MXFP8)
+
+    Args:
+        hidden_size: Model hidden dimension.
+        intermediate_size: Full (unsharded) MLP intermediate dimension.
+        clamp_scale: Positive tanh soft-clamp scale (e.g. ``16.0``).
+        tp_rank: Tensor-parallel rank.
+        tp_size: Tensor-parallel world size.
+        tp_group: Process group for tensor-parallel reduction (``None`` when
+            ``tp_size == 1``).
+        reduce_results: Whether ``w2`` all-reduces its TP partial output.
+        quant_config: Quantization config (e.g. :class:`Mxfp8Mxfp4Config` or
+            ``None``).
+        prefix: Module prefix used for quantization exclusion and logging.
+        params_dtype: Optional parameter dtype override.
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        intermediate_size: int,
+        clamp_scale: float,
+        tp_rank: int,
+        tp_size: int,
+        tp_group: Group | None,
+        reduce_results: bool,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+        params_dtype: torch.dtype | None = None,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+        self.clamp_scale = float(clamp_scale)
+        self.w1 = ColumnParallelLinear(
+            hidden_size,
+            intermediate_size,
+            bias=False,
+            params_dtype=params_dtype,
+            quant_config=quant_config,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            tp_group=tp_group,
+            prefix=add_prefix("w1", prefix),
+        )
+        self.act_fn = ClampedRelu2(clamp_scale=clamp_scale)
+        self.w2 = RowParallelLinear(
+            intermediate_size,
+            hidden_size,
+            bias=False,
+            reduce_results=reduce_results,
+            params_dtype=params_dtype,
+            quant_config=quant_config,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            tp_group=tp_group,
+            prefix=add_prefix("w2", prefix),
+        )
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.shape[0] == 0:
+            return hidden_states
+        x, _ = self.w1(hidden_states)
+        output, _ = self.w2.forward_with_activation(x, self.act_fn)
         return output

@@ -36,13 +36,15 @@ from tokenspeed_kernel.registry import error_fn
 from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
     SamplingBackendConfig,
+    SpeculativeSamplingPools,
 )
-from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
-    packed_accepted_path_rows,
 )
-from tokenspeed.runtime.sampling.utils import gather_token_logprobs
+from tokenspeed.runtime.sampling.utils import (
+    gather_packed_token_logprobs,
+    gather_token_logprobs,
+)
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
@@ -59,6 +61,7 @@ def _verify_chain_greedy_torch(
     target_predict: torch.Tensor,  # [bs, N] int64 (argmax output)
     batch_size: int,
     num_draft_tokens: int,
+    active_mask: torch.Tensor | None = None,
 ) -> None:
     """Pure-torch equivalent of tokenspeed_kernel.verify_chain_greedy.
 
@@ -67,6 +70,22 @@ def _verify_chain_greedy_torch(
 
     bs = batch_size
     n = num_draft_tokens
+    if candidates.device.type == "npu" and 1 <= n <= 1024 and bs > 0:
+        # Bypass the sampling-chain CUDA extension on NPU and avoid AICPU
+        # cumprod/argmax kernels in the PyTorch fallback.
+        from tokenspeed_kernel.ops.sampling.triton import verify_chain_greedy_triton
+
+        verify_chain_greedy_triton(
+            predicts,
+            accept_index,
+            accept_token_num,
+            candidates,
+            target_predict,
+            bs,
+            n,
+            active_mask=active_mask,
+        )
+        return
 
     # For i in 1..n-1: candidates[b, i] accepted iff it equals target_predict[b, i-1].
     # Accepted prefix length per row = longest-leading-1s of the match array.
@@ -80,14 +99,21 @@ def _verify_chain_greedy_torch(
     # prefix are harmless because accept_index keeps them at -1 and callers
     # mask on that. The CUDA kernel writes only the accepted prefix and the
     # bonus slot, leaving the rest as the caller passed them in.
-    predicts.copy_(target_predict.reshape(-1).to(torch.int32))
+    targets = target_predict.reshape(-1).to(torch.int32)
+    if active_mask is not None:
+        targets = torch.where(active_mask.repeat_interleave(n), targets, predicts)
+    predicts.copy_(targets)
 
     device = candidates.device
     pos = torch.arange(n, device=device).unsqueeze(0)  # [1, n]
     batch_off = torch.arange(bs, device=device).unsqueeze(1) * n  # [bs, 1]
     flat_idx = (batch_off + pos).to(torch.int32)  # [bs, n]
     valid = pos <= num_accepted.unsqueeze(1)  # [bs, n]
-    accept_index.copy_(torch.where(valid, flat_idx, torch.full_like(accept_index, -1)))
+    indices = torch.where(valid, flat_idx, torch.full_like(accept_index, -1))
+    if active_mask is not None:
+        indices = torch.where(active_mask[:, None], indices, accept_index)
+        num_accepted = torch.where(active_mask, num_accepted, accept_token_num)
+    accept_index.copy_(indices)
     accept_token_num.copy_(num_accepted)
 
 
@@ -99,7 +125,34 @@ def _verify_chain_greedy(
     target_predict: torch.Tensor,
     batch_size: int,
     num_draft_tokens: int,
+    active_mask: torch.Tensor | None = None,
 ) -> None:
+    if active_mask is not None and (
+        active_mask.shape != (batch_size,)
+        or active_mask.dtype != torch.bool
+        or active_mask.device != candidates.device
+    ):
+        raise ValueError("active_mask must be bool [batch] on the candidates device")
+    if candidates.is_cuda and active_mask is not None:
+        if (
+            candidates.shape != (batch_size, num_draft_tokens)
+            or target_predict.shape != candidates.shape
+        ):
+            raise ValueError(
+                "Masked greedy verification requires matching [batch, width] inputs"
+            )
+        # The chain verifier has no registry family; its shared GPU kernel owns
+        # masked writes, so random rows retain the stochastic verifier's outputs.
+        verify_chain_target_sampled(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
+            candidates=candidates,
+            target_sampled=target_predict,
+            write_rejected_targets=True,
+            active_mask=active_mask,
+        )
+        return
     # Prefer the CUDA kernel when available AND the tensors are on CUDA.
     if _verify_chain_greedy_cuda is not error_fn and candidates.is_cuda:
         # The CUDA kernel writes only accepted indices; other implementations
@@ -144,6 +197,7 @@ def _verify_chain_greedy(
         target_predict=target_predict,
         batch_size=batch_size,
         num_draft_tokens=num_draft_tokens,
+        active_mask=active_mask,
     )
 
 
@@ -213,10 +267,10 @@ def verify_packed_chain_greedy(
         width,
     )
     accept_length.copy_(torch.minimum(accept_length + 1, lengths))
-    accept_index.masked_fill_(columns >= accept_length[:, None], -1)
-    # The OOV guard audits the whole fixed output window, including unused
-    # columns. Keep those IDs valid; acceptance indices still mark them absent.
-    predicts.view(bs, width).masked_fill_(columns >= lengths[:, None], 0)
+    unused = columns >= accept_length[:, None]
+    accept_index.masked_fill_(unused, -1)
+    # The fused verifier leaves the rejected suffix of a reused buffer unwritten.
+    predicts.view(bs, width).masked_fill_(unused, 0)
 
 
 class GreedySamplingBackend(SamplingBackend):
@@ -248,6 +302,21 @@ class GreedySamplingBackend(SamplingBackend):
         # CUDA-graph-captured hot path.
         self._sample_token_buf = torch.empty(
             (config.max_bs,), dtype=torch.int32, device=config.device
+        )
+
+    def speculative_sampling_pools(self) -> SpeculativeSamplingPools:
+        """Force one-hot draft draws even when the target head emits IDs only.
+
+        The drafter owns these immutable scalars in the runtime_states region.
+        No per-admission state or random stream is needed for a point mass.
+        """
+        rows = self.config.max_req_pool_size + 1
+        device = self._predict_buf.device
+        return SpeculativeSamplingPools(
+            temperature=torch.ones(rows, dtype=torch.float32, device=device),
+            top_k=torch.ones(rows, dtype=torch.int32, device=device),
+            top_p=torch.ones(rows, dtype=torch.float32, device=device),
+            seed=torch.zeros(rows, dtype=torch.int64, device=device),
         )
 
     def reads_only_argmax(self) -> bool:
@@ -305,6 +374,26 @@ class GreedySamplingBackend(SamplingBackend):
             raise ValueError("packed greedy verification requires plain chain sampling")
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
+        if tree is None:
+            # Both laws are point masses. Once the producer and its selected
+            # mass have been validated by the executor, RS accepts exactly
+            # the argmax matches and emits the target ID on rejection.
+            point_ids = sampling_info.point_proposal_ids
+            if point_ids is None:
+                self._validate_draft_probs(
+                    sampling_info.draft_probs, num_tokens_per_req
+                )
+            elif (
+                point_ids.shape
+                != (self.config.max_req_pool_size + 1, num_tokens_per_req - 1)
+                or point_ids.dtype != torch.int32
+                or point_ids.device != self._predict_buf.device
+                or num_tokens_per_req > self.config.max_draft_tokens_per_req
+                or sampling_info.draft_probs is not None
+            ):
+                raise RuntimeError(
+                    "Greedy point proposals require matching request slots and steps"
+                )
 
         predict = self._predict_buf[: bs * num_tokens_per_req]
         accept_index = self._accept_index_buf[: bs * num_tokens_per_req].view(
@@ -349,6 +438,8 @@ class GreedySamplingBackend(SamplingBackend):
                 target_predict.view(-1),
             )
         else:
+            if self.config.enable_output_logprobs and num_tokens_per_req > 1:
+                predict.copy_(target_predict.reshape(-1))
             _verify_chain_greedy(
                 predicts=predict,
                 accept_index=accept_index,
@@ -379,19 +470,19 @@ class GreedySamplingBackend(SamplingBackend):
         self.broadcast_verify_outputs()
 
         if self.config.enable_output_logprobs:
-            if tree is not None:
-                # predict is packed along the path; score it against the path's own rows.
-                logits = logits.index_select(0, accepted_path_rows(accept_index))
-            elif query_start_loc is not None:
-                logits = logits.index_select(
-                    0,
-                    packed_accepted_path_rows(accept_index, query_start_loc),
+            if query_start_loc is not None:
+                logits_output.next_token_logprobs = gather_packed_token_logprobs(
+                    logits,
+                    predict,
+                    accept_index,
+                    query_start_loc,
+                    logprob_order=self.config.logprob_order,
                 )
-            logits_output.next_token_logprobs = gather_token_logprobs(
-                logits, predict, logprob_order=self.config.logprob_order
-            )
+            else:
+                if tree is not None:
+                    logits = logits.index_select(0, accepted_path_rows(accept_index))
+                logits_output.next_token_logprobs = gather_token_logprobs(
+                    logits, predict, logprob_order=self.config.logprob_order
+                )
 
         return predict, accept_length
-
-
-register_backend("greedy", GreedySamplingBackend)

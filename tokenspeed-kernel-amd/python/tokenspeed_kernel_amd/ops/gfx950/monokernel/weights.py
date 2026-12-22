@@ -37,12 +37,15 @@ def bf16_tiles(weight: torch.Tensor) -> torch.Tensor:
     values ``8 g .. 8 g + 7``. One GEMV load then reads 1 KiB of contiguous
     memory, not 64 bytes of each of 16 rows. A fully loaded GPU reads the
     tiles at about 1.4 times the rate of the row-major weight.
+
+    An FP8 E4M3 weight (a weight-only FP8 projection) takes the same value
+    order: a load then reads 512 contiguous bytes.
     """
     n, k = weight.shape
-    if weight.dtype != torch.bfloat16 or n % 16 or k % 32:
+    if weight.dtype not in (torch.bfloat16, torch.float8_e4m3fn) or n % 16 or k % 32:
         raise ValueError(
-            f"BF16 tiles need BF16 [N, K] with N % 16 == 0 and K % 32 == 0, "
-            f"got {weight.dtype} {tuple(weight.shape)}"
+            f"BF16 tiles need BF16 or FP8 E4M3 [N, K] with N % 16 == 0 and "
+            f"K % 32 == 0, got {weight.dtype} {tuple(weight.shape)}"
         )
     return (
         weight.reshape(n // 16, 16, k // 32, 4, 8)

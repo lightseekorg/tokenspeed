@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import json
 import subprocess
 import sys
@@ -341,7 +361,7 @@ def test_nvidia_owned_paths_require_only_nvidia_groups(path):
     "path",
     [
         f"{KERNEL}/ops/layernorm/ascend.py",
-        "test/ci_system/install_triton_ascend.sh",
+        "test/ci_system/install_deps_npu.sh",
         "test/ci_system/npu/changes.py",
         "test/ci/npu/manifest.json",
         "test/ci/npu/tests/scatter-test.py",
@@ -387,19 +407,27 @@ def test_deleted_kernel_solution_file_keeps_its_vendor(tmp_path):
 @pytest.mark.parametrize(
     ("labels", "expected"),
     [
-        (["amd-mi35x-1gpu-test", "amd-mi355-1gpu-bench"], {"amd-mi350"}),
+        (["amd-mi350-1gpu", "amd-mi355-1gpu-bench"], {"amd-mi350"}),
         (["amd-mi450-1gpu", "amd-mi45x-cpu-test"], {"amd-mi450"}),
-        (["tokenspeed-npu-arm64"], set()),
-        (["tokenspeed-npu-arm64", "b200-1gpu"], {"nvidia-x86"}),
         (
-            ["tokenspeed-npu-arm64", "amd-mi35x-1gpu-test", "amd-mi450-1gpu"],
+            [
+                "tokenspeed-npu-arm64-1npu",
+                "tokenspeed-npu-arm64-2npu",
+                "tokenspeed-npu-arm64-4npu",
+                "tokenspeed-npu-arm64-8npu",
+            ],
+            set(),
+        ),
+        (["tokenspeed-npu-arm64-1npu", "b200-1gpu"], {"nvidia-x86"}),
+        (
+            ["tokenspeed-npu-arm64-1npu", "amd-mi350-1gpu", "amd-mi450-1gpu"],
             {"amd-mi350", "amd-mi450"},
         ),
         (["b200-4gpu", "h100-1gpu"], {"nvidia-x86"}),
         (["gb200-4gpu"], {"nvidia-arm"}),
         (["slurm-gb200-4gpu"], {"nvidia-gb200-slurm"}),
         (["slurm-gb300-4gpu"], {"nvidia-gb300-slurm"}),
-        (["b200-1gpu", "amd-mi35x-1gpu-test"], {"nvidia-x86", "amd-mi350"}),
+        (["b200-1gpu", "amd-mi350-1gpu"], {"nvidia-x86", "amd-mi350"}),
     ],
 )
 def test_task_yaml_requires_groups_of_its_runner_labels(tmp_path, labels, expected):
@@ -443,9 +471,9 @@ def test_unreadable_task_yaml_requires_every_group(tmp_path, text):
     [
         ["b200-1gpu"],
         ["gb200-4gpu"],
-        ["tokenspeed-npu-arm64"],
+        ["tokenspeed-npu-arm64-1npu"],
         ["amd-mi355-1gpu", "b200-1gpu"],
-        ["amd-mi45x-cpu-test", "tokenspeed-npu-arm64"],
+        ["amd-mi45x-cpu-test", "tokenspeed-npu-arm64-1npu"],
     ],
 )
 def test_unsupported_import_runners_fail_matrix_validation(tmp_path, labels):
@@ -470,11 +498,26 @@ def test_deleted_tasks_keep_their_directory_exclusions(tmp_path, directory):
     ("path", "expected"),
     [
         ("test/ci/deepswe/run_deepswe.sh", set()),
-        ("test/ci/run_slurm.sh", {"nvidia-gb200-slurm", "nvidia-gb300-slurm"}),
+        (".github/workflows/nvidia-b200-tests-pack.yml", {"nvidia-x86"}),
+        (".github/actions/run-slurm-pack/action.yml", {"nvidia-x86"}),
+        (
+            "test/ci/run_slurm.sh",
+            {"nvidia-x86", "nvidia-gb200-slurm", "nvidia-gb300-slurm"},
+        ),
         (
             "test/ci_system/slurm_submit.py",
-            {"nvidia-gb200-slurm", "nvidia-gb300-slurm"},
+            {"nvidia-x86", "nvidia-gb200-slurm", "nvidia-gb300-slurm"},
         ),
+        ("test/ci_system/test_slurm_submit.py", set()),
+        ("test/ci_system/pr_test_scope.py", set(RUNNER_GROUPS)),
+        ("tokenspeed-scheduler/tests/cpp/test_block_pool.cpp", set()),
+        ("tokenspeed-scheduler/python/tests/test_retraction_image.py", set()),
+        ("tokenspeed-scheduler/CMakeLists.txt", set(RUNNER_GROUPS)),
+        (
+            f"{KERNEL}/ops/gemm/_hipblaslt/configs/gcn_arch=gfx950.csv",
+            {"amd-mi350", "amd-mi450"},
+        ),
+        (f"{KERNEL}/ops/gemm/_hipblaslt/tuning.py", set(RUNNER_GROUPS)),
     ],
 )
 def test_runner_group_scoped_paths(path, expected):
@@ -543,6 +586,13 @@ def test_workflow_classifies_the_checkout_after_installing_pyyaml(
     runner_group, workflow_path
 ):
     workflow = load_yaml(REPO_ROOT / workflow_path)
+    plan_job = workflow["jobs"].get("plan")
+    if plan_job is not None:
+        names = [step.get("name") for step in plan_job["steps"]]
+        assert names.index("Install plan dependency") < names.index("Plan tasks")
+        plan_step = plan_job["steps"][names.index("Plan tasks")]
+        assert f"--runner-group {runner_group}" in plan_step["run"]
+        return
     steps = next(
         job["steps"]
         for job in workflow["jobs"].values()

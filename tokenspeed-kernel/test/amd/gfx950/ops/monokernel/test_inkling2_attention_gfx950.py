@@ -28,6 +28,9 @@ import math
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import (
+    fake_quantize_block_scaled_nvfp4,
+)
 from utils import is_cdna4
 
 if not is_cdna4():
@@ -54,8 +57,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
     plan as ip,
 )
-
-DIMS = ip.GEOMETRIES[0]  # Inkling 2 Small
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.inkling2 import (  # noqa: E402
     quant,
     route,
@@ -152,24 +153,26 @@ def _attention_reference(dims, q, keys, values, rel, gate, sink, L):
     return gated.float().bfloat16().float().view(-1)
 
 
-# The half-width geometry, whose checkpoint verifies blocks of 4 tokens.
-_HALF = ip.GEOMETRIES[1]
+# Inkling 2 Small's geometry, whose checkpoint verifies blocks of 8 tokens,
+# and the half-width geometry, whose checkpoint verifies blocks of 4.
+_SMALL, _HALF = ip.GEOMETRIES
 
 
 def _geometry_cases(cases, half_cases):
-    """``cases`` at every geometry, then ``half_cases`` (4-token verify
-    blocks) at the half-width one, each as ``(dims, *case)``."""
+    """``cases`` at Inkling 2 Small's geometry, then ``half_cases`` at the
+    half-width one, each as ``(dims, *case)``. The half-width geometry
+    differs in its head block; its cases are mostly the blocks its
+    checkpoint verifies (4 tokens)."""
     return [
-        pytest.param(d, *case, id=f"{d.hidden}-{case}")
-        for d in ip.GEOMETRIES
-        for case in cases
+        pytest.param(_SMALL, *case, id=f"{_SMALL.hidden}-{case}") for case in cases
     ] + [pytest.param(_HALF, *case, id=f"{_HALF.hidden}-{case}") for case in half_cases]
 
 
 @pytest.mark.parametrize(
     "dims,rows,chain,first",
     _geometry_cases(
-        [(1, 1, 40), (8, 8, 300), (8, 8, 1500)], [(4, 4, 300), (4, 4, 1500)]
+        [(1, 1, 40), (8, 8, 300), (8, 8, 1500)],
+        [(1, 1, 40), (4, 4, 300), (4, 4, 1500)],
     ),
 )
 def test_attention_and_merge_match_tokenspeed_math(dims, rows, chain, first):
@@ -250,20 +253,19 @@ MAX_SEQLEN_K = 262144
     _geometry_cases(
         [
             (1, (40,)),
-            (8, (40,)),
-            (8, (300,)),
+            # One verify block just inside the 1024-key window.
             (8, (1013,)),
-            (8, (1500,)),
-            (8, (4096,)),
-            # Verify batches of 2, 4 and 8 requests, each of its own length.
+            # Verify batches of 2, 4 and 8 requests, each of its own length
+            # (within and past the window).
             (8, (300, 1500)),
             (8, (40, 1013, 1500, 4096)),
             (8, (40, 300, 1013, 1500, 4096, 77, 1024, 2048)),
         ],
         [
-            (4, (40,)),
+            (1, (40,)),
+            # A batch of 8-token blocks at the half-width head block.
+            (8, (40, 1013, 1500, 4096)),
             (4, (1013,)),
-            (4, (1500,)),
             (4, (300, 1500)),
             (4, (40, 1013, 1500, 4096)),
             (4, (40, 300, 1013, 1500, 4096, 77, 1024, 2048)),
@@ -401,11 +403,22 @@ def _topk_kernel(scratch, step, bias, PLAN: gl.constexpr):
 
 
 # The routing and quantization stages at every geometry the plans lay out
-# (384 or 128 experts; 288 or 144 quantization groups a row).
-_ROUTE_DIMS = pytest.mark.parametrize(
-    "dims", ip.GEOMETRIES, ids=[f"h{d.hidden}" for d in ip.GEOMETRIES]
+# (384 or 128 experts; 288 or 144 quantization groups a row). They take a
+# task a row: one row, rows that fit the CTAs past the stage's first, and
+# rows that wrap around the grid. Their placement does not depend on the
+# geometry, so the half-width one runs only the rows that wrap.
+_ROUTE_CASES = pytest.mark.parametrize(
+    "dims,rows,chain",
+    [
+        pytest.param(d, rows, chain, id=f"{rows}-{chain}-h{d.hidden}")
+        for d, rows, chain in (
+            (_SMALL, 1, 1),
+            (_SMALL, 8, 8),
+            (_SMALL, 64, 8),
+            (_HALF, 64, 8),
+        )
+    ],
 )
-_ROUTE_ROWS = [(1, 1), (4, 4), (8, 8), (16, 8), (32, 8), (64, 8)]
 
 
 def _monokernel_topk(plan, logits, bias):
@@ -433,8 +446,7 @@ def _monokernel_topk(plan, logits, bias):
     )
 
 
-@_ROUTE_DIMS
-@pytest.mark.parametrize("rows,chain", _ROUTE_ROWS)
+@_ROUTE_CASES
 def test_topk_matches_tokenspeed_routing(dims, rows, chain):
     g = torch.Generator().manual_seed(rows)
     E = dims.routed
@@ -458,8 +470,7 @@ def test_topk_matches_tokenspeed_routing(dims, rows, chain):
         )
 
 
-@_ROUTE_DIMS
-@pytest.mark.parametrize("rows,chain", _ROUTE_ROWS)
+@_ROUTE_CASES
 def test_topk_equals_regular_topk(dims, rows, chain):
     """The ids and weight bits of the regular decode top-k
     (``triton_block_scaled_topk``, which ``Inkling2MoE`` runs without a
@@ -493,46 +504,7 @@ def _quant_kernel(scratch, step, PLAN: gl.constexpr, N: gl.constexpr):
         quant.quant_stage(mb.row(task), "x_mlp", "xq", "xa", "xq_flag", N, "quant")
 
 
-def _e2m1(y):
-    """Round to the nearest E2M1 value, ties to the even code (TokenSpeed's
-    thresholds 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5), saturating at 6."""
-    a = y.abs()
-    v = torch.full_like(a, 0.5)
-    v = torch.where(a <= 0.25, 0.0, v)
-    v = torch.where(a >= 0.75, 1.0, v)
-    v = torch.where(a > 1.25, 1.5, v)
-    v = torch.where(a >= 1.75, 2.0, v)
-    v = torch.where(a > 2.5, 3.0, v)
-    v = torch.where(a >= 3.5, 4.0, v)
-    v = torch.where(a > 5.0, 6.0, v)
-    return torch.where(y < 0, -v, v)
-
-
-def _nvfp4_reference(x):
-    """``bf16(v sc)`` and amax of rows ``x [R, N]`` (FP32 values)."""
-    amax = x.abs().amax(-1, keepdim=True)
-    enc = torch.clamp(torch.tensor(1536.0) / amax, max=3.4028234663852886e38)
-    dec = 1.0 / enc
-    outer = amax * (1.0 / 1536.0)
-    groups = x.view(x.shape[0], -1, 16)
-    gm = groups.abs().amax(-1, keepdim=True)
-    cands = []
-    for target in (6.0, 4.0):
-        sc = torch.clamp(gm * (enc[:, :, None] * (1.0 / target)), max=448.0)
-        sc = sc.to(torch.float8_e4m3fn).float()
-        inv = torch.clamp(1.0 / (sc * dec[:, :, None]), max=3.4028234663852886e38)
-        v = _e2m1((groups * inv).double()).float()
-        value = v * sc
-        e = (groups - value * outer[:, :, None]).abs()
-        while e.shape[-1] > 1:
-            e = e.view(*e.shape[:-1], -1, 2).sum(-1)
-        cands.append((value, e))
-    best = torch.where(cands[1][1] < cands[0][1], cands[1][0], cands[0][0])
-    return best.view(x.shape).bfloat16().float(), amax.view(-1)
-
-
-@_ROUTE_DIMS
-@pytest.mark.parametrize("rows,chain", _ROUTE_ROWS)
+@_ROUTE_CASES
 def test_nvfp4_quant_matches_tokenspeed(dims, rows, chain):
     g = torch.Generator().manual_seed(rows)
     plan = ip.local_layer_plan(dims, rows, chain, "nvfp4", False, False).only(
@@ -560,7 +532,7 @@ def test_nvfp4_quant_matches_tokenspeed(dims, rows, chain):
         **extern_compile_options(),
     )
     torch.cuda.synchronize()
-    want, amax = _nvfp4_reference(x.float())
+    want, amax = fake_quantize_block_scaled_nvfp4(x.float())
     for r in range(rows):
         got = words(scratch, plan, "xq", dims.hidden // 2, row=r)
         got = got.view(torch.bfloat16).float().cpu()
@@ -755,54 +727,69 @@ def _full_launch(case, chain, plan, scratch, tag, shared):
     )
 
 
+def _full_attention_cases(cases):
+    """``(dims, chain, firsts, shared)`` params of ``(dims, chain, firsts,
+    shareds)`` cases, one for each ``shared`` in ``shareds``."""
+    return [
+        pytest.param(
+            d, chain, firsts, shared, id=f"{shared}-{d.hidden}-{(chain, firsts)}"
+        )
+        for d, chain, firsts, shareds in cases
+        for shared in shareds
+    ]
+
+
+# The rows a task takes (``shared``): a row (0), or a verify block's 4 or 8
+# (``shared_attention_stage``; blocks of 8 are served at
+# ``ip.SHARED_ATTENTION``'s: 4 up to 16 rows, else 8). Each length set runs
+# a row a task at Small's geometry or, for the longest context and the
+# batches of 4 and 8 requests, at the half-width one's blocks of 4; Small's
+# blocks of 8 also run at their served rows a task. The sets of a block's
+# edges (a split length step, padded rows, the relative logits' edge) run
+# both 4 and 8, whose tasks split a block in halves differently. The
+# half-width geometry runs every ``shared`` at its head block on two of
+# those sets.
 @pytest.mark.parametrize(
-    "dims,chain,firsts",
-    _geometry_cases(
+    "dims,chain,firsts,shared",
+    _full_attention_cases(
         [
-            (1, (40,)),
-            (8, (40,)),
-            (8, (1013,)),
-            (8, (1020,)),
-            (8, (3000,)),
-            (8, (9000,)),
-            (8, (32760,)),
-            (8, (70000,)),
+            (_SMALL, 1, (40,), (0,)),
+            # One verify block across 1024 keys (32 keys a split, then 64),
+            # one ending at 32 whole splits of 1024 keys.
+            (_SMALL, 8, (1020,), (0, 4, 8)),
+            (_SMALL, 8, (32760,), (0, 4)),
             # The served context length's last verify block.
-            (8, (FULL_MAX_SEQLEN_K - 8,)),
+            (_SMALL, 8, (FULL_MAX_SEQLEN_K - 8,), (4,)),
             # Verify batches of 2, 4 and 8 requests, each of its own length.
-            (8, (300, 9000)),
-            (8, (40, 1013, 4096, 20000)),
-            (8, (40, 300, 1013, 1500, 4096, 77, 9000, 2048)),
+            (_SMALL, 8, (300, 9000), (0, 4)),
+            (_SMALL, 8, (40, 1013, 4096, 20000), (8,)),
+            (_SMALL, 8, (40, 300, 1013, 1500, 4096, 77, 9000, 2048), (8,)),
             # Rows of a verify block whose split lengths differ (1024 keys and
             # past: 32 keys a split, then 64); a block of 8 padded rows at 0.
-            (8, (1018, 2045, 50000, 3069)),
-            (8, (0, 40)),
+            (_SMALL, 8, (1018, 2045, 50000, 3069), (4, 8)),
+            (_SMALL, 8, (0, 40), (0, 4, 8)),
             # Lengths of several thousand keys whose block 1024 keys back holds
-            # the relative logits' edge for some rows of a block but not others.
-            (8, (8743, 8345)),
-            (8, (9175, 8477)),
-        ],
-        [
-            (4, (40,)),
-            (4, (1020,)),
-            (4, (9000,)),
-            (4, (FULL_MAX_SEQLEN_K - 4,)),
-            (4, (300, 9000)),
-            (4, (40, 1013, 4096, 20000)),
-            (4, (1018, 2045, 50000, 3069)),
-            (4, (0, 40)),
-            (4, (40, 300, 1013, 1500, 4096, 77, 9000, 2048)),
-        ],
+            # the relative logits' edge for some rows of a block but not others
+            # (the second request's last 4 rows, then its first 4).
+            (_SMALL, 8, (8743, 8345), (0, 4, 8)),
+            (_SMALL, 8, (9175, 8477), (0, 4, 8)),
+            (_HALF, 1, (40,), (0,)),
+            (_HALF, 8, (1020,), (0, 4, 8)),
+            (_HALF, 8, (9175, 8477), (4, 8)),
+            (_HALF, 4, (1020,), (0,)),
+            (_HALF, 4, (FULL_MAX_SEQLEN_K - 4,), (0,)),
+            (_HALF, 4, (40, 1013, 4096, 20000), (0,)),
+            (_HALF, 4, (1018, 2045, 50000, 3069), (0,)),
+            (_HALF, 4, (0, 40), (0,)),
+            (_HALF, 4, (40, 300, 1013, 1500, 4096, 77, 9000, 2048), (0,)),
+        ]
     ),
 )
-@pytest.mark.parametrize("shared", [0, 4, 8])
 def test_full_attention_and_merge_equal_regular_decode(dims, chain, firsts, shared):
     """A full attention layer's stages equal, bit for bit, the regular
     decode of the same rows (no window, 32 splits of one or more KV
     blocks, relative logits within 1024 keys), with a row a task or a
     verify block's 8 or 4 rows a task (``shared``)."""
-    if shared and chain != 8:
-        pytest.skip("a task shares a verify block's 8 rows")
     hq, hkv = dims.q_heads, dims.kv_heads
     case = _full_case(dims, firsts, chain, firsts[0] + len(firsts))
     rows = case["rows"]

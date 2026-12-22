@@ -23,27 +23,15 @@
 from __future__ import annotations
 
 import functools
-from pathlib import Path
 
 import torch
-
-
-def _objs_dir() -> Path:
-    return Path(__file__).resolve().parent / "objs"
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @functools.cache
 def _load_indexer_topk_module():
     """Load the pre-compiled indexer_topk shared library via TVM FFI."""
-    import tvm_ffi
-
-    so_path = _objs_dir() / "indexer_topk" / "indexer_topk.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel indexer_topk library not found at {so_path}. "
-            "Run `pip install -e tokenspeed-kernel/python/` to build."
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("indexer_topk")
 
 
 def indexer_topk_prefill(
@@ -60,7 +48,7 @@ def indexer_topk_prefill(
     ``index_topk`` candidates lists them in order and pads with -1.
 
     Args:
-        logits: FP32 ``[rows, columns]`` CUDA scores.
+        logits: FP32 or BF16 ``[rows, columns]`` CUDA scores.
         row_starts: Contiguous int32 ``[rows]`` first candidate column.
         row_ends: Contiguous int32 ``[rows]`` end (exclusive) of the candidates.
         indices: int32 ``[rows, >= index_topk]`` output. Rows are written

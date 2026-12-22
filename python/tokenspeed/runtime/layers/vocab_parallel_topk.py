@@ -94,8 +94,6 @@ class VocabParallelTopK:
         self.logit_scale = logit_scale
         self.softcapping = softcapping
         self._enabled = False
-        self._radix_topk = None
-        self._shard_seq_lens: torch.Tensor | None = None
         self._gather_buffers: tuple[torch.Tensor, torch.Tensor] | None = None
         self._plan(int(tp_rank), bool(skip_all_gather), bool(dp_sampling_enabled))
 
@@ -144,84 +142,6 @@ class VocabParallelTopK:
             )
             return
         self._enabled = True
-        self._radix_topk = self._probe_radix_topk(num_org)
-
-    def _probe_radix_topk(self, num_cols: int):
-        """The vendored single-pass radix top-k, if it serves this shard.
-
-        The vendored TensorRT-LLM kernel takes the ``[rows, vocab/tp]``
-        top-16 in one pass. Probed here, at the widest row count, so its
-        scratch arena is allocated before the caller is ever captured. Then
-        run at every smaller row count: the row count picks the kernel's
-        chunking, and each chunking compiles on first use.
-
-        Args:
-            num_cols: Columns in this rank's vocabulary shard.
-
-        Returns:
-            The runner class, or None to keep ``torch.topk``.
-        """
-        from tokenspeed_kernel.ops.attention.dsa.cute_dsl import (
-            has_cute_dsl_decode_topk,
-        )
-
-        if not has_cute_dsl_decode_topk():
-            return None
-        from tokenspeed_kernel.thirdparty.cute_dsl.topk import (
-            CuteDSLTopKDecodeSinglePassMultiCTAClusterRunner as runner,
-        )
-
-        device = self.lm_head.weight.device
-        probe = torch.zeros(
-            self.max_rows, num_cols, dtype=torch.bfloat16, device=device
-        )
-        lens = torch.full((self.max_rows,), num_cols, dtype=torch.int32, device=device)
-        try:
-            runner._row_states_initialized = False
-            indices, values = runner.forward(
-                probe, lens, self.top_k, 1, return_val=True
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.info(f"Radix top-k unavailable ({exc!s}); using torch.topk")
-            return None
-        if indices is None or values is None:
-            # Cluster capacity refused the shape; the base runner does not
-            # earn a second code path here.
-            logger.info(
-                f"Radix top-k declined rows={self.max_rows:d} cols={num_cols:d}; using "
-                "torch.topk",
-            )
-            return None
-        for rows in range(1, self.max_rows):
-            runner.forward(probe[:rows], lens[:rows], self.top_k, 1, return_val=True)
-        return runner
-
-    def _shard_topk(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Per-row top-k over this rank's vocabulary shard.
-
-        Args:
-            logits: This rank's ``[rows, shard]`` logits.
-
-        Returns:
-            Unsorted ``(values, ids)``; the caller re-selects across ranks
-            afterwards, so within-shard order does not matter.
-        """
-        if self._radix_topk is None:
-            return torch.topk(logits, self.top_k, dim=-1, sorted=False)
-        rows, cols = logits.shape
-        lens = self._shard_seq_lens
-        if lens is None or lens.shape[0] < rows:
-            lens = torch.full(
-                (self.max_rows,), cols, dtype=torch.int32, device=logits.device
-            )
-            self._shard_seq_lens = lens
-        self._radix_topk._row_states_initialized = False
-        ids, values = self._radix_topk.forward(
-            logits, lens[:rows], self.top_k, 1, return_val=True
-        )
-        if ids is None:
-            return torch.topk(logits, self.top_k, dim=-1, sorted=False)
-        return values, ids
 
     def _ensure_gather_buffers(
         self, rows: int, device: torch.device
@@ -295,9 +215,7 @@ class VocabParallelTopK:
         logits = self._shard_logits(hidden_states)[:, : int(shard.num_org_elements)]
         rows, columns = logits.shape
         staged, landing = self._ensure_gather_buffers(rows, logits.device)
-        if self._radix_topk is None and vocab_shard_topk_supports(
-            logits.dtype, columns, top_k
-        ):
+        if vocab_shard_topk_supports(logits.dtype, columns, top_k):
             # The draft caps the kept values after the merge, in fp32.
             vocab_shard_topk(
                 logits,
@@ -314,7 +232,7 @@ class VocabParallelTopK:
         else:
             if self.logit_scale is not None:
                 logits.mul_(self.logit_scale)
-            values, ids = self._shard_topk(logits)
+            values, ids = torch.topk(logits, top_k, dim=-1, sorted=False)
             staged[:, :top_k].copy_(values)
             # Global ids in fp32, in one launch: both terms are exact below 2**24.
             torch.add(ids, float(vocab_start), out=staged[:, top_k:])

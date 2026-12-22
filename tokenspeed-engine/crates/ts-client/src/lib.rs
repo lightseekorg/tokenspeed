@@ -29,6 +29,14 @@
 //! rank connects the same way and takes encode requests only
 //! ([`EngineClient::encode`]).
 //!
+//! The client closes permanently the first time its engine group cannot
+//! serve, and [`EngineClient::wait_closed`] reports why: an engine announced
+//! its shutdown, the output socket failed, or the client was dropped. A
+//! supervisor waits on that instead of discovering the close from a failed
+//! request. A rank that dies without either signal shows only as silence;
+//! [`EngineClient::stale_engines`] answers that case, within the limits its
+//! documentation states.
+//!
 //! ```no_run
 //! # async fn run() -> ts_client::Result<()> {
 //! use std::time::Duration;
@@ -67,7 +75,9 @@ mod config;
 mod error;
 mod handshake;
 
-pub use client::{ClientListener, EngineClient, EngineLoad, OutputChunk, RequestStream};
+pub use client::{
+    AddOutcome, AddStats, ClientListener, EngineClient, EngineLoad, OutputChunk, RequestStream,
+};
 pub use config::{ClientConfig, LoadBalance, Routing};
 pub use error::{Error, Result, StreamError};
 pub use handshake::EngineInfo;

@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Binding-smoke tests for the cache-group scheduler (no GPU).
 
 The scheduler scenarios themselves are covered by the C++ suites
@@ -251,26 +271,27 @@ def _make_k3_128k_config(num_device_pages: int) -> ts.SchedulerConfig:
 
 
 def test_k3_reports_group_aware_single_request_capacity() -> None:
-    # Each State group holds two slots (the input checkpoint and the live
-    # state) whatever the prompt length. The three groups therefore leave 278
-    # of the 284 usable parents for Full KV: 278 * 12 child pages, of which a
-    # tail handover holds one and the copy-in block of a prompt end another,
-    # so P=128 exposes (278 * 12 - 2) * 128 tokens.
+    # Each State group holds one live block in steady state whatever the prompt
+    # length. The three groups therefore leave 281 of the 284 usable parents
+    # for Full KV: 281 * 12 child pages, of which a tail handover holds one and
+    # the copy-in block of a prompt end another, so P=128 exposes
+    # (281 * 12 - 2) * 128 tokens.
     scheduler = ts.Scheduler(_make_k3_128k_config(285))
-    assert scheduler.max_single_request_tokens() == 426_752
+    assert scheduler.max_single_request_tokens() == 431_360
 
 
 def test_k3_128k_requires_group_aware_shared_pool_geometry() -> None:
     prompt = _spec("128k", list(range(131_072)))
 
-    # Six State parents plus 86 Full parents admit 128K; one fewer Full parent
-    # is 512 tokens short because each Full parent carries 12 * 128 tokens.
-    undersized = ts.Scheduler(_make_k3_128k_config(92))
+    # Three State parents plus 86 Full parents admit 128K; one fewer Full
+    # parent is 512 tokens short because each Full parent carries 12 * 128
+    # tokens.
+    undersized = ts.Scheduler(_make_k3_128k_config(89))
     assert undersized.max_single_request_tokens() < 131_072
 
-    corrected = ts.Scheduler(_make_k3_128k_config(93))
+    corrected = ts.Scheduler(_make_k3_128k_config(90))
     before = corrected.available_lcm_blocks()
-    assert before == 92
+    assert before == 89
     corrected.submit_requests([prompt])
     completed_tokens = 0
     for chunk in range(32):
@@ -515,6 +536,8 @@ def test_host_pools_require_explicit_packing_for_every_group(host_pool: str) -> 
         cfg.num_host_pages = 33
         cfg.disable_l2_cache = False
         cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+        cfg.host_store_hold_max_plans = 0
+        cfg.host_store_hold_max_blocks = 0
     else:
         cfg.num_snapshot_pages = 33
         cfg.max_retracted_requests = 4
@@ -751,8 +774,10 @@ def test_prefix_hit_replays_window_and_exposes_extend_replay_lens() -> None:
     assert list(op.input_lengths) == [24]
     assert list(op.input_ids) == tokens[16:] + list(range(901, 909))
     swa_row = list(dict(op.block_tables)["swa"][0])
-    assert swa_row[:4] == [0, 0, 0, 0], "no swa page below the replay window"
-    assert all(page > 0 for page in swa_row[4:11]), "private swa pages from s=16"
+    # Prompt 40 tokens with window=16, grain=4 retains [25, 40) plus the decode
+    # slot -> private pages start at slot 6 (25 // 4); slots below stay holes.
+    assert swa_row[:6] == [0] * 6, "no swa page below the trailing retention window"
+    assert all(page > 0 for page in swa_row[6:11]), "private swa pages from slot 6"
     assert "extend_replay_lens=[16]" in repr(op)
 
 

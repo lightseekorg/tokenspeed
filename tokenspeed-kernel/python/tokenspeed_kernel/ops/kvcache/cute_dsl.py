@@ -37,6 +37,18 @@ def _ptr(tensor, dtype):
     )
 
 
+def _copy_word(host, device):
+    import cutlass
+
+    row_bytes = device.shape[1:].numel() * device.element_size()
+    alignment = row_bytes | host.data_ptr() | device.data_ptr()
+    if alignment % 16 == 0:
+        return 16, cutlass.Uint128
+    if alignment % 4 == 0:
+        return 4, cutlass.Uint32
+    return 1, cutlass.Uint8
+
+
 def _launch(key, factory, args, device):
     import cuda.bindings.driver as cuda
     from cutlass import cute
@@ -128,7 +140,7 @@ def cute_dsl_zero_host_byte_ranges(backing, ranges, *, device):
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(9, 0), vendors=frozenset({"nvidia"})
     ),
-    signatures=format_signatures("selected", "dense", {torch.int32}),
+    signatures=format_signatures("selected", "dense", {torch.int32, torch.int64}),
     priority=Priority.PERFORMANT,
 )
 def cute_dsl_offload_materialize(
@@ -155,8 +167,11 @@ def cute_dsl_offload_materialize(
 ):
     """Resolve request unions and copy unique misses; preserve selection order.
 
-    History/mapping metadata is int32; scheduler request IDs may be int64.
-    Scratch is allocated by the cache storage plan.
+    History IDs, write destinations and scratch destinations are int64. Final
+    attention read mappings may be int32 when the bound hot pool fits that ABI.
+    Hash owners, per-request LRU slot indices and counts remain int32.
+    Scratch is allocated by the cache storage plan. Each request's miss IDs
+    and destinations form a compact prefix of length ``miss_counts``.
     ``entry_dest`` holds canonical destinations; hash arrays are empty for the
     shared-table geometry. Mutates tags/LRU/miss outputs and returns via output.
     """
@@ -166,10 +181,14 @@ def cute_dsl_offload_materialize(
     import cutlass
     from tokenspeed_kernel.ops.kvcache._cute_dsl.offload_hash import HashResolve
 
+    topk = topk.contiguous()
     width = topk.shape[-1] * queries
-    from tokenspeed_kernel.ops.kvcache.offload import hash_geometry
+    from tokenspeed_kernel.ops.kvcache.offload import _hash_plan
 
-    size, shared = hash_geometry(queries, topk.shape[-1])
+    reserved = stride - hot
+    size, shared, ring_size = _hash_plan(
+        queries, topk.shape[-1], hot=hot, reserved=reserved, device=device.device
+    )
     arrays = (
         topk,
         rids,
@@ -193,19 +212,21 @@ def cute_dsl_offload_materialize(
         ),
         cutlass.Int32(rids.numel()),
     )
-    geometry = (hot, stride, queries, width, size, shared)
+    geometry = (hot, stride, queries, width, size, shared, ring_size)
     _launch(
         ("hash", *geometry, *(t.dtype for t in arrays)),
         lambda: HashResolve(*geometry),
         args,
         device.device,
     )
-    cute_dsl_offload_copy_rows(
+    cute_dsl_offload_copy_rows_compacted(
         host,
         device,
-        miss_ids[: topk.numel()],
-        miss_dst[: topk.numel()],
-        writeback=False,
+        miss_ids,
+        miss_dst,
+        miss_counts,
+        batch=rids.numel(),
+        width=width,
     )
 
 
@@ -214,18 +235,12 @@ def cute_dsl_offload_copy_rows(host, device, full_ids, hot_ids, *, writeback):
     import cutlass
     from tokenspeed_kernel.ops.kvcache._cute_dsl.offload_hash import CopyRows
 
-    row_bytes = device[0].numel() * device.element_size()
-    word = (
-        4
-        if row_bytes % 4 == 0
-        and host.data_ptr() % 4 == 0
-        and device.data_ptr() % 4 == 0
-        else 1
-    )
-    dtype = cutlass.Uint32 if word == 4 else cutlass.Uint8
+    row_bytes = device.shape[1:].numel() * device.element_size()
+    word, dtype = _copy_word(host, device)
+    bypass_16b = word == 16
     args = (
-        _ptr(host, dtype),
-        _ptr(device, dtype),
+        cutlass.Int64(host.data_ptr()) if bypass_16b else _ptr(host, dtype),
+        cutlass.Int64(device.data_ptr()) if bypass_16b else _ptr(device, dtype),
         _ptr(
             full_ids, cutlass.Int64 if full_ids.dtype == torch.int64 else cutlass.Int32
         ),
@@ -235,10 +250,41 @@ def cute_dsl_offload_copy_rows(host, device, full_ids, hot_ids, *, writeback):
     if full_ids.numel():
         _launch(
             ("copy", row_bytes, word, writeback, full_ids.dtype, hot_ids.dtype),
-            lambda: CopyRows(row_bytes // word, writeback),
+            lambda: CopyRows(row_bytes // word, writeback, bypass_16b),
             args,
             device.device,
         )
+
+
+def cute_dsl_offload_copy_rows_compacted(
+    host, device, miss_ids, miss_dst, miss_counts, *, batch, width
+):
+    """Copy the first miss_counts[b] pairs in each width-strided request list."""
+    if not batch:
+        return
+
+    import cutlass
+    from tokenspeed_kernel.ops.kvcache._cute_dsl.offload_hash import CopyRowsCompacted
+
+    row_bytes = device.shape[1:].numel() * device.element_size()
+    word, dtype = _copy_word(host, device)
+    bypass_16b = word == 16
+    miss_arrays = (miss_ids, miss_dst, miss_counts)
+    args = (
+        cutlass.Int64(host.data_ptr()) if bypass_16b else _ptr(host, dtype),
+        cutlass.Int64(device.data_ptr()) if bypass_16b else _ptr(device, dtype),
+        *(
+            _ptr(t, cutlass.Int64 if t.dtype == torch.int64 else cutlass.Int32)
+            for t in miss_arrays
+        ),
+        cutlass.Int32(batch),
+    )
+    _launch(
+        ("copy_compacted", row_bytes, word, width, *(t.dtype for t in miss_arrays)),
+        lambda: CopyRowsCompacted(row_bytes // word, width, bypass_16b),
+        args,
+        device.device,
+    )
 
 
 def _metadata(mode, tensors, n, geometry, *, extra):
@@ -297,28 +343,31 @@ def seed_rows(host, device, keys, seeded, rids, history_rows, hot_rows):
     import cutlass
     from tokenspeed_kernel.ops.kvcache._cute_dsl.offload_hash import SeedRows
 
-    row_bytes = device[0].numel() * device.element_size()
-    word = (
-        4
-        if row_bytes % 4 == 0
-        and host.data_ptr() % 4 == 0
-        and device.data_ptr() % 4 == 0
-        else 1
+    history_rows = history_rows.contiguous()
+    hot_rows = hot_rows.contiguous()
+    row_bytes = device.shape[1:].numel() * device.element_size()
+    word, dtype = _copy_word(host, device)
+    bypass_16b = word == 16
+    meta_ptrs = tuple(
+        _ptr(t, cutlass.Int64 if t.dtype == torch.int64 else cutlass.Int32)
+        for t in (keys, seeded, rids, history_rows, hot_rows)
     )
-    dtype = cutlass.Uint32 if word == 4 else cutlass.Uint8
-    ptrs = (
-        _ptr(host, dtype),
-        _ptr(device, dtype),
-        *(
-            _ptr(t, cutlass.Int64 if t.dtype == torch.int64 else cutlass.Int32)
-            for t in (keys, seeded, rids, history_rows, hot_rows)
-        ),
+    args = (
+        cutlass.Int64(host.data_ptr()) if bypass_16b else _ptr(host, dtype),
+        cutlass.Int64(device.data_ptr()) if bypass_16b else _ptr(device, dtype),
+        meta_ptrs,
+        cutlass.Int32(rids.numel()),
+        cutlass.Int32(history_rows.shape[1]),
     )
-    args = (ptrs, cutlass.Int32(rids.numel()), cutlass.Int32(history_rows.shape[1]))
     if rids.numel() and history_rows.shape[1]:
         _launch(
-            ("seed", row_bytes, word, rids.dtype),
-            lambda: SeedRows(row_bytes // word),
+            (
+                "seed",
+                row_bytes,
+                word,
+                *(t.dtype for t in (keys, seeded, rids, history_rows, hot_rows)),
+            ),
+            lambda: SeedRows(row_bytes // word, bypass_16b),
             args,
             device.device,
         )
@@ -330,7 +379,7 @@ def seed_locations(
 ):
     """Resolve page rows at the backend boundary, returning history/hot pairs."""
     history = torch.empty(
-        (requests.numel(), hot + cyclic), dtype=torch.int32, device=table.device
+        (requests.numel(), hot + cyclic), dtype=torch.int64, device=table.device
     )
     hot_rows = torch.empty_like(history)
     _metadata(

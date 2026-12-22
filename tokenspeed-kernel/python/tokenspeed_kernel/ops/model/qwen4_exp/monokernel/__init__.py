@@ -89,9 +89,11 @@ def _prepare(kind: str, max_rows: int, tensors, dense_tiled: bool, override):
         if override is not None:
             raise
         return None
-    weights, scratch_pairs, late_weights = prepare(
-        tensors=tensors, dense_tiled=dense_tiled, max_rows=max_rows
-    )
+    packed = prepare(tensors=tensors, dense_tiled=dense_tiled, max_rows=max_rows)
+    if packed is None:
+        # The kernel does not serve the layer's dimensions (it logs why).
+        return None
+    weights, scratch_pairs, late_weights = packed
     return FusedDecodeLayer(
         decode=decode,
         weights=weights,
@@ -107,7 +109,9 @@ def prepare_qwen4_exp_delta_layer(
     dense_tiled: bool,
     override: str | None = None,
 ) -> FusedDecodeLayer | None:
-    """Pack a Qwen3.8-Flash-Next Gated DeltaNet layer for its monokernel.
+    """Pack a Qwen4-Exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B, ...) Gated
+    DeltaNet layer for its monokernel. The kernel takes the layer's
+    dimensions from the tensors' shapes and ``tensors["top_k"]``.
 
     Args:
         max_rows: The most request rows (one token each) a decode step will
@@ -115,13 +119,15 @@ def prepare_qwen4_exp_delta_layer(
         tensors: The layer's weights by role (see
             ``tokenspeed_kernel_amd...qwen4_exp.weights.pack_delta_layer``).
             ``tensors["experts"]`` names the MoE block's format: ``"mxfp4"``
-            (``pack_moe``'s tensors) or ``"bf16"`` (``pack_moe_bf16``'s).
+            (``pack_moe``'s tensors) or ``"bf16"`` (``pack_moe_bf16``'s), and
+            ``tensors["top_k"]`` the routed experts a token takes.
         dense_tiled: Whether the dense MXFP4 weights are already in N16 tile
             order (the MFMA linear layout) rather than checkpoint order.
         override: Optional registered kernel name to force.
 
     Returns:
-        The packed layer, or None when no monokernel serves ``max_rows`` here.
+        The packed layer, or None when no monokernel serves ``max_rows`` or
+        the layer's dimensions here.
     """
     return _prepare("qwen4_exp_delta_layer", max_rows, tensors, dense_tiled, override)
 
@@ -224,7 +230,7 @@ def prepare_qwen4_exp_qsa_layer(
     dense_tiled: bool,
     override: str | None = None,
 ) -> FusedDecodeLayer | None:
-    """Pack a Qwen3.8-Flash-Next QSA attention layer for its monokernel.
+    """Pack a Qwen4-Exp QSA attention layer for its monokernel.
 
     Args and returns as in :func:`prepare_qwen4_exp_delta_layer`. ``tensors``
     follows ``...qwen4_exp.weights.pack_qsa_layer``.
@@ -235,7 +241,7 @@ def prepare_qwen4_exp_qsa_layer(
 def qwen4_exp_qsa_layer_decode(
     layer: FusedDecodeLayer,
     h: torch.Tensor,
-    h_out: torch.Tensor,
+    h_out: torch.Tensor | None,
     *,
     chain: int,
     cos_sin: torch.Tensor,
@@ -285,16 +291,18 @@ def qwen4_exp_qsa_layer_decode(
             positions [rows, 3], position tags [rows, 4])``. The kernel stages
             the index keys there instead of the recent ring, and its
             compression reads the members that earlier draft steps staged.
-        accepted: None, except in an MTP draft catch-up step (the draft's
-            first step over one request's verified rows): the request's int32
-            accepted length ``[1]``. Rows at or past it write K / V but no
-            index keys. As TokenSpeed's draft narrowing, only the live row
-            (the last accepted token's) runs the attention and the rest of
-            the layer, so ``h_out`` and ``mixed_out`` hold that one row.
+        accepted: None, except in the prefix launch of an MTP draft's first
+            step (the requests' verified rows, ``chain`` each): the requests'
+            int32 accepted lengths ``[requests]``. The launch then runs the
+            layer up to its KV write: every row writes its K / V, and the
+            rows before the accepted length also their index keys. Rows at
+            or past it are rejected tokens. ``h_out`` and ``mixed_out`` are
+            ``None``; each request's live row (its last accepted token) then
+            runs as an ordinary one-row decode launch.
         mixed_out: When :func:`prepare_qwen4_exp_qsa_layer` packed the layer
             with the model's final mixer (``tensors["final_mixer"]``, the last
-            layer), the BF16 mixer output (the LM head's input), with the
-            rows of ``h_out``. Else ``None``.
+            layer) and the launch is no prefix launch, the BF16 mixer output
+            (the LM head's input), with the rows of ``h_out``. Else ``None``.
         advance_step: Whether the launch moves ``step`` on when it ends (the
             last launch of a forward); ``step`` is then int32 ``[2]`` (the
             step and a count that stays 0 between launches).

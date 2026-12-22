@@ -27,10 +27,10 @@ dense-TP MLP partial."""
 import functools
 import importlib.util
 import os
-import socket
 import sys
 import traceback
 from pathlib import Path
+from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
 
 import pytest
@@ -43,7 +43,7 @@ from transformers import PretrainedConfig
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=60, suite="runtime-4gpu")
+register_cuda_ci(est_time=60, suite="runtime-4gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.models.dflash import DFlashDraftModel  # noqa: E402
@@ -68,6 +68,39 @@ def _draft(mapping: Mapping, hidden: int, layers: int = 0) -> DFlashDraftModel:
         dflash_config={"target_layer_ids": list(range(TAPS)), "block_size": 8},
     )
     return DFlashDraftModel(config, mapping)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU RMSNorm")
+def test_block_draft_consumes_fp32_target_embedding_in_draft_precision():
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
+    )
+
+    hidden = 128
+    mapping = Mapping(rank=0, world_size=1, attn_tp_size=1)
+    draft = _draft(mapping, hidden).to(device="cuda", dtype=torch.bfloat16)
+    embedding = VocabParallelEmbedding(128, hidden, params_dtype=torch.float32).cuda()
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    embedding.weight_loader(
+        embedding.weight, torch.randn(128, hidden, generator=generator, device="cuda")
+    )
+    ids = torch.tensor([67, 4], device="cuda")
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=0,
+        input_num_tokens=2,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0, 0, 1, 2),
+    )
+    out = draft(ctx, ids, torch.arange(2, device="cuda"), input_embeds=embedding(ids))
+    rounded = embedding.weight[ids].bfloat16()
+    expected = torch.nn.functional.rms_norm(rounded.float(), (hidden,), eps=1e-6)
+    torch.testing.assert_close(out.hidden_states, expected.bfloat16(), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("world_size", [1, 8])
@@ -127,7 +160,7 @@ TABLE = torch.randint(
 ).bfloat16()
 
 
-def _check_first_layer_embeds(rank, world_size, port, embed_shards):
+def _check_first_layer_embeds(rank, world_size, rendezvous, embed_shards):
     from tokenspeed.runtime.distributed.comm_ops import all_reduce
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager as pg_manager,
@@ -141,7 +174,7 @@ def _check_first_layer_embeds(rank, world_size, port, embed_shards):
     mapping = Mapping(rank=rank, world_size=world_size, attn_tp_size=world_size)
     pg_manager.init_distributed(
         mapping=mapping,
-        distributed_init_method=f"tcp://localhost:{port}",
+        distributed_init_method=rendezvous,
         backend="nccl",
     )
     pg_manager.init_process_group(mapping.dense.tp_group)
@@ -178,7 +211,7 @@ def test_the_first_layer_sums_to_one_embedding(world_size, embed_shards) -> None
         _worker,
         args=(
             world_size,
-            _open_port(),
+            file_rendezvous(),
             error_dict,
             functools.partial(_check_first_layer_embeds, embed_shards=embed_shards),
         ),
@@ -225,15 +258,9 @@ def _bf16_steps_apart(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (ordered(a) - ordered(b)).abs()
 
 
-def _open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def _worker(rank, world_size, port, error_dict, check):
+def _worker(rank, world_size, rendezvous, error_dict, check):
     try:
-        check(rank, world_size, port)
+        check(rank, world_size, rendezvous)
     except Exception:
         error_dict[rank] = traceback.format_exc()
     finally:
@@ -275,7 +302,7 @@ def _sink_drafter(model, device, max_bs: int, spec_num_tokens: int):
     )
     drafter.context_starts_buf = torch.zeros(max_bs, dtype=torch.int64, device=device)
     drafter.context_locs_buf = torch.zeros(
-        max_bs * spec_num_tokens, dtype=torch.int32, device=device
+        max_bs * spec_num_tokens, dtype=torch.int64, device=device
     )
     drafter._fused_kv_enabled = True
     drafter._init_context_taps()
@@ -283,7 +310,7 @@ def _sink_drafter(model, device, max_bs: int, spec_num_tokens: int):
     return drafter
 
 
-def _check_projection(rank, world_size, port):
+def _check_projection(rank, world_size, rendezvous):
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager as pg_manager,
     )
@@ -297,12 +324,14 @@ def _check_projection(rank, world_size, port):
     mapping = Mapping(rank=rank, world_size=world_size, attn_tp_size=world_size)
     pg_manager.init_distributed(
         mapping=mapping,
-        distributed_init_method=f"tcp://localhost:{port}",
+        distributed_init_method=rendezvous,
         backend="nccl",
     )
     pg_manager.init_process_group(mapping.attn.tp_group)
     global_server_args_dict["mapping"] = mapping
     global_server_args_dict["force_deterministic_rsag"] = False
+    # The normal rank setup sizes the RSAG workspace for the prefill chunk.
+    global_server_args_dict["chunked_prefill_size"] = ROWS
 
     hidden = 1024
     torch.manual_seed(11)
@@ -372,7 +401,7 @@ def _kernel_test_utils():
     return module
 
 
-def _check_extend_warmup(rank, world_size, port):
+def _check_extend_warmup(rank, world_size, rendezvous):
     """The drafter's extend warmup compiles the projection's Iris column
     gather for the rows a prefill brings (a long chunk and a short last one)."""
     from tokenspeed_kernel.ops.communication._iris.all_gather import (
@@ -393,7 +422,7 @@ def _check_extend_warmup(rank, world_size, port):
     mapping = Mapping(rank=rank, world_size=world_size, attn_tp_size=world_size)
     pg_manager.init_distributed(
         mapping=mapping,
-        distributed_init_method=f"tcp://localhost:{port}",
+        distributed_init_method=rendezvous,
         backend="nccl",
     )
     pg_manager.init_process_group(mapping.attn.tp_group)
@@ -479,9 +508,9 @@ def test_extend_warmup_compiles_the_context_write_into_slot_0():
     assert (_slot_rows(key)[1:49] != 7).all()
 
 
-def _warmup_worker(rank, world_size, port, error_dict):
+def _warmup_worker(rank, world_size, rendezvous, error_dict):
     try:
-        _check_extend_warmup(rank, world_size, port)
+        _check_extend_warmup(rank, world_size, rendezvous)
     except Exception:
         error_dict[rank] = traceback.format_exc()
     finally:
@@ -497,7 +526,9 @@ def _warmup_worker(rank, world_size, port, error_dict):
 )
 def test_extend_warmup_compiles_the_projection_gather():
     error_dict = mp.Manager().dict()
-    mp.spawn(_warmup_worker, args=(8, _open_port(), error_dict), nprocs=8, join=True)
+    mp.spawn(
+        _warmup_worker, args=(8, file_rendezvous(), error_dict), nprocs=8, join=True
+    )
     if error_dict:
         raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
 
@@ -510,7 +541,7 @@ def test_split_context_projection_matches_the_replicated_one(world_size):
     error_dict = mp.Manager().dict()
     mp.spawn(
         _worker,
-        args=(world_size, _open_port(), error_dict, _check_projection),
+        args=(world_size, file_rendezvous(), error_dict, _check_projection),
         nprocs=world_size,
         join=True,
     )
@@ -518,7 +549,7 @@ def test_split_context_projection_matches_the_replicated_one(world_size):
         raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))
 
 
-def _check_final_norm(rank, world_size, port, fusion_max_tokens):
+def _check_final_norm(rank, world_size, rendezvous, fusion_max_tokens):
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager as pg_manager,
     )
@@ -533,7 +564,7 @@ def _check_final_norm(rank, world_size, port, fusion_max_tokens):
     mapping = Mapping(rank=rank, world_size=world_size, attn_tp_size=world_size)
     pg_manager.init_distributed(
         mapping=mapping,
-        distributed_init_method=f"tcp://localhost:{port}",
+        distributed_init_method=rendezvous,
         backend="nccl",
     )
     pg_manager.init_process_group(mapping.dense.tp_group)
@@ -579,7 +610,7 @@ def test_final_norm_reduces_the_last_mlp_partial(world_size, fusion_max_tokens):
         _worker,
         args=(
             world_size,
-            _open_port(),
+            file_rendezvous(),
             error_dict,
             functools.partial(_check_final_norm, fusion_max_tokens=fusion_max_tokens),
         ),

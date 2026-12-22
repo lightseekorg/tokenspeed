@@ -28,7 +28,7 @@ use ts_client::OutputChunk;
 use ts_control::{
     event_loop::Load,
     ingress::{self, Admitted, IngressLimits, LogprobServability},
-    output::{FinishLog, ForwardResult, OutputProcessor, Role},
+    output::{ForwardResult, OutputProcessor, RequestLogConfig, Role},
     transport::output_batch,
 };
 use ts_scheduler::{ForwardBatchView, RequestSpec};
@@ -206,11 +206,12 @@ pub fn limits(config: &Config) -> IngressLimits {
         reasoning: None,
         reasoning_usage: None,
         logprobs: LogprobServability {
+            full_vocab_top_k: 0,
             supports_prompt_logprobs: true,
             logprob_order: "torch".into(),
+            blockwise_logprob_order: false,
             pipeline_parallel: false,
             disaggregated: false,
-            lm_head_tp_under_dp: false,
             computes_prompt_logprobs: true,
         },
     }
@@ -223,10 +224,9 @@ pub fn processor(config: &Config) -> OutputProcessor {
         Some((config.prompt + config.steps + 1) as i64),
         Role::Plain,
         false,
-        FinishLog {
-            enabled: false,
-            request_stats: false,
-            ttft_percentage: 0,
+        RequestLogConfig {
+            is_reporting_rank: false,
+            include_finish_stats: false,
         },
         false,
         None,
@@ -241,7 +241,7 @@ pub fn admit_one(
     match ingress::admit(request, &limits(config)).expect("request has a rid") {
         Admitted::Run(mut admission) => {
             processor.assign_admission(&mut admission.state);
-            processor.register(admission.rid, admission.state);
+            processor.register(admission.rid, admission.state, &admission.sampling_params);
             admission.spec
         }
         Admitted::Refused { state, .. } => panic!(

@@ -39,8 +39,10 @@ from tokenspeed.runtime.execution.slot_state import (
     slot_state_image_bytes,
     unpack_slot_rows,
 )
+from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.utils.nvtx import nvtx_range
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution._draft_overlap import DecodeGraphOverlap
@@ -58,6 +60,9 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
 
 
 # Extend-round graph series: the decode steps after step 0.
@@ -80,6 +85,7 @@ class DrafterExtendCapture:
     ladders: Mapping[str, CapturedLadder]
     # The capture stream the target's graphs used.
     stream: torch.cuda.Stream
+    memory_saver_adapter: TorchMemorySaverAdapter
     # Eager runs before each capture.
     num_warmup: int
     # Per-row width and dtype of the target's FULL hidden capture, the rows
@@ -109,23 +115,29 @@ class BaseDrafter:
     # publish one final readiness event for the complete speculative chain.
     supports_pd_layerwise_finalization = False
 
+    # Opt in only if run() is independent of the target's recurrent state
+    # and the scratch used to publish it.
+    supports_concurrent_state_commit = False
+
     # Whether this drafter threads a request-token-history view into every
     # draft forward. A draft model whose config requires the history must be
     # served by a drafter that declares this, or fail at startup instead of
     # forwarding without it.
     supports_request_token_history = False
 
-    # Whether this drafter can sample its proposals from a distribution q it
-    # records for verify (--enable-speculative-sampling): the step drafters
-    # sample one token per step from their own logits (dense q), DFlash2
-    # samples its candidate walk (sparse q over the selector's candidates).
-    # Other block drafters propose a whole block greedily and leave this False.
+    # A completed prompt normally produces a candidate window beside the anchor.
+    proposes_on_prefill = True
+    # Sampled proposals must record the distribution used for each draw.
     supports_speculative_sampling = False
     supports_dp_local_graph: bool = False
 
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``
     # instead of the dense ``RuntimeStates.draft_probs`` rows.
-    records_sparse_draft_q = False
+    supports_sparse_draft_q = False
+
+    def supports_point_proposals(self) -> bool:
+        """Whether the drafter can emit deterministic IDs without a dense sampler."""
+        return False
 
     # Whether every sampled proposal comes from ``sample_draft_step`` over the
     # draft model's own head, which can then hand it this rank's vocabulary
@@ -158,10 +170,18 @@ class BaseDrafter:
         self.attn_backend = attn_backend
         self.token_to_kv_pool = token_to_kv_pool
         self.vocab_size = vocab_size
-        # Bound by ``bind_sampling_backend`` under --enable-speculative-sampling;
-        # None keeps the argmax proposal.
+        # Dense chains bind the sampler before the first forward.
         self.draft_sampler: DraftProposalSampler | None = None
         self.decode_overlap: DecodeGraphOverlap | None = None
+        self.memory_saver_adapter: TorchMemorySaverAdapter = (
+            TorchMemorySaverAdapter.create(enable=False, device="cpu")
+        )
+
+    def bind_memory_saver_adapter(
+        self, memory_saver_adapter: TorchMemorySaverAdapter
+    ) -> None:
+        """Bind the memory-saver adapter for persistent drafter buffers."""
+        self.memory_saver_adapter = memory_saver_adapter
 
     def set_cache_pool(self, token_to_kv_pool: CachePool | None) -> None:
         """Take a replacement pool; a drafter that caches views rebuilds them."""
@@ -175,12 +195,17 @@ class BaseDrafter:
         inside ``kernel_warmup``. The default has none.
         """
 
+    def prepare_communication(self) -> None:
+        """Resolve communication state on every sampling rank, after the heads
+        and sampling configuration are wired and before any forward. The
+        default has none."""
+
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
         """Take the verifier's per-request sampling pools for sampled drafting.
 
         Called once by ``ModelExecutor`` after construction. A no-op unless
         the executor allocated ``RuntimeStates.draft_probs``
-        (--enable-speculative-sampling); then the drafter must record the
+        for a dense chain. The drafter must record the
         conditional law of each proposal in the shared pool. Chain drafters
         use ``sample_draft_step``; DSpark records its sequential Markov-head
         draws through the same sampler. Sampling needs the whole
@@ -192,13 +217,13 @@ class BaseDrafter:
                 pool-indexed temperature / top-k / seed scalars.
 
         Raises:
-            ValueError: The flag is on but this drafter proposes greedily.
+            ValueError: The drafter cannot produce a recorded proposal.
         """
         if self.runtime_states is None or self.runtime_states.draft_probs is None:
             return
         if not self.supports_speculative_sampling:
             raise ValueError(
-                "--enable-speculative-sampling needs a chain drafter that samples "
+                "Dense rejection sampling requires a chain drafter that samples "
                 f"one token per step from its own distribution; "
                 f"{type(self).__name__} proposes a whole block greedily"
             )
@@ -367,6 +392,10 @@ class BaseDrafter:
     def set_decode_graph_query_extent(self, num_tokens: int | None) -> None:
         """Select physical target extent for capture; None restores eager policy."""
 
+    def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:
+        """Mark live target rows for ``bs`` requests in the packed graph."""
+        raise ValueError(f"{type(self).__name__} does not support packed verification")
+
     def target_forward_context(self, ctx: ForwardContext) -> AbstractContextManager:
         """Lend temporary input storage; restore it before sampling and commit.
 
@@ -374,6 +403,13 @@ class BaseDrafter:
         ``verify_candidates`` supplies the original fixed-width input window.
         """
         return nullcontext()
+
+    def target_forward_outputs(
+        self, ctx: ForwardContext, logits_output: LogitsProcessorOutput
+    ) -> LogitsProcessorOutput:
+        """The target forward's outputs as sampling reads them, after
+        ``target_forward_context`` restored ``ctx``. Default: unchanged."""
+        return logits_output
 
     def verify_candidates(self) -> torch.Tensor:
         """Return the live ``[num_decodes, spec_num_tokens]`` packed-verify inputs.
@@ -510,6 +546,15 @@ class BaseDrafter:
         del admission_id
         unpack_slot_rows(self.slot_state_rows(slot), src, stream)
 
+    def on_slots_reset(self, slots: Sequence[int] | None) -> None:
+        """Called on the forward thread when ``ModelExecutor`` (re)starts
+        request slots' histories: a forward's extends (``execute_forward_op``,
+        before its own round), a PD decode landing with or without remote
+        candidates (``reset_remote_prefill_cache_lengths``), or every slot
+        (None, ``forget_served_inputs``) before a recapture. Most drafters
+        need no action."""
+        del slots
+
     @abstractmethod
     def run(
         self,
@@ -549,6 +594,9 @@ class BaseDrafter:
 
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
         """Draft after the forward at its decode graph's padded batch (None: eager)."""
+
+    def finish_idle_forward(self, ctx: ForwardContext) -> None:
+        """Participate in draft collectives after an eager idle model forward."""
 
     def complete_round(self) -> None:
         """Finish a round left pending after replay or ``finish_round``."""
@@ -599,6 +647,18 @@ class HiddenStateDrafter(BaseDrafter):
     supports_pd_layerwise_finalization = True
     supports_speculative_sampling = True
     drafts_from_vocab_shard = True
+
+    def supports_point_proposals(self) -> bool:
+        return True
+
+    @override
+    def on_target_weights_updated(self) -> None:
+        """Re-quantize the draft's FP8 copy of the shared head
+        (``--speculative-draft-lm-head-quantization``) in place."""
+        super().on_target_weights_updated()
+        lm_head = self.draft_model_runner.model.lm_head
+        if isinstance(lm_head, Fp8WeightOnlyLMHead):
+            lm_head.requantize()
 
     def __init__(
         self,

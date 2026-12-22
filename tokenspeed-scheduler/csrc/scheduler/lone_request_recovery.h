@@ -82,6 +82,10 @@ public:
     // no request whose blocks its copies fill, and is never the no-progress
     // abort's. At most one compaction runs per plan.
     bool ActedInPlan() const { return acted_in_plan_; }
+    // Whether no Device-pinning transfer or compaction is in flight against a
+    // lone first chunk's pages: a failed admission then cannot become
+    // admissible merely by waiting for an in-flight transfer ACK or compaction.
+    bool QuiescentForFirstChunk() const;
     // Compactions that moved a block, and the blocks they moved (accounting
     // only; LoneRequestAdmission).
     std::uint64_t Compactions() const { return admission_.Compactions(); }
@@ -107,6 +111,7 @@ public:
 
 private:
     bool alone(const Request& request) const;
+    bool hasPendingSharedL2Stores() const;
     // Records an admission's pages on the plan; returns it.
     std::optional<AdmissionResult> record(ExecutionPlan& plan, std::optional<AdmissionResult> admission);
     // The compaction for the admission `retry` repeats: gathers the request's

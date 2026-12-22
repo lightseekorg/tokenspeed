@@ -19,7 +19,7 @@
 // SOFTWARE.
 
 //! The data plane: the Python `HostDataPlane` (`engine/rust_host.py`),
-//! driven from two threads.
+//! driven from three threads.
 //!
 //! The forward thread runs every operation that issues or orders device
 //! work or changes the data plane's state, one at a time in the order the
@@ -28,19 +28,28 @@
 //! committed. It takes the GIL per operation and waits for the next one
 //! without it.
 //!
-//! The control thread runs the completion queries itself: a launched
-//! forward's results (it waits on the forward's copy event, which releases
-//! the GIL) and the cache acknowledgments. Each takes the GIL for its call
-//! only, under a dispatch guard that rejects device work, and none waits
-//! behind the forward thread's queue: the round head never waits for
-//! launches in flight. The L3 tier's storage executor is the host's own
-//! (`ts-l3`), outside the data plane.
+//! The completion thread receives each launched forward from the forward
+//! thread in FIFO order, waits on its copy event (releasing the GIL while
+//! waiting), and copies its landed results into an owned `ForwardResult`
+//! under the control-plane dispatch guard. It publishes the completed
+//! result and wakes the control thread without blocking the forward
+//! thread's next launch or the control thread's event loop.
+//!
+//! The control thread runs the remaining lightweight queries itself (cache
+//! acknowledgments and replay retirement polls) under a dispatch guard that
+//! rejects device work, and consumes completed forwards without waiting on
+//! device sync. The L3 tier's storage executor is the host's own (`ts-l3`),
+//! outside the data plane.
+//!
+//! A rank whose Host tier is a shared L2 pool has only load-backs to
+//! acknowledge, and the host's loader ran them: its cache acknowledgments
+//! are the loader's finished loads, read without the GIL (`shared_l2.rs`).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{mpsc, Arc, Condvar, Mutex, MutexGuard},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -48,17 +57,23 @@ use pyo3::{
     prelude::*,
     types::{PyBytes, PyList, PyTuple},
 };
-use ts_control::eplb::SlotMoves;
+use ts_control::eplb::{ExpertLoad, SlotMoves};
 use ts_control::{
-    event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound},
+    event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound, SpeculativeLanding},
     ingress::Admission,
     output::{ForwardResult, HistorySeeds, LogprobPlan, NgramWindows},
 };
-use ts_pd::LandedRequest;
+use ts_pd::LandedItems;
 use ts_scheduler::{profile, CacheEvent, CacheEventKind, ExecutionPlan};
 use ts_wire::{control::ProfileReq, ControlRequest, Wire};
 
-use crate::{cache_events::CacheEvents, pd::Streams, LAUNCHER_FAILURE};
+use crate::{
+    cache_events::CacheEvents,
+    pd::Streams,
+    shared_l2,
+    signal_poller::{self, SignalPoller},
+    LAUNCHER_FAILURE,
+};
 
 mod result_buffers;
 
@@ -79,9 +94,13 @@ struct Execution {
 }
 
 /// EPD: one landed item as the data plane's `epd_publish` takes it: the
-/// item's index, its slot or None, the first row received, how many, the
-/// image's rows, and whether they are this rank's shard.
-type PyLandedItem = (usize, Option<usize>, i64, i64, i64, bool);
+/// item's index, its slot or None, the first row received, how many, and the
+/// image's rows.
+type PyLandedItem = (usize, Option<usize>, i64, i64, i64);
+
+/// EPD: an admitted request's items whose rows to rebuild, as the data
+/// plane's `epd_rebuild` takes it: the request and its items' indices.
+type PyRebuild = (String, Vec<usize>);
 
 /// An operation for the forward thread.
 enum Op {
@@ -96,7 +115,7 @@ enum Op {
     },
     Release(Vec<String>, Option<u64>),
     Land {
-        spec_candidates: Option<(i32, Vec<i32>)>,
+        spec_candidates: Option<SpeculativeLanding>,
         cache_slot: Option<i32>,
     },
     IdleForward {
@@ -127,6 +146,12 @@ enum Op {
         payload: Bytes,
         reply: mpsc::SyncSender<Result<(bool, String), String>>,
     },
+    /// Read-only preflight for an ordered release or resume on this rank.
+    CheckMemoryTransition {
+        tags: Vec<String>,
+        release: bool,
+        reply: mpsc::SyncSender<Result<(bool, String), String>>,
+    },
     ReleaseMemory {
         tags: Vec<String>,
         reply: mpsc::SyncSender<Result<(), String>>,
@@ -135,14 +160,21 @@ enum Op {
         tags: Vec<String>,
         reply: mpsc::SyncSender<Result<(), String>>,
     },
+    DescribeResumedPeerCache {
+        version: String,
+        reply: mpsc::SyncSender<Result<ts_control::peer::RegistrationGeometry, String>>,
+    },
     FinishMemoryResume {
         reply: mpsc::SyncSender<Result<(), String>>,
     },
     SnapshotExpertLoad {
         reply: mpsc::SyncSender<Result<ExpertLoad, String>>,
     },
-    /// EPD: landed embeddings to publish onto their items.
-    EpdPublish(Vec<LandedRequest>),
+    SetExpertRecording(bool),
+    /// EPD: landed rows to copy out of their slots onto their items.
+    EpdPublish(Vec<LandedItems>),
+    /// EPD: an admitted request's shard rows to rebuild from the replica.
+    EpdRebuild(Vec<PyRebuild>),
     ApplyExpertPlacement {
         layer_ids: Vec<usize>,
         rows: Vec<Vec<i32>>,
@@ -168,19 +200,19 @@ impl Op {
             Op::CommitWeightUpdate { .. } => "Op::CommitWeightUpdate",
             Op::Profile { .. } => "Op::Profile",
             Op::ReloadForward { .. } => "Op::ReloadForward",
+            Op::CheckMemoryTransition { .. } => "Op::CheckMemoryTransition",
             Op::ReleaseMemory { .. } => "Op::ReleaseMemory",
             Op::ResumeMemory { .. } => "Op::ResumeMemory",
+            Op::DescribeResumedPeerCache { .. } => "Op::DescribeResumedPeerCache",
             Op::FinishMemoryResume { .. } => "Op::FinishMemoryResume",
             Op::SnapshotExpertLoad { .. } => "Op::SnapshotExpertLoad",
+            Op::SetExpertRecording(_) => "Op::SetExpertRecording",
             Op::EpdPublish(_) => "Op::EpdPublish",
+            Op::EpdRebuild(_) => "Op::EpdRebuild",
             Op::ApplyExpertPlacement { .. } => "Op::ApplyExpertPlacement",
         }
     }
 }
-
-/// Route counters `[layers, physical]` and the placement they were counted
-/// under.
-type ExpertLoad = (Vec<Vec<i64>>, Vec<Vec<i32>>);
 
 struct AdmitRow {
     rid: String,
@@ -189,23 +221,36 @@ struct AdmitRow {
     stop_token_ids: Vec<i32>,
     token_limit: i64,
     multimodal: Option<Vec<Bytes>>,
+    image_shm: Option<Arc<ts_control::image_shm::ImageClaim>>,
 }
 
-/// What the two threads share. The lock is a leaf: nobody takes the GIL
-/// while holding it.
+/// A forward whose host copies landed on the completion thread and awaits
+/// commit on the control thread.
+struct CompletedForward {
+    result: ForwardResult,
+    /// Kept alive until the control thread commits and queues `Op::Committed`
+    /// back to the forward thread for profiler step accounting.
+    launched: Py<PyAny>,
+}
+
+/// What the threads share. The lock is a leaf: nobody takes the GIL while
+/// holding it.
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
-    /// Signalled when a forward was launched or the data plane failed.
+    /// Signalled when a forward completed, the completion thread exited, or
+    /// the data plane failed.
     changed: Condvar,
 }
 
 #[derive(Default)]
 struct State {
-    /// The first failure on either thread; every later call reports it.
+    /// The first failure on any thread; every later call reports it.
     failure: Option<String>,
-    /// Launched forwards, until their commit takes them.
-    launched: HashMap<ForwardId, Py<PyAny>>,
+    /// Completed forwards, until their commit on the control thread takes them.
+    completed: HashMap<ForwardId, CompletedForward>,
+    /// Set once the completion thread leaves its loop.
+    completion_exited: bool,
 }
 
 impl Shared {
@@ -219,8 +264,8 @@ impl Shared {
         self.state().failure.clone()
     }
 
-    /// Record a failure, unless an earlier one is recorded, and wake the
-    /// control thread if it waits for a launch.
+    /// Record a failure, unless an earlier one is recorded, and wake any
+    /// thread waiting on completion or teardown.
     fn fail(&self, failure: String) {
         // The control thread can still be waiting on a collective.
         let launcher = LAUNCHER_FAILURE.get();
@@ -251,95 +296,212 @@ impl Shared {
         }
     }
 
-    fn launch(&self, forward: ForwardId, launched: Py<PyAny>) {
-        self.state().launched.insert(forward, launched);
+    fn record_completed(&self, forward: ForwardId, completed: CompletedForward) {
+        self.state().completed.insert(forward, completed);
         self.changed.notify_all();
     }
 
-    /// The launched forward `forward`, once the forward thread launched it.
-    fn take_launched(&self, forward: ForwardId) -> Result<Py<PyAny>, String> {
-        let mut state = self.state();
-        loop {
-            if let Some(failure) = &state.failure {
-                return Err(failure.clone());
-            }
-            if let Some(launched) = state.launched.remove(&forward) {
-                return Ok(launched);
-            }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+    /// Wait up to `timeout` for `forward`'s results to land without consuming
+    /// them.
+    fn wait_for_completion(&self, forward: ForwardId, timeout: Duration) -> Result<bool, String> {
+        let state = self.state();
+        if let Some(failure) = &state.failure {
+            return Err(failure.clone());
         }
+        let ready = state.completed.contains_key(&forward);
+        if ready || timeout.is_zero() {
+            return Ok(ready);
+        }
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                state.failure.is_none() && !state.completed.contains_key(&forward)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &state.failure {
+            Some(failure) => Err(failure.clone()),
+            None => Ok(state.completed.contains_key(&forward)),
+        }
+    }
+
+    /// Take a ready result without holding the state lock across a health probe.
+    fn try_take_completed(&self, forward: ForwardId) -> Result<Option<CompletedForward>, String> {
+        let mut state = self.state();
+        if let Some(failure) = &state.failure {
+            return Err(failure.clone());
+        }
+        Ok(state.completed.remove(&forward))
+    }
+
+    fn mark_completion_exited(&self) {
+        self.state().completion_exited = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_for_completion_exit_or_failure(&self) {
+        let state = self.state();
+        let _guard = self
+            .changed
+            .wait_while(state, |state| {
+                !state.completion_exited && state.failure.is_none()
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 }
 
-/// Wake the control thread if a panic leaves it waiting for a launch.
-/// Closing the forward queue during teardown is an orderly exit.
-struct ExitNotice(Arc<Shared>);
+/// Wake waiters if a panic kills a worker thread unexpectedly.
+/// Closing the queues during teardown is an orderly exit.
+struct ExitNotice {
+    shared: Arc<Shared>,
+    message: &'static str,
+}
+
+impl ExitNotice {
+    fn new(shared: Arc<Shared>, message: &'static str) -> Self {
+        Self { shared, message }
+    }
+}
 
 impl Drop for ExitNotice {
     fn drop(&mut self) {
         if thread::panicking() {
-            self.0.fail("the forward thread panicked".to_owned());
+            self.shared.fail(self.message.to_owned());
         }
     }
 }
 
-/// The data plane: the forward thread and the control thread's queries.
+/// Always mark the completion thread exited on return or unwind so the
+/// forward thread never blocks waiting for it during teardown.
+struct CompletionExitedGuard(Arc<Shared>);
+
+impl Drop for CompletionExitedGuard {
+    fn drop(&mut self) {
+        self.0.mark_completion_exited();
+    }
+}
+
+/// The data plane: the forward thread, the completion thread, and the control
+/// thread's lightweight queries.
 pub struct PythonDataPlane {
     /// The Python `HostDataPlane`.
     plane: Py<PyAny>,
+    /// The rank's shared L2 handle: the loads of a rank that joined a pool
+    /// are acknowledged from there.
+    shared_l2_handle: Py<shared_l2::Handle>,
     /// The control thread's dispatch guard, entered while the plane serves.
     guard: Option<Py<PyAny>>,
     ops: Option<mpsc::Sender<Op>>,
     shared: Arc<Shared>,
+    signal_poller: Arc<SignalPoller>,
     next_forward: ForwardId,
     cache_events: Option<CacheEvents>,
     replay_retirement: bool,
     thread: Option<thread::JoinHandle<()>>,
+    completion_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl PythonDataPlane {
-    /// Start the forward thread over a Python `HostDataPlane`, and enter the
-    /// dispatch guard on the calling thread, the control thread, which must
-    /// also drop the data plane. With PD, the forward thread stages each
-    /// plan's remote stream with the transfer peer (`streams`).
+    /// Start the forward and completion threads over a Python `HostDataPlane`,
+    /// and enter the dispatch guard on the calling thread, the control thread,
+    /// which must also drop the data plane. With PD, the forward thread stages
+    /// each plan's remote stream with the transfer peer (`streams`).
+    /// `shared_l2_handle` is the rank's, whether or not it joined a pool.
+    /// `forward_lane`: whether each forward signals its completion for the
+    /// forward stall check (`ts_control::event_loop::async_complete_eligible`).
     pub(crate) fn start(
         plane: Py<PyAny>,
-        streams: Option<Streams>,
+        streams: Option<Arc<Streams>>,
         cache_events: Option<CacheEvents>,
         replay_retirement: bool,
+        shared_l2_handle: Py<shared_l2::Handle>,
+        forward_lane: bool,
     ) -> Result<Self, String> {
-        let guard = Python::attach(|py| {
+        // Python polls publish copy observations and Host overflow reports before ACKs.
+        let cache_lanes = cache_events.is_none()
+            && Python::attach(|py| {
+                plane
+                    .call_method0(py, "supports_cache_signals")
+                    .and_then(|value| value.extract::<bool>(py))
+                    .map_err(|error| describe(py, &error))
+            })?;
+        let signal_poller = Arc::new(SignalPoller::new(cache_lanes, forward_lane));
+        let (guard, plane_control, plane_complete) = Python::attach(|py| {
+            let handle = Py::new(py, signal_poller::Handle::new(signal_poller.clone()))
+                .map_err(|error| describe(py, &error))?;
             plane
+                .call_method1(py, "set_signal_poller", (handle,))
+                .map_err(|error| describe(py, &error))?;
+            let guard = plane
                 .call_method0(py, "control_thread_guard")
                 .and_then(|guard| guard.call_method0(py, "__enter__").map(|_| guard))
-                .map_err(|error| describe(py, &error))
+                .map_err(|error| describe(py, &error))?;
+            Ok::<_, String>((guard, plane.clone_ref(py), plane.clone_ref(py)))
         })?;
         let (ops, queue) = mpsc::channel();
+        let (launched_forward_tx, launched_forward_rx) = mpsc::channel();
         let shared = Arc::new(Shared::default());
         let mut data_plane = Self {
-            plane: Python::attach(|py| plane.clone_ref(py)),
+            plane: plane_control,
+            shared_l2_handle,
             guard: Some(guard),
             ops: Some(ops),
             shared: shared.clone(),
+            signal_poller: signal_poller.clone(),
             next_forward: 0,
             cache_events,
             replay_retirement,
             thread: None,
+            completion_thread: None,
         };
+        let completion_shared = shared.clone();
+        let completion_thread = thread::Builder::new()
+            .name("ts-complete".to_owned())
+            .spawn(move || {
+                let _exited = CompletionExitedGuard(completion_shared.clone());
+                let _exit =
+                    ExitNotice::new(completion_shared.clone(), "the completion thread panicked");
+                Python::attach(|py| {
+                    let plane = plane_complete.bind(py);
+                    let guard = match plane.call_method0("enter_completion_thread") {
+                        Ok(guard) => guard,
+                        Err(error) => {
+                            completion_shared.fail(describe(py, &error));
+                            return;
+                        }
+                    };
+                    completion_loop(py, plane, launched_forward_rx, &completion_shared);
+                    if let Err(error) =
+                        guard.call_method1("__exit__", (py.None(), py.None(), py.None()))
+                    {
+                        tracing::warn!(
+                            "the completion thread's guard did not exit: {}",
+                            describe(py, &error)
+                        );
+                    }
+                })
+            })
+            .map_err(|error| format!("starting the completion thread: {error}"))?;
+        data_plane.completion_thread = Some(completion_thread);
         let thread = thread::Builder::new()
             .name("ts-forward".to_owned())
             .spawn(move || {
-                let _exit = ExitNotice(shared.clone());
+                let _exit = ExitNotice::new(shared.clone(), "the forward thread panicked");
                 Python::attach(|py| {
                     let plane = plane.bind(py);
                     if let Err(error) = plane.call_method0("enter_forward_thread") {
+                        drop(launched_forward_tx);
                         shared.fail(describe(py, &error));
                         return;
                     }
-                    forward_loop(py, plane, queue, &shared, streams.as_ref());
+                    forward_loop(
+                        py,
+                        plane,
+                        queue,
+                        launched_forward_tx,
+                        &shared,
+                        streams.as_deref(),
+                        &signal_poller,
+                    );
                 })
             })
             .map_err(|error| format!("starting the forward thread: {error}"))?;
@@ -400,6 +562,16 @@ impl PythonDataPlane {
         self.shared.fail(failure.clone());
         DataPlaneError(failure)
     }
+
+    fn probe_device_health_if_stalled(&self, due: bool) -> Result<(), DataPlaneError> {
+        if !due {
+            return Ok(());
+        }
+        self.query(|plane| {
+            plane.call_method0("check_device_health")?;
+            Ok(())
+        })
+    }
 }
 
 /// A control struct as one msgpack frame.
@@ -437,6 +609,7 @@ impl DataPlane for PythonDataPlane {
                 stop_token_ids: stop.stop_token_ids,
                 token_limit: stop.token_limit,
                 multimodal: request.multimodal.clone(),
+                image_shm: request.image_shm.clone(),
             });
         }
         self.queue(Op::Admit(rows))
@@ -476,10 +649,46 @@ impl DataPlane for PythonDataPlane {
         Ok(forward)
     }
 
+    fn wait_for_completion(
+        &self,
+        forward: &ForwardId,
+        timeout: Duration,
+    ) -> Result<bool, DataPlaneError> {
+        let ready = self
+            .shared
+            .wait_for_completion(*forward, timeout)
+            .map_err(DataPlaneError)?;
+        if !ready {
+            self.probe_device_health_if_stalled(
+                self.signal_poller.take_forward_health_probe_due(*forward),
+            )?;
+        }
+        Ok(ready)
+    }
+
+    fn supports_async_complete(&self) -> bool {
+        self.signal_poller.is_active()
+    }
+
+    fn is_complete_ready(&self, pending: &ForwardId) -> Result<bool, DataPlaneError> {
+        self.wait_for_completion(pending, Duration::ZERO)
+    }
+
     fn complete(&mut self, forward: ForwardId) -> Result<ForwardResult, DataPlaneError> {
         let _span = profile::span("DataPlane::complete");
-        let launched = self.shared.take_launched(forward).map_err(DataPlaneError)?;
-        let result = self.query(|plane| complete(plane, &launched))?;
+        let CompletedForward { result, launched } = loop {
+            if let Some(completed) = self
+                .shared
+                .try_take_completed(forward)
+                .map_err(DataPlaneError)?
+            {
+                break completed;
+            }
+            // A slower replica member can enter commit before its result lands.
+            // Wake on completion or failure, and periodically check for device faults.
+            self.wait_for_completion(&forward, self.signal_poller.health_probe_interval())?;
+        };
+        self.signal_poller.remove_forward(forward);
         // The profiler counts committed forwards, on the thread it traces.
         self.queue(Op::Committed(launched))?;
         Ok(result)
@@ -487,6 +696,27 @@ impl DataPlane for PythonDataPlane {
 
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
         let _span = profile::span("DataPlane::poll_cache_events");
+        // A rank that joined a shared L2 pool has no cache op to acknowledge
+        // but its load-backs, which the host's loader ran: what the loader
+        // finished is the answer, and Python is not asked.
+        if let Some(loads) = self.shared_l2_handle.get().loads() {
+            self.failed()?;
+            let finished = loads.poll().map_err(|error| self.fail(error.0))?;
+            return Ok(finished
+                .into_iter()
+                .map(|op_id| CacheEvent {
+                    kind: CacheEventKind::LoadBackDone,
+                    op_id,
+                })
+                .collect());
+        }
+        // The cache lanes: the ACKs' host signal words, read without the GIL.
+        if self.signal_poller.cache_lanes_active() {
+            self.failed()?;
+            let events = self.signal_poller.poll_cache_events();
+            self.probe_device_health_if_stalled(self.signal_poller.take_cache_health_probe_due())?;
+            return Ok(events);
+        }
         let polled: Vec<(String, u32)> = self.query(|plane| {
             let events = plane.call_method0("poll_cache_events")?.extract()?;
             if let Some(observations) = &self.cache_events {
@@ -515,6 +745,12 @@ impl DataPlane for PythonDataPlane {
     }
 
     fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
+        if self.signal_poller.is_active() {
+            self.failed()?;
+            let completed = self.signal_poller.poll_replay_retirement();
+            self.probe_device_health_if_stalled(self.signal_poller.take_replay_health_probe_due())?;
+            return Ok(completed);
+        }
         self.query(|plane| plane.call_method0("poll_replay_retirement")?.extract())
     }
 
@@ -528,7 +764,7 @@ impl DataPlane for PythonDataPlane {
 
     fn land(
         &mut self,
-        spec_candidates: Option<(i32, Vec<i32>)>,
+        spec_candidates: Option<SpeculativeLanding>,
         cache_slot: Option<i32>,
     ) -> Result<(), DataPlaneError> {
         self.queue(Op::Land {
@@ -570,6 +806,19 @@ impl DataPlane for PythonDataPlane {
         self.ask(|reply| Op::ReloadForward { payload, reply })
     }
 
+    fn check_memory_transition(
+        &mut self,
+        tags: &[String],
+        release: bool,
+    ) -> Result<(bool, String), DataPlaneError> {
+        let tags = tags.to_vec();
+        self.ask(|reply| Op::CheckMemoryTransition {
+            tags,
+            release,
+            reply,
+        })
+    }
+
     fn release_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError> {
         let tags = tags.to_vec();
         self.ask(|reply| Op::ReleaseMemory { tags, reply })
@@ -578,6 +827,16 @@ impl DataPlane for PythonDataPlane {
     fn resume_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError> {
         let tags = tags.to_vec();
         self.ask(|reply| Op::ResumeMemory { tags, reply })
+    }
+
+    fn describe_resumed_peer_cache(
+        &mut self,
+        weight_version: &str,
+    ) -> Result<ts_control::peer::RegistrationGeometry, DataPlaneError> {
+        self.ask(|reply| Op::DescribeResumedPeerCache {
+            version: weight_version.to_owned(),
+            reply,
+        })
     }
 
     fn finish_memory_resume(&mut self) -> Result<(), DataPlaneError> {
@@ -591,12 +850,34 @@ impl DataPlane for PythonDataPlane {
         self.queue(Op::AttachGrammars(grammars.to_vec()))
     }
 
-    fn epd_publish(&mut self, landed: &[LandedRequest]) -> Result<(), DataPlaneError> {
+    fn epd_reserve(&mut self, admission: u64, rows: &[i64]) -> Result<bool, DataPlaneError> {
+        self.query(|plane| {
+            plane
+                .call_method1("epd_reserve", (admission, rows.to_vec()))?
+                .extract()
+        })
+    }
+
+    fn epd_rollback(&mut self, admission: u64) -> Result<(), DataPlaneError> {
+        self.query(|plane| plane.call_method1("epd_rollback", (admission,)).map(|_| ()))
+    }
+
+    fn epd_publish(&mut self, landed: &[LandedItems]) -> Result<(), DataPlaneError> {
         self.queue(Op::EpdPublish(landed.to_vec()))
+    }
+
+    fn epd_rebuild(&mut self, requests: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError> {
+        self.queue(Op::EpdRebuild(requests.to_vec()))
     }
 
     /// A completion query: the copies' events, read on this thread.
     fn epd_released(&mut self) -> Result<Vec<usize>, DataPlaneError> {
+        if self.signal_poller.is_active() {
+            self.failed()?;
+            let slots = self.signal_poller.poll_epd_released();
+            self.probe_device_health_if_stalled(self.signal_poller.take_epd_health_probe_due())?;
+            return Ok(slots);
+        }
         self.query(|plane| {
             plane
                 .call_method0("epd_released")
@@ -606,6 +887,10 @@ impl DataPlane for PythonDataPlane {
 
     fn snapshot_expert_load(&mut self) -> Result<ExpertLoad, DataPlaneError> {
         self.ask(|reply| Op::SnapshotExpertLoad { reply })
+    }
+
+    fn set_expert_recording(&mut self, enabled: bool) -> Result<(), DataPlaneError> {
+        self.queue(Op::SetExpertRecording(enabled))
     }
 
     fn apply_expert_placement(
@@ -627,15 +912,21 @@ impl DataPlane for PythonDataPlane {
 impl Drop for PythonDataPlane {
     fn drop(&mut self) {
         // Closing the queue ends the forward thread once it ran what is
-        // queued.
+        // queued; the forward thread closes the completion queue and waits
+        // for the completion thread before shutting the model down.
         self.ops.take();
         if let Some(thread) = self.thread.take() {
             if thread.join().is_err() {
                 tracing::error!("the forward thread panicked");
             }
         }
+        if let Some(thread) = self.completion_thread.take() {
+            if thread.join().is_err() {
+                tracing::error!("the completion thread panicked");
+            }
+        }
         let guard = self.guard.take();
-        let launched = std::mem::take(&mut self.shared.state().launched);
+        let completed = std::mem::take(&mut self.shared.state().completed);
         Python::attach(|py| {
             if let Some(guard) = guard {
                 if let Err(error) =
@@ -647,8 +938,8 @@ impl Drop for PythonDataPlane {
                     );
                 }
             }
-            // Forwards launched but never committed.
-            drop(launched);
+            // Forwards completed but never committed.
+            drop(completed);
         });
     }
 }
@@ -670,15 +961,56 @@ pub fn describe(py: Python<'_>, error: &PyErr) -> String {
     }
 }
 
+fn completion_loop(
+    py: Python<'_>,
+    plane: &Bound<'_, PyAny>,
+    mut queue: mpsc::Receiver<(ForwardId, Py<PyAny>)>,
+    shared: &Shared,
+) {
+    loop {
+        // Wait without the GIL: the forward and control threads need it.
+        let (returned, item, received_ns) = py.detach(move || {
+            let item = queue.recv();
+            (queue, item, profile::recording().then(profile::now_ns))
+        });
+        queue = returned;
+        if let Some(received_ns) = received_ns {
+            profile::record(
+                profile::HOST,
+                "completion_loop::acquire_gil".into(),
+                received_ns,
+                profile::now_ns(),
+            );
+        }
+        let Ok((forward, launched)) = item else {
+            return;
+        };
+        if shared.failure().is_some() {
+            continue;
+        }
+        let _span = profile::span("completion_loop::complete");
+        match complete(plane, &launched) {
+            Ok(result) => shared.record_completed(forward, CompletedForward { result, launched }),
+            Err(error) => {
+                let failure = describe(py, &error);
+                drop(launched);
+                shared.fail(failure);
+            }
+        }
+    }
+}
+
 fn forward_loop(
     py: Python<'_>,
     plane: &Bound<'_, PyAny>,
     mut queue: mpsc::Receiver<Op>,
+    launched_forward_tx: mpsc::Sender<(ForwardId, Py<PyAny>)>,
     shared: &Shared,
     streams: Option<&Streams>,
+    signal_poller: &SignalPoller,
 ) {
     loop {
-        // Wait without the GIL: the control thread and the transfer peer's
+        // Wait without the GIL: the control, completion, and transfer peer's
         // threads need it.
         let (returned, op, received_ns) = py.detach(move || {
             let op = queue.recv();
@@ -686,8 +1018,8 @@ fn forward_loop(
         });
         queue = returned;
         if let Some(received_ns) = received_ns {
-            // The wait for the GIL, which the control thread's completion
-            // queries hold.
+            // The wait for the GIL, which the control and completion threads
+            // hold during their Python calls.
             profile::record(
                 profile::HOST,
                 "forward_loop::acquire_gil".into(),
@@ -696,8 +1028,12 @@ fn forward_loop(
             );
         }
         let Ok(op) = op else {
-            // Closed: finish what a forward left pending before the caches
-            // close behind this thread.
+            // Close the completion queue first so the completion thread drains
+            // any already-launched forward before the model shuts down. Release
+            // the GIL while waiting so the completion thread can finish and
+            // exit its guard without deadlocking.
+            drop(launched_forward_tx);
+            py.detach(|| shared.wait_for_completion_exit_or_failure());
             if shared.failure().is_none() {
                 if let Err(error) = plane.call_method0("exit_forward_thread") {
                     let error = describe(py, &error);
@@ -719,26 +1055,32 @@ fn forward_loop(
                     let _ = reply.send(Err(failure));
                 }
                 Op::CheckWeightUpdate { reply, .. }
+                | Op::CheckMemoryTransition { reply, .. }
                 | Op::UpdateWeights { reply, .. }
                 | Op::Profile { reply, .. }
                 | Op::ReloadForward { reply, .. } => {
                     let _ = reply.send(Err(failure));
                 }
+                Op::DescribeResumedPeerCache { reply, .. } => {
+                    let _ = reply.send(Err(failure));
+                }
                 Op::SnapshotExpertLoad { reply } => {
                     let _ = reply.send(Err(failure));
                 }
-                Op::Admit(_)
+                Op::SetExpertRecording(_)
+                | Op::Admit(_)
                 | Op::Execute(_)
                 | Op::Committed(_)
                 | Op::Release(..)
                 | Op::Land { .. }
                 | Op::EpdPublish(_)
+                | Op::EpdRebuild(_)
                 | Op::AttachGrammars(_) => {}
             }
             continue;
         }
         let _span = profile::span(op.span_name());
-        if let Err(error) = run(py, plane, op, shared, streams) {
+        if let Err(error) = run(py, plane, op, &launched_forward_tx, streams, signal_poller) {
             shared.fail(error);
         }
     }
@@ -749,15 +1091,20 @@ fn run(
     py: Python<'_>,
     plane: &Bound<'_, PyAny>,
     op: Op,
-    shared: &Shared,
+    launched_forward_tx: &mpsc::Sender<(ForwardId, Py<PyAny>)>,
     streams: Option<&Streams>,
+    signal_poller: &SignalPoller,
 ) -> Result<(), String> {
     let python = |error: PyErr| describe(py, &error);
     match op {
         Op::Admit(rows) => {
+            let mut claims = Vec::new();
             let rows = rows
                 .into_iter()
                 .map(|row| {
+                    if let Some(claim) = row.image_shm {
+                        claims.push(claim);
+                    }
                     PyTuple::new(
                         py,
                         [
@@ -780,6 +1127,9 @@ fn run(
                 .collect::<PyResult<Vec<_>>>()
                 .map_err(python)?;
             plane.call_method1("admit", (rows,)).map_err(python)?;
+            for claim in claims {
+                claim.attached();
+            }
         }
         Op::Execute(execution) => {
             let Execution {
@@ -806,11 +1156,18 @@ fn run(
                     "event=ts_data_plane_execute_started"
                 );
             }
-            // The plan's remote stream goes out from the data plane's
-            // execution, once its device prerequisites are met.
-            if let Some(streams) = streams {
-                streams.before_execute(&plan, forward.is_some())?;
-            }
+            // Stage the plan's device-ordered PD work without holding the GIL.
+            let plan = if let Some(streams) = streams {
+                let has_forward = forward.is_some();
+                let (plan, result) = py.detach(move || {
+                    let result = streams.before_execute(&plan, has_forward);
+                    (plan, result)
+                });
+                result?;
+                plan
+            } else {
+                plan
+            };
             let plan = plan.into_python(py).map_err(python)?;
             // `(prompt rows (row starts, counts, positions, top k) or None,
             // sampled top k)`, None for a plan without a batch.
@@ -833,6 +1190,7 @@ fn run(
                     dp.num_tokens,
                     dp.batch_sizes,
                     dp.num_extends,
+                    dp.prompt_logprob_ranks,
                     dp.idle_forward,
                 )
             });
@@ -858,10 +1216,15 @@ fn run(
             }
             .map_err(python)?;
             if let Some(streams) = streams {
-                streams.after_execute()?;
+                py.detach(|| streams.after_execute())?;
             }
             match (forward, launched.is_none()) {
-                (Some(forward), false) => shared.launch(forward, launched.unbind()),
+                (Some(forward), false) => {
+                    signal_poller.bind_forward(forward);
+                    launched_forward_tx
+                        .send((forward, launched.unbind()))
+                        .map_err(|_| "the completion thread exited".to_owned())?;
+                }
                 (None, true) => {}
                 (Some(_), true) => {
                     return Err("the plan's batch ran no forward".to_owned());
@@ -891,6 +1254,8 @@ fn run(
             spec_candidates,
             cache_slot,
         } => {
+            let spec_candidates = spec_candidates
+                .map(|(slot, ids, probs)| (slot, ids, probs.map(|p| PyBytes::new(plane.py(), &p))));
             plane
                 .call_method1("land", (spec_candidates, cache_slot))
                 .map_err(python)?;
@@ -899,7 +1264,12 @@ fn run(
             let ran = plane
                 .call_method1(
                     "idle_forward",
-                    ((dp.num_tokens, dp.batch_sizes, dp.num_extends),),
+                    ((
+                        dp.num_tokens,
+                        dp.batch_sizes,
+                        dp.num_extends,
+                        dp.prompt_logprob_ranks,
+                    ),),
                 )
                 .map(drop)
                 .map_err(python);
@@ -940,6 +1310,17 @@ fn run(
                 .map_err(python);
             answer(reply, done)?;
         }
+        Op::CheckMemoryTransition {
+            tags,
+            release,
+            reply,
+        } => {
+            let done = plane
+                .call_method1("check_memory_transition", (tags, release))
+                .and_then(|result| result.extract())
+                .map_err(python);
+            answer(reply, done)?;
+        }
         Op::ReleaseMemory { tags, reply } => {
             let done = plane
                 .call_method1("release_memory", (tags,))
@@ -954,6 +1335,13 @@ fn run(
                 .map_err(python);
             answer(reply, done)?;
         }
+        Op::DescribeResumedPeerCache { version, reply } => {
+            let geometry = plane
+                .call_method1("describe_resumed_peer_cache", (version,))
+                .and_then(|geometry| crate::peer::registration_geometry(&geometry))
+                .map_err(python);
+            let _ = reply.send(geometry);
+        }
         Op::FinishMemoryResume { reply } => {
             let done = plane
                 .call_method0("finish_memory_resume")
@@ -967,6 +1355,24 @@ fn run(
                 .map_err(python)?;
         }
         Op::EpdPublish(landed) => {
+            let py = plane.py();
+            let payloads = landed
+                .iter()
+                .any(|request| request.items.iter().any(|item| item.rvq_bytes.is_some()))
+                .then(|| {
+                    landed
+                        .iter()
+                        .map(|request| {
+                            request
+                                .items
+                                .iter()
+                                .map(|item| {
+                                    item.rvq_bytes.as_ref().map(|bytes| PyBytes::new(py, bytes))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>()
+                });
             let landed: Vec<(String, Vec<PyLandedItem>)> = landed
                 .into_iter()
                 .map(|request| {
@@ -980,15 +1386,26 @@ fn run(
                                 item.row_start,
                                 item.row_count,
                                 item.rows,
-                                item.sharded,
                             )
                         })
                         .collect();
                     (request.rid, items)
                 })
                 .collect();
+            match payloads {
+                Some(payloads) => plane.call_method1("epd_publish", (landed, payloads)),
+                None => plane.call_method1("epd_publish", (landed,)),
+            }
+            .map_err(python)?;
+        }
+        Op::SetExpertRecording(enabled) => {
             plane
-                .call_method1("epd_publish", (landed,))
+                .call_method1("set_expert_recording", (enabled,))
+                .map_err(python)?;
+        }
+        Op::EpdRebuild(requests) => {
+            plane
+                .call_method1("epd_rebuild", (requests,))
                 .map_err(python)?;
         }
         Op::SnapshotExpertLoad { reply } => {
@@ -1048,9 +1465,11 @@ type Completed = (
         Option<Py<PyAny>>,
         Option<TopLogprobBuffers>,
         Option<TopLogprobBuffers>,
+        Option<TopLogprobBuffers>,
     )>,
     Option<Py<PyAny>>,
     Option<Vec<i32>>,
+    Option<BTreeMap<usize, Py<PyBytes>>>,
 );
 
 /// A launched forward's results, once they landed.
@@ -1066,8 +1485,9 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         logprobs,
         output_token_cumulative_probs,
         request_ends,
+        draft_bootstrap_rows,
     ): Completed = plane.call_method1("complete", (launched,))?.extract()?;
-    let (input_token_logprobs, input_top_logprobs, output_top_logprobs) =
+    let (input_token_logprobs, input_top_logprobs, output_top_logprobs, full_vocab_topk) =
         logprobs.unwrap_or_default();
     let py = plane.py();
     let floats = |value: Py<PyAny>| result_buffers::float_vector(value.bind(py));
@@ -1082,11 +1502,19 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         nan_flags,
         request_ends,
         next_input_ids,
+        draft_bootstrap_rows: draft_bootstrap_rows
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(row, probs)| (row, Bytes::copy_from_slice(probs.bind(py).as_bytes())))
+            .collect(),
         serving_compiles,
         grammar_terminated_at,
         input_token_logprobs: input_token_logprobs.map(floats).transpose()?,
         input_top_logprobs: input_top_logprobs.map(top).transpose()?,
         output_top_logprobs: output_top_logprobs.map(top).transpose()?,
+        full_vocab_topk: full_vocab_topk
+            .map(|(values, rows)| result_buffers::full_vocab_topk(values.bind(py), rows.bind(py)))
+            .transpose()?,
     })
 }
 

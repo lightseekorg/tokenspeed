@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 from types import SimpleNamespace
@@ -265,6 +266,8 @@ def _backend(
         head_k_dim=d_state,
         head_v_dim=head_dim,
         conv_kernel_size=4,
+        num_householder=1,
+        decay_lower_bound=None,
         layer_ids=(0,),
         tp_size=1,
         chunk_size=128,
@@ -291,6 +294,8 @@ def _backend(
 def test_mamba2_seams_match_the_sequential_recurrence():
     heads, head_dim, groups, d_state = 8, 64, 2, 128
     backend = _backend(heads, head_dim, groups, d_state)
+    # The SSD scan has no q/k L2 norm for the convolution to take over.
+    assert not backend._prefill_scan_normalizes_qk()
     g = torch.Generator(device="cuda").manual_seed(0)
     lengths = [130, 7]
     total = sum(lengths)
@@ -317,7 +322,9 @@ def test_mamba2_seams_match_the_sequential_recurrence():
         b=None,
         seq_len=total,
         num_real_tokens=total,
+        qk_l2norm=True,
         cu_seqlens_cpu=bounds,
+        layer_id=0,
         **_UNUSED,
     )
     A = -torch.exp(A_log)
@@ -391,7 +398,9 @@ def test_seams_refuse_inputs_of_the_other_recurrence():
         a=torch.zeros(1, 1),
         seq_len=1,
         num_real_tokens=1,
+        qk_l2norm=True,
         cu_seqlens_cpu=torch.tensor([0, 1]),
+        layer_id=0,
         **_UNUSED,
     )
     with pytest.raises(ValueError, match="must pass their D"):
@@ -444,6 +453,8 @@ def _super_attn_config(tp: int, kv_dtype: torch.dtype, *, is_draft: bool, device
                 head_k_dim=128,
                 head_v_dim=64,
                 conv_kernel_size=4,
+                num_householder=1,
+                decay_lower_bound=None,
                 layer_ids=state_ids,
                 tp_size=tp,
                 chunk_size=128,
@@ -922,6 +933,7 @@ def test_mamba2_decode_reads_the_projection_view_in_place():
         "silu",
         conv_state_indices=indices,
         parent_indices=None,
+        ready_history_row_step=None,
     )
     strided = causal_conv1d_update(
         view,
@@ -931,6 +943,7 @@ def test_mamba2_decode_reads_the_projection_view_in_place():
         "silu",
         conv_state_indices=indices,
         parent_indices=None,
+        ready_history_row_step=None,
     )
     assert strided.data_ptr() == view.data_ptr()
     assert torch.equal(strided, compact)
@@ -1039,6 +1052,7 @@ def test_mamba2_verify_scan_continues_each_request_from_its_committed_state(repl
         draft_token_num=steps,
         seq_len=rows,
         replay_payload=None,
+        output_norm=None,
         **_UNUSED,
     )
     assert out.shape == (1, rows, heads, head_dim)
@@ -1438,21 +1452,44 @@ def test_eagle_taps_are_the_full_stream_after_each_named_block(
     )
     assert model.model(tokens, None, ctx)[1] is None
 
-    model.set_eagle3_layers_to_capture([0, 3])
-    outputs.clear()
-    _, taps = model.model(tokens, None, ctx)
-
     def stream_after(block: int) -> torch.Tensor:
         """The block's input residual plus its two partial outputs, rounded as
         the fused add + norm rounds them."""
         (routed, shared), residual = outputs[block]
         return ((routed + shared).float() + residual.float()).bfloat16()
 
-    assert len(taps) == 2
-    assert torch.equal(taps[0], stream_after(0))
-    assert torch.equal(taps[1], stream_after(3))
-    # Not the stream entering the named block.
-    assert not torch.equal(taps[0], outputs[0][1])
+    # Both drafts name block outputs; the last block's is the final norm's input.
+    for set_layers in (
+        model.set_eagle3_layers_to_capture,
+        model.set_dflash_layers_to_capture,
+    ):
+        set_layers([0, 3])
+        outputs.clear()
+        _, taps = model.model(tokens, None, ctx)
+
+        assert len(taps) == 2
+        assert torch.equal(taps[0], stream_after(0))
+        assert torch.equal(taps[1], stream_after(3))
+        # Not the stream entering the named block.
+        assert not torch.equal(taps[0], outputs[0][1])
+
+    class RecordingSink:
+        """A DFLASH capture sink that keeps what the target hands it."""
+
+        def __init__(self) -> None:
+            self.seen: list[tuple[int, torch.Tensor]] = []
+
+        def on_target_capture(self, capture_idx: int, hidden: torch.Tensor) -> None:
+            self.seen.append((capture_idx, hidden.clone()))
+
+    # An armed sink receives each DFLASH tap as the forward produces it.
+    sink = RecordingSink()
+    _, taps = model.model(
+        tokens, None, dataclasses.replace(ctx, target_capture_sink=sink)
+    )
+
+    assert [capture_idx for capture_idx, _ in sink.seen] == [0, 1]
+    assert all(torch.equal(seen, tap) for (_, seen), tap in zip(sink.seen, taps))
 
 
 if __name__ == "__main__":

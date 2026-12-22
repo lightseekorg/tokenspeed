@@ -55,16 +55,17 @@ StorageStats Scheduler::GetStorageStats() const {
     for (const auto& request : requests_) {
         stats.waiting_requests += request->Is<fsm::Prefetching>();
         const auto* admission = request->AdmissionResourcesPtr();
-        stats.ready_requests += admission != nullptr && admission->storage_hold.has_value();
+        stats.ready_requests +=
+            admission != nullptr && (admission->storage_hold.has_value() || admission->storage_base_hold.has_value());
     }
     return stats;
 }
 
 bool Scheduler::SharedPrefixStorageEnabled() const {
     // In-forward State checkpoints can omit prompt endpoints required by exact-prefix receipts.
-    if (config_.state_checkpoint_in_forward && std::ranges::any_of(config_.cache_groups, [](const auto& group) {
-            return group.attn_kind == AttnKind::kState;
-        }))
+    if (checkpoints_.publication.filter_covered_endpoints &&
+        std::ranges::any_of(config_.cache_groups,
+                            [](const auto& group) { return group.attn_kind == AttnKind::kState; }))
         return false;
     return storage_transfers_ && coordinator_.Host().HasPool() && config_.role != Role::kD &&
            !config_.disable_prefix_cache && storage_transfers_->Config().max_operations >= 2 &&
@@ -109,12 +110,12 @@ Scheduler::SharedPrefixPublication Scheduler::GetSharedPrefixPublication(std::sp
 }
 
 void Scheduler::expireStorage(Request& request) {
-    if (request.Is<fsm::Prefetching>()) {
-        spdlog::debug("[L3] rid={} op_id={} prefetch timed out", request.Id(),
-                      request.GetIf<fsm::Prefetching>()->lease.OperationId());
+    if (const auto* prefetch = request.GetIf<fsm::Prefetching>();
+        prefetch != nullptr && ownsStorageLease(prefetch->lease)) {
+        spdlog::debug("[L3] rid={} op_id={} prefetch timed out", request.Id(), prefetch->lease.OperationId());
         ++storage_wait_timeouts_;
     } else if (const auto* admission = request.AdmissionResourcesPtr();
-               admission != nullptr && admission->storage_hold) {
+               admission != nullptr && admission->storage_hold && ownsStorageLease(admission->storage_hold->lease)) {
         spdlog::debug("[L3] rid={} ready hold expired before admission", request.Id());
         ++storage_ready_expirations_;
     }
@@ -126,13 +127,52 @@ std::int32_t Scheduler::cacheablePrefixTokens(const Request& request) const {
     return std::max(std::min(request.PrefillSize() - replay, request.MaxCachedPrefixTokens()), 0);
 }
 
+bool Scheduler::settleCompletedPrefetch(Request& request) {
+    auto* state = request.GetIf<fsm::Prefetching>();
+    if (state == nullptr) {
+        return false;
+    }
+    if (disk_transfers_ && state->lease.IssuedBy(*disk_transfers_)) {
+        const std::uint64_t operation = state->lease.OperationId();
+        if (!disk_transfers_->Completed(operation)) {
+            return false;
+        }
+        const auto deadline = storage_now_us_ + std::min(disk_transfers_->Config().ready_timeout_us,
+                                                         std::numeric_limits<std::int64_t>::max() - storage_now_us_);
+        spdlog::debug("[Disk] rid={} op_id={} prefetch read completed", request.Id(), operation);
+        request.Apply(fsm::FinishPrefetchEvent{deadline});
+        return true;
+    }
+    if (storage_transfers_ && state->lease.IssuedBy(*storage_transfers_)) {
+        const std::uint64_t operation = state->lease.OperationId();
+        if (!storage_transfers_->Completed(operation) || storage_transfers_->IsQuery(operation)) {
+            return false;
+        }
+        const auto deadline = storage_now_us_ + std::min(storage_transfers_->Config().ready_timeout_us,
+                                                         std::numeric_limits<std::int64_t>::max() - storage_now_us_);
+        spdlog::debug("[L3] rid={} op_id={} prefetch read completed", request.Id(), operation);
+        request.Apply(fsm::FinishPrefetchEvent{deadline});
+        return true;
+    }
+    return false;
+}
+
 void Scheduler::handleEvent(const cache::StorageTick& event) {
     if (event.now_us < storage_now_us_) throw std::invalid_argument("L3 control clock moved backwards");
     if (storage_transfers_) storage_transfers_->UpdatePressure(event.pressure);
     storage_now_us_ = event.now_us;
     storage_allowed_ = event.allow_storage;
     forward_allowed_ = event.allow_forward;
+}
+
+void Scheduler::reconcileStoragePrefetches() {
     for (const auto& request : requests_) {
+        // Settle already-completed Disk/L3 reads before checking wait_timeout_us
+        // so ticks arriving in the same Advance() batch as StorageDone/DiskDone
+        // (or during saturated rounds) cannot falsely expire finished I/O.
+        if (settleCompletedPrefetch(*request)) {
+            continue;
+        }
         const auto* prefetch = request->GetIf<fsm::Prefetching>();
         const auto* admission = request->AdmissionResourcesPtr();
         // A peer landing into Host keeps the peer clock (handleEvent(PeerTick)).
@@ -159,14 +199,21 @@ bool Scheduler::ownsStorageLease(const StorageLease& lease) const {
 }
 
 void Scheduler::releaseStorage(Request& request) {
-    if (!storage_transfers_ && !disk_transfers_ && !peer_host_landings_) return;
-    // The request gives L3 up and keeps its place: the lease on the operation
-    // it waits for, or on its Ready data, dies with the wait.
-    if (request.Is<fsm::Prefetching>()) {
+    if (!storage_transfers_ && !disk_transfers_) return;
+    // The request gives L3/Disk up and keeps its place: the lease on the
+    // operation it waits for, or on its Ready data, dies with the wait. A peer
+    // Host landing (`peer_host_landings_`) owns its own lifecycle and peer
+    // clock, so leave it untouched here.
+    if (const auto* prefetch = request.GetIf<fsm::Prefetching>();
+        prefetch != nullptr && (!prefetch->lease || ownsStorageLease(prefetch->lease))) {
         request.Apply(fsm::FinishPrefetchEvent{std::nullopt});
     }
     if (auto* admission = request.AdmissionResourcesPtr()) {
-        admission->storage_hold.reset();
+        if (admission->storage_hold && ownsStorageLease(admission->storage_hold->lease)) {
+            admission->storage_hold.reset();
+        }
+        // The base of a landed peer prefix is an L3/Disk hold as well.
+        admission->storage_base_hold.reset();
         admission->storage_prepared = true;
     }
 }
@@ -176,15 +223,10 @@ void Scheduler::prepareStorage(Request& request) {
     const auto& limits = storage_transfers_->Config();
     if (auto* state = request.GetIf<fsm::Prefetching>()) {
         if (!state->lease.IssuedBy(*storage_transfers_)) return;
-        const std::uint64_t operation = state->lease.OperationId();
-        if (storage_transfers_->Completed(operation) && !storage_transfers_->IsQuery(operation)) {
-            const auto deadline =
-                storage_now_us_ +
-                std::min(limits.ready_timeout_us, std::numeric_limits<std::int64_t>::max() - storage_now_us_);
-            spdlog::debug("[L3] rid={} op_id={} prefetch read completed", request.Id(), operation);
-            request.Apply(fsm::FinishPrefetchEvent{deadline});
+        if (settleCompletedPrefetch(request)) {
             return;
         }
+        const std::uint64_t operation = state->lease.OperationId();
         if (storage_now_us_ >= state->deadline_us) {
             expireStorage(request);
             return;
@@ -228,6 +270,7 @@ void Scheduler::prepareStorage(Request& request) {
         return;
     }
 
+    if (request.Is<fsm::PeerLooking>()) return;
     auto* admission = request.AdmissionResourcesPtr();
     if (admission == nullptr || admission->storage_prepared || !storage_allowed_) return;
     admission->storage_prepared = true;

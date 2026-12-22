@@ -87,6 +87,27 @@ def test_head_norms_match_reference(device: str) -> None:
         x, gate, query_heads, head_dim, eps, True
     )
     torch.testing.assert_close(output, reference, atol=2e-2, rtol=2e-2)
+    # A destination receives the same bits, the gate itself as destination too.
+    into = torch.empty_like(x)
+    assert (
+        weightless_rmsnorm_gated_sigmoid(
+            x, gate, query_heads, head_dim, eps, True, out=into
+        )
+        is into
+    )
+    assert torch.equal(into, output)
+    in_place = gate.clone()
+    weightless_rmsnorm_gated_sigmoid(
+        x, in_place, query_heads, head_dim, eps, True, out=in_place
+    )
+    assert torch.equal(in_place, output)
+    # A destination that overlaps the gate other than exactly is refused: a
+    # token's store could reach the next token's unread gate.
+    wide = torch.randn(x.shape[0] + 1, x.shape[1], dtype=x.dtype, device=device)
+    with pytest.raises(ValueError, match="alias"):
+        weightless_rmsnorm_gated_sigmoid(
+            x, wide[1:], query_heads, head_dim, eps, True, out=wide[:-1]
+        )
 
 
 def test_rmsnorm_variants_match_reference(device: str) -> None:

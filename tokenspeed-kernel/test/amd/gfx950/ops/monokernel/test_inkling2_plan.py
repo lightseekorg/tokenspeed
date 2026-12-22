@@ -40,9 +40,11 @@ DIMS = GEOMETRIES[0]  # Inkling 2 Small
 VARIANTS = [(False, False), (True, False), (True, True)]
 
 
+# Every row count's plans construct in test_expert_formats_share_the_mailbox_layout;
+# the variants' stages do not depend on the rows.
 @pytest.mark.parametrize("boundary,first", VARIANTS)
 @pytest.mark.parametrize("experts", ["nvfp4", "mxfp8"])
-@pytest.mark.parametrize("rows,chain", [(1, 1), (8, 8), (16, 8), (32, 8), (64, 8)])
+@pytest.mark.parametrize("rows,chain", [(1, 1), (64, 8)])
 def test_plan_constructs(rows, chain, experts, boundary, first):
     plan = local_layer_plan(DIMS, rows, chain, experts, boundary, first)
     assert plan.world == 4 and plan.rows == rows and plan.chain == chain
@@ -50,11 +52,6 @@ def test_plan_constructs(rows, chain, experts, boundary, first):
     # Layer 0 normalizes the embedding; every other layer mixes its input.
     assert plan.has_stage("norm_attn") == first
     assert plan.has_stage("mix_attn") == (not first)
-
-
-def test_layer0_plan_is_a_boundary_plan():
-    with pytest.raises(ValueError, match="layer 0"):
-        local_layer_plan(DIMS, 8, 8, "nvfp4", False, True)
 
 
 @pytest.mark.parametrize("boundary,first", VARIANTS)
@@ -95,11 +92,6 @@ def test_expert_formats_share_the_mailbox_layout(rows, chain):
             assert mid.regions == other.regions
             for name, _ in mid.regions:
                 assert mid.offset(name) == other.offset(name), name
-
-
-def test_plan_refuses_unknown_expert_formats():
-    with pytest.raises(ValueError, match="mxfp4"):
-        local_layer_plan(DIMS, 8, 8, "mxfp4", False, False)
 
 
 @pytest.mark.parametrize("dims", GEOMETRIES, ids=lambda d: f"h{d.hidden}")

@@ -56,7 +56,8 @@ CacheGroupConfig Sliding(const std::string& id, std::int32_t block_granularity, 
     };
 }
 
-// A State group declares no token span: two slots per request.
+// A State group declares no token span: one live block per request in steady
+// state.
 CacheGroupConfig State(const std::string& id, std::int32_t packing) {
     return CacheGroupConfig{
         .group_id = id,
@@ -232,11 +233,11 @@ TEST(CapacityModelTest, ConcurrentDemandByKind) {
     // an admission and the copy-in block it may hold beside it: 1024 + 16 *
     // (ceil(67 / 64) + 2 * ceil(63 / 64)).
     EXPECT_EQ(pages[0], 1024 + 16 * (2 + 1 + 1));
-    // A State group is two slots per request -- the checkpoint the next
-    // forward reads and the block it writes -- whatever its history.
-    EXPECT_EQ(model.SingleRequestGroupPages(4096)[1], 2);
+    // A State group's steady-state working set is one live block per request,
+    // whatever its history.
+    EXPECT_EQ(model.SingleRequestGroupPages(4096)[1], 1);
     EXPECT_EQ(model.SingleRequestGroupPages(0)[1], 0);
-    EXPECT_EQ(pages[1], 16 * 2);
+    EXPECT_EQ(pages[1], 16);
     // Each request retains ceil((127 + 4 + 4 + 63) / 64) window pages plus
     // the one lookback block a tail handover holds and the copy-in block
     // beside it; one in-flight chunk adds the three blocks a 128-token window
@@ -245,7 +246,7 @@ TEST(CapacityModelTest, ConcurrentDemandByKind) {
 
     // The prefill role protects no in-flight decode step and keeps writing
     // past no published tail block: the full group's protected spill and its
-    // copy-in block disappear; the State group's two slots hold on every
+    // copy-in block disappear; the State group's live slot holds on every
     // role.
     SchedulerConfig prefill = cfg;
     prefill.role = Role::kP;
@@ -255,10 +256,10 @@ TEST(CapacityModelTest, ConcurrentDemandByKind) {
     }
     const std::vector<std::int64_t> prefill_pages = CapacityModel{prefill}.ConcurrentGroupPages(65536, 4096);
     EXPECT_EQ(prefill_pages[0], 1024 + 16 * (1 + 1));
-    EXPECT_EQ(prefill_pages[1], 16 * 2);
+    EXPECT_EQ(prefill_pages[1], 16);
     SchedulerConfig decode = prefill;
     decode.role = Role::kD;
-    EXPECT_EQ(CapacityModel{decode}.ConcurrentGroupPages(65536, 4096)[1], 16 * 2);
+    EXPECT_EQ(CapacityModel{decode}.ConcurrentGroupPages(65536, 4096)[1], 16);
 }
 
 // A request holds copy-in blocks beside the copy sources a tail handover
@@ -352,6 +353,52 @@ TEST(CapacityModelTest, ReadsNoPageCounts) {
     // The model still rejects the sizing inputs it does read.
     cfg.overlap_schedule_depth = 2;
     EXPECT_THROW(CapacityModel{cfg}, std::invalid_argument);
+}
+
+class SpeculativeTailReserveSuite : public SchedulerTestSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        return SizedConfig(
+            SizingConfig(Role::kFused, 128, 256, 8, 0, true, {Full("full", 128, 1), Sliding("draft", 128, 1024, 1)}),
+            32);
+    }
+};
+
+TEST_F(SpeculativeTailReserveSuite, DraftBlockPastOutputLimitHasRealPages) {
+    constexpr std::int32_t prompt = 256;
+    constexpr std::int32_t limit = 768;
+    constexpr std::int32_t width = 8;
+    Submit(RequestSpec{.request_id = "r", .tokens = MakeTokens(prompt), .max_new_tokens = limit - prompt});
+    const ExecutionPlan prefill = PlanOnce();
+    ASSERT_NE(FindForwardBatch(prefill), nullptr);
+    SendForwardDone("r", {101});
+    for (std::int32_t frontier = prompt; frontier < limit - 1; ++frontier) {
+        const ExecutionPlan plan = PlanOnce();
+        const ForwardBatch* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr) << "frontier=" << frontier;
+        ASSERT_EQ(batch->input_lengths, std::vector<std::int32_t>{width});
+        const auto tables = batch->BlockTables();
+        // One accepted token still needs a full next draft block.
+        const std::int32_t draft_end = frontier + 1 + width;
+        for (const std::string group : {"full", "draft"}) {
+            const auto& pages = tables.at(group).at(0);
+            const std::int32_t last_page = (draft_end - 1) / 128;
+            ASSERT_GT(pages.size(), static_cast<std::size_t>(last_page)) << group << " frontier=" << frontier;
+            ASSERT_GT(pages[last_page], 0) << group << " frontier=" << frontier;
+        }
+        SendForwardDone("r", {102});
+    }
+    SendFinish("r");
+    PlanOnce();
+    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+}
+
+TEST(CapacityModelTest, SingleRequestIncludesDraftPastItsOutputLimit) {
+    for (const Role role : {Role::kFused, Role::kD}) {
+        const auto config = SizingConfig(role, 128, 256, 8, 0, true, {Full("full", 128, 1)});
+        const CapacityModel model{config};
+        EXPECT_GE(model.SingleRequestGroupPages(768)[0], 7);
+    }
 }
 
 }  // namespace tokenspeed::test

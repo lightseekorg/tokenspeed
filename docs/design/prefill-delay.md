@@ -23,10 +23,13 @@ same few rounds. The gate is the control-plane half of the mechanism; the
 scheduler half is `Scheduler::PlanOptions::allow_prefill` and
 `Scheduler::ProbePrefillGate`.
 
-## 1. The two attempt points
+<a id="1-the-two-attempt-points"></a>
+<a id="_1-the-two-attempt-points"></a>
+## The two attempt points
 
 The gate counts rounds since the last round that scheduled prefill work
-(`rounds_since_prefill`):
+(`rounds_since_prefill`). The following table shows when each attempt point
+opens:
 
 | Point | When | Opens when |
 | --- | --- | --- |
@@ -67,13 +70,15 @@ An incomplete pair raises `ValueError` at the property as well as during
 startup validation, including after programmatic configuration changes.
 
 The gate also cannot be combined with `--prefill-decode-interval` (the local
-policy in [scheduler §3.3](scheduler.md#33-fused--one-engine-everything-local)).
+policy for [fused prefill and decode scheduling](scheduler.md#33-fused--one-engine-everything-local)).
 A local interval could close a rank's prefill after the group opens a window,
 breaking alignment; the group gate could also hold a prompt whose local delay
 budget is exhausted. `ServerArgs` refuses the combination. Leaving the gate
 unset preserves the local interval's scheduling and per-request bound.
 
-## 2. What a rank votes with
+<a id="2-what-a-rank-votes-with"></a>
+<a id="_2-what-a-rank-votes-with"></a>
+## What a rank votes with
 
 `Scheduler::ProbePrefillGate` answers two questions, read once per round:
 
@@ -100,11 +105,13 @@ A pressured rank with decode work and no resident prefill publishes
 backlog may therefore wait for ANY even when their own pools have room. Under
 skewed request routing, `any_interval` controls those peers' cadence too.
 
-## 3. Agreement without a second collective
+<a id="3-agreement-without-a-second-collective"></a>
+<a id="_3-agreement-without-a-second-collective"></a>
+## Agreement without a second collective
 
 `probe_prefill_gate` is called in `EventLoop::dp_round`, and its two booleans
 ride the per-round batch all-gather that already publishes `num_tokens`,
-`batch_size` and `num_extends`. Each rank therefore sees every rank's probe
+`batch_size`, and `num_extends`. Each rank therefore sees every rank's probe
 before its next plan, and the counter is updated from the same gathered rows
 (`any(num_extends > 0)` resets it; an all-idle round resets it too, so a
 prompt arriving at an idle engine sees an ALL point). Both inputs to the
@@ -129,7 +136,9 @@ the watermark before admitting new prompts in that plan.
 Without attention DP there is no group to agree with: the same gate runs on
 the rank's own probe, and only its batching effect remains.
 
-## 4. What the gate does not hold
+<a id="4-what-the-gate-does-not-hold"></a>
+<a id="_4-what-the-gate-does-not-hold"></a>
+## What the gate does not hold
 
 `allow_prefill=false` skips `scheduleLocalPrefillWork` on the fused role:
 resident chunks as well as fresh prompts. A chunk that kept extending every
@@ -137,7 +146,7 @@ round would keep the group off its decode path for exactly as long, which is
 what batching is meant to avoid; the next open round resumes it. Retraction
 restores (`scheduleReadmission`) still run: they are cache operations that
 resume a suspended request and take no prefill tokens. Decode work, aborts,
-cache-op acknowledgments, storage ticks and weight updates are untouched.
+cache-op acknowledgments, storage ticks, and weight updates are untouched.
 With `enable_mixed_prefill_decode` the decode batch's
 `pending_prefill_reserve` drops to 0 when the gate is closed, since no
 prefill can ride beside it.
@@ -146,8 +155,8 @@ The same permission and watermark checks apply to capacity retraction:
 an ineligible prefill neither triggers a retraction nor receives its grant.
 Every prefill alternative in the blocker-redirect order is checked again,
 so retrying admission cannot bypass the gate. Decode-driven retraction and
-readmission restores keep their ordinary behavior; see
-[scheduler §2](scheduler.md#2-retraction-when-admission-fails).
+readmission restores keep their ordinary behavior. For more information, see
+[capacity retraction and readmission](scheduler.md#2-retraction-when-admission-fails).
 
 The gate only matters when the rank has a free batch slot: `max_batch_size`
 is `--max-num-seqs` divided by the attention-DP size, and a full batch

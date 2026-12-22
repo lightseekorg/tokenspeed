@@ -35,6 +35,7 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.qsa import (
         launch_gluon_qsa_block_scores_gfx950,
         launch_gluon_qsa_block_topk_select_gfx950,
+        launch_gluon_qsa_block_topk_stream_gfx950,
         launch_gluon_qsa_sparse_attention_gfx950,
     )
 
@@ -62,10 +63,60 @@ if current_platform().is_amd:
             "head_dim": frozenset({128, 256}),
             "value_head_dim": frozenset({128, 256}),
         },
+        # Declared for the query width it brings: ``max_seqlen_q`` then arrives
+        # as given, None for prefill, which tells a prefill's rows from as many
+        # one-row decode requests (the gathers' cache hint differs).
+        features=frozenset({"qsa_sparse_metadata"}),
         priority=Priority.SPECIALIZED,
     )
-    def gluon_qsa_sparse_attention_gfx950(*args, **kwargs):
-        return launch_gluon_qsa_sparse_attention_gfx950(*args, **kwargs)
+    def gluon_qsa_sparse_attention_gfx950(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        selected_slots: torch.Tensor,
+        *,
+        scale: float,
+        max_seqlen_q: int | None,
+        metadata_capacity_rows: int | None,
+        k_scale: float | torch.Tensor | None,
+        v_scale: float | torch.Tensor | None,
+        sparse_metadata,
+    ) -> torch.Tensor:
+        """Sparse attention of each query row over its selected cache slots.
+
+        Args:
+            q: BF16 queries shaped ``[rows, q_heads, head_dim]``.
+            k_cache: BF16 or FP8 E4M3 keys shaped ``[slots, kv_heads, head_dim]``.
+            v_cache: Values shaped ``[slots, kv_heads, value_head_dim]``, in
+                the key dtype.
+            selected_slots: Int32 slots shaped ``[rows, width]``. Slots of 0
+                or below are ignored.
+            scale: Softmax scale applied to the scores.
+            max_seqlen_q: Rows of each decode request, or None for prefill.
+                It picks row pairs and the gather cache hint only.
+            metadata_capacity_rows: Unused. The kernels keep no metadata
+                workspace.
+            k_scale: Scalar key descale for FP8 caches. None means 1.
+            v_scale: Scalar value descale for FP8 caches. None means 1.
+            sparse_metadata: Unused. The kernel reads the slots only.
+
+        Returns:
+            Output in the query dtype, shaped
+            ``[rows, q_heads, value_head_dim]``. Rows without a valid slot
+            are zero.
+        """
+        del sparse_metadata
+        return launch_gluon_qsa_sparse_attention_gfx950(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            scale=scale,
+            max_seqlen_q=max_seqlen_q,
+            metadata_capacity_rows=metadata_capacity_rows,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
 
     @register_kernel(
         "attention",
@@ -99,9 +150,8 @@ if current_platform().is_amd:
         queries_per_request: int | None,
         enable_pdl: bool,
     ) -> torch.Tensor:
-        # The kernel finds each tile's request runs itself, and GFX950 has no
-        # programmatic dependent launch.
-        del queries_per_request, enable_pdl
+        # GFX950 has no programmatic dependent launch.
+        del enable_pdl
         return launch_gluon_qsa_block_scores_gfx950(
             query,
             key_cache,
@@ -109,6 +159,7 @@ if current_platform().is_amd:
             request_indices,
             complete_blocks,
             page_size=page_size,
+            queries_per_request=queries_per_request,
         )
 
     @register_kernel(
@@ -138,9 +189,58 @@ if current_platform().is_amd:
         del enable_pdl
         return launch_gluon_qsa_block_topk_select_gfx950(logits, topk, lengths=lengths)
 
+    @register_kernel(
+        "attention",
+        "qsa_block_topk_stream",
+        name="gluon_qsa_block_topk_stream_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    query=dense_tensor_format(torch.bfloat16),
+                    key_cache=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        priority=Priority.SPECIALIZED,
+        features=frozenset({"stream"}),
+    )
+    def gluon_qsa_block_topk_stream_gfx950(
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        request_indices: torch.Tensor,
+        complete_blocks: torch.Tensor,
+        *,
+        page_size: int,
+        block_topk: int,
+        queries_per_request: int | None,
+        max_partial_bytes: int,
+        enable_pdl: bool,
+    ) -> torch.Tensor:
+        # Score tiles find their request runs themselves, and GFX950 has no
+        # programmatic dependent launch.
+        del queries_per_request, enable_pdl
+        return launch_gluon_qsa_block_topk_stream_gfx950(
+            query,
+            key_cache,
+            page_table,
+            request_indices,
+            complete_blocks,
+            page_size=page_size,
+            block_topk=block_topk,
+            max_partial_bytes=max_partial_bytes,
+        )
+
     __all__ = [
         "gluon_qsa_block_scores_gfx950",
         "gluon_qsa_block_topk_select_gfx950",
+        "gluon_qsa_block_topk_stream_gfx950",
         "gluon_qsa_sparse_attention_gfx950",
     ]
 else:

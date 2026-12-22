@@ -22,16 +22,10 @@
 
 Keep the upstream routing, tuner and GEMM implementations. FlashInfer's routing
 producers initialize expert-tile padding. Two Qwen3.8 decode shapes and the
-Kimi-K3 TP8 decode shapes past 128 rows narrow the valid MoE tactics to tile 32.
+Kimi-K3 TP8 decode shapes past 128 rows narrow the valid MoE tactics to tile 32;
+on SM107, Kimi-K3's 65 to 256 rows narrow them to tile 16 instead.
 A cache-key hook applies that policy to the target profile for this private
 runner only. The installed package and upstream JIT artifacts remain untouched.
-
-Tuning also skips tactics whose FC1 or FC2 kernel runs a multi-CTA cluster on
-trtllm-gen's dynamic persistent scheduler. Such a kernel can retire one CTA of
-a cluster while its peer still signals it, which faults with "Cluster target
-block not present" (CUDA_EXCEPTION_17) every few million launches under steady
-decode (flashinfer-ai/flashinfer#6298). The cache key carries this policy, so
-tactics tuned before it re-tune.
 """
 
 from __future__ import annotations
@@ -39,10 +33,11 @@ from __future__ import annotations
 import functools
 import hashlib
 import inspect
-import re
 import types
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
+
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 
 def _patched_sources_spec(transforms: dict, tag: str, *args, **kwargs):
@@ -138,7 +133,7 @@ def _is_qwen38_decode_shape(
     )
 
 
-def _is_kimi_k3_decode_shape(
+def _kimi_k3_decode_tile(
     *,
     num_tokens: int,
     top_k: int,
@@ -147,96 +142,34 @@ def _is_kimi_k3_decode_shape(
     hidden_size: int,
     intermediate_size: int,
     mxfp4: bool,
-) -> bool:
-    # TP8 Kimi-K3 routed experts in the 256 and 512 token buckets (129 to 512
-    # decode rows). A few experts take 40% to 50% of the rows, so tile 32
-    # streams their weights fewer times than the tiles tuned on balanced routes.
-    return (
+    sm107: bool,
+) -> int | None:
+    """The tile TP8 Kimi-K3 routed experts keep in a decode token bucket, or None."""
+    if not (
         mxfp4
-        and 256 <= num_tokens <= 512
         and top_k == 16
         and num_experts == 896
         and num_local_experts == 896
         and hidden_size == 3584
         and intermediate_size == 384
-    )
+    ):
+        return None
+    # SM107 decode steps measured fastest with tile 16 over 65 to 256 rows (README).
+    if sm107 and 65 <= num_tokens <= 256:
+        return 16
+    # TP8 Kimi-K3 routed experts in the 256 and 512 token buckets (129 to 512
+    # decode rows). A few experts take 40% to 50% of the rows, so tile 32
+    # streams their weights fewer times than the tiles tuned on balanced routes.
+    if 256 <= num_tokens <= 512:
+        return 32
+    return None
 
 
-def _prefer_tile_32(tactics):
-    """Keep the valid tile-32 tactics of a shape whose policy prefers them."""
+def _prefer_tile(tactics, tile: int):
+    """Keep the valid ``tile`` tactics of a shape whose policy prefers them."""
     # FlashInfer 0.7 returns tvm_ffi.Array tactics; element 0 is tile_tokens_dim.
-    selected = [tactic for tactic in tactics if int(tactic[0]) == 32]
+    selected = [tactic for tactic in tactics if int(tactic[0]) == tile]
     return selected or tactics
-
-
-# trtllm-gen's TileScheduler::Persistent, the dynamic (cluster launch control) scheduler.
-_DYNAMIC_PERSISTENT_SCHEDULER = 1
-_CLUSTER_POLICY_TAG = "tokenspeed-no-cluster-persistent-v1"
-
-
-def _cluster_persistent_configs(metainfo: str) -> frozenset[int]:
-    """Batched-GEMM configs that run a multi-CTA cluster on the dynamic persistent scheduler.
-
-    Args:
-        metainfo: Text of the ``flashinferMetaInfo.h`` a TRT-LLM MoE module
-            compiles; its list order is the config index the module uses.
-
-    Returns:
-        Indices of those configs in the list.
-    """
-    length = re.search(r"tllmGenBatchedGemmListLen = (\d+);", metainfo)
-    entries = re.split(r"^\{nullptr, 0, ", metainfo, flags=re.M)[1:]
-    if length is None or len(entries) != int(length[1]):
-        raise RuntimeError(
-            "Unsupported flashinferMetaInfo.h list; review the cluster tactic filter."
-        )
-    configs = set()
-    for index, entry in enumerate(entries):
-        fields = dict(
-            re.findall(
-                r"/\* (mClusterDim[XYZ]|mTileScheduler) \*/ (?:gemm::TileScheduler\()?(\d+)",
-                entry,
-            )
-        )
-        if len(fields) != 4:
-            raise RuntimeError(
-                "Unsupported flashinferMetaInfo.h entry; review the cluster tactic filter."
-            )
-        cluster = (
-            int(fields["mClusterDimX"])
-            * int(fields["mClusterDimY"])
-            * int(fields["mClusterDimZ"])
-        )
-        if (
-            cluster > 1
-            and int(fields["mTileScheduler"]) == _DYNAMIC_PERSISTENT_SCHEDULER
-        ):
-            configs.add(index)
-    return frozenset(configs)
-
-
-@functools.cache
-def _module_cluster_persistent_configs(enable_rubin: bool) -> frozenset[int]:
-    """``_cluster_persistent_configs`` of the TRT-LLM MoE module FlashInfer loads."""
-    from flashinfer.jit.fused_moe import gen_trtllm_gen_fused_moe_sm100_module
-
-    spec = gen_trtllm_gen_fused_moe_sm100_module(enable_rubin=enable_rubin)
-    # The first include directory holds the arch-filtered header the module compiles.
-    header = Path(spec.extra_include_dirs[0]) / "flashinferMetaInfo.h"
-    return _cluster_persistent_configs(header.read_text())
-
-
-def _without_cluster_persistent(tactics, space, configs: frozenset[int]):
-    """Drop the tactics of ``space`` whose FC1 or FC2 config is in ``configs``."""
-    unsafe = {
-        tactic.tactic
-        for tactic in space.all_tactics()
-        if tactic.fc1 in configs or tactic.fc2 in configs
-    }
-    # FlashInfer 0.7 returns tvm_ffi.Array tactics of (tile_tokens_dim, config_index).
-    return [
-        tactic for tactic in tactics if (int(tactic[0]), int(tactic[1])) not in unsafe
-    ]
 
 
 def _require_tactic_hooks(runner_type: type) -> None:
@@ -244,7 +177,7 @@ def _require_tactic_hooks(runner_type: type) -> None:
         if not any(name in vars(base) for base in runner_type.__mro__):
             raise RuntimeError(
                 f"FlashInfer MoE runner no longer defines {name}; "
-                "review the private tile-32 adapter."
+                "review the private tile policy adapter."
             )
 
 
@@ -292,31 +225,43 @@ def _install_profile_cache_key(tuner_type: type, runner_type: type) -> None:
     tuner_type._get_cache_key = classmethod(profile_cache_key)
 
 
+# Each public entry and its factory must reach the next through the cloned globals.
+_DISPATCH = {
+    "trtllm_fp4_block_scale_moe": {"get_trtllm_moe_sm100_module"},
+    "trtllm_fp4_block_scale_routed_moe": {"get_trtllm_moe_sm100_module"},
+    "trtllm_fp4_block_scale_moe_routing_tile_n": {"get_trtllm_moe_sm100_module"},
+    "get_trtllm_moe_sm100_module": {"_get_trtllm_moe_sm100_module_impl"},
+    "_get_trtllm_moe_sm100_module_impl": {"_build_trtllm_moe_namespace"},
+    "_build_trtllm_moe_namespace": {"TrtllmMoERunner"},
+}
+
+
+def _code_names(function) -> set[str]:
+    """Global names ``function`` and the functions nested in it reference."""
+    names = set()
+    codes = [inspect.unwrap(function).__code__]
+    while codes:
+        code = codes.pop()
+        names |= set(code.co_names)
+        codes += [
+            const for const in code.co_consts if isinstance(const, types.CodeType)
+        ]
+    return names
+
+
 def _require_runner_rebinding(namespace: dict) -> None:
-    names = (
-        "trtllm_fp4_block_scale_moe",
-        "trtllm_fp4_block_scale_routed_moe",
-        "get_trtllm_moe_sm100_module",
-        "_get_trtllm_moe_sm100_module_impl",
-        "_build_trtllm_moe_namespace",
-    )
-    for name in names:
-        if name in namespace:
-            function = inspect.unwrap(namespace[name])
-            if (
-                "TrtllmMoERunner" in function.__code__.co_names
-                and function.__globals__ is namespace
-            ):
-                return
-    raise RuntimeError(
-        "FlashInfer MoE entrypoints no longer construct TrtllmMoERunner "
-        "through cloned globals; review the private tile-32 adapter."
-    )
+    for name, callees in _DISPATCH.items():
+        function = inspect.unwrap(namespace[name])
+        missing = callees - _code_names(function)
+        if function.__globals__ is not namespace or missing:
+            raise RuntimeError(
+                f"FlashInfer {name} no longer reaches {sorted(callees)} through "
+                "cloned globals; review the private tile policy adapter."
+            )
 
 
 @functools.cache
 def _entrypoints():
-    import torch
     from flashinfer.fused_moe import core
     from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
     from flashinfer.tllm_enums import DtypeTrtllmGen
@@ -326,8 +271,8 @@ def _entrypoints():
     class TokenSpeedFP4MoERunner(core.TrtllmMoERunner):
         """Keep TokenSpeed's MoE tactic policy separate from upstream tuning caches."""
 
-        def _tile_32_tag(self, num_tokens):
-            """The cache-key tag of the tile-32 policy matching this shape, or None."""
+        def _tile_policy(self, num_tokens: int) -> tuple[int, str] | None:
+            """(tile, cache-key tag) of the tile policy matching this shape, or None."""
             shape = dict(
                 num_tokens=num_tokens,
                 top_k=self.top_k,
@@ -339,34 +284,29 @@ def _entrypoints():
             if _is_qwen38_decode_shape(
                 **shape, nvfp4=self.dtype_weights == DtypeTrtllmGen.E2m1
             ):
-                return "tokenspeed-qwen38-tile32-v1"
-            if _is_kimi_k3_decode_shape(
-                **shape, mxfp4=self.dtype_weights == DtypeTrtllmGen.MxE2m1
-            ):
-                return "tokenspeed-kimi-k3-tile32-v1"
+                return 32, "tokenspeed-qwen38-tile32-v1"
+            tile = _kimi_k3_decode_tile(
+                **shape,
+                mxfp4=self.dtype_weights == DtypeTrtllmGen.MxE2m1,
+                sm107=current_platform().arch_version == ArchVersion(10, 7),
+            )
+            if tile is not None:
+                return tile, f"tokenspeed-kimi-k3-tile{tile}-v1"
             return None
 
         def cache_key_for_profile(self, key):
             hidden_index = MoeRunnerInputs._FIELDS.index("hidden_states")
-            tag = self._tile_32_tag(key.nearest_profile[hidden_index][0])
-            extras = (*key.extras, _CLUSTER_POLICY_TAG)
-            if tag is not None:
-                extras = (*extras, tag)
-            return replace(key, extras=extras)
+            policy = self._tile_policy(key.nearest_profile[hidden_index][0])
+            if policy is None:
+                return key
+            return replace(key, extras=(*key.extras, policy[1]))
 
         def get_valid_tactics(self, inputs, profile):
             tactics = super().get_valid_tactics(inputs, profile)
-            if tactics:
-                # Same module choice as FlashInfer's get_trtllm_moe_sm100_module.
-                enable_rubin = torch.cuda.get_device_capability() == (10, 7)
-                tactics = _without_cluster_persistent(
-                    tactics,
-                    self.get_factorized_tactic_space(inputs),
-                    _module_cluster_persistent_configs(enable_rubin),
-                )
             num_tokens = MoeRunnerInputs.from_list(inputs).hidden_states.shape[0]
-            if self._tile_32_tag(num_tokens) is not None:
-                return _prefer_tile_32(tactics)
+            policy = self._tile_policy(num_tokens)
+            if policy is not None:
+                return _prefer_tile(tactics, policy[0])
             return tactics
 
     _install_profile_cache_key(core.AutoTuner, TokenSpeedFP4MoERunner)
@@ -386,10 +326,84 @@ def _entrypoints():
     namespace["get_trtllm_moe_sm100_module"] = _clone(
         core.get_trtllm_moe_sm100_module, namespace
     )
-    for name in ("trtllm_fp4_block_scale_moe", "trtllm_fp4_block_scale_routed_moe"):
+    for name in (
+        "trtllm_fp4_block_scale_moe",
+        "trtllm_fp4_block_scale_routed_moe",
+        "trtllm_fp4_block_scale_moe_routing_tile_n",
+    ):
         namespace[name] = _clone(getattr(core, name), namespace)
     _require_runner_rebinding(namespace)
     return namespace
+
+
+def allocate_routing_slot(ids, weights, *, num_experts, tile_n):
+    """Allocate single-tile TRT-LLM routing outputs for a TokenSpeed producer.
+
+    ids and weights carry one row per token and one column per selected expert.
+    The slot retains the supplied weights. Its remaining fields are int32 tensors
+    on the same device, including the sentinel after the last permuted row.
+    """
+    return _allocate_routing_storage(ids, weights, num_experts, tile_n, 1)
+
+
+def allocate_dual_domain_routing(ids, weights, *, num_experts, tile_n):
+    """Allocate joined routing storage and two zero-copy FlashInfer body slots.
+
+    Each body sees local expert IDs for one half of the global expert range.
+    Both borrow the same top-k weights and inverse map for the final reduction.
+    """
+    if num_experts < 2 or num_experts % 2:
+        raise ValueError("dual-domain routing requires two equal expert ranges")
+    storage = _allocate_routing_storage(ids, weights, num_experts // 2, tile_n, 2)
+
+    def half(tensor, domain):
+        return tensor.view(2, -1)[domain]
+
+    slots = tuple(
+        replace(
+            storage,
+            total_num_padded_tokens=half(storage.total_num_padded_tokens, i),
+            permuted_idx_to_token_idx=half(storage.permuted_idx_to_token_idx, i),
+            cta_idx_xy_to_batch_idx=half(storage.cta_idx_xy_to_batch_idx, i),
+            cta_idx_xy_to_mn_limit=half(storage.cta_idx_xy_to_mn_limit, i),
+            expert_count_histogram=half(storage.expert_count_histogram, i),
+            num_tokens_per_expert=half(storage.num_tokens_per_expert, i),
+            num_non_exiting_ctas=half(storage.num_non_exiting_ctas, i),
+        )
+        for i in range(2)
+    )
+    return storage, slots
+
+
+def _allocate_routing_storage(ids, weights, experts_per_domain, tile_n, domains):
+    import torch
+    from flashinfer.fused_moe.core import TrtllmMoERoutingMetadataSlot
+
+    routes = ids.numel()
+    # One tile per reachable expert, then any remaining completely filled tiles.
+    reached = min(experts_per_domain, routes)
+    max_tiles = reached + (routes - reached) // tile_n
+
+    def ints(per_domain):
+        return ids.new_empty(per_domain * domains, dtype=torch.int32)
+
+    return TrtllmMoERoutingMetadataSlot(
+        tile_n=tile_n,
+        total_num_padded_tokens=ints(1),
+        expanded_idx_to_permuted_idx=ids.new_empty(routes, dtype=torch.int32),
+        permuted_idx_to_token_idx=ints(max_tiles * tile_n + 1),
+        expert_weights=weights,
+        expert_count_histogram=ints(max(2 * experts_per_domain, 512)),
+        num_tokens_per_expert=ints(experts_per_domain),
+        cta_idx_xy_to_batch_idx=ints(max_tiles),
+        cta_idx_xy_to_mn_limit=ints(max_tiles),
+        num_non_exiting_ctas=ints(1),
+    )
+
+
+def private_fp4_moe_module():
+    """Return the module whose runner owns TokenSpeed's FromLogits tactic policy."""
+    return _entrypoints()["get_trtllm_moe_sm100_module"]()
 
 
 def trtllm_fp4_block_scale_moe(*args, **kwargs):
@@ -406,3 +420,163 @@ def trtllm_fp4_block_scale_routed_moe(*args, **kwargs):
     Arguments and returned tensors follow FlashInfer's same-named API.
     """
     return _entrypoints()["trtllm_fp4_block_scale_routed_moe"](*args, **kwargs)
+
+
+def trtllm_fp4_block_scale_moe_routing_tile_n(*args, **kwargs):
+    """The routing tile ``trtllm_fp4_block_scale_routed_moe`` runs with these arguments.
+
+    Arguments and the result follow FlashInfer's same-named API, looked up in
+    this module's tactic cache.
+    """
+    return _entrypoints()["trtllm_fp4_block_scale_moe_routing_tile_n"](*args, **kwargs)
+
+
+@dataclass(frozen=True)
+class MoeGemmConfigs:
+    """The tuned fused-MoE tactic as its routing tile and its two GEMMs' configs."""
+
+    tile_n: int
+    fc1_config: int
+    fc2_config: int
+
+
+# (runner key, tile, tactic config) -> (FC1, FC2) configs; a pure function of the runner's types.
+_TACTIC_GEMMS: dict[tuple, tuple[int, int]] = {}
+
+
+def trtllm_fp4_block_scale_moe_gemm_configs(
+    topk_ids: tuple,
+    hidden_states,
+    hidden_states_scale,
+    gemm1_weights,
+    gemm1_weights_scale,
+    num_experts: int,
+    top_k: int,
+    intermediate_size: int,
+    local_num_experts: int,
+    *,
+    do_finalize: bool,
+    activation_type: int,
+    tune_max_num_tokens: int,
+) -> MoeGemmConfigs | None:
+    """Look up the tuned tactic ``trtllm_fp4_block_scale_routed_moe`` runs, by GEMM.
+
+    It is the lookup :func:`trtllm_fp4_block_scale_moe_routing_tile_n` makes,
+    split into the batched-GEMM config indices of the tactic's two GEMMs. The
+    split is memoized per runner type and tactic, so only the first call of a
+    tactic enumerates FlashInfer's factorized tactic space.
+
+    Args:
+        topk_ids: Precomputed (ids, weights) routing.
+        hidden_states: MXFP8 MoE input.
+        hidden_states_scale: Its block scales.
+        gemm1_weights: Shuffled E2M1 W13.
+        gemm1_weights_scale: Its block scales (as float8_e4m3fn).
+        num_experts: Global experts.
+        top_k: Experts per token.
+        intermediate_size: Expert intermediate size per partition.
+        local_num_experts: This rank's experts.
+        do_finalize: Whether the call finalizes.
+        activation_type: FlashInfer activation type.
+        tune_max_num_tokens: The tuner's token bound.
+
+    Returns:
+        The tactic's tile and FC1/FC2 configs, or ``None`` while tuning or when
+        the cache holds no tactic for the shape.
+    """
+    import torch
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.fused_moe import core
+    from flashinfer.tllm_enums import SfLayout
+
+    namespace = _entrypoints()
+    ids, weights, routing_mode = core._split_precomputed_routing(topk_ids)
+    num_tokens = hidden_states.shape[0]
+    hidden_size = hidden_states.shape[-1] * (
+        2 if hidden_states.dtype == torch.uint8 else 1
+    )
+    output = core._alloc_trtllm_moe_output(
+        num_tokens,
+        core._trtllm_moe_output_width(hidden_size, None),
+        do_finalize,
+        torch.device("meta"),
+    )
+    inputs = core.MoeRunnerInputs(
+        output=output,
+        routing_logits=None,
+        topk_ids=ids,
+        expert_weights=weights,
+        hidden_states=hidden_states,
+        hidden_states_scale=hidden_states_scale,
+        gemm1_lora_delta=None,
+        per_token_scale=None,
+    )
+    # Mirrors FlashInfer's _fp4_moe_runner_and_tuning_config; a GPU test pins the lookup to FlashInfer's own.
+    runner = namespace["TrtllmMoERunner"](
+        private_fp4_moe_module().moe_op,
+        top_k=top_k,
+        num_local_experts=local_num_experts,
+        dtype_act=core.deduce_trtllm_gen_tensor_dtype(
+            hidden_states, hidden_states_scale
+        ),
+        dtype_weights=core.deduce_trtllm_gen_tensor_dtype(
+            gemm1_weights, gemm1_weights_scale
+        ),
+        fp8_quantization_type=core.Fp8QuantizationType.NoneFp8,
+        hidden_size=hidden_size,
+        hidden_size_output=core._infer_trtllm_moe_output_hidden_size(hidden_size, None),
+        intermediate_size=intermediate_size,
+        activation_type=activation_type,
+        weight_layout=core.WeightLayout.MajorK,
+        use_shuffled_weight=True,
+        use_per_token_scaling=False,
+        num_experts=num_experts,
+        num_fused_shared_experts=0,
+        nvfp4_4over6_code=core._trtllm_fp4_nvfp4_4over6_code(
+            core._UNSET, None, hidden_states
+        ),
+        localized_sm_count=0,
+    )
+    tuning_config = runner._make_tuning_config(
+        inputs,
+        tune_max_num_tokens=tune_max_num_tokens,
+        routing_input_mode=core.RoutingInputMode(routing_mode),
+        # What FlashInfer resolves an unset layout to, without its deprecation warning.
+        hidden_states_scale_layout=SfLayout.layout_linear,
+        use_cold_l2_cache=True,
+        use_cuda_graph=True,
+    )
+    tuner = AutoTuner.get()
+    # Held across both, as FlashInfer's own lookup does, so no thread enters autotune() in between.
+    with tuner._lock:
+        if tuner.is_tuning_mode:
+            return None
+        _, tactic = tuner.choose_one(
+            "flashinfer::trtllm_fp4_block_scale_moe",
+            [runner],
+            tuning_config,
+            inputs.to_list(),
+        )
+    if tactic == -1:
+        return None
+    tile_n, config = int(tactic[0]), int(tactic[1])
+    runner_key = (
+        runner.dtype_act,
+        runner.dtype_weights,
+        activation_type,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        local_num_experts,
+        num_experts,
+        torch.cuda.get_device_capability(hidden_states.device),
+    )
+    if (runner_key, tile_n, config) not in _TACTIC_GEMMS:
+        space = runner.get_factorized_tactic_space(inputs.to_list())
+        for candidate in space.all_tactics():
+            key = (runner_key, *candidate.tactic)
+            _TACTIC_GEMMS[key] = (candidate.fc1, candidate.fc2)
+    gemms = _TACTIC_GEMMS.get((runner_key, tile_n, config))
+    if gemms is None:
+        raise RuntimeError(f"tuned MoE tactic {tactic} has no GEMM factorization")
+    return MoeGemmConfigs(tile_n=tile_n, fc1_config=gemms[0], fc2_config=gemms[1])

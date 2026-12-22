@@ -82,6 +82,169 @@ def test_mxfp8_mm_rejects_invalid_generator_parameters(
     assert raised.value.status is BenchmarkStatus.INVALID_CASE
 
 
+def _fp8_parameters(**updates):
+    # Muse Spark's TP4 QKV projection, run in FP8 at 33-128 decode rows.
+    parameters = {
+        "M": 64,
+        "N": 4608,
+        "K": 8192,
+        "quant": "fp8",
+        "out_dtype": "bfloat16",
+    }
+    parameters.update(updates)
+    return parameters
+
+
+@pytest.mark.parametrize(
+    ("parameters", "match"),
+    [
+        (_fp8_parameters(extra=1), "Unknown"),
+        (_fp8_parameters(quant="mxfp8"), "quant"),
+        (_fp8_parameters(out_dtype="float16"), "dtype"),
+        (_fp8_parameters(M=0), "M"),
+    ],
+)
+def test_fp8_mm_rejects_invalid_generator_parameters(mi350_platform, parameters, match):
+    request = BenchmarkRequest(
+        family="gemm",
+        mode="mm",
+        parameters=parameters,
+        solution=None,
+        registration=None,
+        cold_cache=True,
+        seed=42,
+    )
+
+    with pytest.raises(BenchmarkCaseError, match=match) as raised:
+        gemm_generator.prepare_fp8_mm(request, mi350_platform)
+
+    assert raised.value.status is BenchmarkStatus.INVALID_CASE
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU is required")
+def test_fp8_mm_times_the_registration_mm_dispatches():
+    from tokenspeed_kernel.ops.gemm import mm
+    from tokenspeed_kernel.profiling import ShapeCapture
+
+    request = _gemm_mm_request(_fp8_parameters())
+    try:
+        prepared = gemm_generator.prepare_mm(request, current_platform())
+    except BenchmarkCaseError as error:
+        if error.status is not BenchmarkStatus.NOT_APPLICABLE:
+            raise
+        pytest.skip(f"no FP8 channel-scaled GEMM serves this case here: {error}")
+
+    # The operands a dense FP8 projection hands mm: row-scaled E4M3 rows and
+    # the KN view of a channel-scaled E4M3 [N, K] weight.
+    rows = torch.randn((64, 8192), device="cuda").to(torch.float8_e4m3fn)
+    weight = torch.randn((4608, 8192), device="cuda").to(torch.float8_e4m3fn)
+    capture = ShapeCapture.get()
+    capture.clear()
+    capture.enabled = True
+    try:
+        mm(
+            rows,
+            weight.t(),
+            A_scales=torch.ones((64, 1), device="cuda"),
+            B_scales=torch.ones(4608, device="cuda"),
+            out_dtype=torch.bfloat16,
+            quant="fp8",
+        )
+        torch.cuda.synchronize()
+        dispatched = [record.kernel_name for record in capture._records]
+    finally:
+        capture.enabled = False
+        capture.clear()
+    assert dispatched == [prepared.registration.name]
+
+    result = KernelBenchmarkHarness(
+        GraphTimer(
+            GraphBenchmarkConfig(eager_warmup_iterations=1, replay_warmup_iterations=1)
+        ),
+        platform_provider=current_platform,
+    ).run(request, measurement_blocks=3)
+    assert result.status is BenchmarkStatus.SUCCESS, result.to_dict()
+    assert result.registration_name == prepared.registration.name
+
+
+def _mxfp4_linear_request(**updates) -> BenchmarkRequest:
+    # GLM-5.3's TP4 shared-expert gate/up projection at one verify step.
+    parameters = {"M": 4, "N": 1024, "K": 6144}
+    parameters.update(updates)
+    return BenchmarkRequest(
+        family="gemm",
+        mode="mxfp4_linear",
+        parameters=parameters,
+        solution=None,
+        registration=None,
+        cold_cache=True,
+        seed=42,
+    )
+
+
+@pytest.mark.parametrize(
+    ("updates", "match"),
+    [
+        ({"quant": "mxfp4"}, "Unknown"),
+        ({"K": 6160}, "multiple of 32"),
+        ({"N": 0}, "N"),
+    ],
+)
+def test_mxfp4_linear_rejects_invalid_generator_parameters(
+    mi350_platform, updates, match
+):
+    with pytest.raises(BenchmarkCaseError, match=match) as raised:
+        gemm_generator.prepare_mxfp4_linear(
+            _mxfp4_linear_request(**updates), mi350_platform
+        )
+
+    assert raised.value.status is BenchmarkStatus.INVALID_CASE
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU is required")
+def test_mxfp4_linear_times_the_registration_the_operation_dispatches():
+    from tokenspeed_kernel.ops.gemm import mxfp4_linear, prepare_mxfp4_linear
+    from tokenspeed_kernel.profiling import ShapeCapture
+
+    request = _mxfp4_linear_request()
+    try:
+        prepared = gemm_generator.prepare_mxfp4_linear(request, current_platform())
+    except BenchmarkCaseError as error:
+        if error.status is not BenchmarkStatus.NOT_APPLICABLE:
+            raise
+        pytest.skip(f"no MXFP4 linear serves this case here: {error}")
+
+    # The packed weight and scales an MXFP4 checkpoint's dense projection loads.
+    weight = prepare_mxfp4_linear(
+        torch.zeros((1024, 3072), dtype=torch.uint8, device="cuda"),
+        torch.full((1024, 192), 127, dtype=torch.uint8, device="cuda"),
+        swiglu=False,
+    )
+    capture = ShapeCapture.get()
+    capture.clear()
+    capture.enabled = True
+    try:
+        mxfp4_linear(
+            torch.randn((4, 6144), dtype=torch.bfloat16, device="cuda"), weight
+        )
+        torch.cuda.synchronize()
+        dispatched = [record.kernel_name for record in capture._records]
+    finally:
+        capture.enabled = False
+        capture.clear()
+    assert dispatched == [prepared.registration.name]
+    assert prepared.parameters["weight_layout"] == weight.layout
+
+    result = KernelBenchmarkHarness(
+        GraphTimer(
+            GraphBenchmarkConfig(eager_warmup_iterations=1, replay_warmup_iterations=1)
+        ),
+        platform_provider=current_platform,
+    ).run(request, measurement_blocks=3)
+    assert result.status is BenchmarkStatus.SUCCESS, result.to_dict()
+    assert result.registration_name == prepared.registration.name
+
+
 def _gemm_mm_request(parameters, *, registration=None) -> BenchmarkRequest:
     return BenchmarkRequest(
         family="gemm",

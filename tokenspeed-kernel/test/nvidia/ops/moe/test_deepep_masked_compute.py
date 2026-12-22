@@ -31,6 +31,12 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_fp8_blocks,
+    dequantize_fp8_groups,
+    ue8m0_to_float,
+    unpack_ue8m0_words,
+)
 from tokenspeed_kernel.platform import current_platform
 
 if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
@@ -92,22 +98,6 @@ def _pack_weight_scales(scales: torch.Tensor, n: int, k: int) -> torch.Tensor:
     )
 
 
-def _dequantize(q: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    return q.float() * scales.repeat_interleave(_BLOCK, dim=-1)
-
-
-def _dequantize_weight(q: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    expanded = scales.repeat_interleave(_BLOCK, dim=1).repeat_interleave(_BLOCK, dim=2)
-    return q.float() * expanded
-
-
-def _unpack_ue8m0(packed: torch.Tensor, num_groups: int) -> torch.Tensor:
-    bytes_ = torch.stack(
-        [(packed >> (8 * i)) & 0xFF for i in range(4)], dim=-1
-    ).flatten(-2)[..., :num_groups]
-    return torch.exp2(bytes_.float() - 127.0)
-
-
 def test_masked_swiglu_writes_packed_mn_major_scales_for_deep_gemm():
     """The decode kernel must need no clear or post-quant scale transform."""
     torch.manual_seed(0)
@@ -122,7 +112,7 @@ def test_masked_swiglu_writes_packed_mn_major_scales_for_deep_gemm():
     )
 
     num_groups = ispp // _BLOCK
-    scales = _unpack_ue8m0(packed_scales, num_groups)
+    scales = ue8m0_to_float(unpack_ue8m0_words(packed_scales, num_groups))
     assert out.shape == (experts, capacity, ispp)
     assert packed_scales.shape == (experts, capacity, 2)
     assert packed_scales.dtype == torch.int32
@@ -226,9 +216,9 @@ def test_low_latency_expert_compute_matches_dequantized_reference(enable_pdl):
 
     # Reference on the kernels' own operands so only the masked layout wiring
     # is under test, not quantization noise.
-    x_ref = _dequantize(recv_x, recv_scales)
-    w13_ref = _dequantize_weight(w13, w13_scales)
-    w2_ref = _dequantize_weight(w2, w2_scales)
+    x_ref = dequantize_fp8_groups(recv_x, recv_scales, _BLOCK)
+    w13_ref = dequantize_fp8_blocks(w13, w13_scales, _BLOCK, _BLOCK)
+    w2_ref = dequantize_fp8_blocks(w2, w2_scales, _BLOCK, _BLOCK)
     for expert in range(experts):
         valid = int(masked_m[expert])
         if not valid:
@@ -240,10 +230,11 @@ def test_low_latency_expert_compute_matches_dequantized_reference(enable_pdl):
             rtol=2e-2,
             atol=2e-2 * gateup_ref.abs().max(),
         )
-        down_ref = (
-            down_in[expert, :valid].float().view(valid, ispp // _BLOCK, _BLOCK)
-            * _unpack_ue8m0(down_scales[expert, :valid], ispp // _BLOCK)[..., None]
-        ).view(valid, ispp)
+        down_ref = dequantize_fp8_groups(
+            down_in[expert, :valid],
+            unpack_ue8m0_words(down_scales[expert, :valid], ispp // _BLOCK),
+            _BLOCK,
+        )
         reference = down_ref @ w2_ref[expert].t()
         torch.testing.assert_close(
             out[expert, :valid].float(),

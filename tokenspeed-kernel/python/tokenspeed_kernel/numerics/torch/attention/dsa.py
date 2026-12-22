@@ -19,8 +19,8 @@
 # SOFTWARE.
 
 """PyTorch references for ``tokenspeed_kernel.ops.attention.dsa``
-(DeepSeek sparse attention): the indexer's top-k key selection, and MLA over
-the selected keys."""
+(DeepSeek sparse attention): the indexer's top-k key selection, MLA over the
+selected keys, and the FP8 sparse cache rows it reads."""
 
 from __future__ import annotations
 
@@ -51,6 +51,39 @@ def dsa_index_scores(
     """
     per_head = keys.float() @ q.float().transpose(0, 1)
     return (per_head.relu() * weights.float()).sum(dim=1) * scale
+
+
+def dsa_pack_fp8_sparse_kv(
+    latent: torch.Tensor, rope: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack MLA cache rows into the FP8 sparse layout FlashMLA reads.
+
+    Each row holds the FP8 E4M3 latent (one ``amax / 448`` scale per row,
+    ``amax`` floored at ``1e-6``), that FP32 scale repeated once per 128
+    latent values, and the BF16 rope part.
+
+    Args:
+        latent: ``[slots, rank]``.
+        rope: ``[slots, rope_dim]`` BF16.
+
+    Returns:
+        ``(packed, dequantized)``: ``uint8 [slots, rank + rank / 128 * 4 +
+        rope_dim * 2]`` rows and the FP32 latent they encode.
+    """
+    kv_lora_rank = latent.shape[1]
+    qk_rope_head_dim = rope.shape[1]
+    scale = latent.float().abs().amax(dim=1, keepdim=True).clamp_min(1.0e-6) / 448.0
+    latent_fp8 = (latent.float() / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    row_bytes = kv_lora_rank + kv_lora_rank // 128 * 4 + qk_rope_head_dim * 2
+    sparse = torch.empty(
+        (latent.shape[0], row_bytes), dtype=torch.uint8, device=latent.device
+    )
+    sparse[:, :kv_lora_rank].copy_(latent_fp8.view(torch.uint8))
+    scale_start = kv_lora_rank
+    scale_end = scale_start + kv_lora_rank // 128 * 4
+    sparse[:, scale_start:scale_end].view(torch.float32).copy_(scale)
+    sparse[:, scale_end:].view(torch.bfloat16).copy_(rope)
+    return sparse, latent_fp8.float() * scale
 
 
 def _select(
@@ -135,15 +168,15 @@ def torch_dsa_workspace_index_topk(
     topk: int,
     softmax_scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor, list[Candidates]]:
-    """Top-k workspace rows of each prefill query row by indexer score.
+    """Top-k request-relative positions of each prefill query by indexer score.
 
     Row ``t`` sees workspace rows ``[row_starts[t], row_ends[t])`` (clamped to
     the workspace), whose cache slots ``kv_workspace_slots`` names.
 
     Returns:
-        ``(rows [tokens, topk] int32, lens [tokens] int32, candidates)``: the
-        selected workspace rows best first, ``-1`` padded; per token, all
-        candidate rows and their scores.
+        ``(positions [tokens, topk] int32, lens [tokens] int32, candidates)``
+        with positions relative to the row start, best first and padded with
+        ``-1``. Candidate positions use the same coordinates.
     """
     out = torch.full((q.shape[0], topk), -1, device=q.device, dtype=torch.int32)
     lens = torch.zeros((q.shape[0],), device=q.device, dtype=torch.int32)
@@ -151,14 +184,14 @@ def torch_dsa_workspace_index_topk(
     for row in range(q.shape[0]):
         start = max(int(row_starts[row]), 0)
         end = max(min(int(row_ends[row]), kv_workspace_slots.numel()), start)
-        rows = torch.arange(start, end, device=q.device)
-        slots = kv_workspace_slots.index_select(0, rows).long()
+        positions = torch.arange(end - start, device=q.device)
+        slots = kv_workspace_slots[start:end].long()
         scores = dsa_index_scores(
             q[row], weights[row], index_k.index_select(0, slots), softmax_scale
         )
-        selected, lens[row] = _select(scores, rows, topk)
+        selected, lens[row] = _select(scores, positions, topk)
         out[row, : selected.numel()] = selected.to(torch.int32)
-        candidates.append((rows, scores))
+        candidates.append((positions, scores))
     return out, lens, candidates
 
 

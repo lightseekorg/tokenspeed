@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """GLM-5.3-Flash cache-recipe tests."""
 
 from __future__ import annotations
@@ -48,6 +68,7 @@ def _recipe(
     pd_disaggregation_enabled: bool = False,
     index_k_format: str = "fp8_scaled",
     mamba_ssm_dtype: str = "float32",
+    kda_history_capacity: int | None = None,
 ) -> Glm53FlashRecipe:
     linear_tp_size = linear_tp_size or tp_size
     dsa = DSAConfig(
@@ -68,6 +89,7 @@ def _recipe(
         index_n_heads=32,
         index_k_format=index_k_format,
         index_kpool=4,
+        indexer_logits_dtype=torch.float32,
     )
     linear = LinearAttnConfig(
         num_k_heads=64,
@@ -77,6 +99,9 @@ def _recipe(
         conv_kernel_size=4,
         layer_ids=_LINEAR_LAYER_IDS,
         tp_size=linear_tp_size,
+        history_capacity=kda_history_capacity,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     attn_config = AttnConfig(
         device="cpu",
@@ -347,7 +372,7 @@ def test_lcm_parent_demand_uses_per_group_packing() -> None:
         )
     )
     # Full history reserves an unaligned tail, prefix handover, and prompt-end
-    # copy-in page per resident request. State keeps its checkpoint and live page.
+    # copy-in page per resident request. State keeps its live page.
     resident_requests = recipe.scheduler_limits.max_resident_requests
     assert (
         pages[FULL_ATTENTION]
@@ -356,7 +381,7 @@ def test_lcm_parent_demand_uses_per_group_packing() -> None:
     state_ids = [
         spec.group_id for spec in recipe._group_specs if spec.attn_kind == "state"
     ]
-    assert state_ids and all(pages[gid] == 2 * resident_requests for gid in state_ids)
+    assert state_ids and all(pages[gid] == resident_requests for gid in state_ids)
     expected = sum(-(-pages[gid] // packing[gid]) for gid in pages)
     assert expected == recipe.parents_needed(layout, token_capacity)
     assert expected != sum(pages.values()) // max(packing.values())
@@ -384,35 +409,57 @@ def test_lcm_parent_budget_preserves_heterogeneous_group_demand(
     assert recipe.select_num_lcm_blocks(layout, max_lcm_blocks=budgeted) == expected
 
 
-@pytest.mark.parametrize("width", [1, 4, 20])
-def test_glm_workspace_reserves_retained_verify_and_kpool_tail(width: int) -> None:
-    recipe = _recipe(tp_size=8, mla_cache_dtype=torch.float8_e4m3fn)
+@pytest.mark.parametrize(
+    ("width", "history_capacity", "capacity"),
+    [(1, None, 16), (4, None, 16), (20, 20, 20)],
+)
+def test_glm_workspace_reserves_retained_verify_and_kpool_tail(
+    width: int, history_capacity: int | None, capacity: int
+) -> None:
+    recipe = _recipe(
+        tp_size=8,
+        mla_cache_dtype=torch.float8_e4m3fn,
+        kda_history_capacity=history_capacity,
+    )
     recipe.attn_config = replace(
         recipe.attn_config, speculative_num_draft_tokens=width, max_resident_requests=24
     )
-    layers, groups, batch, heads, dim = 34, 3, 16, 8, 128
+    layers, batch, heads, dim = 34, 16, 8, 128
     conv_channels = 3 * heads * dim
-    # 24 resident requests plus the two reserved request slots each hold FP32
-    # U/K/decay records and one INT32 accepted count per layer.
-    slots = 26
+    # The 16 execution slots plus the null and graph-padding rows each hold
+    # FP32 U/K/decay records and a width + 3 row BF16 pre-convolution ring per
+    # layer, plus one INT32 accepted count and ring state every layer shares.
+    # Each batch row keeps its execution slot and the prepare's (count, ring
+    # head) snapshot. The 8 resident requests past max_bs hold none; the
+    # request-keyed KPool tail still has a row for each of the 26.
+    slots = 18
+    assert recipe.pool_options().num_request_slots == 26
     expected = (
-        layers * batch * width * conv_channels * 2
-        + layers * slots * (3 * heads * max(16, width) * dim * 4 + 4)
-        + layers * (14 * 8 + 4)
-        + groups * 4 * 8
-        + (2 * groups + 1) * batch * 4
-        + batch * 4 * 8
-        + layers * batch * width * 2 * 8
+        slots
+        * (
+            layers * 3 * heads * capacity * dim * 4
+            + layers * (width + 3) * conv_channels * 2
+            + 2 * 4
+        )
+        + layers * (13 * 8 + 4)
+        + batch * 8
+        + batch * 2 * 4
     )
     assert recipe.workspace_bytes() == recipe.pool_options().workspace_bytes + expected
     recipe.server_args.disaggregation_mode = "prefill"
     assert recipe.workspace_bytes() == recipe.pool_options().workspace_bytes
 
 
-@pytest.mark.parametrize("width", [1, 4, 20])
-def test_glm_checkpoint_fields_are_independent_of_verify_width(width):
+@pytest.mark.parametrize(
+    ("width", "history_capacity"), [(1, None), (4, None), (20, 20)]
+)
+def test_glm_checkpoint_fields_are_independent_of_verify_width(width, history_capacity):
     """Retained decode history stays in the request-slot workspace."""
-    recipe = _recipe(tp_size=8, mla_cache_dtype=torch.float8_e4m3fn)
+    recipe = _recipe(
+        tp_size=8,
+        mla_cache_dtype=torch.float8_e4m3fn,
+        kda_history_capacity=history_capacity,
+    )
     schema = recipe.groups()
     recipe.attn_config = replace(recipe.attn_config, speculative_num_draft_tokens=width)
     assert recipe.groups() == schema

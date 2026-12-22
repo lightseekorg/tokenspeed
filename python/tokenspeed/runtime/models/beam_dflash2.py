@@ -36,8 +36,12 @@ from tokenspeed.runtime.utils.spec_block_geometry import read_checkpoint_block_s
 def draft_rope_positions(config, context: int) -> int:
     """How many positions the draft's RoPE table needs for a context
     (``spec_rope_positions``; a DFlash verify width is the checkpoint's block
-    size)."""
-    return spec_rope_positions(context, read_checkpoint_block_size(config))
+    size, or the launch's when that is wider)."""
+    verify_width = max(
+        read_checkpoint_block_size(config),
+        int(global_server_args_dict.get("speculative_num_draft_tokens") or 0),
+    )
+    return spec_rope_positions(context, verify_width)
 
 
 class DFlash2BeamDraftModel(DFlash2DraftModel):

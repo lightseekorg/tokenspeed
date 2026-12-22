@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -111,6 +131,7 @@ class _TopK(nn.Module):
 
 class _Experts(nn.Module):
     hidden_size = 2
+    supports_out = True
 
     def forward(
         self,
@@ -118,15 +139,18 @@ class _Experts(nn.Module):
         topk_output: StandardTopKOutput,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        out: torch.Tensor | None,
+        *,
+        routing_staged: bool,
     ) -> torch.Tensor:
+        assert not routing_staged
         assert topk_output.topk_ids.shape == (hidden_states.shape[0], 1)
         assert num_global_tokens == hidden_states.shape[0]
         assert max_num_tokens_per_gpu == hidden_states.shape[0]
         result = hidden_states + 1
-        output = getattr(self, "_situ_output_buffer", None)
-        if output is not None:
-            output.copy_(result)
-            return output
+        if out is not None:
+            out.copy_(result)
+            return out
         return result
 
 
@@ -301,6 +325,23 @@ def test_kimi3_moe_execution_policy_honours_a_forced_cutedsl_backend() -> None:
         )
 
     assert plan.use_cutedsl
+    assert not plan.use_trtllm
+    assert not plan.use_marlin
+    assert not plan.use_native
+    assert not plan.owns_ep_communication
+
+
+def test_kimi3_moe_execution_policy_honours_a_forced_cake_backend() -> None:
+    """Asked for FlashInfer's Cake experts, the plan routes to them alone."""
+    with mock.patch.object(
+        latent_module, "native_latent_moe_available", return_value=False
+    ):
+        plan = Kimi3MoEExecutionPlan.build(
+            _plan_mapping(), MoeBackend.FLASHINFER_CAKE, alt_stream=None
+        )
+
+    assert plan.use_cake
+    assert not plan.use_cutedsl
     assert not plan.use_trtllm
     assert not plan.use_marlin
     assert not plan.use_native
@@ -1019,6 +1060,34 @@ def test_kimi3_latent_projection_hands_wide_batches_back_to_the_replicated_route
     assert calls == []
     assert replicated == [9]
     torch.testing.assert_close(output, hidden @ weight.T)
+
+
+def test_kimi3_latent_projection_gathers_columns_only_past_the_mailbox() -> None:
+    """Only the narrowed column route gathers, and only at widths the mailbox declines."""
+    column = latent_module.Kimi3LatentProjection(
+        64,
+        16,
+        params_dtype=torch.float32,
+        column_group=(0, 1),
+        shard_rank=0,
+        shard_size=2,
+        multicast_down=_FakeMulticastDown(0, 8, 16, [], max_m=8),
+    )
+    assert [column.gathers_columns(m) for m in (1, 8, 9, 8192)] == [
+        False,
+        False,
+        True,
+        True,
+    ]
+    replicated_columns = latent_module.Kimi3LatentProjection(
+        64, 16, params_dtype=torch.float32, column_group=(0, 1), shard_size=2
+    )
+    shards = latent_module.Kimi3LatentProjection(
+        64, 16, params_dtype=torch.float32, shard_group=(0, 1), shard_size=2
+    )
+    replicated = latent_module.Kimi3LatentProjection(64, 16, params_dtype=torch.float32)
+    for proj in (replicated_columns, shards, replicated):
+        assert not proj.gathers_columns(9)
 
 
 def test_kimi3_latent_projection_rejects_a_multicast_op_that_disagrees() -> None:

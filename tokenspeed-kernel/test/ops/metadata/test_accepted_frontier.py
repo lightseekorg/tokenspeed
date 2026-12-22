@@ -27,20 +27,35 @@ from tokenspeed_kernel.numerics.torch.metadata import (
 )
 from tokenspeed_kernel.ops.metadata import advance_accepted_frontier
 
-if not torch.cuda.is_available():
-    pytest.skip("CUDA required", allow_module_level=True)
+
+def _accelerator_device() -> str:
+    if torch.cuda.is_available():
+        return "cuda"
+    try:
+        import torch_npu
+    except ImportError:
+        torch_npu = None
+    if torch_npu is not None and torch_npu.npu.is_available():
+        return "npu"
+    pytest.skip("CUDA or NPU required", allow_module_level=True)
+
+
+_DEVICE = _accelerator_device()
+
+
+def _synchronize() -> None:
+    torch.get_device_module(_DEVICE).synchronize()
 
 
 def _batch(batch, num_extends, pool, padding_rows, seed):
     torch.manual_seed(seed)
-    dev = "cuda"
-    slots = torch.randperm(pool - 1, device=dev)[:batch].to(torch.int64)
+    slots = torch.randperm(pool - 1)[:batch].to(device=_DEVICE, dtype=torch.int64)
     slots[batch - padding_rows :] = pool - 1
-    input_lengths = torch.randint(1, 6, (batch,), device=dev, dtype=torch.int32)
+    input_lengths = torch.randint(1, 6, (batch,), dtype=torch.int32).to(_DEVICE)
     input_lengths[num_extends:] = 6
-    accept_lengths = torch.randint(1, 7, (batch,), device=dev, dtype=torch.int32)
+    accept_lengths = torch.randint(1, 7, (batch,), dtype=torch.int32).to(_DEVICE)
     accept_lengths[:num_extends] = 0
-    valid = torch.randint(0, 500, (pool,), device=dev, dtype=torch.int32)
+    valid = torch.randint(0, 500, (pool,), dtype=torch.int32).to(_DEVICE)
     return slots, input_lengths, accept_lengths, valid
 
 
@@ -67,7 +82,7 @@ def test_fused_advance_matches_eager_chain(batch, num_extends, padding_rows):
     )
 
     advance_accepted_frontier(slots, inputs, accepts, valid, num_extends, pool - 1)
-    torch.cuda.synchronize()
+    _synchronize()
 
     assert torch.equal(valid, expected)
 
@@ -82,6 +97,7 @@ def test_fused_advance_rejects_mistyped_cache_lengths():
 def test_fused_advance_compiles_once_across_batch_shapes():
     """Batch and extend counts change every round; none may key a new binary."""
     from tokenspeed_kernel.ops.metadata.accepted_frontier import (
+        _advance_accepted_frontier_ascend_kernel,
         _advance_accepted_frontier_kernel,
     )
     from utils import assert_no_triton_compile
@@ -99,7 +115,12 @@ def test_fused_advance_compiles_once_across_batch_shapes():
         assert torch.equal(valid, expected)
 
     run(7, 3)
-    with assert_no_triton_compile(_advance_accepted_frontier_kernel):
+    kernel = (
+        _advance_accepted_frontier_ascend_kernel
+        if _DEVICE == "npu"
+        else _advance_accepted_frontier_kernel
+    )
+    with assert_no_triton_compile(kernel):
         for batch, num_extends in (
             (1, 0),
             (1, 1),
@@ -111,14 +132,41 @@ def test_fused_advance_compiles_once_across_batch_shapes():
             run(batch, num_extends)
 
 
+@pytest.mark.skipif(_DEVICE != "cuda", reason="the Triton kernel's binaries")
+def test_fused_advance_compiles_once_across_length_offsets():
+    """The accepted lengths are a slice of the sampler's packed outputs, at an
+    offset that follows the server's buffer sizes; none may key a new
+    binary."""
+    from tokenspeed_kernel.ops.metadata.accepted_frontier import (
+        _advance_accepted_frontier_kernel,
+    )
+    from utils import assert_no_triton_compile
+
+    pool = 512
+
+    def run(offset):
+        slots, inputs, accepts, valid = _batch(9, 2, pool, 1, seed=offset)
+        packed = torch.zeros(offset + 9, dtype=torch.int32, device=_DEVICE)
+        packed[offset:] = accepts
+        expected = valid.clone()
+        torch_advance_accepted_frontier(slots, inputs, accepts, expected, 2, pool - 1)
+        advance_accepted_frontier(slots, inputs, packed[offset:], valid, 2, pool - 1)
+        assert torch.equal(valid, expected)
+
+    run(0)
+    with assert_no_triton_compile(_advance_accepted_frontier_kernel):
+        for offset in (1, 2, 3, 5):
+            run(offset)
+
+
 def test_advance_runs_on_cpu_tensors_as_tensor_ops():
-    """Devices without the kernel (NPU, CPU tests) take the tensor path."""
+    """CPU takes the tensor path."""
     pool = 16
     slots, inputs, accepts, valid = _batch(6, 2, pool, 1, seed=5)
     cpu = [t.cpu() for t in (slots, inputs, accepts, valid)]
     advance_accepted_frontier(slots, inputs, accepts, valid, 2, pool - 1)
     advance_accepted_frontier(*cpu, 2, pool - 1)
-    torch.cuda.synchronize()
+    _synchronize()
     assert torch.equal(valid.cpu(), cpu[3])
     with pytest.raises(ValueError, match="colocated"):
         advance_accepted_frontier(cpu[0], inputs, accepts, valid, 2, pool - 1)

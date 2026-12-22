@@ -1,4 +1,24 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import argparse
@@ -16,6 +36,7 @@ import socket
 import subprocess
 import sys
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.error import URLError
@@ -24,17 +45,32 @@ from urllib.request import urlopen
 
 from process_group_manager import ProcessGroupManager, make_manager
 
+# runtime_suite.py imports the CI helpers through the ci_system package under
+# test/, as test/runtime/run_ci_suite.py does.
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from ci_system.runtime_suite import (
+    collect_runtime_tests,
+    parse_changed_paths,
+    plan_suite,
+    suite_invocation,
+    tests_reached,
+)
+from ci_system.serving_startup import (
+    STARTUP_TIMING_ENV,
+    TaskTimer,
+)
+
 try:
     import yaml
 except ImportError as exc:  # pragma: no cover
     raise SystemExit("PyYAML is required to run test/ci_system/pipeline.py") from exc
 
 
-SUPPORTED_TYPES = {"ut", "server_smoke", "eval", "perf"}
+SUPPORTED_TYPES = {"ut", "eval", "perf"}
 # Task types that start a server. They serve with the JIT compile check armed
 # as an error: a compile-time kernel parameter that keeps taking new values
 # after startup (a per-batch constexpr) fails the run instead of stalling it.
-SERVING_TASK_TYPES = {"server_smoke", "eval", "perf"}
+SERVING_TASK_TYPES = {"eval", "perf"}
 JIT_COMPILE_CHECK_ENV = "TOKENSPEED_JIT_COMPILE_CHECK"
 DATA_PLANE_SYNC_DEBUG_ENV = "TOKENSPEED_DATA_PLANE_SYNC_DEBUG"
 SUPPORTED_TRIGGERS = {
@@ -50,7 +86,7 @@ SUPPORTED_TRIGGERS = {
 SCAN_TRIGGER_TASK_TRIGGERS = {"post-submit": {"per-commit", "post-submit"}}
 WORKFLOW_STAGE_TYPES = {
     "import-check": {"ut"},
-    "unit-test": {"ut", "server_smoke"},
+    "unit-test": {"ut"},
     "kernel-benchmark": {"perf"},
     "model-test": {"eval", "perf"},
 }
@@ -139,7 +175,7 @@ def is_amd_runner(runner: str) -> bool:
 
 
 def is_npu_runner(runner: str) -> bool:
-    return runner == "tokenspeed-npu-arm64"
+    return runner.startswith("tokenspeed-npu-arm64-")
 
 
 def is_cpu_only_runner(runner: str) -> bool:
@@ -592,6 +628,20 @@ def shell_run(
     }
 
 
+def run_stage_command(
+    command: str,
+    *,
+    pgm: ProcessGroupManager | None,
+    env: Dict[str, str],
+    cwd: Path,
+    dry_run: bool,
+) -> Dict[str, Any]:
+    """Run a stage command in the task's process group, if it has one."""
+    if pgm is not None:
+        return pgm.run(command, cwd=cwd, env=env, dry_run=dry_run)
+    return shell_run(command, env=env, cwd=cwd, dry_run=dry_run)
+
+
 def merge_env(task_env: Dict[str, Any]) -> Dict[str, str]:
     env = os.environ.copy()
     env.update({key: str(value) for key, value in task_env.items()})
@@ -865,7 +915,7 @@ def setup_runner(
     if setup_mode != "ci":
         raise ValueError(f"unsupported setup mode: {setup_mode!r}")
     if is_npu_runner(runner):
-        # The existing NPU entry owns its deployed environment and host lock.
+        # The NPU runner image provides its dependencies and device allocation.
         return local_env, pgm
 
     if is_gb200_runner(runner):
@@ -1280,7 +1330,11 @@ def summarize_eval_accept_rate(
             accept_rates.extend(extract_accept_rates(str(result.get("output", ""))))
 
     if server_log_path is not None and server_log_path.exists():
-        accept_rates.extend(extract_accept_rates(server_log_path.read_text()))
+        # An external server's log is still being appended on another node, so
+        # a read can end inside a multibyte character.
+        accept_rates.extend(
+            extract_accept_rates(server_log_path.read_text(errors="replace"))
+        )
 
     if not accept_rates:
         print("[eval-accept-rate] no accept_rate found in eval logs", flush=True)
@@ -1853,12 +1907,6 @@ def get_stage_commands(task: Dict[str, Any]) -> List[tuple[str, Any]]:
         stages.append(("ut", commands))
         return stages
 
-    if task_type == "server_smoke":
-        smoke = task.get("smoke", {})
-        if smoke.get("command"):
-            stages.append(("smoke", [smoke["command"]]))
-        return stages
-
     if task_type in {"eval", "perf"}:
         server = task.get("server", {})
         if server.get("command"):
@@ -1946,8 +1994,10 @@ def execute_task(
         )
     declared_runner = runner
     runner = apply_slurm_runner_override(declared_runner, runner_override, setup_mode)
-    if is_npu_runner(runner) and (task["type"] != "ut" or setup_mode != "ci"):
-        raise ValueError("NPU operator tasks require type=ut and --setup-mode=ci")
+    if is_npu_runner(runner) and (
+        task["type"] not in {"ut", "eval"} or setup_mode != "ci"
+    ):
+        raise ValueError("NPU tasks require type=ut or eval and --setup-mode=ci")
     targets = summarize_task_targets(task, repo_root)
 
     env = merge_env(task.get("env", {}))
@@ -1974,6 +2024,9 @@ def execute_task(
         # Not even the task may relax this one (validate_task), and a value
         # inherited from the runner's environment is overridden too.
         env[DATA_PLANE_SYNC_DEBUG_ENV] = "error"
+    # Every server a task starts, including those its tests start, logs its
+    # startup phases so result.json can report its serving startup time.
+    env[STARTUP_TIMING_ENV] = "1"
 
     jit_cache_env = get_jit_cache_env(env) if uses_isolated_jit_cache(runner) else {}
     env.update(jit_cache_env)
@@ -2025,6 +2078,7 @@ def execute_task(
         if dry_run:
             return 0
 
+    timer = TaskTimer()
     runner_env, pgm = setup_runner(
         runner,
         env,
@@ -2053,7 +2107,7 @@ def execute_task(
             stop_server(server_process)
         server_process = None
 
-    def _run_task_stages() -> None:
+    def _run_task_stages(attempt: int) -> None:
         nonlocal server_process, server_log_path
         nonlocal eval_score_check, eval_accept_rate, stages_run, command_results
         for stage_name, stage_payload in stages:
@@ -2069,25 +2123,23 @@ def execute_task(
                 elif not is_amd_runner(runner):
                     ready["timeout"] = max(int(ready.get("timeout", 600)), 3600)
                 if serve_only:
-                    if pgm is not None:
-                        command_result = pgm.run(
-                            server_command,
-                            cwd=repo_root,
-                            env=runner_env,
-                            dry_run=dry_run,
-                        )
-                    else:
-                        command_result = shell_run(
-                            server_command,
-                            env=runner_env,
-                            cwd=repo_root,
-                            dry_run=dry_run,
-                        )
+                    command_result = timer.timed(
+                        run_stage_command,
+                        server_command,
+                        pgm=pgm,
+                        env=runner_env,
+                        cwd=repo_root,
+                        dry_run=dry_run,
+                    )
                     command_result["stage"] = stage_name
                     command_results.append(command_result)
                     continue
                 if external_server:
-                    poll_readiness(ready, dry_run)
+                    # The multi-node Slurm script tees the server step's
+                    # output into the shared artifacts directory.
+                    server_log_path = repo_root / ".ci-artifacts" / "server.log"
+                    with timer.server_wait(attempt):
+                        poll_readiness(ready, dry_run)
                     continue
                 if enable_perf_diagnostics:
                     run_perf_diagnostics(
@@ -2101,30 +2153,32 @@ def execute_task(
                     ensure_ready_port_available(ready, dry_run)
                 else:
                     kill_ready_port_listener(ready, runner_env, repo_root, dry_run)
-                if pgm is not None:
-                    server_process = pgm.start(
-                        wrap_command_with_log(
-                            server_command,
-                            server_log_path,
-                            login_shell=False,
-                        ),
-                        cwd=repo_root,
-                        env=runner_env,
-                        dry_run=dry_run,
-                    )
-                else:
-                    server_process = start_server(
-                        wrap_command_with_log(server_command, server_log_path),
-                        runner_env,
-                        repo_root,
+
+                with timer.server_wait(attempt):
+                    if pgm is not None:
+                        server_process = pgm.start(
+                            wrap_command_with_log(
+                                server_command,
+                                server_log_path,
+                                login_shell=False,
+                            ),
+                            cwd=repo_root,
+                            env=runner_env,
+                            dry_run=dry_run,
+                        )
+                    else:
+                        server_process = start_server(
+                            wrap_command_with_log(server_command, server_log_path),
+                            runner_env,
+                            repo_root,
+                            dry_run,
+                        )
+                    poll_readiness(
+                        ready,
                         dry_run,
+                        process=server_process,
+                        log_path=server_log_path,
                     )
-                poll_readiness(
-                    ready,
-                    dry_run,
-                    process=server_process,
-                    log_path=server_log_path,
-                )
                 if enable_perf_diagnostics:
                     run_perf_diagnostics(
                         "after server ready", runner_env, repo_root, dry_run
@@ -2136,17 +2190,14 @@ def execute_task(
                         "before perf command", runner_env, repo_root, dry_run
                     )
                 command_env = get_stage_command_env(stage_name, runner_env)
-                if pgm is not None:
-                    command_result = pgm.run(
-                        command,
-                        cwd=repo_root,
-                        env=command_env,
-                        dry_run=dry_run,
-                    )
-                else:
-                    command_result = shell_run(
-                        command, env=command_env, cwd=repo_root, dry_run=dry_run
-                    )
+                command_result = timer.timed(
+                    run_stage_command,
+                    command,
+                    pgm=pgm,
+                    env=command_env,
+                    cwd=repo_root,
+                    dry_run=dry_run,
+                )
                 command_result["stage"] = stage_name
                 command_result.update(
                     summarize_command_output(
@@ -2177,10 +2228,13 @@ def execute_task(
         for attempt in range(1, max_attempts + 1):
             stages_run = []
             command_results = []
+            # An attempt that fails before its server stage must not report
+            # the previous attempt's server log.
+            server_log_path = None
             eval_score_check = None
             eval_accept_rate = None
             try:
-                _run_task_stages()
+                _run_task_stages(attempt)
                 error = None
                 break
             except Exception as exc:
@@ -2230,6 +2284,11 @@ def execute_task(
         "executed_stages": stages_run,
         "targets": targets,
         "command_results": command_results,
+        **timer.result_fields(
+            server_log_path,
+            command_results,
+            artifacts_dir=repo_root / ".ci-artifacts",
+        ),
     }
     if error is not None:
         result["error"] = error
@@ -2525,6 +2584,60 @@ def attach_changed_paths(
             entry["changed_paths"] = paths
 
 
+def drop_tasks_without_tests(
+    include: List[Dict[str, Any]], repo_root: Path
+) -> List[Dict[str, Any]]:
+    """Drop the entries whose runtime suites would run no test file.
+
+    An entry qualifies when it carries the changed paths (``changed_paths``)
+    and every unit-test command of its task is a ``run_ci_suite.py``
+    invocation. ``plan_suite`` names the files each invocation runs on the
+    entry's runner with those paths, as the task would; the entry goes when it
+    names none. Any other command keeps the entry, since the scan cannot tell
+    what it runs.
+    """
+    invocations: Dict[str, List[Optional[argparse.Namespace]]] = {}
+    registered = None
+    reached_by_paths: Dict[str, Optional[set[str]]] = {}
+    kept: List[Dict[str, Any]] = []
+    for entry in include:
+        if "changed_paths" not in entry:
+            kept.append(entry)
+            continue
+        config = entry["config"]
+        if config not in invocations:
+            task = normalize_task(repo_root / config, repo_root)
+            commands = task.get("ut", {}).get("commands", [])
+            invocations[config] = [suite_invocation(command) for command in commands]
+        suites = invocations[config]
+        if not suites or any(args is None for args in suites):
+            kept.append(entry)
+            continue
+        if registered is None:
+            # run_ci_suite.py itself warns about the files without a registration.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                registered = collect_runtime_tests(repo_root)
+        paths = entry["changed_paths"]
+        if paths not in reached_by_paths:
+            reached_by_paths[paths] = tests_reached(
+                registered, parse_changed_paths(paths), repo_root
+            )
+        reached = reached_by_paths[paths]
+        if any(
+            plan_suite(registered, args, entry["runner"], reached, repo_root).tests
+            for args in suites
+        ):
+            kept.append(entry)
+        else:
+            print(
+                f"Dropping {entry['name']} ({entry['runner']}): "
+                "its suites run no test file for these changes",
+                file=sys.stderr,
+            )
+    return kept
+
+
 def main(argv: Iterable[str] | None = None) -> int:
     args = parse_args(argv)
     if args.command == "scan":
@@ -2562,12 +2675,35 @@ def main(argv: Iterable[str] | None = None) -> int:
                         and entry.get("workflow_stage") == "kernel-benchmark"
                     )
                 ]
-            # Pull requests only: pushes to main still run every task.
+            # A kernel benchmark compares a push with its parent, so a push
+            # that the task ignores would measure the same kernels twice and
+            # can only report noise. Pushes to main still run every other task.
+            if args.trigger == "post-submit" and 0 < len(changed) < 300:
+                benchmarks = drop_unaffected_tasks(
+                    [
+                        entry
+                        for entry in matrix["include"]
+                        if entry.get("workflow_stage") == "kernel-benchmark"
+                    ],
+                    changed,
+                    repo_root,
+                    root,
+                )
+                matrix["include"] = [
+                    entry
+                    for entry in matrix["include"]
+                    if entry.get("workflow_stage") != "kernel-benchmark"
+                    or entry in benchmarks
+                ]
+            # Pull requests only.
             if args.trigger == "per-commit" and 0 < len(changed) < 300:
                 matrix["include"] = drop_unaffected_tasks(
                     matrix["include"], changed, repo_root, root
                 )
                 attach_changed_paths(matrix["include"], changed, repo_root)
+                matrix["include"] = drop_tasks_without_tests(
+                    matrix["include"], repo_root
+                )
         print(json.dumps(matrix, separators=(",", ":")))
         return 0
 

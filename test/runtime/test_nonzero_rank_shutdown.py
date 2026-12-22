@@ -61,10 +61,11 @@ from types import SimpleNamespace as NS
 
 
 def emit(**fields):
-    print(json.dumps(fields), flush=True)
+    print("NODE_REPORT", json.dumps(fields), flush=True)
 
 
 if __name__ == "__main__":
+    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.entrypoints import engine
 
     engine.configure_logger = engine._set_envs_and_config = lambda args: None
@@ -80,6 +81,7 @@ if __name__ == "__main__":
     )
     engine.PortArgs = NS(init_new=lambda args: NS(metrics_producer_configs=None))
     engine._SCHEDULER_EXIT_GRACE_S = float(os.environ.get("EXIT_GRACE_S", "30"))
+    engine._SCHEDULER_CLEANUP_JOIN_S = float(os.environ.get("CLEANUP_JOIN_S", "5"))
     supervise = engine._supervise_schedulers
 
     def supervise_and_report(*args, **kwargs):
@@ -87,21 +89,17 @@ if __name__ == "__main__":
         return supervise(*args, **kwargs)
 
     engine._supervise_schedulers = supervise_and_report
-    mapping = NS(
-        attn=NS(has_dp=False, tp_rank=0, has_kvp=False),
-        moe=NS(has_ep=False),
-        nprocs_per_node=2,
-        nnodes=2,
-        has_pp=False,
-    )
+    mapping = Mapping(world_size=4, nprocs_per_node=2)
     args = NS(
         mapping=mapping,
+        device="cuda",
         node_rank=1,
         model="",
         tokenizer="",
         log_level="info",
         disaggregation_mode="null",
         kv_events_config=None,
+        bootstrap_send_timeout_seconds=300,
         dist_init_addr="127.0.0.1:25000",
         # The ranks get the args pickled: a builtin's partial survives that.
         zmq_handshake_endpoint=functools.partial(str, "tcp://127.0.0.1:25001"),
@@ -142,7 +140,7 @@ if os.environ["STAND_IN"] == "stuck":
 else:
     signal.signal(signal.SIGTERM, stopped_gracefully)
 subprocess.Popen(["sleep", "300"])
-print(json.dumps({"scheduler": os.getpid(), "pdeathsig": pdeathsig.value}), flush=True)
+print("NODE_REPORT", json.dumps({"scheduler": os.getpid(), "pdeathsig": pdeathsig.value}), flush=True)
 connection.send({"status": "ready"})
 time.sleep(300)
 """
@@ -171,7 +169,10 @@ def node_rank_1(tmp_path, stand_in, **env):
     try:
         reports = []
         for line in node.stdout:
-            reports.append(json.loads(line))
+            # Device runtimes may also log to the child's stdout at startup.
+            if not line.startswith("NODE_REPORT "):
+                continue
+            reports.append(json.loads(line.removeprefix("NODE_REPORT ")))
             if "scheduler" not in reports[-1]:
                 break
         *schedulers, report = reports
@@ -208,7 +209,8 @@ def test_signal_stops_schedulers_then_node(tmp_path, name):
 
 
 def test_stuck_scheduler_is_killed_after_the_grace_period(tmp_path):
-    with node_rank_1(tmp_path, "stuck", EXIT_GRACE_S="2") as (node, _, report, tree):
+    waits = {"EXIT_GRACE_S": "2", "CLEANUP_JOIN_S": "0.1"}
+    with node_rank_1(tmp_path, "stuck", **waits) as (node, _, report, tree):
         assert report == {"waiting": True}
         start = time.monotonic()
         node.send_signal(signal.SIGTERM)

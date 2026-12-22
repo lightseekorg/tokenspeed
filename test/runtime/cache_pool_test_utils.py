@@ -1,14 +1,36 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import inspect
 import math
 from collections.abc import Iterator
 
+import pytest
 import torch
 
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
+from tokenspeed.runtime.layers.attention.kv_cache.mla import MLATokenToKVPool
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_CACHE_GROUP,
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
@@ -18,12 +40,23 @@ from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes import spec
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+    FLAT_KV_PLANE,
     CacheFieldSpec,
     cache_dtype_name,
     mxfp8_kv_scale_fields,
     pack,
     scatter_stored_dtype_name,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.qwen4_exp import (
+    Qwen4ExpRecipe,
+)
+
+
+def make_qwen4_exp_recipe(*, flat_kv: bool, **kwargs) -> Qwen4ExpRecipe:
+    """Select the layout for recipe construction and restore the environment."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("TOKENSPEED_QWEN_FLAT_KV", "1" if flat_kv else "0")
+        return Qwen4ExpRecipe(**kwargs)
 
 
 def specs_for_layers(
@@ -205,6 +238,7 @@ def make_qsa_pool_for_layers(
     num_layers: int,
     num_lcm_blocks: int,
     kv_head_dim: int,
+    enable_memory_saver: bool,
 ) -> MHATokenToKVPool:
     """Build a real pool with tiny QSA fields for the specified global layers.
 
@@ -255,7 +289,12 @@ def make_qsa_pool_for_layers(
         alignment=1,
         max_padding_fraction=float("inf"),
     )
-    arena = CacheArena(layout.bind(num_lcm_blocks), device, cache_group_specs=specs)
+    arena = CacheArena(
+        layout.bind(num_lcm_blocks),
+        device,
+        cache_group_specs=specs,
+        enable_memory_saver=enable_memory_saver,
+    )
     return MHATokenToKVPool(
         arena,
         torch.bfloat16,
@@ -378,6 +417,38 @@ def make_mha_memory_plan(
         max_padding_fraction=1.0,
     )
     return layout.bind(size // prefix_granularity)
+
+
+def make_mla_pool_at_read_limit(degree: int, *, overflow: bool) -> MLATokenToKVPool:
+    """A meta pool with 128-token blocks, 64-token subpages and 2x physical stride."""
+    grain, width = 128, 576
+    group = spec.CacheGroupSpec(
+        "history", "full_history", grain, 1, shard_count=degree, replayable=False
+    )
+    state = spec.CacheGroupSpec("state", "state", None, None, replayable=False)
+    kv = CacheFieldSpec(
+        "layer.0.latent_kv",
+        FLAT_KV_PLANE,
+        (grain, 1, width),
+        "bfloat16",
+        exact_page_stride=False,
+    )
+    padding = CacheFieldSpec(
+        "layer.1.ssm", FLAT_KV_PLANE, (2 * grain, width), "bfloat16"
+    )
+    layout = pack(
+        ((group, (kv,)), (state, (padding,))),
+        prefix_granularity=grain,
+        cache_blocks_per_lcm_block={"history": 1, "state": 1},
+        alignment=1,
+        max_padding_fraction=float("inf"),
+    )
+    # The last token of a real block is at block_id * 2 * grain + grain - 1.
+    parents = ((1 << 31) - grain) // (2 * grain * degree) + int(overflow)
+    arena = CacheArena(layout.bind(parents), "meta", cache_group_specs=(group, state))
+    return MLATokenToKVPool(
+        arena, torch.bfloat16, torch.bfloat16, "none", 512, 64, 1, 0
+    )
 
 
 def make_mla_memory_plan(

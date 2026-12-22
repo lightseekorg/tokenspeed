@@ -28,7 +28,7 @@ and exposes them via a PyTorch API compatible with FlashInfer's MLA backend.
 
 import functools
 import os
-from typing import Callable, Optional, Tuple
+from typing import Callable, NamedTuple, Optional, Tuple
 
 import cutlass
 import cutlass.cute as cute
@@ -38,6 +38,7 @@ from tokenspeed_mla._triton import tl, triton
 from tokenspeed_mla.mla_decode_fp8 import BlackwellMultiHeadLatentAttentionForwardFP8
 from tokenspeed_mla.mla_decode_fp8_sm107 import (
     SM107_MLA_M_TILE,
+    SM107_MLA_PAIR_M_TILE,
     Sm107MultiHeadLatentAttentionForwardFP8,
 )
 from tokenspeed_mla.mla_decode_fp16 import BlackwellMultiHeadLatentAttentionForwardFP16
@@ -55,7 +56,7 @@ from tokenspeed_mla.utils import (
     torch_to_cutlass_dtype,
 )
 
-# FP8 split-KV partials as fp16 instead of fp32: faster reductions, opt in with =1
+# Preserve FP32 partial outputs unless the caller opts into FP16 storage.
 _FP16_PARTIALS = os.environ.get("TOKENSPEED_MLA_FP16_PARTIALS", "0") == "1"
 # Keep SM107 FP8-output exp2 and row sums in FP32 to preserve softmax precision.
 _SM107_FP16_SOFTMAX = False
@@ -134,10 +135,26 @@ def _decode_query_layout(
     return mma_qk_tiler_mn, fold_sq_factor, H_eff, q_len_eff, pack_q
 
 
+@triton.jit
+def _nearest_splits(lengths, chunk, capacity):
+    """Chunks per request, rounded to the nearest count of at least one."""
+    return tl.minimum(tl.maximum((lengths + chunk // 2) // chunk, 1), capacity)
+
+
+@triton.jit
+def _rounded_up_splits(lengths, chunk, capacity):
+    """Chunks per request, rounded up from two chunks on."""
+    up = tl.minimum((lengths + chunk - 1) // chunk, capacity)
+    # A request shorter than two chunks gains less than its reduction costs.
+    return tl.where(lengths >= 2 * chunk, up, _nearest_splits(lengths, chunk, capacity))
+
+
 @triton.jit(
     do_not_specialize=[
         "num_requests",
         "total_chunks",
+        "min_chunk",
+        "wave",
         "capacity",
         "input_stride",
         "output_stride",
@@ -146,6 +163,8 @@ def _decode_query_layout(
     do_not_specialize_on_alignment=[
         "num_requests",
         "total_chunks",
+        "min_chunk",
+        "wave",
         "capacity",
         "input_stride",
         "output_stride",
@@ -159,6 +178,8 @@ def _mla_decode_split_kvs_kernel(
     tasks,
     num_requests,
     total_chunks,
+    min_chunk,
+    wave,
     capacity,
     input_stride,
     output_stride,
@@ -177,14 +198,28 @@ def _mla_decode_split_kvs_kernel(
         lengths = tl.load(seq_lens + rows * input_stride, rows < num_requests, other=0)
         partial += lengths.to(tl.int64)
     total = tl.sum(partial, 0)
-    chunk = tl.maximum((total + total_chunks - 1) // total_chunks, 1)
+    chunk = tl.maximum((total + total_chunks - 1) // total_chunks, min_chunk)
+    # Rounding up only pays while the chunks still fit one wave of the grid.
+    planned = tl.full((1024,), 0, tl.int64)
+    for start in range(0, num_requests, 1024):
+        rows = start.to(tl.int64) + tl.arange(0, 1024)
+        lengths = tl.load(
+            seq_lens + rows * input_stride, rows < num_requests, other=0
+        ).to(tl.int64)
+        splits = _rounded_up_splits(lengths, chunk, capacity)
+        planned += tl.where(rows < num_requests, splits, 0)
+    round_up = tl.sum(planned, 0) <= wave
     offset = tl.full((), 0, tl.int64)
     for start in range(0, num_requests, 1024):
         rows = start.to(tl.int64) + tl.arange(0, 1024)
         lengths = tl.load(
             seq_lens + rows * input_stride, rows < num_requests, other=0
         ).to(tl.int64)
-        splits = tl.minimum(tl.maximum((lengths + chunk - 1) // chunk, 1), capacity)
+        splits = tl.where(
+            round_up,
+            _rounded_up_splits(lengths, chunk, capacity),
+            _nearest_splits(lengths, chunk, capacity),
+        )
         splits = tl.where(rows < num_requests, splits, 0)
         prefix = tl.cumsum(splits)
         tl.store(
@@ -216,10 +251,13 @@ def tokenspeed_mla_decode_split_kvs(
     """Write per-request KV split counts for per-request split decode.
 
     The counts feed ``tokenspeed_mla_decode(block_split_kvs=...)``. A uniform
-    split cuts every request into the same number of chunks, so the
-    longest request of a mixed batch sets the kernel time. This keeps the
-    uniform split's chunk budget and gives each request chunks of about the
-    same length, subject to rounding and the grid capacity. For one request,
+    split cuts every request into the same number of chunks, so the longest
+    request of a mixed batch sets the kernel time. This divides the uniform
+    split's chunk budget into chunks of about the same length, at least one KV
+    tile each. Counts round up while the whole plan fits one wave of the decode
+    grid, or the uniform budget where that is larger, and to the nearest count
+    otherwise; a request shorter than two chunks always rounds to the nearest
+    count, since its reduction costs more than the split saves. For one request,
     a uniform budget of one proves there is no need for partials or reduction.
     One Triton launch refreshes counts, offsets and the chunk map in place,
     including inside a CUDA graph. The map is shared by all attention layers
@@ -261,10 +299,11 @@ def tokenspeed_mla_decode_split_kvs(
         compute_capability=compute_capability,
         packable=True,
     )
+    num_sms = get_num_sm(seq_lens.device)
     uniform_split_kv = _get_split_kv(
         B,
         q_len_eff,
-        get_num_sm(seq_lens.device),
+        num_sms,
         max_seq_len,
         dtype,
         mma_qk_tiler_mn,
@@ -278,13 +317,16 @@ def tokenspeed_mla_decode_split_kvs(
     required = min(B * width, B * uniform_split_kv + B - 1)
     if tasks.numel() < required:
         raise ValueError(f"tasks requires at least {required} entries")
+    budget = B * uniform_split_kv
     _mla_decode_split_kvs_kernel[(1,)](
         seq_lens,
         out,
         offsets,
         tasks,
         B,
-        B * uniform_split_kv,
+        budget,
+        mma_qk_tiler_mn[1],
+        max(budget, _split_wave(q_len_eff, num_sms, dtype, mma_qk_tiler_mn)),
         width,
         seq_lens.stride(0),
         out.stride(0),
@@ -292,6 +334,46 @@ def tokenspeed_mla_decode_split_kvs(
         num_warps=4,
     )
     return out
+
+
+def _split_wave(
+    q_len: int,
+    max_active_blocks: int,
+    torch_dtype: torch.dtype,
+    mma_qk_tiler_mn: tuple[int, int],
+) -> int:
+    """Chunks one decode grid wave holds, in ``_get_split_kv``'s units."""
+    # M64 FP8 launches one CTA per query tile; the other kernels launch two.
+    is_m64_fp8 = torch_dtype == torch.float8_e4m3fn and mma_qk_tiler_mn[0] == 64
+    return max(1, max_active_blocks // (q_len * (1 if is_m64_fp8 else 2)))
+
+
+@functools.cache
+def _blackwell_split_floor(
+    query_tiles: int,
+    kv_tiles: int,
+    active_pairs: int,
+    workspace_splits: int,
+) -> int:
+    """Balance a long, fixed-length M128 grid across whole waves of CTA pairs.
+
+    Both tile counts include padding. Query tiles span the batch, KV tiles
+    describe one request. A floor of one leaves the one-wave heuristic alone.
+    """
+    if query_tiles * 2 <= active_pairs:
+        return 1
+    # On B200 short chunks lost the gain to the reducer. Average at least
+    # 64 KV tiles per chunk and limit partial traffic to four grid waves.
+    limit = min(4, kv_tiles // 64, 4 * active_pairs // query_tiles, workspace_splits)
+    direct_steps = ceil_div(query_tiles, active_pairs) * kv_tiles
+    best_steps, best_splits = direct_steps, 1
+    for splits in range(2, limit + 1):
+        waves = ceil_div(query_tiles * splits, active_pairs)
+        steps = waves * ceil_div(kv_tiles, splits)
+        if steps < best_steps:
+            best_steps, best_splits = steps, splits
+    # Leave headroom for partial stores and reduction on a nearly full grid.
+    return best_splits if 4 * best_steps <= 3 * direct_steps else 1
 
 
 @functools.cache
@@ -727,6 +809,42 @@ def _get_sm107_max_active_clusters() -> int:
     return max(get_max_active_clusters(4), get_max_active_clusters(2) * 2 // 4)
 
 
+def _select_sm107_m_tile(
+    batch_size: int,
+    query_rows: int,
+    max_seq_len: int,
+    output_dtype: torch.dtype,
+    max_active_pairs: int,
+) -> int:
+    """Select the packed row count per work item before planning splits."""
+    pair_tiles = ceil_div(query_rows, SM107_MLA_PAIR_M_TILE)
+    if output_dtype != torch.float8_e4m3fn:
+        return SM107_MLA_M_TILE
+    if pair_tiles == 1:
+        return SM107_MLA_PAIR_M_TILE
+    # A small grid can fill a wave of pairs even with wide packed Q.
+    # Once a pair walks more than 32 KV tiles, sharing K across twice
+    # as many rows in the mixed grid repays its higher startup cost.
+    work = batch_size * pair_tiles
+    target_splits = 16
+    if (
+        pair_tiles > 3
+        and max_active_pairs >= target_splits * work
+        and 16384 <= max_seq_len <= 32 * 128 * target_splits
+    ):
+        return SM107_MLA_PAIR_M_TILE
+    # Three M128 tiles save a quarter of the work vs two M256 tiles.
+    # On short sequences, split reduction can cost more than the saving.
+    if pair_tiles != 3 or max_seq_len < 16384:
+        return SM107_MLA_M_TILE
+    # Use pairs when we can split, or when at least 3/4 of the pair
+    # slots are useful. Otherwise a sparse last wave eats up the saving.
+    waves = ceil_div(work, max_active_pairs)
+    if 2 * work <= max_active_pairs or 4 * work >= 3 * waves * max_active_pairs:
+        return SM107_MLA_PAIR_M_TILE
+    return SM107_MLA_M_TILE
+
+
 @functools.cache
 def _get_sm107_split_kv_and_workspace_size(
     B: int,
@@ -737,11 +855,10 @@ def _get_sm107_split_kv_and_workspace_size(
     max_seq_len: int,
     min_split_kv: int,
 ) -> Tuple[int, int]:
-    """Return the split count and workspace bytes for the SM107 FP8-output
-    kernel, sized for its packed [H_eff, q_len_eff] = [256, M tiles] layout."""
+    """Return the split count and bytes for the selected packed SM107 layout."""
     tile_n = 128
     split_kv = Sm107MultiHeadLatentAttentionForwardFP8.get_split_kv(
-        B, q_len_eff, max_seq_len, (SM107_MLA_M_TILE, tile_n), max_active_blocks
+        B, q_len_eff, max_seq_len, (H_eff, tile_n), max_active_blocks
     )
     split_kv = max(split_kv, min_split_kv)
     # Drop empty trailing partitions while keeping the uniform chunk width.
@@ -759,6 +876,163 @@ def _get_sm107_split_kv_and_workspace_size(
     return split_kv, workspace_size
 
 
+def _sm107_mixed_schedule(
+    batch_size: int,
+    query_tiles: int,
+    max_seq_len: int,
+    min_split_kv: int,
+    max_pairs: int,
+    max_clusters: int,
+) -> tuple[int, int]:
+    """Return a split target and the full-cluster capacity in whole requests.
+
+    A zero boundary means uniform splits. Work is assigned by logical
+    request index, so either cluster shape can execute any work item.
+    """
+    capacity = max_pairs // 2
+    wave = capacity - capacity // 16
+    work = batch_size * query_tiles
+    if max_seq_len < 65536 or work > wave:
+        return min_split_kv, 0
+
+    preferred_batches = max_clusters // query_tiles
+    if min_split_kv == 1 and preferred_batches:
+        # Reserve two-thirds of the remaining slots for long chunks.
+        # Each other slot can process two short chunks in that time.
+        prefix = preferred_batches * query_tiles
+        if max_clusters < work and 3 * (work - prefix) <= 2 * (capacity - prefix):
+            return 2, preferred_batches
+        # Finish each full cluster's last chunk in one pass. Divide the
+        # spillover between two pairs of shorter walks on the remaining SMs.
+        splits = wave // work
+        overflow = splits * work - prefix
+        if (
+            3 <= splits < 8
+            and 0 < overflow < work
+            and 3 * overflow <= 2 * (capacity - prefix)
+        ):
+            return splits + 1, (work - overflow) // query_tiles
+    waves = 3 if max_seq_len >= 98304 and 4 * work >= wave else 1
+    return max(min_split_kv, min(15, waves * wave // work)), 0
+
+
+class _Sm107DecodePlan(NamedTuple):
+    m_tile: int
+    split_kv: int
+    workspace_size: int
+    preferred_batches: int
+    partial_fp16: bool
+    pair_tail: bool
+
+
+def _sm107_pair_tail_splits(
+    batch_size: int,
+    query_rows: int,
+    max_seq_len: int,
+    min_split_kv: int,
+    max_pairs: int,
+    max_clusters: int,
+) -> int:
+    """Return the split count for a third M128 tile, or zero for a uniform grid."""
+    # One M256 tile shares each K transfer across twice as many rows.
+    # Its last M128 neighbour needs shorter walks to finish at the same time.
+    pair_rows = SM107_MLA_PAIR_M_TILE
+    if not (2 * pair_rows < query_rows <= 3 * pair_rows) or max_seq_len < 65536:
+        return 0
+    work = batch_size * 3
+    waves = ceil_div(work, max_pairs)
+    full_splits = max(1, max_pairs // work)
+    if full_splits < min_split_kv or waves > 2 or batch_size % 2:
+        return 0
+    # Keep the grid close to a full wave. Budget up to three short
+    # tail walks for each spare pair per wave.
+    spare = waves * max_pairs - work * full_splits
+    if not (batch_size <= spare * 3 * waves and 8 * spare <= waves * max_pairs):
+        return 0
+    if batch_size * full_splits > waves * max_clusters:
+        return 0
+    # A high split count pays for a second tail on long walks, provided
+    # there is room for the additional full and half-length chunks.
+    if 8 <= full_splits <= 14 and max_seq_len >= 98304 and 2 * spare >= 3 * batch_size:
+        return ceil_div(8 * full_splits, 7)
+    return ceil_div(8 * full_splits, 7) if full_splits <= 2 else 0
+
+
+def _plan_sm107_decode(
+    batch_size: int,
+    query_rows: int,
+    kv_lora_rank: int,
+    max_seq_len: int,
+    min_split_kv: int,
+    output_dtype: torch.dtype,
+) -> _Sm107DecodePlan:
+    """Choose the row tile, KV partitioning and partial storage together."""
+    max_pairs = get_max_active_clusters(2)
+    m_tile = _select_sm107_m_tile(
+        batch_size, query_rows, max_seq_len, output_dtype, max_pairs
+    )
+    if m_tile == SM107_MLA_PAIR_M_TILE and query_rows > SM107_MLA_M_TILE:
+        max_clusters = get_max_active_clusters(4)
+        tail_splits = _sm107_pair_tail_splits(
+            batch_size, query_rows, max_seq_len, min_split_kv, max_pairs, max_clusters
+        )
+        if tail_splits:
+            # With one full-width walk only the final M128 needs scratch.
+            staged_rows = SM107_MLA_PAIR_M_TILE * (1 if tail_splits == 2 else 3)
+            size = batch_size * staged_rows * tail_splits * (kv_lora_rank + 1) * 4
+            if size // 4 >= (1 << 31):
+                raise ValueError("split-KV workspace exceeds the Int32 offset limit")
+            return _Sm107DecodePlan(
+                SM107_MLA_M_TILE,
+                tail_splits,
+                size,
+                min(batch_size, max_clusters),
+                False,
+                True,
+            )
+    query_tiles = ceil_div(query_rows, m_tile)
+    preferred_batches = 0
+    max_blocks = 2 * max_pairs
+    if m_tile == SM107_MLA_M_TILE:
+        max_clusters = get_max_active_clusters(4)
+        max_blocks = 4 * max_clusters
+        if output_dtype == torch.float8_e4m3fn:
+            min_split_kv, preferred_batches = _sm107_mixed_schedule(
+                batch_size,
+                query_tiles,
+                max_seq_len,
+                min_split_kv,
+                max_pairs,
+                max_clusters,
+            )
+    split_kv, workspace_size = _get_sm107_split_kv_and_workspace_size(
+        batch_size,
+        query_tiles,
+        m_tile,
+        kv_lora_rank,
+        max_blocks,
+        max_seq_len,
+        min_split_kv,
+    )
+    # The pair specialization is selected by the existing reducer bucket.
+    # Neither the batch nor the sequence length becomes a JIT key.
+    partial_fp16 = (
+        _FP16_PARTIALS
+        and m_tile == SM107_MLA_PAIR_M_TILE
+        and query_tiles > 1
+        and split_kv > 8
+    )
+    if partial_fp16:
+        workspace_size = (
+            batch_size * query_tiles * m_tile * split_kv * (2 * kv_lora_rank + 4)
+        )
+    if split_kv == 2 and preferred_batches:
+        workspace_size = workspace_size // batch_size * (batch_size - preferred_batches)
+    return _Sm107DecodePlan(
+        m_tile, split_kv, workspace_size, preferred_batches, partial_fp16, False
+    )
+
+
 @functools.cache
 def _get_compiled_sm107_mla_kernel(
     page_size: int,
@@ -771,14 +1045,26 @@ def _get_compiled_sm107_mla_kernel(
     use_fp16_softmax: bool,
     reducer_max_splits: int,
     output_dtype: torch.dtype,
+    m_tile: int,
+    partial_fp16: bool,
+    pair_tail: bool,
 ) -> Callable:
     """Compile and cache SM107 FP8-input decode with FP8 or BF16 output.
 
     Returns a callable that accepts (q_latent, q_rope, c_latent, c_rope,
     page_table, o, lse, workspace (None when split_kv == 1), split_kv,
-    cache_seqs, block_split_kvs (None), softmax_scale, output_scale).
+    preferred_batches, cache_seqs, block_split_kvs (None), softmax_scale, output_scale).
     Scalars must be pre-wrapped as Int32/Float32.
     """
+    if m_tile not in (SM107_MLA_PAIR_M_TILE, SM107_MLA_M_TILE):
+        raise ValueError(f"Unsupported SM107 packed tile height {m_tile}")
+    # Static grids avoid a CLC round trip for split pairs and preserve
+    # launch order when mixed grids assign the tail to spare pairs.
+    use_clc = (
+        is_workspace_size_zero
+        or output_dtype != torch.float8_e4m3fn
+        or (m_tile == SM107_MLA_M_TILE and reducer_max_splits > 8 and not pair_tail)
+    )
     kernel_obj = Sm107MultiHeadLatentAttentionForwardFP8(
         acc_dtype=cutlass.Float32,
         lse_dtype=cutlass.Float32,
@@ -787,11 +1073,15 @@ def _get_compiled_sm107_mla_kernel(
         max_active_clusters=_get_sm107_max_active_clusters(),
         page_size=page_size,
         # Retain the normalization base for small maximum increases to skip
-        # PV rescaling. These log2 thresholds bound P by 16 for unsplit walks
-        # and 256 for split chunks, below the FP8 E4M3 maximum of 448.
-        skip_correction_threshold=4.0 if is_workspace_size_zero else 8.0,
-        # Cluster launch control schedules the work, so the static
-        # persistent-grid choice does not apply.
+        # PV rescaling. Keep the tighter bound of 16 for direct output,
+        # including the mixed grid that can store its M256 tile directly.
+        # The remaining split grids bound P by 256 (E4M3 max is 448).
+        skip_correction_threshold=(
+            4.0
+            if is_workspace_size_zero or (pair_tail and reducer_max_splits <= 8)
+            else 8.0
+        ),
+        # The grid always covers every logical item at launch.
         is_persistent=False,
         is_var_seq=is_var_seq,
         is_var_split_kv=False,
@@ -799,7 +1089,12 @@ def _get_compiled_sm107_mla_kernel(
         seq_len_q=seq_len_q,
         is_causal=causal_mask,
         use_fp16_softmax=use_fp16_softmax,
-        force_branch="auto",
+        # Compile the pair body alone for M128. It also handles fallback
+        # pairs inside a mixed M256 launch.
+        use_clc=use_clc,
+        partial_fp16=partial_fp16,
+        force_branch="fallback" if m_tile == SM107_MLA_PAIR_M_TILE else "auto",
+        pair_tail=pair_tail,
         reducer_max_splits=reducer_max_splits,
     )
     fp8 = cutlass.Float8E4M3FN
@@ -875,6 +1170,7 @@ def _get_compiled_sm107_mla_kernel(
         lse_fake,
         workspace_fake,
         Int32(1),  # split_kv placeholder
+        Int32(0),  # preferred_batches
         cache_seqs_fake,
         None,  # block_split_kvs
         Float32(1.0),  # softmax_scale placeholder
@@ -914,7 +1210,7 @@ def _sm107_fp8_out_decode(
     """Launch SM107 FP8-input decode with FP8 or BF16 output.
 
     The public wrapper selects this entry for FP8 output. Direct callers can
-    also supply BF16 output; both dtypes use the same M256 split-KV planner.
+    also supply BF16 output, which retains its mixed M256 grid.
     """
     B, q_len, H, kv_lora_rank = q_latent.shape
     qk_rope_head_dim = q_rope.shape[-1]
@@ -927,10 +1223,10 @@ def _sm107_fp8_out_decode(
         raise ValueError(f"SM107 decode requires FP8 E4M3 Q/KV, got {q_latent.dtype}")
     if window_left != -1 or cp_world != 1 or cp_rank != 0 or causal_seqs is not None:
         raise ValueError(
-            "SM107 M256 decode does not support sliding windows or decode context parallel"
+            "SM107 decode does not support sliding windows or decode context parallel"
         )
     if local_visible_lens is not None:
-        raise ValueError("SM107 M256 decode does not support local_visible_lens")
+        raise ValueError("SM107 decode does not support local_visible_lens")
     if not Sm107MultiHeadLatentAttentionForwardFP8.can_implement(
         H,
         q_len,
@@ -944,7 +1240,7 @@ def _sm107_fp8_out_decode(
         pack_q=True,
     ):
         raise ValueError(
-            f"SM107 M256 decode: unsupported configuration (q_len={q_len}, num_heads={H}, "
+            f"SM107 decode: unsupported configuration (q_len={q_len}, num_heads={H}, "
             f"kv_lora_rank={kv_lora_rank}, qk_rope_head_dim={qk_rope_head_dim}, "
             f"page_size={page_size}, out_dtype={out.dtype}); needs "
             f"at most 4 {SM107_MLA_M_TILE}-row tiles of num_heads * q_len rows"
@@ -953,23 +1249,17 @@ def _sm107_fp8_out_decode(
     if q_latent.stride(1) != H * q_latent.stride(2) or out.stride(1) != H * out.stride(
         2
     ):
-        raise ValueError(
-            "SM107 M256 decode requires adjacent query tokens in query and out"
-        )
+        raise ValueError("SM107 decode requires adjacent query tokens in query and out")
     if out.shape != (B, q_len, H, kv_lora_rank) or not out.is_contiguous():
         raise ValueError(
             f"out must be contiguous {(B, q_len, H, kv_lora_rank)}, got "
             f"{tuple(out.shape)}"
         )
 
-    split_kv, workspace_size = _get_sm107_split_kv_and_workspace_size(
-        B,
-        ceil_div(q_len * H, SM107_MLA_M_TILE),
-        SM107_MLA_M_TILE,
-        kv_lora_rank,
-        get_max_active_clusters(4) * 4,
-        max_seq_len,
-        min_split_kv,
+    m_tile, split_kv, workspace_size, preferred_batches, partial_fp16, pair_tail = (
+        _plan_sm107_decode(
+            B, q_len * H, kv_lora_rank, max_seq_len, min_split_kv, out.dtype
+        )
     )
     assert (
         workspace_buffer.dtype == torch.int8
@@ -990,6 +1280,9 @@ def _sm107_fp8_out_decode(
         use_fp16_softmax=_SM107_FP16_SOFTMAX,
         reducer_max_splits=_get_reducer_max_splits(split_kv),
         output_dtype=out.dtype,
+        m_tile=m_tile,
+        partial_fp16=partial_fp16,
+        pair_tail=pair_tail,
     )
     # The kernel always writes LSE; it is returned only when requested.
     lse = torch.empty((B, q_len, H), dtype=torch.float32, device=q_latent.device)
@@ -1008,6 +1301,7 @@ def _sm107_fp8_out_decode(
             lse,
             None if is_workspace_size_zero else workspace_buffer[:workspace_size],
             Int32(split_kv),
+            Int32(preferred_batches),
             cache_seqs,
             None,
             Float32(softmax_scale),
@@ -1052,7 +1346,7 @@ def tokenspeed_mla_decode(
 
     M128 kernels pack adjacent query/head rows when this uses fewer tiles than
     query folding. Equal tile counts, M64 kernels and token-gapped views keep
-    folding. The SM107 FP8-output kernel always uses packed 256-row tiles.
+    folding. SM107 FP8 output packs queries into 128- or 256-row tiles.
 
     Parameters
     ----------
@@ -1068,8 +1362,9 @@ def tokenspeed_mla_decode(
           (0 when split_kv == 1, which happens when B >= num_SMs / 2)
         - The TokenSpeed runtime backend grows this buffer from the actual
           q_len before each decode launch.
-        - Packed M128 queries use ``B * 128 * ceil(H*q_len/128) * split_kv *
-          (kv_lora_rank + 1) * 4`` bytes (zero for split_kv=1).
+        - Packed queries use ``B * M * ceil(H*q_len/M) * split_kv *
+          (kv_lora_rank + 1) * 4`` bytes (zero for split_kv=1). M is 128
+          except for SM107 mixed clusters, which use 256.
     kv_lora_rank : int
         Latent dimension (e.g. 512).
     qk_rope_head_dim : int
@@ -1141,7 +1436,9 @@ def tokenspeed_mla_decode(
     min_split_kv : int
         Minimum number of KV splits used by the decode kernel, in [1, 256].
         The effective value is capped to avoid creating empty partitions.
-        Defaults to 1, which enables automatic split selection.
+        Defaults to 1, which enables automatic split selection. For fixed
+        lengths, Blackwell FP8 M128 may use spare workspace for extra splits
+        to balance the last wave. This can change the FP8 rounding order.
         With per-request counts, it controls the planner's chunk budget and
         grid capacity; individual requests may use fewer splits.
 
@@ -1374,6 +1671,7 @@ def tokenspeed_mla_decode(
         # splits even when its own uniform budget is one.
         if B == 1 and uniform_split == 1 and block_split_tasks.numel() == 1:
             split_kv = 1
+        workspace_size = 0
         if split_kv > 1:
             slots = min(B * split_kv, B * uniform_split + B - 1)
             if block_split_tasks.numel() < slots:
@@ -1395,10 +1693,27 @@ def tokenspeed_mla_decode(
                     f"per-request split schedule packs {chunks} chunks into the "
                     "launch grid's Y dimension, limited to 65535"
                 )
-        # The caller reserves the aggregate split bound, including when slicing
-        # a plan made for a larger batch. Kernels derive its capacity in slots.
-        workspace_size = workspace_buffer.numel() if split_kv > 1 else 0
+            # The kernel uses the workspace capacity as its head stride. Keep
+            # the full grid (including retained slices), but exclude unused
+            # capacity reserved for larger batches from the partials' layout.
+            workspace_size = chunks * bytes_per_slot
     else:
+        # Only fixed lengths tell us how much work each wave actually does.
+        # Extra splits are optional within the caller's existing buffer.
+        if (
+            is_fp8
+            and compute_capability in ((10, 0), (10, 3))
+            and mma_qk_tiler_mn[0] == 128
+            and not is_var_seq
+            and min_split_kv == 1
+        ):
+            bytes_per_split = B * q_len_eff * H_eff * (kv_lora_rank + 1) * 4
+            min_split_kv = _blackwell_split_floor(
+                B * q_len_eff,
+                ceil_div(max_seq_len, mma_qk_tiler_mn[1]),
+                get_max_active_clusters(2),
+                workspace_buffer.numel() // bytes_per_split,
+            )
         split_kv, workspace_size = _get_split_kv_and_workspace_size(
             B,
             q_len_eff,

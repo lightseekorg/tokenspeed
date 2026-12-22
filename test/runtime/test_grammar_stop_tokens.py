@@ -34,13 +34,21 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 xgrammar = pytest.importorskip("xgrammar")
 transformers = pytest.importorskip("transformers")
+tokenizers = pytest.importorskip("tokenizers")
 
 from tokenspeed.runtime.engine.rust_host import grammar_tokenizer_info  # noqa: E402
 
 
 @pytest.fixture
 def tokenizer():
-    return transformers.AutoTokenizer.from_pretrained("gpt2")
+    # Built in place: the vocabulary's content doesn't matter here, and loading
+    # one from the Hub makes the test depend on the network.
+    backend = tokenizers.Tokenizer(
+        tokenizers.models.WordLevel({"<eos>": 0, "!": 1, "?": 2}, unk_token="<eos>")
+    )
+    return transformers.PreTrainedTokenizerFast(
+        tokenizer_object=backend, eos_token="<eos>"
+    )
 
 
 def _stop_ids(tokenizer, eos_token_ids) -> set[int]:

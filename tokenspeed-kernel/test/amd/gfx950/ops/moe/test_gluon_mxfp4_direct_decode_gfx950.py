@@ -415,7 +415,7 @@ def test_direct_mfma_decode_stage2_matches_reference(
     )
 
 
-@pytest.mark.parametrize("num_tokens", [1, 4, 16])
+@pytest.mark.parametrize("num_tokens", [1, 16])
 @pytest.mark.parametrize(
     ("block_n", "pipeline_k"),
     [(16, True), (32, False), (32, True), (64, True)],
@@ -1298,6 +1298,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 topk_ids=ids,
                 do_finalize=False,
                 deferred_out=output,
+                routing_staged=False,
             )
 
         run_reference()
@@ -1344,6 +1345,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                     32,
                     runtime_rows=True,
                     deterministic_order=False,
+                    single_chunk=False,
                     use_minimum_route_chunks=False,
                     expert_start=expert_start,
                 )

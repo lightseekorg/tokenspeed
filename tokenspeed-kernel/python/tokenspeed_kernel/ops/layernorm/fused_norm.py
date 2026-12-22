@@ -107,6 +107,8 @@ def weightless_rmsnorm_gated_sigmoid(
     head_dim: int,
     eps: float,
     enable_pdl: bool,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fuse per-head weightless RMSNorm with an elementwise sigmoid gate.
 
@@ -117,16 +119,21 @@ def weightless_rmsnorm_gated_sigmoid(
         head_dim: Width of each attention head.
         eps: Epsilon added to each per-head variance.
         enable_pdl: Enable NVIDIA programmatic dependent launch.
+        out: Optional contiguous destination with ``x``'s shape and dtype; it
+            may be ``x`` or ``gate`` itself, the same view (each token's row
+            is read whole before it is written), and must not otherwise
+            overlap them. None allocates the output.
 
     Returns:
-        Gated, normalized attention output with ``x``'s shape and dtype.
+        Gated, normalized attention output with ``x``'s shape and dtype
+        (``out`` when given).
     """
     kernel = select_kernel(
         "layernorm",
         "weightless_rmsnorm_gated_sigmoid",
         dense_format_signature(("x", "gate"), (x.dtype, gate.dtype)),
     )
-    return kernel(x, gate, num_heads, head_dim, eps, enable_pdl)
+    return kernel(x, gate, num_heads, head_dim, eps, enable_pdl, out=out)
 
 
 __all__ = [

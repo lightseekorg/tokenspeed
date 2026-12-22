@@ -74,18 +74,24 @@ def gluon_rowcta_bf16_gemv_geometry_gfx950(n: int, k: int) -> tuple[int, int]:
 # where projecting a few rows with the single-row reduction beat the default
 # selection of ``gemm.mv`` (Gluon MFMA decode GEMM) in cold-weight graph replay
 # on MI355X (median of six alternating trials). Eight rows and the 8192x1024
-# attention output measured slower than the MFMA GEMM.
+# attention output measured slower than the MFMA GEMM. A bucket listed here
+# also ranks above the dense GEMV's 2-4 row bucket (``gemv._PREFERRED_BUCKETS``).
 _ROWS_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] = {
     (512, 8192): {2: (2, 8), 4: (1, 8)},  # Muse Spark pre-expert TP8
     # Qwen3.8-27B TP1.
-    (5120, 6144): {2: (4, 4), 4: (4, 4)},  # GDN out_proj, attention o_proj
+    (5120, 6144): {2: (4, 4)},  # GDN out_proj, attention o_proj
     (14336, 5120): {2: (4, 4)},  # attention QKV with the output gate
-    (16480, 5120): {2: (4, 4), 4: (4, 4)},  # GDN in_proj_qkvzba
-    (34816, 5120): {2: (4, 4), 4: (4, 4)},  # MLP gate-up
+    (16480, 5120): {2: (4, 4)},  # GDN in_proj_qkvzba
+    (34816, 5120): {2: (4, 4)},  # MLP gate-up
     # EAGLE-4 draft layer for Qwen3.8-27B.
-    (5120, 5120): {2: (4, 4), 4: (4, 4)},  # attention o_proj
+    (5120, 5120): {2: (4, 4)},  # attention o_proj
     (15360, 10240): {2: (2, 4)},  # attention QKV
     (32768, 5120): {2: (4, 4)},  # MLP gate-up
+    # GLM-5.3 LM head, vocab-sharded over TP8 / TP4: the verify rows at C1
+    # and the draft rows at C2-C4 (faster than hipBLASLt at 2 and 4 rows;
+    # hipBLASLt wins from 8 rows).
+    (19360, 6144): {2: (4, 4), 4: (4, 4)},
+    (38720, 6144): {2: (4, 4), 4: (4, 4)},
 }
 
 
@@ -753,10 +759,14 @@ def launch_gluon_gated_rowcta_bf16_gemv_gfx950(
 _PREFERRED_SHAPES: frozenset[tuple[int, int]] = frozenset(
     {
         (160, 4096),
+        (256, 2048),
         (288, 4096),
         (512, 5120),
         (512, 8192),
+        (640, 2048),
         (896, 21504),
+        (2048, 2048),
+        (2048, 4096),
         (2112, 14336),
         (2304, 8192),
         (2560, 2560),
@@ -773,16 +783,22 @@ _PREFERRED_SHAPES: frozenset[tuple[int, int]] = frozenset(
         (7168, 4224),
         (8192, 1024),
         (8448, 7168),
+        (9216, 2048),
+        (10240, 2048),
+        (12352, 2048),
         (12800, 2560),
         (14336, 5120),
         (15360, 10240),
         (16480, 5120),
+        (19360, 6144),  # GLM-5.3 LM head over TP8
         (20480, 7168),
         (32320, 5120),
         (32768, 5120),
         (34816, 5120),
         (38720, 4096),
+        (38720, 6144),  # GLM-5.3 LM head over TP4
         (124160, 2560),
+        (248320, 2048),
     }
 )
 

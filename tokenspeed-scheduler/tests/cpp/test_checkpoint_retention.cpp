@@ -300,6 +300,29 @@ TEST(CheckpointTree, LeavingCheckpointsReleaseSharedPrefixPages) {
     EXPECT_EQ(tree.PrefixSegments(), 0u);
 }
 
+TEST(CheckpointTree, CheckpointOfReturnsACheckpointAsItWasObserved) {
+    CheckpointTree tree{kPage, /*leaf_distance=*/0};
+    const Checkpoint aligned{Sequence(8)}, inside_page{Sequence(11)}, first_page{Sequence(3)};
+    RecordFor(tree, aligned, kOnDevice, 5);
+    RecordFor(tree, inside_page, kOnDevice, 6);
+    RecordFor(tree, first_page, kOnHost, 7);
+    for (const Checkpoint* point : {&aligned, &inside_page, &first_page}) {
+        const std::optional<CheckpointTree::Checkpoint> checkpoint = tree.CheckpointOf(point->Hash());
+        ASSERT_TRUE(checkpoint.has_value());
+        EXPECT_EQ(checkpoint->tokens, point->tokens);
+        EXPECT_EQ(checkpoint->prefix_hashes, point->hashes);
+        EXPECT_EQ(checkpoint->tail, point->tail);
+    }
+    EXPECT_EQ(tree.CheckpointOf(aligned.Hash())->access_epoch, 5u);
+    EXPECT_EQ(tree.CheckpointOf(inside_page.Hash())->access_epoch, 6u);
+    // Another tree observes the same checkpoint from it.
+    CheckpointTree other{kPage, /*leaf_distance=*/0};
+    const CheckpointTree::Checkpoint checkpoint = *tree.CheckpointOf(inside_page.Hash());
+    EXPECT_TRUE(other.Observe(checkpoint.tokens, checkpoint.prefix_hashes, checkpoint.tail, checkpoint.access_epoch));
+    EXPECT_TRUE(other.Contains(inside_page.Hash()));
+    EXPECT_FALSE(tree.CheckpointOf(Checkpoint{Sequence(16)}.Hash()).has_value());
+}
+
 std::vector<CacheGroupSpec> StateSpecs() {
     return {CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
             CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0}};
@@ -322,14 +345,23 @@ bool Holds(const CacheCoordinator& cache, const BlockPool& pool, const Checkpoin
            cache.GroupPrefixIndex(1).Contains(pool, CacheKey{.group_id = 1, .content_hash = point.Hash()});
 }
 
-// Admits a new request into a full Device: it takes two fresh blocks per
-// State group, so two checkpoints leave. Returns which of `points` stayed.
+// Admits a new request into a full Device with an extra in-forward checkpoint
+// block: it takes two fresh blocks per State group, so two checkpoints leave.
+// Returns which of `points` stayed.
 std::vector<bool> AdmitIntoFullDevice(CacheCoordinator& cache, BlockPool& device,
                                       std::initializer_list<const Checkpoint*> points) {
     std::vector<CacheBlockRef> pins;
     while (device.NumEmptyLcmBlocks() > 0) pins.push_back(device.AcquireBlock(0));
     std::vector<BlockTable> incoming(2);
-    EXPECT_TRUE(AdmitForTest(cache, incoming, 0));
+    std::vector<GroupDemand> demands{
+        GroupDemand{.table = &incoming[0], .extent = StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}},
+        GroupDemand{.table = &incoming[1], .extent = StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = true}},
+    };
+    EXPECT_TRUE(cache
+                    .Admit(cache.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
+                           /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
+                           /*session_id=*/{}, /*cache_group_id=*/{})
+                    .has_value());
     EXPECT_EQ(incoming[0].NumBlocks(), 2);
     std::vector<bool> kept;
     for (const Checkpoint* point : points) kept.push_back(Holds(cache, device, *point));

@@ -80,3 +80,36 @@ def test_plugin_config_path_is_preserved_without_loading_file():
     )
     resolve_metrics_options(args)
     assert args.metrics_reporter_config == "/not-opened-during-parsing.json"
+
+
+def test_prefill_execution_time_new_tokens_buckets_are_parsed_and_sorted():
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    args = parser.parse_args(
+        [
+            "--model",
+            "test-model",
+            "--enable-metrics",
+            "--prefill-execution-time-new-tokens-buckets",
+            "16384, 1024, 16384, 4096",
+        ]
+    )
+    resolve_metrics_options(args)
+    assert args.prefill_execution_time_new_tokens_buckets == [1024, 4096, 16384]
+
+
+@pytest.mark.parametrize("raw", ["", "0", "-1", "1024,", "1024,abc"])
+def test_invalid_prefill_execution_time_new_tokens_buckets_rejected(raw):
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    args = parser.parse_args(
+        [
+            "--model",
+            "test-model",
+            "--enable-metrics",
+            "--prefill-execution-time-new-tokens-buckets",
+            raw,
+        ]
+    )
+    with pytest.raises(ValueError):
+        resolve_metrics_options(args)

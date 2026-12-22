@@ -383,11 +383,19 @@ def gluon_mm_fp8_skinny_reduce_gfx950(
 
 
 # (SPLIT_K, last row count) by (N, K), from SKINNY_FP8_MIN_M rows: the weight
-# shapes this kernel serves (Muse Spark's TP4 QKV slice); every other shape
-# keeps the existing FP8 GEMMs. One split count per weight, whatever the row
-# tile, so a row's bits do not depend on M.
+# shapes this kernel serves; every other shape keeps the existing FP8 GEMMs.
+# One split count per weight, whatever the row tile, so a row's bits do not
+# depend on M.
 _SKINNY_FP8_CONFIGS: dict[tuple[int, int], tuple[int, int]] = {
+    # Muse Spark's TP4 QKV slice.
     (4608, 8192): (2, 128),
+    # Qwen3.8-Flash-Next TP1 GDN out_proj and attention o_proj: six splits
+    # put 240 programs on the 40 column tiles; with the token quantizer it
+    # beats the Triton row-wise GEMM and the BF16 GEMM at 32-64 rows.
+    (2560, 6144): (6, 128),
+    # The QSA indexer's q/k projection: faster than the Triton row-wise GEMM
+    # at 32-128 rows.
+    (640, 2560): (2, 128),
 }
 
 

@@ -22,10 +22,8 @@
 
 from __future__ import annotations
 
-import importlib
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -33,6 +31,7 @@ from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
     torch_dsv41_cache_quantize,
 )
 from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.attention.dsv41 import _metadata as dsv41_metadata
 from tokenspeed_kernel.ops.attention.dsv41 import gluon as gluon_backend
 from tokenspeed_kernel.ops.attention.dsv41 import triton as triton_backend
 from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as gluon_indexer
@@ -89,11 +88,22 @@ def test_gluon_index_topk_is_selected_on_supported_amd():
 
 @pytest.mark.parametrize(
     ("width", "expected"),
-    [(32768, 256), (131072, 64), (1048576, 8)],
+    [(32768, 4096), (131072, 1024), (1048576, 128)],
 )
-def test_gluon_index_topk_query_tile_bounds_logits(width, expected):
-    assert gluon_indexer._score_query_tile(256, width) == expected
-    assert expected * width * torch.float32.itemsize <= 32 << 20
+def test_gluon_index_topk_query_tile_bounds_logits(monkeypatch, width, expected):
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 512 << 20)
+    assert gluon_indexer._score_query_tile(8192, width) == expected
+    assert expected * width * torch.float32.itemsize <= 512 << 20
+    # A short call is one tile whatever the budget.
+    assert gluon_indexer._score_query_tile(3, width) == 3
+
+
+def test_gluon_index_topk_query_tile_keeps_int32_row_offsets(monkeypatch):
+    # The scorers address logits rows as int32 row * width.
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 64 << 30)
+    width = 1 << 20
+    rows = gluon_indexer._score_query_tile(1 << 20, width)
+    assert rows * width < 2**31 <= (rows + 1) * width
 
 
 @pytest.fixture
@@ -106,15 +116,26 @@ def device():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_index_scan_graph_oracle_gluon(device, dtype, require, monkeypatch):
     # Force multiple score-query tiles so graph replay covers the bounded path.
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 256)
     monkeypatch.setattr(gluon_indexer, "_LOGITS_BUDGET_BYTES", 256)
     run_index_scan_graph_oracle(
         device, 1, dtype, None, require, "gluon", rtol=0.1, atol=0.1
     )
 
 
-@pytest.mark.parametrize("heads", [1, 8, 32])
-@pytest.mark.parametrize("candidate_topk", [0, 17])
-@pytest.mark.parametrize("topk", [65, 512])
+# Every pair of top-k, block selection (none or 17 blocks) and head count, and
+# a top-k below the block count: on gfx950 the rows are then selected within the
+# selected blocks (24 blocks, 192 of the 256 columns).
+@pytest.mark.parametrize(
+    ("topk", "candidate_topk", "heads"),
+    [
+        pytest.param(65, 17, 32, id="65-17-32"),
+        pytest.param(65, 0, 8, id="65-0-8"),
+        pytest.param(512, 0, 1, id="512-0-1"),
+        pytest.param(512, 17, 8, id="512-17-8"),
+        pytest.param(16, 24, 8, id="16-24-8"),
+    ],
+)
 def test_index_topk_full_and_reindex_gluon(
     device, heads, candidate_topk, topk, require
 ):
@@ -170,129 +191,211 @@ def test_index_topk_gluon_full_above_32k(device, require, monkeypatch):
     assert block_lengths.item() == 0
 
 
+@pytest.mark.parametrize("candidate_topk", [0, 16])
+def test_index_topk_gluon_tiles_share_one_buffer_and_resolve_slots(
+    device, require, monkeypatch, candidate_topk
+):
+    require("attention", "dsv41_index_topk", "gluon", torch.bfloat16, "x")
+    if not current_platform().is_cdna4:
+        pytest.skip("gfx1250 keeps 32MiB tiles, 256-query chunks and caller slots")
+    g = torch.Generator(device=device).manual_seed(11)
+    # More queries than the former 256-row chunk cap, over paged request tables.
+    queries, requests, pages, ratio = 300, 3, 6, 2
+    width = pages * 64
+    cache = torch.zeros((pages + 1, 64, 68), dtype=torch.uint8, device=device)
+    keys = torch.randn((width, 128), dtype=torch.bfloat16, device=device, generator=g)
+    dsv41.cache_scatter(
+        keys * 0.1, cache, torch.arange(64, 64 + width, device=device), "index"
+    )
+    # Page 0 is the null page global_slots never resolves.
+    request_tables = torch.stack(
+        [torch.randperm(pages, device=device, generator=g) + 1 for _ in range(requests)]
+    ).to(torch.int32)
+    request_ids = torch.arange(queries, device=device) % requests
+    positions = torch.randint(0, width * ratio, (queries,), device=device, generator=g)
+    table = request_tables[request_ids]
+    visible = ((positions + 1) // ratio).to(torch.int32)
+    q = torch.randn(
+        (queries, 32, 128), dtype=torch.bfloat16, device=device, generator=g
+    )
+    weights = torch.randn(
+        (queries, 32), dtype=torch.bfloat16, device=device, generator=g
+    )
+    name = "launch_gfx950_logits"
+    launch = getattr(gluon_backend, name)
+    tiles = []
+
+    def record(
+        values,
+        scales,
+        w,
+        cache_2d,
+        table,
+        visible,
+        candidates,
+        logits,
+        chunk,
+        request_ids,
+    ):
+        tiles.append((logits.data_ptr(), logits.shape))
+        return launch(
+            values,
+            scales,
+            w,
+            cache_2d,
+            table,
+            visible,
+            candidates,
+            logits,
+            chunk,
+            request_ids,
+        )
+
+    monkeypatch.setattr(gluon_backend, name, record)
+
+    def run(slots):
+        return dsv41.index_topk(
+            q,
+            weights,
+            cache,
+            table,
+            visible,
+            None,
+            64,
+            candidate_topk,
+            8,
+            queries,
+            64,
+            None,
+            None,
+            "gluon",
+            slots=slots,
+        )
+
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 512 << 20)
+    expected = run(None)
+    assert tiles == [(tiles[0][0], (queries, width))]
+    expected_slots = dsv41.global_slots(
+        expected[0], positions, request_ids, request_tables, ratio, cache.shape[0]
+    )
+    assert (expected_slots >= 0).any()
+
+    # A seven-row budget makes tiles of one whole 6-row group: every tile
+    # reuses the call's single logits buffer.
+    tiles.clear()
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 7 * width * 4)
+    slots = dsv41.SelectionSlots(
+        torch.full((queries, 64), 4444, dtype=torch.int32, device=device),
+        positions,
+        request_ids,
+        request_tables,
+        ratio,
+        cache.shape[0],
+    )
+    actual = run(slots)
+    assert len(tiles) == -(-queries // 6)
+    assert {ptr for ptr, _ in tiles} == {tiles[0][0]}
+    assert [shape[0] for _, shape in tiles] == [6] * (queries // 6)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+    torch.testing.assert_close(slots.out, expected_slots, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("candidate_topk", [0, 128])
+def test_index_topk_gluon_packed_windows_match_tiles(
+    device, require, monkeypatch, candidate_topk
+):
+    require("attention", "dsv41_index_topk", "gluon", torch.bfloat16, "x")
+    if not current_platform().is_cdna4:
+        pytest.skip("packed logits windows are gfx950 only")
+    g = torch.Generator(device=device).manual_seed(5)
+    # Decode rows, one request each, over capacity-wide tables. Width 2048 and
+    # top-k 64 take the within-blocks select for both layer kinds.
+    queries, pages, topk = 48, 32, 64
+    width = pages * 64
+    cache = torch.zeros((2 * pages + 1, 64, 68), dtype=torch.uint8, device=device)
+    keys = torch.randn(
+        (2 * pages * 64, 128), dtype=torch.bfloat16, device=device, generator=g
+    )
+    dsv41.cache_scatter(
+        keys * 0.1, cache, torch.arange(64, 64 + keys.shape[0], device=device), "index"
+    )
+    table = torch.stack(
+        [
+            torch.randperm(2 * pages, device=device, generator=g)[:pages] + 1
+            for _ in range(queries)
+        ]
+    ).to(torch.int32)
+    visible = torch.randint(
+        1, width + 1, (queries,), device=device, generator=g, dtype=torch.int32
+    )
+    visible[7] = 0
+    request_ids = torch.arange(queries, dtype=torch.int32, device=device)
+    request_ids[7] = -1
+    q = torch.randn(
+        (queries, 32, 128), dtype=torch.bfloat16, device=device, generator=g
+    )
+    weights = torch.randn(
+        (queries, 32), dtype=torch.bfloat16, device=device, generator=g
+    )
+    score_select_packed = gluon_indexer._score_select_packed
+    windows = []
+
+    def record(*args, **kwargs):
+        windows.append(kwargs["visible_total"])
+        return score_select_packed(*args, **kwargs)
+
+    monkeypatch.setattr(gluon_indexer, "_score_select_packed", record)
+
+    def run(visible_total):
+        metadata = dsv41.new_index_metadata(
+            table,
+            visible,
+            request_ids,
+            history_rows=None,
+            visible_total=visible_total,
+        )
+        return dsv41.index_topk(
+            q,
+            weights,
+            cache,
+            table,
+            visible,
+            None,
+            topk,
+            candidate_topk,
+            8,
+            queries,
+            256,
+            None,
+            None,
+            "gluon",
+            metadata,
+        )
+
+    # One tile holds every row: no packed windows.
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 512 << 20)
+    expected = run(None)
+    assert windows == []
+    # 12-row tiles: the rows pack into several windows, sized by capacity-wide
+    # rows, then by the rows' exact summed spans.
+    monkeypatch.setattr(dsv41_metadata, "TILED_INDEX_LOGIT_BYTES", 12 * width * 4)
+    total = int(((visible.long().clamp(0, width) + 63) // 64 * 64).sum())
+    for visible_total in (None, total):
+        actual = run(visible_total)
+        assert windows[-1] == visible_total
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="visible_total"):
+        dsv41.new_index_metadata(
+            table, visible, request_ids, history_rows=None, visible_total=-1
+        )
+
+
 def test_index_topk_large_head_count_auto_fallback(device, require):
     run_index_topk_full_and_reindex(
         device, None, 64, 17, 65, require, match_triton=True
     )
-
-
-@pytest.mark.parametrize(
-    ("arch", "dtype", "width", "metric", "kernel_name"),
-    [
-        ("gfx950", torch.uint8, 64, "flops4", "gluon_dsv41_index_topk_gfx950"),
-        ("gfx1250", torch.uint8, 64, "flops8", "gluon_dsv41_index_topk_gfx1250"),
-    ],
-)
-def test_indexer_launch_metadata(arch, dtype, width, metric, kernel_name):
-    module = importlib.import_module(
-        f"tokenspeed_kernel_amd.ops.{arch}.attention.dsv41.indexer"
-    )
-    args = {
-        "q": torch.empty((2, 32, width), dtype=dtype),
-        "logits": torch.empty((2, 512), dtype=torch.float32),
-        "NUM_HEADS": 32,
-    }
-    metadata = module._index_launch_metadata(
-        (2, 2, 1), SimpleNamespace(name="index_score"), args
-    )
-    assert metadata["name"] == "index_score"
-    assert metadata[metric] == 2 * 2 * 32 * 512 * 128
-    assert metadata["bytes"] > args["logits"].numel() * 4
-    assert getattr(module, kernel_name).launch_metadata is module._index_launch_metadata
-
-
-def test_gfx1250_page_scorer_launch_metadata():
-    module = importlib.import_module(
-        "tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41.indexer"
-    )
-    args = {"logits": torch.empty((3, 512), dtype=torch.float32)}
-    metadata = module._page_launch_metadata(
-        (2, 1, 1), SimpleNamespace(name="index_score"), args
-    )
-    assert metadata["name"] == "index_score"
-    assert metadata["flops8"] == 2 * 3 * 32 * 512 * 128
-    assert metadata["bytes"] > args["logits"].numel() * 4
-    kernel = module.gluon_dsv41_index_qtile_gfx1250
-    assert kernel.launch_metadata is module._page_launch_metadata
-
-
-@pytest.mark.parametrize(
-    ("arch", "entry_name", "kernel_name", "tile_n"),
-    [
-        ("gfx950", "dsv41_index_logits_gfx950", "gluon_dsv41_index_topk_gfx950", 32),
-        ("gfx1250", "dsv41_index_logits_gfx1250", "gluon_dsv41_index_topk_gfx1250", 64),
-    ],
-)
-@pytest.mark.parametrize(
-    ("requested_chunk", "score_chunk"),
-    [(8, 8), (64, 64), (512, 256)],
-)
-def test_indexer_score_chunk_bound(
-    monkeypatch,
-    arch,
-    entry_name,
-    kernel_name,
-    tile_n,
-    requested_chunk,
-    score_chunk,
-):
-    if arch == "gfx950":
-        # Few queries score in 64-row chunks, within the requested bound.
-        score_chunk = min(score_chunk, 64)
-    hardware_chunk = (score_chunk + tile_n - 1) // tile_n * tile_n
-    module = importlib.import_module(
-        f"tokenspeed_kernel_amd.ops.{arch}.attention.dsv41.indexer"
-    )
-    launches = []
-
-    class FakeKernel:
-        def __init__(self, name):
-            self.name = name
-
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                launches.append(
-                    (self.name, grid, kwargs.get("SCORE_CHUNK"), kwargs["CHUNK_N"])
-                )
-
-            return launch
-
-    monkeypatch.setattr(module, kernel_name, FakeKernel(kernel_name))
-    page_kernel = "gluon_dsv41_index_qtile_gfx1250"
-    if arch == "gfx1250":
-        monkeypatch.setattr(module, page_kernel, FakeKernel(page_kernel))
-    tokens, width = 2, 257
-    weights = torch.empty((tokens, 32), dtype=torch.float32)
-    cache = torch.empty((5, 64 * 68), dtype=torch.uint8)
-    table = torch.empty((tokens, 5), dtype=torch.int32)
-    visible = torch.empty((tokens,), dtype=torch.int32)
-    logits = torch.empty((tokens, width), dtype=torch.float32)
-    getattr(module, entry_name)(
-        torch.empty((tokens, 32, 64), dtype=torch.uint8),
-        torch.empty((tokens, 32), dtype=torch.int32),
-        weights,
-        cache,
-        table,
-        visible,
-        None,
-        logits,
-        requested_chunk,
-    )
-
-    if arch == "gfx1250" and score_chunk >= tile_n:
-        # Full scoring takes whole pages; two query rows keep one chunk per CTA.
-        page_chunk = score_chunk // tile_n * tile_n
-        expected = (page_kernel, (tokens, (width + page_chunk - 1) // page_chunk))
-        assert launches == [(*expected, None, page_chunk)]
-        return
-    assert launches == [
-        (
-            kernel_name,
-            (tokens, (width + score_chunk - 1) // score_chunk),
-            score_chunk,
-            hardware_chunk,
-        )
-    ]
 
 
 def _check_index_logits(device, reindex, score_chunk, index_logits, init=-torch.inf):
@@ -320,7 +423,7 @@ def _check_index_logits(device, reindex, score_chunk, index_logits, init=-torch.
     )
     width = 40 if reindex else 256
     out = torch.full((2, width), init, device=device)
-    values, scales, packed_weights = gluon_indexer._pack_index_q(q, weights)
+    values, scales, packed_weights = gluon_indexer._pack_index_q(q, weights, None, None)
     index_logits(
         values,
         scales,
@@ -370,10 +473,17 @@ def test_gfx1250_index_logits_match_reference(device, reindex, score_chunk):
     )
 
 
-@pytest.mark.parametrize("queries", [1, 5])
-@pytest.mark.parametrize("score_chunk", [64, 256])
-@pytest.mark.parametrize("lengths_dtype", [torch.int32, torch.int64])
-@pytest.mark.parametrize("broadcast", [False, True])
+# Every pair of query count, score chunk, length dtype and table broadcast.
+@pytest.mark.parametrize(
+    ("queries", "score_chunk", "lengths_dtype", "broadcast"),
+    [
+        (1, 64, torch.int32, False),
+        (1, 256, torch.int64, True),
+        (5, 64, torch.int64, True),
+        (5, 256, torch.int32, True),
+        (5, 256, torch.int64, False),
+    ],
+)
 def test_gfx1250_page_tile_index_logits_match_reference(
     device, queries, score_chunk, lengths_dtype, broadcast
 ):
@@ -408,7 +518,7 @@ def test_gfx1250_page_tile_index_logits_match_reference(
     q = torch.randn(queries, 32, 128, device=device, generator=g).to(torch.bfloat16)
     q *= 0.1
     weights = torch.randn(queries, 32, device=device, generator=g)
-    values, scales, packed_weights = gluon_indexer._pack_index_q(q, weights)
+    values, scales, packed_weights = gluon_indexer._pack_index_q(q, weights, None, None)
     out = torch.full((queries, width), float("nan"), device=device)
     dsv41_index_logits_gfx1250(
         values,
@@ -448,7 +558,12 @@ def test_gfx950_index_logits_match_reference(device, reindex, score_chunk):
         dsv41_index_logits_gfx950,
     )
 
-    _check_index_logits(device, reindex, score_chunk, dsv41_index_logits_gfx950)
+    _check_index_logits(
+        device,
+        reindex,
+        score_chunk,
+        lambda *args: dsv41_index_logits_gfx950(*args, None),
+    )
 
 
 @pytest.mark.parametrize("solution", ["triton", "gluon"])
@@ -514,12 +629,16 @@ def test_index_topk_latest_block_outside_table(
 
 
 # A gap between arena pages leaves a page stride that is not a 16-byte multiple.
+# Every page layout under reindexing, and the Full scan over the arena view.
 @pytest.mark.parametrize(
-    ("byte_stride", "page_gap"),
-    [(1, 0), (2, 0), (1, 13)],
-    ids=["arena", "byte-strided", "unaligned-pages"],
+    ("reindex", "byte_stride", "page_gap"),
+    [
+        pytest.param(False, 1, 0, id="False-arena"),
+        pytest.param(True, 1, 0, id="True-arena"),
+        pytest.param(True, 2, 0, id="True-byte-strided"),
+        pytest.param(True, 1, 13, id="True-unaligned-pages"),
+    ],
 )
-@pytest.mark.parametrize("reindex", [False, True])
 def test_index_topk_preserves_arena_page_stride(
     device, require, monkeypatch, reindex, byte_stride, page_gap
 ):
@@ -583,6 +702,7 @@ def test_index_topk_preserves_arena_page_stride(
         candidates,
         logits,
         score_chunk_size,
+        **extra,
     ):
         assert cache_2d.stride(1) == 1
         if byte_stride == 1 and not page_gap:
@@ -602,6 +722,7 @@ def test_index_topk_preserves_arena_page_stride(
             candidates,
             logits,
             score_chunk_size,
+            **extra,
         )
 
     monkeypatch.setattr(gluon_backend, name, check_page_view)
@@ -612,9 +733,21 @@ def test_index_topk_preserves_arena_page_stride(
     assert actual[1].item() == (16 if reindex else 256)
 
 
-@pytest.mark.parametrize("rows", [0, 6, 12, 24, 48, 96, 192, 257])
-@pytest.mark.parametrize("heads", [1, 4, 32])
-@pytest.mark.parametrize("strided", [False, True])
+# The pack compiles per head count only (rows and strides are runtime, see
+# test_index_query_planes_do_not_specialize_on_rows_or_row_strides): every
+# head count dense and strided, plus an empty batch.
+@pytest.mark.parametrize(
+    ("rows", "heads", "strided"),
+    [
+        (0, 32, False),
+        (6, 1, True),
+        (6, 4, False),
+        (6, 32, True),
+        (257, 1, False),
+        (257, 4, True),
+        (257, 32, False),
+    ],
+)
 def test_index_query_planes_match_codec_and_padding(device, rows, heads, strided):
     torch.manual_seed(333)
     storage = torch.randn(rows, heads * 2, 128, dtype=torch.bfloat16, device=device)
@@ -634,7 +767,7 @@ def test_index_query_planes_match_codec_and_padding(device, rows, heads, strided
         )
         expected_scales = torch.nn.functional.pad(expected_scales, (0, 32 - heads))
     expected_weights = torch.nn.functional.pad(w.float(), (0, 32 - heads))
-    actual = gluon_indexer._pack_index_q(q, w)
+    actual = gluon_indexer._pack_index_q(q, w, None, None)
     for got, expected in zip(
         actual, (expected_values, expected_scales, expected_weights)
     ):
@@ -654,8 +787,8 @@ def test_index_query_planes_large_inner_stride(device):
     q = storage.as_strided((1, 1, 128), (0, 0, stride), storage_offset=64 * stride)
     q.copy_(torch.arange(128, dtype=torch.bfloat16, device=device).view(1, 1, 128))
     w = torch.ones(1, 1, dtype=torch.bfloat16, device=device)
-    expected = gluon_indexer._pack_index_q(q.contiguous(), w)
-    actual = gluon_indexer._pack_index_q(q, w)
+    expected = gluon_indexer._pack_index_q(q.contiguous(), w, None, None)
+    actual = gluon_indexer._pack_index_q(q, w, None, None)
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
 
@@ -663,15 +796,15 @@ def test_index_query_planes_large_inner_stride(device):
 def test_index_query_planes_do_not_specialize_on_rows_or_row_strides(device):
     q = torch.randn(257, 32, 128, dtype=torch.bfloat16, device=device)
     w = torch.randn(257, 32, dtype=torch.bfloat16, device=device)
-    gluon_indexer._pack_index_q(q[:6], w[:6])
+    gluon_indexer._pack_index_q(q[:6], w[:6], None, None)
     with assert_no_triton_compile(gluon_indexer._pack_index_queries_padded):
         for rows in (12, 24, 48, 96, 192, 257):
-            gluon_indexer._pack_index_q(q[:rows], w[:rows])
+            gluon_indexer._pack_index_q(q[:rows], w[:rows], None, None)
         for padding in (1, 7, 31):
             padded_q = torch.randn(12, 32 * 128 + padding, dtype=q.dtype, device=device)
             padded_w = torch.randn(12, 32 + padding, dtype=w.dtype, device=device)
             gluon_indexer._pack_index_q(
-                padded_q[:, : 32 * 128].view(12, 32, 128), padded_w[:, :32]
+                padded_q[:, : 32 * 128].view(12, 32, 128), padded_w[:, :32], None, None
             )
 
 
@@ -777,3 +910,296 @@ def test_index_k_scatter_and_pack_query_matches_separate_ops(device, rows, mla, 
     )
     for name, want in expected.items():
         assert torch.equal(actual[name].view(torch.uint8), want.view(torch.uint8)), name
+
+
+# gfx950 fused index preprocessing: the RoPE+MXFP4 query producer feeds the
+# Gluon scorer directly (IndexQueryInput / PreparedIndexQuery).
+_requires_gfx950 = pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="requires a gfx950 GPU",
+)
+# Runtime LCM pages put each field at a byte stride larger than its rows.
+_FUSED_INDEX_PAGE_STRIDE = 1_382_400
+
+
+def _fused_rope_table(rows=32768):
+    angles = (
+        torch.arange(rows, device="cuda")[:, None].float()
+        * torch.exp(-torch.arange(32, device="cuda").float() / 4)[None, :]
+    )
+    return torch.cat((angles.cos(), angles.sin()), dim=-1)
+
+
+def _fused_index_key_divergence(tokens, seed=0):
+    """Fused index-K bytes vs the pre-B1 AMD runtime (RMSNorm, rope, scatter).
+
+    Returns (mismatched row bytes, written row bytes, max |dequant diff| and
+    that difference in units of the larger 32-value block scale).
+    """
+    from tokenspeed_kernel.ops.layernorm import rmsnorm
+
+    torch.manual_seed(seed + tokens)
+    values = torch.randn(tokens, 128, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+    positions = torch.randint(0, 32768, (tokens,), device="cuda")
+    table = _fused_rope_table()
+    pages = (tokens + 63) // 64 + 1
+    slots = torch.randperm(pages * 64, device="cuda")[:tokens]
+    storages = [
+        torch.zeros(pages, _FUSED_INDEX_PAGE_STRIDE, device="cuda", dtype=torch.uint8)
+        for _ in range(2)
+    ]
+    view = (pages, 64, 68), (_FUSED_INDEX_PAGE_STRIDE, 68, 1)
+    caches = [storage.as_strided(*view) for storage in storages]
+    # DeepseekV41Indexer.key before B1 on AMD: RMSNorm module -> apply_owned.
+    normalized = rmsnorm(values, weight, 1e-6)
+    dsv41.rope_inplace(normalized, positions, table, None)
+    dsv41.cache_scatter(normalized, caches[0], slots, "index")
+    dsv41.index_key_norm_rope_scatter(
+        values, weight, positions, table, 1e-6, caches[1], slots
+    )
+    rows = [
+        dsv41.cache_gather(
+            cache,
+            slots[None],
+            "index",
+            torch.empty(1, tokens, 128, device="cuda", dtype=torch.float32),
+        )[0]
+        for cache in caches
+    ]
+    # Row bytes per slot: 64 E2M1 code bytes, then 4 E8M0 scale bytes.
+    page, row = (slots // 64).long(), (slots % 64).long()
+    offsets = (
+        torch.cat(
+            (
+                (row * 64)[:, None] + torch.arange(64, device="cuda"),
+                (row * 4 + 64 * 64)[:, None] + torch.arange(4, device="cuda"),
+            ),
+            dim=1,
+        )
+        + (page * _FUSED_INDEX_PAGE_STRIDE)[:, None]
+    )
+    plane = [storage.view(-1)[offsets] for storage in storages]
+    mismatched = int((plane[0] != plane[1]).sum())
+    scale = torch.maximum(plane[0][:, 64:], plane[1][:, 64:]).int() - 127
+    step = torch.exp2(scale.float()).repeat_interleave(32, dim=1)
+    diff = (rows[0] - rows[1]).abs()
+    return mismatched, plane[0].numel(), float(diff.max()), float((diff / step).max())
+
+
+@_requires_gfx950
+@pytest.mark.parametrize("tokens", [1, 6, 48, 192, 8192])
+def test_index_key_fused_vs_runtime_rmsnorm_path(tokens):
+    """B1 changes AMD index-K numerics: one FP32 norm+rope rounding vs two.
+
+    Not bit exact by design; bound the drift to rare one-step FP4 code flips.
+    """
+    mismatched, total, max_diff, max_steps = _fused_index_key_divergence(tokens)
+    print(
+        f"index_k T={tokens}: {mismatched}/{total} bytes differ, "
+        f"max dequant diff {max_diff:.4g} ({max_steps:.3g} block scales)"
+    )
+    assert mismatched <= max(4, total // 20)
+    # The largest E2M1 step (4 -> 6) is two block-scale units; allow the
+    # small BF16 input difference on top.
+    assert max_steps <= 2.1
+
+
+def _fused_query(tokens):
+    torch.manual_seed(tokens + 2)
+    q = torch.randn(tokens, 32, 128, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(tokens, 32, device="cuda", dtype=torch.bfloat16)
+    positions = torch.randint(0, 32768, (tokens,), device="cuda")
+    return q, weights, positions, _fused_rope_table(), 128**-0.5 * 32**-0.5
+
+
+def _fused_runtime_rotated(q, weights, positions, table, scale):
+    """Pre-B1 CDNA4 index-Q path (DeepseekV41Indexer.query_from_projections)."""
+    return dsv41.rope_weights_inplace(
+        q.clone(), positions, table, weights.clone(), scale, None
+    )
+
+
+@_requires_gfx950
+@pytest.mark.parametrize("tokens", [1, 6, 48, 192, 8192])
+def test_index_query_rope_quant_matches_gluon_pack(tokens):
+    q, weights, positions, table, scale = _fused_query(tokens)
+    expected = gluon_indexer._pack_index_q(
+        *_fused_runtime_rotated(q, weights, positions, table, scale), None, None
+    )
+    (data, scales), folded = dsv41.index_query_rope_quant(
+        q, weights, positions, table, scale, torch.float32
+    )
+    for got, want in zip((data, scales, folded), expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def _fused_index_cache(rows, pages):
+    storage = torch.zeros(
+        pages, _FUSED_INDEX_PAGE_STRIDE, device="cuda", dtype=torch.uint8
+    )
+    cache = storage.as_strided((pages, 64, 68), (_FUSED_INDEX_PAGE_STRIDE, 68, 1))
+    keys = torch.randn(rows, 128, device="cuda", dtype=torch.bfloat16)
+    dsv41.cache_scatter(keys, cache, torch.arange(rows, device="cuda"), "index")
+    return cache
+
+
+@_requires_gfx950
+def test_gfx950_scorer_advertises_fused_query_inputs():
+    from tokenspeed_kernel.registry import KernelRegistry
+
+    cache = _fused_index_cache(64, 2)
+    kernel = select_kernel(
+        "attention",
+        "dsv41_index_topk",
+        format_signature(x=dense_tensor_format(torch.bfloat16)),
+        traits=dsv41._index_topk_traits(32, True, cache, None),
+    )
+    assert kernel.name == "gluon_dsv41_index_topk_gfx950"
+    traits = KernelRegistry.get().get_by_name(kernel.name).traits
+    # The pack rotates gathered queries of any head count; queries packed
+    # ahead must fill its 32-head planes.
+    assert traits["index_query_input_heads"] == frozenset(range(1, 33))
+    assert traits["prepared_index_query_heads"] == frozenset({32})
+    assert dsv41._accepts_heads(kernel, "index_query_input_heads", 16)
+    assert not dsv41._accepts_heads(kernel, "prepared_index_query_heads", 16)
+
+
+@pytest.mark.parametrize(
+    "tokens,visible,candidate_topk",
+    [(1, 700, 0), (6, 5000, 0), (48, 20000, 0), (192, 3000, 2048), (300, 9000, 64)],
+)
+@_requires_gfx950
+def test_index_topk_fused_query_matches_rotated(tokens, visible, candidate_topk):
+    q, weights, positions, table, scale = _fused_query(tokens)
+    pages = (visible + 63) // 64
+    cache = _fused_index_cache(pages * 64, pages)
+    page_table = torch.arange(pages, device="cuda", dtype=torch.int32)
+    page_table = page_table.unsqueeze(0).expand(tokens, -1).contiguous()
+    lens = visible - torch.arange(tokens, device="cuda", dtype=torch.int32).flip(0)
+    lens.clamp_(min=0)
+
+    def topk(index_q, w):
+        return dsv41.index_topk(
+            index_q,
+            w,
+            cache,
+            page_table,
+            lens,
+            None,
+            512,
+            candidate_topk,
+            8,
+            256,
+            256,
+            None,
+            None,
+            None,
+        )
+
+    rotated, scaled = _fused_runtime_rotated(q, weights, positions, table, scale)
+    expected = topk(rotated, scaled)
+    query = dsv41.IndexQueryInput(q, positions, table, scale)
+    before = q.clone()
+    deferred = topk(query, weights)
+    prepared = topk(
+        *dsv41.prepare_index_query(
+            query,
+            weights,
+            cache,
+            candidate_consumer=bool(candidate_topk),
+            num_live_rows=None,
+        )
+    )
+    torch.testing.assert_close(q, before, rtol=0, atol=0)
+    for result in (deferred, prepared):
+        for got, want in zip(result, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def _fused_topk_case(tokens, visible, candidate_topk):
+    pages = (visible + 63) // 64
+    cache = _fused_index_cache(pages * 64, pages)
+    page_table = torch.arange(pages, device="cuda", dtype=torch.int32)
+    page_table = page_table.unsqueeze(0).expand(tokens, -1).contiguous()
+    lens = visible - torch.arange(tokens, device="cuda", dtype=torch.int32).flip(0)
+    lens.clamp_(min=0)
+
+    def topk(index_q, w, table=page_table, visible_lens=lens):
+        return dsv41.index_topk(
+            index_q,
+            w,
+            cache,
+            table,
+            visible_lens,
+            None,
+            512,
+            candidate_topk,
+            8,
+            256,
+            256,
+            None,
+            None,
+            None,
+        )
+
+    return cache, page_table, lens, topk
+
+
+@pytest.mark.parametrize("candidate_topk", [0, 64])
+@_requires_gfx950
+def test_index_topk_row_strided_prepared_query(candidate_topk):
+    # An interleaved query partition hands the scorer PreparedIndexQuery[::2],
+    # whose E8M0 scale rows are strided; it must score like the dense rows.
+    tokens = 96
+    q, weights, positions, table, scale = _fused_query(tokens)
+    cache, page_table, lens, topk = _fused_topk_case(tokens, 5000, candidate_topk)
+    prepared, folded = dsv41.prepare_index_query(
+        dsv41.IndexQueryInput(q, positions, table, scale),
+        weights,
+        cache,
+        candidate_consumer=bool(candidate_topk),
+        num_live_rows=None,
+    )
+    assert isinstance(prepared, dsv41.PreparedIndexQuery)
+    strided = prepared[::2]
+    assert not strided.scales.is_contiguous()
+    sub_table, sub_lens = page_table[::2].contiguous(), lens[::2].contiguous()
+    actual = topk(strided, folded[::2], sub_table, sub_lens)
+    rotated, scaled = _fused_runtime_rotated(q, weights, positions, table, scale)
+    expected = topk(
+        rotated[::2].contiguous(), scaled[::2].contiguous(), sub_table, sub_lens
+    )
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("candidate_topk", [0, 64])
+@_requires_gfx950
+def test_index_topk_deferred_query_graph_replay(candidate_topk):
+    # Decode captures index_topk; the deferred path rotates in the query pack,
+    # so a replay must refresh it from the live inputs.
+    tokens = 48
+    q, weights, positions, table, scale = _fused_query(tokens)
+    _, _, _, topk = _fused_topk_case(tokens, 6000, candidate_topk)
+    query = dsv41.IndexQueryInput(q, positions, table, scale)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        topk(query, weights)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = topk(query, weights)
+    torch.cuda.current_stream().wait_stream(stream)
+    for seed in (1, 2, 3):
+        torch.manual_seed(seed)
+        q.copy_(torch.randn_like(q))
+        weights.copy_(torch.randn_like(weights))
+        positions.copy_(torch.randint_like(positions, 0, 32768))
+        graph.replay()
+        torch.cuda.synchronize()
+        expected = topk(
+            dsv41.IndexQueryInput(q.clone(), positions, table, scale), weights
+        )
+        for got, want in zip(captured, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)

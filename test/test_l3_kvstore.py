@@ -39,6 +39,7 @@ from tokenspeed.runtime.cache.l3.identity import (
     L3_RUNTIME_COMPAT,
     _ext_def_file_from_yaml_text,
     cache_layout_signature,
+    checkpoint_id,
     l3_cache_quantization_id,
     l3_checkpoint_id,
     share_l3_checkpoint_ids,
@@ -196,9 +197,9 @@ class TestStorageKeyTest:
             prefix(draft_attention_backend="fa4")
         )
         assert base != prefix(runtime_compat="previous-epoch")
-        assert base == prefix(runtime_compat="2")
+        assert base != prefix(runtime_compat="2")
         assert base != prefix(runtime_compat="1")
-        assert base != prefix(runtime_compat="3")
+        assert base == prefix(runtime_compat="3")
         assert base != prefix(runtime_compat="4")
         assert prefix(runtime_compat="1") == prefix(runtime_compat="1")
         assert base != prefix(skip_softmax_threshold=0.01)
@@ -353,6 +354,40 @@ class TestStorageKeyTest:
             assert second_id.startswith("local-")
             assert (first_id) != (second_id)
             assert (first_id) != (f"{commit}:auto")
+
+    @pytest.mark.parametrize("unreadable", ["listdir", "scandir"])
+    def test_peer_has_a_private_identity_if_its_checkpoint_cannot_be_listed(
+        self, tmp_path, monkeypatch, unreadable
+    ):
+        checkpoint = str(tmp_path)
+        (tmp_path / "part.safetensors").write_bytes(b"readable explicit shard")
+        package = tmp_path / "model_code"
+        package.mkdir()
+        (package / "model.py").write_text("SCALE = 2")
+        denied = checkpoint if unreadable == "listdir" else str(package)
+        original = getattr(os, unreadable)
+
+        def listing(path):
+            if os.fspath(path) == denied:
+                raise PermissionError(path)
+            return original(path)
+
+        monkeypatch.setattr(os, unreadable, listing)
+
+        def identity():
+            return checkpoint_id(
+                checkpoint,
+                hf_config=None,
+                revision="",
+                load_format="safetensors",
+                model_loader_extra_config={},
+                ext_yaml="",
+                fresh_fingerprint=True,
+            )
+
+        first = identity()
+        assert first.startswith("local-private-")
+        assert identity() != first
 
     def test_checkpoint_id_fingerprints_local_weight_bytes(self):
         with (
@@ -1264,6 +1299,103 @@ class TestStorageKeyTest:
             assert (first) == (second)
             assert (digest.call_count) == (2)
 
+    def test_checkpoint_id_fingerprints_object_store_versions_without_heavy_imports(
+        self,
+    ):
+        from tokenspeed.runtime.cache.l3 import identity as l3_identity
+
+        uri = "gs://example-bucket/org/model"
+        base_entries = (
+            ("__pycache__/cached.py", "gen:1"),
+            ("config.json", "gen:10"),
+            ("hf_quant_config.json", "gen:20"),
+            ("model-00001-of-00002.safetensors", "gen:30"),
+            ("model-00002-of-00002.safetensors", "gen:40"),
+            ("model.safetensors.index.json", "gen:50"),
+            ("modeling_custom.py", "gen:60"),
+            ("README.md", "gen:70"),
+            ("unlisted.gguf", "gen:80"),
+        )
+
+        def compute(
+            entries,
+            *,
+            target_uri: str = uri,
+            load_format: str = "runai_streamer",
+            extra: dict | None = None,
+        ) -> str:
+            l3_identity._object_store_checkpoint_fingerprint.cache_clear()
+            with mock.patch.object(
+                l3_identity,
+                "_list_object_store_versions",
+                return_value=entries,
+            ):
+                return l3_checkpoint_id(
+                    target_uri,
+                    hf_config=SimpleNamespace(),
+                    revision="",
+                    load_format=load_format,
+                    model_loader_extra_config=extra or {},
+                    ext_yaml="",
+                )
+
+        id_prefill = compute(
+            base_entries,
+            target_uri=uri + "/",
+            extra={
+                "concurrency": 16,
+                "distributed": True,
+                "distributed_scope": "global",
+            },
+        )
+        id_decode = compute(
+            base_entries,
+            extra={
+                "concurrency": 8,
+                "memory_limit": 4 * 1024**3,
+                "distributed": False,
+            },
+        )
+        id_safetensors = compute(base_entries, load_format="safetensors")
+        assert id_prefill.startswith("objstore-")
+        assert id_prefill.endswith(":safetensors")
+        assert id_prefill == id_decode == id_safetensors
+
+        # Unrelated non-metadata / __pycache__ object changes must not split L3.
+        unrelated_changed = tuple(
+            (
+                rel,
+                (
+                    "gen:999"
+                    if rel in ("README.md", "unlisted.gguf", "__pycache__/cached.py")
+                    else ver
+                ),
+            )
+            for rel, ver in base_entries
+        )
+        assert compute(unrelated_changed) == id_prefill
+
+        # Weight, metadata, or custom Python version changes must rotate the id.
+        for critical in (
+            "config.json",
+            "hf_quant_config.json",
+            "model-00002-of-00002.safetensors",
+            "model.safetensors.index.json",
+            "modeling_custom.py",
+        ):
+            mutated = tuple(
+                (rel, "gen:999" if rel == critical else ver)
+                for rel, ver in base_entries
+            )
+            assert compute(mutated) != id_prefill
+
+        # Missing weight shards for non-dummy formats must fail explicitly.
+        metadata_only = tuple(
+            (rel, ver) for rel, ver in base_entries if not rel.endswith(".safetensors")
+        )
+        with pytest.raises(ValueError, match="no weight objects matched"):
+            compute(metadata_only)
+
     def test_share_l3_checkpoint_ids_combines_rank_local_digests(self):
         seen = []
 
@@ -1511,6 +1643,7 @@ class TestMooncakeConfigTest:
                 library="libmooncake_store.so",
                 tp_size=tp_size,
                 pp_size=pp_size,
+                gpu_id=0,
             ).global_segment_size
 
         assert segment(8 * 1024**3, tp_size=4, pp_size=2) == 1024**3
@@ -1520,6 +1653,32 @@ class TestMooncakeConfigTest:
         for size in (-1, 1):
             with pytest.raises(ValueError, match="too small"):
                 segment(size, tp_size=8, pp_size=1)
+
+    def test_each_rank_takes_its_gpus_device_names_entry(self):
+        def device(extra, gpu_id):
+            return MooncakeStoreSettings.resolve(
+                {"master_server_address": "127.0.0.1:50051", **extra},
+                library="libmooncake_store.so",
+                tp_size=8,
+                pp_size=1,
+                gpu_id=gpu_id,
+            ).device_name
+
+        names = {"device_names": [f"rdma{i}" for i in range(8)]}
+        assert [device(names, gpu) for gpu in range(8)] == [
+            f"rdma{i}" for i in range(8)
+        ]
+        # An entry may name several devices; device_name alone is shared.
+        assert device({"device_names": ["rdma0,rdma1"]}, 0) == "rdma0,rdma1"
+        assert device({"device_name": "rdma2"}, 5) == "rdma2"
+        with pytest.raises(ValueError, match="no entry for GPU 8"):
+            device(names, 8)
+        with pytest.raises(ValueError, match="not both"):
+            device({"device_name": "rdma0", **names}, 0)
+        # An explicit empty list is an error, not a fallback to every NIC.
+        for bad in ("rdma0", [], [""], [0]):
+            with pytest.raises(ValueError, match="list of non-empty strings"):
+                device({"device_names": bad}, 0)
 
 
 class TestStorageRuntimeConfigTest:

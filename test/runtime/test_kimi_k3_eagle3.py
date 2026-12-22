@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """CPU tests pinning the Kimi-K3 EAGLE3 completed-layer capture contract."""
 
 from __future__ import annotations
@@ -42,7 +62,7 @@ def test_capture_tensor_matches_post_layer_attnres_reference():
             )
 
     model = SimpleNamespace(
-        embed_tokens=lambda input_ids: input_ids.to(torch.bfloat16).unsqueeze(-1),
+        _embed=lambda input_ids: input_ids.to(torch.bfloat16).unsqueeze(-1),
         config=SimpleNamespace(num_hidden_layers=4, attn_res_block_size=2),
         # Single-stage pipeline window: the forward walks
         # [pp_start_layer, pp_end_layer) and only the last stage applies

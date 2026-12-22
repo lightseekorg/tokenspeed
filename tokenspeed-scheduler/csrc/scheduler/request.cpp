@@ -25,17 +25,24 @@
 #include <stdexcept>
 
 #include "cache/prefix/prefix_hasher.h"
-#include "fsm/forward_events.h"
 #include "scheduler/kv_cache_events.h"
 
 namespace tokenspeed {
+
+namespace {
+
+std::string NormalizePeerHolderEndpoint(std::string_view holder) {
+    return std::string{CanonicalPeerEndpoint(holder)};
+}
+
+}  // namespace
 
 Request::Request(const RequestSpec& spec, std::int32_t prefix_granularity, bool awaits_bootstrap)
     : id_{spec.request_id},
       admission_id_{spec.admission_id},
       session_id_{spec.session_id},
       cache_group_id_{spec.cache_group_id},
-      peer_holder_{spec.peer_holder},
+      peer_holder_{NormalizePeerHolderEndpoint(spec.peer_holder)},
       shared_prefix_tokens_{spec.shared_prefix_tokens},
       token_container_{spec.tokens},
       submitted_prompt_size_{static_cast<std::int32_t>(spec.tokens.size())},
@@ -88,14 +95,50 @@ void Request::AppendPrefixHashes(std::vector<std::string>& hashes, std::int32_t 
     }
 }
 
+std::optional<std::uint64_t> Request::CachedKvEventBlockHash(std::size_t page) const noexcept {
+    if (page >= kv_event_block_hash_begin_ && page - kv_event_block_hash_begin_ < kv_event_block_hashes_.size()) {
+        return kv_event_block_hashes_[page - kv_event_block_hash_begin_];
+    }
+    return std::nullopt;
+}
+
+void Request::RememberKvEventBlockHash(std::size_t page, std::uint64_t hash) {
+    if (kv_event_block_hashes_.empty()) {
+        kv_event_block_hash_begin_ = page;
+        kv_event_block_hashes_.push_back(hash);
+        return;
+    }
+    if (page == kv_event_block_hash_begin_ + kv_event_block_hashes_.size()) {
+        kv_event_block_hashes_.push_back(hash);
+    }
+}
+
 std::span<const std::uint64_t> Request::KvEventBlockHashes(std::size_t num_pages) {
+    _assert(num_pages <= static_cast<std::size_t>(TokenSize() / prefix_granularity_),
+            "KV event hashes cover only complete pages");
+    if (kv_event_block_hash_begin_ > 0) {
+        std::vector<std::uint64_t> full;
+        full.reserve(std::max(num_pages, kv_event_block_hash_begin_ + kv_event_block_hashes_.size()));
+        for (std::size_t p = 0; p < kv_event_block_hash_begin_; ++p) {
+            const std::optional<std::uint64_t> parent_hash =
+                full.empty() ? std::nullopt : std::optional<std::uint64_t>{full.back()};
+            full.push_back(HashKvBlock(
+                TokenSlice(static_cast<std::int32_t>(p) * prefix_granularity_, prefix_granularity_), parent_hash));
+        }
+        full.insert(full.end(), kv_event_block_hashes_.begin(), kv_event_block_hashes_.end());
+        kv_event_block_hash_begin_ = 0;
+        kv_event_block_hashes_ = std::move(full);
+    }
     if (kv_event_block_hashes_.size() < num_pages) {
-        const auto first_page = static_cast<std::int32_t>(kv_event_block_hashes_.size());
-        for (const std::span<const std::int32_t> page : PrefixPages(first_page, static_cast<std::int32_t>(num_pages))) {
+        if (num_pages > kv_event_block_hashes_.capacity()) {
+            kv_event_block_hashes_.reserve(std::max(num_pages, 2 * kv_event_block_hashes_.size()));
+        }
+        for (std::size_t p = kv_event_block_hashes_.size(); p < num_pages; ++p) {
             const std::optional<std::uint64_t> parent_hash =
                 kv_event_block_hashes_.empty() ? std::nullopt
                                                : std::optional<std::uint64_t>{kv_event_block_hashes_.back()};
-            kv_event_block_hashes_.push_back(HashKvBlock(page, parent_hash));
+            kv_event_block_hashes_.push_back(HashKvBlock(
+                TokenSlice(static_cast<std::int32_t>(p) * prefix_granularity_, prefix_granularity_), parent_hash));
         }
     }
     return std::span<const std::uint64_t>{kv_event_block_hashes_}.first(num_pages);

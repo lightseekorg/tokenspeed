@@ -45,6 +45,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="the one-hop exchange is an NVIDIA NVLink path",
+    exclusive_group="process-groups",
 )
 
 _CAP = 64 << 10
@@ -94,11 +95,11 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         set_global_backend(backend)
         nccl = backend.nccl
         global_server_args_dict["force_deterministic_rsag"] = True
-        assert not prepare_small_exchange(group, _CAP, _CAP, _TIMEOUT_NS)
+        assert not prepare_small_exchange(group, _CAP, _CAP, 0, _TIMEOUT_NS)
         global_server_args_dict["force_deterministic_rsag"] = False
-        assert prepare_small_exchange(group, _CAP, _CAP, _TIMEOUT_NS)
+        assert prepare_small_exchange(group, _CAP, _CAP, 0, _TIMEOUT_NS)
         # A second caller of no larger capacity shares it.
-        assert prepare_small_exchange(group, _CAP // 2, _CAP, _TIMEOUT_NS)
+        assert prepare_small_exchange(group, _CAP // 2, _CAP, 0, _TIMEOUT_NS)
         state = backend._small_exchanges[group]
 
         def calls() -> int:
@@ -226,11 +227,20 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         dist.destroy_process_group()
 
 
+def _ll_exchange_supported() -> bool:
+    import tokenspeed_kernel.ops.communication.cute_dsl  # noqa: F401
+    from tokenspeed_kernel.platform import current_platform
+    from tokenspeed_kernel.registry import KernelRegistry
+
+    spec = KernelRegistry.get().get_by_name("cute_dsl_ll_all_gather")
+    return spec is not None and spec.capability.satisfied_by(current_platform())
+
+
 @pytest.mark.parametrize("degree", [2, 4])
 def test_prepared_small_exchange_moves_every_bit(degree, tmp_path):
     if torch.cuda.device_count() < degree:
         pytest.skip(f"needs {degree} GPUs")
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("the one-hop exchange needs SM100 or SM103")
+    if not _ll_exchange_supported():
+        pytest.skip("requires the one-hop LL exchange kernels")
     rendezvous = f"file://{tmp_path / 'rendezvous'}"
     mp.spawn(_worker, args=(degree, rendezvous), nprocs=degree, join=True)

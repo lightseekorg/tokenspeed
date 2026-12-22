@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import enum
 from dataclasses import dataclass
 
 import torch
@@ -35,6 +36,25 @@ from tokenspeed.runtime.layers.attention.configs.base import (
     resolve_dtype,
 )
 from tokenspeed.runtime.utils.server_args import ServerArgs
+
+
+class MHACacheFormat(enum.Enum):
+    """Physical layouts for MHA key and value rows."""
+
+    DENSE = enum.auto()
+    MXFP8 = enum.auto()
+    FP4 = enum.auto()
+
+    @classmethod
+    def from_config(cls, config: AttnConfig) -> MHACacheFormat:
+        """Resolve the layout selected by an attention config."""
+        if config.kv_cache_dtype is torch.float4_e2m1fn_x2:
+            if config.kv_cache_mxfp8:
+                raise ValueError("FP4 KV cache cannot use MXFP8 scales")
+            return cls.FP4
+        if config.kv_cache_mxfp8:
+            return cls.MXFP8
+        return cls.DENSE
 
 
 def mha_kv_cache_dtype(
@@ -120,13 +140,19 @@ class MHAConfig(SoftmaxAttnConfig):
         )
 
     def cache_cell_size(self, config: AttnConfig) -> int:
+        kv_heads = max(self.num_kv_heads // self.attn_tp_size, 1)
+        cache_format = MHACacheFormat.from_config(config)
+        if cache_format is MHACacheFormat.FP4:
+            # Packed E2M1: half a byte per channel, plus one E4M3 scale byte
+            # per 16 channels, K and V each.
+            return kv_heads * self.head_dim + kv_heads * self.head_dim // 8
         cell = (
-            max(self.num_kv_heads // self.attn_tp_size, 1)
+            kv_heads
             * self.head_dim
             * 2
             * torch._utils._element_size(config.kv_cache_dtype)
         )
-        if config.kv_cache_mxfp8:
+        if cache_format is MHACacheFormat.MXFP8:
             # One UE8M0 byte per 32 fp8 data bytes.
             cell += cell // 32
         return cell

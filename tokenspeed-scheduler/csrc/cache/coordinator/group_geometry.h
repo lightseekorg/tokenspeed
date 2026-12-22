@@ -66,9 +66,8 @@ public:
     }
 
     // A StateStep costs one fresh block when it rotates or lands (the new
-    // slot 1), plus one for an in-forward checkpoint; the zero-state block of
-    // a first rotation is costed by the admission planner, which knows
-    // whether a checkpoint was matched.
+    // slot 1), plus one for an in-forward checkpoint; a cold start leaves
+    // slot 0 null, so no zero-state block is ever costed.
     std::int32_t BlocksNeededFor(const BlockTable& table, const GroupDemand& demand) const {
         return std::visit(
             Overloaded{
@@ -157,7 +156,7 @@ private:
         const std::int32_t num_blocks = BlocksNeededFor(table.NumBlocks(), sparse, reserve_tokens);
         const std::int64_t extent = static_cast<std::int64_t>(sparse.extent_tokens) + reserve_tokens;
         const std::int32_t logical_blocks =
-            static_cast<std::int32_t>((extent + block_granularity_ - 1) / block_granularity_);
+            static_cast<std::int32_t>(CeilDiv(extent, std::int64_t{block_granularity_}));
         // Nothing lands: the table already reaches the extent.
         _assert(num_blocks > 0 || table.NumBlocks() == logical_blocks,
                 "an empty sparse suffix leaves the table at the extent");

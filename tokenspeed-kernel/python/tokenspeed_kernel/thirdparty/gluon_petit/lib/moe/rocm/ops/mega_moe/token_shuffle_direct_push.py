@@ -125,7 +125,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
     @device_method
     def Run(self, state, block, tid, wid, wtid):
         generation = atomic_add(
-            state.workspace_.br_,
+            state.workspace_.control_,
             self.Workspace.DirectPushEntryCountOffset(state.workspace_.rank_id_, block),
             0,
             1,
@@ -174,7 +174,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
         parity = state.current_epoch_ & 1
         for expert in range(lane, self.kNumExperts, 64):
             routes += BufferResource.LoadU32(
-                state.workspace_.br_,
+                state.workspace_.local_,
                 self.Workspace.SendCounterOffset(expert) + parity * 4,
                 0,
                 BufferResource.kNone,
@@ -194,7 +194,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
             pool_block = l.full((), 0, l.uint32)
             for expert in range(local_expert + 1):
                 rows = BufferResource.LoadU32(
-                    state.workspace_.br_,
+                    state.workspace_.local_,
                     self.Workspace.RecvSumCounterOffset(expert),
                     0,
                     BufferResource.kSC1Bit,
@@ -211,7 +211,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
     @device_method
     def WaitForLocalPlan(self, state, epoch, tid):
         wait_xgpu_signal_relaxed(
-            state.workspace_,
+            state.workspace_.control_,
             self.Workspace.DirectPushPlanReadyOffset(
                 state.workspace_.rank_id_, epoch & 1, state.workspace_.rank_id_
             ),
@@ -225,7 +225,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
             pool_block = l.full((), 0, l.uint32)
             for expert in range(self.kExpertsPerRank):
                 rows = BufferResource.LoadU32(
-                    state.workspace_.br_,
+                    state.workspace_.local_,
                     self.Workspace.RecvSumCounterOffset(expert),
                     0,
                     BufferResource.kSC1Bit,
@@ -239,6 +239,9 @@ class DirectPushTokenShuffle(DeviceTemplate):
 
     @device_method
     def WaitForPayloadBlocks(self, state, pool_block, rows):
+        arrival_masks = self.Workspace.L1PayloadArrivalMasks(
+            state.workspace_, state.workspace_.rank_id_
+        )
         blocks = (rows + self.kSortedTokenBlock - 1) // self.kSortedTokenBlock
         for block in range(blocks):
             block_rows = l.minimum(
@@ -251,10 +254,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
             pending = l.full((), True, l.int1)
             while pending:
                 observed = BufferResource.LoadU32(
-                    state.workspace_.br_,
-                    self.Workspace.L1PayloadArrivalMaskOffset(
-                        state.workspace_.rank_id_, pool_block + block
-                    ),
+                    arrival_masks,
+                    (pool_block + block) * 4,
                     0,
                     BufferResource.kSC0Bit | BufferResource.kSC1Bit,
                 )
@@ -267,22 +268,20 @@ class DirectPushTokenShuffle(DeviceTemplate):
         return ((epoch + 1) // 2) * self.kNumRanks
 
     @device_method
-    def StoreParityValue(self, state, offset, parity, value, kStoreScope: l.constexpr):
-        BufferResource.StoreU32(
-            state.workspace_.br_, offset, parity * 4, value, kStoreScope
-        )
+    def StoreParityValue(
+        self, resource, offset, parity, value, kStoreScope: l.constexpr
+    ):
+        BufferResource.StoreU32(resource, offset, parity * 4, value, kStoreScope)
 
     @device_method
-    def LoadParityValue(self, state, offset, parity):
-        return BufferResource.LoadU32(
-            state.workspace_.br_, offset, parity * 4, self.kPeerCoherent
-        )
+    def LoadParityValue(self, resource, offset, parity):
+        return BufferResource.LoadU32(resource, offset, parity * 4, self.kPeerCoherent)
 
     @device_method
     def AdmitLaunch(self, state, tid, epoch):
         peer = (state.workspace_.rank_id_ + tid) % self.kNumRanks
         store_words(
-            state.workspace_.br_,
+            state.workspace_.control_,
             self.Workspace.DirectPushLaunchReadyOffset(peer, state.workspace_.rank_id_),
             0,
             epoch,
@@ -296,7 +295,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
             ).to(l.uint32)
             poll_peer = (state.workspace_.rank_id_ + lane) % self.kNumRanks
             wait_tensor_signal(
-                state.workspace_,
+                state.workspace_.control_,
                 self.Workspace.DirectPushLaunchReadyOffset(
                     state.workspace_.rank_id_, poll_peer
                 ),
@@ -309,7 +308,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
     @device_method
     def WaitForOwnerAdmission(self, state, epoch, tid):
         wait_xgpu_signal_relaxed(
-            state.workspace_,
+            state.workspace_.control_,
             self.Workspace.DirectPushEpochGateOffset(state.workspace_.rank_id_),
             epoch.to(l.int32),
         )
@@ -319,11 +318,20 @@ class DirectPushTokenShuffle(DeviceTemplate):
     def CopyPayloadRow(
         self, state, destination, pool_index, route, vec_lane, vec_stride, header_owner
     ):
+        """Copy one route's token row, weight and metadata to ``destination``.
+
+        ``destination`` and ``pool_index`` are wave-uniform (one row per wave,
+        or per CTA, at a time), so the destination row takes its own buffer
+        resource with a 64-bit base; lanes copy its 16-byte pieces with 32-bit
+        offsets inside the row.
+        """
         source_token = route // self.kTopK
         source_row = (
             self.Workspace.InputTokensOffset() + source_token * self.kInputTokenBytes
         )
-        destination_row = self.Workspace.L1TokenBufferOffset(destination, pool_index)
+        destination_row = self.Workspace.L1TokenRows(
+            state.workspace_, destination, pool_index, 1
+        )
         for vec_base in range(0, self.kRowVecs, vec_stride):
             vec = vec_base + vec_lane
             valid = vec < self.kRowVecs
@@ -338,7 +346,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 )
             else:
                 value = load_words(
-                    state.workspace_.br_,
+                    state.workspace_.local_,
                     source_row + vec * 16,
                     0,
                     4,
@@ -346,8 +354,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
                     valid,
                 )
             store_words(
-                state.workspace_.br_,
-                destination_row + vec * 16,
+                destination_row,
+                vec * 16,
                 0,
                 value,
                 4,
@@ -365,7 +373,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
             )
         else:
             weight = load_words(
-                state.workspace_.br_,
+                state.workspace_.local_,
                 self.Workspace.InputTokenTopKExpertWeightOffset() + route * 4,
                 0,
                 1,
@@ -373,8 +381,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 header_owner,
             )
         store_words(
-            state.workspace_.br_,
-            self.Workspace.L1TokenWeightsOffset(destination, pool_index),
+            self.Workspace.L1TokenWeights(state.workspace_, destination),
+            pool_index * 4,
             0,
             weight,
             1,
@@ -382,8 +390,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
             header_owner,
         )
         store_words(
-            state.workspace_.br_,
-            self.Workspace.TokenMetadataOffset(destination, pool_index),
+            self.Workspace.TokenMetadata(state.workspace_, destination),
+            pool_index * 8,
             0,
             (route, state.workspace_.rank_id_),
             2,
@@ -417,7 +425,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
             valid = expert < self.kNumExperts
             count = lds_load_masked(state.shm_.expert_count + expert, valid)
             store_words(
-                state.workspace_.br_,
+                state.workspace_.local_,
                 self.Workspace.SendCounterOffset(expert),
                 parity * 4,
                 count,
@@ -425,25 +433,32 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 self.kDeviceStore,
                 valid,
             )
-            store_words(
-                state.workspace_.br_,
-                self.Workspace.RecvCounterOffset(
-                    expert // self.kExpertsPerRank,
-                    state.workspace_.rank_id_,
-                    expert % self.kExpertsPerRank,
-                ),
-                parity * 4,
-                count,
-                1,
-                self.kSystemStore,
-                valid,
-            )
+            # Each lane's expert belongs to its own destination rank, but a
+            # buffer resource is wave-uniform: store once for each destination
+            # among this wave's 64 consecutive experts.
+            wave_first = i * self.kThreads + wave_id() * 64
+            wave_last = l.minimum(wave_first + 63, self.kNumExperts - 1)
+            for destination in range(
+                wave_first // self.kExpertsPerRank,
+                wave_last // self.kExpertsPerRank + 1,
+            ):
+                store_words(
+                    self.Workspace.RecvCounters(state.workspace_, destination),
+                    self.Workspace.RecvCounterOffset(
+                        state.workspace_.rank_id_, expert % self.kExpertsPerRank
+                    ),
+                    parity * 4,
+                    count,
+                    1,
+                    self.kSystemStore,
+                    valid & (expert // self.kExpertsPerRank == destination),
+                )
             lds_store_masked(state.shm_.expert_count + expert, 0, valid)
         complete_scoped_vmem()
         l.barrier()
         destination = (state.workspace_.rank_id_ + tid) % self.kNumRanks
         store_words(
-            state.workspace_.br_,
+            state.workspace_.control_,
             self.Workspace.DirectPushCountDoneOffset(
                 destination, parity, state.workspace_.rank_id_
             ),
@@ -460,7 +475,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
         work_head_stride = (
             self.Workspace.DirectPushWorkHeadOffset(1, 0) - work_head_base
         )
-        work_heads = BufferResource.WithOffset(state.workspace_.br_, work_head_base)
+        work_heads = BufferResource.WithOffset(state.workspace_.local_, work_head_base)
         work_heads = BufferResource.WithRange(
             work_heads, 2 * self.kWorkShards * work_head_stride
         )
@@ -472,7 +487,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
             ).to(l.uint32)
             wait_tensor_signal(
-                state.workspace_,
+                state.workspace_.control_,
                 self.Workspace.DirectPushCountDoneOffset(
                     state.workspace_.rank_id_, parity, plan_lane
                 ),
@@ -481,6 +496,9 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 False,
             )
             compiler_memory_barrier()
+            recv_counters = self.Workspace.RecvCounters(
+                state.workspace_, state.workspace_.rank_id_
+            )
             pool_rows = l.full((), 0, l.uint32)
             for i in l.static_range(self.kExpertsPerLane):
                 plan_expert = i * 64 + plan_lane
@@ -488,10 +506,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 total = l.full(plan_lane.shape, 0, l.uint32, plan_lane.type.layout)
                 for source in range(self.kNumRanks):
                     count = load_words(
-                        state.workspace_.br_,
-                        self.Workspace.RecvCounterOffset(
-                            state.workspace_.rank_id_, source, plan_expert
-                        ),
+                        recv_counters,
+                        self.Workspace.RecvCounterOffset(source, plan_expert),
                         parity * 4,
                         1,
                         self.kPeerCoherent,
@@ -509,7 +525,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 inclusive = wave_inclusive_sum(padded)
                 pool_base = pool_rows + inclusive - padded
                 store_words(
-                    state.workspace_.br_,
+                    state.workspace_.local_,
                     self.Workspace.RecvSumCounterOffset(plan_expert),
                     0,
                     (total, self.kNumSMs * self.kNumRanks),
@@ -522,7 +538,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 )
                 for source in range(self.kNumRanks):
                     store_words(
-                        state.workspace_.br_,
+                        state.workspace_.control_,
                         self.Workspace.DirectPushPlanBaseOffset(
                             source, state.workspace_.rank_id_, plan_expert
                         ),
@@ -540,14 +556,15 @@ class DirectPushTokenShuffle(DeviceTemplate):
                     )
                 pool_rows += group_gather(inclusive, 63, 64)
             pool_rows = first(pool_rows)
+            arrival_masks = self.Workspace.L1PayloadArrivalMasks(
+                state.workspace_, state.workspace_.rank_id_
+            )
             for block_base in range(0, pool_rows // self.kSortedTokenBlock, 64):
                 block = block_base + plan_lane
                 plan_valid = block < pool_rows // self.kSortedTokenBlock
                 store_words(
-                    state.workspace_.br_,
-                    self.Workspace.L1PayloadArrivalMaskOffset(
-                        state.workspace_.rank_id_, block
-                    ),
+                    arrival_masks,
+                    block * 4,
                     0,
                     0,
                     1,
@@ -555,7 +572,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
                     plan_valid,
                 )
                 store_words(
-                    state.workspace_.br_,
+                    state.workspace_.local_,
                     self.Workspace.L2ArrivalMaskOffset(block),
                     0,
                     0,
@@ -579,7 +596,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
                     False,
                 )
                 store_words(
-                    state.workspace_.br_,
+                    state.workspace_.local_,
                     self.Workspace.RouteIndexOffset(
                         expert // self.kExpertsPerRank,
                         expert % self.kExpertsPerRank,
@@ -594,7 +611,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
         complete_scoped_vmem()
         l.barrier()
         store_words(
-            state.workspace_.br_,
+            state.workspace_.control_,
             self.Workspace.DirectPushPlanReadyOffset(
                 tid, parity, state.workspace_.rank_id_
             ),
@@ -605,7 +622,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
             tid < self.kNumRanks,
         )
         store_words(
-            state.workspace_.br_,
+            state.workspace_.control_,
             self.Workspace.DirectPushEpochGateOffset(state.workspace_.rank_id_),
             0,
             state.current_epoch_,
@@ -629,7 +646,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
     ):
         destination = producer_slot % self.kNumRanks
         wait_xgpu_signal_relaxed(
-            state.workspace_,
+            state.workspace_.control_,
             self.Workspace.DirectPushPlanReadyOffset(
                 state.workspace_.rank_id_, parity, destination
             ),
@@ -645,7 +662,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
                     valid = local_expert < self.kExpertsPerRank
                     expert = destination * self.kExpertsPerRank + local_expert
                     count = load_words(
-                        state.workspace_.br_,
+                        state.workspace_.local_,
                         self.Workspace.SendCounterOffset(expert),
                         parity * 4,
                         1,
@@ -653,7 +670,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
                         valid,
                     )
                     base = load_words(
-                        state.workspace_.br_,
+                        state.workspace_.control_,
                         self.Workspace.DirectPushPlanBaseOffset(
                             state.workspace_.rank_id_, destination, local_expert
                         ),
@@ -723,10 +740,10 @@ class DirectPushTokenShuffle(DeviceTemplate):
     def LoadPayloadPlan(self, state, destination, local_expert, parity, tid):
         expert = destination * self.kExpertsPerRank + local_expert
         plan0 = self.LoadParityValue(
-            state, self.Workspace.SendCounterOffset(expert), parity
+            state.workspace_.local_, self.Workspace.SendCounterOffset(expert), parity
         )
         plan1 = self.LoadParityValue(
-            state,
+            state.workspace_.control_,
             self.Workspace.DirectPushPlanBaseOffset(
                 state.workspace_.rank_id_, destination, local_expert
             ),
@@ -753,7 +770,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 ordinal_begin + wave_id(), ordinal_end, self.kThreads // 64
             ):
                 route = BufferResource.LoadU32(
-                    state.workspace_.br_,
+                    state.workspace_.local_,
                     self.Workspace.RouteIndexOffset(destination, local_expert, ordinal),
                     0,
                     self.kPeerCoherent,
@@ -764,7 +781,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
         else:
             for ordinal in range(ordinal_begin, ordinal_end):
                 route = BufferResource.LoadU32(
-                    state.workspace_.br_,
+                    state.workspace_.local_,
                     self.Workspace.RouteIndexOffset(destination, local_expert, ordinal),
                     0,
                     self.kPeerCoherent,
@@ -781,6 +798,9 @@ class DirectPushTokenShuffle(DeviceTemplate):
         complete_scoped_vmem()
         l.barrier()
         first, end = pool_base + ordinal_begin, pool_base + ordinal_end
+        arrival_masks = self.Workspace.L1PayloadArrivalMasks(
+            state.workspace_, destination
+        )
         for pool_block in tl.range(
             first // self.kSortedTokenBlock,
             (end + self.kSortedTokenBlock - 1) // self.kSortedTokenBlock,
@@ -794,8 +814,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
             high_mask = l.where(hi == 32, 0xFFFFFFFF, (1 << hi) - 1).to(l.uint32)
             low_mask = l.where(lo == 0, 0, (1 << lo) - 1).to(l.uint32)
             atomic_or(
-                state.workspace_.br_,
-                self.Workspace.L1PayloadArrivalMaskOffset(destination, pool_block),
+                arrival_masks,
+                pool_block * 4,
                 0,
                 high_mask & ~low_mask,
                 BufferResource.kAtomicScopeSystem,
@@ -811,7 +831,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
             )
         else:
             return BufferResource.LoadU32(
-                state.workspace_.br_,
+                state.workspace_.local_,
                 self.Workspace.InputTokenTopKExpertIDOffset() + route * 4,
                 0,
                 BufferResource.kNone,

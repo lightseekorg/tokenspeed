@@ -13,7 +13,8 @@ load failure, or missing `dsv4_persistent_topk` export. Explicitly selecting
 another implementation stays quiet. Selection and override rules are unchanged;
 `TOKENSPEED_KERNEL_VERBOSE=1` with INFO logging shows the actual winner.
 
-For source installs, rebuild in the target CUDA environment from the repo root:
+For source installs, rebuild in the target CUDA environment from the
+repository root:
 
 ```sh
 TOKENSPEED_KERNEL_BACKEND=cuda python -m pip install -e tokenspeed-kernel/python/
@@ -27,6 +28,11 @@ within `tokenspeed_kernel` to inspect it locally. Restart after repair: both
 successful and failed availability checks are cached.
 
 ## Streaming block selection
+
+On gfx950 the Gluon streaming registration scores and selects row chunks that
+fit `max_partial_bytes` with the gfx950 logits kernels, so both paths select
+the same blocks there (see the gfx950 QSA indexer section of
+`tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md`).
 
 The Blackwell CuTe implementation under `thirdparty/cute_dsl/_qsa_stream_topk/`
 computes BF16 dot products with FP32 accumulation, clamps each head at zero,
@@ -62,9 +68,14 @@ logical-ID boundary retain their synchronization contracts.
   the power-of-two logits tile otherwise cannot share K across these queries.
 * Four-query requests prefer streaming from 384 rows at capacity 32768.
 
-Other shapes retain the existing row/logits-budget policy. Smaller grids
-keep logits where producer/selector overhead outweighs reuse. Explicit path
-and backend arguments retain their normal selection semantics.
+Other shapes retain the row/logits-budget policy. Smaller grids
+keep logits where producer/selector overhead outweighs reuse. Complete
+four-query SM107 target verification may also use live host compressed-page
+counts to prefer logits for short or sparsely occupied long tables; padded
+requests never affect this policy. Ordinary auto checks support on the actual
+tensors, so FP16 and other unsupported stream layouts retain logits. Explicit
+paths bypass that budget and host policy without reading page spans. Backend
+arguments retain their normal selection semantics.
 
 Shared storage is allocated once outside request-group branches. Full
 single-owner groups bypass the ownership loop; mixed-owner groups and tails
@@ -80,7 +91,7 @@ Small grids use the same warp-MMA score computation with optional bounded
 proposals. Every omitted score contributes to an exact upper bound. Merge
 accepts proposals only when that bound proves a complete top-k; otherwise it
 reads the original FP32 scores. Large ties and clipped histogram boundaries
-also retain exact refinement. Scratch is bounded by the caller's existing
+also retain exact refinement. Scratch is bounded by the caller's
 budget, with the grouped kernel handling zero-budget calls.
 
 Owners, frontiers, row counts, and tensor strides remain runtime inputs.
@@ -99,7 +110,8 @@ FP8 decode converts E4M3 K/V to BF16 exactly for finite values. QK/PV use
 BF16 operands and FP32 accumulators; online softmax stays FP32 and its P
 operand rounds to BF16. The copy/conversion pipeline does not add query or
 probability quantization. The independent FP8 direct-slot prefill solution
-below has a different, explicitly documented Q/P quantization contract.
+described in the following section has a different, explicitly documented Q/P
+quantization contract.
 
 Tests exhaust all 65536 adjacent FP8 byte pairs, comparing finite conversion
 results as raw BF16 bits, including signed zero and subnormals. Fixed ordered
@@ -135,16 +147,16 @@ and excludes projections, cache writes and other model/serving work.
 256-wide heads, twelve query heads per KV head, one or two KV heads, and
 512 four-token blocks plus three tail columns. Q/K/V must be dense and
 16-byte aligned. Int32 selected-slot rows may have padding; int64 query
-positions may be strided. Other inputs retain the existing registry candidates.
+positions may be strided. Other inputs retain the registry candidates.
 Use the full registered name to force this prefill implementation. A normal
 `solution="cute_dsl"` filter respects prefill/decode traits; a forced
 `override="cute_dsl"` retains the established decode entry.
 
 The independent implementation lives in `ops/attention/qsa/_cute_dsl/`.
-It reuses the existing MIT-licensed TMA, MMA, and descriptor helpers under
+It reuses the MIT-licensed TMA, MMA, and descriptor helpers under
 `thirdparty/cute_dsl/`, whose notices remain with those helpers. One CTA owns
-a query and KV head. TMA gathers existing physical slots into separate K/V
-stages, overlapping copies with native FP8 tensor-core operations. The existing
+a query and KV head. TMA gathers physical slots into separate K/V
+stages, overlapping copies with native FP8 tensor-core operations. The
 `QSASparseMetadata.query_positions` bounds the complete-block prefix and fixed
 tail columns, including cached prefixes and ragged requests. Nonpositive slots
 contribute no probability mass; empty rows produce zero. Q and the cache remain
@@ -166,7 +178,7 @@ rejected when this implementation is forced.
 These Q/P roundings can change attention values and generated tokens relative
 to FA2 or BF16-operand attention. Tests compare the implementation tightly to
 an independent reference with the same quantization, while real-input studies
-report the additional approximation separately. Force the existing FA2 kernel
+report the additional approximation separately. Force the FA2 kernel
 when these extra roundings are undesirable.
 
 Only device, head geometry, and PDL specialize compilation. Query counts, pool
@@ -178,11 +190,48 @@ before producer-owned reads and signals after output stores.
 
 ## PrimTS plan preparation
 
+On SM100 and SM103, PrimTS QSA supports E4M3 FP8 Q and KV with BF16 output.
+The kernel API takes the FP8 query descale as `q_scale`. Set
+`TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY=1` with `--kv-cache-dtype fp8_e4m3`
+to cast the prepared target Q to E4M3 at unit scale before sparse attention.
+
+FlashInfer 0.7.6rc1 PrimTS supports D256 FP4 KV with BF16 Q on SM100/SM103.
+It consumes the logical candidate metadata shared with BF16 QSA and reads the
+packed cache through HND views. For D256 FlatKV, every K and V head holds
+128 E2M1 payload bytes followed by its 16 token-major E4M3 scale bytes. With
+separate scale planes the writer stores K scales in token-major order and
+interleaves V scales over four consecutive tokens per head. The portable
+Triton reader accepts both layouts for physical-slot calls. Slot 0 stays
+zero for reads from the reserved page.
+
+Uniform FP4 decode and verify allow FlashInfer to choose the KV split count.
+The split kernels write partials for a standalone reduction, so ordered plans
+can share one growable workspace. Ragged prefill keeps a single KV partition,
+and the plan cache keys on the split policy.
+
 FlashInfer PrimTS caches cluster occupancy by CUDA device and cluster size.
 New eager layouts retain their own workspace plans and route offsets while
 sharing the hardware capacity query. This keeps CuTe's
 occupancy-query kernel compilation in startup and preserves the serving JIT
 checks when batch geometry changes.
+
+## SM90 FlashInfer default (NVFP4 / FP8 / BF16)
+
+On SM90, `flashinfer_sparse_qsa_sparse_attention` dispatches D256 QSA (up
+to 16 query heads per KV head) to FlashInfer's
+`flashinfer.sparse.qsa_sparse_paged_attention` (`backend="default"`) across
+inline-scale NVFP4 (`k_scale is None and v_scale is None`), scalar-scaled FP8
+(`float8_e4m3fn`), and unscaled BF16 (with default `1 / sqrt(256)` softmax
+scale). Inline FlatKV rows hold 128 E2M1 payload bytes followed by 16
+token-major E4M3 scale bytes for both K and V, matching FlashInfer's token-major
+scale contract; separate NVFP4 scale planes (which four-token-interleave V
+scales) stay on the portable Triton fallback, and non-default BF16 scales or
+tensor-scaled FP8 fall back to FlashInfer FA2 / Triton.
+
+`qwen4_exp_qsa_logical_indices` expands `selected_blocks` and `query_positions`
+into packed logical token positions with the open-group causal tail placed
+immediately after the expanded block tokens and the row's valid token count
+written into the trailing column.
 
 ## TMA gather sparse attention
 
@@ -192,20 +241,20 @@ caller-buffered entry for the SM107 TMA-gather4 sparse attention kernel.
 the default for SM107 BF16 prefill with 256-wide heads, twelve query heads per
 KV head, four-token blocks, and 512 selected blocks. Logical metadata must be
 present, K/V must use contiguous NHD storage, and K/V descales must be absent.
-The existing registry retains other hardware, layouts, dtypes, and decode/MTP.
+The registry retains other hardware, layouts, dtypes, and decode/MTP.
 The registered name can be overridden through the normal kernel selection API;
 no model-specific switch or direct third-party runtime import is needed.
-The solution override `cute_dsl` keeps its existing direct-slot decode kernel;
+The solution override `cute_dsl` keeps its direct-slot decode kernel;
 use the full registered name to force TMA prefill. Normal selection with
 `solution="cute_dsl"` still filters prefill/decode traits.
 
-The ops adapter launches each nonempty request span using the existing CPU
+The ops adapter launches each nonempty request span using the CPU
 `query_start_loc`. Positions are consecutive within a span; the forward layout's
-live `seq_lens` is passed through without per-request tensor arithmetic.
+live `seq_lens` passes through without per-request tensor arithmetic.
 This supports full, chunk, and ragged prefill
 without synchronizing GPU metadata to the CPU. Query counts, lengths, and page
 table strides remain runtime inputs. The prepared plan caches only static code;
-outputs belong to each call (or capture), while lengths are views of the existing
+outputs belong to each call (or capture), while lengths are views of the
 forward metadata, with no extra
 request state or persistent scratch. Warm the static page-size/PDL combination
 before standalone CUDA graph capture.
@@ -216,7 +265,7 @@ cannot silently diverge between selection and execution. The host check does
 not import CuTe or CUDA bindings; compilation and launch load them on demand.
 
 The port owns its computational source under `thirdparty/cute_dsl/_qsa_tma_gather/`.
-It uses the existing CUTLASS DSL 4.8/CUDA dependencies and does not import cuDNN
+It uses the CUTLASS DSL 4.8/CUDA dependencies and doesn't import cuDNN
 frontend. The core derives from NVIDIA's
 [`sparse_d256_f16.py`](https://github.com/NVIDIA/cudnn-frontend/blob/88561bbebb45c7459560490a1546f44ede4f6ea8/python/cudnn/sdpa/fwd/kernels/sm107/sparse_d256_f16.py).
 The local barrier, MMA, and descriptor helpers derive from
@@ -225,7 +274,7 @@ at the same revision, restricted to this kernel's single-CTA, unscaled BF16 path
 The Q loader accepts its tensor map and coordinates directly. PDL uses CuTe's
 standard primitive; TMEM allocation and release are explicit in the MMA role.
 `thirdparty/cute_dsl/conversion.py` and `tma.py` share the packed conversion and
-cached gather4 instruction with MSA, whose existing helper interfaces remain valid.
+cached gather4 instruction with MSA, whose helper interfaces remain valid.
 These files retain the applicable NVIDIA and MiniMax MIT notices.
 
 `common.py` contains the needed helpers from `sdpa/fwd/kernels/_common_blackwell.py`.
@@ -325,11 +374,27 @@ bitwise equivalence with FA2 or a model-level quality acceptance result.
 
 ## Metadata and recent writes
 
+Compressed and recent token write locations are int64, including target verify
+staging and draft writes. Physical page IDs, request IDs and complete-block
+counts remain int32. Write-slot range does not cap cache capacity to int32;
+each cache binding still validates the physical page IDs it produces. QSA
+full-attention selected-slot rows and TMA coordinates remain int32 read
+addresses, so QSA full K/V views retain that reader's token-slot capacity bound.
+Compressed-key Triton readers use int64 offsets; CuTe stream top-k declines
+unsupported cache sizes during selection. Recent-ring readers also use int64
+offsets.
+
 Padded MTP rows with negative logical positions retain them for masking,
 but contribute zero complete blocks to scoring and top-k selection.
 
 Compressed-key RoPE is read only at compression write boundaries. Non-boundary
 draft rows may have valid raw-key tags before their group-start header is staged.
+
+In decode the compression kernel is latency-bound: a chain of dependent loads,
+which overlapped target verify also runs beside the attention projections on the
+other stream. With a fused query, a second program per row normalizes and
+rotates the query, so its loads do not delay the key's dependent loads, and the
+compression-group tags are masked loads that issue together.
 
 Each recent-cache page owns a separate raw-key ring. A later token suppresses
 an earlier writer only when both address the same physical page and ring slot.
@@ -343,6 +408,23 @@ and the exclusive request-id bound. The ordinary unlimited prefill call also
 prepares request-limited variants: pure target verification skips the writer
 when there are no extends. Changed table widths and mixed-prefill request
 counts can then reuse startup binaries.
+
+## Selected-slot expansion
+
+`qwen4_exp_qsa_selected_slots` expands each row's selected blocks, plus the
+in-progress compression group, into full-cache slots. Small row counts use
+256-column programs, which spread each row over several programs. Once that
+grid would take four waves of resident programs on the GPU, one program expands
+a whole row as a block-by-member tile instead: each block id is loaded once and
+a block's slots are stored together, with warps scaled to the tile. Alone on
+the GPU the row programs already win from about two waves, but at decode they
+share the SMs with work on other streams and lose there, so the switch keeps a
+two-fold margin. The switch was measured with 2048-token top-k at ratio 4
+(width 2051), whose threshold sits above the 512 rows of an overlapped verify;
+row tiles wider than that one (2048 block-by-member entries) keep the column
+programs. Each column's arithmetic is the same in both layouts, so the slots
+are identical across the switch. Startup warmup compiles both kernels without
+launching the one it does not use.
 
 ## Materialized Triton scoring
 
@@ -392,7 +474,7 @@ skip TMEM correction when every scaling coefficient is exactly one. All
 softmax warps capture the shared maxima before any warp advances to the next
 tile and updates them.
 
-For FP8, the existing CTA joins publish local partials and retire their readers.
+For FP8, the CTA joins publish local partials and retire their readers.
 Only split-KV calls additionally synchronize the cluster, because their peer
 CTAs read those partials through distributed shared memory. Unsplit calls avoid
 both redundant cluster barriers, including between serial query rows.
@@ -427,7 +509,7 @@ split merge. The bound is runtime data, not a compile-time parameter. Grid
 sizing still assumes full prefixes: rows with fewer selected slots, such as
 short contexts and padded rows, finish sooner.
 
-The tile and grid choice selects static geometry inside the existing decode
+The tile and grid choice selects static geometry inside the decode
 provider. Cache layout, writers, prefix/offload ownership and descales keep
 their contracts.
 Startup warmup enumerates every tile and launch configuration before graph
@@ -444,9 +526,10 @@ without further compilation after warmup.
 caller-owned BF16 scratch and rewrites the call's selected slots to it, so a
 large prefill call over an FP8 cache can run the direct-slot CuTe kernel's
 BF16 path, one query row at a time (`max_seqlen_q=1`), instead of the FP8
-prefill kernel that selection picks: FlashInfer FA2 by default on NVIDIA,
-where the CuTe kernel is registered for decode only, or the CuTe kernel's FP8
-path under a kernel override. The runtime uses it behind
+prefill kernel that selection picks: `cute_dsl_fp8_qsa_sparse_prefill` on SM107
+with twelve query heads per KV head, FlashInfer FA2 otherwise (the direct-slot
+CuTe kernel is registered for decode only), or the CuTe kernel's FP8 path
+under a kernel override. The runtime uses it behind
 `--enable-qsa-prefill-bf16-scratch`.
 
 Request `r` owns scratch pages `[first_r, first_r + n_r)`, with
@@ -470,9 +553,88 @@ the copied pages. Page, slot and row offsets are 64-bit. Request and slot
 counts and the table and slot-row strides opt out of scalar specialization;
 the page size, slot width and PDL are compile-time.
 
+On SM107 with twelve query heads per KV head over two KV heads,
+`qsa_prefill_reads_fp8_cache` holds and the runtime skips the scratch: its
+large target prefills with logical selections use the six-query kernel
+described in the following section. The physical-slot route on the same FP8
+cache uses the unregistered `cute_dsl_blackwell_qsa_sparse_attention_prefill`
+(`prefill=True`). That prefill tactic keeps three FP8 copies in flight and
+computes the 0-3 token private tail on the otherwise idle MMA warp as a
+separate FP32 partial, which the epilogue merges exactly as the BF16 path
+merges its overlapped tail. The prefix runs the same converted operands
+through the same MMA and softmax order, so the output is bitwise equal to the
+BF16 kernel on the dequantized cache. The tactic needs one query row and one
+KV split per CTA, which the launch heuristics pick for every call of at least
+2048 rows; `prefill=True` raises for a launch without it. With real 16K-row
+selections it saves about 0.25-0.34 ms per layer call against copy, remap and
+BF16 attention at 16K-256K contexts. The scratch's capacity and tokens-per-row
+gates exist only for the copy, so calls beyond them, which the scratch leaves
+to `cute_dsl_fp8_qsa_sparse_prefill`, take this route too. On synthetic 2K-
+and 16K-row calls of that kind the tactic is faster (0.33 vs 0.43 ms and 2.52
+vs 3.10 ms per layer call) and closer to an FP64 reference (max abs error
+0.010-0.011 vs 0.24-0.27), since Q and the probabilities stay BF16 instead of
+FP8. Other GPUs keep the scratch.
+
 The direct-slot CuTe kernel's BF16 gathers zero-fill padded entries, a
 `cp.async` with zero source bytes, instead of reading slot 1, a line every CTA
 would otherwise read. The softmax masks padded entries by their ids, so the
 output is unchanged; rows near request starts have many of them.
 `cute_dsl_blackwell_qsa_sparse_attention` also accepts a caller-owned `out`,
 so the runtime's scratch path allocates nothing while serving.
+
+### Six-query FP8 prefill on SM107
+
+The registered SM107 kernel `cute_dsl_qsa_byte_union_prefill` groups six
+consecutive queries per request. One CuTe DSL launch packs their BF16 query
+heads and builds their physical slot union. Each token's membership byte
+identifies the queries that may attend to it, including private causal tails.
+The builder retains a block when its page ID is positive and all four physical
+slots fit in int32.
+
+The target's FP8 prefill plan selects this kernel for pure eager extends within
+its row budget. The builder supports up to 512 four-token blocks per query and
+page sizes divisible by four tokens. The longest visible KV sequence bounds
+the page bitmap. When logical metadata or the page layout cannot support
+the builder, 24 query heads use the physical-slot tactic and 16 use ordinary
+sparse attention.
+
+Each CTA serves up to six query rows and one KV head. It reads the union in
+tiles of 128 tokens and converts the E4M3FN keys and values once per tile.
+The MMA spans 48 columns for 16 query heads and 72 columns for 24 query
+heads. The kernel writes BF16 results to the original rows in the reserved
+output. An empty group executes one zero-masked tile and writes zeros.
+The temporary union and packed queries are released after the call. The
+grouped reduction order can change rounding relative to the physical-slot
+tactic.
+
+Each of the three softmax warpgroups handles two queries in eight-column
+TMEM stripes. Each four-head slice shares one query membership bit. A
+warpgroup uses a zero pivot while its absolute base-2 logits stay within
+64. When a tile crosses the bound, the group switches to online maxima for
+that tile and the rest of the union. Heads with prior mass start this
+transition at zero. Empty heads adopt their first valid maximum.
+
+With a single P buffer and four conversion stages, retiring the last half of
+K makes the scores available, and retiring the last half of V makes P reusable.
+A group that changes its pivot corrects O before publishing P. The final PV
+signals that the numerator is ready to read. Each output warp normalizes one
+head using a shared denominator across its feature dimensions.
+
+### Packed ten-query FP8 prefill on SM107
+
+With 24 BF16 query heads and two E4M3FN KV heads of width 256,
+`TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_BLOCK_PREFILL=cute_dsl_qsa_rowtile_prefill`
+selects a ten-query provider for `--enable-qsa-prefill-bf16-scratch`. The
+six-query provider remains the default.
+
+Each layer packs visible KV into BF16, builds token unions and membership
+masks within each request, and writes the result in the original query
+order. The caller supplies a separate BF16 output. The packed provider
+uses the host KV lengths to bound its per-call temporaries to 1 GiB before
+allocation. If lengths are unavailable or the packing geometry or budget
+does not fit, the grouped entry tries the direct-cache six-query provider.
+
+Preparation and attention run on the caller's current CUDA stream. The
+compiled functions accept the current tensors on every call, so new cache
+and output addresses or a different prefill length reuse the same compiled
+code for a given device, position dtype and head layout.

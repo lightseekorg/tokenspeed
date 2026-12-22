@@ -23,6 +23,7 @@ import importlib
 import pytest
 import torch
 from tokenspeed_kernel._triton import gluon as g
+from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
 from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
 
 petit_kernel = load_petit_kernel()
@@ -34,7 +35,6 @@ from lib.gemm.rocm.intrinsics import (
     lds_load_masked,
     lds_store_masked,
 )
-from lib.moe.rocm.mem.input_mxfp4_packed import PackedInputState
 from lib.moe.rocm.memory_ops import MakeBufferResource
 from lib.tal.tensor_ops import (
     atomic_add,
@@ -226,7 +226,7 @@ def _scale_load(source, out, Input: l.constexpr):
         lds_store_masked(shm + index, 0xDEADBEEF, index < Input.kShmStageWords * 2)
     l.barrier()
     resource = MakeBufferResource(source, Input.kGroupM * Input.kRowStride)
-    state = PackedInputState(resource, 0, Input.kGroupM, 0, 0)
+    state = Input.Initialize(resource, Input.kGroupM)
     Input.LoadScalesAsync(state, shm, tid // 64, tid % 64)
     amdgcn_s_waitcnt_barrier(0)
     for start in l.static_range(0, WORDS, THREADS):
@@ -234,6 +234,11 @@ def _scale_load(source, out, Input: l.constexpr):
         value = lds_load_masked(shm + index, index < Input.kShmStageWords * 2)
         l.store(out + index, value, index < Input.kShmStageWords * 2)
     storage._keep_alive()
+
+
+def _gpt_oss_capacity() -> int:
+    """GPT-OSS-120B's per-rank capacity at EP8, as a server sizes its workspace."""
+    return gluon_petit_capacity(128, 4, 2880, 2880, 8).max_tokens_per_rank
 
 
 @pytest.mark.parametrize("num_tokens", (1, 256, 1024))
@@ -248,17 +253,26 @@ def test_partial_scale_load_preserves_lds(num_tokens):
         stages=petit_kernel.MegaMoeStages.two_stage,
         inter_dim=3072,
         has_bias=True,
+        max_tokens_per_rank=_gpt_oss_capacity(),
     )
     mega = importlib.import_module("lib.moe.rocm.mega_moe")
-    stage1, _, _ = mega._MegaMoESolutions()[
+    stage1, _, _ = mega._MegaMoESolution(
         config._solution_id_for_tokens(num_tokens)
-    ].Kernels(True, num_tokens >= 256, num_tokens >= 1024, True)
+    ).Kernels(True, num_tokens >= 256, num_tokens >= 1024, True)
     policy = stage1.Input
     source = torch.arange(
         policy.kGroupM * policy.kRowStride // 4, dtype=torch.int32, device="cuda"
     )
     out = torch.empty(policy.kShmStageWords * 2, dtype=torch.int32, device="cuda")
-    _scale_load[(1,)](source, out, policy, num_warps=policy.kNumWarps)
+    # The kernel addresses its LDS through raw addresses; reserve the storage.
+    words = policy.kShmStageWords * 2
+    _scale_load[(1,)](
+        source,
+        out,
+        policy,
+        num_warps=policy.kNumWarps,
+        llvm_fn_attrs=(("amdgpu-lds-size", str((words + 3) // 4 * 16)),),
+    )
     expected = torch.full_like(out, -559038737)
     scales = source.reshape(policy.kGroupM, policy.kRowStride // 4)[
         :, policy.kValueBytes // 4 :
@@ -341,8 +355,9 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
         stages=petit_kernel.MegaMoeStages.two_stage,
         inter_dim=3072,
         has_bias=True,
+        max_tokens_per_rank=_gpt_oss_capacity(),
     )
-    adapter = mega_moe._MegaMoESolutions()[config._solution_id_for_tokens(1)]
+    adapter = mega_moe._MegaMoESolution(config._solution_id_for_tokens(1))
     stage1, _, combine = adapter.Kernels(True, False, False, reduce_routes)
     device = torch.device("cuda", 0)
     uint8 = torch.empty(1, dtype=torch.uint8, device=device)
@@ -366,6 +381,7 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             grid=(stage1.kNumSMs,),
             num_warps=stage1.kNumWarps,
             enable_fp_fusion=False,
+            llvm_fn_attrs=mega_moe.raw_lds_attrs(stage1),
         )
         mega_moe.MegaMoECombine.warmup(
             bfloat16,

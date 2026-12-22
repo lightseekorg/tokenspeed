@@ -65,12 +65,15 @@ from tokenspeed.runtime.pd.cache_protocol import (  # noqa: E402
 from tokenspeed.runtime.pd.cache_protocol import (  # noqa: E402
     build_cache_transfer_schema as compatibility_build_cache_transfer_schema,
 )
+from tokenspeed.runtime.pd.cache_protocol import (  # noqa: E402
+    build_peer_cache_transfer_contract,
+)
 
 
 def _group_spec(
     group_id: str,
     attn_kind: str,
-    policy: str,
+    policy: str | None,
     *,
     prefix_granularity: int = 4,
     sliding_window_tokens: int | None = None,
@@ -218,6 +221,53 @@ def test_contract_serializes_recipe_specs_without_a_pd_group_projection() -> Non
     assert [spec["group_id"] for spec in payload["group_specs"]] == [
         spec.group_id for spec in contract.group_specs
     ]
+
+
+def test_aggregated_peer_contract_publishes_kv_and_state_policies():
+    specs = (
+        _group_spec("kv", "full_history", None),
+        _group_spec("draft", "sliding_window", None, sliding_window_tokens=16),
+        _group_spec("state", "state", None),
+        _group_spec("explicit", "full_history", "latest_snapshot"),
+    )
+    local = _contract(
+        specs,
+        tuple(_field(s.group_id, s.group_id, offset=i) for i, s in enumerate(specs)),
+    )
+    local_bytes = local.to_wire_bytes()
+    peer = build_peer_cache_transfer_contract(
+        local.plan, local.group_specs, local.transfer_schema, disaggregation_mode="null"
+    )
+    groups = json.loads(peer.to_wire_bytes())["group_specs"]
+    assert [(g["group_id"], g["transfer_policy"]) for g in groups] == [
+        ("kv", "full_suffix"),
+        ("draft", "full_suffix"),
+        ("state", "latest_snapshot"),
+        ("explicit", "latest_snapshot"),
+    ]
+    assert groups[1]["sliding_window_tokens"] == 16
+    assert local.to_wire_bytes() == local_bytes
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_disaggregated_peer_contract_preserves_recipe_policies(role):
+    local = _layout()
+    peer = build_peer_cache_transfer_contract(
+        local.plan, local.group_specs, local.transfer_schema, disaggregation_mode=role
+    )
+    assert peer.to_wire_bytes() == local.to_wire_bytes()
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_disaggregated_peer_contract_leaves_missing_policy_unset(role):
+    local = _contract(
+        (_group_spec("kv", "full_history", None),),
+        (_field("kv", "kv.k"),),
+    )
+    peer = build_peer_cache_transfer_contract(
+        local.plan, local.group_specs, local.transfer_schema, disaggregation_mode=role
+    )
+    assert json.loads(peer.to_wire_bytes())["group_specs"][0]["transfer_policy"] is None
 
 
 def test_contract_wire_form_has_no_version_field() -> None:
@@ -381,6 +431,7 @@ def test_pd_derives_ordinary_transfer_metadata_from_physical_plan(
             index_head_dim=128,
             index_n_heads=1,
             index_k_format="fp8_scaled",
+            indexer_logits_dtype=torch.float32,
         )
     spec = classes[family](
         **common,

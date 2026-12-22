@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #pragma once
+#include "cache/coordinator/eviction_policy.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -27,15 +28,40 @@
 
 #include "cache/tier/disk.h"
 #include "cache/tier/peer.h"
+#include "cache/tier/shared_l2.h"
 #include "cache/tier/storage.h"
 #include <vector>
 
+#include "cache/core/host_tail_pool.h"
 #include "cache/core/cache_config.h"
 #include "utils.h"
 
 namespace tokenspeed {
 
+enum class ShortPrefillAging : std::uint8_t { kBypass, kWaitRounds, kDisabled, kWaitTime };
+
+// Resolved once after startup validation. Legacy binding fields below remain
+// input adapters; production, publication and retention consume these contracts.
+struct CheckpointProductionConfig {
+    bool in_forward;
+};
+struct CheckpointPublicationRules {
+    bool filter_covered_endpoints;
+    bool drop_short_prompt_end;
+};
+struct CheckpointRetentionHints {
+    bool demote_superseded;
+};
+struct CheckpointConfig {
+    CheckpointProductionConfig production;
+    CheckpointPublicationRules publication;
+    CheckpointRetentionHints retention;
+};
+
+enum class PrefillSchedulingPolicyKind : std::uint8_t { kFifo, kShortPrefillFirst };
+
 struct SchedulerConfig {
+    CheckpointConfig ResolveCheckpoints() const;
     std::int32_t prefix_granularity{};
     struct AllocatorConfig {
         // Page 0 is the null placeholder, so usable = total - 1. Validate
@@ -74,16 +100,24 @@ struct SchedulerConfig {
     std::optional<std::int32_t> debug_force_retraction_max_per_request;
 
     std::vector<CacheGroupConfig> cache_groups{};
-    // Virtual children per compact Host parent, shared by L2 and snapshots.
+    std::optional<HostTailConfig> host_tails;
+    // Virtual children per compact Host parent for L2 and Disk.
     // Required when either Host pool exists; no capacity is reserved by group.
     std::vector<std::int32_t> host_group_packing{};
+    // An empty override means the snapshot pool shares the compact layout.
+    // Encoded prefix blocks and raw snapshot blocks can have different sizes.
+    std::vector<std::int32_t> snapshot_group_packing{};
+
+    const std::vector<std::int32_t>& SnapshotGroupPacking() const {
+        return snapshot_group_packing.empty() ? host_group_packing : snapshot_group_packing;
+    }
 
     bool HasHostCache() const { return !disable_l2_cache && host_allocator.total_pages > 1; }
     bool HasDiskCache() const { return disk_allocator.total_pages > 1; }
     bool HasSnapshotPool() const { return snapshot_allocator.total_pages > 1; }
     // The Host pool's blocks in its densest group: its usable parents times
-    // the largest host_group_packing. The bound on the Host credits of L3,
-    // the Disk tier and peer Host landings, which count blocks in any group:
+    // the largest host_group_packing. The bound on the Host credits of L3
+    // and the Disk tier, which count blocks in any group:
     // a hybrid model's read holds every KV page under the State checkpoint it
     // reaches.
     std::int64_t HostBlockCapacity() const {
@@ -110,6 +144,32 @@ struct SchedulerConfig {
         return HasHostCache() && role != Role::kD && host_write_policy == HostWritePolicy::kWriteThrough;
     }
 
+    // Whether the pinned Host stores of a local Host L2 exist, and with them
+    // the hold below: write-through streaming without a shared L2 pool (whose
+    // writes keep their own bound).
+    bool HoldsPinnedHostStores() const { return StreamsDeviceCacheToHost() && !shared_l2_config; }
+
+    // How long a pinned Host store (a write-through publication or finish,
+    // StoreSourceGuard::kPinnedUntilAck) may wait in the scheduler before a
+    // plan carries it (docs/design/scheduler.md §2). A decode-only plan
+    // holds it back, since a launched copy costs the decode step a fixed
+    // amount whatever its size; the next plan that already carries cache work
+    // or an extend, or has no forward, emits every held store in one batch.
+    // Both 0 emits every store in the plan that started it; otherwise both
+    // positive, on the fused role only (every prefill-role plan extends or
+    // has no forward, so it holds nothing). Required when
+    // HoldsPinnedHostStores; elsewhere unset or both 0 (the server passes 0
+    // and 0 whenever it streams write-through, even to an engine without
+    // Host pages). Negative caps are refused everywhere:
+    //   host_store_hold_max_plans   a held store goes out at the latest this
+    //                               many plans after the plan that started it
+    //                               (a finish's store counts from the plan
+    //                               before the finish settles).
+    //   host_store_hold_max_blocks  the plan whose held stores reach this many
+    //                               transfers (Device pages pinned) emits them.
+    std::optional<std::int32_t> host_store_hold_max_plans;
+    std::optional<std::int32_t> host_store_hold_max_blocks;
+
     // Whether a request's completed pages are published into the Device index
     // as it computes and when it finishes, for later admissions to match.
     // Without prefix caching no admission matches either tier or prefetches
@@ -134,6 +194,11 @@ struct SchedulerConfig {
     bool disable_l2_cache{false};
     bool enable_l3_storage{false};
     std::optional<StorageConfig> storage_config;
+    // A shared L2 pool as the rank's Host L2: the Host allocator then sizes
+    // the proxy tier (no bytes; at least the pool's blocks), and published
+    // entries are written to the pool as a write-through Host store would be.
+    // P and fused roles, replicated groups, never with L3 or a snapshot pool.
+    std::optional<SharedL2Config> shared_l2_config;
     // Sharing cached prefixes with other replicas
     // (docs/rfcs/0004-peer-prefix-sharing.md); absent turns it off.
     std::optional<PeerConfig> peer_config;
@@ -161,12 +226,15 @@ struct SchedulerConfig {
     // cap and the next round decodes (docs/design/scheduler.md §3.3). 0
     // always owes them.
     std::int32_t prefill_interval_min_decoding{0};
+    // Explicit selector. Omission preserves the legacy boolean below.
+    std::optional<PrefillSchedulingPolicyKind> prefill_scheduling_policy;
+    // Legacy selector, used only when prefill_scheduling_policy is absent.
     // P and fused roles: rank new local prefills by work after Device/Host
-    // prefix reuse, keeping stable ties and resident chunks first. Only the
-    // oldest waiting prompt counts successful later first admissions; after
-    // eight, it gains selection priority. Off preserves submission order.
+    // prefix reuse, keeping resident chunks first. Off preserves submission order.
     // See docs/design/scheduler.md section 1.1.
     bool enable_short_prefill_first{false};
+    ShortPrefillAging short_prefill_aging{ShortPrefillAging::kBypass};
+    std::int32_t short_prefill_wait_seconds{0};
 
     // The P and D roles ARE the cache-transfer PD protocol: there is no
     // disaggregated deployment without it, so everything PD-specific
@@ -237,6 +305,15 @@ struct SchedulerConfig {
     // unused for longer leave first. 0 ranks every entry by its own use. Unset
     // means 16 * max_batch_size; at most kMaxCheckpointRetentionRequests.
     std::optional<std::int64_t> checkpoint_retention_requests;
+    std::string prefix_cache_evict_policy{"lru"};
+    // Set both the target occupancy and the fraction of the free capacity
+    // deficit to recover per round. Omit both for demand-driven eviction only.
+    std::optional<double> kv_cache_proactive_eviction_watermark;
+    std::optional<double> kv_cache_proactive_eviction_fraction;
+    bool evict_host_tail_checkpoints_first{false};
+    std::optional<std::array<double, 2>> prefix_cache_gds_prefill_cost;
+    std::vector<double> prefix_cache_gds_disk_block_costs;
+    PrefixCacheEvictionConfig ResolveEvictionConfig() const;
     // Checkpoints within this many later requests of the newest on their
     // branch rank as it does: 0 only the newest request's, 1 the previous
     // turn's too. Below CheckpointTree::kMaxDistance.
@@ -262,6 +339,9 @@ struct SchedulerConfig {
     // Positive when prefill_chunk_yield_tokens is; the default leaves it
     // unbounded.
     std::int32_t prefill_chunk_yield_max_rounds{std::numeric_limits<std::int32_t>::max()};
+    // D role: maximum Submitted prompts admitted remotely into plan.remote_prefill
+    // in one scheduling round (default 1; positive, > 1 for D role only).
+    std::int32_t max_remote_admissions_per_round{1};
 
     // The single validation entry point for a scheduler configuration: every
     // scheduler scalar, every group's own invariants, and the cross-checks

@@ -28,13 +28,17 @@ barrier. The weight block is a view, so nothing is duplicated.
 
 Two producers write that block, split at the width the fused kernel supports.
 Up to eight rows a fused SIMT GEMM computes and publishes in one launch. Wider
-batches hand the multicast address to cuBLAS as its output tensor, which
-broadcasts the same way for the price of the store -- but skips the epilogue
+batches hand the multicast address to a library GEMM as its output tensor (the
+cluster split-K at its SM107 decode widths, else cuBLAS), which broadcasts the
+same way for the price of the store -- but skips the epilogue
 that keeps the fused path's output off the Lamport sentinel. Those widths stay
 off it for two other reasons: the mailbox is armed with a word both BF16 lanes
 spell -0, which a product would have to reach twice over rather than once, and
 the publish overwrites rather than accumulates onto rows still holding
-sentinels. Which producer serves them is chosen in one place, ``_wide_producer``.
+sentinels. The gather polls this mailbox in 32-bit words, so a producer must
+store each word whole: the cluster split-K stores every BF16 pair as one 32-bit
+word. ``_wide_producer`` chooses the producer for those widths, and
+``_MulticastVaGemm`` its GEMM per width.
 
 A caller may instead arm its slot with ``HALF_POLLED_SENTINEL``, a NaN payload
 no GEMM emits: the gather then polls 16-bit halves, so a library GEMM may write
@@ -55,6 +59,11 @@ from typing import Callable, Protocol
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.communication.triton import gather_mailbox_blocks
+from tokenspeed_kernel.ops.gemm.cute_dsl import (
+    SPLITK_PROJECTION_CTAS,
+    cute_dsl_splitk_projection,
+    splitk_projection_tactic,
+)
 from tokenspeed_kernel.ops.moe._cute_dsl.latent_tail import (
     multicast_backend_unavailable_reason,
 )
@@ -63,6 +72,8 @@ from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enable
 
 # Same rotation depth as the up-projection tail, for the same reason.
 _DOWN_POOL_DEPTH = 2
+# Above the K3 decode chain; at 256 rows the split-K delayed the experts in situ.
+_SPLITK_ROWS = range(65, 193)
 # Widest batch the fused kernel compiles a static-M instance for.
 _FUSED_MAX_M = 8
 # Widest k-tile the fused kernel's configs use; a hidden width off it cannot compile.
@@ -227,8 +238,10 @@ class _MulticastVaGemm:
     One instance covers every width past the fused kernel's ceiling: the view
     is built once at full capacity and a batch takes its first rows.
 
-    A library GEMM exposes no way to release its dependents, so unlike the
-    fused producer it does not let the gather become resident early.
+    cuBLAS exposes no way to release its dependents, so unlike the fused
+    producer it does not let the gather become resident early. The cluster
+    split-K releases them once its weight loads are issued, which is safe
+    because the gather's first act is ``griddepcontrol.wait``.
     """
 
     def __init__(
@@ -292,7 +305,19 @@ class _MulticastVaGemm:
             )
         published = self._block[:tokens]
         if self._publish_gemm is None:
-            torch.mm(hidden_states, weight_block.t(), out=published)
+            tactic = splitk_projection_tactic(
+                hidden_states,
+                weight_block,
+                published,
+                rows=_SPLITK_ROWS,
+                max_ctas=SPLITK_PROJECTION_CTAS,
+            )
+            if tactic is None:
+                torch.mm(hidden_states, weight_block.t(), out=published)
+            else:
+                cute_dsl_splitk_projection(
+                    hidden_states, weight_block, published, tactic
+                )
             return mailbox
         block = self._publish_gemm(hidden_states, weight_block, published)
         if block.data_ptr() != published.data_ptr():

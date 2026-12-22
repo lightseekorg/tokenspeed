@@ -160,6 +160,7 @@ fn generate_text() {
     check_add(
         "generate_text",
         TokenizedGenerateReqInput {
+            return_full_vocab_topk: false,
             rid: Some(StrOrList::One(s("r-text"))),
             http_worker_ipc: Some(s("ipc:///tmp/worker")),
             input_text: Some(s("héllo wörld")),
@@ -465,6 +466,8 @@ fn output_slim() {
         kv_used_pages: 1500,
         num_resident_tokens: Some(5_000_000_000),
         num_waiting_uncached_tokens: Some(3_000_000_000),
+        estimated_running_prefill_tokens: Some(32_768.5),
+        estimated_prefill_token_rate: Some(8_192.25),
         ..no_tail()
     };
     let frames = fixture("output_slim");
@@ -523,6 +526,7 @@ fn output_from_an_older_producer_defaults_the_load_tail() {
 /// A batch whose required columns are empty and whose tail is the default.
 fn no_tail() -> BatchTokenIDOutSlim {
     BatchTokenIDOutSlim {
+        output_full_vocab_topk: Vec::new(),
         rids: None,
         output_ids: vec![],
         finished_reasons: vec![],
@@ -535,6 +539,8 @@ fn no_tail() -> BatchTokenIDOutSlim {
         reasoning_tokens: vec![],
         num_resident_tokens: None,
         num_waiting_uncached_tokens: None,
+        estimated_running_prefill_tokens: None,
+        estimated_prefill_token_rate: None,
         request_timing: vec![],
         engine_index: 0,
         num_running: 0,
@@ -737,8 +743,19 @@ fn handshake_ready_response() {
             spatial_merge_size: Some(2),
             image_token_id: Some(248056),
             video_token_id: Some(248057),
+            output_vocab_size: Some(248000),
+            image_shm_claim: false,
         },
     );
+}
+
+#[test]
+fn older_registrations_do_not_enable_image_shm_handoff() {
+    // Old ready maps have no image_shm_claim field.
+    let frames = encode_frames(&Dict(vec![("max_model_len".to_owned(), 4096i64)]));
+    let ready: EngineCoreReadyResponse = decode_frames(&frames).unwrap();
+    assert_eq!(ready.max_model_len, 4096);
+    assert!(!ready.image_shm_claim);
 }
 
 #[test]
@@ -795,6 +812,7 @@ fn generate_from_an_older_client_preserves_session_and_tokens() {
     let Value::Array(mut fields) = decode_frames::<Value>(&frames[1..]).unwrap() else {
         panic!("generate messages must be arrays");
     };
+    assert_eq!(fields.pop(), Some(Value::from(false)));
     assert_eq!(fields.pop(), Some(Value::from(128)));
     expected.peer_expected_tokens = None;
     assert_eq!(fields.pop(), Some(Value::from("10.0.0.2:7100")));
@@ -846,10 +864,15 @@ fn shared_prefix_publication_nonce_rank_and_namespace_cross_python_wire() {
 #[test]
 fn output_without_request_timing_preserves_the_existing_load_tail() {
     let frames = fixture("output_slim");
-    let expected: BatchTokenIDOutSlim = decode_frames(&frames).unwrap();
+    let mut expected: BatchTokenIDOutSlim = decode_frames(&frames).unwrap();
     let Value::Array(mut fields) = decode_frames::<Value>(&frames).unwrap() else {
         panic!("output messages must be arrays");
     };
+    assert_eq!(fields.pop(), Some(Value::Float(8_192.25)));
+    assert_eq!(fields.pop(), Some(Value::Float(32_768.5)));
+    expected.estimated_running_prefill_tokens = None;
+    expected.estimated_prefill_token_rate = None;
+    assert_eq!(fields.pop(), Some(Value::Array(vec![])));
     assert_eq!(fields.pop(), Some(Value::Array(vec![])));
     assert_eq!(fields.last(), Some(&Value::from(3_000_000_000_i64)));
     let legacy_frames = encode_frames(&Value::Array(fields));
@@ -858,6 +881,7 @@ fn output_without_request_timing_preserves_the_existing_load_tail() {
     assert_eq!(decoded.num_resident_tokens, Some(5_000_000_000));
     assert_eq!(decoded.num_waiting_uncached_tokens, Some(3_000_000_000));
     assert!(decoded.request_timing.is_empty());
+    assert!(decoded.output_full_vocab_topk.is_empty());
 }
 
 #[test]

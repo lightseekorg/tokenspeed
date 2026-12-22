@@ -210,6 +210,11 @@ def test_sharded_sampling_draws_what_whole_rows_draw(dtype):
             False,
         )
         ranks = _Ranks(logits, sharded, slots, offsets, None)
+        # Alternate which rows finish prefill, keeping the unmasked draw as
+        # the reference for greedy, filtered and whole-vocabulary selection.
+        weights = ((slots + step) % 2).int()
+        counts = sharded.decode_counts.clone()
+        counts[slots, expected.flatten().long()] += weights
         tokens = torch.empty_like(expected)
         sonic.sample(
             ranks.shards[0],
@@ -221,9 +226,10 @@ def test_sharded_sampling_draws_what_whole_rows_draw(dtype):
             ranks.config,
             False,
             shard=ranks.shard(0),
+            count_weights=weights,
         )
         assert torch.equal(tokens, expected), (step, tokens.view(-1), expected.view(-1))
-        assert torch.equal(sharded.decode_counts, whole.decode_counts)
+        assert torch.equal(sharded.decode_counts, counts)
         # The grammar row draws an allowed token (every third).
         assert int(expected[7, 0]) % 3 == 0
 

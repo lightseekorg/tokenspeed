@@ -28,7 +28,10 @@ from tokenspeed_kernel.numerics.torch.sampling import (
     torch_vocab_shard_topk,
     torch_vocab_topk_merge,
 )
-from tokenspeed_kernel.ops.sampling import vocab_shard_topk, vocab_topk_merge
+from tokenspeed_kernel.ops.sampling import (
+    vocab_shard_topk,
+    vocab_topk_merge,
+)
 from tokenspeed_kernel.ops.sampling.triton.vocab_topk import (
     _vocab_shard_topk_kernel,
     _vocab_topk_merge_kernel,
@@ -56,10 +59,51 @@ def _logits(
     return logits.to(device, dtype)
 
 
-@pytest.mark.parametrize("k", [16, 10])
-@pytest.mark.parametrize("levels", [None, 2])
-@pytest.mark.parametrize("scale", [None, 0.1767766952966369])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("rows", [7, 112])
+def test_pairs_preserve_scores_and_global_ids(dtype, rows, device: str):
+    logits = _logits(rows, 11, device, 2, _SHARD, dtype)
+    out = torch.empty((rows, 32), device=device)
+    expected = torch.empty_like(out)
+    vocab_shard_topk(
+        logits,
+        16,
+        0.125,
+        _VOCAB_START,
+        out,
+        softcap=None,
+        softcap_form=None,
+        vocab_mask=None,
+        values_out=None,
+        halo_out=None,
+    )
+    torch_vocab_shard_topk(
+        logits,
+        16,
+        0.125,
+        _VOCAB_START,
+        expected,
+        softcap=None,
+        softcap_form=None,
+        vocab_mask=None,
+        values_out=None,
+        halo_out=None,
+    )
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("levels", [None, 2])
+# k, the logit scale and the dtype each select a compiled variant; every pair
+# of their values is covered, and each variant runs with and without ties.
+@pytest.mark.parametrize(
+    "k,scale,dtype",
+    [
+        pytest.param(16, None, torch.bfloat16, id="16-None-bf16"),
+        pytest.param(16, 0.1767766952966369, torch.float32, id="16-scaled-fp32"),
+        pytest.param(10, None, torch.float32, id="10-None-fp32"),
+        pytest.param(10, 0.1767766952966369, torch.bfloat16, id="10-scaled-bf16"),
+    ],
+)
 def test_shard_topk_keeps_the_best_values_lowest_column_first(
     levels, scale, k, dtype, device: str
 ) -> None:

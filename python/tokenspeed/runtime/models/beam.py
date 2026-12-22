@@ -894,6 +894,8 @@ class BeamMoE(DeepseekV3MoE):
         # select the CUDA routing shortcut before the custom callback.
         self.topk.topk_config.correction_bias = None
         self.topk.topk_config.routed_scaling_factor = None
+        # The fused router would skip the callback installed above.
+        self.router_topk_fused = False
 
     def _init_moe(
         self, config: Any, mapping: Any, layer_id: int, prefix: str, quant_config: Any
@@ -1084,6 +1086,7 @@ class BeamVendorMoE(BeamMoE):
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            routing_staged=False,
         )
 
 
@@ -1248,7 +1251,7 @@ class BeamCommManager(CommManager):
         # the generic helper would add it before those coefficients apply.
         return norm.forward_unfused(hidden_states, residual)
 
-    def use_all_reduce_norm_fusion(self) -> bool:
+    def use_all_reduce_norm_fusion(self, is_moe: bool) -> bool:
         # The output norm must run after the TP reduction and before the scaled
         # add; the standard fused reduce/add/norm changes that order.
         return False
@@ -1440,8 +1443,6 @@ class BeamModel(BaseTransformerModel):
         super().__init__(
             config=config, mapping=mapping, quant_config=quant_config, prefix=prefix
         )
-        # The final norm consumes the last layer's raw MLP pair.
-        self.norm = self.resolve_final_norm(config)
         # Under --enable-allreduce-fusion every boundary runs through the
         # sandwich norm helper (fused where the MNNVL workspace serves it).
         from tokenspeed.runtime.models.beam_sandwich_fusion import (
@@ -1466,7 +1467,8 @@ class BeamModel(BaseTransformerModel):
             use_presharded_weights=False,
         )
 
-    def resolve_final_norm(self, config: Any):
+    def resolve_norm(self, config: Any):
+        # The final norm consumes the last layer's raw MLP pair.
         return BeamResidualFoldRMSNorm(
             config.hidden_size,
             config.rms_norm_eps,
@@ -1519,7 +1521,9 @@ class BeamLogitsProcessor(LogitsProcessor):
             tp_size=tp.tp_size,
             tp_group=tp.tp_group,
             attn_tp_size=tp.tp_size,
-            dp_lm_head_tp=False,
+            # The head stays sharded over the attention TP group under
+            # attention DP, so that group gathers the vocabulary.
+            dp_lm_head_tp=tp.has_dp and tp.has_tp,
         )
         self.beam_softcap = config.final_logit_softcapping
 

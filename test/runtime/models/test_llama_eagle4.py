@@ -25,6 +25,8 @@ latent squared-ReLU MoE)."""
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import os
 import sys
 from dataclasses import dataclass
@@ -398,6 +400,53 @@ def test_eagle4_draft_attends_without_rope_only_when_the_config_says_so(
         model = _build_model(monkeypatch, config, "meta")
         (attention,) = (m for m in model.modules() if isinstance(m, PagedAttention))
         assert (attention.rotary_emb is not None) == rotary
+
+
+_NEMOTRON_H = "tokenspeed.runtime.models.nemotron_h"
+_LATENT_MOE = "tokenspeed.runtime.models.eagle4_latent_moe"
+
+
+def test_eagle4_dense_draft_does_not_import_nemotron_h(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a latent-MoE draft imports the Nemotron-H model, so changes to that
+    model need not run the dense (Qwen3.8) draft's tasks. A None entry in
+    sys.modules makes importing the module raise."""
+    monkeypatch.setitem(sys.modules, _NEMOTRON_H, None)
+    monkeypatch.setitem(sys.modules, _LATENT_MOE, None)
+    path = importlib.util.find_spec("tokenspeed.runtime.models.llama_eagle4").origin
+    spec = importlib.util.spec_from_file_location("_llama_eagle4_copy", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+
+    model = _build_model(monkeypatch, _qwen38_draft_config(), "meta")
+    # The loader decides on the latent MoE before it reads a tensor.
+    with pytest.raises(ValueError, match="lacks"):
+        model.load_weights([])
+
+
+def test_eagle4_latent_moe_draft_builds_its_mlp_from_eagle4_latent_moe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A latent-MoE draft imports its MLP when it builds the layer. The MLP is
+    stubbed so the test needs no MoE kernel."""
+    latent_moe = importlib.import_module(_LATENT_MOE)
+    assert issubclass(
+        latent_moe.LatentMoEMLP, importlib.import_module(_NEMOTRON_H).NemotronHMoE
+    )
+    built = []
+
+    class _LatentMoEMLP(torch.nn.Module):
+        def __init__(self, config, mapping, layer_index, prefix) -> None:
+            super().__init__()
+            built.append(config.moe_architecture)
+
+    monkeypatch.setattr(latent_moe, "LatentMoEMLP", _LatentMoEMLP)
+    model = _build_model(monkeypatch, _nemotron_draft_config(), "meta")
+
+    assert isinstance(model.model.midlayer.mlp, _LatentMoEMLP)
+    assert built == ["nemotron_latent_relu2"]
 
 
 def _nemotron_draft_checkpoint(

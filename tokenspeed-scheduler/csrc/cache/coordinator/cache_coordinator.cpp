@@ -34,7 +34,7 @@
 #include <iterator>
 #include <utility>
 
-#include "cache/tier/peer.h"
+#include "cache/coordinator/recovery_route.h"
 #include "cache/prefix/prefix_matcher.h"
 #include "utils.h"
 
@@ -66,7 +66,7 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
                                    bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                    BlockPool* snapshot_pool, bool stream_device_cache_to_host,
                                    bool write_back_evictions, std::int64_t checkpoint_retention_requests,
-                                   std::int32_t checkpoint_retention_leaf_distance)
+                                   std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins)
     : store_{std::move(groups),
              prefix_granularity,
              pool,
@@ -74,7 +74,8 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
              disk_pool,
              snapshot_pool,
              write_back_evictions,
-             checkpoint_retention_leaf_distance},
+             checkpoint_retention_leaf_distance,
+             reuse_device_pins},
       stream_device_cache_to_host_{stream_device_cache_to_host && host_pool != nullptr},
       write_back_evictions_{write_back_evictions},
       history_{store_.Checkpoints(), checkpoint_retention_requests},
@@ -82,6 +83,30 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
     _assert(!write_back_evictions_ || host_pool != nullptr, "writing evictions back needs a Host pool");
     _assert(!(stream_device_cache_to_host_ && write_back_evictions_),
             "the Host tier is fed by publication or by eviction, not both");
+}
+
+CacheCoordinator::RecoveryMetadata CacheCoordinator::TrackRecoveryMetadata(const PromptPrefix& prompt,
+                                                                           std::int32_t boundary_tokens) {
+    if (!store_.UsesGds() || store_.NumStateGroups() == 0 || boundary_tokens == 0 ||
+        prompt.tokens.size() < static_cast<std::size_t>(boundary_tokens))
+        return {};
+    const auto pages = static_cast<std::size_t>(boundary_tokens / store_.PrefixGranularity());
+    const auto hashes = prompt.prefix_hashes.first(pages);
+    const auto tokens = prompt.tokens.first(static_cast<std::size_t>(boundary_tokens));
+    std::optional<TailPublication> tail;
+    const auto tail_tokens = boundary_tokens % store_.PrefixGranularity();
+    if (tail_tokens > 0) {
+        tail = TailPublication{.tail_tokens = tail_tokens,
+                               .hash = HashPrefixPage(tokens.last(static_cast<std::size_t>(tail_tokens)),
+                                                      hashes.empty() ? ContentHash{} : ContentHash{hashes.back()})};
+    }
+    const ContentHash hash = tail ? tail->hash : ContentHash{hashes.back()};
+    store_.Checkpoints().Observe(tokens, hashes, tail, /*access_epoch=*/0);
+    CheckpointTree::MetadataHold hold{store_.Checkpoints(), hash};
+    auto boundary = store_.Boundaries().LinkPublication(
+        CompletedPages{.tokens = tokens, .prefix_hashes = hashes, .tail = tail, .publish_state = true});
+    syncCheckpoint(hash);
+    return RecoveryMetadata{std::move(boundary), std::move(hold)};
 }
 
 CacheCoordinator::~CacheCoordinator() {
@@ -119,35 +144,46 @@ bool CacheCoordinator::CacheIsClearable(bool include_host) const {
     return host_.IsClearable() && disk_.NumPinnedDiskCachedBlocks() == 0;
 }
 
-bool CacheCoordinator::CacheIsClearableAfterStorageDrain(std::span<const CacheBlockRef* const> storage_refs) const {
+bool CacheCoordinator::CacheIsClearableAfterStorageDrain(
+    std::span<const CacheBlockRef* const> storage_refs, std::span<const CacheBlockRef* const> disk_storage_refs) const {
     if (!deviceCacheIsClearable()) return false;
-    const BlockPool* pool = store_.HostPool();
-    if (pool == nullptr) return storage_refs.empty();
-    std::unordered_map<const CacheBlock*, std::size_t> storage_counts;
-    for (const CacheBlockRef* ref : storage_refs) {
-        if (ref == nullptr || !*ref || !ref->IsOwnedBy(*pool)) return false;
-        ++storage_counts[ref->operator->()];
-    }
-    for (const auto& group : store_.Groups()) {
-        bool clearable = true;
-        group.Index().ForEachBlockRef(*pool, [&](const CacheBlockRef& ref) {
-            const auto it = storage_counts.find(ref.operator->());
-            const auto storage_count = it == storage_counts.end() ? 0 : it->second;
-            if (ref.use_count() != 1 + storage_count) clearable = false;
-        });
-        if (!clearable) return false;
-    }
-    return true;
+    const auto clearable_after_drain = [&](const BlockPool* pool, std::span<const CacheBlockRef* const> refs) {
+        if (pool == nullptr) return refs.empty();
+        std::unordered_map<const CacheBlock*, std::size_t> storage_counts;
+        for (const CacheBlockRef* ref : refs) {
+            if (ref == nullptr || !*ref || !ref->IsOwnedBy(*pool)) return false;
+            ++storage_counts[ref->operator->()];
+        }
+        for (const auto& group : store_.Groups()) {
+            bool clearable = true;
+            group.Index().ForEachBlockRef(*pool, [&](const CacheBlockRef& ref) {
+                const auto it = storage_counts.find(ref.operator->());
+                const auto storage_count = it == storage_counts.end() ? 0 : it->second;
+                if (ref.use_count() != 1 + storage_count) clearable = false;
+            });
+            if (!clearable) return false;
+        }
+        return true;
+    };
+    return clearable_after_drain(store_.HostPool(), storage_refs) &&
+           clearable_after_drain(store_.DiskPool(), disk_storage_refs);
 }
 
 bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlockRef* const> storage_refs) const {
-    if (evictor_.HasSegments() || !deviceCacheIsClearable() || store_.ActiveParentGauge().Count() != 0) {
+    if (evictor_.HasSegments() || !deviceCacheIsClearable() || disk_.NumPinnedDiskCachedBlocks() != 0 ||
+        store_.ActiveParentGauge().AnyActive()) {
         return false;
     }
     std::size_t device_entries = 0;
     for (const auto& group : store_.Groups()) device_entries += group.Index().NumEntries(store_.DevicePool());
     // An active, not-yet-indexed Device block is protected too.
     if (device_entries != static_cast<std::size_t>(store_.DevicePool().NumOccupiedSlots())) return false;
+
+    if (const BlockPool* disk_pool = store_.DiskPool()) {
+        std::size_t disk_entries = 0;
+        for (const auto& group : store_.Groups()) disk_entries += group.Index().NumEntries(*disk_pool);
+        if (disk_entries != static_cast<std::size_t>(disk_pool->NumOccupiedSlots())) return false;
+    }
 
     const BlockPool* pool = store_.HostPool();
     if (pool == nullptr) return storage_refs.empty();
@@ -171,6 +207,7 @@ bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlo
         });
     }
     std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> locations;
+    // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): pure boolean validation across distinct blocks
     for (const auto& [block, count] : counts) {
         if (!block->IsOwnedBy(*pool) || !pool->IsOccupied(block->Location()) || count.indexed > 1 ||
             count.observed != count.storage + count.indexed || !locations.insert(block->Location()).second) {
@@ -179,13 +216,15 @@ bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlo
     }
     // This catches unindexed, non-storage Host owners as well as pins on an
     // indexed block shared by storage and an active request or tier transfer.
-    return locations.size() == static_cast<std::size_t>(pool->NumOccupiedSlots());
+    return locations.size() == static_cast<std::size_t>(pool->NumOccupiedBlocks());
 }
 
 void CacheCoordinator::ClearCacheRetainingStorage() {
     FatalCheck(ClearDeviceCache(), "retaining-storage clear keeps its Device preflight valid");
     evictor_.InvalidateHostEntries();
+    evictor_.InvalidateDiskEntries();
     store_.Boundaries().ClearAfterCacheClear();
+    boundary_routes_disk_enabled_.reset();
     store_.Checkpoints().Clear();
 }
 
@@ -221,6 +260,10 @@ bool CacheCoordinator::ClearDeviceCache() {
     // A Device-only clear leaves Host L2 untouched: the Host pages under a
     // Device prefix it emptied are not collected for it.
     store_.Boundaries().ClearDeadCandidates();
+    if (eviction_watermark_) {
+        eviction_watermark_->shared = {};
+        eviction_watermark_->mapped = {};
+    }
     return true;
 }
 
@@ -274,48 +317,371 @@ bool CacheCoordinator::ClearCache() {
     // the scheduler refuses a clear while a store is in flight. What the Host
     // evictions queued for collection goes, and so do the tail hints.
     store_.Boundaries().ClearAfterCacheClear();
+    boundary_routes_disk_enabled_.reset();
     store_.Checkpoints().Clear();
     return true;
 }
 
+namespace {
+
+constexpr std::uint8_t TierBit(std::size_t tier) {
+    return static_cast<std::uint8_t>(1u << tier);
+}
+
+bool CoversTier(std::uint8_t residency, std::size_t tier) {
+    const auto accepted = tier == BoundaryTree::kDisk ? TierBit(tier) | TierBit(BoundaryTree::kHost) : TierBit(tier);
+    return (residency & accepted) != 0;
+}
+
+constexpr std::uint8_t CoverageBits(std::uint8_t residency) {
+    return static_cast<std::uint8_t>(
+        (residency & TierBit(BoundaryTree::kHost)) ? (residency | TierBit(BoundaryTree::kDisk)) : residency);
+}
+
+}  // namespace
+
 CacheCoordinator::BoundaryEventStatus CacheCoordinator::GetBoundaryEventStatus(const CacheKey& boundary,
+                                                                               std::int32_t tail_tokens,
+                                                                               bool disk_enabled) {
+    RefreshBoundaryRoutes(disk_enabled);
+    return BoundaryEventStatusFor(boundary, tail_tokens);
+}
+
+CacheCoordinator::BoundaryEventStatus CacheCoordinator::BoundaryEventStatusFor(const CacheKey& boundary,
                                                                                std::int32_t tail_tokens) const {
-    _assert(boundary.namespace_id == kDefaultCacheNamespaceId, "a tracked boundary lies in the default namespace");
-    _assert(tail_tokens >= 0 && tail_tokens < store_.PrefixGranularity(), "a tail lies strictly inside a prefix page");
-    const BoundaryTree::Node* node = store_.Boundaries().Find(boundary.content_hash);
-    if (node == nullptr) {
-        return {.device_publishable = false,
-                .host_publishable = false,
-                .disk_publishable = false,
-                .retains_descriptor = false};
+    const auto* node = store_.Boundaries().Find(boundary.content_hash);
+    if (node == nullptr) return {};
+    BoundaryEventStatus status{};
+    status.retains_descriptor = node->OnDevice() || node->OnHost() || node->OnDisk();
+    if (store_.RoutingHistoryGroups().empty()) return status;
+
+    std::int64_t expected = 0;
+    for (const auto group : store_.RoutingHistoryGroups()) {
+        const auto id = static_cast<std::int32_t>(group);
+        expected += tail_tokens > 0 ? store_.TailBlocksFor(id, tail_tokens) : store_.BlocksPerBoundary(id);
     }
-    const bool retains_descriptor = node->Entries(BoundaryTree::kDevice) > 0 || node->OnHost() || node->OnDisk();
-    // A continuous history group represents locality without requiring the
-    // auxiliary sliding windows or sparse checkpoints at every ancestor.
-    if (!store_.RoutingHistoryGroups().empty()) {
-        // The index already maintains one closed-entry hold per cached key.
-        // Count expected keys by group, not by probing every history block.
-        std::int32_t expected = 0;
-        for (const std::size_t group : store_.RoutingHistoryGroups()) {
-            const auto i = static_cast<std::int32_t>(group);
-            expected += tail_tokens > 0 ? store_.TailBlocksFor(i, tail_tokens) : store_.BlocksPerBoundary(i);
+    const bool ram_route = store_.DiskPool() == nullptr || node->routes.ram_route;
+    const bool device_history = node->ClosedEntries(BoundaryTree::kDevice) == expected;
+    status.device_publishable = ram_route && device_history;
+    status.host_publishable = ram_route && store_.HostPool() && node->ClosedEntries(BoundaryTree::kHost) == expected;
+    const bool disk_history = node->routes.history_on_host_or_disk && node->ClosedEntries(BoundaryTree::kDisk) > 0;
+    status.disk_publishable =
+        boundary_routes_disk_enabled_.value_or(false) && node->routes.disk_route &&
+        (disk_history || (!ram_route && (device_history || node->routes.history_on_host_or_disk)));
+    return status;
+}
+
+bool CacheCoordinator::HasLowerTierBoundary(const ContentHash& content_hash) const {
+    const auto* node = store_.Boundaries().Find(content_hash);
+    return node != nullptr && (node->OnHost() || node->OnDisk());
+}
+
+std::vector<ContentHash> CacheCoordinator::RefreshBoundaryRoutes(bool disk_enabled) {
+    return refreshBoundaryRoutesImpl<false>(disk_enabled, nullptr);
+}
+
+std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesForTest(bool disk_enabled,
+                                                                        BoundaryRouteRefreshStats& stats) {
+    stats = {};
+    return refreshBoundaryRoutesImpl<true>(disk_enabled, &stats);
+}
+
+template <bool TrackStats>
+std::vector<ContentHash> CacheCoordinator::refreshBoundaryRoutesImpl(bool disk_enabled,
+                                                                     BoundaryRouteRefreshStats* stats) {
+    const auto* disk = store_.DiskPool();
+    if (!disk || store_.RoutingHistoryGroups().empty()) return {};
+    const bool rebuild = boundary_routes_disk_enabled_ != disk_enabled;
+    boundary_routes_disk_enabled_ = disk_enabled;
+    auto& tree = store_.Boundaries();
+    auto& scratch = route_refresh_scratch_;
+    tree.TakeRouteChanges(scratch.changes);
+    auto& changes = scratch.changes;
+    std::vector<ContentHash> changed;
+    if (!rebuild && changes.subtrees.empty() && changes.endpoints.empty() && changes.parents.empty()) return changed;
+
+    struct ClearScratchOnExit {
+        BoundaryRouteRefreshScratch& scratch;
+        ~ClearScratchOnExit() { scratch.Clear(); }
+    } clear_on_exit{scratch};
+
+    using Node = BoundaryTree::Node;
+    const auto num_groups = store_.Groups().size();
+    const auto page = store_.PrefixGranularity();
+    const auto* host = store_.HostPool();
+    auto& blocks_per_page = scratch.blocks_per_page;
+    auto& sink_limits = scratch.sink_limits;
+    blocks_per_page.assign(num_groups, 0);
+    sink_limits.assign(num_groups, 0);
+    constexpr auto kMax = std::numeric_limits<std::int32_t>::max();
+    for (const auto group : store_.MatchOrder()) {
+        const auto id = static_cast<std::int32_t>(group);
+        blocks_per_page[group] = store_.BlocksPerBoundary(id);
+        if (!store_.GroupIsState(group)) sink_limits[group] = store_.SinkBlocksBelow(id, {kMax, kMax}).past_end;
+    }
+
+    const auto residency = [&](std::size_t group, const ContentHash& hash, std::int32_t offset) {
+        const auto& index = store_.Groups()[group].Index();
+        const CacheKey key{.group_id = static_cast<std::uint32_t>(group), .content_hash = hash, .page_offset = offset};
+        return static_cast<std::uint8_t>(
+            (index.Contains(store_.DevicePool(), key) ? TierBit(BoundaryTree::kDevice) : 0) |
+            (host && index.Contains(*host, key) ? TierBit(BoundaryTree::kHost) : 0) |
+            (disk_enabled && index.Contains(*disk, key) ? TierBit(BoundaryTree::kDisk) : 0));
+    };
+    struct HistoryRefreshOutcome {
+        bool summary_changed{true};
+        std::int64_t swa_dirty_until_tokens{0};
+    };
+    const auto refresh_history = [&](Node& node) -> HistoryRefreshOutcome {
+        auto& routes = node.routes;
+        const bool had_summary = !rebuild && routes.groups.size() == num_groups &&
+                                 routes.boundary_tokens == node.boundary_tokens && routes.full_chain;
+        const bool tail = node.tail_tokens > 0;
+        const auto full_pages = node.boundary_tokens / page;
+        const auto* parent = node.parent;
+        routes.boundary_tokens = node.boundary_tokens;
+        routes.full_chain =
+            !tail &&
+            (parent ? parent->routes.full_chain && parent->boundary_tokens / page == full_pages - 1 : full_pages == 1);
+        routes.history_on_host_or_disk = true;
+        routes.groups.resize(num_groups);
+        HistoryRefreshOutcome outcome{.summary_changed = !had_summary || !routes.full_chain,
+                                      .swa_dirty_until_tokens = 0};
+        for (const auto group : store_.MatchOrder()) {
+            if (store_.GroupIsState(group)) continue;
+            auto& summary = routes.groups[group];
+            const auto per_page = blocks_per_page[group];
+            const auto required =
+                tail ? store_.TailBlocksFor(static_cast<std::int32_t>(group), node.tail_tokens) : per_page;
+            const bool prefix_closed = store_.Groups()[group].Matcher().IsPrefixClosed();
+            const bool had_local = had_summary && summary.local_mask.size() == static_cast<std::size_t>(per_page);
+            const auto prev_dev_prefix = summary.dev_prefix;
+            const auto prev_last_missing = summary.last_missing;
+            const auto prev_sink_host = summary.sink_last_missing_host;
+            const auto prev_sink_disk = summary.sink_last_missing_disk;
+            bool swa_local_changed = !had_local && !prefix_closed;
+            summary.local_mask.resize(per_page);
+            summary.dev_prefix = 0;
+            summary.last_missing.fill(-1);
+            summary.sink_last_missing_host = -1;
+            summary.sink_last_missing_disk = -1;
+            if (routes.full_chain && parent) {
+                const auto& prefix = parent->routes.groups[group];
+                summary.dev_prefix = prefix.dev_prefix;
+                summary.last_missing = prefix.last_missing;
+                summary.sink_last_missing_host = prefix.sink_last_missing_host;
+                summary.sink_last_missing_disk = prefix.sink_last_missing_disk;
+            }
+            for (std::int32_t offset = 0; offset < per_page; ++offset) {
+                const auto mask = residency(group, node.hash, offset);
+                if (had_local && !prefix_closed && CoverageBits(summary.local_mask[offset]) != CoverageBits(mask)) {
+                    swa_local_changed = true;
+                }
+                summary.local_mask[offset] = mask;
+                if (prefix_closed && offset < required) {
+                    routes.history_on_host_or_disk &= CoversTier(mask, BoundaryTree::kDisk);
+                }
+                if (!routes.full_chain) continue;
+                // This block lies below boundary_tokens, with at least one token per block.
+                const auto block = (full_pages - 1) * per_page + offset;
+                if (summary.dev_prefix == block && CoversTier(mask, BoundaryTree::kDevice)) ++summary.dev_prefix;
+                for (const auto tier : BoundaryTree::kTiers) {
+                    if (!CoversTier(mask, tier)) summary.last_missing[tier] = block;
+                }
+                if (block < sink_limits[group]) {
+                    if (!CoversTier(mask, BoundaryTree::kHost)) summary.sink_last_missing_host = block;
+                    if (!CoversTier(mask, BoundaryTree::kDisk)) summary.sink_last_missing_disk = block;
+                }
+            }
+            if (!had_local || summary.dev_prefix != prev_dev_prefix || summary.last_missing != prev_last_missing ||
+                summary.sink_last_missing_host != prev_sink_host || summary.sink_last_missing_disk != prev_sink_disk) {
+                outcome.summary_changed = true;
+            }
+            if (swa_local_changed) {
+                const auto lookback = std::max<std::int64_t>(
+                    0, static_cast<std::int64_t>(store_.Groups()[group].Spec().sliding_window) - 1);
+                outcome.swa_dirty_until_tokens = std::max(outcome.swa_dirty_until_tokens,
+                                                          static_cast<std::int64_t>(node.boundary_tokens) + lookback);
+            }
         }
-        const std::int32_t on_device = node->ClosedEntries(BoundaryTree::kDevice);
-        const std::int32_t on_host = node->ClosedEntries(BoundaryTree::kHost);
-        const std::int32_t on_disk = node->ClosedEntries(BoundaryTree::kDisk);
-        _assert(on_device <= expected && on_host <= expected && on_disk <= expected,
-                "a boundary's history entries lie among its keys");
-        return {.device_publishable = on_device == expected,
-                .host_publishable = on_host == expected,
-                .disk_publishable = on_disk == expected,
-                .retains_descriptor = retains_descriptor};
+        return outcome;
+    };
+    const auto refresh_endpoint = [&](Node& node) {
+        auto& routes = node.routes;
+        const bool tail = node.tail_tokens > 0;
+        const auto full_pages = node.boundary_tokens / page;
+        const auto* parent = node.parent;
+        const auto* full = tail ? parent : &node;
+        const bool valid =
+            node.boundary_tokens > 0 &&
+            (full ? full->routes.full_chain && full->boundary_tokens / page == full_pages : full_pages == 0);
+        std::array<bool, kNumCacheTiers> state_covered{true, true, true};
+        for (const auto group : store_.MatchOrder()) {
+            if (!store_.GroupIsState(group)) continue;
+            const auto& spec = store_.Groups()[group].Spec();
+            const auto mask = residency(group, node.hash, 0);
+            const bool aligned = node.boundary_tokens % spec.checkpoint_granularity == 0;
+            const bool in_ram = (mask & (TierBit(BoundaryTree::kDevice) | TierBit(BoundaryTree::kHost))) != 0;
+            state_covered[BoundaryTree::kHost] &= aligned && in_ram;
+            state_covered[BoundaryTree::kDisk] &= aligned && (in_ram || CoversTier(mask, BoundaryTree::kDisk));
+        }
+        const auto recoverable = [&](std::size_t lower_tier) {
+            if (!valid || !state_covered[lower_tier]) return false;
+            return ResolveRecoveryRanges(
+                       store_, node.boundary_tokens, /*allow_host=*/true, /*include_state=*/false,
+                       [&](std::size_t group, std::int32_t first, std::int32_t end, CacheTier tier) {
+                           if (first >= end) return end;
+                           const auto per_page = blocks_per_page[group];
+                           const auto full_blocks = full_pages * per_page;
+                           const auto full_end = std::min(end, full_blocks);
+                           const auto medium = tier == CacheTier::kDevice ? BoundaryTree::kDevice : lower_tier;
+                           if (first < full_end) {
+                               const auto& summary = full->routes.groups[group];
+                               if (medium == BoundaryTree::kDevice && first == 0) {
+                                   const auto missing = std::min(full_end, summary.dev_prefix);
+                                   if (missing < full_end) return missing;
+                               } else if (medium != BoundaryTree::kDevice && full_end == full_blocks) {
+                                   if (summary.last_missing[medium] >= first) return first;
+                               } else if (medium != BoundaryTree::kDevice && full_end <= sink_limits[group]) {
+                                   const auto missing = medium == BoundaryTree::kHost ? summary.sink_last_missing_host
+                                                                                      : summary.sink_last_missing_disk;
+                                   // A sink truncated by the window is followed by the adjacent
+                                   // window range, which needs the same lower-tier coverage.
+                                   if (missing >= first) return first;
+                               } else if (summary.dev_prefix < full_end || medium != BoundaryTree::kDevice) {
+                                   if (summary.last_missing[medium] >= first) {
+                                       // The Device split needs the earliest gap within the SWA window.
+                                       auto missing = full_end;
+                                       auto page_end = full_blocks;
+                                       for (auto* current = full; page_end > first; current = current->parent) {
+                                           if constexpr (TrackStats) ++stats->ancestor_steps;
+                                           const auto page_first = page_end - per_page;
+                                           const auto& local = current->routes.groups[group].local_mask;
+                                           for (auto block = std::max(first, page_first);
+                                                block < std::min(full_end, page_end); ++block) {
+                                               if (!CoversTier(local[block - page_first], medium)) {
+                                                   missing = block;
+                                                   break;
+                                               }
+                                           }
+                                           page_end = page_first;
+                                       }
+                                       if (missing < full_end) return missing;
+                                   }
+                               }
+                           }
+                           for (auto block = std::max(first, full_blocks); block < end; ++block) {
+                               if (!CoversTier(routes.groups[group].local_mask[block - full_blocks], medium))
+                                   return block;
+                           }
+                           return end;
+                       })
+                .has_value();
+        };
+        routes.endpoint_ram = recoverable(BoundaryTree::kHost);
+        routes.endpoint_disk = disk_enabled && (routes.endpoint_ram || recoverable(BoundaryTree::kDisk));
+    };
+    const auto refresh_route = [](Node& node) {
+        auto& routes = node.routes;
+        const bool ram = routes.endpoint_ram || routes.ram_children > 0;
+        const bool disk = routes.endpoint_disk || routes.disk_children > 0;
+        if (ram == routes.ram_route && disk == routes.disk_route) return false;
+        if (node.parent) node.parent->routes.ChangeChildRoutes(routes.ram_route, routes.disk_route, ram, disk);
+        routes.ram_route = ram;
+        routes.disk_route = disk;
+        return true;
+    };
+
+    auto& missing = scratch.missing;
+    const auto find_changed = [&](const ContentHash& hash) {
+        auto* node = tree.Find(hash);
+        if (!node && missing.insert(hash).second) changed.push_back(hash);
+        return node;
+    };
+    auto& roots = scratch.roots;
+    auto& climbed = scratch.climbed;
+    for (const auto& hash : changes.subtrees) {
+        if (auto* node = find_changed(hash); node && !rebuild) {
+            if (!climbed.insert(node).second) continue;
+            bool covered = false;
+            while (node->parent && node->parent->routes.groups.empty()) {
+                if constexpr (TrackStats) ++stats->ancestor_steps;
+                node = node->parent;
+                if (!climbed.insert(node).second) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) roots.push_back(node);
+        }
     }
-    // No continuous history means no ordinary prefix-residency events.
-    // Scheduler configuration rejects enabling this event stream in that case.
-    return {.device_publishable = false,
-            .host_publishable = false,
-            .disk_publishable = false,
-            .retains_descriptor = retains_descriptor};
+    auto& endpoints = scratch.endpoints;
+    for (const auto& hash : changes.endpoints) {
+        if (auto* node = find_changed(hash); node && !rebuild) endpoints.push_back(node);
+    }
+    if (rebuild) {
+        for (auto* root = tree.FirstRoot(); root; root = root->next_sibling) roots.push_back(root);
+    } else {
+        std::ranges::sort(roots, {}, &Node::boundary_tokens);
+    }
+    auto& visited_subtree = scratch.visited_subtree;
+    auto& dirty_parents = scratch.dirty_parents;
+    auto& stack = scratch.stack;
+    for (auto* root : roots) {
+        if (visited_subtree.contains(root)) continue;
+        stack.push_back({root, 0, false});
+        while (!stack.empty()) {
+            const auto [node, dirty_local_until_tokens, leaving] = stack.back();
+            stack.pop_back();
+            if (leaving) {
+                if (refresh_route(*node) && node == root && node->parent) dirty_parents.push_back(node->parent);
+                continue;
+            }
+            if (!rebuild) visited_subtree.insert(node);
+            if constexpr (TrackStats) ++stats->visited_nodes;
+            const auto history = refresh_history(*node);
+            refresh_endpoint(*node);
+            changed.push_back(node->hash);
+            stack.push_back({node, 0, true});
+            const auto next_dirty_until = std::max(dirty_local_until_tokens, history.swa_dirty_until_tokens);
+            // Every attached child boundary extends this node by at least one token,
+            // so skip walking the child list when neither the inherited summary nor
+            // any sliding-window lookback reaches beyond this node.
+            if (rebuild || history.summary_changed ||
+                next_dirty_until > static_cast<std::int64_t>(node->boundary_tokens) + 1) {
+                for (auto* child = node->first_child; child; child = child->next_sibling) {
+                    if constexpr (TrackStats) ++stats->examined_child_links;
+                    if (rebuild || history.summary_changed ||
+                        static_cast<std::int64_t>(child->boundary_tokens) < next_dirty_until) {
+                        stack.push_back({child, next_dirty_until, false});
+                    }
+                }
+            }
+        }
+    }
+    for (auto* node : endpoints) {
+        if (visited_subtree.contains(node)) continue;
+        if constexpr (TrackStats) ++stats->visited_nodes;
+        refresh_endpoint(*node);
+        if (refresh_route(*node) && node->parent) dirty_parents.push_back(node->parent);
+        changed.push_back(node->hash);
+    }
+    for (const auto& hash : changes.parents) {
+        if (auto* node = tree.Find(hash); node && !rebuild) dirty_parents.push_back(node);
+    }
+    // A parent only affects its own parent when its aggregate route changes.
+    while (!dirty_parents.empty()) {
+        auto* node = dirty_parents.back();
+        dirty_parents.pop_back();
+        if constexpr (TrackStats) {
+            ++stats->visited_nodes;
+            ++stats->ancestor_steps;
+        }
+        if (!refresh_route(*node)) continue;
+        changed.push_back(node->hash);
+        if (node->parent) dirty_parents.push_back(node->parent);
+    }
+    return changed;
 }
 
 bool CacheCoordinator::HoldsStateCheckpoint(const ContentHash& content_hash) const {
@@ -356,26 +722,24 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
         }
         // A State group's hits count from page 0 (PrefixProbe::Tier).
         const std::int32_t begin_block = GroupIsState(i) ? 0 : floor_tokens / store_.Geometry()[i].BlockGranularity();
-        out.per_group[i] = store_.Groups()[i].Index().AcquireMatched(
-            pool, group_keys[i], begin_block, probe.per_group[i], access_epoch, SessionForAccess(access_epoch));
-        if constexpr (Tier == CacheTier::kDevice) {
-            if (store_.HostPool() != nullptr) {
-                store_.Groups()[i].Index().TouchExisting(
-                    *store_.HostPool(), std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks,
-                    access_epoch, SessionForAccess(access_epoch));
+        const BlockPool* refresh = Tier == CacheTier::kDevice ? store_.HostPool() : nullptr;
+        // A continuing decode has no prefix to acquire. A partial tail can
+        // still have its own matches even when the full-page range is empty.
+        if (!probe.per_group[i].hits.empty()) {
+            out.per_group[i] = store_.Groups()[i].Index().AcquireMatchedAndTouch(
+                pool, group_keys[i], begin_block, probe.per_group[i], access_epoch, SessionForAccess(access_epoch),
+                refresh);
+            if constexpr (Tier == CacheTier::kDevice) {
+                recordDeviceHits(std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks);
             }
         }
         if (probe.tail && !probe.tail->group_keys[i].empty()) {
             // The tail's blocks follow the full pages in the same table.
-            PrefixMatch tail_match = store_.Groups()[i].Index().AcquireMatched(
-                pool, probe.tail->group_keys[i],
-                /*begin_block=*/0, probe.tail->per_group[i], access_epoch, SessionForAccess(access_epoch));
+            PrefixMatch tail_match = store_.Groups()[i].Index().AcquireMatchedAndTouch(
+                pool, probe.tail->group_keys[i], /*begin_block=*/0, probe.tail->per_group[i], access_epoch,
+                SessionForAccess(access_epoch), refresh);
             if constexpr (Tier == CacheTier::kDevice) {
-                if (store_.HostPool() != nullptr) {
-                    store_.Groups()[i].Index().TouchExisting(*store_.HostPool(), probe.tail->group_keys[i],
-                                                             tail_match.blocks, access_epoch,
-                                                             SessionForAccess(access_epoch));
-                }
+                recordDeviceHits(probe.tail->group_keys[i], tail_match.blocks);
             }
             out.per_group[i].blocks.insert(out.per_group[i].blocks.end(),
                                            std::make_move_iterator(tail_match.blocks.begin()),
@@ -397,6 +761,17 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
         }
     }
     return out;
+}
+
+void CacheCoordinator::recordDeviceHits(std::span<const CacheKey> keys, std::span<const CacheBlockRef> blocks) {
+    if (!collects_device_hits_) {
+        return;
+    }
+    for (std::size_t j = 0; j < blocks.size(); ++j) {
+        if (blocks[j]) {
+            device_hits_.push_back(keys[j]);
+        }
+    }
 }
 
 CacheCoordinator::AcquiredPrefix CacheCoordinator::acquirePrefix(PrefixProbe&& probe, std::uint64_t access_epoch) {
@@ -449,19 +824,30 @@ CacheCoordinator::AcquiredPrefix CacheCoordinator::acquirePrefix(PrefixProbe&& p
     return out;
 }
 
+CoordinatorMatch CacheCoordinator::PinHostPrefix(PrefixProbe&& probe) {
+    _assert(host_.HasPool(), "PinHostPrefix requires a host pool");
+    _assert(probe.device.num_common_tokens == 0, "a Host-only coordinator's probe hits no Device entry");
+    const std::uint64_t access_epoch = history_.IssueAccessEpoch();
+    AcquiredPrefix acquired = acquirePrefix(std::move(probe), access_epoch);
+    history_.RecordAdmission(access_epoch);
+    return std::move(acquired.host);
+}
+
 CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& probe) {
     PrefixExport out{.num_tokens = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens)};
     if (out.num_tokens == 0) {
         return out;
     }
-    // The Device's hits are claimed only when it resumes at all, as Admit
-    // claims them; the Host suffix's follow them in the table.
-    const bool device_claims = probe.device.num_common_tokens > 0;
+    // Claim every Device hit populated by the probe, including a Device-resident
+    // State checkpoint or tail paired with a Host KV suffix (split_tokens == 0);
+    // the Host suffix's hits follow them in the table.
+    const bool device_claims = !probe.device.per_group.empty();
     out.access_epoch = history_.IssueAccessEpoch();
     AcquiredPrefix acquired = acquirePrefix(std::move(probe), out.access_epoch);
     const auto exported = [&](std::size_t i, std::int32_t slot, CacheTier tier, CacheBlockRef block) {
-        const BlockPool& pool = tier == CacheTier::kDevice ? store_.DevicePool() : *store_.HostPool();
-        const std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(pool, block);
+        const BlockPool* pool = tier == CacheTier::kDevice ? &store_.DevicePool() : store_.HostPool();
+        FatalCheck(pool != nullptr, "an exported Host block has no Host pool");
+        const std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(*pool, block);
         FatalCheck(key.has_value(), "an exported block has no entry");
         return ExportedBlock{.key = *key, .slot = slot, .tier = tier, .block = std::move(block)};
     };
@@ -478,7 +864,8 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
             // One checkpoint, the Device's first.
             for (auto [blocks, tier] :
                  {std::pair{&device_blocks, CacheTier::kDevice}, std::pair{&host_blocks, CacheTier::kHost}}) {
-                const auto it = std::ranges::find_if(*blocks, [](const CacheBlockRef& block) { return bool(block); });
+                const auto it =
+                    std::ranges::find_if(*blocks, [](const CacheBlockRef& block) { return static_cast<bool>(block); });
                 if (it != blocks->end()) {
                     out.blocks.push_back(exported(i, kPeerStateSlot, tier, std::move(*it)));
                     break;
@@ -514,6 +901,7 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportListing(const PrefixProbe
         PrefixCacheIndex& index = store_.Groups()[page.key.group_id].Index();
         CacheBlockRef block = index.Find(*pool, page.key);
         FatalCheck(static_cast<bool>(block), "a listed page is still indexed when it is exported");
+        index.RecordUseExisting(*pool, page.key);
         index.TouchExisting(*pool, std::span{&page.key, 1}, std::span{&block, 1}, out.access_epoch,
                             SessionForAccess(out.access_epoch));
         out.blocks.push_back(
@@ -557,7 +945,7 @@ std::int32_t CacheCoordinator::DemoteExportedChain(std::span<const CacheKey> key
         }
         chain.insert(chain.end(), exported->second.begin(), exported->second.end());
     }
-    return DemoteEntries(chain);
+    return DemoteEntries(chain, DemotionCause::kPeerHandoff);
 }
 
 // A full-pool census, and deliberately so: whether a parent is reclaimable
@@ -581,9 +969,10 @@ std::int32_t CacheCoordinator::NumAvailableLcmBlocks() const {
 }
 
 std::int32_t CacheCoordinator::CountActiveLcmBlocks(std::span<const std::span<const BlockTable>> request_tables) const {
+    const BlockPool& pool = store_.DevicePool();
     // Parent ids are dense in [1, NumLcmBlocks], so byte flags dedupe shared
     // prefixes without hashing every block reference of every live request.
-    std::vector<std::uint8_t> seen(static_cast<std::size_t>(store_.DevicePool().NumLcmBlocks()) + 1, 0);
+    std::vector<std::uint8_t> seen(static_cast<std::size_t>(pool.NumLcmBlocks()) + 1, 0);
     std::int32_t active = 0;
     for (std::span<const BlockTable> tables : request_tables) {
         _assert(tables.empty() || tables.size() == store_.Groups().size(), "tables/groups size mismatch");
@@ -594,7 +983,11 @@ std::int32_t CacheCoordinator::CountActiveLcmBlocks(std::span<const std::span<co
                 if (!block_ref) {
                     continue;
                 }
-                std::uint8_t& parent_seen = seen[static_cast<std::size_t>(block_ref->Location().lcm_block_id)];
+                const std::int32_t parent_id = block_ref->Location().lcm_block_id;
+                if (pool.IsL1MappedHostParent(parent_id)) {
+                    continue;
+                }
+                std::uint8_t& parent_seen = seen[static_cast<std::size_t>(parent_id)];
                 if (!parent_seen) {
                     parent_seen = 1;
                     ++active;
@@ -605,18 +998,49 @@ std::int32_t CacheCoordinator::CountActiveLcmBlocks(std::span<const std::span<co
     return active;
 }
 
+std::int32_t CacheCoordinator::CountActiveL1MappedHostBlocks(
+    std::uint32_t group_id, std::span<const std::span<const BlockTable>> request_tables) const {
+    const BlockPool& pool = store_.DevicePool();
+    const std::int32_t capacity = pool.L1MappedHostBlockCount(group_id);
+    const std::int32_t expected_parent = pool.LocationParents(group_id).first;
+    std::vector<std::uint8_t> seen(static_cast<std::size_t>(capacity), 0);
+    std::int32_t active = 0;
+    for (std::span<const BlockTable> tables : request_tables) {
+        _assert(tables.empty() || tables.size() == store_.Groups().size(), "tables/groups size mismatch");
+        if (tables.empty()) {
+            continue;
+        }
+        const BlockTable& table = tables[group_id];
+        const std::int32_t released = store_.Groups()[group_id].Allocator().LeadingReleasedBlocks(table);
+        for (const CacheBlockRef& block_ref : table.Blocks().subspan(static_cast<std::size_t>(released))) {
+            if (!block_ref) {
+                continue;
+            }
+            const CacheBlockLocation location = block_ref->Location();
+            _assert(
+                location.lcm_block_id == expected_parent && location.slot_index >= 0 && location.slot_index < capacity,
+                "L1 mapped host table holds a block outside its pool");
+            std::uint8_t& slot_seen = seen[static_cast<std::size_t>(location.slot_index)];
+            if (!slot_seen) {
+                slot_seen = 1;
+                ++active;
+            }
+        }
+    }
+    return active;
+}
+
 std::int32_t CacheCoordinator::GroupAvailablePages(std::int32_t group_index) const {
     _assert(group_index >= 0 && static_cast<std::size_t>(group_index) < store_.Groups().size(),
             "cache group index out of range");
-    const std::int32_t slots_per_parent =
-        store_.Groups()[static_cast<std::size_t>(group_index)].Allocator().CacheBlocksPerLcmBlock();
-    return store_.DevicePool().NumEmptyLcmBlocks() * slots_per_parent +
-           store_.DevicePool().NumFreeSlots(static_cast<std::uint32_t>(group_index));
+    return store_.DevicePool().NumAvailableSlots(static_cast<std::uint32_t>(group_index));
 }
 
-std::int32_t CacheCoordinator::NumNewlyReleasableLcmBlocks(std::span<const BlockTable> tables) const {
+CacheCoordinator::ReleasableCapacity CacheCoordinator::EstimateReleasableCapacity(
+    std::span<const BlockTable> tables) const {
     _assert(tables.size() == store_.Groups().size(), "release estimate requires one table per cache group");
 
+    const BlockPool& pool = store_.DevicePool();
     struct ReleasedRefs {
         const CacheBlockRef* block_ref{};
         std::uint32_t count{0};
@@ -633,17 +1057,37 @@ std::int32_t CacheCoordinator::NumNewlyReleasableLcmBlocks(std::span<const Block
             ReleasedRefs& refs = released_by_group[group_id][location];
             refs.block_ref = &block_ref;
             ++refs.count;
-            referenced_parents.insert(location.lcm_block_id);
+            if (!pool.IsL1MappedHostParent(location.lcm_block_id)) {
+                referenced_parents.insert(location.lcm_block_id);
+            }
         }
     }
 
-    std::int32_t count = 0;
+    ReleasableCapacity capacity;
+    if (pool.HasL1MappedHostGroups()) {
+        for (std::uint32_t group_id = 0; group_id < tables.size(); ++group_id) {
+            if (!pool.IsL1MappedHostGroup(group_id)) {
+                continue;
+            }
+            const PrefixCacheIndex& index = store_.Groups()[group_id].Index();
+            for (const auto& [location, refs] : released_by_group[group_id]) {
+                const std::uint32_t cached = index.Contains(pool, location) ? 1U : 0U;
+                const std::uint32_t owners = refs.block_ref->use_count();
+                _assert(owners >= refs.count, "request-owned reference count exceeds total owners");
+                if (owners - refs.count == cached) {
+                    _assert(capacity.l1_mapped_host_blocks < std::numeric_limits<std::int32_t>::max(),
+                            "releasable L1 mapped host block count exceeds int32 range");
+                    ++capacity.l1_mapped_host_blocks;
+                }
+            }
+        }
+    }
     for (std::int32_t parent_id : referenced_parents) {
-        const std::optional<std::uint32_t> group_id = store_.DevicePool().BoundGroup(parent_id);
+        const std::optional<std::uint32_t> group_id = pool.BoundGroup(parent_id);
         _assert(group_id.has_value(), "request table references an unbound LCM block");
         const PrefixCacheIndex& index = store_.Groups()[*group_id].Index();
         bool parent_becomes_reclaimable = true;
-        for (CacheBlockLocation location : store_.DevicePool().OccupiedLocations(parent_id)) {
+        for (CacheBlockLocation location : pool.OccupiedLocations(parent_id)) {
             const auto released = released_by_group[*group_id].find(location);
             if (released == released_by_group[*group_id].end()) {
                 parent_becomes_reclaimable = false;
@@ -652,17 +1096,17 @@ std::int32_t CacheCoordinator::NumNewlyReleasableLcmBlocks(std::span<const Block
             const std::uint32_t owners = released->second.block_ref->use_count();
             _assert(owners >= released->second.count, "request-owned reference count exceeds total owners");
             const std::uint32_t retained_owners = owners - released->second.count;
-            const std::uint32_t allowed_owners = index.Contains(store_.DevicePool(), location) ? 1U : 0U;
+            const std::uint32_t allowed_owners = index.Contains(pool, location) ? 1U : 0U;
             if (retained_owners != allowed_owners) {
                 parent_becomes_reclaimable = false;
                 break;
             }
         }
         if (parent_becomes_reclaimable) {
-            ++count;
+            ++capacity.shared_lcm_blocks;
         }
     }
-    return count;
+    return capacity;
 }
 
 void CacheCoordinator::CacheFullBlocks(std::span<BlockTable> tables, std::span<const std::string> content_hashes,
@@ -696,9 +1140,54 @@ void CacheCoordinator::validateCopyInBlocks(const RequestProgress& progress,
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
         const CacheStore::BlockRange slots = store_.CopyInSlots(i, *progress.num_computed_tokens);
         _assert(copy_in_blocks[i].size() == static_cast<std::size_t>(slots.past_end - slots.first) &&
-                    std::ranges::all_of(copy_in_blocks[i], [](const CacheBlockRef& block) { return bool(block); }),
+                    std::ranges::all_of(copy_in_blocks[i],
+                                        [](const CacheBlockRef& block) { return static_cast<bool>(block); }),
                 "the owner holds a copy-in block for every copy-in slot");
     }
+}
+
+std::optional<CacheKey> CacheCoordinator::inForwardCheckpointKey(std::size_t group_index,
+                                                                 const CompletedPages& completed) const {
+    if (!GroupIsState(group_index) || completed.state_checkpoint_pages <= 0 ||
+        group_index >= completed.state_checkpoint_blocks.size() || !completed.state_checkpoint_blocks[group_index]) {
+        return std::nullopt;
+    }
+    const auto page = static_cast<std::size_t>(completed.state_checkpoint_pages - 1);
+    _assert(page < completed.prefix_hashes.size(), "an in-forward State checkpoint lies inside the hashed prefix");
+    return CacheKey{.group_id = store_.Groups()[group_index].Id(),
+                    .content_hash = ContentHash{completed.prefix_hashes[page]},
+                    .page_offset = 0};
+}
+
+CacheCoordinator::PinnedStoreSources CacheCoordinator::PinCompletedBlocksForStore(std::span<const BlockTable> tables,
+                                                                                  const RequestProgress& progress,
+                                                                                  std::int32_t first_store_page) const {
+    _assert(tables.size() == store_.Groups().size(), "tables/groups size mismatch");
+    _assert(progress.completed_pages.has_value(), "completed sources require published pages");
+    store_.ValidateProgress(progress);
+    CompletedPages snapshot = *progress.completed_pages;
+    _assert(first_store_page >= 0 && static_cast<std::size_t>(first_store_page) <= snapshot.prefix_hashes.size(),
+            "first store page out of range for published prefix hashes");
+    snapshot.first_new_prefix_page = std::min(snapshot.first_new_prefix_page, first_store_page);
+    PinnedStoreSources sources;
+    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+        if (store_.GroupIsReplayable(static_cast<std::int32_t>(i))) continue;
+        const std::span<const CacheBlockRef> blocks = tables[i].Blocks();
+        for (const CacheStore::PublishedRange& range : store_.CompletedBlockRanges(i, snapshot)) {
+            _assert(range.first_cache_block >= 0, "published range starts at a negative block");
+            const auto first = static_cast<std::size_t>(range.first_cache_block);
+            for (std::size_t j = 0; j < range.keys.size(); ++j) {
+                const std::size_t slot = first + j;
+                if (slot < blocks.size() && blocks[slot]) {
+                    sources.try_emplace(range.keys[j], blocks[slot]);
+                }
+            }
+        }
+        if (auto key = inForwardCheckpointKey(i, snapshot)) {
+            sources.try_emplace(*key, snapshot.state_checkpoint_blocks[i]);
+        }
+    }
+    return sources;
 }
 
 void CacheCoordinator::CacheCompletedBlocks(std::span<BlockTable> tables, const RequestProgress& progress,
@@ -719,6 +1208,34 @@ void CacheCoordinator::CacheCompletedBlocks(std::span<BlockTable> tables, const 
     publication.reset();
     recordCheckpoints(completed, access_epoch);
     recordPublishedTail(completed);
+}
+
+void CacheCoordinator::CacheWrittenHostBlocks(std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
+                                              std::span<const CompletedPages> checkpoints,
+                                              std::span<const std::uint64_t> access_epochs) {
+    _assert(blocks.size() == keys.size(), "a Host publication names a key for every block");
+    _assert(checkpoints.size() == access_epochs.size(),
+            "a Host publication names an access epoch for every checkpoint");
+    // Held while the blocks register under the checkpoints' nodes.
+    std::vector<BoundaryTree::Hold> publications;
+    publications.reserve(checkpoints.size());
+    for (const CompletedPages& completed : checkpoints) {
+        publications.push_back(store_.Boundaries().LinkPublication(completed));
+    }
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        host_.CacheHostBlock(blocks[i], keys[i], /*inherited_metadata=*/std::nullopt);
+    }
+    // A boundary nothing registered under leaves again.
+    publications.clear();
+    for (std::size_t i = 0; i < checkpoints.size(); ++i) {
+        const CompletedPages& completed = checkpoints[i];
+        recordCheckpoints(completed, access_epochs[i]);
+        if (completed.tail) {
+            host_.CacheHostTail(
+                completed.prefix_hashes.empty() ? ContentHash{} : ContentHash{completed.prefix_hashes.back()},
+                *completed.tail);
+        }
+    }
 }
 
 template <CacheTier Tier>
@@ -783,6 +1300,21 @@ CacheBlockRef CacheCoordinator::AcquireDeviceCachedBlock(const CacheKey& key) co
         return {};
     }
     return store_.Groups()[key.group_id].Index().Find(store_.DevicePool(), key);
+}
+
+std::optional<CacheKey> CacheCoordinator::DeviceCacheKeyOf(const CacheBlockRef& block) const {
+    if (!IsDeviceBlock(block)) {
+        return std::nullopt;
+    }
+    const std::optional<std::uint32_t> group_id = store_.DevicePool().BoundGroup(block->Location().lcm_block_id);
+    if (!group_id || *group_id >= store_.Groups().size()) {
+        return std::nullopt;
+    }
+    return store_.Groups()[*group_id].Index().KeyOf(store_.DevicePool(), block);
+}
+
+bool CacheCoordinator::IsDeviceBlock(const CacheBlockRef& block) const {
+    return block && block->IsOwnedBy(store_.DevicePool());
 }
 
 void CacheCoordinator::CollectDeadEntries() {
@@ -977,15 +1509,23 @@ std::vector<CacheKey> CacheCoordinator::BoundaryCheckpointKeys(std::span<const s
     return keys;
 }
 
-std::int32_t CacheCoordinator::DemoteEntries(std::span<const CacheKey> keys) {
-    std::int32_t demoted = 0;
+std::int32_t CacheCoordinator::DemoteEntries(std::span<const CacheKey> keys, DemotionCause cause) {
+    return CheckedInt32(DemoteEntriesWithEvents(keys, cause).size());
+}
+
+std::vector<CacheCoordinator::DemotionEvent> CacheCoordinator::DemoteEntriesWithEvents(std::span<const CacheKey> keys,
+                                                                                       DemotionCause cause) {
+    if (store_.UsesGds() && cause == DemotionCause::kSupersededCheckpoint) return {};
+    std::vector<DemotionEvent> demoted;
     for (const CacheKey& key : keys) {
         PrefixCacheIndex& index = store_.Groups()[key.group_id].Index();
-        demoted +=
-            index.Demote(store_.DevicePool(), key, CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0) ? 1 : 0;
+        if (index.Demote(store_.DevicePool(), key, CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0))
+            demoted.push_back(
+                {key, CacheTier::kDevice, *store_.LocationOf(store_.DevicePool(), key.group_id, key), cause});
         if (store_.HostPool() != nullptr) {
-            demoted +=
-                index.Demote(*store_.HostPool(), key, CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0) ? 1 : 0;
+            if (index.Demote(*store_.HostPool(), key, CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0))
+                demoted.push_back(
+                    {key, CacheTier::kHost, *store_.LocationOf(*store_.HostPool(), key.group_id, key), cause});
         }
     }
     return demoted;
@@ -997,6 +1537,7 @@ std::uint64_t CacheCoordinator::LatestStateAccessEpoch(const ContentHash& hash) 
 }
 
 void CacheCoordinator::recordCheckpoints(const CompletedPages& completed, std::uint64_t access_epoch) {
+    if (completed.checkpoint_lifecycle) completed.checkpoint_lifecycle->Publish();
     if (store_.NumStateGroups() == 0 || completed.tokens.empty()) {
         return;
     }
@@ -1006,7 +1547,9 @@ void CacheCoordinator::recordCheckpoints(const CompletedPages& completed, std::u
         if (store_.Checkpoints().Observe(
                 completed.tokens.first(pages * static_cast<std::size_t>(store_.PrefixGranularity())),
                 completed.prefix_hashes.first(pages), std::nullopt, access_epoch)) {
-            syncCheckpoint(ContentHash{completed.prefix_hashes[pages - 1]});
+            const ContentHash hash{completed.prefix_hashes[pages - 1]};
+            store_.Checkpoints().AttachProduction(hash, completed.checkpoint_lifecycle);
+            syncCheckpoint(hash);
         }
     }
     if (completed.publish_state &&
@@ -1072,18 +1615,9 @@ void CacheCoordinator::cacheCompletedBlocksForGroup(std::size_t group_index, Blo
     // An in-forward State checkpoint sits outside the table: its block is
     // published like a natural checkpoint's slot 1, under its page's hash.
     if constexpr (Tier == CacheTier::kDevice) {
-        if (GroupIsState(group_index) && completed.state_checkpoint_pages > 0 &&
-            group_index < completed.state_checkpoint_blocks.size() && completed.state_checkpoint_blocks[group_index]) {
-            _assert(completed.state_checkpoint_pages <= static_cast<std::int32_t>(completed.prefix_hashes.size()),
-                    "an in-forward State checkpoint lies inside the hashed prefix");
-            const CacheKey key{
-                .group_id = store_.Groups()[group_index].Id(),
-                .content_hash =
-                    ContentHash{
-                        completed.prefix_hashes[static_cast<std::size_t>(completed.state_checkpoint_pages - 1)]},
-                .page_offset = 0};
+        if (auto key = inForwardCheckpointKey(group_index, completed)) {
             cacheBlocksForGroup<Tier>(group_index, completed.state_checkpoint_blocks.subspan(group_index, 1),
-                                      std::span<const CacheKey>(&key, 1), /*first_logical_block=*/1, access_epoch,
+                                      std::span<const CacheKey>(&*key, 1), /*first_logical_block=*/1, access_epoch,
                                       CacheBoundaryKind::kEndpoint, completed.stream_completed_to_host);
         }
     }
@@ -1140,7 +1674,7 @@ std::int32_t CacheCoordinator::PublishedSinkPages(const CompletedPages& complete
         for (const CacheStore::PublishedRange& range : store_.CompletedBlockRanges(i, completed)) {
             if (range.sink) {
                 const std::int32_t past_end = range.first_cache_block + static_cast<std::int32_t>(range.keys.size());
-                pages = std::max(pages, (past_end + blocks_per_page - 1) / blocks_per_page);
+                pages = std::max(pages, CeilDiv(past_end, blocks_per_page));
             }
         }
     }
@@ -1212,9 +1746,9 @@ void CacheCoordinator::RefreshRetainedCheckpoint(std::span<CacheBlockRef> blocks
     const SessionCacheOwner session = SessionForAccess(request_access_epoch);
     const std::uint64_t access_epoch = history_.IssueAccessEpoch();
     for (CacheBlockRef& block : blocks) {
-        _assert(
-            block.IsOwnedBy(store_.DevicePool()) || store_.HostPool() != nullptr && block.IsOwnedBy(*store_.HostPool()),
-            "a retained checkpoint belongs to a cache tier");
+        _assert(block.IsOwnedBy(store_.DevicePool()) ||
+                    (store_.HostPool() != nullptr && block.IsOwnedBy(*store_.HostPool())),
+                "a retained checkpoint belongs to a cache tier");
         const BlockPool& pool = block.IsOwnedBy(store_.DevicePool()) ? store_.DevicePool() : *store_.HostPool();
         const auto group_id = pool.BoundGroup(block->Location().lcm_block_id);
         _assert(group_id.has_value(), "an occupied cache block belongs to a group");
@@ -1385,7 +1919,7 @@ std::vector<std::vector<ImageSlot>> CacheCoordinator::PublishedDataSlotsAfter(st
                 // to that canonical block.
                 CacheBlockRef canonical = store_.Groups()[i].Index().Find(store_.DevicePool(), range.keys[j]);
                 slots.push_back(ImageSlot{.slot_index = slot,
-                                          .block = canonical ? std::move(canonical) : blocks[index],
+                                          .block = canonical ? std::move(canonical) : CacheBlockRef{blocks[index]},
                                           .key = range.keys[j],
                                           .logical_block_index = slot,
                                           .boundary_kind = range.boundary_kind});
@@ -1487,7 +2021,7 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                  BlockPool* snapshot_pool, bool stream_device_cache_to_host, bool write_back_evictions,
                                  std::int64_t checkpoint_retention_requests,
-                                 std::int32_t checkpoint_retention_leaf_distance) {
+                                 std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins) {
     _assert(!specs.empty(), "MakeCoordinator requires at least one spec");
     _assert(prefix_granularity > 0, "prefix_granularity must be > 0");
     _assert(specs.size() <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
@@ -1527,7 +2061,8 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                             stream_device_cache_to_host,
                             write_back_evictions,
                             checkpoint_retention_requests,
-                            checkpoint_retention_leaf_distance};
+                            checkpoint_retention_leaf_distance,
+                            reuse_device_pins};
 }
 
 }  // namespace tokenspeed

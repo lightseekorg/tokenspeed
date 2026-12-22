@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import importlib.util
@@ -65,6 +85,7 @@ def _group(group_id: str, *fields, **spec_kwargs):
 
 
 class TestCacheMemoryPlanTest:
+    @pytest.mark.parametrize("shard_count", [1, 8])
     @pytest.mark.parametrize(
         ("grain", "kernel_page_size", "parents", "packing", "error"),
         [
@@ -72,14 +93,14 @@ class TestCacheMemoryPlanTest:
             (8192, 1, 262143, 1, None),
             (256, 256, 262143, 1, None),
             (256, 256, 262143, 2, None),
-            (256, 256, 262144, 1, "kernel write slot 2147483903"),
-            (256, 256, 262144, 2, "kernel write slot 2147483903"),
+            (256, 256, 262144, 1, "kernel token slot 2147483903"),
+            (256, 256, 262144, 2, "kernel token slot 2147483903"),
             (256, 1, 262144, 1, "atom page id"),
             (256, 1, 262144, 2, "atom page id"),
         ],
     )
     def test_bound_plan_checks_translated_int32_addresses(
-        self, grain, kernel_page_size, parents, packing, error
+        self, grain, kernel_page_size, parents, packing, error, shard_count
     ):
         field = self.plan_module.CacheFieldSpec
         plan = self._plan_fields(
@@ -104,7 +125,7 @@ class TestCacheMemoryPlanTest:
                 ),
             },
             prefix_granularity=grain,
-            num_lcm_blocks=parents,
+            num_lcm_blocks=parents // shard_count,
             cache_blocks_per_lcm_block={"history": packing, "state": 1},
             max_padding_fraction=float("inf"),
         )
@@ -120,6 +141,7 @@ class TestCacheMemoryPlanTest:
                 kernel_subpages=ratio,
                 kernel_page_size=kernel_page_size,
                 max_write_slot=(1 << 31) - 1,
+                shard_count=shard_count,
             )
 
         if error is None:

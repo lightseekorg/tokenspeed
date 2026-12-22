@@ -57,6 +57,12 @@ class LinearAttnConfig(AttnComponentSpec):
     head_k_dim: int
     head_v_dim: int
     conv_kernel_size: int
+    # Number of Householder delta updates per real token (1 for GDN/KDA, 3 for
+    # NemoChonk GDP). Explicit with no default: changes conv width and math.
+    num_householder: int
+    # Optional minimum log-decay clamp (e.g. -20.0 on NemoChonk Flash, None on
+    # Nano and GDN/KDA). Explicit with no default: changes decay math.
+    decay_lower_bound: float | None
     # 0-based global indices of the linear-attention layers. Non-empty by
     # construction: a model without linear layers gets no LinearAttnConfig.
     layer_ids: tuple[int, ...]
@@ -67,10 +73,10 @@ class LinearAttnConfig(AttnComponentSpec):
     replay_ssm: bool = False
     # Draft-tree verify windows (topk > 1); a ReplaySSM tree keeps node states in one shared workspace.
     draft_tree: bool = False
-    # KDA: records each request slot keeps per layer between dense-state
-    # folds, counting the verify window (--kda-history-capacity). None keeps
-    # the default of kv_cache/recipes/kda.py:kda_history_capacity.
-    kda_history_capacity: int | None = None
+    # Explicit records per history slot and layer, including the verify window.
+    # None lets the backend use its default replay behavior.
+    history_capacity: int | None = None
+    gdn_verify_backend: str = "triton"
     # Whether that workspace exists: Mamba2 rebuilds a branch's state by replaying its ancestors instead.
     tree_node_state_workspace: ClassVar[bool] = True
 
@@ -79,6 +85,19 @@ class LinearAttnConfig(AttnComponentSpec):
             raise ValueError("layer_ids must be non-empty")
         if self.tp_size <= 0:
             raise ValueError(f"tp_size must be positive, got {self.tp_size}")
+        if self.num_householder <= 0:
+            raise ValueError(
+                f"num_householder must be positive, got {self.num_householder}"
+            )
+        if self.gdn_verify_backend == "flashinfer" and (
+            self.num_householder != 1 or self.decay_lower_bound is not None
+        ):
+            # The FlashInfer verify kernel implements the GDN recurrence only.
+            raise ValueError(
+                "--gdn-verify-backend flashinfer requires a GDN model "
+                f"(num_householder={self.num_householder}, "
+                f"decay_lower_bound={self.decay_lower_bound})"
+            )
         if self.num_k_heads % self.tp_size or self.num_v_heads % self.tp_size:
             raise ValueError(
                 f"linear-attention heads (k={self.num_k_heads}, "
@@ -88,9 +107,10 @@ class LinearAttnConfig(AttnComponentSpec):
 
     @property
     def conv_dim(self) -> int:
-        """Width of the short causal conv over q/k/v (q and k share key geometry)."""
+        """Width of the short causal conv over q|k|v: q + n*k + n*v."""
         return (
-            2 * self.num_k_heads * self.head_k_dim + self.num_v_heads * self.head_v_dim
+            (1 + self.num_householder) * self.num_k_heads * self.head_k_dim
+            + self.num_householder * self.num_v_heads * self.head_v_dim
         )
 
     @property
@@ -140,17 +160,24 @@ class LinearAttnConfig(AttnComponentSpec):
                 head_k_dim=head_dim,
                 head_v_dim=head_dim,
                 conv_kernel_size=int(kda["short_conv_kernel_size"]),
+                num_householder=1,
+                decay_lower_bound=None,
                 layer_ids=tuple(linear_layer_ids),
                 tp_size=tp_size,
-                kda_history_capacity=server_args.kda_history_capacity,
             )
-        # Qwen3.5 GDN: flat fields, asymmetric k/v heads.
+        # Qwen3.5 GDN / Mistral GDP: flat fields, optional Householder + lower bound.
+        raw_householder = getattr(text_config, "linear_num_householder", 1)
+        raw_lower_bound = getattr(text_config, "linear_decay_lower_bound", None)
         return cls(
             num_k_heads=int(text_config.linear_num_key_heads),
             num_v_heads=int(text_config.linear_num_value_heads),
             head_k_dim=int(text_config.linear_key_head_dim),
             head_v_dim=int(text_config.linear_value_head_dim),
             conv_kernel_size=int(text_config.linear_conv_kernel_dim),
+            num_householder=int(raw_householder),
+            decay_lower_bound=(
+                None if raw_lower_bound is None else float(raw_lower_bound)
+            ),
             layer_ids=tuple(linear_layer_ids),
             tp_size=tp_size,
         )
@@ -190,6 +217,8 @@ class Mamba2Config(LinearAttnConfig):
             head_k_dim=int(text_config.ssm_state_size),
             head_v_dim=int(text_config.mamba_head_dim),
             conv_kernel_size=int(text_config.conv_kernel),
+            num_householder=1,
+            decay_lower_bound=None,
             layer_ids=tuple(linear_layer_ids),
             tp_size=server_args.mapping.linear_attn.tp_size,
             chunk_size=int(text_config.chunk_size),

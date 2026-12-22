@@ -47,6 +47,21 @@ if TYPE_CHECKING:
     )
 
 
+@dataclass(frozen=True)
+class DeferredExpertRows:
+    """Per-route output before the weighted sum and shared-expert add.
+
+    The flat int32 index maps token/choice pairs to padded BF16 routed
+    rows. Negative entries are absent on this rank. Weights already
+    include routing scale. The shared BF16 contribution is optional.
+    """
+
+    routed: torch.Tensor
+    weights: torch.Tensor
+    index: torch.Tensor
+    shared: torch.Tensor | None
+
+
 class AllReduceFusionPattern(Enum):
     """Whether the input is a local contribution or deferred expert rows."""
 
@@ -115,7 +130,7 @@ def create_allreduce_fusion_workspace(
     max_num_tokens: int,
     rms_eps: float,
 ) -> AllReduceFusionWorkspace:
-    """Collectively prepare FlashInfer LL/BT/HT before graph capture.
+    """Collectively prepare the routed FlashInfer protocols before graph capture.
 
     Args:
         group: TP4, TP8, or TP16 group; all ranks must supply identical configuration
@@ -245,7 +260,7 @@ def allreduce_fusion(
     capability=CapabilityRequirement(
         vendors=frozenset({"nvidia"}),
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
     ),
     signatures=frozenset({_SIGNATURE}),
     traits={

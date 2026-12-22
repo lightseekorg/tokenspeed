@@ -49,6 +49,11 @@ ATTNRES_MAX_ROWS = 16
 ATTNRES_EPILOGUE_MAX_ROWS = 32
 # Rows the fused Lamport two-shot serves.
 ATTNRES_LAMPORT_MAX_ROWS = 32
+# Rows the bank two-shot serves, which reads each row's block snapshots itself
+# while the row's reduction is in flight.
+ATTNRES_BANK_MAX_ROWS = 288
+# Block snapshots a bank finisher scores per cross-wave reduction.
+_BANK_CHUNK = 8
 _LAMPORT_STAGES = 3
 # Columns of a row block that one exchange program carries.
 _LAMPORT_TILE = 128
@@ -125,6 +130,7 @@ class IrisAttnResState:
         max_rows: int,
         dtype: torch.dtype,
         lamport_max_rows: int = 0,
+        bank_max_rows: int = 0,
     ) -> None:
         self._arch = iris_arch_policy()
         self.peers = peers
@@ -159,6 +165,157 @@ class IrisAttnResState:
             self.peer_lamport_mailboxes = tuple(
                 base + offset for base in self.heap_bases
             )
+        assert bank_max_rows <= ATTNRES_BANK_MAX_ROWS
+        self.bank_max_rows = bank_max_rows
+        self.bank_mailbox: torch.Tensor | None = None
+        self.bank_epochs: torch.Tensor | None = None
+        self.peer_bank_mailboxes: tuple[int, ...] = ()
+        if bank_max_rows:
+            self.bank_mailbox = peers.ctx.empty(
+                _lamport_mailbox_shape(bank_max_rows, self.world_size), dtype=dtype
+            )
+            self.bank_mailbox.view(torch.int32).fill_(-2147483648)
+            self.bank_epochs = torch.zeros(
+                (bank_max_rows,), dtype=torch.int32, device=self.device
+            )
+            offset = self.bank_mailbox.data_ptr() - self.heap_bases[self.rank]
+            self.peer_bank_mailboxes = tuple(base + offset for base in self.heap_bases)
+
+    def bank_supported(
+        self,
+        partial: torch.Tensor,
+        residual: torch.Tensor | None,
+        block_residual: torch.Tensor,
+        num_valid_blocks: int,
+        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> bool:
+        """Whether ``bank`` serves these rows.
+
+        Args:
+            partial: This rank's contiguous BF16 ``[rows, hidden]`` attention
+                partial.
+            residual: Contiguous BF16 residual to add the reduced partial to,
+                or None to use the reduction itself.
+            block_residual: Block-major ``[blocks, rows, hidden]`` snapshots.
+            num_valid_blocks: Number of leading snapshots to mix.
+            weights: Score, score-normalization, and output-normalization
+                weights, in that order.
+        """
+        rows = partial.shape[0] if partial.ndim == 2 else 0
+        hidden = ATTNRES_HIDDEN_SIZE
+        return (
+            current_platform().is_cdna4
+            and self.bank_mailbox is not None
+            and 0 < rows <= self.bank_max_rows
+            and partial.shape == (rows, hidden)
+            and partial.dtype == torch.bfloat16
+            and partial.is_contiguous()
+            and partial.device == self.device
+            and (
+                residual is None
+                or (
+                    residual.shape == partial.shape
+                    and residual.dtype == partial.dtype
+                    and residual.is_contiguous()
+                    and residual.device == self.device
+                )
+            )
+            and block_residual.ndim == 3
+            and block_residual.shape[1:] == partial.shape
+            and block_residual.dtype == partial.dtype
+            and block_residual.stride(2) == 1
+            and block_residual.device == self.device
+            and isinstance(num_valid_blocks, int)
+            and 0 <= num_valid_blocks <= block_residual.shape[0]
+            and all(
+                weight.shape == (hidden,)
+                and weight.dtype == partial.dtype
+                and weight.is_contiguous()
+                and weight.device == self.device
+                for weight in weights
+            )
+        )
+
+    def bank_preferred(self, rows: int, num_valid_blocks: int) -> bool:
+        """Whether ``bank`` beats the separate reduce and mix at this shape."""
+        return rows < 192 or num_valid_blocks <= 9
+
+    def bank(
+        self,
+        partial: torch.Tensor,
+        residual: torch.Tensor | None,
+        block_residual: torch.Tensor,
+        num_valid_blocks: int,
+        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        score_eps: float,
+        output_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reduce an attention partial and mix it with its block snapshots.
+
+        Args:
+            partial: This rank's contiguous BF16 ``[rows, hidden]`` attention
+                partial.
+            residual: Contiguous BF16 residual to add the reduced partial to,
+                or None to use the reduction itself.
+            block_residual: Block-major ``[blocks, rows, hidden]`` snapshots.
+            num_valid_blocks: Number of leading snapshots to mix.
+            weights: Score, score-normalization, and output-normalization
+                weights, in that order.
+            score_eps: Epsilon of the score RMS normalization.
+            output_eps: Epsilon of the output RMS normalization.
+
+        Returns ``(hidden, residual_out)``: ``residual_out`` is the BF16 sum of
+        the reduced partial and ``residual`` (the reduction where it is None),
+        and ``hidden`` the output-normalized AttnRes mix of the first
+        ``num_valid_blocks`` snapshots and ``residual_out``, as
+        ``attn_res_fwd`` makes it up to FP32 summation order.
+        """
+        assert self.bank_supported(
+            partial, residual, block_residual, num_valid_blocks, weights
+        )
+        assert score_eps > 0.0 and output_eps > 0.0
+        rows = partial.shape[0]
+        hidden = torch.empty_like(partial)
+        residual_out = torch.empty_like(partial)
+        pairs = rows * (ATTNRES_HIDDEN_SIZE // self.world_size // _LAMPORT_TILE)
+        exchangers = -(-pairs // _NUM_SUBGROUPS)
+        res_weight, rms_weight, output_weight = weights
+        iris_k3attn_bank_twoshot[(exchangers + rows,)](
+            partial,
+            partial if residual is None else residual,
+            block_residual,
+            res_weight,
+            rms_weight,
+            output_weight,
+            hidden,
+            residual_out,
+            self.bank_mailbox,
+            self.bank_epochs,
+            *self.peer_bank_mailboxes,
+            rows,
+            exchangers,
+            block_residual.stride(0),
+            block_residual.stride(1),
+            RANK=self.rank,
+            WORLD_SIZE=self.world_size,
+            HIDDEN=ATTNRES_HIDDEN_SIZE,
+            BLOCK=triton.next_power_of_2(ATTNRES_HIDDEN_SIZE),
+            TILE=_LAMPORT_TILE,
+            MAX_SLOT_ELEMENTS=self.bank_mailbox.shape[-1],
+            NUM_STAGES=_LAMPORT_STAGES,
+            BLOCKS=num_valid_blocks,
+            CHUNK=_BANK_CHUNK,
+            HAS_RESIDUAL=residual is not None,
+            SCORE_EPS=score_eps,
+            OUTPUT_EPS=output_eps,
+            ELEMENTS_PER_THREAD=_ELEMENTS_PER_THREAD,
+            NUM_WARPS=_NUM_SUBGROUPS,
+            SUBGROUP_SIZE=64,
+            PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
+            num_warps=_NUM_SUBGROUPS,
+        )
+        return hidden, residual_out
 
     def run(
         self,
@@ -925,6 +1082,428 @@ def _iris_attnres_twoshot_finish(
     gl.store(epochs + row, ((stage + 1) % NUM_STAGES).to(gl.int32))
 
 
+def _bank_twoshot_metadata(grid, kernel, args):
+    # The partial (and residual) read, its pieces scattered and the sums
+    # gathered back, every snapshot read, and the hidden and residual rows.
+    return {
+        "name": kernel.name,
+        "bytes": args["rows"]
+        * args["HIDDEN"]
+        * (args["BLOCKS"] + 5 + int(args["HAS_RESIDUAL"]))
+        * 2,
+    }
+
+
+@gluon.jit(
+    launch_metadata=_bank_twoshot_metadata,
+    do_not_specialize=["rows", "NUM_EXCHANGERS"],
+)
+def iris_k3attn_bank_twoshot(
+    partial_ptr,
+    residual_ptr,
+    block_ptr,
+    res_weight_ptr,
+    rms_weight_ptr,
+    output_weight_ptr,
+    hidden_ptr,
+    residual_out_ptr,
+    region_sym_ptr,
+    epochs,
+    region_0,
+    region_1,
+    region_2,
+    region_3,
+    region_4,
+    region_5,
+    region_6,
+    region_7,
+    rows,
+    NUM_EXCHANGERS,
+    stride_block_n,
+    stride_block_t,
+    RANK: gl.constexpr,
+    WORLD_SIZE: gl.constexpr,
+    HIDDEN: gl.constexpr,
+    BLOCK: gl.constexpr,
+    TILE: gl.constexpr,
+    MAX_SLOT_ELEMENTS: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
+    BLOCKS: gl.constexpr,
+    CHUNK: gl.constexpr,
+    HAS_RESIDUAL: gl.constexpr,
+    SCORE_EPS: gl.constexpr,
+    OUTPUT_EPS: gl.constexpr,
+    ELEMENTS_PER_THREAD: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    SUBGROUP_SIZE: gl.constexpr,
+    PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+):
+    """``iris_k3attn_lamport_twoshot`` that mixes from the block snapshots.
+
+    The exchange is the two-shot's, with each subgroup of the
+    NUM_EXCHANGERS programs carrying one TILE of one row's column blocks.
+    Program NUM_EXCHANGERS + r finishes row r: it scores the row's BLOCKS
+    snapshots of ``block_ptr`` (block-major) into an online softmax partial
+    while the row's reduction is in flight, then folds in the reduced row
+    plus ``residual_ptr`` as ``_iris_attnres_mix_row`` does. Mailboxes and
+    per-row counters follow ``iris_k3attn_lamport_twoshot``.
+    """
+    gl.static_assert(WORLD_SIZE == 8)
+    gl.static_assert(NUM_STAGES >= 3)
+    gl.static_assert(MAX_SLOT_ELEMENTS % 8 == 0)
+    program = gl.program_id(0)
+    regions = (
+        region_0,
+        region_1,
+        region_2,
+        region_3,
+        region_4,
+        region_5,
+        region_6,
+        region_7,
+    )
+    if program < NUM_EXCHANGERS:
+        _iris_attnres_bank_exchange(
+            partial_ptr,
+            region_sym_ptr,
+            epochs,
+            regions,
+            program,
+            rows,
+            RANK,
+            WORLD_SIZE,
+            HIDDEN,
+            TILE,
+            MAX_SLOT_ELEMENTS,
+            NUM_STAGES,
+            NUM_WARPS,
+            SUBGROUP_SIZE,
+            PEER_SIGNAL_STORE_CACHE,
+        )
+    else:
+        _iris_attnres_bank_finish(
+            residual_ptr,
+            block_ptr,
+            res_weight_ptr,
+            rms_weight_ptr,
+            output_weight_ptr,
+            hidden_ptr,
+            residual_out_ptr,
+            region_sym_ptr,
+            epochs,
+            program - NUM_EXCHANGERS,
+            stride_block_n,
+            stride_block_t,
+            WORLD_SIZE,
+            HIDDEN,
+            BLOCK,
+            MAX_SLOT_ELEMENTS,
+            NUM_STAGES,
+            BLOCKS,
+            CHUNK,
+            HAS_RESIDUAL,
+            SCORE_EPS,
+            OUTPUT_EPS,
+            ELEMENTS_PER_THREAD,
+            NUM_WARPS,
+            SUBGROUP_SIZE,
+        )
+
+
+@gluon.jit
+def _iris_attnres_bank_exchange(
+    partial_ptr,
+    region_sym_ptr,
+    epochs,
+    regions,
+    program,
+    rows,
+    RANK: gl.constexpr,
+    WORLD_SIZE: gl.constexpr,
+    HIDDEN: gl.constexpr,
+    TILE: gl.constexpr,
+    MAX_SLOT_ELEMENTS: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    SUBGROUP_SIZE: gl.constexpr,
+    PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+):
+    """``_iris_attnres_twoshot_exchange`` with a (row, tile) pair a subgroup.
+
+    Subgroups never wait on each other, so each polls only its own pair.
+    """
+    COLUMNS: gl.constexpr = HIDDEN // WORLD_SIZE
+    VECTOR: gl.constexpr = TILE // SUBGROUP_SIZE
+    TILES: gl.constexpr = COLUMNS // TILE
+    gl.static_assert(TILE == SUBGROUP_SIZE * VECTOR and VECTOR % 2 == 0)
+    gl.static_assert(COLUMNS % TILE == 0)
+    PHASE: gl.constexpr = WORLD_SIZE * MAX_SLOT_ELEMENTS
+    lanes: gl.constexpr = gl.BlockedLayout(
+        [1, VECTOR], [SUBGROUP_SIZE, 1], [NUM_WARPS, 1], [0, 1]
+    )
+    lane = gl.arange(0, NUM_WARPS * SUBGROUP_SIZE, layout=gl.SliceLayout(1, lanes))
+    element = gl.arange(0, VECTOR, layout=gl.SliceLayout(0, lanes))
+    pair = program * NUM_WARPS + lane // SUBGROUP_SIZE
+    valid = pair < rows * TILES
+    row = pair // TILES
+    mask = valid[:, None] & (element[None, :] < VECTOR)
+    column = (
+        (pair % TILES)[:, None] * TILE
+        + (lane % SUBGROUP_SIZE)[:, None] * VECTOR
+        + element[None, :]
+    )
+    stage = gl.load(epochs + row, mask=valid, other=0) % NUM_STAGES
+    # Each pack's offset in a source's reduce-scatter slot of its row's stage.
+    slot_offsets = (stage * (2 * PHASE) + row * COLUMNS)[:, None] + column
+    # chunks[delta] is this rank's tile of block (RANK + delta) % WORLD_SIZE.
+    chunks = ()
+    for delta in gl.static_range(WORLD_SIZE):
+        chunks += (
+            _iris_sanitize_lamport_bf16(
+                gl.amd.cdna4.buffer_load(
+                    partial_ptr,
+                    row[:, None] * HIDDEN
+                    + ((RANK + delta) % WORLD_SIZE) * COLUMNS
+                    + column,
+                    mask=mask,
+                    other=0.0,
+                )
+            ),
+        )
+    _iris_lamport_push(
+        chunks[1:],
+        regions,
+        RANK * MAX_SLOT_ELEMENTS,
+        slot_offsets,
+        mask,
+        program,
+        RANK,
+        WORLD_SIZE,
+        PEER_SIGNAL_STORE_CACHE,
+    )
+    scattered = _iris_wait_lamport_slots(
+        region_sym_ptr,
+        slot_offsets,
+        valid,
+        RANK,
+        WORLD_SIZE,
+        MAX_SLOT_ELEMENTS,
+        lanes,
+    )
+    for source in gl.static_range(0, WORLD_SIZE):
+        if source == RANK:
+            term = chunks[0]
+        else:
+            term = scattered[(source - RANK + WORLD_SIZE) % WORLD_SIZE - 1]
+        if source == 0:
+            accumulator = term.to(gl.float32)
+        else:
+            accumulator += term.to(gl.float32)
+    owned = _iris_sanitize_lamport_bf16(accumulator.to(gl.bfloat16))
+    published = ()
+    for _ in gl.static_range(1, WORLD_SIZE):
+        published += (owned,)
+    gathered = PHASE + RANK * MAX_SLOT_ELEMENTS
+    _iris_lamport_push(
+        published,
+        regions,
+        gathered,
+        slot_offsets,
+        mask,
+        program,
+        RANK,
+        WORLD_SIZE,
+        PEER_SIGNAL_STORE_CACHE,
+    )
+    gl.amd.cdna4.buffer_store(
+        owned, region_sym_ptr + gathered, slot_offsets, mask=mask, cache=".wt"
+    )
+    sentinel = (
+        gl.where(slot_offsets % 2 == 0, 0, 0x8000)
+        .to(gl.uint16)
+        .to(gl.bfloat16, bitcast=True)
+    )
+    for delta in gl.static_range(1, WORLD_SIZE):
+        source = (RANK + delta) % WORLD_SIZE
+        gl.amd.cdna4.buffer_store(
+            sentinel,
+            region_sym_ptr + source * MAX_SLOT_ELEMENTS,
+            slot_offsets,
+            mask=mask,
+            cache=".wt",
+        )
+
+
+@gluon.jit
+def _iris_attnres_bank_finish(
+    residual_ptr,
+    block_ptr,
+    res_weight_ptr,
+    rms_weight_ptr,
+    output_weight_ptr,
+    hidden_ptr,
+    residual_out_ptr,
+    region_sym_ptr,
+    epochs,
+    row,
+    stride_block_n,
+    stride_block_t,
+    WORLD_SIZE: gl.constexpr,
+    HIDDEN: gl.constexpr,
+    BLOCK: gl.constexpr,
+    MAX_SLOT_ELEMENTS: gl.constexpr,
+    NUM_STAGES: gl.constexpr,
+    BLOCKS: gl.constexpr,
+    CHUNK: gl.constexpr,
+    HAS_RESIDUAL: gl.constexpr,
+    SCORE_EPS: gl.constexpr,
+    OUTPUT_EPS: gl.constexpr,
+    ELEMENTS_PER_THREAD: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    SUBGROUP_SIZE: gl.constexpr,
+):
+    """Score ``row``'s snapshots, wait for its gathered blocks, and mix."""
+    COLUMNS: gl.constexpr = HIDDEN // WORLD_SIZE
+    BLOCK_PACKS: gl.constexpr = COLUMNS // ELEMENTS_PER_THREAD
+    gl.static_assert(COLUMNS % ELEMENTS_PER_THREAD == 0)
+    PHASE: gl.constexpr = WORLD_SIZE * MAX_SLOT_ELEMENTS
+    stage = gl.load(epochs + row).to(gl.uint32).to(gl.uint64) % NUM_STAGES
+    gathered_base = stage * (2 * PHASE) + PHASE
+    packed: gl.constexpr = gl.BlockedLayout(
+        [1, ELEMENTS_PER_THREAD], [SUBGROUP_SIZE, 1], [NUM_WARPS, 1], [0, 1]
+    )
+    layout: gl.constexpr = gl.BlockedLayout(
+        [ELEMENTS_PER_THREAD], [SUBGROUP_SIZE], [NUM_WARPS], [0]
+    )
+    # CHUNK snapshots of the row, an ELEMENTS_PER_THREAD run of each a thread.
+    snapshots: gl.constexpr = gl.BlockedLayout(
+        [1, ELEMENTS_PER_THREAD], [1, SUBGROUP_SIZE], [1, NUM_WARPS], [1, 0]
+    )
+    pack = gl.arange(0, BLOCK // ELEMENTS_PER_THREAD, layout=gl.SliceLayout(1, packed))
+    pack_element = gl.arange(0, ELEMENTS_PER_THREAD, layout=gl.SliceLayout(0, packed))
+    valid = pack < HIDDEN // ELEMENTS_PER_THREAD
+    pack_mask = valid[:, None] & (pack_element[None, :] < ELEMENTS_PER_THREAD)
+    source_offsets = (
+        (pack // BLOCK_PACKS)[:, None] * MAX_SLOT_ELEMENTS
+        + row * COLUMNS
+        + (pack % BLOCK_PACKS)[:, None] * ELEMENTS_PER_THREAD
+        + pack_element[None, :]
+    ).to(gl.int32)
+
+    element = gl.arange(0, BLOCK, layout=layout)
+    mask = element < HIDDEN
+    row_offsets = (row * HIDDEN + element).to(gl.int32)
+    weight_offsets = element.to(gl.int32)
+    # None of these depends on the reduction.
+    if HAS_RESIDUAL:
+        residual = gl.amd.cdna4.buffer_load(
+            residual_ptr, row_offsets, mask=mask, other=0.0
+        )
+    scorer = gl.amd.cdna4.buffer_load(
+        res_weight_ptr, weight_offsets, mask=mask, other=0.0
+    ).to(gl.float32)
+    scorer *= gl.amd.cdna4.buffer_load(
+        rms_weight_ptr, weight_offsets, mask=mask, other=0.0
+    ).to(gl.float32)
+    output_weight = gl.amd.cdna4.buffer_load(
+        output_weight_ptr, weight_offsets, mask=mask, other=0.0
+    )
+    if BLOCKS > 0:
+        hidden = gl.arange(0, BLOCK, layout=gl.SliceLayout(0, snapshots))
+        hidden_mask = hidden < HIDDEN
+        snapshot_scorer = gl.convert_layout(scorer, gl.SliceLayout(0, snapshots))
+        candidate = gl.arange(0, CHUNK, layout=gl.SliceLayout(1, snapshots))
+        token_offsets = row.to(gl.int64) * stride_block_t + hidden
+        for chunk in gl.static_range((BLOCKS + CHUNK - 1) // CHUNK):
+            index = chunk * CHUNK + candidate
+            live = index < BLOCKS
+            values = gl.load(
+                block_ptr
+                + index.to(gl.int64)[:, None] * stride_block_n
+                + token_offsets[None, :],
+                mask=live[:, None] & hidden_mask[None, :],
+                other=0.0,
+            ).to(gl.float32)
+            square_sum = gl.sum(values * values, axis=1)
+            dot = gl.sum(values * snapshot_scorer[None, :], axis=1)
+            score = gl.where(
+                live, dot * gl.rsqrt(square_sum / HIDDEN + SCORE_EPS), float("-inf")
+            )
+            chunk_m = gl.max(score, axis=0)
+            if chunk == 0:
+                block_m = chunk_m
+                weight = gl.exp(score - block_m)
+                block_s = gl.sum(weight, axis=0)
+                block_acc = gl.convert_layout(
+                    gl.sum(weight[:, None] * values, axis=0), layout
+                )
+            else:
+                maximum = gl.maximum(block_m, chunk_m)
+                correction = gl.exp(block_m - maximum)
+                weight = gl.exp(score - maximum)
+                block_s = block_s * correction + gl.sum(weight, axis=0)
+                block_acc = block_acc * correction + gl.convert_layout(
+                    gl.sum(weight[:, None] * values, axis=0), layout
+                )
+                block_m = maximum
+
+    gathered = _iris_wait_lamport_sources(
+        region_sym_ptr + gathered_base, source_offsets, valid, packed
+    )
+    sentinel = (
+        gl.where(source_offsets % 2 == 0, 0, 0x8000)
+        .to(gl.uint16)
+        .to(gl.bfloat16, bitcast=True)
+    )
+    gl.amd.cdna4.buffer_store(
+        sentinel,
+        region_sym_ptr + gathered_base,
+        source_offsets,
+        mask=pack_mask,
+        cache=".wt",
+    )
+    reduced = gl.convert_layout(gl.reshape(gathered, [BLOCK]), layout)
+    if HAS_RESIDUAL:
+        prefix = (reduced.to(gl.float32) + residual.to(gl.float32)).to(gl.bfloat16)
+    else:
+        prefix = reduced
+    gl.amd.cdna4.buffer_store(
+        prefix.to(residual_out_ptr.dtype.element_ty),
+        residual_out_ptr,
+        row_offsets,
+        mask=mask,
+    )
+    prefix = prefix.to(gl.float32)
+    if BLOCKS > 0:
+        square_sum = gl.sum(gl.where(mask, prefix * prefix, 0.0), axis=0)
+        dot = gl.sum(gl.where(mask, prefix * scorer, 0.0), axis=0)
+        prefix_logit = dot * gl.rsqrt(square_sum / HIDDEN + SCORE_EPS)
+        maximum = gl.maximum(block_m, prefix_logit)
+        block_correction = gl.exp(block_m - maximum)
+        prefix_weight = gl.exp(prefix_logit - maximum)
+        inverse_sum = 1.0 / (block_s * block_correction + prefix_weight)
+        mixed = (
+            ((block_acc * block_correction + prefix_weight * prefix) * inverse_sum)
+            .to(gl.bfloat16)
+            .to(gl.float32)
+        )
+    else:
+        mixed = prefix
+    output_square_sum = gl.sum(gl.where(mask, mixed * mixed, 0.0), axis=0)
+    inverse_rms = gl.rsqrt(output_square_sum / HIDDEN + OUTPUT_EPS)
+    gl.amd.cdna4.buffer_store(
+        (mixed * inverse_rms * output_weight.to(gl.float32)).to(
+            hidden_ptr.dtype.element_ty
+        ),
+        hidden_ptr,
+        row_offsets,
+        mask=mask,
+    )
+    # Every subgroup read this row's stage before any advances it.
+    gl.barrier()
+    gl.store(epochs + row, ((stage + 1) % NUM_STAGES).to(gl.int32))
+
+
 @gluon.jit(do_not_specialize=["M"])
 def iris_k3attn_gated_projection_twoshot(
     x_ptr,
@@ -1386,7 +1965,6 @@ def iris_k3attn_push_oneshot(
         RANK,
         WORLD_SIZE,
         NUM_WARPS,
-        SUBGROUP_SIZE,
         WAIT_VMEM=WAIT_VMEM,
     )
     local_inbox = inbox_sym_ptr + inbox_slot_offset

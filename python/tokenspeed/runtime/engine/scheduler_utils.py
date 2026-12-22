@@ -33,6 +33,7 @@ from tokenspeed_engine.scheduler import (
     CacheGroupConfig,
     DiskConfig,
     SchedulerConfig,
+    SharedL2Config,
     StorageConfig,
 )
 
@@ -74,6 +75,44 @@ _DECODE_ALLOCATION_POLICIES = {
     "early": SchedulerConfig.DecodeAllocationPolicy.Early,
     "deferred": SchedulerConfig.DecodeAllocationPolicy.Deferred,
 }
+
+# Whether this engine wheel's scheduler has the Host store hold. An older wheel
+# has no hold fields (and holds nothing); its nanobind SchedulerConfig refuses
+# new attributes.
+_BINDING_HOLDS_HOST_STORES = hasattr(SchedulerConfig, "host_store_hold_max_plans")
+
+
+def set_store_hold_caps(
+    cfg: Any,
+    max_plans: int | None,
+    max_blocks: int | None,
+    *,
+    binding_holds: bool,
+) -> None:
+    """Pass the Host store hold's caps (``ServerArgs.store_hold_caps``) to a
+    scheduler config.
+
+    Args:
+        cfg: the ``SchedulerConfig`` being built.
+        max_plans, max_blocks: the caps, or None for each where no pinned Host
+            store exists (Validate accepts none, or 0 and 0, there and refuses
+            positive caps).
+        binding_holds: whether ``cfg``'s binding has the hold fields. Without
+            them no cap is set, which holds nothing as 0 and 0 would; positive
+            caps raise instead of being dropped.
+    """
+    if not binding_holds:
+        if (max_plans, max_blocks) not in ((None, None), (0, 0)):
+            raise ValueError(
+                "this tokenspeed-engine build has no Host store hold; "
+                "--kvstore-store-hold-max-plans and --kvstore-store-hold-max-blocks "
+                "need a newer engine"
+            )
+        return
+    if max_plans is not None:
+        cfg.host_store_hold_max_plans = max_plans
+    if max_blocks is not None:
+        cfg.host_store_hold_max_blocks = max_blocks
 
 
 def engram_context_len(text_config) -> int:
@@ -123,6 +162,10 @@ def make_config(
     enable_l3_storage: bool,
     role: str,
     *,
+    prefix_cache_evict_policy: str,
+    evict_host_tail_checkpoints_first: bool,
+    prefix_cache_gds_prefill_cost: Sequence[float] | None,
+    prefix_cache_gds_disk_block_costs: Sequence[float],
     max_resident_requests: int,
     num_snapshot_pages: int,
     host_group_packing: Sequence[int],
@@ -131,6 +174,8 @@ def make_config(
     num_disk_pages: int,
     disk_config: DiskConfig | None,
     host_write_policy: str,
+    host_store_hold_max_plans: int | None,
+    host_store_hold_max_blocks: int | None,
     prefill_decode_interval: int,
     prefill_decode_min_interval: int,
     max_consecutive_prefill_rounds: int,
@@ -145,6 +190,7 @@ def make_config(
     cache_groups: Sequence[CacheGroupConfig] | None = None,
     enable_mixed_prefill_decode: bool = False,
     enable_short_prefill_first: bool = False,
+    prefill_scheduling_policy: str | None = None,
     prefix_replay_tokens: int = 0,
     state_checkpoint_in_forward: bool = False,
     demote_superseded_state_checkpoints: bool = False,
@@ -153,14 +199,23 @@ def make_config(
     checkpoint_retention_requests: int | None = None,
     checkpoint_retention_leaf_distance: int | None = None,
     prefill_chunk_yield_tokens: int = 0,
+    kv_cache_proactive_eviction_watermark: float | None = None,
+    kv_cache_proactive_eviction_fraction: float | None = None,
+    shared_l2_config: SharedL2Config | None = None,
 ) -> SchedulerConfig:
     """Build the C++ scheduler's configuration.
 
     Args:
         num_device_pages: Device LCM blocks including the null page.
         max_scheduled_tokens: Per-step prefill token budget.
-        enable_short_prefill_first: Opt in to remaining-work ordering with
-            oldest-request protection; False preserves submission order.
+        enable_short_prefill_first: Legacy selector temporarily retained for
+            compatibility. New callers should select "short-prefill-first"
+            with prefill_scheduling_policy; existing callers should migrate.
+            With no explicit selection, False preserves submission order.
+        prefill_scheduling_policy: Explicit "fifo" or "short-prefill-first"
+            selection. None preserves enable_short_prefill_first and does not
+            require a scheduler wheel that supports the explicit selector.
+            Cannot be combined with enable_short_prefill_first=True.
         max_batch_size: Per-rank batch slots -- the most requests this rank
             runs at once (``--max-num-seqs`` over the attention-DP ranks).
         max_resident_requests: Per-rank requests that may own a request slot,
@@ -196,6 +251,22 @@ def make_config(
             refuses it where it cannot run). Required on every role; without a
             Host tier write_through has no effect, and the decode role's Host
             tier holds retraction images only.
+        host_store_hold_max_plans: The Host store hold
+            (``ServerArgs.store_hold_caps``): the most plans a write-through
+            Host store may wait for a plan that carries other cache work.
+            Required where write-through streams to a local Host L2 (fused
+            and prefill roles; 0 holds nothing), and positive on the fused
+            role only. Elsewhere None or 0 (with a block cap of 0):
+            ``SchedulerConfig::Validate`` refuses positive caps there.
+        host_store_hold_max_blocks: With host_store_hold_max_plans, the most
+            block transfers (Device pages pinned) held stores may copy before
+            a plan emits them all.
+        evict_host_tail_checkpoints_first: With local LRU write-back, evict
+            dirty Host-only partial-page State checkpoints before other dirty entries.
+        kv_cache_proactive_eviction_watermark: Target KV occupancy. Set together
+            with the fraction or omit both to disable proactive eviction.
+        kv_cache_proactive_eviction_fraction: Fraction of the headroom deficit
+            to reclaim each round.
         prefill_decode_interval: ``--prefill-decode-interval``: decode rounds
             owed to the running decodes after each round that schedules a
             prefill chunk, unless no decode can run, and the most rounds it
@@ -280,7 +351,16 @@ def make_config(
             (``SchedulerConfig::Validate`` refuses it elsewhere). The prefill
             role fills the budget a chunk leaves on its own whatever this
             value (docs/design/scheduler.md section 1.1).
+        shared_l2_config: With a shared L2 pool as the Host tier
+            (``--shared-l2-config``), the scheduler's limits on its writes, a
+            ``SharedL2Config``: the Host pages are then the pool's proxy and
+            hold no bytes. None without a pool.
     """
+    if prefill_scheduling_policy is not None and enable_short_prefill_first:
+        raise ValueError(
+            "--prefill-scheduling-policy cannot be combined with "
+            "--enable-short-prefill-first; choose one prefill policy"
+        )
     if not 0 <= prefix_replay_tokens <= (1 << 31) - 1:
         raise ValueError(
             "prefix_replay_tokens must fit a non-negative int32; "
@@ -336,18 +416,28 @@ def make_config(
     cfg.overlap_schedule_depth = overlap_schedule_depth
     cfg.disable_prefix_cache = disable_prefix_cache
     cfg.prefix_replay_tokens = prefix_replay_tokens
+    # Leave optional features at the binding's defaults on older engines.
+    # Explicit opt-ins still raise if the installed binding cannot support them.
     if state_checkpoint_in_forward:
-        # Set only when on: off is the binding's default, so the runtime keeps
-        # working with a scheduler wheel released before this field, where
-        # turning the option on raises AttributeError here instead of being
-        # ignored.
         cfg.state_checkpoint_in_forward = True
     if demote_superseded_state_checkpoints:
-        # Set only when on, as above.
         cfg.demote_superseded_state_checkpoints = True
     if drop_short_prompt_end_checkpoints:
-        # Likewise set only when on.
         cfg.drop_short_prompt_end_checkpoints = True
+    if prefix_cache_evict_policy != "lru":
+        cfg.prefix_cache_evict_policy = prefix_cache_evict_policy
+    if kv_cache_proactive_eviction_watermark is not None:
+        cfg.kv_cache_proactive_eviction_watermark = (
+            kv_cache_proactive_eviction_watermark
+        )
+    if kv_cache_proactive_eviction_fraction is not None:
+        cfg.kv_cache_proactive_eviction_fraction = kv_cache_proactive_eviction_fraction
+    if evict_host_tail_checkpoints_first:
+        cfg.evict_host_tail_checkpoints_first = True
+    if prefix_cache_gds_prefill_cost is not None:
+        cfg.prefix_cache_gds_prefill_cost = prefix_cache_gds_prefill_cost
+    if prefix_cache_gds_disk_block_costs:
+        cfg.prefix_cache_gds_disk_block_costs = list(prefix_cache_gds_disk_block_costs)
     if checkpoint_retention_requests is not None:
         # Set only when given, as above: an older scheduler wheel keeps its
         # plain LRU by default and refuses an explicit value.
@@ -357,8 +447,17 @@ def make_config(
     if prefill_chunk_yield_tokens:
         # Set only when on, for the same reason.
         cfg.prefill_chunk_yield_tokens = prefill_chunk_yield_tokens
+    if shared_l2_config is not None:
+        # Likewise set only with a pool.
+        cfg.shared_l2_config = shared_l2_config
     cfg.disable_l2_cache = disable_l2_cache
     cfg.host_write_policy = _HOST_WRITE_POLICIES[host_write_policy]
+    set_store_hold_caps(
+        cfg,
+        host_store_hold_max_plans,
+        host_store_hold_max_blocks,
+        binding_holds=_BINDING_HOLDS_HOST_STORES,
+    )
 
     cfg.enable_mixed_prefill_decode = enable_mixed_prefill_decode
     if prefill_decode_interval:
@@ -374,6 +473,14 @@ def make_config(
     if prefill_interval_min_decoding:
         # Set only when on, for the same reason.
         cfg.prefill_interval_min_decoding = prefill_interval_min_decoding
+    if prefill_scheduling_policy is not None:
+        # Resolve only an explicit selection: older wheels keep their default
+        # and legacy flag behavior, but must reject an unsupported new choice.
+        policies = {
+            "fifo": SchedulerConfig.PrefillSchedulingPolicy.Fifo,
+            "short-prefill-first": SchedulerConfig.PrefillSchedulingPolicy.ShortPrefillFirst,
+        }
+        cfg.prefill_scheduling_policy = policies[prefill_scheduling_policy]
     if enable_short_prefill_first:
         # Older scheduler wheels retain FIFO and reject an explicit opt-in.
         cfg.enable_short_prefill_first = True
@@ -394,6 +501,7 @@ def pool_to_cache_groups(pool: Any) -> list:
             spec,
             total_pages=counts[spec.group_id],
             cache_blocks_per_lcm_block=packing[spec.group_id],
+            l1_mapped_host_pool=spec.group_id in contract.independent_group_ids,
         )
         for spec in contract.group_specs
     ]
@@ -457,7 +565,7 @@ def resolve_dspark_prefix_replay_tokens(
     *,
     speculative_algorithm: str | None,
     enable_prefix_caching: bool,
-    enable_kvstore: bool,
+    has_host_tier: bool,
     disaggregation_mode: str,
     draft_model_path_use_base: bool,
     draft_model_config: Any | None,
@@ -469,7 +577,9 @@ def resolve_dspark_prefix_replay_tokens(
     are cache resident. Same-checkpoint DSpark configurations without that
     capability remain fail-closed. External generic DSpark configurations
     keep their existing scheduler behavior until they advertise an
-    equivalent contract.
+    equivalent contract. ``has_host_tier`` says whether the scheduler has a
+    Host tier: the local Host L2, or a shared L2 pool in its place
+    (``ServerArgs.has_host_tier``).
     """
 
     if speculative_algorithm != "DSPARK":
@@ -497,10 +607,10 @@ def resolve_dspark_prefix_replay_tokens(
         return 0
     # A drafter-private context cannot be restored from the host tier, with or
     # without prefix reuse.
-    if enable_kvstore:
+    if has_host_tier:
         raise ValueError(
-            "DSPARK captured-context replay does not support KVStore; "
-            "use --disable-kvstore."
+            "DSPARK captured-context replay does not support KVStore or a "
+            "shared L2 pool; use --disable-kvstore without --shared-l2-config."
         )
     if not enable_prefix_caching:
         return 0
@@ -752,7 +862,9 @@ def cache_ops_from_plan(
     L2 wire batches pass through; snapshot/restore batches become per-request
     operations. Host-only QUERY/GET/PUT/Cancel descriptors and Disk
     operations go to the storage tuple: the engine host's L3 and Disk
-    executors run them. Unknown kinds fail the whole conversion without
+    executors run them. A shared L2 pool's write, release and touch ops are
+    left out: the engine host's loop reads them from the plan and hands them
+    to the pool's client. Unknown kinds fail the whole conversion without
     partial submission.
 
     ``request_admission`` resolves each snapshot/restore request while the
@@ -791,6 +903,17 @@ def cache_ops_from_plan(
             ),
         ):
             storage.append(op)
+        elif isinstance(
+            op,
+            (
+                Cache.SharedL2ReleaseOp,
+                Cache.SharedL2WriteOp,
+                Cache.SharedL2TouchOp,
+            ),
+        ):
+            # The engine host's loop hands a plan's shared L2 ops to the
+            # pool's client.
+            continue
         else:
             raise TypeError(f"unsupported cache op kind: {type(op).__name__}")
     return CacheOperations(tuple(device), tuple(storage))
@@ -803,10 +926,12 @@ class PackedBlockTables(NamedTuple):
         tables: Per-group int32 views into the one device storage.
         tables_cpu: The same tables as views into one pinned host copy, for
             planning that must not wait on the device; empty unless asked for.
+        spans: Per-group ``(released, pages)`` bounds from the same scheduler read.
     """
 
     tables: dict[str, torch.Tensor]
     tables_cpu: dict[str, torch.Tensor]
+    spans: dict[str, np.ndarray]
 
 
 def block_tables_from_forward_op(
@@ -844,10 +969,13 @@ def packed_block_tables_from_forward_op(
     page indices, null hole = 0 preserved, ragged-row padding -1. No
     base-offset companion -- the cache path never compacts.
 
-    All groups ride ONE H2D copy and one kernel rebuilds them into ONE device
-    storage; the returned per-group views share it, which is the
-    precondition of the routers' one-launch fill of every group
-    (``GroupTableStacks.fill``). Per-group uploads would fail its
+    On Ascend 950, decode uploads compact windows when the transfer savings
+    amortize expansion. Ascend uses the absolute upload for host mirrors and
+    small savings. Other Ascend devices always use the absolute upload.
+    In the compact path all groups ride one H2D copy and one kernel
+    rebuilds them into one device storage; the returned per-group views share
+    it, which is the precondition of the routers' one-launch fill of every
+    group (``GroupTableStacks.fill``). Per-group uploads would fail its
     same-storage check and fall back to one launch per group. The copy
     carries the scheduler's compact row windows (``block_table_windows``)
     and their absolute spans (``block_table_spans``). The expansion fills
@@ -875,7 +1003,7 @@ def packed_block_tables_from_forward_op(
     Returns:
         Device and (with ``host_tables``) host per-group tensor views in
         ``expected_group_ids`` order when supplied, otherwise preserving
-        producer order.
+        producer order, together with the row spans read while packing.
 
     Raises:
         ValueError: If strict contract validation or a row span fails before
@@ -1019,7 +1147,61 @@ def packed_block_tables_from_forward_op(
         if host_tables:
             out_cpu[key] = torch.empty((rows, 0), dtype=torch.int32)
     if not packable:
-        return PackedBlockTables(out, out_cpu)
+        return PackedBlockTables(out, out_cpu, spans_by_id)
+    pin_memory = device.type in ("cuda", "npu")
+    from tokenspeed_kernel.ops.metadata import uses_compact_block_table_upload
+
+    if uses_compact_block_table_upload(
+        device,
+        host_tables=host_tables,
+        absolute_entries=total,
+        window_shapes=(arr.shape for _, arr, _, _, _ in packable),
+    ):
+        packed = _expand_packed_windows(packable, total, device, pin_memory)
+        if host_tables:
+            staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
+    else:
+        staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
+        packed = staged.to(device, non_blocking=True)
+    if host_tables:
+        for key, arr, columns, offset, _ in packable:
+            shape = (arr.shape[0], columns)
+            size = shape[0] * shape[1]
+            out_cpu[key] = staged[offset : offset + size].view(shape)
+    for key, arr, columns, offset, _ in packable:
+        shape = (arr.shape[0], columns)
+        size = shape[0] * shape[1]
+        out[key] = packed[offset : offset + size].view(shape)
+    return PackedBlockTables(out, out_cpu, spans_by_id)
+
+
+def _stage_packed_tables(packable, total: int, *, pin_memory: bool) -> torch.Tensor:
+    staged = torch.empty(total, dtype=torch.int32, pin_memory=pin_memory)
+    staged_np = staged.numpy()
+    for _, arr, columns, offset, first in packable:
+        rows, width = arr.shape
+        shape = (rows, columns)
+        size = rows * columns
+        host = staged_np[offset : offset + size].reshape(shape)
+        if width == columns:
+            np.copyto(host, arr)
+        elif rows == 1:
+            start = int(first[0])
+            host[:, :start] = 0
+            host[:, start : start + width] = arr
+            host[:, start + width :] = -1
+        else:
+            # Write each slice once, including long null prefixes, without
+            # broadcasting a table-sized temporary on the decode thread.
+            for destination, source, start_raw in zip(host, arr, first, strict=True):
+                start = int(start_raw)
+                destination[:start] = 0
+                destination[start : start + width] = source
+                destination[start + width :] = -1
+    return staged
+
+
+def _expand_packed_windows(packable, total, device, pin_memory):
     from tokenspeed_kernel.ops.metadata import (
         BLOCK_TABLE_ROW_FIELDS,
         expand_block_table_rows,
@@ -1031,7 +1213,6 @@ def packed_block_tables_from_forward_op(
     # Fresh pinned stages per step (event-fenced; reuse races overlap).
     # arr is a read-only zero-copy view over the C++ buffer; np.copyto
     # reads it into our own writable pinned tensors (never writes back).
-    pin_memory = device.type in ("cuda", "npu")
     upload = torch.empty(fields + num_values, dtype=torch.int32, pin_memory=pin_memory)
     upload_np = upload.numpy()
     row_fields = upload_np[:fields].reshape(num_rows, BLOCK_TABLE_ROW_FIELDS)
@@ -1055,27 +1236,7 @@ def packed_block_tables_from_forward_op(
     expand_block_table_rows(
         upload[:fields].view(num_rows, BLOCK_TABLE_ROW_FIELDS), upload[fields:], packed
     )
-    for key, arr, columns, offset, _ in packable:
-        shape = (arr.shape[0], columns)
-        size = shape[0] * shape[1]
-        out[key] = packed[offset : offset + size].view(shape)
-    if host_tables:
-        staged = torch.empty(total, dtype=torch.int32, pin_memory=pin_memory)
-        staged_np = staged.numpy()
-        for key, arr, columns, offset, first in packable:
-            rows, width = arr.shape
-            shape = (rows, columns)
-            size = shape[0] * shape[1]
-            host = staged_np[offset : offset + size].reshape(shape)
-            if width == shape[1]:
-                np.copyto(host, arr)
-            else:
-                for row, start in enumerate(first):
-                    host[row, :start] = 0
-                    host[row, start : start + width] = arr[row]
-                    host[row, start + width :] = -1
-            out_cpu[key] = staged[offset : offset + size].view(shape)
-    return PackedBlockTables(out, out_cpu)
+    return packed
 
 
 def _classify_param(name: str) -> str:
@@ -1156,14 +1317,17 @@ def log_gpu_memory_summary(
     kv_pool=None,
     draft_kv_pool=None,
     device: str = "cuda",
+    *,
+    host_backed_parameter_ids: set[int],
 ) -> None:
     """Log a per-rank accelerator memory breakdown after cache allocation.
 
     Weight groups are summed from the model's parameters and buffers (deduped
-    by storage pointer). A draft model (speculative decoding) is summed
-    separately into its own row. KV cache, graph allocations, and non-torch
-    allocations are derived from the selected device's allocator and driver
-    views. Best-effort: never raises into startup.
+    by storage pointer). host_backed_parameter_ids identifies parameters
+    backed by host memory, including CUDA views into mapped host-NUMA tables.
+    The draft model is summed separately. KV cache, graph allocations, and
+    non-torch allocations are derived from the selected device's allocator
+    and driver views. Best-effort: never raises into startup.
     """
     try:
         GB = 1024**3
@@ -1178,14 +1342,24 @@ def log_gpu_memory_summary(
         }
         seen: set[int] = set()
 
+        vmm_bytes = 0
+
         def _accumulate(name, tensor, sink):
+            nonlocal vmm_bytes
             if tensor is None or tensor.device.type != device_type:
+                return
+            if id(tensor) in host_backed_parameter_ids:
                 return
             ptr = tensor.data_ptr()
             if ptr in seen:
                 return
             seen.add(ptr)
-            sink[_classify_param(name)] += tensor.numel() * tensor.element_size()
+            physical_bytes = getattr(tensor, "engram_vmm_bytes", None)
+            if physical_bytes is None:
+                sink[_classify_param(name)] += tensor.numel() * tensor.element_size()
+            else:
+                sink[_classify_param(name)] += physical_bytes
+                vmm_bytes += physical_bytes
 
         for n, p in model.named_parameters():
             _accumulate(n, p, groups)
@@ -1219,10 +1393,10 @@ def log_gpu_memory_summary(
         # Allocated beyond the classified target+draft weights and the KV pool is
         # activations + captured-graph private pools; non-torch is
         # context/NCCL/DeepEP.
-        activations_and_graphs = max(
-            0.0, allocated - weights_total - draft_gb - kv_cache_gb
-        )
-        non_torch = max(0.0, device_used - reserved)
+        vmm_gb = vmm_bytes / GB
+        torch_weights = weights_total + draft_gb - vmm_gb
+        activations_and_graphs = max(0.0, allocated - torch_weights - kv_cache_gb)
+        non_torch = max(0.0, device_used - reserved - vmm_gb)
 
         rows = [
             ("Attention weights", groups["attention_weights"] / GB),

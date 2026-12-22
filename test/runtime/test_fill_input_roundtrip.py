@@ -26,6 +26,8 @@ checks exercise the real fill path, including its asynchronous token uploads.
 
 from __future__ import annotations
 
+import importlib.util
+import itertools
 import os
 import sys
 
@@ -38,10 +40,18 @@ from tokenspeed_engine.scheduler import (
     Scheduler,
     SchedulerConfig,
 )
+from tokenspeed_kernel.ops.metadata.admission import (
+    _bind_stop_rows,
+    _prefill_input_rows,
+    _reset_request_rows,
+)
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution import input_buffer
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+from tokenspeed.runtime.execution.types import StopCriteria
+from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -147,6 +157,141 @@ def _fill(ib, runtime, op):
     return total
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_nvidia,
+    reason="requires an NVIDIA GPU",
+)
+@pytest.mark.parametrize("mixed", [False, True])
+def test_packed_staging_lands_what_the_per_field_staging_does(monkeypatch, mixed):
+    """One packed upload and one launch stage every buffer the per-field
+    staging does, padding tails included, across chunks and mixed rounds."""
+    pairs = []
+    for packed in (False, True):
+        ib = InputBuffers(
+            max_bs=MAX_BS,
+            max_num_tokens=MAX_TOKENS,
+            state_write_padding_pool_index=PAD_POOL,
+            device="cuda",
+            reads_state_checkpoints=False,
+        )
+        runtime = RuntimeStates(
+            req_pool_size=8,
+            input_vocab_size=VOCAB_SIZE,
+            vocab_size=VOCAB_SIZE,
+            output_length=1,
+            device="cuda",
+        )
+        pairs.append((ib, runtime, packed))
+    scheduler = _scheduler(token_budget=8, mixed=mixed)
+    _submit(scheduler, "a", list(range(40, 52)))
+    ops = [scheduler.next_execution_plan().forward[0] for _ in range(2)]
+    _submit(scheduler, "b", list(range(60, 76)))
+    ops += [scheduler.next_execution_plan().forward[0] for _ in range(3)]
+    assert any(0 < op.num_extends() < len(op.request_ids) for op in ops) == mixed
+    for op in ops:
+        staged = []
+        for ib, runtime, packed in pairs:
+            monkeypatch.setattr(
+                input_buffer, "stages_packed_prefill_inputs", lambda _, p=packed: p
+            )
+            _fill(ib, runtime, op)
+            n = op.num_extends()
+            staged.append(
+                [
+                    tensor.cpu()
+                    for tensor in (
+                        ib.input_ids_buf,
+                        ib.shifted_prefill_ids_buf[: sum(op.input_lengths[:n])],
+                        ib.positions_buf,
+                        ib.mrope_positions_buf,
+                        ib.seq_lens_buf,
+                        ib.input_lengths_buf,
+                        ib.req_pool_indices_buf,
+                        ib.state_write_req_pool_indices_buf,
+                        ib.execution_slots_buf,
+                        ib.fresh_execution_slots(),
+                        ib.extend_prefix_lens_buf[:n],
+                        ib.extend_seq_lens_buf[:n],
+                        ib.extend_prompt_lens_buf[:n],
+                    )
+                ]
+            )
+        for reference, packed in zip(*staged, strict=True):
+            torch.testing.assert_close(packed, reference, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_nvidia,
+    reason="requires an NVIDIA GPU",
+)
+def test_startup_warmup_covers_every_served_admission_shape():
+    """After the startup warmup, served extends of other shapes, slot resets,
+    stop bindings of several slots and a full-slot reset compile nothing."""
+    helper_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "..",
+        "tokenspeed-kernel",
+        "test",
+        "utils.py",
+    )
+    spec = importlib.util.spec_from_file_location("admission_test_utils", helper_path)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    ib = InputBuffers(
+        max_bs=MAX_BS,
+        max_num_tokens=MAX_TOKENS,
+        state_write_padding_pool_index=PAD_POOL,
+        device="cuda",
+        reads_state_checkpoints=False,
+    )
+    runtime = RuntimeStates(
+        req_pool_size=8,
+        input_vocab_size=VOCAB_SIZE,
+        vocab_size=VOCAB_SIZE,
+        output_length=1,
+        device="cuda",
+    )
+    scheduler = _scheduler(token_budget=8, mixed=True)
+    _submit(scheduler, "a", list(range(40, 51)))
+    ops = [scheduler.next_execution_plan().forward[0]]
+    _submit(scheduler, "b", list(range(60, 66)))
+    _submit(scheduler, "c", list(range(70, 73)))
+    ops.append(scheduler.next_execution_plan().forward[0])
+    assert [len(op.request_ids) for op in ops] != [len(ops[0].request_ids)] * 2
+
+    def warm():
+        runtime.warmup_admission_kernels(PAD_POOL)
+        ib.warmup_packed_prefill(runtime)
+
+    admission_ids = itertools.count()
+
+    def serve(op):
+        slots = op.request_pool_indices
+        criteria = [StopCriteria(stop_token_ids=(7,), token_limit=99)] * len(slots)
+        # Fresh admissions, so the stop binding below rebinds every slot.
+        ids = [next(admission_ids) for _ in slots]
+        admission = runtime.prefill_admission(list(range(len(slots))), slots, criteria)
+        ib.stage_input_buffers(
+            op,
+            runtime,
+            sum(op.input_lengths),
+            last_token_rows=torch.empty(len(slots), dtype=torch.int32, device="cuda"),
+            admission=admission,
+        )
+        n = op.num_extends()
+        rows, lengths = torch.tensor(
+            [slots[:n], op.prefill_lengths[:n]], dtype=torch.int64, device="cuda"
+        ).unbind()
+        runtime.reset_states(rows, lengths)
+        runtime.bind_stop_criteria(ids, slots, criteria)
+        # A weights release or reload resets every slot before its graphs.
+        runtime.reset_all_slots()
+
+    helper.assert_warmup_covers(
+        (_prefill_input_rows, _reset_request_rows, _bind_stop_rows), warm, serve, ops
+    )
+
+
 def test_mid_chunk_predicate_tracks_prefill_completion(buffers):
     ib, runtime = buffers
     scheduler = _scheduler(token_budget=4, mixed=False)
@@ -173,6 +318,8 @@ def test_mid_chunk_predicate_excludes_mixed_batches(buffers):
     assert len(op.request_ids) == 2
     _fill(ib, runtime, op)
     assert ib.all_extends_mid_chunk is False
+    assert list(op.execution_slot_fresh) == [True, False]
+    assert ib.fresh_execution_slots().tolist() == [op.execution_slots[0]]
 
 
 def test_tokens_and_extend_facts_land_intact(buffers):
@@ -205,6 +352,41 @@ def test_tokens_and_extend_facts_land_intact(buffers):
     assert ib.input_ids_buf[total:].tolist() == [1] * (ib.max_num_tokens - total)
 
 
+def test_draft_ids_take_media_substitutes_and_target_ids_keep_hashes(buffers):
+    ib, runtime = buffers
+    image = MultimodalDataItem(modality=Modality.IMAGE, hash=7)
+    audio = MultimodalDataItem(modality=Modality.AUDIO, hash=8)
+    image.set_pad_value()
+    audio.set_pad_value()
+    ib.set_mm_pad_substitute_ids(
+        {Modality.IMAGE: 9, Modality.AUDIO: 10}, vocab_size=VOCAB_SIZE
+    )
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    tokens = [30, image.pad_value, image.pad_value, audio.pad_value, 31]
+    _submit(scheduler, "a", tokens)
+    op = scheduler.next_execution_plan().forward[0]
+    total = _fill(ib, runtime, op)
+
+    assert ib.input_ids_buf[:total].tolist() == tokens
+    assert ib.shifted_prefill_ids_buf[:total].tolist() == [9, 9, 10, 31, -1]
+    assert op.shifted_input_ids.tolist() == tokens[1:] + [-1]
+
+
+def test_a_text_prompt_skips_the_media_substitution(buffers, monkeypatch):
+    """Only a prompt with media positions pays for the draft substitution."""
+    ib, runtime = buffers
+    ib.set_mm_pad_substitute_ids({Modality.IMAGE: 9}, vocab_size=VOCAB_SIZE)
+
+    def substitute(*args):
+        raise AssertionError("a text prompt has no media positions")
+
+    monkeypatch.setattr(input_buffer, "substitute_mm_pad_", substitute)
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    _submit(scheduler, "a", [30, 31, 32])
+    total = _fill(ib, runtime, scheduler.next_execution_plan().forward[0])
+    assert ib.shifted_prefill_ids_buf[:total].tolist() == [31, 32, -1]
+
+
 def test_shorter_chunk_clears_previous_token_tail(buffers):
     ib, runtime = buffers
     scheduler = _scheduler(token_budget=8, mixed=False)
@@ -228,6 +410,11 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     """A graph replays padded rows too; their state writes land on the sink
     row, whatever a previous, larger batch left in the buffer."""
     ib, runtime = buffers
+    pad = ib.execution_slot_padding
+    assert pad == MAX_BS + 1
+    assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
+    assert ib.fresh_execution_slots().numel() == 0
+
     scheduler = _scheduler(token_budget=32, mixed=False)
     for rid in ("a", "b"):
         _submit(scheduler, rid, [300, 301, 302, 303])
@@ -240,3 +427,15 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     rows = ib.state_write_req_pool_indices_buf.tolist()
     assert rows[:2] == list(op.request_pool_indices)
     assert rows[2:] == [PAD_POOL] * (MAX_BS - 2)
+    assert ib.execution_slots_buf.tolist() == list(op.execution_slots) + [pad] * (
+        MAX_BS - 2
+    )
+    assert ib.req_pool_indices_buf.tolist() == list(op.request_pool_indices) + [0] * (
+        MAX_BS - 2
+    )
+    assert ib.fresh_execution_slots().numel() == 0
+
+    ib.fill_dummy_decode_buffers(batch_size=1, total_tokens=1)
+    assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
+    assert ib.req_pool_indices_buf.tolist() == [0] * MAX_BS
+    assert ib.fresh_execution_slots().numel() == 0

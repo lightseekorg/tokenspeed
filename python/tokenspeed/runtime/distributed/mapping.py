@@ -619,6 +619,7 @@ class Mapping(MappingBase):
         moe_ep_size: int | None = None,
         moe_dp_size: int | None = None,
         moe_weight_sharing_size: int | None = None,
+        dense_weight_sharing_size: int | None = None,
         vision_tp_size: int | None = None,
         vision_dp_size: int | None = None,
         linear_attn_tp_size: int | None = None,
@@ -676,6 +677,13 @@ class Mapping(MappingBase):
             ep_size=moe_ep_size,
             dp_size=moe_dp_size,
         )
+        self.dense_weight_sharing_size = dense_weight_sharing_size
+        if dense_weight_sharing_size is not None and (
+            dense_weight_sharing_size != moe_weight_sharing_size
+        ):
+            raise ValueError(
+                "Dense and expert weight sharing require the same group size"
+            )
         self.moe_weight_sharing_size = moe_weight_sharing_size
         if moe_weight_sharing_size is not None:
             if (
@@ -689,10 +697,10 @@ class Mapping(MappingBase):
                 pp_size != 1
                 or self.attn.tp_size != 1
                 or self.dense.tp_size != 1
-                or self.moe.tp_ep_size != 1
+                or (self.moe.tp_ep_size != 1 and not self.uses_shared_expert_decode_ep)
             ):
                 raise ValueError(
-                    "Peer expert weights currently require local TP1/EP1 execution and PP1"
+                    "Peer expert weights require PP1, TP1 and either local or owner-aligned EP"
                 )
 
         # The vision mapping is local to each attention TP group. With both
@@ -736,6 +744,21 @@ class Mapping(MappingBase):
         size = self.moe_weight_sharing_size or 1
         first = self.rank // size * size
         return tuple(range(first, first + size))
+
+    @property
+    def uses_shared_expert_decode_ep(self) -> bool:
+        """Static topology: each decode EP rank owns its DWDP expert slice."""
+        return (
+            self.moe_weight_sharing_size is not None
+            and self.moe.ep_size == self.moe_weight_sharing_size
+            and self.moe.tp_size == 1
+        )
+
+    def reads_peer_experts(self, *, all_decode_or_idle: bool) -> bool:
+        """Let external model adapters select expert views for a coordinated step."""
+        return self.moe_weight_sharing_size is not None and not (
+            all_decode_or_idle and self.uses_shared_expert_decode_ep
+        )
 
     @property
     def requires_forward_coordination(self) -> bool:

@@ -24,19 +24,24 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import (
+from tokenspeed_kernel.ops.attention.mla import mla_project_value, mla_project_value_fp8
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
     combine_dcp_attention_partials,
     dcp_apply_sink,
     dcp_weight_for_reduce_scatter,
     dispatch_dcp_attention_partials,
+    token_major_rows,
 )
-from tokenspeed_kernel.ops.attention.mla import mla_project_value
 from tokenspeed_kernel.ops.attention.mla.cute_dsl import (
     DcpValueTail,
     create_dcp_value_tail,
 )
+from tokenspeed_kernel.ops.attention.mla.gluon import create_gluon_dcp_value_tail
+from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
@@ -44,13 +49,23 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather_single,
     all_reduce,
     all_to_all_single,
+    lends_exchange_input,
+    prepare_pull_exchange,
     prepare_small_exchange,
     reduce_scatter,
+    reserve_pull_exchange,
     try_combine_records,
 )
 from tokenspeed.runtime.distributed.process_group_manager import process_group_manager
+from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_value import (
+        GluonDcpValueTail,
+    )
 
 # Largest per-rank payload of a KVP group's one-hop exchange: the decode
 # exchanges up to 64 rows (eight requests of eight tokens) fit; larger ones,
@@ -60,8 +75,9 @@ DECODE_EXCHANGE_CAP_BYTES = 1 << 20
 # query rider at 64 requests of eight tokens.
 DECODE_FLOAT_EXCHANGE_CAP_BYTES = 8 << 20
 
-# Each KVP group's fused decode value tail, when prepared.
-_VALUE_TAILS: dict[tuple[int, ...], DcpValueTail] = {}
+# Each KVP group's fused decode value tail, when prepared: it projects every
+# source first, through the group's weight (ValueProjection.group_weight).
+_VALUE_TAILS: dict[tuple[int, ...], DcpValueTail | GluonDcpValueTail] = {}
 
 
 @dataclass(frozen=True)
@@ -69,12 +85,70 @@ class ValueProjection:
     """An MLA decode's value projection, which a KVP combine may apply as it merges.
 
     ``out = (latent @ weight) * sigmoid(gate)`` per local head, as
-    ``mla_project_value`` computes it.
+    ``mla_project_value`` computes it. With ``fp8_out`` and ``fp8_scales_out``
+    (given together; see ``dsa_decode_projected_value``) the projected BF16
+    rows are also quantized per 128-column group for an FP8 block-scale GEMM:
+    E4M3 codes of ``out``'s shape and FP32 scales ``[rows, out_cols / 128]``,
+    as the token-group quantizer's reciprocal form computes them. An ungated
+    projection with them may write only them, leaving ``out`` unwritten, as
+    the model's own quantizing value projection does (:func:`project_values`).
     """
 
     weight: torch.Tensor
     gate: torch.Tensor | None
     out: torch.Tensor
+    # Every KVP rank's heads, rank-major, as ``[ranks * heads, 128, 512]``
+    # (``gather_group_value_weight``), for a tail that projects before it
+    # merges; None takes the merge-first path.
+    group_weight: torch.Tensor | None
+    fp8_out: torch.Tensor | None = None
+    fp8_scales_out: torch.Tensor | None = None
+
+
+def quantize_projected_groups(projection: ValueProjection) -> None:
+    """Fill ``projection``'s FP8 group outputs, when it carries them, from its
+    projected ``out``: routes that project without a quantizing epilogue run
+    the standalone reciprocal token-group quantizer, which those epilogues
+    match bit for bit."""
+    if projection.fp8_out is not None or projection.fp8_scales_out is not None:
+        fp8_group_quantize_into(
+            projection.out, projection.fp8_out, projection.fp8_scales_out
+        )
+
+
+def project_values(latent: torch.Tensor, projection: ValueProjection) -> torch.Tensor:
+    """Apply ``projection`` to combined ``[tokens, heads, latent]`` values.
+
+    An ungated projection with FP8 group outputs takes
+    ``mla_project_value_fp8``, whose epilogue writes only those (``out`` is
+    left unwritten); otherwise ``out`` receives the projection and the FP8
+    outputs, when set, are quantized from it.
+
+    Returns:
+        ``projection.out``.
+    """
+    if projection.fp8_out is not None and projection.gate is None:
+        mla_project_value_fp8(
+            latent,
+            projection.weight,
+            codes_out=projection.fp8_out,
+            scales_out=projection.fp8_scales_out,
+            override=None,
+            solution=None,
+        )
+        return projection.out
+    out = mla_project_value(
+        latent, projection.weight, gate=projection.gate, out=projection.out
+    )
+    quantize_projected_groups(projection)
+    return out
+
+
+def reserve_decode_exchange(group: tuple[int, ...], *, pull_bytes: int) -> None:
+    """Reserve the KVP group's exchange of lent decode inputs
+    (:func:`prepare_decode_exchange`'s ``pull_bytes``) before the backend's
+    shared buffers exist; every rank of ``group`` calls it with the same size."""
+    reserve_pull_exchange(group, pull_bytes)
 
 
 def prepare_decode_exchange(
@@ -84,6 +158,8 @@ def prepare_decode_exchange(
     value_heads: int | None,
     decode_rows: int,
     float_words: bool,
+    pull_bytes: int,
+    score_pull_bytes: int,
 ) -> bool:
     """Collectively prepare the KVP group's one-hop exchange of small payloads.
 
@@ -95,6 +171,19 @@ def prepare_decode_exchange(
     (:func:`combine_project_attention_partials`), and with ``float_words`` the
     float-word gather of an owned decode top-k (:func:`select_owned_dsa_topk`).
 
+    A backend that instead pulls inputs it lends (``acquire_exchange_input``)
+    gets an exchange of ``pull_bytes`` per rank, reserved beforehand with
+    :func:`reserve_decode_exchange`: the decode's query gather, candidate
+    gather and partial records then land in it and move in one hop
+    (gfx950's Iris pull exchange).
+
+    The one-hop exchange also lends ``score_pull_bytes`` per rank that peers
+    read by address: an owned decode top-k scores its rows there, and its
+    selection reads a rank's scores in full where that rank's best ones cannot
+    vouch for the rest (``owned_scores``). Unlike the lent input, one buffer
+    per group that the same call's gather takes and only exchanges read, these
+    scores stay readable beside it, by an attention kernel.
+
     Args:
         group: Global ranks of the KVP group.
         timeout_s: The process group's timeout; in-kernel waits end before it.
@@ -103,32 +192,106 @@ def prepare_decode_exchange(
         decode_rows: Most rows of one decode forward.
         float_words: Whether a decode gathers float words; without, no float
             workspace is allocated.
+        pull_bytes: Largest per-rank input one of the decode's lent exchanges
+            sends (``kvp_decode_exchange_bytes``), or 0 for none.
+        score_pull_bytes: Bytes of one rank's candidate scores its peers read
+            in place (``kvp_score_pull_bytes``), or 0 for none.
 
     Returns:
         Whether the group exchanges through it.
     """
     timeout_ns = int((timeout_s - 30 if timeout_s >= 90 else timeout_s / 2) * 1e9)
     if value_heads is not None and group not in _VALUE_TAILS:
-        tail = create_dcp_value_tail(
-            process_group_manager.get_process_group("gloo", group),
-            torch.device("cuda", torch.cuda.current_device()),
-            heads=value_heads,
-            rows=decode_rows,
-            timeout_ns=timeout_ns,
-            eligible=True,
-        )
+        # Not through the kernel registry: a tail is a collective object built
+        # once per group with its own workspace, and each platform has one.
+        if current_platform().is_cdna4:
+            saver = TorchMemorySaverAdapter.create(
+                enable=global_server_args_dict["enable_memory_saver"],
+                device=global_server_args_dict["device"],
+            )
+            with saver.named_region("runtime_states"):
+                tail = create_gluon_dcp_value_tail(
+                    process_group_manager.get_process_group("gloo", group),
+                    torch.device("cuda", torch.cuda.current_device()),
+                    heads=value_heads,
+                    rows=decode_rows,
+                    eligible=True,
+                )
+        else:
+            tail = create_dcp_value_tail(
+                process_group_manager.get_process_group("gloo", group),
+                torch.device("cuda", torch.cuda.current_device()),
+                heads=value_heads,
+                rows=decode_rows,
+                timeout_ns=timeout_ns,
+                eligible=True,
+            )
         if tail is not None:
             _VALUE_TAILS[group] = tail
     float_cap = DECODE_FLOAT_EXCHANGE_CAP_BYTES if float_words else 0
     prepared = prepare_small_exchange(
-        group, DECODE_EXCHANGE_CAP_BYTES, float_cap, timeout_ns
+        group, DECODE_EXCHANGE_CAP_BYTES, float_cap, score_pull_bytes, timeout_ns
     )
+    pulled = not prepared and prepare_pull_exchange(group, pull_bytes)
     if torch.distributed.get_rank() == group[0]:
-        logger.info(
-            f"KVP group {group} exchanges up to {DECODE_EXCHANGE_CAP_BYTES >> 10} KiB "
-            f"per rank {'in one hop' if prepared else 'through its collectives'}"
+        if prepared:
+            route = f"up to {DECODE_EXCHANGE_CAP_BYTES >> 10} KiB per rank in one hop"
+        elif pulled:
+            route = f"lent inputs of up to {pull_bytes >> 10} KiB per rank in one hop"
+        else:
+            route = "through its collectives"
+        logger.info(f"KVP group {group} exchanges {route}")
+    return prepared or pulled
+
+
+def takes_group_value_weight(group: tuple[int, ...]) -> bool:
+    """Whether the KVP group's prepared value tail projects every source
+    before the merge, through ``gather_group_value_weight``'s weight."""
+    return group in _VALUE_TAILS
+
+
+def streams_group_value_projection(group: tuple[int, ...]) -> bool:
+    """Whether the KVP group's prepared value tail projects every source first
+    at any row count, past its capacity in rounds (``DcpValueTail``): a
+    decode without an owned top-k and a sparse prefill can then take
+    ``gather_group_value_weight``'s weight too."""
+    return isinstance(_VALUE_TAILS.get(group), DcpValueTail)
+
+
+def gather_group_value_weight(
+    weight: torch.Tensor, group: tuple[int, ...], out: torch.Tensor | None
+) -> torch.Tensor:
+    """Gather every KVP rank's value-projection heads in rank-major order.
+
+    Every rank in ``group`` calls this collective with the same local shape
+    and call order. A weight update supplies the previous result as ``out``
+    so captured graphs keep reading the same allocation.
+
+    Args:
+        weight: This rank's ``[heads, 512, 128]`` ``w_vc`` tensor in any
+            layout.
+        group: Global ranks of the KVP group, including the caller.
+        out: Optional contiguous ``[len(group) * heads, 128, 512]`` result to
+            refresh in place. None allocates it in the runtime-states region.
+
+    Returns:
+        ``out`` (or the new allocation), containing every rank's heads as
+        contiguous ``[len(group) * heads, 128, 512]``.
+    """
+    local = weight.transpose(1, 2).contiguous()
+    if out is None:
+        saver = TorchMemorySaverAdapter.create(
+            enable=global_server_args_dict["enable_memory_saver"],
+            device=global_server_args_dict["device"],
         )
-    return prepared
+        with saver.named_region("runtime_states"):
+            out = torch.empty(
+                (len(group) * local.shape[0], *local.shape[1:]),
+                dtype=local.dtype,
+                device=local.device,
+            )
+    all_gather_single(out.view(-1), local.view(-1), group)
+    return out
 
 
 def _query_payload(query: torch.Tensor) -> torch.Tensor:
@@ -209,6 +372,13 @@ def gather_query_heads_rank_major(
     if len(group) == 1:
         return query.unsqueeze(0)
     payload = _query_payload(query)
+    if lends_exchange_input(payload.nbytes, group):
+        # A pull exchange gathers only the storage it lends, in one hop; the
+        # copy in costs less than the generic gather it replaces.
+        send = acquire_exchange_input(payload.nbytes, query, group)
+        send = send.view(payload.dtype).view(payload.shape)
+        send.copy_(payload)
+        payload = send
     gathered = payload.new_empty((len(group) * tokens, heads * dim))
     all_gather_single(gathered, payload, group)
     return gathered.view(query.dtype).view(len(group), tokens, heads, dim)
@@ -251,22 +421,25 @@ def token_major_query_heads(gathered: torch.Tensor, padded_heads: int) -> torch.
     Returns:
         ``[tokens, padded_heads, dim]`` in ``gathered``'s dtype: head ``h`` of
         rank ``r`` at ``[token, r * heads + h]`` as :func:`gather_query_heads`
-        places it, zeros after; one copy, and a fill only past the heads.
+        places it, zeros after; one launch.
     """
     ranks, tokens, heads, dim = gathered.shape
     if padded_heads < ranks * heads:
         raise ValueError("padded query heads must hold every gathered head")
-    padded = gathered.new_empty((tokens, padded_heads, dim))
-    rows = padded.view(torch.uint8).view(tokens, -1)
+    # The joint LL gather already places each token's heads side by side.
+    by_token = gathered.transpose(0, 1)
+    if by_token.is_contiguous():
+        if padded_heads == ranks * heads:
+            return by_token.view(tokens, padded_heads, dim)
+        gathered = by_token.view(1, tokens, ranks * heads, dim)
+        ranks = 1
     src = gathered.view(torch.uint8).view(ranks, tokens, -1)
-    width = src.shape[-1]
-    if width % 8 == 0 and rows.shape[-1] % 8 == 0:
+    row = padded_heads * dim * gathered.element_size()
+    if src.shape[-1] % 8 == 0 and row % 8 == 0:
         # Copy whole 8-byte words: a strided byte copy of an FP8 query is far slower.
-        rows, src, width = rows.view(torch.int64), src.view(torch.int64), width // 8
-    if padded_heads > ranks * heads:
-        rows[:, ranks * width :].zero_()
-    rows[:, : ranks * width].view(tokens, ranks, width).copy_(src.transpose(0, 1))
-    return padded
+        src, row = src.view(torch.int64), row // 8
+    rows = token_major_rows(src, row)
+    return rows.view(torch.uint8).view(gathered.dtype).view(tokens, padded_heads, dim)
 
 
 def combine_attention_records(
@@ -385,6 +558,15 @@ def combine_attention_partials(
     heads = local_output.shape[1] // degree
     if sink is not None and sink.numel() < heads:
         raise ValueError("DCP sink must cover the TP-local heads")
+    tail = _VALUE_TAILS.get(group)
+    if (
+        not keep_all_heads
+        and sink is None
+        and isinstance(tail, DcpValueTail)
+        and tail.serves_merge(local_output, local_lse)
+    ):
+        # The prepared value tail's mailboxes exchange and merge in one launch.
+        return tail.merge(local_output, local_lse)
     if (
         not keep_all_heads
         and local_output.is_cuda
@@ -447,8 +629,11 @@ def combine_project_attention_partials(
     """Combine head-sharded partials without a sink, then apply ``projection``.
 
     The combine is :func:`combine_attention_partials`'s. A group with a
-    prepared fused value tail runs both in one launch, bit for bit; otherwise
-    the combine and ``mla_project_value`` run in turn.
+    prepared fused value tail and ``projection.group_weight`` projects every
+    source first and merges the 128-wide values (``project_partials``; not
+    bitwise against merging first); without the weight NVIDIA's tail runs
+    both in one launch, bit for bit; otherwise the combine and
+    ``mla_project_value`` run in turn.
 
     Args:
         local_output: This rank's partials of every gathered head,
@@ -459,16 +644,45 @@ def combine_project_attention_partials(
         projection: The value projection to apply, whose ``out`` receives it.
 
     Returns:
-        ``projection.out``, holding this rank's heads combined and projected.
+        ``projection.out``, holding this rank's heads combined and projected
+        (see :func:`project_values`); its FP8 group outputs, when set, are
+        filled on every route.
     """
     lse = local_lse.float()
     tail = _VALUE_TAILS.get(group)
-    if tail is not None and tail.serves(
-        local_output, lse, projection.weight, projection.gate, projection.out
-    ):
-        return tail(
+    if isinstance(tail, DcpValueTail) and projection.group_weight is None:
+        if tail.serves(
             local_output, lse, projection.weight, projection.gate, projection.out
+        ):
+            out = tail(
+                local_output,
+                lse,
+                projection.weight,
+                projection.gate,
+                projection.out,
+            )
+            quantize_projected_groups(projection)
+            return out
+    elif (
+        tail is not None
+        and projection.group_weight is not None
+        and tail.serves_partials(
+            local_output,
+            lse,
+            projection.group_weight,
+            projection.gate,
+            projection.out,
         )
+    ):
+        out = tail.project_partials(
+            local_output,
+            lse,
+            projection.group_weight,
+            projection.gate,
+            projection.out,
+        )
+        quantize_projected_groups(projection)
+        return out
     latent = combine_attention_partials(
         local_output,
         lse,
@@ -477,9 +691,62 @@ def combine_project_attention_partials(
         sink=None,
         keep_all_heads=False,
     )
-    return mla_project_value(
-        latent.to(projection.out.dtype),
-        projection.weight,
-        gate=projection.gate,
-        out=projection.out,
+    return project_values(latent.to(projection.out.dtype), projection)
+
+
+def combine_project_attention_records(
+    records: torch.Tensor,
+    *,
+    group: tuple[int, ...],
+    head_dim: int,
+    projection: ValueProjection,
+) -> torch.Tensor:
+    """:func:`combine_attention_records` of BF16 records without a sink, then
+    ``projection``.
+
+    A group whose prepared value tail projects before it merges serves the
+    records in one launch (``GluonDcpValueTail.project_records``); otherwise
+    the combine and ``mla_project_value`` run in turn.
+
+    Args:
+        records: Contiguous int32
+            ``[len(group), tokens, local_heads, head_dim // 2 + 1]`` BF16
+            partial records; row ``r`` is destined for group rank ``r``.
+        group: Global ranks of the KVP group exchanging the records.
+        head_dim: Unpacked latent width. The fused gfx950 tail requires 512.
+        projection: Value projection receiving the result. Its rank-major
+            ``group_weight`` enables the fused project-before-merge path when
+            the prepared tail serves the other operands.
+
+    Returns:
+        ``projection.out``, holding this rank's heads combined and projected
+        (see :func:`project_values`); its FP8 group outputs, when set, are
+        filled on every route.
+    """
+    tail = _VALUE_TAILS.get(group)
+    if (
+        tail is not None
+        and not isinstance(tail, DcpValueTail)
+        and projection.group_weight is not None
+        and head_dim == 512
+        and tail.serves_records(
+            records,
+            projection.group_weight,
+            projection.gate,
+            projection.out,
+        )
+    ):
+        out = tail.project_records(
+            records, projection.group_weight, projection.gate, projection.out
+        )
+        quantize_projected_groups(projection)
+        return out
+    latent = combine_attention_records(
+        records,
+        group=group,
+        head_dim=head_dim,
+        partial_dtype=torch.bfloat16,
+        output_dtype=torch.bfloat16,
+        sink=None,
     )
+    return project_values(latent, projection)

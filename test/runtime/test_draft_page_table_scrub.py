@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Rows past the current batch must never keep a prior batch's page ids.
 
 CUDA-graph replay reads padded_bs rows straight off the draft router's
@@ -52,6 +72,9 @@ class _Leaf(CachePoolBinding):
         pass
 
     def refresh_decode_metadata(self, *args, **kwargs):
+        pass
+
+    def validate_cache_group_read_range(self, cache_pool, group_id):
         pass
 
     def decode_buffer_targets(self, bs):
@@ -114,7 +137,7 @@ class TestDraftHistoryScrubTest:
         router = _draft_router(device="cpu")
         _refresh(router, 8, 6, torch.full((6, 4), 7, dtype=torch.int32))
         _refresh(router, 4, 1, torch.full((1, 4), 3, dtype=torch.int32))
-        out = torch.zeros(8, dtype=torch.int32)
+        out = torch.zeros(8, dtype=torch.int64)
         router.draft_write_locations_uniform(
             out, cache_start=torch.zeros(4, dtype=torch.int32), num_tokens=2
         )
@@ -128,9 +151,9 @@ class TestDraftHistoryScrubTest:
         assert (router.draft_history_view().table == 0).all()
 
 
-class TestInt32DraftSlots:
+class TestInt64DraftSlots:
     @pytest.mark.parametrize("device", ["cpu", "npu", "cuda"])
-    def test_uniform_draft_keeps_int32_scratch_and_published_slots(self, device):
+    def test_uniform_draft_keeps_int64_scratch_and_published_slots(self, device):
         if device == "npu":
             pytest.importorskip("torch_npu")
             if not torch.npu.is_available():
@@ -138,7 +161,7 @@ class TestInt32DraftSlots:
         if device == "cuda" and not torch.cuda.is_available():
             pytest.skip("CUDA unavailable")
         router = _draft_router(device=device)
-        page = 17
+        page = (1 << 31) // 128 + 1
         table = torch.tensor(
             [[page, 0, page, 0], [0] * 4, [page] * 4, [page] * 4],
             dtype=torch.int32,
@@ -149,9 +172,9 @@ class TestInt32DraftSlots:
         original = published.clone()
         pointer = published.data_ptr()
         starts = torch.tensor([126, 0, 512, 126], dtype=torch.int32, device=device)
-        out = torch.full((18,), -7, dtype=torch.int32, device=device)
+        out = torch.full((18,), -7, dtype=torch.int64, device=device)
         result = router.draft_write_locations_uniform(out, starts, 4)
-        assert result.data_ptr() == out.data_ptr() and result.dtype == torch.int32
+        assert result.data_ptr() == out.data_ptr() and result.dtype == torch.int64
         assert out.tolist() == (
             [page * 128 + 126, page * 128 + 127]
             + [0] * 10
@@ -218,6 +241,7 @@ class TestIdleReplayScrubTest:
         ModelExecutor.execute_idle_forward(
             ex,
             DpForwardMetadata(
+                prompt_logprob_ranks=frozenset(),
                 global_num_tokens=[0],
                 global_batch_size=[0],
                 global_num_decodes=[0],

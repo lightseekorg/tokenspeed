@@ -23,6 +23,9 @@
 //! The launching Python interpreter imports this extension and enters the
 //! scheduling loop on its main thread with the GIL released. The forward
 //! thread runs the Python data plane; completion queries acquire the GIL.
+//!
+//! The extension also serves a shared L2 pool's owner, which is no rank
+//! (`shared_l2_owner`).
 
 mod cache_events;
 mod data_plane;
@@ -31,6 +34,9 @@ mod host_spans;
 mod logging;
 mod pd;
 mod peer;
+mod shared_l2;
+mod shared_l2_owner;
+mod signal_poller;
 
 use std::{
     collections::HashSet,
@@ -42,18 +48,23 @@ use std::{
     time::Duration,
 };
 
-use pyo3::{prelude::*, types::PyBytes};
+use pyo3::{
+    prelude::*,
+    types::{PyBytes, PyTuple},
+};
 use ts_collective::{Group, Listener, Mesh};
 use ts_control::{
     batch_log::BatchLogConfig,
     control::ControlConfig,
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, COMMIT_DELAY_FORWARDS},
-    event_loop::{EventLoop, LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems},
+    event_loop::{
+        async_complete_eligible, EventLoop, LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems,
+    },
     grammar::{GrammarConfig, Grammars, ReasoningGrammar},
     ingress::{IngressLimits, LogprobServability},
     json_framing::{JsonFraming, MessageBoundary},
     kv_events::{KvEventPublisher, KvEventsConfig},
-    output::{FinishLog, OutputProcessor, Role},
+    output::{OutputProcessor, RequestLogConfig, Role},
     startup,
     transport::{EngineTransport, TransportError},
 };
@@ -80,6 +91,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// How long the host waits for the frontend's INIT and for the other ranks
 /// to connect.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(600);
+
+// Protocol 5 adds independent snapshot sleep to the Host L2 guards in v4.
+const WEIGHT_UPDATE_PROTOCOL: u32 = 2;
+const SNAPSHOT_SLEEP_PROTOCOL: u32 = 5;
 
 /// Collective group ids. Replicas are disjoint, and so are pipelines, so each
 /// kind shares one id.
@@ -124,7 +139,8 @@ enum HostError {
 }
 
 /// The data plane's `DiskSettings` (`cache/disk.py`), or None without the
-/// Disk tier.
+/// Disk tier. Storage mismatches raise ValueError. Python inspection
+/// exceptions propagate to the caller.
 fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::disk::DiskSettings>> {
     if settings.is_none() {
         return Ok(None);
@@ -156,6 +172,70 @@ fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::dis
             tp_rank: settings.getattr("tp_rank")?.extract()?,
         })
     };
+    let host_buffer: usize = settings.getattr("host_buffer")?.extract()?;
+    let host_buffer_bytes: usize = settings.getattr("host_buffer_bytes")?.extract()?;
+    let host_owner = settings.getattr("host_owner")?;
+    let matches_host_buffer =
+        || -> PyResult<bool> {
+            let torch = settings.py().import("torch")?;
+            if !host_owner.is_instance(&torch.getattr("Tensor")?)?
+                || host_owner
+                    .getattr("device")?
+                    .getattr("type")?
+                    .extract::<String>()?
+                    != "cpu"
+                || !host_owner
+                    .getattr("layout")?
+                    .eq(torch.getattr("strided")?)?
+                || !host_owner
+                    .call_method0("is_contiguous")?
+                    .extract::<bool>()?
+                || host_owner.call_method0("is_neg")?.extract::<bool>()?
+                || host_owner.call_method0("is_conj")?.extract::<bool>()?
+            {
+                return Ok(false);
+            }
+            let address = host_owner.call_method0("data_ptr")?.extract::<usize>()?;
+            let elements = host_owner.call_method0("numel")?.extract::<usize>()?;
+            let element_bytes = host_owner
+                .call_method0("element_size")?
+                .extract::<usize>()?;
+            Ok(address == host_buffer
+                && elements.checked_mul(element_bytes) == Some(host_buffer_bytes))
+        };
+    if !matches_host_buffer()? {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "host_owner must be a contiguous CPU tensor matching host_buffer and host_buffer_bytes",
+        ));
+    }
+    // The tensor can be rebound independently of the registered address.
+    let untyped_storage = host_owner.call_method0("untyped_storage")?;
+    let storage_nbytes = untyped_storage.call_method0("nbytes")?.extract::<usize>()?;
+    if storage_nbytes < host_buffer_bytes {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "host_owner storage is smaller than host_buffer_bytes",
+        ));
+    }
+    if host_buffer_bytes > 0 {
+        let storage_ptr = untyped_storage
+            .call_method0("data_ptr")?
+            .extract::<usize>()?;
+        let in_storage = host_buffer != 0
+            && storage_ptr != 0
+            && host_buffer >= storage_ptr
+            && host_buffer
+                .checked_add(host_buffer_bytes)
+                .zip(storage_ptr.checked_add(storage_nbytes))
+                .is_some_and(|(buffer_end, storage_end)| buffer_end <= storage_end);
+        if !in_storage {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "host_buffer byte range must lie within host_owner storage",
+            ));
+        }
+    }
+    let host_owner = PyTuple::new(settings.py(), [&host_owner, &untyped_storage])?
+        .into_any()
+        .unbind();
     Ok(Some(ts_control::disk::DiskSettings {
         file: std::path::PathBuf::from(settings.getattr("file")?.extract::<String>()?),
         file_bytes: settings.getattr("file_bytes")?.extract()?,
@@ -167,9 +247,10 @@ fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::dis
             write_bytes_per_second: settings.getattr("write_bytes_per_second")?.extract()?,
         },
         host: ts_l3::HostBuffer {
-            base: settings.getattr("host_buffer")?.extract()?,
-            len: settings.getattr("host_buffer_bytes")?.extract()?,
+            base: host_buffer,
+            len: host_buffer_bytes,
         },
+        host_owner: Arc::new(host_owner),
         host_layout: layout(settings.getattr("num_host_lcm_blocks")?.extract()?)?,
         disk_layout: layout(settings.getattr("num_disk_lcm_blocks")?.extract()?)?,
         max_operations: settings.getattr("max_operations")?.extract()?,
@@ -288,6 +369,23 @@ struct TraceConfig {
     provider: Option<ts_control::trace::TraceProvider>,
 }
 
+/// Parse the optional active CPU collective budget.
+fn collective_timeout(value: &Bound<'_, PyAny>) -> PyResult<Option<Duration>> {
+    value
+        .extract::<Option<f64>>()?
+        .map(|seconds| {
+            Duration::try_from_secs_f64(seconds)
+                .ok()
+                .filter(|value| !value.is_zero())
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "CPU collective timeout must be finite and positive",
+                    )
+                })
+        })
+        .transpose()
+}
+
 /// What `rust_host.HostConfig` carries.
 struct HostConfig {
     handshake_address: String,
@@ -297,6 +395,7 @@ struct HostConfig {
     limits: IngressLimits,
     stream_interval: i64,
     spec_num_tokens: Option<usize>,
+    require_remote_draft_probs: bool,
     ngram_context_len: usize,
     request_token_history: bool,
     request_token_history_lookback: Option<usize>,
@@ -312,10 +411,11 @@ struct HostConfig {
     pp_ranks: Option<Vec<usize>>,
     dp_ranks: Option<Vec<usize>>,
     collective_bind_host: String,
+    cpu_collective_timeout: Option<Duration>,
     controls: ControlConfig,
     metrics: Metrics,
     batch_log: BatchLogConfig,
-    finish_log: FinishLog,
+    request_log: RequestLogConfig,
     /// OTLP tracing: the endpoint and sample ratio, when tracing is on.
     trace: Option<TraceConfig>,
     /// The scheduler records KV cache events.
@@ -331,6 +431,7 @@ struct HostConfig {
     /// An EPD prefill node: it receives image embeddings from encode
     /// workers.
     epd_receive_enabled: bool,
+    epd_admission: Option<(usize, std::time::Duration)>,
     /// Grammar-constrained decoding's settings, if it is on.
     grammar: Option<GrammarConfig>,
     /// The data plane fills bitmasks from the matchers' committed state.
@@ -349,12 +450,8 @@ struct Eplb {
 }
 
 impl Eplb {
-    fn from_python(eplb: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
-        if eplb.is_none() {
-            return Ok(None);
-        }
-        let specs = eplb.getattr("specs")?;
-        let specs = EplbSpecs {
+    fn specs(specs: &Bound<'_, PyAny>) -> PyResult<EplbSpecs> {
+        Ok(EplbSpecs {
             num_layers: specs.getattr("num_layers")?.extract()?,
             num_logical_experts: specs.getattr("num_logical_experts")?.extract()?,
             num_physical_experts: specs.getattr("num_physical_experts")?.extract()?,
@@ -364,7 +461,15 @@ impl Eplb {
             all_to_all_ep: specs.getattr("all_to_all_ep")?.extract()?,
             num_groups: specs.getattr("num_groups")?.extract()?,
             num_nodes: specs.getattr("num_nodes")?.extract()?,
-        };
+        })
+    }
+
+    fn from_python(eplb: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
+        if eplb.is_none() {
+            return Ok(None);
+        }
+        let specs = Self::specs(&eplb.getattr("specs")?)?;
+        let draft_specs = eplb.getattr("draft_specs")?;
         let algorithm: String = eplb.getattr("algorithm")?.extract()?;
         let algorithm = Algorithm::resolve(
             &algorithm,
@@ -376,7 +481,13 @@ impl Eplb {
         Ok(Some(Self {
             config: EplbConfig {
                 specs,
+                draft_specs: if draft_specs.is_none() {
+                    None
+                } else {
+                    Some(Self::specs(&draft_specs)?)
+                },
                 rebalance_num_iterations: eplb.getattr("rebalance_num_iterations")?.extract()?,
+                window_size: eplb.getattr("window_size")?.extract()?,
                 layers_per_chunk: eplb.getattr("layers_per_chunk")?.extract()?,
                 algorithm,
                 commit_delay_forwards: COMMIT_DELAY_FORWARDS,
@@ -392,12 +503,23 @@ fn reasoning_grammar(reasoning: &Bound<'_, PyAny>) -> PyResult<Option<ReasoningG
         return Ok(None);
     }
     let boundary = reasoning.getattr("boundary")?;
+    let markers: Option<(i32, i32)> = reasoning.getattr("markers")?.extract()?;
+    let bounded: Option<String> = reasoning.getattr("bounded")?.extract()?;
+    if markers.is_some() != bounded.is_some() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "ReasoningGrammar needs a bounded tag exactly when it has block markers",
+        ));
+    }
     Ok(Some(ReasoningGrammar {
         continues: reasoning.getattr("continues")?.extract()?,
         may_open: reasoning.getattr("may_open")?.extract()?,
         schema_slot: reasoning.getattr("schema_slot")?.extract()?,
-        markers: reasoning.getattr("markers")?.extract()?,
-        implicit_closer: reasoning.getattr("implicit_closer")?.extract()?,
+        bounded,
+        budget_slot: reasoning.getattr("budget_slot")?.extract()?,
+        markers,
+        implicit_closer: reasoning
+            .getattr("implicit_closer")?
+            .extract::<Vec<i32>>()?,
         boundary: if boundary.is_none() {
             None
         } else {
@@ -444,8 +566,10 @@ struct Metrics {
     disk: bool,
     labels: EngineLabels,
     /// The L3 metrics' extra labels: the attention-TP rank and the role.
-    tp_rank: i64,
+    attn_tp_rank: i64,
     engine_role: String,
+    /// Sorted positive `new_tokens` upper bounds for prefill execution time buckets.
+    prefill_execution_time_new_tokens_buckets: Vec<u64>,
 }
 
 impl Metrics {
@@ -467,8 +591,11 @@ impl Metrics {
                 app_key: config.getattr("metrics_app_key")?.extract()?,
                 dp_rank: config.getattr("dp_rank")?.extract()?,
             },
-            tp_rank: config.getattr("attn_tp_rank")?.extract()?,
+            attn_tp_rank: config.getattr("attn_tp_rank")?.extract()?,
             engine_role: config.getattr("engine_role")?.extract()?,
+            prefill_execution_time_new_tokens_buckets: config
+                .getattr("prefill_execution_time_new_tokens_buckets")?
+                .extract()?,
         })
     }
 
@@ -478,7 +605,7 @@ impl Metrics {
             model_name: self.labels.model_name.clone(),
             app_key: self.labels.app_key.clone(),
             dp_rank: self.labels.dp_rank,
-            tp_rank: self.tp_rank,
+            tp_rank: self.attn_tp_rank,
             engine_role: self.engine_role.clone(),
         }
     }
@@ -504,7 +631,7 @@ impl Metrics {
         if !any_output || !(self.engine || self.transfer || self.l3 || self.disk) {
             return Ok(None);
         }
-        Exporter::new(&self.outputs).map(Some)
+        Exporter::for_serving(&self.outputs).map(Some)
     }
 }
 
@@ -515,6 +642,7 @@ impl HostConfig {
         config: &Bound<'_, PyAny>,
         requires_bootstrap: bool,
         role: Role,
+        replica_memory_transitions: bool,
     ) -> PyResult<Self> {
         let l3 = {
             let l3 = config.getattr("l3")?;
@@ -526,6 +654,7 @@ impl HostConfig {
         };
         let reasoning = reasoning_grammar(&config.getattr("reasoning")?)?;
         let grammar_enabled = !config.getattr("grammar")?.is_none();
+        let metrics = Metrics::from_python(config)?;
         Ok(Self {
             handshake_address: config.getattr("handshake_address")?.extract()?,
             engine_index: config.getattr("engine_index")?.extract()?,
@@ -561,9 +690,12 @@ impl HostConfig {
                             .getattr("supports_prompt_logprobs")?
                             .extract()?,
                         logprob_order: servability.getattr("logprob_order")?.extract()?,
+                        blockwise_logprob_order: servability
+                            .getattr("blockwise_logprob_order")?
+                            .extract()?,
+                        full_vocab_top_k: servability.getattr("full_vocab_top_k")?.extract()?,
                         pipeline_parallel: servability.getattr("pipeline_parallel")?.extract()?,
                         disaggregated: servability.getattr("disaggregated")?.extract()?,
-                        lm_head_tp_under_dp: config.getattr("lm_head_tp_under_dp")?.extract()?,
                         // The PD decode role's prefill node returns them.
                         computes_prompt_logprobs: role != Role::Decode,
                     }
@@ -571,6 +703,7 @@ impl HostConfig {
             },
             stream_interval: config.getattr("stream_interval")?.extract()?,
             spec_num_tokens: config.getattr("spec_num_tokens")?.extract()?,
+            require_remote_draft_probs: config.getattr("require_remote_draft_probs")?.extract()?,
             ngram_context_len: config.getattr("ngram_context_len")?.extract()?,
             request_token_history: config.getattr("request_token_history")?.extract()?,
             request_token_history_lookback: config
@@ -600,9 +733,20 @@ impl HostConfig {
             pp_ranks: config.getattr("pp_ranks")?.extract()?,
             dp_ranks: config.getattr("dp_ranks")?.extract()?,
             collective_bind_host: config.getattr("collective_bind_host")?.extract()?,
+            cpu_collective_timeout: collective_timeout(
+                &config.getattr("cpu_collective_timeout_seconds")?,
+            )?,
             controls: ControlConfig {
                 memory_saver: config.getattr("memory_saver")?.extract()?,
+                replica_memory_transitions,
                 memory_regions: config.getattr("memory_regions")?.extract()?,
+                backup_device_kv: config.getattr("backup_device_kv")?.extract()?,
+                release_host_cache_on_sleep: config
+                    .getattr("release_host_cache_on_sleep")?
+                    .extract()?,
+                release_snapshot_on_sleep: config
+                    .getattr("release_snapshot_on_sleep")?
+                    .extract()?,
                 // With L3, its namespace's weight version; peer sharing,
                 // which excludes L3, sets its own in `serve`.
                 shared_weight_version: l3.as_ref().map(|l3| l3.weight_version.clone()),
@@ -611,6 +755,16 @@ impl HostConfig {
             l3,
             disk: disk_settings(&config.getattr("disk")?)?,
             eplb: Eplb::from_python(&config.getattr("eplb")?)?,
+            epd_admission: config
+                .getattr("epd_admission_max_waiting")?
+                .extract::<Option<usize>>()?
+                .map(|limit| -> PyResult<_> {
+                    let secs: f64 = config.getattr("epd_admission_timeout_s")?.extract()?;
+                    let timeout = std::time::Duration::try_from_secs_f64(secs)
+                        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+                    Ok((limit, timeout))
+                })
+                .transpose()?,
             epd_receive_enabled: config.getattr("epd_receive_enabled")?.extract()?,
             grammar: {
                 let grammar = config.getattr("grammar")?;
@@ -648,7 +802,6 @@ impl HostConfig {
                     })
                 }
             },
-            metrics: Metrics::from_python(config)?,
             batch_log: BatchLogConfig {
                 enabled: config.getattr("batch_log")?.extract()?,
                 decode_log_interval: config.getattr("decode_log_interval")?.extract()?,
@@ -659,13 +812,11 @@ impl HostConfig {
                 cache_state_group_ids: config.getattr("cache_state_group_ids")?.extract()?,
                 log_spec_accept_lengths: config.getattr("log_spec_accept_lengths")?.extract()?,
             },
-            finish_log: FinishLog {
-                enabled: config.getattr("finish_log")?.extract()?,
-                request_stats: config.getattr("log_request_stats")?.extract()?,
-                ttft_percentage: config
-                    .getattr("ttft_trace_sampling_percentage")?
-                    .extract()?,
-            },
+            request_log: RequestLogConfig::for_rank(
+                metrics.attn_tp_rank,
+                config.getattr("log_request_stats")?.extract()?,
+            ),
+            metrics,
             trace: match config
                 .getattr("otlp_traces_endpoint")?
                 .extract::<Option<String>>()?
@@ -724,6 +875,32 @@ fn watch_signals(stop: Arc<AtomicBool>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Select the rank's memory protocol before Python initializes the device.
+fn bootstrap_worker<'py>(
+    runtime: &Bound<'py, pyo3::types::PyModule>,
+    control_fd: i32,
+    outbox: &Bound<'py, PyAny>,
+    host_spans: &Bound<'py, PyAny>,
+    peer_outbox: &Bound<'py, PyAny>,
+    shared_l2_handle: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyAny>, bool)> {
+    let prepared = runtime.call_method1("prepare_bootstrap", (control_fd,))?;
+    let (replica_memory_transitions, start): (bool, Py<PyAny>) = prepared.extract()?;
+    let protocol = if replica_memory_transitions {
+        SNAPSHOT_SLEEP_PROTOCOL
+    } else {
+        WEIGHT_UPDATE_PROTOCOL
+    };
+    let bootstrap = start.bind(runtime.py()).call1((
+        outbox,
+        protocol,
+        host_spans,
+        peer_outbox,
+        shared_l2_handle,
+    ))?;
+    Ok((bootstrap, replica_memory_transitions))
+}
+
 fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let cache_writer = args
         .cache_events
@@ -739,33 +916,34 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let stop = Arc::new(AtomicBool::new(false));
     watch_signals(stop.clone())?;
 
-    let (bootstrap, outbox, peer_outbox, mode) = Python::attach(|py| {
-        let built = (|| {
-            let outbox = Bound::new(py, pd::Outbox::new())?;
-            let peer_outbox = Bound::new(py, peer::Outbox::new())?;
-            let host_spans = Bound::new(py, host_spans::HostSpans)?;
-            let bootstrap = py
-                .import("tokenspeed.runtime.engine.rust_host")?
-                .call_method1(
-                    "bootstrap",
-                    (
-                        args.control_fd,
-                        outbox.clone(),
-                        2_u32,
-                        host_spans,
-                        peer_outbox.clone(),
-                    ),
+    let (bootstrap, outbox, peer_outbox, shared_l2_handle, mode, replica_memory_transitions) =
+        Python::attach(|py| {
+            let built = (|| {
+                let outbox = Bound::new(py, pd::Outbox::new())?;
+                let peer_outbox = Bound::new(py, peer::Outbox::new())?;
+                let shared_l2_handle = Bound::new(py, shared_l2::Handle::new())?;
+                let host_spans = Bound::new(py, host_spans::HostSpans)?;
+                let runtime = py.import("tokenspeed.runtime.engine.rust_host")?;
+                let (bootstrap, replica_memory_transitions) = bootstrap_worker(
+                    &runtime,
+                    args.control_fd,
+                    outbox.as_any(),
+                    host_spans.as_any(),
+                    peer_outbox.as_any(),
+                    shared_l2_handle.as_any(),
                 )?;
-            let mode: String = bootstrap.getattr("mode")?.extract()?;
-            Ok((
-                bootstrap.unbind(),
-                outbox.unbind(),
-                peer_outbox.unbind(),
-                mode,
-            ))
-        })();
-        built.map_err(|error| python_error(py, error))
-    })?;
+                let mode: String = bootstrap.getattr("mode")?.extract()?;
+                Ok((
+                    bootstrap.unbind(),
+                    outbox.unbind(),
+                    peer_outbox.unbind(),
+                    shared_l2_handle.unbind(),
+                    mode,
+                    replica_memory_transitions,
+                ))
+            })();
+            built.map_err(|error| python_error(py, error))
+        })?;
     if mode == "encode" {
         let result = encode::serve(bootstrap, &stop);
         Python::attach(|py| {
@@ -780,10 +958,13 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         return result;
     }
 
-    let (bootstrap, mut scheduler, config, data_plane, role, peers, peer_sharing, exporter) =
+    // Keep the Python owner outside setup: on every early return, peers drop
+    // and native teardown finishes before the bootstrap can release its memory.
+    let mut pd_shutdown = pd::Shutdown::default();
+    let (mut scheduler, config, data_plane, role, peers, peer_sharing, exporter) =
         Python::attach(|py| {
             let built = (|| {
-                let bootstrap = bootstrap.into_bound(py);
+                let bootstrap = bootstrap.bind(py);
                 let outbox = outbox.into_bound(py);
                 let scheduler = Scheduler::from_python(&bootstrap.getattr("scheduler")?)?;
                 let peer_sharing =
@@ -806,20 +987,40 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                         });
                 let peers = pd::start(
                     py,
-                    bootstrap.getattr("transfer_peer")?,
-                    bootstrap.getattr("epd_receive")?,
+                    bootstrap,
                     outbox.get(),
+                    &mut pd_shutdown,
                     transfer_metrics,
                 )?;
                 let role = peers.role;
-                let mut config =
-                    HostConfig::from_python(&python_config, peers.transfer.is_some(), role)?;
+                let mut config = HostConfig::from_python(
+                    &python_config,
+                    peers.transfer.is_some(),
+                    role,
+                    replica_memory_transitions,
+                )?;
+                if let Some(width) = config
+                    .spec_num_tokens
+                    .filter(|&width| config.require_remote_draft_probs && width > 1)
+                {
+                    let k = config.limits.logprobs.full_vocab_top_k;
+                    ts_pd::validate_draft_status(
+                        width,
+                        config.limits.vocab_size as usize,
+                        config.limits.enable_output_logprobs,
+                        if k == 0 {
+                            0
+                        } else {
+                            ts_wire::topk::row_bytes(k)
+                        },
+                    )
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                }
                 if let Some(peer) = &peer_sharing {
                     config.controls.shared_weight_version = Some(peer.weight_version().to_owned());
                 }
                 let data_plane = bootstrap.getattr("data_plane")?.unbind();
                 Ok((
-                    bootstrap.unbind(),
                     scheduler,
                     config,
                     data_plane,
@@ -861,7 +1062,8 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             .and_then(|addresses| addresses.extract(py))
             .map_err(|error| python_error(py, error))
     })?;
-    let mesh = Mesh::connect(config.rank, listener, &addresses, HANDSHAKE_TIMEOUT)?;
+    let mut mesh = Mesh::connect(config.rank, listener, &addresses, HANDSHAKE_TIMEOUT)?;
+    mesh.set_operation_timeout(config.cpu_collective_timeout)?;
     let mut ranks = Ranks {
         mesh,
         replica: Group::new(REPLICA_GROUP, config.replica_ranks.clone(), config.rank)?,
@@ -910,13 +1112,40 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             .extract::<bool>(py)
     })
     .map_err(|error| Python::attach(|py| python_error(py, error)))?;
-    let data_plane =
-        PythonDataPlane::start(data_plane, peers.streams, cache_events, replay_retirement)
-            .map_err(HostError::DataPlane)?;
+    // With a shared L2 pool as the Host tier, the client the rank started
+    // when it joined the pool at device build is the loop's; the data plane
+    // keeps the handle, for the acknowledgments of the rank's loads.
+    let shared_l2_client = shared_l2_handle.get().take_client();
+    // Per-forward completion signals feed only the forward stall check. Keep
+    // them on engines that may commit through async completion; elsewhere the
+    // stream wait and copy behind each forward slow short decode steps.
+    let forward_lane = async_complete_eligible(
+        peer_sharing.is_some(),
+        role,
+        config.dp_ranks.is_some(),
+        config.in_flight_depth,
+    );
+    let data_plane = PythonDataPlane::start(
+        data_plane,
+        peers.streams,
+        cache_events,
+        replay_retirement,
+        shared_l2_handle,
+        forward_lane,
+    )
+    .map_err(HostError::DataPlane)?;
     let metrics = exporter
         .as_ref()
         .filter(|_| config.metrics.engine)
-        .map(|exporter| EngineMetrics::new(exporter, &config.metrics.labels));
+        .map(|exporter| {
+            EngineMetrics::new(exporter, &config.metrics.labels)
+                .with_prefill_execution_time_new_tokens_buckets(
+                    config
+                        .metrics
+                        .prefill_execution_time_new_tokens_buckets
+                        .clone(),
+                )
+        });
     let trace = config
         .trace
         .as_ref()
@@ -930,9 +1159,8 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             trace.sample_ratio > 0.0
         })
         .and_then(|trace| {
-            // The reporting rank alone traces: the finish line's rank, so a
-            // replicated engine exports one span per request, not one per rank.
-            (config.finish_log.enabled).then(|| {
+            // The request's logging rank also exports its span.
+            config.request_log.is_reporting_rank.then(|| {
                 ts_control::trace::TracePublisher::new(
                     trace.endpoint.clone(),
                     trace.sample_ratio,
@@ -947,14 +1175,17 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         Some(config.physical_context_len),
         role,
         scheduler.defers_decode_state(),
-        config.finish_log,
+        config.request_log,
         metrics.is_some(),
         trace,
     )
-    .with_timing_ranks(config.metrics.labels.dp_rank, config.metrics.tp_rank);
+    .with_timing_ranks(config.metrics.labels.dp_rank, config.metrics.attn_tp_rank);
     let loop_config = LoopConfig {
         in_flight_depth: config.in_flight_depth,
         limits: config.limits,
+        required_draft_width: config.spec_num_tokens.filter(|&width| {
+            role == Role::Decode && config.require_remote_draft_probs && width > 1
+        }),
         kv_total_pages: config.kv_total_pages,
         kv_token_capacity: config.kv_token_capacity,
         ngram_context_len: config.ngram_context_len,
@@ -964,6 +1195,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         batch_log: config.batch_log.clone(),
         kv_events: config.kv_events,
         epd_receive_enabled: config.epd_receive_enabled,
+        epd_admission: config.epd_admission,
         eager_grammar: config.eager_grammar,
         prefill_delay: config.prefill_delay,
     };
@@ -990,6 +1222,12 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             )
         })
         .transpose()?;
+    if let Some(disk) = &disk {
+        // Keep the Python Host cache allocation alive until the Disk executor
+        // confirms every worker exited and every kernel I/O retired.
+        let host_lease = Python::attach(|py| bootstrap.clone_ref(py));
+        disk.retain_until_retired(host_lease);
+    }
     let grammars = config
         .grammar
         .clone()
@@ -1011,6 +1249,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     let scheduler = Arc::new(parking_lot::Mutex::new(scheduler));
     let mut peer = peer_sharing
         .map(|settings| {
+            let cache_owner = Arc::new(Python::attach(|py| bootstrap.clone_ref(py)));
             peer::start(
                 settings,
                 &mut ranks.mesh,
@@ -1018,6 +1257,8 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                 scheduler.clone(),
                 peer_outbox.get(),
                 disk.as_ref(),
+                config.controls.replica_memory_transitions,
+                cache_owner,
             )
         })
         .transpose()
@@ -1053,6 +1294,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             grammars,
             l3_metrics: config.metrics.l3_metrics(exporter.as_ref()),
             l3,
+            shared_l2: shared_l2_client,
             disk_metrics,
             disk,
             peer,
@@ -1077,6 +1319,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         if speaks {
             let mut ready: EngineCoreReadyResponse = ts_wire::decode_bytes(&config.ready_response)?;
             ready.declare_scheduler();
+            ready.image_shm_claim = event_loop.supports_image_shm();
             *event_loop.frontend_mut() = Some(EngineTransport::connect(
                 &config.handshake_address,
                 config.engine_index,
@@ -1096,6 +1339,12 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             // Startup is not generation serving: its failure reaches the
             // final error handler after cleanup.
             drop(event_loop);
+            pd_shutdown.wait();
+            if ts_mooncake::teardown_failed() {
+                tracing::warn!(
+                    "Mooncake native unregister failed during teardown; affected registrations were quarantined"
+                );
+            }
             if let Err(close_error) = call("close") {
                 tracing::error!(%close_error, "rank cleanup also failed");
             }
@@ -1105,6 +1354,12 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     finish_serving(served, launcher, || {
         // Stops the forward thread and tells the frontend the engine is gone.
         drop(event_loop);
+        pd_shutdown.wait();
+        if ts_mooncake::teardown_failed() {
+            tracing::warn!(
+                "Mooncake native unregister failed during teardown; affected registrations were quarantined"
+            );
+        }
         call("close")
     })
 }
@@ -1135,7 +1390,9 @@ fn run_host(py: Python<'_>, control_fd: i32, enable_async_logging: bool) -> PyRe
     // Reject explicit incompatible settings before any Python model bootstrap.
     let cache_events = cache_events::Settings::from_env(enable_async_logging)
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
-    py.detach(|| {
+    // Triton-Ascend exit handlers may release Python objects even without memory saving.
+    let restore_gil_for_exit = std::env::var("TS_HOST_DEVICE").as_deref() == Ok("npu");
+    let code = py.detach(|| {
         let args = Args {
             control_fd,
             enable_async_logging,
@@ -1164,8 +1421,14 @@ fn run_host(py: Python<'_>, control_fd: i32, enable_async_logging: bool) -> PyRe
         // process::exit skips Rust drops and Python finalization. Drain native
         // logging explicitly; stuck Python threads must not keep a rank alive.
         drop(log_guard);
-        std::process::exit(code)
-    })
+        if !restore_gil_for_exit {
+            std::process::exit(code);
+        }
+        code
+    });
+    // Returning through detach restores the calling Python thread's saved
+    // state and GIL before native Ascend exit handlers can release objects.
+    std::process::exit(code)
 }
 
 /// Cache observation protocol implemented by the linked native scheduler.
@@ -1178,8 +1441,13 @@ fn cache_event_protocol() -> String {
 /// The rank's native control loop and its single scheduler implementation.
 #[pymodule]
 fn _host(module: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
+    module.add("epd_http_rvq_v1", true)?;
     module.add("scheduler", ts_scheduler::python_module(module.py())?)?;
     module.add_function(wrap_pyfunction!(run_host, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        shared_l2_owner::run_shared_l2_owner,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(cache_event_protocol, module)?)?;
     Ok(())
 }

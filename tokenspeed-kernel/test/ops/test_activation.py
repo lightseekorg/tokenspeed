@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import sys
@@ -15,11 +35,18 @@ from tokenspeed_kernel.numerics.torch.activation import (
     torch_situ_and_mul,
     torch_swiglu_oai,
 )
+from tokenspeed_kernel.numerics.torch.quantization import (
+    ue8m0_to_float,
+    unpack_ue8m0_words,
+)
 from tokenspeed_kernel.ops.activation import silu_and_mul as dispatched_silu_and_mul
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.ops.activation.triton import (
     _moe_finalize_gate_add_kernel,
     _relu2_kernel,
     fused_gate_sigmoid_mul_add,
+    moe_finalize_add_shared,
+    moe_finalize_deferred,
     moe_finalize_gate_add,
     relu2,
     sigmoid_mul,
@@ -534,9 +561,83 @@ def test_moe_finalize_gate_add_matches_finalize_then_gate(
     )
 
     assert out.shape == (num_tokens, hidden_dim) and out.dtype == torch.bfloat16
-    # The kernel contracts each weighted add into an FMA; the reference rounds
-    # the product first, so a bf16 result may move by one ulp.
+    # The kernel issues each weighted add as an FMA; the reference rounds the
+    # product first, so a bf16 result may move by one ulp.
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 17, 600])
+def test_moe_finalize_gate_add_token_order_matches_identity_map(
+    num_tokens: int, device: str
+) -> None:
+    gemm2_out, _, weights, hidden, gate_weight, shared = _moe_finalize_inputs(
+        num_tokens, 2560, 10, 0, torch.float32, device
+    )
+    identity = torch.arange(num_tokens * 10, device=device, dtype=torch.int32)
+    mapped = moe_finalize_gate_add(
+        gemm2_out, identity, weights, hidden, gate_weight, shared
+    )
+    # None: row token * top_k + k holds route k of the token.
+    token_order = moe_finalize_gate_add(
+        gemm2_out, None, weights, hidden, gate_weight, shared
+    )
+    torch.testing.assert_close(token_order, mapped, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("token_order", [False, True])
+def test_moe_finalize_deferred_matches_the_gate_add(
+    token_order: bool, device: str
+) -> None:
+    gemm2_out, permuted, weights, hidden, gate_weight, shared = _moe_finalize_inputs(
+        17, 2560, 10, 0, torch.float32, device
+    )
+    route_rows = None if token_order else permuted
+    expected = moe_finalize_gate_add(
+        gemm2_out, route_rows, weights, hidden, gate_weight, shared
+    )
+    actual = moe_finalize_deferred(
+        DeferredMoEOutput(
+            route_outputs=gemm2_out,
+            route_rows=route_rows,
+            route_weights=weights,
+            moe_input=hidden,
+            shared_gate_weight=gate_weight,
+            shared_output=shared,
+        )
+    )
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("with_shared", [False, True])
+@pytest.mark.parametrize("token_order", [False, True])
+@pytest.mark.parametrize(
+    "num_tokens,hidden_dim,top_k,pad",
+    [(1, 2560, 10, 0), (17, 6144, 8, 0), (5, 3072, 8, 256)],
+)
+def test_moe_finalize_add_shared_is_the_gate_add_with_a_unit_gate(
+    num_tokens: int,
+    hidden_dim: int,
+    top_k: int,
+    pad: int,
+    token_order: bool,
+    with_shared: bool,
+    device: str,
+) -> None:
+    gemm2_out, permuted, weights, _, _, shared = _moe_finalize_inputs(
+        num_tokens, hidden_dim, top_k, pad, torch.float32, device
+    )
+    if token_order:
+        permuted = None
+    # sigmoid(hidden . gate) of a 2560+ sum rounds to 1.0 in FP32, so the gate
+    # add adds the shared output itself (a zero one leaves the routed sum).
+    ones = torch.ones(num_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+    gate = torch.ones(hidden_dim, device=device, dtype=torch.bfloat16)
+    added = shared if with_shared else torch.zeros_like(shared)
+    expected = moe_finalize_gate_add(gemm2_out, permuted, weights, ones, gate, added)
+    actual = moe_finalize_add_shared(
+        gemm2_out, permuted, weights, shared if with_shared else None, hidden_dim
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def test_moe_finalize_gate_add_empty(device: str) -> None:
@@ -741,13 +842,6 @@ def test_situ_and_mul_preallocated_out(device: str) -> None:
 # --- fused_swiglu_fp8_ue8m0 tests ---
 
 
-def _unpack_ue8m0(packed: torch.Tensor, num_groups: int) -> torch.Tensor:
-    bytes_ = torch.stack(
-        [(packed >> (8 * i)) & 0xFF for i in range(4)], dim=-1
-    ).flatten(-2)[..., :num_groups]
-    return torch.exp2(bytes_.float() - 127.0)
-
-
 @pytest.mark.skipif(not platform.is_nvidia, reason="requires float8_e4m3fn CUDA")
 @pytest.mark.parametrize("shape", [(1, 1024), (7, 1024), (128, 3584), (333, 1280)])
 @pytest.mark.parametrize("limit,alpha,beta", [(0.0, 1.0, 0.0), (7.0, 1.702, 1.0)])
@@ -767,7 +861,7 @@ def test_fused_swiglu_fp8_ue8m0_matches_reference(
 
     ref_q, ref_scale = torch_fused_swiglu_fp8_ue8m0(gate_up, limit, alpha, beta)
     num_groups = out.shape[1] // 128
-    got_scale = _unpack_ue8m0(packed_scale, num_groups)
+    got_scale = ue8m0_to_float(unpack_ue8m0_words(packed_scale, num_groups))
 
     torch.testing.assert_close(got_scale, ref_scale, rtol=0, atol=0)
     dequant = out.float().view(out.shape[0], num_groups, 128) * got_scale[..., None]

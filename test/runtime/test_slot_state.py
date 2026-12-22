@@ -57,6 +57,7 @@ register_cuda_ci(est_time=20, suite="runtime-1gpu")
 from tokenspeed.runtime.execution.drafter.eagle import Eagle  # noqa: E402
 from tokenspeed.runtime.execution.drafter.mtp import Mtp  # noqa: E402
 from tokenspeed.runtime.execution.model_executor import ModelExecutor  # noqa: E402
+from tokenspeed.runtime.execution.request_slots import RequestSlotLayout  # noqa: E402
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates  # noqa: E402
 from tokenspeed.runtime.execution.slot_state import (  # noqa: E402
     PREPARED_MARKER_BYTES,
@@ -242,13 +243,15 @@ def _dsa(pool, *, is_draft: bool) -> DSABackend:
 
 
 def _sampling_backend(cls) -> SamplingBackend:
+    return _cpu_sampling_backend(cls, sampling_stream="batch")
+
+
+def _cpu_sampling_backend(cls, *, sampling_stream: str) -> SamplingBackend:
     """A sampling backend over the test pool geometry, on the CPU."""
     sonic = cls is SonicSamplingBackend
-    draft_probs = cls is not GreedySamplingBackend
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=draft_probs,
-        sampling_stream="batch",
+        sampling_stream=sampling_stream,
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=SPEC_TOKENS,
@@ -256,6 +259,7 @@ def _sampling_backend(cls) -> SamplingBackend:
         # sonic's top-k reduction needs at least 512 columns.
         vocab_size=512 if sonic else VOCAB,
         device="cpu",
+        enable_packed_verify=False,
     )
     # The Triton backends size a scratch buffer by the SM count.
     with patch.object(
@@ -379,6 +383,25 @@ def test_runtime_states_round_trip(draft_probs, trees):
     assert states.request_token_history_ids.abs().sum() == 0
 
 
+def test_point_proposals_survive_slot_relocation():
+    states = _runtime_states(draft_probs=False, trees=False, history=True)
+    states.init_point_proposals(SPEC_TOKENS)
+    _assert_slot_state_complete(states, exporter=states, slot_domains={POOL_ROWS})
+    window = torch.tensor([[5, 0, 12, VOCAB - 1]], dtype=torch.int32)
+    states.publish_draft_window(torch.tensor([3]), window, proposed=True)
+    image = torch.empty(states.slot_state_bytes(), dtype=torch.uint8)
+    states.export_slot_state(3, image, None, admission_id=RESTORED)
+    states.consume_draft_samples(torch.tensor([3]))
+    states.import_slot_state(7, image, None, admission_id=RESTORED)
+
+    dst = torch.tensor([7])
+    assert states.spec_candidates_ready[7]
+    assert torch.equal(states.future_input_map[dst], window)
+    assert not states.invalid_draft_rows(dst, window[:, 1:]).any()
+    expected = torch.nn.functional.one_hot(window[:, 1:].long(), VOCAB).float()
+    assert torch.equal(states.bootstrap_draft_probs(dst), expected)
+
+
 @pytest.mark.parametrize("candidates_real", [True, False])
 def test_runtime_states_image_whether_the_candidates_are_real(candidates_real):
     """A restored request's first decode op carries its token explicitly (no
@@ -403,9 +426,37 @@ def test_runtime_states_image_whether_the_candidates_are_real(candidates_real):
     assert torch.equal(states.future_input_map[7], states.future_input_map[3])
 
 
+@pytest.mark.parametrize("retract_before_first_forward", [False, True])
+def test_mtp_new_admission_cannot_inherit_a_stash(retract_before_first_forward):
+    states = _runtime_states(draft_probs=False, trees=False, history=False)
+    drafter = _mtp(states)
+    drafter.prepare_request_state([11, 12], [1, 2], num_extends=2)
+    for slot in (1, 2):
+        ids, hidden = drafter.slot_state_rows(slot)
+        ids.fill_(41)
+        hidden.fill_(3)
+    slot = 1
+    if retract_before_first_forward:
+        image = torch.empty(drafter.slot_state_bytes(), dtype=torch.uint8)
+        drafter.export_slot_state(1, image, None, admission_id=13)
+        drafter.import_slot_state(5, image, None, admission_id=13)
+        slot = 5
+    drafter.prepare_request_state([13, 12], [slot, 2], num_extends=0)
+    ids, hidden = drafter.slot_state_rows(slot)
+    assert (ids == -1).all() and not hidden.any()
+    ids, hidden = drafter.slot_state_rows(2)
+    assert (ids == 41).all() and (hidden == 3).all()
+
+
 def test_mtp_stash_round_trip():
     states = _runtime_states(draft_probs=False, trees=False, history=False)
-    _round_trip(_mtp(states), src_slot=1, dst_slot=5)
+    drafter = _mtp(states)
+    drafter.prepare_request_state([RESTORED], [1], num_extends=1)
+    _round_trip(drafter, src_slot=1, dst_slot=5)
+    saved = [x.clone() for x in drafter.slot_state_rows(5)]
+    drafter.prepare_request_state([RESTORED], [5], num_extends=0)
+    for actual, expected in zip(drafter.slot_state_rows(5), saved, strict=True):
+        assert torch.equal(actual, expected)
 
 
 def test_eagle_history_frontier_round_trip():
@@ -558,6 +609,7 @@ def test_model_executor_lists_every_owner_once_and_the_layout_is_fixed():
     executor.attn_backend = _inkling()
     leaf = executor.attn_backend.child_backends()[0]
     executor.drafter = _mtp(states)
+    executor.drafter.prepare_request_state([2], [2], num_extends=1)
     executor.sampling_backend = _sampling_backend(FlashInferFullSamplingBackend)
     # A shared draft tree is listed once; a distinct one adds its own nodes.
     executor.draft_attn_backend = executor.attn_backend
@@ -662,6 +714,7 @@ def _assert_slot_state_complete(
     exporter,
     slot_domains: set[int],
     workspace_slot_state: tuple[str, ...] = (),
+    shared_exporters: tuple[SlotStateExporter, ...] = (),
 ) -> None:
     """Account for each slot-sized tensor on the owner and its components.
 
@@ -669,6 +722,9 @@ def _assert_slot_state_complete(
     before a snapshot. Each such field must be allocated with a slot dimension.
     """
     exported = _storage_ids(exporter.slot_state_rows(0))
+    # A borrowed pool is covered only if its owner exports the same storage.
+    for shared in shared_exporters:
+        exported.update(_storage_ids(shared.slot_state_rows(0)))
     declared = set(type(exporter).token_derived_slot_state) | set(
         type(exporter).constant_slot_state
     )
@@ -722,6 +778,48 @@ def test_drafter_slot_state_is_complete():
     _assert_slot_state_complete(eagle, exporter=eagle, slot_domains={POOL_ROWS})
 
 
+def test_dflash2_sparse_walk_rebuilds_positions_after_slot_relocation(monkeypatch):
+    from test.runtime.test_dflash2_speculative_sampling import _dflash2
+
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "standard"
+    )
+    states = _runtime_states(draft_probs=False, trees=False, history=True)
+    backend = _cpu_sampling_backend(
+        TritonSamplingBackend, sampling_stream="per-request"
+    )
+    drafter = _dflash2(states)
+    buffers = InputBuffers(MAX_BS, MAX_BS * SPEC_TOKENS, MAX_REQ_POOL_SIZE, "cpu")
+    drafter.input_buffers = buffers
+    drafter.bind_sampling_backend(backend)
+    _assert_slot_state_complete(states, exporter=states, slot_domains={POOL_ROWS})
+    _assert_slot_state_complete(
+        drafter,
+        exporter=drafter,
+        slot_domains={POOL_ROWS},
+        shared_exporters=(states, backend),
+    )
+    assert drafter.slot_state_bytes() == 0
+    assert (drafter._walk_pools.top_p == 1).all()
+
+    dst = 7
+    drafter._walk_positions[dst] = -99
+    _round_trip(states, src_slot=3, dst_slot=dst)
+    frontier = states.valid_cache_lengths[dst].item()
+    buffers.req_pool_indices_buf[0] = dst
+    buffers.state_write_req_pool_indices_buf[0] = dst
+    accepted = torch.tensor([3], dtype=torch.int32)
+    drafter._prepare_proposal_sampling(accepted, num_extends=0)
+    assert drafter._walk_positions[dst] == frontier + 3
+    buffers.seq_lens_buf[0] = frontier + 12
+    drafter._prepare_proposal_sampling(torch.ones_like(accepted), num_extends=1)
+    assert drafter._walk_positions[dst] == frontier + 12
+    assert states.valid_cache_lengths[dst] == frontier
+
+
 def test_native_block_drafter_slot_state_is_complete(tmp_path):
     from test.runtime.test_inkling2_drafter import build_native_drafter
 
@@ -749,23 +847,47 @@ def test_kda_backend_slot_state_is_complete():
     config, spec = _backend_config("cpu")
     config = replace(config, max_bs=MAX_BS, max_resident_requests=MAX_RESIDENT_REQUESTS)
     backend = KdaAttnBackend(
-        config, spec, enable_prefill_graph=False, kda_backend="auto"
+        config,
+        spec,
+        enable_prefill_graph=False,
+        kda_backend="auto",
+        writes_state_checkpoints_in_forward=False,
     )
     backend.set_kv_pool(make_kimi_pool("cpu", usable_pages=24))
     backend.preallocate_verify_workspace(MAX_BS, config.speculative_num_draft_tokens)
     assert backend.slot_state_rows(MAX_RESIDENT_REQUESTS) == []
     assert backend.slot_state_bytes() == 0
+    # The retained records and their accepted counts are execution-slot
+    # workspace, folded before a retraction releases the slot: declared as
+    # such, never imaged, and one row per execution slot, not per request row.
+    retained = (
+        "_retained_records",
+        "_retained_slot_state",
+        "_replay_length",
+        "_qkv_ring",
+    )
+    assert set(retained) <= set(backend.workspace_slot_state)
+    execution_rows = RequestSlotLayout(MAX_BS).capacity
+    assert execution_rows != POOL_ROWS
+    for name in retained:
+        assert getattr(backend, name).shape[0] == execution_rows
+    # Scan both slot domains, so a retained tensor that loses its workspace
+    # declaration is reported as unexported per-slot state.
     _assert_slot_state_complete(
         backend,
         exporter=backend,
-        slot_domains={POOL_ROWS},
+        slot_domains={POOL_ROWS, execution_rows},
         workspace_slot_state=backend.workspace_slot_state,
     )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs KDA GPU registration")
 def test_kda_recycled_and_restored_slots_start_without_accepted_records():
-    """A slot that starts a new admission never replays a previous owner's records."""
+    """A slot that starts a new owner never replays a previous owner's records.
+
+    Records are keyed by execution slot: request-row events leave them alone,
+    and a request's first forward on an execution slot clears its count.
+    """
     from dataclasses import replace
     from test.runtime.conftest import make_kimi_pool
     from test.runtime.test_kimi_k3_kda import _backend_config
@@ -775,21 +897,32 @@ def test_kda_recycled_and_restored_slots_start_without_accepted_records():
     config, spec = _backend_config("cpu")
     config = replace(config, max_bs=MAX_BS, max_resident_requests=MAX_RESIDENT_REQUESTS)
     backend = KdaAttnBackend(
-        config, spec, enable_prefill_graph=False, kda_backend="auto"
+        config,
+        spec,
+        enable_prefill_graph=False,
+        kda_backend="auto",
+        writes_state_checkpoints_in_forward=False,
     )
     backend.set_kv_pool(make_kimi_pool("cpu", usable_pages=24))
     backend.preallocate_verify_workspace(MAX_BS, config.speculative_num_draft_tokens)
-    counts = backend._retained_length_storage
-    counts.fill_(5)
-    # Slots 2 and 4 start serving new admissions (RuntimeStates.bind_stop_criteria).
+    # One accepted count and ring state per execution slot, shared by every KDA layer.
+    retained_slot_state = backend._retained_slot_state
+    counts = backend._replay_length
+    assert retained_slot_state.shape == (RequestSlotLayout(MAX_BS).capacity, 2)
+    assert counts.shape == (RequestSlotLayout(MAX_BS).capacity, 1)
+    retained_slot_state.fill_(5)
+    # Request rows 2 and 4 start serving new admissions
+    # (RuntimeStates.bind_stop_criteria), and a restore imports no KDA rows.
     backend.reset_request_workspace(torch.tensor([2, 4]), stream=None)
-    # A restore imports no KDA rows; the restored slot starts empty too.
     backend.import_slot_state(
-        6, torch.empty(0, dtype=torch.uint8), None, admission_id=9
+        3, torch.empty(0, dtype=torch.uint8), None, admission_id=9
     )
-    for slot in range(counts.shape[1]):
-        expected = 0 if slot in (2, 4, 6) else 5
-        assert bool(counts[:, slot].eq(expected).all()), slot
+    assert counts.flatten().tolist() == [5] * counts.shape[0]
+    # Their first forwards run on fresh execution slots 1 and 3.
+    backend.reset_execution_workspace(torch.tensor([1, 3]), stream=None)
+    for slot in range(counts.shape[0]):
+        expected = 0 if slot in (1, 3) else 5
+        assert retained_slot_state[slot].tolist() == [expected, expected], slot
 
 
 @pytest.mark.parametrize("cls", SAMPLING_BACKENDS, ids=lambda cls: cls.__name__)
@@ -968,6 +1101,38 @@ def test_v41_confidence_slot_state_is_complete(monkeypatch):
     _assert_slot_state_complete(drafter, exporter=drafter, slot_domains={POOL_ROWS})
 
 
+def _dflash2_domino_drafter(monkeypatch):
+    """A Domino drafter built by its own constructor over a stand-in for the
+    DFlash base it extends."""
+    from test.runtime.test_dflash2_domino import _build_draft, _v2_config
+
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.drafter.dflash2_domino import DFlash2Domino
+
+    draft = _build_draft(_v2_config())
+    draft.mapping = SimpleNamespace(attn=SimpleNamespace(dp_size=1))
+    draft.set_block_size = lambda block_size: None
+
+    def base_init(self, *, spec_num_tokens, runtime_states, input_buffers, **_):
+        self.spec_num_tokens = self.verify_width = spec_num_tokens
+        self.draft_query_width = spec_num_tokens
+        self.model, self.device = draft, torch.device("cpu")
+        self.runtime_states, self.input_buffers = runtime_states, input_buffers
+
+    monkeypatch.setattr(DFlash, "__init__", base_init)
+    return DFlash2Domino(
+        spec_num_tokens=SPEC_TOKENS,
+        spec_num_steps=SPEC_TOKENS - 1,
+        runtime_states=_runtime_states(draft_probs=False, trees=False, history=False),
+        input_buffers=_input_buffers(),
+    )
+
+
+def test_dflash2_domino_slot_state_is_complete(monkeypatch):
+    drafter = _dflash2_domino_drafter(monkeypatch)
+    _assert_slot_state_complete(drafter, exporter=drafter, slot_domains={POOL_ROWS})
+
+
 def _gdn_pending():
     from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
         GdnPendingState,
@@ -976,8 +1141,10 @@ def _gdn_pending():
     return GdnPendingState(
         torch.empty(2, MAX_BS * 4, 128 + 2 * 128 + 4, dtype=torch.bfloat16),
         torch.zeros(2, 2, 2),
-        slot_count=POOL_ROWS,
+        request_slot_count=POOL_ROWS,
+        verify_width=4,
         geometry=(1, 2, 128, 128),
+        state_dtype=torch.bfloat16,
         state_addresses=torch.zeros(2, dtype=torch.uint64),
         state_row_strides=torch.full((2,), 2 * 128 * 128, dtype=torch.int64),
         rows_aligned=True,
@@ -987,7 +1154,9 @@ def _gdn_pending():
 
 def test_gdn_pending_metadata_is_complete_and_snapshots_require_materialization():
     owner = _gdn_pending()
-    _assert_slot_state_complete(owner, exporter=owner, slot_domains={POOL_ROWS})
+    _assert_slot_state_complete(
+        owner, exporter=owner, slot_domains={POOL_ROWS, MAX_BS + 2}
+    )
     owner.records[3] = torch.tensor([7, -1, 100, -1])
     layout = SlotStateLayout([owner])
     image = torch.empty(layout.nbytes, dtype=torch.uint8)

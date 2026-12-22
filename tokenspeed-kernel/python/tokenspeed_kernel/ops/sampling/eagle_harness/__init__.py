@@ -55,6 +55,7 @@ __all__ = [
     "eagle_harness_stable_topk_desc",
     "eagle_harness_write_verify_tree",
     "eagle_harness_sample_children",
+    "eagle_harness_sampled_max_rows",
     "eagle_harness_tree_reject_sample",
     "eagle_harness_residual_sample",
     "eagle_harness_publish_draft_q",
@@ -63,6 +64,7 @@ __all__ = [
     "eagle_harness_policy_decide_tree",
     "eagle_harness_policy_decide_chain",
     "eagle_harness_policy_select_verify",
+    "eagle_harness_policy_max_rows",
     "eagle_harness_chain_load",
     "eagle_harness_chain_instantiate",
     "eagle_harness_chain_destroy",
@@ -222,8 +224,6 @@ def eagle_harness_sample_children(
     tokens: torch.Tensor,
     scores: torch.Tensor,
     temperatures: torch.Tensor,
-    top_ks: torch.Tensor,
-    top_ps: torch.Tensor,
     q_store: torch.Tensor,
     qid_store: torch.Tensor,
     node_slot: torch.Tensor,
@@ -244,8 +244,6 @@ def eagle_harness_sample_children(
         tokens,
         scores,
         temperatures,
-        top_ks,
-        top_ps,
         q_store,
         qid_store,
         node_slot,
@@ -258,6 +256,14 @@ def eagle_harness_sample_children(
         round_counter,
         launch,
     )
+
+
+def eagle_harness_sampled_max_rows() -> int:
+    """The most expanded rows (requests * rows per request)
+    ``eagle_harness_sample_children`` draws for in one launch, as its
+    implementation declares (``max_rows``): 1024 on both builds, whose
+    noise key packs the row into 10 bits."""
+    return _kernel("eagle_harness_sample_children").impl.max_rows()
 
 
 def eagle_harness_tree_reject_sample(
@@ -278,7 +284,10 @@ def eagle_harness_tree_reject_sample(
     last_row: torch.Tensor,
 ) -> None:
     """Accepts each request's draft tree against the target by rejection
-    sampling (sampled trees only)."""
+    sampling (sampled trees only). ``q_rows`` is int64: the CUDA kernel
+    reads it through an int64 pointer."""
+    if q_rows is not None and q_rows.dtype != torch.int64:
+        raise ValueError("eagle_harness_tree_reject_sample: q_rows must be int64")
     return _kernel("eagle_harness_tree_reject_sample")(
         probas,
         tokens,
@@ -457,9 +466,13 @@ def eagle_harness_policy_select_verify(
     verify_f64: torch.Tensor,
     tree_depth: int,
     exec_mode: int,
+    seq: torch.Tensor | None = None,
+    verify_host: torch.Tensor | None = None,
 ) -> None:
     """Publishes a tree round's cumulative ranked scores and sizes its verify
-    width."""
+    width; with ``verify_host`` (int64 ``[1]`` in pinned host memory, AMD
+    only) also mirrors the width there for the host, tagged as the go flags
+    with the round count ``seq``: ``(seq[0] << 8) | width``."""
     return _kernel("eagle_harness_policy_select_verify")(
         state,
         recent,
@@ -472,7 +485,17 @@ def eagle_harness_policy_select_verify(
         verify_f64,
         tree_depth,
         exec_mode,
+        seq,
+        verify_host,
     )
+
+
+def eagle_harness_policy_max_rows() -> int:
+    """The most live rows (requests) ``eagle_harness_policy_select_verify``
+    ranks on this device, as its implementation declares (``max_rows``): 256
+    for the Triton build on 64-wide wavefronts (CDNA), 32 on 32-wide ones
+    and for the CUDA build."""
+    return _kernel("eagle_harness_policy_select_verify").impl.max_rows()
 
 
 def eagle_harness_chain_load() -> None:

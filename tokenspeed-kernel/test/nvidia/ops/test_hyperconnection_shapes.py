@@ -31,8 +31,10 @@ from tokenspeed_kernel.ops.residual import (
     cute_fused,
     gated_residual_mix,
     pad_gated_residual_projection_weight,
+    select_gated_residual_mix_kernel,
 )
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
+from utils import assert_no_cute_compile
 
 
 @pytest.fixture(autouse=True)
@@ -167,15 +169,71 @@ def test_sm107_qwen_tiles_follow_one_round_capacity(
 ):
     # The batched FP64 tests cover these row counts.
     _on_architecture(monkeypatch, ArchVersion(10, 7))
+    # Without single-CTA residency the streaming tactic never fits one round.
     monkeypatch.setattr(
         cute_fused,
         "_cluster_capacity_hint",
-        lambda index, stream, split_k: {8: capacity}[split_k],
+        lambda index, stream, split_k: {1: 0, 8: capacity}[split_k],
     )
     split_k, m, n, _, _, stages, _ = cute_fused._model_tactic(
         rows, 4, 2560, 320, projection_rows
     )[:7]
     assert (split_k, m, n, stages) == tactic
+
+
+@pytest.mark.parametrize(
+    "projection_rows,ctas,rows,tactic",
+    [
+        # 212 single CTAs: one streaming token tile takes 48 (324) or 40 (320).
+        (324, 212, 16, (16, 64, 16, 1)),
+        (324, 212, 32, (16, 64, 32, 1)),
+        (324, 212, 64, (16, 64, 64, 1)),
+        (324, 212, 65, (1, 64, 64, 16)),
+        (324, 212, 128, (1, 64, 64, 16)),
+        (324, 212, 192, (1, 64, 64, 16)),
+        (324, 212, 256, (1, 64, 64, 16)),
+        (324, 212, 257, (4, 64, 64, 1)),
+        (320, 212, 64, (16, 64, 64, 1)),
+        (320, 212, 65, (1, 64, 64, 16)),
+        (320, 212, 320, (1, 64, 64, 16)),
+        (320, 212, 321, (4, 64, 64, 1)),
+        # Smaller contexts keep the split-K tiles once streaming needs two rounds.
+        (324, 191, 192, (1, 64, 64, 16)),
+        (324, 191, 193, (4, 64, 64, 1)),
+        (324, 192, 193, (1, 64, 64, 16)),
+        (324, 95, 65, (8, 64, 64, 1)),
+        (324, 96, 65, (1, 64, 64, 16)),
+        (324, 96, 128, (1, 64, 64, 16)),
+        (324, 96, 129, (8, 64, 64, 1)),
+        (320, 79, 65, (8, 64, 64, 1)),
+        (320, 80, 128, (1, 64, 64, 16)),
+    ],
+)
+def test_sm107_streaming_needs_two_token_tiles_in_one_round(
+    monkeypatch, projection_rows, ctas, rows, tactic
+):
+    _on_architecture(monkeypatch, ArchVersion(10, 7))
+    monkeypatch.setattr(
+        cute_fused,
+        "_cluster_capacity_hint",
+        lambda index, stream, split_k: {1: ctas, 8: 22}[split_k],
+    )
+    chosen = cute_fused._model_tactic(rows, 4, 2560, 320, projection_rows)
+    assert (*chosen[:3], chosen[9]) == tactic
+
+
+@pytest.mark.parametrize("version", [ArchVersion(10, 0), ArchVersion(10, 3)])
+def test_sm100_and_sm103_never_stream_qwen_dimensions(monkeypatch, version):
+    _on_architecture(monkeypatch, version)
+    monkeypatch.setattr(
+        cute_fused,
+        "_cluster_capacity_hint",
+        lambda index, stream, split_k: {1: 212, 8: 22}[split_k],
+    )
+    for projection_rows in (320, 324):
+        for rows in range(1, 1025):
+            chosen = cute_fused._model_tactic(rows, 4, 2560, 320, projection_rows)
+            assert chosen[0] > 1 and chosen[9] == 1
 
 
 @pytest.mark.parametrize(
@@ -237,8 +295,72 @@ def test_interleaved_supported_model_dimensions():
 
 
 @pytest.mark.parametrize(
-    "g,h,r", [(3, 128, 9), (2, 96, 16), (9, 64, 64), (2, 64, 2056)]
+    "g,h,r,rows,capture_rows,inject,dtype",
+    [
+        (4, 2048, 256, 1, 3, True, torch.bfloat16),
+        (4, 2048, 8, 1, 3, True, torch.bfloat16),
+        (4, 768, 72, 9, 11, False, torch.float16),
+        (4, 1024, 512, 17, 19, True, torch.bfloat16),
+        (9, 64, 64, 1, 3, True, torch.bfloat16),
+        (2, 64, 2056, 1, 3, True, torch.bfloat16),
+    ],
 )
+@torch.inference_mode()
+def test_aligned_dimensions_dispatch_fused_and_reuse_tail_plan(
+    g, h, r, rows, capture_rows, inject, dtype
+):
+    pdl_enabled(True)
+    x, down, up = _inputs(g, h, r, capture_rows, dtype, inject)
+    projection_rows = r + (g if inject else 0)
+    selected, _ = select_gated_residual_mix_kernel(
+        x,
+        down,
+        up,
+        g,
+        h,
+        r,
+        weights_independent=True,
+        override=None,
+        solution=None,
+    )
+    assert selected.name == "cute_fused_hyperconnection_mix"
+
+    def mix(normalized):
+        return gated_residual_mix(
+            normalized,
+            down,
+            up,
+            g,
+            h,
+            r,
+            projection_rows=projection_rows,
+            projection_scale=1.0 / g,
+            weights_independent=True,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        actual = mix(x[:rows])
+    stream.synchronize()
+    _check(actual, (x[:rows], down, up), g, h, r, inject)
+
+    graph = torch.cuda.CUDAGraph()
+    with assert_no_cute_compile(), torch.cuda.graph(graph, stream=stream):
+        actual = mix(x)
+    x.mul_(-0.5)
+    graph.replay()
+    torch.cuda.synchronize()
+    _check(actual, (x, down, up), g, h, r, inject)
+
+
+def test_fused_layout_byte_limit():
+    # Each BF16 projection row occupies 128 KiB at this width.
+    assert cute_fused.supports_fused_hc_shape(4, 16384, 16376)
+    assert not cute_fused.supports_fused_hc_shape(4, 16384, 16384)
+
+
+@pytest.mark.parametrize("g,h,r", [(3, 128, 9), (2, 96, 16)])
 @torch.inference_mode()
 def test_unsupported_dimensions_fall_back_and_preserve_exact_override(g, h, r):
     values = _inputs(g, h, r, 7, torch.bfloat16, True)
@@ -254,5 +376,5 @@ def test_unsupported_dimensions_fall_back_and_preserve_exact_override(g, h, r):
         solution=None,
     )
     _check(actual, values, g, h, r, True)
-    with pytest.raises(ValueError, match="validated model dimensions"):
+    with pytest.raises(ValueError, match="H divisible by 64 and R by 8"):
         _run(values, g, h, r, True)

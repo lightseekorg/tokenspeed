@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 import os
+import shlex
 import shutil
 import time
 from pathlib import Path
@@ -63,9 +64,19 @@ def test_fork_and_external_sources_do_not_use_shared_wheel_cache(monkeypatch, tm
     monkeypatch.setenv("CI_WHEEL_CACHE_DIR", str(tmp_path))
     monkeypatch.delenv("TOKENSPEED_CI_FORK_PR", raising=False)
     monkeypatch.delenv("FETCHCONTENT_SOURCE_DIR_XGRAMMAR", raising=False)
+    monkeypatch.delenv("RUNNER_TEMP", raising=False)
     assert wheel_cache_root() == tmp_path / "tokenspeed-engine"
 
     monkeypatch.setenv("TOKENSPEED_CI_FORK_PR", "true")
+    assert wheel_cache_root() is None
+    temporary = tmp_path / "job"
+    temporary.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(temporary))
+    assert wheel_cache_root() is None
+    monkeypatch.setenv("CI_WHEEL_CACHE_DIR", str(temporary / "wheels"))
+    assert wheel_cache_root() == temporary / "wheels" / "tokenspeed-engine"
+    (temporary / "shared").symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.setenv("CI_WHEEL_CACHE_DIR", str(temporary / "shared"))
     assert wheel_cache_root() is None
     monkeypatch.setenv("TOKENSPEED_CI_FORK_PR", "false")
     monkeypatch.setenv("FETCHCONTENT_SOURCE_DIR_XGRAMMAR", str(tmp_path / "xgrammar"))
@@ -73,11 +84,29 @@ def test_fork_and_external_sources_do_not_use_shared_wheel_cache(monkeypatch, tm
 
 
 def test_native_include_path_invalidates_environment_key(monkeypatch, tmp_path):
-    requirements = build_requirements(Path(__file__).resolve().parents[2])
+    workspace = Path(__file__).resolve().parents[2]
+    requirements = build_requirements(workspace)
     monkeypatch.delenv("CPLUS_INCLUDE_PATH", raising=False)
-    original = environment_digest(requirements)
+    original = environment_digest(workspace, requirements)
     monkeypatch.setenv("CPLUS_INCLUDE_PATH", str(tmp_path))
-    assert environment_digest(requirements) != original
+    assert environment_digest(workspace, requirements) != original
+
+
+def test_environment_key_probes_rustc_in_engine_directory(monkeypatch, tmp_path):
+    workspace = Path(__file__).resolve().parents[2]
+    requirements = build_requirements(workspace)
+    recorded_cwd = tmp_path / "rustc-cwd.txt"
+    fake_rustc = tmp_path / "fake-rustc.sh"
+    fake_rustc.write_text(
+        f"#!/bin/sh\npwd -P > {shlex.quote(str(recorded_cwd))}\necho 'rustc 1.0.0'\n"
+    )
+    fake_rustc.chmod(0o755)
+    monkeypatch.setenv("RUSTC", str(fake_rustc))
+    environment_digest(workspace, requirements)
+    assert (
+        Path(recorded_cwd.read_text().strip())
+        == (workspace / "tokenspeed-engine").resolve()
+    )
 
 
 def test_publish_wheel_tolerates_concurrent_publish(tmp_path: Path):

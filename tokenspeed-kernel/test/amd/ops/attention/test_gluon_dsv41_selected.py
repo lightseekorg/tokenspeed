@@ -25,6 +25,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -64,15 +65,27 @@ def test_fused_gluon_is_selected_on_supported_amd(op, traits):
 
 def _make_cache(x, fmt):
     width = {"swa": 528, "global": 288}[fmt]
-    cache = torch.zeros(
-        ((x.shape[0] + 63) // 64, 64, width), dtype=torch.uint8, device=x.device
+    # 0xFF is a NaN E4M3 code and E8M0 scale: a row that is read but never
+    # written poisons the output.
+    cache = torch.full(
+        ((x.shape[0] + 63) // 64, 64, width),
+        0xFF,
+        dtype=torch.uint8,
+        device=x.device,
     )
     dsv41.cache_scatter(x, cache, torch.arange(x.shape[0], device=x.device), fmt)
     return cache
 
 
-@pytest.mark.parametrize("heads", [1, 7, 16])
-@pytest.mark.parametrize("with_global", [False, True])
+# Each head count once, with and without the global reader.
+@pytest.mark.parametrize(
+    ("heads", "with_global"),
+    [
+        pytest.param(7, False, id="False-7"),
+        pytest.param(1, True, id="True-1"),
+        pytest.param(16, True, id="True-16"),
+    ],
+)
 def test_fused_selected_attention_matches_gather_softmax(heads, with_global):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA/ROCm")
@@ -141,12 +154,60 @@ def test_fused_selected_attention_matches_gather_softmax(heads, with_global):
     assert torch.count_nonzero(out[[1, 4]]).item() == 0
 
 
+@pytest.mark.parametrize("heads", [64, 128])
+def test_compact_workspace_with_absent_rows_matches_gather_softmax(heads):
+    """Check sparse prefill with a compact workspace and absent rows.
+
+    The DSpark window workspace (width 133, not a whole 32-row tile) with -1
+    rows inside the width runs the gfx950 sparse prefill kernel.
+    """
+    if not current_platform().is_cdna4:
+        pytest.skip("gfx950 compact-workspace route")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    torch.manual_seed(44)
+    device = torch.device("cuda:0")
+    requests, verify, width = 9, 5, 133
+    tokens = requests * verify
+    q = torch.randn((tokens, heads, 512), dtype=torch.bfloat16, device=device)
+    kv = torch.randn((requests * width, 1, 512), dtype=torch.bfloat16, device=device)
+    rows = torch.arange(requests * width, dtype=torch.int32, device=device)
+    rows = rows.view(requests, width)
+    rows.masked_fill_(torch.rand((requests, width), device=device) < 0.3, -1)
+    rows[0] = -1
+    indices = rows[:, None, :].expand(-1, verify, -1).reshape(tokens, width)
+    sink = torch.linspace(-2, 2, heads, dtype=torch.float32, device=device)
+    out = selected.launch_gluon_dsv41_selected_attention_gfx950(
+        q,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        sink,
+        512**-0.5,
+        None,
+        256,
+        None,
+        kv,
+        indices,
+    )
+    gathered = kv[indices.clamp_min(0).long(), 0].float()
+    logits = torch.bmm(q.float(), gathered.transpose(1, 2)) * 512**-0.5
+    logits.masked_fill_(indices[:, None, :] < 0, -torch.inf)
+    logits = torch.cat((logits, sink[None, :, None].expand(tokens, -1, 1)), dim=-1)
+    expected = torch.bmm(logits.softmax(dim=-1)[..., :-1], gathered).bfloat16()
+    torch.testing.assert_close(out, expected, rtol=0.02, atol=0.004)
+    assert torch.count_nonzero(out[:verify]).item() == 0
+
+
 def _arena_cache(rows, fmt, page_pad):
     """Page-planar cache view with an arena-style padded page stride."""
     width = {"swa": 528, "global": 288}[fmt]
     pages = (rows.shape[0] + 63) // 64
     stride = 64 * width + page_pad
-    raw = torch.zeros(pages * stride, dtype=torch.uint8, device=rows.device)
+    raw = torch.full((pages * stride,), 0xFF, dtype=torch.uint8, device=rows.device)
     cache = raw.as_strided((pages, 64, width), (stride, width, 1))
     dsv41.cache_scatter(
         rows, cache, torch.arange(rows.shape[0], device=rows.device), fmt
@@ -206,19 +267,31 @@ def _padded_query(tokens, real_heads, heads, device, seed):
     return q.to(device), sink.to(device)
 
 
+def _decode_shape(with_rope, tokens, real_heads, heads):
+    return pytest.param(
+        tokens,
+        real_heads,
+        heads,
+        with_rope,
+        id=f"{with_rope}-{tokens}-{real_heads}-{heads}",
+    )
+
+
+# The rope case runs the plain launch too and checks its output through the
+# rope launch's, so every shape runs with rope and one shape also without.
 @pytest.mark.parametrize(
-    ("tokens", "real_heads", "heads"),
+    ("tokens", "real_heads", "heads", "with_rope"),
     [
-        (6, 16, 64),
-        (6, 64, 64),
-        (24, 16, 64),
-        (48, 16, 64),
-        (192, 16, 64),
-        (192, 64, 64),
-        (6, 16, 128),
+        _decode_shape(False, 6, 16, 64),
+        _decode_shape(True, 6, 16, 64),
+        _decode_shape(True, 6, 64, 64),
+        _decode_shape(True, 24, 16, 64),
+        _decode_shape(True, 48, 16, 64),
+        _decode_shape(True, 192, 16, 64),
+        _decode_shape(True, 192, 64, 64),
+        _decode_shape(True, 6, 16, 128),
     ],
 )
-@pytest.mark.parametrize("with_rope", [False, True])
 def test_fused_selected_attention_decode_shapes(tokens, real_heads, heads, with_rope):
     """Split (6, 24, 48 rows) and single-workgroup (192 rows) decode paths.
 
@@ -275,6 +348,7 @@ def test_fused_selected_attention_decode_shapes(tokens, real_heads, heads, with_
             None,
             positions,
             cos_sin,
+            None,
         )
         torch.testing.assert_close(out[..., :-64], unrotated[..., :-64], rtol=0, atol=0)
         torch.testing.assert_close(
@@ -354,3 +428,62 @@ def test_fused_selected_attention_no_recompile_across_rows(with_rope):
         for tokens in rows:
             run(tokens)
     torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize(
+    ("tokens", "real_heads"), [(6, 16), (24, 16), (192, 16), (192, 64)]
+)
+def test_fp8_output_is_quantize_fp8_of_bf16_output(tokens, real_heads):
+    """MXFP8 output equals quantize_fp8 of the BF16 output, bit for bit.
+
+    6 and 24 rows store through the split reduce, 192 rows through the
+    single-split epilogue.
+    """
+    if not current_platform().is_cdna4:
+        pytest.skip("gfx950 MXFP8 selected-attention output")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(tokens, device, 13)
+    (swa, swa_slots, swa_lens, _), (glob, global_slots, global_lens, _) = segments
+    q, sink = _padded_query(tokens, real_heads, 64, device, 17)
+    positions = torch.arange(tokens, dtype=torch.int64, device=device)
+    angles = torch.randn((tokens, 32), dtype=torch.float32, device=device)
+    cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1)
+
+    def run(out, out_scales):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(
+            q,
+            swa,
+            swa_slots,
+            swa_lens,
+            glob,
+            global_slots,
+            global_lens,
+            sink,
+            512**-0.5,
+            out,
+            256,
+            None,
+            None,
+            None,
+            rope_positions=positions,
+            rope_cos_sin=cos_sin,
+            out_scales=out_scales,
+        )
+
+    out = torch.empty_like(q)
+    run(out, None)
+    codes = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=device)
+    scales = torch.empty((tokens, 64 * 16), dtype=torch.uint8, device=device)
+    run(codes, scales)
+    want_codes, want_scales = quantize_fp8(
+        out.view(tokens, -1),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+    )
+    assert torch.equal(
+        codes.view(tokens, -1).view(torch.uint8), want_codes.view(torch.uint8)
+    )
+    assert torch.equal(scales, want_scales.view(torch.uint8))

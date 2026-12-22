@@ -91,6 +91,7 @@ def _run_delayed_pv(bf16_smem_slots: int) -> None:
                 k_scale=None,
                 v_scale=None,
                 enable_pdl=True,
+                prefill=False,
             )
 
         eager = forward()

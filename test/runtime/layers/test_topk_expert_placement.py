@@ -51,7 +51,9 @@ def _placement(ep_rank: int) -> ExpertLocationMetadata:
     placement.enable_load_recording(
         Mapping(
             rank=ep_rank, world_size=2, attn_tp_size=1, attn_dp_size=2, moe_ep_size=2
-        )
+        ),
+        local_rows=False,
+        windowed=False,
     )
     placement.reserve_load_rows(8)
     return placement
@@ -157,6 +159,14 @@ def test_record_expert_load_skips_the_filler_rows_of_a_padded_batch():
 
 
 def test_topk_config_carries_the_layer_id():
-    topk = TopK(top_k=2, layer_id=7, correction_bias=torch.zeros(4))
+    topk = TopK(
+        top_k=2,
+        layer_id=7,
+        correction_bias=torch.zeros(4),
+        router_bias_space="score",
+    )
     assert topk.topk_config.layer_id == 7
-    assert TopKConfig(top_k=2, router_topk="fused").layer_id is None
+    assert (
+        TopKConfig(top_k=2, router_topk="fused", router_bias_space="score").layer_id
+        is None
+    )

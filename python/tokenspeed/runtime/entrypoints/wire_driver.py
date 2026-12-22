@@ -50,6 +50,7 @@ from tokenspeed.runtime.engine.io_struct import (
 )
 from tokenspeed.runtime.engine.request_timing import RequestTiming
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+from tokenspeed.runtime.utils.network import get_free_port
 
 # How long one message may wait for an engine's socket.
 _SEND_TIMEOUT_S = 60.0
@@ -93,6 +94,10 @@ class Completion:
     # Prompt tokens served from the prefix cache.
     cached_tokens: int = 0
     output_token_logprobs: list[float] = dataclasses.field(default_factory=list)
+    output_full_vocab_topk: bytes = b""
+    _full_vocab_chunks: list[bytes] = dataclasses.field(
+        default_factory=list, init=False, repr=False
+    )
     # Selected-token cumulative probability diagnostics, parallel to logprobs.
     output_token_cumulative_probs: list[float] = dataclasses.field(default_factory=list)
     # The prompt logprobs (None for the first position) and their tokens.
@@ -114,6 +119,11 @@ class Completion:
             )
         self.output_ids.extend(chunk["output_ids"])
         self.output_token_logprobs.extend(chunk["output_token_logprobs"])
+        if chunk["output_full_vocab_topk"]:
+            self._full_vocab_chunks.append(chunk["output_full_vocab_topk"])
+        if chunk["finish_reason"] is not None:
+            self.output_full_vocab_topk = b"".join(self._full_vocab_chunks)
+            self._full_vocab_chunks.clear()
         self.output_token_cumulative_probs.extend(cumulative_probs)
         self.finish_reason = chunk["finish_reason"]
         self.finish_details = chunk["finish_details"]
@@ -133,8 +143,8 @@ class Completion:
 class WireDriver:
     """A headless engine and the frontend connection to it.
 
-    Not thread-safe: one call at a time per driver. Drivers of the two
-    roles of a disaggregated deployment run their calls on two threads.
+    Run one call at a time per driver. Separate prefill and decode drivers
+    can run concurrently on one event loop with ``generate_async``.
     """
 
     def __init__(
@@ -150,7 +160,9 @@ class WireDriver:
 
         Args:
             server_args: The engine's command line (``ServerArgs``), without
-                the frontend address, which the driver adds.
+                the frontend address, which the driver adds. Without
+                ``--port``, the engine gets a free one, since it derives its
+                internal ports from it and engines on one host must differ.
             num_engines: The engine's attention-DP ranks.
             routing: How requests are placed on them: ``"round_robin"``,
                 ``"least_in_flight"`` or ``"minimum_cache_usage"``, or
@@ -180,12 +192,15 @@ class WireDriver:
         self.routing = routing
         self.startup_timeout_s = startup_timeout_s
         self._encoder = MsgpackEncoder()
+        has_port = any(a == "--port" or a.startswith("--port=") for a in server_args)
+        port_args = [] if has_port else ["--port", str(get_free_port())]
         self.process = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
                 "tokenspeed.runtime.entrypoints.engine",
                 *server_args,
+                *port_args,
                 "--data-parallel-address",
                 "127.0.0.1",
                 "--data-parallel-rpc-port",
@@ -235,9 +250,17 @@ class WireDriver:
         A request the engine refuses completes with an ``"abort"`` finish
         reason and the refusal in its ``finish_details``.
         """
-        return asyncio.run(self._generate(requests))
+        return asyncio.run(self.generate_async(requests))
 
-    async def _generate(self, requests):
+    async def generate_async(
+        self, requests: list[TokenizedGenerateReqInput]
+    ) -> list[Completion]:
+        """Submit requests and await their completions in request order.
+
+        A caller can bound the entire exchange with ``asyncio.wait_for``.
+        Cancellation stops waiting for outputs but does not abort requests
+        already sent to the engine. Shut down the driver after a timeout.
+        """
         completions = {request.rid: Completion() for request in requests}
         for request in requests:
             frames = [bytes(frame) for frame in self._encoder.encode(request)]
@@ -253,14 +276,35 @@ class WireDriver:
                 completions[rid].add(chunk)
                 if chunk["finish_reason"] is not None:
                     unfinished.discard(rid)
+        for request in requests:
+            if request.return_full_vocab_topk:
+                completion = completions[request.rid]
+                expected_bytes = (
+                    len(completion.output_ids) * 4 * (2 + 2 * request.top_logprobs_num)
+                )
+                received_bytes = len(completion.output_full_vocab_topk)
+                if received_bytes != expected_bytes:
+                    raise ValueError(
+                        f"Request {request.rid}: full-vocabulary output has "
+                        f"{received_bytes} bytes, expected {expected_bytes} for "
+                        f"{len(completion.output_ids)} delivered tokens "
+                        f"with K={request.top_logprobs_num}"
+                    )
         return [completions[request.rid] for request in requests]
 
-    def control(self, operation) -> list:
+    def control(self, operation, *, timeout_s: float | None = None) -> list:
         """Run a control operation (``zmq_wire.CONTROL_REQUESTS``) on every
-        engine; each engine's reply."""
+        engine; each engine's reply.
+
+        ``timeout_s`` optionally bounds the owned operation, including queued
+        time. Expiry after dispatch closes the frontend; rebuild the engine
+        group before attaching a new one. None preserves unbounded operations.
+        """
 
         async def run():
-            replies = await self.frontend.control([zmq_wire.encode_control(operation)])
+            replies = await self.frontend.control(
+                [zmq_wire.encode_control(operation)], timeout_s=timeout_s
+            )
             return [zmq_wire.decode_control_output(frames[0]) for frames in replies]
 
         return asyncio.run(run())

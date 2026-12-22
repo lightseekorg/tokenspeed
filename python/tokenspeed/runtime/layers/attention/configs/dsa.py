@@ -25,6 +25,8 @@ from typing import ClassVar
 
 import torch
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -130,6 +132,27 @@ def dsa_history_gather_page_size(config: AttnConfig) -> int:
     return dsa_kernel_page_size(config)
 
 
+def dsa_kv_cache_row_elements(config: AttnConfig) -> int:
+    """Stored elements per latent row, including packed scales and padding."""
+    spec = config.component(DSAConfig)
+    if spec is None:
+        raise ValueError("latent row geometry requires a DSA component")
+    return spec.cache_row_elements(config)
+
+
+# History tokens a KVP prefill over gathered histories gathers; longer ones keep the sharded arm.
+DSA_KVP_HISTORY_TOKENS = 128 * 1024
+
+
+def dsa_kvp_history_gather_tokens(config: AttnConfig, max_model_len: int) -> int:
+    """History tokens the gathered-history workspace holds: the model length,
+    or, for a KVP prefill over gathered histories that splits its rows
+    (:func:`dsa_kvp_history_rows_sharded`), at most ``DSA_KVP_HISTORY_TOKENS``."""
+    if dsa_kvp_history_rows_sharded(config):
+        return min(int(max_model_len), DSA_KVP_HISTORY_TOKENS)
+    return int(max_model_len)
+
+
 def dsa_history_gather_workspace_bytes(
     config: AttnConfig, *, max_model_len: int
 ) -> int:
@@ -150,10 +173,12 @@ def dsa_history_gather_workspace_bytes(
     if spec is None:
         raise ValueError("the history gather workspace is a DSA quantity")
     rows = dsa_history_gather_workspace_rows(
-        max_model_len, page_size=dsa_history_gather_page_size(config)
+        dsa_kvp_history_gather_tokens(config, max_model_len),
+        page_size=dsa_history_gather_page_size(config),
     )
     kv_bytes = (
-        spec.kv_cache_dim * torch.tensor([], dtype=config.kv_cache_dtype).element_size()
+        dsa_kv_cache_row_elements(config)
+        * torch.tensor([], dtype=config.kv_cache_dtype).element_size()
     )
     row_bytes = index_k_row_bytes(spec.index_head_dim, spec.index_k_format)
     if dsa_kvp_history_prefill(config):
@@ -169,45 +194,127 @@ def dsa_kvp_history_prefill(config: AttnConfig) -> bool:
     the sharded arm's query gather and partials exchange.
 
     The target over KVP pages without query context parallelism (which has
-    its own sharded arm) on AMD GPUs, where it is validated; NVIDIA and the
-    Ascend leaf keep their KVP prefill. A bitwise envelope keeps the sharded
-    arm too: this one attends each row in one pass where the sharded arm
-    merges per-owner partials, so it rounds differently."""
+    its own sharded arm) on AMD GPUs, and on NVIDIA GPUs whose sparse prefill
+    core declares ``row_shard`` (:func:`_dsa_prefill_core_shards_rows`), where
+    the arm splits the rows over the group
+    (:func:`dsa_kvp_history_rows_sharded`). Selective top-k also needs
+    gathered keys when the core attends with local heads. A bitwise envelope keeps the sharded arm too:
+    this one attends each row in one pass where the sharded arm merges
+    per-owner partials, so it rounds differently."""
     if config.qcp_size > 1 or config.kvp_size == 1:
         return False
     if config.component(DSAConfig) is None or config.is_draft:
         return False
-    if not current_platform().is_amd:
+    if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
         return False
-    return global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+    platform = current_platform()
+    if platform.is_amd:
+        return True
+    return platform.is_nvidia and (
+        global_server_args_dict["enable_prefill_throwaway"]
+        or _dsa_prefill_core_shards_rows(config)
+    )
+
+
+def dsa_kvp_history_rows_sharded(config: AttnConfig) -> bool:
+    """Whether the KVP prefill over gathered histories splits its rows over
+    the group: each rank attends its share of every group's rows with every
+    head and hands each rank its heads back, instead of attending every row
+    with its own heads. Where the sparse prefill core declares ``row_shard``
+    (:func:`_dsa_prefill_core_shards_rows`). Such an arm gathers at most
+    ``DSA_KVP_HISTORY_TOKENS`` of history, and an extend whose gather
+    overflows it keeps the sharded arm."""
+    return dsa_kvp_history_prefill(config) and _dsa_prefill_core_shards_rows(config)
+
+
+def _dsa_prefill_core_shards_rows(config: AttnConfig) -> bool:
+    """Whether the sparse prefill core the gathered-history arm's LSE-free
+    call selects (as ``DSABackend._sparse_leaf_probes`` mirrors it) declares
+    the ``row_shard`` feature: its one read of a row's selected KV serves
+    every head. The registry is static, so every rank and the cache recipe
+    agree; the recipe asks before the backend's import registers the cores,
+    so the query registers them itself."""
+    import tokenspeed_kernel.ops.attention.dsa  # noqa: F401  (registers the cores)
+
+    spec = config.component(DSAConfig)
+    q_dtype = (
+        torch.float8_e4m3fn
+        if config.kv_cache_dtype == torch.float8_e4m3fn
+        else config.dtype
+    )
+    signature = format_signature(q=dense_tensor_format(q_dtype))
+    traits = {
+        "qk_nope_head_dim": spec.qk_nope_head_dim,
+        "kv_lora_rank": spec.kv_lora_rank,
+        "qk_rope_head_dim": spec.qk_rope_head_dim,
+        "page_size": dsa_kernel_page_size(config),
+        "topk": spec.index_topk
+        + (0 if spec.index_kpool is None else spec.index_kpool - 1),
+        "has_kv_cache": True,
+        "has_sparse_kv_cache": False,
+        "logit_cap": False,
+        "topk_layout": "global_slots",
+        "slot_order": global_server_args_dict["dsa_slot_order"],
+        "q_len": 1,
+        "return_lse": False,
+    }
+    try:
+        chosen = select_kernel("attention", "dsa_prefill", signature, traits=traits)
+        sharding = select_kernel(
+            "attention",
+            "dsa_prefill",
+            signature,
+            traits=traits,
+            features=frozenset({"row_shard"}),
+        )
+    except NoKernelFoundError:
+        return False
+    return sharding.name == chosen.name
 
 
 def dsa_padded_prefill_replay(
     server_args: ServerArgs, model_config: ModelConfig, is_draft: bool
 ) -> bool:
     """Whether the DSA target replays breakable prefill graphs (padded to a
-    token bucket) with its DSA attention at eager breaks.
+    token bucket) with its DSA attention at eager breaks, or, for a draft,
+    whether its DSA leaf admits the target's prefill graphs.
 
     The model declares the contract (``dsa_padded_prefill_replay``: every DSA
     operation sits in one eager break that narrows a padded replay to its live
     rows). The target admits it without pipeline stages, on the PD prefill role
-    with layerwise KV transfer off (its step counter turns the inline KDA route
-    off), and on the aggregated role, where a mixed round's decode rows ride in
-    the narrowed break with the extend's. ``--disable-prefill-graph`` turns it
-    off.
+    with layerwise KV transfer off, or on under
+    ``--enable-layerwise-prefill-graph`` (the transfer's step counter turns the
+    inline KDA route off, so a replay takes the ordinary route, whose eager
+    breaks tick the counter for every layer), and on the aggregated role, where
+    a mixed round's decode rows ride in the narrowed break with the extend's.
+    ``--disable-prefill-graph`` turns it off, and so does
+    ``--enable-memory-saver``: a breakable prefill graph's private pool is
+    captured segment by segment outside the saver's ``cuda_graph`` region, so
+    releasing GPU memory could not return it. A draft replays no padded
+    prefill graph of its own; under the same launch it admits the target's
+    where the drafter runs its DSA layers only eagerly in extend rounds
+    (``dsa_draft_extend_eager``).
     """
     if server_args.disaggregation_mode == "prefill":
-        role_admits = server_args.disaggregation_layerwise_interval <= 0
+        role_admits = (
+            not server_args.streams_kv_layerwise
+            or server_args.enable_layerwise_prefill_graph
+        )
     elif server_args.disaggregation_mode == "null":
         role_admits = True
     else:
         role_admits = False
+    declared = (
+        model_config.dsa_draft_extend_eager
+        if is_draft
+        else model_config.dsa_padded_prefill_replay
+    )
     return (
-        model_config.dsa_padded_prefill_replay
-        and not is_draft
+        declared
         and role_admits
         and server_args.pipeline_parallel_size == 1
         and not server_args.disable_prefill_graph
+        and not server_args.enable_memory_saver
     )
 
 
@@ -219,6 +326,7 @@ class DSAConfig(MLAConfig):
     index_n_heads: int
     # Storage of the index-key plane, one of INDEX_K_FORMATS.
     index_k_format: str
+    indexer_logits_dtype: torch.dtype
     index_kpool: int | None = None
     # The DSA leaf admits breakable prefill graphs (dsa_padded_prefill_replay).
     padded_prefill_replay: bool = False
@@ -242,6 +350,9 @@ class DSAConfig(MLAConfig):
             # keeps the FP8-with-scale rows every in-tree scoring leaf reads; a
             # plugin that scores the checkpoint's bf16 keys names "bf16".
             index_k_format=model_config.index_k_format,
+            indexer_logits_dtype={"float32": torch.float32, "bfloat16": torch.bfloat16}[
+                server_args.indexer_logits_dtype
+            ],
             index_kpool=getattr(model_config, "index_kpool", None),
             padded_prefill_replay=dsa_padded_prefill_replay(
                 server_args, model_config, is_draft

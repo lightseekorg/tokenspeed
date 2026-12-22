@@ -25,6 +25,7 @@ import ctypes
 import fnmatch
 import glob
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import mmap
@@ -35,6 +36,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
+from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any
 
 import filelock
@@ -44,8 +46,8 @@ import psutil
 import safetensors.torch
 import torch
 from huggingface_hub import HfFileSystem, hf_hub_download, snapshot_download
+from packaging.version import InvalidVersion, Version
 from safetensors import safe_open
-from tokenspeed_kernel.platform import current_platform
 from tqdm.auto import tqdm
 
 from tokenspeed.runtime.configs.load_config import LoadConfig
@@ -60,6 +62,7 @@ from tokenspeed.runtime.layers.quantization.inkling2 import (
     read_inkling2_manifest,
 )
 from tokenspeed.runtime.layers.quantization.modelopt_mixed import normalize_quant_algo
+from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import W8A16Fp8BlockConfig
 from tokenspeed.runtime.utils import get_colorful_logger
 
 logger = get_colorful_logger(__name__)
@@ -113,9 +116,18 @@ def get_lock(
 
 def _json_folder(model_config: ModelConfig, load_config: LoadConfig) -> str:
     """Return the checkpoint folder holding its JSON files, fetched if remote."""
+    from tokenspeed.runtime.model_loader.object_store import (
+        is_object_store_uri,
+        sync_object_store_metadata,
+    )
+
     model_name_or_path = model_config.model_path
     if os.path.isdir(model_name_or_path):
         return model_name_or_path
+    if is_object_store_uri(model_name_or_path):
+        return sync_object_store_metadata(
+            model_name_or_path, cache_dir=load_config.download_dir
+        )
 
     def download_config_files() -> str:
         return snapshot_download(
@@ -198,6 +210,19 @@ def get_quant_config(
                     hf_quant = json.load(f).get("quantization", {})
                 hf_quant_config = with_hf_quant_layers(hf_quant_config, hf_quant)
         return quant_cls.from_config(hf_quant_config)
+    if quant_cls is W8A16Fp8BlockConfig:
+        profile = model_config.model_profile
+        if profile is None or profile.create_online_w8a16_config is None:
+            raise ValueError(
+                "W8A16 requires serialized weights or a model that supports online W8A16"
+            )
+        config = profile.create_online_w8a16_config()
+        if (
+            not isinstance(config, W8A16Fp8BlockConfig)
+            or config.is_checkpoint_fp8_serialized
+        ):
+            raise ValueError("Expected an online W8A16 configuration from the model")
+        return config
     hf_folder = _json_folder(model_config, load_config)
 
     possible_config_filenames = quant_cls.get_config_filenames()
@@ -407,15 +432,25 @@ def filter_safetensors_files_by_weight_names(
     with open(index_file_name) as f:
         weight_map = json.load(f)["weight_map"]
     needed_files = set()
+    needed_basenames = set()
     for weight_name, shard_name in weight_map.items():
         if weight_name_filter(weight_name):
             needed_files.add(os.path.join(hf_folder, shard_name))
+            needed_basenames.add(shard_name)
     indexed_files = {
         os.path.join(hf_folder, shard_name) for shard_name in weight_map.values()
     }
-    filtered = [
-        f for f in hf_weights_files if f in needed_files or f not in indexed_files
-    ]
+    indexed_basenames = set(weight_map.values())
+    from tokenspeed.runtime.model_loader.object_store import is_object_store_uri
+
+    filtered = []
+    for f in hf_weights_files:
+        if is_object_store_uri(f):
+            base = f.rsplit("/", 1)[-1]
+            if base in needed_basenames or base not in indexed_basenames:
+                filtered.append(f)
+        elif f in needed_files or f not in indexed_files:
+            filtered.append(f)
     if not filtered:
         logger.warning(
             f"Weight-name shard filter matched nothing in {index_file_name}; "
@@ -523,20 +558,44 @@ class CheckpointPrefetcher:
     The window is min(40 GiB, 25% of available host memory). It bounds ahead
     bytes, not total page-cache occupancy. Local ranks share cached file pages
     and divide background reads by shard index. Every shard still occupies
-    the window, including shards another local rank reads. Consumers do not
-    synchronize: a peer's unfinished read falls back to demand paging.
+    the window, including shards another local rank reads. With a shared run
+    directory, an eligible rank claims a shard only when its window admits
+    it. Another engine can win an overlapping shard in a different order.
+    Consumers never wait for a peer's read and can use demand paging.
 
     Args:
         files: Shard paths in the exact order the consumer will load them.
         num_threads: Maximum concurrent range readers per rank.
         local_rank: Reader index among local ranks loading the same files.
         local_world_size: Number of those local readers, never global TP size.
+        prefetch_run_dir: Optional node-local claim directory for this startup.
     """
 
     _BLOCK_SIZE = 4 * 1024**2
     _MIN_RANGE_SIZE = 64 * 1024**2
     _WINDOW_MAX_BYTES = 40 * 1024**3
     _WINDOW_MEM_FRACTION = 0.25
+
+    def _claim_shard(self, idx: int) -> bool:
+        if idx not in self._local_indices:
+            return False
+        if not self._prefetch_run_dir:
+            return True
+        try:
+            path = os.path.realpath(self._files[idx])
+            key = hashlib.sha256(os.fsencode(path)).hexdigest()
+            with open(os.path.join(self._prefetch_run_dir, key), "xb"):
+                return True
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            # A lost claim directory must not strand a consumer in wait_file.
+            logger.warning(
+                f"Cannot share checkpoint prefetch in {self._prefetch_run_dir}: "
+                f"{exc}. Continuing with local rank assignment."
+            )
+            self._prefetch_run_dir = None
+            return True
 
     @classmethod
     def _read_range(cls, file_path: str, start: int, end: int) -> int:
@@ -560,14 +619,16 @@ class CheckpointPrefetcher:
         *,
         local_rank: int,
         local_world_size: int,
+        prefetch_run_dir: str | None = None,
     ) -> None:
         if not 0 <= local_rank < local_world_size:
             raise ValueError("local_rank must be in [0, local_world_size)")
         self._files = list(files)
         self._local_rank = local_rank
         self._local_world_size = local_world_size
-        self._owned_files = len(self._files[local_rank::local_world_size])
         self._sizes = [os.path.getsize(path) for path in self._files]
+        self._local_indices = range(local_rank, len(self._files), local_world_size)
+        self._prefetch_run_dir = prefetch_run_dir
         self._num_threads = max(1, num_threads)
         self._range_sizes = []
         self._ranges_remaining = []
@@ -594,13 +655,14 @@ class CheckpointPrefetcher:
         self._stopped = False
         self._threads: list[threading.Thread] = []
         self._files_read = 0
+        self._files_pending = len(self._files)
         self._inflight_bytes = 0  # claimed by a reader, not yet consumed
         self._ready = [threading.Event() for _ in self._files]
         self._start_time = 0.0
 
     def start(self) -> None:
         logger.info(
-            f"Prefetching {self._owned_files}/{len(self._files)} checkpoint shards "
+            f"Prefetching up to {len(self._local_indices)}/{len(self._files)} checkpoint shards "
             f"as local reader {self._local_rank}/{self._local_world_size} into the OS page "
             f"cache (window {self._window_bytes / 1024**3:.1f} GiB, "
             f"up to {self._num_threads} range-reader threads)."
@@ -610,6 +672,15 @@ class CheckpointPrefetcher:
             thread = threading.Thread(target=self._reader, daemon=True)
             self._threads.append(thread)
             thread.start()
+
+    def _mark_ready(self, idx: int) -> None:
+        self._ready[idx].set()
+        self._files_pending -= 1
+        if not self._files_pending:
+            logger.info(
+                f"Checkpoint prefetch finished after {time.perf_counter() - self._start_time:.2f}s "
+                f"({self._files_read}/{len(self._files)} shards assigned to this reader)."
+            )
 
     def _reader(self) -> None:
         while True:
@@ -628,11 +699,11 @@ class CheckpointPrefetcher:
                             self._cond.wait()
                             continue
                         self._inflight_bytes += size
-                        if idx % self._local_world_size != self._local_rank:
+                        if not self._claim_shard(idx):
                             # Keep the full consumer-order window even when a
                             # peer owns the read; shortening it multiplies read-ahead.
                             self._next_to_read += 1
-                            self._ready[idx].set()
+                            self._mark_ready(idx)
                             continue
                     start = self._next_offset
                     end = min(size, start + self._range_sizes[idx])
@@ -654,14 +725,8 @@ class CheckpointPrefetcher:
                 if self._ranges_remaining[idx]:
                     continue
                 # Failed ranges also release the consumer to use demand paging.
-                self._ready[idx].set()
                 self._files_read += 1
-                all_read = self._files_read == self._owned_files
-            if all_read:
-                logger.info(
-                    "Checkpoint prefetch finished after "
-                    f"{time.perf_counter() - self._start_time:.2f}s."
-                )
+                self._mark_ready(idx)
 
     def close(self) -> None:
         """Stop admitting work and wait for active range reads to finish."""
@@ -722,6 +787,7 @@ def safetensors_weights_iterator(
     *,
     local_rank: int,
     local_world_size: int,
+    prefetch_run_dir: str | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
@@ -750,6 +816,7 @@ def safetensors_weights_iterator(
             num_threads=prefetch_num_threads,
             local_rank=local_rank,
             local_world_size=local_world_size,
+            prefetch_run_dir=prefetch_run_dir,
         )
         prefetcher.start()
 
@@ -777,18 +844,24 @@ def safetensors_weights_iterator(
 
 def safetensors_filtered_weights_iterator(
     hf_weights_files: list[str],
-    accept: Callable[[str], bool],
+    accept: Callable[[str], bool] | None,
     prefetch: bool = False,
     prefetch_num_threads: int = 8,
     *,
     local_rank: int,
     local_world_size: int,
+    prefetch_run_dir: str | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Yield accepted tensors one at a time via ``get_tensor``, never load_file.
 
     Used when a model must skip huge tables (Engram embed) that share a shard
     with ordinary weights. Rejected keys are not materialized.
     """
+    from tokenspeed.runtime.model_loader.object_store import (
+        RemoteSafetensorsFile,
+        is_object_store_uri,
+    )
+
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -799,6 +872,7 @@ def safetensors_filtered_weights_iterator(
             num_threads=prefetch_num_threads,
             local_rank=local_rank,
             local_world_size=local_world_size,
+            prefetch_run_dir=prefetch_run_dir,
         )
         prefetcher.start()
     try:
@@ -812,9 +886,13 @@ def safetensors_filtered_weights_iterator(
         ):
             if prefetcher is not None:
                 prefetcher.wait_file(file_idx)
-            with safe_open(st_file, framework="pt", device="cpu") as handle:
+            with (
+                nullcontext(RemoteSafetensorsFile(st_file))
+                if is_object_store_uri(st_file)
+                else safe_open(st_file, framework="pt", device="cpu")
+            ) as handle:
                 for key in handle.keys():
-                    if not accept(key):
+                    if accept is not None and not accept(key):
                         continue
                     yield key, handle.get_tensor(key)
             if prefetcher is not None:
@@ -824,43 +902,8 @@ def safetensors_filtered_weights_iterator(
             prefetcher.close()
 
 
-_SUB_BYTE_SAFETENSORS_DTYPES = frozenset({"F4", "F6_E2M3", "F6_E3M2"})
-
 # Bounds a corrupt length prefix; real headers are a few hundred KB.
 _MAX_SAFETENSORS_HEADER_BYTES = 128 * 1024 * 1024
-
-
-def _find_sub_byte_dtype(hf_weights_files: list[str]) -> str | None:
-    """Return the first sub-byte dtype any shard declares, else ``None``.
-
-    InstantTensor 0.1.9 applies a header's logical element count to a torch
-    dtype whose element is a packed pair, so an ``F4`` tensor declared ``[2048]``
-    over 1024 bytes arrives as shape ``(2048,)`` -- twice its own storage --
-    where safetensors correctly reports ``(1024,)``. Nothing raises, so callers
-    must refuse these checkpoints rather than load them wrong.
-
-    Only each shard's length-prefixed JSON header is read, never tensor data.
-    A header that will not parse raises: this decides whether a checkpoint is
-    safe to load, so it must not wave through the shard it cannot inspect.
-    """
-    for path in hf_weights_files:
-        with open(path, "rb") as f:
-            (header_len,) = struct.unpack("<Q", f.read(8))
-            if header_len > _MAX_SAFETENSORS_HEADER_BYTES:
-                raise ValueError(
-                    f"{path}: safetensors header claims {header_len} bytes"
-                )
-            header = json.loads(f.read(header_len))
-
-        if not isinstance(header, dict):
-            raise ValueError(f"{path}: safetensors header is not a JSON object")
-
-        for name, meta in header.items():
-            if name == "__metadata__" or not isinstance(meta, dict):
-                continue
-            if meta.get("dtype") in _SUB_BYTE_SAFETENSORS_DTYPES:
-                return meta["dtype"]
-    return None
 
 
 def safetensors_tensor_shapes(
@@ -868,14 +911,22 @@ def safetensors_tensor_shapes(
 ) -> dict[str, tuple[int, ...]]:
     """Return each tensor's shape as the shards' headers declare it.
 
-    Reads only each shard's length-prefixed JSON header, never tensor data,
+    Reads each shard's JSON header and checks the declared data extent,
     so a caller can refuse a checkpoint before loading any of it. A shard
     whose header will not parse, or whose file is shorter than the data its
     header declares (truncated, or still being written), raises ``ValueError``.
     """
+    from tokenspeed.runtime.model_loader.object_store import (
+        RemoteSafetensorsFile,
+        is_object_store_uri,
+    )
+
     shapes: dict[str, tuple[int, ...]] = {}
     for path in hf_weights_files:
         try:
+            if is_object_store_uri(os.fspath(path)):
+                shapes.update(RemoteSafetensorsFile(path).tensor_shapes())
+                continue
             with open(path, "rb") as f:
                 (header_len,) = struct.unpack("<Q", f.read(8))
                 if header_len > _MAX_SAFETENSORS_HEADER_BYTES:
@@ -898,72 +949,286 @@ def safetensors_tensor_shapes(
     return shapes
 
 
-def instanttensor_weights_iterator(
+_MIN_RUNAI_STREAMER_VERSION = "0.16.1"
+
+
+def _cuda_distributed_backend(backend: str) -> str:
+    """Return the backend serving CUDA from a torch.distributed backend string.
+
+    Handles both single-backend strings (``"nccl"``) and composite strings
+    such as ``"cpu:gloo,cuda:nccl"``.
+    """
+    if ":" not in backend:
+        return backend.strip().lower()
+    for entry in backend.split(","):
+        device, sep, name = entry.partition(":")
+        if sep and device.strip().lower() == "cuda":
+            return name.strip().lower()
+    return ""
+
+
+def _require_runai_streamer_version(runai_mod: Any) -> None:
+    """Verify the installed ``runai-model-streamer`` meets the minimum version."""
+    version_str = getattr(runai_mod, "__version__", None)
+    if version_str is None:
+        try:
+            version_str = importlib.metadata.version("runai-model-streamer")
+        except importlib.metadata.PackageNotFoundError as e:
+            raise ImportError(
+                f"runai_streamer requires runai-model-streamer>="
+                f"{_MIN_RUNAI_STREAMER_VERSION} with package version metadata."
+            ) from e
+    try:
+        parsed = Version(str(version_str))
+    except InvalidVersion as e:
+        raise ImportError(
+            f"runai_streamer requires runai-model-streamer>="
+            f"{_MIN_RUNAI_STREAMER_VERSION}; unable to parse installed version "
+            f"{version_str!r}."
+        ) from e
+    if parsed < Version(_MIN_RUNAI_STREAMER_VERSION):
+        raise ImportError(
+            f"runai_streamer requires runai-model-streamer>="
+            f"{_MIN_RUNAI_STREAMER_VERSION}, found {version_str!r}."
+        )
+
+
+def runai_streamer_weights_iterator(
     hf_weights_files: list[str],
     *,
-    process_group: torch.distributed.ProcessGroup | None,
+    distributed: bool,
+    distributed_scope: str | None,
+    weight_name_filter: Callable[[str], bool] | None,
+    index_weight_map: dict[str, str] | None,
+    concurrency: int | None = None,
+    memory_limit: int | None = None,
+    remote_file_factory: Callable[[str], Any] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Iterate over the weights in the model safetensor files using the
-    InstantTensor library.
+    """Stream safetensors weights via ``runai_model_streamer.SafetensorsStreamer``.
 
-    InstantTensor accelerates loading safetensors weights on NVIDIA GPUs
-    through distributed loading, pipelined prefetching, and direct I/O. When
-    a process group is supplied, reads are sharded across those ranks. All
-    participants must consume the same checkpoint files and tensor iterator.
+    Requires ``runai-model-streamer>=0.16.1`` (for explicit ``device`` and
+    ``is_distributed`` support on ``stream_files``). Supports local file paths
+    as well as ``gs://`` and ``s3://`` object-store URIs. When
+    ``weight_name_filter`` rejects some tensors in a remote shard (for example,
+    a large host-resident embedding table sharing a shard with small projection
+    weights), accepted tensors from that mixed shard are fetched directly via
+    byte-range reads so rejected tables are never streamed into memory.
 
-    Args:
-        hf_weights_files: Local paths to the ``*.safetensors`` shards to load.
-        process_group: Ranks consuming the same weights, or None for local
-            loading. Pipeline context models use their stage's TP group.
-
-    Yields:
-        ``(name, tensor)`` pairs for every tensor in the checkpoint, with the
-        tensors materialized on the current CUDA device.
+    When ``distributed`` is True, ``distributed_scope`` must be ``"local"``
+    (``RUNAI_STREAMER_DIST_GLOBAL=0``, intra-node broadcast) or ``"global"``
+    (``RUNAI_STREAMER_DIST_GLOBAL=1``, cross-host broadcast across the default
+    NCCL process group). Distributed streaming requires CUDA and a multi-rank
+    process group with NCCL serving CUDA, and sets ``RUNAI_STREAMER_DIST=1``
+    alongside ``device="cuda:<current_device>"`` so Run:ai does not fall back to
+    non-distributed streaming on composite ``torch.distributed`` backends (note
+    ``runai-model-streamer`` 0.16.1 still retains an internal free-VRAM fallback
+    when available CUDA memory is below ``2 * max_chunk``). In both distributed
+    and non-distributed modes, every yielded tensor is copied out of Run:ai's
+    reusable staging buffers to standalone CPU storage so callers that stash
+    tensors across iterations never alias overwritten memory or pin streamer
+    buffers.
     """
-    if not current_platform().is_nvidia:
-        raise ValueError("InstantTensor requires NVIDIA GPUs")
+    if distributed:
+        if distributed_scope not in ("local", "global"):
+            raise ValueError(
+                "runai_streamer distributed=True requires explicit "
+                "distributed_scope ('local' or 'global'), "
+                f"got {distributed_scope!r}"
+            )
+    elif distributed_scope is not None:
+        raise ValueError(
+            "runai_streamer distributed_scope requires distributed=True, "
+            f"got {distributed_scope!r}"
+        )
 
     try:
-        import instanttensor
+        import runai_model_streamer
+        from runai_model_streamer import SafetensorsStreamer
     except ImportError as e:
         raise ImportError(
-            'Please install instanttensor via `pip install "tokenspeed[instanttensor]"`'
+            f"runai_streamer load format requires runai-model-streamer>="
+            f"{_MIN_RUNAI_STREAMER_VERSION}; install runai-model-streamer "
+            "(and runai-model-streamer-gcs or runai-model-streamer-s3 for "
+            "object-store URIs)."
         ) from e
+    _require_runai_streamer_version(runai_model_streamer)
 
-    sub_byte_dtype = _find_sub_byte_dtype(hf_weights_files)
-    if sub_byte_dtype is not None:
-        raise ValueError(
-            f"This checkpoint declares the sub-byte safetensors dtype "
-            f"{sub_byte_dtype!r}, which InstantTensor loads incorrectly. "
-            "Use --load-format auto instead."
-        )
-
-    return _instanttensor_tensors(instanttensor, hf_weights_files, process_group)
-
-
-def _instanttensor_tensors(
-    instanttensor,
-    hf_weights_files: list[str],
-    process_group: torch.distributed.ProcessGroup | None,
-) -> Generator[tuple[str, torch.Tensor], None, None]:
-    device = torch.cuda.current_device()
-
-    enable_tqdm = (
-        not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+    from tokenspeed.runtime.model_loader.object_store import (
+        RemoteSafetensorsFile,
+        is_object_store_uri,
     )
 
-    with instanttensor.safe_open(
-        hf_weights_files, framework="pt", device=device, process_group=process_group
-    ) as f:
-        # InstantTensor 0.1.9 clones internally, so no extra clone here.
-        yield from tqdm(
-            f.tensors(),
-            desc="Loading safetensors using InstantTensor loader",
-            disable=not enable_tqdm,
-            bar_format=_BAR_FORMAT,
-            total=len(f.keys()),
-            mininterval=1.0,
+    stream_files: list[str] = []
+    range_read_shards: list[str] = []
+
+    if weight_name_filter is not None and index_weight_map is not None:
+        by_shard: dict[str, list[str]] = {}
+        for weight_name, shard_name in index_weight_map.items():
+            by_shard.setdefault(shard_name, []).append(weight_name)
+        for path in hf_weights_files:
+            if is_object_store_uri(path):
+                shard_name = path.rsplit("/", 1)[-1]
+                shard_weights = by_shard.get(shard_name)
+                if shard_weights:
+                    accepted = [w for w in shard_weights if weight_name_filter(w)]
+                    if len(accepted) < len(shard_weights):
+                        if accepted:
+                            range_read_shards.append(path)
+                        continue
+            stream_files.append(path)
+    else:
+        stream_files = list(hf_weights_files)
+
+    env_overrides: dict[str, str] = {}
+    if concurrency is not None:
+        env_overrides["RUNAI_STREAMER_CONCURRENCY"] = str(concurrency)
+    if memory_limit is not None:
+        env_overrides["RUNAI_STREAMER_MEMORY_LIMIT"] = str(memory_limit)
+
+    stream_device = "cpu"
+    if distributed:
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "runai_streamer distributed=True requires CUDA; refusing to "
+                "silently downgrade to non-distributed streaming."
+            )
+        if (
+            not torch.distributed.is_initialized()
+            or torch.distributed.get_world_size() <= 1
+        ):
+            raise RuntimeError(
+                "runai_streamer distributed=True requires an initialized "
+                "multi-rank torch.distributed process group; refusing to "
+                "silently downgrade to non-distributed streaming."
+            )
+        backend = torch.distributed.get_backend()
+        if _cuda_distributed_backend(backend) != "nccl":
+            raise RuntimeError(
+                "runai_streamer distributed=True requires an NCCL CUDA backend "
+                f"in torch.distributed, got {backend!r}."
+            )
+        stream_device = f"cuda:{torch.cuda.current_device()}"
+        env_overrides["RUNAI_STREAMER_DIST"] = "1"
+        env_overrides["RUNAI_STREAMER_DIST_GLOBAL"] = (
+            "1" if distributed_scope == "global" else "0"
         )
+
+    if stream_files:
+        try:
+            with ExitStack() as stack:
+                # Run:ai reads these env vars when opening the streamer and
+                # scheduling files; restore process-wide os.environ before the
+                # first yield so concurrent threads do not observe mutations.
+                saved_env: dict[str, str | None] = {
+                    k: os.environ.get(k) for k in env_overrides
+                }
+                try:
+                    os.environ.update(env_overrides)
+                    streamer = stack.enter_context(SafetensorsStreamer())
+                    streamer.stream_files(
+                        stream_files,
+                        device=stream_device,
+                        is_distributed=distributed,
+                    )
+                finally:
+                    for k, prev in saved_env.items():
+                        if prev is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = prev
+                for name, tensor in streamer.get_tensors():
+                    if weight_name_filter is not None and not weight_name_filter(name):
+                        continue
+                    # Run:ai yields views into reusable staging buffers (bounded
+                    # CPU chunks under memory_limit, or CUDA receive buffers
+                    # under distributed broadcast) that are overwritten as
+                    # iteration advances. Copy out to standalone CPU storage so
+                    # callers that stash tensors across iterations never alias
+                    # overwritten memory and no CUDA staging buffer stays pinned.
+                    tensor = (
+                        tensor.detach().cpu()
+                        if tensor.is_cuda
+                        else tensor.detach().clone()
+                    )
+                    yield name, tensor
+        finally:
+            if distributed and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    open_remote_file = (
+        RemoteSafetensorsFile if remote_file_factory is None else remote_file_factory
+    )
+    for path in range_read_shards:
+        remote_file = open_remote_file(path)
+        # Derive accepted tensor names from the shard header rather than the
+        # index alone so tensors omitted from model.safetensors.index.json are
+        # never dropped relative to full-shard streaming or local loading.
+        accepted_names = [
+            name
+            for name in remote_file.keys()
+            if weight_name_filter is None or weight_name_filter(name)
+        ]
+        logger.info(
+            f"Reading {len(accepted_names)} filtered tensor(s) from {path} "
+            "via byte-range requests instead of full-shard streaming."
+        )
+        for name in accepted_names:
+            yield name, remote_file.get_tensor(name)
+
+
+@contextmanager
+def open_safetensors_slice(
+    checkpoint_dir: str,
+    shard_name: str,
+    tensor_name: str,
+    *,
+    remote_file_cache: dict[str, Any] | None = None,
+):
+    """Yield a lazy CPU slice handle for ``tensor_name`` in ``shard_name``.
+
+    Uses local ``safetensors.safe_open`` when the shard exists on disk; falls back
+    to byte-range object-store reads when ``checkpoint_dir`` is an object-store
+    URI or a synced metadata directory carrying its source URI. When
+    ``remote_file_cache`` is supplied, open ``RemoteSafetensorsFile`` handles are
+    reused by shard URI so repeated slice reads from the same shard download its
+    header only once.
+    """
+    from tokenspeed.runtime.model_loader.object_store import (
+        RemoteSafetensorsFile,
+        is_object_store_uri,
+        join_object_store_uri,
+        read_source_uri,
+    )
+
+    def _get_remote_file(remote_uri: str) -> RemoteSafetensorsFile:
+        if remote_file_cache is not None:
+            cached = remote_file_cache.get(remote_uri)
+            if cached is None:
+                cached = RemoteSafetensorsFile(remote_uri)
+                remote_file_cache[remote_uri] = cached
+            return cached
+        return RemoteSafetensorsFile(remote_uri)
+
+    if is_object_store_uri(checkpoint_dir):
+        remote_uri = join_object_store_uri(checkpoint_dir, shard_name)
+        yield _get_remote_file(remote_uri).get_slice(tensor_name)
+        return
+
+    local_shard = os.path.join(checkpoint_dir, shard_name)
+    if os.path.isfile(local_shard):
+        with safe_open(local_shard, framework="pt", device="cpu") as handle:
+            yield handle.get_slice(tensor_name)
+        return
+
+    source_uri = read_source_uri(checkpoint_dir)
+    if source_uri is not None:
+        remote_uri = join_object_store_uri(source_uri, shard_name)
+        yield _get_remote_file(remote_uri).get_slice(tensor_name)
+        return
+
+    raise FileNotFoundError(
+        f"Safetensors shard {shard_name!r} not found under {checkpoint_dir!r}"
+    )
 
 
 def pt_weights_iterator(
@@ -1054,11 +1319,14 @@ def sharded_weight_loader(shard_axis: int, tp_rank: int) -> LoaderFunction:
     return loader
 
 
+@torch.no_grad()
 def initialize_dummy_weights(
     model: torch.nn.Module,
     low: float = -1e-3,
     high: float = 1e-3,
     seed: int = 1234,
+    *,
+    exclude_data_ptrs: set[int] | None = None,
 ) -> None:
     """Initialize model weights with random values.
 
@@ -1071,8 +1339,33 @@ def initialize_dummy_weights(
     even if the model is partitioned across multiple devices. When the seed
     is fixed, the random values generated by this function only depends on
     the parameter's number of elements and its data type.
+
+    Non-empty parameters whose ``data_ptr()`` values appear in
+    ``exclude_data_ptrs`` are skipped without modification (matching by storage
+    pointer rather than ``Parameter`` object identity, since managed parameters
+    and their ``.data`` views share storage); ``None`` disables exclusions. The
+    state dict is walked with ``keep_vars=True`` so the live ``Parameter``
+    objects, and their ``dummy_initializer`` attributes, stay visible.
+    Parameters with a ``dummy_initializer`` are left to
+    initialize_dummy_integer_weights, which runs their custom initialization
+    before post-processing.
     """
-    for param in model.state_dict().values():
+    # Custom initializers run once, before post-processing, in
+    # initialize_dummy_integer_weights, which walks parameters only. Preserve
+    # their values and derived copies on both generic fills, including coupled
+    # quantized weights and scales; tagged buffers stay on the generic path.
+    for param in model.state_dict(keep_vars=True).values():
+        if (
+            isinstance(param, torch.nn.Parameter)
+            and getattr(param, "dummy_initializer", None) is not None
+        ):
+            continue
+        if (
+            exclude_data_ptrs is not None
+            and param.numel()
+            and param.data_ptr() in exclude_data_ptrs
+        ):
+            continue
         if torch.is_floating_point(param):
             generator = torch.Generator(device=param.data.device)
             generator.manual_seed(seed)

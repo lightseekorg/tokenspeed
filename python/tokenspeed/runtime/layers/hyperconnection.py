@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -34,13 +35,18 @@ from tokenspeed_kernel.ops.layernorm import (
 from tokenspeed_kernel.ops.residual import (
     gated_residual_combine,
     gated_residual_mix,
+    gated_residual_prefill_packed_rows,
     pad_gated_residual_projection_weight,
     prepare_gated_residual_up_weight,
     set_gated_residual_workspace_region,
+    try_gated_residual_prefill,
 )
 from torch import nn
 
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.execution.context import ForwardContext
 
 
 def register_workspace_region(adapter: TorchMemorySaverAdapter) -> None:
@@ -66,6 +72,19 @@ class HyperConnectionConfig:
             raise ValueError("hidden_size and hc_lowrank must be positive")
 
 
+class _PrefillResidual(NamedTuple):
+    """A fused prefill boundary retains its FP32 gate and native BF16 logits."""
+
+    hyper_input: torch.Tensor
+    gate: torch.Tensor
+    inject_logits: torch.Tensor
+
+
+_ResidualState = (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | _PrefillResidual
+)
+
+
 def _matching_rows(base: torch.Tensor, derived: torch.Tensor):
     """Row offset of ``derived`` inside ``base``, or ``None`` when unrelated.
 
@@ -73,8 +92,6 @@ def _matching_rows(base: torch.Tensor, derived: torch.Tensor):
     or replaces it with a contiguous row slice of itself (reduce-scatter), so any
     row-wise transform of ``base`` stays valid for ``derived`` in both cases.
     """
-    if derived is base:
-        return 0
     if derived.dtype is not base.dtype or derived.device != base.device:
         return None
     if derived.shape[1:] != base.shape[1:] or derived.stride() != base.stride():
@@ -102,6 +119,7 @@ class GroupedGemmaRMSNorm(nn.Module):
         self.variance_epsilon = eps
         self.group_size = group_size
         self.register_buffer("gemma_weight", self.weight.data + 1.0, persistent=False)
+        self.register_buffer("prefill_gemma_weight", None, persistent=False)
         self.weight.weight_loader = self._weight_loader
 
     def _weight_loader(self, param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
@@ -110,7 +128,9 @@ class GroupedGemmaRMSNorm(nn.Module):
                 f"Shape mismatch: {param.size()} != {loaded_weight.size()}."
             )
         param.data.copy_(loaded_weight)
-        self.gemma_weight = param.data + 1.0
+        torch.add(param.data, 1.0, out=self.gemma_weight)
+        if self.prefill_gemma_weight is not None:
+            self.prefill_gemma_weight.copy_(param.data).add_(1.0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return grouped_gemma_rmsnorm(
@@ -165,6 +185,7 @@ class GatedResidualSimple(nn.Module):
         )
         if self.mix_inject_proj is not None:
             self.mix_inject_proj.weight.weight_loader = self._load_projection_shard
+        self.register_buffer("prefill_projection", None, persistent=False)
         self.register_buffer("packed_up_weight", None, persistent=False)
         self.input_mix_weight_up = (
             nn.Linear(config.hc_lowrank, hc_size, bias=False) if use_mix else None
@@ -241,6 +262,19 @@ class GatedResidualSimple(nn.Module):
         if self.use_mix:
             self._pad_projection_weight()
 
+        if self.prefill_projection is not None:
+            self._pack_prefill_projection(start, size)
+
+    def _pack_prefill_projection(self, start: int, size: int) -> None:
+        # The prefill kernel applies the 1 / hc_count scale after projection.
+        rows = slice(start, start + size)
+        torch.mul(
+            self.mix_inject_proj.weight.data[rows],
+            self.hc_count,
+            out=self.prefill_projection[rows],
+        )
+        self.prefill_projection[self._projection_rows :].zero_()
+
     def _inject_logits(self, normalized: torch.Tensor):
         """Inject logits alone, for residual rows ``mix`` never saw."""
         if not self.use_combine:
@@ -260,23 +294,30 @@ class GatedResidualSimple(nn.Module):
             hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
         ).flatten(-2)
 
-    def norm_for(self, value: torch.Tensor, residuals):
-        """Residual pair for ``value``, reusing the norm from ``residuals``.
+    def norm_for(
+        self, value: torch.Tensor, residuals: _ResidualState
+    ) -> _ResidualState:
+        """Align the saved normalization or FP32 gate and logits with residual rows.
 
-        The norm is row-wise, so a residual that communication left untouched or
-        sliced along rows can borrow the tensor :meth:`mix` already produced
-        instead of paying for a second full-width pass.
+        Communication can return the original tensor, a contiguous row slice, or
+        new values. Only the new values need a fresh normalization and projection.
         """
-        hyper_input, normalized, inject_logits = residuals
+        hyper_input = residuals[0]
+        if value is hyper_input:
+            return residuals
         start = _matching_rows(hyper_input, value)
         if start is None:
-            # Injection logits depend on this norm even when combine_norm only
-            # consumes the residual and logits from the returned tuple.
+            # Replacing the rows invalidates both the norm and injection gate.
             fresh = self._normalize(value)
             return value, fresh, self._inject_logits(fresh)
+        rows = slice(start, start + value.shape[0])
+        if isinstance(residuals, _PrefillResidual):
+            return _PrefillResidual(
+                value, residuals.gate[rows], residuals.inject_logits[rows]
+            )
+        _, normalized, inject_logits = residuals
         if start == 0 and value.shape[0] == hyper_input.shape[0]:
             return value, normalized, inject_logits
-        rows = slice(start, start + value.shape[0])
         return value, normalized[rows], inject_logits[rows]
 
     def mix(self, hyper_input: torch.Tensor, *, normalized: torch.Tensor | None):
@@ -316,6 +357,33 @@ class GatedResidualSimple(nn.Module):
             normalized,
             inject_logits,
         )
+
+    def combine_mix(
+        self, block_output: torch.Tensor, residuals: _ResidualState, ctx: ForwardContext
+    ) -> tuple[torch.Tensor, _ResidualState]:
+        """Inject the preceding output and mix this sublayer's input."""
+        if (
+            self.prefill_projection is not None
+            and ctx.forward_mode.is_extend_or_mixed()
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            hyper_input, _, inject_logits = residuals
+            outputs = try_gated_residual_prefill(
+                block_output,
+                hyper_input,
+                inject_logits,
+                residuals.gate if isinstance(residuals, _PrefillResidual) else None,
+                self.prefill_projection,
+                self.hc_norm.weight,
+                self.hc_norm.prefill_gemma_weight,
+                self.input_mix_weight_up.weight,
+                self.hc_norm.variance_epsilon,
+            )
+            if outputs is not None:
+                mixed, combined, gate, inject_logits = outputs
+                return mixed, _PrefillResidual(combined, gate, inject_logits)
+        combined, normalized = self.combine_norm(block_output, residuals)
+        return self.mix(combined, normalized=normalized)
 
     def combine(self, block_output: torch.Tensor, residuals) -> torch.Tensor:
         """Inject one sublayer output back into every residual branch."""
@@ -357,8 +425,40 @@ class GatedResidualSimple(nn.Module):
         )
 
 
+@torch.no_grad()
+def prepare_gated_residual_prefill_weights(sites: list[GatedResidualSimple]) -> None:
+    """Pack a target's identically configured mixers in two shared weights allocations."""
+    sites = [
+        site
+        for site in sites
+        if site.use_mix and site.use_combine and site.config.hc_per_branch_norm
+    ]
+    if not sites:
+        return
+    reference = sites[0]
+    weight = reference.mix_inject_proj.weight
+    packed_rows = gated_residual_prefill_packed_rows(
+        weight, reference.hc_count, reference.hidden_size, reference.hc_lowrank
+    )
+    if packed_rows is None:
+        return
+    if reference.prefill_projection is None:
+        # Model postprocessing runs inside the checkpoint's weights region.
+        # Each site's view keeps its bank alive and keeps its address on refit.
+        width = weight.shape[1]
+        projections = weight.new_empty((len(sites), packed_rows, width))
+        norms = weight.new_empty((len(sites), width), dtype=torch.float32)
+        for site, projection, norm in zip(sites, projections, norms, strict=True):
+            site.prefill_projection = projection
+            site.hc_norm.prefill_gemma_weight = norm
+    for site in sites:
+        site._pack_prefill_projection(0, site._projection_rows)
+        site.hc_norm.prefill_gemma_weight.copy_(site.hc_norm.weight).add_(1.0)
+
+
 __all__ = [
     "GatedResidualSimple",
     "GroupedGemmaRMSNorm",
     "HyperConnectionConfig",
+    "prepare_gated_residual_prefill_weights",
 ]

@@ -27,6 +27,18 @@ import torch
 
 from tokenspeed.runtime.execution.types import ModelExecutionResult
 
+# Frame 8 uses the same FP32 tag as ts-pd's status parser.
+_DRAFT_PROBS_TAG = b"\x00"
+
+
+def unpack_draft_probs(payload: bytes | None) -> bytes | None:
+    """Return the FP32 rows or None for a candidates-only landing."""
+    if payload is None:
+        return None
+    if not payload.startswith(_DRAFT_PROBS_TAG):
+        raise ValueError("unknown draft bootstrap format")
+    return payload[len(_DRAFT_PROBS_TAG) :]
+
 
 def result_buffer(tensor: torch.Tensor | None) -> np.ndarray | None:
     """Export landed CPU storage without constructing per-element Python objects.
@@ -63,17 +75,45 @@ def completed_result(
             (result_buffer(values), result_buffer(ids)) if values is not None else None
         )
 
+    if results.full_vocab_topk is not None and (
+        results.full_vocab_logprobs is None
+        or results.full_vocab_logprobs.shape != results.full_vocab_topk.shape[:1]
+    ):
+        raise ValueError("binary rows and sampled logprobs have different lengths")
     logprobs = None
     if (
         results.input_token_logprobs is not None
         or results.input_top_logprobs_val is not None
         or results.output_top_logprobs_val is not None
+        or results.full_vocab_topk is not None
     ):
         logprobs = (
             result_buffer(results.input_token_logprobs),
             top(results.input_top_logprobs_val, results.input_top_logprobs_idx),
             top(results.output_top_logprobs_val, results.output_top_logprobs_idx),
+            (
+                (
+                    result_buffer(results.full_vocab_logprobs),
+                    result_buffer(results.full_vocab_topk)
+                    .astype("<i4", copy=False)
+                    .view(np.uint8),
+                )
+                if results.full_vocab_topk is not None
+                else None
+            ),
         )
+    next_input_ids = (
+        results.next_input_ids.tolist() if results.next_input_ids is not None else None
+    )
+    draft_bootstrap = None
+    if results.bootstrap_draft_probs is not None:
+        indices, probs = results.bootstrap_draft_probs
+        draft_bootstrap = {
+            index: _DRAFT_PROBS_TAG + row.tobytes()
+            for index, row in zip(
+                indices, result_buffer(probs).astype("<f4", copy=False), strict=True
+            )
+        }
     return (
         results.output_tokens.tolist(),
         results.output_lengths.tolist(),
@@ -83,11 +123,7 @@ def completed_result(
             if results.output_nan_flags is not None
             else None
         ),
-        (
-            [list(row) for row in results.next_input_ids.tolist()]
-            if results.next_input_ids is not None
-            else None
-        ),
+        next_input_ids,
         serving_compiles,
         grammar_terminated_at,
         logprobs,
@@ -97,4 +133,5 @@ def completed_result(
             if results.output_request_ends is not None
             else None
         ),
+        draft_bootstrap,
     )

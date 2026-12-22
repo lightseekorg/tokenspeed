@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import os
@@ -190,20 +210,19 @@ def test_speculative_verify_workspace_is_reserved_outside_the_arena(
         ),
     )
 
-    # Four batch rows stage QKV. Twelve resident requests and the two
-    # reserved request slots each hold sixteen FP32 U/K/decay records and
-    # one INT32 accepted count per layer.
-    qkv_bytes = 69 * 4 * 8 * 4608 * 2
-    retained_bytes = 69 * 14 * (12 * 16 * 128 * 3 * 4 + 4)
-    descriptor_bytes = 69 * (14 * 8 + 4) + 3 * 4 * 8
-    page_and_step_bytes = (2 * 3 + 1) * 4 * 4
-    record_metadata_bytes = 4 * 4 * 8 + 69 * 4 * 8 * 2 * 8
+    # The four execution slots and the two reserved rows (null and graph
+    # padding) each hold sixteen (the default capacity) FP32 U/K/decay records
+    # and an eleven-row (8 draft tokens + 3) BF16 pre-convolution ring per
+    # layer, plus one INT32 accepted count and ring state every layer shares;
+    # the eight extra resident requests hold none. Four batch rows keep their
+    # execution slots and the prepare's (count, ring head) snapshot.
+    ring_bytes = 69 * (8 + 3) * 4608 * 2
+    retained_bytes = 6 * (69 * 12 * 16 * 128 * 3 * 4 + ring_bytes + 2 * 4)
+    descriptor_bytes = 69 * (13 * 8 + 4)
+    record_slot_bytes = 4 * 8
+    snapshot_bytes = 4 * 2 * 4
     expected_workspace_bytes = (
-        qkv_bytes
-        + retained_bytes
-        + descriptor_bytes
-        + page_and_step_bytes
-        + record_metadata_bytes
+        retained_bytes + descriptor_bytes + record_slot_bytes + snapshot_bytes
     )
 
     setup = recipe.setup()
@@ -217,15 +236,24 @@ def test_speculative_verify_workspace_is_reserved_outside_the_arena(
 
 
 def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
-    """Kimi-K3.1 over KVP pages on AMD (a prefill over gathered histories,
-    ``dsa_kvp_history_prefill``): the recipe plans the DSA history gather
-    workspace beside the KDA verify staging, and alone on a prefill-only
-    engine; off AMD or in a bitwise envelope the verify staging alone."""
+    """Kimi-K3.1 over KVP pages on AMD, or on NVIDIA where the registry's
+    sparse prefill core declares ``row_shard`` (a prefill over gathered
+    histories, ``dsa_kvp_history_prefill``): the recipe plans the DSA history
+    gather workspace beside the KDA verify staging, and alone on a
+    prefill-only engine; elsewhere or in a bitwise envelope the verify
+    staging alone. Under ``row_shard`` (``dsa_kvp_history_rows_sharded``) the
+    workspace holds at most ``DSA_KVP_HISTORY_TOKENS`` of history; on AMD one
+    whole history. The registry is stood in for by a selected core that
+    declares the feature, one beside a lower-priority core declaring it, and
+    one where no core does."""
     from dataclasses import replace
     from types import SimpleNamespace
 
+    from tokenspeed_kernel.selection import NoKernelFoundError
+
     from tokenspeed.runtime.layers.attention.configs import dsa as dsa_configs
     from tokenspeed.runtime.layers.attention.configs.dsa import (
+        DSA_KVP_HISTORY_TOKENS,
         dsa_history_gather_workspace_bytes,
     )
     from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -249,15 +277,51 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
         ),
     )
 
-    def on(is_amd: bool) -> None:
+    def on(
+        *, is_amd: bool, is_nvidia: bool = False, sharding: str | None = None
+    ) -> None:
+        """``sharding`` is the core the row_shard query selects, if any."""
         monkeypatch.setattr(
-            dsa_configs, "current_platform", lambda: SimpleNamespace(is_amd=is_amd)
+            dsa_configs,
+            "current_platform",
+            lambda: SimpleNamespace(is_amd=is_amd, is_nvidia=is_nvidia),
         )
 
-    on(False)
+        def select(family, mode, signature, *, traits, features=None):
+            assert (family, mode, traits["return_lse"]) == (
+                "attention",
+                "dsa_prefill",
+                False,
+            )
+            if not features:
+                return SimpleNamespace(name="core")
+            if sharding is None:
+                raise NoKernelFoundError("no core declares row_shard")
+            return SimpleNamespace(name=sharding)
+
+        monkeypatch.setattr(dsa_configs, "select_kernel", select)
+
+    on(is_amd=False)
     verify = recipe.workspace_bytes()
     assert verify > 0
-    on(True)
+    long_context = replace(recipe.attn_config, context_len=4 * DSA_KVP_HISTORY_TOKENS)
+    on(is_amd=False, is_nvidia=True, sharding="core")
+    assert dsa_configs.dsa_kvp_history_rows_sharded(recipe.attn_config)
+    capped = dsa_history_gather_workspace_bytes(
+        long_context, max_model_len=4 * DSA_KVP_HISTORY_TOKENS
+    )
+    assert capped == dsa_history_gather_workspace_bytes(
+        recipe.attn_config, max_model_len=DSA_KVP_HISTORY_TOKENS
+    )
+    assert recipe.workspace_bytes() > verify
+    on(is_amd=True)
+    assert not dsa_configs.dsa_kvp_history_rows_sharded(recipe.attn_config)
+    assert (
+        dsa_history_gather_workspace_bytes(
+            long_context, max_model_len=4 * DSA_KVP_HISTORY_TOKENS
+        )
+        == 4 * capped
+    )
     history = dsa_history_gather_workspace_bytes(
         recipe.attn_config, max_model_len=recipe.attn_config.context_len
     )
@@ -269,6 +333,85 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
     monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
     recipe.server_args.disaggregation_mode = "prefill"
     assert recipe.workspace_bytes() == history
+    # NVIDIA without a row_shard core keeps the sharded arm, which gathers no history.
+    for sharding in ("lower-priority core", None):
+        on(is_amd=False, is_nvidia=True, sharding=sharding)
+        assert not dsa_configs.dsa_kvp_history_prefill(recipe.attn_config)
+        assert recipe.workspace_bytes() == 0
+
+
+# Asks the row_shard question of K3.1's KVP8 target in a fresh process before
+# any attention backend is imported, as the recipe sizes the cache, then again
+# after the DSA leaf's import; prints both answers.
+_CORE_QUERY_BEFORE_THE_BACKEND = """
+import sys
+
+import torch
+
+from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+from tokenspeed.runtime.layers.attention.configs.dsa import (
+    DSAConfig,
+    dsa_kvp_history_rows_sharded,
+)
+
+spec = DSAConfig(
+    backend_name="dsa",
+    num_attention_heads=96,
+    num_kv_heads=96,
+    head_dim=192,
+    attn_tp_size=8,
+    kv_lora_rank=512,
+    qk_nope_head_dim=128,
+    qk_rope_head_dim=64,
+    v_head_dim=128,
+    scaling=192**-0.5,
+    kv_cache_dim=576,
+    index_topk=2048,
+    index_head_dim=128,
+    index_n_heads=64,
+    index_k_format="fp8_scaled",
+    indexer_logits_dtype=torch.float32,
+)
+config = AttnConfig(
+    device="cuda",
+    dtype=torch.bfloat16,
+    kv_cache_dtype=torch.float8_e4m3fn,
+    kernel_page_size=None,
+    context_len=4096,
+    max_bs=4,
+    max_resident_requests=4,
+    kv_cache_quant_method=None,
+    kvp_size=8,
+    kvp_group=tuple(range(8)),
+    components=(spec,),
+)
+assert "tokenspeed.runtime.layers.attention.backends.paged.dsa" not in sys.modules
+before = dsa_kvp_history_rows_sharded(config)
+import tokenspeed.runtime.layers.attention.backends.paged.dsa  # noqa: E402,F401
+
+print(before, dsa_kvp_history_rows_sharded(config))
+"""
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_the_row_shard_query_does_not_depend_on_the_backend_import() -> None:
+    """The recipe sizes the history gather workspace before the engine
+    imports the DSA leaf, whose kernel package registers the sparse prefill
+    cores: the row_shard query registers them itself, so it answers the same
+    before that import as after it."""
+    import subprocess
+    from pathlib import Path
+
+    result = subprocess.run(
+        [sys.executable, "-c", _CORE_QUERY_BEFORE_THE_BACKEND],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr
+    before, after = result.stdout.split()[-2:]
+    assert before == after, result.stdout
 
 
 def test_prefill_only_kimi_reserves_no_decode_workspace() -> None:
@@ -287,14 +430,14 @@ def test_prefill_only_kimi_reserves_no_decode_workspace() -> None:
 def test_lcm_parent_demand_uses_per_group_packing() -> None:
     recipe, _, layout = kimi_tp8_layout(max_bs=1, max_scheduled_tokens=8_192)
 
-    # State groups hold only an input checkpoint and a live page. The full
-    # history uses ceil(1024 / 12) = 86 parents; three state groups use two
-    # parents each. The inverse capacity search must agree at the boundary.
-    assert recipe.parents_needed(layout, 131_072) == 92
-    admitted = recipe.token_capacity(layout, 92)
+    # State groups hold one live page per request in steady state. The full
+    # history uses ceil(1024 / 12) = 86 parents; three state groups use one
+    # parent each. The inverse capacity search must agree at the boundary.
+    assert recipe.parents_needed(layout, 131_072) == 89
+    admitted = recipe.token_capacity(layout, 89)
     assert admitted >= 131_072
-    assert recipe.parents_needed(layout, admitted) <= 92
-    assert recipe.token_capacity(layout, 91) < admitted
+    assert recipe.parents_needed(layout, admitted) <= 89
+    assert recipe.token_capacity(layout, 88) < admitted
 
 
 def test_sparse_state_parent_demand_tracks_decode_and_overlap_width() -> None:
@@ -311,8 +454,8 @@ def test_sparse_state_parent_demand_tracks_decode_and_overlap_width() -> None:
         overlap_schedule_depth=1,
     )
 
-    # State tables keep two slots regardless of decode width or overlap.
-    # Additional full-attention protection still fits in the same packed parent.
+    # State tables keep one live block per request regardless of decode width or
+    # overlap. Additional full-attention protection still fits in the same packed parent.
     assert overlapped.parents_needed(layout, 131_072) == baseline.parents_needed(
         layout, 131_072
     )
@@ -390,8 +533,13 @@ def test_token_limit_retains_kda_working_set(limit, kvp_size):
 
 
 @pytest.mark.parametrize("capacity", [4, 8, 24])
-def test_kda_history_capacity_sizes_each_request_slot(capacity):
-    """--kda-history-capacity sets the records a request slot keeps per layer."""
+def test_kda_history_capacity_sizes_each_execution_slot(capacity):
+    """--linear-attn-history-capacity sets the records an execution slot keeps per
+    layer; resident requests beyond max_bs keep none."""
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
+        kda_execution_slot_bytes,
+    )
+
     recipe = kimi_recipe(
         speculative_num_draft_tokens=4,
         max_resident_requests=7,
@@ -402,9 +550,13 @@ def test_kda_history_capacity_sizes_each_request_slot(capacity):
         max_resident_requests=6,
         kda_history_capacity=capacity,
     )
-    assert recipe.workspace_bytes() - smaller.workspace_bytes() == (
-        69 * (3 * 12 * capacity * 128 * 4 + 4)
-    )
+    # Records and rings live in execution slots, so residency adds none; each
+    # execution slot holds its records, its seven-row (4 + 3) ring, its count
+    # and ring state.
+    assert recipe.workspace_bytes() == smaller.workspace_bytes()
+    assert kda_execution_slot_bytes(
+        recipe.attn_config, recipe.groups(), draft_token_num=4
+    ) == (69 * 3 * 12 * capacity * 128 * 4 + 69 * 7 * 4608 * 2 + 2 * 4)
 
 
 def test_kda_history_capacity_below_the_verify_window_is_refused():
@@ -413,9 +565,29 @@ def test_kda_history_capacity_below_the_verify_window_is_refused():
         recipe.workspace_bytes()
 
 
-@pytest.mark.parametrize("width", [1, 4, 20])
-def test_kimi_checkpoint_is_independent_of_request_history(width):
-    recipe = kimi_recipe(speculative_num_draft_tokens=width, max_resident_requests=7)
+def test_default_kda_history_capacity_refuses_a_window_wider_than_16():
+    """The default of 16 does not stretch: a wider window sets the option."""
+    recipe = kimi_recipe(speculative_num_draft_tokens=20)
+    with pytest.raises(ValueError, match="at least the verify window"):
+        recipe.workspace_bytes()
+
+
+@pytest.mark.parametrize(
+    ("width", "history_capacity", "capacity"),
+    [(1, None, 16), (4, None, 16), (20, 20, 20)],
+)
+def test_kimi_checkpoint_is_independent_of_request_history(
+    width, history_capacity, capacity
+):
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.kda import (
+        kda_execution_slot_bytes,
+    )
+
+    recipe = kimi_recipe(
+        speculative_num_draft_tokens=width,
+        max_resident_requests=7,
+        kda_history_capacity=history_capacity,
+    )
     schema = recipe.groups()
     assert schema == kimi_recipe().groups()
     fields = {
@@ -429,12 +601,18 @@ def test_kimi_checkpoint_is_independent_of_request_history(width):
         "conv_state",
         "recurrent_state",
     }
-    # Increasing residency by one adds the FP32 records and the INT32 accepted
-    # count of that request's slot.
-    smaller = kimi_recipe(speculative_num_draft_tokens=width, max_resident_requests=6)
-    assert recipe.workspace_bytes() - smaller.workspace_bytes() == (
-        69 * (3 * 12 * max(16, width) * 128 * 4 + 4)
+    # Records and rings live in execution slots, so residency adds none; each
+    # execution slot holds its FP32 records, its width + 3 row BF16
+    # pre-convolution ring, and the count and ring state every layer shares.
+    smaller = kimi_recipe(
+        speculative_num_draft_tokens=width,
+        max_resident_requests=6,
+        kda_history_capacity=history_capacity,
     )
+    assert recipe.workspace_bytes() == smaller.workspace_bytes()
+    assert kda_execution_slot_bytes(
+        recipe.attn_config, schema, draft_token_num=width
+    ) == (69 * 3 * 12 * capacity * 128 * 4 + 69 * (width + 3) * 4608 * 2 + 2 * 4)
     recipe.server_args.disaggregation_mode = "prefill"
     assert recipe.groups() == schema
     assert recipe.workspace_bytes() == 0

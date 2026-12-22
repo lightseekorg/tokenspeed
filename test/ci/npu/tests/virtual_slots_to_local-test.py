@@ -23,7 +23,7 @@
 Runs the real Triton kernel through ``tokenspeed_kernel.ops.kvcache`` and checks
 the translated integer slots and the boolean owner mask exactly. The reference
 mirrors ``_reference_translation`` in
-``tokenspeed-kernel/test/ops/test_attention_dsv4_dcp.py``.
+``tokenspeed-kernel/test/ops/test_attention_dcp.py``.
 """
 
 from __future__ import annotations

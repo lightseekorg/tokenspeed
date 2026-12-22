@@ -22,13 +22,47 @@
 
 import torch
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata
+from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
     current_platform,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import (
+    NVFP4_BLOCK_SCALE,
+    dense_tensor_format,
+    format_signature,
+    tensor_format,
+)
+
+
+def can_use_primts_fp4_layout(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scale: float | torch.Tensor | None,
+    v_scale: float | torch.Tensor | None,
+    page_size: int,
+) -> bool:
+    """Check the TMA layout of D256 cache rows and any separate scales."""
+    if (
+        page_size < 4
+        or k_cache.shape[0] % page_size
+        or not valid_fp4_kv_layout(k_cache, v_cache, k_scale, v_scale, head_dim=256)
+    ):
+        return False
+    planes = (k_cache, v_cache)
+    if k_scale is not None:
+        planes += (k_scale, v_scale)
+    for cache in planes:
+        if cache.data_ptr() % 16:
+            return False
+        span = cache.shape[-1]
+        for stride, extent in sorted(zip(cache.stride()[:2], cache.shape[:2])):
+            if stride <= 0 or stride % 16 or (extent > 1 and stride < span):
+                return False
+            span += stride * (extent - 1)
+    return True
 
 
 def flashinfer_prims_qsa_sparse_attention(
@@ -43,22 +77,26 @@ def flashinfer_prims_qsa_sparse_attention(
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
     sparse_metadata: QSASparseMetadata,
+    q_scale: float | None = None,
 ) -> torch.Tensor:
     """Use logical candidates to reuse KV within request-local query groups.
 
     Args:
-        q: BF16 queries [tokens, query_heads, head_dim].
-        k_cache: Flattened BF16 keys [slots, kv_heads, head_dim].
-        v_cache: Flattened BF16 values with the same geometry as the keys.
+        q: BF16 or E4M3 FP8 queries [tokens, query_heads, head_dim].
+        k_cache: Flattened BF16, E4M3 FP8, or D256 FP4 keys, including inline
+            scales if used.
+        v_cache: Flattened values with the same dtype and layout as the keys.
         selected_slots: Equivalent physical candidates used by fallback kernels.
         scale: QK softmax scale.
         max_seqlen_q: Uniform decode query width, or ``None`` for ragged queries.
             Logical metadata describes each request's actual query rows.
         metadata_capacity_rows: Fallback reservation; PrimTS sizes its shared
             workspace from the logical metadata's actual geometry.
-        k_scale: Optional Python scalar key descale.
-        v_scale: Optional Python scalar value descale.
+        k_scale: Optional scalar key descale or token-major FP4 scale plane.
+        v_scale: Optional scalar value descale or four-token-interleaved FP4
+            scale plane.
         sparse_metadata: Logical candidates, positions and request boundaries.
+        q_scale: Scalar descale for FP8 queries.
 
     Returns:
         BF16 output with the query shape.
@@ -67,17 +105,43 @@ def flashinfer_prims_qsa_sparse_attention(
 
     if sparse_metadata is None:
         raise ValueError("PrimTS QSA requires logical selection metadata")
-    if isinstance(k_scale, torch.Tensor) or isinstance(v_scale, torch.Tensor):
-        raise TypeError("PrimTS QSA requires Python scalar K/V scales")
+    fp4_kv = k_cache.dtype == torch.uint8
+    kv_scale_factors = None
+    if fp4_kv:
+        if q_scale is not None:
+            raise TypeError("PrimTS FP4 QSA does not support q_scale")
+        if k_scale is not None or v_scale is not None:
+            if not isinstance(k_scale, torch.Tensor) or not isinstance(
+                v_scale, torch.Tensor
+            ):
+                raise TypeError(
+                    "PrimTS FP4 requires both scale planes or inline scales"
+                )
+            kv_scale_factors = (k_scale, v_scale)
+        value_descale = 1.0
+    else:
+        if (
+            isinstance(q_scale, torch.Tensor)
+            or isinstance(k_scale, torch.Tensor)
+            or isinstance(v_scale, torch.Tensor)
+        ):
+            raise TypeError("PrimTS QSA requires Python scalar Q/K/V scales")
+        scale *= 1.0 if k_scale is None else k_scale
+        if q_scale is not None:
+            scale *= q_scale
+        value_descale = 1.0 if v_scale is None else v_scale
+    split_kv = fp4_kv and max_seqlen_q is not None
     # Logical metadata supplies the candidates and actual ragged row geometry.
-    del selected_slots, max_seqlen_q, metadata_capacity_rows
+    del selected_slots, metadata_capacity_rows
     return qsa_attention(
         q,
         k_cache,
         v_cache,
         sparse_metadata,
-        scale=scale * (1.0 if k_scale is None else k_scale),
-        v_scale=1.0 if v_scale is None else v_scale,
+        scale=scale,
+        v_scale=value_descale,
+        kv_scale_factors=kv_scale_factors,
+        split_kv=split_kv,
     )
 
 
@@ -94,17 +158,29 @@ if current_platform().is_nvidia:
         ),
         signatures=frozenset(
             {
+                *(
+                    format_signature(
+                        q=dense_tensor_format(dtype),
+                        k_cache=dense_tensor_format(dtype),
+                        v_cache=dense_tensor_format(dtype),
+                    )
+                    for dtype in (torch.bfloat16, torch.float8_e4m3fn)
+                ),
                 format_signature(
                     q=dense_tensor_format(torch.bfloat16),
-                    k_cache=dense_tensor_format(torch.bfloat16),
-                    v_cache=dense_tensor_format(torch.bfloat16),
-                )
+                    k_cache=tensor_format(
+                        "nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE
+                    ),
+                    v_cache=tensor_format(
+                        "nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE
+                    ),
+                ),
             }
         ),
-        features=frozenset({"qsa_sparse_metadata"}),
+        features=frozenset({"qsa_sparse_metadata", "q_scale"}),
         traits={
             "has_sparse_metadata": frozenset({True}),
-            "scalar_scales": frozenset({True}),
+            "supported_primts_layout": frozenset({True}),
             "head_dim": frozenset({64, 128, 256}),
             "value_head_dim": frozenset({64, 128, 256}),
             "equal_head_dims": frozenset({True}),

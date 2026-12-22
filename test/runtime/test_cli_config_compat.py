@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Tests for vLLM-style CLI configuration arguments.
 
 Verifies that vLLM-style CLI args are correctly parsed and mapped
@@ -117,6 +137,25 @@ class TestCLIConfigCompat:
         args = self._parse_args(["deepseek-ai/DeepSeek-V3", "--model", "other/model"])
         with pytest.raises((ValueError)):
             self._from_cli_args_no_init(args)
+
+    def test_server_args_remote_code_requires_opt_in(self, tmp_path):
+        model = str(tmp_path)
+        assert ServerArgs(model=model).trust_remote_code is False
+        assert ServerArgs(model=model, trust_remote_code=True).trust_remote_code is True
+
+    @pytest.mark.parametrize(
+        ("flags", "expected"),
+        [
+            ([], False),
+            (["--trust-remote-code"], True),
+            (["--no-trust-remote-code"], False),
+        ],
+    )
+    def test_cli_remote_code_requires_opt_in(self, tmp_path, flags, expected):
+        server_args = server_args_module.prepare_server_args(
+            ["--model", str(tmp_path), *flags]
+        )
+        assert server_args.trust_remote_code is expected
 
     # ---- Tensor parallel size ----
 
@@ -317,6 +356,7 @@ class TestCLIConfigCompat:
             sa.resolve_basic_defaults()
             sa.resolve_parallelism()
             sa.resolve_memory_and_scheduling()
+            assert sa.gpu_memory_reserve_gib == 0.0
             _pytest_first_1 = sa.gpu_memory_utilization
             _pytest_second_2 = 0.95
             _pytest_msg_3 = tp
@@ -330,6 +370,8 @@ class TestCLIConfigCompat:
                     "16",
                     "--gpu-memory-utilization",
                     "0.8",
+                    "--gpu-memory-reserve-gib",
+                    "3.5",
                 ]
             )
         )
@@ -337,6 +379,59 @@ class TestCLIConfigCompat:
         sa.resolve_parallelism()
         sa.resolve_memory_and_scheduling()
         assert (sa.gpu_memory_utilization) == (0.8)
+        assert sa.gpu_memory_reserve_gib == 3.5
+
+    @pytest.mark.parametrize("value", ["-1", "nan", "inf"])
+    def test_invalid_gpu_memory_reserve(self, value):
+        args = self._parse_args(
+            ["--model", "test/model", "--gpu-memory-reserve-gib", value]
+        )
+        sa = self._from_cli_args_no_init(args)
+        with pytest.raises(ValueError, match="--gpu-memory-reserve-gib"):
+            sa.resolve_memory_and_scheduling()
+
+    def _resolve_capture_cap(self, extra: list[str]) -> ServerArgs:
+        sa = self._from_cli_args_no_init(
+            self._parse_args(["--model", "test/model", *extra])
+        )
+        sa.resolve_basic_defaults()
+        sa.resolve_parallelism()
+        sa.resolve_memory_and_scheduling()
+        return sa
+
+    def test_derived_capture_cap_covers_explicit_capture_sizes(self):
+        sa = self._resolve_capture_cap(["--cudagraph-capture-sizes", "1", "64", "256"])
+        assert sa.max_cudagraph_capture_size >= 256
+        default = self._resolve_capture_cap([]).max_cudagraph_capture_size
+        sa = self._resolve_capture_cap(["--cudagraph-capture-sizes", "1", "2", "4"])
+        assert sa.max_cudagraph_capture_size == default
+
+    def test_explicit_capture_sizes_within_explicit_cap_resolve(self):
+        sa = self._resolve_capture_cap(
+            [
+                "--max-cudagraph-capture-size",
+                "256",
+                "--cudagraph-capture-sizes",
+                "1",
+                "128",
+                "256",
+            ]
+        )
+        assert sa.max_cudagraph_capture_size == 256
+        assert sa.cudagraph_capture_sizes == [1, 128, 256]
+
+    def test_explicit_capture_size_above_explicit_cap_raises(self):
+        with pytest.raises(ValueError, match="above --max-cudagraph-capture-size 80"):
+            self._resolve_capture_cap(
+                [
+                    "--max-cudagraph-capture-size",
+                    "80",
+                    "--cudagraph-capture-sizes",
+                    "1",
+                    "64",
+                    "128",
+                ]
+            )
 
     def test_prefill_token_defaults(self):
         args = self._parse_args(["--model", "test/model"])
@@ -354,7 +449,7 @@ class TestCLIConfigCompat:
             sa.resolve_memory_and_scheduling()
 
         assert (sa.max_prefill_tokens) == (8192)
-        assert (sa.chunked_prefill_size) == (8192)
+        assert (sa.chunked_prefill_size) is None
         assert not (sa.enable_mixed_batch)
 
     def test_constrained_decoding_is_internal_and_defaults_to_none(self):
@@ -380,7 +475,11 @@ class TestCLIConfigCompat:
         sa = self._from_cli_args_no_init(args)
         assert (sa.kv_events_config) == (config)
 
-    def test_l2_cache_options_across_engine_roles(self, subtests):
+    @pytest.mark.parametrize("in_forward", [False, True])
+    @pytest.mark.parametrize("eviction_policy", ["lru", "gds"])
+    def test_l2_cache_options_across_engine_roles(
+        self, subtests, in_forward, eviction_policy
+    ):
         for role in ("null", "prefill", "decode", "encode"):
             for io_backend in ("direct", "kernel"):
                 for disabled in (False, True):
@@ -400,10 +499,16 @@ class TestCLIConfigCompat:
                             "8",
                             "--max-num-seqs",
                             "16",
+                            "--prefix-cache-evict-policy",
+                            eviction_policy,
                         ]
+                        if in_forward:
+                            argv.append("--enable-state-checkpoint-in-forward")
+                        if eviction_policy == "gds":
+                            argv.extend(["--prefix-cache-gds-prefill-cost", "1", "0"])
                         if disabled:
                             argv.append("--disable-kvstore")
-                        if role == "decode":
+                        if role == "decode" and eviction_policy == "lru":
                             argv.append("--disable-prefix-caching")
                         sa = self._from_cli_args_no_init(self._parse_args(argv))
                         # Resolve rank-local execution capacity and decode extra
@@ -418,6 +523,18 @@ class TestCLIConfigCompat:
                         assert (sa.kvstore_io_backend) == (io_backend)
                         assert (sa.kvstore_ratio) == (3)
                         assert (sa.kvstore_size) == (8)
+                        checkpoints = sa.checkpoint_config
+                        produces = in_forward and role != "decode"
+                        assert checkpoints.production.in_forward is produces
+                        assert (
+                            checkpoints.publication.filter_covered_endpoints is produces
+                        )
+                        assert checkpoints.publication.drop_short_prompt_end is (
+                            in_forward and role == "prefill"
+                        )
+                        assert checkpoints.retention.demote_superseded is (
+                            produces and eviction_policy == "lru"
+                        )
 
     def test_speculative_draft_quantization_defaults_to_unquant(self):
         args = self._parse_args(["--model", "test/model", "--quantization", "nvfp4"])
@@ -514,17 +631,42 @@ class TestCLIConfigCompat:
         )
         assert (sa.synthetic_acceptance_length) is None
 
+    def test_synthetic_acceptance_length_allows_dp_sampling(self):
+        args = self._parse_args(
+            [
+                "--model",
+                "test/model",
+                "--speculative-algorithm",
+                "MTP",
+                "--sampling-backend",
+                "greedy",
+                "--dp-sampling",
+                "--synthetic-acceptance-length",
+                "2.6",
+            ]
+        )
+        sa = self._from_cli_args_no_init(args)
+        sa.resolve_basic_defaults()
+        sa.resolve_speculative_decoding()
+        assert sa.dp_sampling
+        assert sa.synthetic_acceptance_length == 2.6
+        assert sa.speculative_rejection_sample_method == "synthetic"
+
     def test_synthetic_acceptance_length_rejects_unsupported_modes(self, subtests):
         unsupported = [
             ([], "requires --sampling-backend greedy"),
             *[
                 (["--sampling-backend", name], "requires --sampling-backend greedy")
-                for name in ("triton", "triton_full", "flashinfer", "flashinfer_full")
+                for name in ("triton", "triton_full", "flashinfer_full")
             ],
-            *[
-                (["--sampling-backend", "greedy", flag], "does not support")
-                for flag in ("--dp-sampling", "--enable-output-logprobs")
-            ],
+            (
+                ["--sampling-backend", "flashinfer"],
+                "with sampled drafts requires a DSPARK, EAGLE3 or DFLASH chain",
+            ),
+            (
+                ["--sampling-backend", "greedy", "--enable-output-logprobs"],
+                "does not support --enable-output-logprobs",
+            ),
             (
                 [
                     "--sampling-backend",
@@ -871,6 +1013,7 @@ class TestCLIConfigCompat:
         for name, value in overrides.items():
             setattr(sa, name, value)
         sa.resolve_parallelism()
+        sa.resolve_kernel_backends()
         sa.resolve_speculative_decoding()
         return sa
 

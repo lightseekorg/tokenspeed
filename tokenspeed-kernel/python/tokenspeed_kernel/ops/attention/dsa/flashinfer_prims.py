@@ -62,11 +62,8 @@ def _attention(
         )
     if logit_cap != 0.0:
         raise ValueError("Prims-TS DSA does not support logit_cap")
-    if not enable_pdl:
-        # Upstream owns PDL with no off switch; reject rather than ignore the request.
-        raise ValueError(
-            "Prims-TS DSA requires PDL enabled; upstream owns its scheduling"
-        )
+    # FlashInfer controls its internal PDL schedule.
+    del enable_pdl
     if (kv_lora_rank, qk_rope_head_dim) != (512, 64):
         raise ValueError("Prims-TS DSA requires D576 (latent 512, QK-only tail 64)")
     if qk_nope_head_dim not in (128, 192) or page_size != 64:
@@ -157,8 +154,7 @@ if current_platform().is_nvidia:
                 vendors=frozenset({"nvidia"}),
             ),
             signatures=format_signatures("q", "dense", {torch.float8_e4m3fn}),
-            # Keep TRTLLM's established default until end-to-end validation.
-            priority=Priority.PERFORMANT,
+            priority=Priority.SPECIALIZED + 1,
             traits={
                 "q_len": (
                     frozenset(range(1, 9)) if _mode == "dsa_decode" else frozenset({1})

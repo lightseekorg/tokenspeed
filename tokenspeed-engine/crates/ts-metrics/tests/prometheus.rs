@@ -29,13 +29,14 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::Duration,
 };
 
 use ts_metrics::{
     DiskExecutorStats, DiskMetrics, DiskSchedulerStats, EngineLabels, EngineMetrics, Exporter,
     KvTransferMetrics, L3ExecutorSnapshot, L3Labels, L3Metrics, L3OperationSnapshot,
-    L3SchedulerStats, MetricEvent, MetricsConfig,
+    L3SchedulerStats, Metric, MetricEvent, MetricsConfig, PdPhase, TpotSample,
 };
 
 fn fixtures() -> PathBuf {
@@ -56,7 +57,7 @@ fn scratch_dir(name: &str) -> PathBuf {
 }
 
 /// `generate.py`'s `_run_scenario`, through the Rust metrics.
-fn run_scenario(directory: &Path) {
+fn run_scenario(directory: &Path) -> Arc<Exporter> {
     let exporter = Exporter::new(&MetricsConfig {
         prometheus_dir: Some(directory.to_owned()),
         relay_endpoint: None,
@@ -90,13 +91,20 @@ fn run_scenario(directory: &Path) {
     engine.observe_request_time(1.5);
     engine.observe_decode_time(1.2);
     engine.observe_time_per_output_token(0.02);
+    for (interval_seconds, num_tokens) in [(f64::INFINITY, 1), (-0.02, 1), (0.02, 0), (0.02, 7)] {
+        engine.observe_tpot_sample(TpotSample {
+            interval_seconds,
+            num_tokens,
+            media: None,
+        });
+    }
     engine.observe_e2e_time_per_output_token(0.03);
     engine.record_completion_tokens(5);
     engine.observe_request_completion_tokens(0);
     engine.observe_request_completion_tokens(5);
     engine.record_decode_prefix_hits(100, 20);
     engine.record_grammar_queue(2);
-    engine.record_prefix_hits(100, 40, 30, 10);
+    engine.record_prefix_hits_with_peer(100, 40, 30, 10, 12);
 
     let transfer = KvTransferMetrics::new(&exporter, "m", "");
     transfer.observe_latency(0.003);
@@ -104,12 +112,13 @@ fn run_scenario(directory: &Path) {
     transfer.record_timeout("waiting_for_input");
     transfer.record_failure();
     transfer.record_size(4096);
+    exporter
 }
 
 #[test]
 fn the_multiprocess_files_read_back_as_the_python_exposition() {
     let directory = scratch_dir("exposition");
-    run_scenario(&directory);
+    let _producer = run_scenario(&directory);
     let rendered = Command::new(python())
         .arg(fixtures().join("generate.py"))
         .arg("--render")
@@ -163,6 +172,141 @@ fn render(directory: &Path) -> Option<String> {
 }
 
 #[test]
+fn serving_publishes_live_snapshots_and_drains_concurrent_updates_on_retirement() {
+    let directory = scratch_dir("serving-snapshots");
+    let exporter = Exporter::for_serving(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let counter = Metric::counter(&exporter, "ts_requests", "Requests", &[]);
+    let gauge = Metric::gauge(&exporter, "ts_live", "Live", &[]);
+    let histogram = Metric::histogram(&exporter, "ts_elapsed", "Elapsed", &[], &[1.0, 3.0]);
+    gauge.set(&[], 12.0);
+    gauge.set(&[], 3.0);
+    histogram.observe_batched(&[], 2.0, 4);
+    counter.inc(&[], 3.0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let Some(text) = render(&directory) else {
+            return;
+        };
+        if text.contains("ts_live 3.0\n")
+            && text.contains("ts_requests_total 3.0\n")
+            && text.contains("ts_elapsed_count 4.0\n")
+            && text.contains("ts_elapsed_sum 2.0\n")
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "last scrape: {text}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    counter.inc(&[], 1.0);
+                    histogram.observe(&[], 2.0);
+                }
+            });
+        }
+    });
+    drop((exporter, counter, histogram, gauge));
+    let text = render(&directory).unwrap();
+    assert!(!text.contains("ts_live"));
+    assert!(text.contains("ts_requests_total 403.0\n"));
+    assert!(text.contains("ts_elapsed_bucket{le=\"1.0\"} 4.0\n"));
+    assert!(text.contains("ts_elapsed_bucket{le=\"3.0\"} 404.0\n"));
+    assert!(text.contains("ts_elapsed_count 404.0\n"));
+    assert!(text.contains("ts_elapsed_sum 802.0\n"));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn independent_exporters_aggregate_and_retire_without_losing_history() {
+    let directory = scratch_dir("independent-exporters");
+    let config = MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    };
+    let first = Exporter::new(&config).unwrap();
+    let second = Exporter::new(&config).unwrap();
+    let first_counter = Metric::counter(&first, "tokenspeed:test_count", "Count", &[]);
+    let second_counter = Metric::counter(&second, "tokenspeed:test_count", "Count", &[]);
+    let first_gauge = Metric::gauge(&first, "tokenspeed:test_live", "Live", &[]);
+    let second_gauge = Metric::gauge(&second, "tokenspeed:test_live", "Live", &[]);
+    let first_histogram = Metric::histogram(&first, "tokenspeed:test_time", "Time", &[], &[1.0]);
+    let second_histogram = Metric::histogram(&second, "tokenspeed:test_time", "Time", &[], &[1.0]);
+    first_counter.inc(&[], 2.0);
+    second_counter.inc(&[], 7.0);
+    first_counter.inc(&[], 3.0);
+    second_counter.inc(&[], 11.0);
+    first_gauge.set(&[], 17.0);
+    second_gauge.set(&[], 3.0);
+    first_histogram.observe(&[], 0.2);
+    second_histogram.observe(&[], 0.3);
+    first_histogram.observe(&[], 0.4);
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    let sample = |text: &str, name: &str| -> Option<f64> {
+        text.lines().find_map(|line| {
+            let (key, value) = line.split_once(' ')?;
+            (key == name).then(|| value.parse().unwrap())
+        })
+    };
+    assert_eq!(sample(&text, "tokenspeed:test_count_total"), Some(23.0));
+    assert_eq!(sample(&text, "tokenspeed:test_live"), Some(17.0));
+    assert_eq!(sample(&text, "tokenspeed:test_time_count"), Some(3.0));
+    assert!((sample(&text, "tokenspeed:test_time_sum").unwrap() - 0.9).abs() < 1e-12);
+    drop((first_counter, first_gauge, first_histogram, first));
+    let text = render(&directory).unwrap();
+    assert_eq!(sample(&text, "tokenspeed:test_live"), Some(3.0));
+    assert_eq!(sample(&text, "tokenspeed:test_count_total"), Some(23.0));
+    assert_eq!(sample(&text, "tokenspeed:test_time_count"), Some(3.0));
+    drop((second_counter, second_gauge, second_histogram, second));
+    let text = render(&directory).unwrap();
+    assert_eq!(sample(&text, "tokenspeed:test_live"), None);
+    assert_eq!(sample(&text, "tokenspeed:test_count_total"), Some(23.0));
+    assert_eq!(sample(&text, "tokenspeed:test_time_count"), Some(3.0));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn decode_kv_timeout_releases_count_rooms_by_protocol() {
+    let directory = scratch_dir("decode-kv-timeout-releases");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let transfer = KvTransferMetrics::new(&exporter, "m", "app");
+    transfer.record_timeout("waiting_for_input");
+    transfer.record_retirement_error("rdma", "pd_receive", 0);
+    transfer.record_decode_kv_timeout_release("rdma");
+    transfer.record_decode_kv_timeout_release("ascend_direct");
+    transfer.record_decode_kv_timeout_release("rdma");
+
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    assert!(text.contains("# TYPE tokenspeed:decode_kv_timeout_releases_total counter"));
+    let samples: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("tokenspeed:decode_kv_timeout_releases_total{"))
+        .collect();
+    assert_eq!(
+        samples,
+        [
+            r#"tokenspeed:decode_kv_timeout_releases_total{app_key="app",model_name="m",protocol="ascend_direct"} 1.0"#,
+            r#"tokenspeed:decode_kv_timeout_releases_total{app_key="app",model_name="m",protocol="rdma"} 2.0"#,
+        ]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn decode_ready_wait_exports_duration_and_the_100ms_bucket() {
     let directory = scratch_dir("decode-ready-wait");
     let exporter = Exporter::new(&MetricsConfig {
@@ -209,6 +353,84 @@ fn decode_ready_wait_exports_duration_and_the_100ms_bucket() {
         ),
         2.0
     );
+}
+
+#[test]
+fn pd_phases_export_individual_counts_seconds_and_zero_buckets() {
+    let directory = scratch_dir("pd-phases");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".into(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    let phases = [
+        (
+            PdPhase::BootstrapWait,
+            "tokenspeed:pd_bootstrap_wait_seconds",
+            0.2,
+        ),
+        (
+            PdPhase::PrefillScheduleWait,
+            "tokenspeed:pd_prefill_schedule_wait_seconds",
+            0.4,
+        ),
+        (
+            PdPhase::PrefillDispatchWait,
+            "tokenspeed:pd_prefill_dispatch_wait_seconds",
+            0.6,
+        ),
+        (PdPhase::Prefill, "tokenspeed:pd_prefill_time_seconds", 0.8),
+        (
+            PdPhase::PrefillKvTransferTail,
+            "tokenspeed:pd_prefill_kv_transfer_tail_seconds",
+            1.0,
+        ),
+        (
+            PdPhase::DecodeKvReserveWait,
+            "tokenspeed:pd_decode_kv_reserve_wait_seconds",
+            1.2,
+        ),
+        (
+            PdPhase::DecodeKvArrivalWait,
+            "tokenspeed:pd_decode_kv_arrival_wait_seconds",
+            1.4,
+        ),
+    ];
+    // Distinct phase totals expose any permutation of the metric collectors.
+    for (phase, _, duration) in phases {
+        for seconds in [0.0, 0.025, duration] {
+            engine.observe_pd_phase(phase, seconds);
+        }
+    }
+    let text = render(&directory).expect("PD metrics tests require prometheus_client");
+    for (_, name, duration) in phases {
+        let value = |suffix: &str, label: Option<&str>| -> f64 {
+            text.lines()
+                .find(|line| {
+                    line.starts_with(&format!("{name}{suffix}{{"))
+                        && label.is_none_or(|label| line.contains(label))
+                })
+                .unwrap_or_else(|| panic!("missing {name}{suffix} in {text}"))
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(value("_count", None), 3.0);
+        assert!((value("_sum", None) - (0.025 + duration)).abs() < 1e-12);
+        assert_eq!(value("_bucket", Some("le=\"0.0\"")), 1.0);
+        assert_eq!(value("_bucket", Some("le=\"0.025\"")), 2.0);
+    }
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -555,6 +777,7 @@ fn disk_samples_export_counter_growth_once_and_current_gauges() {
             &[("direction", "write")],
             163840.0,
         ),
+        ("tokenspeed:disk_actual_bounce_io_bytes_total", &[][..], 0.0),
         (
             "tokenspeed:disk_io_queued_bytes",
             &[("state", "queued_write")],
@@ -599,6 +822,106 @@ fn disk_samples_export_counter_growth_once_and_current_gauges() {
     );
     // A job that issued nothing has no queued sample.
     assert_eq!(job_sample("count", &[write, queued]), None);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn disk_bounce_bytes_exports_zero_once_without_relay_spam_and_tracks_growth() {
+    use zeromq::{PullSocket, Socket, SocketRecv};
+
+    let directory = scratch_dir("disk-bounce-relay");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut receiver = PullSocket::new();
+    let endpoint = runtime
+        .block_on(receiver.bind("tcp://127.0.0.1:0"))
+        .unwrap()
+        .to_string();
+
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: Some(endpoint),
+    })
+    .unwrap();
+    let mut metrics = DiskMetrics::new(
+        &exporter,
+        &L3Labels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+            tp_rank: 1,
+            engine_role: "null".to_owned(),
+        },
+    );
+    let scheduler = DiskSchedulerStats::default();
+    let mut io = DiskExecutorStats::default();
+
+    // First sample exports `actual_bounce_io_bytes_total` at 0.0; repeated
+    // identical samples must emit zero additional relay events for it.
+    metrics.record(&scheduler, &io);
+    for _ in 0..4 {
+        metrics.record(&scheduler, &io);
+    }
+    if let Some(rendered) = render(&directory) {
+        let zero_line = "tokenspeed:disk_actual_bounce_io_bytes_total{app_key=\"\",dp_rank=\"0\",engine_role=\"null\",model_name=\"m\",tp_rank=\"1\"} 0.0";
+        assert!(
+            rendered.contains(zero_line),
+            "no {zero_line} in:\n{rendered}"
+        );
+    }
+
+    // Non-zero growth exports the delta once, and repeated identical samples
+    // remain silent on the relay.
+    io.actual_bounce_io_bytes_total = 4096.0;
+    metrics.record(&scheduler, &io);
+    metrics.record(&scheduler, &io);
+    io.actual_bounce_io_bytes_total = 12288.0;
+    metrics.record(&scheduler, &io);
+
+    // Emit a sentinel counter update after all samples so the pull loop knows
+    // when every preceding relay event has arrived.
+    io.failed_jobs = 1.0;
+    metrics.record(&scheduler, &io);
+
+    let mut bounce_events = Vec::new();
+    loop {
+        let msg = runtime.block_on(receiver.recv()).unwrap();
+        let frame: Vec<u8> = msg.try_into().unwrap();
+        let frames = [frame.into()];
+        let mut decoder = ts_wire::msgpack::Decoder::new(&frames);
+        assert_eq!(decoder.array_len().unwrap(), 6);
+        let _ts = decoder.integer().unwrap();
+        let metric = decoder.str().unwrap().to_owned();
+        let op = decoder.str().unwrap().to_owned();
+        let value = decoder.float().unwrap();
+        decoder.skip().unwrap();
+        let _weight = decoder.integer().unwrap();
+        if metric == "tokenspeed:disk_actual_bounce_io_bytes_total" {
+            bounce_events.push((op, value));
+        }
+        if metric == "tokenspeed:disk_io_failed_jobs_total" {
+            break;
+        }
+    }
+    assert_eq!(
+        bounce_events,
+        vec![
+            ("inc".to_owned(), 0.0),
+            ("inc".to_owned(), 4096.0),
+            ("inc".to_owned(), 8192.0),
+        ]
+    );
+    drop(metrics);
+    if let Some(rendered) = render(&directory) {
+        let grown_line = "tokenspeed:disk_actual_bounce_io_bytes_total{app_key=\"\",dp_rank=\"0\",engine_role=\"null\",model_name=\"m\",tp_rank=\"1\"} 12288.0";
+        assert!(
+            rendered.contains(grown_line),
+            "no {grown_line} in:\n{rendered}"
+        );
+    }
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -699,13 +1022,25 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
         },
     );
     engine.peer.increment("landed_tokens", 8);
+    engine.peer.decision("lookup_miss");
+    engine
+        .peer
+        .unreused_tokens("landing_ready_hold_expired", 64);
     let completed = engine.peer.queue_read("a".into(), 0, 64);
+    let completed_rank1 = engine.peer.queue_read("a".into(), 1, 32);
     let cancelled = engine.peer.queue_read("a".into(), 0, 128);
     completed.finish(
         std::time::Instant::now(),
         std::time::Duration::from_millis(200),
         16,
         8,
+        true,
+    );
+    completed_rank1.finish(
+        std::time::Instant::now(),
+        std::time::Duration::from_millis(100),
+        0,
+        0,
         true,
     );
     drop(cancelled);
@@ -719,20 +1054,35 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
     );
     engine.peer.usage(Some(10), 14, "used");
     engine.peer.usage(None, 5, "used");
-    engine.peer.usage(Some(8), 0, "lookup_miss");
+    engine.peer.usage(Some(8), 0, "missed");
     let Some(text) = render(&directory) else {
         return;
     };
-    for (tier, expected) in [("host", 16.0), ("disk", 8.0), ("device", 40.0)] {
-        let line = text
+    assert!(text.lines().any(|line| {
+        line.starts_with("tokenspeed:peer_decisions_total{")
+            && line.contains(r#"reason="lookup_miss""#)
+            && line.ends_with(" 1.0")
+    }));
+    assert!(!text.contains("tokenspeed:peer_holder_events_total"));
+    assert!(!text.contains("tokenspeed:peer_read_bytes_total"));
+    assert!(text.lines().any(|line| {
+        line.starts_with("tokenspeed:peer_unreused_tokens_total{")
+            && line.contains(r#"reason="landing_ready_hold_expired""#)
+            && line.ends_with(" 64.0")
+    }));
+    for (tier, expected) in [("host", 16.0), ("disk", 8.0), ("device", 72.0)] {
+        let lines: Vec<_> = text
             .lines()
-            .find(|line| {
+            .filter(|line| {
                 line.starts_with("tokenspeed:peer_read_source_bytes_total{")
                     && line.contains(&format!("source_tier=\"{tier}\""))
             })
-            .unwrap();
+            .collect();
+        assert_eq!(lines.len(), 1, "source_bytes must aggregate across members");
+        assert!(!lines[0].contains("member="));
         assert_eq!(
-            line.split_whitespace()
+            lines[0]
+                .split_whitespace()
                 .nth(1)
                 .unwrap()
                 .parse::<f64>()
@@ -740,13 +1090,27 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
             expected
         );
     }
+    let read_ok_lines: Vec<_> = text
+        .lines()
+        .filter(|line| {
+            line.starts_with("tokenspeed:peer_shard_seconds_count{")
+                && line.contains(r#"stage="read""#)
+                && line.contains(r#"outcome="ok""#)
+        })
+        .collect();
+    assert_eq!(
+        read_ok_lines.len(),
+        1,
+        "peer_shard_seconds must aggregate across members"
+    );
+    assert!(!read_ok_lines[0].contains("member="));
+    assert!(read_ok_lines[0].ends_with(" 2.0"));
     for (name, outcome, expected) in [
         ("peer_estimation_error_tokens_sum", "used", -4.0),
         ("peer_estimation_error_tokens_count", "used", 1.0),
-        ("peer_estimation_error_tokens_sum", "lookup_miss", 8.0),
+        ("peer_estimation_error_tokens_sum", "missed", 8.0),
         ("peer_consumed_tokens_sum", "", 19.0),
         ("peer_consumed_tokens_count", "", 3.0),
-        ("peer_read_bytes_total", "", 64.0),
         ("peer_outstanding_read_bytes", "", 0.0),
         ("peer_scheduler_events_total", "", 8.0),
     ] {
@@ -766,4 +1130,469 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
             expected
         );
     }
+}
+
+#[test]
+fn host_state_recovery_gain_is_independent_of_loaded_kv_tokens() {
+    let directory = scratch_dir("recovery-gain");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    engine.record_prefix_hits(128, 96, 0, 0);
+    engine.record_prefix_recovery(64, 16);
+    engine.record_prefix_recovery(0, 0);
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    assert!(text.contains("tokenspeed:prefix_host_gain_tokens_total{app_key=\"\",dp_rank=\"0\",model_name=\"m\"} 64.0"), "{text}");
+    assert!(text.contains("tokenspeed:prefix_unresumable_kv_tokens_total{app_key=\"\",dp_rank=\"0\",model_name=\"m\"} 16.0"), "{text}");
+}
+
+#[test]
+fn gds_totals_are_exported_once_and_watermark_can_reset_on_clear() {
+    let directory = scratch_dir("gds");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let mut engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    let stats = ts_metrics::GdsStats {
+        evicted_units: 3,
+        retention_rejections: 2,
+        fallback_units: 4,
+        watermark: 1.25,
+        host_watermark: 2.5,
+        logical_evictions: 5,
+        host_copies_reserved: 7,
+        host_copy_rejections: 11,
+        host_clean_copies_released: 13,
+        disk_route_losses: 17,
+        disk_recoverable_units: 3,
+        checkpoint_planned: 3,
+        checkpoint_allocated: 2,
+        checkpoint_materialized: 2,
+        checkpoint_published: 1,
+        checkpoint_cancelled: 1,
+        checkpoint_extra_blocks: 4,
+        checkpoint_chunk_end_fallbacks: 1,
+        checkpoint_fresh_rejected: 1,
+        checkpoint_rejected_extra_blocks: 2,
+        checkpoint_rejected_unmeasured: 1,
+        committed_plans: 2,
+        planning_nanoseconds: 500_000_000,
+        ready_units: 7,
+        device_ready_units: 5,
+        pending_units: 2,
+        broken_units: 1,
+        dependency_points: 10,
+        dependency_ranges: 20,
+        dependency_leaves: 30,
+        ..Default::default()
+    };
+    engine.record_gds_evictions(stats);
+    engine.record_gds_evictions(stats);
+    engine.record_gds_evictions(ts_metrics::GdsStats {
+        watermark: 0.0,
+        host_watermark: 0.0,
+        ..stats
+    });
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    for (outcome, count) in [
+        ("evicted_units", 3),
+        ("retention_rejections", 2),
+        ("fallback_units", 4),
+        ("logical_evictions", 5),
+        ("host_copies_reserved", 7),
+        ("host_copy_rejections", 11),
+        ("host_clean_copies_released", 13),
+        ("disk_route_losses", 17),
+        ("committed_plans", 2),
+    ] {
+        assert!(text.contains(&format!("tokenspeed:gds_outcomes_total{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",outcome=\"{outcome}\"}} {count}.0")), "{text}");
+    }
+    for (event, count) in [
+        ("planned", 3),
+        ("allocated", 2),
+        ("materialized", 2),
+        ("published", 1),
+        ("cancelled", 1),
+        ("extra_blocks", 4),
+        ("chunk_end_fallbacks", 1),
+        ("fresh_rejected", 1),
+        ("rejected_extra_blocks", 2),
+        ("rejected_unmeasured", 1),
+    ] {
+        assert!(text.contains(&format!("tokenspeed:checkpoint_events_total{{app_key=\"\",dp_rank=\"0\",event=\"{event}\",model_name=\"m\"}} {count}.0")), "{text}");
+    }
+    assert!(
+        text.contains(
+            "tokenspeed:gds_plan_seconds_total{app_key=\"\",dp_rank=\"0\",model_name=\"m\"} 0.5"
+        ),
+        "{text}"
+    );
+    for (state, count) in [
+        ("ready", 7),
+        ("device_ready", 5),
+        ("pending", 2),
+        ("disk_recoverable", 3),
+        ("broken", 1),
+    ] {
+        assert!(text.contains(&format!("tokenspeed:gds_recovery_units{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",state=\"{state}\"}} {count}.0")), "{text}");
+    }
+    for (kind, count) in [("points", 10), ("ranges", 20), ("leaves", 30)] {
+        assert!(text.contains(&format!("tokenspeed:gds_dependency_metadata{{app_key=\"\",dp_rank=\"0\",kind=\"{kind}\",model_name=\"m\"}} {count}.0")), "{text}");
+    }
+    assert!(
+        text.contains("tokenspeed:gds_watermark{app_key=\"\",dp_rank=\"0\",model_name=\"m\"} 0.0"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "tokenspeed:gds_host_watermark{app_key=\"\",dp_rank=\"0\",model_name=\"m\"} 0.0"
+        ),
+        "{text}"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn physical_release_samples_distinguish_slots_parents_groups_and_tiers() {
+    let directory = scratch_dir("cache-releases");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let mut engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    let samples = vec![
+        ts_metrics::CacheReleaseStats {
+            group_id: 0,
+            host: false,
+            child_slots: 2,
+            parents: 1,
+        },
+        ts_metrics::CacheReleaseStats {
+            group_id: 0,
+            host: true,
+            child_slots: 3,
+            parents: 2,
+        },
+        ts_metrics::CacheReleaseStats {
+            group_id: 1,
+            host: false,
+            child_slots: 1,
+            parents: 0,
+        },
+    ];
+    engine.record_cache_releases(samples.clone());
+    // A reordered sample is still the same cumulative observation.
+    engine.record_cache_releases(samples.into_iter().rev().collect());
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    for (group, tier, unit, count) in [
+        (0, "device", "child_slots", 2),
+        (0, "device", "parents", 1),
+        (0, "host", "child_slots", 3),
+        (0, "host", "parents", 2),
+        (1, "device", "child_slots", 1),
+    ] {
+        assert!(text.contains(&format!("tokenspeed:cache_releases_total{{app_key=\"\",dp_rank=\"0\",group=\"{group}\",model_name=\"m\",tier=\"{tier}\",unit=\"{unit}\"}} {count}.0")), "{text}");
+    }
+    assert!(!text.contains("group=\"1\",model_name=\"m\",tier=\"device\",unit=\"parents\""));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn classified_samples_keep_video_separate_from_images_and_text() {
+    use ts_metrics::{RequestMedia, RequestMetricKind};
+    let directory = scratch_dir("request-media");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    for (media, value) in [
+        (RequestMedia::Text, 1.0),
+        (RequestMedia::Multimodal, 2.0),
+        (RequestMedia::Video, 3.0),
+    ] {
+        for kind in [
+            RequestMetricKind::Ttft,
+            RequestMetricKind::Tpot,
+            RequestMetricKind::PromptTokens,
+        ] {
+            engine.observe_classified_request(kind, value, media);
+        }
+    }
+    let text = render(&directory).expect("prometheus_client is required for this test");
+    for (label, value) in [("text", 1), ("multimodal", 2), ("video", 3)] {
+        for metric in ["ttft_seconds", "tpot_seconds", "prompt_tokens"] {
+            assert!(text.contains(&format!("tokenspeed:classified_{metric}_sum{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",request_type=\"{label}\"}} {value}.0")), "{text}");
+            assert!(text.contains(&format!("tokenspeed:classified_{metric}_count{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",request_type=\"{label}\"}} 1.0")), "{text}");
+        }
+    }
+    for (interval_seconds, num_tokens) in [(0.021, 7), (0.009, 1)] {
+        engine.observe_tpot_sample(TpotSample {
+            interval_seconds,
+            num_tokens,
+            media: Some(RequestMedia::Text),
+        });
+    }
+    let text = render(&directory).unwrap();
+    for (bound, count) in [("0.002", 0), ("0.005", 7), ("0.01", 8)] {
+        assert!(text.contains(&format!(
+            "tokenspeed:classified_tpot_seconds_bucket{{app_key=\"\",dp_rank=\"0\",le=\"{bound}\",model_name=\"m\",request_type=\"text\"}} {count}.0"
+        )), "{text}");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn completed_forward_counts_separate_mixed_rows_and_ignore_idle_padding() {
+    let directory = scratch_dir("completed-forwards");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    metrics.record_target_forward_dispatch();
+    metrics.record_target_forward_dispatch();
+    metrics.record_forward_completed(2, 0, 4096);
+    metrics.record_forward_completed(1, 3, 128);
+    metrics.record_forward_completed(0, 5, 0);
+    metrics.record_forward_completed(0, 0, 0);
+    let text = render(&directory).expect("Prometheus rendering is required for this test");
+    let value = |name: &str, phase: Option<&str>| -> f64 {
+        text.lines()
+            .find(|line| {
+                line.starts_with(&format!("{name}{{"))
+                    && phase.is_none_or(|phase| line.contains(&format!("phase=\"{phase}\"")))
+            })
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(
+        value(
+            "tokenspeed:completed_forward_batches_total",
+            Some("prefill")
+        ),
+        2.0
+    );
+    assert_eq!(
+        value(
+            "tokenspeed:completed_forward_requests_total",
+            Some("prefill")
+        ),
+        3.0
+    );
+    assert_eq!(
+        value("tokenspeed:completed_forward_batches_total", Some("decode")),
+        2.0
+    );
+    assert_eq!(
+        value(
+            "tokenspeed:completed_forward_requests_total",
+            Some("decode")
+        ),
+        8.0
+    );
+    assert_eq!(
+        value("tokenspeed:computed_prefill_tokens_total", None),
+        4224.0
+    );
+    assert_eq!(
+        value("tokenspeed:target_forward_dispatches_total", None),
+        2.0
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn host_cache_occupancy_replaces_gauges_and_reports_empty_pool() {
+    let directory = scratch_dir("host-cache-occupancy");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let metrics = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".into(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    for expected in [[100, 20, 6500, 1000], [100, 100, 0, 0], [0, 0, 0, 0]] {
+        metrics.record_host_cache_blocks(expected[0], expected[1], expected[2], expected[3]);
+        let text = render(&directory).expect("Prometheus rendering is required for this test");
+        for (state, count) in ["total", "free", "cached", "pinned"]
+            .into_iter()
+            .zip(expected)
+        {
+            let metric = if matches!(state, "total" | "free") {
+                "tokenspeed:host_cache_blocks{"
+            } else {
+                "tokenspeed:host_cache_entries{"
+            };
+            let line = text
+                .lines()
+                .find(|line| {
+                    line.starts_with(metric) && line.contains(&format!("state=\"{state}\""))
+                })
+                .unwrap();
+            let value: f64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert_eq!(value, f64::from(count));
+        }
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn prefill_execution_time_reports_total_and_configured_new_token_buckets() {
+    let directory = scratch_dir("prefill-exec-buckets");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    )
+    .with_prefill_execution_time_new_tokens_buckets(vec![16384, 1024, 16384, 4096]);
+
+    engine.observe_prefill_execution_time(f64::NAN, 100);
+    engine.observe_prefill_execution_time(-0.1, 100);
+    engine.observe_prefill_execution_time(0.1, 0);
+    engine.observe_prefill_execution_time(0.2, 1024);
+    engine.observe_prefill_execution_time(0.4, 1025);
+    engine.observe_prefill_execution_time(0.8, 16384);
+    engine.observe_prefill_execution_time(1.6, 16385);
+
+    let text = render(&directory).expect("Prometheus rendering is required for this test");
+    assert!(
+        text.contains(
+            "tokenspeed:prefill_execution_time_seconds_count{app_key=\"\",dp_rank=\"0\",model_name=\"m\"} 5.0"
+        ),
+        "{text}"
+    );
+    for (bucket, expected_count) in [
+        ("le_1024", "2.0"),
+        ("le_4096", "1.0"),
+        ("le_16384", "1.0"),
+        ("gt_16384", "1.0"),
+    ] {
+        assert!(
+            text.contains(&format!(
+                "tokenspeed:prefill_execution_time_by_new_tokens_seconds_count{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",new_tokens_bucket=\"{bucket}\"}} {expected_count}"
+            )),
+            "{text}"
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn prefill_execution_time_omits_bucket_series_when_unconfigured() {
+    let directory = scratch_dir("prefill-exec-unbucketed");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    engine.observe_prefill_execution_time(0.25, 2048);
+
+    let text = render(&directory).expect("Prometheus rendering is required for this test");
+    assert!(
+        text.contains(
+            "tokenspeed:prefill_execution_time_seconds_count{app_key=\"\",dp_rank=\"0\",model_name=\"m\"} 1.0"
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("tokenspeed:prefill_execution_time_by_new_tokens_seconds"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "bucket bounds must be positive")]
+fn prefill_execution_time_rejects_zero_bucket_bound() {
+    let directory = scratch_dir("prefill-exec-zero-bound");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let _ = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    )
+    .with_prefill_execution_time_new_tokens_buckets(vec![0, 1024]);
 }

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from dsa_helpers import make_dsa_decode_plan
 from tokenspeed_kernel.numerics.torch.attention.dsa import (
     torch_dsa_paged_index_topk,
     torch_dsa_workspace_index_topk,
@@ -138,25 +139,39 @@ def _decode(
     index_k: torch.Tensor,
     q_len: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        seq_lens,
+        index_k,
+        page_size=_PAGE_SIZE,
+        topk=_TOPK,
+        batch_invariant=False,
+        q_len_per_req=q_len,
+        slot_order="selection",
+        logits_dtype=torch.float32,
+    )
     return dsa_ops.dsa_decode_topk(
         q,
         weights,
         seq_lens,
         block_table,
-        page_size=_PAGE_SIZE,
-        topk=_TOPK,
-        softmax_scale=_SOFTMAX_SCALE,
-        batch_invariant=False,
-        q_len_per_req=q_len,
+        plan=plan,
         index_k_cache=index_k,
-        slot_order="selection",
+        softmax_scale=_SOFTMAX_SCALE,
     )
 
 
-@pytest.mark.parametrize("q_len", (1, 4))
+# The batching test below runs 32 heads with BF16 weights; FP32 weights and
+# 64 heads here, each at one row and at a four-row block.
 @pytest.mark.parametrize(
-    ("heads", "weight_dtype"),
-    ((32, torch.float32), (32, torch.bfloat16), (64, torch.bfloat16)),
+    ("q_len", "heads", "weight_dtype"),
+    (
+        (1, 32, torch.float32),
+        (4, 32, torch.float32),
+        (1, 64, torch.bfloat16),
+        (4, 64, torch.bfloat16),
+    ),
 )
 def test_bf16_plane_decode_matches_fp32_reference(
     q_len: int, heads: int, weight_dtype: torch.dtype
@@ -249,6 +264,7 @@ def test_bf16_plane_prefill_matches_fp32_reference(
         # Forces several query-row chunks of logits.
         max_logits_bytes=64 * workspace_slots.numel() * 4,
         slot_order="selection",
+        logits_dtype=torch.float32,
     )
     expected, expected_lens, candidates = torch_dsa_workspace_index_topk(
         q.float(),
@@ -303,6 +319,7 @@ def test_bf16_plane_prefill_selection_is_independent_of_row_blocking(
             page_size=_PAGE_SIZE,
             max_logits_bytes=max_logits_bytes,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
 
     together, together_lens = select(None)
@@ -324,7 +341,8 @@ def test_bf16_plane_prefill_selection_is_independent_of_row_blocking(
     _assert_selection(together, together_lens, expected, expected_lens, candidates)
 
 
-@pytest.mark.parametrize("q_len", (1, 2, 3, 5, 6))
+# Every row block (1, 2, 4 and 8 rows), the wider two padded.
+@pytest.mark.parametrize("q_len", (1, 2, 3, 5))
 def test_bf16_plane_decode_selection_is_independent_of_batching(q_len: int) -> None:
     """Every q_len_per_req selects per request what the batch selects.
 
@@ -383,21 +401,30 @@ def test_bf16_plane_decode_cuda_graph_replays_changed_inputs() -> None:
     out = torch.empty((2 * q_len, _TOPK), device=_DEVICE, dtype=torch.int32)
     lens_out = torch.empty((2 * q_len,), device=_DEVICE, dtype=torch.int32)
 
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        seq_lens,
+        index_k,
+        page_size=_PAGE_SIZE,
+        topk=_TOPK,
+        batch_invariant=False,
+        q_len_per_req=q_len,
+        slot_order="selection",
+        logits_dtype=torch.float32,
+    )
+
     def invoke() -> None:
         dsa_ops.dsa_decode_topk(
             q,
             weights,
             seq_lens,
             block_table,
-            page_size=_PAGE_SIZE,
-            topk=_TOPK,
-            softmax_scale=_SOFTMAX_SCALE,
-            batch_invariant=False,
-            q_len_per_req=q_len,
+            plan=plan,
             index_k_cache=index_k,
+            softmax_scale=_SOFTMAX_SCALE,
             out=out,
             lens_out=lens_out,
-            slot_order="selection",
         )
 
     invoke()
@@ -459,6 +486,7 @@ def test_bf16_plane_scorers_do_not_recompile_across_batches() -> None:
             index_k_cache=index_k,
             page_size=_PAGE_SIZE,
             slot_order="selection",
+            logits_dtype=torch.float32,
         )
 
     # Warm every int specialization: q_len 1 or not, widths divisible by 16 or not.

@@ -38,7 +38,10 @@ if TYPE_CHECKING:
         DSparkContextProducer,
     )
     from tokenspeed.runtime.execution.types import DpForwardMetadata
-    from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+    from tokenspeed.runtime.layers.attention.backends.base import (
+        AttentionBackend,
+        GraphStateCommit,
+    )
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 
 
@@ -194,6 +197,7 @@ class ForwardContext:
     # Prompt rows whose next-token logprob this forward returns (SGLang
     # ``logprob_start_len``); None when no extend row asks for any.
     input_logprob_rows: InputLogprobRows | None = None
+    prompt_logprob_ranks: frozenset[int] = frozenset()
     # How many most likely tokens each prefill row's sampled token is
     # reported with (the requests' ``top_logprobs_num``); 0 for none, and in every
     # captured graph.
@@ -205,6 +209,9 @@ class ForwardContext:
     # means the fixed output_layout.decode_width stride. Proposal/output
     # storage stays fixed-width even when the target queries are packed.
     decode_query_indptr: torch.Tensor | None = None
+
+    # Bound only on the target forward that records a decode graph.
+    graph_state_commit: GraphStateCommit | None = None
 
     # --- spec-decode draft (drafter-attached collaborators, per forward) ---
     # Set on the draft forwards that narrow verify-shaped rows to the
@@ -221,6 +228,9 @@ class ForwardContext:
     # owns context cache writes; otherwise the drafter owns them.
     dspark_context_producer: DSparkContextProducer | None = None
 
+    # Dummy prefill histories warm up kernels needed by later graph replays.
+    is_prefill_graph_dummy: bool = False
+
     def apply_dp_metadata(
         self, metadata: DpForwardMetadata | None, *, required: bool
     ) -> None:
@@ -235,6 +245,7 @@ class ForwardContext:
         self.global_num_tokens = metadata.global_num_tokens
         self.global_bs = metadata.global_batch_size
         self.global_num_decodes = metadata.global_num_decodes
+        self.prompt_logprob_ranks = metadata.prompt_logprob_ranks
         self.all_decode_or_idle = metadata.all_decode_or_idle
         self.all_extend = metadata.all_extend
 

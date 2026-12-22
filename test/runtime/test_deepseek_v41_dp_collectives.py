@@ -53,6 +53,7 @@ from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
+from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import DeepseekV41DSpark
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     V41DecoderView,
@@ -61,7 +62,7 @@ from tokenspeed.runtime.layers.moe.utils import MoeBackend
 from tokenspeed.runtime.models import deepseek_v41 as v41
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 class _GlooCommTransport:
@@ -140,7 +141,7 @@ def _cpu_model(rank, world_size, moe_ep_size, monkeypatch, transport):
     monkeypatch.setattr(comm_ops, "get_global_backend", lambda: transport)
     monkeypatch.setitem(global_server_args_dict, "disable_prefill_graph", True)
     torch.manual_seed(17)
-    model = DeepseekV41Model(config, mapping, None, "model", False, "cpu", None)
+    model = DeepseekV41Model(config, mapping, None, "model", host_table=False)
     _initialize(model)
     for index, layer in enumerate(model.layers):
         layer.attn = _CpuAttention(mapping, index, model.ced_decoder_start)
@@ -488,6 +489,25 @@ def test_dp_ep_collectives_keep_real_two_rank_data_flow(monkeypatch):
         )
     ):
         _run_round(model, reference_model, rank, name, round_index, transport)
+
+    # Use the CPU model's ordinary EP layers for the draft count exchange.
+    drafter = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
+    drafter.model = model
+    drafter.block_size = 5
+    for batch, decodes, outputs, expected in (
+        ([2, 0], [0, 0], [1, 0], [5, 0]),
+        ([0, 3], [0, 1], [0, 2], [0, 10]),
+        ([1, 1], [0, 0], [0, 0], [0, 0]),
+        ([1, 2], [1, 0], [1, 2], [5, 10]),
+    ):
+        if batch[rank]:
+            assert (
+                drafter._draft_token_counts(batch, decodes, outputs[rank]) == expected
+            )
+        else:
+            assert drafter.idle_forward_global_num_tokens(
+                [128 * n for n in batch], batch, global_num_decodes=decodes
+            ) == [expected]
 
     dist.barrier()
 

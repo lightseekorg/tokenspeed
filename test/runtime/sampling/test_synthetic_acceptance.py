@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from test.runtime.sampling.proposal_fixtures import point_proposals
 from unittest.mock import patch
 
 import pytest
@@ -52,7 +53,6 @@ class _BufferBackend(SamplingBackend):
 
 def _config(al, bs, width, device):
     return SamplingBackendConfig(
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         synthetic_acceptance_length=al,
@@ -62,6 +62,7 @@ def _config(al, bs, width, device):
         vocab_size=512,
         device=device,
         random_seed=48,
+        enable_packed_verify=False,
     )
 
 
@@ -71,9 +72,9 @@ def test_config_requires_explicit_synthetic_acceptance():
     for length in (None, 2.6):
         config = SamplingBackendConfig(
             synthetic_acceptance_length=length,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
+            enable_packed_verify=False,
         )
         assert config.synthetic_acceptance_length == length
 
@@ -167,7 +168,11 @@ def test_synthetic_targets_follow_the_target_row_at_the_cutoff():
     probs[2, 2] = torch.tensor([0.0, 0.0, 0.0, 1.0, 0.0, 0.0])  # greedy one-hot
     lengths = torch.tensor([1, 2, 3], dtype=torch.int32)
     tokens = SamplingBackend.sample_synthetic_targets(
-        probs.repeat(reps, 1, 1), lengths.repeat(reps), torch.rand(3 * reps)
+        probs.repeat(reps, 1, 1),
+        lengths.repeat(reps),
+        torch.arange(3 * reps),
+        torch.arange(3 * reps, dtype=torch.int64),
+        torch.zeros(3 * reps, dtype=torch.int32),
     ).view(reps, 3)
     for row in range(3):
         expected = probs[row, lengths[row] - 1]
@@ -176,13 +181,20 @@ def test_synthetic_targets_follow_the_target_row_at_the_cutoff():
         torch.testing.assert_close(observed, expected, atol=0.01, rtol=0.0)
 
 
-def test_synthetic_target_coin_extremes_stay_on_the_support():
-    probs = torch.tensor([[[0.0, 0.25, 0.0, 0.75, 0.0, 0.0]]]).repeat(2, 1, 1)
-    eps = torch.finfo(torch.float32).eps
-    tokens = SamplingBackend.sample_synthetic_targets(
-        probs, torch.tensor([1, 1]), torch.tensor([eps, 1.0 - eps])
+def test_synthetic_targets_stay_on_the_support_and_repeat_by_position():
+    probs = torch.tensor([[[0.0, 0.25, 0.0, 0.75, 0.0, 0.0]]]).repeat(100, 1, 1)
+    inputs = (
+        probs,
+        torch.ones(100, dtype=torch.int32),
+        torch.arange(100),
+        torch.arange(100, dtype=torch.int64),
+        torch.arange(100, dtype=torch.int32),
     )
-    assert tokens.tolist() == [1, 3]
+    tokens = SamplingBackend.sample_synthetic_targets(*inputs)
+    assert set(tokens.tolist()) == {1, 3}
+    torch.testing.assert_close(
+        tokens, SamplingBackend.sample_synthetic_targets(*inputs)
+    )
 
 
 def test_disabled_preparation_leaves_synthetic_buffers_unallocated():
@@ -253,6 +265,7 @@ def test_greedy_verify_and_cuda_graph_replay(al, natural_length):
     target_ids = torch.arange(16, device="cuda") + 80
     if natural_length == 4:
         candidates[:, 1:].copy_(target_ids.reshape(4, 4)[:, :3])
+    info.draft_probs = point_proposals(info.req_pool_indices, candidates, 6, 512)
     logits.scatter_(1, target_ids[:, None], 100.0)
 
     def verify():
@@ -315,6 +328,76 @@ def test_greedy_verify_and_cuda_graph_replay(al, natural_length):
         assert observed == {1, 2, 3}
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_capture_count_does_not_change_synthetic_acceptance_sequence():
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+
+    bs, width, vocab = 8, 4, 512
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.arange(bs, dtype=torch.int64, device="cuda"),
+        vocab_size=vocab,
+        device="cuda",
+    )
+    candidates = (
+        torch.arange(bs * width, dtype=torch.int32, device="cuda").reshape(bs, width)
+        + 10
+    )
+    logits = torch.full((bs * width, vocab), -100.0, device="cuda")
+    targets = torch.arange(bs * width, device="cuda") % vocab
+    logits.scatter_(1, targets[:, None], 100.0)
+
+    info.draft_probs = point_proposals(info.req_pool_indices, candidates, bs + 1, vocab)
+
+    def capture(backend):
+        def verify():
+            return backend.verify(
+                LogitsProcessorOutput(next_token_logits=logits),
+                info,
+                candidates,
+                tree=None,
+            )
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(4):
+                backend.prepare_capture(bs, width)
+                verify()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        backend.prepare_capture(bs, width)
+        with torch.cuda.graph(graph):
+            output, lengths = verify()
+        return graph, output, lengths
+
+    def replay_lengths(extra_capture):
+        backend = GreedySamplingBackend(_config(2.32, bs, width, "cuda"))
+        graph, _, lengths = capture(backend)
+        graphs = [graph]
+        if extra_capture:
+            graphs.append(capture(backend)[0])
+        observed = []
+        for _ in range(6):
+            backend.prepare_step([], [], [], width)
+            graphs[0].replay()
+            observed.append(lengths.cpu())
+        return torch.stack(observed)
+
+    single = replay_lengths(extra_capture=False)
+    dual = replay_lengths(extra_capture=True)
+    torch.testing.assert_close(dual, single, atol=0, rtol=0)
+    assert not torch.equal(single[0], single[1])
+
+    reference_backend = GreedySamplingBackend(_config(2.32, bs, width, "cuda"))
+    expected = []
+    for _ in range(6):
+        reference_backend.prepare_step([], [], [], width)
+        expected.append(reference_backend._synthetic_lengths.cpu())
+    torch.testing.assert_close(single, torch.stack(expected), atol=0, rtol=0)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="FlashInfer chain verification requires an NVIDIA CUDA GPU",
@@ -333,7 +416,6 @@ def test_sampled_draft_synthetic_verify_and_cuda_graph_replay(monkeypatch, al):
     )
     pool, width, vocab = 6, 4, 512
     config = SamplingBackendConfig(
-        enable_speculative_sampling=True,
         sampling_stream="batch",
         logprob_order="torch",
         synthetic_acceptance_length=al,
@@ -343,6 +425,7 @@ def test_sampled_draft_synthetic_verify_and_cuda_graph_replay(monkeypatch, al):
         vocab_size=vocab,
         device="cuda",
         random_seed=48,
+        enable_packed_verify=False,
     )
     backend = fi.FlashInferSamplingBackend(config)
     rids = [f"block-synthetic-{i}" for i in range(5)]
@@ -362,6 +445,7 @@ def test_sampled_draft_synthetic_verify_and_cuda_graph_replay(monkeypatch, al):
 
     info = SamplingBatchInfo(
         req_pool_indices=torch.arange(2, 6, dtype=torch.int64, device="cuda"),
+        valid_cache_lengths=torch.zeros(pool + 1, dtype=torch.int32, device="cuda"),
         draft_probs=torch.softmax(
             torch.randn(pool + 1, width, vocab, device="cuda"), -1
         ),

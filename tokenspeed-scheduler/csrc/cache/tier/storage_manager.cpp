@@ -252,6 +252,7 @@ StorageLease StorageTransferManager::StartRead(const PromptPrefix& prompt, std::
                                    {},
                                    std::move(reservation.tail_prior),
                                    std::move(reservation.tail)});
+    operations_.at(id).recovery_metadata = coordinator_.TrackRecoveryMetadata(prompt, reservation.num_tokens);
     commands_.push_back(std::move(op));
     return StorageLease{*this, id};
 }
@@ -294,8 +295,7 @@ void StorageTransferManager::Complete(const cache::StorageDone& event) {
         for (std::size_t i = 0; i < ticket.success.size(); ++i) {
             if (!ticket.detached && event.object_failures[i]) {
                 rememberNegative(ticket.keys[i]);
-                published_.erase(ticket.keys[i]);
-                std::erase(published_order_, ticket.keys[i]);
+                if (published_.erase(ticket.keys[i]) > 0) std::erase(published_order_, ticket.keys[i]);
             }
             if (event.retired && !ticket.detached && ticket.success[i]) {
                 coordinator_.Host().CacheHostBlock(ticket.blocks[i], ticket.keys[i],
@@ -362,7 +362,7 @@ void StorageTransferManager::QueueBackups(std::span<const CacheKey> keys) {
 }
 
 void StorageTransferManager::StartBackups() {
-    if (!CanStart()) return;
+    if (!CanStart() || backup_candidates_.empty()) return;
     std::size_t backup_operations = 0;
     std::size_t backup_blocks = 0;
     std::unordered_set<CacheKey, CacheKeyHash> pending;

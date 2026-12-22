@@ -177,3 +177,46 @@ def test_unfused_vetoes_the_fused_all_reduce_norm_where_it_is_relied_upon(
             query_sharded=False,
         )
         assert manager.should_fuse(4) is fuses, mode
+
+
+def test_group_fp8_input_norm_completes_the_producers_pending_all_reduce(
+    monkeypatch,
+):
+    # The first MoE layer after a dense one: the dense producer left its
+    # all-reduce to this input norm, although this layer's MoE layout alone
+    # would not fuse. The FP8 variant must follow the producer, as
+    # input_reduce_norm does, or it normalizes un-reduced partial rows.
+    monkeypatch.setitem(global_server_args_dict, "layer_boundary_norm", "fused")
+    monkeypatch.setitem(global_server_args_dict, "moe_combine_order", "rank")
+    monkeypatch.setitem(global_server_args_dict, "enable_allreduce_fusion", True)
+    monkeypatch.setitem(global_server_args_dict, "comm_fusion_max_num_tokens", 1024)
+    mapping = SimpleNamespace(
+        has_attn_tp=True,
+        attn=SimpleNamespace(
+            tp_rank=0, tp_group=(0, 1), tp_size=2, dp_size=1, qcp_size=1, has_qcp=False
+        ),
+        dense=SimpleNamespace(tp_size=2),
+        moe=SimpleNamespace(tp_ep_size=1),
+    )
+    norm = StubNorm()
+    fused_rows: list[int] = []
+
+    def fused_group_fp8(rank, group, hidden, residual):
+        fused_rows.append(hidden.shape[0])
+        return hidden, residual, None
+
+    norm.forward_with_allreduce_fusion_group_fp8 = fused_group_fp8
+    manager = CommManager(
+        mapping=mapping,
+        layer_id=1,
+        is_moe=True,
+        prev_is_moe=False,
+        dense_batch_invariant=False,
+        query_sharded=False,
+        input_layernorm=norm,
+        post_attn_layernorm=norm,
+    )
+    hidden, residual = _inputs()
+    assert manager.should_fuse_input(3) and not manager.should_fuse(3)
+    manager.input_reduce_norm_group_fp8(hidden, residual)
+    assert fused_rows == [3] and norm.calls == []

@@ -10,12 +10,17 @@ with the surrounding model operations. Fixed-capacity buffers let a capture
 handle different input lengths: the graph keeps the same addresses and launch
 shapes, while metadata supplies the live request boundaries and state pages.
 
-The feature is on by default for supported prefill batches on the
-`cutedsl_kda` and `cudnn` backends when prefill graphs are on. It uses the existing
-prefill computation and the scheduler-owned two-slot state table.
-Both backends use FlashInfer and consume strided Q/K/V views from convolution
-output. The CuTe scan generates its plan from the live device boundaries;
-its scratch is owned by the invocation or captured graph pool.
+The feature is on by default for supported prefill batches when prefill graphs
+are on and the selected prefill kernel plans its launch from capacity alone
+(the `prefill_capacity` trait): the `cutedsl_kda` and `cudnn` backends on
+NVIDIA and the gfx950 Gluon kernel on AMD. It uses the existing prefill
+computation and the scheduler-owned two-slot state table.
+The NVIDIA backends use FlashInfer and consume strided Q/K/V views from
+convolution output. The CuTe scan plans once per forward from the live device
+boundaries, and every layer reads that plan; its scratch is owned by the
+forward's metadata, the invocation, or the captured graph pool. The gfx950
+kernel finds each chunk's sequence from the live device boundaries in its
+prepare kernel and needs no plan.
 
 ## How it works
 
@@ -45,7 +50,7 @@ existing capture. Encountering another batch size or token length does not
 create a new graph during serving.
 
 With the feature enabled, supported pure-prefill forwards use the same
-capacity-shaped metadata for eager execution, capture and replay. Before the
+capacity-shaped metadata for eager execution, capture, and replay. Before the
 forward, the backend prepares request boundaries, convolution maps, and
 state-block indices once for all KDA layers. Captured shapes refresh retained
 buffers at their original addresses. Uncaptured shapes use temporary storage.
@@ -61,8 +66,9 @@ Two values select a merged capture:
   requests. For pure prefill, this counts newly computed tokens and excludes
   cached prefixes. The runtime selects the smallest configured bucket that fits.
 - **Request capacity:** the smallest captured batch size that fits the live
-  requests. With `[1, 2, 4]`, BS 1 and 2 use their own captures. BS 3 and 4 use
-  BS 4. Padding adds execution slots, not scheduler requests.
+  requests. With `[1, 2, 4]`, batch sizes 1 and 2 use their own captures. Batch
+  sizes 3 and 4 use the batch-size-4 capture. Padding adds execution slots, not
+  scheduler requests.
 
 Each unused request slot scans one padding row past the live tokens: the
 native scan needs a positive length per sequence. Selection reserves room for
@@ -72,8 +78,8 @@ token/request-capacity pair fits, execution takes the ordinary fallback. A
 larger token bucket also pads outer projections and MoE work, so crossing that
 boundary can cost more than padding only the request dimension.
 
-For example, two requests that add 868 and 869 tokens use the
-`(2048 tokens, BS 2)` capture; so does a batch of one request adding 1737
+For example, two requests that add 868 and 869 tokens use the capture for 2048
+tokens and a batch size of 2; so does a batch of one request adding 1737
 tokens, whose unused slot scans one padding row. The live tokens keep the
 packing of an unpadded forward. Captured replay and eager execution at the same
 capacity agree bit for bit. cuDNN may select different scan partitions for
@@ -89,72 +95,24 @@ size is unchanged for MLA, output sampling, and scheduling. The backend
 refreshes retained metadata in place when a capture alternates between
 partially and fully occupied batches.
 
-## Configure the feature
+## Configuration
 
-For a supported KDA model, add these settings to your serving command. Keep the
-model's other options, such as tensor parallelism and quantization, as usual:
-
-```bash
-tokenspeed serve /path/to/model \
-  --kda-backend cudnn \
-  --chunked-prefill-size 4096 \
-  --prefill-graph-max-tokens 4096 \
-  --prefill-graph-capture-token-sizes 128 256 512 1024 2048 4096 \
-  --prefill-graph-capture-batch-sizes 1 2
-```
-
-Prefill graphs must remain enabled: omit `--disable-prefill-graph` and
-`--enforce-eager`. Add `--disable-kda-prefill-graph` to turn off KDA graph capture
-while retaining the ordinary prefill and decode graph settings.
-
-The shared server configuration supplies this setting to every TP worker.
-
-### Choose token buckets and batch sizes
-
-| Setting | Meaning |
-|---|---|
-| `--prefill-graph-max-tokens` | Largest captured token capacity. Defaults to `min(8192, chunked-prefill size)`; `0` disables prefill graphs. |
-| `--prefill-graph-capture-token-sizes` | Shared token buckets for outer and KDA captures. There is no separate KDA bucket list. |
-| `--prefill-graph-capture-batch-sizes` | Request capacities captured with inline KDA; replay rounds up to a fitting capacity. Unset: `4`, capped by `--max-num-seqs` per data-parallel rank. Independent of the decode graph's batch-size list. |
-
-The chunked-prefill size caps the token limit. The runtime sorts and
-deduplicates an explicit bucket list, excludes entries outside the positive
-range up to that limit, and always includes the effective limit. Without an
-explicit list, the runtime builds a relative-spacing ladder with a 16-token
-minimum step and a 512-token maximum step.
-
-If you omit capture batch sizes, each token bucket captures 4 requests, capped
-by the scheduler's per-rank request limit and the bucket, and at least the count
-needed to fit within the model context. Explicit counts must
-fit the scheduler's per-rank request limit. For each bucket, the runtime skips
-a count that cannot fill the bucket with positive-length requests within the
-model context. This option does not change `--max-num-seqs` or force the
-scheduler to form batches of those sizes.
-
-The old spelling `--prefill-graph-capture-sizes` remains an alias for
-`--prefill-graph-capture-token-sizes`. Use only one spelling in a command.
-Specifying both is an error.
-
-The example above creates **12 merged capture configurations**: six token
-buckets times two request counts, assuming each combination fits the model
-context and request limit. It also retains six ordinary outer configurations
-for fallback. A configuration may contain multiple graph segments, so these
-counts are not counts of individual CUDA graph objects or replay launches.
-
-Choose buckets around the work your forwards actually perform. Sparse buckets
-reduce capture work but pad more tokens, including in projections and MoE
-operations captured by the outer graph. Denser buckets reduce padding at the
-cost of more capture time and retained memory. Additional request counts also
-increase capture work and storage. Shared graph pools reuse scratch, and the
-captures that produce outputs share one set of output and break-handoff buffers
-(narrowing encoders keep a separate handoff map). Graph objects and stable
-metadata remain resident per configuration.
+For the serving flags, token buckets, and request capacities, see
+[KDA prefill graphs](../configuration/scheduler-memory.md#kda-prefill-graphs).
 
 ## Coverage and fallback
 
 Merged KDA capture applies to pure prefill batches with a fitting request capacity
 and token bucket. Live counts, lengths, and prefix hits can vary within that
 configuration.
+
+A forward writing in-forward State checkpoints
+(`--enable-state-checkpoint-in-forward`) runs inline too where the prefill
+kernel stores them from inside its scan at the pool's prefix granularity (the
+`state_checkpoints` trait; gfx950): the captured scan stores a state at every
+prefix page into a scratch every shape shares, and fixed checkpoint slots pick
+the forward's, as for GDN. Elsewhere such a forward keeps its KDA layers at the
+eager breaks, where a second scan computes each checkpoint.
 
 - Mixed prefill/decode batches and request counts above captured capacity retain the
   ordinary outer graph, with attention breaks.

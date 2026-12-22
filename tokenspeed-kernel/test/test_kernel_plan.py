@@ -22,7 +22,12 @@
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention.dsa import dsa_decode_topk, plan_dsa_topk
+from tokenspeed_kernel.ops.attention.dsa import (
+    DSADecodeTopKConfig,
+    dsa_decode_topk,
+    dsa_plan,
+    plan_dsa_topk,
+)
 from tokenspeed_kernel.ops.attention.mla import (
     mla_project_value,
     plan_mla_project_value,
@@ -327,24 +332,31 @@ def _register_decode_topk(name, *, priority, traits):
             ),
             priority=priority,
             features=frozenset({"batch_invariant"}),
-            traits=traits,
+            traits={"logits_dtype": frozenset({torch.float32}), **traits},
         ),
         decode_topk,
     )
 
 
-def _plan_decode_topk(**overrides):
-    kwargs = dict(
-        mode="dsa_decode_topk",
+def _decode_geometry(*, topk=3):
+    return dict(
+        logits_dtype=torch.float32,
         index_heads=2,
         head_dim=8,
-        topk=3,
+        topk=topk,
         page_size=4,
         q_dtype=torch.bfloat16,
         weights_dtype=torch.float32,
         index_k_format="bf16",
         slot_order="sorted",
         forced_initial_local=False,
+    )
+
+
+def _plan_decode_topk(**overrides):
+    kwargs = dict(
+        **_decode_geometry(),
+        mode="dsa_decode_topk",
         q_lens=frozenset({1, 2}),
         workspace_rows=False,
     )
@@ -360,20 +372,40 @@ def _decode_topk(plan, rows, *, topk=3):
     block_table = torch.tensor([[2, 0], [1, 3]], dtype=torch.int32)
     seq_lens = torch.tensor([7, 6], dtype=torch.int32)
     tokens = torch.cat([torch.arange(2 * r, 2 * r + 2) for r in rows])
+    config = DSADecodeTopKConfig(
+        **_decode_geometry(topk=topk),
+        index_k_layout="packed",
+        topk_layout="global_slots",
+        batch_invariant=True,
+    )
+    forward_plan = dsa_plan(
+        config=config, seq_lens_2d=seq_lens[rows, None].expand(-1, 2), kernel_plan=plan
+    )
     return dsa_decode_topk(
         q[tokens],
         weights[tokens],
         seq_lens[rows],
         block_table[rows],
-        page_size=4,
-        topk=topk,
+        plan=forward_plan,
         softmax_scale=1.0,
-        batch_invariant=True,
-        q_len_per_req=2,
         index_k_cache=index_k_cache,
-        slot_order="sorted",
-        kernel_plan=plan,
     )
+
+
+def test_dsa_decode_checks_precision_for_deterministic_selection():
+    _register_decode_topk(
+        "fp32_ties",
+        priority=1,
+        traits={
+            "slot_order": frozenset({"selection", "sorted"}),
+            "q_len": frozenset({1, 2}),
+            "logits_dtype": frozenset({torch.float32, torch.bfloat16}),
+            "deterministic_logits_dtype": frozenset({torch.float32}),
+        },
+    )
+    _plan_decode_topk(logits_dtype=torch.float32)
+    with pytest.raises(NoKernelFoundError):
+        _plan_decode_topk(logits_dtype=torch.bfloat16)
 
 
 def test_dsa_topk_plan_keeps_its_provider_across_batches():
@@ -500,7 +532,7 @@ def test_moe_mask_is_consumed_or_rejected(supports_mask):
         max_num_tokens_per_gpu,
         do_finalize,
         enable_pdl,
-        valid_token_mask=None
+        valid_token_mask=None,
     ):
         return x if valid_token_mask is None else x * valid_token_mask[:, None]
 
@@ -545,11 +577,103 @@ def test_moe_mask_is_consumed_or_rejected(supports_mask):
     w = torch.nn.Module()
     if supports_mask:
         torch.testing.assert_close(
-            moe_apply(plan, x, w, None, valid_token_mask=mask), x * mask[:, None]
+            moe_apply(plan, x, w, None, valid_token_mask=mask, routing_staged=False),
+            x * mask[:, None],
         )
         with pytest.raises(ValueError, match="match its input rows"):
-            moe_apply(plan, x, w, None, valid_token_mask=mask[:1])
+            moe_apply(plan, x, w, None, valid_token_mask=mask[:1], routing_staged=False)
     else:
         with pytest.raises(ValueError, match="cannot consume a live-row mask"):
-            moe_apply(plan, x, w, None, valid_token_mask=mask)
-    torch.testing.assert_close(moe_apply(plan, x, w, None), x)
+            moe_apply(plan, x, w, None, valid_token_mask=mask, routing_staged=False)
+    torch.testing.assert_close(moe_apply(plan, x, w, None, routing_staged=False), x)
+
+
+@pytest.mark.parametrize("supports_staging", [False, True])
+def test_moe_apply_forwards_or_rejects_routing_staged(
+    supports_staging: bool,
+) -> None:
+    """Verify ``moe_apply`` forwards or rejects ``routing_staged``."""
+    from tokenspeed_kernel.ops.moe import moe_apply, moe_plan
+
+    if supports_staging:
+
+        def apply_kernel(
+            *,
+            plan,
+            x,
+            w,
+            router_logits,
+            topk_weights,
+            topk_ids,
+            num_tokens_global,
+            max_num_tokens_per_gpu,
+            do_finalize,
+            enable_pdl,
+            routing_staged: bool,
+        ):
+            return x * 2 if routing_staged else x
+
+        apply_kernel._tokenspeed_prepare_mega_moe_staging_buffers = (  # type: ignore[attr-defined]
+            lambda _plan, _w, _n: None
+        )
+    else:
+
+        def apply_kernel(
+            *,
+            plan,
+            x,
+            w,
+            router_logits,
+            topk_weights,
+            topk_ids,
+            num_tokens_global,
+            max_num_tokens_per_gpu,
+            do_finalize,
+            enable_pdl,
+        ):
+            return x
+
+    KernelRegistry.get().register(
+        KernelSpec(
+            name="reference_staged_moe",
+            family="moe",
+            mode="apply",
+            solution="reference",
+            format_signatures=format_signatures("x", "dense", {torch.float32}),
+            traits={
+                "weight_dtype": frozenset({"unquant"}),
+                "routing_mode": frozenset({"precomputed_topk"}),
+                "combine_order": frozenset({"rank"}),
+            },
+        ),
+        apply_kernel,
+    )
+    plan = moe_plan(
+        "unquant",
+        input_dtype=torch.float32,
+        activation="swiglu",
+        routing_mode="precomputed_topk",
+        a2a_backend="none",
+        ep_size=1,
+        ispp=4,
+        hidden=4,
+        num_experts=2,
+        top_k=1,
+        swiglu_form="standard",
+        activation_clamped=False,
+        expert_id_repeats=False,
+        fast_math=False,
+        combine_order="rank",
+        features=frozenset(),
+        solution="reference",
+    )
+    x = torch.arange(12).float().reshape(3, 4)
+    w = torch.nn.Module()
+    torch.testing.assert_close(moe_apply(plan, x, w, None, routing_staged=False), x)
+    if supports_staging:
+        torch.testing.assert_close(
+            moe_apply(plan, x, w, None, routing_staged=True), x * 2
+        )
+    else:
+        with pytest.raises(ValueError, match="staged routing"):
+            moe_apply(plan, x, w, None, routing_staged=True)

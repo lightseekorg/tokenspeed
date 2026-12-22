@@ -32,6 +32,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Condvar, Mutex, MutexGuard,
@@ -52,6 +53,7 @@ use crate::{
         contract::Contract,
         manifest::{build_manifest, validate_manifest},
         registration::{plan_route, PrefillRoute},
+        LayoutError,
     },
     sleep_or_stop,
     status::{RoomTable, TransferPoll},
@@ -77,6 +79,9 @@ const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a registration not yet acknowledged by every target is resent.
 const REGISTRATION_RESEND: Duration = Duration::from_secs(1);
 
+/// A restarted Prefill can pass health checks but never acknowledge old rooms.
+const MAX_RETIREMENT_RETRIES: u32 = 60;
+
 /// A Decode rank's settings.
 #[derive(Debug, Clone)]
 pub struct DecodeConfig {
@@ -92,11 +97,11 @@ pub struct DecodeConfig {
     pub tp_size: i64,
     /// See `arena_base`.
     pub tp_rank: i64,
-    /// Maximum wait in each phase: registration through manifest publication,
-    /// then publication through KV arrival. Failure still waits for write
-    /// retirement; a failed receive still unretired after another such wait
-    /// revokes the transfer engine (`Shared::revoke`).
+    /// Maximum wait for admission, then from manifest publication to KV arrival.
     pub waiting_timeout: Duration,
+    /// How long to wait for CancelAck after the first attempt to send Cancel.
+    /// Defaults to 60 seconds when omitted.
+    pub retirement_timeout: Option<Duration>,
     /// How often the Prefill nodes' health is checked.
     pub heartbeat_interval: Duration,
     /// Failed checks in a row after which a Prefill node counts as lost.
@@ -121,12 +126,14 @@ struct Target {
     is_dummy: bool,
 }
 
-/// The first valid value each Prefill rank reported for a room.
+/// The first available token and auxiliary fields reported for a room.
 #[derive(Debug, Clone, Default)]
 struct Landed {
     bootstrap_token: Option<i32>,
     spec_candidate_ids: Option<Vec<i32>>,
+    draft_bootstrap: Option<bytes::Bytes>,
     bootstrap_logprob: Option<f64>,
+    bootstrap_topk_row: Option<Vec<u8>>,
 }
 
 /// What a route's registered targets are kept by: the bootstrap address,
@@ -140,7 +147,16 @@ struct Cancellation {
     /// it too.
     cache_id: String,
     acknowledged: BTreeSet<i64>,
-    sent: Option<Instant>,
+    first_send_at: Option<Instant>,
+    last_send_at: Option<Instant>,
+}
+
+/// Cancellation delivery can outlive the request and its landing pages.
+struct Retiring {
+    cancellation: Cancellation,
+    targets: Arc<Vec<Target>>,
+    addr: String,
+    retries_left: u32,
 }
 
 #[derive(Default)]
@@ -148,11 +164,10 @@ struct State {
     /// Changes whenever the cache is restored, even if its address is reused.
     cache_id: String,
     rooms: RoomTable,
-    /// The rooms of the requests the scheduling loop tracks. Only these
-    /// keep state: a late report, connection or admission of a room the
-    /// loop forgot must not bring it back.
+    /// Only rooms approved by the replica can accept reports, connections
+    /// or admissions. Late messages cannot bring a forgotten room back.
     tracked: HashSet<u64>,
-    /// The tracked requests' rooms, by request.
+    /// All registered requests, including those awaiting their first poll.
     rooms_by_rid: HashMap<String, u64>,
     expected: HashMap<u64, BTreeSet<i64>>,
     responses: HashMap<u64, BTreeSet<i64>>,
@@ -165,7 +180,12 @@ struct State {
     /// manifest names that cache, and so the transfer engine of that time.
     attached_caches: HashMap<u64, String>,
     waiting_since: HashMap<u64, Instant>,
+    /// When one of the room's Prefill ranks last reported that it still
+    /// works toward the room's KV (`wire::prefill_progress_frames`): the
+    /// waits for the Prefill node restart there.
+    prefill_progress_at: HashMap<u64, Instant>,
     cancellations: HashMap<u64, Cancellation>,
+    retiring: HashMap<u64, Retiring>,
     /// Bootstrap address -> the rooms reading from it.
     addr_rooms: HashMap<String, HashSet<u64>>,
     /// Bootstrap address -> its route; the addresses the heartbeat watches.
@@ -180,22 +200,6 @@ struct State {
     notices: HashMap<u64, BTreeSet<i64>>,
     /// Route registrations in progress, by id.
     registering: HashMap<u64, Registering>,
-    /// A revocation is replacing the transfer engine ([`Shared::revoke`]):
-    /// no room connects, and the cache is not released, until it finished.
-    revoking: bool,
-    /// A revocation could not deregister the cache from the engine it
-    /// replaced, whose keys may still reach the cache: it is never released.
-    revocation_unfenced: bool,
-    /// When a failed revocation may be tried again.
-    revocation_not_before: Option<Instant>,
-    /// Rooms whose manifests named a transfer engine that was replaced and
-    /// deregistered: no remote write reaches their pages any more.
-    revoked: HashSet<u64>,
-    /// The engines revocations replaced, kept for the peer's lifetime. Each
-    /// keeps its session (host and RPC port) bound to an engine without the
-    /// cache registered: a revoked writer that resolves its old session
-    /// again cannot reach a later engine that reused the port.
-    revoked_engines: Vec<Arc<ts_mooncake::Engine>>,
 }
 
 impl State {
@@ -224,6 +228,31 @@ impl State {
             })
     }
 
+    /// Prefill rank `rank` still works toward `rooms`' KV: restart the waits
+    /// for it. Only a room's own Prefill ranks count, and only for a room
+    /// the loop still tracks.
+    fn note_prefill_progress(&mut self, rank: i64, rooms: &[u64], now: Instant) {
+        for &room in rooms {
+            if self.tracked.contains(&room)
+                && !self.cancellations.contains_key(&room)
+                && self
+                    .expected
+                    .get(&room)
+                    .is_some_and(|expected| expected.contains(&rank))
+            {
+                self.prefill_progress_at.insert(room, now);
+            }
+        }
+    }
+
+    /// When a wait for the Prefill node on `room` that began at `since`
+    /// last restarted: at the room's latest progress report, if later.
+    fn prefill_wait_start(&self, room: u64, since: Instant) -> Instant {
+        self.prefill_progress_at
+            .get(&room)
+            .map_or(since, |&at| at.max(since))
+    }
+
     /// Apply one Prefill rank's report.
     fn apply(&mut self, message: StatusMessage) {
         let room = message.room;
@@ -233,7 +262,10 @@ impl State {
         }
         match message.status {
             TransferPoll::Success => {
-                let Some(expected) = self.expected.get(&room).cloned() else {
+                if self.rooms.get(room) == Some(TransferPoll::Failed) {
+                    return;
+                }
+                let Some(expected) = self.expected.get(&room) else {
                     self.fail(
                         room,
                         "Received KV completion before its transfer route was registered",
@@ -247,9 +279,12 @@ impl State {
                     );
                     return;
                 }
-                let responses = self.responses.entry(room).or_default();
-                responses.insert(message.prefill_rank);
-                let arrived = responses.clone();
+                // Keep the rank set through landing. A replay must not amend
+                // partial metadata or rebuild a result waiting for poll().
+                let arrived = self.responses.entry(room).or_default();
+                if !arrived.insert(message.prefill_rank) {
+                    return;
+                }
                 // TP ranks describe overlapping prefixes, not disjoint ranges.
                 let cached = self.cached_tokens.entry(room).or_insert(0);
                 *cached = (*cached).max(message.cached_tokens);
@@ -275,10 +310,18 @@ impl State {
                     pending.bootstrap_token.get_or_insert(token);
                 }
                 if let Some(ids) = message.spec_candidate_ids {
-                    pending.spec_candidate_ids.get_or_insert(ids);
+                    if pending.spec_candidate_ids.is_none()
+                        || (pending.draft_bootstrap.is_none() && message.draft_bootstrap.is_some())
+                    {
+                        pending.spec_candidate_ids = Some(ids);
+                        pending.draft_bootstrap = message.draft_bootstrap;
+                    }
                 }
                 if let Some(logprob) = message.bootstrap_logprob {
                     pending.bootstrap_logprob.get_or_insert(logprob);
+                }
+                if let Some(row) = message.bootstrap_topk_row {
+                    pending.bootstrap_topk_row.get_or_insert(row);
                 }
                 if arrived.len() < expected.len() {
                     return;
@@ -350,6 +393,21 @@ impl State {
     }
 
     fn acknowledge_cancellation(&mut self, room: u64, cache_id: &str, rank: i64) {
+        if let Some(retiring) = self.retiring.get_mut(&room) {
+            if retiring.cancellation.cache_id == cache_id
+                && retiring.targets.iter().any(|target| target.rank == rank)
+            {
+                retiring.cancellation.acknowledged.insert(rank);
+                if retiring
+                    .targets
+                    .iter()
+                    .all(|target| retiring.cancellation.acknowledged.contains(&target.rank))
+                {
+                    self.retiring.remove(&room);
+                }
+            }
+            return;
+        }
         if !self
             .targets
             .get(&room)
@@ -373,7 +431,6 @@ impl State {
         // No manifest ever named these pages. The state lock excludes a
         // concurrent admission, which also checks the cancellation marker.
         !self.admissions.contains_key(&room)
-            || self.revoked.contains(&room)
             || self.targets.get(&room).is_some_and(|targets| {
                 targets
                     .iter()
@@ -388,6 +445,7 @@ impl State {
         self.connections
             .retain(|(connected, _, _), _| connected != addr);
         self.routes.remove(addr);
+        self.retiring.retain(|_, retiring| retiring.addr != addr);
         let rooms = self.addr_rooms.remove(addr).unwrap_or_default();
         let mut affected = 0;
         for room in rooms {
@@ -408,6 +466,26 @@ impl State {
     }
 
     fn clear(&mut self, room: u64, addr: &str) {
+        if let (Some(cancellation), Some(targets)) =
+            (self.cancellations.remove(&room), self.targets.remove(&room))
+        {
+            if cancellation.cache_id == self.cache_id
+                && self.routes.contains_key(addr)
+                && targets
+                    .iter()
+                    .any(|target| !cancellation.acknowledged.contains(&target.rank))
+            {
+                self.retiring.insert(
+                    room,
+                    Retiring {
+                        cancellation,
+                        targets,
+                        addr: addr.to_owned(),
+                        retries_left: MAX_RETIREMENT_RETRIES,
+                    },
+                );
+            }
+        }
         self.rooms.remove(room);
         self.tracked.remove(&room);
         self.expected.remove(&room);
@@ -419,52 +497,12 @@ impl State {
         self.attached_caches.remove(&room);
         self.admissions.remove(&room);
         self.waiting_since.remove(&room);
-        self.cancellations.remove(&room);
+        self.prefill_progress_at.remove(&room);
         self.announced.remove(&room);
         self.notices.remove(&room);
-        self.revoked.remove(&room);
         if let Some(rooms) = self.addr_rooms.get_mut(addr) {
             rooms.remove(&room);
         }
-    }
-}
-
-/// A running revocation ([`Shared::revoke`]). [`Shared::revoke`] ends it in
-/// the critical section that marks the rooms it fenced, so no room can retire
-/// in between; dropping one it did not end (no fresh engine, or a panic,
-/// also while unwinding) ends it having fenced nothing.
-struct Revocation {
-    shared: Arc<Shared>,
-    /// When another revocation may start unless this one succeeds.
-    retry_at: Instant,
-    /// Whether [`Revocation::end`] ran.
-    ended: bool,
-}
-
-impl Revocation {
-    /// Clear [`State::revoking`] in `state`, the lock its caller holds;
-    /// `retry_at` is when another revocation may start.
-    fn end(&mut self, state: &mut State, retry_at: Option<Instant>) {
-        state.revoking = false;
-        state.revocation_not_before = retry_at;
-        self.shared.revocation_finished.notify_all();
-        self.ended = true;
-    }
-}
-
-impl Drop for Revocation {
-    fn drop(&mut self) {
-        if self.ended {
-            return;
-        }
-        // Must not panic while unwinding: take the lock even if poisoned.
-        let shared = self.shared.clone();
-        let mut state = shared
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let retry_at = self.retry_at;
-        self.end(&mut state, Some(retry_at));
     }
 }
 
@@ -484,8 +522,6 @@ struct Shared {
     registration_replied: Condvar,
     /// The id of the next route registration.
     next_registration_id: AtomicU64,
-    /// Signaled when a revocation finished.
-    revocation_finished: Condvar,
 }
 
 impl Shared {
@@ -548,7 +584,7 @@ impl Shared {
         let mut resend_at = Instant::now();
         let mut refused = None;
         let outcome = loop {
-            if !state.awaiting_connection(room) || state.revoking || state.cache_id != cache_id {
+            if !state.awaiting_connection(room) || state.cache_id != cache_id {
                 break Ok(false);
             }
             let registering = &state.registering[&id];
@@ -610,6 +646,52 @@ impl Shared {
         }
     }
 
+    /// Record the replica decision before forgetting the room. Only the
+    /// leader counts it, even when another rank was the one missing an ACK.
+    fn record_timeout_release(
+        &self,
+        drain: &Draining,
+        now: Instant,
+        timeout: Duration,
+        leader: bool,
+    ) {
+        let room = drain.room;
+        let state = self.state();
+        let cancellation = &state.cancellations[&room];
+        let waited = cancellation
+            .first_send_at
+            .map(|start| now.saturating_duration_since(start));
+        let missing_ranks: Vec<_> = state
+            .targets
+            .get(&room)
+            .into_iter()
+            .flat_map(|targets| targets.iter())
+            .map(|target| target.rank)
+            .filter(|rank| !cancellation.acknowledged.contains(rank))
+            .collect();
+        let cache_id = cancellation.cache_id.clone();
+        drop(state);
+        let protocol = self.transport.protocol.as_str();
+        tracing::warn!(
+            rid = %drain.rid,
+            bootstrap_room = room,
+            cache_id,
+            rank = self.engine_rank,
+            leader,
+            protocol,
+            timeout_secs = timeout.as_secs_f64(),
+            waited_secs = waited.map(|elapsed| elapsed.as_secs_f64()),
+            draining_secs = (now - drain.since).as_secs_f64(),
+            ?missing_ranks,
+            "event=ts_decode_kv_timeout_release releasing failed KV for reuse without a replica-wide write fence"
+        );
+        if leader {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_decode_kv_timeout_release(protocol);
+            }
+        }
+    }
+
     /// Queue cancellation on the same sockets as registration and manifests.
     /// Retrying an unacknowledged request is safe and does not block the loop.
     fn cancel(&self, room: u64) {
@@ -630,6 +712,7 @@ impl Shared {
             .get(&room)
             .unwrap_or(&state.cache_id)
             .clone();
+        let targets = state.targets.get(&room).cloned();
         let cancellation = state
             .cancellations
             .entry(room)
@@ -637,37 +720,59 @@ impl Shared {
                 cache_id,
                 ..Cancellation::default()
             });
+        let Some(targets) = targets else { return };
+        self.send_cancellation(room, cancellation, &targets);
+    }
+
+    fn retry_cancellations(&self) {
+        self.state().retiring.retain(|&room, retiring| {
+            if self.send_cancellation(room, &mut retiring.cancellation, &retiring.targets) {
+                retiring.retries_left -= 1;
+            }
+            retiring.retries_left > 0
+        });
+    }
+
+    /// Count one attempt per due round, even if the send queue is full.
+    fn send_cancellation(
+        &self,
+        room: u64,
+        cancellation: &mut Cancellation,
+        targets: &[Target],
+    ) -> bool {
         if cancellation
-            .sent
+            .last_send_at
             .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
         {
-            return;
+            return false;
         }
-        cancellation.sent = Some(Instant::now());
+        let now = Instant::now();
+        cancellation.first_send_at.get_or_insert(now);
+        cancellation.last_send_at = Some(now);
         let acknowledged = cancellation.acknowledged.len();
         let frames = wire::cancellation_frames(room, &cancellation.cache_id);
-        if let Some(targets) = state.targets.get(&room) {
-            for target in targets.iter() {
-                // A full queue is retried on the next cancellation poll.
-                let _ = self.transport.sockets.send_coalesced(
-                    &target.host,
-                    target.port,
-                    frames.clone(),
-                );
-            }
-            let target_count = targets.len();
-            drop(state);
-            tracing::debug!(
-                room,
-                acknowledged,
-                targets = target_count,
-                "attempted KV cancellation"
-            );
+        for target in targets
+            .iter()
+            .filter(|target| !cancellation.acknowledged.contains(&target.rank))
+        {
+            // A full queue is retried on the next cancellation poll.
+            let _ =
+                self.transport
+                    .sockets
+                    .send_coalesced(&target.host, target.port, frames.clone());
         }
+        let target_count = targets.len();
+        tracing::debug!(
+            room,
+            acknowledged,
+            targets = target_count,
+            "attempted KV cancellation"
+        );
+        true
     }
 
     /// Revalidate before attaching a new room: a healthy address may be a new P.
-    fn route(&self, addr: &str) -> Result<Arc<PrefillRoute>, String> {
+    fn route(&self, addr: &str, expected: Option<&str>) -> Result<Arc<PrefillRoute>, String> {
         let info = http::get_text(
             &format!("http://{addr}/route?engine_rank=-1&target_dp_group=-1"),
             LOOKUP_TIMEOUT,
@@ -679,6 +784,9 @@ impl Shared {
         let description: serde_json::Value = serde_json::from_str(&info)
             .map_err(|error| format!("invalid prefill route: {error}"))?;
         let version = description["route_version"].as_str().map(str::to_owned);
+        if expected.is_some() && expected != version.as_deref() {
+            return Err("P route changed after embedding admission".into());
+        }
         {
             let state = self.state();
             if let Some((known_version, route)) = state.routes.get(addr) {
@@ -691,7 +799,7 @@ impl Shared {
             plan_route(&info, &self.layout, self.tp_size, self.tp_rank).map_err(|error| error.0)?,
         );
         let mut state = self.state();
-        // Existing rooms retain their targets and retirement fences. Only new
+        // Existing rooms retain their targets and cancellation acknowledgments. Only new
         // rooms resolve the replacement ranks and register with them again.
         state
             .connections
@@ -706,19 +814,16 @@ impl Shared {
     /// look up the route, register with its ranks the first time the route
     /// is used (recording the route once every rank acknowledged), and mark
     /// the room bootstrapped.
-    fn connect(&self, room: u64, addr: &str) -> Result<(), String> {
+    fn connect(&self, room: u64, addr: &str, expected: Option<&str>) -> Result<(), String> {
         let started = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
         let cache_id = {
-            let state = self
-                .revocation_finished
-                .wait_while(self.state(), |state| state.revoking)
-                .expect("the PD state lock is poisoned");
+            let state = self.state();
             if !state.awaiting_connection(room) {
                 return Ok(());
             }
             state.cache_id.clone()
         };
-        let route = self.route(addr)?;
+        let route = self.route(addr, expected)?;
         if let Some(started) = started {
             tracing::debug!(
                 room,
@@ -734,6 +839,10 @@ impl Shared {
             Some(targets) => targets,
             None => {
                 let mut targets = Vec::with_capacity(route.target_tp_ranks.len());
+                // Bind each lookup to the same generation even if a P rank restarts
+                // between the parallel-info read and the final target lookup.
+                let version_query =
+                    expected.map_or(String::new(), |v| format!("&route_version={v}"));
                 for &rank in &route.target_tp_ranks {
                     // A retired worker only finishes the HTTP call already
                     // in progress; do not start another lookup for an ended room.
@@ -749,7 +858,7 @@ impl Shared {
                     };
                     let body = http::get_text(
                         &format!(
-                            "http://{addr}/route?engine_rank={rank}&target_dp_group={dp_group}"
+                            "http://{addr}/route?engine_rank={rank}&target_dp_group={dp_group}{version_query}"
                         ),
                         LOOKUP_TIMEOUT,
                     )
@@ -780,18 +889,20 @@ impl Shared {
         if !state.awaiting_connection(room) {
             return Ok(());
         }
-        if state.revoking || state.cache_id != cache_id {
+        if state.cache_id != cache_id {
             // The transfer engine is being or was replaced: connect again,
             // registering the new cache.
             drop(state);
-            return self.connect(room, addr);
+            return self.connect(room, addr, expected);
         }
         if !state.connections.contains_key(&key) {
             state = match self.register(state, room, &targets)? {
                 Some(state) => state,
                 // The transfer engine is being or was replaced: a room still
                 // waiting connects again, registering the new cache.
-                None if self.state().awaiting_connection(room) => return self.connect(room, addr),
+                None if self.state().awaiting_connection(room) => {
+                    return self.connect(room, addr, expected)
+                }
                 None => return Ok(()),
             };
             state.connections.insert(key, targets.clone());
@@ -861,8 +972,7 @@ impl Shared {
                 left_out.get_or_insert(room);
                 continue;
             }
-            // The cache the room's route registered: after a revocation the
-            // current one is unknown to Prefill until a room registers it.
+            // Announce the cache identity registered for this room.
             let cache_id = state.attached_caches.get(&room).unwrap_or(&state.cache_id);
             for target in targets.iter() {
                 let count = sent.entry((target.host.as_str(), target.port)).or_default();
@@ -880,147 +990,6 @@ impl Shared {
             }
         }
         left_out.unwrap_or(0)
-    }
-
-    /// The recovery entry for a failed receive whose writers did not all
-    /// acknowledge its cancellation within the receive budget: the Prefill
-    /// rank died or restarted, or a write of its may still be in flight.
-    /// Starts [`Shared::revoke`] off the scheduling loop unless one runs, a
-    /// failed one is cooling down for `retry_after`, or the transport cannot
-    /// fence remote writers (the pages then stay pinned, as logged).
-    fn start_revocation(self: &Arc<Self>, now: Instant, retry_after: Duration) {
-        if !self.transport.deregistration_fences_writes() {
-            return;
-        }
-        {
-            let mut state = self.state();
-            if state.revoking || state.revocation_not_before.is_some_and(|at| now < at) {
-                return;
-            }
-            state.revoking = true;
-        }
-        let mut revocation = Revocation {
-            shared: self.clone(),
-            retry_at: now + retry_after,
-            ended: false,
-        };
-        // A failed spawn drops the revocation, which ends it.
-        let spawned = thread::Builder::new()
-            .name("ts-pd-revoke".to_owned())
-            .spawn(move || revocation.shared.clone().revoke(&mut revocation));
-        if let Err(error) = spawned {
-            tracing::error!(%error, "cannot start revoking unacknowledged KV receives");
-        }
-    }
-
-    /// Fence every remote write into the pages published so far: register
-    /// the cache under a fresh transfer engine and identity, then deregister
-    /// it from the replaced engine, whose keys every published manifest
-    /// named. Every receive attached to the replaced transport fails. Once
-    /// the deregistration succeeded, the rooms whose manifests named the
-    /// replaced engine retire without acknowledgments; if it failed, they
-    /// keep waiting for them. Either way it ends `revocation` as it marks
-    /// them.
-    fn revoke(&self, revocation: &mut Revocation) {
-        let fresh = self.transport.fresh_engine().and_then(|engine| {
-            crate::new_instance_id()
-                .map(|cache_id| (engine, cache_id))
-                .map_err(|error| error.to_string())
-        });
-        let (engine, cache_id) = match fresh {
-            Ok(fresh) => fresh,
-            Err(error) => {
-                tracing::error!(
-                    rank = self.engine_rank,
-                    error,
-                    detail = "no fresh transfer engine: the unacknowledged KV receives stay \
-                              pinned until a later revocation",
-                    "event=ts_decode_revocation_not_started"
-                );
-                return;
-            }
-        };
-        let (replaced, replaced_cache_id, failed) = {
-            let mut state = self.state();
-            let attached: Vec<u64> = state
-                .targets
-                .keys()
-                .copied()
-                .filter(|&room| {
-                    state.tracked.contains(&room)
-                        && !matches!(
-                            state.rooms.get(room),
-                            Some(TransferPoll::Success | TransferPoll::Failed)
-                        )
-                })
-                .collect();
-            for &room in &attached {
-                state.fail(
-                    room,
-                    "KV receive revoked: the transfer engine was replaced to fence a \
-                     Prefill writer that did not acknowledge a cancellation",
-                );
-            }
-            // New registrations name the fresh engine and identity; no
-            // manifest names the replaced engine from here on.
-            let replaced = self.transport.install_engine(engine);
-            let replaced_cache_id = std::mem::replace(&mut state.cache_id, cache_id);
-            state.connections.clear();
-            (replaced, replaced_cache_id, attached.len())
-        };
-        if let Some(metrics) = &self.metrics {
-            for _ in 0..failed {
-                metrics.record_failure();
-            }
-        }
-        let deregistered = self.transport.deregister(&replaced);
-        let replaced_sessions: Vec<String> = replaced
-            .iter()
-            .map(|engine| engine.session_id().to_owned())
-            .collect();
-        let fresh_session = self.transport.session_id();
-        let mut state = self.state();
-        state.revoked_engines.extend(replaced);
-        // The rooms whose manifests named the replaced engine.
-        let named: Vec<u64> = state
-            .admissions
-            .keys()
-            .copied()
-            .filter(|room| state.attached_caches.get(room) == Some(&replaced_cache_id))
-            .collect();
-        match deregistered {
-            Ok(()) => {
-                tracing::warn!(
-                    rank = self.engine_rank,
-                    retired_rooms = ?named,
-                    failed_attached = failed,
-                    ?replaced_sessions,
-                    fresh_session,
-                    "event=ts_decode_revocation_fenced"
-                );
-                // Marked under the lock that computed them: a room that
-                // retires after this is cleared from `revoked` too.
-                state.revoked.extend(named);
-                revocation.end(&mut state, None);
-            }
-            Err(error) => {
-                state.revocation_unfenced = true;
-                tracing::error!(
-                    rank = self.engine_rank,
-                    error,
-                    pinned_rooms = ?named,
-                    failed_attached = failed,
-                    ?replaced_sessions,
-                    fresh_session,
-                    detail = "the replaced engine may still accept writes with its old keys: \
-                              these rooms keep waiting for cancellation acknowledgments and \
-                              this rank never releases its memory",
-                    "event=ts_decode_revocation_unfenced"
-                );
-                let retry_at = revocation.retry_at;
-                revocation.end(&mut state, Some(retry_at));
-            }
-        }
     }
 
     fn watch(&self, interval: Duration, max_failures: u32, stop: &mpsc::Receiver<()>) {
@@ -1080,27 +1049,8 @@ impl DecodeOutbox {
     /// A sleep releases the cache: deregister it from the transfer engine,
     /// refused while a tracked request's KV may still land.
     pub fn release_registration(&self) -> Result<(), String> {
-        // Held through the release: a revocation installs its engine under it.
         let state = self.shared.state();
-        if state.revoking {
-            return Err(
-                "cannot release the cache while a revocation replaces its transfer engine"
-                    .to_owned(),
-            );
-        }
-        if state.revocation_unfenced {
-            tracing::error!(
-                rank = self.shared.engine_rank,
-                detail = "a revocation could not deregister the cache from the engine it \
-                          replaced (see event=ts_decode_revocation_unfenced)",
-                "event=ts_decode_release_refused_unfenced"
-            );
-            return Err(
-                "cannot release the cache: a replaced transfer engine kept it registered"
-                    .to_owned(),
-            );
-        }
-        let mut receiving: Vec<u64> = state.tracked.iter().copied().collect();
+        let mut receiving: Vec<u64> = state.rooms_by_rid.values().copied().collect();
         if !receiving.is_empty() {
             receiving.sort_unstable();
             return Err(format!(
@@ -1120,6 +1070,7 @@ impl DecodeOutbox {
         let mut state = self.shared.state();
         self.shared.transport.restore_regions(true)?;
         state.cache_id = cache_id;
+        state.retiring.clear();
         state.connections.clear();
         Ok(())
     }
@@ -1134,21 +1085,99 @@ impl DecodeOutbox {
         self.staged.is_pending()
     }
 
+    /// Take the staged remote prefill out of the plan for deferred handover.
+    ///
+    /// Returning the guard marks the staged batch as handed over on the plan
+    /// immediately while letting the caller wait for device fences off the
+    /// forward thread before sending manifests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemotePrefillHandoverError::Staging`] if taking the staged
+    /// batch from the plan fails (for example when no remote prefill is
+    /// currently staged), or [`RemotePrefillHandoverError::MixedBatch`] if the
+    /// staged batch mixes extend and non-extend rows (`num_extends !=
+    /// request_ids.len()`). In the mixed-batch case, every tracked room in the
+    /// batch is failed before returning the error.
+    pub fn take_staged_remote_prefill(
+        &self,
+    ) -> Result<PendingRemotePrefill, RemotePrefillHandoverError> {
+        let rows = self
+            .staged
+            .take()
+            .map_err(RemotePrefillHandoverError::Staging)?;
+        if rows.num_extends != rows.request_ids.len() {
+            let error = RemotePrefillHandoverError::MixedBatch;
+            let reason = error.to_string();
+            fail_rooms(&self.shared, &rows.request_ids, &reason);
+            return Err(error);
+        }
+        Ok(PendingRemotePrefill {
+            shared: Arc::clone(&self.shared),
+            rows: Some(rows),
+        })
+    }
+
     /// The staged remote prefill's pages are sanitized: send each admitted
     /// prompt's manifest to its Prefill ranks (`HostDecodePeer.execute`).
     /// Every row is planned before any goes out.
     pub fn hand_over_remote_prefill(&self) -> Result<(), String> {
-        let rows = self.staged.take()?;
-        if rows.num_extends != rows.request_ids.len() {
-            return Err("CachePD Decode admission does not support mixed batches".to_owned());
-        }
+        self.take_staged_remote_prefill()
+            .and_then(PendingRemotePrefill::hand_over)
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(test)]
+    fn receive(&self, rid: &str, room: u64, request_pool_index: i32, manifest: &[u8]) {
+        receive_manifest(&self.shared, rid, room, request_pool_index, manifest);
+    }
+}
+
+/// Errors returned when taking or handing over a staged Decode remote prefill.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RemotePrefillHandoverError {
+    /// Taking the staged batch from the plan failed (for example, when no
+    /// remote prefill is currently staged).
+    #[error("{0}")]
+    Staging(String),
+    /// The staged batch mixes extend and non-extend rows.
+    #[error("CachePD Decode admission does not support mixed batches")]
+    MixedBatch,
+    /// Building, validating, or serializing a row's destination manifest failed.
+    #[error(transparent)]
+    Manifest(#[from] LayoutError),
+}
+
+/// A staged remote prefill taken from [`DecodeOutbox`] awaiting device fences.
+///
+/// Dropping this handle without calling [`PendingRemotePrefill::hand_over`]
+/// fails every tracked room in the batch so requests never wait forever on an
+/// abandoned transfer.
+pub struct PendingRemotePrefill {
+    shared: Arc<Shared>,
+    rows: Option<BatchRows>,
+}
+
+impl PendingRemotePrefill {
+    /// Plan every row's manifest and send them to their Prefill ranks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemotePrefillHandoverError::Manifest`] if building,
+    /// validating, or serializing any row's destination manifest fails. On
+    /// error, no manifests are sent and every tracked room in the batch is
+    /// failed before returning the error.
+    pub fn hand_over(mut self) -> Result<(), RemotePrefillHandoverError> {
+        let Some(rows) = self.rows.as_ref() else {
+            return Ok(());
+        };
         let layout = &self.shared.layout;
         let mut pending = Vec::new();
         for (index, rid) in rows.request_ids.iter().enumerate() {
             let Some(room) = self.shared.state().rooms_by_rid.get(rid).copied() else {
                 continue;
             };
-            let manifest = build_manifest(
+            let manifest = match build_manifest(
                 &rows.tables,
                 layout,
                 index,
@@ -1159,8 +1188,17 @@ impl DecodeOutbox {
             .and_then(|manifest| {
                 validate_manifest(&manifest, layout, "destination")?;
                 manifest.to_wire()
-            })
-            .map_err(|error| error.0)?;
+            }) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    let error = RemotePrefillHandoverError::from(error);
+                    let reason = error.to_string();
+                    if let Some(rows) = self.rows.take() {
+                        fail_rooms(&self.shared, &rows.request_ids, &reason);
+                    }
+                    return Err(error);
+                }
+            };
             tracing::debug!(
                 rid,
                 room,
@@ -1169,71 +1207,141 @@ impl DecodeOutbox {
                 request_pool_index = rows.request_pool_indices[index],
                 "decode landing manifest prepared"
             );
-            pending.push((rid, room, rows.request_pool_indices[index], manifest));
+            pending.push((index, room, manifest));
         }
-        for (rid, room, request_pool_index, manifest) in pending {
-            self.receive(rid, room, request_pool_index, &manifest);
+        for (index, room, manifest) in pending {
+            receive_manifest(
+                &self.shared,
+                &rows.request_ids[index],
+                room,
+                rows.request_pool_indices[index],
+                &manifest,
+            );
         }
+        self.rows = None;
         Ok(())
     }
 
-    /// A request's pages are admitted: send its manifest to its Prefill
-    /// ranks; its KV lands at `request_pool_index`.
-    fn receive(&self, rid: &str, room: u64, request_pool_index: i32, manifest: &[u8]) {
-        let mut state = self.shared.state();
-        if !state.tracked.contains(&room)
-            || state.cancellations.contains_key(&room)
-            || state.rooms.get(room) == Some(TransferPoll::Failed)
-        {
-            // The loop ended the request (its transfer failed) after it
-            // planned this admission: its pages go back, so no Prefill
-            // rank may write them.
-            tracing::debug!(rid, room, "not pre-allocating an ended request");
-            return;
+    /// Fail every tracked room in the pending batch (for fence-wait failures).
+    pub fn fail(mut self, reason: &str) {
+        if let Some(rows) = self.rows.take() {
+            fail_rooms(&self.shared, &rows.request_ids, reason);
         }
-        state.admissions.insert(room, request_pool_index);
-        state.waiting_since.insert(room, Instant::now());
-        state.rooms.update(room, TransferPoll::WaitingForInput);
-        let targets = state.targets.get(&room).cloned();
-        let Some(targets) = targets else {
-            tracing::warn!(
-                rid,
-                room,
-                "a request without a route reached its remote prefill"
-            );
-            return;
-        };
-        for target in targets.iter() {
-            if let Err(error) = self.shared.transport.sockets.send(
-                &target.host,
-                target.port,
-                wire::preallocation_frames(
-                    room,
-                    &state.cache_id,
-                    (!target.is_dummy).then_some(manifest),
-                ),
-            ) {
-                // Some targets may already have their manifest: keep the
-                // admission and let the usual cancellation fence retire it.
-                state.fail(room, error.to_string());
-                return;
-            }
-        }
-        drop(state);
-        tracing::debug!(
-            rid,
-            room,
-            request_pool_index,
-            targets = targets.len(),
-            manifest_bytes = manifest.len(),
-            "event=ts_decode_manifest_queued"
-        );
     }
+}
+
+impl fmt::Debug for PendingRemotePrefill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingRemotePrefill")
+            .field("pending", &self.rows.is_some())
+            .field(
+                "num_requests",
+                &self.rows.as_ref().map_or(0, |rows| rows.request_ids.len()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PendingRemotePrefill {
+    fn drop(&mut self) {
+        if let Some(rows) = self.rows.take() {
+            fail_rooms(
+                &self.shared,
+                &rows.request_ids,
+                "remote prefill handover abandoned before device fences completed",
+            );
+        }
+    }
+}
+
+fn fail_rooms(shared: &Shared, request_ids: &[String], reason: &str) {
+    // Drop-safe: recover even from a poisoned lock instead of aborting during unwind.
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for rid in request_ids {
+        if let Some(room) = state.rooms_by_rid.get(rid).copied() {
+            state.fail(room, reason);
+        }
+    }
+}
+
+/// A request's pages are admitted: send its manifest to its Prefill
+/// ranks; its KV lands at `request_pool_index`.
+fn receive_manifest(
+    shared: &Shared,
+    rid: &str,
+    room: u64,
+    request_pool_index: i32,
+    manifest: &[u8],
+) {
+    let mut state = shared.state();
+    if !state.tracked.contains(&room)
+        || state.cancellations.contains_key(&room)
+        || state.rooms.get(room) == Some(TransferPoll::Failed)
+    {
+        // The loop ended the request (its transfer failed) after it
+        // planned this admission: its pages go back, so no Prefill
+        // rank may write them.
+        tracing::debug!(rid, room, "not pre-allocating an ended request");
+        return;
+    }
+    let Some(targets) = state.targets.get(&room).cloned() else {
+        state.fail(
+            room,
+            "cannot publish a cache manifest without a registered route",
+        );
+        return;
+    };
+    state.admissions.insert(room, request_pool_index);
+    state.waiting_since.entry(room).or_insert_with(Instant::now);
+    state.rooms.update(room, TransferPoll::WaitingForInput);
+    for target in targets.iter() {
+        if let Err(error) = shared.transport.sockets.send(
+            &target.host,
+            target.port,
+            wire::preallocation_frames(
+                room,
+                &state.cache_id,
+                (!target.is_dummy).then_some(manifest),
+            ),
+        ) {
+            // Some targets may already have their manifest: keep the
+            // admission and let cancellation retire it.
+            state.fail(room, error.to_string());
+            return;
+        }
+    }
+    drop(state);
+    tracing::debug!(
+        rid,
+        room,
+        request_pool_index,
+        targets = targets.len(),
+        manifest_bytes = manifest.len(),
+        "event=ts_decode_manifest_queued"
+    );
+}
+
+/// The first poll uses the same replica MIN as transfer progress. These
+/// votes never go on the wire. A conflict wins even over a concurrent abort.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BootstrapVote {
+    RoomConflict = -3,
+    Cancelled = -2,
+    Connect = -1,
+}
+
+struct PendingConnection {
+    vote: BootstrapVote,
+    version: Option<String>,
 }
 
 /// One request's transfer as the scheduling loop tracks it.
 struct Receiver {
     room: u64,
+    pending: Option<PendingConnection>,
     addr: String,
     started: Instant,
     /// When every Prefill rank's notice had arrived for an announced room:
@@ -1244,13 +1352,21 @@ struct Receiver {
     draining: Option<Draining>,
 }
 
+// Replica MIN delays retirement while any rank is waiting. Once all are
+// ready, a timeout on any rank is counted once by the replica leader.
+const WAIT: i64 = 0;
+const ACK_TIMEOUT: i64 = 1;
+const RETIRED: i64 = 2;
+const DEFAULT_CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A Decode rank's PD transfer peer.
 pub struct DecodePeer {
     shared: Arc<Shared>,
-    connect: HashMap<String, mpsc::Sender<u64>>,
+    connect: HashMap<String, mpsc::Sender<(u64, Option<String>)>>,
     stop: Arc<AtomicBool>,
     _heartbeat_stop: mpsc::Sender<()>,
     waiting_timeout: Duration,
+    cancel_ack_timeout: Duration,
     /// Tracked requests, in registration order (every replica member
     /// registers the same requests in the same order).
     order: Vec<String>,
@@ -1260,16 +1376,85 @@ pub struct DecodePeer {
     active_rooms: HashMap<u64, String>,
     timeout_logged: bool,
     drain_logged_at: Option<Instant>,
+    /// When the scheduling loop last reported its rooms waiting for
+    /// admission to their Prefill ranks ([`DecodePeer::report_waiting`]).
+    waiting_reported_at: Option<Instant>,
 }
 
 impl DecodePeer {
+    /// Tell each room's Prefill ranks, at most every
+    /// [`crate::PROGRESS_REPORT_INTERVAL`], that this rank still holds the
+    /// rooms connected to them whose destination it has not allocated yet:
+    /// their requests wait in this node's admission queue, and the Prefill
+    /// ranks' bootstrap clocks restart at the report. A room announced to a
+    /// deferring Prefill node is reported only once its notices arrived:
+    /// before that the Prefill node waits for nothing from here. The report
+    /// goes out from the scheduling loop, so it stops when the loop does.
+    fn report_waiting(&mut self, now: Instant) {
+        if self
+            .waiting_reported_at
+            .is_some_and(|at| now - at < crate::PROGRESS_REPORT_INTERVAL)
+        {
+            return;
+        }
+        self.waiting_reported_at = Some(now);
+        let mut reports: BTreeMap<(String, u16, String), Vec<u64>> = BTreeMap::new();
+        {
+            let state = self.shared.state();
+            for rid in &self.order {
+                let receiver = &self.receivers[rid];
+                let room = receiver.room;
+                if receiver.concluded.is_some()
+                    || state.rooms.get(room) != Some(TransferPoll::Bootstrapped)
+                    || state.cancellations.contains_key(&room)
+                    || state.awaiting_notice(room)
+                {
+                    continue;
+                }
+                let (Some(targets), Some(cache_id)) =
+                    (state.targets.get(&room), state.attached_caches.get(&room))
+                else {
+                    continue;
+                };
+                for target in targets.iter() {
+                    reports
+                        .entry((target.host.clone(), target.port, cache_id.clone()))
+                        .or_default()
+                        .push(room);
+                }
+            }
+        }
+        for ((host, port, cache_id), rooms) in reports {
+            for rooms in rooms.chunks(wire::MAX_REPORT_ROOMS) {
+                // A full queue drops this report; the next one repeats it.
+                let _ = self.shared.transport.sockets.send_coalesced(
+                    &host,
+                    port,
+                    wire::decode_waiting_frames(&cache_id, rooms),
+                );
+            }
+        }
+    }
+
     /// Start the transfer engine, register the cache, open the status
     /// socket and start the threads.
     pub fn start(config: DecodeConfig) -> Result<(Self, DecodeOutbox), StartError> {
+        crate::warn_if_shorter_than_reports(
+            "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT",
+            config.waiting_timeout,
+        );
+        let cancel_ack_timeout = config
+            .retirement_timeout
+            .unwrap_or(DEFAULT_CANCEL_ACK_TIMEOUT);
+        if cancel_ack_timeout.is_zero() {
+            return Err(StartError::InvalidRetirementTimeout);
+        }
         let layout = Contract::from_wire(&config.layout)?;
         let cache_id = crate::new_instance_id().map_err(StartError::CacheIdentity)?;
+        let starting;
         let (incoming, messages) = mpsc::channel::<Vec<bytes::Bytes>>();
         let transport = Transport::start(&config.peer, incoming)?;
+        starting = crate::StartingPeer::new(&transport);
         let shared = Arc::new(Shared {
             transport,
             state: Mutex::new(State {
@@ -1286,15 +1471,14 @@ impl DecodePeer {
             metrics: config.peer.metrics.clone(),
             registration_replied: Condvar::new(),
             next_registration_id: AtomicU64::new(0),
-            revocation_finished: Condvar::new(),
         });
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = starting.stop.clone();
         {
             let shared = shared.clone();
             let stop = stop.clone();
             thread::Builder::new()
                 .name("ts-pd-status".to_owned())
-                .spawn(move || loop {
+                .spawn(move || while !stop.load(Ordering::Relaxed) {
                     match messages.recv_timeout(SOCKET_POLL) {
                         Ok(frames) if wire::is_registration_ack(&frames) => {
                             match wire::registration_ack(&frames) {
@@ -1314,6 +1498,12 @@ impl DecodePeer {
                                 Err(error) => tracing::error!(%error, "rejecting a malformed cancellation acknowledgment"),
                             }
                         }
+                        Ok(frames) if wire::is_prefill_progress(&frames) => {
+                            match wire::prefill_progress(&frames) {
+                                Ok((rank, rooms)) => shared.state().note_prefill_progress(rank, &rooms, Instant::now()),
+                                Err(error) => tracing::error!(%error, "rejecting a malformed Prefill progress report"),
+                            }
+                        }
                         Ok(frames) => match StatusMessage::from_frames(&frames) {
                             Ok(message) => {
                                 tracing::debug!(room = message.room, status = ?message.status, "status");
@@ -1323,13 +1513,10 @@ impl DecodePeer {
                                 tracing::error!(%error, "rejecting a malformed Prefill status message");
                             }
                         },
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if stop.load(Ordering::Relaxed) {
-                                return;
-                            }
-                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
+                    shared.retry_cancellations();
                 })?;
         }
         let (heartbeat_stop, stopped) = mpsc::channel();
@@ -1345,6 +1532,7 @@ impl DecodePeer {
             shared: shared.clone(),
             staged: Staged::default(),
         };
+        starting.started();
         Ok((
             Self {
                 shared,
@@ -1352,14 +1540,23 @@ impl DecodePeer {
                 stop,
                 _heartbeat_stop: heartbeat_stop,
                 waiting_timeout: config.waiting_timeout,
+                cancel_ack_timeout,
                 order: Vec::new(),
                 receivers: HashMap::new(),
                 active_rooms: HashMap::new(),
                 timeout_logged: false,
                 drain_logged_at: None,
+                waiting_reported_at: None,
             },
             outbox,
         ))
+    }
+
+    /// Disconnects once the last user of the transport, including its native
+    /// engine destructors and socket runtime, has finished. Drop all peer and
+    /// outbox owners before waiting.
+    pub fn shutdown_completion(&self) -> mpsc::Receiver<()> {
+        self.shared.transport.shutdown_completion()
     }
 
     /// The status socket's port.
@@ -1394,20 +1591,36 @@ impl DecodePeer {
             .retain(|addr, _| state.routes.contains_key(addr) || pending.contains(addr.as_str()));
     }
 
-    /// Whether a failed receive has waited the whole receive budget for its
-    /// writers to acknowledge the cancellation while its manifest named the
-    /// current transfer engine: only a revocation can retire it now.
-    fn needs_revocation(&self, now: Instant) -> bool {
-        let state = self.shared.state();
-        self.receivers.values().any(|receiver| {
-            receiver
-                .draining
-                .as_ref()
-                .is_some_and(|drain| now - drain.since >= self.waiting_timeout)
-                && !state.cancellation_retired(receiver.room)
-                && state.admissions.contains_key(&receiver.room)
-                && state.attached_caches.get(&receiver.room) == Some(&state.cache_id)
-        })
+    fn start_connection(&mut self, index: usize) -> Result<(), PdError> {
+        let rid = &self.order[index];
+        let receiver = self.receivers.get_mut(rid).expect("tracked");
+        let PendingConnection { version, .. } = receiver.pending.take().expect("first poll");
+        let room = receiver.room;
+        let addr = &receiver.addr;
+        {
+            let mut state = self.shared.state();
+            state.tracked.insert(room);
+            state.rooms.update(room, TransferPoll::Bootstrapping);
+        }
+        if !self.connect.contains_key(addr) {
+            let (sender, rooms) = mpsc::channel::<(u64, Option<String>)>();
+            let shared = self.shared.clone();
+            let endpoint = addr.clone();
+            thread::Builder::new()
+                .name("ts-pd-connect".to_owned())
+                .spawn(move || {
+                    while let Ok((room, version)) = rooms.recv() {
+                        if let Err(reason) = shared.connect(room, &endpoint, version.as_deref()) {
+                            shared.state().fail(room, reason);
+                        }
+                    }
+                })
+                .map_err(|error| PdError::Peer(error.to_string()))?;
+            self.connect.insert(addr.clone(), sender);
+        }
+        self.connect[addr]
+            .send((room, version))
+            .map_err(|_| PdError::Peer("the PD connect thread stopped".to_owned()))
     }
 
     fn forget(&mut self, rid: &str) {
@@ -1417,19 +1630,30 @@ impl DecodePeer {
         self.active_rooms.remove(&receiver.room);
         self.order.retain(|tracked| tracked != rid);
         let mut state = self.shared.state();
-        state.clear(receiver.room, &receiver.addr);
         state.rooms_by_rid.remove(rid);
+        if receiver.pending.is_none() {
+            state.clear(receiver.room, &receiver.addr);
+        }
     }
 }
 
 impl Drop for DecodePeer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.tracked.clear();
+        state.rooms_by_rid.clear();
+        drop(state);
+        self.shared.registration_replied.notify_all();
     }
 }
 
 /// `host:port`, with an IPv6 host in brackets (`join_host_port`).
-fn join_host_port(host: &str, port: u16) -> String {
+pub(crate) fn join_host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -1439,6 +1663,15 @@ fn join_host_port(host: &str, port: u16) -> String {
 
 impl TransferPeer for DecodePeer {
     fn register(&mut self, rid: &str, bootstrap: &BootstrapInfo) -> Result<(), PdError> {
+        self.register_at_route(rid, bootstrap, None)
+    }
+
+    fn register_at_route(
+        &mut self,
+        rid: &str,
+        bootstrap: &BootstrapInfo,
+        version: Option<String>,
+    ) -> Result<(), PdError> {
         let room = bootstrap.room;
         if self.receivers.contains_key(rid) {
             return Err(PdError::Peer(format!(
@@ -1452,17 +1685,23 @@ impl TransferPeer for DecodePeer {
         }
         self.reap_connect_workers();
         let addr = join_host_port(&bootstrap.host, bootstrap.port);
-        {
+        let vote = {
             let mut state = self.shared.state();
-            state.tracked.insert(room);
+            // Block cache release immediately, but leave the room inactive
+            // until the first poll agrees to connect on every rank.
             state.rooms_by_rid.insert(rid.to_owned(), room);
-            state.rooms.update(room, TransferPoll::Bootstrapping);
-        }
+            if state.retiring.contains_key(&room) {
+                BootstrapVote::RoomConflict
+            } else {
+                BootstrapVote::Connect
+            }
+        };
         self.receivers.insert(
             rid.to_owned(),
             Receiver {
                 room,
-                addr: addr.clone(),
+                pending: Some(PendingConnection { vote, version }),
+                addr,
                 started: Instant::now(),
                 noticed: None,
                 local: TransferPoll::Bootstrapping,
@@ -1472,25 +1711,7 @@ impl TransferPeer for DecodePeer {
         );
         self.order.push(rid.to_owned());
         self.active_rooms.insert(room, rid.to_owned());
-        if !self.connect.contains_key(&addr) {
-            let (sender, rooms) = mpsc::channel();
-            let shared = self.shared.clone();
-            let endpoint = addr.clone();
-            thread::Builder::new()
-                .name("ts-pd-connect".to_owned())
-                .spawn(move || {
-                    while let Ok(room) = rooms.recv() {
-                        if let Err(reason) = shared.connect(room, &endpoint) {
-                            shared.state().fail(room, reason);
-                        }
-                    }
-                })
-                .map_err(|error| PdError::Peer(error.to_string()))?;
-            self.connect.insert(addr.clone(), sender);
-        }
-        self.connect[&addr]
-            .send(room)
-            .map_err(|_| PdError::Peer("the PD connect thread stopped".to_owned()))
+        Ok(())
     }
 
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError> {
@@ -1504,13 +1725,31 @@ impl TransferPeer for DecodePeer {
             let mut state = self.shared.state();
             for rid in &self.order {
                 let receiver = self.receivers.get_mut(rid).expect("tracked");
+                if let Some(pending) = &receiver.pending {
+                    polls.push(pending.vote as i64);
+                    continue;
+                }
                 // An announced room is reported connecting until its
                 // Prefill ranks' notices arrived; they restart its wait.
                 let awaiting_notice = state.awaiting_notice(receiver.room);
                 if !awaiting_notice && state.announced.contains(&receiver.room) {
                     receiver.noticed.get_or_insert(now);
                 }
+                // Until its notices arrive, an announced room waits for the
+                // Prefill node's queue and computation, restarted by its
+                // progress reports. After them, and from registration under
+                // early allocation, it waits for this node's own admission.
+                let admission_since = if awaiting_notice {
+                    state.prefill_wait_start(receiver.room, receiver.started)
+                } else {
+                    receiver.noticed.unwrap_or(receiver.started)
+                };
                 let poll = match receiver.concluded {
+                    Some(TransferPoll::Success)
+                        if state.rooms.get(receiver.room) == Some(TransferPoll::Failed) =>
+                    {
+                        TransferPoll::Failed
+                    }
                     Some(poll) => poll,
                     None => match state
                         .rooms
@@ -1522,8 +1761,7 @@ impl TransferPeer for DecodePeer {
                             status
                         }
                         TransferPoll::Bootstrapping | TransferPoll::Bootstrapped
-                            if now - receiver.noticed.unwrap_or(receiver.started)
-                                >= self.waiting_timeout =>
+                            if now - admission_since >= self.waiting_timeout =>
                         {
                             state.rooms.record_failure(
                                 receiver.room,
@@ -1536,19 +1774,23 @@ impl TransferPeer for DecodePeer {
                             TransferPoll::Failed
                         }
                         TransferPoll::WaitingForInput => {
+                            // The Prefill node's queue, computation and
+                            // transfer: restarted by its progress reports,
+                            // which stop once the transfer starts.
                             let waited = state
                                 .waiting_since
                                 .get(&receiver.room)
-                                .map(|since| now - *since);
+                                .map(|&since| now - state.prefill_wait_start(receiver.room, since));
                             match waited {
                                 Some(waited) if waited >= self.waiting_timeout => {
                                     if !self.timeout_logged {
                                         self.timeout_logged = true;
                                         tracing::warn!(
                                             "Some requests never received their KV after \
-                                             bootstrapping. Raise \
-                                             TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT if a \
-                                             longer TTFT is acceptable."
+                                             bootstrapping, and their Prefill ranks stopped \
+                                             reporting progress on them. \
+                                             TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT bounds \
+                                             that silence and the transfer itself."
                                         );
                                     }
                                     state.rooms.record_failure(
@@ -1584,34 +1826,62 @@ impl TransferPeer for DecodePeer {
             polls
         };
 
-        // A failure report, timeout or client abort is not a remote-write
-        // fence. Every replica member must cancel every target before the
-        // scheduler may recycle any rank's destination pages.
         let mut retired = Vec::with_capacity(self.order.len());
         let mut has_failure = false;
         for (rid, &poll) in self.order.iter().zip(&agreed) {
-            let receiver = self.receivers.get_mut(rid).expect("tracked");
-            let failed = poll == TransferPoll::Failed as i64;
-            if failed {
-                has_failure = true;
-                receiver.concluded = Some(TransferPoll::Failed);
-                self.shared.cancel(receiver.room);
+            if poll != TransferPoll::Failed as i64 {
+                retired.push(RETIRED);
+                continue;
             }
-            retired.push(i64::from(
-                !failed || self.shared.state().cancellation_retired(receiver.room),
-            ));
+            has_failure = true;
+            let receiver = self.receivers.get_mut(rid).expect("tracked");
+            receiver.concluded = Some(TransferPoll::Failed);
+            let room = receiver.room;
+            self.shared.cancel(room);
+            let state = self.shared.state();
+            let vote = if state.cancellation_retired(room) {
+                RETIRED
+            } else if state.cancellations[&room]
+                .first_send_at
+                .is_some_and(|sent| now.saturating_duration_since(sent) >= self.cancel_ack_timeout)
+            {
+                ACK_TIMEOUT
+            } else {
+                WAIT
+            };
+            retired.push(vote);
         }
-        let retired = if replica.size() > 1 && has_failure {
-            mesh.all_reduce(replica, &retired, Reduce::Min)?
-        } else {
-            retired
-        };
+        if replica.size() > 1 && has_failure {
+            retired = mesh.all_reduce(replica, &retired, Reduce::Min)?;
+        }
 
         let mut events = Vec::new();
         let mut ended = Vec::new();
-        for ((rid, &poll), &retired) in self.order.iter().zip(&agreed).zip(&retired) {
+        for (index, (&poll, &retired)) in agreed.iter().zip(&retired).enumerate() {
+            let rid = &self.order[index];
             let receiver = self.receivers.get_mut(rid).expect("tracked");
-            let poll = TransferPoll::from_wire(poll).unwrap_or(TransferPoll::Failed);
+            if poll == BootstrapVote::Connect as i64 {
+                self.start_connection(index)?;
+                continue;
+            }
+            if poll == BootstrapVote::RoomConflict as i64 {
+                let room = receiver.room;
+                tracing::warn!(rid, room, "PD bootstrap failed on a retiring room");
+                events.push(PdEvent::BootstrapFailed {
+                    rid: rid.clone(),
+                    room,
+                });
+                events.push(PdEvent::Stopped(rid.clone()));
+                ended.push(rid.clone());
+                continue;
+            }
+            // A pre-connect abort has no remote work to retire. Report the
+            // ordinary failure and stop in this poll without sending Cancel.
+            let poll = if poll == BootstrapVote::Cancelled as i64 {
+                TransferPoll::Failed
+            } else {
+                TransferPoll::from_wire(poll).unwrap_or(TransferPoll::Failed)
+            };
             if receiver.local == TransferPoll::Bootstrapping && poll == TransferPoll::Bootstrapped {
                 receiver.local = TransferPoll::Bootstrapped;
                 events.push(PdEvent::Bootstrapped(rid.clone()));
@@ -1639,7 +1909,15 @@ impl TransferPeer for DecodePeer {
                     );
                     events.push(PdEvent::Failed(rid.clone()));
                 }
-                if retired != 0 {
+                if retired == ACK_TIMEOUT {
+                    self.shared.record_timeout_release(
+                        receiver.draining.as_ref().expect("failed receive"),
+                        now,
+                        self.cancel_ack_timeout,
+                        replica.index() == 0,
+                    );
+                }
+                if retired != WAIT {
                     events.push(PdEvent::Stopped(rid.clone()));
                     ended.push(rid.clone());
                 }
@@ -1657,8 +1935,15 @@ impl TransferPeer for DecodePeer {
                 let bootstrap_token = landed.bootstrap_token.ok_or_else(|| {
                     PdError::Peer(format!("{rid}'s KV landed without its first token"))
                 })?;
+                let wait_started = state.waiting_since.get(&receiver.room).copied();
                 drop(state);
                 let kv_ready_at = (SystemTime::now(), Instant::now());
+                if replica.index() == 0 {
+                    if let (Some(metrics), Some(started)) = (&self.shared.metrics, wait_started) {
+                        let waited = kv_ready_at.1.duration_since(started);
+                        metrics.observe_decode_kv_wait(waited.as_secs_f64());
+                    }
+                }
                 tracing::info!(
                     rid,
                     bootstrap_room = receiver.room,
@@ -1672,7 +1957,9 @@ impl TransferPeer for DecodePeer {
                     bootstrap_token,
                     cached_tokens,
                     bootstrap_logprob: landed.bootstrap_logprob,
+                    bootstrap_topk_row: landed.bootstrap_topk_row,
                     spec_candidate_ids: landed.spec_candidate_ids,
+                    draft_bootstrap: landed.draft_bootstrap,
                     request_pool_index,
                     kv_ready_at,
                 }));
@@ -1681,9 +1968,6 @@ impl TransferPeer for DecodePeer {
         }
         for rid in ended {
             self.forget(&rid);
-        }
-        if self.needs_revocation(now) {
-            Shared::start_revocation(&self.shared, now, self.waiting_timeout);
         }
         self.reap_connect_workers();
         let stalled = stalled_drains(
@@ -1694,15 +1978,22 @@ impl TransferPeer for DecodePeer {
             now,
         );
         if !stalled.is_empty() {
-            tracing::warn!(
-                ?stalled,
-                "PD destination pages are waiting for cancellation acknowledgments"
-            );
+            self.shared
+                .transport
+                .report_retirement_stall("pd_receive", &stalled);
         }
+        self.report_waiting(now);
         Ok(events)
     }
 
-    fn record_usage(&mut self, _rid: &str, _cached_tokens: i64, _bootstrap_logprob: Option<f64>) {}
+    fn record_usage(
+        &mut self,
+        _rid: &str,
+        _cached_tokens: i64,
+        _bootstrap_logprob: Option<f64>,
+        _bootstrap_topk_row: Option<&[u8]>,
+    ) {
+    }
 
     fn has_in_flight(&self) -> bool {
         !self.order.is_empty()
@@ -1714,6 +2005,12 @@ impl TransferPeer for DecodePeer {
 
     fn cancel(&mut self, rid: &str) {
         if let Some(receiver) = self.receivers.get_mut(rid) {
+            if let Some(pending) = &mut receiver.pending {
+                if pending.vote == BootstrapVote::Connect {
+                    pending.vote = BootstrapVote::Cancelled;
+                }
+                return;
+            }
             receiver.concluded = Some(TransferPoll::Failed);
             self.shared.cancel(receiver.room);
         }
@@ -1736,6 +2033,8 @@ mod tests {
             spec_candidate_ids: None,
             cached_tokens: 0,
             bootstrap_logprob: None,
+            bootstrap_topk_row: None,
+            draft_bootstrap: None,
         }
     }
 
@@ -1796,6 +2095,79 @@ mod tests {
         state.apply(success(1, 0, 7));
         assert_eq!(state.rooms.get(1), Some(TransferPoll::Success));
         assert_eq!(state.landed[&1].bootstrap_token, Some(7));
+    }
+
+    #[test]
+    fn the_first_available_token_is_used_when_other_writers_finish() {
+        let mut state = State::default();
+        connected(&mut state, 1, "prefill:80");
+        state.apply(success(1, 0, 7));
+        state.apply(success(1, 1, 8));
+        assert_eq!(state.rooms.get(1), Some(TransferPoll::Success));
+        assert_eq!(state.landed[&1].bootstrap_token, Some(7));
+    }
+
+    #[test]
+    fn replaying_a_tokenless_success_does_not_fail_a_landed_room() {
+        let mut state = State::default();
+        connected(&mut state, 1, "prefill:80");
+        state.apply(success(1, 0, 7));
+        state.apply(success(1, 1, -1));
+        state.apply(success(1, 1, -1));
+        assert_eq!(state.rooms.get(1), Some(TransferPoll::Success));
+        assert_eq!(state.landed[&1].bootstrap_token, Some(7));
+    }
+
+    #[test]
+    fn a_later_rank_can_supply_the_proposals_with_their_probabilities() {
+        let mut state = State::default();
+        connected(&mut state, 1, "prefill:80");
+        let mut first = success(1, 0, 7);
+        first.spec_candidate_ids = Some(vec![7, 8]);
+        state.apply(first);
+        let mut last = success(1, 1, 7);
+        last.spec_candidate_ids = Some(vec![7, 9]);
+        last.draft_bootstrap = Some(bytes::Bytes::from_static(&[0; 41]));
+        state.apply(last.clone());
+        let landed = &state.landed[&1];
+        assert_eq!(landed.spec_candidate_ids, last.spec_candidate_ids);
+        assert_eq!(landed.draft_bootstrap, last.draft_bootstrap);
+    }
+
+    #[test]
+    fn replaying_success_preserves_the_other_ranks_metadata() {
+        let mut state = State::default();
+        connected(&mut state, 1, "prefill:80");
+        let mut first = success(1, 0, 7);
+        first.spec_candidate_ids = Some(vec![4, 5]);
+        first.bootstrap_logprob = Some(-0.5);
+        first.bootstrap_topk_row = Some(vec![3; 16]);
+        state.apply(first);
+        state.apply(success(1, 1, 7));
+        state.apply(success(1, 1, 7));
+        let landed = &state.landed[&1];
+        assert_eq!(landed.spec_candidate_ids, Some(vec![4, 5]));
+        assert_eq!(landed.bootstrap_logprob, Some(-0.5));
+        assert_eq!(landed.bootstrap_topk_row, Some(vec![3; 16]));
+    }
+
+    #[test]
+    fn a_rank_contributes_only_its_first_success_before_landing() {
+        let mut state = State::default();
+        connected(&mut state, 1, "prefill:80");
+        state.apply(success(1, 1, -1));
+        let mut replay = success(1, 1, 9);
+        replay.cached_tokens = 512;
+        replay.spec_candidate_ids = Some(vec![2]);
+        state.apply(replay);
+        assert_eq!(state.rooms.get(1), Some(TransferPoll::Bootstrapped));
+        let mut last = success(1, 0, 7);
+        last.cached_tokens = 128;
+        state.apply(last);
+        assert_eq!(state.rooms.get(1), Some(TransferPoll::Success));
+        assert_eq!(state.landed[&1].bootstrap_token, Some(7));
+        assert_eq!(state.landed[&1].spec_candidate_ids, None);
+        assert_eq!(state.cached_tokens[&1], 128);
     }
 
     #[test]
@@ -1953,28 +2325,6 @@ mod tests {
         assert!(!state.cancellation_retired(1));
         state.acknowledge_cancellation(1, "replaced", 0);
         assert!(state.cancellation_retired(1));
-    }
-
-    #[test]
-    fn a_revoked_room_retires_without_acknowledgments() {
-        let mut state = State::default();
-        connected(&mut state, 1, "prefill:80");
-        state.targets.insert(
-            1,
-            Arc::new(vec![Target {
-                rank: 0,
-                host: "p0".to_owned(),
-                port: 1,
-                is_dummy: false,
-            }]),
-        );
-        state.admissions.insert(1, 3);
-        state.cancellations.insert(1, Cancellation::default());
-        assert!(!state.cancellation_retired(1));
-        state.revoked.insert(1);
-        assert!(state.cancellation_retired(1));
-        state.clear(1, "prefill:80");
-        assert!(state.revoked.is_empty());
     }
 
     #[test]

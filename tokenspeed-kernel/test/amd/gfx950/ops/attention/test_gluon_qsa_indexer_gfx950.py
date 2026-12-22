@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from qsa_sparse_helpers import capture
 from tokenspeed_kernel.numerics.torch.attention.qsa import (
     torch_qsa_paged_block_scores,
 )
@@ -39,12 +40,17 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (  # noqa: E402
 from tokenspeed_kernel.ops.attention.qsa import (  # noqa: E402
     qsa_block_scores,
     qsa_block_topk_select,
+    qsa_block_topk_stream,
+    qwen4_exp_qsa_block_topk,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.indexer import (  # noqa: E402
     gluon_qsa_block_scores_gfx950,
+    gluon_qsa_block_topk_select_compact_gfx950,
     gluon_qsa_block_topk_select_gfx950,
+    gluon_qsa_block_topk_select_histogram_gfx950,
     launch_gluon_qsa_block_scores_gfx950,
     launch_gluon_qsa_block_topk_select_gfx950,
+    launch_gluon_qsa_block_topk_stream_gfx950,
 )
 
 _PAGE_SIZE = 64
@@ -80,19 +86,39 @@ def _reference_scores(query, key_cache, table, requests, complete):
     )
 
 
+def _reference_topk(logits, topk, lengths):
+    """Each row's topk largest scores below its length, as increasing ids
+    padded with -1: -inf and NaN never count, and of equal scores the
+    smaller id wins. Scores order by their FP32 bits, so +0 beats -0."""
+    rows, cols = logits.shape
+    host = logits.cpu()
+    ends = [cols] * rows if lengths is None else lengths.cpu().tolist()
+    out = torch.full((rows, topk), -1, dtype=torch.int32)
+    for row in range(rows):
+        values = host[row, : min(max(int(ends[row]), 0), cols)]
+        ids = torch.nonzero(values >= torch.finfo(torch.float32).min).flatten()
+        bits = values[ids].view(torch.int32).long() & 0xFFFFFFFF
+        # Larger floats give smaller keys; a stable sort keeps id order.
+        keys = torch.where(bits < 1 << 31, 0x7FFFFFFF - bits, bits)
+        keep = ids[torch.sort(keys, stable=True).indices[:topk]].sort().values
+        out[row, : keep.numel()] = keep.int()
+    return out.cuda()
+
+
 # Prefill-sized single requests, MTP verify runs of four rows and one-row
-# drafts (every score tile spans several requests).
+# drafts, in one-row tiles or (ragged) four-row tiles spanning requests.
 @pytest.mark.parametrize(
-    ("widths", "contexts"),
+    ("widths", "contexts", "queries_per_request"),
     [
-        ([700], [4000]),
-        ([4] * 6, [300, 900, 2100, 2500, 4000, 64]),
-        ([1] * 5, [5, 99, 2050, 4000, 9]),
+        ([700], [4000], None),
+        ([4] * 6, [300, 900, 2100, 2500, 4000, 64], 4),
+        ([1] * 5, [5, 99, 2050, 4000, 9], 1),
+        ([1] * 5, [5, 99, 2050, 4000, 9], None),
     ],
 )
 @pytest.mark.parametrize("metadata_dtype", [torch.int32, torch.int64])
 def test_gluon_qsa_block_scores_match_reference(
-    widths, contexts, metadata_dtype
+    widths, contexts, queries_per_request, metadata_dtype
 ) -> None:
     query, key_cache, table, requests, complete = _inputs(widths, contexts)
     inputs = (
@@ -102,9 +128,65 @@ def test_gluon_qsa_block_scores_match_reference(
         requests.to(metadata_dtype),
         complete.to(metadata_dtype),
     )
-    scores = launch_gluon_qsa_block_scores_gfx950(*inputs, page_size=_PAGE_SIZE)
+    scores = launch_gluon_qsa_block_scores_gfx950(
+        *inputs, page_size=_PAGE_SIZE, queries_per_request=queries_per_request
+    )
     expected = _reference_scores(*inputs)
     valid = torch.arange(scores.shape[1], device="cuda")[None, :] < inputs[-1][:, None]
+    torch.testing.assert_close(scores[valid], expected[valid], atol=2e-3, rtol=1e-4)
+
+
+def test_gluon_qsa_block_scores_do_not_depend_on_the_tile() -> None:
+    # A row scores bit-identically in one-row decode tiles, four-row tiles
+    # spanning requests and the 16-row prefill tiles of a large batch.
+    query, key_cache, table, requests, complete = _inputs([600], [9000])
+    large = launch_gluon_qsa_block_scores_gfx950(
+        query,
+        key_cache,
+        table,
+        requests,
+        complete,
+        page_size=_PAGE_SIZE,
+        queries_per_request=None,
+    )
+    rows = torch.arange(0, 600, 75, device="cuda")
+    # The picked rows as eight one-row requests over the same pages.
+    small_inputs = (
+        query[rows],
+        key_cache,
+        table.expand(rows.numel(), -1).contiguous(),
+        torch.arange(rows.numel(), device="cuda"),
+        complete[rows],
+    )
+    valid = (
+        torch.arange(large.shape[1], device="cuda")[None, :] < complete[rows][:, None]
+    )
+    for queries_per_request in (1, None):
+        small = launch_gluon_qsa_block_scores_gfx950(
+            *small_inputs,
+            page_size=_PAGE_SIZE,
+            queries_per_request=queries_per_request,
+        )
+        assert torch.equal(small[valid], large[rows][valid])
+
+
+def test_gluon_qsa_block_scores_read_padded_key_rows() -> None:
+    # Key rows 16-byte aligned but not 32-byte: a 136-element row pitch.
+    query, packed, table, requests, complete = _inputs([4] * 3, [900, 3000, 64])
+    padded = torch.zeros((packed.shape[0], 1, 136), dtype=torch.bfloat16, device="cuda")
+    padded[:, :, :128] = packed
+    key_cache = padded[:, :, :128]
+    scores = launch_gluon_qsa_block_scores_gfx950(
+        query,
+        key_cache,
+        table,
+        requests,
+        complete,
+        page_size=_PAGE_SIZE,
+        queries_per_request=4,
+    )
+    expected = _reference_scores(query, packed, table, requests, complete)
+    valid = torch.arange(scores.shape[1], device="cuda")[None, :] < complete[:, None]
     torch.testing.assert_close(scores[valid], expected[valid], atol=2e-3, rtol=1e-4)
 
 
@@ -121,7 +203,13 @@ def test_gluon_qsa_block_scores_read_caches_beyond_2gib() -> None:
     key_cache[-small_cache.shape[0] :] = small_cache
     table = table + (total_pages - pages)
     scores = launch_gluon_qsa_block_scores_gfx950(
-        query, key_cache, table, requests, complete, page_size=_PAGE_SIZE
+        query,
+        key_cache,
+        table,
+        requests,
+        complete,
+        page_size=_PAGE_SIZE,
+        queries_per_request=4,
     )
     expected = _reference_scores(query, key_cache, table, requests, complete)
     valid = torch.arange(scores.shape[1], device="cuda")[None, :] < complete[:, None]
@@ -135,7 +223,8 @@ def test_gluon_qsa_scores_refresh_frontiers_without_writing_tails() -> None:
     logits = torch.full((rows, num_blocks), float("nan"), device="cuda")
 
     def forward():
-        gluon_qsa_block_scores_gfx950[(triton.cdiv(rows, 4), 2)](
+        # Eight splits: one per XCD.
+        gluon_qsa_block_scores_gfx950[(triton.cdiv(rows, 4) * 8,)](
             query,
             key_cache,
             table,
@@ -145,7 +234,7 @@ def test_gluon_qsa_scores_refresh_frontiers_without_writing_tails() -> None:
             rows,
             num_blocks,
             _PAGE_SIZE,
-            2,
+            8,
             query.stride(0),
             query.stride(1),
             key_cache.stride(0),
@@ -157,6 +246,9 @@ def test_gluon_qsa_scores_refresh_frontiers_without_writing_tails() -> None:
             HEAD_DIM_PAD=128,
             BLOCK_Q=4,
             BLOCK_N=128,
+            NUM_STAGES=2,
+            CHUNK_TILES=4,
+            NUM_XCDS=8,
             num_warps=4,
         )
 
@@ -259,16 +351,21 @@ def test_qsa_indexer_public_ops_match_portable_solution() -> None:
 def test_gluon_qsa_indexer_does_not_recompile_per_batch() -> None:
     def run(width, requests, length_stride):
         inputs = _inputs([width] * requests, [3000 + 7 * r for r in range(requests)])
-        scores = launch_gluon_qsa_block_scores_gfx950(*inputs, page_size=_PAGE_SIZE)
+        scores = launch_gluon_qsa_block_scores_gfx950(
+            *inputs, page_size=_PAGE_SIZE, queries_per_request=width
+        )
         lengths = torch.empty(
             inputs[-1].numel() * length_stride, device="cuda", dtype=torch.int32
         )[::length_stride]
         lengths.copy_(inputs[-1])
         launch_gluon_qsa_block_topk_select_gfx950(scores, 512, lengths=lengths)
 
-    # Warm the decode and prefill score tiles.
+    # Warm the decode (four- and one-row) and prefill score tiles, and the
+    # small- and large-batch selections.
     run(4, 2, 1)
+    run(1, 2, 1)
     run(600, 1, 1)
+    run(600, 2, 1)
     with assert_no_triton_compile(
         gluon_qsa_block_scores_gfx950, gluon_qsa_block_topk_select_gfx950
     ):
@@ -280,3 +377,309 @@ def test_gluon_qsa_indexer_does_not_recompile_per_batch() -> None:
             (520, 2, 1),
         ):
             run(width, requests, stride)
+
+
+def test_gluon_qsa_indexer_does_not_recompile_per_index_alignment() -> None:
+    """The per-row request, block-count and length vectors are slices of larger
+    buffers in serving, at any 4-byte offset; no alignment class may compile."""
+
+    def shifted(values: torch.Tensor, elements: int) -> torch.Tensor:
+        pool = torch.zeros(values.numel() + 8, dtype=values.dtype, device="cuda")
+        view = pool[elements : elements + values.numel()]
+        view.copy_(values)
+        return view
+
+    def run(width, requests, shift):
+        query, key_cache, table, row_requests, complete = _inputs(
+            [width] * requests, [3000 + 7 * r for r in range(requests)]
+        )
+        row_requests = shifted(row_requests.int(), shift)
+        complete = shifted(complete, shift)
+        scores = launch_gluon_qsa_block_scores_gfx950(
+            query,
+            key_cache,
+            table,
+            row_requests,
+            complete,
+            page_size=_PAGE_SIZE,
+            queries_per_request=width,
+        )
+        selected = launch_gluon_qsa_block_topk_select_gfx950(
+            scores, 512, lengths=complete
+        )
+        valid = torch.arange(scores.shape[1], device="cuda")[None] < complete[:, None]
+        reference = _reference_scores(query, key_cache, table, row_requests, complete)
+        torch.testing.assert_close(
+            scores[valid], reference[valid], rtol=1e-4, atol=1e-3
+        )
+        assert selected.shape == (scores.shape[0], 512)
+
+    run(4, 2, 0)
+    run(600, 1, 0)
+    with assert_no_triton_compile(
+        gluon_qsa_block_scores_gfx950, gluon_qsa_block_topk_select_gfx950
+    ):
+        for width, requests, shift in (
+            (4, 3, 1),
+            (4, 5, 2),
+            (4, 2, 3),
+            (600, 1, 1),
+            (600, 1, 4),
+        ):
+            run(width, requests, shift)
+
+
+def _selection_rows(cols, generator):
+    """Score rows exercising the selection's cases at one width."""
+    rows = [
+        torch.randn(cols, generator=generator),
+        # Heavy ties at the threshold, still listed.
+        torch.randint(0, 8, (cols,), generator=generator).float(),
+        # One value everywhere: the candidates overflow the list.
+        torch.full((cols,), 3.0),
+        torch.zeros(cols),
+        torch.linspace(-1, 1, cols),
+        # ReLU-summed magnitudes like the QSA scores.
+        torch.randn(cols, 4, generator=generator).clamp_min(0).sum(1) * 7,
+        # Distinct scores crowded into a few percent of an octave, like
+        # scores of random-token prompts.
+        100.0 + torch.rand(cols, generator=generator) * 4.0,
+        # Positive scores above a negative majority.
+        torch.where(
+            torch.rand(cols, generator=generator) < 0.05,
+            torch.rand(cols, generator=generator),
+            -torch.rand(cols, generator=generator),
+        ),
+    ]
+    signed_zeros = torch.zeros(cols)
+    signed_zeros[::3] = -0.0
+    signed_zeros[cols // 2 :: 97] = 1.0
+    rows.append(signed_zeros)
+    holes = torch.randn(cols, generator=generator)
+    holes[::5] = float("-inf")
+    holes[1::7] = float("nan")
+    rows.append(holes)
+    return torch.stack(rows)
+
+
+@pytest.mark.parametrize("cols", [700, 4096, 9000, 22528, 65536])
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_gluon_qsa_block_topk_select_matches_reference(cols, topk) -> None:
+    generator = torch.Generator(device="cpu").manual_seed(cols + topk)
+    logits = _selection_rows(cols, generator).cuda()
+    rows = logits.shape[0]
+    # Live lengths below and at the width; the tail holds garbage.
+    lengths = torch.tensor(
+        [cols - 3 * row for row in range(rows)], dtype=torch.int32, device="cuda"
+    )
+    lengths[0] = cols
+    tail = torch.arange(cols, device="cuda")[None, :] >= lengths[:, None]
+    logits.masked_fill_(tail, float("inf"))
+    selected = launch_gluon_qsa_block_topk_select_gfx950(logits, topk, lengths=lengths)
+    torch.testing.assert_close(
+        selected, _reference_topk(logits, topk, lengths), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("batch", [300, 1100])
+def test_gluon_qsa_block_topk_select_matches_reference_in_large_batches(
+    batch,
+) -> None:
+    # Batches from 256 rows read one score group per lane and iteration;
+    # from 1024 rows they also run fewer warps per row.
+    generator = torch.Generator(device="cpu").manual_seed(11)
+    cols = 9000
+    rows = _selection_rows(cols, generator)
+    logits = rows.repeat(batch // rows.shape[0] + 1, 1)[:batch].cuda()
+    lengths = torch.randint(
+        1, cols + 1, (logits.shape[0],), generator=generator, dtype=torch.int32
+    ).cuda()
+    selected = launch_gluon_qsa_block_topk_select_gfx950(logits, 512, lengths=lengths)
+    torch.testing.assert_close(
+        selected, _reference_topk(logits, 512, lengths), rtol=0, atol=0
+    )
+
+
+def test_gluon_qsa_block_topk_select_rows_beyond_2gib() -> None:
+    # Row bases are 64-bit: the second row starts 2 GiB into the scores.
+    stride = 1 << 29
+    cols = 9000
+    storage = torch.empty(stride + cols, dtype=torch.float32, device="cuda")
+    logits = storage.as_strided((2, cols), (stride, 1))
+    generator = torch.Generator(device="cpu").manual_seed(7)
+    logits.copy_(torch.randn((2, cols), generator=generator).cuda())
+    assert logits.stride(0) * logits.element_size() >= 1 << 31
+    selected = launch_gluon_qsa_block_topk_select_gfx950(logits, 512, lengths=None)
+    torch.testing.assert_close(
+        selected, _reference_topk(logits, 512, None), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("budget_rows", [1, 5, 64])
+def test_gluon_qsa_block_topk_stream_matches_logits_path(budget_rows) -> None:
+    # Ragged requests: a chunk boundary may split a request's rows.
+    inputs = _inputs([700, 4, 1, 37], [6000, 2500, 9000, 1500])
+    num_blocks = inputs[2].shape[1] * _PAGE_SIZE
+    selected = launch_gluon_qsa_block_topk_stream_gfx950(
+        *inputs,
+        page_size=_PAGE_SIZE,
+        block_topk=512,
+        max_partial_bytes=budget_rows * num_blocks * 4,
+    )
+    scores = launch_gluon_qsa_block_scores_gfx950(
+        *inputs, page_size=_PAGE_SIZE, queries_per_request=None
+    )
+    expected = launch_gluon_qsa_block_topk_select_gfx950(
+        scores, 512, lengths=inputs[-1]
+    )
+    torch.testing.assert_close(selected, expected, rtol=0, atol=0)
+
+
+def test_gluon_qsa_block_topk_stream_rejects_a_budget_below_one_row() -> None:
+    inputs = _inputs([4], [3000])
+    num_blocks = inputs[2].shape[1] * _PAGE_SIZE
+    with pytest.raises(ValueError, match="cannot hold one row"):
+        launch_gluon_qsa_block_topk_stream_gfx950(
+            *inputs,
+            page_size=_PAGE_SIZE,
+            block_topk=512,
+            max_partial_bytes=num_blocks * 4 - 1,
+        )
+
+
+def test_qsa_stream_and_logits_paths_select_alike_on_gfx950() -> None:
+    query, key_cache, table, requests, complete = _inputs([300], [9000])
+    common = dict(
+        page_size=_PAGE_SIZE,
+        block_topk=512,
+        queries_per_request=None,
+        max_partial_bytes=64 * table.shape[1] * _PAGE_SIZE * 4,
+        enable_pdl=False,
+        solution=None,
+        override=None,
+    )
+    stream = qsa_block_topk_stream(
+        query, key_cache, table, requests, complete, **common
+    )
+    by_path = {
+        path: qwen4_exp_qsa_block_topk(
+            query,
+            key_cache,
+            table,
+            requests,
+            complete,
+            **common,
+            max_logits_bytes=1 << 30,
+            path=path,
+        )
+        for path in ("stream", "logits")
+    }
+    torch.testing.assert_close(stream, by_path["stream"], rtol=0, atol=0)
+    torch.testing.assert_close(by_path["stream"], by_path["logits"], rtol=0, atol=0)
+
+
+# Small batches (up to 16 rows) of long rows (decode at long context) spread
+# each row over column chunks: histogram and compaction passes list the row's
+# candidates, which the one-program selection then resolves. Rows up to
+# 32768 columns in the same call, and larger batches (17 rows), keep the
+# one-program path. The ids, their order and the tie
+# rule are those of the one-program selection; the score cases include ties
+# that overflow the list (recovery over the whole row), signed zeros, NaN
+# and -inf holes, a negative majority and ReLU-summed magnitudes.
+@pytest.mark.parametrize(
+    ("rows", "cols"), [(10, 140000), (4, 262144), (16, 131072), (17, 131072)]
+)
+def test_gluon_qsa_block_topk_select_chunks_long_rows(rows, cols) -> None:
+    generator = torch.Generator(device="cpu").manual_seed(rows + cols)
+    cases = _selection_rows(cols, generator)
+    logits = cases.repeat(rows // cases.shape[0] + 1, 1)[:rows].cuda()
+    # Long and short live prefixes; the tail holds garbage.
+    lengths = torch.tensor(
+        [cols - 1001 * row if row % 3 else 30000 - 7 * row for row in range(rows)],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    tail = torch.arange(cols, device="cuda")[None, :] >= lengths[:, None]
+    logits.masked_fill_(tail, float("inf"))
+    selected = launch_gluon_qsa_block_topk_select_gfx950(logits, 512, lengths=lengths)
+    torch.testing.assert_close(
+        selected, _reference_topk(logits, 512, lengths), rtol=0, atol=0
+    )
+
+
+# Below topk 128 a score group is wider than a histogram lane's load (16
+# scores). Chunked rows (12) and one-program rows (17) still select alike.
+@pytest.mark.parametrize("topk", [1, 2, 4, 32, 64, 128])
+@pytest.mark.parametrize("rows", [12, 17])
+def test_gluon_qsa_block_topk_select_long_rows_at_small_topk(rows, topk) -> None:
+    cols = 65536
+    generator = torch.Generator(device="cpu").manual_seed(rows + topk)
+    cases = _selection_rows(cols, generator)
+    logits = cases.repeat(rows // cases.shape[0] + 1, 1)[:rows].cuda()
+    lengths = torch.tensor(
+        [cols - 1001 * row if row % 3 else 30000 - 7 * row for row in range(rows)],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    tail = torch.arange(cols, device="cuda")[None, :] >= lengths[:, None]
+    logits.masked_fill_(tail, float("inf"))
+    selected = launch_gluon_qsa_block_topk_select_gfx950(logits, topk, lengths=lengths)
+    torch.testing.assert_close(
+        selected, _reference_topk(logits, topk, lengths), rtol=0, atol=0
+    )
+
+
+# A decode graph is captured at the score width of the longest context and
+# replays any live lengths: chunked and one-program rows change places.
+def test_gluon_qsa_block_topk_select_chunks_replay_in_a_captured_graph() -> None:
+    rows, cols = 8, 262144
+    generator = torch.Generator(device="cpu").manual_seed(3)
+    logits = (
+        torch.randn((rows, cols, 4), generator=generator).clamp_min(0).sum(-1) * 7
+    ).cuda()
+    lengths = torch.full((rows,), cols, dtype=torch.int32, device="cuda")
+
+    def run():
+        return launch_gluon_qsa_block_topk_select_gfx950(logits, 512, lengths=lengths)
+
+    graph, selected = capture(run)
+    for live in (
+        [cols] * rows,
+        [2000, 40000, 262000, 600, 33000, 32768, 32769, 131072],
+        [0, 1, 511, 512, 513, 100000, 5, 70000],
+    ):
+        lengths.copy_(torch.tensor(live, dtype=torch.int32))
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            selected, _reference_topk(logits, 512, lengths), rtol=0, atol=0
+        )
+
+
+def test_gluon_qsa_block_topk_select_chunks_do_not_recompile_per_batch() -> None:
+    generator = torch.Generator(device="cpu").manual_seed(4)
+    scores = torch.randn((128, 131072), generator=generator).cuda()
+
+    def run(rows, width):
+        lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+        launch_gluon_qsa_block_topk_select_gfx950(
+            scores[:rows, :width], 512, lengths=lengths
+        )
+
+    # Chunk counts (32 to 64 here) and row lengths are runtime values; the
+    # one-program and chunked selections are two variants.
+    for rows in (4, 128):
+        run(rows, 131072)
+    with assert_no_triton_compile(
+        gluon_qsa_block_topk_select_gfx950,
+        gluon_qsa_block_topk_select_histogram_gfx950,
+        gluon_qsa_block_topk_select_compact_gfx950,
+    ):
+        for rows, width in (
+            (5, 131072),
+            (12, 131072),
+            (24, 131072),
+            (32, 131072),
+            (1, 40000),
+        ):
+            run(rows, width)

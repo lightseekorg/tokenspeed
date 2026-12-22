@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Cache binding bounds int32 router slots before allocating cache storage."""
+"""Cache binding bounds int32 page IDs and int64 router slots before allocating cache storage."""
 
 import pytest
 
@@ -49,10 +49,23 @@ def contract(parents, *, degree, entry_stride):
 
 @pytest.mark.parametrize("degree", [1, 2, 8])
 @pytest.mark.parametrize("entry_stride", [1, 4])
-def test_virtual_slot_limit_includes_null_block_and_shard_owners(degree, entry_stride):
+def test_virtual_slots_can_exceed_int32(degree, entry_stride):
     span = 128 * entry_stride
-    parents = ((1 << 31) // span - 1) // degree
+    parents = ((1 << 31) // span - 1) // degree + 1
     bound = contract(parents, degree=degree, entry_stride=entry_stride)
-    assert bound.virtual_block_counts["history"] * span - 1 < (1 << 31)
-    with pytest.raises(ValueError, match="cache slots.*exceed int32"):
-        contract(parents + 1, degree=degree, entry_stride=entry_stride)
+    assert bound.virtual_block_counts["history"] * span - 1 >= 1 << 31
+
+
+def test_wide_virtual_slots_still_require_int32_page_ids():
+    degree = 8
+    parents = (2**31 - 1) // degree
+    contract(parents, degree=degree, entry_stride=4)
+    with pytest.raises(ValueError, match="virtual cache block ID exceeds int32"):
+        contract(parents + 1, degree=degree, entry_stride=4)
+
+
+def test_virtual_slot_range_includes_last_offset_at_int64_limit():
+    # Two virtual blocks including page zero, 128 stored rows per block.
+    contract(1, degree=1, entry_stride=1 << 55)
+    with pytest.raises(ValueError, match="virtual cache slots.*exceed int64"):
+        contract(1, degree=1, entry_stride=(1 << 55) + 1)

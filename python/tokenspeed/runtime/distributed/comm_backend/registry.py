@@ -20,8 +20,11 @@
 
 """Global communication backend management.
 
-Provides global singleton instances for CommBackend and TritonRSAGBackend.
+Provides global CommBackend and TritonRSAGBackend singletons and a rank-local
+registry for plugin communication lifecycle owners (CommLifecycleOwner).
 """
+
+from typing import Protocol
 
 from tokenspeed_kernel.platform import current_platform
 
@@ -58,3 +61,36 @@ def get_global_backend() -> CommBackend:
     if _global_backend is None:
         initialize_comm_backend()
     return _global_backend
+
+
+class CommLifecycleOwner(Protocol):
+    """Rank-local storage for a collective. Hooks run on the drained forward thread.
+
+    Register in the same collective order on participating ranks. Both release()
+    and restore() must be idempotent from any intermediate state. A failed
+    release() may be retried, and restore() may run on an owner whose release()
+    failed or never ran. close() must succeed from any state because
+    DeviceHandle.shutdown_model may call it while asleep after release() or
+    after a failed release() or restore(). Registration changes belong to
+    quiescent setup/teardown, after disposing graphs that reference a removed owner.
+    """
+
+    def release(self) -> None: ...
+    def restore(self) -> None: ...
+    def close(self) -> None: ...
+
+
+_comm_owners: dict[int, CommLifecycleOwner] = {}
+
+
+def register_comm_lifecycle_owner(owner: CommLifecycleOwner) -> None:
+    """Keep the owner alive until shutdown or explicit unregistration."""
+    _comm_owners[id(owner)] = owner
+
+
+def unregister_comm_lifecycle_owner(owner: CommLifecycleOwner) -> None:
+    _comm_owners.pop(id(owner), None)
+
+
+def comm_lifecycle_owners() -> tuple[CommLifecycleOwner, ...]:
+    return tuple(_comm_owners.values())

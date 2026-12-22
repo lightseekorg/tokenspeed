@@ -36,10 +36,14 @@ from tokenspeed.runtime.execution.context import (
 from tokenspeed.runtime.layers.attention.dsa.utils import (
     _prepare_dsa_topk_for_mtp_decode,
 )
+from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
+from tokenspeed.runtime.layers.quantization.mxfp4 import (
+    preprocess_mxfp4_checkpoint_weights,
+)
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -195,6 +199,21 @@ class Glm53FlashForConditionalGenerationNextN(nn.Module):
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
 
+    def quantize_lm_head(self, quantization: str) -> None:
+        """Project the draft steps through a quantized copy of the shared head.
+
+        Under ``--speculative-draft-lm-head-quantization fp8_weight_only``,
+        called once after the target shares its head (``set_embed_and_head``):
+        the draft's head becomes a weight-only FP8 copy of it (half the bytes
+        each draft step streams), and the target's verify keeps the BF16 head.
+
+        Args:
+            quantization: The flag's value, ``fp8_weight_only``.
+        """
+        if quantization != "fp8_weight_only":
+            raise ValueError(f"unknown draft LM head quantization {quantization!r}")
+        self.lm_head = Fp8WeightOnlyLMHead(self.lm_head)
+
     prepare_dsa_topk_for_mtp_decode = staticmethod(_prepare_dsa_topk_for_mtp_decode)
 
     @torch.no_grad()
@@ -255,6 +274,12 @@ class Glm53FlashForConditionalGenerationNextN(nn.Module):
         return self._nextn_layer_prefix(name) is not None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        # Quark MXFP4 checkpoints name block-FP8 weight scales
+        # ``weight_scale``; the loaders below read ``weight_scale_inv``.
+        weights = preprocess_mxfp4_checkpoint_weights(
+            weights, self.quant_config, dequantize_mxfp4_module=lambda module: False
+        )
+
         def nextn_weights() -> Iterable[tuple[str, torch.Tensor]]:
             for raw_name, loaded_weight in weights:
                 nextn_prefix = self._nextn_layer_prefix(raw_name)

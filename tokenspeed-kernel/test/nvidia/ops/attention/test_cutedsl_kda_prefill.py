@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.attention.kda.cute_dsl import (
     cutedsl_kda_chunk_prefill,
     cutedsl_kda_supported,
 )
+from tokenspeed_kernel.thirdparty.flashinfer.kda import cutedsl_kda_prefill
 
 HEADS = 12
 DIM = 128
@@ -94,6 +95,9 @@ def _assert_matches_portable(
             if initial_state is None
             else initial_state.transpose(-1, -2).contiguous()
         ),
+        plan=None,
+        plan_layer=0,
+        scan=cutedsl_kda_prefill,
         **kwargs,
     )
     actual_state = actual_state.transpose(-1, -2)

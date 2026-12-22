@@ -21,19 +21,14 @@
 //! Fixed slots of a lifetime-registered buffer, leased one per transfer.
 //!
 //! A slot is reused only once nothing may still write it: a landed slot
-//! returns when its owner says the rows were copied out, a failed one after
-//! a quarantine longer than any write still in flight (under one lifetime
-//! registration a late write would land silently in the next tenant's rows).
-
-use std::{collections::VecDeque, time::Instant};
+//! returns after its rows are copied out; a failed slot remains leased until
+//! the receiver observes a remote retirement fence. Elapsed time is no fence.
 
 /// The slots of one buffer.
 #[derive(Debug)]
 pub struct SlotPool {
     slot_bytes: u64,
     free: Vec<usize>,
-    /// Failed slots and when they may return, in that order.
-    quarantine: VecDeque<(Instant, usize)>,
 }
 
 /// A transfer larger than a slot.
@@ -52,7 +47,6 @@ impl SlotPool {
             slot_bytes,
             // Popped from the back: the lowest slots go first.
             free: (0..slots).rev().collect(),
-            quarantine: VecDeque::new(),
         }
     }
 
@@ -63,20 +57,12 @@ impl SlotPool {
 
     /// A free slot for `bytes`, `None` while every slot is taken, or the
     /// refusal of a transfer no slot can hold.
-    pub fn lease(&mut self, bytes: u64, now: Instant) -> Result<Option<usize>, Oversized> {
+    pub fn lease(&mut self, bytes: u64) -> Result<Option<usize>, Oversized> {
         if bytes > self.slot_bytes {
             return Err(Oversized {
                 bytes,
                 slot_bytes: self.slot_bytes,
             });
-        }
-        while self
-            .quarantine
-            .front()
-            .is_some_and(|&(until, _)| until <= now)
-        {
-            let (_, slot) = self.quarantine.pop_front().expect("checked");
-            self.free.push(slot);
         }
         Ok(self.free.pop())
     }
@@ -84,12 +70,6 @@ impl SlotPool {
     /// `slot`'s rows were copied out: it takes a new transfer.
     pub fn release(&mut self, slot: usize) {
         self.free.push(slot);
-    }
-
-    /// `slot`'s transfer failed: it returns at `until`, once no write to it
-    /// can still be in flight.
-    pub fn quarantine(&mut self, slot: usize, until: Instant) {
-        self.quarantine.push_back((until, slot));
     }
 
     /// Free slots now.
@@ -100,30 +80,28 @@ impl SlotPool {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[test]
-    fn slots_are_leased_released_and_quarantined() {
-        let now = Instant::now();
+    fn slots_remain_leased_until_explicitly_released() {
         let mut pool = SlotPool::new(2, 100);
         assert_eq!(
-            pool.lease(101, now),
+            pool.lease(101),
             Err(Oversized {
                 bytes: 101,
                 slot_bytes: 100
             })
         );
-        assert_eq!(pool.lease(100, now), Ok(Some(0)));
-        assert_eq!(pool.lease(1, now), Ok(Some(1)));
+        assert_eq!(pool.lease(100), Ok(Some(0)));
+        assert_eq!(pool.lease(1), Ok(Some(1)));
         // Exhausted: the transfer waits for a slot.
-        assert_eq!(pool.lease(1, now), Ok(None));
+        assert_eq!(pool.lease(1), Ok(None));
         pool.release(1);
-        assert_eq!(pool.lease(1, now), Ok(Some(1)));
-        // A failed slot comes back only after its quarantine.
-        pool.quarantine(0, now + Duration::from_secs(10));
-        assert_eq!(pool.lease(1, now + Duration::from_secs(9)), Ok(None));
-        assert_eq!(pool.lease(1, now + Duration::from_secs(10)), Ok(Some(0)));
+        assert_eq!(pool.lease(1), Ok(Some(1)));
+        // Failure or elapsed time never returns a slot; the caller must
+        // establish that every possible writer has retired.
+        assert_eq!(pool.lease(1), Ok(None));
+        pool.release(0);
+        assert_eq!(pool.lease(1), Ok(Some(0)));
     }
 }

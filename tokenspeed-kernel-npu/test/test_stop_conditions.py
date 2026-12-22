@@ -22,39 +22,57 @@
 
 import pytest
 import torch
+
+pytest.importorskip("torch_npu")
+
 from tokenspeed_kernel.ops.metadata import apply_stop_conditions
 from tokenspeed_kernel.ops.metadata.stop_conditions import _apply_stop_conditions_torch
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
-pytest.importorskip("torch_npu")
 pytestmark = pytest.mark.skipif(
     not torch.npu.is_available(), reason="Ascend NPU required"
 )
 
 
 @pytest.mark.parametrize(
-    "batch,extends,outputs,width",
+    "batch,extends,outputs,width,padding",
     [
-        (9, 0, 0, 8),
-        (12, 5, 3, 8),
-        (6, 6, 0, 1),
-        (6, 6, 6, 1),
-        (1, 0, 0, 1),
-        (200, 70, 70, 5),
+        (9, 0, 0, 8, None),
+        (8, 1, 0, 3, None),
+        (8, 1, 1, 3, -1),
+        (8, 1, 1, 3, 1 << 40),
+        (12, 5, 3, 8, None),
+        (6, 6, 0, 1, None),
+        (6, 6, 6, 1, None),
+        (1, 0, 0, 1, None),
+        (200, 70, 70, 5, None),
     ],
 )
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("stop_count", [0, 16])
 @pytest.mark.parametrize("implementation", ["public", "triton"])
 def test_stop_conditions_match_cpu(
-    batch, extends, outputs, width, capture, stop_count, implementation
+    batch,
+    extends,
+    outputs,
+    width,
+    capture,
+    stop_count,
+    implementation,
+    padding,
 ):
     gen = torch.Generator().manual_seed(batch + width)
     pool = batch + 4
-    slots = torch.randperm(pool - 1, generator=gen)[:batch].to(torch.int64)
+    slots = torch.cat(
+        (
+            torch.zeros(1, dtype=torch.int64),
+            torch.randperm(pool - 2, generator=gen)[: batch - 1] + 1,
+        )
+    )
+    padding_index = pool - 1 if padding is None else padding
     if batch > 1:
-        slots[-2:] = pool - 1  # repeated graph padding
+        slots[-2:] = padding_index
     valid = torch.randint(0, 50, (pool,), generator=gen, dtype=torch.int32)
     limits = valid + torch.randint(
         0, width + 3, (pool,), generator=gen, dtype=torch.int32
@@ -63,13 +81,19 @@ def test_stop_conditions_match_cpu(
         -2, 12, (pool, stop_count), generator=gen, dtype=torch.int32
     )
     stopped = torch.rand(pool, generator=gen) < 0.2
+    stopped[0] = False
+    if padding is None:
+        stopped[padding_index] = False
+    stop_ids[0] = -1
+    limits[0] = valid[0] + width * 3 + 1
     tokens = torch.randint(
         0, 12, (outputs + (batch - extends) * width,), generator=gen, dtype=torch.int32
     )
     accepts = torch.randint(0, width + 1, (batch,), generator=gen, dtype=torch.int32)
     accepts[:extends] = 1
     inputs = torch.full((batch,), width, dtype=torch.int32)
-    prompts = (valid[slots[:extends]] + inputs[:extends]).clone()
+    prompt_slots = torch.where(slots[:extends] == padding_index, 0, slots[:extends])
+    prompts = (valid[prompt_slots] + inputs[:extends]).clone()
     prompts[::2] += 3
     initial = [
         slots,
@@ -89,7 +113,7 @@ def test_stop_conditions_match_cpu(
         num_extends=extends,
         num_prefill_outputs=outputs,
         decode_width=width,
-        padding_index=pool - 1,
+        padding_index=padding_index,
     )
     if implementation == "triton":
         # Restrict the solution while retaining capability filtering: a plugin
@@ -105,7 +129,7 @@ def test_stop_conditions_match_cpu(
         if implementation == "public":
             apply_stop_conditions(*device, **kwargs)
         else:
-            kernel(*device, extends, outputs, width, pool - 1)
+            kernel(*device, extends, outputs, width, padding_index)
 
     run()  # compile before capture
     if capture:

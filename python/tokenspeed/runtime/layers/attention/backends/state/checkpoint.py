@@ -54,6 +54,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     STATE_LIVE_SLOT,
     STATE_TABLE_SLOTS,
 )
+from tokenspeed.runtime.utils.tensor import upload_packed
 
 __all__ = [
     "STATE_CHECKPOINT_SLOT",
@@ -61,6 +62,7 @@ __all__ = [
     "STATE_LIVE_SLOT",
     "STATE_TABLE_SLOTS",
     "InForwardStateCheckpoints",
+    "compute_group_state_block_indices",
     "compute_state_block_indices",
     "in_forward_state_checkpoints",
     "scan_checkpoint_plan",
@@ -78,13 +80,16 @@ class InForwardStateCheckpoints:
     which the scheduler publishes as a prefix-cache checkpoint.
 
     Capacity-shaped (graph) metadata keeps one fixed slot per request slot
-    in the device tensors: slots past the live checkpoints hold block ``-1``,
-    which the masked state writers skip, and an in-range token index.
+    in ``token_index`` and ``blocks_by_group``: slots past the live checkpoints
+    hold block ``-1``, which the masked state writers skip, and an in-range
+    token index. Both host and device row/offset mirrors remain live-sized.
 
     Args:
         rows: Host int64 batch rows that write a checkpoint.
         offsets: Host int64 tokens of each such row's chunk before its
             checkpoint (a positive multiple of the prefix page).
+        device_rows: Device int64 mirror of ``rows`` for device-side indexing.
+        device_offsets: Device int64 copy of ``offsets``.
         token_index: Device int64 packed-input index of the first token after
             each checkpoint (the row's first token plus its offset).
         blocks_by_group: Per State group, the device int32 receiving block of
@@ -93,6 +98,8 @@ class InForwardStateCheckpoints:
 
     rows: torch.Tensor
     offsets: torch.Tensor
+    device_rows: torch.Tensor
+    device_offsets: torch.Tensor
     token_index: torch.Tensor
     blocks_by_group: dict[str, torch.Tensor]
 
@@ -113,7 +120,7 @@ def in_forward_state_checkpoints(
         extend_seq_lens_cpu: Host ``[>= num_extends]`` new tokens per extend
             row, which pack the input in row order.
         num_extends: Leading extend rows.
-        block_tables: The forward's raw per-group block tables.
+        block_tables: The forward's raw per-group block tables on one device.
         group_ids: The State groups the caller writes.
 
     Returns:
@@ -152,23 +159,27 @@ def in_forward_state_checkpoints(
         )
     starts = torch.cumsum(seq_lens, 0) - seq_lens
     blocks_by_group: dict[str, torch.Tensor] = {}
-    device = None
+    device = block_tables[group_ids[0]].device
+    # The runner's attention_state region owns these retained views. One fresh
+    # pinned staging allocation keeps overlapping forwards' uploads independent.
+    device_rows, device_offsets, token_index = upload_packed(
+        (rows, offsets, starts[rows] + offsets), device
+    )
     for group_id in group_ids:
         table = block_tables[group_id]
         if table.shape[1] <= STATE_CHECKPOINT_SLOT:
             raise RuntimeError(
                 f"state paging: {group_id!r} rows lack the in-forward checkpoint block"
             )
-        device = table.device
         blocks_by_group[group_id] = (
-            table[rows.to(table.device), STATE_CHECKPOINT_SLOT]
-            .to(torch.int32)
-            .contiguous()
+            table[device_rows, STATE_CHECKPOINT_SLOT].to(torch.int32).contiguous()
         )
     return InForwardStateCheckpoints(
         rows=rows,
         offsets=offsets,
-        token_index=(starts[rows] + offsets).to(device),
+        device_rows=device_rows,
+        device_offsets=device_offsets,
+        token_index=token_index,
         blocks_by_group=blocks_by_group,
     )
 
@@ -217,58 +228,100 @@ def compute_state_block_indices(
             means the request starts from the zero state and reads no block.
         validate: Run the host-synchronizing write-side checks.
         group_id: State group the table belongs to; only used to attribute
-            validation errors (multi-group KDA runs this once per group).
+            validation errors.
 
     Returns:
         ``(state_in, state_out)`` int32 block ids per request; ``state_in``
         is ``0`` for a request without history.
     """
+    state_in, state_out = compute_group_state_block_indices(
+        {group_id: rows}, seq_lens_before, validate=validate
+    )
+    return state_in[group_id], state_out[group_id]
+
+
+def compute_group_state_block_indices(
+    rows_by_group: Mapping[str, torch.Tensor],
+    seq_lens_before: torch.Tensor,
+    *,
+    validate: bool,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """:func:`compute_state_block_indices` for every state group in one pass.
+
+    The groups' rows are stacked once, so the launches do not grow with the
+    group count (multi-group KDA resolves all its groups at once).
+
+    Args:
+        rows_by_group: Each state group's ``[bs, 2]`` int32 block-id table, as
+            ``rows`` of :func:`compute_state_block_indices`.
+        seq_lens_before: Per-request token count before this forward.
+        validate: Run the host-synchronizing write-side checks.
+
+    Returns:
+        ``(state_in, state_out)`` keyed like ``rows_by_group``: int32
+        unit-stride, 16-byte aligned block ids per request, views of one
+        allocation.
+
+    Raises:
+        ValueError: A group's table holds fewer than ``STATE_TABLE_SLOTS``
+            slots, or ``validate`` finds an invalid input or output block.
+    """
+    if not rows_by_group:
+        return {}, {}
     bs = seq_lens_before.shape[0]
-    rows = rows[:bs]
-    if rows.shape[1] < STATE_TABLE_SLOTS:
-        raise ValueError(
-            f"state paging: {group_id!r} table has {rows.shape[1]} slots; a state "
-            f"group holds {STATE_TABLE_SLOTS} per request (input checkpoint, live)"
-        )
-    checkpoint = rows[:, STATE_INPUT_SLOT]
-    live = rows[:, STATE_LIVE_SLOT]
+    for group_id, rows in rows_by_group.items():
+        if rows.shape[1] < STATE_TABLE_SLOTS:
+            raise ValueError(
+                f"state paging: {group_id!r} table has {rows.shape[1]} slots; a state "
+                f"group holds {STATE_TABLE_SLOTS} per request (input checkpoint, live)"
+            )
+    stacked = torch.stack(
+        [rows[:bs, :STATE_TABLE_SLOTS] for rows in rows_by_group.values()]
+    )
+    checkpoints = stacked[..., STATE_INPUT_SLOT]
+    lives = stacked[..., STATE_LIVE_SLOT]
     has_history = seq_lens_before > 0
-    state_in = torch.where(
-        has_history,
-        torch.where(checkpoint > 0, checkpoint, live),
-        torch.zeros_like(live),
+    # Each group's row starts 16-byte aligned, as a block vector of its own did.
+    states_in, states_out = torch.empty(
+        (2, len(rows_by_group), -(-bs // 4) * 4),
+        dtype=torch.int32,
+        device=stacked.device,
+    )[..., :bs]
+    states_in.copy_(
+        torch.where(has_history, torch.where(checkpoints > 0, checkpoints, lives), 0)
     )
     # The kernels take unit-stride block vectors; a table column is not one,
     # and contiguous() leaves a one-row column at the table's stride, which
     # the kernels would compile per table width.
-    state_out = torch.empty_like(live, memory_format=torch.contiguous_format).copy_(
-        live
-    )
+    states_out.copy_(lives)
 
     if validate:
-        real = (checkpoint != -1) | (live != -1)
-        if bool((state_in[has_history & real] <= 0).any()):
-            raise ValueError(
-                "state paging: the input block is a pad (-1) or hole (0) for a "
-                "request with history; reading it would silently resume from "
-                f"the zero state ({group_id!r} table)"
-            )
-        if bool((state_out[real] <= 0).any()):
-            raise ValueError(
-                "state paging: the live block is a hole (0); the request's "
-                f"working state block must be present in the {group_id!r} table"
-            )
-        # A claimed checkpoint is read-only; the forward must write elsewhere.
-        if bool((checkpoint[checkpoint > 0] == live[checkpoint > 0]).any()):
-            raise ValueError(
-                "state paging: a request's input checkpoint and live block are "
-                "the same block; writing it would corrupt every branch sharing "
-                f"the checkpoint ({group_id!r} table)"
-            )
-        if torch.unique(state_out[real]).numel() != int(real.sum()):
-            raise ValueError(
-                f"state out pages must be unique per batch ({group_id!r} "
-                "table): two requests writing one working state page would "
-                "silently clobber each other"
-            )
-    return state_in.to(torch.int32), state_out.to(torch.int32)
+        for group_id, checkpoint, live, state_in, state_out in zip(
+            rows_by_group, checkpoints, lives, states_in, states_out
+        ):
+            real = (checkpoint != -1) | (live != -1)
+            if bool((state_in[has_history & real] <= 0).any()):
+                raise ValueError(
+                    "state paging: the input block is a pad (-1) or hole (0) for a "
+                    "request with history; reading it would silently resume from "
+                    f"the zero state ({group_id!r} table)"
+                )
+            if bool((state_out[real] <= 0).any()):
+                raise ValueError(
+                    "state paging: the live block is a hole (0); the request's "
+                    f"working state block must be present in the {group_id!r} table"
+                )
+            # A claimed checkpoint is read-only; the forward must write elsewhere.
+            if bool((checkpoint[checkpoint > 0] == live[checkpoint > 0]).any()):
+                raise ValueError(
+                    "state paging: a request's input checkpoint and live block are "
+                    "the same block; writing it would corrupt every branch sharing "
+                    f"the checkpoint ({group_id!r} table)"
+                )
+            if torch.unique(state_out[real]).numel() != int(real.sum()):
+                raise ValueError(
+                    f"state out pages must be unique per batch ({group_id!r} "
+                    "table): two requests writing one working state page would "
+                    "silently clobber each other"
+                )
+    return dict(zip(rows_by_group, states_in)), dict(zip(rows_by_group, states_out))

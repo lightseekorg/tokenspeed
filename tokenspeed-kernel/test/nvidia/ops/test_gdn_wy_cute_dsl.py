@@ -24,6 +24,11 @@ import json
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.attention.gdn import (
+    gdn_gate,
+    gdn_l2norm,
+    torch_gdn_recurrence,
+)
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, shape_capture
 
@@ -73,6 +78,8 @@ def make_case(*, batch, tokens, dtype, state_dtype, tree, strided, heads, vheads
         dt_bias=rand(vheads, dtype=torch.float32),
         initial_state=state,
         initial_state_indices=indices,
+        num_householder=1,
+        decay_lower_bound=None,
         scale=128**-0.5,
         disable_state_update=True,
         use_qk_l2norm=True,
@@ -84,45 +91,40 @@ def make_case(*, batch, tokens, dtype, state_dtype, tree, strided, heads, vheads
     )
 
 
-def reference(case):
+def recurrence(case):
+    """FP64 token-recurrence outputs and per-node K-last states of ``case``;
+    a negative state index starts from zeros."""
     q, k, v = (case[name].double() for name in ("q", "k", "v"))
     if case["use_qk_l2norm"]:
-        q = q / (q.square().sum(-1, keepdim=True) + 1e-6).sqrt()
-        k = k / (k.square().sum(-1, keepdim=True) + 1e-6).sqrt()
-    group = v.shape[2] // q.shape[2]
-    q, k = (x.repeat_interleave(group, 2) for x in (q, k))
-    gate = -case["A_log"].double().exp() * torch.nn.functional.softplus(
-        case["a"].double() + case["dt_bias"].double()
+        q, k = gdn_l2norm(q, 1e-6), gdn_l2norm(k, 1e-6)
+    gate = gdn_gate(
+        case["a"].double(), case["dt_bias"].double(), case["A_log"].double()
     )
-    decay = gate.exp()
-    beta = case["b"].double().sigmoid()
     indices = case["initial_state_indices"].long()
     initial = case["initial_state"][indices.clamp_min(0)].double()
     initial = torch.where((indices >= 0)[:, None, None, None], initial, 0)
-    tokens = q.shape[1]
-    if case["tree_ancestors"] is None:
-        masks = [
-            [(1 << (node + 1)) - 1 for node in range(tokens)] for _ in range(q.shape[0])
+    parents = None
+    if case["tree_ancestors"] is not None:
+        # A node's parent is its deepest ancestor other than itself.
+        parents = [
+            [(mask ^ (1 << node)).bit_length() - 1 for node, mask in enumerate(row)]
+            for row in case["tree_ancestors"].cpu().tolist()
         ]
-    else:
-        masks = case["tree_ancestors"].cpu().tolist()
-    outputs = []
-    for request in range(q.shape[0]):
-        states = []
-        result = []
-        for node in range(tokens):
-            parent = (masks[request][node] ^ (1 << node)).bit_length() - 1
-            h = initial[request] if parent < 0 else states[parent]
-            h = h * decay[request, node, :, None, None]
-            delta = (
-                v[request, node] - (h * k[request, node, :, None, :]).sum(-1)
-            ) * beta[request, node, :, None]
-            h = h + delta[..., None] * k[request, node, :, None, :]
-            scale = 128**-0.5 if case["scale"] is None else case["scale"]
-            result.append((h * q[request, node, :, None, :]).sum(-1) * scale)
-            states.append(h)
-        outputs.append(torch.stack(result))
-    return torch.stack(outputs)
+    return torch_gdn_recurrence(
+        q,
+        k,
+        v,
+        gate,
+        case["b"].double().sigmoid(),
+        initial,
+        scale=128**-0.5 if case["scale"] is None else case["scale"],
+        parents=parents,
+        compute_dtype=torch.float64,
+    )
+
+
+def reference(case):
+    return recurrence(case)[0]
 
 
 @pytest.mark.parametrize(
@@ -261,6 +263,113 @@ def test_wy_graph_refreshes_inputs_and_runtime_geometry(tree, tokens, warm_token
     assert not torch.equal(output, before)
     assert torch.equal(case["initial_state"], pool)
     torch.testing.assert_close(output, run_wy(**case), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tokens", [5, 8, 9, 16])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_wy_pipeline_chunk_boundaries_and_graph_refresh(tokens, state_dtype):
+    from utils import assert_no_cute_compile
+
+    heads, vheads = 8, 32
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    batch = max(256, 2 * sm_count) // vheads + 1
+    case = make_case(
+        batch=batch,
+        tokens=tokens,
+        dtype=torch.bfloat16,
+        state_dtype=state_dtype,
+        tree=False,
+        strided=False,
+        heads=heads,
+        vheads=vheads,
+    )
+    chunk = 4 if tokens <= 8 else 8
+    case["initial_state_indices"][0] = -1
+    case["k"][:, chunk:].mul_(-0.5)
+    case["v"][:, chunk:].mul_(2.0)
+    case["a"][:, chunk - 1] = -4.0
+    case["b"][:, chunk - 1] = 4.0
+    payload_width = (heads + vheads) * 128 + 2 * vheads
+    replay = case["q"].new_full((batch * tokens, payload_width), float("nan"))
+    case["replay_payload"] = replay
+    warm = dict(case)
+    for name in ("q", "k", "v", "a", "b", "initial_state_indices"):
+        warm[name] = case[name][:1]
+    warm["replay_payload"] = replay[:tokens]
+    with kernel_warmup(enabled=True):
+        run_wy(**warm)
+    state_before = case["initial_state"].clone()
+
+    with assert_no_cute_compile():
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = run_wy(**case)
+        for _ in range(2):
+            for name in ("q", "k", "v", "a", "b"):
+                case[name].mul_(-0.75)
+            case["initial_state_indices"].copy_(case["initial_state_indices"].roll(1))
+            replay.fill_(float("nan"))
+            graph.replay()
+            torch.testing.assert_close(
+                output.double(), reference(case), atol=1e-4, rtol=2**-7
+            )
+            expected = torch.cat(
+                [case[name].flatten(2) for name in ("k", "v", "a", "b")], dim=-1
+            )
+            torch.testing.assert_close(replay, expected.flatten(0, 1), atol=0, rtol=0)
+    assert torch.equal(case["initial_state"], state_before)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_wy_t16_warmup_covers_wide_state_tiles(state_dtype):
+    from utils import assert_no_cute_compile
+
+    heads, vheads = 4, 12
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+
+    def inputs(batch, tokens, *, strided):
+        return make_case(
+            batch=batch,
+            tokens=tokens,
+            dtype=torch.bfloat16,
+            state_dtype=state_dtype,
+            tree=True,
+            strided=strided,
+            heads=heads,
+            vheads=vheads,
+        )
+
+    wy._COMPILED.clear()
+    with kernel_warmup(enabled=True):
+        run_wy(**inputs(1, 16, strided=True))
+
+    wide_batch = 2 * sm_count // vheads + 1
+    with assert_no_cute_compile():
+        for batch, tokens, unaligned_state in (
+            (1, 9, False),
+            ((sm_count + vheads - 1) // vheads, 13, False),
+            (wide_batch, 16, False),
+            (wide_batch, 9, True),
+        ):
+            case = inputs(batch, tokens, strided=False)
+            names = ("q", "k", "v")
+            widths = (heads * 128, heads * 128, vheads * 128)
+            projection = torch.cat([case[name].flatten(2) for name in names], dim=-1)
+            for name, part in zip(names, projection.split(widths, dim=-1), strict=True):
+                case[name] = part.view(batch, tokens, -1, 128)
+            if unaligned_state:
+                pool = case["initial_state"]
+                shifted = pool.new_empty((pool.numel() + 1,))[1:].view_as(pool)
+                shifted.copy_(pool)
+                case["initial_state"] = shifted
+            case["initial_state_indices"][0] = -1
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = run_wy(**case)
+            graph.replay()
+            torch.testing.assert_close(
+                output.double(), reference(case), atol=1e-4, rtol=2**-7
+            )
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -484,7 +593,11 @@ def test_wy_registry_selection(tmp_path, tree, solution):
     path = tmp_path / "selection.json"
     ShapeCapture.get().clear()
     with shape_capture(path):
-        output = gdn.gdn_decode_mtp(**case, solution=solution, pending_replay=None)
+        output = gdn.gdn_decode_mtp(
+            **case,
+            solution=solution,
+            pending_replay=None,
+        )
     selected = json.loads(path.read_text())
     assert selected[-1]["kernel_name"] == "cute_dsl_gdn_decode_mtp"
     torch.testing.assert_close(output.double(), reference(case), atol=1e-4, rtol=2**-7)
@@ -508,7 +621,11 @@ def test_wy_selection_refuses_unsupported_execution(tokens, state_update):
     )
     case["disable_state_update"] = not state_update
     with pytest.raises(NoKernelFoundError):
-        gdn_decode_mtp(**case, solution="cute_dsl", pending_replay=None)
+        gdn_decode_mtp(
+            **case,
+            solution="cute_dsl",
+            pending_replay=None,
+        )
 
 
 @pytest.mark.parametrize("tokens,scale", [(1, None), (4, 0.25)])
@@ -573,8 +690,9 @@ def test_wy_empty_batch():
         (128, 128, 16, True, True, "cute_dsl_gdn_decode_mtp"),
         (128, 128, 17, True, False, "flashinfer_gdn_decode_mtp"),
         (64, 128, 4, True, False, "triton_gdn_decode_mtp"),
-        (128, 64, 8, True, True, "triton_gdn_decode_mtp"),
-        (128, 64, 4, True, False, "triton_gdn_decode_mtp"),
+        (128, 32, 8, True, True, "triton_gdn_decode_mtp"),
+        (128, 64, 8, True, True, "cute_dsl_gdn_decode_mtp"),
+        (128, 64, 4, True, False, "cute_dsl_gdn_decode_mtp"),
         (128, 128, 8, False, True, "triton_gdn_decode_mtp"),
         (128, 128, 8, False, False, "flashinfer_gdn_decode_mtp"),
     ],
@@ -583,7 +701,7 @@ def test_wy_empty_batch():
 def test_wy_selection_traits(
     dtype, head_dim, value_head_dim, tokens, output_only, tree, expected
 ):
-    from tokenspeed_kernel.ops.attention.gdn import _attention_format_signature
+    from tokenspeed_kernel.ops.attention._signature import attention_format_signature
     from tokenspeed_kernel.registry import KernelRegistry
     from tokenspeed_kernel.selection import select_kernel
 
@@ -597,7 +715,7 @@ def test_wy_selection_traits(
         select_kernel(
             "attention",
             "gdn_decode_mtp",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             traits={
                 "head_dim": head_dim,
                 "value_head_dim": value_head_dim,
@@ -613,7 +731,7 @@ def test_wy_selection_traits(
 
 
 def test_wy_selection_on_other_vendor(mi350_platform):
-    from tokenspeed_kernel.ops.attention.gdn import _attention_format_signature
+    from tokenspeed_kernel.ops.attention._signature import attention_format_signature
     from tokenspeed_kernel.selection import select_kernel
 
     probe = torch.empty(0, dtype=torch.bfloat16, device="meta")
@@ -621,7 +739,7 @@ def test_wy_selection_on_other_vendor(mi350_platform):
         select_kernel(
             "attention",
             "gdn_decode_mtp",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             platform=mi350_platform,
             traits={
                 "head_dim": 128,
@@ -651,10 +769,18 @@ def test_wy_explicit_solution_is_preserved():
     )
     # The portable kernel's state pool is packed rather than row-padded.
     case["initial_state"] = case["initial_state"].contiguous()
-    actual = gdn_decode_mtp(**case, solution="triton", pending_replay=None)
+    actual = gdn_decode_mtp(
+        **case,
+        solution="triton",
+        pending_replay=None,
+    )
     torch.testing.assert_close(actual.double(), reference(case), atol=1e-4, rtol=2**-7)
     with pytest.raises(NoKernelFoundError):
-        gdn_decode_mtp(**case, solution="flashinfer", pending_replay=None)
+        gdn_decode_mtp(
+            **case,
+            solution="flashinfer",
+            pending_replay=None,
+        )
 
 
 @pytest.mark.parametrize(
@@ -694,7 +820,11 @@ def test_mtp_selects_chain_kernel(tmp_path, state_dtype, strided, solution, expe
     path = tmp_path / "selection.json"
     ShapeCapture.get().clear()
     with shape_capture(path):
-        actual = gdn.gdn_decode_mtp(**case, solution=solution, pending_replay=None)
+        actual = gdn.gdn_decode_mtp(
+            **case,
+            solution=solution,
+            pending_replay=None,
+        )
     selected = json.loads(path.read_text())
     assert selected[-1]["mode"] == "gdn_decode_mtp"
     assert selected[-1]["kernel_name"] == expected
@@ -722,7 +852,11 @@ def test_verify_kernel_warmup_preserves_inputs(tokens, solution):
     tensors = [value for value in case.values() if isinstance(value, torch.Tensor)]
     before = [value.clone() for value in tensors]
     with kernel_warmup(enabled=True):
-        actual = gdn_decode_mtp(**case, solution=solution, pending_replay=None)
+        actual = gdn_decode_mtp(
+            **case,
+            solution=solution,
+            pending_replay=None,
+        )
     torch.testing.assert_close(actual.double(), expected, atol=1e-4, rtol=2**-7)
     assert all(torch.equal(value, saved) for value, saved in zip(tensors, before))
 
@@ -762,7 +896,12 @@ def test_general_verify_warmup_covers_batch_changes(warmup_batch, tokens):
         )
 
     with kernel_warmup(enabled=True):
-        actual = gdn_decode_mtp(**inputs(warmup_batch), pending_replay=None)
+        actual = gdn_decode_mtp(
+            **inputs(warmup_batch),
+            pending_replay=None,
+            num_householder=1,
+            decay_lower_bound=None,
+        )
     assert actual.isfinite().all()
     # Cross the step/tree threshold in both directions and the value-tile boundary.
     boundary = current_platform().sm_count // 4
@@ -771,7 +910,9 @@ def test_general_verify_warmup_covers_batch_changes(warmup_batch, tokens):
     ):
         for batch in (1, 2, 6, max(6, boundary), max(6, boundary + 1), 64):
             case = inputs(batch)
-            actual = gdn_decode_mtp(**case, pending_replay=None)
+            actual = gdn_decode_mtp(
+                **case, pending_replay=None, num_householder=1, decay_lower_bound=None
+            )
             assert actual.isfinite().all()
             if batch == 1:
                 torch.testing.assert_close(
@@ -809,7 +950,11 @@ def test_bf16_write_dispatch_preserves_padding_contract(
     with shape_capture(path):
         if mode == "gdn_decode_mtp":
             case["disable_state_update"] = False
-            actual = gdn.gdn_decode_mtp(**case, solution=solution, pending_replay=None)
+            actual = gdn.gdn_decode_mtp(
+                **case,
+                solution=solution,
+                pending_replay=None,
+            )
         else:
             arguments = {
                 name: case[name]
@@ -827,7 +972,12 @@ def test_bf16_write_dispatch_preserves_padding_contract(
                     "use_qk_l2norm",
                 )
             }
-            actual = gdn.gdn_decode_step(**arguments, solution=solution)
+            actual = gdn.gdn_decode_step(
+                **arguments,
+                solution=solution,
+                num_householder=1,
+                decay_lower_bound=None,
+            )
     torch.testing.assert_close(actual[0].double(), expected[0], atol=1e-4, rtol=2**-7)
     assert not torch.equal(case["initial_state"][2], before[2])
     if solution is None:
@@ -989,3 +1139,250 @@ def test_wy_wide_graph_with_strong_gate_and_negative_state(tokens, unaligned):
     assert not torch.equal(output, initial_output)
     assert output.isfinite().all()
     assert torch.equal(case["initial_state"], before)
+
+
+def _make_gdp_wy_case(
+    *,
+    batch: int,
+    tokens: int,
+    heads: int,
+    vheads: int,
+    value_dim: int = 64,
+    num_householder: int = 3,
+    decay_lower_bound: float | None = -20.0,
+    state_dtype: torch.dtype = torch.float32,
+    tree: bool = False,
+    strided: bool = False,
+    seed: int = 9182,
+):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+
+    def rand(*shape, dtype=torch.bfloat16):
+        return torch.randn(shape, device="cuda", dtype=dtype, generator=gen)
+
+    if strided:
+        q_dim = heads * 128
+        k_dim = heads * num_householder * 128
+        v_dim = vheads * num_householder * value_dim
+        proj = rand(batch * tokens, q_dim + k_dim + v_dim + vheads * value_dim)
+        ab = rand(batch * tokens, vheads + vheads * num_householder + 16)
+        q = proj[:, :q_dim].view(batch, tokens, heads, 128)
+        k = proj[:, q_dim : q_dim + k_dim].view(
+            batch, tokens, heads, num_householder, 128
+        )
+        v = (
+            proj[:, q_dim + k_dim : q_dim + k_dim + v_dim].view(
+                batch, tokens, vheads, num_householder, value_dim
+            )
+            * 0.5
+        )
+        a = ab[:, :vheads].view(batch, tokens, vheads) * 6.0 + 3.0
+        b = (
+            ab[:, vheads : vheads + vheads * num_householder].view(
+                batch, tokens, vheads, num_householder
+            )
+            * 3.0
+        )
+    else:
+        q = rand(batch, tokens, heads, 128)
+        k = rand(batch, tokens, heads, num_householder, 128)
+        v = rand(batch, tokens, vheads, num_householder, value_dim) * 0.5
+        a = rand(batch, tokens, vheads) * 6.0 + 3.0
+        b = rand(batch, tokens, vheads, num_householder) * 3.0
+    backing = rand(batch + 3, vheads + 1, value_dim, 128, dtype=state_dtype) * 0.2
+    state = backing[:, :vheads]
+    indices = torch.arange(batch, 0, -1, device="cuda", dtype=torch.int32)
+    if batch >= 3:
+        indices[1] = -1
+    ancestors = None
+    if tree:
+        masks = []
+        for _ in range(batch):
+            row = []
+            for node in range(tokens):
+                parent = (node - 1) // 2 if node and node != 7 else -1
+                row.append((1 << node) | (row[parent] if parent >= 0 else 0))
+            masks.append(row)
+        ancestors = torch.tensor(masks, device="cuda", dtype=torch.int64)
+    return dict(
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        A_log=torch.empty(vheads, device="cuda", dtype=torch.float32).uniform_(
+            -0.5, 2.0, generator=gen
+        ),
+        dt_bias=rand(vheads, dtype=torch.float32) * 0.5,
+        initial_state=state,
+        initial_state_indices=indices,
+        num_householder=num_householder,
+        decay_lower_bound=decay_lower_bound,
+        scale=128**-0.5,
+        disable_state_update=True,
+        use_qk_l2norm=True,
+        intermediate_states_buffer=None,
+        output_state_indices=None,
+        output_state=None,
+        tree_ancestors=ancestors,
+        replay_payload=None,
+    )
+
+
+def _gdp_reference(case):
+    q, k, v = (case[name].double() for name in ("q", "k", "v"))
+    if case["use_qk_l2norm"]:
+        q, k = gdn_l2norm(q, 1e-6), gdn_l2norm(k, 1e-6)
+    gate = gdn_gate(
+        case["a"].double(),
+        case["dt_bias"].double(),
+        case["A_log"].double(),
+        decay_lower_bound=case["decay_lower_bound"],
+    )
+    indices = case["initial_state_indices"].long()
+    initial = case["initial_state"][indices.clamp_min(0)].double()
+    initial = torch.where((indices >= 0)[:, None, None, None], initial, 0)
+    parents = None
+    if case["tree_ancestors"] is not None:
+        parents = [
+            [(mask ^ (1 << node)).bit_length() - 1 for node, mask in enumerate(row)]
+            for row in case["tree_ancestors"].cpu().tolist()
+        ]
+    out, _ = torch_gdn_recurrence(
+        q,
+        k,
+        v,
+        gate,
+        case["b"].double().sigmoid(),
+        initial,
+        scale=128**-0.5 if case["scale"] is None else case["scale"],
+        parents=parents,
+        compute_dtype=torch.float64,
+    )
+    return out
+
+
+@pytest.mark.parametrize("heads", [5, 24, 40])
+@pytest.mark.parametrize("tokens", [1, 4, 8, 16])
+@pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
+@pytest.mark.parametrize("tree", [False, True])
+def test_wy_gdp_v64_n3_matches_reference(heads, tokens, decay_lower_bound, tree):
+    """CuTe DSL WY V=64, n=3 matches FP64 recurrence across H={5, 24, 40}, T={1,4,8,16}, trees, and lower bounds."""
+    case = _make_gdp_wy_case(
+        batch=3,
+        tokens=tokens,
+        heads=heads,
+        vheads=heads,
+        value_dim=64,
+        num_householder=3,
+        decay_lower_bound=decay_lower_bound,
+        state_dtype=torch.float32,
+        tree=tree,
+        strided=(tokens == 4),
+    )
+    before = case["initial_state"].clone()
+    actual = run_wy(**case)
+    expected = _gdp_reference(case)
+    torch.testing.assert_close(actual.double(), expected, atol=2e-2, rtol=2e-2)
+    assert torch.equal(case["initial_state"], before)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_wy_gdp_v64_n3_replay_payload_and_selection(tmp_path, state_dtype):
+    """Default gdn_decode_mtp selects cute_dsl_gdn_decode_mtp for V=64, n=3 and fills replay_payload."""
+    from tokenspeed_kernel.ops.attention.gdn import gdn_decode_mtp
+
+    batch, tokens, H, V, n = 3, 4, 24, 64, 3
+    case = _make_gdp_wy_case(
+        batch=batch,
+        tokens=tokens,
+        heads=H,
+        vheads=H,
+        value_dim=V,
+        num_householder=n,
+        decay_lower_bound=-20.0,
+        state_dtype=state_dtype,
+        tree=False,
+        strided=False,
+    )
+    width = H * n * 128 + H * n * V + H * (1 + n)
+    payload = torch.empty(batch * tokens, width, device="cuda", dtype=torch.bfloat16)
+    case["replay_payload"] = payload
+    path = tmp_path / "gdp_selection.json"
+    ShapeCapture.get().clear()
+    with shape_capture(path):
+        actual = gdn_decode_mtp(
+            case["q"],
+            case["k"],
+            case["v"],
+            A_log=case["A_log"],
+            a=case["a"],
+            dt_bias=case["dt_bias"],
+            b=case["b"],
+            initial_state=case["initial_state"],
+            initial_state_indices=case["initial_state_indices"],
+            num_householder=n,
+            decay_lower_bound=-20.0,
+            scale=case["scale"],
+            disable_state_update=True,
+            use_qk_l2norm=True,
+            tree_ancestors=None,
+            pending_replay=None,
+            replay_payload=payload,
+        )
+    selected = json.loads(path.read_text())
+    assert selected[-1]["kernel_name"] == "cute_dsl_gdn_decode_mtp"
+    torch.testing.assert_close(
+        actual.double(), _gdp_reference(case), atol=2e-2, rtol=2e-2
+    )
+    expected_payload = torch.cat(
+        [
+            case["k"].reshape(batch * tokens, H * n * 128),
+            case["v"].reshape(batch * tokens, H * n * V),
+            case["a"].reshape(batch * tokens, H),
+            case["b"].reshape(batch * tokens, H * n),
+        ],
+        dim=-1,
+    )
+    assert torch.equal(payload, expected_payload)
+
+
+def test_wy_gdp_no_recompile_across_runtime_args():
+    """Varying B, T within bucket, strides, scale, and decay_lower_bound does not recompile CuTe WY."""
+    warm = _make_gdp_wy_case(
+        batch=2,
+        tokens=4,
+        heads=24,
+        vheads=24,
+        value_dim=64,
+        num_householder=3,
+        decay_lower_bound=-20.0,
+        state_dtype=torch.float32,
+        tree=False,
+        strided=False,
+    )
+    run_wy(**warm)
+    before = len(wy._COMPILED)
+    for batch, tokens, lb, strided, scale in (
+        (1, 2, -20.0, False, None),
+        (3, 3, -15.0, True, 0.125),
+        (5, 4, -10.0, False, 128**-0.5),
+    ):
+        case = _make_gdp_wy_case(
+            batch=batch,
+            tokens=tokens,
+            heads=24,
+            vheads=24,
+            value_dim=64,
+            num_householder=3,
+            decay_lower_bound=lb,
+            state_dtype=torch.float32,
+            tree=False,
+            strided=strided,
+        )
+        case["scale"] = scale
+        out = run_wy(**case)
+        torch.testing.assert_close(
+            out.double(), _gdp_reference(case), atol=2e-2, rtol=2e-2
+        )
+    assert len(wy._COMPILED) == before

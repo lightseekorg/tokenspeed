@@ -18,6 +18,7 @@
 
 import pytest
 import torch
+from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 
 pytestmark = pytest.mark.skipif(
@@ -37,21 +38,11 @@ def quantize(x, pdl):
     )
 
 
-def reference(x):
-    k = x.shape[-1]
-    groups = x.float().reshape(-1, k // 128, 128)
-    raw = groups.abs().amax(-1).clamp_min(1e-10) * (1.0 / 448)
-    bits = raw.view(torch.int32)
-    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0)
-    scales = (exponent << 23).view(torch.float32)
-    q = (groups / scales[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
-    return q.reshape(x.shape), exponent
-
-
 def check(x, q, s):
     k = x.shape[-1]
     m = x.numel() // k
-    expected, exponents = reference(x)
+    expected, exponents = quantize_fp8_ue8m0_groups(x, 128, min_amax=1e-10)
+    exponents = exponents.reshape(-1, k // 128)
     torch.testing.assert_close(
         q.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0
     )

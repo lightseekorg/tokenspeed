@@ -23,11 +23,13 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabScores
+
     from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
     from tokenspeed.runtime.sampling.logits_layout import LogitsLayoutPlan
 
@@ -48,6 +50,9 @@ class LogitsProcessorOutput:
     # that selects from shards (``LogitsProcessor.keep_sampled_logits_vocab_sharded``);
     # ``next_token_logits`` is then None.
     vocab_shard: SampledVocabShard | None = None
+    # True vocabulary width when ``next_token_logits`` is a zero-copy 3-D
+    # untransposed view ``[rows, tp_size, vocab_shard]`` from all-to-all.
+    untransposed_vocab_size: int | None = None
 
     ## Part 2: Sampling output metadata.
     # Selected-token logprobs written by the active SamplingBackend. shape: [#seq]
@@ -67,6 +72,11 @@ class LogitsProcessorOutput:
     # and int64 ids, set by the executor after sampling. shape: [#prefill rows, k]
     sampled_top_logprobs_val: torch.Tensor | None = None
     sampled_top_logprobs_idx: torch.Tensor | None = None
+    # Flat output-token order, including verify-window padding until commit.
+    full_vocab_topk: torch.Tensor | None = None
+    full_vocab_logprobs: torch.Tensor | None = None
+    # Original-logit scores reusable by samplers scoring that same distribution.
+    logprob_scores: FullVocabScores | None = None
 
     ## Part 3: Prefill-only. This part will be assigned in python/tokenspeed/runtime/layers/logits_processor.py::LogitsProcessor
     # The logprobs of the prompt rows the forward's ``InputLogprobPlan``
@@ -76,3 +86,8 @@ class LogitsProcessorOutput:
     # values and int64 ids, most likely first.  shape: [#rows, k]
     input_top_logprobs_val: torch.Tensor | None = None
     input_top_logprobs_idx: torch.Tensor | None = None
+
+    ## Part 4: Internal per-step handoff state.
+    # Pending (NanGuard, ForwardContext) tuple when decode NaN auditing is
+    # deferred into a fused verify-sampling kernel.
+    _deferred_nan_audit: tuple[Any, Any] | None = None

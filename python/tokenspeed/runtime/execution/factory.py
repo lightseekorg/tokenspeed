@@ -32,6 +32,7 @@ from tokenspeed.runtime.execution.model_executor import (
     ModelExecutorConfig,
 )
 from tokenspeed.runtime.execution.model_runner import ModelRunner
+from tokenspeed.runtime.execution.weight_loader import weights_region
 from tokenspeed.runtime.layers.attention.configs.base import is_block_drafter
 from tokenspeed.runtime.layers.logits_processor import (
     should_apply_lm_head_quant_method,
@@ -43,6 +44,7 @@ from tokenspeed.runtime.utils.server_args import AUX_CAPTURE_SPEC_ALGORITHMS, Se
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 
@@ -186,8 +188,8 @@ def configure_draft_target(
     server_args: ServerArgs,
     model_runner: ModelRunner,
     draft_model_runner: ModelRunner,
-) -> None:
-    """Model-to-model wiring that must happen right after both models load.
+) -> type[BaseDrafter]:
+    """Wire the loaded models and return the drafter selected for this checkpoint.
 
     Runs before create_attn_components profiles free memory for the KV-cache
     budget, so weights the draft shares with the target (embed/LM head) are
@@ -214,12 +216,26 @@ def configure_draft_target(
         )
     if DrafterImpl.shares_target_embed_head:
         _share_target_embed_and_head(model_runner, draft_model)
+    if server_args.speculative_draft_lm_head_quantization != "none":
+        # The draft's quantized copy of the shared head is draft weight memory:
+        # allocated like the draft's loaded weights, before the KV-cache
+        # budget is profiled. ServerArgs admits the flag only for drafts
+        # with quantize_lm_head (DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES).
+        with weights_region(
+            draft_model_runner.memory_saver_adapter,
+            server_args,
+            is_draft_worker=True,
+        ):
+            draft_model.quantize_lm_head(
+                server_args.speculative_draft_lm_head_quantization
+            )
     if server_args.speculative_algorithm in AUX_CAPTURE_SPEC_ALGORITHMS:
         # capture the layers the draft was trained on, not the default
         aux_layer_ids = server_args.eagle3_layers_to_capture or _eagle_aux_layer_ids(
             draft_model_runner.model_config.hf_config
         )
         model_runner.model.set_eagle3_layers_to_capture(aux_layer_ids)
+    return DrafterImpl
 
 
 def pipeline_stage_builds_draft(spec_algo: str | None, mapping) -> bool:
@@ -232,8 +248,8 @@ def pipeline_stage_builds_draft(spec_algo: str | None, mapping) -> bool:
     reads only the last stage's final hidden states, so the other stages skip
     its construction, weights and memory: nothing is wired there and
     ``ModelExecutor`` takes ``draft_model_runner=None``. The skip leaves no
-    collective the other stages would have to join: the draft's weight loading
-    synchronizes within its stage (``checkpoint_load_group``), the cache
+    collective the other stages would have to join: the draft's checkpoint
+    reads are scoped to its stage (``checkpoint_load_group``), the cache
     budget's world all-reduce runs with or without a draft, and the layer
     communicators a draft reuses are the target's, scoped to the stage.
     """
@@ -285,7 +301,9 @@ def create_model_runner(
                 is_draft_worker=True,
             )
         if server_args.speculative_algorithm is not None:
-            configure_draft_target(server_args, model_runner, draft_model_runner)
+            draft_model_runner.drafter_impl = configure_draft_target(
+                server_args, model_runner, draft_model_runner
+            )
 
     return model_runner, draft_model_runner
 
@@ -306,16 +324,12 @@ def create_model_executor(
 
     max_bs = config.max_num_seqs // max(config.data_parallel_size, 1)
 
-    max_draft_tokens_per_req = (
-        config.spec_num_tokens if config.spec_algo is not None else 1
-    )
-
     with token_to_kv_pool.arena.memory_saver_adapter.named_region("runtime_states"):
         sampling_backend = create_sampling_backend(
             server_args,
             hf_config=model_runner.model_config.hf_text_config,
             max_bs=max_bs,
-            max_draft_tokens_per_req=max_draft_tokens_per_req,
+            max_draft_tokens_per_req=config.output_length,
             device=config.device,
             max_req_pool_size=config.max_req_pool_size,
             vocab_size=config.vocab_size,

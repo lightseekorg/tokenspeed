@@ -1,10 +1,30 @@
 #!/bin/bash
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 set -e
 
 # ============================================================
 # Platform dispatcher
 #
-# AMD/ROCm runners (e.g. amd-mi35x-* and amd-mi355-*) share the same
+# AMD/ROCm runners (e.g. amd-mi350-* and amd-mi355-*) share the same
 # install entry point in CI yaml configs, but need a different toolchain.
 # Hand off to the ROCm-specific script when running on an AMD runner.
 # ============================================================
@@ -92,8 +112,8 @@ apt_install_with_retry() {
 }
 
 ensure_flashinfer_jit_cache() {
-    # Blackwell runner images preinstall flashinfer-jit-cache; it must
-    # match the flashinfer-python pin exactly or flashinfer refuses to import.
+    # Match the Blackwell runner's preinstalled cache to the Python pin so
+    # FlashInfer can use the precompiled kernels.
     if [[ "${CI_RUNNER_LABEL:-}" != gb200* && "${CI_RUNNER_LABEL:-}" != gb300* && "${CI_RUNNER_LABEL:-}" != b200* && "${CI_RUNNER_LABEL:-}" != b300* && "${CI_RUNNER_LABEL:-}" != slurm-gb200-* && "${CI_RUNNER_LABEL:-}" != slurm-gb300-* && "${CI_RUNNER_LABEL:-}" != slurm-b300-* ]]; then
         return 0
     fi
@@ -179,8 +199,7 @@ if [[ "${FLASHINFER_PIN_VERSION}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.dev([0-9]{8})$ ]
     NIGHTLY_TAG="nightly-v${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
     NIGHTLY_BASE="https://github.com/flashinfer-ai/flashinfer/releases/download/${NIGHTLY_TAG}"
     NIGHTLY_WHEEL="$(cache_remote_wheel "${NIGHTLY_BASE}/flashinfer_python-${FLASHINFER_PIN_VERSION}-py3-none-any.whl")"
-    # flashinfer-cubin must match too: runner images preinstall an older one
-    # and flashinfer's import-time version check refuses the mismatch.
+    # Match the cubin wheel so FlashInfer can use the precompiled kernels.
     NIGHTLY_CUBIN_WHEEL="$(cache_remote_wheel "${NIGHTLY_BASE}/flashinfer_cubin-${FLASHINFER_PIN_VERSION}-py3-none-any.whl")"
     echo "Pre-installing nightly FlashInfer Python + cubin from GitHub release: ${NIGHTLY_TAG}"
     pip_install_with_retry pip3 install --break-system-packages --no-deps \
@@ -188,6 +207,7 @@ if [[ "${FLASHINFER_PIN_VERSION}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.dev([0-9]{8})$ ]
 fi
 cd ${WORKSPACE}
 export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cu${CUINDEX}"
+pip_install_with_retry pip3 install -r "${CUDA_REQ}" --no-build-isolation
 TOKENSPEED_KERNEL_BACKEND=cuda FLASHINFER_CUDA_ARCH_LIST="${FI_ARCH}" \
 pip_install_with_retry pip3 install tokenspeed-kernel/python/ --no-build-isolation -v
 show_nvcc_cache_stats after
@@ -260,6 +280,9 @@ if [ -n "${FLASHINFER_PYTHON_SPEC}" ]; then
         0.7.3) FLASHINFER_CUBIN_SHA256="115b96065fa2dcc1674c74fcb0544ec2890a6fa4a8519b2251d1f6ab3d780093" ;;
         0.7.4) FLASHINFER_CUBIN_SHA256="8af62986f52e8cd29d1eaef7ecc63c441c1c214bd33175019a8f548a128bc2e2" ;;
         0.7.5) FLASHINFER_CUBIN_SHA256="d9e45f4b025d1fd81ad99dc73a2d865e1037b1313fe7bc04de8bfb4d2612a71c" ;;
+        0.7.6) FLASHINFER_CUBIN_SHA256="e96f034a667dd726f7dcd693f2cbce96ccca488e6fe6b1e4c3e249f56d0a3219" ;;
+        0.7.7) FLASHINFER_CUBIN_SHA256="713a28645f6ca3a46fd7b78311a1a432aef63e80b59caf71a4c7166443be4a33" ;;
+        0.7.8) FLASHINFER_CUBIN_SHA256="fafb513bf4f891ebfcafd66fda374cdd4c5ea329a9c61f5cffd392ea12ef50c9" ;;
         *) echo "No SHA256 pinned for flashinfer-cubin ${FLASHINFER_VERSION}" >&2; exit 1 ;;
     esac
     # Nightlies version as X.Y.Z.devYYYYMMDD but tag as nightly-vX.Y.Z-YYYYMMDD,

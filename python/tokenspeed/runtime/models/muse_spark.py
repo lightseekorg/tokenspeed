@@ -26,7 +26,7 @@ import re
 from collections.abc import Iterable
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 import torch.distributed as dist
@@ -51,7 +51,6 @@ from tokenspeed_kernel.ops.layernorm import (
 )
 from tokenspeed_kernel.ops.moe import (
     FUSED_ROUTING_MAX_TOKENS,
-    PreparedNvfp4Routing,
     gather_moe_routes,
     moe_sigmoid_bias_topk_routing,
     moe_sorted_gate_up,
@@ -134,7 +133,11 @@ from tokenspeed.runtime.layers.quantization.utils import (
 )
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
-from tokenspeed.runtime.models.base import BaseCausalLM, BaseTransformerModel
+from tokenspeed.runtime.models.base import (
+    BaseCausalLM,
+    BaseTransformerModel,
+    RoutedExpertShape,
+)
 from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.muse_spark_audio import MuseSparkAudioTower
 from tokenspeed.runtime.models.muse_spark_monokernel import (
@@ -1244,25 +1247,33 @@ class MuseSparkAttention(nn.Module):
         normalized_fp8: tuple[torch.Tensor, torch.Tensor] | None,
         ctx: ForwardContext,
         owned_global_rows: int | None,
-        project: bool,
+        heads_to_owners_rows: int | None,
     ) -> tuple[torch.Tensor, int | None, int]:
         """Attend over rows already passed through ``normalize``.
 
-        Without ``project`` the gated heads [rows, heads * head_dim] come back
-        unprojected, for the owner-side output projection
-        (``project_owned_heads``).
+        ``heads_to_owners_rows``: the global row count when the attention
+        heads go to the token owners, which project them
+        (``_heads_to_owners_applies``, ``_project_owned_heads``); returns this
+        rank's owned rows then. None projects here.
         ``normalized_fp8`` is the rows' per-row FP8 copy from their producer,
         or None.
         """
         # NVIDIA gathers owned rows into the projection; Iris projects them in place.
-        # Without ``project`` the forward runs on Iris owned rows
-        # (_heads_to_owners_applies needs an Iris state, which only gfx950
-        # prepares), never on the NVIDIA gathered rows.
+        # heads_to_owners runs on Iris owned rows (_heads_to_owners_applies
+        # needs an Iris state, which only gfx950 prepares), never on the
+        # NVIDIA gathered rows.
         gathered = owned_global_rows is not None and self.owned_projections is not None
+        heads_to_owners = heads_to_owners_rows is not None
+        owner_gate = None
         if owned_global_rows is not None and not gathered:
             projected = self.qkv_proj.project_owned_rows(normalized, owned_global_rows)
             iris = self.iris_state
             assert iris is not None
+            if heads_to_owners:
+                # The owner gates its own rows after the heads come back, so
+                # the exchange moves Q/K/V only (10240 of the 18432 columns).
+                # Copied now: the exchange frees the projection's buffer.
+                owner_gate = iris.owned_gate_columns(projected, owned_global_rows)
         if (
             owned_global_rows is not None
             and not gathered
@@ -1286,9 +1297,12 @@ class MuseSparkAttention(nn.Module):
                 self.rms_norm_eps,
                 self.q_scale,
                 payload=_collective_payload(ctx.forward_mode),
+                gate=not heads_to_owners,
             )
             prepared = self.attn.store_prepared(q, k, v, ctx)
             output = self.attn.attend(prepared.q, prepared.k, prepared.v, ctx)
+            if heads_to_owners:
+                return self._project_owned_heads(output, owner_gate, owned_global_rows)
             gated = False
         else:
             if gathered:
@@ -1301,7 +1315,17 @@ class MuseSparkAttention(nn.Module):
                     projected,
                     owned_global_rows,
                     payload=_collective_payload(ctx.forward_mode),
+                    gate=not heads_to_owners,
                 )
+                if heads_to_owners:
+                    q, k, v = qkv_gate.split(
+                        (self.q_size, self.kv_size, self.kv_size), dim=-1
+                    )
+                    return self._project_owned_heads(
+                        self.attn(q, k, v, positions, ctx),
+                        owner_gate,
+                        owned_global_rows,
+                    )
             elif normalized.shape[0] == 0:
                 return normalized.new_empty((0, self.hidden_size)), None, 1
             else:
@@ -1331,7 +1355,7 @@ class MuseSparkAttention(nn.Module):
             # One row normalizes and gates inside the output projection's GEMV.
             projection_out = (
                 self._acquire_projection_output(output)
-                if project
+                if not heads_to_owners
                 and output.shape[0] == 1
                 and mv_weightless_rmsnorm_gated_sigmoid_supported(
                     output,
@@ -1369,27 +1393,50 @@ class MuseSparkAttention(nn.Module):
                 None,
                 1,
             )
-        return self._project(output) if project else (output, None, 1)
+        if heads_to_owners:
+            # No QKVG exchange ran (all rows projected here): gated already.
+            return self._project_owned_heads(output, None, heads_to_owners_rows)
+        return self._project(output)
 
-    def project_owned_heads(self, heads: torch.Tensor, rows: int) -> torch.Tensor:
-        """Project this rank's gated heads of all rows on the token owners.
+    def _project_owned_heads(
+        self, heads: torch.Tensor, gate: torch.Tensor | None, rows: int
+    ) -> tuple[torch.Tensor, None, int]:
+        """Project this rank's heads of all rows on the token owners.
 
         The heads [rows, heads * head_dim] go to the token owners (an
-        all-to-all), and each owner projects its rows through the whole output
-        projection. Replaces the per-rank partial projection plus owned-row
-        reduce-scatter (``--owned-attention-output all-to-all``); a
+        all-to-all). With ``gate``, the owner's rows of every rank's gate
+        (``owned_gate_columns``), the heads come ungated and each owner
+        normalizes and gates its rows, writing the gated rows over ``gate``
+        in place (its values are gone afterwards); None means they are gated
+        already. Each owner then projects its rows through the whole output
+        projection. Replaces the per-rank partial projection plus
+        owned-row reduce-scatter (``--owned-attention-output all-to-all``); a
         summation-order change. Returns this rank's owned rows [ceil(rows /
         tp_size), hidden_size].
         """
-        # The decoder calls this only where _heads_to_owners_applies found the
-        # gathered weight and the layer's Iris state, which is this module's.
         gathered = self.iris_state.all_to_all_heads_to_owners(
             heads.reshape(rows, -1), rows
         )
-        return self.owned_output_proj(gathered)[0]
+        if gate is None:
+            return self.owned_output_proj(gathered)[0], None, 1
+        # One row per rank's heads: the same per-head tiles, so the same bits,
+        # as gating on the head ranks (BF16 payload; under int8-block16 the
+        # gate here was never encoded). The gated rows overwrite the gate's
+        # borrowed buffer (acquire_owned_gate) instead of new storage.
+        local_width = self.num_heads * self.head_dim
+        gated = weightless_rmsnorm_gated_sigmoid(
+            gathered.view(-1, local_width),
+            gate.view(-1, local_width),
+            self.num_heads,
+            self.head_dim,
+            self.rms_norm_eps,
+            pdl_enabled(),
+            out=gate.view(-1, local_width),
+        )
+        return self.owned_output_proj(gated.view_as(gathered))[0], None, 1
 
     def prepare_owned_output_weight(self) -> None:
-        """Gather the whole output projection for ``project_owned_heads``.
+        """Gather the whole output projection for ``_project_owned_heads``.
 
         Runs once the shards are loaded; a no-op unless
         ``--owned-attention-output all-to-all``.
@@ -1590,6 +1637,60 @@ def _collective_payload(forward_mode: ForwardMode) -> str:
     return "bf16"
 
 
+def _owned_exit_wait(
+    owned_global_rows: int, iris: MuseIrisState, forward_mode: ForwardMode
+) -> bool:
+    """Whether a layer's owned-row collectives wait at exit for peers' reads.
+
+    Decode (and verify) layers below the QKVG all-to-all's rows launch them
+    in the order "Owned-row exit waits" (MuseIrisState) covers, so they skip
+    the waits where the producer buffer allows; the forward's final row gather
+    and the draft taps keep theirs. Extend forwards keep every wait.
+    """
+    return not (
+        forward_mode.is_decode()
+        and owned_global_rows < MUSE_OWNED_QKVG_MIN_TOKENS
+        and iris.can_skip_owned_exit_waits(owned_global_rows)
+    )
+
+
+def _warm_exit_free_boundaries(
+    norms: Iterable[tuple[nn.Module, nn.Module]], width: int, device: torch.device
+) -> None:
+    """Compile the residual boundary that writes the row gather's source.
+
+    Exit-free decode layers write their next input into pull scratch with
+    write-through stores (MuseSparkDecoderLayer), a kernel variant no startup
+    forward may reach. ``norms`` holds each layer's post-feedforward norm
+    with the next layer's input norm. One row a pair, into a scratch tensor
+    rather than the symmetric buffer: only the norms' constants, the dtypes
+    and the 16-byte alignment select the compiled kernel.
+    """
+    if resolve_kernel_override("residual", "post_norm_residual_pre_norm", None):
+        return
+    stream = torch.zeros((1, width), dtype=torch.float32, device=device)
+    branch = torch.zeros((1, width), dtype=torch.bfloat16, device=device)
+    coefficient = torch.zeros(width, dtype=torch.float32, device=device)
+    next_input = torch.empty((1, width), dtype=torch.bfloat16, device=device)
+    for post_norm, next_norm in norms:
+        post_norm_residual_pre_norm_bf16(
+            stream,
+            branch,
+            post_norm.weight,
+            post_norm.eps,
+            post_norm.weight_offset,
+            coefficient,
+            coefficient,
+            next_norm.weight,
+            next_norm.eps,
+            next_norm.weight_offset,
+            pdl_enabled(),
+            None,
+            1,
+            pre_bf16_out=next_input,
+        )
+
+
 class PreparedFP32RouterGEMV(nn.Module):
     """Own the Muse router weight and its selected GEMV's persistent layout."""
 
@@ -1704,6 +1805,13 @@ class MuseSparkRouter(PreparedFP32RouterGEMV):
         self.e_score_correction_bias = nn.Parameter(
             torch.empty(num_experts, dtype=torch.float32), requires_grad=False
         )
+
+
+class _PreparedExpertRouting(Protocol):
+    """A selected expert kernel's buffers for Muse's fused top-k router."""
+
+    @property
+    def routing(self) -> object: ...
 
 
 class MuseSparkMoE(nn.Module):
@@ -1881,8 +1989,8 @@ class MuseSparkMoE(nn.Module):
         self.uses_petit = self.experts.plan["a2a_backend"] == "gluon_petit"
         if self.uses_petit and not self.exchanges_rank_local_rows:
             raise ValueError("Muse Spark runs Gluon Petit only under attention DP")
-        # Decode-sized batches route in the top-k kernel; each token count keeps its own GEMM workspace.
-        self.prepared_routing: dict[int, PreparedNvfp4Routing] = {}
+        # The fused decode router reuses the selected backend's per-layer metadata.
+        self.prepared_routing: dict[int, _PreparedExpertRouting | None] = {}
         self.iris_state: MuseIrisState | None = None
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
@@ -1907,11 +2015,13 @@ class MuseSparkMoE(nn.Module):
         *,
         owned_rows: bool,
         payload: str,
+        exit_wait: bool,
     ) -> torch.Tensor:
         """Complete TP routes before normalization, or sum normalized EP routes.
 
         ``payload`` is the owned-row reduce-scatters' encoding
-        (``_collective_payload``)."""
+        (``_collective_payload``) and ``exit_wait`` whether they wait at exit
+        (``_owned_exit_wait``)."""
         norm = self.post_expert_norm
         iris = self.iris_state
         if self.tp_size > 1:
@@ -1952,7 +2062,9 @@ class MuseSparkMoE(nn.Module):
                 )
             if owned_rows:
                 assert iris is not None
-                routes = iris.reduce_scatter_owned_routes(routes, route_map, num_tokens)
+                routes = iris.reduce_scatter_owned_routes(
+                    routes, route_map, num_tokens, exit_wait=exit_wait
+                )
                 num_tokens = routes.shape[0]
                 first = iris.all_reduce.rank_in_group * num_tokens
                 route_weights = route_weights[first : first + num_tokens]
@@ -2008,6 +2120,7 @@ class MuseSparkMoE(nn.Module):
                     norm.eps,
                     norm.weight_offset,
                     payload=payload,
+                    exit_wait=exit_wait,
                 )
                 if reduced is not None:
                     return reduced
@@ -2089,7 +2202,9 @@ class MuseSparkMoE(nn.Module):
                 # The kernel already summed over the EP ranks.
                 return combined
             if owned_rows:
-                return iris.reduce_scatter_owned_rows(combined, payload=payload)
+                return iris.reduce_scatter_owned_rows(
+                    combined, payload=payload, exit_wait=exit_wait
+                )
         if not owned_rows and self.ep_size <= 1:
             return combined
         if not current_platform().is_cdna4:
@@ -2102,7 +2217,9 @@ class MuseSparkMoE(nn.Module):
                 output.copy_(combined)
             combined = output
         if owned_rows:
-            return iris.reduce_scatter_owned_rows(combined, payload=payload)
+            return iris.reduce_scatter_owned_rows(
+                combined, payload=payload, exit_wait=exit_wait
+            )
         return _muse_all_reduce(self.iris_state, (combined,), self.ep_group)[0]
 
     def _experts_combined(
@@ -2114,15 +2231,17 @@ class MuseSparkMoE(nn.Module):
         router_logits: torch.Tensor | None,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
-        prepared: PreparedNvfp4Routing | None,
+        prepared: _PreparedExpertRouting | None,
         owned_rows: bool,
         *,
         payload: str,
+        exit_wait: bool,
     ) -> torch.Tensor:
         """Run the experts and complete sharded routes before normalization.
 
         ``payload`` is the owned-row reduce-scatters' encoding
-        (``_collective_payload``)."""
+        (``_collective_payload``) and ``exit_wait`` whether they wait at exit
+        (``_owned_exit_wait``)."""
         norm_weight = self.post_expert_norm.weight
         iris = self.iris_state
         if (
@@ -2154,6 +2273,7 @@ class MuseSparkMoE(nn.Module):
             x_quantized=compressed_quantized,
             routing_prepared=prepared,
             deferred_out=deferred_out,
+            routing_staged=False,
         )
         if deferred_out is not None:
             assert gemm2_out.data_ptr() == deferred_out.data_ptr()
@@ -2184,6 +2304,7 @@ class MuseSparkMoE(nn.Module):
             route_weights=topk_weights,
             owned_rows=owned_rows,
             payload=payload,
+            exit_wait=exit_wait,
         )
 
     def _forward_owned_projections(
@@ -2236,8 +2357,10 @@ class MuseSparkMoE(nn.Module):
             max_num_tokens_per_gpu,
             None,
             False,
-            # Rank-local rows: no owned-row collective reads the payload.
+            # Rank-local rows: no owned-row collective reads the payload or
+            # waits at exit.
             payload="bf16",
+            exit_wait=True,
         )
         return (
             owned.matmul_to_owners(combined, rows, self.post_expert_proj.weight),
@@ -2388,17 +2511,22 @@ class MuseSparkMoE(nn.Module):
             or torch.cuda.is_current_stream_capturing()
         ):
             return
-        self.prepared_routing[tokens] = prepare_nvfp4_routing(
-            self.experts,
-            compressed_quantized,
-            topk_ids,
-            topk_weights,
-            None,
-            pdl_enabled(),
-        )
+        if self.experts.plan.get("prepare_routing") is None:
+            self.prepared_routing[tokens] = prepare_nvfp4_routing(
+                self.experts,
+                compressed_quantized,
+                topk_ids,
+                topk_weights,
+                None,
+                pdl_enabled(),
+            )
+        else:
+            self.prepared_routing[tokens] = cast(
+                _PreparedExpertRouting | None, self.experts.prepare_routing(tokens)
+            )
 
     def _select_experts(
-        self, router_logits: torch.Tensor, prepared: PreparedNvfp4Routing | None
+        self, router_logits: torch.Tensor, prepared: _PreparedExpertRouting | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Top-k route weights and ids; with prepared GEMMs the same launch fills their routing."""
         if prepared is not None:
@@ -2412,6 +2540,7 @@ class MuseSparkMoE(nn.Module):
                 self.experts_per_rank,
                 prepared.routing,
                 pdl_enabled(),
+                bias_space="score",
             )
         return moe_topk(
             router_logits=router_logits,
@@ -2428,6 +2557,7 @@ class MuseSparkMoE(nn.Module):
             topk_weights_dtype=torch.float32,
             override=None,
             solution=None,
+            bias_space="score",
         )
 
     def forward(
@@ -2440,13 +2570,16 @@ class MuseSparkMoE(nn.Module):
         project: bool,
         *,
         payload: str,
+        exit_wait: bool,
     ) -> tuple[torch.Tensor, int | None]:
         """Route BF16 ``hidden_states`` (router reads the FP32 ``router_input``) through the experts.
 
         The returned projection may defer its gather to the residual boundary.
         Without ``project`` the combined expert rows are returned unprojected
         for a boundary that applies ``post_expert_proj`` itself. ``payload``
-        is the owned-row reduce-scatters' encoding (``_collective_payload``).
+        is the owned-row reduce-scatters' encoding (``_collective_payload``)
+        and ``exit_wait`` whether the owned-row collectives wait at exit
+        (``_owned_exit_wait``).
         """
         if owned_global_rows is not None and self.iris_state is None:
             assert project
@@ -2562,6 +2695,7 @@ class MuseSparkMoE(nn.Module):
                         owned_global_rows - iris.all_reduce.rank_in_group * local_rows,
                     ),
                 ),
+                exit_wait=exit_wait,
             )
             compressed_quantized = None
             router_logits = None
@@ -2580,6 +2714,7 @@ class MuseSparkMoE(nn.Module):
             prepared,
             owned_global_rows is not None,
             payload=payload,
+            exit_wait=exit_wait,
         )
         if not project:
             assert owned_global_rows is None
@@ -2667,6 +2802,7 @@ class MuseSparkMoE(nn.Module):
             num_global_tokens=rows,
             max_num_tokens_per_gpu=rows,
             do_finalize=False,
+            routing_staged=False,
         )
         if route_map is None:
             # Map-less routes are in token order with every row defined.
@@ -2729,6 +2865,7 @@ class MuseSparkMoE(nn.Module):
                 num_global_tokens=sum(counts),
                 max_num_tokens_per_gpu=max(counts),
                 do_finalize=False,
+                routing_staged=False,
             )
             if not rows:
                 return hidden_states.new_empty((0, output_size))
@@ -2943,9 +3080,13 @@ class MuseSparkDecoderLayer(nn.Module):
         """
         iris = None
         owned_qkvg = False
+        # Whether this layer's owned-row collectives wait at exit.
+        exit_wait = True
         if owned_global_rows is not None:
             iris = self.iris_state
             assert iris is not None or self.self_attn.owned_projections is not None
+            if iris is not None:
+                exit_wait = _owned_exit_wait(owned_global_rows, iris, ctx.forward_mode)
             # NVIDIA projects owned rows from layer zero; Iris past it at large batches.
             owned_qkvg = iris is None or (
                 self.comm_manager.layer_id > 0
@@ -3001,17 +3142,16 @@ class MuseSparkDecoderLayer(nn.Module):
                 attention_input_fp8,
                 ctx,
                 owned_global_rows if owned_qkvg else None,
-                not heads_to_owners,
+                owned_global_rows if heads_to_owners else None,
             )
-            if heads_to_owners:
-                attention_output = self.self_attn.project_owned_heads(
-                    attention_output, owned_global_rows
-                )
-            elif owned_global_rows is not None and iris is not None:
-                attention_output = iris.reduce_scatter_owned_rows(
-                    attention_output,
-                    payload=_collective_payload(ctx.forward_mode),
-                )
+            if owned_global_rows is not None and iris is not None:
+                # Heads sent to their owners come back as owned rows already.
+                if not heads_to_owners:
+                    attention_output = iris.reduce_scatter_owned_rows(
+                        attention_output,
+                        payload=_collective_payload(ctx.forward_mode),
+                        exit_wait=exit_wait,
+                    )
             elif (
                 self.self_attn.o_proj.tp_size > 1
                 and not self.self_attn.o_proj.reduce_results
@@ -3022,6 +3162,10 @@ class MuseSparkDecoderLayer(nn.Module):
                 pre_norm = self.pre_feedforward_layernorm
                 post_norm = self.post_attention_layernorm
                 alpha, beta = self.post_attention_residual_gate._gate_coefficients()
+                # Not a registry dispatch: the fused all-reduce + boundary
+                # kernels exchange through mailboxes on the Iris symmetric
+                # heap, which only the prepared state sizes and owns, so the
+                # state picks the kernel.
                 if iris is not None and iris.can_all_reduce_symmetric_boundary(
                     attention_output,
                     hidden_states,
@@ -3136,6 +3280,7 @@ class MuseSparkDecoderLayer(nn.Module):
                 owned_global_rows,
                 project=not project_in_boundary,
                 payload=_collective_payload(ctx.forward_mode),
+                exit_wait=exit_wait,
             )
         if project_in_boundary:
             hidden_states, next_attention_input = (
@@ -3174,6 +3319,13 @@ class MuseSparkDecoderLayer(nn.Module):
             if current_platform().is_cdna4
             else post_norm_residual_pre_norm
         )
+        # Owned rows below the QKVG all-to-all gather the next attention input.
+        gather_next = (
+            owned_global_rows is not None
+            and next_weight is not None
+            and iris is not None
+            and owned_global_rows < MUSE_OWNED_QKVG_MIN_TOKENS
+        )
         # The next layer's QKV, when it runs in FP8, reads the per-row FP8
         # copy the boundary writes alongside the BF16 rows. Every layer's QKV
         # takes the same rows, so this layer's answers for the next.
@@ -3191,6 +3343,25 @@ class MuseSparkDecoderLayer(nn.Module):
             hidden_states, next_attention_input, next_attention_input_fp8 = (
                 post_norm_residual_pre_norm_bf16_fp8(*boundary_args)
             )
+        elif (
+            gather_next
+            and not exit_wait
+            # Only the Triton boundary writes into supplied storage; a kernel
+            # override keeps the staged gather.
+            and resolve_kernel_override("residual", "post_norm_residual_pre_norm", None)
+            is None
+        ):
+            next_attention_input_fp8 = None
+            # Exit-free decode only: the boundary writes this rank's rows
+            # straight into the gather's source with write-through stores, so
+            # the gather neither stages nor releases them. Same kernel and
+            # arithmetic, another address. Waiting layers (prefill) keep the
+            # staged gather and the kernel variant their warm forwards
+            # compile; prepare_communication_runtime compiles this one.
+            hidden_states, next_attention_input = post_norm_residual_pre_norm_bf16(
+                *boundary_args,
+                pre_bf16_out=iris.acquire_owned_gather_source(owned_global_rows),
+            )
         else:
             next_attention_input_fp8 = None
             boundary_outputs = boundary(*boundary_args)
@@ -3198,14 +3369,12 @@ class MuseSparkDecoderLayer(nn.Module):
                 boundary_outputs[0],
                 boundary_outputs[-1],
             )
-        if (
-            owned_global_rows is not None
-            and next_attention_input is not None
-            and iris is not None
-            and owned_global_rows < MUSE_OWNED_QKVG_MIN_TOKENS
-        ):
+        if gather_next:
             next_attention_input = iris.all_gather_owned_rows(
-                next_attention_input, owned_global_rows, False
+                next_attention_input,
+                owned_global_rows,
+                not exit_wait,
+                exit_wait=exit_wait,
             )
         return hidden_states, next_attention_input, next_attention_input_fp8
 
@@ -3251,12 +3420,6 @@ class MuseSparkModel(BaseTransformerModel):
             quant_config=quant_config,
             prefix=prefix,
         )
-        self.norm = MuseSparkRMSNorm(
-            hidden_size=config.hidden_size,
-            eps=config.rms_norm_eps,
-            has_weight=True,
-            weight_offset=OUTPUT_GAIN_OFFSET,
-        )
         self.iris_state: MuseIrisState | None = None
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
@@ -3267,6 +3430,14 @@ class MuseSparkModel(BaseTransformerModel):
         # set by prepare_monokernel_state once the Iris collectives exist.
         # None with the regular layers.
         self.monokernel_state: MuseSparkMonokernelState | None = None
+
+    def resolve_norm(self, config: MuseSparkConfig) -> nn.Module:
+        return MuseSparkRMSNorm(
+            hidden_size=config.hidden_size,
+            eps=config.rms_norm_eps,
+            has_weight=True,
+            weight_offset=OUTPUT_GAIN_OFFSET,
+        )
 
     def resolve_layers(
         self,
@@ -3477,7 +3648,9 @@ class MuseSparkModel(BaseTransformerModel):
         if owned_global_rows is not None:
             iris = self.iris_state
             hidden_states = (
-                iris.all_gather_owned_rows(hidden_states, rows, False)
+                # The forward's last owned-row collective waits at exit: later
+                # ordinary reductions and forwards write its source.
+                iris.all_gather_owned_rows(hidden_states, rows, False, exit_wait=True)
                 if iris is not None
                 else self.owned_projections.gather_rows(hidden_states, rows)
             )
@@ -3504,24 +3677,31 @@ class MuseSparkModel(BaseTransformerModel):
         across a capture.
         """
         if owned_global_rows is None:
-            # The final capture (index num_layers + 1) gathers like the last layer's.
-            layer = self.layers[min(layer_index, len(self.layers) - 1)]
+            if layer_index < len(self.layers):
+                comm = self.layers[layer_index].comm_manager
+                scattered = comm.needs_pre_attn_all_gather()
+                gather = comm.gather_residual
+            else:
+                # The final capture (num_layers + 1) is in the last layer's MLP layout.
+                comm = self.layers[-1].comm_manager
+                scattered = comm.needs_final_all_gather()
+                gather = comm.gather_final_residual
             tap = hidden_states
             # Scattered rows are rounded before the gather, so it moves BF16.
-            if (
-                ctx.target_capture_sink is None
-                or layer.comm_manager.needs_pre_attn_all_gather()
-            ):
+            if ctx.target_capture_sink is None or scattered:
                 tap = tap.to(self.embed_tokens.weight.dtype)
-            tap = layer.comm_manager.gather_residual(tap, ctx)
+            tap = gather(tap, ctx)
         elif self.iris_state is None:
             tap = self.owned_projections.gather_rows(
                 hidden_states.to(self.embed_tokens.weight.dtype), owned_global_rows
             )
         else:
             iris = self.iris_state
-            # Round FP32 to BF16 directly into the gather's pull scratch,
-            # saving the copy a separate BF16 tensor would need.
+            # Round FP32 to BF16 directly into the producer buffer's
+            # post-expert region (acquire_owned_post_expert_output), saving
+            # the copy a separate BF16 tensor would need. Not into pull
+            # scratch: peers may still read it after the previous layer's
+            # exit-free row gather.
             tap = iris.all_gather_owned_stream_bf16(hidden_states, owned_global_rows)
         aux_hidden_states.append(tap)
         if ctx.target_capture_sink is not None:
@@ -3942,6 +4122,14 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                     f"no owned-row layout for forwards of up to {max_num_tokens} tokens"
                 )
             )
+        if heads_to_owners:
+            # Before the KV cache is sized: the owners' gate rows reuse it.
+            state.prepare_owned_gate()
+            gate = state.owned_gate
+            logger.info(
+                f"Muse owners' gate buffer for --owned-attention-output "
+                f"all-to-all: {gate.numel() * gate.element_size()} bytes a rank"
+            )
         self.model.iris_state = state
         # Startup might not reduce any payload in the two-shot pull's window.
         state.warmup_reduce_outputs()
@@ -4019,6 +4207,19 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             for projection in (layer.mlp.pre_expert_proj, layer.mlp.post_expert_proj):
                 if isinstance(projection, _MuseGatheredLinear):
                     projection.iris_state = state
+        if state.can_skip_owned_exit_waits(MUSE_OWNED_ROWS_MIN_TOKENS):
+            # Only decode layers in the owned-row window skip their exit
+            # waits, and decode capture may not reach that window.
+            state.warmup_owned_exit_free()
+            layers = self.model.layers
+            _warm_exit_free_boundaries(
+                [
+                    (layer.post_feedforward_layernorm, next_layer.input_layernorm)
+                    for layer, next_layer in zip(layers, layers[1:])
+                ],
+                self.config.hidden_size,
+                state.all_reduce.device,
+            )
         if owned_route_max_rows:
             # Startup may never run a batch in the expert TP8 owner-side
             # window; every layer shares the routed norm's eps and center.
@@ -4201,21 +4402,41 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             num_groups=None,
         )
 
+    @classmethod
+    def get_routed_expert_shape(cls, config: MuseSparkConfig) -> RoutedExpertShape:
+        """Muse Spark's routed-expert shape, at its MoE-specific hidden and
+        intermediate widths (``moe_hidden_size``, ``moe_intermediate_size``)."""
+        return RoutedExpertShape(
+            num_experts=config.num_local_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.moe_hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+        )
+
     def get_input_embeddings(self) -> nn.Module:
         """The raw token embedding a block drafter borrows, before Muse's input norm."""
         return self.model.embed_tokens
 
     def resolve_logits_processor(self, config: MuseSparkConfig) -> LogitsProcessor:
+        """The processor over the head's group.
+
+        Under attention DP the head is replicated and read over the attention
+        TP group, where DP sampling splits its rows, unless
+        ``--lm-head-tp-size`` vocab-shards it over the LM-head group.
+        """
+        mapping = self.mapping
+        dp_lm_head_tp = mapping.attn.has_dp and mapping.lm_head.has_tp
+        head = mapping.lm_head if dp_lm_head_tp else mapping.attn
         return LogitsProcessor(
             config,
-            skip_all_gather=self.mapping.attn.has_dp,
+            skip_all_gather=mapping.attn.has_dp,
             do_argmax=False,
             logit_scale=config.output_multiplier,
-            tp_rank=self.mapping.attn.tp_rank,
-            tp_size=self.mapping.attn.tp_size,
-            tp_group=self.mapping.attn.tp_group,
-            attn_tp_size=self.mapping.attn.tp_size,
-            dp_lm_head_tp=False,
+            tp_rank=head.tp_rank,
+            tp_size=head.tp_size,
+            tp_group=head.tp_group,
+            attn_tp_size=mapping.attn.tp_size,
+            dp_lm_head_tp=dp_lm_head_tp,
         )
 
     def _log_dense_fp8_memory(self) -> None:

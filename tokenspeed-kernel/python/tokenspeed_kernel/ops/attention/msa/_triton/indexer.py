@@ -391,7 +391,7 @@ def minimax_indexer(
         raise ValueError("index_k_cache slot count must be divisible by 128")
 
     assert index_q.is_contiguous()
-    assert slot_mapping.dtype == torch.int32
+    assert slot_mapping.dtype in (torch.int32, torch.int64)
     assert slot_mapping.is_contiguous()
     assert block_table.dtype == torch.int32
     assert block_table.is_contiguous()

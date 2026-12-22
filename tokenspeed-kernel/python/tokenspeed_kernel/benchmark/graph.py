@@ -120,7 +120,7 @@ class _GraphBackend(Protocol):
 
     def current_stream(self) -> object: ...
 
-    def new_stream(self) -> object: ...
+    def measurement_stream(self) -> object: ...
 
     def use_stream(self, stream: object) -> AbstractContextManager[None]: ...
 
@@ -154,6 +154,14 @@ class _GraphBackend(Protocol):
 
 
 class _TorchCudaBackend:
+    def __init__(self) -> None:
+        # One stream for every measurement, as serving captures its graphs on
+        # one stream. Kernel state cached per stream and kept for the graphs
+        # captured on it (such as the AMD DSA top-k workspaces) then stays
+        # bounded over a suite; a stream per case would let earlier cases'
+        # state crowd out later ones, which then zero it inside their graphs.
+        self._stream: torch.cuda.Stream | None = None
+
     def ensure_available(self) -> None:
         if not torch.cuda.is_available():
             raise RuntimeError("graph benchmarks require a CUDA-compatible device")
@@ -164,8 +172,10 @@ class _TorchCudaBackend:
     def current_stream(self) -> object:
         return torch.cuda.current_stream()
 
-    def new_stream(self) -> object:
-        return torch.cuda.Stream()
+    def measurement_stream(self) -> object:
+        if self._stream is None:
+            self._stream = torch.cuda.Stream()
+        return self._stream
 
     def use_stream(self, stream: object) -> AbstractContextManager[None]:
         return torch.cuda.stream(stream)
@@ -341,7 +351,7 @@ class GraphTimer:
     ) -> tuple[object, list[tuple[object, object]]]:
         backend = self._backend
         try:
-            stream = backend.new_stream()
+            stream = backend.measurement_stream()
             backend.wait_stream(stream, backend.current_stream())
             event_count = 1 if cold_cache else measurement_blocks
             event_pairs = [

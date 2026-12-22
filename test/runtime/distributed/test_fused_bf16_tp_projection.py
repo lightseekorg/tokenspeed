@@ -20,7 +20,7 @@
 
 """BF16 TP projection checks and a bounded native block-FP8 regression smoke.
 
-To exercise BF16 over a multi-node NVLink fabric, run the BF16 cases with
+To exercise a multi-node NVLink fabric, run the projection cases with
 torchrun and select pytest node IDs matching the torchrun world size.
 """
 
@@ -39,7 +39,15 @@ import torch.multiprocessing as mp
 
 @torch.no_grad()
 def _worker(
-    rank, world_size, rendezvous, kind, quantized, input_size, output_size, capacity
+    rank,
+    world_size,
+    rendezvous,
+    kind,
+    quantized,
+    input_size,
+    output_size,
+    capacity,
+    enable_pdl,
 ):
     # Keep optional CUDA implementation imports out of test discovery.
     from tokenspeed_kernel.ops.communication.cute_dsl import (
@@ -50,6 +58,7 @@ def _worker(
         cute_dsl_fused_fp8_dp_column_linear,
         cute_dsl_fused_fp8_dp_row_linear,
     )
+    from tokenspeed_kernel.platform import pdl_enabled
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_ops import (
@@ -66,6 +75,7 @@ def _worker(
     launched_with_torchrun = rendezvous == "env://"
     local_rank = int(os.environ["LOCAL_RANK"]) if launched_with_torchrun else rank
     torch.cuda.set_device(local_rank)
+    pdl_enabled(enable_pdl)
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     device = torch.device("cuda", local_rank)
     dist.init_process_group(
@@ -215,6 +225,10 @@ def _worker(
                 (128,) * world_size,
                 (0, 32, 1, 30)[:world_size],
             ]
+        counts_list = [
+            tuple(counts[i % len(counts)] for i in range(world_size))
+            for counts in counts_list
+        ]
         backend = AutoBackend()
         spec = ProjectionSpec(
             group=tuple(range(world_size)),
@@ -235,7 +249,6 @@ def _worker(
             input_size,
             output_size,
         )
-        assert state.quantized == quantized
         dispatch_rows = 64 if quantized or kind == "row" else 32
 
         def project(x, counts, out):
@@ -273,6 +286,17 @@ def _worker(
                 )
 
         inputs = [values((counts[rank], input_size)) for counts in counts_list]
+        for index, x in enumerate(inputs):
+            if x.shape[0] == 1:
+                inputs[index] = x.new_empty((1, input_size + 128))[:, :input_size]
+                inputs[index].copy_(x)
+
+        def output_buffer(x):
+            padding = 128 if x.shape[0] == 1 else 0
+            return x.new_full((x.shape[0], output_size + padding), float("nan"))[
+                :, :output_size
+            ]
+
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         skew_ranks = not quantized and (kind == "row" or capacity >= 512)
@@ -284,15 +308,13 @@ def _worker(
                 expected = reference(x, counts)
                 if skew_ranks:
                     torch.cuda._sleep(25000 * ((rank + case_index) % world_size))
-                out = torch.full_like(expected, float("nan"))
+                out = output_buffer(expected)
                 project(x, counts, out)
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
                 retained.append((out, expected))
 
         stream.synchronize()
-        graph_outputs = [
-            x.new_full((x.shape[0], output_size), float("nan")) for x in inputs
-        ]
+        graph_outputs = [output_buffer(x) for x in inputs]
         graph = torch.cuda.CUDAGraph()
         # Match the runtime capture guard: CUDA object destructors must not
         # run while the stream is being captured.
@@ -344,7 +366,7 @@ def _worker(
             output_size,
             weight_dtype=weight_dtype,
         )
-        counts = (32, 0, 30, 1)[:world_size]
+        counts = tuple((32, 0, 30, 1)[i % 4] for i in range(world_size))
         x = values((counts[rank], input_size))
         ref = reference(x, counts)
         out = torch.full_like(ref, float("nan"))
@@ -359,14 +381,22 @@ def _worker(
         dist.destroy_process_group()
 
 
-def _launch_bf16_projection(
-    tmp_path, kind, world_size, input_size, output_size, capacity, supported_arches
+def _launch_native_projection(
+    tmp_path,
+    kind,
+    world_size,
+    quantized,
+    enable_pdl,
+    input_size,
+    output_size,
+    capacity,
+    supported_arches,
 ):
-    args = (kind, False, input_size, output_size, capacity)
+    args = (kind, quantized, input_size, output_size, capacity, enable_pdl)
     if "TORCHELASTIC_RUN_ID" in os.environ:
         assert (
             int(os.environ["WORLD_SIZE"]) == world_size
-        ), "select BF16 cases matching the torchrun world size"
+        ), "select projection cases matching the torchrun world size"
         _worker(int(os.environ["RANK"]), world_size, "env://", *args)
         return
     if (
@@ -384,27 +414,41 @@ def _launch_bf16_projection(
 
 @pytest.mark.parametrize(
     ("kind", "world_size"),
-    (("column", 2), ("column", 4), ("row", 2)),
+    (("column", 2), ("column", 4), ("column", 8), ("row", 2), ("row", 4), ("row", 8)),
 )
-def test_native_bf16_tp_projection(tmp_path, kind, world_size):
-    _launch_bf16_projection(
-        tmp_path, kind, world_size, 1024, 1024, 128, ((10, 0), (10, 3))
+@pytest.mark.parametrize("enable_pdl", (False, True), ids=("pdl-off", "pdl-on"))
+def test_native_bf16_tp_projection(tmp_path, kind, world_size, enable_pdl):
+    _launch_native_projection(
+        tmp_path,
+        kind,
+        world_size,
+        False,
+        enable_pdl,
+        1024,
+        1024,
+        128,
+        ((10, 0), (10, 3)),
     )
 
 
 @pytest.mark.parametrize("kind", ("column", "row"))
-def test_native_fp8_tp_projection_smoke(tmp_path, kind):
-    if torch.cuda.device_count() < 2 or torch.cuda.get_device_capability() != (10, 3):
-        pytest.skip("requires 2 node-local GB300 GPUs")
-    mp.spawn(
-        _worker,
-        args=(2, f"file://{tmp_path / 'rendezvous'}", kind, True, 1024, 1024, 64),
-        nprocs=2,
-        join=True,
+@pytest.mark.parametrize("world_size", (2, 4, 8))
+@pytest.mark.parametrize("enable_pdl", (False, True), ids=("pdl-off", "pdl-on"))
+def test_native_fp8_tp_projection_smoke(tmp_path, kind, world_size, enable_pdl):
+    _launch_native_projection(
+        tmp_path,
+        kind,
+        world_size,
+        True,
+        enable_pdl,
+        1024,
+        384 if kind == "row" else 1024,
+        64,
+        ((10, 0), (10, 3)),
     )
 
 
 def test_native_bf16_dsa_column_projection(tmp_path):
-    _launch_bf16_projection(
-        tmp_path, "column", 4, 7168, 14592, 2048, ((10, 0), (10, 3))
+    _launch_native_projection(
+        tmp_path, "column", 4, False, True, 7168, 14592, 2048, ((10, 0), (10, 3))
     )

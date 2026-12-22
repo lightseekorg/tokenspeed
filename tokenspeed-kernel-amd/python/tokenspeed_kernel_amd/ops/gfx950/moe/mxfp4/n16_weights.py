@@ -110,6 +110,35 @@ def _shuffle_scale(scale: torch.Tensor, *, gate_up: bool) -> torch.Tensor:
     )
 
 
+def shuffle_shared_expert_scales(
+    gate_up_scale: torch.Tensor, down_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """N16 scale banks of one dense SwiGLU MLP run as a MoE's shared expert.
+
+    The A4W4 MoE reads the shared expert's weights in place, in the dense
+    projections' MFMA-tile order (the N16 row-group order), and only its
+    scales in the experts' N16 word layout.
+
+    Args:
+        gate_up_scale: UE8M0 ``[2I, H/32]`` uint8, gate rows over up rows.
+        down_scale: UE8M0 ``[H, I/32]`` uint8.
+
+    Returns:
+        ``(w13_scale, w2_scale)`` single-expert banks.
+    """
+    if (
+        gate_up_scale.dtype != torch.uint8
+        or down_scale.dtype != torch.uint8
+        or gate_up_scale.ndim != 2
+        or down_scale.ndim != 2
+    ):
+        raise ValueError("shared expert scales must be rank-2 uint8")
+    return (
+        _shuffle_scale(gate_up_scale[None].contiguous(), gate_up=True),
+        _shuffle_scale(down_scale[None].contiguous(), gate_up=False),
+    )
+
+
 def n16_mxfp4_shape(
     w13: torch.Tensor,
     s13: torch.Tensor,

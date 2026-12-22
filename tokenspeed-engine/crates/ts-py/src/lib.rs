@@ -39,6 +39,7 @@
 
 mod bootstrap;
 mod l3;
+mod transfer_engine;
 
 #[cfg(test)]
 mod tests;
@@ -73,6 +74,32 @@ create_exception!(
     EngineError,
     "The client cancelled this stream; engine resource retirement may still be in progress."
 );
+
+create_exception!(
+    tokenspeed_engine._native,
+    ControlQueueTimeout,
+    EngineError,
+    "The control operation expired before dispatch; the client remains usable."
+);
+
+create_exception!(
+    tokenspeed_engine._native,
+    ControlTimeout,
+    EngineError,
+    "A dispatched control operation expired; the client is closed and requires recovery."
+);
+
+fn control_error(error: ts_client::Error) -> PyErr {
+    match error {
+        ts_client::Error::ControlQueueTimeout { .. } => {
+            ControlQueueTimeout::new_err(error.to_string())
+        }
+        ts_client::Error::Unavailable(StreamError::ControlTimeout { .. }) => {
+            ControlTimeout::new_err(error.to_string())
+        }
+        _ => engine_error(error),
+    }
+}
 
 fn engine_error(error: impl std::fmt::Display) -> PyErr {
     EngineError::new_err(error.to_string())
@@ -140,7 +167,7 @@ impl FrontendListener {
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "unknown routing {other:?}"
-                )))
+                )));
             }
         };
         let config = ClientConfig {
@@ -232,6 +259,25 @@ struct LoadSnapshot {
     num_waiting_uncached_tokens: Option<i64>,
 }
 
+fn engine_dict<'py>(
+    py: Python<'py>,
+    index: u16,
+    ready: &ts_wire::EngineCoreReadyResponse,
+) -> PyResult<Bound<'py, PyDict>> {
+    let info = PyDict::new(py);
+    info.set_item("index", index)?;
+    info.set_item("max_model_len", ready.max_model_len)?;
+    info.set_item("output_vocab_size", ready.output_vocab_size)?;
+    info.set_item("data_parallel_rank", ready.data_parallel_rank)?;
+    info.set_item("data_parallel_size", ready.data_parallel_size)?;
+    info.set_item("kv_cache_size_tokens", ready.kv_cache_size_tokens)?;
+    info.set_item("request_types", ready.request_types.clone())?;
+    info.set_item("disaggregation_mode", ready.disaggregation_mode.clone())?;
+    info.set_item("bootstrap_host", ready.bootstrap_host.clone())?;
+    info.set_item("bootstrap_port", ready.bootstrap_port)?;
+    Ok(info)
+}
+
 /// The connected engines.
 #[pyclass(frozen, module = "tokenspeed_engine._native")]
 struct Frontend {
@@ -249,18 +295,7 @@ impl Frontend {
     fn engines<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let engines = PyList::empty(py);
         for engine in self.client.engines() {
-            let ready = &engine.ready;
-            let info = PyDict::new(py);
-            info.set_item("index", engine.index)?;
-            info.set_item("max_model_len", ready.max_model_len)?;
-            info.set_item("data_parallel_rank", ready.data_parallel_rank)?;
-            info.set_item("data_parallel_size", ready.data_parallel_size)?;
-            info.set_item("kv_cache_size_tokens", ready.kv_cache_size_tokens)?;
-            info.set_item("request_types", ready.request_types.clone())?;
-            info.set_item("disaggregation_mode", ready.disaggregation_mode.clone())?;
-            info.set_item("bootstrap_host", ready.bootstrap_host.clone())?;
-            info.set_item("bootstrap_port", ready.bootstrap_port)?;
-            engines.append(info)?;
+            engines.append(engine_dict(py, engine.index, &engine.ready)?)?;
         }
         Ok(engines)
     }
@@ -302,8 +337,7 @@ impl Frontend {
     }
 
     /// This frontend's attached request streams per engine, in index order.
-    /// Local cancellation decreases this count without proving retirement
-    /// of engine resources.
+    /// `abort` and `cancel` decrease this count when they detach a stream.
     fn in_flight(&self) -> Vec<usize> {
         self.client.in_flight()
     }
@@ -342,7 +376,7 @@ impl Frontend {
     /// Wait for outputs and return every one that arrived, oldest first: a
     /// `(rid, chunk)` per output, where the chunk is a dict, or an
     /// `EngineError` for a stream ended without a finished output.
-    /// Explicit local cancellation yields its subclass `RequestCancelled`.
+    /// The `cancel` method yields its subclass `RequestCancelled`.
     fn next_outputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let receiver = self.receiver.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -358,9 +392,11 @@ impl Frontend {
         })
     }
 
-    /// Ask the engine to abort a request, leaving its local stream attached.
-    /// A terminal output is not guaranteed. Resolves to False if the request
-    /// is not in flight; True means only that the abort was sent.
+    /// Send an abort and close its local stream. `next_outputs` yields a
+    /// terminal chunk with `finish_reason` set to `"abort"` after any queued
+    /// outputs, or the terminal result if the stream already ended.
+    /// Resolves to True if the abort was sent or False if the request was
+    /// absent. Use a fresh request id for a subsequent submission.
     fn abort<'py>(&self, py: Python<'py>, rid: String) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -386,7 +422,25 @@ impl Frontend {
     /// Run a control operation, given as its wire frames (`zmq_wire`'s
     /// control encoding, without the type frame), on every engine; resolves
     /// to each engine's reply frames, in arrival order.
-    fn control<'py>(&self, py: Python<'py>, frames: Vec<Vec<u8>>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (frames, *, timeout_s=None))]
+    fn control<'py>(
+        &self,
+        py: Python<'py>,
+        frames: Vec<Vec<u8>>,
+        timeout_s: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let timeout = timeout_s
+            .map(|seconds| {
+                Duration::try_from_secs_f64(seconds)
+                    .ok()
+                    .filter(|value| !value.is_zero())
+                    .ok_or_else(|| {
+                        pyo3::exceptions::PyValueError::new_err(
+                            "control timeout must be finite and positive",
+                        )
+                    })
+            })
+            .transpose()?;
         let request = match EngineRequest::from_frames(&request_frames(
             ts_wire::frames::REQ_TYPE_CONTROL,
             frames,
@@ -398,7 +452,11 @@ impl Frontend {
         };
         let client = self.client.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let replies = client.control(request).await.map_err(engine_error)?;
+            let replies = match timeout {
+                Some(timeout) => client.control_with_timeout(request, timeout).await,
+                None => client.control(request).await,
+            }
+            .map_err(control_error)?;
             Ok(replies
                 .into_iter()
                 .map(|reply| {
@@ -475,6 +533,10 @@ fn chunk_dict<'py>(py: Python<'py>, chunk: OutputChunk) -> PyResult<Bound<'py, P
     dict.set_item("cached_tokens", chunk.cached_tokens)?;
     dict.set_item("reasoning_tokens", chunk.reasoning_tokens)?;
     dict.set_item("output_token_logprobs", chunk.output_token_logprobs)?;
+    dict.set_item(
+        "output_full_vocab_topk",
+        PyBytes::new(py, &chunk.output_full_vocab_topk),
+    )?;
     dict.set_item(
         "output_token_cumulative_probs",
         chunk.output_token_cumulative_probs,
@@ -564,10 +626,16 @@ fn value_to_py(py: Python<'_>, value: Value) -> PyResult<Py<PyAny>> {
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<bootstrap::BootstrapServer>()?;
     module.add_class::<l3::L3Executor>()?;
+    module.add_class::<transfer_engine::TransferEngine>()?;
     module.add_class::<FrontendListener>()?;
     module.add_class::<PendingFrontend>()?;
     module.add_class::<Frontend>()?;
     module.add("EngineError", module.py().get_type::<EngineError>())?;
+    module.add(
+        "ControlQueueTimeout",
+        module.py().get_type::<ControlQueueTimeout>(),
+    )?;
+    module.add("ControlTimeout", module.py().get_type::<ControlTimeout>())?;
     module.add(
         "RequestCancelled",
         module.py().get_type::<RequestCancelled>(),

@@ -29,7 +29,6 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4.fused import (
     decode_tile_config,
 )
 
-_MXFP_BLOCK_SIZE = 32
 _GFX1250_SCALE_N_BLOCK = 128
 
 
@@ -141,7 +140,7 @@ def preprocess_gluon_mxfp4_gfx1250_moe_weights(
             requires_grad=False,
         )
 
-    if hasattr(w, "w13_weight_bias"):
+    if getattr(w, "w13_weight_bias", None) is not None:
         w13_weight_bias = w.w13_weight_bias.to(torch.float32)
         if w13_layout == "concatenated":
             w13_weight_bias = _interleave_gate_up_rows(w13_weight_bias, dim=-1)
@@ -149,7 +148,7 @@ def preprocess_gluon_mxfp4_gfx1250_moe_weights(
             torch.count_nonzero(w13_weight_bias).item()
         )
         w.w13_weight_bias = torch.nn.Parameter(w13_weight_bias, requires_grad=False)
-    if hasattr(w, "w2_weight_bias"):
+    if getattr(w, "w2_weight_bias", None) is not None:
         w2_weight_bias = w.w2_weight_bias.to(torch.float32)
         w._gluon_w2_bias_is_zero = not bool(torch.count_nonzero(w2_weight_bias).item())
         w.w2_weight_bias = torch.nn.Parameter(w2_weight_bias, requires_grad=False)
@@ -205,8 +204,6 @@ def preprocess_gluon_mxfp4_gfx1250_moe_weights(
         b_mx_scale=w2_scale,
         out_dtype=out_dtype,
     )
-    w.w13_precision_config.b_microblock_size = _MXFP_BLOCK_SIZE
-    w.w2_precision_config.b_microblock_size = _MXFP_BLOCK_SIZE
 
     w.w13_weight_triton_tensor = w13_weight
     w.w2_weight_triton_tensor = w2_weight

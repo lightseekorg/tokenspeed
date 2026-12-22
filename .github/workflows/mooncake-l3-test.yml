@@ -77,18 +77,18 @@ jobs:
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 180 || 30 }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      # The tokenspeed-mooncake the runtime requires ships the store's C ABI
-      # (libmooncake_store.so) and mooncake_master.
+      # tokenspeed-mooncake ships the store's C ABI (libmooncake_store.so) and
+      # mooncake_master.
       - name: Install Mooncake master runtime
         run: |
-          mooncake=$(python -c 'import tomllib; print(next(r for r in tomllib.load(open("python/pyproject.toml", "rb"))["project"]["dependencies"] if r.startswith("tokenspeed-mooncake")))')
+          mooncake=$(grep -E '^tokenspeed-mooncake==' tokenspeed-kernel/python/requirements/cuda-thirdparty.txt)
           python -m pip install --retries 10 --timeout 60 \
             "$mooncake" 'nvidia-cuda-runtime==13.0.96' 'pytest>=9'
           # The wheel links CUDA 13 and libcuda even for Host-only TCP tests.
@@ -146,7 +146,7 @@ jobs:
 
       - name: Upload native validation evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: l3-native-validation-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/l3-native-validation
@@ -176,10 +176,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 

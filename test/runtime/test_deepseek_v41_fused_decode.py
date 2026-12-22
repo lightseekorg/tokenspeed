@@ -41,11 +41,18 @@ from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41.flash_mla import (
     is_flash_mla_fused_decode_available,
 )
+from tokenspeed_kernel.ops.quantization import MXFP8Rows, rmsnorm_quantize_fp8_group32
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.selection import NoKernelFoundError
 
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
+    BreakableCapture,
+    active_forward,
+)
+from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     DeepseekV41AttentionBackend,
 )
@@ -58,6 +65,7 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     prepare_grouped_fp8_projection,
     v41_mxfp8_config,
 )
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
 @pytest.fixture
@@ -169,12 +177,16 @@ def _load_decode_projections(attn, *, seed):
     assert attn.wo_b_fp8 and attn.wo_b_scales is not None
 
 
-def _real_backend():
+def _real_backend(*, max_bs=1, heads=64, index_topk=4):
     recipe = cache_test._recipe("cuda")
     config = recipe.attn_config
-    spec = replace(config.component(DeepseekV41Config), num_attention_heads=64)
+    spec = replace(
+        config.component(DeepseekV41Config),
+        num_attention_heads=heads,
+        index_topk=index_topk,
+    )
     config = replace(config, components=(spec,))
-    assert spec.num_attention_heads == 64 and spec.head_dim == 512
+    assert spec.num_attention_heads == heads and spec.head_dim == 512
     assert spec.kv_owners[1] < 0 and spec.index_sources[1] < 0
     default_packing = (
         cache_test._config("cuda")
@@ -187,7 +199,9 @@ def _real_backend():
     pool = cache_test._pool(recipe, "cuda")
     backend = DeepseekV41AttentionBackend(config, spec)
     backend.set_cache_pool(pool)
-    backend.init_cuda_graph_state(1, max_tokens_per_req=1, overlap_schedule_depth=1)
+    backend.init_cuda_graph_state(
+        max_bs, max_tokens_per_req=1, overlap_schedule_depth=1
+    )
     tables = cache_test._tables("cuda")
     return backend, tables
 
@@ -212,11 +226,137 @@ def _decode(attn, backend, tables, hidden):
     )
 
 
+@torch.inference_mode()
+def test_grouped_decode_uses_compact_heads_and_swizzled_input(pdl_for_fp8_gemm):
+    from tokenspeed_kernel.ops.attention.dsv41.cute_dsl import supports_h16_decode
+    from torch.profiler import ProfilerActivity, profile
+
+    if not torch.cuda.is_available() or not supports_h16_decode():
+        pytest.skip("requires SM100-SM103 and PTX 9.2")
+    torch.manual_seed(41)
+    config = _supported_config(groups=2)
+    config.num_attention_heads = 16
+    config.index_head_dim = 128
+    config.index_n_heads = 32
+    config.index_topk = 512
+    config.hidden_size = 512
+    with torch.device("cuda"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            2,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.2.attn",
+            aux_stream=None,
+        )
+    _initialize(attn)
+    _load_decode_projections(attn, seed=431)
+    backend, tables = _real_backend(heads=16, index_topk=512)
+    hidden, codes, scales = rmsnorm_quantize_fp8_group32(
+        torch.randn(1, config.hidden_size, dtype=torch.bfloat16, device="cuda"),
+        torch.ones(config.hidden_size, dtype=torch.bfloat16, device="cuda"),
+        config.rms_norm_eps,
+        scale_layout="swizzled",
+        return_normalized=True,
+        override=None,
+        solution="triton",
+    )
+    expected = _decode(attn, backend, tables, hidden)
+    ctx = _ctx(backend, 1, ForwardMode.DECODE)
+    positions = backend.query_metadata(ForwardMode.DECODE).positions
+    with active_forward(ctx), profile(activities=[ProfilerActivity.CUDA]) as prof:
+        actual = attn(
+            positions,
+            hidden,
+            ctx,
+            reduce_output=True,
+            hidden_fp8=MXFP8Rows(codes, scales, "swizzled"),
+        )
+        torch.cuda.synchronize()
+    kernels = [
+        event.name
+        for event in prof.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA
+    ]
+    assert any("_h16_split_cute" in name for name in kernels)
+    assert any("_h16_reduce_cute" in name for name in kernels)
+    _assert_bitwise(actual, expected)
+
+
 def _require_fused_cuda():
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     if not is_flash_mla_fused_decode_available():
         pytest.skip("requires the native V4.1 fused-decode kernel")
+
+
+@torch.inference_mode()
+def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm):
+    """Fusing the write and overlapping it must apply query RoPE exactly once."""
+    from torch.profiler import ProfilerActivity, profile
+
+    _require_fused_cuda()
+    if not current_platform().is_blackwell:
+        pytest.skip("requires Blackwell fused decode")
+
+    torch.manual_seed(4977)
+    config = _supported_config(q_rank=1280)
+    config.hidden_size = 512
+    config.index_head_dim = 128
+    config.index_n_heads = 32
+    config.index_topk = 512
+    with torch.device("cuda"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            2,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.2.attn",
+            aux_stream=None,
+        )
+    _initialize(attn)
+    _load_decode_projections(attn, seed=4978)
+    attn.prepare_fused_decode()
+    backend, tables = _real_backend(index_topk=config.index_topk)
+    hidden = torch.randn(1, config.hidden_size, dtype=torch.bfloat16, device="cuda")
+    mode = ForwardMode.DECODE
+    ctx = _ctx(backend, 1, mode)
+    assert attn._uses_fused_attention(ctx)
+
+    def decode():
+        backend.cache_pool.arena.buffer.zero_()
+        # A nonzero position makes an extra query rotation observable.
+        backend.refresh_decode_metadata(
+            1,
+            1,
+            torch.tensor([0], device="cuda"),
+            torch.tensor([70], device="cuda"),
+            forward_mode=mode,
+            block_tables=tables,
+            for_graph_replay=False,
+        )
+        positions = backend.query_metadata(mode).positions
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            output = attn(positions, hidden, ctx, reduce_output=True)
+            torch.cuda.synchronize()
+        fused_write = any(
+            "_rmsnorm_fp8_group32_swa_insert" in event.name
+            for event in prof.events()
+            if event.device_type == torch.autograd.DeviceType.CUDA
+        )
+        return output, backend.cache_pool.swa(2).clone(), fused_write
+
+    expected, cache, fused = decode()
+    assert fused
+    attn.stream_fork = v41_model.StreamFork(torch.cuda.Stream())
+    actual, written, fused = decode()
+    assert not fused
+    assert torch.isfinite(expected).all() and expected.count_nonzero() > 0
+    assert cache.count_nonzero() > 0
+    _assert_bitwise(actual, expected)
+    _assert_bitwise(written, cache)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -293,8 +433,8 @@ def test_fused_decode_matches_canonical_and_keeps_prefill_weights(
         fused_attention_outputs.append(result)
         return result
 
-    def observe_projection(x, scales, weight, weight_scales, out):
-        result = project(x, scales, weight, weight_scales, out)
+    def observe_projection(x, scales, weight, weight_scales, out, plan=None):
+        result = project(x, scales, weight, weight_scales, out, plan=plan)
         projection_inputs.append((x, scales))
         return result
 
@@ -589,26 +729,6 @@ def test_tp_attention_is_not_prepared_for_fused_decode():
     assert attn.fused_q_weight is None
 
 
-def test_zeroed_fused_output_has_the_kernels_layout():
-    from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
-        zeroed_fused_output,
-    )
-
-    rows, groups = 5, 8
-    q = torch.zeros(rows, 64, 512, dtype=torch.bfloat16)
-    codes, scales = zeroed_fused_output(q, groups, rows)
-    assert codes.dtype == torch.float8_e4m3fn
-    assert codes.shape == (rows, groups, 64 * 512 // groups)
-    assert codes.is_contiguous()
-    assert scales.dtype == torch.int32
-    assert scales.shape == (rows, groups, 64 * 512 // groups // 128)
-    # Rows are the fastest dimension, over storage padded to four rows.
-    assert scales.stride(0) == 1
-    assert scales.stride(1) == (rows + 3) // 4 * 4 * scales.shape[2]
-    assert not codes.view(torch.uint8).any()
-    assert not scales.any()
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_fused_prefill_support_follows_the_query_group():
     backend, _ = _real_backend()
@@ -620,7 +740,8 @@ def test_fused_prefill_support_follows_the_query_group():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("guard", ["query_group", "query_shard"])
-def test_fused_prefill_rejects_layouts_it_cannot_serve(guard):
+@pytest.mark.parametrize("mode", [ForwardMode.EXTEND, ForwardMode.MIXED])
+def test_fused_prefill_rejects_layouts_it_cannot_serve(guard, mode):
     backend, tables = _real_backend()
     meta = cache_test._extend(backend, tables, [3], [0], [0], [3])
     if guard == "query_group":
@@ -637,7 +758,7 @@ def test_fused_prefill_rejects_layouts_it_cannot_serve(guard):
             layer_id=1,
             positions=meta.positions,
             request_indices=meta.request_indices,
-            forward_mode=ForwardMode.EXTEND,
+            forward_mode=mode,
             index_q=None,
             index_weights=None,
             attn_sink=torch.zeros(64, device="cuda", dtype=torch.float32),
@@ -648,6 +769,272 @@ def test_fused_prefill_rejects_layouts_it_cannot_serve(guard):
             swa_norm_eps=0.0,
             fused_decode_groups=8,
             key_rows=key_rows,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("canonical", [False, True])
+def test_fused_mixed_swa_matches_separate_extend_and_decode(canonical):
+    _require_fused_cuda()
+    backend, tables = _real_backend(max_bs=2)
+    angle = torch.arange(512, device="cuda")[:, None] * torch.linspace(
+        0.001, 0.03, 32, device="cuda"
+    )
+    rope = torch.cat((angle.cos(), angle.sin()), dim=-1)
+    cache_test._check_mixed_swa_matches_separate(
+        backend, tables, layer=1, rope=rope, canonical=canonical
+    )
+
+
+def _mixed_context(backend, tables, prefill_tokens):
+    lengths = torch.tensor([prefill_tokens], dtype=torch.int32)
+    backend.init_forward_metadata(
+        2,
+        1,
+        torch.tensor([0, 1], device="cuda"),
+        torch.tensor([prefill_tokens, 1], dtype=torch.int32, device="cuda"),
+        ForwardMode.MIXED,
+        block_tables=tables,
+        extend_seq_lens=lengths.cuda(),
+        extend_seq_lens_cpu=lengths,
+        extend_prefix_lens=torch.tensor([0], dtype=torch.int32, device="cuda"),
+        extend_prefix_lens_cpu=torch.tensor([0], dtype=torch.int32),
+        extend_replay_lens_cpu=torch.tensor([0], dtype=torch.int32),
+        extend_prompt_lens_cpu=lengths,
+        extend_with_prefix=False,
+        query_shard=None,
+    )
+    meta = backend.query_metadata(ForwardMode.MIXED)
+    return meta, ForwardContext(
+        attn_backend=backend,
+        token_to_kv_pool=None,
+        bs=2,
+        num_extends=1,
+        input_num_tokens=prefill_tokens + 1,
+        forward_mode=ForwardMode.MIXED,
+        output_layout=ForwardOutputLayout(1, 1, 1, 1),
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_fused_mixed_model_matches_separate_forwards(pdl_for_fp8_gemm):
+    _require_fused_cuda()
+    attn = _attention(seed=4170)
+    if attn.wq_b.weight.dtype != torch.float8_e4m3fn:
+        pytest.skip("fused attention requires canonical FP8 Q weights")
+    _load_decode_projections(attn, seed=4171)
+    attn.prepare_fused_decode()
+    backend, tables = _real_backend(max_bs=2)
+    hidden = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16)
+    before = backend.cache_pool.arena.buffer.clone()
+    meta, ctx = _mixed_context(backend, tables, 3)
+    mixed = attn(meta.positions, hidden, ctx, reduce_output=True)
+
+    backend.cache_pool.arena.buffer.copy_(before)
+    meta = cache_test._extend(backend, tables, [3], [0], [0], [3])
+    extend = attn(
+        meta.positions,
+        hidden[:3],
+        _ctx(backend, 3, ForwardMode.EXTEND),
+        reduce_output=True,
+    )
+    backend.refresh_decode_metadata(
+        1,
+        1,
+        torch.tensor([1], device="cuda"),
+        torch.tensor([1], dtype=torch.int32, device="cuda"),
+        forward_mode=ForwardMode.DECODE,
+        block_tables={gid: table[1:2] for gid, table in tables.items()},
+        for_graph_replay=False,
+    )
+    meta = backend.query_metadata(ForwardMode.DECODE)
+    decode = attn(
+        meta.positions,
+        hidden[3:],
+        _ctx(backend, 1, ForwardMode.DECODE),
+        reduce_output=True,
+    )
+    separate = torch.cat((extend, decode))
+    # Different GEMM row counts can change BF16 accumulation rounding.
+    error = (mixed.float() - separate.float()).norm(dim=-1)
+    assert torch.all(error < 0.01 * separate.float().norm(dim=-1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("mode", [ForwardMode.EXTEND, ForwardMode.MIXED])
+def test_fused_attention_clears_skipped_rows_in_a_reused_destination(mode):
+    _require_fused_cuda()
+    backend, tables = _real_backend(max_bs=2)
+    if mode.is_mixed():
+        meta, _ = _mixed_context(backend, tables, 2)
+    else:
+        meta = cache_test._extend(backend, tables, [2], [0], [0], [2])
+    # The prefill window skips the inserted row, including in a mixed batch.
+    hole = meta.positions.new_tensor([-1])
+    positions = torch.cat((meta.positions[:1], hole, meta.positions[1:]))
+    requests = torch.cat((meta.request_indices[:1], hole, meta.request_indices[1:]))
+    rows = positions.numel()
+    q = torch.randn(rows, 64, 512, dtype=torch.bfloat16, device="cuda")
+    swa = torch.randn(rows, 512, dtype=torch.bfloat16, device="cuda")
+    angle = torch.randn(2, 32, device="cuda")
+    rope = torch.cat((angle.cos(), angle.sin()), dim=-1)
+    sink = torch.zeros(64, device="cuda")
+    parent = dsv41.allocate_fp8_output(q.device, 8, rows + 2, zeroed=False)
+    parent[0].view(torch.uint8).fill_(0x38)
+    parent[1].fill_(123)
+    out = parent[0][1:-1], parent[1][1:-1]
+
+    def attend(destination):
+        return backend.forward_v41(
+            q,
+            swa,
+            layer_id=1,
+            positions=positions,
+            request_indices=requests,
+            forward_mode=mode,
+            index_q=None,
+            index_weights=None,
+            attn_sink=sink,
+            softmax_scale=512**-0.5,
+            index_process_group=None,
+            swa_rope_cache=rope,
+            swa_norm_weight=None,
+            swa_norm_eps=0.0,
+            fused_decode_groups=8,
+            key_rows=None,
+            fp8_out=destination,
+        )
+
+    before = backend.cache_pool.arena.buffer.clone()
+    expected = attend(None)
+    expected_cache = backend.cache_pool.arena.buffer.clone()
+    backend.cache_pool.arena.buffer.copy_(before)
+    assert attend(out) is out
+    torch.testing.assert_close(out[0].view(torch.uint8), expected[0].view(torch.uint8))
+    torch.testing.assert_close(out[1], expected[1])
+    assert not torch.count_nonzero(out[0][1].view(torch.uint8))
+    assert not torch.count_nonzero(out[1][1])
+    assert torch.equal(backend.cache_pool.arena.buffer, expected_cache)
+    for row in (0, -1):
+        assert torch.all(parent[0][row].view(torch.uint8) == 0x38)
+        assert torch.all(parent[1][row] == 123)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+@pytest.mark.parametrize("fp8_wo_b", [True, False])
+def test_prefill_graph_projects_fused_outputs_across_live_batches(
+    pdl_for_fp8_gemm, monkeypatch, fp8_wo_b
+):
+    _require_fused_cuda()
+    attn = _attention(seed=4172)
+    _load_decode_projections(attn, seed=4173)
+    attn.prepare_fused_decode()
+    attn.wo_b_fp8 = fp8_wo_b
+    backend, tables = _real_backend(max_bs=2)
+    reference, ref_tables = _real_backend(max_bs=2)
+    bucket = 19  # Packed scales have physical room for 20 rows.
+    hidden = torch.randn(bucket, 128, device="cuda", dtype=torch.bfloat16)
+    meta = cache_test._extend(backend, tables, [bucket], [0], [0], [bucket])
+    ctx = _ctx(backend, bucket, ForwardMode.EXTEND)
+
+    # Observe the real wo_a operands on the capture stream. They must be
+    # refreshed by the eager break before every subsequent replay.
+    captured_operands = []
+    eager_operands = []
+    if fp8_wo_b:
+        project = v41_model.grouped_fp8_projection_quantize_fp8
+    else:
+        project = v41_model.grouped_fp8_projection
+
+    def observe(codes, scales, *args, **kwargs):
+        if torch.cuda.is_current_stream_capturing():
+            captured_operands.append((codes, scales))
+        else:
+            eager_operands[:] = [codes, scales]
+        return project(codes, scales, *args, **kwargs)
+
+    monkeypatch.setattr(v41_model, project.__name__, observe)
+    with active_forward(ctx):
+        attn(meta.positions, hidden, ctx, reduce_output=True)
+        graph = BreakableCapture(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
+        with graph:
+            result = attn(meta.positions, hidden, ctx, reduce_output=True)
+    ((codes, scales),) = captured_operands
+    assert codes.is_contiguous() and scales.stride() == (1, 32 * 20, 20)
+    physical_scales = scales.as_strided((20, 8, 32), scales.stride())
+    reference.cache_pool.arena.buffer.copy_(backend.cache_pool.arena.buffer)
+
+    for mode, live in (
+        (ForwardMode.EXTEND, 17),
+        (ForwardMode.MIXED, 5),
+        (ForwardMode.IDLE, 0),
+        (ForwardMode.EXTEND, 1),
+        (ForwardMode.MIXED, bucket),
+    ):
+        hidden.normal_()
+        hidden[live:].fill_(float("nan"))
+        if mode.is_idle():
+            empty = meta.positions[:0]
+            backend.refresh_decode_metadata(
+                0,
+                0,
+                empty,
+                empty,
+                forward_mode=mode,
+                block_tables={gid: table[:0] for gid, table in tables.items()},
+                for_graph_replay=False,
+            )
+            ctx = _ctx(backend, 0, mode)
+            ctx.bs = ctx.num_extends = 0
+            ctx.output_layout = ForwardOutputLayout(0, 0, 0, 1)
+            ctx.global_num_tokens = [0, 5]
+            ctx.all_decode_or_idle = False
+            with active_forward(ctx):
+                graph.replay(valid_rows=0)
+            assert not result.count_nonzero()
+            assert not codes.view(torch.uint8).count_nonzero()
+            assert not physical_scales.count_nonzero()
+            assert torch.equal(
+                backend.cache_pool.arena.buffer, reference.cache_pool.arena.buffer
+            )
+            continue
+        if mode.is_mixed():
+            _, ctx = _mixed_context(backend, tables, live - 1)
+            ref_meta, ref_ctx = _mixed_context(reference, ref_tables, live - 1)
+        else:
+            cache_test._extend(backend, tables, [live], [0], [0], [live])
+            ref_meta = cache_test._extend(
+                reference, ref_tables, [live], [0], [0], [live]
+            )
+            ctx = _ctx(backend, live, mode)
+            ref_ctx = _ctx(reference, live, mode)
+        expected = attn(ref_meta.positions, hidden[:live], ref_ctx, reduce_output=True)
+        expected_codes, expected_scales = eager_operands
+        with active_forward(ctx):
+            graph.replay(valid_rows=live)
+        torch.testing.assert_close(
+            codes[:live].view(torch.uint8),
+            expected_codes.view(torch.uint8),
+            atol=0,
+            rtol=0,
+        )
+        torch.testing.assert_close(scales[:live], expected_scales, atol=0, rtol=0)
+        # The graph projects the padded bucket. A different M can change the
+        # BF16 rounding in the final GEMM even with byte-identical input rows.
+        error = (result[:live].float() - expected.float()).norm(dim=-1)
+        assert torch.all(error <= 0.01 * expected.float().norm(dim=-1))
+        assert not torch.count_nonzero(result[live:])
+        assert not torch.count_nonzero(codes[live:].view(torch.uint8))
+        assert not torch.count_nonzero(physical_scales[live:])
+        torch.testing.assert_close(
+            backend.cache_pool.arena.buffer,
+            reference.cache_pool.arena.buffer,
+            atol=0,
+            rtol=0,
         )
 
 

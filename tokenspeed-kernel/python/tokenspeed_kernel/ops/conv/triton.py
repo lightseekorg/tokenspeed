@@ -56,7 +56,11 @@ from tokenspeed_kernel.ops.conv._triton.sconv import (
     select_prefill_config,
 )
 from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
-from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    CapabilityRequirement,
+    pdl_enabled,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -71,6 +75,7 @@ __all__ = [
     "select_prefill_config",
     "triton_causal_conv1d_prefill",
     "triton_causal_conv1d_prefill_qkv",
+    "triton_causal_conv1d_prefill_qkv_rows",
     "triton_causal_conv1d_update",
 ]
 
@@ -80,6 +85,8 @@ _UPDATE_BLOCK_CHANNELS = 128
 # Channels per program of the varlen prefill.
 _PREFILL_BLOCK_CHANNELS = 256
 PREFILL_QKV_CHANNEL_MULTIPLE = _PREFILL_BLOCK_CHANNELS
+# Channels per program of the gfx950 q/k/v prefill: two per lane of one wave.
+_ROWS_BLOCK_CHANNELS = 128
 
 
 @functools.cache
@@ -320,6 +327,7 @@ def _launch_causal_conv1d_prefill(
     solution="triton",
     signatures=format_signatures("x", "dense", _CONV_DTYPES),
     priority=Priority.PORTABLE,
+    traits={"l2norm_head_dim": frozenset({None})},
 )
 def triton_causal_conv1d_prefill_qkv(
     x: torch.Tensor,
@@ -334,6 +342,7 @@ def triton_causal_conv1d_prefill_qkv(
     *,
     prefill_metadata: CausalConv1dPrefillMetadata,
     key_dim: int,
+    l2norm_head_dim: int | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``triton_causal_conv1d_prefill`` written straight to contiguous q, k, v rows.
 
@@ -341,8 +350,15 @@ def triton_causal_conv1d_prefill_qkv(
     last) leave as ``[cu_seqlen, key_dim]``, ``[cu_seqlen, key_dim]`` and
     ``[cu_seqlen, dim - 2 * key_dim]`` tensors with the values the packed
     output followed by a q/k/v split would hold. ``key_dim`` and the value
-    width must be multiples of ``PREFILL_QKV_CHANNEL_MULTIPLE``.
+    width must be multiples of ``PREFILL_QKV_CHANNEL_MULTIPLE``. Its trait
+    admits only ``l2norm_head_dim=None``: q and k leave unnormalized, and a
+    head width passed through a kernel override raises.
     """
+    if l2norm_head_dim is not None:
+        raise ValueError(
+            "the Triton q/k/v convolution has no q/k L2 norm "
+            f"(l2norm_head_dim={l2norm_head_dim})"
+        )
     dim, cu_seqlen = x.shape
     value_dim = dim - 2 * key_dim
     if (
@@ -378,6 +394,119 @@ def triton_causal_conv1d_prefill_qkv(
 
 @register_kernel(
     "conv",
+    "causal_conv1d_prefill_qkv",
+    name="triton_causal_conv1d_prefill_qkv_rows",
+    solution="triton",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    traits={
+        "width": frozenset({4}),
+        "state_layout": frozenset({"channel_major"}),
+        "channel_contiguous": frozenset({True}),
+        "weight_dtype": frozenset({torch.bfloat16}),
+        "bias_dtype": frozenset({None, torch.bfloat16}),
+        "state_dtype": frozenset({torch.bfloat16}),
+        "indexed_state": frozenset({True}),
+        "pad_slot_id": frozenset({-1}),
+        "block_m": frozenset({8}),
+        "l2norm_head_dim": frozenset({None}),
+    },
+    priority=Priority.SPECIALIZED,
+)
+def triton_causal_conv1d_prefill_qkv_rows(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cache_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    activation: str | None = "silu",
+    pad_slot_id: int = PAD_SLOT_ID,
+    *,
+    prefill_metadata: CausalConv1dPrefillMetadata,
+    key_dim: int,
+    l2norm_head_dim: int | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``triton_causal_conv1d_prefill_qkv`` with every row load of a chunk in flight.
+
+    Same values as the portable leaf. Products round through a single fp32 to
+    bf16 conversion, which gfx950 performs in hardware. Like the portable leaf,
+    it admits only ``l2norm_head_dim=None``.
+    """
+    if l2norm_head_dim is not None:
+        raise ValueError(
+            "the Triton q/k/v convolution has no q/k L2 norm "
+            f"(l2norm_head_dim={l2norm_head_dim})"
+        )
+    dim, cu_seqlen = x.shape
+    value_dim = dim - 2 * key_dim
+    if (
+        key_dim <= 0
+        or value_dim <= 0
+        or key_dim % PREFILL_QKV_CHANNEL_MULTIPLE
+        or value_dim % PREFILL_QKV_CHANNEL_MULTIPLE
+    ):
+        raise ValueError(
+            f"q/k/v widths {key_dim}, {key_dim}, {value_dim} must be positive "
+            f"multiples of {PREFILL_QKV_CHANNEL_MULTIPLE}"
+        )
+    batch_indices = prefill_metadata.batch_indices
+    if batch_indices.device != x.device:
+        raise ValueError("convolution metadata must be on the input device")
+    q = x.new_empty((cu_seqlen, key_dim))
+    k = x.new_empty((cu_seqlen, key_dim))
+    v = x.new_empty((cu_seqlen, value_dim))
+    if batch_indices.numel() == 0:
+        return q, k, v
+    if isinstance(activation, bool) and activation:
+        activation = "silu"
+    width = weight.shape[1]
+    from tokenspeed_kernel_amd.ops.gfx950.conv.causal_conv1d_rows import (
+        _causal_conv1d_fwd_rows_kernel,
+    )
+
+    _causal_conv1d_fwd_rows_kernel[
+        (batch_indices.numel(), dim // _ROWS_BLOCK_CHANNELS)
+    ](
+        x,
+        weight,
+        bias,
+        conv_states,
+        cache_indices,
+        has_initial_state,
+        query_start_loc,
+        batch_indices,
+        prefill_metadata.chunk_offsets,
+        q,
+        k,
+        v,
+        x.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        conv_states.stride(0),
+        conv_states.stride(1),
+        conv_states.stride(2),
+        dim=dim,
+        key_dim=key_dim,
+        pad_slot_id=pad_slot_id,
+        HAS_BIAS=bias is not None,
+        KERNEL_WIDTH=width,
+        SILU_ACTIVATION=activation in ("silu", "swish"),
+        NP2_STATELEN=triton.next_power_of_2(width - 1),
+        BLOCK_M=prefill_metadata.block_m,
+        BLOCK_N=_ROWS_BLOCK_CHANNELS,
+        num_warps=1,
+    )
+    return q, k, v
+
+
+@register_kernel(
+    "conv",
     "causal_conv1d_update",
     name="triton_causal_conv1d_update",
     solution="triton",
@@ -399,6 +528,7 @@ def triton_causal_conv1d_update(
     validate_data=False,
     *,
     parent_indices: torch.Tensor | None,
+    ready_history_row_step: int | None,
     out: torch.Tensor | None = None,
     replay_payload: (
         tuple[torch.Tensor, torch.Tensor, torch.Tensor] | BankedConvReplayPayload | None
@@ -430,6 +560,15 @@ def triton_causal_conv1d_update(
         conv_state_indices and int32 output_state_indices. Draft trees: token t's
         window ends at token parent_indices[b, t] (the initial window when
         negative) instead of token t - 1.
+    ready_history_row_step: int | None; None selects the ordinary
+        conv_state_indices (or dense row i) history path. When set, request i
+        reads its history from conv_state row i * ready_history_row_step; all
+        such seeded rows must already be visible before the preceding
+        projection launches so the kernel may prefetch them before waiting.
+        Requires output_state_indices (indexed chain-output mode) and forbids
+        conv_state_indices, parent_indices, cache_seqlens,
+        num_accepted_tokens, intermediate_conv_window, and a custom
+        pad_slot_id.
     out: destination shaped and typed like x, not overlapping it; None writes over x.
     replay_payload: (payload, a, b), a BankedConvReplayPayload, or None;
         row i * seqlen + t saves [k/v channels | a | b]. A banked payload
@@ -437,6 +576,46 @@ def triton_causal_conv1d_update(
     returns: the output, (batch, dim) or (batch, dim, seqlen)
     """
     enable_pdl = pdl_enabled()
+    if ready_history_row_step is not None:
+        if ready_history_row_step < 1:
+            raise ValueError(
+                f"ready_history_row_step must be >= 1, got {ready_history_row_step}"
+            )
+        max_row = (x.shape[0] - 1) * ready_history_row_step
+        if max_row >= conv_state.shape[0]:
+            raise ValueError(
+                f"ready_history_row_step={ready_history_row_step} with "
+                f"batch={x.shape[0]} requires row {max_row}, but conv_state "
+                f"has only {conv_state.shape[0]} rows"
+            )
+        if output_state_indices is None:
+            raise ValueError("ready_history_row_step requires output_state_indices")
+        if conv_state_indices is not None:
+            raise ValueError(
+                "ready_history_row_step cannot be combined with conv_state_indices"
+            )
+        if parent_indices is not None:
+            raise ValueError(
+                "ready_history_row_step cannot be combined with parent_indices"
+            )
+        if cache_seqlens is not None:
+            raise ValueError(
+                "ready_history_row_step cannot be combined with cache_seqlens"
+            )
+        if num_accepted_tokens is not None:
+            raise ValueError(
+                "ready_history_row_step cannot be combined with num_accepted_tokens"
+            )
+        if intermediate_conv_window is not None:
+            raise ValueError(
+                "ready_history_row_step cannot be combined with "
+                "intermediate_conv_window"
+            )
+        if pad_slot_id not in (None, PAD_SLOT_ID):
+            raise ValueError(
+                f"ready_history_row_step requires pad_slot_id to be None or "
+                f"{PAD_SLOT_ID}, got {pad_slot_id}"
+            )
     if parent_indices is not None:
         tree_tables_ok = (
             conv_state_indices is not None
@@ -591,15 +770,16 @@ def triton_causal_conv1d_update(
         replay_payload = (replay_payload.payload, replay_payload.a, replay_payload.b)
     if replay_payload is not None:
         payload, replay_a, replay_b = replay_payload
-        gate_heads = replay_a.shape[-1]
+        gate_a_heads = replay_a.shape[-1]
+        gate_b_heads = replay_b.shape[-1]
         rows = batch * seqlen
         # The payload saves the channels from this one on.
-        replay_first_channel = dim + 2 * gate_heads - payload.shape[-1]
+        replay_first_channel = dim + gate_a_heads + gate_b_heads - payload.shape[-1]
         if (
             payload.shape[0] != rows
             or payload.stride(-1) != 1
-            or replay_a.shape != (rows, gate_heads)
-            or replay_b.shape != (rows, gate_heads)
+            or replay_a.shape != (rows, gate_a_heads)
+            or replay_b.shape != (rows, gate_b_heads)
             or replay_a.stride(-1) != 1
             or replay_b.stride(-1) != 1
             or not 0 <= replay_first_channel < dim
@@ -608,13 +788,14 @@ def triton_causal_conv1d_update(
         ):
             raise ValueError(
                 "replay_payload needs a [batch * seqlen, width] payload saving "
-                "1 to dim channels plus two [batch * seqlen, heads] gates, all of "
-                "x's dtype with unit inner strides"
+                "1 to dim channels plus [batch * seqlen, gate_a] and "
+                "[batch * seqlen, gate_b] gates, all of x's dtype with unit "
+                "inner strides"
             )
         replay_strides = (payload.stride(0), replay_a.stride(0), replay_b.stride(0))
     else:
         payload = replay_a = replay_b = out
-        gate_heads = replay_first_channel = 0
+        gate_a_heads = gate_b_heads = replay_first_channel = 0
         replay_strides = (0, 0, 0)
 
     _causal_conv1d_update_kernel[grid](
@@ -668,6 +849,7 @@ def triton_causal_conv1d_update(
         SILU_ACTIVATION=activation in ["silu", "swish"],
         IS_CONTINUOUS_BATCHING=conv_state_indices is not None,
         IS_SPEC_DECODING=num_accepted_tokens is not None,
+        ready_history_row_step=ready_history_row_step,
         NP2_STATELEN=np2_statelen,
         USE_PAD_SLOT=pad_slot_id is not None,
         BLOCK_N=block_n,
@@ -676,8 +858,10 @@ def triton_causal_conv1d_update(
         HAS_OUTPUT_STATE_INDICES=output_state_indices is not None,
         HAS_REPLAY_PAYLOAD=replay_payload is not None,
         REPLAY_FIRST_CHANNEL=replay_first_channel,
-        GATE_HEADS=gate_heads,
-        GATE_BLOCK=triton.next_power_of_2(max(gate_heads, 1)),
+        GATE_A_HEADS=gate_a_heads,
+        GATE_B_HEADS=gate_b_heads,
+        GATE_A_BLOCK=triton.next_power_of_2(max(gate_a_heads, 1)),
+        GATE_B_BLOCK=triton.next_power_of_2(max(gate_b_heads, 1)),
         NP2_SEQLEN=triton.next_power_of_2(seqlen),
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),

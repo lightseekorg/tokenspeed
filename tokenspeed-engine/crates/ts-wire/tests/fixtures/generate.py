@@ -114,7 +114,12 @@ def _generate_minimal() -> list[bytes]:
     # Unnormalized defaults: the decoder must not invent normalized values.
     return _add(
         TokenizedGenerateReqInput(
-            rid="r-min", input_ids=[1, 2, 3], sampling_params=SamplingParams()
+            cache_group_id=None,
+            shared_prefix_tokens=[],
+            return_full_vocab_topk=False,
+            rid="r-min",
+            input_ids=[1, 2, 3],
+            sampling_params=SamplingParams(),
         )
     )
 
@@ -155,6 +160,7 @@ def _generate_text() -> list[bytes]:
     sampling_params.normalize(tokenizer=None)
     return _add(
         TokenizedGenerateReqInput(
+            return_full_vocab_topk=False,
             rid="r-text",
             http_worker_ipc="ipc:///tmp/worker",
             input_text="héllo wörld",
@@ -236,6 +242,9 @@ def _generate_multimodal() -> list[bytes]:
     sampling_params.normalize(tokenizer=None)
     return _add(
         TokenizedGenerateReqInput(
+            cache_group_id=None,
+            shared_prefix_tokens=[],
+            return_full_vocab_topk=False,
             rid="r-mm",
             input_ids=list(range(60)),
             sampling_params=sampling_params,
@@ -392,6 +401,7 @@ def _control_output_internal_state() -> list[bytes]:
 
 def _output_slim() -> list[bytes]:
     batch = BatchTokenIDOutSlim(
+        output_full_vocab_topk=[],
         rids=["a", "b", "c"],
         output_ids=[[1, 2], [], [300000]],
         finished_reasons=["", "stop", "abort"],
@@ -408,6 +418,8 @@ def _output_slim() -> list[bytes]:
         kv_used_pages=1500,
         num_resident_tokens=5_000_000_000,
         num_waiting_uncached_tokens=3_000_000_000,
+        estimated_running_prefill_tokens=32_768.5,
+        estimated_prefill_token_rate=8_192.25,
     )
     return [bytes(f) for f in _ENCODER.encode(batch)]
 
@@ -416,6 +428,7 @@ def _output_slim_tail() -> list[bytes]:
     # The columns a frontend renders beyond the tokens: finish details,
     # speculation, prompt logprobs and top-k alternatives.
     batch = BatchTokenIDOutSlim(
+        output_full_vocab_topk=[],
         rids=["a", "b"],
         output_ids=[[7], [8]],
         finished_reasons=["stop", "abort"],
@@ -564,6 +577,7 @@ def _handshake_ready_response() -> list[bytes]:
                 spatial_merge_size=2,
                 image_token_id=248056,
                 video_token_id=248057,
+                output_vocab_size=248000,
             )
         )
     ]

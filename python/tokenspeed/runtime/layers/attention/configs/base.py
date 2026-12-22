@@ -70,16 +70,18 @@ def is_block_drafter(speculative_algorithm: str | None, is_draft: bool) -> bool:
 def block_draft_is_causal(hf_config) -> bool:
     """Whether a block draft's queries attend causally within their block.
 
-    Only an explicit declaration makes a block causal: ``is_causal``, else
-    ``dflash_config.causal`` (Kimi-K3.1's DSpark draft). A draft declaring
-    neither (Kimi-K3 DSpark) attends the whole block; ``sliding_attention``
-    layers only bound how far back a query reads.
+    The checkpoint loader supplies the declaration for native DSpark. Legacy
+    block drafters without a declaration attend the whole proposal block.
     """
-    is_causal = getattr(hf_config, "is_causal", None)
-    if is_causal is not None:
-        return bool(is_causal)
-    dflash_config = getattr(hf_config, "dflash_config", None) or {}
-    return bool(dflash_config.get("causal", False))
+    causal = getattr(hf_config, "is_causal", None)
+    if causal is None:
+        causal = (getattr(hf_config, "dflash_config", None) or {}).get("causal")
+    native_dspark = getattr(hf_config, "architectures", None) == ["DSparkDraftModel"]
+    if native_dspark and not isinstance(causal, bool):
+        raise ValueError(
+            "DSpark requires is_causal or dflash_config.causal to explicitly declare a boolean block mask."
+        )
+    return bool(causal)
 
 
 def resolve_cache_layer_types(
@@ -98,7 +100,9 @@ def resolve_cache_layer_types(
     dropped so the recipe resolves the draft to full history. A block drafter
     writes at the target's cache locations, so its storage IS the target's
     full-history group whatever compute mask its layers apply: the label
-    vector says so explicitly instead of losing the labels.
+    vector says so explicitly instead of losing the labels. The cache recipe
+    moves a block draft whose every layer slides into a window group of its
+    own (``CacheRecipe.draft_window_tokens``).
     """
     layer_types = tuple(
         getattr(hf_config, "cache_layer_types", None)
@@ -120,6 +124,10 @@ def resolve_dtype(kv_cache_dtype_str: str) -> torch.dtype:
     elif kv_cache_dtype_str == "mxfp8":
         # fp8-e4m3 data; the UE8M0 scale sidecar lives in the pool's scale buffers (kv_cache_mxfp8)
         return torch.float8_e4m3fn
+    elif kv_cache_dtype_str == "nvfp4":
+        # Packed E2M1 pairs; the pool stores uint8 payloads of half the head
+        # dim plus one E4M3 scale byte per 16 channels (Qwen4-Exp QSA only).
+        return torch.float4_e2m1fn_x2
     else:
         raise ValueError(f"Unsupported kv_cache_dtype: {kv_cache_dtype_str!r}")
 
@@ -272,17 +280,21 @@ class AttnConfig:
                 raise ValueError(
                     "DSA query context parallelism requires KVP equal to QCP"
                 )
-            if torch.device(self.device).type != "cuda":
-                raise ValueError("GPU query context parallelism requires CUDA")
-            # The sharded KV write gathers the rotated latent and stores it
-            # with latent_store, which writes native (bf16) rows only.
+            device_type = torch.device(self.device).type
+            if device_type != "cuda" and not (is_v41 and device_type == "npu"):
+                raise ValueError("QCP requires CUDA, or Ascend NPU for V4.1")
+            # The sharded write gathers BF16 rotated latent rows, then
+            # latent_store writes native rows or packs group-32 MXFP8 rows.
+            native_bf16 = (
+                self.kv_cache_dtype is torch.bfloat16 and not self.kv_cache_mxfp8
+            )
+            packed_mxfp8 = self.kv_cache_dtype is torch.uint8 and self.kv_cache_mxfp8
             if not is_v41 and (
-                self.kv_cache_dtype is not torch.bfloat16
-                or self.kv_cache_mxfp8
+                not (native_bf16 or packed_mxfp8)
                 or self.kv_cache_quant_method != "none"
             ):
                 raise ValueError(
-                    "query context parallelism requires a bf16 KV cache; got "
+                    "query context parallelism requires a bf16 or packed MXFP8 KV cache; got "
                     f"{self.kv_cache_dtype} (mxfp8={self.kv_cache_mxfp8}, quant "
                     f"method {self.kv_cache_quant_method!r})"
                 )
@@ -378,9 +390,10 @@ def model_wide_kwargs(
 
     ``shards_kv_history`` says whether this family's draft can live in a
     page-sharded history group. One that stores K/V head rows cannot (PD
-    cannot transfer them out of one), so it is configured without KVP and its
-    recipe must give it an unsharded group; the registry refuses a plan that
-    page-shards it.
+    cannot transfer them out of one), nor can an MLA block draft whose every
+    layer slides (MLA DCP decode reads no window), so it is configured without
+    KVP and its recipe must give it an unsharded group; the registry refuses a
+    plan that page-shards it.
     """
     max_bs = server_args.max_num_seqs // (
         server_args.data_parallel_size or server_args.mapping.attn.dp_size

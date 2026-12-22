@@ -24,6 +24,8 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.moe.block_scaled import block_scaled_moe_routes_plan
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 pytestmark = pytest.mark.skipif(not current_platform().is_npu, reason="requires Ascend")
 
@@ -37,4 +39,13 @@ def test_npu_routes_plan_rejects_unsupported_execution(solution):
             intermediate=32,
             device=torch.device("npu"),
             solution=solution,
+        )
+
+
+def test_npu_rejects_mxfp8_routing_at_selection():
+    with pytest.raises(NoKernelFoundError):
+        select_kernel(
+            "moe",
+            "mxfp8_quantize_routing",
+            format_signature(x=dense_tensor_format(torch.bfloat16)),
         )

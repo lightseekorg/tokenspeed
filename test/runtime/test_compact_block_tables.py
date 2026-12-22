@@ -1,6 +1,27 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import gc
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -181,6 +202,44 @@ def test_device_packing_keeps_absolute_rows_and_host_mirror(device_type):
         op, device_type, host_tables=True, num_reqs=len(op.request_ids)
     )
     _assert_packed_matches_absolute(op, result)
+
+
+@pytest.mark.parametrize("host_tables", [True, False])
+def test_npu_small_absolute_upload_and_host_mirror(monkeypatch, host_tables):
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("npu device unavailable")
+
+    from tokenspeed.runtime.engine import scheduler_utils
+
+    def _forbid_compact_kernel(*_args, **_kwargs):
+        raise AssertionError("NPU packing must not call _expand_packed_windows")
+
+    monkeypatch.setattr(
+        scheduler_utils, "_expand_packed_windows", _forbid_compact_kernel
+    )
+
+    op = _decode_op(stop_token=16, include_prefill=host_tables)
+    legacy = op.block_tables_arrays()
+    result = scheduler_utils.packed_block_tables_from_forward_op(
+        op, "npu", host_tables=host_tables, num_reqs=len(op.request_ids)
+    )
+    assert list(result.tables) == list(legacy)
+    non_empty_ptrs = {
+        tensor.untyped_storage().data_ptr()
+        for tensor in result.tables.values()
+        if tensor.numel() > 0
+    }
+    assert len(non_empty_ptrs) == 1
+    for group_id, expected in legacy.items():
+        assert result.tables[group_id].dtype == torch.int32
+        assert result.tables[group_id].cpu().tolist() == expected.tolist()
+    if host_tables:
+        assert list(result.tables_cpu) == list(legacy)
+        for group_id, expected in legacy.items():
+            assert result.tables_cpu[group_id].tolist() == expected.tolist()
+    else:
+        assert result.tables_cpu == {}
 
 
 def test_decode_window_compacts_long_reclaimed_prefix():
@@ -375,25 +434,26 @@ def test_total_table_elements_must_fit_int32_before_allocation():
         )
 
 
-def test_ragged_windows_rebuild_absolute_padding():
+@pytest.mark.parametrize("rows", [1, 2])
+def test_ragged_windows_rebuild_absolute_padding(rows):
     from tokenspeed.runtime.engine.scheduler_utils import (
         packed_block_tables_from_forward_op,
     )
 
     op = _window_op(
-        np.array([[4, 5], [6, -1]], dtype=np.int32),
+        np.array([[4, 5], [6, -1]], dtype=np.int32)[:rows],
         3,
-        np.array([[1, 3], [0, 1]], dtype=np.int32),
+        np.array([[1, 3], [0, 1]], dtype=np.int32)[:rows],
     )
     result = packed_block_tables_from_forward_op(
         op,
         "cpu",
         host_tables=True,
-        num_reqs=2,
+        num_reqs=rows,
         expected_group_ids=("full",),
         max_page_id=8,
     )
-    expected = [[0, 4, 5], [6, -1, -1]]
+    expected = [[0, 4, 5], [6, -1, -1]][:rows]
     assert result.tables["full"].tolist() == expected
     assert result.tables_cpu["full"].tolist() == expected
 
@@ -428,3 +488,92 @@ def test_legacy_and_window_views_are_read_only_and_outlive_the_batch():
     gc.collect()
     np.testing.assert_array_equal(absolute, absolute_before)
     np.testing.assert_array_equal(window, window_before)
+
+
+def test_ascend_long_reclaimed_window_matches_absolute_table():
+    pytest.importorskip("torch_npu")
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.engine.scheduler_utils import (
+        packed_block_tables_from_forward_op,
+    )
+
+    if not current_platform().is_ascend_950:
+        pytest.skip("requires Ascend 950")
+
+    # The first row is near the context limit, the second just started.
+    # Only the stored suffixes and the row descriptors need to cross the link.
+    columns = 524305
+    window = np.array([[103, 104, 105], [8, -1, -1]], dtype=np.int32)
+    spans = np.array([[columns - 3, columns], [0, 1]], dtype=np.int32)
+    op = _window_op(window, columns, spans)
+    packed = packed_block_tables_from_forward_op(op, "npu", host_tables=False)
+    (table,) = packed.tables.values()
+    ref = torch.full((2, columns), -1, dtype=torch.int32)
+    ref[0, :-3] = 0
+    ref[0, -3:] = torch.tensor([103, 104, 105])
+    ref[1, 0] = 8
+    torch.testing.assert_close(table.cpu(), ref, atol=0, rtol=0)
+    assert packed.tables_cpu == {}
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1",
+    reason="requires an exclusively assigned NPU and the Ascend memory saver",
+)
+def test_compact_upload_drains_before_release_and_refills_after_resume():
+    pytest.importorskip("torch_npu")
+    from tokenspeed_kernel.platform import current_platform
+    from torch_npu_memory_saver import NpuMemorySaver
+
+    from tokenspeed.runtime.engine.scheduler_utils import (
+        packed_block_tables_from_forward_op,
+    )
+
+    if not current_platform().is_ascend_950:
+        pytest.skip("requires Ascend 950")
+    saver = NpuMemorySaver()
+    columns = 524305
+    with saver.region("weights", enable_cpu_backup=True):
+        device_table = torch.empty((1, columns), dtype=torch.int32, device="npu")
+    ptr = device_table.data_ptr()
+    for page in (17, 41):
+        op = _window_op(
+            np.array([[page]], dtype=np.int32),
+            columns,
+            np.array([[columns - 1, columns]], dtype=np.int32),
+        )
+        step = packed_block_tables_from_forward_op(op, "npu", host_tables=False)
+        device_table.copy_(step.tables["full"])
+        del step
+        torch.npu.synchronize()
+        gc.collect()
+        torch.npu.empty_cache()
+        try:
+            saver.pause("weights")
+            table_block = next(
+                block
+                for block in saver.stats()["blocks"]
+                if 0 <= ptr - int(block["ptr"], 16) < block["aligned_bytes"]
+            )
+            assert table_block["tag"] == "weights"
+            assert not table_block["mapped"] and not table_block["physical_live"]
+            # Graph pools from other forwards can still be resident after
+            # releasing weights. Check process-wide occupancy after full release.
+            saver.pause()
+            stats = saver.stats()
+            assert stats["physical_bytes"] == 0
+            managed = [
+                (int(block["ptr"], 16), block["aligned_bytes"])
+                for block in stats["blocks"]
+            ]
+            assert all(
+                any(0 <= seg["address"] - start < size for start, size in managed)
+                for seg in torch.npu.memory_snapshot()
+            )
+        finally:
+            saver.resume()
+        assert device_table.data_ptr() == ptr
+        expected = torch.zeros((1, columns), dtype=torch.int32)
+        expected[0, -1] = page
+        torch.testing.assert_close(device_table.cpu(), expected, rtol=0, atol=0)

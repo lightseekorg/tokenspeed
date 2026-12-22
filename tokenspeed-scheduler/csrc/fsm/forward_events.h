@@ -43,6 +43,10 @@
 
 namespace tokenspeed::fsm {
 
+// Release a request's block tables if present; a request that never reached
+// admission or already released its tables on a failure path carries none.
+void FreeBlockTables(CacheCoordinator& coordinator, std::vector<BlockTable>& tables);
+
 struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefillFirstChunkEvent> {
     using InvalidTransitionHandler<SchedulePrefillFirstChunkEvent>::operator();
 
@@ -68,8 +72,7 @@ struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefill
           load_pairs_{std::move(load_pairs)},
           awaits_result_{awaits_result} {}
 
-    std::variant<PrefillDone, PrefillAwaitingResult, Prefilling, RemotePrefilling, PeerLanding> operator()(
-        Submitted&& state);
+    std::variant<PrefillDone, PrefillAwaitingResult, Prefilling, RemotePrefilling> operator()(Submitted&& state);
     std::vector<BlockTransfer> TakeLoadPairs() { return std::exchange(load_pairs_, {}); }
 
 private:
@@ -325,7 +328,7 @@ struct ExtendResultEvent : InvalidTransitionHandler<ExtendResultEvent> {
         requires CanExtendTokenContainer<State>
     std::remove_cvref_t<State> operator()(State&& state) {
         state.ExtendResultTokens(result_tokens_);
-        return std::move(state);
+        return std::forward<State>(state);
     }
 
     // Only the FINAL chunk's result carries a token (an intermediate chunk

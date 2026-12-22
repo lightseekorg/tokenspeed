@@ -27,11 +27,14 @@ from unittest.mock import patch
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
+    dsv41_clean_logits_for_selection,
+    dsv41_mask_table_pages,
     torch_dsv41_cache_quantize,
     torch_dsv41_compressor_pairs,
 )
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
+from tokenspeed_kernel.ops.quantization import rmsnorm_quantize_fp8_group32
 from utils import assert_no_triton_compile
 
 _LAYOUTS = {
@@ -96,7 +99,21 @@ def test_public_argument_defaults():
             continue
         assert fn.__doc__, name
         for parameter in inspect.signature(fn).parameters.values():
-            if name == "index_topk" and parameter.name in ("index_metadata", "slots"):
+            if (name, parameter.name) in {
+                ("decode_rows", "cache_addresses"),
+                ("decode_window", "rope_positions"),
+                ("index_logit_rows", "budget_bytes"),
+                ("index_topk", "index_metadata"),
+                ("index_topk", "slots"),
+                ("index_query_rope_quant", "num_live_rows"),
+                ("new_index_metadata", "immutable_index_k"),
+                ("new_index_metadata", "visible_total"),
+                ("selection_table", "active_only"),
+                ("selected_attention_fp8", "out"),
+                ("prefill_workspace_rows", "rope_io"),
+                ("swa_rope_scatter", "prefill_counts"),
+                ("swa_rope_scatter", "out_rows"),
+            }:
                 assert parameter.default is None
                 continue
             assert (
@@ -858,7 +875,58 @@ def test_reject_unbounded_candidate_input(device):
         )
 
 
+def test_allocate_fp8_output_zeroed_layout():
+    rows, groups = 5, 8
+    codes, scales = dsv41.allocate_fp8_output(
+        torch.device("cpu"), groups, rows, zeroed=True
+    )
+    assert codes.dtype == torch.float8_e4m3fn
+    assert codes.shape == (rows, groups, 64 * 512 // groups)
+    assert codes.is_contiguous()
+    assert scales.dtype == torch.int32
+    assert scales.shape == (rows, groups, 64 * 512 // groups // 128)
+    # Rows are the fastest dimension, over storage padded to four rows.
+    assert scales.stride(0) == 1
+    assert scales.stride(1) == (rows + 3) // 4 * 4 * scales.shape[2]
+    assert not codes.view(torch.uint8).any()
+    assert not scales.any()
+
+
+@pytest.mark.parametrize(
+    "zeroed,selector,expected",
+    [
+        (True, [2, 0], [0, 3, 0, 2, 0]),
+        (False, [True, False, True, False], [1, 2, 1, 3, 1]),
+    ],
+    ids=["reordered-indices", "boolean-mask"],
+)
+def test_fp8_attention_output_scatter_to_row_view(zeroed, selector, expected):
+    device = torch.device("cpu")
+    codes, scales = dsv41.allocate_fp8_output(device, 16, 5, zeroed=zeroed)
+    if not zeroed:
+        codes.view(torch.uint8).fill_(1)
+        scales.fill_(10)
+    result = dsv41.allocate_fp8_output(device, 16, 2, zeroed=False)
+    markers = torch.tensor([2, 3], dtype=torch.uint8)[:, None, None]
+    result[0].view(torch.uint8).copy_(markers)
+    result[1].copy_(10 * markers)
+
+    # The four-row destination starts at row one of an eight-row scale allocation.
+    dsv41.scatter_attention_output_fp8(
+        (codes[1:], scales[1:]), torch.tensor(selector), result
+    )
+    expected = torch.tensor(expected, dtype=torch.uint8)[:, None, None]
+    assert torch.all(codes.view(torch.uint8) == expected)
+    assert torch.all(scales == 10 * expected)
+    assert scales.stride() == (1, 32 * 8, 8)
+    physical_scales = scales.as_strided((8, 16, 32), scales.stride())
+    assert not physical_scales[5:].count_nonzero()
+
+
 def test_empty_cache_and_zero_width_attention(device):
+    codes, scales = dsv41.allocate_fp8_output(device, 8, 0, zeroed=True)
+    assert codes.shape == (0, 8, 4096)
+    assert scales.shape == (0, 8, 32)
     for fmt, (dim, _, _, width) in _LAYOUTS.items():
         cache = torch.empty((0, 64, width), dtype=torch.uint8, device=device)
         slots = torch.tensor([[-1, 0, 64]], device=device)
@@ -975,6 +1043,209 @@ def test_fused_swa_matches_rope_quantization_and_page_bytes(device, fmt, normali
     else:
         torch.testing.assert_close(out, reference, rtol=0, atol=0)
         torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("heads_out", [None, 16])
+def test_rope_pad_query_swa_scatter_matches_the_separate_operations(device, heads_out):
+    """The decode query's RoPE and the SWA rows' write in one launch equal
+    rope_pad_query and swa_rope_scatter on the same rows, bit for bit."""
+    generator = torch.Generator(device=device).manual_seed(11)
+    tokens, heads = 6, 16
+    query = torch.randn(
+        tokens, heads, 512, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    swa = torch.randn(
+        tokens, 512, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    weight = torch.randn(512, device=device, dtype=torch.bfloat16, generator=generator)
+    positions = torch.tensor([3, 70, 129, 200, 511, 4000], device=device)
+    rope = _rope_table(device)
+    # A slot on page 0 (the pad page) writes nothing.
+    slots = torch.tensor([64, 65, 130, 0, 191, 255], device=device)
+    cache = torch.zeros((4, 64, 528), device=device, dtype=torch.uint8)
+    expected = cache.clone()
+    want = dsv41.rope_pad_query(query, positions, rope, None)
+    if heads_out is not None:
+        want = want[:, :heads_out].contiguous()
+    dsv41.swa_rope_scatter(
+        swa, positions, rope, expected, slots, "swa", None, weight, 1e-6
+    )
+    got = dsv41.rope_pad_query_swa_scatter(
+        query, positions, rope, swa, positions, rope, cache, slots, "swa",
+        weight, 1e-6, heads_out, None,
+    )  # fmt: skip
+    assert torch.equal(got, want)
+    assert torch.equal(cache, expected)
+    assert cache.any()
+
+
+@pytest.mark.parametrize("scale_layout", ["packed", "swizzled"])
+@pytest.mark.parametrize("return_normalized", [False, True])
+def test_rmsnorm_quantize_fp8_group32_swa_scatter_matches_separate_operations(
+    device, scale_layout, return_normalized
+):
+    """Check fused q-norm + SWA scatter matches the separate kernels.
+
+    Verifies bit-for-bit parity on normalized outputs, quantized codes, scales,
+    and SWA cache bytes, including pad slot 0 and a >2 GiB cache byte offset,
+    and confirms varying batch sizes and cache page counts do not recompile.
+    """
+    generator = torch.Generator(device=device).manual_seed(17)
+    tokens = 19
+    qkv = torch.randn(
+        tokens, 1280 + 512, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    if not dsv41.has_rmsnorm_quantize_fp8_group32_swa_scatter(qkv[:, :1280]):
+        pytest.skip("fused q-norm + SWA scatter kernel is not registered here")
+    qr, swa = qkv.split((1280, 512), dim=-1)
+    q_weight = torch.randn(
+        1280, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    swa_weight = torch.randn(
+        512, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    positions = torch.arange(tokens, device=device, dtype=torch.int64) * 37 + 5
+    rope = _rope_table(device)
+    # Include pad slot 0 and a page whose byte offset exceeds 2**31.
+    slots = torch.arange(tokens, device=device, dtype=torch.int64) + 8 * 64
+    slots[3] = 0
+    cache = torch.empty_strided(
+        (9, 64, 528), (2**28 + 16, 528, 1), dtype=torch.uint8, device=device
+    )
+    pad_sentinel = 0xA5
+    cache[0].fill_(pad_sentinel)
+    cache[8].zero_()
+    expected = cache.clone()
+
+    want_norm, want_q, want_s = rmsnorm_quantize_fp8_group32(
+        qr,
+        q_weight,
+        1e-6,
+        scale_layout=scale_layout,
+        return_normalized=return_normalized,
+        override=None,
+        solution="triton",
+    )
+    dsv41.swa_rope_scatter(
+        swa, positions, rope, expected, slots, "swa", None, swa_weight, 1e-6
+    )
+    got_norm, got_q, got_s = dsv41.rmsnorm_quantize_fp8_group32_swa_scatter(
+        qr,
+        q_weight,
+        1e-6,
+        scale_layout,
+        return_normalized,
+        swa,
+        positions,
+        rope,
+        cache,
+        slots,
+        "swa",
+        swa_weight,
+        1e-6,
+        None,
+    )
+    if return_normalized:
+        assert torch.equal(got_norm, want_norm)
+    else:
+        assert got_norm is None and want_norm is None
+    assert torch.equal(got_q.view(torch.uint8), want_q.view(torch.uint8))
+    assert torch.equal(got_s.contiguous(), want_s.contiguous())
+    assert torch.equal(cache[8], expected[8])
+    assert cache[8].any()
+    # Reserved pad page 0 must remain untouched by the pad-slot-0 token.
+    assert bool((cache[0] == pad_sentinel).all())
+
+    # Varying batch sizes and cache page counts must not recompile the kernel.
+    with assert_no_triton_compile(implementation._rmsnorm_fp8_group32_swa_insert):
+        for rows in (1, 7, tokens):
+            small_slots = torch.arange(rows, device=device, dtype=torch.int64) + 64
+            dsv41.rmsnorm_quantize_fp8_group32_swa_scatter(
+                qr[:rows],
+                q_weight,
+                1e-6,
+                scale_layout,
+                return_normalized,
+                swa[:rows],
+                positions[:rows],
+                rope,
+                cache[:2],
+                small_slots,
+                "swa",
+                swa_weight,
+                1e-6,
+                None,
+            )
+
+
+def test_swa_graph_snapshots_old_prefix_before_publishing_live_rows(device):
+    values = torch.randn(8, 640, device=device, dtype=torch.bfloat16)[:, 128:]
+    positions = torch.arange(8, device=device)
+    slots = positions + 8 * 64
+    rope = _rope_table(device, positions=8)
+    rotated = dsv41.rope_inplace(values.clone(), positions, rope, None)
+    initial = _make_cache(torch.randn(9 * 64, 512, device=device).bfloat16(), "swa")
+    # Page 8 begins past 2**31 bytes even though its index and stride fit int32.
+    cache = torch.empty_strided(
+        initial.shape, (2**28 + 16, 528, 1), dtype=initial.dtype, device=device
+    )
+    current = torch.empty_like(values)
+    descriptor = torch.zeros(6, dtype=torch.int64, device=device)
+
+    def publish(cache_pages, rows):
+        dsv41.snapshot_swa_prefix(cache_pages, descriptor, "swa")
+        dsv41.swa_rope_scatter(
+            values[:rows],
+            positions[:rows],
+            rope,
+            cache_pages,
+            slots[:rows],
+            "swa",
+            current[:rows],
+            None,
+            0.0,
+            descriptor[4:],
+        )
+
+    publish(cache, len(values))
+    with assert_no_triton_compile(
+        implementation._snapshot_swa_prefix, implementation._swa_rope_insert
+    ):
+        publish(cache[:2], 4)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        publish(cache, len(values))
+
+    for live, prefill, prefix_rows in ((7, 3, 259), (2, 1, 2)):
+        # The first prefix spans more than the snapshot grid's 256 programs.
+        prefix = slots[live - 1] - torch.arange(prefix_rows, device=device)
+        workspace = values.new_full((prefix_rows + 1, 512), -7)
+        descriptor.copy_(
+            descriptor.new_tensor(
+                [
+                    prefix.data_ptr(),
+                    workspace.data_ptr(),
+                    len(prefix),
+                    len(workspace),
+                    prefill,
+                    live,
+                ]
+            )
+        )
+        expected_prefix = dsv41.cache_gather(initial, prefix, "swa", None)
+        expected_cache = initial.clone()
+        dsv41.cache_scatter(rotated[:live], expected_cache, slots[:live], "swa")
+        expected_current = dsv41.cache_gather(
+            expected_cache, slots[:prefill], "swa", None
+        )
+        cache.copy_(initial)
+        current.fill_(-7)
+        graph.replay()
+        torch.testing.assert_close(workspace[:-1], expected_prefix, rtol=0, atol=0)
+        assert torch.all(workspace[-1] == -7)
+        torch.testing.assert_close(cache, expected_cache, rtol=0, atol=0)
+        torch.testing.assert_close(current[:prefill], expected_current, rtol=0, atol=0)
+        assert torch.all(current[prefill:] == -7)
 
 
 @pytest.mark.parametrize("fmt", ["swa_v4", "global_v4"])
@@ -1722,30 +1993,32 @@ def test_dspark_block_expands_anchors_and_window_addressing(device):
 def test_dspark_sparse_outputs_preserve_inactive_rows_without_recompile(device):
     extends, width = 2, 3
     accept = torch.tensor([1, 0, 2], dtype=torch.int32, device=device)
-    positions = torch.tensor([50, 51, 52], dtype=torch.int64, device=device)
+    positions = torch.arange(50, 55, dtype=torch.int64, device=device)
     next_tokens = torch.full((3, width), -7, dtype=torch.int32, device=device)
-    starts = torch.empty(1, dtype=torch.int64, device=device)
+    starts = torch.empty(3, dtype=torch.int64, device=device)
 
     def run(outputs):
         tokens = torch.arange(
             10, 10 + outputs + width, dtype=torch.int32, device=device
         )
         next_tokens.fill_(-7)
+        starts.fill_(-1)
         dsv41.dspark_anchors(
             tokens,
             accept,
-            positions,
+            positions[outputs : outputs + width],
             extends,
             width,
             next_tokens,
-            starts,
+            starts[outputs : outputs + 1],
             num_prefill_outputs=outputs,
             decode_query_indptr=None,
         )
         assert next_tokens[:outputs, 0].tolist() == list(range(10, 10 + outputs))
         assert (next_tokens[outputs:extends] == -7).all()
         assert next_tokens[extends].tolist() == [10 + outputs + 1] * width
-        assert starts.tolist() == [51]
+        assert starts[:outputs].tolist() == [-1] * outputs
+        assert starts[outputs].item() == 51 + outputs
 
     run(1)
     with assert_no_triton_compile(implementation._dspark_anchors_kernel):
@@ -1839,30 +2112,6 @@ def test_indexer_rope_weight_dispatch_graph_replay(device, rows):
         torch.testing.assert_close(actual_w, initial_w * scale, rtol=0, atol=0)
 
 
-def _clean_selection_reference(values, lengths, table, pages, capacity, size, align):
-    """clean_logits_for_selection on [0, end); NaN marks what it leaves unspecified."""
-    width = (capacity + align - 1) // align * align
-    out = torch.full((values.shape[0], width), torch.nan, dtype=values.dtype)
-    column = torch.arange(capacity)
-    page = table[:, column // size]
-    valid = (column[None] < lengths.clamp(0, capacity)[:, None]) & (
-        (page >= 0) & (page < pages)
-    )
-    out[:, :capacity] = values[:, :capacity].masked_fill(~valid, -torch.inf)
-    return out
-
-
-def _mask_table_pages_reference(values, lengths, table, pages, size):
-    capacity = table.shape[1] * size
-    column = torch.arange(capacity)
-    page = table[:, column // size]
-    hole = (column[None] < lengths.clamp(0, capacity)[:, None]) & (
-        (page < 0) | (page >= pages)
-    )
-    values[:, :capacity].masked_fill_(hole, -torch.inf)
-    return values
-
-
 @pytest.mark.parametrize("alignment_bytes", [256, 2048])
 def test_paged_scores_mask_native_rows_in_place(monkeypatch, alignment_bytes):
     """Paged scoring selects from DeepGEMM's rows masked in place.
@@ -1897,11 +2146,11 @@ def test_paged_scores_mask_native_rows_in_place(monkeypatch, alignment_bytes):
 
     def clean(*args):
         calls.append("clean")
-        return _clean_selection_reference(*args)
+        return dsv41_clean_logits_for_selection(*args)
 
     def mask(*args):
         calls.append("mask")
-        return _mask_table_pages_reference(*args)
+        return dsv41_mask_table_pages(*args)
 
     monkeypatch.setattr(native, "_api", lambda queries: Api())
     monkeypatch.setattr(
@@ -1935,7 +2184,7 @@ def test_paged_scores_mask_native_rows_in_place(monkeypatch, alignment_bytes):
     native_rows = 512 * 2 % alignment_bytes == 0
     assert calls == (["mask"] if native_rows else ["clean"])
     assert blocks is None and ends.tolist() == [200, 320, 0]
-    expected = _clean_selection_reference(
+    expected = dsv41_clean_logits_for_selection(
         original, ends, table, pages, capacity, 64, alignment
     )
     assert scores.shape == expected.shape
@@ -2034,9 +2283,7 @@ def test_mask_invalid_table_pages_chunks_match_the_reference(
     storage[:, capacity:] = torch.nan
 
     reference = storage.to("cpu", copy=True)
-    _mask_table_pages_reference(
-        reference[:, :capacity], lengths.cpu(), table, pages, 64
-    )
+    dsv41_mask_table_pages(reference[:, :capacity], lengths.cpu(), table, pages, 64)
     out = implementation.mask_invalid_table_pages(
         storage[:, :capacity], lengths, device_table, pages, 64
     )
@@ -2073,6 +2320,8 @@ def test_selection_slots_slices_keep_out_a_view():
         1,
         2,
     )
+    assert slots[:] is slots
+    assert slots[0:4].out is out
     part = slots[1:3]
     part.out.fill_(7)
     assert out[1:3].eq(7).all() and out[0].eq(0).all() and out[3].eq(0).all()
@@ -2112,9 +2361,23 @@ def _poisoned_outputs(rows, k, pool_k, device):
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("layout", ["rows", "pool", "candidates"])
-@pytest.mark.parametrize("ratio", [None, 1, 2])
+# Every layout with every slot ratio (None writes no slots); the score dtype
+# alternates so that each layout and each ratio reads both. Ids keep the
+# dtype0 (bf16) / dtype1 (fp32) naming of the full grid.
+@pytest.mark.parametrize(
+    "ratio,layout,dtype",
+    [
+        pytest.param(None, "rows", torch.bfloat16, id="None-rows-dtype0"),
+        pytest.param(None, "pool", torch.float32, id="None-pool-dtype1"),
+        pytest.param(None, "candidates", torch.bfloat16, id="None-candidates-dtype0"),
+        pytest.param(1, "rows", torch.float32, id="1-rows-dtype1"),
+        pytest.param(1, "pool", torch.bfloat16, id="1-pool-dtype0"),
+        pytest.param(1, "candidates", torch.float32, id="1-candidates-dtype1"),
+        pytest.param(2, "rows", torch.bfloat16, id="2-rows-dtype0"),
+        pytest.param(2, "pool", torch.float32, id="2-pool-dtype1"),
+        pytest.param(2, "candidates", torch.bfloat16, id="2-candidates-dtype0"),
+    ],
+)
 def test_fused_selection_matches_finish_write_and_global_slots(
     triton_device, dtype, layout, ratio
 ):
@@ -2205,7 +2468,7 @@ def test_mask_invalid_table_pages_rows_past_int32(triton_device):
     table = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7], [1, -1, 3, 9]], dtype=torch.int32)
     lengths = torch.full((3,), capacity, dtype=torch.int32, device=device)
     reference = values.to("cpu", copy=True)
-    _mask_table_pages_reference(reference, lengths.cpu(), table, 8, 64)
+    dsv41_mask_table_pages(reference, lengths.cpu(), table, 8, 64)
 
     implementation.mask_invalid_table_pages(values, lengths, table.to(device), 8, 64)
     assert torch.equal(_bits(values).cpu(), _bits(reference))
@@ -2523,7 +2786,7 @@ def test_native_index_topk_fused_selection_matches_the_separate_passes(
     monkeypatch.setattr(indexer, "_warmup_sparse_mqa", lambda *args: None)
     # _clean_logits strides its tiles with a loop the interpreter cannot run.
     monkeypatch.setattr(
-        native, "clean_logits_for_selection", _clean_selection_reference
+        native, "clean_logits_for_selection", dsv41_clean_logits_for_selection
     )
     for module in (native, deep_select, indexer):
         monkeypatch.setattr(module, "deep_select_alignment", lambda: (256, 32))
@@ -2794,3 +3057,128 @@ def test_prepare_index_topk_follows_the_selected_scorer(monkeypatch):
     other = dsv41.new_index_metadata(table.clone(), lengths, None, history_rows=None)
     with pytest.raises(ValueError, match="different table"):
         dsv41.prepare_index_topk(*args[:-1], other)
+
+
+def test_dspark_rows_reuses_compilation_across_strides_and_pools(device):
+    """Varying tensor strides and window pool sizes must not recompile."""
+    torch.manual_seed(41)
+    weight = (torch.rand(512, device=device) + 0.5).to(torch.bfloat16)
+    table = _rope_table(device)
+    values = torch.randn(4, 512, device=device, dtype=torch.bfloat16)
+    positions = torch.randint(0, 4000, (4,), device=device)
+    slots = torch.arange(4, device=device, dtype=torch.int32)
+    window = torch.zeros(4, 64, 512, device=device, dtype=torch.bfloat16)
+    warm_out = torch.empty(4, 512, device=device, dtype=torch.bfloat16)
+    dsv41.dspark_rows(values, weight, 1e-6, positions, table, window, slots, None)
+    dsv41.dspark_rows(values, weight, 1e-6, positions, table, window, slots, warm_out)
+
+    with assert_no_triton_compile(implementation._dspark_rows_kernel):
+        rows = 11
+        merged = torch.randn(rows, 3 * 512, device=device, dtype=torch.bfloat16)
+        strided_vals = merged[:, 512:1024]
+        strided_pos = torch.randint(0, 4000, (rows * 2,), device=device)[::2]
+        strided_slots = torch.arange(
+            64, 64 + rows * 3, 3, device=device, dtype=torch.int32
+        )
+        strided_slots[2] = -1
+        padded_window = torch.zeros(9, 64, 640, device=device, dtype=torch.bfloat16)
+        target_window = padded_window[:, :, :512]
+        dsv41.dspark_rows(
+            strided_vals,
+            weight,
+            1e-6,
+            strided_pos,
+            table,
+            target_window,
+            strided_slots,
+            None,
+        )
+        out = torch.empty(rows, 512, device=device, dtype=torch.bfloat16)
+        dsv41.dspark_rows(
+            strided_vals,
+            weight,
+            1e-6,
+            strided_pos,
+            table,
+            target_window,
+            strided_slots,
+            out,
+        )
+        live = (strided_slots >= 0) & (strided_slots < 9 * 64)
+        torch.testing.assert_close(
+            target_window[
+                strided_slots[live].long() // 64, strided_slots[live].long() % 64
+            ],
+            out[live],
+            rtol=0,
+            atol=0,
+        )
+
+    # Guard against i32 wrap of PAGES * P when slot capacity exceeds 2^31.
+    storage = torch.zeros(1, 64, 512, device=device, dtype=torch.bfloat16)
+    large_pages = (1 << 31) // 64 + 2
+    large_window = storage.as_strided((large_pages, 64, 512), (0, 512, 1))
+    large_vals = torch.randn(2, 512, device=device, dtype=torch.bfloat16)
+    large_pos = torch.tensor([0, 1], dtype=torch.int64, device=device)
+    large_slots = torch.tensor([5, large_pages * 64], dtype=torch.int64, device=device)
+    large_out = torch.empty_like(large_vals)
+    dsv41.dspark_rows(
+        large_vals, weight, 1e-6, large_pos, table, large_window, large_slots, large_out
+    )
+    torch.testing.assert_close(storage[0, 5], large_out[0], rtol=0, atol=0)
+    assert storage[0, :5].count_nonzero() == 0 and storage[0, 6:].count_nonzero() == 0
+
+
+def test_normalize_candidate_blocks_warmup_covers_all_block_buckets(device):
+    """Startup warmup covers all 1..2048 candidate block buckets.
+
+    Verifies that warming up ``_normalize_candidate_blocks`` once covers every
+    power-of-2 block bucket up to 2048 without serving-time recompilation.
+    """
+    from tokenspeed_kernel._triton import triton
+    from tokenspeed_kernel.ops.attention.dsv41._deep_gemm import indexer
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel.warmup import kernel_launcher
+
+    def run_normalize(tokens, count, blocks, pages):
+        visible = torch.full((tokens,), count * 8, dtype=torch.int32, device=device)
+        page_table = torch.arange(
+            1, max(1, (count * 8 + 63) // 64) + 1, dtype=torch.int32, device=device
+        ).repeat(tokens, 1)
+        candidates = torch.arange(count - 1, -1, -1, dtype=torch.int32, device=device)
+        candidates = candidates.repeat(tokens, 1)
+        normalized = torch.empty((tokens, blocks), dtype=torch.int32, device=device)
+        sparse = torch.empty_like(normalized)
+        context = torch.empty(tokens, dtype=torch.int32, device=device)
+        ends = torch.empty_like(context)
+        kernel_launcher(indexer._normalize_candidate_blocks, (tokens,))(
+            candidates,
+            visible,
+            page_table,
+            normalized,
+            sparse,
+            context,
+            ends,
+            *candidates.stride(),
+            visible.stride(0),
+            *page_table.stride(),
+            pages,
+            count,
+            count * 8,
+            blocks,
+            0,
+            triton.next_power_of_2(blocks),
+            num_warps=4,
+        )
+        return normalized, ends
+
+    with kernel_warmup(enabled=True):
+        run_normalize(2, 64, 64, 16)
+
+    with assert_no_triton_compile(indexer._normalize_candidate_blocks):
+        for count, blocks in ((1, 1), (5, 8), (65, 128), (300, 512), (1200, 2048)):
+            normalized, ends = run_normalize(3, count, blocks, 512)
+            expected_row = torch.arange(count, dtype=torch.int32, device=device)
+            assert torch.equal(normalized[0, :count], expected_row)
+            assert torch.all(normalized[0, count:] == -1)
+            assert torch.all(ends == count * 8)

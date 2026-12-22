@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Shared helpers for Kimi-K3 cache-group runtime tests."""
 
 from __future__ import annotations
@@ -80,7 +100,9 @@ def kimi_recipe(
         conv_kernel_size=int(kda["short_conv_kernel_size"]),
         layer_ids=tuple(text_config.linear_layer_ids),
         tp_size=tp_size,
-        kda_history_capacity=kda_history_capacity,
+        history_capacity=kda_history_capacity,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     mla = MLAConfig(
         backend_name="mla",
@@ -108,6 +130,7 @@ def kimi_recipe(
             index_head_dim=128,
             index_n_heads=32,
             index_k_format=dsa_index_k_format,
+            indexer_logits_dtype=torch.float32,
         )
     attn_config = AttnConfig(
         device="cpu",
@@ -135,6 +158,14 @@ def kimi_recipe(
             attn_config,
             kv_cache_dtype=torch.bfloat16,
             components=(mla, linear_attn),
+        )
+    elif draft_attn == "mla_block":
+        # A DFlash2 MLA block draft: the target's latent geometry, no KDA.
+        draft_attn_config = dataclasses.replace(
+            attn_config,
+            is_draft=True,
+            draft_block_decode=True,
+            components=(mla,),
         )
     elif draft_attn == "mha":
         gqa = MHAConfig(

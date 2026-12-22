@@ -105,6 +105,8 @@ class LogprobConfig:
     enable_output_logprobs: bool = False
     supports_prompt_logprobs: bool = False
     logprob_order: str = 'torch'
+    blockwise_logprob_order: bool = False
+    full_vocab_top_k: int = 0
     pipeline_parallel: bool = False
     disaggregated: bool = False
 
@@ -119,6 +121,7 @@ class CpuConfig:
     pp_ranks: object = None
     dp_ranks: object = None
     collective_bind_host: str = '127.0.0.1'
+    cpu_collective_timeout_seconds: object = None
     in_flight_depth: int = 1
     vocab_size: int = 128
     eos_token_ids: tuple = ()
@@ -126,9 +129,9 @@ class CpuConfig:
     max_model_len: int = 256
     max_req_input_len: int = 128
     multimodal: bool = False
-    lm_head_tp_under_dp: bool = False
     stream_interval: int = 1
     spec_num_tokens: object = None
+    require_remote_draft_probs: bool = False
     ngram_context_len: int = 0
     request_token_history: bool = False
     request_token_history_lookback: object = None
@@ -138,6 +141,9 @@ class CpuConfig:
     startup_requests: bool = False
     memory_saver: bool = False
     memory_regions: tuple = ()
+    backup_device_kv: bool = False
+    release_host_cache_on_sleep: bool = False
+    release_snapshot_on_sleep: bool = False
     allow_reload_forward: bool = False
     l3: object = None
     disk: object = None
@@ -145,6 +151,7 @@ class CpuConfig:
     grammar: object = None
     eplb: object = None
     epd_receive_enabled: bool = False
+    epd_admission_max_waiting = None
     eager_grammar: bool = False
     prefill_delay: object = None
     metrics_prometheus_dir: object = None
@@ -155,6 +162,7 @@ class CpuConfig:
     disk_metrics: bool = False
     metrics_model_name: str = 'cpu-boundary'
     metrics_app_key: str = ''
+    prefill_execution_time_new_tokens_buckets: tuple = ()
     dp_rank: int = 0
     attn_tp_rank: int = 0
     engine_role: str = 'null'
@@ -163,9 +171,7 @@ class CpuConfig:
     spec_num_steps: int = 0
     cache_state_group_ids: tuple = ()
     log_spec_accept_lengths: bool = False
-    finish_log: bool = False
     log_request_stats: bool = False
-    ttft_trace_sampling_percentage: int = 0
     otlp_traces_endpoint: object = None
     kv_events: bool = False
     kv_events_publisher: object = None
@@ -174,7 +180,11 @@ class CpuDevice:
     def __init__(self):
         self.stopped = False
     def control_thread_guard(self): return nullcontext()
+    def supports_cache_signals(self): return True
+    def set_signal_poller(self, handle): pass
+    def check_device_health(self): pass
     def enter_forward_thread(self): pass
+    def enter_completion_thread(self): return nullcontext()
     def exit_forward_thread(self): pass
     def admit(self, rows): pass
     def execute(self, plan, dp, ngram, grammar, logprobs, history):
@@ -185,7 +195,7 @@ class CpuDevice:
             time.sleep(0.02)
         return rows
     def complete(self, rows):
-        return ([3] * rows, [1] * rows, None, None, None, None, None, None, None, None)
+        return ([3] * rows, [1] * rows, None, None, None, None, None, None, None, None, None)
     def note_committed(self, result): pass
     def release(self, rids): pass
     def replay_retirement_enabled(self): return False
@@ -220,7 +230,10 @@ class CpuBootstrap:
 
 retained_schedulers = []
 
-def bootstrap(*args):
+def prepare_bootstrap(fd):
+    return False, start
+
+def start(outbox, protocol, spans, peer, shared):
     result = CpuBootstrap()
     if retain_owner:
         # Keep an explicit native owner as well as the frozen Python cycle:

@@ -20,7 +20,11 @@
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid, sigmoid_mul
+from tokenspeed_kernel.ops.activation.triton import (
+    _rmsnorm_gated_kernel,
+    rmsnorm_gated_sigmoid,
+    sigmoid_mul,
+)
 from tokenspeed_kernel.ops.quantization import quantize_fp8_with_gate
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
@@ -121,8 +125,56 @@ def test_gated_fp8_cuda_graph_uses_updated_inputs(normalize):
         torch.testing.assert_close(scales, expected_scales, atol=0, rtol=0)
 
 
-def test_rmsnorm_gated_sigmoid_gate_row_offset_past_int32():
-    heads, head_dim = 2, 64
+@pytest.mark.skipif(
+    not current_platform().is_amd, reason="row-tiled launch is AMD-only"
+)
+@pytest.mark.parametrize(
+    "rows,heads,head_dim,strided",
+    [
+        (1, 12, 128, False),
+        (8192, 12, 128, True),
+        (33, 3, 64, False),
+        (257, 3, 256, True),
+        (5, 16, 256, True),
+        (11, 24, 64, False),
+        (9, 1, 128, True),
+    ],
+)
+def test_rmsnorm_gated_sigmoid_rows_match_per_token_kernel(
+    rows, heads, head_dim, strided
+):
+    torch.manual_seed(rows * heads)
+    width = heads * head_dim
+    x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn(
+        rows, width + (256 if strided else 0), device="cuda", dtype=torch.bfloat16
+    )[:, :width]
+    weight = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16)
+    actual = rmsnorm_gated_sigmoid(
+        x, gate, weight, 1e-6, heads, head_dim, enable_pdl=False
+    )
+    expected = torch.empty_like(x)
+    _rmsnorm_gated_kernel[(rows,)](
+        x,
+        gate,
+        weight,
+        expected,
+        1e-6,
+        gate.stride(0),
+        num_heads=heads,
+        head_dim=head_dim,
+        BLOCK_H=1 << (heads - 1).bit_length(),
+        ENABLE_PDL=False,
+        num_warps=4,
+    )
+    torch.testing.assert_close(
+        actual.view(torch.int16), expected.view(torch.int16), atol=0, rtol=0
+    )
+
+
+# On AMD, four or more padded heads take the rows kernel.
+@pytest.mark.parametrize("heads,head_dim", [(2, 64), (12, 128)])
+def test_rmsnorm_gated_sigmoid_gate_row_offset_past_int32(heads, head_dim):
     width = heads * head_dim
     # The last gate row starts more than 2**31 elements into the gate's
     # storage, as a gate sliced out of a wide projection does on a long forward.

@@ -22,8 +22,8 @@
 group over the same ranks, and a backend on it runs its collectives there."""
 
 import os
-import socket
 import sys
+from test.runtime.rank_workers_test_utils import file_rendezvous
 
 import pytest
 import torch
@@ -36,18 +36,12 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=20, suite="runtime-1gpu")
+register_cuda_ci(est_time=20, suite="runtime-1gpu", exclusive_group="process-groups")
 
 WORLD = 2
 
 
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
-
-
-def _run(rank: int, port: int) -> None:
+def _run(rank: int, rendezvous: str) -> None:
     from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.distributed.process_group_manager import (
@@ -56,7 +50,7 @@ def _run(rank: int, port: int) -> None:
 
     mapping = Mapping(rank=rank, world_size=WORLD, attn_tp_size=WORLD)
     pg_manager.init_distributed(
-        mapping, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="gloo"
+        mapping, distributed_init_method=rendezvous, backend="gloo"
     )
     group = mapping.attn.tp_group
     pg_manager.init_process_group(group, backend="gloo")
@@ -82,18 +76,27 @@ def _run(rank: int, port: int) -> None:
         )
 
 
-def _worker(rank: int, port: int, errors) -> None:
+def _worker(rank: int, rendezvous: str, errors) -> None:
     try:
-        _run(rank, port)
+        _run(rank, rendezvous)
     except Exception:  # pragma: no cover - reported to the parent
         import traceback
 
         errors[rank] = traceback.format_exc()
+    finally:
+        # Destroy the Gloo groups once _run's references are gone. Left alive
+        # to interpreter exit, a group's worker thread can abort the process
+        # ("terminate called without an active exception").
+        from tokenspeed.runtime.distributed.process_group_manager import (
+            process_group_manager,
+        )
+
+        process_group_manager.shutdown()
 
 
 def test_named_group_is_a_separate_process_group_its_backend_runs_on():
-    port = _get_open_port()
+    rendezvous = file_rendezvous()
     errors = mp.Manager().dict()
-    mp.spawn(_worker, args=(port, errors), nprocs=WORLD, join=True)
+    mp.spawn(_worker, args=(rendezvous, errors), nprocs=WORLD, join=True)
     if errors:
         raise RuntimeError("\n".join(f"rank {r}: {e}" for r, e in errors.items()))

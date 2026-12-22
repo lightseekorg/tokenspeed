@@ -32,28 +32,36 @@ namespace tokenspeed {
 // All limits are explicit at the runtime/scheduler boundary.
 struct DiskConfig {
     // Disk operations in flight at once, reads and writes together.
-    std::int32_t max_operations;
+    std::int32_t max_operations{0};
     // Blocks one operation moves.
-    std::int32_t max_blocks_per_operation;
+    std::int32_t max_blocks_per_operation{0};
     // Host blocks Disk operations hold at once, in any group: a prefetch's
     // destinations, a cleaning write's sources. At most the Host's parents
     // times its densest packing: a prefetch reaches a hybrid model's next
     // State checkpoint only if every KV page under it fits, and a held block
     // can keep its parent from recycling, so this is a share of the pool.
-    std::int32_t max_host_blocks;
+    std::int32_t max_host_blocks{0};
     // Of those, at most this many for cleaning writes, so a slow drive leaves
     // prefetches room.
-    std::int32_t max_write_host_blocks;
-    // Host entries waiting to be cleaned. The queue holds keys, not blocks;
-    // past the bound its oldest key is dropped.
-    std::int32_t max_queued_cleanings;
+    std::int32_t max_write_host_blocks{0};
+    // Retained for wire/config compatibility; cleaning discovers dirty Host
+    // entries from residency under both GDS and LRU.
+    std::int32_t max_queued_cleanings{0};
     // A prefetch is worth starting only when Disk extends the local hit by
     // at least this many tokens.
-    std::int32_t min_prefetch_tokens;
+    std::int32_t min_prefetch_tokens{0};
     // How long a request waits for its prefetch before admitting from its
     // local hit, and how long the prefetched Host entries are held for it.
-    std::int64_t wait_timeout_us;
-    std::int64_t ready_timeout_us;
+    std::int64_t wait_timeout_us{0};
+    std::int64_t ready_timeout_us{0};
+    // Cleaning admission gates (0 / false disables each gate):
+    // - `min_clean_tokens`: minimum logical token length of a branch tip
+    //   eligible for cleaning to Disk (ancestors of a qualifying branch are
+    //   still cleaned so no prefix gap opens).
+    // - `require_reuse_for_cleaning`: when true, skip cleaning branch tips
+    //   that have never been reused (`was_acquired == false`, 2-hit filter).
+    std::int32_t min_clean_tokens{0};
+    bool require_reuse_for_cleaning{false};
     void Validate() const;
 };
 
@@ -103,6 +111,7 @@ namespace cache {
 struct DiskDone {
     std::uint64_t op_id;
     bool success;
+    std::vector<std::size_t> failed_rows{};
 };
 }  // namespace cache
 

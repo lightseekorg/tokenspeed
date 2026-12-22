@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 
 import torch
 from flashinfer.gdn_decode import (
@@ -33,6 +34,13 @@ from flashinfer.gdn_kernels.gdn_decode_mtp import (
     get_vec_size_mtp,
 )
 from flashinfer.gdn_prefill import chunk_gated_delta_rule as _original_prefill
+
+
+def prefill_supports_state_pages() -> bool:
+    """Whether the native prefill API accepts separate read and write indices."""
+    return {"state_indices", "output_state", "output_state_indices"} <= set(
+        inspect.signature(_original_prefill).parameters
+    )
 
 
 def is_rubin_prefill_available() -> bool:

@@ -34,6 +34,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
     _BF16_PREFILL_WAVES_PER_EU,
     _FP8_ROWS_DECODE_NUM_STAGES,
     _FP8_ROWS_PREFILL_TILES,
+    _MULTI_ROW_SCORES_LLVM_CL_OPTS,
     _ROWS_Q_FORMATS,
     _check_fp8_rows_scorer_inputs,
     _check_standard_decode_metadata,
@@ -55,6 +56,10 @@ _PREFILL_MIN_ROWS = 64
 # over the batch, as the longest context is often several times the mean.
 _BALANCE_MIN_REQUESTS = 3
 _BALANCE_MAX_REQUESTS = 64
+# mxfp4 verify groups instead take a power-of-two count of programs per
+# request, about two per CU in all and at least 16 each.
+_MXFP4_GROUP_PROGRAMS_PER_CU = 2
+_MXFP4_GROUP_MIN_SPLITS = 16
 
 
 def _scores_prefill_rows(rows: int, requests: int | None, heads: int) -> bool:
@@ -129,6 +134,7 @@ def _launch_prefill_rows(
         USE_BUFFER_STORE=logits.nbytes < 2**31,
         num_warps=_BF16_PREFILL_NUM_WARPS,
         waves_per_eu=_BF16_PREFILL_WAVES_PER_EU,
+        llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
     )
     return logits
 
@@ -220,15 +226,37 @@ def launch_gluon_dsa_index_candidates_gfx950(
         rows, q.shape[1], q_fp8=True
     )
     chunks = triton.cdiv(width, _BF16_DECODE_CHUNK_N)
-    splits = _fp8_rows_decode_splits(requests, chunks, waves, q.device)
+    device_index = q.device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    mxfp4_groups = index_k_format == "mxfp4" and query_group_size > 1
+    if mxfp4_groups:
+        # Each program scans its share of the request's live span, so the
+        # grid follows the GPU, not the compact list's width.
+        splits = min(
+            chunks,
+            max(
+                _MXFP4_GROUP_MIN_SPLITS,
+                triton.next_power_of_2(
+                    triton.cdiv(
+                        _MXFP4_GROUP_PROGRAMS_PER_CU
+                        * _device_compute_units(device_index),
+                        requests,
+                    )
+                ),
+            ),
+        )
+    else:
+        splits = _fp8_rows_decode_splits(requests, chunks, waves, q.device)
     grid, work_target, batch_pad = (requests, splits), 0, 0
-    if splits < chunks and _BALANCE_MIN_REQUESTS <= requests <= _BALANCE_MAX_REQUESTS:
+    if (
+        splits < chunks
+        and _BALANCE_MIN_REQUESTS <= requests <= _BALANCE_MAX_REQUESTS
+        and not mxfp4_groups
+    ):
         # About one run per resident program, each program working out its
         # run; rounding up each request's last run adds at most one run per
         # request. One binary serves each bucket of request counts.
-        device_index = q.device.index
-        if device_index is None:
-            device_index = torch.cuda.current_device()
         work_target = _device_compute_units(device_index) * waves
         grid = (requests, triton.cdiv(work_target, requests) + 1)
         batch_pad = 16 if requests <= 16 else _BALANCE_MAX_REQUESTS
@@ -274,5 +302,6 @@ def launch_gluon_dsa_index_candidates_gfx950(
         BATCH_PAD=batch_pad,
         num_warps=_BF16_DECODE_NUM_WARPS,
         waves_per_eu=waves,
+        llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
     )
     return logits

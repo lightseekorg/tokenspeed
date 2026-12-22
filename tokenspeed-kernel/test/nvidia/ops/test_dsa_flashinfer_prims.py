@@ -150,7 +150,7 @@ def test_prims_sparse_attention_graph_and_reference(heads, mode, width, with_len
             out=out,
             lse=True,
             k_scale=0.7,
-            solution="flashinfer_prims",
+            solution=None,
         )
 
     def check(output, lse):
@@ -164,8 +164,13 @@ def test_prims_sparse_attention_graph_and_reference(heads, mode, width, with_len
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        output, lse = run()
+    previous_sync_debug_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        with torch.cuda.stream(stream):
+            output, lse = run()
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_sync_debug_mode)
     stream.synchronize()
     check(output, lse)
     graph = torch.cuda.CUDAGraph()
@@ -263,24 +268,27 @@ def test_prims_separate_streams_keep_independent_scratch():
         _check_fp8_output(output, expected, bound)
 
 
-def test_prims_rejects_disabled_pdl():
-    q = torch.zeros(1, 12, 576, device="cuda", dtype=torch.float8_e4m3fn)
-    kv = torch.zeros(64, 576, device="cuda", dtype=q.dtype)
+def test_prims_runs_with_global_pdl_disabled():
+    torch.manual_seed(7984)
+    q = (torch.randn(1, 12, 576, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    kv = (torch.randn(64, 576, device="cuda") * 0.25).to(q.dtype)
     slots = torch.full((1, 512), -1, device="cuda", dtype=torch.int32)
+    slots[:, :64] = torch.arange(64, device="cuda", dtype=torch.int32)
     pdl_enabled(False)
-    with pytest.raises(ValueError, match="requires PDL enabled"):
-        _call(
-            q,
-            kv,
-            slots,
-            None,
-            mode="decode",
-            width=1,
-            out=None,
-            lse=False,
-            k_scale=1.0,
-            solution="flashinfer_prims",
-        )
+    actual = _call(
+        q,
+        kv,
+        slots,
+        None,
+        mode="decode",
+        width=1,
+        out=None,
+        lse=False,
+        k_scale=1.0,
+        solution="flashinfer_prims",
+    )
+    expected, _, bound = _reference(q, kv, slots, None, 1.0)
+    _check_fp8_output(actual, expected, bound)
 
 
 def test_fp8_decode_with_lse_meets_the_reference_on_the_default_kernel():

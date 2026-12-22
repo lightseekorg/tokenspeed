@@ -24,15 +24,32 @@ from typing import Optional
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.moe.types import RouterBiasSpace
+
+_VALID_BIAS_SPACES = frozenset({"logit", "score"})
 
 __all__ = ["minimax_biased_grouped_topk"]
 
 
-@triton.jit
+def _validate_bias_space(bias_space: str) -> bool:
+    if bias_space not in _VALID_BIAS_SPACES:
+        raise ValueError(f"bias_space must be 'logit' or 'score', got {bias_space!r}")
+    return bias_space == "logit"
+
+
+@triton.jit(
+    do_not_specialize=[
+        "stride_gm",
+        "stride_wm",
+        "stride_im",
+        "routed_scaling_factor",
+    ]
+)
 def _minimax_biased_grouped_topk_kernel(
     gating_output_ptr,
     correction_bias_ptr,
     static_logical_to_physical_map_ptr,
+    num_token_non_padded_ptr,
     topk_weights_ptr,
     topk_ids_ptr,
     stride_gm,
@@ -41,16 +58,20 @@ def _minimax_biased_grouped_topk_kernel(
     stride_wk,
     stride_im,
     stride_ik,
+    routed_scaling_factor,
     num_experts: tl.constexpr,
-    routed_scaling_factor: tl.constexpr,
     renormalize: tl.constexpr,
+    BIAS_ON_LOGITS: tl.constexpr,
     has_static_expert_map: tl.constexpr,
+    has_non_padded: tl.constexpr,
     BLOCK_E: tl.constexpr,
     TOPK: tl.constexpr,
 ):
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
     offs_e = tl.arange(0, BLOCK_E)
     expert_mask = offs_e < num_experts
+    if has_non_padded:
+        padding = token_id >= tl.load(num_token_non_padded_ptr)
 
     logits = tl.load(
         gating_output_ptr + token_id * stride_gm + offs_e * stride_ge,
@@ -64,7 +85,7 @@ def _minimax_biased_grouped_topk_kernel(
     ).to(tl.float32)
     scores = tl.sigmoid(logits)
     # Squash NaN (padding rows) to -inf so argmax never emits an OOB expert id.
-    choice_scores = scores + bias
+    choice_scores = (logits + bias) if BIAS_ON_LOGITS else (scores + bias)
     choice_scores = tl.where(
         expert_mask & (choice_scores == choice_scores),
         choice_scores,
@@ -88,6 +109,8 @@ def _minimax_biased_grouped_topk_kernel(
         weights_sum += best_weight
         kept_weights = kept_weights + (best_weight,)
 
+        if has_non_padded:
+            stored_expert = tl.where(padding, -1, stored_expert)
         tl.store(
             topk_ids_ptr + token_id * stride_im + k * stride_ik,
             stored_expert.to(tl.int32),
@@ -103,6 +126,8 @@ def _minimax_biased_grouped_topk_kernel(
         factor = 1.0
     for k in tl.static_range(0, TOPK):
         weight = kept_weights[k] / denom * factor
+        if has_non_padded:
+            weight = tl.where(padding, 0.0, weight)
         # tl.store casts to the output pointer dtype.
         tl.store(topk_weights_ptr + token_id * stride_wm + k * stride_wk, weight)
 
@@ -119,16 +144,25 @@ def _biased_grouped_topk_reference(
     routed_scaling_factor: Optional[float] = 1.0,
     num_token_non_padded: Optional[torch.Tensor] = None,
     logical_to_physical_map: Optional[torch.Tensor] = None,
+    *,
+    bias_space: RouterBiasSpace,
 ):
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
     assert (
         routed_scaling_factor is not None
     ), "routed_scaling_factor is required for biased_grouped_topk"
+    bias_on_logits = _validate_bias_space(bias_space)
 
-    scores = gating_output.sigmoid()
-    num_token = scores.shape[0]
-    num_experts = scores.shape[1]
-    scores_for_choice = scores.view(num_token, -1) + correction_bias.unsqueeze(0)
+    num_token, num_experts = gating_output.shape
+    if bias_on_logits:
+        logits = gating_output.float()
+        scores = logits.sigmoid()
+        scores_for_choice = logits + correction_bias.float().unsqueeze(0)
+    else:
+        # Score space keeps the established precision: the sigmoid runs in the
+        # logits' dtype and the bias promotes the sum.
+        scores = gating_output.sigmoid()
+        scores_for_choice = scores + correction_bias.unsqueeze(0)
     group_scores = (
         scores_for_choice.view(num_token, num_expert_group, -1)
         .topk(2, dim=-1)[0]
@@ -176,7 +210,9 @@ def _biased_grouped_topk_reference(
         topk_ids = logical_to_physical_map[topk_ids]
     if num_token_non_padded is not None:
         indices = torch.arange(0, topk_ids.shape[0], device=topk_ids.device)
-        topk_ids[indices >= num_token_non_padded, :] = -1
+        padded = indices >= num_token_non_padded
+        topk_ids[padded, :] = -1
+        topk_weights[padded, :] = 0
     return topk_weights, topk_ids
 
 
@@ -194,7 +230,10 @@ def minimax_biased_grouped_topk(
     logical_to_physical_map: Optional[torch.Tensor] = None,
     weights_dtype: torch.dtype = torch.float32,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    bias_space: RouterBiasSpace,
 ):
+    bias_on_logits = _validate_bias_space(bias_space)
     if (
         gating_output.ndim != 2
         or correction_bias.ndim != 1
@@ -206,7 +245,6 @@ def minimax_biased_grouped_topk(
         or topk_group != 1
         or num_fused_shared_experts != 0
         or routed_scaling_factor is None
-        or num_token_non_padded is not None
     ):
         if out is not None:
             raise ValueError("Routing output buffers require fused single-group top-k")
@@ -222,6 +260,7 @@ def minimax_biased_grouped_topk(
             routed_scaling_factor=routed_scaling_factor,
             num_token_non_padded=num_token_non_padded,
             logical_to_physical_map=logical_to_physical_map,
+            bias_space=bias_space,
         )
         return ref_w.to(weights_dtype), ref_i
 
@@ -239,15 +278,22 @@ def minimax_biased_grouped_topk(
         return topk_weights, topk_ids
 
     block_e = triton.next_power_of_2(num_experts)
+    # The kernel reads the bias with unit stride; a strided view (reachable
+    # when a solution pin skips the contiguity check) is copied first.
+    correction_bias = correction_bias.contiguous()
     static_map = (
         logical_to_physical_map
         if logical_to_physical_map is not None
         else correction_bias
     )
+    non_padded = (
+        num_token_non_padded if num_token_non_padded is not None else correction_bias
+    )
     _minimax_biased_grouped_topk_kernel[(num_tokens,)](
         gating_output,
         correction_bias,
         static_map,
+        non_padded,
         topk_weights,
         topk_ids,
         gating_output.stride(0),
@@ -256,10 +302,12 @@ def minimax_biased_grouped_topk(
         topk_weights.stride(1),
         topk_ids.stride(0),
         topk_ids.stride(1),
+        float(routed_scaling_factor),
         num_experts=num_experts,
-        routed_scaling_factor=float(routed_scaling_factor),
         renormalize=renormalize,
+        BIAS_ON_LOGITS=bias_on_logits,
         has_static_expert_map=logical_to_physical_map is not None,
+        has_non_padded=num_token_non_padded is not None,
         BLOCK_E=block_e,
         TOPK=topk,
         num_warps=1,

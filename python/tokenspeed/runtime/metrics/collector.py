@@ -417,7 +417,7 @@ class EngineMetrics:
         )
         self.time_per_output_token_seconds = factory.histogram(
             name="tokenspeed:time_per_output_token_seconds",
-            documentation="Time between nonempty emitted chunks divided by tokens in the later chunk.",
+            documentation="Time per output token between nonempty chunks, weighted by tokens in the later chunk.",
             labelnames=labelnames,
             buckets=[
                 0.001,
@@ -458,6 +458,11 @@ class EngineMetrics:
             documentation=(
                 "Admitted prompt tokens served from the Device prefix cache (L1)."
             ),
+            labelnames=labelnames,
+        )
+        self.prefix_peer_hit_tokens = factory.counter(
+            name="tokenspeed:prefix_peer_hit_tokens",
+            documentation="Additional Device peer tokens used at first prefill dispatch.",
             labelnames=labelnames,
         )
         self.prefix_host_hit_tokens = factory.counter(
@@ -671,9 +676,19 @@ class EngineMetrics:
         if self.enabled and math.isfinite(seconds) and seconds >= 0.0:
             self.decode_time_seconds.labels(**self.labels).observe(seconds)
 
-    def observe_time_per_output_token(self, seconds: float) -> None:
-        if self.enabled and math.isfinite(seconds) and seconds >= 0.0:
-            self.time_per_output_token_seconds.labels(**self.labels).observe(seconds)
+    def observe_time_per_output_token(
+        self, seconds: float, num_tokens: int = 1
+    ) -> None:
+        """Record the gap in seconds for one output token or a chunk of num_tokens."""
+        if (
+            self.enabled
+            and math.isfinite(seconds)
+            and seconds >= 0.0
+            and num_tokens > 0
+        ):
+            self.time_per_output_token_seconds.labels(**self.labels).observe_weighted(
+                seconds / num_tokens, total=seconds, weight=num_tokens
+            )
 
     def observe_e2e_time_per_output_token(self, seconds: float) -> None:
         if self.enabled and math.isfinite(seconds) and seconds >= 0.0:
@@ -714,6 +729,7 @@ class EngineMetrics:
         device_hit_tokens: int,
         host_hit_tokens: int,
         l3_hit_tokens: int,
+        peer_hit_tokens: int = 0,
     ) -> None:
         """Counters gained since the last report (the Rust host diffs them)."""
         if not self.enabled:
@@ -721,7 +737,10 @@ class EngineMetrics:
         if prompt_tokens > 0:
             self.prefix_prompt_tokens.labels(**self.labels).inc(prompt_tokens)
             for metric, hit in (
-                (self.prefix_cache_hit_ratio, device_hit_tokens + host_hit_tokens),
+                (
+                    self.prefix_cache_hit_ratio,
+                    device_hit_tokens + host_hit_tokens + peer_hit_tokens,
+                ),
                 (self.prefix_device_hit_ratio, device_hit_tokens),
                 (self.prefix_host_hit_ratio, host_hit_tokens),
             ):
@@ -732,6 +751,8 @@ class EngineMetrics:
             self.prefix_device_hit_tokens.labels(**self.labels).inc(device_hit_tokens)
         if host_hit_tokens > 0:
             self.prefix_host_hit_tokens.labels(**self.labels).inc(host_hit_tokens)
+        if peer_hit_tokens > 0:
+            self.prefix_peer_hit_tokens.labels(**self.labels).inc(peer_hit_tokens)
         if l3_hit_tokens > 0:
             self.prefix_l3_hit_tokens.labels(**self.labels).inc(l3_hit_tokens)
 

@@ -28,6 +28,7 @@ import math
 
 import torch
 from cuda.bindings import driver as cu
+from tokenspeed_kernel import host_memory
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,28 @@ def allocation_prop(device: int, *, handle_type: str | None):
     return prop
 
 
+def fabric_allocation_properties(device: int, *, host: bool):
+    """Return FABRIC allocation properties and the minimum mapping granularity in bytes."""
+    prop = allocation_prop(device, handle_type="fabric")
+    if host:
+        node = host_memory.host_numa_node(device)
+        if node is None:
+            raise RuntimeError(f"CUDA device {device} has no host NUMA node")
+        prop.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
+        prop.location.id = node
+    minimum = checked(
+        cu.cuMemGetAllocationGranularity(
+            prop, cu.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+        )
+    )
+    return prop, int(minimum)
+
+
+def allocate_from_properties(size: int, prop: cu.CUmemAllocationProp) -> int:
+    """Allocate size bytes with the given placement and export type."""
+    return int(checked(cu.cuMemCreate(size, prop, 0)))
+
+
 def granularity(device: int, *, handle_type: str) -> int:
     return int(
         checked(
@@ -83,7 +106,15 @@ def granularity(device: int, *, handle_type: str) -> int:
 
 
 def allocate(size: int, device: int, *, handle_type: str | None) -> int:
-    prop = allocation_prop(device, handle_type=handle_type)
+    return allocate_device_from_properties(
+        size, allocation_prop(device, handle_type=handle_type), device=device
+    )
+
+
+def allocate_device_from_properties(
+    size: int, prop: cu.CUmemAllocationProp, *, device: int
+) -> int:
+    """Allocate device pages with the requested placement, reclaiming cached memory on OOM."""
     result = cu.cuMemCreate(size, prop, 0)
     if result[0] == cu.CUresult.CUDA_ERROR_OUT_OF_MEMORY:
         # Driver allocations cannot reclaim PyTorch's freed preprocessing buffers.
@@ -91,7 +122,7 @@ def allocate(size: int, device: int, *, handle_type: str | None) -> int:
         torch.cuda.empty_cache()
         after = torch.cuda.mem_get_info(device)[0]
         logger.info(
-            f"Peer-weight allocation retry: bytes={size}, "
+            f"Device-weight allocation retry: bytes={size}, "
             f"driver_free_before={before}, driver_free_after={after}"
         )
         result = cu.cuMemCreate(size, prop, 0)

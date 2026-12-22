@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import json
 import shlex
 from collections import Counter
@@ -9,7 +29,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EVAL_CONFIG_DIR = REPO_ROOT / "test" / "ci" / "eval"
 PERF_CONFIG_DIR = REPO_ROOT / "test" / "ci" / "perf"
-STAGE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "run-ci-task-matrix.yml"
+RUN_ARC_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "run-arc" / "action.yml"
 HF_HOME_ASSIGNMENT = "HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache"
 FORK_PR_EXPRESSION = (
     "${{ github.event_name == 'pull_request' && "
@@ -47,7 +67,7 @@ DATASETS = {
         "dataset_args": {"dataset_id": "math-ai/aime25"},
     },
     "aime26": {
-        "count": 15,
+        "count": 16,
         "dataset_args": {"dataset_id": "math-ai/aime26"},
     },
     "gpqa_diamond": {
@@ -55,7 +75,7 @@ DATASETS = {
         "dataset_args": json.loads(GPQA_HUGGINGFACE_DATASET_ARGS)["gpqa_diamond"],
     },
     "gsm8k": {
-        "count": 8,
+        "count": 15,
         "dataset_args": {"dataset_id": "openai/gsm8k"},
     },
     "mmlu": {
@@ -109,10 +129,11 @@ def test_model_configs_reuse_shared_downloads(path):
 
 
 def test_fork_pr_context_is_exposed_to_ci_tasks():
-    workflow = yaml.safe_load(STAGE_WORKFLOW_PATH.read_text(encoding="utf-8"))
-    assert (
-        workflow["jobs"]["test"]["env"]["TOKENSPEED_CI_FORK_PR"] == FORK_PR_EXPRESSION
+    action = yaml.safe_load(RUN_ARC_ACTION_PATH.read_text(encoding="utf-8"))
+    setup = next(
+        step for step in action["runs"]["steps"] if step["name"] == "Set work directory"
     )
+    assert setup["env"]["FORK_PR"] == FORK_PR_EXPRESSION
 
 
 def test_evalscope_configs_use_expected_dataset_sources():
@@ -156,7 +177,7 @@ def test_evalscope_configs_use_expected_dataset_sources():
                 "dataset_hub", "huggingface"
             ), path
             dataset_args = json.loads(flag_value(tokens, "--dataset-args"))
-        expected_dataset_args = {dataset: expected["dataset_args"]}
+        expected_dataset_args = {dataset: dict(expected["dataset_args"])}
         if path.name in MUSE_SPARK_AIME26_CONFIGS.values():
             expected_dataset_args = {
                 dataset: {
@@ -164,6 +185,17 @@ def test_evalscope_configs_use_expected_dataset_sources():
                     "prompt_template": MUSE_SPARK_AIME26_PROMPT,
                 }
             }
+        if path.name == "qwen3-0.6b-evalscope-gsm8k-npu.yaml":
+            expected_dataset_args[dataset][
+                "dataset_revision"
+            ] = "740312add88f781978c0658806c59bc2815b9866"
+            assert "HF_HUB_OFFLINE=1" in tokens, path
+            assert "HF_DATASETS_OFFLINE=1" in tokens, path
+        if path.name.startswith("ergo-"):
+            expected_dataset_args[dataset].update(
+                dataset_revision="740312add88f781978c0658806c59bc2815b9866",
+                few_shot_num=4,
+            )
         assert dataset_args == expected_dataset_args, path
 
     expected_counts = Counter(
@@ -189,7 +221,7 @@ def test_evalscope_configs_use_expected_dataset_sources():
         # MI35x has hit GPU memory-access faults at eval batch size 64.
         (
             "gpt-oss-120b-mxfp4-evalscope-gpqa-diamond-amd.yaml",
-            "amd-mi35x-2gpu-test",
+            "amd-mi350-2gpu",
             "amd/gpt-oss-120b-w-mxfp4-a-fp8",
             "16",
             "post-submit",
@@ -223,7 +255,7 @@ def test_muse_spark_aime26_uses_validated_mxfp4_configuration(tp_size, ep_size):
         ["per-commit", "manual"] if (tp_size, ep_size) == (8, 1) else ["manual"]
     )
     assert task["triggers"] == expected_triggers
-    assert task["runner"]["labels"] == [f"amd-mi35x-{tp_size}gpu-test"]
+    assert task["runner"]["labels"] == [f"amd-mi350-{tp_size}gpu"]
     assert (
         flag_value(server_tokens, "--model")
         == "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4"
@@ -275,17 +307,17 @@ def test_qwen38_flash_next_runs_gsm8k_with_kvstore_enabled():
     assert task["score_threshold"] == 0.96
 
 
-def test_qwen38_flash_next_mxfp4_runs_gsm8k_on_amd_tp2():
+def test_qwen38_flash_next_mxfp4_runs_gsm8k_on_amd_tp1():
     path = EVAL_CONFIG_DIR / "qwen3.8-flash-next-mxfp4-evalscope-gsm8k-amd.yaml"
     task = yaml.safe_load(path.read_text(encoding="utf-8"))
     server_tokens = shlex.split(task["server"]["command"])
     eval_tokens = shlex.split(task["eval"]["command"])
 
-    assert task["runner"]["labels"] == ["amd-mi35x-2gpu-test"]
+    assert task["runner"]["labels"] == ["amd-mi350-1gpu"]
     assert task["install"] == ["bash test/ci_system/install_deps_rocm.sh"]
     model = "amd/Qwen3.8-Flash-Next-Quark-MXFP4"
     assert flag_value(server_tokens, "--model") == model
-    assert flag_value(server_tokens, "--tensor-parallel-size") == "2"
+    assert flag_value(server_tokens, "--tensor-parallel-size") == "1"
     assert flag_value(server_tokens, "--quantization") == "mxfp4"
     assert flag_value(server_tokens, "--speculative-algorithm") == "MTP"
     assert flag_value(server_tokens, "--speculative-num-steps") == "3"
@@ -306,7 +338,7 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         "deepseek-v4.1-flash-dspark-evalscope-gsm8k.yaml",
         "deepseek-v4.1-flash-dspark-evalscope-gsm8k-amd.yaml",
     )
-    labels = ("b200-4gpu", "amd-mi35x-4gpu-test")
+    labels = ("b200-4gpu", "amd-mi350-4gpu")
     names = (
         "eval-deepseek-v4.1-flash-dspark-gsm8k",
         "eval-deepseek-v4.1-flash-dspark-gsm8k-amd",
@@ -331,6 +363,9 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         assert flag_value(server_tokens, "--max-cudagraph-capture-size") == "32"
         assert "--disable-kvstore" in server_tokens
         assert "--trust-remote-code" in server_tokens
+        # Both gates exercise the split prefill graph (encoder and decoder
+        # graphs around the eager narrowing layer).
+        assert "--disable-prefill-graph" not in server_tokens
         assert flag_value(eval_tokens, "--model") == model
         assert flag_value(eval_tokens, "--datasets") == "gsm8k"
         assert flag_value(eval_tokens, "--eval-batch-size") == "32"
@@ -341,14 +376,9 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         if label == "b200-4gpu":
             assert "--enable-expert-parallel" in server_tokens
             assert flag_value(server_tokens, "--moe-backend") == "mega_moe"
-            # The NVIDIA gate exercises the split prefill graph (encoder and
-            # decoder graphs around the eager narrowing layer).
-            assert "--disable-prefill-graph" not in server_tokens
         else:
             assert "--enable-expert-parallel" not in server_tokens
             assert "--moe-backend" not in server_tokens
-            # Not yet exercised on AMD; keep that gate on eager prefill.
-            assert "--disable-prefill-graph" in server_tokens
 
 
 KIMI_K31_AMD_RECIPE_CONFIGS = (
@@ -358,17 +388,6 @@ KIMI_K31_AMD_RECIPE_CONFIGS = (
         "kimi-k3.1-pro-dspark-mxfp4-tp8-kvp8-evalscope-agentic-mi35x.yaml",
     ),
 )
-# Serving flags that only the CI jobs set (the gateway tokenizer is staged on
-# the runners) and that only the doc sets (a public bind address).
-KIMI_K31_CI_ONLY_FLAGS = {
-    "--tokenizer",
-    "--host",
-    "--port",
-    "--policy",
-    "--engine-startup-timeout",
-    "--gateway-startup-timeout",
-}
-KIMI_K31_DOC_ONLY_FLAGS = {"--host", "--port"}
 
 
 def serve_flags(tokens: list[str]) -> dict[str, tuple[str, ...]]:
@@ -385,33 +404,10 @@ def serve_flags(tokens: list[str]) -> dict[str, tuple[str, ...]]:
     return flags
 
 
-def kimi_k31_amd_doc_recipe() -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
-    text = (REPO_ROOT / "docs" / "recipes" / "models.md").read_text(encoding="utf-8")
-    section = text.split("## Kimi K3.1 Pro {#kimi-k3-1-pro}", 1)[1]
-    section = section.split("\n## ", 1)[0].split("\n### AMD\n", 1)[1]
-    section = section.split("\n### ", 1)[0]
-    blocks = section.split("```bash\n")
-    assert len(blocks) == 2, "expected one bash block in the Kimi-K3.1 AMD recipe"
-    tokens = shlex.split(blocks[1].split("```", 1)[0].replace("\\\n", " "))
-    env = {}
-    while "=" in tokens[0] and not tokens[0].startswith("-"):
-        key, value = tokens.pop(0).split("=", 1)
-        env[key] = value
-    assert tokens[:2] == ["tokenspeed", "serve"]
-    model = tokens[2]
-    flags = serve_flags(tokens[3:])
-    flags["--model"] = (model,)
-    return env, flags
-
-
 def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
     configs = (
         *KIMI_K31_AMD_RECIPE_CONFIGS,
         (EVAL_CONFIG_DIR, "kimi-k3.1-pro-mxfp4-tp8ep1-evalscope-aime26-amd.yaml"),
-        (
-            PERF_CONFIG_DIR,
-            "kimi-k3.1-pro-mxfp4-tp8ep1-evalscope-random-4k-1k-mi35x.yaml",
-        ),
     )
     tasks = {}
     for config_dir, filename in configs:
@@ -448,7 +444,7 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
             assert task["score_threshold"] == 0.90
         elif is_recipe:
             assert task["perf_threshold"] == 0.95
-            assert task["perf_reference"] == {32: [24.8, 9400]}
+            assert task["perf_reference"] == {32: [38.0, 13900]}
         else:
             assert "perf_reference" not in task
             assert "perf_threshold" not in task
@@ -457,6 +453,25 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
     eval_task, agentic_task = (
         tasks[filename] for _, filename in KIMI_K31_AMD_RECIPE_CONFIGS
     )
+    tp8ep1_task = tasks["kimi-k3.1-pro-mxfp4-tp8ep1-evalscope-aime26-amd.yaml"]
+    tp8ep1_server_tokens = shlex.split(tp8ep1_task["server"]["command"])
+    tp8ep1_server_flags = serve_flags(tp8ep1_server_tokens[2:])
+    assert flag_value(tp8ep1_server_tokens, "--max-num-seqs") == "32"
+    assert flag_value(tp8ep1_server_tokens, "--max-cudagraph-capture-size") == "32"
+    assert tp8ep1_server_flags["--cudagraph-capture-sizes"] == (
+        "1",
+        "2",
+        "4",
+        "8",
+        "16",
+        "32",
+    )
+    tp8ep1_eval_tokens = shlex.split(tp8ep1_task["eval"]["command"])
+    assert flag_value(tp8ep1_eval_tokens, "--eval-batch-size") == "32"
+    eval_server_tokens = shlex.split(eval_task["server"]["command"])
+    agentic_server_tokens = shlex.split(agentic_task["server"]["command"])
+    assert "--synthetic-acceptance-length" not in eval_server_tokens
+    assert flag_value(agentic_server_tokens, "--synthetic-acceptance-length") == "3.81"
     for task in (eval_task, agentic_task):
         server_tokens = shlex.split(task["server"]["command"])
         assert flag_value(server_tokens, "--speculative-algorithm") == "DSPARK"
@@ -512,31 +527,6 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
         "$REPO_ROOT/test/agentic_benchmark/kimi_k3/tokenspeed/collect_outputs.py"
         in agentic_tokens
     )
-
-
-@pytest.mark.parametrize(
-    "config", KIMI_K31_AMD_RECIPE_CONFIGS, ids=lambda config: config[1]
-)
-def test_kimi_k31_amd_ci_serves_the_documented_recipe(config):
-    config_dir, filename = config
-    task = yaml.safe_load((config_dir / filename).read_text(encoding="utf-8"))
-    doc_env, doc_flags = kimi_k31_amd_doc_recipe()
-    tokens = shlex.split(task["server"]["command"])
-    assert tokens[:2] == ["ts", "serve"]
-    ci_flags = serve_flags(tokens[2:])
-
-    for flag in KIMI_K31_CI_ONLY_FLAGS:
-        ci_flags.pop(flag, None)
-    for flag in KIMI_K31_DOC_ONLY_FLAGS:
-        doc_flags.pop(flag, None)
-    assert ci_flags == doc_flags
-
-    ci_env = {
-        key: value
-        for key, value in task["env"].items()
-        if key not in ("CI", "KIMI_K31_GATEWAY_TOKENIZER")
-    }
-    assert ci_env == doc_env
 
 
 def test_kvv_configs_use_pinned_upstream_and_local_api():

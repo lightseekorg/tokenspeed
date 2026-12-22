@@ -37,7 +37,7 @@ namespace tokenspeed {
 // on the scheduler thread. Runtime workers receive only immutable descriptors.
 // A query or GET is started for a request and returned as its StorageLease;
 // backups (PUT) belong to no request and retire on their own.
-class StorageTransferManager : public StorageLeaseIssuer {
+class StorageTransferManager final : public StorageLeaseIssuer {
 public:
     StorageTransferManager(CacheCoordinator& coordinator, StorageConfig config);
     const StorageConfig& Config() const { return config_; }
@@ -115,6 +115,7 @@ private:
         bool detached{false};
         bool quarantined{false};
         bool retained_after_clear{false};
+        CacheCoordinator::RecoveryMetadata recovery_metadata;
 
         // Every admitted L3 operation has keys. Even an all-failed completion
         // supplies one result per key; no results means the operation is pending.

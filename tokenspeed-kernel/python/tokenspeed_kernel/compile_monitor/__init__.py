@@ -51,6 +51,7 @@ implementation; CUDA graphs captured during startup keep what they recorded.
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import os
 import sys
@@ -366,6 +367,12 @@ def _specialization(fn: Any, compile_info: dict[str, Any]) -> tuple[
         rendered[name] = _render(kind, constants.get((index,)), attrs.get((index,), []))
     for option in _KEYED_OPTIONS:
         rendered[option] = repr(compile_info[option])
+    # The backend's other launch options (AMD's waves_per_eu, ...) key the
+    # cache as well; a kernel launched with two values of one has two
+    # specializations, not one compiled twice.
+    options = json.loads(compile_info["specialization_data"])["options"]
+    for option, value in options.items():
+        rendered.setdefault(option, repr(value))
     constexprs = {
         _param_name(names, path): value
         for path, value in constants.items()

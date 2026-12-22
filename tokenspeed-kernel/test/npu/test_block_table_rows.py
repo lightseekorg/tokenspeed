@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Exact NPU parity for the compact-row expansion Torch fallback."""
+"""Exact NPU parity for compact-row expansion against the Torch reference."""
 
 import pytest
 import torch
@@ -29,6 +29,16 @@ if not torch_npu.npu.is_available():
 
 from tokenspeed_kernel.numerics.torch.metadata import torch_expand_block_table_rows
 from tokenspeed_kernel.ops.metadata import expand_block_table_rows
+
+
+def test_npu_expansion_reads_strided_values():
+    rows = torch.tensor([[0, 5, 1, 4, 1], [5, 3, 3, 3, 4]], dtype=torch.int32)
+    storage = torch.arange(12, dtype=torch.int32)
+    expected = torch.empty(8, dtype=torch.int32)
+    torch_expand_block_table_rows(rows, storage[1::2], expected)
+    out = torch.full_like(expected, -999, device="npu")
+    expand_block_table_rows(rows.npu(), storage.npu()[1::2], out)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("value_offset", [0, 1, 2, 3])

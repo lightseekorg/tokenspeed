@@ -20,15 +20,17 @@
 
 from __future__ import annotations
 
+from test.utils import assert_no_triton_compile
 from types import SimpleNamespace
 
 import pytest
-import tokenspeed_kernel.ops.sampling.triton.penalties as penalties
 import torch
 from tokenspeed_kernel.ops.sampling.triton import (
     accumulate_counts_inplace,
     apply_penalties_logit_bias_inplace,
+    penalties,
     selected_token_logprobs,
+    verify,
     verify_chain_target_sampled,
 )
 
@@ -87,8 +89,76 @@ def test_verify_chain_target_sampled_prefix_compare(device: str) -> None:
         )
 
 
+def test_chain_verifier_reuses_compile_after_one_token_offset(device: str) -> None:
+    width = 8
+    storage = torch.arange(width + 1, dtype=torch.int32, device=device)
+    targets = storage[2:].clone()
+    targets = torch.cat((targets, targets[-1:]))
+    predicts = torch.zeros_like(targets)
+    indices = torch.full_like(targets, -1).view(1, width)
+    length = torch.zeros(1, dtype=torch.int32, device=device)
+
+    def run(window):
+        verify_chain_target_sampled(
+            predicts,
+            indices,
+            length,
+            window.view(1, width),
+            targets,
+            write_rejected_targets=False,
+        )
+
+    kernel = verify._verify_chain_target_sampled_kernel
+    kernel.device_caches.clear()
+    run(storage[:-1])
+    assert length.item() == 0
+    with assert_no_triton_compile(kernel):
+        run(storage[1:])
+    assert length.item() == width - 1
+    torch.testing.assert_close(predicts, targets)
+
+
+def test_chain_verifier_reuses_compile_for_mixed_batch_target_rows(
+    device: str,
+) -> None:
+    """A mixed batch verifies its decode requests' target tokens from the
+    request after its extends on, at any row of the sampled targets."""
+    # Odd-width rows start later requests' candidates and targets unaligned.
+    width = 3
+    rows = 6
+    sampled = torch.arange(rows * width, dtype=torch.int64, device=device).view(
+        rows, width
+    )
+    candidates = sampled.to(torch.int32).clone()
+    candidates[:, 1:] = sampled[:, :-1].to(torch.int32)
+
+    def run(first: int) -> torch.Tensor:
+        count = rows - first
+        predicts = torch.zeros(count * width, dtype=torch.int32, device=device)
+        indices = torch.full((count, width), -1, dtype=torch.int32, device=device)
+        lengths = torch.zeros(count, dtype=torch.int32, device=device)
+        verify_chain_target_sampled(
+            predicts,
+            indices,
+            lengths,
+            candidates[first:],
+            sampled[first:],
+            write_rejected_targets=True,
+        )
+        return lengths
+
+    kernel = verify._verify_chain_target_sampled_kernel
+    kernel.device_caches.clear()
+    assert torch.all(run(0) == width - 1)
+    with assert_no_triton_compile(kernel):
+        for first in (1, 2, 3):
+            assert torch.all(run(first) == width - 1)
+
+
+@pytest.mark.parametrize("with_chain", [False, True])
 def test_apply_penalties_logit_bias_inplace_matches_torch_reference(
     device: str,
+    with_chain: bool,
 ) -> None:
     torch.manual_seed(1234)
     bs, n, vocab_size, pool_rows = 2, 3, 257, 5
@@ -118,6 +188,13 @@ def test_apply_penalties_logit_bias_inplace_matches_torch_reference(
     ref = logits.clone()
     expanded_pool = torch.repeat_interleave(req_pool_indices.long(), n, dim=0)
     counts_sel = counts.index_select(0, expanded_pool)
+    candidates = None
+    if with_chain:
+        candidates = torch.tensor([[5, 17], [17, 5], [17, 99]], device=device).T
+        for request in range(bs):
+            for pos in range(n):
+                for token in candidates[request, 1 : pos + 1]:
+                    counts_sel[request * n + pos, token] += 1
     active = counts_sel > 0
     counts_f = counts_sel.to(ref.dtype)
     active_f = active.to(ref.dtype)
@@ -139,10 +216,48 @@ def test_apply_penalties_logit_bias_inplace_matches_torch_reference(
         pres,
         rep,
         num_tokens_per_req=n,
+        candidates=candidates,
     )
 
     assert returned.data_ptr() == out.data_ptr()
     torch.testing.assert_close(out, ref, rtol=0, atol=1e-5)
+
+
+def test_penalty_kernel_reuses_compile_after_one_token_offset(device: str) -> None:
+    width, vocab = 8, 32
+    storage = torch.arange(width + 1, dtype=torch.int32, device=device)
+    aligned = storage[:-1].view(1, width)
+    shifted = storage[1:].view(1, width)
+    logits = torch.zeros((width, vocab), device=device)
+    pool = torch.zeros(1, dtype=torch.int32, device=device)
+    counts = torch.zeros((1, vocab), dtype=torch.int32, device=device)
+    bias = torch.zeros_like(counts, dtype=torch.bfloat16)
+    one = torch.ones(1, dtype=torch.bfloat16, device=device)
+    zero = torch.zeros_like(one)
+
+    def run(candidates: torch.Tensor) -> None:
+        apply_penalties_logit_bias_inplace(
+            logits,
+            pool,
+            counts,
+            bias,
+            one,
+            zero,
+            one,
+            num_tokens_per_req=width,
+            candidates=candidates,
+        )
+
+    kernel = penalties._apply_penalties_logit_bias_inplace_kernel
+    kernel.device_caches.clear()
+    run(aligned)
+    logits.zero_()
+    with assert_no_triton_compile(kernel):
+        run(shifted)
+    # The last row sees shifted draft IDs 2 through width, excluding the anchor.
+    expected = torch.zeros_like(logits[-1])
+    expected[2 : width + 1] = -1
+    torch.testing.assert_close(logits[-1], expected)
 
 
 def test_accumulate_counts_inplace_matches_index_put_reference(device: str) -> None:
@@ -252,3 +367,102 @@ def test_selected_token_logprobs_matches_torch_reference(device: str) -> None:
     )
 
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("write_tail", [False, True])
+@pytest.mark.parametrize("width", [1, 8])
+def test_masked_chain_keeps_inactive_outputs_and_replays(device, write_tail, width):
+    candidates = torch.arange(8 * width, device=device, dtype=torch.int32).view(
+        8, width
+    )
+    targets = torch.cat((candidates[:, 1:], candidates[:, -1:]), dim=1).long()
+    targets[::2, 0] = -1
+    predicts = torch.full((8 * width,), 777, device=device, dtype=torch.int32)
+    indices = torch.full((8, width), -1, device=device, dtype=torch.int32)
+    lengths = torch.full((8,), 99, device=device, dtype=torch.int32)
+    mask_storage = torch.ones(17, device=device, dtype=torch.bool)
+    mask = mask_storage[1::2]
+
+    def run(bs):
+        verify_chain_target_sampled(
+            predicts,
+            indices[:bs],
+            lengths,
+            candidates[:bs],
+            targets[:bs],
+            write_rejected_targets=write_tail,
+            active_mask=mask[:bs],
+        )
+
+    run(8)
+    kernel = verify._verify_chain_target_sampled_kernel
+    graph = torch.cuda.CUDAGraph()
+    with assert_no_triton_compile(kernel):
+        run(3)
+        with torch.cuda.graph(graph):
+            run(8)
+    for selected in ([False] * 8, [True] * 8, [True, False] * 4):
+        mask.copy_(torch.tensor(selected, device=device))
+        predicts.fill_(777)
+        indices.fill_(-1)
+        lengths.fill_(99)
+        graph.replay()
+        expected_p = torch.full((8, width), 777, dtype=torch.int32)
+        expected_i = torch.full((8, width), -1, dtype=torch.int32)
+        expected_n = torch.full((8,), 99, dtype=torch.int32)
+        draft, target = candidates.cpu(), targets.cpu().to(torch.int32)
+        for row in range(8):
+            if not selected[row]:
+                continue
+            accepted = 0
+            while (
+                accepted + 1 < width
+                and draft[row, accepted + 1] == target[row, accepted]
+            ):
+                accepted += 1
+            expected_n[row] = accepted
+            expected_i[row, : accepted + 1] = row * width + torch.arange(accepted + 1)
+            if write_tail:
+                expected_p[row] = target[row]
+            else:
+                expected_p[row, : accepted + 1] = target[row, : accepted + 1]
+        assert torch.equal(predicts.cpu().view(8, width), expected_p)
+        assert torch.equal(indices.cpu(), expected_i)
+        assert torch.equal(lengths.cpu(), expected_n)
+
+
+def test_masked_chain_far_mask_stride(device):
+    stride = 2**30 + 17
+    if torch.cuda.mem_get_info()[0] < 2 * stride + 2**30:
+        pytest.skip("large mask-stride test needs 3 GiB")
+    storage = torch.empty(2 * stride + 1, device=device, dtype=torch.bool)
+    mask = storage[::stride]
+    mask.copy_(torch.tensor([False, True, False], device=device))
+    candidates = torch.tensor(
+        [[0, 1], [2, 3], [4, 5]], device=device, dtype=torch.int32
+    )
+    target = candidates + 1
+    predict = torch.full((6,), 777, device=device, dtype=torch.int32)
+    indices = torch.full((3, 2), -1, device=device, dtype=torch.int32)
+    lengths = torch.full((3,), 99, device=device, dtype=torch.int32)
+    verify_chain_target_sampled(
+        predict,
+        indices,
+        lengths,
+        candidates,
+        target,
+        write_rejected_targets=True,
+        active_mask=mask,
+    )
+    assert predict.cpu().tolist() == [777, 777, 3, 4, 777, 777]
+    assert lengths.cpu().tolist() == [99, 1, 99]
+    with pytest.raises(ValueError, match="active_mask"):
+        verify_chain_target_sampled(
+            predict,
+            indices,
+            lengths,
+            candidates,
+            target,
+            write_rejected_targets=True,
+            active_mask=mask.int(),
+        )

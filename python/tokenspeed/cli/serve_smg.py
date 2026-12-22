@@ -38,9 +38,9 @@ zmq`` or Dynamo binds the msgpack ZMQ sockets and this engine dials in at
 ``tcp://127.0.0.1:30500``).
 
 Model-family defaults (``_args_with_default_model_parsers``) pick the
-reasoning and tool-call parsers from the model. Muse Spark Open also gets the
-gateway's Symphony parser (``--parser symphony``) and the engine's xgrammar
-backend (``--grammar-backend xgrammar``), so forced tool calls and JSON answers
+reasoning and tool-call parsers from the model. Muse Spark Open and Ergo also
+get the engine's xgrammar backend (``--grammar-backend xgrammar``), so
+forced tool calls and JSON answers
 work out of the box; an explicit flag always wins, and the xgrammar default
 steps aside when the engine argv selects tree drafting, which rejects every
 non-``none`` grammar backend.
@@ -80,6 +80,7 @@ from tokenspeed.cli._proc import (
 from tokenspeed.runtime.utils.launcher import _ephemeral_port_range, detect_topology
 from tokenspeed.runtime.utils.network import get_free_port, join_host_port
 from tokenspeed.runtime.utils.process import kill_process_tree
+from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 logger = logging.getLogger(__name__)
 
@@ -92,18 +93,19 @@ GLM_TOOL_CALL_PARSER = "glm47_moe"
 INKLING_REASONING_PARSER = "inkling"
 INKLING2_REASONING_PARSER = "inkling2"
 INKLING_TOOL_CALL_PARSER = "inkling"
+# smg's inkling2 table: the model opens its own turn after a closed prompt.
+INKLING2_TOOL_CALL_PARSER = "inkling2"
 INKLING_ATTENTION_BACKEND = "fa4"
 KIMI_K3_REASONING_PARSER = "kimi_k3"
 KIMI_K3_TOOL_CALL_PARSER = "kimi_k3"
-MUSE_SPARK_REASONING_PARSER = "muse"
-MUSE_SPARK_TOOL_CALL_PARSER = "muse"
-MUSE_SPARK_GATEWAY_PARSER = "symphony"
-MUSE_SPARK_GRAMMAR_BACKEND = "xgrammar"
 DEFAULT_SMG_LOG_LEVEL = "warn"
 # smg routing policy for ``ts serve``. Distinct from DEFAULT_REASONING_PARSER,
 # which happens to share the "passthrough" string but configures an unrelated
 # flag (--reasoning-parser).
 DEFAULT_SMG_POLICY = "passthrough"
+# smg routing policy for ``ts serve`` when the engine has several attention-DP
+# ranks, each of which the gateway registers as a worker of its own.
+DEFAULT_SMG_ATTN_DP_POLICY = "round_robin"
 # smg reliability and background load-monitoring knobs we always want disabled
 # when launched under ts serve. These are tokenspeed-internal defaults: not
 # surfaced via the ts CLI, not routed through split_argv. This is independent
@@ -186,18 +188,11 @@ def _gateway_args_with_default_port(gateway_args: list[str]) -> list[str]:
 def _gateway_args_with_default_reasoning_parser(
     gateway_args: list[str], tokenizer: str | None = None
 ) -> list[str]:
-    """Default smg's reasoning parser to ``passthrough`` when none is named.
-
-    Without a configured name, smg guesses a reasoning parser from the model
-    id; ``passthrough`` returns the text as generated instead. A ``tokenizer``
-    whose ``tokenizer_config.json`` declares a ``response_template`` selects
-    the ``symphony`` parser with ``hf`` reasoning and tool parsers while no
-    parser is named. Explicit parser options retain their existing behavior.
-    This relies on the ``tokenspeed-smg`` pin in ``python/pyproject.toml``
-    providing these parser names, as the parser names set in
-    ``_args_with_default_model_parsers`` rely on it to know those names.
-    """
-    if "--reasoning-parser" in gateway_args:
+    """Select the tokenizer template or fall back to plain text for unknown models."""
+    if (
+        "--reasoning-parser" in gateway_args
+        or _get_from_args(gateway_args, "--tool-call-parser") == "hf"
+    ):
         return gateway_args
     if "--tool-call-parser" not in gateway_args and _declares_response_template(
         tokenizer
@@ -206,7 +201,7 @@ def _gateway_args_with_default_reasoning_parser(
             return gateway_args
         sys.stdout.write(
             f"ts serve: {tokenizer} declares a response_template; the gateway "
-            "selects it with --parser symphony and hf reasoning/tool parsers\n"
+            "selects it with hf reasoning/tool parsers\n"
         )
         return [
             *gateway_args,
@@ -218,6 +213,48 @@ def _gateway_args_with_default_reasoning_parser(
             "hf",
         ]
     return [*gateway_args, "--reasoning-parser", DEFAULT_REASONING_PARSER]
+
+
+# SMG 1.18 accepts only Symphony format names. Keep the engine's names for
+# reasoning grammars and translate only the gateway's parser selectors.
+_SMG_PARSER_NAMES = {
+    "base": "qwen3",  # Generic <think> blocks for unregistered checkpoints.
+    "deepseek_r1": "deepseek_v3",
+    "deepseek_v31": "deepseek_v3.1",
+    "deepseek_v41": "deepseek_v4.1",
+    "glm45": "glm",
+    "glm45_moe": "glm4",
+    "glm47_moe": "glm",
+    "kimi_k25": "kimi_k2",
+    "kimik2": "kimi_k2",
+    "longcat_xml": "longcat",
+    "minimax": "minimax_m3",
+    "muse": "muse_spark",
+    "passthrough": "plain",
+    "qwen": "qwen3",
+    "qwen3_thinking": "qwen3",
+    "qwen_coder": "qwen3_tagged",
+    "qwen_xml": "qwen3_tagged",
+}
+
+
+def _smg_parser_args(gateway_args: list[str]) -> list[str]:
+    """Convert split_argv's canonical flag/value pairs to SMG launch arguments."""
+    result = []
+    args = iter(gateway_args)
+    for arg in args:
+        if arg == "--parser":
+            if next(args, None) != "symphony":
+                raise ServeConfigError(
+                    "the bundled gateway supports only --parser symphony"
+                )
+            continue
+        result.append(arg)
+        if arg in ("--reasoning-parser", "--tool-call-parser"):
+            name = next(args, None)
+            if name is not None:
+                result.append(_SMG_PARSER_NAMES.get(name, name))
+    return result
 
 
 def _operator_policy(gateway_args: list[str]) -> str | None:
@@ -243,10 +280,6 @@ def _gateway_args_with_smg_disable_defaults(gateway_args: list[str]) -> list[str
     Health checks stay on: on the direct ZMQ lane the probe is a local
     liveness check, the path that reconnects a restarted engine, and the
     gateway keeps it on whatever it is told.
-
-    NOTE: ``--dp-aware`` is deliberately NOT auto-injected — rank pinning
-    needs smg releases with TokenSpeed dp-affinity support; bump the
-    tokenspeed-smg* pins in lockstep before enabling it.
     """
     keep_load_monitoring = _operator_policy(gateway_args) == "cache_aware"
     result = list(gateway_args)
@@ -258,17 +291,23 @@ def _gateway_args_with_smg_disable_defaults(gateway_args: list[str]) -> list[str
     return result
 
 
-def _gateway_args_with_default_policy(gateway_args: list[str]) -> list[str]:
-    """Front smg's single backend with the ``passthrough`` routing policy.
+def _gateway_args_with_default_policy(
+    gateway_args: list[str], attn_dp_size: int
+) -> list[str]:
+    """The gateway argv with a routing policy: the operator's ``--policy`` if
+    given, else ``passthrough``, or ``round_robin`` when ``attn_dp_size`` > 1.
 
-    ``ts serve`` always orchestrates exactly one engine endpoint, so smg's binary
-    default (``cache_aware``) is pure overhead here: it runs the load-aware worker
-    monitor and subscribes to the engine's KV events. The ``passthrough`` policy
-    (smg#1797) forwards every request to the single healthy worker with no
-    load-aware routing or KV-event subscription. Separately,
-    ``--disable-load-monitoring`` turns off smg's background engine-load polling.
+    ``ts serve`` fronts one engine, so smg's binary default (``cache_aware``)
+    is pure overhead here: it runs the load-aware worker monitor and subscribes
+    to the engine's KV events. Separately, ``--disable-load-monitoring`` turns
+    off smg's background engine-load polling.
 
-    Default-when-unset: an explicit operator ``--policy`` is preserved.
+    The gateway registers each attention-DP rank as a worker of its own, so the
+    policy picks the rank of every request. With one rank, ``passthrough``
+    (smg#1797) forwards every request to the engine's one worker. With several,
+    ``passthrough`` would send every request to the first rank until it
+    overloads, so the default is ``round_robin``, which spreads requests evenly
+    over the ranks.
 
     NOTE: ``--policy`` is whitelisted by smg's clap ``value_parser`` — a gateway
     that predates smg#1797 rejects ``passthrough`` and fails to start. This
@@ -278,7 +317,8 @@ def _gateway_args_with_default_policy(gateway_args: list[str]) -> list[str]:
     """
     if _operator_policy(gateway_args) is not None:
         return gateway_args
-    return [*gateway_args, "--policy", DEFAULT_SMG_POLICY]
+    policy = DEFAULT_SMG_ATTN_DP_POLICY if attn_dp_size > 1 else DEFAULT_SMG_POLICY
+    return [*gateway_args, "--policy", policy]
 
 
 _TOKENIZER_CACHE_FLAGS = (
@@ -352,6 +392,16 @@ def _free_port_avoiding_ephemeral_range() -> int:
             return port
         port = get_free_port()
     return port
+
+
+def _gateway_args_with_default_prometheus_host(
+    gateway_args: list[str], user_host: str
+) -> list[str]:
+    if "--prometheus-host" in gateway_args or any(
+        arg.startswith("--prometheus-host=") for arg in gateway_args
+    ):
+        return gateway_args
+    return [*gateway_args, "--prometheus-host", user_host]
 
 
 def _gateway_args_with_default_prometheus_port(gateway_args: list[str]) -> list[str]:
@@ -558,6 +608,17 @@ def _is_muse_spark_model(model_id: str | None) -> bool:
     )
 
 
+def _is_ergo_model(model_id: str | None) -> bool:
+    if not model_id:
+        return False
+    if os.path.isdir(model_id):
+        config = _load_model_config(model_id)
+        return config.get("model_type") == "ergo" or "ErgoForCausalLM" in (
+            config.get("architectures") or []
+        )
+    return model_id.lower() in {"amazon-fmr/ergo", "amazon-fmr/ergo-bf16"}
+
+
 def _args_select_tree_drafting(engine_args: list[str]) -> bool:
     """Whether the engine argv drafts a tree (``--speculative-eagle-topk`` != 1).
 
@@ -585,13 +646,16 @@ def _args_with_default_model_parsers(
     Reasoning parser defaults must be visible to both processes: smg extracts
     reasoning_content after generation, while the engine uses the same parser
     family to defer json_schema grammars past the reasoning channel.
-    Inkling2 uses a distinct engine grammar because its generated blocks
-    include model headers. The gateway still uses the Inkling output parser.
+    Inkling2's generated blocks include model headers, so both processes get
+    ``inkling2``: the engine's grammar and smg's table for a model that opens
+    its own turn. smg's ``inkling`` table expects the prompt to open the turn
+    and so spells and reads a JSON answer without its first header. The names
+    also keep smg off the checkpoint's ``response_template``, whose repeated
+    text fields smg does not compile.
 
-    Muse Spark Open needs two more defaults. smg reads its ``muse`` parser
-    table only under the Symphony parser, so the gateway gets ``--parser
-    symphony``. Symphony constrains forced tool calls and JSON answers with
-    xgrammar structural tags, which the engine's default grammar backend
+    Muse Spark Open and Ergo select a named Symphony table.
+    Symphony constrains forced tool calls and JSON answers
+    with xgrammar structural tags, which the engine's default grammar backend
     (``none``) rejects, so the engine gets ``--grammar-backend xgrammar``. As
     with the parser names, an explicit operator flag wins. The xgrammar
     default also steps aside when the engine argv selects tree drafting
@@ -605,21 +669,28 @@ def _args_with_default_model_parsers(
     engine_result = list(engine_args)
     gateway_result = list(gateway_args)
 
-    if _is_muse_spark_model(model_id):
+    if _is_ergo_model(model_id):
+        symphony_table = "ergo"
+    elif _is_muse_spark_model(model_id):
+        symphony_table = "muse"
+    else:
+        symphony_table = None
+
+    if symphony_table is not None:
         if (
             "--reasoning-parser" not in engine_result
             and "--reasoning-parser" not in gateway_result
         ):
-            engine_result.extend(["--reasoning-parser", MUSE_SPARK_REASONING_PARSER])
-            gateway_result.extend(["--reasoning-parser", MUSE_SPARK_REASONING_PARSER])
+            engine_result.extend(["--reasoning-parser", symphony_table])
+            gateway_result.extend(["--reasoning-parser", symphony_table])
         if "--tool-call-parser" not in gateway_result:
-            gateway_result.extend(["--tool-call-parser", MUSE_SPARK_TOOL_CALL_PARSER])
+            gateway_result.extend(["--tool-call-parser", symphony_table])
         if "--parser" not in gateway_result:
-            gateway_result.extend(["--parser", MUSE_SPARK_GATEWAY_PARSER])
+            gateway_result.extend(["--parser", "symphony"])
         if "--grammar-backend" not in engine_result and not _args_select_tree_drafting(
             engine_result
         ):
-            engine_result.extend(["--grammar-backend", MUSE_SPARK_GRAMMAR_BACKEND])
+            engine_result.extend(["--grammar-backend", "xgrammar"])
 
     elif _is_deepseek_v41_model(model_id):
         if (
@@ -647,13 +718,16 @@ def _args_with_default_model_parsers(
             "--reasoning-parser" not in engine_result
             and "--reasoning-parser" not in gateway_result
         ):
-            engine_parser = (
+            reasoning_parser = (
                 INKLING2_REASONING_PARSER if is_inkling2 else INKLING_REASONING_PARSER
             )
-            engine_result.extend(["--reasoning-parser", engine_parser])
-            gateway_result.extend(["--reasoning-parser", INKLING_REASONING_PARSER])
+            engine_result.extend(["--reasoning-parser", reasoning_parser])
+            gateway_result.extend(["--reasoning-parser", reasoning_parser])
         if "--tool-call-parser" not in gateway_result:
-            gateway_result.extend(["--tool-call-parser", INKLING_TOOL_CALL_PARSER])
+            tool_call_parser = (
+                INKLING2_TOOL_CALL_PARSER if is_inkling2 else INKLING_TOOL_CALL_PARSER
+            )
+            gateway_result.extend(["--tool-call-parser", tool_call_parser])
         if current_platform().is_nvidia and not is_inkling2:
             # Inkling's NVIDIA rel-bias attention requires FA4; reject bad explicit backends before workers start.
             if "--attention-backend" in engine_result:
@@ -695,6 +769,10 @@ def _prewarm_hf_tokenizer(model_id: str) -> None:
     """
     if not model_id or os.path.isdir(model_id):
         return
+    from tokenspeed.runtime.model_loader.object_store import is_object_store_uri
+
+    if is_object_store_uri(model_id):
+        return
     try:
         from huggingface_hub import snapshot_download
     except ImportError:
@@ -716,12 +794,12 @@ def _prewarm_hf_tokenizer(model_id: str) -> None:
 
 
 def _gateway_args_with_defaults(
-    gateway_args: list[str], tokenizer: str | None = None
+    gateway_args: list[str], attn_dp_size: int, tokenizer: str | None = None
 ) -> list[str]:
     gateway_args = _gateway_args_with_default_port(gateway_args)
     gateway_args = _gateway_args_with_default_reasoning_parser(gateway_args, tokenizer)
     gateway_args = _gateway_args_with_smg_disable_defaults(gateway_args)
-    gateway_args = _gateway_args_with_default_policy(gateway_args)
+    gateway_args = _gateway_args_with_default_policy(gateway_args, attn_dp_size)
     gateway_args = _gateway_args_with_default_tokenizer_cache(gateway_args)
     return _gateway_args_with_default_log_level(gateway_args)
 
@@ -797,8 +875,8 @@ class EngineLayout:
     """What the gateway awaits of the engine.
 
     Attributes:
-        count: The attention-DP ranks, each of which registers with the
-            gateway as an engine of its one worker.
+        count: The attention-DP ranks, each of which the gateway registers
+            as a worker of its own.
         remote_handshake: Where the gateway's handshake listens when some
             replica's first rank, the one that registers, sits on another
             node: ``(host, port)``, the host of ``--dist-init-addr`` and the
@@ -951,39 +1029,48 @@ async def run_smg(
         # Wire the engine metrics port when Prometheus reporting is enabled.
         engine_args, metrics_url = _add_metrics_port(engine_args)
 
+        gateway_args = _gateway_args_with_default_prometheus_host(
+            gateway_args, user_host
+        )
         # Allocate the metrics port only now — see
         # _gateway_args_with_default_prometheus_port for why earlier is racy.
         gateway_args = _gateway_args_with_default_prometheus_port(gateway_args)
-        gateway = await spawn_gateway(
-            gateway_args, worker_url=worker_url, engine_count=layout.count
-        )
-        gateway_log = asyncio.create_task(_stream_to(gateway, GATEWAY_TAG))
+        with startup_phase("serve.gateway", role="orchestrator"):
+            gateway = await spawn_gateway(
+                _smg_parser_args(gateway_args),
+                worker_url=worker_url,
+                engine_count=layout.count,
+            )
+            gateway_log = asyncio.create_task(_stream_to(gateway, GATEWAY_TAG))
 
-        await _probe_or_stop(
-            wait_http_ready(
-                f"http://{join_host_port(user_host, user_port)}/liveness",
-                timeout=float(opts.gateway_startup_timeout),
-            ),
-            stop,
-            procs={GATEWAY_TAG: gateway},
-        )
+            await _probe_or_stop(
+                wait_http_ready(
+                    f"http://{join_host_port(user_host, user_port)}/liveness",
+                    timeout=float(opts.gateway_startup_timeout),
+                ),
+                stop,
+                procs={GATEWAY_TAG: gateway},
+            )
 
-        engine = await spawn_engine(
-            engine_args,
-            host="127.0.0.1",
-            port=engine_port,
-            handshake=handshake,
-        )
-        engine_log = asyncio.create_task(_stream_to(engine, ENGINE_TAG))
+        # Spans the whole engine: launcher, every rank's scheduler.init, the
+        # frontend handshake, until the gateway reports readiness.
+        with startup_phase("serve.engine", role="orchestrator"):
+            engine = await spawn_engine(
+                engine_args,
+                host="127.0.0.1",
+                port=engine_port,
+                handshake=handshake,
+            )
+            engine_log = asyncio.create_task(_stream_to(engine, ENGINE_TAG))
 
-        await _probe_or_stop(
-            wait_http_ready(
-                f"http://{join_host_port(user_host, user_port)}/readiness",
-                timeout=float(opts.engine_startup_timeout),
-            ),
-            stop,
-            procs={ENGINE_TAG: engine, GATEWAY_TAG: gateway},
-        )
+            await _probe_or_stop(
+                wait_http_ready(
+                    f"http://{join_host_port(user_host, user_port)}/readiness",
+                    timeout=float(opts.engine_startup_timeout),
+                ),
+                stop,
+                procs={ENGINE_TAG: engine, GATEWAY_TAG: gateway},
+            )
 
         sys.stdout.write(
             f"ts serve ready on http://{join_host_port(user_host, user_port)}\n"
@@ -1012,7 +1099,7 @@ async def run_smg(
             return rc_gateway
         return 0
 
-    except _ChildExitedDuringStartup as exc:
+    except (ServeConfigError, _ChildExitedDuringStartup) as exc:
         logger.error(f"startup failed: {exc!s}")
         return 1
     except _ShutdownDuringStartup:
@@ -1097,23 +1184,24 @@ def run_smg_from_args(args: argparse.Namespace, raw_argv: list[str]) -> None:
     else:
         node_rank = int(node_rank)
 
-    tokenizer = None
-    if node_rank == 0:
-        gateway_args = _gateway_args_with_engine_identity(engine_args, gateway_args)
-        model_id = _get_from_args(gateway_args, "--model")
-        if model_id is not None:
-            _prewarm_hf_tokenizer(model_id)
-        tokenizer = _template_tokenizer(gateway_args)
-    gateway_args = _gateway_args_with_defaults(gateway_args, tokenizer)
-    gateway_args = _gateway_args_with_forward_reload(engine_args, gateway_args)
-    user_host = _get_from_args(gateway_args, "--host", DEFAULT_GATEWAY_HOST)
-    user_port = int(_get_from_args(gateway_args, "--port", str(DEFAULT_GATEWAY_PORT)))
-
     try:
         layout = _engine_layout(engine_args)
     except ServeConfigError as error:
         sys.stderr.write(f"ts serve: {error}\n")
         sys.exit(2)
+
+    tokenizer = None
+    if node_rank == 0:
+        gateway_args = _gateway_args_with_engine_identity(engine_args, gateway_args)
+        model_id = _get_from_args(gateway_args, "--model")
+        if model_id is not None:
+            with startup_phase("serve.tokenizer_prewarm", role="orchestrator"):
+                _prewarm_hf_tokenizer(model_id)
+        tokenizer = _template_tokenizer(gateway_args)
+    gateway_args = _gateway_args_with_defaults(gateway_args, layout.count, tokenizer)
+    gateway_args = _gateway_args_with_forward_reload(engine_args, gateway_args)
+    user_host = _get_from_args(gateway_args, "--host", DEFAULT_GATEWAY_HOST)
+    user_port = int(_get_from_args(gateway_args, "--port", str(DEFAULT_GATEWAY_PORT)))
     if node_rank == 0:
         rc = asyncio.run(
             run_smg(

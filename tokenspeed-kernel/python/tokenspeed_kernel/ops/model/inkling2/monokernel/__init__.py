@@ -277,7 +277,7 @@ def inkling2_local_layer_decode(
         tau: A full layer's FP32 ``[rows]`` attention logit scales (the
             model's ``log_scaling_tau`` of the rows); None for a local layer.
         k_cache, v_cache: The layer's KV cache ``[slots, kv heads, head]``.
-        locations: int32 ``[rows]`` cache slot of each row's token.
+        locations: int32 or int64 ``[rows]`` cache slot of each row's token.
         positions: int64 ``[rows]`` positions.
         page_table, page_size: int32 ``[requests, pages]`` KV page table.
         ring, ring_slots: The layer's conv ring and each request's slot.

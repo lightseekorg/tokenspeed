@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """The cache-group router and its stacked tables: the one block -> page point.
 
 CPU tensors pin the reference slot math and the router's group bookkeeping
@@ -44,6 +64,9 @@ from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GroupTableStacks,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.router import CacheGroupRouter
+from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
+    TreeVerifyInputs,
+)
 from tokenspeed.runtime.layers.attention.backends.paged.write_locations import (
     decode_write_locations,
     extend_write_locations,
@@ -94,7 +117,7 @@ class TestWriteLocationMathTest:
     def test_plain_decode_writes_the_last_position(self):
         tables, page_sizes = self._tables()
         seq_lens = torch.tensor([9, 4, 1], dtype=torch.int32)
-        out = torch.zeros((2, 8), dtype=torch.int32)
+        out = torch.zeros((2, 8), dtype=torch.int64)
         decode_write_locations(
             tables, page_sizes, seq_lens, out, bs=3, tokens_per_req=1
         )
@@ -107,7 +130,7 @@ class TestWriteLocationMathTest:
     def test_verify_window_is_token_major_and_clamps_padded_requests(self):
         tables, page_sizes = self._tables()
         seq_lens = torch.tensor([9, 1, 1], dtype=torch.int32)
-        out = torch.zeros((2, 12), dtype=torch.int32)
+        out = torch.zeros((2, 12), dtype=torch.int64)
         decode_write_locations(
             tables, page_sizes, seq_lens, out, bs=3, tokens_per_req=3
         )
@@ -124,7 +147,7 @@ class TestWriteLocationMathTest:
         prefix = torch.tensor([4, 0], dtype=torch.int32)
         new = torch.tensor([5, 2], dtype=torch.int32)
         locs = extend_write_locations(
-            tables, page_sizes, prefix, new, 7, torch.empty((2, 7), dtype=torch.int32)
+            tables, page_sizes, prefix, new, 7, torch.empty((2, 7), dtype=torch.int64)
         )
         assert (tuple(locs.shape)) == ((2, 7))
         # request 0, group 0: positions 4..8 -> page 8 slots 0..3, page 9 slot 0.
@@ -135,7 +158,7 @@ class TestWriteLocationMathTest:
     def test_positions_past_the_table_route_to_the_dummy_slot(self):
         tables, page_sizes = self._tables()
         seq_lens = torch.tensor([40], dtype=torch.int32)  # page index 9 >= 6 pages
-        out = torch.zeros((2, 4), dtype=torch.int32)
+        out = torch.zeros((2, 4), dtype=torch.int64)
         decode_write_locations(
             tables, page_sizes, seq_lens, out, bs=1, tokens_per_req=1
         )
@@ -151,9 +174,9 @@ class TestWriteLocationMathTest:
         page_sizes = torch.tensor([1, 4, 16], dtype=torch.int32)
         seq_lens = torch.randint(1, max_num_pages * 4, (bs,), dtype=torch.int32)
         for n in (1, 4):
-            ref = torch.zeros((g, bs * n), dtype=torch.int32)
+            ref = torch.zeros((g, bs * n), dtype=torch.int64)
             decode_write_locations(tables, page_sizes, seq_lens, ref, bs, n)
-            out = torch.zeros((g, bs * n), dtype=torch.int32, device="cuda")
+            out = torch.zeros((g, bs * n), dtype=torch.int64, device="cuda")
             decode_write_locations(
                 tables.cuda(), page_sizes.cuda(), seq_lens.cuda(), out, bs, n
             )
@@ -168,7 +191,7 @@ class TestWriteLocationMathTest:
             prefix,
             new,
             total,
-            torch.empty((groups, total), dtype=torch.int32),
+            torch.empty((groups, total), dtype=torch.int64),
         )
         out = extend_write_locations(
             tables.cuda(),
@@ -176,7 +199,7 @@ class TestWriteLocationMathTest:
             prefix.cuda(),
             new.cuda(),
             total,
-            torch.empty((groups, total), dtype=torch.int32, device="cuda"),
+            torch.empty((groups, total), dtype=torch.int64, device="cuda"),
         )
         torch.testing.assert_close(out.cpu(), ref)
 
@@ -1169,6 +1192,35 @@ class TestCacheGroupRouterTest:
         )
         assert (leaves[FULL].calls[-1][2].tolist()) == ([39])
 
+    def test_a_narrower_tree_verify_writes_its_windows_first_slots(self):
+        """One request verifying the first rows of its tree window (the
+        EAGLE-Harness verify width buckets) writes those rows' window slots;
+        without a bound tree the rows must cover the window."""
+        router, _ = self._router(spec=4)
+        refresh = dict(forward_mode=ForwardMode.DECODE, block_tables=self._tables(bs=1))
+        router.refresh_decode_metadata(
+            1,
+            1,
+            torch.arange(1, dtype=torch.int32),
+            torch.tensor([9], dtype=torch.int32),
+            **refresh,
+        )
+        with pytest.raises(ValueError, match="4 decode write slots for 2 rows"):
+            router.padded_write_locations(_layer(FULL), ForwardMode.DECODE, 2)
+        router.bind_tree_verify(
+            TreeVerifyInputs(
+                torch.zeros(16, dtype=torch.int64),
+                4,
+                torch.zeros((4, 4), dtype=torch.int32),
+            )
+        )
+        window = router.write_locations(_layer(FULL), ForwardMode.DECODE)
+        # Positions 5..8: page 6 slots 1..3, then the unmapped page (dummy 0).
+        assert window.tolist() == [25, 26, 27, 0]
+        narrow = router.padded_write_locations(_layer(FULL), ForwardMode.DECODE, 2)
+        assert narrow.tolist() == [25, 26]
+        assert narrow.data_ptr() == window.data_ptr()
+
     def test_a_graph_padded_mixed_round_records_the_persistent_buffer(self):
         router, _ = self._router(spec=1)
         router.init_cuda_graph_state(4, max_extend_tokens=8)
@@ -1448,7 +1500,7 @@ class TestCacheGroupRouterTest:
         assert (view.page_size) == (4)  # FULL leaf kernel page
         # FULL leaf: max_num_pages = ceil(context_len 24 / kernel page 4) = 6.
         assert (view.max_tokens) == (6 * 4)
-        out = torch.zeros(4, dtype=torch.int32)
+        out = torch.zeros(4, dtype=torch.int64)
         router.draft_write_locations_uniform(
             out, cache_start=torch.tensor([4, 7], dtype=torch.int32), num_tokens=2
         )
@@ -1466,6 +1518,29 @@ class TestCacheGroupRouterTest:
             block_tables=tables,
         )
         assert (router.draft_history_view().table.data_ptr()) == (ptr)
+
+    def test_mtp_missing_prefix_preserves_each_groups_landed_pages(self):
+        router, _ = self._router(is_draft=True, spec=4)
+        router.refresh_decode_metadata(
+            2,
+            2,
+            torch.arange(2, dtype=torch.int32),
+            torch.tensor([4, 4], dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=self._tables(),
+        )
+        starts = torch.tensor([-2, 0], dtype=torch.int32)
+        router.publish_draft_step_locations(starts, 4)
+        views = router.decode_write_locations.by_group
+        saved = {gid: locs.clone() for gid, locs in views.items()}
+        missing = torch.tensor([True, True, True, False, False, False, False, False])
+        router.mask_draft_write_locations(missing)
+        for gid in (FULL, SWA):
+            assert torch.equal(views[gid], saved[gid].masked_fill(missing, 0))
+            assert views[gid][3] == saved[gid][2] + 1
+        router.publish_draft_step_locations(starts, 4)
+        for gid in (FULL, SWA):
+            assert torch.equal(views[gid], saved[gid])
 
     def test_draft_hooks_fan_out_to_every_leaf(self):
         router, leaves = self._router()

@@ -29,14 +29,15 @@ from datetime import timedelta
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
-sys.path.insert(
-    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
+_TEST_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, _TEST_DIR)  # ``ci_system``
+sys.path.insert(0, os.path.dirname(_TEST_DIR))  # ``test.runtime.*``
+from test.runtime.rank_workers_test_utils import RankWorkers
+
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=360, suite="runtime-2gpu")
+register_cuda_ci(est_time=360, suite="runtime-2gpu", exclusive_group="process-groups")
 
 
 @contextmanager
@@ -93,21 +94,25 @@ def _reset_epochs(state):
     dist.barrier()
 
 
-@torch.no_grad()
-def _worker(rank, world_size, rendezvous, kind):
-    from tokenspeed.runtime.distributed.mapping import DenseLayerMapping
-    from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
-
+def _setup(rank, world_size, rendezvous):
     torch.cuda.set_device(rank)
-    device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl",
         init_method=rendezvous,
         rank=rank,
         world_size=world_size,
         timeout=timedelta(seconds=300),
-        device_id=device,
+        device_id=torch.device("cuda", rank),
     )
+
+
+@torch.no_grad()
+def _case(rank, kind):
+    from tokenspeed.runtime.distributed.mapping import DenseLayerMapping
+    from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
+
+    world_size = dist.get_world_size()
+    device = torch.device("cuda", rank)
     parallel = DenseLayerMapping(
         rank=rank, world_size=world_size, tp_size=world_size, dp_size=1
     )
@@ -118,24 +123,21 @@ def _worker(rank, world_size, rendezvous, kind):
         weight_block_size=[128, 128],
         scale_fmt=None,
     )
-    try:
-        if kind in ("row", "generic_row"):
-            input_size, output_size = (12288, 7168) if kind == "row" else (8192, 4096)
-            _check_row_projection(
-                rank, world_size, device, parallel, config, input_size, output_size
-            )
-        else:
-            input_size, output_size = {
-                "column": (7168, 49376),
-                "mla_column": (7168, 14400),
-                "small_column": (128, 256),
-                "generic_column": (4096, 8192),
-            }[kind]
-            _check_column_projection(
-                rank, world_size, device, parallel, config, input_size, output_size
-            )
-    finally:
-        dist.destroy_process_group()
+    if kind in ("row", "generic_row"):
+        input_size, output_size = (12288, 7168) if kind == "row" else (8192, 4096)
+        _check_row_projection(
+            rank, world_size, device, parallel, config, input_size, output_size
+        )
+    else:
+        input_size, output_size = {
+            "column": (7168, 49376),
+            "mla_column": (7168, 14400),
+            "small_column": (128, 256),
+            "generic_column": (4096, 8192),
+        }[kind]
+        _check_column_projection(
+            rank, world_size, device, parallel, config, input_size, output_size
+        )
 
 
 def _check_column_projection(
@@ -187,18 +189,7 @@ def _check_column_projection(
     workspace = candidate[0].projection_workspace
     assert workspace is candidate[1].projection_workspace
     state = workspace.fused_column
-    if world_size == 8:
-        # TP8 is available only through an explicitly prepared native state.
-        state = create_fused_tp_column_projection_state(
-            dist.group.WORLD,
-            device,
-            4097,
-            input_size,
-            candidate[0].output_size,
-            weight_dtype=torch.float8_e4m3fn,
-        )
-    else:
-        assert state is not None
+    assert state is not None
 
     def counts_for_group(pattern):
         return (tuple(pattern) * ((world_size + len(pattern) - 1) // len(pattern)))[
@@ -837,30 +828,34 @@ def _check_row_projection(
         release_dp_linear_communication(model)
 
 
+@pytest.fixture(scope="module")
+def ranks(tmp_path_factory):
+    workers = RankWorkers(_setup, tmp_path_factory.mktemp("ranks"), timeout_s=900)
+    yield workers
+    workers.close()
+
+
+# Grouped by world size, so the ranks restart only when the size changes.
 @pytest.mark.parametrize(
     ("kind", "world_size"),
     (
         ("column", 2),
-        ("column", 4),
-        ("column", 8),
         ("mla_column", 2),
-        ("mla_column", 4),
         ("small_column", 2),
-        ("generic_column", 4),
         ("row", 2),
+        ("column", 4),
+        ("mla_column", 4),
+        ("generic_column", 4),
         ("row", 4),
         ("generic_row", 4),
+        ("column", 8),
+        ("row", 8),
     ),
 )
-def test_registered_tp_projection(tmp_path, kind, world_size):
+def test_registered_tp_projection(ranks, kind, world_size):
     if (
         torch.cuda.device_count() < world_size
         or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
     ):
         pytest.skip(f"requires {world_size} node-local SM100/SM103 GPUs")
-    mp.spawn(
-        _worker,
-        args=(world_size, f"file://{tmp_path / 'rendezvous'}", kind),
-        nprocs=world_size,
-        join=True,
-    )
+    ranks.run(world_size, _case, kind)

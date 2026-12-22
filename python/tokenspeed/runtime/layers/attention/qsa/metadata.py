@@ -35,6 +35,7 @@ from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
     qwen4_exp_backend,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
+from tokenspeed.runtime.layers.attention.qsa.slot_expansion import DeferredQSASlots
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -68,14 +69,29 @@ def decode_query_lengths(
 class QSASelection:
     """One indexer layer's equivalent logical-block and physical-slot selections."""
 
-    selected_slots: torch.Tensor
+    selected_slots: torch.Tensor | DeferredQSASlots
     selected_blocks: torch.Tensor
     block_size: int
 
 
 @dataclass(frozen=True)
+class QSADraftRows:
+    """Logical candidates and row geometry gathered for draft step zero."""
+
+    selection: QSASelection
+    selected_blocks: torch.Tensor
+    request_indices: torch.Tensor
+    query_positions: torch.Tensor
+
+
+@dataclass(frozen=True)
 class QSALayout:
-    """Layer-invariant cache geometry for one QSA model forward."""
+    """Layer-invariant cache geometry for one QSA model forward.
+
+    ``request_indices`` stores the int32 batch-local request ID of each query row.
+    Compressed and recent write locations are int64 token slots; their page
+    tables retain int32 physical IDs.
+    """
 
     seq_lens: torch.Tensor
     logical_positions: torch.Tensor

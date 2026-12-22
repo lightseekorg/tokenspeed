@@ -81,6 +81,7 @@ def _attn_config(family: str, pd_enabled: bool):
             index_n_heads=1,
             index_k_format="fp8_scaled",
             **common,
+            indexer_logits_dtype=torch.float32,
         )
     else:
         spec = MLAConfig(**common)

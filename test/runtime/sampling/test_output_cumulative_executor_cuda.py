@@ -54,10 +54,10 @@ def _executor(*, enabled, drafter):
     from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
 
     executor = ModelExecutor.__new__(ModelExecutor)
+    executor.full_vocab_topk = None
     executor.sampling_backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="per-request",
             logprob_order="torch",
             enable_output_logprobs=True,
@@ -67,6 +67,7 @@ def _executor(*, enabled, drafter):
             max_req_pool_size=POOL,
             vocab_size=VOCAB,
             device="cuda",
+            enable_packed_verify=False,
         )
     )
     executor.tree_spec = None

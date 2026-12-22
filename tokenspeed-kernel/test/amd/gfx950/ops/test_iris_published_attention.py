@@ -21,6 +21,7 @@
 """K3 attention and MoE collectives that overlap the projections around them."""
 
 import socket
+from contextlib import nullcontext
 from datetime import timedelta
 
 import pytest
@@ -92,7 +93,15 @@ def _published_worker(rank: int, port: int) -> None:
         assert result is not None
         return result[0].clone(), result[1].clone()
 
-    for m, k in ((4096, 1536), (6144, 1536), (8192, 1536), (8192, 768)):
+    # 4608 and 6136 rows leave each owner a partial last row tile.
+    for m, k in (
+        (4096, 1536),
+        (4608, 1536),
+        (6136, 768),
+        (6144, 1536),
+        (8192, 1536),
+        (8192, 768),
+    ):
         local = m // 8
         partial = state.acquire_outputs(((m, 7168),))[0]
         gen.manual_seed(500 + rank + m + k)
@@ -160,7 +169,7 @@ def _published_worker(rank: int, port: int) -> None:
     dist.barrier()
     per_call = 8 * 28
     start = (2**31 - 1) // per_call * per_call
-    sharded._published_counts = [start] * 4
+    sharded._published_counts = [start] * len(sharded._published_counts)
     sharded.published_counters.fill_(start)
     torch.cuda.synchronize()
     dist.barrier()
@@ -186,7 +195,7 @@ def _published_worker(rank: int, port: int) -> None:
     counters = sharded.published_counters.clone()
     for rows, out in (
         (2048, state.acquire_outputs(((2048, 7168),))[0]),
-        (4096 + 2048 - 8, state.acquire_outputs(((6136, 7168),))[0]),
+        (4096 + 2048 - 4, state.acquire_outputs(((6140, 7168),))[0]),
         (8192, torch.empty((8192, 7168), device=device, dtype=torch.bfloat16)),
         (8192, partial[:, :7168].float()),
     ):
@@ -261,7 +270,7 @@ def _moe_shared_worker(rank: int, port: int) -> None:
     out_weight = bf16((7168,)) + 1
     down = bf16((7168, 768), 1 / 28)
     o_weight = bf16((7168, 1536), 1 / 40)
-    for rows in (4096, 8192, 6144):
+    for rows in (4096, 8192, 6144, 4608, 6136):
         local = rows // 8
         gen.manual_seed(900 + rank + rows)
         shared_input, routed_source = bf16((rows, 768)), bf16((rows, 3584), 1 / 8)
@@ -340,7 +349,7 @@ def _moe_shared_worker(rank: int, port: int) -> None:
         torch.cuda.synchronize()
         dist.barrier()
 
-    # Only the producers' own (routed, shared) pair at whole 256-row owner tiles.
+    # Only the producers' own (routed, shared) pair, from 4096 rows.
     outputs = state.acquire_outputs(((2048, 3584), (2048, 7168)))
     assert k3_state.project_moe_shared(shared_input[:2048], down, outputs) is None
     outputs = state.acquire_outputs(((rows, 3584), (rows, 7168)))
@@ -400,6 +409,16 @@ def _deferred_gather_worker(rank: int, port: int) -> None:
         torch.bfloat16
     )
     norm = torch.ones_like(score)
+    down = (torch.randn((7168, 768), device=device, generator=gen) / 28).to(
+        torch.bfloat16
+    )
+    up = (torch.randn((7168, 3584), device=device, generator=gen) / 64).to(
+        torch.bfloat16
+    )
+    tail_norm = (torch.rand((3584,), device=device, generator=gen) + 0.5).to(
+        torch.bfloat16
+    )
+    tail = dict(prefix_is_sharded=True, norm_weight=tail_norm, eps=1e-6)
 
     def route(rows, logits):
         ids, weights = invoke_sigmoid_bias_topk_route_prefill_gluon(
@@ -492,6 +511,80 @@ def _deferred_gather_worker(rank: int, port: int) -> None:
         _, activation, pending = mix(partial, own, history, blocks, True)
         assert k3_state.join_gather(pending) is activation
         assert k3_state.sharded.gather_stream.priority < 0
+        torch.testing.assert_close(activation, expected[1], atol=0, rtol=0)
+        # The shared expert deferred into the routed experts keeps the bits of
+        # the row inputs, the published shared projection and the tail.
+        gen.manual_seed(5 + rank + rows)
+        routed_source = (
+            torch.randn((rows, 3584), device=device, generator=gen) / 8
+        ).to(torch.bfloat16)
+        prefix = own.clone()
+
+        def moe(deferred):
+            partial.copy_(source)
+            _, activation, pending = mix(partial, own, history, blocks, True)
+            outputs = state.acquire_outputs(((rows, 3584), (rows, 7168)))
+            if deferred:
+                result = k3_state.moe_row_sharded_inputs_and_shared(
+                    activation,
+                    packed_weight,
+                    down,
+                    outputs,
+                    beta=4.0,
+                    linear_beta=25.0,
+                    route=route,
+                    attention_gather=pending,
+                )
+                assert result is not None
+                (packed, scales), weights, ids, record, stages = result
+            else:
+                (packed, scales), weights, ids, shared = (
+                    k3_state.moe_row_sharded_inputs(
+                        activation,
+                        packed_weight,
+                        beta=4.0,
+                        linear_beta=25.0,
+                        route=route,
+                        attention_gather=pending,
+                    )
+                )
+                record = k3_state.project_moe_shared(shared, down, outputs)
+                assert record is not None
+                stages = nullcontext()
+            # Without a package prefill inside, the shared expert follows the
+            # routed partial.
+            with stages:
+                if rank == (rows // 1024 + blocks) % 8:
+                    torch.cuda._sleep(200_000)
+                outputs[0].copy_(routed_source)
+            got = tuple(t.clone() for t in (packed, scales, weights, ids))
+            output = k3_state.moe_tail(
+                *outputs, prefix, up, **tail, shared_reduced=record
+            )
+            return (*got, output.clone())
+
+        want = moe(False)
+        for _ in range(2):
+            for actual, expected_bits in zip(moe(True), want, strict=True):
+                assert torch.equal(actual, expected_bits)
+        # A declining shape launches nothing; the caller joins the gather.
+        partial.copy_(source)
+        _, activation, pending = mix(partial, own, history, blocks, True)
+        outputs = state.acquire_outputs(((rows, 3584), (rows, 7168)))
+        assert (
+            k3_state.moe_row_sharded_inputs_and_shared(
+                activation,
+                packed_weight,
+                down[:, :512],
+                outputs,
+                beta=4.0,
+                linear_beta=25.0,
+                route=route,
+                attention_gather=pending,
+            )
+            is None
+        )
+        assert k3_state.join_gather(pending) is activation
         torch.testing.assert_close(activation, expected[1], atol=0, rtol=0)
         torch.cuda.synchronize()
         dist.barrier()

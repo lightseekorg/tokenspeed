@@ -57,7 +57,6 @@ def backend_pair(request):
     def create(*, stream, logprob_order):
         config = SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream=stream,
             logprob_order=logprob_order,
             enable_output_logprobs=True,
@@ -66,6 +65,7 @@ def backend_pair(request):
             max_req_pool_size=POOL,
             vocab_size=VOCAB,
             device="cuda",
+            enable_packed_verify=False,
         )
         return cls(config), cls(replace(config, enable_output_cumulative_probs=True))
 

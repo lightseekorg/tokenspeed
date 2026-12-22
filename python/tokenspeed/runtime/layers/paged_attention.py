@@ -52,11 +52,15 @@ from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_ops import (
     token_all_gather,
     token_all_gather_rows,
 )
-from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
+    break_point,
+    slice_to_real_tokens,
+)
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -65,6 +69,7 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     K_CACHE_SCALE_SUFFIXES,
     V_CACHE_SCALE_SUFFIXES,
 )
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.backends.base import DecodeKVView
@@ -146,6 +151,7 @@ def head_norm(q_norm: HeadRMSNorm, k_norm: HeadRMSNorm) -> HeadNorm:
         q_norm.weight_offset,
         q_norm.variance_epsilon,
         round_before_rope=False,
+        batch_invariant=global_server_args_dict["numerics"] in BITWISE_ENVELOPES,
     )
 
 
@@ -326,9 +332,13 @@ class PagedAttention(nn.Module):
         )
         if rmsnorm_output_gate is None or in_kernel:
             return output
+        # A padded prefill-graph replay holds the gate as a view of the whole
+        # captured bucket, while a backend that runs its kernel on the real
+        # tokens returns only those leading rows: narrow the gate to them.
+        (gate,) = slice_to_real_tokens(output.shape[0], rmsnorm_output_gate.gate)
         return weightless_rmsnorm_gated_sigmoid(
             output.contiguous(),
-            rmsnorm_output_gate.gate,
+            gate,
             self.tp_q_head_num,
             self.v_head_dim,
             rmsnorm_output_gate.eps,
@@ -486,6 +496,15 @@ class PagedAttention(nn.Module):
         if (
             self.fp8_kv_scales is not None
             and isinstance(target, HeadKVCache)
+            and target.format is KVCacheFormat.FP4
+        ):
+            raise NotImplementedError(
+                f"layer {self.layer_id} has per-tensor KV-cache scales "
+                f"{self.fp8_kv_scales}, which an FP4 cache does not apply"
+            )
+        if (
+            self.fp8_kv_scales is not None
+            and isinstance(target, HeadKVCache)
             and target.format is KVCacheFormat.FP8
         ):
             # Every reader of this cache must apply the scales it was written at.
@@ -521,6 +540,11 @@ class PagedAttention(nn.Module):
             # The DECODE dispatch would skip the PD cache step a catch-up round records.
             record_kv_cache=not ctx.forward_mode.is_decode_or_idle(),
         )
+
+    def uses_fp8_latent_cache(self, ctx: ForwardContext, slots: torch.Tensor) -> bool:
+        """Whether this layer writes tensorwise FP8 latent rows."""
+        target = ctx.token_to_kv_pool.kv_write_target(self.layer_id, slots, None)
+        return isinstance(target, LatentKVCache) and target.format is KVCacheFormat.FP8
 
     def latent_prologue(
         self,

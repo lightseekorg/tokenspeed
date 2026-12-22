@@ -24,7 +24,7 @@ from tokenspeed.runtime.utils.env import (
     global_server_args_dict,
     global_server_args_dict_update,
 )
-from tokenspeed.runtime.utils.server_args import prepare_server_args
+from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
 
 
 def test_head_tp_exchange_max_rows_reaches_model_initialization():
@@ -60,6 +60,39 @@ def test_resolved_worker_role_reaches_model_initialization(roles):
         global_server_args_dict.update(original)
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_layerwise_prefill_graph_is_opt_in_on_the_layerwise_prefill_role(enabled):
+    argv = ["--model", "x", "--disaggregation-mode", "prefill"]
+    if enabled:
+        argv.append("--enable-layerwise-prefill-graph")
+    args = prepare_server_args(argv)
+    # The prefill role streams KV layerwise by default.
+    assert args.streams_kv_layerwise
+    assert args.replays_layerwise_prefill_graphs is enabled
+
+
+@pytest.mark.parametrize(
+    "role_args",
+    [
+        ["--disaggregation-mode", "null"],
+        ["--disaggregation-mode", "decode"],
+        [
+            "--disaggregation-mode",
+            "prefill",
+            "--disaggregation-layerwise-interval",
+            "0",
+        ],
+    ],
+)
+def test_layerwise_prefill_graph_is_refused_where_no_layerwise_prefill_runs(
+    role_args,
+):
+    with pytest.raises(ValueError, match="--enable-layerwise-prefill-graph requires"):
+        prepare_server_args(
+            ["--model", "x", "--enable-layerwise-prefill-graph", *role_args]
+        )
+
+
 def test_prefill_kv_limit_reaches_model_initialization_and_can_be_disabled():
     original = global_server_args_dict.copy()
     try:
@@ -74,18 +107,20 @@ def test_prefill_kv_limit_reaches_model_initialization_and_can_be_disabled():
         global_server_args_dict.update(original)
 
 
-@pytest.mark.parametrize("rate", ["0", "1", "100"])
-def test_pd_ttft_sampling_percentage(rate):
-    args = prepare_server_args(
-        ["--model", "x", "--ttft-trace-sampling-percentage", rate]
-    )
-    assert args.ttft_trace_sampling_percentage == int(rate)
-
-
-@pytest.mark.parametrize("rate", ["-1", "101"])
-def test_invalid_pd_ttft_sampling_percentage(rate):
-    with pytest.raises(ValueError, match="ttft-trace-sampling-percentage"):
-        prepare_server_args(["--model", "x", "--ttft-trace-sampling-percentage", rate])
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--ttft-trace-sampling-percentage", "1"],
+        ["--ttft-trace-sampling-percentage=1"],
+    ],
+)
+def test_removed_pd_ttft_sampling_argument_is_rejected(capsys, options):
+    with pytest.raises(SystemExit) as error:
+        prepare_server_args(["--model", "x", *options])
+    assert error.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "unrecognized arguments:" in stderr
+    assert "--ttft-trace-sampling-percentage" in stderr
 
 
 def test_request_time_stats_compatibility_flag():
@@ -156,19 +191,18 @@ def test_sampled_adaptive_dspark_requires_recorded_proposals():
         "--disable-prefill-graph",
         "--enable-dsv41-adaptive-dspark",
     ]
-    with pytest.raises(ValueError, match="enable-speculative-sampling"):
-        prepare_server_args(argv)
     with pytest.raises(ValueError, match="sampling-stream per-request"):
-        prepare_server_args(argv + ["--enable-speculative-sampling"])
-    args = prepare_server_args(
-        argv + ["--enable-speculative-sampling", "--sampling-stream", "per-request"]
-    )
-    assert args.enable_speculative_sampling
+        prepare_server_args(argv)
+    args = prepare_server_args(argv + ["--sampling-stream", "per-request"])
     assert args.speculative_rejection_sample_method == "standard"
 
 
-def test_sampled_adaptive_dspark_rejects_attention_tp():
-    with pytest.raises(ValueError, match="attention TP1"):
+@pytest.mark.parametrize(
+    "backend, message",
+    [("flashinfer", "attention TP1"), ("sonic", "Sonic requires attention TP1")],
+)
+def test_sampled_adaptive_dspark_rejects_attention_tp(backend, message):
+    with pytest.raises(ValueError, match=message):
         prepare_server_args(
             [
                 "--model",
@@ -176,12 +210,11 @@ def test_sampled_adaptive_dspark_rejects_attention_tp():
                 "--speculative-algorithm",
                 "DSPARK",
                 "--sampling-backend",
-                "flashinfer",
+                backend,
                 "--grammar-backend",
                 "none",
                 "--disable-prefill-graph",
                 "--enable-dsv41-adaptive-dspark",
-                "--enable-speculative-sampling",
                 "--sampling-stream",
                 "per-request",
                 "--tensor-parallel-size",
@@ -232,7 +265,6 @@ def test_dp_local_cuda_graph_accepts_sampled_adaptive():
             "--sampling-backend",
             "flashinfer",
             "--enable-dsv41-adaptive-dspark",
-            "--enable-speculative-sampling",
             "--sampling-stream",
             "per-request",
             "--disable-prefill-graph",
@@ -242,11 +274,10 @@ def test_dp_local_cuda_graph_accepts_sampled_adaptive():
     )
     assert args.enable_dp_local_cuda_graph
     assert args.enable_dsv41_adaptive_dspark
-    assert args.enable_speculative_sampling
 
 
 def test_dp_local_cuda_graph_sampled_path_keeps_adaptive_validation():
-    with pytest.raises(ValueError, match="enable-speculative-sampling"):
+    with pytest.raises(ValueError, match="sampling-stream per-request"):
         prepare_server_args(
             _dp_local_graph_args()
             + [
@@ -260,6 +291,22 @@ def test_dp_local_cuda_graph_sampled_path_keeps_adaptive_validation():
         )
 
 
+def test_dp_local_cuda_graph_accepts_sonic():
+    argv = _dp_local_graph_args() + [
+        "--sampling-backend",
+        "sonic",
+        "--data-parallel-size",
+        "16",
+        "--enable-expert-parallel",
+        "--disaggregation-mode",
+        "decode",
+    ]
+    args = prepare_server_args(argv)
+    assert args.enable_dp_local_cuda_graph
+    assert not args.enable_dsv41_adaptive_dspark
+    assert args.sampling_backend == "sonic"
+
+
 @pytest.mark.parametrize(
     "options, message",
     [
@@ -269,7 +316,7 @@ def test_dp_local_cuda_graph_sampled_path_keeps_adaptive_validation():
         (["--enforce-eager"], "require CUDA graphs"),
         (["--disaggregation-mode", "prefill"], "decode-capable worker"),
         (["--disaggregation-mode", "encode"], "decode-capable worker"),
-        (["--sampling-backend", "flashinfer"], "greedy sampling or adaptive"),
+        (["--sampling-backend", "flashinfer"], "sonic sampling, adaptive DSpark"),
         (["--tensor-parallel-size", "2"], "attention/dense/MoE/LM-head TP1"),
         (
             ["--world-size", "2", "--data-parallel-size", "2"],
@@ -354,3 +401,181 @@ def test_dp_local_cuda_graph_cli_reaches_runtime_and_resets():
     finally:
         global_server_args_dict.clear()
         global_server_args_dict.update(original)
+
+
+@pytest.mark.parametrize("policy", ["lru", "gds"])
+def test_prefix_cache_eviction_keeps_explicit_cost(policy):
+    flags = ["--model", "x", "--prefix-cache-evict-policy", policy]
+    if policy == "gds":
+        flags += ["--prefix-cache-gds-prefill-cost", "0.25", "0.5"]
+    args = prepare_server_args(flags)
+    assert args.prefix_cache_evict_policy == policy
+    assert args.prefix_cache_gds_prefill_cost == (
+        [0.25, 0.5] if policy == "gds" else None
+    )
+
+
+@pytest.mark.parametrize(
+    "cost", [None, (0, 0), (-1, 0), (1, -1), ("nan", 0), (1, "inf")]
+)
+def test_gds_requires_valid_explicit_cost(cost):
+    flags = ["--model", "x", "--prefix-cache-evict-policy", "gds"]
+    if cost is not None:
+        flags += ["--prefix-cache-gds-prefill-cost", *map(str, cost)]
+    with pytest.raises(ValueError, match="[Gg][Dd][Ss]"):
+        prepare_server_args(flags)
+
+
+def test_lru_refuses_unused_gds_cost():
+    with pytest.raises(ValueError, match="gds policy"):
+        prepare_server_args(
+            ["--model", "x", "--prefix-cache-gds-prefill-cost", "1", "0"]
+        )
+
+
+@pytest.mark.parametrize("cost", [None, [0, 0], [-1, 1], [0, float("nan")]])
+def test_gds_disk_requires_valid_explicit_read_cost(cost):
+    with pytest.raises(ValueError, match="Disk"):
+        ServerArgs(
+            model="x",
+            prefix_cache_evict_policy="gds",
+            prefix_cache_gds_prefill_cost=[1, 0],
+            prefix_cache_gds_disk_read_cost=cost,
+            disk_tier_paths=["/tmp/ts-disk-config-test"],
+            disk_tier_size_gb=1,
+            disk_tier_io="psync",
+            disk_tier_write_mbps=100,
+            kvstore_write_policy="write_back",
+        )
+
+
+def test_gds_disk_read_cost_survives_cli_resolution():
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--prefix-cache-evict-policy",
+            "gds",
+            "--prefix-cache-gds-prefill-cost",
+            "1",
+            "0",
+            "--prefix-cache-gds-disk-read-cost",
+            "0.1",
+            "0.000001",
+            "--disk-tier-paths",
+            "/tmp/ts-disk-config-test",
+            "--disk-tier-size-gb",
+            "1",
+            "--disk-tier-io",
+            "psync",
+            "--disk-tier-write-mbps",
+            "100",
+            "--kvstore-write-policy",
+            "write_back",
+        ]
+    )
+    assert args.prefix_cache_gds_disk_read_cost == [0.1, 0.000001]
+
+
+@pytest.mark.parametrize("policy", ["lru", "gds"])
+def test_unused_disk_cost_is_rejected(policy):
+    with pytest.raises(ValueError, match="requires gds with a Disk tier"):
+        ServerArgs(
+            model="x",
+            prefix_cache_evict_policy=policy,
+            prefix_cache_gds_prefill_cost=[1, 0] if policy == "gds" else None,
+            prefix_cache_gds_disk_read_cost=[0, 1],
+        )
+
+
+@pytest.mark.parametrize(
+    "flags", [["--disable-prefix-caching"], ["--disaggregation-mode", "encode"]]
+)
+def test_gds_refuses_disabled_prefix_cache(flags):
+    with pytest.raises(ValueError, match="gds requires prefix caching"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                *flags,
+                "--prefix-cache-evict-policy",
+                "gds",
+                "--prefix-cache-gds-prefill-cost",
+                "1",
+                "0",
+            ]
+        )
+    args = prepare_server_args(
+        ["--model", "x", "--disable-prefix-caching", "--disable-kvstore"]
+    )
+    assert not args.enable_prefix_caching
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_dp_local_cuda_graph_accepts_sonic_with_adaptive_dspark(adaptive):
+    """Verify DP-local CUDA graphs allow Sonic with or without adaptive mode."""
+    argv = _dp_local_graph_args() + ["--sampling-backend", "sonic"]
+    if adaptive:
+        argv.extend(["--enable-dsv41-adaptive-dspark", "--disable-prefill-graph"])
+    args = prepare_server_args(argv)
+    assert args.enable_dp_local_cuda_graph is True
+    assert args.sampling_backend == "sonic"
+    assert args.enable_dsv41_adaptive_dspark is adaptive
+
+
+def test_adaptive_sonic_requires_disabled_prefill_graph():
+    with pytest.raises(ValueError, match="disable-prefill-graph"):
+        prepare_server_args(
+            _dp_local_graph_args()
+            + [
+                "--sampling-backend",
+                "sonic",
+                "--enable-dsv41-adaptive-dspark",
+            ]
+        )
+
+
+@pytest.mark.parametrize("k", [0, 128])
+def test_full_vocab_output_uses_registry_selection(k):
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--enable-output-logprobs",
+            "--logprob-order",
+            "blockwise",
+            "--full-vocab-top-k",
+            str(k),
+        ]
+    )
+    assert args.full_vocab_top_k == k
+
+
+def test_full_vocab_output_rejects_removed_solution_argument():
+    with pytest.raises(SystemExit):
+        prepare_server_args(["--model", "x", "--full-vocab-top-k-solution", "torch"])
+
+
+@pytest.mark.parametrize("seconds", [None, 12.5])
+def test_cpu_collective_budget_reaches_runtime_arguments(seconds):
+    argv = ["--model", "x"]
+    if seconds is not None:
+        argv += ["--cpu-collective-timeout-seconds", str(seconds)]
+    args = prepare_server_args(argv)
+    assert args.cpu_collective_timeout_seconds == seconds
+    assert (
+        ServerArgs(
+            model="x", cpu_collective_timeout_seconds=seconds
+        ).cpu_collective_timeout_seconds
+        == seconds
+    )
+
+
+@pytest.mark.parametrize("seconds", [0, -1, float("inf"), float("nan")])
+def test_invalid_cpu_collective_budget_is_rejected_before_loading(seconds):
+    with pytest.raises(ValueError, match="cpu-collective-timeout-seconds"):
+        ServerArgs(model="x", cpu_collective_timeout_seconds=seconds)
+    with pytest.raises(ValueError, match="cpu-collective-timeout-seconds"):
+        prepare_server_args(
+            ["--model", "x", f"--cpu-collective-timeout-seconds={seconds}"]
+        )

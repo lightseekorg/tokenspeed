@@ -32,6 +32,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod prometheus_test {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/prometheus.rs"
+    ));
+}
+
 static NEXT_LIBRARY: AtomicU64 = AtomicU64::new(0);
 
 /// An isolated native library; its global engine state belongs to one test.
@@ -52,11 +59,14 @@ impl NativeLibrary {
         let source = directory.join("native.c");
         let path = directory.join("libnative.so");
         let native = format!(
-            "#define WRITE_BLOCK_PATH {}\n#define WRITE_ENTERED_PATH {}\n#define WRITE_OWNER_PATH {}\n#define UNREGISTER_FAIL_PATH {}\n{NATIVE}",
+            "#define WRITE_BLOCK_PATH {}\n#define WRITE_ENTERED_PATH {}\n#define WRITE_OWNER_PATH {}\n#define UNREGISTER_FAIL_PATH {}\n#define WRITE_FAIL_SESSION_PATH {}\n#define DESTROY_BLOCK_PATH {}\n#define DESTROY_ENTERED_PATH {}\n{NATIVE}",
             c_path(&directory.join("write-blocked")),
             c_path(&directory.join("write-entered")),
             c_path(&directory.join("owner-alive")),
             c_path(&directory.join("unregister-fails")),
+            c_path(&directory.join("write-fail-session")),
+            c_path(&directory.join("destroy-blocked")),
+            c_path(&directory.join("destroy-entered")),
         );
         std::fs::write(&source, native).expect("write native test library");
         let output = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
@@ -78,6 +88,37 @@ impl NativeLibrary {
         &self.path
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn retirement_metrics(&self) -> std::sync::Arc<ts_metrics::KvTransferMetrics> {
+        let directory = self.directory.join("metrics");
+        std::fs::create_dir_all(&directory).unwrap();
+        let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
+            prometheus_dir: Some(directory),
+            relay_endpoint: None,
+        })
+        .unwrap();
+        std::sync::Arc::new(ts_metrics::KvTransferMetrics::new(
+            &exporter, "model", "app",
+        ))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn retirement_samples(&self) -> Vec<serde_json::Value> {
+        prometheus_test::samples(&self.directory.join("metrics"))
+            .into_iter()
+            .filter(|row| row["name"] == "tokenspeed:transfer_retirement_errors_total")
+            .map(|row| serde_json::json!({"value": row["value"], "labels": row["labels"]}))
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn transferred_bytes(&self) -> f64 {
+        let metrics = prometheus_test::values(&self.directory.join("metrics"));
+        metrics["tokenspeed:kv_transfer_size_bytes_total"]
+            .as_f64()
+            .unwrap_or_default()
+    }
+
     /// Hold native writes before they inspect or copy registered memory.
     /// Dropping this library fails held writes without copying after a panic.
     #[allow(dead_code)] // Shared by lifecycle tests that do not all hold native writes.
@@ -90,10 +131,22 @@ impl NativeLibrary {
     /// Wait until at least one write entered the native library's barrier.
     #[allow(dead_code)]
     pub(crate) fn wait_write_entered(&self, timeout: Duration) -> bool {
-        let entered = self.directory.join("write-entered");
+        self.wait_writes_entered(1, timeout)
+    }
+
+    /// Wait until `count` writes entered the native library's barrier.
+    #[allow(dead_code)]
+    pub(crate) fn wait_writes_entered(&self, count: usize, timeout: Duration) -> bool {
+        self.wait_for_entries("write-entered", count, timeout)
+    }
+
+    fn wait_for_entries(&self, marker: &str, count: usize, timeout: Duration) -> bool {
+        let entered = self.directory.join(marker);
         let deadline = Instant::now() + timeout;
         loop {
-            if entered.exists() {
+            if std::fs::read_to_string(&entered)
+                .is_ok_and(|entries| entries.lines().count() >= count)
+            {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -103,11 +156,34 @@ impl NativeLibrary {
         }
     }
 
+    /// Hold the native destructor after releasing its resources, before returning to Rust.
+    #[allow(dead_code)]
+    pub(crate) fn block_destroy(&self) {
+        std::fs::write(self.directory.join("destroy-blocked"), b"").unwrap();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn wait_destroy_entered(&self, timeout: Duration) -> bool {
+        self.wait_for_entries("destroy-entered", 1, timeout)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn release_destroy(&self) {
+        std::fs::remove_file(self.directory.join("destroy-blocked")).unwrap();
+    }
+
     /// Make every later deregistration fail, keeping the range registered.
     #[allow(dead_code)]
     pub(crate) fn fail_unregistrations(&self) {
         std::fs::write(self.directory.join("unregister-fails"), b"")
             .expect("fail native test deregistrations");
+    }
+
+    /// Fail native writes to this destination. An empty session clears the failure.
+    #[allow(dead_code)]
+    pub(crate) fn fail_writes_to(&self, session: &str) {
+        std::fs::write(self.directory.join("write-fail-session"), session)
+            .expect("fail writes to one native session");
     }
 
     /// Let blocked writes finish; subsequent writes proceed normally.
@@ -127,6 +203,7 @@ impl Drop for NativeLibrary {
         // unblocking it so cleanup never copies into their freed memory.
         let _ = std::fs::remove_file(self.directory.join("owner-alive"));
         let _ = std::fs::remove_file(self.directory.join("write-blocked"));
+        let _ = std::fs::remove_file(self.directory.join("destroy-blocked"));
         let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
@@ -151,7 +228,7 @@ const NATIVE: &str = r#"
 #include <stdio.h>
 #include <unistd.h>
 
-#define ENGINES 4
+#define ENGINES 8
 #define REGIONS 8
 #define PORT_BASE 41000
 
@@ -170,18 +247,27 @@ static uint64_t next_incarnation = 1;
 /* The barrier is private to this library and never holds the engine mutex. */
 static int wait_for_write_release(void) {
     if (access(WRITE_BLOCK_PATH, F_OK) == 0) {
-        FILE *entered = fopen(WRITE_ENTERED_PATH, "w");
-        if (entered) fclose(entered);
+        FILE *entered = fopen(WRITE_ENTERED_PATH, "a");
+        if (entered) { fputs("entered\n", entered); fclose(entered); }
         while (access(WRITE_BLOCK_PATH, F_OK) == 0) usleep(1000);
     }
     return access(WRITE_OWNER_PATH, F_OK) == 0;
+}
+
+static int fail_write_to(const char *session) {
+    FILE *file = fopen(WRITE_FAIL_SESSION_PATH, "r");
+    if (!file) return 0;
+    char failed[256] = {0};
+    size_t length = fread(failed, 1, sizeof(failed) - 1, file);
+    fclose(file);
+    return length == strlen(session) && strcmp(failed, session) == 0;
 }
 
 int ts_mooncake_abi_version(void) { return 1; }
 
 void *ts_mooncake_create(const char *host, const char *metadata,
                         const char *protocol, const char *devices) {
-    if (strcmp(protocol, "rdma") != 0) return NULL;
+    if (strcmp(protocol, "rdma") != 0 && strcmp(protocol, "ascend_direct") != 0 && strcmp(protocol, "tcp") != 0) return NULL;
     pthread_mutex_lock(&mutex);
     Engine *engine = NULL;
     for (int slot = 0; slot < ENGINES; ++slot) {
@@ -204,6 +290,11 @@ void ts_mooncake_destroy(void *raw) {
     engines[engine->slot] = NULL;
     free(engine);
     pthread_mutex_unlock(&mutex);
+    if (access(DESTROY_BLOCK_PATH, F_OK) == 0) {
+        FILE *entered = fopen(DESTROY_ENTERED_PATH, "a");
+        if (entered) { fputs("entered\n", entered); fclose(entered); }
+        while (access(DESTROY_BLOCK_PATH, F_OK) == 0) usleep(1000);
+    }
 }
 
 int ts_mooncake_rpc_port(void *raw) {
@@ -271,6 +362,7 @@ int ts_mooncake_write(void *raw, const char *session, const uint64_t *sources,
                       const uint64_t *destinations, const uint64_t *lengths, size_t count) {
     Engine *sender = raw;
     if (!wait_for_write_release()) return -4;
+    if (fail_write_to(session)) return -5;
     pthread_mutex_lock(&mutex);
     Engine *receiver = target(sender, session);
     int result = receiver ? 0 : -2;
@@ -285,6 +377,7 @@ int ts_mooncake_write_pages(void *raw, const char *session, const int64_t *sourc
                             size_t field_count, size_t max_batch) {
     Engine *sender = raw;
     if (!wait_for_write_release()) return -4;
+    if (fail_write_to(session)) return -5;
     pthread_mutex_lock(&mutex);
     Engine *receiver = target(sender, session);
     int result = receiver ? 0 : -2;

@@ -27,7 +27,8 @@ views"). A refresh that reallocates a buffer — or binds a metadata view over
 fresh storage — silently feeds the replayed kernels stale data. Unit parity
 tests cannot see this class of bug, so this module makes it assertable:
 snapshot the tensor identities reachable from the graph-visible metadata
-slots right after capture, and re-verify them on every replay when
+slots at ACL capture entry or after CUDA/ROCm capture, and re-verify them
+before every replay when
 ``TOKENSPEED_GRAPH_DEBUG=1`` (production replays pay only a bool check).
 """
 
@@ -43,9 +44,8 @@ GRAPH_DEBUG_ENV = "TOKENSPEED_GRAPH_DEBUG"
 # Decode-graph-visible metadata slots. Prefill slots stay out: extend
 # metadata is rebuilt fresh each round by design (init_forward_metadata) and
 # the decode graph never reads it. Slots are looked up through ``vars()``,
-# not ``getattr``, so attribute-mirroring wrappers (Inkling's ``__getattr__``)
-# and delegating properties (DSA) do not double-report their child's slots —
-# children are reached through ``child_backends()`` instead.
+# not ``getattr``, so delegating properties (DSA) do not double-report their
+# child's slots — children are reached through ``child_backends()`` instead.
 _GRAPH_METADATA_SLOTS = (
     "forward_decode_metadata",
     "forward_metadata",

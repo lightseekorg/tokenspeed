@@ -52,6 +52,7 @@ from test.runtime.drafter_prefill_graph_test_utils import (
     WIDTH,
     ToyBackend,
     ToySplitDraftModel,
+    bind_greedy_backend,
     capture_input,
     extend_input,
     make_eagle,
@@ -60,6 +61,8 @@ from test.runtime.drafter_prefill_graph_test_utils import (
 
 import pytest
 import torch
+
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -77,7 +80,11 @@ from tokenspeed.runtime.execution.memory_delta import (  # noqa: E402
     NULL_MEMORY_DELTA_OBSERVER,
 )
 
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
+register_cuda_ci(
+    est_time=60,
+    suite="runtime-1gpu",
+    exclusive_gpu="starts an engine, which sizes its cache from device free memory",
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires a CUDA device"
@@ -96,7 +103,9 @@ def test_run_eager_reruns_on_replay_with_live_host_state() -> None:
     def publish() -> None:
         published.copy_(buffers[chosen["index"]])
 
-    cap = BreakableCapture()
+    cap = BreakableCapture(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+    )
     with torch.inference_mode():
         with cap:
             x.add_(1)
@@ -112,6 +121,12 @@ def test_run_eager_reruns_on_replay_with_live_host_state() -> None:
 
 
 def _capture(drafter: Eagle, backend: ToyBackend, buckets) -> None:
+    from types import SimpleNamespace
+
+    bind_greedy_backend(
+        drafter, SimpleNamespace(prefill_only=False, spec_draft_tree=None)
+    )
+    assert drafter.runtime_states.point_proposals
     capture = capture_input(
         drafter, backend, buckets, entries=None, stream=torch.cuda.Stream()
     )

@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     _store_kv_cache_kernel,
     _store_state_rows_kernel,
     _zero_page_fields_kernel,
+    _zero_page_groups_kernel,
     copy_page_fields,
     copy_state_rows,
     fused_fp8_set_kv_buffer,
@@ -59,9 +60,12 @@ from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
     _decode_visible_lengths,
     _local_visible_lengths,
     _split_slots_by_owner,
+    _translate_virtual_slots,
     kvp_decode_visible_lengths,
     kvp_local_visible_lengths,
     split_slots_by_owner,
+    virtual_pages_to_local_table,
+    virtual_slots_to_local,
 )
 from tokenspeed_kernel.platform import current_platform
 from utils import (
@@ -74,6 +78,7 @@ from utils import (
     arena_caches,
     arena_slots,
     assert_no_triton_compile,
+    assert_warmup_covers,
     needs_amd_arena_key,
     skip_without_arena_memory,
 )
@@ -114,6 +119,48 @@ def test_kvp_visible_lengths_reuses_compile_across_table_shapes(device: str) -> 
         run(3, 63, 4, 0)
         run(2, 129, 3, 13)
         run(5, 1024, 4, 16)
+
+
+def test_virtual_pages_to_local_table_matches_the_slot_translation(
+    device: str,
+) -> None:
+    page = 64
+
+    def run(block, degree, dtype, shape, seed):
+        pages_per_block = block // page
+        virtual = 1 + degree * 37
+        generator = torch.Generator().manual_seed(seed)
+        # Negative entries, page 0's block, every owner and pages past capacity.
+        table = torch.randint(-3, (virtual + 3) * pages_per_block, shape, generator=generator).to(dtype)  # fmt: skip
+        table[0, :4] = torch.tensor([-1, 0, pages_per_block - 1, virtual * pages_per_block])  # fmt: skip
+        # A column slice: the translation reads any layout.
+        table = table[:, : shape[1] - 3]
+        for rank in range(degree):
+            slots, owned = virtual_slots_to_local(
+                table.long() * page,
+                rows_per_page=block,
+                virtual_block_count=virtual,
+                degree=degree,
+                rank=rank,
+            )
+            out = virtual_pages_to_local_table(
+                table.to(device),
+                pages_per_block=pages_per_block,
+                virtual_block_count=virtual,
+                degree=degree,
+                rank=rank,
+            )
+            assert out.dtype == torch.int32 and out.is_contiguous()
+            expected = torch.where(owned, slots // page, -1).int()
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    run(128, 4, torch.int32, (7, 45), 1)
+    run(64, 8, torch.int64, (3, 20), 2)
+    run(256, 2, torch.int32, (5, 33), 3)
+    # The table's shape is a runtime value.
+    with assert_no_triton_compile(_translate_virtual_slots):
+        run(128, 4, torch.int32, (9, 130), 4)
+        run(128, 4, torch.int32, (1, 7), 5)
 
 
 @pytest.mark.parametrize(
@@ -406,6 +453,44 @@ def test_zero_page_fields_large_admission_preserves_unselected_bytes(
     torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
 
 
+def test_zero_page_groups_clears_every_group_in_one_launch_without_recompiling(
+    device: str,
+) -> None:
+    import numpy as np
+    from tokenspeed_kernel.ops.kvcache import zero_page_groups
+
+    # Mixed page strides and field counts, one field spanning several tiles.
+    layouts = [
+        [(2500, 42_000, 193), (5000, 42_000, 17_287)],
+        [(180_000, 36_000, 49)],
+        [(400_000, 9_000, 3_001), (403_500, 9_000, 7), (408_000, 9_000, 1)],
+    ]
+    tables = [
+        torch.tensor(fields, dtype=torch.int64, device=device) for fields in layouts
+    ]
+    backing = torch.full((500_000,), 19, dtype=torch.uint8, device=device)
+
+    def run(pages_by_group: list[list[int]]) -> None:
+        expected = backing.cpu()
+        groups = []
+        for pages, fields, table in zip(pages_by_group, layouts, tables, strict=True):
+            groups.append(
+                (np.array(pages, dtype=np.int32), table, max(x[2] for x in fields))
+            )
+            for page in pages:
+                for base, stride, size in fields:
+                    expected[base + stride * page : base + stride * page + size] = 0
+        zero_page_groups(backing, groups)
+        torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
+        backing.fill_(19)
+
+    run([[1, 3], [0, 2], [5]])
+    with assert_no_triton_compile(_zero_page_groups_kernel):
+        # Group, page and field counts vary per admission.
+        run([[0], [1, 2, 3, 4], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]])
+        run([[2], [], [7]])
+
+
 def test_copy_page_fields_matches_host_expansion_without_recompiling(
     device: str,
 ) -> None:
@@ -484,7 +569,8 @@ def test_store_state_rows_skips_negative_blocks_without_recompiling(
             )
         expected = slab.clone()
         for row, block in enumerate(blocks):
-            if block >= 0:
+            # Block 0 is the null block; it and padding stay untouched.
+            if block > 0:
                 expected[2 * block] = states[row].to(dtype)
         store_state_rows(
             states, strided, torch.tensor(blocks, dtype=torch.int32, device=device)
@@ -504,6 +590,110 @@ def test_store_state_rows_skips_negative_blocks_without_recompiling(
             strided,
             torch.zeros(3, dtype=torch.int32, device=device),
         )
+
+
+def _assert_bitwise(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Compare raw bytes so NaN payloads and signed zeros must match too."""
+    assert actual.dtype == expected.dtype and actual.shape == expected.shape
+    assert torch.equal(
+        actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)
+    )
+
+
+@pytest.mark.parametrize("store_device", ["cpu", "cuda"])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_store_state_rows_skips_destinations_outside_the_slab(
+    store_device: str, index_dtype: torch.dtype, transposed: bool
+) -> None:
+    torch.manual_seed(0)
+    num_blocks, heads, key, value = 6, 2, 7, 9
+    # The slab is viewed from the middle of a larger backing: the page before
+    # block 0 and the page after the last block are real memory an
+    # out-of-range id would reach. The null block 0 holds a NaN sentinel.
+    backing = torch.randn(
+        num_blocks + 2, heads, key, value, dtype=torch.bfloat16, device=store_device
+    )
+    backing[1].fill_(float("nan"))
+    slab = backing[1:-1]
+    blocks = [3, -1, 0, 1, num_blocks, -7, num_blocks - 1, num_blocks + 5, 0]
+    if transposed:
+        states = torch.randn(
+            len(blocks), heads, value, key, dtype=torch.float32, device=store_device
+        ).transpose(-1, -2)
+    else:
+        states = torch.randn(
+            len(blocks), heads, key, value, dtype=torch.float32, device=store_device
+        )
+
+    # Expected bytes written out per row, independent of the implementation.
+    expected = backing.clone()
+    for row, block in enumerate(blocks):
+        if 0 < block < num_blocks:
+            expected[1 + block] = states[row].to(torch.bfloat16)
+    store_state_rows(
+        states, slab, torch.tensor(blocks, dtype=index_dtype, device=store_device)
+    )
+    # Covers both guard pages, the NaN null block, and the valid rows.
+    _assert_bitwise(backing, expected)
+    assert backing[1].isnan().all()
+
+
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_store_state_rows_cpu_accepts_slabs_past_int32_block_count(
+    index_dtype: torch.dtype,
+) -> None:
+    num_blocks = 2**31
+    # Untouched CPU pages stay unmapped, so this costs a few pages, not 2 GiB.
+    slab = torch.empty(num_blocks, dtype=torch.uint8).view(num_blocks, 1, 1, 1)
+    probes = [0, 1, 2, num_blocks - 1]
+    for block in probes:
+        slab[block].fill_(7)
+    blocks = [1, 0, -1, num_blocks - 1]
+    if index_dtype == torch.int64:
+        blocks.append(num_blocks)
+    states = torch.arange(10, 10 + len(blocks), dtype=torch.float32).view(-1, 1, 1, 1)
+    store_state_rows(states, slab, torch.tensor(blocks, dtype=index_dtype))
+    assert [int(slab[block].item()) for block in probes] == [7, 10, 7, 13]
+
+
+def test_store_state_rows_no_recompile_across_slab_sizes_and_index_offsets(
+    device: str,
+) -> None:
+    heads, key, value = 2, 7, 9
+
+    def launch(num_blocks: int, offset: int, index_dtype: torch.dtype) -> None:
+        slab = torch.randn(
+            num_blocks, heads, key, value, dtype=torch.bfloat16, device=device
+        )
+        slab[0].fill_(float("nan"))
+        states = torch.randn(4, heads, key, value, dtype=torch.float32, device=device)
+        # Offset slices of a larger index buffer, as the runtime hands them over.
+        blocks = torch.zeros(8, dtype=index_dtype, device=device)[offset : offset + 4]
+        blocks.copy_(torch.tensor([num_blocks - 1, 0, -1, num_blocks]))
+        expected = slab.clone()
+        expected[num_blocks - 1] = states[0].to(torch.bfloat16)
+        store_state_rows(states, slab, blocks)
+        _assert_bitwise(slab, expected)
+
+    index_dtypes = (torch.int32, torch.int64)
+
+    def warm() -> None:
+        for index_dtype in index_dtypes:
+            launch(8, 0, index_dtype)
+        torch.cuda.synchronize()
+
+    assert_warmup_covers(
+        [_store_state_rows_kernel],
+        warm,
+        lambda case: launch(*case),
+        [
+            (num_blocks, offset, index_dtype)
+            for num_blocks in (16, 17, 32, 65)
+            for offset in (1, 2, 3)
+            for index_dtype in index_dtypes
+        ],
+    )
 
 
 def test_store_state_rows_large_offsets(device: str) -> None:
@@ -938,6 +1128,78 @@ def test_verify_commit_rows_compile_once_across_batch_sizes(device: str) -> None
         _state_verify_commit_rows_kernel, _copy_state_rows_kernel
     ):
         for batch_size in (1, 16, 17, 33, 64):
+            run(batch_size)
+
+
+def test_verify_commit_rows_do_not_specialize_on_row_pointer_alignment(
+    device: str,
+) -> None:
+    """The commit packs its source and destination rows into one ``[2, layers *
+    batch]`` allocation, so the destination row pointer moves ``layers * batch``
+    int32 with the batch: every alignment class of it must share one binary."""
+    num_layers, verify_width, words = 2, 3, 24
+
+    def run(batch_size: int) -> None:
+        accepted = torch.randint(
+            0, verify_width + 2, (batch_size,), device=device, dtype=torch.int32
+        )
+        # Slices of a wider buffer, as the per-batch tables are.
+        pool = torch.arange(1, 2 * batch_size + 9, device=device, dtype=torch.int32)
+        pages = pool[batch_size % 3 + 1 :][:batch_size]
+        src_rows, dst_rows = torch.empty(
+            (2, num_layers * batch_size), device=device, dtype=torch.int32
+        ).unbind(0)
+        state_verify_commit_rows(
+            accepted,
+            pages,
+            src_rows,
+            dst_rows,
+            verify_width=verify_width,
+            num_layers=num_layers,
+            group_indices=None,
+        )
+        scratch = [
+            torch.randint(
+                0, 1000, (batch_size * (verify_width + 1), words), device=device
+            ).int()
+            for _ in range(num_layers)
+        ]
+        committed = [
+            torch.full(
+                (2 * batch_size + 12, words), -1, device=device, dtype=torch.int32
+            )
+            for _ in range(num_layers)
+        ]
+
+        def table(tensors: list[torch.Tensor], address: bool) -> torch.Tensor:
+            return torch.tensor(
+                [t.data_ptr() if address else t.stride(0) for t in tensors],
+                device=device,
+                dtype=torch.uint64 if address else torch.int64,
+            )
+
+        copy_state_rows(
+            table(scratch, True),
+            table(committed, True),
+            src_rows,
+            dst_rows,
+            row_bytes=words * 4,
+            src_row_strides=table(scratch, False),
+            dst_row_strides=table(committed, False),
+        )
+        rows = torch.arange(batch_size, device=device) * (
+            verify_width + 1
+        ) + accepted.long().clamp(1, verify_width)
+        for layer in range(num_layers):
+            torch.testing.assert_close(
+                committed[layer][pages.long()], scratch[layer][rows], rtol=0, atol=0
+            )
+
+    run(4)
+    with assert_no_triton_compile(
+        _state_verify_commit_rows_kernel, _copy_state_rows_kernel
+    ):
+        for batch_size in (1, 2, 3, 5, 6, 7, 9, 11, 17, 33):
             run(batch_size)
 
 

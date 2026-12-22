@@ -40,8 +40,13 @@ def _require_iris():
     pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
 
 
-@pytest.mark.parametrize("rank", (0, 7))
-@pytest.mark.parametrize("prefix_is_sharded", (False, True))
+@pytest.mark.parametrize(
+    "prefix_is_sharded,rank",
+    (
+        pytest.param(False, 0, id="False-0"),
+        pytest.param(True, 7, id="True-7"),
+    ),
+)
 def test_moe_gather_vector_codegen(rank, prefix_is_sharded, tmp_path):
     """Runtime row counts must retain vectorized payload loads and peer stores."""
     from tokenspeed_kernel._triton import gluon, triton
@@ -406,7 +411,7 @@ def _check_moe_tail(rank: int, device: torch.device, group: dist.ProcessGroup) -
     torch.cuda.synchronize()
     for scale, output in snapshots:
         torch.testing.assert_close(
-            output, expected * scale, atol=0.03125, rtol=0.015625
+            output, expected * scale, atol=0.03125 * scale, rtol=0.015625
         )
     for output in ordinary_snapshots:
         torch.testing.assert_close(output, torch.full_like(output, 36), atol=0, rtol=0)

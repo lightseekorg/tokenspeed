@@ -29,11 +29,13 @@ processor produces (gather, scale + softcap, then the in-place mask).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import importlib.util
 import os
 import sys
 from pathlib import Path
+from test.runtime.sampling.proposal_fixtures import point_proposals
 
 import pytest
 import torch
@@ -45,7 +47,13 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
+from tokenspeed_kernel._optional import has_optional_package  # noqa: E402
 from tokenspeed_kernel.ops.sampling import vocab_shard_topk  # noqa: E402
+from tokenspeed_kernel.ops.sampling._cute_dsl.vocab_topk import (  # noqa: E402
+    _encode_vocab_keys,
+    _pack_vocab_topk,
+    _refine_vocab_cutoff,
+)
 from tokenspeed_kernel.ops.sampling.triton.topk_topp import (  # noqa: E402
     _top_k_top_p_candidates_stage1_kernel,
     _top_k_top_p_gumbel_stage2_kernel,
@@ -99,7 +107,6 @@ POOL = 8
 def _config() -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=True,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=BS,
@@ -110,6 +117,7 @@ def _config() -> SamplingBackendConfig:
         tp_group=tuple(range(RANKS)),
         # One process stands in for the group: nothing to broadcast.
         enable_tp_sync=False,
+        enable_packed_verify=False,
     )
 
 
@@ -260,9 +268,14 @@ def test_verify_on_shards_matches_whole_rows(
         req_pool_indices = _prepare(backend, top_k, top_p, N, admission_start=1)
         q = _draft_q(group, req_pool_indices) if with_q else None
         candidates = _candidates(_draft_q(group, req_pool_indices), req_pool_indices)
+        info = _info(req_pool_indices, group.mask, q)
+        if q is None:
+            info.draft_probs = point_proposals(
+                req_pool_indices, candidates, POOL, VOCAB
+            )
         predict, accept_length = backend.verify(
             logits_output,
-            _info(req_pool_indices, group.mask, q),
+            info,
             candidates,
             tree=None,
         )
@@ -333,7 +346,27 @@ def _kernel_test_utils():
 
 
 @requires_cuda
-@pytest.mark.parametrize("with_q,shard", [(False, 3000), (True, 900)])
+@pytest.mark.parametrize("width,tree", [(1, False), (N, True)])
+def test_shard_warmup_without_chain_verification(monkeypatch, width, tree):
+    group = _Group(N, seed=52, masked=False)
+    monkeypatch.setattr(shard_module, "all_gather_single", group.all_gather_single)
+    backend = TritonSamplingBackend(
+        dataclasses.replace(_config(), max_draft_tokens_per_req=width, draft_tree=tree)
+    )
+    # Prefill produces a full chain but only samples the anchor locally.
+    dense = None if tree else torch.zeros(POOL + 1, N, VOCAB, device="cuda")
+    with kernel_warmup(enabled=True):
+        backend.warmup_vocab_shard_sampling(
+            group.shard(0),
+            torch.zeros((1, N), dtype=torch.int32, device="cuda"),
+            draft_q=None,
+            with_vocab_mask=False,
+            draft_probs=dense,
+        )
+
+
+@requires_cuda
+@pytest.mark.parametrize("with_q,shard", [(False, 3000), (True, 900), (False, 50512)])
 def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> None:
     """After the startup warmup, sample and verify compile nothing at either
     candidate count, with or without a grammar mask.
@@ -383,13 +416,18 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
         dataclasses.replace(_config(), vocab_size=vocab, tp_group=tuple(range(ranks)))
     )
     q = DraftTreeQ.zeros(POOL + 1, N - 1, 16, N, "cuda") if with_q else None
-    backend.warmup_vocab_shard_sampling(
-        shard_of(N),
-        torch.zeros((1, N), dtype=torch.int32, device="cuda"),
-        draft_q=q,
-        with_vocab_mask=True,
-        draft_probs=None,
-    )
+    dense = None
+    if q is None:
+        dense = torch.zeros((POOL + 1, N, vocab), device="cuda")
+        dense[:, :-1, 0] = 1
+    with kernel_warmup(enabled=True):
+        backend.warmup_vocab_shard_sampling(
+            shard_of(N),
+            torch.zeros((1, N), dtype=torch.int32, device="cuda"),
+            draft_q=q,
+            with_vocab_mask=True,
+            draft_probs=dense,
+        )
     # Every token allowed.
     mask = torch.full(
         (BS * N, (vocab + 31) // 32), -1, dtype=torch.int32, device="cuda"
@@ -398,8 +436,17 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
         _vocab_shard_topk_kernel,
         _vocab_topk_merge_kernel,
         _top_k_top_p_gumbel_stage2_kernel,
+        _encode_vocab_keys,
+        _refine_vocab_cutoff,
+        _pack_vocab_topk,
     )
-    with _kernel_test_utils().assert_no_triton_compile(*kernels):
+    kernel_utils = _kernel_test_utils()
+    cute_check = (
+        kernel_utils.assert_no_cute_compile()
+        if has_optional_package("cutlass")
+        else contextlib.nullcontext()
+    )
+    with cute_check, kernel_utils.assert_no_triton_compile(*kernels):
         for step, top_k in enumerate(([5, 64, 1], [100, 3, 128])):
             for masked in (False, True):
                 # New requests each time, so the backend picks the count again.
@@ -432,6 +479,7 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
                 )
                 info = _info(req_pool_indices, mask if masked else None, q)
                 info.vocab_size = vocab
+                info.draft_probs = dense
                 _, accept_length = backend.verify(
                     LogitsProcessorOutput(
                         next_token_logits=None, vocab_shard=shard_of(BS * N)
@@ -459,7 +507,6 @@ def test_warm_verify_compiles_the_eager_full_logit_routes() -> None:
             _config(),
             vocab_size=vocab,
             tp_group=None,
-            enable_speculative_sampling=False,
         )
     )
     logits = (
@@ -471,6 +518,7 @@ def test_warm_verify_compiles_the_eager_full_logit_routes() -> None:
     )
     info = _info(req_pool_indices, None, None)
     info.vocab_size = vocab
+    info.draft_probs = point_proposals(req_pool_indices, candidates, POOL, vocab)
     with kernel_warmup(enabled=True):
         backend.verify(
             LogitsProcessorOutput(next_token_logits=logits), info, candidates, tree=None
@@ -495,6 +543,9 @@ def test_warm_verify_compiles_the_eager_full_logit_routes() -> None:
             )
             info = _info(req_pool_indices, None, None)
             info.vocab_size = vocab
+            info.draft_probs = point_proposals(
+                req_pool_indices, candidates, POOL, vocab
+            )
             _, accept_length = backend.verify(
                 LogitsProcessorOutput(next_token_logits=logits),
                 info,

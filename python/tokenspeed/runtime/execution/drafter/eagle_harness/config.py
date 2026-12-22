@@ -140,11 +140,34 @@ def check_chain_cost_domain(
         )
 
 
+def check_cost_tp_size(data_path: str, tp_size: int) -> None:
+    """Refuse cost data measured at another tensor-parallel size: a round's
+    draft and verify times depend on it (the TP2 tables of a dense 27B target
+    run 5-40% below its TP1 ones), so a server would price its rounds with
+    another topology's costs without notice. ``measure_run`` stamps
+    ``tp_size`` into ``<data path>/config/measure_config.json``; data without
+    the stamp predates it and passes.
+
+    Raises:
+        ValueError: The cost data was measured at another TP size.
+    """
+    path = os.path.join(data_path, "config", "measure_config.json")
+    if not os.path.exists(path):
+        return
+    measured = load_run_config(path).get("tp_size")
+    if measured is not None and int(measured) != tp_size:
+        raise ValueError(
+            f"EAGLE-Harness cost data {data_path} was measured at TP {measured}, "
+            f"but this server runs TP {tp_size}: re-run measure_run with "
+            f"--tp-size {tp_size}"
+        )
+
+
 @dataclasses.dataclass(frozen=True)
 class EagleHarnessConfig:
     """``--speculative-exec-mode``, ``--speculative-data-path``,
     ``--speculative-compute-intensity`` and ``--speculative-chain-width-table``;
-    ``sampled_trees`` with ``--enable-speculative-sampling``."""
+    ``sampled_trees`` is active outside cost measurement."""
 
     exec_mode: int
     data_path: str
@@ -175,7 +198,7 @@ class EagleHarnessConfig:
             data_path=server_args.speculative_data_path,
             compute_intensity=server_args.speculative_compute_intensity,
             is_moe_target=_routes_experts(model_config.hf_text_config),
-            sampled_trees=server_args.enable_speculative_sampling,
+            sampled_trees=server_args.speculative_exec_mode != 2,
             seed=server_args.seed,
             eos_token_id=min(eos_token_ids) if eos_token_ids else None,
             chain_width_table=chain_width_table(server_args),
@@ -244,6 +267,10 @@ def _routes_experts(hf_config) -> bool:
 
 _T = TypeVar("_T")
 
+# The sampling backends that verify a sampled draft tree by tree rejection
+# sampling (TreeRejectionSampler) against their own target p'.
+TREE_REJECTION_SAMPLING_BACKENDS = ("flashinfer", "triton")
+
 
 def first_rank_value(load: Callable[[], _T], group: dist.ProcessGroup | None) -> _T:
     """``load()`` run by the first rank of ``group`` alone, its value (or the
@@ -293,20 +320,15 @@ def check_chain_measure_shape(num_steps: int, num_draft_tokens: int) -> None:
 
 
 def validate_server_args(server_args: ServerArgs) -> None:
-    """Refuse EAGLE-4 settings it cannot serve. Exec mode -1 (static chains
-    and trees) only checks speculative sampling; exec modes 0 to 2
-    (EAGLE-Harness) check every limit."""
+    """Validate static EAGLE4 trees and EAGLE-Harness modes 0 to 2."""
     mode = server_args.speculative_exec_mode
     if mode < 0:
         if (
             server_args.speculative_algorithm == "EAGLE4"
-            and server_args.enable_speculative_sampling
+            and not server_args.speculative_draft_tree
         ):
             raise ValueError(
-                "--enable-speculative-sampling with EAGLE4 needs EAGLE-Harness "
-                "(--speculative-exec-mode 0 or 1): "
-                "a static draft's candidate head scores no full-vocabulary draft "
-                "distribution"
+                "Static EAGLE4 does not expose full chain proposal logits. Use EAGLE-Harness exec mode 0 or 1."
             )
         return
     if mode > 2:
@@ -324,18 +346,13 @@ def validate_server_args(server_args: ServerArgs) -> None:
             "--speculative-exec-mode >= 0 (EAGLE-Harness) needs "
             f"--speculative-algorithm EAGLE4, got {server_args.speculative_algorithm}"
         )
-    if mode == 2 and server_args.enable_speculative_sampling:
-        raise ValueError(
-            "EAGLE-Harness cost measurement (exec mode 2) times greedy rounds; "
-            "drop --enable-speculative-sampling"
-        )
-    if server_args.enable_speculative_sampling and (
-        server_args.sampling_backend != "flashinfer"
+    if mode != 2 and (
+        server_args.sampling_backend not in TREE_REJECTION_SAMPLING_BACKENDS
     ):
         raise ValueError(
             "EAGLE-Harness verifies sampled drafts by tree rejection sampling, "
-            "which only --sampling-backend flashinfer has; got "
-            f"{server_args.sampling_backend}"
+            f"which only --sampling-backend {' or '.join(TREE_REJECTION_SAMPLING_BACKENDS)} "
+            f"has; got {server_args.sampling_backend}"
         )
     topk = server_args.speculative_eagle_topk
     if topk not in (1, 2, 4, 8):
@@ -381,6 +398,22 @@ def validate_server_args(server_args: ServerArgs) -> None:
             f"requests per rank{' in exec mode 2' if mode == 2 else ''}; got "
             f"--max-num-seqs {server_args.max_num_seqs}"
         )
+    if mode != 2 and not chain:
+        # Imported here: the kernel package needs a device at import; ServerArgs does not.
+        from tokenspeed_kernel.ops.sampling.eagle_harness import (
+            eagle_harness_sampled_max_rows,
+        )
+
+        # Serving rounds sample: each depth draws children for requests * topk
+        # rows (a chain's 512 requests always fit).
+        sampled_rows = eagle_harness_sampled_max_rows()
+        if server_args.max_num_seqs * topk > sampled_rows:
+            raise ValueError(
+                f"EAGLE-Harness samples at most {sampled_rows} drafted rows per "
+                "depth (the draft noise key's row bits): --max-num-seqs * "
+                f"--speculative-eagle-topk must be <= {sampled_rows}, got "
+                f"{server_args.max_num_seqs} * {topk}"
+            )
     if chain and mode != 2:
         _validate_chain_rule_domain(server_args)
     steps = server_args.speculative_num_steps

@@ -44,7 +44,10 @@ from tokenspeed.runtime.execution.cudagraph_memory import (  # noqa: E402
     CapturedLadder,
     probe_positions,
 )
-from tokenspeed.runtime.execution.forward_step import ForwardStepRunner  # noqa: E402
+from tokenspeed.runtime.execution.forward_step import (  # noqa: E402
+    CapturedDecodeGraph,
+    ForwardStepRunner,
+)
 from tokenspeed.runtime.execution.memory_delta import (  # noqa: E402
     NULL_MEMORY_DELTA_OBSERVER,
 )
@@ -53,6 +56,12 @@ from tokenspeed.runtime.execution.prefill_graph import (  # noqa: E402
     PrefillGraph,
 )
 from tokenspeed.runtime.layers.attention import registry  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.base import (  # noqa: E402
+    AttentionBackend,
+)
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+    TorchMemorySaverAdapter,
+)
 
 WIDTH = cudagraph_memory.PROBE_ENTRIES_PER_LADDER
 
@@ -84,15 +93,16 @@ def _decode_runner(capture_bs, variants=None):
     runner.max_tokens_per_req = 1
     runner.drafter = None
     runner.draft_overlap = None
+    runner.attn_backend = object.__new__(AttentionBackend)
     runner._reported_query_graphs = set()
     runner.graphs = {}
-    runner.output_buffers = {}
     runner._placeholder_tables = {}
     runner.sampling_backend = variants and SimpleNamespace(
         cuda_graph_capture_variants=lambda _n: tuple(variants)
     )
-    runner._capture_one = lambda bs, *, variant, observer: _enter(
-        observer, ((variant, bs), f"out{bs}")
+    runner._capture_one = lambda plan, *, observer: _enter(
+        observer,
+        CapturedDecodeGraph(plan.graph_key, (f"out{plan.bs}",), state_commit=None),
     )
     return runner
 
@@ -100,6 +110,7 @@ def _decode_runner(capture_bs, variants=None):
 def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=None):
     """A PrefillGraph with only what the capture loops read."""
     graph = PrefillGraph.__new__(PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     graph.disable = False
     graph.capture_buckets = list(buckets)
     graph.decoder_buckets = list(decoder_buckets or ())
@@ -119,11 +130,13 @@ def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=Non
         max_num_seqs=8,
         data_parallel_size=1,
         prefill_graph_capture_batch_sizes=sizes,
+        prefill_graph_ordinary_only=False,
     )
     graph.dp_size = 1
     graph.reset_backend = []
     graph.dummies = []
     graph.attn_backend = SimpleNamespace(
+        prefill_graph_allows_empty_slots=False,
         admits_prefill_graph=lambda *_a: True,
         prepare_prefill_metadata=lambda *_a, **_k: True,
         init_prefill_graph_state=lambda **kwargs: graph.reset_backend.append(kwargs),
@@ -174,7 +187,9 @@ def test_the_decode_probe_samples_the_probe_positions_of_each_variant(variants) 
 
     serving = _decode_runner([1, 2, 4], variants)
     serving.capture(entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
-    assert len(serving.graphs) == 3 * len(names)
+    assert list(serving.graphs) == [
+        (variant, bs) for variant in variants or ("default",) for bs in (4, 2, 1)
+    ]
     assert serving.capture_ladders(None) == {
         name: CapturedLadder([4, 2, 1], [0, 1, 2]) for name in names
     }
@@ -301,11 +316,8 @@ def test_releasing_drops_the_graphs_and_pools_but_keeps_the_tables(monkeypatch) 
     runner.release_graphs()
 
     assert forward_step.global_graph_memory_pool is None
-    assert (runner.graphs, runner.output_buffers, runner._metadata_snapshots) == (
-        {},
-        {},
-        {},
-    )
+    assert not runner.graphs
+    assert not runner._metadata_snapshots
     # The tables name no arena, so they stay charged to the coming profile.
     assert runner._placeholder_tables
 
@@ -362,7 +374,7 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
     monkeypatch.setattr(
         prefill_graph,
         "BreakableCapture",
-        lambda pool, stream, handoff_storage: _Recorder("capture", pool, stream),
+        lambda pool, stream, **_options: _Recorder("capture", pool, stream),
     )
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: active_stream)
     monkeypatch.setattr(torch.cuda, "stream", on_stream)
@@ -374,6 +386,7 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
         return torch.zeros(1), None
 
     graph = PrefillGraph.__new__(PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     graph.num_warmup = 2
     graph._pool = None
     graph._handoff_storage = {}
@@ -441,6 +454,7 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
 def test_every_capture_lands_its_output_in_one_shared_buffer() -> None:
     """Outputs are leading rows of one buffer set sized for the widest graph."""
     graph = PrefillGraph.__new__(PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     graph.capture_buckets, graph.decoder_buckets = [4, 8], []
     graph._narrowing = None
     graph._outputs = None
@@ -482,7 +496,7 @@ def test_narrowing_decoders_share_outputs_and_encoders_keep_their_handoffs(
     given = []
 
     class _Capture:
-        def __init__(self, pool, stream, handoff_storage):
+        def __init__(self, pool, stream, handoff_storage, **_options):
             given.append(handoff_storage)
             self.pool = pool or "pool"
             self.stream = SimpleNamespace(wait_stream=lambda _stream: None)
@@ -501,6 +515,7 @@ def test_narrowing_decoders_share_outputs_and_encoders_keep_their_handoffs(
     monkeypatch.setattr(torch.cuda, "stream", lambda _stream: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a, **_k: None)
     graph = PrefillGraph.__new__(PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     graph.num_warmup, graph._pool, graph._ctx = 1, None, None
     graph.capture_buckets, graph.decoder_buckets = [64, 128], [8, 16]
     graph._outputs = None

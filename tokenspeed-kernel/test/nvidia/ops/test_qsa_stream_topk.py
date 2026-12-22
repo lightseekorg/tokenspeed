@@ -1516,10 +1516,15 @@ def test_stream_topk_startup_warms_algorithm_and_capacity_buckets(
     assert stream_topk._COMPILED == compiled
 
 
-@pytest.mark.parametrize("override_source", ["context", "environment"])
+# Override sources share a resolver; exercise every entry without crossing them.
 @pytest.mark.parametrize(
-    "entry",
-    ["auto-logits", "auto-stream", "stream", "direct"],
+    ("override_source", "entry"),
+    [
+        ("context", "auto-logits"),
+        ("environment", "auto-stream"),
+        ("context", "stream"),
+        ("environment", "direct"),
+    ],
 )
 def test_stream_topk_startup_respects_kernel_override(
     device, monkeypatch, override_source, entry

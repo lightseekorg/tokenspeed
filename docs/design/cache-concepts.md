@@ -6,6 +6,179 @@ concepts are *logical* (token-based, storage-agnostic) and which are *physical*
 reference for naming, code placement, and layering decisions in both the C++
 scheduler (`tokenspeed-scheduler`) and the Python runtime.
 
+## Registered peer prefix reads
+
+A coordinated peer reader matches a digest of the serving model namespace,
+immutable weight generation, and the active recipe's state encoding. An explicit
+shared serving name lets replicas mount the same weights at different paths.
+Compute precision, fusion, and parallelism are local choices. The transfer planner
+checks both descriptors before constructing member reads. Persistent storage has
+its own identity.
+
+Peer readers validate the offered pages against each group's transfer policy.
+Aggregated engines publish missing policies in the peer descriptor even when
+memory saving is disabled. Full-history and sliding-window groups transfer
+their retained pages (`full_suffix`), and state groups transfer one checkpoint
+(`latest_snapshot`). The local cache recipe stays unchanged.
+
+The registered descriptor declares whether the replica reads as well as holds.
+A single-member reader uses the same offer, grant and close as a sharded one.
+Reader and holder count their own members. A one-member vote is local.
+Equal-layout whole-page routes resolve individual fields against each tier's
+registered addresses, just like a sliced route. The original same-layout
+namespace scopes replicas without a cross-layout recipe identity. All members
+must register a common contract before enabling peer sharing. An older peer
+that cannot answer revision 5 discovery yields a local prefill after the lookup
+deadline. Disk workers accept only offer-bound push frames.
+
+All source members must pin the proposed checkpoint before the holder grants a
+read. A matching Complete requires a successful DONE from every reader member.
+Only the original holder's matching CLOSED/COMPLETE reply can publish a hit.
+Unknown retirement freezes the landing. A restarted holder or a conflicting
+close ends the business attempt with zero reused tokens.
+
+Wire revision 5 retains cross-layout peer reads to holder Disk-tier pages while
+preserving revision 2's bounded submission window. When every member of a holder
+replica serves Disk pushes, its versioned descriptor (format version 3) advertises
+per-group exclusive Disk virtual block bounds alongside each member's push
+endpoint. A holder that cannot push Disk—or whose push endpoint has been
+quarantined on any replica member (propagated via the replica collective and
+exposed through `peer_scheduler_state{state="disk_push_quarantined"}`)—truncates
+lookups to its Device/Host prefix instead of returning a full miss; a holder
+that can push Disk answers lookups with any mix of Device, Host, and Disk pages,
+pinning every listed block across all tiers under its offer ticket. Each reader
+member plans one-sided READs for Device/Host pages and holder-pushed spans
+(tagged with the holder's `(incarnation, offer_id)` via wire frame `P`) for Disk
+pages through `PeerReadPlan::plan`, running both concurrently without occupying
+local read-worker threads while waiting on Disk pushes. Each holder member
+authorizes an offer's id on its push endpoint once pinned—recording the holder's
+local monotonic activation time—and rejects pushes for inactive,
+mismatched-incarnation, or expired-window offers before touching NVMe.
+A queued Disk offer can be restored only with a matching generation and a
+registered Disk-capable holder layout. After any holder member loses Disk
+capability, new lookups can still use its hot prefix. A duplicate lookup for
+an outstanding Disk offer receives a miss. A refreshed offer must bind the
+same prefix and page manifest before the reader can retry its PIN.
+Every member uses the same agreed Disk capability when pinning an offer, so
+a local failure between the capability report and PIN cannot split the
+schedulers' cache access order.
+
+Offer-bound Disk pushes have a 35-second acceptance window and a job deadline
+of at most 45 seconds past activation. Each reader opens a local 30-second
+submission window before voting READY. A delayed GRANT cannot extend it.
+Revision 5 readers and holders require matching wire versions.
+
+On a collective FREEZE the reader seals work, publishes fallback once and may
+send Release(Abort) immediately. The holder can reuse source KV slots in its
+still-registered arena. Bytes read after reuse may reach the old landing;
+that lease can no longer publish a hit. The reader retains its own target
+references independently of the holder's ACK.
+
+Each member checks its local monotonic clock. For an uncertain outcome or a
+native call that never returns, the last possible batch claim is bounded by
+the earlier of the submit-window cutoff and sealing the submission gate.
+Only after that point plus the retirement bound may the member vote DONE=2.
+A late completion from a detached job is ignored. After all DONE votes, an
+uncertain landing also waits the configured target quarantine before
+TargetRetired. A confirmed clean completion can close earlier. Loss of the
+replica's control collective requires external recovery.
+
+The host uses `TOKENSPEED_PEER_READ_RETIREMENT_BOUND_MS` for this bound, for
+orphaned holder grants after the 30-second window, and for Disk staging.
+The default is 300000 ms; explicit values must be positive. A deployment must
+bound the time from its final submission check through any last physical
+access, including descheduling, retries, reconnects, accepted remote pushes
+and device queues. A socket timeout alone supplies no such guarantee.
+When revoking a Disk offer the holder cancels queued and active work; after
+the bound it may return the file pin even if a native caller has not returned.
+A staging slot has an owner serial and remains exclusive during CPU packing.
+A transport write arms a reuse deadline, and a failed call fences the slot.
+After expiry the allocator can hand it to a new owner, and stale callbacks or
+destructors cannot release that owner's slot. A Disk read holds its staging
+slot until the executor confirms retirement. If the holder stops waiting
+before that confirmation, it quarantines the slot and retains the ring until
+the callback confirms retirement (reclaiming both on retirement, or retaining
+the ring permanently if the callback is dropped unretired). At shutdown the
+holder waits for transport fences that expire within its budget and retains
+the mapped ring immediately if the latest fence exceeds the deadline or a
+worker misses the join deadline.
+Underlying registrations and backing allocations must remain valid until the
+last access. Process death and address reuse across runtime instances require
+a device/registration isolation guarantee.
+
+For Disk-tier peer pushes, the holder reads Disk pages in 4 MiB sub-chunks
+(`PUSH_SUBCHUNK_BYTES` in `peer/push_stream.rs`) through a shared `ChunkCache`
+rather than issuing a separate Disk read per reader or per push job. Each cached
+sub-chunk is keyed by `(incarnation, epoch, shard, slot_id, slot_gen,
+subchunk_index)` and stays immutable for the entire lifetime of any active
+`ChunkLease`: concurrent pushes and peer ranks pulling overlapping prefix pages
+attach to the same in-flight or ready sub-chunk lease, and **cached sub-chunk
+bytes are never mutated while leased**. A bounded write worker pool (`Writes` in
+`peer/push_stream.rs`, capped at `MAX_PUSH_WORKERS = 16`) decouples Disk reads
+from RDMA/AscendDirect writes so completed sub-chunks stream out over the
+network without blocking read admission.
+
+Within each destination memory region, the holder first merges spans adjacent in
+both source and destination into a single RDMA WRITE (`write_spans` in
+`peer/push.rs`); these zero-copy merges survive even when packing space is
+exhausted. When a write batch contains fragmented runs targeting contiguous
+remote addresses inside the same reader memory region (for example, head-sharded
+sliding-window draft slices pushed from TP1 to TP8), `gather_write_spans`
+(`peer/push.rs`) copies only those fragmented runs into a separate reserved pack
+slot carved out of the staging ring budget (`staging_plan` in `disk.rs`), rather
+than compacting the shared read slot in place. Reader planning partitions push
+items by destination memory region so a coalesced WRITE stays inside one
+registration. Set `TOKENSPEED_PEER_PUSH_COALESCE` to `0` or `false`
+(case-insensitive) to disable pack-slot reservation and emit uncoalesced spans;
+coalescing is enabled by default, and changes take effect on process restart.
+
+Disk-backed peer pushes uphold a cross-component `slot_gen` ABA contract across
+the scheduler, wire protocol, and engine: `BlockPool` (`block_pool.h`) assigns a
+strictly monotonic 64-bit generation (`CacheBlock::Generation()`) on every block
+allocation; `PeerPage` carries `slot_gen` across the wire (`PUSH_V3`) and
+`PeerExports::Pin` (`peer_exports.cpp`) gates hard pinning on exact `PeerPage`
+equality so a Disk block evicted and reallocated at the same `block_id` between
+lookup and pin cannot silently pass validation; and the Rust holder's
+`ChunkCache` (`ChunkKey` in `peer/push_stream.rs`) keys physical sub-chunk
+deduplication by `(block_id, slot_gen)` (alongside incarnation, epoch, shard,
+and sub-chunk index) so a recycled Disk block ID never aliases cached bytes from
+an earlier allocation.
+
+Each sub-chunk read checks cancellation, deadline, and executor health before
+acquiring a staging slot and submitting its read to `ts_disk::Executor`. A
+callback guard (`CallbackEntryGuard`) retains the staging slot and ring lease
+until the Disk executor confirms callback retirement, including across
+cancellation or shutdown. Before each RDMA WRITE, the write worker checks the
+job's cancellation flag and deadline, and fences both the sub-chunk lease and
+any reserved pack slot if a write returns `Unknown` retirement. A failed read,
+write error, cancellation, executor fault, or deadline expiry stops admitting
+new sub-chunks, drops pending read leases so shared cache entries release once
+unreferenced, waits for in-flight writes to retire, and evicts uncertain entries
+before replying. A final WRITE started before the deadline can finish after it
+and still land the push if all sub-chunks land and the job is still live.
+
+After all reader members have retired their reads (or finished quarantining an
+unknown retirement), a missing RELEASE reply
+can still force the request to recompute. Once its closing deadline passes,
+the reader drops the finished request and keeps the exact release message.
+New lookups to that holder pause until its pending closes receive terminal
+replies. Cleanup retries rotate among those leases and do not occupy active
+attempt slots. Healthy holders can continue serving requests. An unknown DMA
+retirement stays frozen through its quarantine interval and cannot enter this
+retry path until `TargetRetired` and `RELEASE(Abort)` are emitted.
+
+A reader with frozen versioned Device targets pauses new peer reads across
+holders. The scheduler suppresses new lookups and discards answered but
+unreserved peer hits before admission, recording `local_blocked` (which
+consolidates reader-side capacity and retirement blocks).
+Requests continue through local cache matching and prefill with the remaining
+capacity. In-flight reads and holder serving keep their existing lifetimes.
+Only retirement of the last frozen target enables peer reads for new requests
+again; cancelling a request or waiting longer does not release its DMA pages.
+This prevents further landings from consuming the cache while a failed reader
+transport drains. It cannot restore capacity already held by a transfer that
+never retires or recover a failed device.
+
 ## Two worlds: logical tokens vs. physical storage
 
 ### Logical world (token units, storage-agnostic)
@@ -117,34 +290,90 @@ bytes per cached token at an assumed State checkpoint density
 The scheduler receives their virtual packing explicitly, including each group's
 shard count. Enabling either Host pool requires `host_group_packing` with one
 value per group, in `cache_groups` order; Device packing is never a fallback.
+When prefix blocks use a different representation, supply the raw
+`snapshot_group_packing` separately. An empty vector means both pools
+share the same packing. Validate each tier's block IDs against its own
+parent count and packing before constructing the pools.
 A block reference's owner pool determines its exported block ID;
 the same location can encode different IDs on Device and Host. Placement,
 eviction's shadow fit and snapshot sizing all use the destination pool's
 packing. Cyclic owner counts stay the same across tiers, so transfers still
 keep the Device block's owner bucket. Every empty parent returns to the shared
-pool; no capacity is reserved for State or history.
+pool; no capacity is reserved for State or history. Peer Host landing admission
+charges each block's aligned local bytes to its owning ranks. Replicated
+blocks count on every rank. The entire boundary must fit on each rank before
+eviction or transfer. Warm dependencies count during allocation, and new
+destinations stay charged until their transfer and Ready holds release them.
 Mirrored ranks must agree on Host packing as well as parent counts. Startup
 compares both before allocating pinned memory and refuses incompatible local
 payload geometry rather than giving the same block ID different meanings.
 
-Host allocations follow PyTorch's existing allocator configuration, including
-`PYTORCH_ALLOC_CONF` and its legacy `PYTORCH_CUDA_ALLOC_CONF` name. TokenSpeed
-never overrides the registration method or thread count. Without an explicit
-configuration, the original serial allocation policy remains in effect.
+A shared L2 pool (`--shared-l2-config`) uses the compact Host geometry too. A
+pool page holds one block exactly as a Host block does, and a rank reports the
+pool's `host_group_packing` for its Host tier, which is then a proxy: its
+blocks hold no bytes and stand for pinned pool pages. Only the parents are
+spread over the provider processes' memory, in the order the providers
+joined: a page lies in its parent as a Host block does, on the provider that
+holds the parent (`shared_l2/geometry.rs` of `ts-control`, from the sizes
+`runtime/cache/shared_l2/layout.py` reads off the Host layout); the bytes
+move between a rank's Device blocks and pool pages by RDMA and never pass
+through the rank's host memory. The pool's capacity follows from the same
+geometry: a State checkpoint costs one parent for each State group, and KV
+pages share parents by their group's packing.
 
-An L2 buffer retains a 4 KiB-aligned tensor view when the Disk tier requires
-direct I/O alignment, or on NVIDIA CUDA with the native allocator and
-`pinned_use_cuda_host_register:True`.
-Allocation and the executor's pinned reservation derive their padding from the
-same alignment constant. Other allocation policies and the snapshot pool retain
-their original allocation sizes. Ratio and explicit L2 sizes may lose whole
-LCM blocks to fit alignment padding in their original pinned reservation, when
-at least one block remains. Ratio sizing is also capped to every rank's Host
-memory share; an explicit size that exceeds the Host memory budget is refused.
-When the buffer is aligned, block alignment must divide its 4 KiB alignment;
-unsupported alignments are rejected before allocation.
-Ranks agree on the resulting block count before allocation. Tensor ownership
-and asynchronous-copy lifetime tracking remain with PyTorch.
+By default, Host allocations follow PyTorch's existing allocator configuration, including
+`PYTORCH_ALLOC_CONF` and its legacy `PYTORCH_CUDA_ALLOC_CONF` name. TokenSpeed
+never overrides an explicit registration method or thread count. Without one,
+NVIDIA keeps the original serial allocation policy, and ROCm defaults to
+parallel registration because it page-locks a large Host L2 faster than serial
+`hipHostMalloc`, most of all on hosts behind a virtualizing IOMMU. Every
+migration of a registered page suspends the process's GPU queues while the
+driver revalidates the registration, so the registered buffers get transparent
+huge pages, which compaction does not move, and ROCm keeps `hipHostMalloc`
+where they cannot, where kernel NUMA balancing migrates them anyway, and where
+`HSA_USERPTR_FOR_PAGED_MEM=0` gives it GTT memory that never moves (see the
+server configuration's "Scheduler and memory" section).
+
+With the PyTorch allocator, L2 retains a 4 KiB-aligned tensor view when
+the Disk tier requires direct I/O alignment or when NVIDIA CUDA uses the
+native allocator with `pinned_use_cuda_host_register:True`. The allocation
+and its pinned reservation use the same alignment padding. The retraction
+snapshot needs no such padding. Block alignment must divide 4 KiB for
+aligned buffers. PyTorch owns the tensors and tracks asynchronous copies.
+
+Both ratio and explicit L2 sizes may lose whole LCM blocks to fit alignment
+padding in the original pinned reservation if at least one block remains.
+Ratio sizing also caps L2 to each rank's Host memory share. An explicit
+size that exceeds the Host memory budget is rejected. Ranks agree on the
+resulting block count before allocation.
+
+On NVIDIA, a positive registration chunk size applies to both Host L2 and
+the retraction snapshot page pool. Each pool has a separate contiguous,
+OS-page-aligned mapping. The pinned budget rounds each payload up to whole
+OS pages independently. The separate slot-state arena still uses PyTorch.
+For NUMA-bound mappings or when either Host sleep option is enabled, ranks
+account for prefault reserves before agreeing on the L2 block count. The
+reserves apply to the bound NUMA node (or the whole host without a binding)
+and any hard memory cgroup limit. Prefaulted mappings recheck available
+memory under the prefault lock at allocation and on wake.
+
+Chunks change registration calls only, never cache geometry or pointers.
+Each worker registers chunks sequentially. Workers register concurrently
+unless node-local serialization is requested, in which case both pools
+use the same registration lock. Tensor storage retains the mapping through
+all views. Its owner waits for the allocating worker's CUDA device before
+unregistering and unmapping. A failed registration rolls back completed
+chunks. If CUDA refuses cleanup, the mapping is retained
+to avoid unmapping memory still in use. Only the allocating worker's CUDA
+device may use these buffers.
+
+Registration chunks are rounded down to multiples of both the Host LCM block
+and the OS page size; the requested limit must fit at least one such unit on every rank. Ranks
+collectively reject an insufficient limit before allocating Host storage,
+including when pipeline stages have different Host LCM block sizes.
+CUDA DMA may not span separate registrations. Keeping each LCM block within
+one registration preserves the existing per-field DMA and mapped-host kernel
+transfer paths without splitting their cache geometry.
 
 The pool knows which child slots are occupied, never who holds them. Whether a
 child is pinned by a request table, published by a prefix-cache entry, or held
@@ -170,22 +399,56 @@ plans, so every plan starts with fresh tables and occupancy state. No array
 proportional to a sparse Host pool's theoretical slot count is initialized for
 planning.
 
-Emptying parents is where eviction gets expensive. A demand an uncached group
-(a replayable window) cannot place in its holes needs empty parents, and a
-parent of a cached group empties only once the walk reaches its newest entry:
-when placement has mixed access epochs inside parents, that is most of the
-cache, and `Minimize` hands nearly all of it back. In a model without State
-groups, each cached group's Device index therefore keeps, per LCM parent, its
-entry count and newest access epoch (`PrefixCacheIndex::ParentEntries`), and
-the planner first builds the walk's
-selection through the demand's first fit from those parents
-(`AdmissionPlanner::candidatesThroughParentFit`), leaving out the cached
-entries that only add holes no group still needs. This is not a second
-policy: it selects and keeps exactly what the walk would, in the same order,
-and it applies only where that holds by construction -- without segment
-eviction, without State groups, and when the holes the cached groups lack
-come from entries older than the fit. Anywhere else the walk runs.
-`test_parent_fit_eviction.cpp` holds the two to the same plans.
+Emptying parents is where eviction gets expensive. A demand that needs empty
+parents (an uncached replayable window, a State group, or cross-group
+reallocation on Host) cannot finish until some parent loses its last occupant,
+and a parent of a cached group empties only once the walk reaches its newest
+entry: when placement has mixed access epochs inside parents, that is most of
+the cache, and `Minimize` hands nearly all of it back. Each non-State cached
+group's Device and Host indexes therefore keep, per LCM parent, its entry count
+and newest access epoch (`PrefixCacheIndex::ParentEntries`), and both Device
+(`DeviceEvictionPlanner::candidatesThroughParentFit`) and single-shot Host placement
+(`TierEvictionPlanner::FitWhole`) build the walk's selection through the
+demand's first fit via `PlanParentFitEviction`: merging non-State
+`EmptiableParents`, a State-only checkpoint-aging traversal (preserving
+`StaysAged` and Host boundary sibling expansion) with request reclaims, and
+lazy per-group hole cursors only for non-State groups that still need holes,
+leaving out non-emptying entries of groups whose holes already suffice. This is
+not a second policy: it selects and keeps exactly what the walk would, in the
+same order, and falls back to the walk where its prerequisites do not hold
+(segment eviction, a reclaim in a cached non-State group, or seeded/Disk-copy
+Host plans). `test_parent_fit_eviction.cpp` holds the shortcut and the walk to
+the same plans on both Device and Host.
+
+For write-back with only prefix-closed cached groups and up to 32 cached
+blocks per page, evicting any Device block at a boundary removes the same
+subtree. `selectClosedSegments` ranks each boundary by its earliest block
+in LRU order. Request reclaims and lone-request recovery use the block walk.
+Only ranked trees pool segment storage and retain it until teardown.
+Protected hits block ancestors for one admission. After each attempt,
+`BoundaryTree` remembers one pin per blocked Device subtree, rechecks it
+on reuse, and clears the path on removal. Peer exports disable pin reuse
+because a peer can release a reference during a scan.
+
+Set both parameters to enable proactive eviction or omit both to keep it
+disabled. For example,
+`--kv-cache-proactive-eviction-watermark 0.95` targets 5% free Device KV
+capacity for the expected mix of cache groups. With
+`--kv-cache-proactive-eviction-fraction 0.5`, the scheduler
+tries to recover half the shortfall after admission. If 1% is free, that
+round targets 3%. The existing eviction policy selects victims and any
+write-backs join the same plan. Admission can still use the reserve and
+evict on demand.
+
+Watermark maintenance plans separately for the shared Device parents and
+the independent L1-mapped Host slots. If placement fails, only that pool
+backs off for 1, 3, 7, up to 63 maintenance rounds. Clearing Device cache
+resets both delays. Once a pool meets its target, the scheduler resets
+that pool's failure count and skips victim selection.
+Write-through and shared L2 writes pin the sources they can send before
+maintenance runs. Under write-back, maintenance runs before the plan drains
+eviction stores. A round that performed lone-request recovery skips
+maintenance because a relocated page may still be waiting for its copy.
 
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host
@@ -232,12 +495,14 @@ no additional recency index over all entries is maintained.
 Duplicate scans expand only prefix-closed groups and reuse key storage across
 boundaries. Victim inspection reads non-owning snapshots, so merely ranking
 entries does not create temporary block owners.
-While visiting pinned Device copies first, the ordered scan retains borrowed
-snapshots of the unpinned entries it skips. If placement still needs them,
-it consumes those snapshots in the same order without traversing the index
-again. Both ownership classes are observed within the same unchanged plan.
-Admission and Host placement keep temporary lookup nodes in a memory
-resource scoped to the plan; Host placement also uses it for snapshots.
+The ordered scan skips pinned Host copies and visits held Device copies
+first. For each deferred copy it keeps only a borrowed key, the Device access
+epoch, and the Host location. If placement needs those copies, it consumes
+them in order without traversing the index again. Both passes observe the
+same ownership state within one plan.
+Host placement reserves snapshot space from each boundary's Host entry
+count. Flat tables track selected pages and locations within the plan.
+The victim list determines eviction order and the reverse restoration order.
 The returned plan owns its victim list and the arena holding the victims'
 members until the admission commits; no snapshot, lookup table or planner
 arena survives the call. Every later plan observes fresh ownership, access
@@ -406,31 +671,30 @@ not a position-indexed row:
 
 ```
 slot 0  input checkpoint   a claimed prefix hit (shared, immutable) |
-                           the block the request's previous forward wrote |
-                           a fresh zeroed block: no history, the zero state |
-                           null: read slot 1 instead
+                           a published checkpoint rotated out of slot 1 |
+                           null: start from zero (no history) or read slot 1
 slot 1  live               the block this request's forwards write
 ```
 
-A forward reads slot 0 when it holds a block and slot 1 otherwise, and always
-writes slot 1; the rule is the same for prefill, decode, and verify, so the
-runtime needs no "first chunk" or "first decode" signal
+A forward reads slot 0 when it holds a block and slot 1 otherwise (or the zero
+state when the request has no history), and always writes slot 1; the rule is
+the same for prefill, decode, and verify, so the runtime needs no "first chunk"
+or "first decode" signal
 (`layers/attention/backends/state/checkpoint.py`, `compute_state_block_indices`;
 the decode prep tape and `verify_state_blocks` spell the same `where`). A
-prefill chunk therefore reads one block and writes another ("write-to-new"),
-and a request holds its two blocks from its first admission on: a prompt with
-no checkpoint to resume from gets a fresh block in slot 0, zeroed by the plan
-like any fresh page, so the zero state is a block like any other and no
-rotation ever needs a block the admission did not already grant. At the next
-admission the scheduler **rotates**: slot 0 leaves the table (the prefix
-index keeps it alive if it was published), slot 1 moves to slot 0, and a
-fresh block becomes slot 1. When the prompt end is published (the prefix
-cache is on), the first decode step still sees the prompt-end state in slot 0
-and writes a fresh slot 1; from the second step on -- from the first, with
-nothing to publish -- slot 0 is null and decode evolves slot 1 in place. A
-null slot 0 also means "read slot 1" for the rows the runtime fabricates
-(capture dummies) and for the decode role's landing row. Speculative verify
-commits the accepted state into slot 1 unconditionally
+cold-start prompt leaves slot 0 null and acquires only slot 1; non-publishing
+intermediate prefill chunks release slot 0 and evolve slot 1 in place
+(`kRelease`). When a chunk end (junction or checkpoint boundary) or a fused
+prompt end publishes its state (prefix caching on), the scheduler **rotates**
+(`kRotate`): slot 0 leaves the table (the prefix index keeps it alive if it was
+published), slot 1 moves to slot 0, and a fresh block becomes slot 1; if the
+pool has no spare State block, the rotation degrades to `kRelease` and skips
+State publication at that boundary so a pool sized at one State block per live
+request never wedges. From the second decode step on -- from the first, with
+nothing to publish or after a tight-pool fallback -- slot 0 is null and decode
+evolves slot 1 in place. A null slot 0 also means "read slot 1" for the rows
+the runtime fabricates (capture dummies) and for the decode role's landing row.
+Speculative verify commits the accepted state into slot 1 unconditionally
 (`commit_state_pages`).
 
 A slot's state block is a whole snapshot, so the token count that keys it
@@ -453,13 +717,17 @@ prompt end from slot 0: slot 1 is the fresh block the padding row never wrote
 prompt-end state onto another request's canonical checkpoint before the
 rotation; slot 0 then pins that equivalent checkpoint through the finish.
 
-KDA keeps its FP32 decode records and their accepted count in the active
-request slot, outside the LCM arena. The live State block holds only the
-dense base and the convolution state, exactly as without retained history;
-the scheduler and the cache see nothing else. Prefill writes complete
+KDA keeps its FP32 decode records and their accepted count, one for all its
+layers, in the request's execution slot, outside the LCM arena, beside a ring
+of each layer's last raw pre-convolution inputs (below). The live State block
+holds only the dense base and the convolution state, exactly as without
+retained history, once the slot is materialized into it; the scheduler and the
+cache see nothing else. Prefill writes complete
 checkpoints. The decode commit of the forward that ends a request (the
 sampling epilogue has set `RuntimeStates.stopped` for its slot) folds the
-slot's accepted records into the live block and clears the count. The block
+slot's accepted records into the live block, writes the ring's last three
+accepted inputs as its convolution state and clears the count and ring
+state. The block
 a finish publishes is thus a self-contained dense checkpoint before the host
 learns that the request ended. BF16 dense storage rounds at this boundary.
 A finish the device's stop criteria do not explain -- a grammar that ends
@@ -467,29 +735,32 @@ while the request ignores EOS, a client abort -- leaves the records
 unfolded. With a group deferring its decode state
 (`Scheduler::DefersDecodeState`), the control plane publishes on the device's
 word alone: every forward reports per row whether the device ended the
-request (`request_ends`, written by the sampling epilogue's stop conditions
-and raised by the commit when a layer rejected the row's commit). A request
-the device did not end gets `forward::Abort` rather than `forward::Finish`, so
-it publishes nothing, as for a numerically corrupted forward, and the slot's
-next admission clears the count (`reset_request_workspace`). A request the
-device ended but could not complete -- records left outside the live block --
-is an engine error (`CommitError::IncompleteDecodeState`): the engine stops
-rather than publish an incomplete state.
+request (`request_ends`, written by the sampling epilogue's stop conditions).
+A request the device did not end gets `forward::Abort` rather than
+`forward::Finish`, so it publishes nothing, as for a numerically corrupted
+forward, and the slot's next admission clears the count
+(`reset_request_workspace`). KDA's commit reads the stop flags, folds ending
+requests in the same launch, and ignores rows no KDA layer carries (graph
+padding or masked overlap rows).
 
 A retraction publishes and images the victim's computed frontier. The
 backend declares its State groups as deferring their decode state
 (`deferred_decode_state_groups`, set on the scheduler's `CacheGroupConfig`),
 and the scheduler lists a decoded victim's live block in each of them, the
-one its decode steps write in place, in the plan's `state_folds`, by request
+one its decode steps write in place, in the plan's `state_folds`, by execution
 slot. Before the plan's stores, copies, zeroing and forward, the data plane
-folds each listed slot's records into its block (`DeviceHandle.execute`,
-`fold_deferred_state`). The list does not depend on the image: a retraction
-whose image the split refuses after the publication aborts the victim, but
-its publication stands, and the fold completes it before any reader. A
+folds all listed slots' records into their blocks and writes any seeded ring's
+last three inputs as its convolution state across all layers in one
+asynchronous launch, then clears their counts and ring states once
+(`DeviceHandle.execute`, `fold_deferred_state`). The list does not depend on
+the image: a retraction whose image the split refuses after the publication
+aborts the victim, but its publication stands, and the fold completes it before
+any reader. A
 block the publication swapped for another request's equal entry is not
 listed; that entry already holds the complete state. The FP32 records stay in
 the GPU workspace. Restore copies the complete dense and convolution states
-and starts the restored slot with an accepted count of zero. A remote peer
+and starts the restored slot with an accepted count of zero and an unseeded
+ring, so its first verify reads the restored block. A remote peer
 does not observe stream order: with peers, a plan whose retractions publish
 such an endpoint carries a `state_commit_fence`; the data plane acknowledges
 it on the execution stream right behind the folds, and the scheduler refuses
@@ -547,20 +818,26 @@ its KV tail are evicted together, so a stale state is never matched). Resuming a
 of its kernel chunk regroups a floating-point reduction; `numerics.md`
 ("Prefix hits resume at any token") states the tolerance and the oracle.
 
+`ServerArgs.checkpoint_config` derives production, publication and retention
+rules from the explicit checkpoint flag, engine role and eviction policy.
+Cache validation and staged argument resolution use the same rules without
+requiring full server initialization. Decode treats in-forward production as
+a no-op; GDS retains the publication filters but does not use LRU demotion hints.
+
 Capacity prefill graphs (`backends/state/prefill_capacity.py`) keep this
-contract at a captured request count: an unused request slot scans one
-padding row past the live tokens, its state-block index is negative so the
-masked state writer (`store_state_rows`) drops its result, and the padded
-output rows are zeroed by a device-side bound the capture cannot freeze. The
-live tokens keep the packing of the unpadded forward, so a capture of any
-request count matches eager bit for bit; nothing about padding reaches the
-cache or the scheduler. On a server that writes in-forward State checkpoints
+contract at a captured request capacity. An indexed GDN scan skips unused
+request slots with zero tokens. Scans that require positive lengths process
+one padding row per unused slot. Negative state-write indices suppress
+cache stores for padding, and a device-side bound zeroes padded output rows.
+Live tokens keep the packing of the unpadded forward, so each capture
+matches eager bit for bit. On a server that writes in-forward State checkpoints
 (`ServerArgs.writes_state_checkpoints_in_forward`, which `GdnAttnBackend`
 takes at construction), the GDN layers of a forward that writes one stay
 captured too. Their capacity metadata keeps one fixed checkpoint slot per
 request slot, and the captured scan stores a state at every multiple of the
 bound pool's prefix granularity, which divides every checkpoint offset, into
-a float32 scratch that all captured shapes share (`CapacityCheckpointLayout`).
+a scratch buffer in the scan's state dtype that all captured shapes share
+(`CapacityCheckpointLayout`).
 Before each use the refresh rewrites in place each sequence's state count and
 each live checkpoint's scratch row, token index and block; an unused slot
 keeps an in-range token index and block `-1`, which the masked writers of the
@@ -571,8 +848,18 @@ capacity layout without these slots keeps such a forward on its live metadata
 break of the ordinary prefill graph. Qwen4-Exp's PLE layer writes its own
 checkpoint windows at its eager break, over live metadata.
 
-For PD landing into a partial history block, follow the
-[block-table export contract](#block-tables-and-exported-page-ids) above.
+Checkpoint positions and scan indices are planned on the host. Each metadata
+preparation packs its related tensors into one pinned upload without
+synchronizing the model stream. Checkpoint writers reuse the uploaded row
+and offset views. These mirrors stay live-sized; only the token and block
+slots consumed by captured
+state writers keep the fixed capacity shape. Retained device views belong to
+the existing `attention_state` region and follow its `weights` release/resume
+lifecycle. Each upload has fresh host staging storage so overlapping forwards
+cannot overwrite metadata whose transfer is still in flight.
+
+For PD landing into a partial history block, follow the preceding
+[block-table export contract](#block-tables-and-exported-page-ids) in this document.
 
 PD moves exactly one block per state group: `latest_snapshot` is slot 1 of
 the prefill's final state, landing in the decode's slot 1 (its slot 0 stays
@@ -589,53 +876,85 @@ axis in each layout, preserving its separate Q/K/V channel segments.
 
 KDA uses retained history for ordinary decode and speculative verification.
 Each KDA State page holds the convolution window and a dense recurrent base,
-and nothing else. Each resident request has a stable slot outside the LCM
-arena. For each KDA layer, the slot holds FP32 corrections (U), normalized
-keys (K) and per-token decays, plus an INT32 count of the updates accepted
-since the dense base of the request's input page. Batch reordering changes
-the mapping from batch rows to request slots.
+and nothing else. Each executing request has a stable execution slot outside
+the LCM arena (`ForwardBatch.execution_slots`; see
+[Scheduler: execution slots](scheduler.md#execution-slots)). For each KDA
+layer, the slot holds FP32 corrections (U), normalized keys (K) and per-token
+decays; one INT32 count shared across layers tracks updates accepted since the
+dense base. Batch reordering changes the mapping from batch rows to execution
+slots, while decode commit still reads `RuntimeStates.stopped` by request row.
 
-Verify replays the accepted updates in order to reconstruct the current
-state. It appends candidates after that accepted prefix. Commit advances the
-slot's count by the accepted count and updates the convolution window. For
-example, after four candidates and two acceptances, the next verify starts
-writing at index two. Generation stamps identify candidates from the current
-round. Eager execution and CUDA graphs use the same page and request-slot
-routing.
+Each execution slot also keeps a per-layer pre-convolution ring of `R = T + 3`
+raw QKV rows (`T = draft_token_num`) in `conv_state.dtype`, paired with a shared
+INT32 ring state (`0` when unseeded, else `head + 1`) alongside the accepted
+count in `[slots, 2]` `retained_slot_state`. Verify reads the 3 rows before `head`
+and writes candidate `t` to `(head + t) mod R` without overlap; no ongoing
+decode round writes a block's `conv_state`.
 
-Each layer has room for `max(16, effective_verify_width)` records per slot, or
-for `--kda-history-capacity` records when set (at least the verify width): a
-smaller capacity shrinks the request-slot workspace but folds more often. Every
-resident slot holds them, a decode role's extra slots included. When a whole
+Verify replays accepted updates and appends candidates after that prefix. Commit
+runs as a single launch per round: for continuing requests it only updates
+`(count, qkv_ring_state)` without touching cache blocks; for requests ending in the
+forward it folds accepted records, writes the ring's last 3 accepted rows into
+the live block, and clears both fields. Eager execution and CUDA graphs share
+the refreshed page bank and execution-slot routing (`bind_execution_slots`),
+with null slot `0` and padding slot `max_bs + 1` kept at `(0, 0)`.
+
+Each layer has room for `--linear-attn-history-capacity` records per slot, 16 by
+default; it must be at least the effective verify width, so a window wider
+than 16 requires setting it. A verify reads at most the capacity minus its
+width in accepted records. A smaller capacity shrinks the execution-slot
+workspace but folds more often. Only execution slots hold them: a decode
+role's extra resident slots wait for KV or for a decode permit without one
+and keep no records. When a whole
 candidate window will no longer fit, the accepted updates are folded into the
 dense base before the slot is reused, even for a request whose own window is
-shorter. A change of live page likewise starts from a materialized base. Both
-folds run before the verify forward, in one launch pair for every layer, once
-the metadata refresh has resolved the round's pages
-(`KdaAttnBackend._prepare_retained_history`): verify itself reads only live
-blocks and writes neither a block nor a count. The base uses `--mamba-ssm-dtype`
-(FP32 or BF16). Replay accumulates in FP32 and rounds when it writes the dense
-base.
+shorter. A change of live page likewise starts from a copy of the dense base.
+Both run before the verify forward, in one launch for every layer, once the
+metadata refresh has resolved the round's pages
+(`KdaAttnBackend._prepare_retained_history`), and the launch reads
+`(H, qkv_ring_state)` without modifying `retained_slot_state`. With verify window T and capacity C, every layer acts alike: when H
+fits (`0 <= H <= C - T`), `eff = H` and a distinct live block gets a copy of
+the source dense base; when H overflows (`C - T < H <= C`), every layer folds
+records `[0, H)` into its live block and uses `eff = 0`; an invalid H (`< 0` or
+`> C`) writes the source dense base with no record applied (`eff = 0`). Both the
+overflow fold and the page move write the recurrent state only: the ring
+belongs to the execution slot, so it keeps its window across them. The same
+launch seeds an unseeded ring's rows 0..2 from the input block's three
+convolution taps (the first verify after a seed writes from row 3) and
+snapshots each row's `eff` and ring head. Verify reads only the snapshotted
+ring head and live blocks (deriving `eff` from H), and writes neither a block
+nor a count; the commit reads both snapshotted fields and derives the new count
+from `eff`. The base uses `--mamba-ssm-dtype` (FP32 or BF16). Replay
+accumulates in FP32 and rounds when it writes the dense base.
 
-Prefill starts from the logical state of its input page, then writes dense
-live and interior checkpoints and clears the rows' counts. A decode commit
-only advances the count, except in the forward that ends the request, which
-folds the records into the live block; a retraction folds them before its
-image is stored (above). A published or imaged block is therefore a
-self-contained dense checkpoint, and prefill to decode transfer carries it
-unchanged. A recycled slot may still count records of an owner whose end the
-device did not see, so the runtime clears the count whenever a slot gets a
-new owner (`reset_request_workspace`): at its first forward
-(`RuntimeStates.bind_stop_criteria`) and, on a PD decode node, already at the
-landing of a prompt computed elsewhere, which a retraction may fold before
-any forward (`ModelExecutor.reset_remote_prefill_cache_lengths`). A restore
-starts the slot at zero itself (`import_slot_state`).
+The ring window is materialized into a block's `conv_state` only at three
+boundaries (all clearing `(count, qkv_ring_state)` to `(0, 0)` afterward):
 
-The cache recipes reserve the record and count storage by resident request
-capacity, including the reserved slots in `RequestSlotLayout`. They budget
-original QKV, routing and generation stamps separately by verify batch size.
-Adding LCM pages increases the space for dense checkpoints while the record
-budget stays fixed. Prefill-only engines allocate no decode records.
+- **Request end**: commit folds records and writes the last 3 accepted ring rows into the live block.
+- **Retraction**: `fold_deferred_state` folds records and writes seeded ring rows across all layers before imaging; restore starts unseeded.
+- **Prefill continuation**: each layer's gather writes seeded ring rows over copied taps before prefill convolution, and a single reset clears `(count, qkv_ring_state)` after the last KDA layer.
+
+Overflow folds, page moves, and `weights` memory-saver release/resume do not
+materialize or clear the ring (the ring and `retained_slot_state` live in the restorable
+region). Published or imaged blocks are self-contained dense checkpoints.
+
+Execution-slot lifecycle follows [Scheduler: execution slots](scheduler.md#execution-slots):
+the executor clears fresh slots' counts and ring states before forward
+(`reset_execution_workspace`), retraction folds and clears each victim's
+execution slot ahead of fresh resets (`fold_deferred_state`; every listed fold
+carries a valid slot), and an in-forward finish folds and clears in commit.
+Records and rings never enter a retraction image and are untouched by PD
+landings, request-row rebinds, or restores.
+
+Cache recipes size per-slot records, pre-convolution rings (`T + 3` rows of
+`3 * heads * head_dim` elements, independent of the history capacity), and
+`retained_slot_state` to `RequestSlotLayout(max_bs).capacity` rows via
+`kda_execution_slot_bytes`, independent of `max_resident_requests`. Routing and
+`prepared_round_state` are budgeted by verify batch size; prefill-only engines
+allocate no decode records. On Kimi-K3 TP8 (`T = 4`, `C = 16`, 69 layers,
+4,608 BF16 channels): 4.245 MiB ring + 19.41 MiB FP32 records + 8 B state =
+23.65 MiB/slot. Adding LCM pages grows dense checkpoint capacity without
+growing the record budget.
 
 ### Python runtime: maps logical to physical, perceives as little as possible
 
@@ -702,14 +1021,14 @@ race the load, and in an eager break it would no longer run after the whole
 load. So a replay relies on the noted waits only on a pool whose class declares
 `layer_accesses_wait_for_load` (a subclass does not inherit it), set after
 auditing its accessors and the code that reaches them in a replay (the Kimi-K3
-pool). A replay on any other pool, or of a graph captured against another
-tracker than the pool's current one, or none, waits for the pool's whole Host
-load (its tracker's last layer) before the first segment instead, and skips the
-noted waits. A replay that relies on the noted waits has, like an eager forward,
-waited only for the layers it touched, not for a draft view's, which the
-whole-load wait covers on the Triton copy path (one kernel copies both): what
-touches a draft layer after the forward waits on the draft's tracker, as the
-context writes do.
+and DeepSeek V4.1 pools). A replay on any other pool, or of a graph captured
+against another tracker than the pool's current one, or none, waits for the
+pool's whole Host load (its tracker's last layer) before the first segment
+instead, and skips the noted waits. A replay that relies on the noted waits
+has, like an eager forward, waited only for the layers it touched, not for a
+draft view's, which the whole-load wait covers on the Triton copy path (one
+kernel copies both): what touches a draft layer after the forward waits on the
+draft's tracker, as the context writes do.
 
 A batched post-verification commit is the one side-cache writer that issues no
 fence of its own. It moves every bound layer's fields in a single launch, so it
@@ -751,8 +1070,9 @@ likewise orders itself behind that stream inside `zero_cache_pages`; there is
 no caller-side fence to remember.)
 Each op says how the scheduler guards its Device sources
 (`source_pinned`, see `scheduler.md` §2). A pinned op's sources stay cached
-and unevictable until the ACK, so its copy overlaps whatever the round does
-next and nobody waits on it. An unpinned op's sources (a retraction image's
+and unevictable until the ACK, so its copy overlaps page zeroing and ordinary
+forwards without fencing them (cooperative all-SM forwards fence pending
+kernel-IO writes before launch below). An unpinned op's sources (a retraction image's
 pages, or what an admission or a restore evicted under the write-back policy)
 may be re-granted in the same plan, so it is launched first and the fence
 stream the caller names --
@@ -767,8 +1087,19 @@ stream is current. Load-back destinations are never zeroed, and an abort
 frees its request's blocks while that request's forward may still be in
 flight, so the device handle orders the default stream behind the
 execution stream before every plan's loads and restores: the zeroing and
-the block copies, which wait there too, are absent from many plans. Every stream the Host
-cache executor orders against is an argument, never ambient thread state.
+the block copies, which wait there too, are absent from many plans. Every
+stream the Host cache executor orders against is an argument, never ambient
+thread state. When cooperative all-SM kernels (such as MegaMoE or Gluon
+Petit) cannot share compute units with concurrent SM-occupying transfer
+kernels, `DeviceHandle` fences any unretired kernel-IO write, load, or
+restore events onto the default stream via
+`HostCacheExecutor.fence_pending_transfers` right before forward launch
+(including idle DP forwards). Under kernel IO this serializes that round's
+pending pinned writes and full L2 load ahead of the forward, forfeiting
+layerwise load overlap; pure DMA transfers (`--kvstore-io-backend direct` or
+automatic DMA fallback) use copy engines rather than SMs and stay unfenced
+(except snapshot restores carrying slot-state imports), as do Shared L2 RDMA
+reads.
 Each submission kind uses its own staging lane (`cache/transfer/lanes.py`:
 the stream-ordered and pinned write-backs, the snapshot store, and the
 restore's two tiers): a lane uploads block metadata asynchronously and
@@ -797,6 +1128,56 @@ hold its tickets forever.
 A load-back's source is a published Host entry. L3 may return partial or
 missing objects before admission; publication requires complete rows and proven
 native retirement. The existing group matcher chooses the reusable boundary.
+
+### Lossless Host KV compression
+
+`HostCachePlan` derives raw packing and field offsets from the merged target
+and draft layout. The executor selects a `PrefixTransfer` once at startup.
+The executor takes an explicit compression configuration or `None` for raw
+prefixes. Both formats share the same streams, consumer tracking and ACK
+queue. Ordinary fields in a mixed batch use the same transfer backend policy
+as raw prefixes. The codec itself requires mapped Host access.
+
+`HuffmanPrefix` exposes two views of the same Host allocation. The scheduler
+binds each LCM parent to one group at a time, including a Host-only group
+for overflow slots. This group has no prefix keys and no Device counterpart.
+Allocation and eviction use the same calculation of required parents, with
+live or simulated holes respectively. Removing one KV block can free its
+primary parent and up to one parent per retained spill. The eviction planner
+uses this upper bound to decide when to recheck capacity.
+Placement updates the indexes for the primary blocks before placing the
+reserved slots in the same pool. Only the transfer layer interprets codec
+headers. The allocator sees slot references and the subset retained by each
+block.
+Flat overflow rows that straddle a parent boundary are left unused.
+The selected full-history group uses denser slots. Other groups and
+retraction snapshots keep raw packing. The [scheduler](scheduler.md)
+owns the spill slots through the references to each KV block.
+The executor reports actual spills after the write fence and before the
+first ACK in that batch. The rank keeps cache acknowledgments on the Python
+completion queue so the report runs before the scheduler receives the ACK.
+The forward stall check uses its own signal lane when async completion is enabled.
+A failed submission drains without acknowledging
+a partial copy.
+
+`HuffmanPool` orders K/V pairs by consumer. Each direction has bounded scratch
+in the memory saver's `cache_transfer` region. Each load copies ordinary
+fields first, using the transfer lane for its tracker index. This keeps
+in-flight block IDs separate while the codec reuses scratch in stream order.
+The load publishes each consumer after its last scatter, including consumers
+without KV fields. Image restores use separate lanes and wait for both tiers
+without publishing layer events.
+
+The pool loads a saved codebook or samples the first configured number of
+pages, excluding warmup. A worker waits for the histogram copy and builds
+the table while writes continue in raw format. A later write uploads the
+table on the writer stream before encoding. Its fence orders subsequent
+reads. Raw pages remain readable without a table.
+
+See [configuration and calibration](../configuration/cache-tiers.md#lossless-host-kv-compression)
+for setup. The
+[kernel README](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/kvcache/README.md#huffman-coding-for-byte-pages)
+describes the page format.
 
 ### Retraction image: two Host tiers, one executor, one ownership translation
 
@@ -925,7 +1306,7 @@ the writer's cyclic owner. Its bytes must be replicated within that owner
 subgroup; startup rejects head-partitioned fields in a page-sharded group.
 Replicated state groups keep the full rank in their keys.
 
-## block vs. page
+## `block` vs. `page`
 
 **`block` is the general concept; `page` is its specialization under
 KV-cache-based attention.** A block is one addressable cache unit of a
@@ -947,7 +1328,7 @@ Naming rule: reach for a `block` word by default; a `page` word asserts that
 the consumer is paged KV-cache attention, and is wrong anywhere that
 assertion doesn't hold.
 
-## page_table vs. block_table
+## `page_table` vs. `block_table`
 
 The two names are distinct concepts, not synonyms:
 
@@ -1040,7 +1421,7 @@ Perception rules per directory:
   hint, and queues the node the removal stops at for the dead-entry
   collection. Each change of a State checkpoint's residency reaches
   `CheckpointTree` the same way. No match reads it, evicting by segments selects along it
-  (`AdmissionPlanner`, and the Host's segment plan, `AcquireHostSegments`),
+  (`DeviceEvictionPlanner`, and the Host's segment plan, `AcquireHostSegments`),
   the collection of dead prefix entries finds them through it, and its walks
   follow parent pointers and insertion-ordered lists, never the map, so
   mirrored ranks agree.
@@ -1136,6 +1517,7 @@ already exported to its transfers. Ordinary fused/D publication deduplicates;
 an owner that will write past a published tail follows the reserved copy-in
 contract below.
 
+<a id="the-coordinator-layer-csrccachecoordinator"></a>
 ## The coordinator layer (`csrc/cache/coordinator/`)
 
 The coordinator is the scheduler's *sole* entry point into the cache
@@ -1172,10 +1554,10 @@ the components through the coordinator's accessors (`Store()`,
 `Evictor()`, `Prober()`, `Storage()`, `History()`, `Host()`). The coordinator orchestrates
 the request-level operations that change the cache -- admit, publish,
 restore, free -- over them, and choosing Device victims stays with the
-planner (`AdmissionPlanner`). The admission vocabulary (`PrefixProbe`,
+planner (`DeviceEvictionPlanner`). The admission vocabulary (`PrefixProbe`,
 `AdmissionResult`, …) is in `admission_types.h`. A rare path works through the same interfaces:
 `LoneRequestAdmission` (`lone_request_admission.h`, `scheduler.md` §1.4)
-plans with its own planner through `CacheCoordinator::AdmitWith` and moves
+supplies its eviction planner through `CacheCoordinator::AdmitWith` and moves
 blocks through the store and the evictor, without reaching the
 coordinator's internals.
 
@@ -1227,6 +1609,9 @@ Its responsibilities:
   State group's hits count from page 0 on both tiers, since a Host
   checkpoint may sit on the Device's last page); when the Device alone
   resumes furthest the Host tier mirrors its boundary and claims nothing.
+  Without KV groups the Host-suffix split is zero: State-only hits claim
+  the actual checkpoints, never an implicit Device prefix. This also lets
+  an empty-Device shared L2 pool pin Host checkpoints through the same probe.
   The probe records the longest usable KV boundary even when its State is
   missing, since admission uses that reach for the junction cut; with a
   State group the reach is at least the prefix-closed groups' coverage (on
@@ -1380,7 +1765,7 @@ Its responsibilities:
   something can reuse them (`SchedulerConfig::PublishesCompletedPages`,
   [scheduler §1](scheduler.md#1-admission-is-per-chunk)). Prefix-closed
   groups match first; non-closed groups (SWA, State) match only within the
-  boundary the closed groups settled (`match_order_` enforces this).
+  boundary the closed groups settled (`match_order` enforces this).
   A publication point is the request's computed frontier `T`
   (`Request::NumComputedTokens()`); when `T` is not a multiple of
   `prefix_granularity` the partial page holding rows `[kP, T)` is published
@@ -1440,7 +1825,7 @@ Its responsibilities:
   admission or a restore that evicts them counts them as request reclaim
   ([Scheduler §1.2](scheduler.md#12-state-groups-two-slots-natural-checkpoints)
   gives why and when a later request unmarks it).
-  Replayable groups are outside `match_order_` and skip publication on both
+  Replayable groups are outside `match_order` and skip publication on both
   tiers — never registered, never streamed to Host, never counted by
   `DeviceBoundaryResidency` — because their rows are approximations the
   model regenerates from re-fed tokens, not a function of the prefix alone.
@@ -1522,8 +1907,11 @@ Its responsibilities:
   request published (pages, tail, state slot 1) is queued before request
   ownership is released. Under write-through, ordinary sliding-window
   entries stream whenever published. The queue is drained by
-  `TierTransferManager::StartPendingStores(guard, cause)`, and every store it
-  issues pins its Device sources until the ACK. A retraction does not use the
+  `TierTransferManager::StartPendingStores(guard, cause)` in every plan, and
+  every store it issues pins its Device sources until the ACK; the scheduler
+  may emit such a pinned store some plans later (the Host store hold,
+  `scheduler.md` §2), but its ticket and pins start at the drain. A
+  retraction does not use the
   queue: the scheduler publishes the victim's computed prefix the same way,
   `CacheCoordinator::PublishedDataSlots` names the data slots that are
   published entries (with the key, logical index, and boundary kind each was
@@ -1567,6 +1955,17 @@ Its responsibilities:
   waits for, with its Device metadata, or not at all (`SettleEvictedSegment`,
   which also drops what a cap or the loss of every checkpoint boundary under
   it made dead meanwhile).
+  For one drain the pending records keep each boundary and interned key
+  alive. Merging and row deduplication can use these identities, including
+  the group and page offset. Transfer batches check for duplicate rows
+  before moving content hashes into columns. Only snapshot operations may
+  have no page rows because they also transfer a slot-state blob.
+  Settlement takes the segment by value and clears its members before
+  returning, releasing every member's Host and preservation references
+  before the call returns (and before the next segment settles), including
+  when placement fails or every block is already on the Host. At each ACK
+  the transfer manager settles ready segments in drain order and compacts
+  pending waits once.
   A superseded input (above) an admission or a restore evicts is dropped, as
   the reclaim of the request that superseded it.
   Write-through's publication and finish stores and L3 prefetches take Host
@@ -1606,9 +2005,22 @@ Its responsibilities:
   dropping it loses nothing a prefetch cannot read back. A checkpoint ranks
   clean by its State; one whose victim would also take a dirty page (above it
   or under it) ranks with the dirty Host-only cache instead. Evictions in the
-  clean class count as `HostEvictionStats::clean`.
+  clean class count as `HostEvictionStats::clean`. With
+  `--kvstore-evict-tail-checkpoints-first`, the local write-back LRU segment
+  planner ranks dirty Host-only partial-page checkpoints before other dirty
+  Host-only entries. Both classes keep their existing retention and access
+  order. A tail can resume only a prompt that shares its partial page.
   No group has a reserved capacity; every freed parent returns to the shared
   pool and can serve either State or history demand.
+  Host segment planning uses the same lower bound on removals as Device
+  admission. It rechecks capacity after enough removals to close the parent
+  shortfall, then checks each restoration. The eviction commit prefetches
+  location slots, entries, and removal data in stages. For pools that track
+  common entries, it reads paired copies directly from the index.
+  Acquiring a paired Host copy for write-back pins its boundary until the
+  last external reference is released, just like a Host lookup by key.
+  When a mutation callback can change the other tier, eviction counters
+  recheck peer residency after removal.
   The boundary tree counts each node's closed-group duplicates as entries
   arrive and leave; whether a page completes the Device prefix is read off
   the counts along its ancestors when a scan needs it, including gaps opened
@@ -1690,28 +2102,42 @@ Its responsibilities:
   holds the history it needs. Disk feeds only Host -- no admission probe
   reads it. Two transfers run through `DiskTransferManager`:
   * *Cleaning* copies dirty Host entries (those the Disk lacks) to Disk ahead
-    of need. A write-back's ACK queues the keys it published on Host; each
-    plan writes the oldest still-dirty ones, each with the dirty Host pages
-    above it nearest the root first, into Disk blocks `DiskCache` places
-    (free capacity, then the Disk's LRU through the shared
-    `TierEvictionPlanner`). The write holds its Host sources and Disk
-    destinations until every owner finished it, then publishes the Disk
-    entries with the Host entries' metadata; a Host placement can then drop
-    the Host copy without loss. The write-back segment plan
-    (`AcquireHostSegments`) drops clean entries before dirty ones; the
-    block-by-block placement (`AcquireHostBlocks`: prefetch and peer landing,
-    a retraction leg's fallback) still ranks them by recency alone. Cleaning
-    never removes a Host entry.
+    of need whenever Host's empty plus legally reclaimable Disk-clean whole
+    parents fall below the reserve target (derived from `max_write_host_blocks`
+    converted to whole LCM parents). Both GDS and LRU discover dirty candidates
+    from current residency in their active Host eviction order rather than
+    queuing write-back ACKs; each plan writes each candidate's dirty history
+    before State into Disk blocks `DiskCache` places (free capacity, then the
+    Disk's LRU through the shared `TierEvictionPlanner`, stopping at the first
+    infeasible row so discarded rows never trigger Disk evictions). The write
+    holds its Host sources, required Disk prerequisites, and Disk destinations
+    until every owner finishes it, then revalidates its dependencies and
+    publishes the Disk entries with the Host entries' metadata; a Host
+    placement can then drop the Host copy without loss. The write-back segment
+    plan (`AcquireHostSegments`) ranks a victim as clean only when Disk holds
+    every entry its expansion takes, and counts these evictions separately.
+    Block-by-block Host placement also reclaims safe Disk-backed copies
+    before ordinary dirty candidates. Cleaning never removes a Host entry.
   * *Prefetch* reads a waiting prompt's Disk-only prefix into Host before
     admission: the Disk's keys of the prompt stand in as Host hits for
-    `ReserveStoragePrefix` (the Host-suffix rule picks the boundary and the
+    `ReserveDiskPrefix` (the Host-suffix rule picks the boundary and the
     keys Host lacks), the request waits in `Prefetching` holding no Device
-    pages, and the read's Host entries are published when every owner
-    finished it and held for the request as its Ready hold, as an L3 GET's
-    are. A failed read drops the Disk entries it read.
+    pages, and the read publishes all Host entries and the tail hint
+    together after every owner succeeds. The request keeps them in its
+    Ready hold. A failed read revokes only Disk entries whose rows an owner
+    confirmed failed. Replica-wide Disk degradation revokes the Disk index
+    while issued tickets retain their blocks until retirement.
   A Disk entry leaves through `CacheEvictor::EvictDiskCachedBlock` (with its
-  State siblings), dead-entry collection, the tail cap or a clear; eviction
-  does no I/O.
+  State siblings), dead-entry collection, the tail cap, a cache clear,
+  confirmed per-row read failure, or replica-wide Disk revocation.
+
+  At Disk startup, `disk_settings` checks that the Host tensor is CPU, strided
+  and contiguous, has neither the negative nor conjugate bit set, and
+  matches the registered address and byte count within its backing storage.
+  Mismatched tensor or storage metadata raises `ValueError`. Python exceptions
+  raised during inspection propagate to `run_host`, which formats them via
+  `HostError::Python` during rank startup. The engine retains the original
+  storage through retirement.
 * **L3 under flat KV.** Host L2 is one compact pinned byte buffer indexed by
   CacheBlock IDs. D2H ACKs are replica-agreed and publish Host entries without
   waiting for L3. Independent PUT tickets pin resident Host sources at
@@ -1778,10 +2204,13 @@ Its responsibilities:
   then probes non-storage ownership across cache-owning ranks and DP. Protected
   Device/PD/tier transfers, suspended images and unrelated pins still refuse
   clear. Without storage, the ordinary indexed-cache clear rules remain intact.
-  Healthy storage preparation checks indexed owners while allowing its known
-  storage holds to drain; exact physical reference-count and occupied-slot
-  coverage checks apply when retaining recovery or old retained references
-  require local invalidation, rather than to every healthy flush.
+  Healthy storage preparation checks indexed owners while discounting known
+  Host and Disk transfer references. `HeldDiskBlockRefs` identifies the
+  indexed Disk sources and cleaning dependencies that
+  `CacheIsClearableAfterStorageDrain` can allow to drain. An unrelated pin
+  still refuses the flush. Exact physical reference-count and occupied-slot
+  coverage checks also apply when retaining recovery or old retained
+  references require local invalidation.
   Healthy outstanding L3 work gets the configured
   `async.clear_cache_drain_timeout_ms` budget (default 500 ms) to retire through
   normal control rounds. A healthy drained active namespace takes the strict
@@ -1792,11 +2221,18 @@ Its responsibilities:
   An unsafe active namespace or exhausted healthy-drain budget takes retaining
   clear instead. It detaches old storage tickets, invalidates the local indexes
   and switches subsequent L3 work to a fresh agreed generation without remote
-  purge. Old Host references and registration remain held until actual native
-  retirement; clear does not free them. Retained tickets consume Host and global
+  purge. The final clear still refuses pinned Disk entries. Retaining clear
+  also requires every occupied Disk slot to be indexed, then invalidates those
+  entries along with the other tiers. Old Host references and registration
+  remain held until actual native retirement. Retained tickets consume Host and global
   operation credits, while remaining capacity supports L2, L3 and recomputation.
   Even a merely slow healthy operation can cause this conservative private
   generation when its budget expires; the timeout does not prove native failure.
+
+  `CanPrepareStorageClear` refuses a flush with quarantined Disk work.
+  The forward reload drain checks `StorageNonStorageClearable` so it can
+  finish draining other transfers, report the flush refusal, and reopen
+  admission while the quarantined ticket keeps its buffers.
 
   The frontend combines every DP worker's reply. Independent Prefill services
   sharing an original namespace are outside that agreement: recovery generations
@@ -1815,10 +2251,10 @@ Its responsibilities:
   `server_args`. The metadata-only `/update_weight_version` endpoint rejects
   updates because it cannot coordinate worker namespaces or cache clearing.
   See [asynchronous L3](async-l3-cache.md) for ownership and retirement, and
-  [server configuration](../configuration/server.md#host-l2-and-mooncake-store-l3)
+  [server configuration](../configuration/cache-tiers.md#host-l2-and-mooncake-store-l3)
   for deployment settings.
 * **Reclamation and lifecycle.** `ReclaimExpired`, `Free`,
-  `ClearDeviceCache`/`ClearCache`, and `NumNewlyReleasableLcmBlocks` for
+  `ClearDeviceCache`/`ClearCache`, and `EstimateReleasableCapacity` for
   ranking retraction (preemption) victims. Device and Host evictions are
   counted by reason (`DeviceEvictionStats`, `HostEvictionStats` in
   `cache_evictor.h`); the counts are accounting only and never change
@@ -1843,29 +2279,55 @@ Its responsibilities:
   (`AcquireHostSegments`, above) also considers checkpoint boundaries on both
   tiers: history needed by a Device checkpoint retains its ordinary eviction
   rank even when no Host checkpoint remains below it.
-* **Mutation reporting.** `SetCacheMutationSink` (the sink `CacheStore`
-  holds) reports per-group Device insertions/removals, and the boundary tree
-  reports every change of a boundary's closed Host entries
-  (`CacheMutation::kHostResidency`); the scheduler folds them into one
-  externally visible prefix event per medium. Whether a scheduler-level
-  boundary is publishable on each medium is the coordinator's answer
-  (`GetBoundaryEventStatus`, read off the tree's per-tier closed-entry
-  counts), so the scheduler keeps no
-  residency counters of its own — only the token descriptor the event carries
-  and whether that event is currently out on each medium. A mutation only
-  marks its boundary for reconcile; `DrainKvEvents` publishes a boundary on a
-  medium while all Full/history entries reside there; auxiliary State/SWA do
-  not gate local residency. `KvEventPrefixView` exposes only ancestor-complete
-  prefixes: a Device boundary is out once its parent is out on the Device, a
-  Host boundary once its parent is out on either medium (write-back splits a
-  prefix across the tiers, and a router continues a Device match into the
-  Host). It withdraws descendants when an ancestor leaves and republishes
-  resident descendants when it returns. This changes routing visibility, not
-  physical eviction. Actual prefix admission still checks all required groups.
+* **Mutation reporting.** `SetCacheMutationSink` reports per-group Device
+  insertions and removals. The boundary tree reports Host and Disk changes
+  through `CacheMutation::kLowerTierResidency` and tracks auxiliary Device
+  rows needed by hybrid routes. The
+  scheduler folds these notifications into one prefix event per medium and
+  keeps the token descriptor and publication state for each boundary.
+
+  `RefreshBoundaryRoutes` caches each page's local residency, cumulative
+  Device prefix, and last missing blocks for recovery suffixes and sinks.
+  Each new page extends its parent's coverage without walking the prefix.
+  A Device gap inside a sliding window can require scanning the overlapping
+  window pages. The coordinator refreshes affected subtrees and maintains
+  the count of children with RAM and Disk routes. During subtree traversal,
+  each refreshed full-page boundary compares its propagated downward summary
+  (`full_chain`, `boundary_tokens`, `dev_prefix`, `last_missing`, and
+  `sink_last_missing_{host,disk}`) and effective three-tier
+  `CoverageBits(local_mask)` in place against its previous summary; traversal
+  prunes untouched children and descends only while the downward summary
+  changed (or on a full rebuild, tail, or first refresh) or an SWA group's
+  effective tier coverage changed such that its lookback bound
+  (`boundary_tokens + max(0, sliding_window - 1)`) reaches past the node
+  (descending only into children with `boundary_tokens` below that bound).
+  Per-coordinator refresh scratch buffers are reused across rounds.
+  A State-only residency change refreshes its endpoint with the
+  cached history coverage. Aggregate route changes propagate to parents
+  only while the aggregate changes. With fixed group geometry and window
+  sizes, sequential decode appends take constant route work per page.
+  A change to Disk availability rebuilds the forest. Bulk Disk invalidation
+  also clears aggregate Disk checkpoint counts in one pass.
+
+  A route uses a shared Device prefix across the required KV groups. Its RAM
+  suffix requires Host rows. Disk prefetch can fill that suffix from the
+  union of Host and Disk, including a history page with blocks spread across
+  both tiers. At the endpoint each State group can use its aligned checkpoint
+  on Device or Host for a RAM route, and on Device, Host, or Disk for a Disk
+  route. Interior history can support a longer recoverable endpoint.
+  `KvEventPrefixView::ApplyMutations` applies final residency for the whole
+  batch, then starts at the mutated boundaries. It visits unchanged
+  descendants when their parent's visibility or visible depth changes.
+  A decode append takes constant projection work per page. Device publication
+  requires a Device parent.
+  Host and Disk publication accept a parent visible on any tier, so an
+  ancestor can lead to a suffix on another tier. The projection withdraws
+  descendants that lose their parent chain and republishes them when it
+  returns. Actual prefix admission checks every required group.
   KV events require a Full/history group: State-only, SWA-only and State + SWA
   layouts must disable events. No structural ancestors are synthesized.
-  Descriptors survive while any Device entry, Host entry or pending Host store
-  remains, including auxiliary entries excluded from routing; a Host block
+  Descriptors survive while any Device, Host, or Disk entry or pending Host
+  store remains, including auxiliary entries excluded from routing; a Host block
   for a boundary with no descriptor (an L3 read) publishes nothing. Host
   eviction retains all-group residency checks. Nothing is decided
   mid-`Admit`, so one admission may evict a boundary's last cached copy and
@@ -1893,23 +2355,25 @@ claim remote objects as resident data.
 
 ### `AdmissionPlanner` (`admission_planner.h`, internal to the coordinator)
 
-The internal capacity planner behind `Admit`. It runs entirely on shadow
-occupancy — never mutating the real pool — and answers: *which cached blocks
-must be evicted for this admission to fit, while protecting the current
-prefix hits?* Its request inputs are immutable. Capacity calculation returns
-the block demands and copy-in reservations; candidate-constraint construction
-returns the protected locations and request releases. Checks and victim-set
-expansion receive these values explicitly. A local `AdmissionSelectionState`
-owns the mutable shadow, selected sets and traversal bookkeeping for one
-attempt. `Plan` returns its decisions, with no output references captured in
-the planner; the same request view can be planned again independently.
+`AdmissionPlanner` computes block demands and copy-in reservations from
+an immutable request view. If the demand already fits, admission skips
+victim selection. Otherwise it checks a capacity bound, then passes the
+demand, protected hits and request releases to `DeviceEvictionPlanner`
+(`device_eviction_planner.h`). Watermark maintenance calls the same
+eviction planner directly with a reserve demand and no request releases.
+Each attempt has its own `DeviceEvictionSelection` for shadow occupancy,
+selected sets and traversal state. Planning leaves the pool unchanged.
+Both callers record the pins discovered during the scan after planning
+and before committing any victims, including when the search failed.
 
 The algorithm: first check whether existing local holes plus
 empty parents fit with zero eviction. Before selecting victims, a relaxed
 capacity bound may reject an impossible admission. It overestimates removable
 cache entries and credits this step's releasable State input and newly expired
 window slots, never the live history or State output. Expired slots may still
-be shared or null; bucket, cache pin and segment restrictions are relaxed.
+be shared or null. The bound ignores bucket and segment constraints.
+It counts unpinned entries when pin reuse is enabled and uses the available
+order otherwise, since the pin counter can lag a peer's release.
 The bound counts the allocator's unreclaimed expired-slot range; the full
 pass filters that same range by ownership. State inputs use the same
 release-eligibility check in both passes, so the bound cannot fall below the
@@ -1956,6 +2420,8 @@ under the write-back policy cached members are recorded as one segment for the
 plan's write-back drain, including reusable released inputs. Superseded inputs
 remain excluded. `request_reclaim_for_write_back` counts the reclaimed entries
 considered by that drain, so its outcomes reconcile with eviction counts.
+Proactive evictions count separately under `device_evictions.watermark`
+and contribute to the same write-back outcomes.
 The shadow occupancy is a class of its own
 (`ShadowOccupancy`, `shadow_occupancy.h`) over one pool — holes per bucket,
 empty parents, the occupants left in each parent a victim leaves — with the
@@ -2040,10 +2506,10 @@ each one whole.
 When the shared pages leave the demand unmet as well, an admission whose
 request no other one holds pages beside (`LoneRequestAdmission::Admit`, which the
 scheduler calls once such a request's `Admit` failed) takes the candidates
-the segment rules passed over again, block by block. That pass is the lone
-request's own planner, `LoneRequestPlanner` (`coordinator/lone_request_admission.cpp`),
-a subclass that goes on where `AdmissionPlanner` stops: the ordinary planner
-has no notion of it. Block by block, a checkpoint leaves
+the segment rules passed over again, block by block. The ordinary admission
+planner uses `LoneRequestEvictionPlanner` for this retry. Compaction uses
+the same block expansion and checks its dense layout with `LoneRequestPlanner`
+(`coordinator/lone_request_admission.cpp`). Block by block, a checkpoint leaves
 alone with every State group's at its hash, as a nested one does — at a tail
 its eviction also takes the tail's other unpinned blocks, the KV block
 included, which the plan does not count; a page leaves with the blocks of its
@@ -2189,6 +2655,12 @@ draft backends/pools, cache storage, field placement, readiness, and optional
 physical arena. The builder passes these values explicitly to PD; none are
 attached to the event loop or added to the allocation owner after construction.
 
+MSA's dense and sparse routers bind the same cache pool. The model's MSA
+component owns that cache description; the dense router receives an MHA
+compute configuration with the shared head geometry and its dense options.
+Changing that compute view never allocates a second cache or changes the
+model's storage family.
+
 `CacheRecipe` (`recipes/base.py`) is a template method: `setup_for_layers()` is
 the one place the four stages appear in order. `setup()` delegates to it with
 the complete layer window and a standalone capacity validator. A family fills in uniformly named
@@ -2242,7 +2714,8 @@ physical allocation as before, without changing that capacity. A stage with
 fewer planes can leave memory unused because another stage limits the shared
 capacity. Fixed workspaces are charged once; they do not shrink automatically
 with the number of local layers. Offload retains its host-history and fixed
-hot-pool constraints and requires a complete field policy.
+hot-pool constraints and requires a complete field policy. PP budgets offload
+hash workspace using the device on which the stage allocates its arena.
 
 The agreement callback is supplied by the runtime, keeping recipe tests free
 of process-group dependencies. A local budget error is collected before any
@@ -2250,6 +2723,10 @@ rank raises, so peers do not hang in a capacity collective. Probe pools agree
 on the largest required working set, not the smallest memory-derived limit;
 zero-budget geometry probes keep their existing demand-sized behavior. Final
 rebind repeats resident sizing under the graph-adjusted budget.
+
+The startup allocator uses the resolved target verify width to reserve
+verification workspace. Ordinary decode has width one even when the launch
+arguments include a draft width.
 
 Backends report recipe-reserved workspace through `fixed_workspace_bytes()`.
 Stateless leaves report zero. Composites sum their children and any owned allocations.
@@ -2262,22 +2739,16 @@ ratio limit through `max_padding_fraction`; the common packer still validates
 field geometry, strides and block-size limits, and the profiled byte budget
 still bounds capacity. Grouping, packing, and allocation are unchanged.
 
-Hybrid recurrent recipes keep their groups balanced instead: every group's page
-spans the whole parent, so a parent is fully used only when every group fills
-the same planes. Both recipes size a plane segment to one SSM state and give an
-attention layer's K and V a segment each, so state pages carry no attention
-planes, and deal state layers round-robin. Qwen3.5 keeps its attention layers
-in one KV group, the full-history group drafters write through, and deals its
-state layers into groups of as many SSM states as that group has segments; a
-draft layer of a target attention layer's K/V bytes fills state segments, any
-other pads the state groups (`recipes/qwen35.py`). Nemotron-H's Mamba2 runs
-are four or five layers long; its recipe splits the attention layers into two
-KV groups (`recipes/mamba2.py`).
-Qwen3.5's state groups leave segments free, so its conv windows pack into them
-and KV pages carry no padding; Nemotron-3 Super's state groups fill every
-segment, so its KV pages pad by their share of the conv planes, about 1.5%.
+Qwen3.5 and Qwen3.8 keep one full-history group for target and draft K/V.
+They distribute state layers round-robin across checkpoint groups. In the
+plane-based layout, each group holds as many SSM states as there are K/V
+fields in the target and byte-matching draft layers (`recipes/qwen35.py`).
+Nemotron-H's Mamba2 runs are four or five layers long, so its recipe splits
+the attention layers into two KV groups and balances their segment-based
+planes against the SSM states (`recipes/mamba2.py`). The convolution planes
+account for about 1.5% padding in Nemotron-3 Super's KV pages.
 
-Qwen4-Exp also reuses the attention planes for PLE and QSA groups. A parent
+The Qwen4-Exp plane-based recipe also reuses attention planes for PLE and QSA groups. A parent
 belongs to one cache group at a time, so these groups do not need separate
 planes reserved in every attention or recurrent-state parent. Compressed QSA
 keeps its exact page stride; PLE and recent QSA state consume the explicit
@@ -2290,18 +2761,33 @@ make one of the engine's pipeline stages hold more bytes: a stage allocates
 every plane its layers' fields touch, so a field on a plane that no other layer
 of its stage uses costs that stage the whole plane.
 
-By default, Qwen4-Exp cache fields share one FlatKV plane per pipeline stage
-(uniform per-view K/V heads, no MXFP8). The complete cache plan gives each
-stage a plane containing only its fields, including independent draft fields
-on the last stage. All stages use the same group packing, block IDs, and
-agreed parent count. The packer computes field offsets, page strides, and
-plane size from the fields on each stage. Capacity uses the local plane size
-and the int32 address limits of all stages.
-All GDN layers form one state group, with each layer's SSM and convolution
-fields together.
+Qwen decoders use FlatKV by default and require uniform K/V head geometry
+within each compute view. The ordinary MHA recipe derives the target and
+draft layout from the target model. Each stage packs its own fields, including
+the independent draft fields on the last stage. All stages use the same group
+packing, block IDs, and agreed parent count. Capacity accounts for the local
+plane bytes and the int32 address limits of all stages. Qwen3 keeps the
+ordinary one-block packing for full-history and sliding-window groups.
+Qwen3.5 derives its GDN checkpoint groups from the target and draft layer
+counts so P/D peers with different attention TP sizes share the same groups.
+Qwen4-Exp combines all GDN layers in one state group with each layer's SSM
+and convolution fields together.
 Qwen3.8-Flash-Next has five groups: full attention, GDN state, PLE, compressed
-QSA and recent QSA. `--no-qwen4-exp-flat-kv` selects the ordinary layout,
-which retains its plane-based GDN grouping.
+QSA and recent QSA. Qwen4-Exp's plane-based layout uses the original GDN
+grouping.
+Each FP4 FlatKV head row packs its E2M1 payload followed by its E4M3 scales.
+The row has a single atom-page ID for the payload and scales. The plane-based
+layout uses token-major K scales and a `v_scale_interleaved` field with four
+consecutive V scale rows per group. The physical field layout determines the
+Host and L3 cache identity. The K/V byte totals include the FP4 scales in
+either layout, and the arena accounts for GDN state storage.
+
+Dense MXFP8 attention with 128-wide heads stores K/V on the shared plane and
+the interleaved scales on a separate scale plane on the same stage. The
+scale plane's per-block stride is smaller by the ratio of the K/V payload to
+its scales. The dense scale view and the K/V view therefore use the same atom
+page IDs. QSA sparse attention requires a K/V format its sparse reader supports.
+
 The recipe derives packing from the fields on each plane. On each stage
 with K/V, the largest local block rounded to a whole aligned K/V block
 bounds the K/V count. These stages use the smallest of those counts.
@@ -2312,12 +2798,11 @@ such as PLE in Qwen3.8-Flash-Next PP2, takes its count from that plane
 alone. A parent still belongs to one group at a time.
 
 The `flatkv_atoms` plane ID (with a stage suffix under PP) selects
-contiguous atom views for K/V and compressed QSA. Native byte-page layouts
-such as DeepSeek V4.1 keep their `flatkv` plane and explicit page strides.
-State, PLE and recent QSA retain raw
-scheduler IDs and explicit page strides. Other padded K/V fields, including
-sink-enabled SWA, retain page-indexed views with ordinary kernel-subpage
-translation. Padding alone never selects FlatKV.
+contiguous atom views for full-history K/V, paged MHA windows, and compressed
+QSA. State, PLE and recent QSA retain scheduler IDs and explicit strides.
+Native byte-page layouts such as DeepSeek V4.1 keep their `flatkv` plane and
+explicit page strides. Padded K/V on ordinary planes retains page-indexed views
+and ordinary kernel-subpage translation.
 
 For a full-history field page stride `S`, kernel page payload `B`, and
 scheduler block `b` containing kernel subpage `j`, the router emits atom page
@@ -2333,25 +2818,23 @@ selected for padded state pages must declare
 `strided_state` support and address input and output pools with their own
 runtime page strides.
 
-Before building a group's kernel tables, the memory plan checks its largest
-translated atom-page ID against signed int32 and its largest token write slot
-against the integer type the table's consumer stores slots in: int32 for the
-router's group stacks, int64 for compressed QSA, whose metadata kernel emits
-int64 locations. These bounds include the stride-derived multiplier, every
-kernel subpage, and the null page in the group's capacity; overflowing
-geometry fails at startup before any table value is narrowed.
-The recipe also caps the agreed parent capacity at the largest count every
-target and draft field can address: K/V and recent-QSA write slots, and
-compressed-QSA atom-page IDs. This keeps a larger GPU
-memory budget from producing an unbindable pool; a smaller draft payload
-can set the limit. The bound is independent of the kernel page size and,
-for write slots, includes the final page's token span. The bind-time check remains in place
-for explicitly constructed plans.
+Before building a group's kernel tables, the memory plan checks that the
+largest translated atom-page ID fits signed int32 and the largest token
+write slot fits signed int64. The bounds include the null page, physical
+field stride, kernel subpages and virtual owners. The router publishes int64
+token write slots for every group; cache recipes and PD peers share the same
+page geometry regardless of local write buffers. DSA selection and the
+paged MLA prefill planners also flatten the virtual table into int32
+read indices; binding checks that limit for the group served by each leaf.
+V4.1 separately checks the 64-row SWA and global pages its readers use.
+
+Qwen4-Exp FlatKV also bounds parent capacity by the atom-page IDs each target
+and draft view can address. The sparse QSA reader has a separate signed int32
+limit on its selected full-KV rows. The binder checks that read limit for
+the QSA view.
 
 L3 compatibility follows the cache layout signature, including field strides,
-payloads and group packing. The FlatKV flag is not a separate KV-producer
-option, so toggling it on a model whose layout is unchanged preserves its L3
-namespace.
+payloads and group packing.
 
 A single plane removes plane-specific holes when a parent belongs to a
 smaller group. It does not compress useful KV data: when the ordinary layout
@@ -2461,6 +2944,10 @@ The rows it re-feeds carry `extend_replay_lens_cpu` down the extend bundle
   shared rows therefore stay exactly what the first computation produced;
   only the private groups are rewritten.
 
+DeepSeek V4.1 engines that serve prefill reserve one BF16 KV gather buffer
+when binding the cache pool and reuse it across layers. The standalone decode
+role uses paged KV. Its recipe and pool binding both use zero prefill KV rows.
+
 The same backend narrows the CED decoder to each request's prompt tail
 (`decoder_view()`); the decoder's SWA rows are decode-only state and, being
 in the replayable group, are never expected from a hit either. Decoder SWA
@@ -2509,7 +2996,11 @@ K and V pages ride in two of the target's MLA planes, and the group packs as
 many pages as fit one such plane at a 16-byte-aligned stride, so a parent is
 the draft-less target's. KVP leaves that group unsharded, since PD cannot
 transfer K/V head rows out of a page-sharded group, and the draft's MHA config
-is built without KVP.
+is built without KVP. An MLA block draft whose every layer slides, such as
+Kimi-K3.1's DFlash2 drafts, owns the same group, with each layer's latent
+pages riding in one of the target's MLA planes. KVP leaves it unsharded too,
+since MLA DCP decode reads no sliding window, and the draft's MLA config is
+built without KVP.
 
 Capacity has three shapes, all on the base class. The default is the flat
 product (`parents × tightest packing × P`). A probe arena is the third and
@@ -2527,7 +3018,7 @@ to the scheduler's own `CapacityModel` (`recipes/scheduler_bridge.py` →
 group's demand at the configured concurrency and whose `LcmBlocksNeededFor`
 folds it by packing. The per-request working set — decode reservation,
 overlap-protected step, the blocks a tail handover holds for one admission, a
-State group's two slots, a sliding group's lookback and resident window — is
+State group's live slot, a sliding group's lookback and resident window — is
 therefore defined once, in
 C++, and the `Scheduler` bounds single requests against the pool with the
 same model (`docs/design/scheduler.md` §1.4). No recipe restates any of it.
@@ -2545,12 +3036,12 @@ The separate max_resident_requests sizes its request pool. A D role adds
 disaggregation-decode-extra-slots per attention DP rank to that pool so
 requests can receive KV while the model executes a full batch. Concurrent
 group sizing prices resident states, tails and protected windows against
-the resident capacity; execution scratch and checkpoint retention keep the
-execution bound. Neither value reserves enough history cache for that many
-maximum-length requests. Aggregate prompt and decode growth must
-still fit the recipe's reported token capacity. When that dynamic pool is
-overcommitted, admission can fail even though the batch still has a free
-sequence slot.
+the resident capacity; execution scratch, checkpoint retention and KDA
+retained history keep the execution bound. Neither value reserves enough
+history cache for that many maximum-length requests. Aggregate prompt and
+decode growth must still fit the recipe's reported token capacity. When that
+dynamic pool is overcommitted, admission can fail even though the batch still
+has a free sequence slot.
 
 When admission fails for capacity and no prefill can progress, the scheduler
 retracts a resident victim and grants the freed pages to the blocked request
@@ -2729,7 +3220,7 @@ stage whose fields miss the group -- so that rank sends nothing for it. The
 prefill checks those decisions against its cache groups once, when the decode
 registers (`validate_rank_owner_filters`); the sender applies them as given.
 A sharded source leaves the equal-TP empty-fragment route (one predicate,
-`_uses_whole_copy_route`, decides it for routing and served-rank sets alike),
+`uses_whole_copy_route`, decides it for routing and served-rank sets alike),
 but the sender folds every fragment with one contiguous span per page -- a
 whole field, or a head slice whose rows collapsed into one -- into its group's
 pages x fields grid, so KVP, pipeline stages, and replicated fields across
@@ -2955,6 +3446,53 @@ not require a GDN component. Recurrent shapes and replay settings are read
 only when that component exists; a recurrent layer label without matching
 linear-attention geometry still fails during recipe construction.
 
+### KPool selection split over attention-TP ranks
+
+Attention TP shards the attention heads, not the indexer: every rank of the
+attention-TP group projects the same index queries over the whole index
+cache, so a replicated selection repeats the same work on every rank.
+`KPoolRuntime` (GLM-5.3-Flash) splits it instead, with the group as its one
+parameter; a group of one rank selects every row whole.
+
+* **Prefill splits rows.** Rank `r` of `P` selects plan rows `r, r + P, ...`
+  (`KPoolRowShare`, built once per forward with the plan): a row's cost
+  follows its visible pools, and striding gives every rank the same mix of
+  each request's rows, whatever the batch's prefixes. It selects them as
+  request-local pool ids (`kpool_prefill_select_pools`); one all-gather of
+  the ids (2 KiB a row, a quarter of the expanded slots) puts every row on
+  every rank, and each rank expands them to FlatKV slots
+  (`kpool_expand_pools`). The selection treats rows independently under the
+  batch's `max_num_pools`, so a row selects what the whole batch selects
+  for it. The split saves each rank the other ranks' rows and adds a fixed
+  cost (the all-gather, the re-ordering and extra launches), so its
+  gate weighs the selection's work, the rows times the batch's
+  `max_num_pools` (the window every row's selection spans), rather than
+  either alone: a short chunk over a long prefix splits, as does a long
+  chunk with no prefix (`_PREFILL_SPLIT_MIN_ROW_POOLS`). The plan's host
+  lengths decide it, equal on every rank.
+* **Decode splits each row's pages.** A decode round has too few rows
+  (requests times the verify width) to share, over long histories. Rank `r`
+  scores every row's index pages `r, r + P, ...` and keeps their best
+  `topk_pools` with scores (`kpool_decode_select_candidates`); one
+  all-gather of the `(pool, score)` records and a merge on every rank
+  (`dsa_merge_candidates`) select each row's best `topk_pools`, which each
+  rank expands (`kpool_decode_expand_pools`). A rank scores a pool as the
+  whole-row scorer does, so the merge selects the whole row's pools. The row count is static per captured graph, so whether a round
+  splits, and its collective, are fixed per graph and equal on every rank.
+  The split adds a fixed cost (the candidate selection, all-gather and
+  merge) that only the saved page reads of long enough histories repay; a
+  graph cannot see the histories, so the row gate is a compromise over the
+  history lengths served (`_DECODE_SPLIT_MIN_ROWS`).
+* **Exactness.** Either split selects the set of pools the replicated
+  selection does, except pools whose FP32 scores tie a row's
+  `topk_pools`-th within rounding. The gfx950 scorers round a row's scores
+  with its place in a tile, and the radix selectors break exact ties in
+  arrival order, so the replicated selection already swaps such pools
+  between ranks and runs (about one pool in one row of a thousand on random
+  keys); a split hands every rank the same selection instead. Neither
+  fixes the order of a row's pools, which the radix selectors emit in a
+  run-dependent order.
+
 ## Code placement
 
 * Prefix-matching code (prefix hashing, match/lookup, reuse boundaries) lives
@@ -3057,7 +3595,7 @@ packing fold lives on the Python side of the contract
 per-forward mapping only subdivides `block_granularity → kernel_page_size`
 and never touches packing. No refactor is needed here.
 
-### Principle 4 — page_table vs. block_table: fixed in Python's own naming
+### Principle 4 — `page_table` vs. `block_table`: fixed in Python's own naming
 
 * C++ keeps its single generic `BlockTable` container — per this doc's
   vocabulary that is the correct name for the scheduler-side container; the
@@ -3200,7 +3738,9 @@ plan/arena/`CacheBlock` view, mirrored by the host tier. Specifically:
   *Storage vs. visibility*). Backends index their learned geometry by the
   bound id with no fallback (`CacheGroupGeometry.granularity_of` raises on
   unknown ids). Block drafters with attention layers use either target-owned full history
-  or a draft-owned sliding group checked by `check_block_drafter_storage`;
+  or a draft-owned sliding group checked by `check_block_drafter_storage`.
+  The ordinary and Kimi-K3 recipes give a block draft whose every layer
+  slides its own window group through `CacheRecipe.draft_window_tokens`.
   V4.1's same-checkpoint DSpark uses the target SWA group's extra fields. ✓
 * Capacity has three shapes and no more, and one place to read the scheduler's
   concurrency (see *The cache pipeline* above). ✓
@@ -3211,7 +3751,11 @@ plan/arena/`CacheBlock` view, mirrored by the host tier. Specifically:
 * One kernel layout has one definition. The interleaved mxfp8 KV-scale planes
   come from `plan.mxfp8_kv_scale_fields`, which also owns the page-span and
   head-dim constraints that layout imposes, so no recipe restates the shape or
-  re-checks the constraint. ✓
+  re-checks the constraint. Target and draft attention layers in the Qwen GDN
+  recipe use the same field builder with their own cache formats and head
+  shapes. The FP4 format packs two E2M1 channels per uint8 payload byte and
+  stores one E4M3 scale byte per 16 channels, inline in FlatKV and in separate
+  scale fields in the plane-based layout. ✓
 
 Verified end to end for this round: DeepSeek V3.2, R1, and V4-Flash, each
 × {CUDA graph, eager} × {spec, no spec}, against pre-refactor baselines
@@ -3222,7 +3766,7 @@ Verified end to end for this round: DeepSeek V3.2, R1, and V4-Flash, each
 **Configuration and placement.** `ServerArgs.resolve_kv_offload()` normalizes
 `--kv-offload-config`: target attention layer IDs, per-request hot capacity,
 Host GiB budget and prefetch overlap. The plugin recipe interprets model
-options, including the explicit `kv_offload_window_ring` HF override, and
+options, including `kv_offload_window_ring` from the flat `extra_server_args`, and
 declares a `KVOffloadPolicy` with field IDs, verify width, reserved/ring rows
 and selection dependencies. The common `CacheRecipe.setup()` binds request
 slots and the extend chunk bound. Recipes without offloading support reject
@@ -3262,6 +3806,44 @@ hot partition throughout PD landing and execution, so request-slot allocation
 and history-page admission provide the admission checks. Null and padding
 requests are masked before installing tags or writing KV.
 
+**Independent Host history.** With `independent_host_groups: true` in the
+Lite offload config, a completely offloaded `full_attention` group has a
+contiguous Host-only page ID space (tracked in the C++ scheduler as an
+`l1_mapped_host_pool` separate from shared GPU LCM parents). Its budget covers
+page zero and OS-page rounding of each field's mapping; startup CUDA-graph
+probes validate the full budget and bind only the probe's working pages. C++
+admission, eviction, prefill watermarking, and victim selection track each
+L1 mapped host pool alongside the GPU LCM pool without cross-pool candidate
+scanning, and reject unsupported GDS or Host L2 combinations explicitly.
+The group's prefix location index starts at its own parent, not at the first
+shared parent. Across every tier (Device L1, L1-mapped Host, Host L2, and Disk
+L3), `PrefixCacheIndex::NumPinnedEntries` maintains its pinned-entry count in
+O(1) directly on `CacheBlockControl`'s `1 <-> 2` ownership transitions via an
+RAII binding (`CacheBlockPinnedCounterBinding`), so admission, metrics, and
+clearability checks read pinned counts without walking the index; Host L2
+entries also bind their `BoundaryTree::Node` pinned counter as the secondary
+counter on `CacheBlockControl` for eviction. Each physical `CacheBlock` can
+bind to at most one `PrefixCacheIndex` entry at a time. While a cross-thread
+peer unpin (`PeerPinRelease::Release()`) is pending completion on the scheduler
+thread (`kPending` set before `finishPeerRelease()`), the entry remains counted
+as pinned until `finishPeerRelease()` drains it, keeping clearability checks
+conservative and Debug exact-walk assertions race-free.
+The normal scheduler tables and PD transfer manifests carry the pages of
+each group, so the prefill and decode ranks may use different placements.
+Device history, hot rows and metadata fit the ordinary device budget.
+
+The arena uses explicit registration for independent groups on NVIDIA CUDA.
+Non-NVIDIA platforms use the PyTorch pinned allocator. Coupled
+capacity uses logical Host bytes, including the null parent. Coupled arenas
+use explicit registration when the power-of-two allocations exceed the
+budget and the OS-page-rounded mappings fit. Otherwise they keep the cached
+pinned allocator and its allocation rounding. Workers prefault
+pages under the GPU's NUMA policy, with one worker faulting pages per node.
+Workers release the per-node lock before waiting for serialized CUDA
+registration, while keeping the NUMA policy active. Every interior
+registration boundary, including after a retry, aligns to both an OS page
+and a KV page so a DMA operation never spans two registrations.
+
 **Router access.** `KVOffloadAdapter` in `paged/offload_adapter.py` binds
 router layers to offloaded fields and groups. It selects the group's kernel
 page table and uses `seed_locations` to produce physical history/hot row
@@ -3273,10 +3855,14 @@ including those used by Index-K. The model passes its canonical Top-K and
 positions to `prepare_sparse_kv_access`, which returns projection destinations:
 hot rows for decode, or ordinary history rows
 for a field on device. The router substitutes the prepared hot read indices
-and write locations at leaf dispatch. An offloaded compute access requires a
-prepare for the same step and forward family. Index-K and shared-selection
-consumers keep canonical history IDs; models use the returned destinations
-without accessing the engine's tags or constructing physical field IDs.
+and write locations at leaf dispatch; custom sparse attention paths that invoke
+their own kernel directly can query `offloads_sparse_kv(layer)` and
+`sparse_kv_read_indices(layer, selection)` to obtain the same prepared hot-row
+mapping without reaching into private adapter state. An offloaded compute access
+requires a prepare for the same step and forward family. Index-K and
+shared-selection consumers keep canonical history IDs; models use the returned
+destinations without accessing the engine's tags or constructing physical field
+IDs.
 
 **Lookup and replacement.** Each field has a request-private LRU permutation
 over ordinary hot slots. A resolve processes the multi-query selection union
@@ -3336,7 +3922,8 @@ and mixed-arena sleep/wake are unsupported. Eager and CUDA-graph decode
 use the same batch, access, and accepted-writeback hooks; execution details are
 in `unified_path.md`, "Sparse KV offloading".
 
-## Diagnosing prefix cache misses
+<a id="diagnosing-prefix-cache-misses"></a>
+## Prefix cache miss diagnostics
 
 For a diagnostic replay, setting `TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS` emits
 one `PrefixCacheDiagnostic` line per successful first admission. The snapshot
@@ -3510,3 +4097,295 @@ The runtime retires replay before reading or reusing its old State block or
 request slot. It materializes the state at a request exit to cover published
 checkpoints and snapshots. Until then the bank and live block together
 describe the logical frontier. This adds no State slot or cache span.
+
+Retained GDN history uses `RequestSlotLayout(max_bs).capacity` rows, the
+same execution-slot layout as KDA. Each row owns an FP32 record arena for
+normalized keys, corrections, and log decays, plus a pre-convolution ring
+and its accepted count and head. The workspace keeps its addresses and
+contents in the restorable `attention_state` region across `weights`
+release and resume. A prefill continuation restores recurrent history into
+its gathered input before the scan writes the next dense checkpoint.
+A retraction plan names live pages by group and execution slot. The runtime
+writes accepted state into those pages before snapshot, then clears the
+slot. The snapshot carries the dense pages, and the recovered request
+starts with an empty history slot.
+
+## Hybrid recovery eviction
+
+Under pressure, `PublicationPreview` describes the completed components that
+the admission will publish. It reuses `CompletedBlockRanges` and the recovery
+resolver, and augments plan-local lineage and coverage. A new intermediate
+State can shorten a descendant's fallback and reduce its exclusive suffix
+before the next victim is chosen. The preview changes no live registration,
+stamp, watermark or reference count.
+
+Producer-owned preview points cannot fund capacity. Their exact component
+locations, canonical duplicates and required route dependencies are excluded
+before building request-reclaim candidates. Admission and compaction share
+that exclusion; a failed plan discards the preview. Publication commit remains
+the only operation that creates readable cache identities.
+
+Typed residency, reserved-promise and checkpoint-use events connect existing
+RAII owners to dependency metadata. Peer use and last-use release retain
+distinct causes, and precise demotion results identify the keys and tiers
+actually changed. They do not introduce a second event queue or allocator.
+
+Recovery availability counters update with the index and are sampled in O(1).
+Metrics distinguish Host-loaded KV suffix tokens from the additional resume
+tokens supplied by Host State. Neither is a historical-compute missed-token
+oracle. Selection time counts committed plans; failed attempts leave retention
+statistics unchanged.
+
+Physical release counters belong to the pools: dropping a cache reference
+does not increment them while a request or transfer still owns the slot.
+The last child owner increments its group's slot count; emptying the parent
+also increments that group's parent count, before the parent can bind to a
+different group. These counters include all release paths, not only GDS, and
+are exposed by group and tier without scanning the cache.
+
+At native debug log level, pressure plans keep transient GDS score
+observations (stamp, fallback, relief and cause) and emit them only on commit.
+Rolled-back trials discard their observations. This trace and the existing
+peer estimation-error histogram support attribution without introducing
+per-prefix Prometheus labels or a permanent decision journal.
+
+Physical victim sets carry only their members and removal semantics.
+`PlannedEviction` owns GDS commit metadata once per plan; LRU selections
+allocate none. Moving or abandoning a selection has no cache side effects.
+Commit prepares required Host reservations and records fresh rejection before
+Device removal, then applies the plan's watermarks, statistics and trace once.
+Host-only plans still commit even when they remove no Device blocks.
+Admission skips the eviction call only when both physical victims and GDS
+commit metadata are absent; publication and allocation still run normally.
+The member arena outlives the selected sets, and each compaction retains its
+own plan through placement. Selection order, cascades and write-back segment
+boundaries remain the planners' decisions.
+
+`--prefix-cache-evict-policy lru` retains legacy Device and Host retention and
+segment policies. `gds` requires State groups and explicit finite prefill
+cost coefficients D > 0, E >= 0. It shares logical retention across Device
+and Host. Published Disk data participates in recovery, but future Disk
+capacity and unfinished cleaning do not guarantee retention. Retention rejection never
+rejects the producing request.
+
+`CheckpointTree` owns lineage, freshness and reuse stamps. Its non-owning
+`RecoveryIndex` registrations describe history, sliding windows, sinks and
+partial tails with shared binary ranges. Canonical residency handles update
+shared ancestors and affected cached routes. Destroy registrations before
+cache groups so callbacks cannot query destroyed matchers. LRU does not
+register ranges. Matching and planning share the exact-boundary resolver:
+one Device-prefix/Host-suffix split, whole tails on one tier, independent
+State groups and required windows. Arbitrary per-key tier unions are invalid.
+
+With Host, a pressure plan overlays hypothetical residency changes without
+mutating the index. Overlay mutations refresh only routes watching changed
+ranges; untouched ordinary routes read the resident result. Copy alternatives
+are resolved separately. A plan reuses its coverage until residency or logical
+survivors change, and rollback restores coverage with the route overlay.
+Placement may remove a duplicate or reserve a migration;
+only the joint logical choice may lose a recovery identity. Every originally
+ready, Disk-recoverable or guaranteed-pending survivor must have a legal final route. Physical
+eligibility, heavy-path coordinates, coverage and selection remain plan-local.
+The no-Host planner retains its versioned heap and explicit block fallback.
+There is no persistent selection heap or constant-time pressure guarantee.
+
+Host placement builds coverage before a pressure trial's snapshot, so a
+rejected trial restores the same coverage rather than rebuilding it for the
+next demand. Demand alone does not change coverage; residency and survivor
+changes still invalidate it, except that removing a Host copy unused by every
+selected surviving route preserves that coverage. The route overlay still
+records the removal; subsequent rows reuse the unchanged selected paths.
+Device removal, logical loss and Disk-backed replacement retain their normal
+coverage invalidation. Free capacity needs no snapshot. Without a Disk
+pool, placement skips the clean-copy scan entirely. Within one Host plan, a
+failed single-block demand can be reused for the same group and ownership
+bucket until any segment succeeds. Other groups and buckets are still tried;
+multi-block failures are not reused as single-block failures. No refusal is
+remembered across plans, and rejection counters still count every refused row.
+
+Optional Host placement keeps the complete cross-tier recovery view but builds
+only Host physical candidates. It cannot remove Device copies or choose a
+logical victim, so it needs neither the Device candidate census nor the Device
+held-State scan. Plans that permit logical loss, Device admission, compaction
+and cleaning retain both tiers' candidates and held checks. This changes the
+metadata prepared by the same planner, not its placement or retention rules.
+
+Device pressure first tries eligible copy-only releases across the candidate
+census before migration or logical loss. Each release must preserve complete
+routes, including the single Device-prefix/Host-suffix split; a same-key Host
+copy does not prove safety. This pass creates no Host demand and advances no
+watermark. It checks only routes watching the candidate's leaf, stops at the
+first broken route, and changes the shadow only after every affected route
+passes. Required keys without backups fail before route resolution. One
+physical capacity shadow tracks relief incrementally; trials neither clone
+the growing plan nor scan unrelated checkpoints. LRU and no-pressure admission
+are unchanged.
+
+Remaining preservation trials may reserve Host capacity. Failure to preserve
+cache content is not itself an admission failure or fresh rejection: the
+latter requires a separate logical score comparison. If the joint heuristic
+stalls, retain the initial safe Device releases, discard its later tentative
+Host victims and reservations, then retry without migration. Ordinary Device
+losses use Device scores. If held State or shared dependencies leave no eligible
+whole unit, reclaim the complete eligible Device census through the same
+physical ownership and protected-input constraints. Record every route actually lost by that fallback;
+a held State does not pin otherwise unowned history. Only actual insufficient
+group/bucket capacity may fail this retry. Exceptional block fallback has no
+finite single-unit exclusive score and does not advance either watermark.
+Failed attempts leave both tiers and committed statistics unchanged.
+
+For pressure in tier t, rank an eligible point by
+`stamp_t + C(fallback, position) / relief_t`, where
+`C(a,b) = D*(b-a) + E*(b-a)*(b+a)/200000`. The joint fallback is the nearest
+surviving usable ancestor without Disk. With Disk, subtract the point's read
+cost from the cheapest surviving ancestor's read-plus-prefill cost, including
+cold recomputation, and clamp the benefit at zero. Relief counts exclusive eligible slots in tier t,
+weighted by `1 / packing(group)`; cancelling proposed Host copies also
+relieves Host demand. Group/bucket `Fits` remains authoritative. State copies
+identify a logical point, but its KV stays when another survivor needs it.
+
+Device and Host have independent watermarks. Only committed normal logical
+choices advance the pressure domain's watermark. Strictly cheaper fresh
+points may be rejected without advancing it. Pure migration, duplicate
+removal, copy ACK and optional-copy rejection do not age logical retention.
+Committed use and last State-owner release refresh both domain stamps;
+read-only probes do not. A failed preview changes neither residency nor stats.
+
+Write-back first reserves all required Host destinations and holds existing
+Host dependencies, then removes Device copies in dependency order. Required
+pending registrations are owned by `PendingHostStore`; an unreserved optional
+record is not a promise. The drain consumes reservations and publishes after
+ACK. Sources keep the existing unpinned, stream-ordered eviction contract.
+Extra dependencies may be copied while their Device copies remain. Physical
+releases, reserved copies and logical losses therefore have separate counts.
+
+Write-through publication uses optional Host admission: free or safely
+reclaimable copies only. Skipping a replica preserves Device publication.
+Sources stay pinned until ACK; pending copies cannot supply Device capacity.
+After ACK, Device duplicate removal can use the legal Host route. This mode
+does not implicitly enable eviction write-back. Host-only allocation also
+uses the joint policy. Fixed-slot compaction clears only a safe duplicate or
+orphan rather than bypassing logical selection. Explicit lifecycle cleanup
+remains separate from pressure ranking.
+
+Superseded-checkpoint hints do not override GDS on either tier or in-flight
+stores. Explicit peer handoff keeps its no-write-back disposition and access
+epoch race checks. Imports hold metadata through their owning transfer;
+metadata alone makes no recovery point readable.
+
+Disk is a source for the existing logical Host suffix, not a third GDS domain.
+The range index tracks published Disk residency and distinguishes a ready
+memory route from one requiring prefetch. Read cost is the explicit per-block
+fixed cost plus the aligned Host block bytes times the byte coefficient;
+unique logical blocks across groups are summed consistently by every scheduler.
+Ordinary admission still requires Device/Host data. Disk replacement remains
+LRU/retention; losing a Disk-only dependency invalidates affected routes without
+advancing either GDS watermark.
+
+Host placement reclaims dead entries and usable Device duplicates before
+safe same-key Disk copies, then considers dirty logical losses.
+GDS trials these removals through the resolver and ranks clean copies by added
+read cost per Host relief. Legacy block placement shares the segment planner's
+Device KV duplicate checks, including the contiguous prefix and sliding-window
+constraints, and includes every unpinned State sibling in copy classification.
+A Disk prefetch checks credits before planning, pins exact Disk sources,
+and reserves a complete Host boundary transactionally. A failed boundary evicts
+nothing. Existing warm Host dependencies are protected during allocation;
+admission probes again after I/O. Arrival alone is not checkpoint reuse.
+
+Both GDS and LRU cleaning derive useful dirty closures from the current Host
+residency in their active Host eviction order, then write their history before
+State. Both maintain a free-plus-clean reserve of whole LCM parents bounded by
+Host capacity and the configured write credits (`max_write_host_blocks`
+converted to whole parents via ceiling division by the densest Host packing).
+Candidate selection is plan-local; each cleaning pass rediscovers copies made
+dirty by Disk loss. Both policies respect the write-operation limit and reserve
+foreground read capacity. Cleaning length and reuse gates apply to the
+candidate tip, never to its required ancestors, and gated candidates are
+rediscovered from residency on a later pass once they qualify. A published Disk
+tip remains eligible when its lost ancestor copies need cleaning again: new
+Disk entries do not inherit Host's tier-local reuse bit. Neither policy queues
+write-back ACK notifications (`QueueCleaning` is a compatibility no-op and
+`max_queued_cleanings` / the queued-cleanings gauge remain for config/metric
+compatibility and report zero), so unused notifications consume neither queue
+space nor the dropped cleaning counter. Rank compressed paths / checkpoints
+before expanding candidate keys, and place candidate branches incrementally
+until write credits are filled so later branches never pin Disk parents away
+from higher-priority branches. Published Disk prerequisites remain held during placement and I/O; under LRU,
+history Device prerequisites strictly remain on Device and tail lifetimes stay
+valid across both issue and ACK, while State prerequisites may independently
+fall back to Disk. Cleaning skips Disk eviction of counted Disk-clean Host
+parents (and stops when Disk is saturated by clean reserve), preventing
+clean-reserve thrashing. Under LRU, `CleanReserveStatus` scans lowest-packing
+groups first and also counts whole Host State parents whose checkpoints are
+unpinned and demoted (`VictimClass::kDemoted`, which `planHostSegments` evicts
+ahead of `VictimClass::kClean` without Disk copies) toward the clean-reserve
+target, while excluding non-Disk demoted parents from
+`counted_disk_clean_parents`. Pending writes do not count as prerequisites, and
+failed placement stops at the first infeasible row so only the
+dependency-ordered prefix commits Disk evictions. Repeated Disk write errors
+enter an exponential tick cooldown that probes periodically and resets on any
+successful Disk write. Separately, empty cleaning scans (no branch placed while
+below the clean-reserve target) enter an exponential tick backoff (`8` to `256`
+ticks) so sustained short, un-reused, demoted, or pinned Host traffic does not
+rescan the Host pool every tick. Backoff wakes immediately on Disk membership
+mutations, qualifying Host inserts (State-only under LRU hybrid), dirty repair
+ancestor inserts beneath existing Disk entries, qualifying Host first
+acquisitions (`require_reuse_for_cleaning`), qualifying undemotions, monotonic
+`pending_host_key_settlements` changes when pending Host stores were observed,
+and Disk operation completion/detach; after `3` consecutive signal-triggered
+wakeups that still place zero blocks, the wakeup-storm breaker enforces the
+exponential cooldown unconditionally until expiry or placement/completion.
+Fallback LRU repair scans bound both raw RB-tree steps and surviving dirty
+repair candidates per tick and rotate a resume-epoch cursor across ticks so
+newer repairable ancestors behind thousands of older clean entries are reached
+without starving or stalling a single scheduling step. Maintenance
+source handles let peer no-write-back demotion reach queued and issued
+cleaning; issued buffers retire at ACK and demoted results are not published.
+A newer real use cancels an older demotion. Failed reads invalidate only their
+exact source incarnation, even if another I/O owner still holds its bytes.
+
+`host_cache_stats().gds_evictions` and serving metrics distinguish logical
+loss, fresh rejection, Device releases, Host reservations and optional-copy
+rejection. `tokenspeed:gds_watermark` and `tokenspeed:gds_host_watermark` report
+the pressure-domain watermarks. These diagnostics do not drive scheduling.
+
+
+An in-forward checkpoint may carry one CPU production receipt with its extra
+State block count. It owns no cache blocks. Committing fresh logical rejection
+charges that receipt once, before removing the checkpoint. Preview failure,
+replica rejection and migration do not charge it; natural checkpoints never
+inherit whole-forward cost. Runtime producer bytes and GPU cost are currently
+unmeasured and reported explicitly, rather than assumed to be zero.
+
+Optional prefix-load telemetry records one copy-stream event interval per local
+batch after prerequisites and transfer-table preparation. Normal completion
+polling retires it without a new synchronization. Request records share a batch
+ID and carry its duration only once, together with resolved transport, group
+row counts and payload bytes. Unsupported timing devices report no duration.
+These observations do not alter admission or retention. Full planning-attempt,
+cleaning and dependency-mutation profile spans include failed attempts; the
+committed-plan time counter alone is not total cache or scheduler CPU time.
+
+### V4.1 prefill Indexer packed-history scratch
+
+KVP Indexer history materialization may retain its packed result within one
+model forward. This is disposable execution scratch, not a prefix-cache entry
+or request state: LCM pages remain authoritative and no scratch survives a
+forward boundary or retraction. The backend clears it on pool publication,
+metadata replacement, global writes, and forward begin/end. Standalone stages
+clear it before use as well.
+
+Reuse keys are canonical owner, request index and history row count. Query
+counts and scoring-window counts are deliberately absent: ranks with no local
+queries still visit the request and participate in its first gather. Repeated
+local scoring windows reuse the same packed bytes, including page-local scales
+and the zero null page. Reindex can reuse K but still computes its own scores.
+Decode keeps its existing fixed-shape materialization and local-index paths.
+
+Retention is bounded by the packed size of one maximum-context ratio-1 history,
+charged separately to prefill KVP workspace. Eviction uses the common sequence
+of canonical request keys, with consecutive duplicate visits permitted across
+ranks. Requests larger than the reservation fail rather than silently taking
+rank-dependent fallback collectives. This requires identical owner/request
+traversal and cache invalidation on all members of the KVP group.

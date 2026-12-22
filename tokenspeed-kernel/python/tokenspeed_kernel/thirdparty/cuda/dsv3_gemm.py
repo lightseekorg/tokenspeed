@@ -24,28 +24,16 @@ Provides dsv3_router_gemm with cuBLAS fallback for num_tokens > 32.
 """
 
 import functools
-from pathlib import Path
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
-
-
-def _objs_dir() -> Path:
-    return Path(__file__).resolve().parent / "objs"
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
 @functools.cache
 def _load_dsv3_gemm_module():
     """Load the pre-compiled dsv3_gemm shared library via TVM FFI."""
-    import tvm_ffi
-
-    so_path = _objs_dir() / "dsv3_gemm" / "dsv3_gemm.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel dsv3_gemm library not found at {so_path}. "
-            "Run `pip install -e tokenspeed_kernel/python/` to build."
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("dsv3_gemm")
 
 
 def dsv3_router_gemm(

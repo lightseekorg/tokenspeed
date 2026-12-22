@@ -49,6 +49,9 @@ from tokenspeed.runtime.layers.attention.backends.state.mamba import (  # noqa: 
 from tokenspeed.runtime.layers.attention.configs.linear_attn import (  # noqa: E402
     Mamba2Config,
 )
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
+    TorchMemorySaverAdapter,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -71,6 +74,8 @@ def _backend():
         head_k_dim=D_STATE,
         head_v_dim=HEAD_DIM,
         conv_kernel_size=4,
+        num_householder=1,
+        decay_lower_bound=None,
         layer_ids=(0,),
         tp_size=1,
         chunk_size=CHUNK,
@@ -90,7 +95,11 @@ def _backend():
         components=(spec, mamba2),
     )
     backend = Mamba2AttnBackend(config, spec)
-    backend.cache_pool = object()
+    backend.cache_pool = SimpleNamespace(
+        arena=SimpleNamespace(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
+    )
     return backend
 
 
@@ -274,6 +283,7 @@ def test_outer_graph_replays_mamba2_lengths_pages_and_states(batch_size):
     cases.append(([1] * batch_size, [0] * batch_size))
 
     owner = object.__new__(PrefillGraph)
+    owner.memory_saver_adapter = backend.cache_pool.arena.memory_saver_adapter
     owner._narrowing = None
     owner.config = SimpleNamespace(
         global_rank=1,
@@ -281,6 +291,7 @@ def test_outer_graph_replays_mamba2_lengths_pages_and_states(batch_size):
         max_num_seqs=4,
         data_parallel_size=1,
         prefill_graph_capture_batch_sizes=[batch_size],
+        prefill_graph_ordinary_only=False,
     )
     owner.disable = False
     owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None

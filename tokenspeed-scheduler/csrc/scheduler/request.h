@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <limits>
@@ -37,7 +38,7 @@
 #include "fsm/forward_events.h"
 #include "fsm/forward_states.h"
 #include "fsm/states.h"
-#include "scheduler/request_spec.h"
+#include "core/request_spec.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -46,6 +47,9 @@ class Request {
 public:
     Request(const RequestSpec& spec, std::int32_t prefix_granularity, bool awaits_bootstrap);
 
+    // Last reason a hinted reader kept local admission available. Emitted only when it takes it.
+    const char* peer_local_reason{nullptr};
+    std::chrono::steady_clock::time_point SubmittedAt() const { return submitted_at_; }
     const std::string& Id() const { return id_; }
     std::uint64_t AdmissionId() const { return admission_id_; }
     std::uint64_t NextRestoreSequence() {
@@ -172,7 +176,9 @@ public:
             generated_tokens_at_admission_ = GeneratedTokens();
         }
         state_ = std::visit(
-            [&event](auto&& state) -> fsm::State { return fsm::ToState(std::forward<Event>(event)(std::move(state))); },
+            [&event](auto&& state) -> fsm::State {
+                return fsm::ToState(std::forward<Event>(event)(std::forward<decltype(state)>(state)));
+            },
             std::move(state_));
         if constexpr (std::same_as<std::remove_cvref_t<Event>, fsm::SchedulePrefillFirstChunkEvent>) {
             forwardResources("first admission").req_pool_index.BindOwner(id_, admission_id_);
@@ -205,7 +211,8 @@ public:
                 using State = std::remove_cvref_t<decltype(state)>;
                 if constexpr (std::same_as<State, fsm::Prefetching>) {
                     return &state.Admission();
-                } else if constexpr (std::same_as<State, fsm::Submitted> || std::same_as<State, fsm::Bootstrapping>) {
+                } else if constexpr (std::same_as<State, fsm::Submitted> || std::same_as<State, fsm::Bootstrapping> ||
+                                     std::same_as<State, fsm::PeerLooking>) {
                     return &state.admission;
                 }
                 return nullptr;
@@ -219,7 +226,8 @@ public:
                 using State = std::remove_cvref_t<decltype(state)>;
                 if constexpr (std::same_as<State, fsm::Prefetching>) {
                     return &state.Admission();
-                } else if constexpr (std::same_as<State, fsm::Submitted> || std::same_as<State, fsm::Bootstrapping>) {
+                } else if constexpr (std::same_as<State, fsm::Submitted> || std::same_as<State, fsm::Bootstrapping> ||
+                                     std::same_as<State, fsm::PeerLooking>) {
                     return &state.admission;
                 }
                 return nullptr;
@@ -294,6 +302,12 @@ public:
     // pages, each chained on the one before. A page is hashed once, the first
     // time it is asked for: its tokens never change.
     std::span<const std::uint64_t> KvEventBlockHashes(std::size_t num_pages);
+    // Looks up a previously cached or remembered KV-event block hash for `page`
+    // without forcing FNV-1a hashing of earlier cached prefix pages.
+    std::optional<std::uint64_t> CachedKvEventBlockHash(std::size_t page) const noexcept;
+    // Records an already-known KV-event block hash (from `kv_event_boundaries_`
+    // or newly computed) when extending this request's contiguous cached window.
+    void RememberKvEventBlockHash(std::size_t page, std::uint64_t hash);
     std::span<const std::int32_t> TokenSlice(std::int32_t begin, std::int32_t size) const {
         return token_container_.TokenSlice(TokenContainer::Window{.begin = begin, .size = size});
     }
@@ -331,6 +345,20 @@ public:
     std::int32_t RequestPoolIndex() const { return forwardResources("RequestPoolIndex").RequestPoolIndex(); }
 
     bool HasDecodeSlot() const { return forwardResources("HasDecodeSlot").decode_slot.valid(); }
+
+    // Execution workspace row in 1..max_batch_size (decode permit on Role::kD,
+    // request row otherwise; -1 if unassigned). Requires ForwardResources.
+    // See docs/design/scheduler.md#execution-slots.
+    std::int32_t ExecutionSlot(Role role) const {
+        const fsm::ForwardResources& resources = forwardResources("ExecutionSlot");
+        if (role == Role::kD) {
+            return resources.decode_slot.valid() ? resources.decode_slot.slot_ : -1;
+        }
+        return resources.RequestPoolIndex();
+    }
+
+    // Whether a forward ran under the current ForwardResources (requires ForwardResources).
+    bool ExecutionSlotForwarded() const { return forwardResources("ExecutionSlotForwarded").execution_slot_forwarded; }
 
     // The reference must not outlive the request or cross Request::Apply.
     fsm::ForwardResources& ForwardResourcesRef() { return forwardResources("ForwardResourcesRef"); }
@@ -390,7 +418,6 @@ public:
                 [](const fsm::PeerLooking&) -> std::string { return "PeerLooking"; },
                 [](const fsm::Prefilling&) -> std::string { return "Prefilling"; },
                 [](const fsm::RemotePrefilling&) -> std::string { return "RemotePrefilling"; },
-                [](const fsm::PeerLanding&) -> std::string { return "PeerLanding"; },
                 [](const fsm::PrefillAwaitingResult&) -> std::string { return "PrefillAwaitingResult"; },
                 [](const fsm::PrefillAwaitingDestination&) -> std::string { return "PrefillAwaitingDestination"; },
                 [](const fsm::PrefillDone&) -> std::string { return "PrefillDone"; },
@@ -414,6 +441,7 @@ private:
         return std::int64_t{safe_steps} * (std::int64_t{retraction_count_} + 1);
     }
 
+    std::chrono::steady_clock::time_point submitted_at_{std::chrono::steady_clock::now()};
     std::string id_;
     std::uint64_t admission_id_{0};
     std::uint64_t restore_sequence_{0};
@@ -436,6 +464,7 @@ private:
     bool destination_ready_{false};
     std::int32_t prefix_granularity_{};
     std::optional<std::vector<std::string>> prompt_prefix_hashes_{};
+    std::size_t kv_event_block_hash_begin_{0};
     std::vector<std::uint64_t> kv_event_block_hashes_;
     fsm::State state_;
 };

@@ -67,6 +67,32 @@ def quantize_fp8_groups(
     return codes.flatten(-2), scale.squeeze(-1)
 
 
+def quantize_fp8_ue8m0_groups(
+    x: torch.Tensor, group_size: int, *, min_amax: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize each ``group_size`` run of the last dimension to FP8 E4M3 with
+    a UE8M0 scale, as the group quantizers' kernels round it.
+
+    The scale is the power of two at or above ``amax / 448`` (``amax`` floored
+    at ``min_amax``), taken exactly from the quotient's FP32 bits: its biased
+    exponent, plus one when the mantissa is nonzero. Unlike
+    :func:`quantize_fp8_groups` with ``power_of_two_scale``, this does not go
+    through an FP32 ``log2``, which rounds quotients a few ulp above a power of
+    two down to it.
+
+    Returns:
+        ``(codes, exponents)``: FP8 codes shaped like ``x`` and the ``int32``
+        biased exponents ``[..., last_dim / group_size]``.
+    """
+    groups = x.float().unflatten(-1, (-1, group_size))
+    raw = groups.abs().amax(dim=-1).clamp_min(min_amax) / _FP8_MAX
+    bits = raw.view(torch.int32)
+    exponents = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+    scales = (exponents << 23).view(torch.float32)
+    codes = (groups / scales[..., None]).clamp(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE)
+    return codes.flatten(-2), exponents
+
+
 def dequantize_fp8_groups(
     codes: torch.Tensor, scales: torch.Tensor, group_size: int
 ) -> torch.Tensor:
@@ -81,6 +107,43 @@ def dequantize_fp8_groups(
         codes.float()
         * scales.float().repeat_interleave(group_size, dim=-1)[..., :width]
     )
+
+
+def dequantize_fp8_blocks(
+    codes: torch.Tensor, scales: torch.Tensor, block_rows: int, block_cols: int
+) -> torch.Tensor:
+    """FP32 values of FP8 ``codes [..., R, C]`` with one scale per
+    ``block_rows x block_cols`` tile, ``scales [..., ceil(R / block_rows),
+    ceil(C / block_cols)]`` in FP32 or UE8M0 exponent bytes when ``uint8``."""
+    if scales.dtype == torch.uint8:
+        scales = ue8m0_to_float(scales)
+    rows, cols = codes.shape[-2:]
+    expanded = scales.float().repeat_interleave(block_rows, dim=-2)
+    expanded = expanded.repeat_interleave(block_cols, dim=-1)
+    return codes.float() * expanded[..., :rows, :cols]
+
+
+def fake_quantize_fp8_groups(
+    x: torch.Tensor,
+    group_size: int,
+    *,
+    power_of_two_scale: bool,
+    min_scale: float = 1e-10,
+) -> torch.Tensor:
+    """FP32 round trip of :func:`quantize_fp8_groups` through
+    :func:`dequantize_fp8_groups`; MXFP8 when ``group_size`` is 32 and
+    ``power_of_two_scale``."""
+    codes, scales = quantize_fp8_groups(
+        x, group_size, power_of_two_scale=power_of_two_scale, min_scale=min_scale
+    )
+    return dequantize_fp8_groups(codes, scales, group_size)
+
+
+def unpack_ue8m0_words(packed: torch.Tensor, num_groups: int) -> torch.Tensor:
+    """UE8M0 exponent bytes of DeepGEMM's packed scales: four per ``int32``
+    word, lowest byte first, trimmed to ``num_groups`` along the last dim."""
+    shifted = torch.stack([(packed >> (8 * i)) & 0xFF for i in range(4)], dim=-1)
+    return shifted.flatten(-2)[..., :num_groups].to(torch.uint8)
 
 
 # OCP E2M1 values by 4-bit code: sign bit 3, magnitude bits 0-2.
@@ -140,6 +203,84 @@ def quantize_nvfp4_blocks(
 def dequantize_nvfp4_blocks(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     """FP32 values of packed E2M1 codes with linear FP8 scales per 16 values."""
     return dequantize_e2m1(packed) * scales.float().repeat_interleave(16, dim=-1)
+
+
+def round_e2m1(y: torch.Tensor) -> torch.Tensor:
+    """Round to the nearest E2M1 value, saturating at 6.
+
+    A tie goes to the value with the even code: the midpoints 0.25, 0.75,
+    1.25, 1.75, 2.5, 3.5 and 5 round to 0, 1, 1, 2, 2, 4 and 4.
+    """
+    a = y.abs()
+    v = torch.full_like(a, 0.5)
+    v = torch.where(a <= 0.25, 0.0, v)
+    v = torch.where(a >= 0.75, 1.0, v)
+    v = torch.where(a > 1.25, 1.5, v)
+    v = torch.where(a >= 1.75, 2.0, v)
+    v = torch.where(a > 2.5, 3.0, v)
+    v = torch.where(a >= 3.5, 4.0, v)
+    v = torch.where(a > 5.0, 6.0, v)
+    return torch.where(y < 0, -v, v)
+
+
+def fake_quantize_block_scaled_nvfp4(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """TokenSpeed's NVFP4 activation quantization of rows ``x [R, N]`` (FP32).
+
+    Each row's outer scale is ``amax / 1536``. Every 16-value group tries an
+    FP8 E4M3 block scale that maps its maximum to 6 and one that maps it to 4,
+    and keeps the one whose reconstruction has the smaller absolute error
+    (summed pairwise, the 6 scale on a tie). This is the four/six contract of
+    ``tokenspeed_kernel.ops.moe.block_scaled``, for FP32 inputs.
+
+    Returns:
+        ``(values, amax)``: ``bf16(e2m1 * block_scale)`` of each element
+        without the outer scale, as FP32 ``[R, N]``, and the FP32 row maxima
+        ``[R]``.
+    """
+    fp32_max = torch.finfo(torch.float32).max
+    amax = x.abs().amax(-1, keepdim=True)
+    enc = torch.clamp(torch.tensor(1536.0) / amax, max=fp32_max)
+    dec = 1.0 / enc
+    outer = amax * (1.0 / 1536.0)
+    groups = x.view(x.shape[0], -1, 16)
+    gm = groups.abs().amax(-1, keepdim=True)
+    candidates = []
+    for target in (6.0, 4.0):
+        sc = torch.clamp(gm * (enc[:, :, None] * (1.0 / target)), max=448.0)
+        sc = sc.to(_FP8_DTYPE).float()
+        inv = torch.clamp(1.0 / (sc * dec[:, :, None]), max=fp32_max)
+        value = round_e2m1((groups * inv).double()).float() * sc
+        error = (groups - value * outer[:, :, None]).abs()
+        while error.shape[-1] > 1:
+            error = error.view(*error.shape[:-1], -1, 2).sum(-1)
+        candidates.append((value, error))
+    (six, six_error), (four, four_error) = candidates
+    best = torch.where(four_error < six_error, four, six)
+    return best.view(x.shape).bfloat16().float(), amax.view(-1)
+
+
+def fake_quantize_block_scaled_mxfp8(x: torch.Tensor) -> torch.Tensor:
+    """TokenSpeed's MXFP8 activation quantization of rows ``x [R, N]`` (FP32),
+    decoded as the block-scaled expert GEMMs do and rounded to BF16.
+
+    The UE8M0 exponent of each 32-value group rounds ``amax * fp32(1 / 448)``
+    up to a power of two (the product, not the quotient, as the kernels
+    compute it); maxima at most ``2**-127`` take exponent 0, whose inverse
+    scale is ``2**127``. This is the MXFP8 contract of
+    ``tokenspeed_kernel.ops.moe.block_scaled``, for FP32 inputs.
+    """
+    groups = x.view(x.shape[0], -1, 32)
+    raw = groups.abs().amax(-1) * torch.tensor(1.0 / 448.0)
+    bits = raw.view(torch.int32)
+    exponent = ((bits + 0x007FFFFF) & 0x7F800000) >> 23
+    exponent = torch.where(raw <= 2.0**-127, 0, exponent.clamp(max=254))
+    scale = torch.exp2(exponent.double() - 127).float().clamp(min=2.0**-127)
+    inverse = torch.where(exponent == 0, torch.tensor(2.0**127), 1.0 / scale)
+    values = (groups * inverse[..., None]).clamp(-_FP8_MAX, _FP8_MAX)
+    codes = values.to(_FP8_DTYPE).float()
+    return (codes * scale[..., None]).view(x.shape).bfloat16().float()
 
 
 def fake_quantize_mxfp4_even(values: torch.Tensor) -> torch.Tensor:

@@ -337,4 +337,16 @@ def __getattr__(name: str):
         )
         globals()[name] = value
         return value
+    # Canonical NVFP4 per-16-element block-scale format (E4M3), the element
+    # recipe of the FP4 KV cache (which carries no global scale).
+    if name == "NVFP4_BLOCK_SCALE":
+        import torch
+
+        value = ScaleFormat(
+            storage_dtype=torch.float8_e4m3fn,
+            granularity="block",
+            block_shape=(16,),
+        )
+        globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -34,8 +34,8 @@ It needs eight gfx950 GPUs and skips elsewhere, including the 1-GPU suite.
 from __future__ import annotations
 
 import os
-import socket
 import sys
+from test.runtime.rank_workers_test_utils import file_rendezvous
 
 import pytest
 import torch
@@ -47,7 +47,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
+register_cuda_ci(est_time=10, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.configs.muse_spark_config import (
     FULL_ATTENTION,
@@ -311,7 +311,7 @@ def _reference_output(
     return (combined.float() @ moe.post_expert_proj.weight.float().T).to(torch.bfloat16)
 
 
-def _attention_dp_worker(rank: int, port: int) -> None:
+def _attention_dp_worker(rank: int, rendezvous: str) -> None:
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
@@ -324,7 +324,7 @@ def _attention_dp_worker(rank: int, port: int) -> None:
     mapping = _attention_dp_mapping(rank)
     process_group_manager.init_distributed(
         mapping,
-        distributed_init_method=f"tcp://127.0.0.1:{port}",
+        distributed_init_method=rendezvous,
         backend="nccl",
         timeout=300,
         device_id=device,
@@ -453,7 +453,5 @@ def test_attention_dp_experts_match_reference() -> None:
         or torch.cuda.device_count() < WORLD_SIZE
     ):
         pytest.skip(f"requires {WORLD_SIZE} gfx950 GPUs")
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    mp.spawn(_attention_dp_worker, args=(port,), nprocs=WORLD_SIZE, join=True)
+    rendezvous = file_rendezvous()
+    mp.spawn(_attention_dp_worker, args=(rendezvous,), nprocs=WORLD_SIZE, join=True)

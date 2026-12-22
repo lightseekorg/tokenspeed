@@ -11,13 +11,13 @@ runner:
     - h100-2gpu
     - b200-2gpu
     - gb200-2gpu
-    - amd-mi35x-2gpu-test
+    - amd-mi350-2gpu
 env:
   CI: "true"
 install:
   - bash test/ci_system/install_deps.sh
 ut:
   commands:
-    - python3 test/runtime/run_ci_suite.py --device cuda --suite runtime-2gpu
+    - python3 test/runtime/run_ci_suite.py --device cuda --suite runtime-2gpu --max-parallel-files 4 --runner-max-parallel-files 'amd-*=1'
 report:
   github_step_summary: true

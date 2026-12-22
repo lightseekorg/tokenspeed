@@ -1,6 +1,26 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Concrete cache-pool construction from a prepared cache spec."""
 
-from collections.abc import Callable
+import torch
 
 from tokenspeed.runtime.layers.attention.configs.base import (
     AttnConfig,
@@ -10,12 +30,13 @@ from tokenspeed.runtime.layers.attention.configs.dsa import (
     DSAConfig,
     dsa_kernel_page_size,
 )
-from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+from tokenspeed.runtime.layers.attention.configs.mha import MHACacheFormat, MHAConfig
 from tokenspeed.runtime.layers.attention.configs.mla import MLAConfig
 from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import CachePoolSpec
+from tokenspeed.runtime.layers.attention.kv_cache.registration import _POOL_FACTORIES
 
 
 def create_cache_arena(
@@ -23,31 +44,40 @@ def create_cache_arena(
     *,
     device: str,
     enable_memory_saver: bool,
+    backup_device_kv: bool | None = None,
+    device_pool: torch.cuda.MemPool | None = None,
 ) -> CacheArena:
-    """Allocate the one arena every compute view of this spec shares."""
+    """Allocate the one arena every compute view of this spec shares.
+
+    ``device_pool`` is the pool its device regions come from, or None for the
+    ordinary allocator (``CacheArena``). A rank whose host registers the arena
+    with RDMA NICs passes ``pd.host_peer.cache_arena_pool``'s choice.
+    """
     return CacheArena(
         spec.memory_plan,
         device,
         cache_group_specs=spec.cache_group_specs,
         token_capacity=spec.token_capacity,
         enable_memory_saver=enable_memory_saver,
+        backup_device_kv=backup_device_kv,
         storage_plan=spec.storage_plan,
+        device_pool=device_pool,
     )
 
 
-def _mha_pool_class(family: str, *, mxfp8: bool) -> type[CachePool]:
-    """The MHA-shaped pool for one family, in its plain or mxfp8 variant.
-
-    All supported families take the same arguments; only the recurrent-state
-    aliasing (and the scale planes) differ, which is the class's business, not
-    the caller's.
-    """
+def _mha_pool_class(
+    family: str,
+    *,
+    cache_format: MHACacheFormat,
+) -> type[CachePool]:
+    """Return the MHA pool class for a family and cache layout."""
     from tokenspeed.runtime.layers.attention.kv_cache.hybrid_inkling import (
         HybridInklingTokenToKVPool,
         HybridInklingTokenToKVPoolMXFP8,
     )
     from tokenspeed.runtime.layers.attention.kv_cache.hybrid_mha import (
         HybridMHATokenToKVPool,
+        HybridMHATokenToKVPoolFP4,
         HybridMHATokenToKVPoolMXFP8,
     )
     from tokenspeed.runtime.layers.attention.kv_cache.mha import (
@@ -55,6 +85,13 @@ def _mha_pool_class(family: str, *, mxfp8: bool) -> type[CachePool]:
         MHATokenToKVPoolMXFP8,
     )
 
+    if cache_format is MHACacheFormat.FP4:
+        if family != "qwen4_exp":
+            raise ValueError(
+                "FP4 KV cache requires Qwen4-Exp QSA attention, "
+                f"got family {family!r}"
+            )
+        return HybridMHATokenToKVPoolFP4
     by_family = {
         "mha": (MHATokenToKVPool, MHATokenToKVPoolMXFP8),
         "inkling": (HybridInklingTokenToKVPool, HybridInklingTokenToKVPoolMXFP8),
@@ -62,8 +99,8 @@ def _mha_pool_class(family: str, *, mxfp8: bool) -> type[CachePool]:
         "qwen4_exp": (HybridMHATokenToKVPool, HybridMHATokenToKVPoolMXFP8),
         "mamba2": (HybridMHATokenToKVPool, HybridMHATokenToKVPoolMXFP8),
     }
-    plain, scaled = by_family[family]
-    return scaled if mxfp8 else plain
+    dense_pool, mxfp8_pool = by_family[family]
+    return mxfp8_pool if cache_format is MHACacheFormat.MXFP8 else dense_pool
 
 
 def _softmax_config(config: AttnConfig, family: str, expected: type):
@@ -72,6 +109,18 @@ def _softmax_config(config: AttnConfig, family: str, expected: type):
         raise TypeError(
             f"cache family {family!r} is incompatible with "
             f"{type(softmax_attn).__name__}"
+        )
+    # This helper belongs to the built-in factories. Registered packed-aware
+    # factories own their layout and do not go through these native pools.
+    if (
+        softmax_attn.is_latent_kv
+        and config.kv_cache_dtype is torch.uint8
+        and config.kv_cache_mxfp8
+    ):
+        raise ValueError(
+            f"cache family {family!r} requires a packed MXFP8-aware pool for "
+            "uint8 latent rows; register a cache-pool factory with packed "
+            "read/write operations"
         )
     return softmax_attn
 
@@ -95,9 +144,7 @@ def _glm53_flash_pool(
     options = spec.pool_options
     if not isinstance(options, Glm53FlashPoolOptions):
         raise TypeError("GLM-5.3-Flash cache spec is missing pool options")
-    softmax_attn = config.component(SoftmaxAttnConfig)
-    if not isinstance(softmax_attn, DSAConfig):
-        raise TypeError("GLM-5.3-Flash cache requires DSA attention")
+    softmax_attn = _softmax_config(config, spec.family, DSAConfig)
     if options.index_head_dim != softmax_attn.index_head_dim:
         raise ValueError("GLM-5.3-Flash cache spec and attention config disagree")
 
@@ -165,34 +212,6 @@ def _dsa_pool(
     )
 
 
-def _dots3_note_pool(
-    spec: CachePoolSpec,
-    config: AttnConfig,
-    arena: CacheArena,
-    *,
-    num_layers: int,
-    rank: int,
-    field_layer_offset: int,
-) -> CachePool:
-    from tokenspeed.runtime.layers.attention.kv_cache.dots3_note import (
-        Dots3NoteTokenToKVPool,
-    )
-
-    softmax_attn = _softmax_config(config, spec.family, MLAConfig)
-    return Dots3NoteTokenToKVPool(
-        arena,
-        dtype=config.kv_cache_dtype,
-        model_dtype=config.dtype,
-        quant_method=config.kv_cache_quant_method,
-        kv_lora_rank=softmax_attn.kv_lora_rank,
-        qk_rope_head_dim=softmax_attn.qk_rope_head_dim,
-        layer_num=num_layers,
-        rank=rank,
-        index_head_dim=128,
-        field_layer_offset=field_layer_offset,
-    )
-
-
 def _msa_pool(
     spec: CachePoolSpec,
     config: AttnConfig,
@@ -230,7 +249,9 @@ def _mha_shaped_pool(
     )
 
     softmax_attn = _softmax_config(config, spec.family, MHAConfig)
-    pool_cls = _mha_pool_class(spec.family, mxfp8=bool(config.kv_cache_mxfp8))
+    pool_cls = _mha_pool_class(
+        spec.family, cache_format=MHACacheFormat.from_config(config)
+    )
     # Only the hybrid pools route layers by label; a plain MHA pool has no
     # state layers to tell apart.
     hybrid_kwargs = (
@@ -318,20 +339,6 @@ def _hybrid_kda_pool(
 # family -> the pool its recipe's plan binds to. A factory takes
 # ``(spec, config, arena, *, num_layers, rank, field_layer_offset)``. Plugins
 # add families via ``tokenspeed.runtime.plugins.registry.register_cache_pool``.
-_POOL_FACTORIES: dict[str, Callable[..., CachePool]] = {
-    "mha": _mha_shaped_pool,
-    "inkling": _mha_shaped_pool,
-    "qwen_gdn": _mha_shaped_pool,
-    "qwen4_exp": _mha_shaped_pool,
-    "mamba2": _mha_shaped_pool,
-    "mla": _mla_pool,
-    "kimi_k3": _hybrid_kda_pool,
-    "dsa": _dsa_pool,
-    "dots3_note": _dots3_note_pool,
-    "msa": _msa_pool,
-    "glm53_flash": _glm53_flash_pool,
-    "deepseek_v41": _deepseek_v41_pool,
-}
 
 
 def create_cache_pool(

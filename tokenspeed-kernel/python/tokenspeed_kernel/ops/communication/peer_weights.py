@@ -67,6 +67,19 @@ class ExpertWeightShard:
     replicate: bool
 
 
+class ExpertWeightStorage(Protocol):
+    """External device mappings participating in the weights release region."""
+
+    def release_storage(self, *, backup: bool) -> None:
+        """Unmap resident storage, reserving its addresses; save contents if backup is true."""
+
+    def resume_storage(self, *, backup: bool) -> None:
+        """Remap released storage at its original addresses; restore saved contents if requested.
+
+        After discard, the caller must reload weights before reading them.
+        """
+
+
 @dataclass(frozen=True)
 class PreparedExpertWeights:
     """Expert-major outputs of a kernel weight preprocessor.
@@ -77,6 +90,7 @@ class PreparedExpertWeights:
 
     layout: str
     shards: tuple[ExpertWeightShard, ...]
+    storage: ExpertWeightStorage | None = None
 
     def bind(self, module: torch.nn.Module, views: dict[str, torch.Tensor]) -> None:
         if set(views) != {shard.name for shard in self.shards}:
@@ -96,7 +110,68 @@ class PeerWeightStore(Protocol):
 
     def weights(self, layer: int) -> dict[str, torch.Tensor]: ...
 
+    def owned_weights(self, layer: int) -> dict[str, torch.Tensor]:
+        """Return writable local-shard tensors for ``layer`` keyed by field name.
+
+        Requires ``finalize()`` and resident storage (not released).
+        """
+        ...
+
+    def vmm_managed_tensors(self) -> tuple[torch.Tensor, ...]:
+        """Return all VMM-backed full-expert view tensors owned by this store.
+
+        Requires ``finalize()``; returned tensors are exempt from ordinary
+        device-allocator tracking while keeping their virtual addresses.
+        """
+        ...
+
+    def prepare_weight_update(self) -> None:
+        """Quiesce active readers and peer copy streams before rewriting owned shards.
+
+        Requires ``finalize()`` and resident storage; call across the storage
+        group before mutating tensors returned by ``owned_weights()``.
+        """
+        ...
+
+    def refresh_weights(self) -> None:
+        """Repopulate boundary/replicated slices and invalidate staging after shard updates.
+
+        Requires ``finalize()`` and resident storage; must run collectively
+        after all ranks finish writing their owned shards.
+        """
+        ...
+
+    def release_storage(self, *, backup: bool) -> None:
+        """Unmap and free VMM physical handles while retaining VA reservations.
+
+        Requires ``finalize()`` and non-released storage. When ``backup=True``,
+        copies owned shards to CPU so ``resume_storage(backup=True)`` restores
+        the exact contents; when ``backup=False``, owned shard contents are
+        discarded and must be repopulated via a full weight update after resume.
+        """
+        ...
+
+    def resume_storage(self, *, backup: bool) -> None:
+        """Reallocate physical handles and remap them into the preserved VA views.
+
+        Requires ``finalize()`` and released storage. Preserves tensor virtual
+        addresses across sleep/wake; when ``backup=True``, restores owned shards
+        from CPU and refreshes boundary/replicated slices, whereas
+        ``backup=False`` leaves storage ready for a subsequent full weight load.
+        """
+        ...
+
     def prefetch(self, layer: int) -> None: ...
+
+    def sibling(
+        self, *, partition: ExpertPartition, model_identity: str
+    ) -> PeerWeightStore:
+        """Create independent weight staging slots sharing this store's copy stream."""
+        ...
+
+    def wait_prefetch_submitted(self, layer: int) -> None:
+        """Order the next copy after this layer's submission; no GPU completion wait."""
+        ...
 
     def acquire(self, layer: int) -> None: ...
 
@@ -109,6 +184,9 @@ class PeerWeightStore(Protocol):
 
     @property
     def staging_bytes(self) -> int: ...
+
+    @property
+    def released(self) -> bool: ...
 
 
 def create_peer_weight_store(

@@ -22,13 +22,19 @@
 
 #include <utility>
 
-#include "scheduler/operations/cache.h"
 #include "core/token_container.h"
 #include "fsm/pd_states.h"
 
 namespace tokenspeed::fsm {
 
-std::variant<PrefillDone, PrefillAwaitingResult, Prefilling, RemotePrefilling, PeerLanding>
+void FreeBlockTables(CacheCoordinator& coordinator, std::vector<BlockTable>& tables) {
+    if (tables.empty()) {
+        return;  // request never got tables, or a failure path already released them
+    }
+    coordinator.Free(tables);
+}
+
+std::variant<PrefillDone, PrefillAwaitingResult, Prefilling, RemotePrefilling>
 SchedulePrefillFirstChunkEvent::operator()(Submitted&& state) {
     TokenContainer* token_container = state.TokenContainerPtr();
     const std::int32_t prefix_granularity = state.PrefixGranularity();
@@ -59,12 +65,6 @@ SchedulePrefillFirstChunkEvent::operator()(Submitted&& state) {
         // The peer prefills the whole prompt; this engine only holds the
         // destination pages until RemotePrefillDone.
         return RemotePrefilling{std::move(resources), window, reserve_num_tokens_in_next_schedule_event_};
-    }
-    if (source_ == PrefillSource::kPeer) {
-        // Another replica's cache fills the window; this engine computes the
-        // rest of the prompt once it has landed.
-        _assert(window.begin + window.size < token_container->PrefillSize(), "a landing leaves a prompt to compute");
-        return PeerLanding{std::move(resources), window, reserve_num_tokens_in_next_schedule_event_};
     }
     if (window.begin + window.size == token_container->PrefillSize()) {
         if (awaits_result_) {
@@ -129,14 +129,14 @@ Finished FinishEvent::operator()(Retracted&&) {
 
 Finished FinishEvent::operator()(Restoring&& state) {
     _assert(coordinator_ != nullptr, "FinishEvent requires a cache coordinator");
-    FreeRequest(*coordinator_, state.resources.block_tables);
+    FreeBlockTables(*coordinator_, state.resources.block_tables);
     return Finished{};
 }
 
 Finished ReleaseEvent::operator()(Finishing&& state) {
     _assert(coordinator_ != nullptr, "ReleaseEvent requires a cache coordinator");
     _assert(state.resources.results_in_flight == 0, "a request is released only once its forwards have landed");
-    FreeRequest(*coordinator_, state.resources.block_tables);
+    FreeBlockTables(*coordinator_, state.resources.block_tables);
     return Finished{};
 }
 
@@ -155,7 +155,7 @@ Finished AbortEvent::operator()(Prefetching&&) {
 template <typename State>
 Finished AbortEvent::abortForward(State&& state) {
     _assert(coordinator_ != nullptr, "AbortEvent requires a cache coordinator");
-    FreeRequest(*coordinator_, state.resources.block_tables);
+    FreeBlockTables(*coordinator_, state.resources.block_tables);
     return Finished{};
 }
 
@@ -205,7 +205,7 @@ Retracted SnapshotRetractEvent::retract(State&& state, ResumeShape shape) {
     ForwardResources& resources = state.resources;
     // The pages are released -- and may be granted away in this very round --
     // because the store reads them ahead of any reuse (stream-ordered).
-    FreeRequest(*coordinator_, resources.block_tables);
+    FreeBlockTables(*coordinator_, resources.block_tables);
     const std::int32_t computed_tokens = std::visit(
         [&](const auto& resume) -> std::int32_t {
             if constexpr (std::same_as<std::remove_cvref_t<decltype(resume)>, ResumeDecoding>) {

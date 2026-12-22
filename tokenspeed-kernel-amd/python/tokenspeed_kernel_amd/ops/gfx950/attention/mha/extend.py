@@ -49,9 +49,11 @@ from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _mfma_unscaled_fp8,
     _split_columns,
     _wave_maxima_unchanged,
+    async_copy_layout,
     attention_layouts,
     fp8_lse_shift,
     fp8_probability_shift,
+    kv_shared_layout,
     max,
     maximum,
     reject_block_scales,
@@ -196,32 +198,24 @@ def _use_warp_pipeline(
     return prefix >= window_left and 1 <= rounds <= _WARP_PIPELINE_MAX_WINDOW_ROUNDS
 
 
-def _launch_options(
-    num_warps: int, *, element_size: int, window_left: int, share_cus: bool
-) -> dict:
+def _launch_options(num_warps: int, *, element_size: int, share_cus: bool) -> dict:
     """Compile options of an extend launch.
 
-    The launch has num_warps waves a work-group, K/V elements of
-    element_size bytes and window_left (-1: full attention). With share_cus
-    (_shares_cus), the 8-wave tile under full attention with FP8 K/V also
-    takes four waves a SIMD. The warm-up compiles both values of share_cus,
-    so no launch compiles.
+    The launch has num_warps waves a work-group and K/V elements of
+    element_size bytes. With share_cus (_shares_cus), the 8-wave tile with
+    FP8 K/V also takes four waves a SIMD. The warm-up compiles both values of
+    share_cus, so no launch compiles.
     """
     options = dict(num_warps=num_warps, **extern_compile_options())
-    if (
-        num_warps == _WARP_PIPELINE_NUM_WARPS
-        and element_size == 1
-        and window_left < 0
-        and share_cus
-    ):
-        # Left to the compiler, the tile's registers fit one work-group (two
-        # waves a SIMD) on a CU, and little hides its LDS reads and pipeline
-        # waits. Four waves a SIMD cap it at 128 VGPRs, so two work-groups
-        # share a CU (their K/V rings fit in LDS together). The math and its
-        # order are unchanged, so outputs stay bit-identical. The
-        # sliding-window and 16-bit K/V variants keep the compiler's
-        # occupancy: at 128 VGPRs they spill hundreds of bytes a wave.
-        # Which launches take it: see _shares_cus.
+    if num_warps == _WARP_PIPELINE_NUM_WARPS and element_size == 1 and share_cus:
+        # Left to the compiler, the tile's registers (132 VGPRs with a
+        # sliding window) fit one work-group (two waves a SIMD) on a CU, and
+        # little hides its LDS reads and pipeline waits. Four waves a SIMD cap
+        # it at 128 VGPRs, so two work-groups share a CU (their K/V rings fit
+        # in LDS together); the sliding-window variant spills one VGPR outside
+        # its loop. The math and its order are unchanged, so outputs stay
+        # bit-identical. 16-bit K/V keeps the compiler's occupancy: at 128
+        # VGPRs it spills 48 of them. Which launches take it: see _shares_cus.
         options["waves_per_eu"] = 4
     return options
 
@@ -324,8 +318,9 @@ class ExtendConfig:
         IS_FP8,
         KV_DTYPE,
         q_strides,
+        KV_SPLIT,
     ):
-        assert HEAD_DIM in (64, 128)
+        assert HEAD_DIM in (64, 128, 256)
         assert BLOCK_N == PAGE_SIZE
         assert N_HEADS % N_KV_HEADS == 0
         padded_group_size = triton.next_power_of_2(N_HEADS // N_KV_HEADS)
@@ -351,6 +346,19 @@ class ExtendConfig:
             KV_DTYPE,
             num_warps=NUM_WARPS,
             instr_shape=[32, 32, 64] if IS_FP8 else [32, 32, 16],
+            # FP8 PV operands at k_width 4 match the score layout, so P needs
+            # no lane exchange; only the MFMA's sum over keys is reordered.
+            # Measured faster only on the 4-wave unsplit tile at head dim 64
+            # and group 8. The 8-wave and split-K binaries spill at 4, and
+            # head dim 256 runs slower without spilling, so the rest keep 8.
+            fp8_pv_k_width=(
+                4
+                if NUM_WARPS == 4
+                and HEAD_DIM == 64
+                and padded_group_size == 8
+                and not KV_SPLIT
+                else 8
+            ),
         )
 
         self.N_HEADS = gl.constexpr(N_HEADS)
@@ -391,6 +399,39 @@ class ExtendConfig:
                 [NUM_WARPS, 1],
                 [1, 0],
             )
+            # A wave's copy fills 256 bytes, four rows: one pass over the 64
+            # LDS banks. Padding each such group shifts the next four rows by
+            # 16 bytes for K, whose ds_read_b128 serves keys 0-3, 12-15, 20-23
+            # and 24-27 of one 16-byte column together, and by 32 bytes for V,
+            # whose ds_read_b64_tr_b8 serves 32 bytes of eight consecutive
+            # keys together, so each read touches every bank once. The
+            # built-in's paddings, sized for 128-bit copies and its own row
+            # order, leave both reads two-way conflicted under these copies.
+            assert HEAD_DIM == 64
+            copy_elems = 64 * load_vec
+            k_smem_layout = gl.PaddedSharedLayout.with_identity_for(
+                [[copy_elems, 16]], [BLOCK_N, HEAD_DIM], [1, 0]
+            )
+            v_smem_layout = gl.PaddedSharedLayout.with_identity_for(
+                [[copy_elems, 32]], [BLOCK_N, HEAD_DIM], [1, 0]
+            )
+        elif IS_FP8 and v_layout.k_width == 4:
+            # At k_width 4 a transposed V read (ds_read_b64_tr_b8) serves keys
+            # 0-3 and 8-11 together, which row-major V leaves two-way bank
+            # conflicted and the built-in's V layout four-way. K's row order,
+            # with 32 bytes of padding per wave copy for V, keeps both K and V
+            # reads free of conflicts, and one copy layout fills both tiles.
+            k_smem_layout = kv_shared_layout(
+                k_layout, BLOCK_N, HEAD_DIM, KV_DTYPE, is_key=True
+            )
+            load_vec = 128 // KV_DTYPE.primitive_bitwidth
+            v_smem_layout = gl.PaddedSharedLayout(
+                [[64 * load_vec, 32]],
+                k_smem_layout.offset_bases,
+                [],
+                [BLOCK_N, HEAD_DIM],
+            )
+            load_layout = async_copy_layout(k_smem_layout, load_vec, NUM_WARPS)
         self.load_layout = gl.constexpr(load_layout)
         self.store_layout = gl.constexpr(store_layout)
         self.k_smem_layout = gl.constexpr(k_smem_layout)
@@ -560,7 +601,7 @@ class ExtendProgram:
         # the arena's size), so its _CACHE_ALIGN_BYTES alignment, which the direct-to-LDS
         # copy needs (buffer_load_to_local has no lowering without it), is
         # stated here: the launcher checks the arena's base, and a page is a
-        # whole number of 16-byte rows (HEAD_DIM is 64 or 128, see
+        # whole number of 16-byte rows (HEAD_DIM is 64, 128 or 256, see
         # ExtendConfig).
         page = buffer.make_buffer_descriptor(
             gl.multiple_of(
@@ -899,9 +940,14 @@ def _softmax_max(program, scores, m_run, start_n, kv_end, MASKED: gl.constexpr):
         shifted = scores * cfg.SM_SCALE - m_new[:, None]
     first_half, second_half = _split_columns(shifted)
     first, second = _split_columns(first_half)
-    p_first = _keep_in_cluster(gl.exp2(first))
-    second = _keep_in_cluster(second)
-    second_half = _keep_in_cluster(second_half)
+    p_first = gl.exp2(first)
+    if cfg.IS_FP8:
+        # Only FP8 pins the values here: unpinned, its 128-VGPR loop measured
+        # 2-6% slower. 16-bit K/V keeps them in this cluster unpinned, where
+        # the pins' tied registers would cost about 20 v_mov_b32 a page.
+        p_first = _keep_in_cluster(p_first)
+        second = _keep_in_cluster(second)
+        second_half = _keep_in_cluster(second_half)
     return m_new, p_first, second, second_half
 
 
@@ -916,13 +962,10 @@ def _softmax_sum(program, p_first, second, second_half, l_i, alpha):
         l_i = l_i + gl.sum(p, axis=1)
     # With 16-bit P (k_width 4) the PV operand matches the score layout
     # register for register, so the conversion moves no data; FP8 (k_width 8)
-    # exchanges columns with the lane-32 partner.
+    # exchanges columns with the lane-32 partner. Either way the conversion
+    # stays in this cluster unpinned.
     p = gl.convert_layout(p.to(program.q_ptr.dtype.element_ty), cfg.p_layout)
-    if cfg.IS_FP8:
-        # Pinning packs four FP8 values per asm operand; the lane exchange that
-        # forms p already keeps it in this cluster (as the MLA 8-wave prefill).
-        return p, l_i
-    return _keep_in_cluster(p), l_i
+    return p, l_i
 
 
 @gluon.jit
@@ -1346,6 +1389,7 @@ def gluon_mha_extend_gfx950(
         IS_FP8,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_T, Q_STRIDE_H, Q_STRIDE_D),
+        False,  # KV_SPLIT
     )
     pid_q = gl.program_id(0)
     if RAGGED:
@@ -1493,6 +1537,7 @@ def gluon_mha_extend_split_gfx950(
         IS_FP8,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_T, Q_STRIDE_H, Q_STRIDE_D),
+        True,  # KV_SPLIT
     )
     if RAGGED:
         kv_head = gl.program_id(1)
@@ -1655,6 +1700,14 @@ _EXTEND_PIPELINE_MAX_LDS_BYTES = 64 * 1024
 # single-buffered, 512 and 1024 7% faster pipelined.
 _EXTEND_PIPELINED_WORKGROUPS_PER_CU = 2
 _EXTEND_SINGLE_WORKGROUPS_PER_CU = 3
+# Head dim 256 needs 260-280 VGPRs a wave, so registers alone hold one 4-wave
+# or two 2-wave work-groups on a CU. A 2-deep K/V ring within the 64 KB above
+# keeps that residency, so those launches always pipeline 2 deep: FP8 K/V
+# (64 KB). 16-bit K/V would need 128 KB and stays single-buffered. MI355X, 24
+# query / 4 KV heads, FP8, 8192-row chunks of a 32k prompt: 8% faster than
+# single-buffered; the 4-deep ring (128 KB) gained 7% there but leaves one
+# 2-wave work-group a CU, and short extends ran up to 40% slower.
+_EXTEND_HEAD_DIM_256_STAGES = 2
 
 
 def _extend_stage_choices(
@@ -1664,6 +1717,10 @@ def _extend_stage_choices(
     if num_warps == _WARP_PIPELINE_NUM_WARPS:
         # The warp-pipelined loop always streams through 4-slot rings.
         return (_EXTEND_STAGES,)
+    if head_dim == 256:
+        stages = _EXTEND_HEAD_DIM_256_STAGES
+        pipeline_bytes = 2 * stages * page_size * head_dim * element_size
+        return (1,) if pipeline_bytes > _EXTEND_PIPELINE_MAX_LDS_BYTES else (stages,)
     pipeline_bytes = 2 * _EXTEND_STAGES * page_size * head_dim * element_size
     if pipeline_bytes > _EXTEND_PIPELINE_MAX_LDS_BYTES:
         return (1,)
@@ -2087,7 +2144,6 @@ def _extend(
                     **_launch_options(
                         tile[3],
                         element_size=k_cache.element_size(),
-                        window_left=window_left,
                         share_cus=share_cus,
                     ),
                 )
@@ -2120,7 +2176,6 @@ def _extend(
     launch_options = _launch_options(
         num_warps,
         element_size=k_cache.element_size(),
-        window_left=window_left,
         share_cus=_shares_cus(batch, grid_num_q_blocks * n_kv_heads * num_kv_splits),
     )
     if num_kv_splits > 1:

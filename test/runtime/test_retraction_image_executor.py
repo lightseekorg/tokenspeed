@@ -108,7 +108,9 @@ def _layout(num_lcm_blocks, groups):
             SimpleNamespace(
                 group_id=group_id,
                 cache_blocks_per_lcm_block=packing,
-                fields=(SimpleNamespace(field_id=f"{group_id}.k", payload_bytes=4),),
+                fields=(
+                    SimpleNamespace(field_id=f"{group_id}.k", payload_bytes=1_000_000),
+                ),
             )
             for group_id, packing in groups
         ),
@@ -146,7 +148,9 @@ class _Pool:
         self.arena = SimpleNamespace(
             cache_group_specs=contract.group_specs,
             runtime_contract=contract,
-            memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False),
+            memory_saver_adapter=TorchMemorySaverAdapter.create(
+                enable=False, device="cpu"
+            ),
         )
         self.load_tracker = None
 
@@ -264,6 +268,8 @@ def _build(
     write_stream = Mock(name="write_stream")
     load_stream = Mock(name="load_stream")
     lane_names = ("ordered", "pinned", "snapshot", "restore_l2", "restore_pool")
+    if l2_tier:
+        lane_names += ("load",)
     lanes = {name: Mock(name=f"{name}_lane") for name in lane_names}
     storages = iter(
         [
@@ -297,9 +303,6 @@ def _build(
     tracker.event_sets = [object()]
     with (
         patch.object(
-            executor_module, "compute_host_lcm_block_bytes", return_value=1_000_000
-        ),
-        patch.object(
             executor_module,
             "HostCacheStorage",
             side_effect=lambda *a, **k: next(storages),
@@ -307,7 +310,7 @@ def _build(
         patch.object(
             executor_module,
             "allocate_blob_arena",
-            side_effect=lambda rows, nbytes: torch.zeros(
+            side_effect=lambda rows, nbytes, numa_node: torch.zeros(
                 rows, nbytes, dtype=torch.uint8
             ),
         ),
@@ -327,11 +330,15 @@ def _build(
         patch.object(
             executor_module, "HostTransferLane", side_effect=list(lanes.values())
         ),
-        patch.object(executor_module, "HostTransferWorkspace", side_effect=Mock),
         patch.object(executor_module, "LayerwiseLoadTracker", return_value=tracker),
     ):
         executor = HostCacheExecutor(
             _Pool(layout, shard_counts),
+            host_register_chunk_bytes=0,
+            host_headroom_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
             draft_pool=None,
             l2_tier=l2_tier,
             host_ratio=1.5,  # 3 L2 LCM blocks over a 2-block device layout
@@ -343,6 +350,7 @@ def _build(
             ),
             slot_state_exporters=(slot_state,) if slot_state is not None else None,
             io_backend="direct",
+            huffman_config=None,
             attn_tp_rank=0,
             kvp_rank=rank,
             nprocs_per_node=1,
@@ -374,6 +382,8 @@ def test_native_image_plan_preserves_transfer_rows_and_restore_identity(
     cfg.overlap_schedule_depth = 0
     cfg.disable_l2_cache = cfg.disable_prefix_cache = cfg.enable_l3_storage = False
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
     cfg.host_group_packing = [1, 1]
     cfg.debug_force_retraction_interval = 3
     cfg.cache_groups = [
@@ -506,38 +516,47 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
     layout = _layout(2, [("full", 2)])
     with pytest.raises(ValueError, match="L2 tier, a snapshot pool or both"):
         _build(layout=layout, shard_counts=[1], l2_tier=False, snapshot_host_gb=0)
-    with patch.object(executor_module, "compute_host_lcm_block_bytes", return_value=1):
-        # A pool with no slot-state rows, or no exporters to fill them, is refused.
-        with pytest.raises(ValueError, match="slot-state exporters"):
-            HostCacheExecutor(
-                _Pool(layout, [1]),
-                l2_tier=True,
-                host_ratio=1.0,
-                host_size_gb=0,
-                snapshot_pool=_pool(1e-9, 3),
-                slot_state_exporters=None,
-                io_backend="direct",
-                attn_tp_rank=0,
-                kvp_rank=0,
-                nprocs_per_node=1,
-                world_cpu_group=None,
-                block_alignment=1,
-            )
-        with pytest.raises(ValueError, match="slot-state rows"):
-            HostCacheExecutor(
-                _Pool(layout, [1]),
-                l2_tier=True,
-                host_ratio=1.0,
-                host_size_gb=0,
-                snapshot_pool=_pool(1e-9, 0),
-                slot_state_exporters=(_SlotState(),),
-                io_backend="direct",
-                attn_tp_rank=0,
-                kvp_rank=0,
-                nprocs_per_node=1,
-                world_cpu_group=None,
-                block_alignment=1,
-            )
+    # A pool with no slot-state rows, or no exporters to fill them, is refused.
+    with pytest.raises(ValueError, match="slot-state exporters"):
+        HostCacheExecutor(
+            _Pool(layout, [1]),
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
+            l2_tier=True,
+            host_ratio=1.0,
+            host_size_gb=0,
+            snapshot_pool=_pool(1e-3, 3),
+            slot_state_exporters=None,
+            io_backend="direct",
+            huffman_config=None,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=1,
+            world_cpu_group=None,
+            block_alignment=1,
+        )
+    with pytest.raises(ValueError, match="slot-state rows"):
+        HostCacheExecutor(
+            _Pool(layout, [1]),
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
+            l2_tier=True,
+            host_ratio=1.0,
+            host_size_gb=0,
+            snapshot_pool=_pool(1e-3, 0),
+            slot_state_exporters=(_SlotState(),),
+            io_backend="direct",
+            huffman_config=None,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=1,
+            world_cpu_group=None,
+            block_alignment=1,
+        )
     # Too small a size holds no whole block and is refused, not rounded to none.
     with pytest.raises(ValueError, match="no whole LCM block"):
         _build(layout=layout, shard_counts=[1], snapshot_host_gb=0.0005)
@@ -1035,7 +1054,9 @@ def test_a_lane_completes_a_zero_row_copy_without_touching_the_transport(backend
         assert num_blocks > 0, "the transport was asked for a zero-row transfer"
 
     with patch.object(lanes_module, "HostTransferWorkspace", Mock):
-        lane = HostTransferLane(TorchMemorySaverAdapter.create(enable=False))
+        lane = HostTransferLane(
+            TorchMemorySaverAdapter.create(enable=False, device="cpu")
+        )
     lane.workspace.load_block_transfers.side_effect = fake_load
     lane.workspace.commit_block_transfers.side_effect = fake_commit
     lane.workspace.prepare_backend.return_value = SimpleNamespace(
@@ -1201,11 +1222,17 @@ def _round_trip_two_ranks(io_backend, executors):
                 arena=SimpleNamespace(
                     cache_group_specs=contract.group_specs,
                     runtime_contract=contract,
-                    memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False),
+                    memory_saver_adapter=TorchMemorySaverAdapter.create(
+                        enable=False, device="cpu"
+                    ),
                 ),
             )
             executors[rank] = HostCacheExecutor(
                 pool,
+                host_register_chunk_bytes=0,
+                host_register_serialize=False,
+                release_host_cache_on_sleep=False,
+                release_snapshot_on_sleep=False,
                 draft_pool=None,
                 l2_tier=True,
                 host_ratio=1.5,  # 3 L2 LCM blocks
@@ -1213,6 +1240,7 @@ def _round_trip_two_ranks(io_backend, executors):
                 snapshot_pool=_pool(3 * 8 / 1e9, 2),  # 3 compact Host parents of 8 B
                 slot_state_exporters=(slot_states[rank],),
                 io_backend=io_backend,
+                huffman_config=None,
                 attn_tp_rank=0,
                 kvp_rank=rank,
                 nprocs_per_node=1,
@@ -1291,3 +1319,48 @@ def _round_trip_two_ranks(io_backend, executors):
         assert bool(slot_states[rank].flag[3]) and not bool(slot_states[rank].flag[1])
         assert slot_states[rank].table[0].tolist() == [200 + rank] * 5
         assert not bool(slot_states[rank].flag[0])
+
+
+def test_multi_op_l2_writeback_and_loadback_preserve_owned_rows():
+    """Verify multi-op L2 batches keep this rank's rows in op order per lane."""
+    layout = _layout(8, [("full", 4), ("state", 1)])
+    executor, _, lanes = _build(layout=layout, shard_counts=[2, 1], rank=0)
+
+    wb_op = _WriteBackOp(
+        [101, 102, 103],
+        [[0, 1, 0], [0, 0], [1]],
+        [[1, 2, 2], [3, 4], [5]],
+        [[3, 2, 4], [5, 6], [6]],
+        [False, True, False],
+    )
+    finish = Mock()
+    finish.query.return_value = True
+    lanes["ordered"].start_d2h.return_value = finish
+    lanes["pinned"].start_d2h.return_value = finish
+    with (
+        patch.object(executor_module.Cache, "WriteBackOp", _WriteBackOp, create=True),
+        patch.object(executor_module.Cache, "LoadBackOp", _LoadBackOp, create=True),
+        patch.object(executor_module.device_module, "Event", return_value=finish),
+    ):
+        executor.submit_write_backs(
+            [wb_op], prerequisite_stream="s", fence_stream=Mock()
+        )
+        ordered_batch = lanes["ordered"].start_d2h.call_args.args[0]
+        pinned_batch = lanes["pinned"].start_d2h.call_args.args[0]
+        assert ordered_batch == [(0, 1, 2), (1, 2, 2), (1, 5, 6)]
+        assert pinned_batch == [(0, 2, 3)]
+
+        lb_op = _LoadBackOp(
+            [201, 202], [[0, 1], [0, 0]], [[3, 2], [4, 5]], [[1, 2], [2, 3]]
+        )
+        loaded = []
+        with patch.object(
+            executor,
+            "_start_loading",
+            side_effect=lambda op_ids, transfers, **kw: loaded.append(
+                (op_ids, transfers)
+            )
+            or 0,
+        ):
+            executor.submit_load_backs([lb_op], prerequisite_stream="s")
+        assert loaded == [([201, 202], [(0, 1, 2), (0, 2, 3), (1, 2, 2)])]

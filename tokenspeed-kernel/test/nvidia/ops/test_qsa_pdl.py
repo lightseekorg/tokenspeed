@@ -22,9 +22,8 @@
 
 from __future__ import annotations
 
-import ctypes
-
 import pytest
+import tokenspeed_kernel.ops.attention.qsa.triton as qsa_ops
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.dsa.cuda import (
@@ -43,6 +42,7 @@ from tokenspeed_kernel.ops.attention.qsa.triton import (
     qwen4_exp_qsa_selected_slots,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from utils import cuda_graph_edges
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_hopper_plus, reason="PDL requires NVIDIA SM90+"
@@ -111,44 +111,6 @@ def restore_pdl():
     pdl_enabled(previous)
 
 
-def _graph_edges(graph):
-    """Read edge data into owned buffers before inspecting graph nodes."""
-    from cuda.bindings import driver as cu
-
-    class EdgeData(ctypes.Structure):
-        _fields_ = [
-            ("from_port", ctypes.c_ubyte),
-            ("to_port", ctypes.c_ubyte),
-            ("type", ctypes.c_ubyte),
-            ("reserved", ctypes.c_ubyte * 5),
-        ]
-
-    # cuda-python's returned edge structs can reference released array storage.
-    # Keep the CUDA driver's output arrays alive until their values are copied.
-    driver = ctypes.CDLL("libcuda.so.1")
-    get_edges = driver.cuGraphGetEdges_v2
-    get_edges.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(EdgeData),
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
-    get_edges.restype = ctypes.c_int
-    raw = ctypes.c_void_p(graph.raw_cuda_graph())
-    count = ctypes.c_size_t()
-    assert get_edges(raw, None, None, None, ctypes.byref(count)) == 0
-    sources = (ctypes.c_void_p * count.value)()
-    targets = (ctypes.c_void_p * count.value)()
-    edges = (EdgeData * count.value)()
-    assert get_edges(raw, sources, targets, edges, ctypes.byref(count)) == 0
-    return (
-        [cu.CUgraphNode(node) for node in sources[: count.value]],
-        [cu.CUgraphNode(node) for node in targets[: count.value]],
-        [int(edge.type) for edge in edges[: count.value]],
-    )
-
-
 def _check_graph_edges(graph, enabled):
     from cuda.bindings import driver as cu
 
@@ -156,9 +118,10 @@ def _check_graph_edges(graph, enabled):
         assert result[0] == cu.CUresult.CUDA_SUCCESS, result
         return result[1:]
 
-    _, targets, edge_types = _graph_edges(graph)
+    _, targets, edge_types = cuda_graph_edges(graph)
     tested = 0
     for target, edge_type in zip(targets, edge_types):
+        target = cu.CUgraphNode(target)
         (kind,) = checked(cu.cuGraphNodeGetType(target))
         if kind == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
             (params,) = checked(cu.cuGraphKernelNodeGetParams(target))
@@ -314,6 +277,58 @@ def test_qsa_selection_waits_for_query_cache_and_metadata(
         return selected, slots
 
     _check_replays(forward, sources, targets, enabled, unordered_outputs=True)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("rows_layout", [False, True])
+def test_qsa_selected_slots_wait_for_published_inputs(
+    enabled, rows_layout, restore_pdl
+):
+    """Both slot layouts must wait for an early-releasing producer of their inputs."""
+    torch.manual_seed(17)
+    block_topk, ratio, page_size = 512, 4, 64
+    # 512 rows take column programs; the first power of two past the switch takes rows.
+    rows = 512
+    if rows_layout:
+        rows = 1
+        while not qsa_ops._selected_slot_rows_win(
+            rows, block_topk * ratio, ratio, torch.device("cuda")
+        ):
+            rows *= 2
+    assert (
+        qsa_ops._selected_slot_rows_win(
+            rows, block_topk * ratio, ratio, torch.device("cuda")
+        )
+        == rows_layout
+    )
+    logical = torch.randint(0, 4096, (rows,), device="cuda")
+    complete = ((logical + 1) // ratio).to(torch.int32)
+    blocks = torch.randint(
+        0, 1024, (rows, block_topk), device="cuda", dtype=torch.int32
+    )
+    requests = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    pages = 4096 // page_size + 1
+    table = torch.arange(1, pages + 1, device="cuda", dtype=torch.int32)[None]
+    sources = (blocks, complete, logical, table)
+    targets = tuple(torch.empty_like(t) for t in sources)
+
+    def forward(enable_pdl):
+        _publish(sources, targets)
+        return (
+            qwen4_exp_qsa_selected_slots(
+                targets[0],
+                targets[1],
+                targets[2],
+                requests,
+                targets[3],
+                page_size,
+                ratio,
+                block_topk * ratio,
+                enable_pdl=enable_pdl,
+            ),
+        )
+
+    _check_replays(forward, sources, targets, enabled, unordered_outputs=False)
 
 
 @pytest.mark.skipif(
@@ -503,10 +518,16 @@ def test_qsa_compression_orders_ring_reuse(enabled, write_rows, restore_pdl):
 @pytest.mark.parametrize("solution", ["cute_dsl", "flashinfer"])
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_qsa_attention_waits_for_slots_and_kv(
-    enabled, solution, cache_dtype, restore_pdl
+    enabled, solution, cache_dtype, restore_pdl, monkeypatch
 ):
     if solution == "cute_dsl" and not current_platform().is_blackwell:
         pytest.skip("CuTe QSA requires Blackwell")
+    if solution == "flashinfer":
+        import tokenspeed_kernel.ops.attention.qsa._flashinfer.runner as runner_module
+
+        # Direct graph capture pins the runner's metadata capacity to four rows.
+        monkeypatch.setattr(runner_module, "_runners", {})
+
     torch.manual_seed(317)
     rows, heads, dim = 4, 6, 256
     query = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
@@ -519,7 +540,6 @@ def test_qsa_attention_waits_for_slots_and_kv(
     sources = (query, keys, values, slots)
     targets = tuple(torch.empty_like(t) for t in sources)
 
-    # FA2 plans are stream-private; initialize once on the capture stream via forward.
     def forward(enable_pdl):
         pdl_enabled(enable_pdl)
         _publish(sources, targets)
@@ -708,7 +728,7 @@ def test_qsa_cuda_selection_orders_strided_score_copies(
         selected = forward()
     _check_native_topk_edge(graph, enabled, rows, columns, topk)
     if column_stride != 1:
-        _, _, edge_types = _graph_edges(graph)
+        _, _, edge_types = cuda_graph_edges(graph)
         # The ordinary copy must wait for the producer's full completion.
         assert 0 in edge_types
 
@@ -760,9 +780,10 @@ def _check_native_topk_edge(graph, enabled, rows, columns, topk):
     assert error == cu.CUresult.CUDA_SUCCESS
     expected_function = int(reference_params.func)
 
-    _, targets, edge_types = _graph_edges(graph)
+    _, targets, edge_types = cuda_graph_edges(graph)
     checked = 0
     for target, edge_type in zip(targets, edge_types):
+        target = cu.CUgraphNode(target)
         error, kind = cu.cuGraphNodeGetType(target)
         assert error == cu.CUresult.CUDA_SUCCESS
         if kind != cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
@@ -782,12 +803,13 @@ def test_dsa_persistent_decode_preserves_global_pdl(
 ):
     for package in ("deep_gemm", "deep_ep"):
         pytest.importorskip(package)
-    from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa
+    from dsa_helpers import make_dsa_decode_plan
+    from tokenspeed_kernel.ops.attention.dsa import dsa_decode_topk, paged_topk
 
     if not has_ragged_decode_topk():
         pytest.skip("CUDA persistent top-k is unavailable")
-    # Exercise the supported TS_DSA_DECODE_TOPK_CUTEDSL=0 configuration.
-    monkeypatch.setattr(dsa, "_CUTE_DSL_DECODE_TOPK_ENABLED", False)
+    # Exercise the persistent top-k, which the decode leaf takes where GVR does not run.
+    monkeypatch.setattr(paged_topk, "has_gvr_topk", lambda: False)
     torch.manual_seed(397)
     page, heads, dim, topk = 64, 32, 128, 512
     query = torch.randn(rows, heads, dim, device="cuda", dtype=torch.bfloat16)
@@ -799,28 +821,33 @@ def test_dsa_persistent_decode_preserves_global_pdl(
     # belong to the request and be distinct, under either PDL setting.
     cache = torch.zeros(rows * columns, dim + 4, device="cuda", dtype=torch.uint8)
     lengths_2d = lengths[:, None].contiguous()
-    plan = dsa.deep_gemm_dsa_plan(page_size=page, seq_lens_2d=lengths_2d)
+    plan = make_dsa_decode_plan(
+        query,
+        weights,
+        lengths,
+        cache,
+        page_size=page,
+        topk=topk,
+        batch_invariant=False,
+        slot_order="selection",
+        logits_dtype=torch.float32,
+        solution="deep_gemm",
+    )
     output = torch.empty(rows, topk, device="cuda", dtype=torch.int32)
     counts = torch.empty(rows, device="cuda", dtype=torch.int32)
 
     def forward():
-        return dsa.deep_gemm_dsa_decode_topk(
+        return dsa_decode_topk(
             query,
             weights,
             lengths,
             table,
-            page_size=page,
-            topk=topk,
             softmax_scale=1.0,
-            q_len_per_req=1,
             index_k_cache=cache,
             seq_lens_2d=lengths_2d,
             plan=plan,
             out=output,
             lens_out=counts,
-            initial_tokens=0,
-            local_tokens=0,
-            batch_invariant=False,
         )
 
     pdl_enabled(enabled)
@@ -838,6 +865,88 @@ def test_dsa_persistent_decode_preserves_global_pdl(
         selected = actual.sort(dim=1).values
         assert (selected[:, 1:] > selected[:, :-1]).all()
         torch.testing.assert_close(actual_counts, torch.full_like(actual_counts, topk))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    "prefill,dtype,columns",
+    [
+        (False, torch.bfloat16, 515),  # near-K complement
+        (False, torch.bfloat16, 4096),
+        # Exercise code-radix, PCW cluster and reg_clus on SM103.
+        (False, torch.bfloat16, 6144),
+        (False, torch.bfloat16, 8192),
+        (False, torch.bfloat16, 65536),
+        (False, torch.float32, 4096),
+        (True, torch.bfloat16, 8192),
+        (True, torch.float32, 8192),
+    ],
+)
+def test_gvr_topk_waits_for_scores_and_lengths(
+    enabled, prefill, dtype, columns, restore_pdl
+):
+    from tokenspeed_kernel.ops.attention.dsa import gvr_topk
+    from utils import assert_no_cute_compile
+
+    if not gvr_topk.has_gvr_topk():
+        pytest.skip("requires GVR top-k")
+    rows, k = 4, 512
+    starts = (
+        torch.arange(rows, device="cuda", dtype=torch.int32)
+        if prefill
+        else torch.zeros(rows, device="cuda", dtype=torch.int32)
+    )
+    ends = torch.full_like(starts, columns)
+    scores = torch.empty(
+        rows, (columns + 7) // 8 * 8, dtype=dtype, device="cuda"
+    ).normal_()
+    inputs = (scores, starts, ends)
+    logits, lo, hi = targets = tuple(torch.empty_like(t) for t in inputs)
+    out = torch.empty(rows, k, device="cuda", dtype=torch.int32)
+
+    def select():
+        _publish(inputs, targets)
+        if prefill:
+            gvr_topk.gvr_prefill_topk(
+                logits, lo, hi, max_row_keys=columns, out=out, deterministic=False
+            )
+        else:
+            gvr_topk.gvr_decode_topk(
+                logits,
+                hi,
+                q_len_per_req=1,
+                max_seq_len=columns,
+                out=out,
+                deterministic=False,
+            )
+
+    pdl_enabled(enabled)
+    select()
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with assert_no_cute_compile(), torch.cuda.graph(graph):
+        select()
+    _check_graph_edges(graph, enabled)
+    pdl_enabled(not enabled)
+    for short in (0, k - 1):
+        ends[0] = short
+        scores.normal_()
+        logits.fill_(float("nan"))
+        lo.fill_(columns)
+        hi.zero_()
+        graph.replay()
+        assert torch.equal(out[0, :short], torch.arange(short, device="cuda"))
+        assert (out[0, short:] == -1).all()
+        for row in range(1, rows):
+            values = scores[row, int(starts[row]) : columns].float()
+            indices = out[row].long()
+            assert ((indices >= 0) & (indices < values.numel())).all()
+            assert indices.unique().numel() == k
+            torch.testing.assert_close(
+                values[indices].sort().values,
+                values.topk(k).values.flip(0),
+                rtol=0,
+                atol=0,
+            )
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -872,7 +981,8 @@ def test_persistent_topk_pdl_register_budget(enabled, large_grid, columns, resto
     with torch.cuda.graph(graph):
         forward()
     _check_graph_edges(graph, enabled)
-    _, nodes, _ = _graph_edges(graph)
+    _, nodes, _ = cuda_graph_edges(graph)
+    nodes = [cu.CUgraphNode(node) for node in nodes]
     assert len(nodes) == 1
     error, params = cu.cuGraphKernelNodeGetParams(nodes[0])
     assert error == cu.CUresult.CUDA_SUCCESS

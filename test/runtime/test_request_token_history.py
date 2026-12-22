@@ -295,6 +295,7 @@ def test_idle_rank_hands_history_drafts_an_empty_view() -> None:
     executor.model_runner = SimpleNamespace(forward=lambda ctx, **kwargs: None)
     executor.forward_step = SimpleNamespace(can_run=lambda bs, ctx: False)
     executor.drafter = SimpleNamespace(
+        finish_idle_forward=lambda ctx: None,
         idle_forward_global_num_tokens=lambda tokens, bs, *, global_num_decodes: [
             tokens,
             bs,
@@ -308,6 +309,7 @@ def test_idle_rank_hands_history_drafts_an_empty_view() -> None:
     )
     executor.execute_idle_forward(
         DpForwardMetadata(
+            prompt_logprob_ranks=frozenset(),
             global_num_tokens=[0, 4],
             global_batch_size=[0, 4],
             global_num_decodes=[0, 4],

@@ -32,8 +32,10 @@ from tokenspeed_kernel.ops.gemm.cute_dsl import (
     MAX_M,
     ll_bf16_router_supported,
 )
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.thirdparty.cute_dsl.ll_bf16 import ll_bf16_router
+from utils import assert_no_cute_compile
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
@@ -181,3 +183,98 @@ def test_serving_declines_only_the_per_row_count_dot_product(monkeypatch) -> Non
         assert not ll_bf16_router_supported(x, w, x.shape[0])
     for x, w in split_k.values():
         assert ll_bf16_router_supported(x, w, x.shape[0])
+
+
+def test_splitk_first_compile_warms_every_m_threshold() -> None:
+    """Warming one split-K M range compiles all stage variants."""
+    from tokenspeed_kernel.ops.gemm import warm_ll_bf16_splitk
+
+    a, b = _inputs(MAX_M, seed=31)
+    enable_pdl = pdl_enabled()
+    ll_bf16_router.clear_splitk_cache()
+    # First call hits the M <= 16 branch (num_stages=4); it must also compile
+    # the 17 <= M <= 32 branch (num_stages=2) so serving never compiles later.
+    kimi3_router_projection(a[:8], b, solution="ll_bf16")
+    with assert_no_cute_compile():
+        warm_ll_bf16_splitk(
+            a[:8], b, out_dtype=torch.float32, has_bias=False, enable_pdl=enable_pdl
+        )
+        for m in (5, 8, 16, 17, 24, 32):
+            kimi3_router_projection(a[:m], b, solution="ll_bf16")
+
+
+def test_warm_ll_bf16_splitk_precompiles_every_serving_batch() -> None:
+    """The warm wrapper alone precompiles every serving split-K batch."""
+    from tokenspeed_kernel.ops.gemm import warm_ll_bf16_splitk
+
+    a, b = _inputs(MAX_M * 2, seed=43)
+    ll_bf16_router.clear_splitk_cache()
+    # Warm at a prefill width above MAX_M, as startup warmup does.
+    warm_ll_bf16_splitk(
+        a, b, out_dtype=torch.float32, has_bias=False, enable_pdl=pdl_enabled()
+    )
+    with assert_no_cute_compile():
+        for m in (5, 8, 16, 17, 24, 32):
+            kimi3_router_projection(a[:m], b, solution="ll_bf16")
+
+
+def test_warm_ll_bf16_splitk_noop_for_cpu_and_narrow_cuda_weights() -> None:
+    """CPU tensors and narrow CUDA weights trigger no split-K compilation."""
+    from tokenspeed_kernel.ops.gemm import warm_ll_bf16_splitk
+
+    a_wide, b_wide = _inputs(MAX_M, seed=41)
+    enable_pdl = pdl_enabled()
+    ll_bf16_router.clear_splitk_cache()
+    a_cpu = a_wide.cpu()
+    b_cpu = b_wide.cpu()
+    a_narrow = torch.randn(MAX_M, 512, dtype=torch.bfloat16, device=a_wide.device)
+    b_narrow = torch.randn(32, 512, dtype=torch.bfloat16, device=a_wide.device)
+    with assert_no_cute_compile():
+        warm_ll_bf16_splitk(
+            a_cpu, b_cpu, out_dtype=torch.float32, has_bias=False, enable_pdl=enable_pdl
+        )
+        warm_ll_bf16_splitk(
+            a_narrow,
+            b_narrow,
+            out_dtype=torch.float32,
+            has_bias=False,
+            enable_pdl=enable_pdl,
+        )
+
+
+def test_prefill_kernel_warmup_warms_splitk_for_small_serving_batches(
+    monkeypatch,
+) -> None:
+    """Large-M startup warmup precompiles LLBf16SplitK for serving."""
+    from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
+    from tokenspeed_kernel.ops.moe.block_scaled import block_scaled_router_mm
+
+    monkeypatch.setattr(compile_monitor, "_hooks", None)
+    a_large, b = _inputs(MAX_M * 2, seed=37)
+
+    call_sites = [
+        (
+            "kimi3_router_projection",
+            lambda x: kimi3_router_projection(x, b, solution="auto"),
+            (5, 8, 16, 17, 24, 32),
+        ),
+        (
+            "dsv4_linear_fp32",
+            lambda x: dsv4_linear_fp32(x, b),
+            (5, 8, 16, 17, 24, 32),
+        ),
+        (
+            "block_scaled_router_mm",
+            lambda x: block_scaled_router_mm(x, b, solution=None),
+            (5, 8, 16),
+        ),
+    ]
+    for _name, call, serving_ms in call_sites:
+        monkeypatch.setattr(compile_monitor, "_serving", False)
+        ll_bf16_router.clear_splitk_cache()
+        with kernel_warmup(enabled=True):
+            call(a_large)
+        compile_monitor.mark_serving()
+        with assert_no_cute_compile():
+            for m in serving_ms:
+                call(a_large[:m])

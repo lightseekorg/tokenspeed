@@ -18,14 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Tests for Hugging Face Hub 429 rate-limit retry behavior."""
+"""Tests for Hugging Face Hub rate limits and transient failures."""
 
 import os
 import sys
+from collections.abc import Iterable
 
 import httpx
 import pytest
-from huggingface_hub.utils import HfHubHTTPError
+from huggingface_hub.utils import HfHubHTTPError, LocalEntryNotFoundError
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
@@ -43,7 +44,13 @@ def _hf_error(status: int, retry_after: str | None = None) -> HfHubHTTPError:
     return HfHubHTTPError(f"{status} error", response=response)
 
 
-def _flaky(errors: list[HfHubHTTPError], result: str = "ok"):
+def _cache_miss(cause: Exception | None) -> LocalEntryNotFoundError:
+    error = LocalEntryNotFoundError("not found in the local cache")
+    error.__cause__ = cause
+    return error
+
+
+def _flaky(errors: Iterable[Exception], result: str = "ok"):
     queue = list(errors)
 
     def call() -> str:
@@ -75,9 +82,35 @@ def test_rate_limit_waits_for_retry_after_then_succeeds(recorded_sleeps) -> None
         assert 30 <= slept <= 30 * 1.25
 
 
-def test_non_rate_limit_error_propagates_immediately(recorded_sleeps) -> None:
-    with pytest.raises(HfHubHTTPError):
-        call_with_hf_rate_limit_retry("testing", _flaky([_hf_error(404)]))
+def test_transient_server_errors_are_retried(recorded_sleeps) -> None:
+    errors = [_hf_error(status) for status in (500, 502, 503, 504)]
+
+    assert call_with_hf_rate_limit_retry("testing", _flaky(errors)) == "ok"
+    assert len(recorded_sleeps) == 4
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectTimeout("TLS handshake timed out"),
+        _cache_miss(httpx.ConnectTimeout("TLS handshake timed out")),
+        _cache_miss(_hf_error(503)),
+    ],
+    ids=["timeout", "wrapped-timeout", "wrapped-503"],
+)
+def test_transient_failure_backs_off_then_succeeds(recorded_sleeps, error) -> None:
+    assert call_with_hf_rate_limit_retry("listing weights", _flaky([error])) == "ok"
+    assert len(recorded_sleeps) == 1
+    assert 5.0 <= recorded_sleeps[0] <= 5.0 * 1.25
+
+
+@pytest.mark.parametrize(
+    "error", [_hf_error(404), _cache_miss(None)], ids=["404", "cache-miss"]
+)
+def test_non_retryable_error_propagates_immediately(recorded_sleeps, error) -> None:
+    with pytest.raises(type(error)) as caught:
+        call_with_hf_rate_limit_retry("testing", _flaky([error]))
+    assert caught.value is error
     assert recorded_sleeps == []
 
 
@@ -98,12 +131,24 @@ def test_unparseable_retry_after_uses_exponential_backoff(recorded_sleeps) -> No
     assert 5.0 <= recorded_sleeps[0] <= 5.0 * 1.25
 
 
-def test_gives_up_once_retry_budget_is_exhausted(recorded_sleeps, monkeypatch) -> None:
-    monkeypatch.setattr(hf_hub_retry, "HF_RATE_LIMIT_RETRY_BUDGET_S", 40.0)
+@pytest.mark.parametrize(
+    ("error", "budget_s"),
+    [
+        (_hf_error(429, "30"), 40.0),
+        (_hf_error(504, "30"), 40.0),
+        (httpx.ConnectTimeout("TLS handshake timed out"), 10.0),
+    ],
+    ids=["429", "504", "timeout"],
+)
+def test_gives_up_once_retry_budget_is_exhausted(
+    recorded_sleeps, monkeypatch, error, budget_s
+) -> None:
+    monkeypatch.setattr(hf_hub_retry, "HF_RATE_LIMIT_RETRY_BUDGET_S", budget_s)
 
-    def always_rate_limited() -> str:
-        raise _hf_error(429, "30")
+    def always_fails() -> str:
+        raise error
 
-    with pytest.raises(HfHubHTTPError):
-        call_with_hf_rate_limit_retry("testing", always_rate_limited)
+    with pytest.raises(type(error)) as caught:
+        call_with_hf_rate_limit_retry("testing", always_fails)
+    assert caught.value is error
     assert len(recorded_sleeps) == 1

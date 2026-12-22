@@ -29,6 +29,8 @@ shards run on one GPU.
 
 from __future__ import annotations
 
+import gc
+
 import pytest
 import torch
 from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
@@ -74,7 +76,7 @@ def _projection(weight, batches):
         DecodeProjection,
     )
 
-    tactics = _projection_tactics(weight.shape[0], batches)
+    tactics = _projection_tactics(weight, batches)
     return DecodeProjection(weight, batches, tactics)
 
 
@@ -139,7 +141,7 @@ def test_warp_split_k_sums_in_fp32_and_rounds_once(projection, rows):
 def integer_projection(projection):
     """The same shard's projection over a weight of integers in [-8, 8]."""
     n = projection.weight.shape[0]
-    return _projection(_integers(n, HIDDEN, seed=n), WARP_ROWS)
+    return _projection(_integers(n, HIDDEN, seed=n), BATCHES)
 
 
 @pytest.mark.parametrize("rows", WARP_ROWS)
@@ -155,6 +157,21 @@ def test_warp_split_k_is_exact_on_small_integers(integer_projection, rows):
     x = _integers(rows, HIDDEN, seed=200 + rows)
     out = x.new_empty(rows, weight.shape[0])
     assert integer_projection.engine(x, out) == "warp"
+    expected = (x.double() @ weight.double().T).float().bfloat16()
+    assert torch.equal(integer_projection.run(x, out), expected)
+
+
+@pytest.mark.parametrize("rows", (17, 32, 64))
+def test_cluster_split_k_is_exact_on_small_integers(integer_projection, rows):
+    """The cluster split-K is exact on small integers.
+
+    A K split read twice or not at all, a dropped peer partial or a second
+    rounding changes the result.
+    """
+    weight = integer_projection.weight
+    x = _integers(rows, HIDDEN, seed=200 + rows)
+    out = x.new_empty(rows, weight.shape[0])
+    assert integer_projection.engine(x, out) == "split_k"
     expected = (x.double() @ weight.double().T).float().bfloat16()
     assert torch.equal(integer_projection.run(x, out), expected)
 
@@ -233,6 +250,43 @@ def test_every_weight_the_warp_split_k_takes_gets_a_valid_tactic():
                 warp_tactic(rows, n, k, sms)  # raises on an invalid tactic
 
 
+def test_split_tactic_fills_the_sms_with_one_token_tile():
+    """Split tactics fill the SMs with one token tile.
+
+    They take 64-row weight tiles, one token tile, the deepest K split in
+    {4, 2, 1} whose grid fits the SMs, and the deepest ring beside the split's
+    mailbox.
+    """
+    from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.decode import (
+        split_tactic,
+    )
+
+    # 99 KDA and 60 DSA weight tiles: two splits fit 212 SMs, four do not.
+    assert split_tactic(32, KDA_ROWS, HIDDEN, 212) == (64, 32, 2, 9)
+    assert split_tactic(64, KDA_ROWS, HIDDEN, 212) == (64, 64, 2, 6)
+    assert split_tactic(17, DSA_ROWS, HIDDEN, 212) == (64, 32, 2, 9)
+    assert split_tactic(5, MLA_ROWS, HIDDEN, 212) == (64, 8, 2, 12)
+    # 198 KDA CTAs exceed 148 SMs; 24 tiles take four splits; 256 tiles take one.
+    assert split_tactic(64, KDA_ROWS, HIDDEN, 148) == (64, 64, 1, 7)
+    assert split_tactic(64, 1536, HIDDEN, 212) == (64, 64, 4, 5)
+    assert split_tactic(64, 16384, HIDDEN, 212) == (64, 64, 1, 7)
+    # Splits divide the 128-wide K tiles evenly: 3 tiles take one, 6 take two.
+    assert split_tactic(32, 1536, 384, 212)[2] == 1
+    assert split_tactic(32, 1536, 768, 212)[2] == 2
+
+
+def test_the_chain_binds_the_cluster_tactics_of_its_gpu(projection):
+    """The cluster split-K tactic follows from the shape and the SM count."""
+    from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.gemm.decode import (
+        split_tactic,
+    )
+
+    n = projection.weight.shape[0]
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    expected = {b: split_tactic(b, n, HIDDEN, sms) for b in BATCHES}
+    assert projection.split.policies == expected
+
+
 def test_unprepared_rows_and_other_operands_are_rejected(projection):
     n = projection.weight.shape[0]
     x = _randn(18, HIDDEN, std=1.0, seed=700)
@@ -259,7 +313,9 @@ def test_captured_chains_replay_eager_bit_for_bit(projection, producer):
     equal the eager chain on the same input.
     """
     n, graphs = projection.weight.shape[0], {}
-    for rows in (1, 5, 9, 16, 17, 32):
+    # Serving collects first too; a dead CuTe executor's unload breaks capture.
+    gc.collect()
+    for rows in (1, 5, 9, 16, 17, 32, 64):
         x = _randn(rows, HIDDEN, std=1.0, seed=rows)
         mid, out = x.new_empty(rows, HIDDEN), x.new_empty(rows, n)
         stream = torch.cuda.Stream()
@@ -305,6 +361,8 @@ def test_binding_compiles_every_engine_before_the_forward(projection):
         for x in inputs.values():
             _run(bound, x)
         _run(bound, _strided(inputs[16], 64))
+        # Serving collects first too; a dead CuTe executor's unload breaks capture.
+        gc.collect()
         for rows in (1, 16, 32):
             x = inputs[rows]
             out = x.new_empty(rows, bound.weight.shape[0])

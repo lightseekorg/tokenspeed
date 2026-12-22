@@ -1,8 +1,27 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import functools
 import math
-import os
 from dataclasses import dataclass
 
 import torch
@@ -22,6 +41,7 @@ from tokenspeed_kernel.ops.quantization.triton import (
 from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.thirdparty.flashinfer import uses_default_nvfp4_recipe
 from tokenspeed_kernel.warmup import kernel_launcher
 
 
@@ -191,8 +211,16 @@ def _rmsnorm_fused_parallel_kernel(
     stride_input2: tl.constexpr,
     stride_output2: tl.constexpr,
     eps: tl.constexpr,
+    codes1_ptr,
+    scales1_ptr,
+    stride_codes1: tl.constexpr,
+    stride_scales1: tl.constexpr,
+    fp8_eps,
+    fp8_min,
+    fp8_max,
     BLOCK1: tl.constexpr,
     BLOCK2: tl.constexpr,
+    QUANT1: tl.constexpr,
 ):
     row = tl.program_id(0)
 
@@ -205,6 +233,28 @@ def _rmsnorm_fused_parallel_kernel(
     weight1 = tl.load(weight1_ptr + offsets1, mask=mask1, other=0.0).to(tl.float32)
     output1 = input1 * tl.rsqrt(variance1 + eps) * weight1
     tl.store(output1_ptr + output1_offsets, output1, mask=mask1)
+    if QUANT1:
+        # The token-group quantizer's reciprocal form on the stored (rounded)
+        # rows: one FP32 scale per 128 columns, same operations and order.
+        GROUPS1: tl.constexpr = BLOCK1 // 128
+        rounded = output1.to(output1_ptr.dtype.element_ty).to(tl.float32)
+        groups = tl.reshape(rounded, (GROUPS1, 128))
+        scale = tl.maximum(tl.max(tl.abs(groups), axis=1), fp8_eps) / fp8_max
+        inverse_scale = 1.0 / scale
+        codes = tl.clamp(groups * inverse_scale[:, None], fp8_min, fp8_max)
+        group = tl.arange(0, GROUPS1)
+        cols = group[:, None] * 128 + tl.arange(0, 128)[None, :]
+        # Row offsets in int64: rows follow the batch.
+        tl.store(
+            codes1_ptr + row.to(tl.int64) * stride_codes1 + cols,
+            codes.to(codes1_ptr.dtype.element_ty),
+            mask=cols < n_cols1,
+        )
+        tl.store(
+            scales1_ptr + row.to(tl.int64) * stride_scales1 + group,
+            scale,
+            mask=group * 128 < n_cols1,
+        )
 
     offsets2 = tl.arange(0, BLOCK2)
     mask2 = offsets2 < n_cols2
@@ -482,7 +532,8 @@ def _gated_residual_combine_norm_kernel(
     ENABLE_PDL: tl.constexpr,
     GROUPS_FIRST: tl.constexpr,
 ):
-    row = tl.program_id(1 if GROUPS_FIRST else 0)
+    # Row offsets (row * WIDTH elements) pass 2**31 on long prefills.
+    row = tl.program_id(1 if GROUPS_FIRST else 0).to(tl.int64)
     group = tl.program_id(0 if GROUPS_FIRST else 1)
     offsets = tl.arange(0, BLOCK)
     mask = offsets < GROUP_SIZE
@@ -503,9 +554,60 @@ def _gated_residual_combine_norm_kernel(
         block_ptr + row * GROUP_SIZE + offsets, mask=mask, other=0.0
     ).to(tl.float32)
     logit = tl.load(inject_ptr + row * (WIDTH // GROUP_SIZE) + group).to(tl.float32)
+    gated_residual_combine_norm_store(
+        residual,
+        weight,
+        block_output,
+        logit,
+        positions,
+        mask,
+        residual_out_ptr,
+        norm_out_ptr,
+        eps,
+        GROUP_SIZE,
+    )
+
+
+@triton.jit
+def gated_residual_combine_norm_store(
+    residual,
+    weight,
+    block_output,
+    logit,
+    positions,
+    mask,
+    residual_out_ptr,
+    norm_out_ptr,
+    eps: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+):
+    """Combine one branch group and store the result and its norm in place.
+
+    Computes ``residual + block_output * 2 * sigmoid(logit)``. It rounds that
+    sum to the dtype of ``residual_out_ptr`` and stores it there. It stores
+    the Gemma RMSNorm of the rounded sum at ``norm_out_ptr``. This is the
+    arithmetic of ``gated_residual_combine_norm``. Kernels that fuse it with
+    a producer call this to reproduce it bit for bit.
+
+    Args:
+        residual: FP32 column vector of the group's residual stream.
+        weight: FP32 column vector of the group's Gemma weight offsets.
+            The norm scales by ``1 + weight``.
+        block_output: FP32 column vector of the block output to inject.
+        logit: FP32 scalar injection logit of the group.
+        positions: Element offsets of the group's columns in both outputs.
+            Shaped like ``residual``.
+        mask: Boolean vector shaped like ``residual``. Set where the column
+            is below ``GROUP_SIZE``. Masked columns are neither stored nor
+            counted in the norm, so their operand values do not matter.
+        residual_out_ptr: Pointer to the combined residual streams. Written.
+        norm_out_ptr: Pointer to the normalized streams. Written.
+        eps: Epsilon added to the group's mean square.
+        GROUP_SIZE: Columns in the group, the mean square's divisor.
+    """
     combined = residual + block_output * 2.0 * tl.sigmoid(logit)
     # Match a standalone combine store before the following norm reads it.
-    combined = combined.to(residual_ptr.dtype.element_ty).to(tl.float32)
+    combined = combined.to(residual_out_ptr.dtype.element_ty).to(tl.float32)
     tl.store(residual_out_ptr + positions, combined, mask=mask)
     combined = tl.where(mask, combined, 0.0)
 
@@ -570,13 +672,28 @@ def gated_residual_combine_norm(
     if block > 65536:
         raise ValueError("group_size is too large for the Triton reduction")
     rows = residual.numel() // width
+    platform = current_platform()
     groups_first = (
         4096 <= rows <= 65535
         and groups == 4
-        and group_size == 2560
         and residual.dtype in (torch.bfloat16, torch.float16)
-        and current_platform().is_nvidia
-        and current_platform().arch_version == ArchVersion(10, 7)
+        and (
+            (
+                platform.is_nvidia
+                and group_size in (2048, 2560)
+                and platform.arch_version
+                in (
+                    ArchVersion(10, 0),
+                    ArchVersion(10, 3),
+                    ArchVersion(10, 7),
+                )
+            )
+            or (
+                platform.is_amd
+                and group_size == 2560
+                and platform.arch_version == ArchVersion(9, 5)
+            )
+        )
     )
     # Reuse each row's block output without exceeding CUDA's grid-y limit.
     grid = (groups, rows) if groups_first else (rows, groups)
@@ -695,6 +812,182 @@ def grouped_rmsnorm(
         BLOCK=block,
         ENABLE_PDL=enable_pdl,
         **launch_kwargs,
+    )
+    return out
+
+
+@triton.jit
+def _nextn_input_rmsnorm_row(
+    x,
+    weight_ptr,
+    out_row_ptr,
+    offsets,
+    mask,
+    out_offset,
+    width,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+):
+    """RMSNorm one FP32 row in ``_rmsnorm_kernel``'s order and store the
+    columns that land in ``[0, width)`` after shifting by ``out_offset``."""
+    variance = tl.sum(x * x, axis=0) / hidden_size
+    x *= tl.rsqrt(variance + eps)
+    weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    columns = offsets + out_offset
+    tl.store(
+        out_row_ptr + columns,
+        x * weight,
+        mask=mask & (columns >= 0) & (columns < width),
+    )
+
+
+@triton.jit
+def _nextn_input_rmsnorm_kernel(
+    embed_ptr,
+    embed_row_stride,
+    vocab_rows,
+    ids_ptr,
+    positions_ptr,
+    hidden_ptr,
+    hidden_row_stride,
+    enorm_weight_ptr,
+    hnorm_weight_ptr,
+    out_ptr,
+    out_row_stride,
+    column_start,
+    width,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HAS_POSITIONS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < hidden_size
+    out_row_ptr = out_ptr + row * out_row_stride
+    # Columns [0, hidden_size) of the concatenation: the embedding's norm.
+    if column_start < hidden_size:
+        # Graph-capture warmup may feed out-of-range ids; clamp as the
+        # unsharded embedding lookup does.
+        token = tl.load(ids_ptr + row).to(tl.int64)
+        token = tl.minimum(tl.maximum(token, 0), vocab_rows - 1)
+        x = tl.load(
+            embed_ptr + token * embed_row_stride + offsets, mask=mask, other=0.0
+        ).to(tl.float32)
+        if HAS_POSITIONS:
+            x = tl.where(tl.load(positions_ptr + row) == 0, 0.0, x)
+        _nextn_input_rmsnorm_row(
+            x,
+            enorm_weight_ptr,
+            out_row_ptr,
+            offsets,
+            mask,
+            -column_start,
+            width,
+            hidden_size,
+            eps,
+        )
+    # Columns [hidden_size, 2 * hidden_size): the hidden state's norm.
+    if column_start + width > hidden_size:
+        h = tl.load(
+            hidden_ptr + row * hidden_row_stride + offsets, mask=mask, other=0.0
+        ).to(tl.float32)
+        _nextn_input_rmsnorm_row(
+            h,
+            hnorm_weight_ptr,
+            out_row_ptr,
+            offsets,
+            mask,
+            hidden_size - column_start,
+            width,
+            hidden_size,
+            eps,
+        )
+
+
+def nextn_input_rmsnorm(
+    embed_weight: torch.Tensor,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor | None,
+    hidden_states: torch.Tensor,
+    enorm_weight: torch.Tensor,
+    hnorm_weight: torch.Tensor,
+    eps: float,
+    *,
+    column_start: int,
+    width: int,
+) -> torch.Tensor:
+    """A column window of a NextN (MTP) layer's ``eh_proj`` input.
+
+    Row ``t`` of the full input is ``[enorm(e_t) | hnorm(hidden_t)]`` with
+    ``e_t = embed_weight[input_ids[t]]``, zeroed where ``positions[t] == 0``
+    when ``positions`` is given. Each norm runs in ``_rmsnorm_kernel``'s
+    arithmetic (FP32 mean of squares, ``rsqrt(mean + eps)``, the weight
+    multiply, one rounding to the output dtype), so the columns equal what
+    the two ``rmsnorm`` calls and their concatenation produce. One launch
+    replaces the embedding gather, the mask, both norms and the
+    concatenation, and computes only the norms whose columns it stores.
+
+    Args:
+        embed_weight: The whole ``[vocab, hidden]`` embedding table, unit
+            column stride.
+        input_ids: ``[rows]`` integer token ids.
+        positions: ``[rows]`` integer positions, or None for no mask.
+        hidden_states: ``[rows, hidden]`` target hidden states, unit column
+            stride.
+        enorm_weight: ``[hidden]`` embedding norm weight.
+        hnorm_weight: ``[hidden]`` hidden-state norm weight.
+        eps: Epsilon of both norms.
+        column_start: First column of the window, in ``[0, 2 * hidden)``.
+        width: Window width; ``column_start + width <= 2 * hidden``.
+
+    Returns:
+        ``[rows, width]`` contiguous tensor in ``hidden_states``' dtype.
+    """
+    rows, hidden_size = hidden_states.shape
+    if embed_weight.dim() != 2 or embed_weight.shape[1] != hidden_size:
+        raise ValueError(
+            f"embed_weight must be [vocab, {hidden_size}], got "
+            f"{tuple(embed_weight.shape)}"
+        )
+    if embed_weight.stride(1) != 1 or hidden_states.stride(1) != 1:
+        raise ValueError("embed_weight and hidden_states need unit column stride")
+    if input_ids.shape != (rows,) or (
+        positions is not None and positions.shape != (rows,)
+    ):
+        raise ValueError(f"input_ids and positions must be [{rows}]")
+    if enorm_weight.shape != (hidden_size,) or hnorm_weight.shape != (hidden_size,):
+        raise ValueError(f"the norm weights must be [{hidden_size}]")
+    if not (
+        0 <= column_start and 0 < width and column_start + width <= 2 * hidden_size
+    ):
+        raise ValueError(
+            f"window [{column_start}, {column_start + width}) is outside "
+            f"[0, {2 * hidden_size})"
+        )
+    out = torch.empty(
+        (rows, width), dtype=hidden_states.dtype, device=hidden_states.device
+    )
+    if rows == 0:
+        return out
+    _nextn_input_rmsnorm_kernel[(rows,)](
+        embed_weight,
+        embed_weight.stride(0),
+        embed_weight.shape[0],
+        input_ids.contiguous(),
+        positions.contiguous() if positions is not None else input_ids,
+        hidden_states,
+        hidden_states.stride(0),
+        enorm_weight.contiguous(),
+        hnorm_weight.contiguous(),
+        out,
+        out.stride(0),
+        column_start,
+        width,
+        hidden_size=hidden_size,
+        eps=eps,
+        BLOCK=triton.next_power_of_2(hidden_size),
+        HAS_POSITIONS=positions is not None,
     )
     return out
 
@@ -1060,7 +1353,18 @@ def rmsnorm_fused_parallel(
     output2: torch.Tensor,
     eps: float,
     enable_pdl: bool = False,
+    *,
+    group_fp8_out1: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
+    """RMSNorm two row sets in one launch.
+
+    Args:
+        group_fp8_out1: Optional E4M3 codes ``[rows, n_cols1]`` and FP32
+            scales ``[rows, n_cols1 / 128]`` (both unit inner stride) to also
+            write ``output1`` quantized per 128-column group, bit for bit as
+            ``quantize_fp8(output1, granularity="token_group",
+            group_size=128)``'s reciprocal form does.
+    """
     del enable_pdl
     if input1.shape[0] == 0:
         return
@@ -1096,6 +1400,27 @@ def rmsnorm_fused_parallel(
     n_cols2 = input2.shape[-1]
     block1 = triton.next_power_of_2(n_cols1)
     block2 = triton.next_power_of_2(n_cols2)
+    if group_fp8_out1 is None:
+        # Never written: the launch compiles without the quantization.
+        codes1, scales1 = output1, output1
+    else:
+        codes1, scales1 = group_fp8_out1
+        if (
+            n_cols1 % 128
+            or codes1.dtype != torch.float8_e4m3fn
+            or tuple(codes1.shape) != tuple(input1.shape)
+            or scales1.dtype != torch.float32
+            or tuple(scales1.shape) != (input1.shape[0], n_cols1 // 128)
+            or codes1.stride(-1) != 1
+            or scales1.stride(-1) != 1
+        ):
+            raise ValueError(
+                "group_fp8_out1 must be E4M3 [rows, n_cols1] codes and FP32 "
+                "[rows, n_cols1 / 128] scales with unit inner stride, n_cols1 a "
+                f"multiple of 128; got {codes1.dtype} {tuple(codes1.shape)} and "
+                f"{scales1.dtype} {tuple(scales1.shape)}"
+            )
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
     _rmsnorm_fused_parallel_kernel[(input1.shape[0],)](
         input1,
         weight1,
@@ -1110,8 +1435,16 @@ def rmsnorm_fused_parallel(
         input2.stride(0),
         output2.stride(0),
         eps,
+        codes1,
+        scales1,
+        codes1.stride(0),
+        scales1.stride(0),
+        1e-10,
+        -fp8_max,
+        fp8_max,
         BLOCK1=block1,
         BLOCK2=block2,
+        QUANT1=group_fp8_out1 is not None,
     )
 
 
@@ -1304,14 +1637,6 @@ def _row_block(cols: int) -> int:
     return chunk if chunk >= 1024 else triton.next_power_of_2(cols)
 
 
-# fp4_quantize switches its recipe when one of these is exactly "1" at launch; the NVFP4 copy follows the default.
-_FP4_RECIPE_ENV = (
-    "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH",
-    "TRTLLM_DISABLE_FP4_QUANT_FAST_MATH",
-    "FLASHINFER_NVFP4_4OVER6",
-)
-
-
 def _nvfp4_copy_possible(n_cols: int) -> bool:
     # Blackwell's E2M1 conversions, and a row the NVFP4 stores, which are unmasked, cover in whole chunks.
     return (
@@ -1328,9 +1653,7 @@ def nvfp4_copy_supported(n_cols: int) -> bool:
     or a multiple of 1024 (walked in whole power-of-two chunks, 5120 = 5 x 1024),
     and reproduces ``fp4_quantize``'s default recipe bit for bit.
     """
-    return _nvfp4_copy_possible(n_cols) and not any(
-        os.environ.get(name) == "1" for name in _FP4_RECIPE_ENV
-    )
+    return _nvfp4_copy_possible(n_cols) and uses_default_nvfp4_recipe()
 
 
 def add_rmsnorm(

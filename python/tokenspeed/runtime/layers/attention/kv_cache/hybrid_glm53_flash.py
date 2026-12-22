@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -71,7 +72,7 @@ class HybridGlm53FlashTokenToKVPool(HybridKDATokenToKVPool):
         workspace = getattr(self.arena, attribute, None)
         if workspace is None:
             with self.arena.memory_saver_adapter.region(
-                tag="kv_cache", enable_cpu_backup=False
+                tag="kv_cache", enable_cpu_backup=self.arena.backup_device_kv
             ):
                 storage = torch.zeros(
                     (
@@ -135,8 +136,14 @@ class HybridGlm53FlashTokenToKVPool(HybridKDATokenToKVPool):
 
     @torch.no_grad()
     @override
-    def clear_kv_buffers(self) -> None:
-        super().clear_kv_buffers()
+    def clear_kv_buffers(
+        self,
+        *,
+        freshly_restored_host_regions: AbstractSet[str] = frozenset(),
+    ) -> None:
+        super().clear_kv_buffers(
+            freshly_restored_host_regions=freshly_restored_host_regions
+        )
         self._kpool_tail_workspace.storage.zero_()
 
     def index_k_block_views(

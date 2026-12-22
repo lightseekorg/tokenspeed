@@ -25,7 +25,12 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.mha import torch_dense_attention
-from utils import assert_no_triton_compile, is_cdna4, move_pages_past_int32
+from utils import (
+    assert_no_triton_compile,
+    is_cdna4,
+    move_pages_past_int32,
+    recorded_triton_launches,
+)
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -131,7 +136,8 @@ def _decode(q, k_cache, v_cache, page_table, cache_seqlens, sinks, window_left):
     )
 
 
-@pytest.mark.parametrize("batch", [1, 2, 4, 8, 16])
+# One request and a batch; the batch size changes only the grid here.
+@pytest.mark.parametrize("batch", [1, 16])
 def test_split_sliding_decode_matches_reference_and_replays(batch: int) -> None:
     q, k_cache, v_cache, page_table, cache_seqlens, sinks = _make_inputs(
         batch, 20260915 + batch
@@ -430,31 +436,77 @@ def _check_verify(actual: torch.Tensor, expected: torch.Tensor) -> None:
     torch.testing.assert_close(actual.float(), expected, atol=2**-8, rtol=2**-7)
 
 
-@pytest.mark.parametrize("with_sinks", [False, True], ids=["no-sinks", "sinks"])
+# (max_seqlen_q, q_heads, kv_heads, head_dim) by id.
+_VERIFY_SHAPES = {
+    # 8 tokens x 8 heads fill one 64-row, four-wave block.
+    "64-rows": (VERIFY_TOKENS, VERIFY_Q_HEADS, VERIFY_KV_HEADS, 64),
+    # 2 x 8 rows fit a single wave.
+    "16-rows": (2, 16, 2, 64),
+    # 3 x 6 rows pad a two-wave block; query positions straddle waves.
+    "18-rows": (3, 12, 2, 64),
+    # 16 x 8 rows take two blocks per KV head.
+    "128-rows": (16, 8, 1, 64),
+    "head-dim-128": (VERIFY_TOKENS, 8, 1, 128),
+    # 16 x 6 rows: under a short window, six one-wave blocks whose rows
+    # straddle query positions.
+    "96-rows": (16, 6, 1, 128),
+    # Qwen3.5-style full attention: 24 query over 4 KV heads, head dim
+    # 256, at decode and at an 8-token verify (48 rows, four waves).
+    "head-dim-256-decode": (1, 24, 4, 256),
+    "head-dim-256": (VERIFY_TOKENS, 24, 4, 256),
+}
+_VERIFY_WINDOWS = {
+    "full": -1,
+    "window-2047": 2047,
+    "window-511": 511,
+    "window-255": 255,
+    "window-40": 40,
+}
+# Every shape runs full attention and the long (row-tiled) window. The short
+# windows (one-wave blocks of 16 rows) run on the shapes where they split
+# (511 and 255 over few row blocks), straddle query positions (96 rows) or
+# change the head dim. Sinks alternate so every window runs with and without.
+_VERIFY_CASES = [
+    ("64-rows", "full", False),
+    ("64-rows", "window-2047", True),
+    ("64-rows", "window-511", False),
+    ("64-rows", "window-40", True),
+    ("16-rows", "full", True),
+    ("16-rows", "window-2047", False),
+    ("16-rows", "window-511", True),
+    ("16-rows", "window-255", False),
+    ("18-rows", "full", False),
+    ("18-rows", "window-2047", True),
+    ("18-rows", "window-511", False),
+    ("128-rows", "full", True),
+    ("128-rows", "window-2047", False),
+    ("head-dim-128", "full", False),
+    ("head-dim-128", "window-2047", True),
+    ("head-dim-128", "window-255", True),
+    ("96-rows", "full", True),
+    ("96-rows", "window-2047", False),
+    ("96-rows", "window-511", True),
+    ("96-rows", "window-40", False),
+    ("head-dim-256-decode", "full", False),
+    ("head-dim-256-decode", "window-2047", True),
+    ("head-dim-256-decode", "window-511", True),
+    ("head-dim-256-decode", "window-40", False),
+    ("head-dim-256", "full", True),
+    ("head-dim-256", "window-2047", False),
+    ("head-dim-256", "window-255", False),
+]
+
+
 @pytest.mark.parametrize(
-    "window_left",
-    [-1, 2047, 511, 255, 40],
-    ids=["full", "window-2047", "window-511", "window-255", "window-40"],
-)
-@pytest.mark.parametrize(
-    "max_seqlen_q,q_heads,kv_heads,head_dim",
+    "max_seqlen_q,q_heads,kv_heads,head_dim,window_left,with_sinks",
     [
-        # 8 tokens x 8 heads fill one 64-row, four-wave block.
-        pytest.param(VERIFY_TOKENS, VERIFY_Q_HEADS, VERIFY_KV_HEADS, 64, id="64-rows"),
-        # 2 x 8 rows fit a single wave.
-        pytest.param(2, 16, 2, 64, id="16-rows"),
-        # 3 x 6 rows pad a two-wave block; query positions straddle waves.
-        pytest.param(3, 12, 2, 64, id="18-rows"),
-        # 16 x 8 rows take two blocks per KV head.
-        pytest.param(16, 8, 1, 64, id="128-rows"),
-        pytest.param(VERIFY_TOKENS, 8, 1, 128, id="head-dim-128"),
-        # 16 x 6 rows: under a short window, six one-wave blocks whose rows
-        # straddle query positions.
-        pytest.param(16, 6, 1, 128, id="96-rows"),
-        # Qwen3.5-style full attention: 24 query over 4 KV heads, head dim
-        # 256, at decode and at an 8-token verify (48 rows, four waves).
-        pytest.param(1, 24, 4, 256, id="head-dim-256-decode"),
-        pytest.param(VERIFY_TOKENS, 24, 4, 256, id="head-dim-256"),
+        pytest.param(
+            *_VERIFY_SHAPES[shape],
+            _VERIFY_WINDOWS[window],
+            sinks,
+            id=f"{shape}-{window}-{'sinks' if sinks else 'no-sinks'}",
+        )
+        for shape, window, sinks in _VERIFY_CASES
     ],
 )
 def test_verify_rows_match_reference_and_replay(
@@ -641,13 +693,17 @@ def test_pipelined_split_waits_for_prefetches_before_epilogue(monkeypatch) -> No
 
 @pytest.mark.parametrize("uniform_rows", [False, True])
 def test_sliding_split_stores_reach_l2_before_arrival(uniform_rows) -> None:
-    """Every wave's split partial reaches L2 before the split arrives, with
-    causal (verify) and uniform (draft block) rows.
+    """The split merge protocol in the compiled kernel, with causal (verify)
+    and uniform (draft block) rows. A row block's splits can run on different
+    XCDs, whose L2 caches are not coherent, so:
 
-    All waves store the partial, and one thread bumps the row block's
-    counter, whose release waits only for its own wave. Compile without
-    launching and check that, on every path, each wave runs s_waitcnt
-    vmcnt(0) before the barrier preceding the counter atomic.
+    - every partial store before the arrival is write-through (sc0 sc1);
+    - on every path, each wave runs s_waitcnt vmcnt(0) before the barrier
+      preceding the one thread's relaxed counter bump;
+    - every load after the arrival (the last arriver's merge of the
+      partials) bypasses the caches (sc0 sc1).
+
+    Compiles without launching.
     """
     from tokenspeed_kernel._triton import gluon, triton
     from tokenspeed_kernel_amd._extern import extern_compile_options
@@ -714,6 +770,13 @@ def test_sliding_split_stores_reach_l2_before_arrival(uniform_rows) -> None:
     )
     assert arrivals, "the split must arrive with an atomic add"
     assert all(waited for _, waited, _ in arrivals), arrivals
+    body = kernel.asm["amdgcn"].split("_mha_decode_sliding_split_atomic:", 1)[1]
+    body = body.split(".Lfunc_end", 1)[0].splitlines()
+    arrival = next(i for i, line in enumerate(body) if "global_atomic_add" in line)
+    partial_stores = [line for line in body[:arrival] if "buffer_store" in line]
+    merge_loads = [line for line in body[arrival:] if "buffer_load" in line]
+    assert partial_stores and all("sc0 sc1" in line for line in partial_stores)
+    assert merge_loads and all("sc0 sc1" in line for line in merge_loads)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -738,17 +801,19 @@ def _balanced(inputs: dict, sinks=None, schedule=None) -> torch.Tensor:
     )
 
 
-@pytest.mark.parametrize("with_sinks", [False, True], ids=["no-sinks", "sinks"])
+# Sinks alternate across the shapes.
 @pytest.mark.parametrize(
-    "max_seqlen_q,q_heads,kv_heads,head_dim",
+    "max_seqlen_q,q_heads,kv_heads,head_dim,with_sinks",
     [
-        pytest.param(VERIFY_TOKENS, VERIFY_Q_HEADS, VERIFY_KV_HEADS, 64, id="64-rows"),
-        pytest.param(1, VERIFY_Q_HEADS, VERIFY_KV_HEADS, 64, id="decode"),
-        pytest.param(3, 12, 2, 64, id="18-rows"),
-        pytest.param(16, 8, 1, 64, id="128-rows"),
-        pytest.param(VERIFY_TOKENS, 8, 1, 128, id="head-dim-128"),
-        pytest.param(1, 24, 4, 256, id="head-dim-256-decode"),
-        pytest.param(VERIFY_TOKENS, 24, 4, 256, id="head-dim-256"),
+        pytest.param(
+            VERIFY_TOKENS, VERIFY_Q_HEADS, VERIFY_KV_HEADS, 64, False, id="64-rows"
+        ),
+        pytest.param(1, VERIFY_Q_HEADS, VERIFY_KV_HEADS, 64, True, id="decode-sinks"),
+        pytest.param(3, 12, 2, 64, False, id="18-rows"),
+        pytest.param(16, 8, 1, 64, True, id="128-rows-sinks"),
+        pytest.param(VERIFY_TOKENS, 8, 1, 128, False, id="head-dim-128"),
+        pytest.param(1, 24, 4, 256, True, id="head-dim-256-decode-sinks"),
+        pytest.param(VERIFY_TOKENS, 24, 4, 256, False, id="head-dim-256"),
     ],
 )
 def test_balanced_rows_match_reference_and_replay(
@@ -924,6 +989,7 @@ def test_public_ops_select_the_balanced_path_only_with_a_schedule(tmp_path) -> N
                     schedule=passed,
                     **call,
                     block_draft=False,
+                    batch_invariant=False,
                 ),
                 expected,
             )
@@ -938,10 +1004,13 @@ def test_public_ops_select_the_balanced_path_only_with_a_schedule(tmp_path) -> N
     assert names == ["gluon_mha_decode_gfx950", "gluon_mha_decode_balanced_gfx950"]
 
 
-def test_balanced_grid_past_512_items() -> None:
-    """300 requests of two row blocks take more items than the 512 target:
-    every (request, row block) still gets its split."""
-    cache_lens = [(i % 5) * 9 * PAGE_SIZE + 1 + i for i in range(300)]
+def test_balanced_grid_past_the_target() -> None:
+    """More (request, row block) items than _BALANCED_TARGET_PROGRAMS grow the
+    grid past the target: every item still gets its split."""
+    # One query row per request is one row block per KV head; 44 requests
+    # more put 88 items past the target.
+    requests = decode._BALANCED_TARGET_PROGRAMS // VERIFY_KV_HEADS + 44
+    cache_lens = [(i % 5) * 9 * PAGE_SIZE + 1 + i for i in range(requests)]
     inputs = _verify_inputs(cache_lens, 1, VERIFY_Q_HEADS, VERIFY_KV_HEADS, 64, 41)
     _check_verify(_balanced(inputs), _verify_reference(inputs, -1, None))
 
@@ -969,13 +1038,35 @@ def test_balanced_schedule_buffer_at_capacity_ignores_its_stale_tail() -> None:
     )
 
 
-@pytest.mark.parametrize("schedule", [False, True], ids=["split-grid", "balanced"])
-# A 2-page window runs the sliding decode unsplit; 2047 splits it.
+# Each final store at decode and at verify, with 1, 9 and 24 requests spread
+# over them. A 2-page window runs the sliding decode unsplit; 2047 splits it.
+# Only verify takes the balanced schedule, under full attention.
 @pytest.mark.parametrize(
-    "window_left", [-1, 2047, 127], ids=["full", "window-2047", "window-127"]
+    "requests,max_seqlen_q,window_left,schedule",
+    [
+        pytest.param(
+            requests,
+            max_seqlen_q,
+            window_left,
+            schedule,
+            id=(
+                f"{requests}-{'verify' if max_seqlen_q > 1 else 'decode'}-"
+                f"{'full' if window_left < 0 else f'window-{window_left}'}-"
+                f"{'balanced' if schedule else 'split-grid'}"
+            ),
+        )
+        for requests, max_seqlen_q, window_left, schedule in (
+            (1, 1, -1, False),
+            (24, 8, -1, False),
+            (24, 1, 2047, False),
+            (9, 8, 2047, False),
+            (9, 1, 127, False),
+            (1, 8, 127, False),
+            (9, 8, -1, True),
+            (24, 8, -1, True),
+        )
+    ],
 )
-@pytest.mark.parametrize("max_seqlen_q", [1, 8], ids=["decode", "verify"])
-@pytest.mark.parametrize("requests", [1, 9, 24])
 def test_output_gate_is_bitwise_to_the_separate_gated_norm(
     requests: int, max_seqlen_q: int, window_left: int, schedule: bool
 ) -> None:
@@ -988,10 +1079,7 @@ def test_output_gate_is_bitwise_to_the_separate_gated_norm(
         mha_decode_with_kvcache,
     )
     from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
-    from torch.profiler import ProfilerActivity, profile
 
-    if schedule and window_left >= 0:
-        pytest.skip("the balanced schedule serves full attention only")
     cache_lens = [
         [max_seqlen_q + 3, 40 * PAGE_SIZE + 9, 470 * PAGE_SIZE + 33][i % 3]
         for i in range(requests)
@@ -1015,6 +1103,7 @@ def test_output_gate_is_bitwise_to_the_separate_gated_norm(
         max_seqlen_q=max_seqlen_q,
         window_left=window_left,
         block_draft=False,
+        batch_invariant=False,
     )
     if schedule:
         common["schedule"] = mha_decode_schedule(
@@ -1036,22 +1125,41 @@ def test_output_gate_is_bitwise_to_the_separate_gated_norm(
         1e-6,
         False,
     )
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with recorded_triton_launches() as launched:
         gated = mha_decode_with_kvcache(
             **common, output_gate=gate, output_gate_eps=1e-6
         )
-        torch.cuda.synchronize()
     assert torch.equal(gated.view(rows, -1), expected)
-    assert not any("gated_sigmoid" in event.name for event in prof.events())
+    assert not any("gated_sigmoid" in name for name in launched)
 
 
-@pytest.mark.parametrize("schedule", [False, True], ids=["split-grid", "balanced"])
-@pytest.mark.parametrize(
-    "kv_dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8", "bf16"]
-)
 # Per-rank heads of a 128-head model over TP16 / TP8 / TP4 / TP2: the separate
-# op's Triton layout holds 2 / 4 / 8 / 8 values of a head a lane.
-@pytest.mark.parametrize("q_heads", [8, 16, 32, 64])
+# op's Triton layout holds 2 / 4 / 8 / 8 values of a head a lane. Every head
+# count runs both stores; the K/V dtype alternates across them.
+@pytest.mark.parametrize(
+    "q_heads,kv_dtype,schedule",
+    [
+        pytest.param(
+            q_heads,
+            kv_dtype,
+            schedule,
+            id=(
+                f"{q_heads}-{'fp8' if kv_dtype == torch.float8_e4m3fn else 'bf16'}-"
+                f"{'balanced' if schedule else 'split-grid'}"
+            ),
+        )
+        for q_heads, kv_dtype, schedule in (
+            (8, torch.float8_e4m3fn, False),
+            (8, torch.bfloat16, True),
+            (16, torch.bfloat16, False),
+            (16, torch.float8_e4m3fn, True),
+            (32, torch.float8_e4m3fn, False),
+            (32, torch.bfloat16, True),
+            (64, torch.bfloat16, False),
+            (64, torch.float8_e4m3fn, True),
+        )
+    ],
+)
 def test_output_gate_matches_the_separate_gated_norm_at_every_head_count(
     q_heads: int, kv_dtype: torch.dtype, schedule: bool
 ) -> None:
@@ -1091,6 +1199,7 @@ def test_output_gate_matches_the_separate_gated_norm_at_every_head_count(
         max_seqlen_q=max_seqlen_q,
         window_left=-1,
         block_draft=False,
+        batch_invariant=False,
     )
     if schedule:
         common["schedule"] = mha_decode_schedule(

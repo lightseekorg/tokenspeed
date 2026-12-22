@@ -26,16 +26,20 @@ import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from enum import IntEnum, auto
 
 import torch
 import yaml
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 from transformers import PretrainedConfig
 
+from tokenspeed.runtime.configs.attention import AttentionArch
 from tokenspeed.runtime.configs.inkling2 import Inkling2ModelConfig
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+from tokenspeed.runtime.configs.qwen4_exp_config import (
+    QWEN4_ARCHITECTURES,
+    QWEN4_MULTIMODAL_ARCHITECTURES,
+)
 from tokenspeed.runtime.layers.quantization import QUANTIZATION_METHODS
 from tokenspeed.runtime.layers.quantization.inkling2 import is_inkling2_manifest_stub
 from tokenspeed.runtime.layers.rotary_embedding import yarn_get_mscale
@@ -62,13 +66,6 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 
 logger = get_colorful_logger(__name__)
 
-_QWEN4_EXP_ARCHITECTURES = frozenset(
-    {
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForCausalLMNextN",
-    }
-)
 _MLA_ARCHITECTURES = frozenset(
     {
         "DeepseekV3ForCausalLM",
@@ -87,14 +84,16 @@ _DSA_ARCHITECTURES = frozenset(
     {
         "GlmMoeDsaForCausalLM",
         "GlmMoeDsaForCausalLMNextN",
-        # DeepSeek-V3.2: V3 MLA/MoE backbone + DSA sparse indexer. Same
-        # attention family and indexer geometry as GLM-DSA.
-        "DeepseekV32ForCausalLM",
-        "DeepseekV32ForCausalLMNextN",
         "Glm53FlashForConditionalGeneration",
         "Glm53FlashForConditionalGenerationNextN",
     }
 )
+# GLM-MoE-DSA (glm5.py): every DSA operation runs in GlmMoeDsaAttention's
+# eager break, which narrows a padded prefill replay to its live rows
+# (ModelConfig.dsa_padded_prefill_replay).
+_GLM_DSA_TARGET_ARCHITECTURES = frozenset({"GlmMoeDsaForCausalLM"})
+# Its MTP draft (glm_moe_dsa_nextn.py).
+_GLM_DSA_DRAFT_ARCHITECTURES = frozenset({"GlmMoeDsaForCausalLMNextN"})
 _MSA_ARCHITECTURES = frozenset(
     {
         "MiniMaxM3SparseForConditionalGeneration",
@@ -114,17 +113,8 @@ _CACHE_LAYER_VIEW_ARCHITECTURES = frozenset(
         "Inkling2ForConditionalGeneration",
         "Inkling2LoopForConditionalGeneration",
         "NemotronHForCausalLM",
-        "NemotronH_Nano_Omni_Reasoning_V3",
-        "NemotronH_Omni_Reasoning_V3",
     }
 )
-
-
-class AttentionArch(IntEnum):
-    MLA = auto()
-    MHA = auto()
-    DSA = auto()
-    MSA = auto()
 
 
 @dataclass(frozen=True)
@@ -156,9 +146,11 @@ def override_model_config(model_config, ext_yaml):
 
 
 def is_qwen4_exp(config: PretrainedConfig) -> bool:
+    """Return whether the model uses the Qwen4-Exp hybrid runtime."""
     return (
-        getattr(config, "model_type", None) in {"qwen4_exp", "qwen4_exp_text"}
-        or resolve_architecture(config) in _QWEN4_EXP_ARCHITECTURES
+        getattr(config, "model_type", None)
+        in {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"}
+        or resolve_architecture(config) in QWEN4_ARCHITECTURES
     )
 
 
@@ -174,6 +166,37 @@ def configure_deepseek_v41_attention(model_config, server_args: ServerArgs) -> N
     model_config.v_head_dim = hf.head_dim
     model_config.index_head_dim = hf.index_head_dim
     model_config.scaling = hf.head_dim**-0.5
+
+
+def _validate_prefill_throwaway(
+    config: PretrainedConfig, text: PretrainedConfig, args: ServerArgs
+) -> None:
+    from tokenspeed_kernel.ops.attention.dsa import supports_prefill_throwaway
+
+    flag = "--enable-prefill-throwaway"
+    if (
+        resolve_architecture(config) != "KimiK31ForConditionalGeneration"
+        or config.model_type != "kimi_k31"
+        or (text.num_hidden_layers, text.hidden_size, text.num_attention_heads)
+        != (93, 7168, 96)
+        or not text.dsa_layer_ids
+        or (text.index_n_heads, text.index_head_dim, text.index_topk) != (32, 128, 2048)
+    ):
+        raise ValueError(f"{flag} requires a Kimi-K3.1-Pro checkpoint")
+    if not supports_prefill_throwaway(current_platform()):
+        raise ValueError(f"{flag} requires NVIDIA SM100 or SM103")
+    if args.disaggregation_mode == "decode":
+        raise ValueError(f"{flag} cannot be set on a decode-only worker")
+    if args.dsa_slot_order != "selection":
+        raise ValueError(f"{flag} requires --dsa-slot-order selection")
+    if args.numerics in BITWISE_ENVELOPES:
+        raise ValueError(f"{flag} does not support bitwise numerics")
+    if args.dsa_index_k_format not in (None, "fp8_scaled", "mxfp4"):
+        raise ValueError(f"{flag} requires --dsa-index-k-format fp8_scaled or mxfp4")
+    fmt = args.dsa_index_k_format or "fp8_scaled"
+    logits = "bfloat16" if fmt == "mxfp4" else "float32"
+    if args.indexer_logits_dtype != logits:
+        raise ValueError(f"{flag} with {fmt} requires --indexer-logits-dtype {logits}")
 
 
 def configure_kimi_k31_attention(model_config, server_args: ServerArgs) -> None:
@@ -201,14 +224,29 @@ def configure_kimi_k31_attention(model_config, server_args: ServerArgs) -> None:
 
 
 def configure_dsa_attention(model_config, server_args: ServerArgs) -> None:
-    """Derive MLA latent plus DSA indexer geometry (GLM-DSA, DeepSeek-V3.2).
+    """Derive MLA latent plus DSA indexer geometry (GLM-DSA).
 
     Every attention hook takes the resolved launch so a hook can key a choice
     on it (``ModelProfile.configure_attention``); the in-tree ones plan the
     same geometry under every launch.
+
+    A GLM-MoE-DSA target declares the padded prefill replay contract:
+    ``GlmMoeDsaAttention`` keeps every DSA operation in one eager break that
+    narrows a padded replay to its live rows. Its MTP draft declares that the
+    drafter runs its DSA layers eagerly in extend rounds when the checkpoint
+    carries the draft's top-k across MTP steps
+    (``index_share_for_mtp_iteration``), which keeps Eagle from recording
+    them.
     """
     del server_args
     _configure_dsa_geometry(model_config)
+    architecture = resolve_architecture(model_config.hf_config)
+    if architecture in _GLM_DSA_TARGET_ARCHITECTURES:
+        model_config.dsa_padded_prefill_replay = True
+    elif architecture in _GLM_DSA_DRAFT_ARCHITECTURES:
+        model_config.dsa_draft_extend_eager = bool(
+            getattr(model_config.hf_text_config, "index_share_for_mtp_iteration", False)
+        )
 
 
 def _configure_dsa_geometry(model_config) -> None:
@@ -290,19 +328,6 @@ def configure_mla_attention(model_config, server_args: ServerArgs) -> None:
         scaling_factor = rope_scaling["factor"]
         mscale = yarn_get_mscale(scaling_factor, float(mscale_all_dim))
         model_config.scaling = model_config.scaling * mscale * mscale
-
-
-def configure_dots3_note_attention(model_config, server_args: ServerArgs) -> None:
-    """Configure the mixed DSA/SWA target or its SWA-only MTP draft."""
-    is_mtp = resolve_architecture(model_config.hf_config) == "Dots3NoteForCausalLMNextN"
-    _apply_attention_defaults(
-        server_args,
-        name="dots3-note",
-        default_backend="mla" if is_mtp else "dsa",
-        is_draft_worker=is_mtp,
-    )
-    configure = configure_mla_attention if is_mtp else configure_dsa_attention
-    configure(model_config, server_args)
 
 
 def configure_minimax_m3_attention(model_config, server_args: ServerArgs) -> None:
@@ -504,11 +529,6 @@ def _beam_checkpoint_format(model_config) -> str | None:
 
 _ATTENTION_FAMILY_SPECS = (
     _AttentionFamilySpec(
-        name="dots3-note",
-        architectures=frozenset({"Dots3NoteForCausalLM", "Dots3NoteForCausalLMNextN"}),
-        configure=configure_dots3_note_attention,
-    ),
-    _AttentionFamilySpec(
         name="DeepSeek V4.1",
         architectures=frozenset(
             {"DeepseekV41ForCausalLM", "DeepseekV41ForCausalLMDSpark"}
@@ -596,7 +616,7 @@ def _is_dflash2_mla(
         hf_config, "dflash_config", None
     )
     return (
-        "DFlash2DraftModel" in architectures
+        bool({"DFlash2DraftModel", "DFlash2DominoDraftModel"} & set(architectures))
         and isinstance(dflash_config, dict)
         and dflash_config.get("attention_mode") == "mla"
     )
@@ -612,8 +632,8 @@ def _apply_block_spec_widths(
     Args:
         server_args: Server args whose speculative widths are checked, or set
             when they were left at their defaults. Explicit widths may draft
-            fewer tokens than the checkpoint's block, except for DeepSeek V4.1
-            DSpark, whose drafter always drafts the whole block.
+            fewer tokens than the checkpoint's block. DFlash ones
+            may also draft more.
         hf_config: The draft checkpoint's config.
         hf_text_config: Its text config, searched first.
 
@@ -632,9 +652,16 @@ def _apply_block_spec_widths(
             block_size,
             server_args.speculative_num_steps,
             server_args.speculative_num_draft_tokens,
-            allow_shorter=resolve_architecture(hf_config)
-            != "DeepseekV41ForCausalLMDSpark",
+            allow_shorter=True,
         )
+        num_steps = int(server_args.speculative_num_steps)
+        trained_steps, _ = resolve_block_widths(algorithm, block_size)
+        if num_steps > trained_steps:
+            logger.warning(
+                f"{algorithm} drafts {num_steps} tokens per block, past the "
+                f"{trained_steps} its checkpoint was trained at; acceptance past "
+                "the trained block depends on the draft."
+            )
         return block_size
     num_steps, num_draft_tokens = resolve_block_widths(algorithm, block_size)
     server_args.speculative_num_steps = num_steps
@@ -750,10 +777,12 @@ def _apply_constrained_decoding_policy(
 
 
 class ModelConfig:
+    download_dir: str | None
+
     def __init__(
         self,
         model_path: str,
-        trust_remote_code: bool = True,
+        trust_remote_code: bool = False,
         revision: str | None = None,
         context_length: int | None = None,
         model_override_args: dict | None = None,
@@ -788,6 +817,8 @@ class ModelConfig:
         if override_config_file and override_config_file.strip():
             kwargs["_configuration_file"] = override_config_file.strip()
 
+        download_dir = server_args.download_dir if server_args is not None else None
+        self.download_dir = download_dir
         self.hf_config = get_config(
             model_path,
             trust_remote_code=trust_remote_code,
@@ -799,6 +830,7 @@ class ModelConfig:
                 if is_draft_worker
                 else None
             ),
+            download_dir=download_dir,
             **kwargs,
         )
         _apply_constrained_decoding_policy(
@@ -810,6 +842,7 @@ class ModelConfig:
             self.model_path,
             trust_remote_code=trust_remote_code,
             revision=revision,
+            download_dir=download_dir,
             **kwargs,
         )
 
@@ -830,6 +863,7 @@ class ModelConfig:
         self.model_profile: ModelProfile | None = (
             resolved_profile[1] if resolved_profile is not None else None
         )
+        self.runtime_config: object | None = None
         self.spec_block_size: int | None = None
         self.draft_sample_from_anchor: bool = False
         if is_draft_worker:
@@ -858,6 +892,7 @@ class ModelConfig:
             dspark_num_stages = count_dspark_stages(
                 model_path,
                 revision=revision,
+                download_dir=download_dir,
             )
             if dspark_num_stages is None:
                 raise ValueError(
@@ -954,6 +989,15 @@ class ModelConfig:
                 "Running in encoder-only mode: the language model will not "
                 "be constructed or loaded (encode role)."
             )
+        if not is_draft_worker and server_args.ple_table_layout != "global_sharded":
+            if (
+                not is_qwen4_exp(self.hf_config)
+                or not self.hf_text_config.ple_layer_ids
+            ):
+                raise ValueError(
+                    "--ple-table-layout requires a Qwen4-Exp target with PLE layers"
+                )
+            self.hf_text_config.ple_table_layout = server_args.ple_table_layout
         if server_args.decode_monokernel and not is_draft_worker:
             # The model reads the switch from its text config. ServerArgs
             # accepts it only for DECODE_MONOKERNEL_ARCHITECTURES, whose
@@ -967,7 +1011,7 @@ class ModelConfig:
             not is_qwen4_exp_model or not self.hf_text_config.ple_layer_ids
         ):
             raise ValueError(
-                "--enable-ple-hot-cache requires a Qwen4-Exp target model with PLE layers"
+                "--enable-ple-hot-cache requires a Qwen4 target model with PLE layers"
             )
         if is_qwen4_exp_model:
             self.hf_text_config.enable_ple_hot_cache = enable_ple_hot_cache
@@ -1012,6 +1056,10 @@ class ModelConfig:
         self.index_k_format: str | None = None
         # Rank-uniform: all DSA ops run in one eager break that narrows padded replays.
         self.dsa_padded_prefill_replay: bool = False
+        # A DSA draft whose layers the drafter runs only eagerly in extend
+        # rounds (no extend-round graph records them), so its leaf need not
+        # veto the target's prefill graphs.
+        self.dsa_draft_extend_eager: bool = False
 
         # MLA/DSA families carry per-head dimension metadata that does not
         # follow the standard hidden_size / num_attention_heads derivation above.
@@ -1019,6 +1067,14 @@ class ModelConfig:
             self.hf_config,
             self.hf_text_config,
         )
+        if (
+            not is_draft_worker
+            and server_args is not None
+            and server_args.enable_prefill_throwaway
+        ):
+            _validate_prefill_throwaway(
+                self.hf_config, self.hf_text_config, server_args
+            )
         # A profile's own hook answers for the flags it reads, and the target
         # answers for the launch its drafts share.
         if (
@@ -1030,6 +1086,10 @@ class ModelConfig:
                 attention_family, resolve_architecture(self.hf_config), server_args
             )
         if self.model_profile is not None:
+            if self.model_profile.create_runtime_config is not None:
+                self.runtime_config = self.model_profile.create_runtime_config(
+                    self, server_args
+                )
             _apply_attention_defaults(
                 server_args,
                 name=resolve_architecture(self.hf_config),
@@ -1166,10 +1226,18 @@ class ModelConfig:
         fallback = quant_cfg is None or is_inkling2_manifest_stub(quant_cfg)
         if fallback or inkling2_summary:
             # modelopt NVFP4 checkpoints store quant config in hf_quant_config.json
-            # Resolve the local snapshot directory (model_path may be a HF hub ID)
-            if os.path.isdir(self.model_path):
-                model_dir = self.model_path
-            else:
+            # Resolve the local snapshot directory (model_path may be a local dir,
+            # object-store URI, or HF hub ID)
+            from tokenspeed.runtime.model_loader.object_store import (
+                resolve_checkpoint_metadata_dir,
+            )
+
+            model_dir = resolve_checkpoint_metadata_dir(
+                self.model_path,
+                download_dir=self.download_dir,
+                sync=True,
+            )
+            if model_dir is None:
                 try:
                     from huggingface_hub import snapshot_download
 
@@ -1302,11 +1370,6 @@ def get_hf_text_config(config: PretrainedConfig):
         config.dtype = torch.float16
         return config
 
-    if hasattr(config, "thinker_config"):
-        thinker_config = config.thinker_config
-        if hasattr(thinker_config, "text_config"):
-            return thinker_config.text_config
-        return thinker_config
     if hasattr(config, "text_config"):
         if not hasattr(config.text_config, "num_attention_heads"):
             raise ValueError("text_config must define num_attention_heads")
@@ -1379,13 +1442,10 @@ def is_generation_model(model_architectures: list[str]):
 
 def is_multimodal_model(model_architectures: list[str] | None):
     multimodal_architectures = {
-        "Dots3NoteForCausalLM",
         "DeepseekV41ForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen3OmniMoeForConditionalGeneration",
-        "Qwen3ASRForConditionalGeneration",
+        *QWEN4_MULTIMODAL_ARCHITECTURES,
         "KimiK25ForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
@@ -1394,9 +1454,7 @@ def is_multimodal_model(model_architectures: list[str] | None):
         "Inkling2ForConditionalGeneration",
         "Inkling2LoopForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
-        "NemotronH_Nano_Omni_Reasoning_V3",
         "MuseSparkForConditionalGeneration",
-        "NemotronH_Omni_Reasoning_V3",
     }
     return any(arch in multimodal_architectures for arch in model_architectures or [])
 
@@ -1411,11 +1469,7 @@ def is_image_gen_model(model_architectures: list[str]):
 
 def is_audio_model(model_architectures: list[str] | None):
     audio_architectures = {
-        "Dots3NoteForCausalLM",
         "InklingForConditionalGeneration",
-        "Qwen3OmniMoeForConditionalGeneration",
-        "Qwen3ASRForConditionalGeneration",
-        "NemotronH_Nano_Omni_Reasoning_V3",
         "MuseSparkForConditionalGeneration",
     }
     return any(arch in audio_architectures for arch in model_architectures or [])

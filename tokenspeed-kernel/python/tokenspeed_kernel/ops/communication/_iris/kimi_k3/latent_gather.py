@@ -138,21 +138,29 @@ def _k3_latent_quantize_row(
     MoE's own dynamic quantizer computes it, from every row's published slot.
     The last program to leave empties the slots for the next launch.
     """
-    slots_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
-    slot = gl.arange(0, MAX_ROWS, layout=slots_layout)
+    # Each lane polls its own run of slots: the subgroup vote takes one flag a lane.
+    LANES: gl.constexpr = 64 * NUM_WARPS
+    gl.static_assert(MAX_ROWS % LANES == 0)
+    PER_LANE: gl.constexpr = MAX_ROWS // LANES
+    slots_layout: gl.constexpr = gl.BlockedLayout(
+        [1, PER_LANE], [64, 1], [NUM_WARPS, 1], [1, 0]
+    )
+    lane = gl.arange(0, LANES, layout=gl.SliceLayout(1, slots_layout))
+    run = gl.arange(0, PER_LANE, layout=gl.SliceLayout(0, slots_layout))
+    slot = lane[:, None] * PER_LANE + run[None, :]
     slots = gl.multiple_of(sync_ptr, 16)
     active = slot < tokens
     maxima = gl.amd.cdna4.buffer_load(slots, slot, mask=active, other=0, cache=".cv")
-    while _iris_subgroup_any((active & (maxima < 0)).to(gl.int32)):
+    while _iris_subgroup_any(gl.max((active & (maxima < 0)).to(gl.int32), 1)):
         maxima = gl.amd.cdna4.buffer_load(
             slots, slot, mask=active, other=0, cache=".cv"
         )
-    amax = gl.max(maxima, 0).to(gl.float32, bitcast=True)
+    amax = gl.max(gl.max(maxima, 1), 0).to(gl.float32, bitcast=True)
     scale = gl.maximum(amax, MIN_AMAX) / FP8_MAX
     left = gl.atomic_add(sync_ptr + MAX_ROWS, 1, sem="relaxed", scope="gpu")
     if left == tokens - 1:
         gl.amd.cdna4.buffer_store(
-            gl.full([MAX_ROWS], -1, gl.int32, slots_layout),
+            gl.full([LANES, PER_LANE], -1, gl.int32, slots_layout),
             slots,
             slot,
             cache=".wt",

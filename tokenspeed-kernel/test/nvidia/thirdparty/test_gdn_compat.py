@@ -26,14 +26,38 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import types
 from pathlib import Path
 
 import pytest
 from tokenspeed_kernel.ops.attention.gdn.flashinfer import is_rubin_decode_available
+from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error
 
-pytestmark = pytest.mark.skipif(
+requires_rubin = pytest.mark.skipif(
     not is_rubin_decode_available(), reason="Audited FlashInfer on SM107 is required"
 )
+
+
+@pytest.mark.parametrize("operation", ["prefill", "decode"])
+def test_pinned_release_passes_rubin_source_check(operation):
+    pytest.importorskip("flashinfer")
+    assert compatibility_error(operation) is None
+
+
+def test_pdl_adapter_refuses_code_without_a_pin():
+    pytest.importorskip("cutlass")
+    from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import (
+        _adapt_module,
+        _clone_function,
+    )
+
+    module = types.ModuleType("flashinfer.gdn_kernels.unaudited")
+    with pytest.raises(RuntimeError, match="unaudited has no audited source"):
+        _adapt_module(
+            module, kernels=(), launchers=(), entrypoints=(), caches=(), overrides={}
+        )
+    with pytest.raises(RuntimeError, match=f"{__name__} has no audited source"):
+        _clone_function(test_pdl_adapter_refuses_code_without_a_pin, {})
 
 
 def _run(program, env):
@@ -47,6 +71,7 @@ def _run(program, env):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@requires_rubin
 @pytest.mark.parametrize(
     "operation,change",
     [
@@ -83,7 +108,9 @@ def test_incompatible_package_falls_back_and_explicit_adapter_rejects(
     if change == "changed":
         path.write_text(original + "\n# unreviewed upstream modification\n")
     elif change == "version":
-        path.write_text(original.replace('"0.7.5"', '"0.7.2.post1"'))
+        path.write_text(
+            original.replace(f'"{flashinfer.__version__}"', '"0.7.2.post1"')
+        )
     env = dict(
         os.environ,
         PYTHONPATH=f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
@@ -120,7 +147,8 @@ def test_incompatible_package_falls_back_and_explicit_adapter_rejects(
             rows = torch.zeros(1, device='cuda', dtype=torch.int32)
             out = gdn_decode_step(q, q, v, A_log=parameter, a=gate, b=gate,
                 dt_bias=parameter, initial_state=state, initial_state_indices=rows,
-                output_state_indices=rows, scale=128**-0.5, use_qk_l2norm=True)
+                output_state_indices=rows, scale=128**-0.5, use_qk_l2norm=True,
+                num_householder=1, decay_lower_bound=None)
             torch.testing.assert_close(out, torch.zeros_like(out), atol=0, rtol=0)
             torch.testing.assert_close(state, torch.full_like(state, 0.5), atol=0, rtol=0)
         else:
@@ -138,7 +166,8 @@ def test_incompatible_package_falls_back_and_explicit_adapter_rejects(
             state = torch.zeros(1, 12, 128, 128, device='cuda')
             result = gdn_chunk_prefill(q, q, v, gate, gate, scale=128**-0.5,
                 initial_state=state, cu_seqlens=torch.tensor([0, 64], device='cuda', dtype=torch.int32),
-                qk_l2norm=False, output_final_state=True, output_h=False)
+                qk_l2norm=False, output_final_state=True, output_h=False,
+                num_householder=1, decay_lower_bound=None)
             torch.testing.assert_close(result.out, torch.zeros_like(result.out), atol=0, rtol=0)
             torch.testing.assert_close(result.final_state, state, atol=0, rtol=0)
     """,
@@ -146,6 +175,7 @@ def test_incompatible_package_falls_back_and_explicit_adapter_rejects(
     )
 
 
+@requires_rubin
 @pytest.mark.parametrize("variant", ["sm100", "sm107"])
 def test_prefill_preserves_logging_dumps_trace_and_validation(tmp_path, variant):
     env = dict(

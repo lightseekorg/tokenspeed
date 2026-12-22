@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """GLM-5.3-Flash model smoke tests using dummy configs and weights."""
 
 from __future__ import annotations
@@ -20,13 +40,18 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.attention import kpool as kpool_runtime
 from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
+from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.layers.attention.kpool import KPoolRuntime
 from tokenspeed.runtime.layers.dense import unquant
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
+from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
+from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
+from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
+from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.models import glm53_flash
-from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK, GlmDsaPrefillTopK
+from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK
 from tokenspeed.runtime.models.glm53_flash import (
     Glm53FlashAttention,
     Glm53FlashForCausalLM,
@@ -41,6 +66,11 @@ from tokenspeed.runtime.models.glm53_flash_nextn import (
 from tokenspeed.runtime.multimodal.inputs import Modality
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.server_args import (
+    DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES,
+    DRAFT_MOE_QUANTIZATION_ARCHITECTURES,
+    draft_quantization_refusal,
+)
 
 
 class _FakeBackbone(nn.Module):
@@ -153,7 +183,7 @@ def test_kpool_decode_forwards_configured_context_bound(monkeypatch) -> None:
     out = torch.empty((5, 2051), dtype=torch.int32)
     lens_out = torch.empty(5, dtype=torch.int32)
 
-    KPoolRuntime(pool_size=4, index_topk=2048).select_decode(
+    KPoolRuntime(pool_size=4, index_topk=2048, tp_group=(0,), tp_rank=0).select_decode(
         query=query,
         weights=weights,
         softmax_scale=0.125,
@@ -360,6 +390,28 @@ def test_glm53_flash_vision_loader_routes_checkpoint_weights(monkeypatch) -> Non
     assert model.language_model.loaded_weights[0][0] == "probe"
 
 
+def test_quark_block_fp8_scales_reach_the_text_loader_renamed(monkeypatch) -> None:
+    """Quark stores block-FP8 scales as ``weight_scale``; the text loader
+    reads ``weight_scale_inv``."""
+    o_proj = "model.language_model.layers.3.self_attn.o_proj"
+    model = _build_model(monkeypatch)
+    model.quant_config = Mxfp4Config(ignored_layers=[], fp8_block_layer_names=[o_proj])
+    block_scale, e8m0 = torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.uint8)
+
+    model.load_weights(
+        [
+            (f"{o_proj}.weight_scale", block_scale),
+            # An MXFP4 module's E8M0 scales keep their name.
+            ("model.language_model.layers.3.mlp.down_proj.weight_scale", e8m0),
+        ]
+    )
+
+    assert model.language_model.loaded_weights == [
+        ("model.layers.3.self_attn.o_proj.weight_scale_inv", block_scale),
+        ("model.layers.3.mlp.down_proj.weight_scale", e8m0),
+    ]
+
+
 def test_kda_checkpoint_input_weights_load_into_one_projection(monkeypatch) -> None:
     config = _tiny_text_config()
     mapping = Mapping(
@@ -484,7 +536,7 @@ def test_nextn_reuses_first_draft_selection_only_when_configured(
 
     attention = model.model.decoder.self_attn
     assert attention.skip_indexer_topk is bool(share_indices)
-    runtime = KPoolRuntime(pool_size=4, index_topk=8)
+    runtime = KPoolRuntime(pool_size=4, index_topk=8, tp_group=(0,), tp_rank=0)
     backend = SimpleNamespace(
         sparse_topk=SparseTopKShare(),
         require_kpool_runtime=lambda: runtime,
@@ -551,6 +603,8 @@ def test_nextn_reuses_first_draft_selection_only_when_configured(
             torch.zeros((1, 16)),
             ctx,
             model.model.decoder.comm_manager,
+            hidden_fp8=None,
+            out=None,
         )
         state = drafter._extract_dsa_topk(state)
         expected_selection = 10 if share_indices else 10 * (step + 1)
@@ -612,18 +666,43 @@ def test_nextn_checkpoint_prefix_preserves_bf16_kv_b_projection() -> None:
     assert isinstance(attention.q_b_proj.quant_method, Fp8LinearMethod)
 
 
+def test_quark_block_fp8_overrides_build_block_fp8_attention() -> None:
+    attn = "model.language_model.layers.4.self_attn"
+    quant_config = Mxfp4Config(
+        ignored_layers=[],
+        is_checkpoint_mxfp4_serialized=True,
+        fp8_block_layer_names=[
+            f"{attn}.{leaf}"
+            for leaf in ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "o_proj")
+        ],
+    )
+    with torch.device("meta"):
+        attention = Glm53FlashAttention(
+            _tiny_text_config(),
+            Mapping(rank=0, world_size=1),
+            layer_id=0,
+            quant_config=quant_config,
+            prefix="model.layers.4.self_attn",
+        )
+
+    for projection in (
+        attention.fused_qkv_a_proj_with_mqa,
+        attention.q_b_proj,
+        attention.o_proj,
+    ):
+        assert isinstance(projection.quant_method, Fp8LinearMethod)
+        assert projection.quant_method.block_quant
+    # A projection without an override keeps the checkpoint's global scheme.
+    assert not isinstance(attention.kv_b_proj.quant_method, Fp8LinearMethod)
+
+
 def test_nextn_keeps_flat_kv_prefill_slots_when_compacting_topk() -> None:
-    prefill = GlmDsaPrefillTopK(
-        workspace_indices=torch.tensor(
-            [[0, 1, -1], [3, 4, 5], [6, 7, 8]], dtype=torch.int32
-        ),
+    prefill = DsaPrefillTopK(
         topk_lens=torch.tensor([2, 3, 3], dtype=torch.int32),
-        page_table=torch.empty((0, 0), dtype=torch.int32),
-        seq_lens=torch.empty(0, dtype=torch.int32),
         kv_seq_lens=torch.tensor([1, 2, 3], dtype=torch.int32),
         max_seq_len=0,
-        kv_workspace_slots=torch.tensor(
-            [10, 11, -1, 20, 21, 22, 30, 31, 32], dtype=torch.int32
+        topk_slots=torch.tensor(
+            [[10, 11, -1], [20, 21, 22], [30, 31, 32]], dtype=torch.int32
         ),
     )
     decode = GlmDsaDecodeTopK(
@@ -689,3 +768,74 @@ def test_nextn_fused_qkv_fp8_scale_uses_block_row_offset() -> None:
     )
 
     assert calls == [(scale, loaded_scale, 12)]
+
+    # A Quark MXFP4 checkpoint names the same block scales ``weight_scale``.
+    kv_a = "model.language_model.layers.45.self_attn.kv_a_proj_with_mqa"
+    model.quant_config = Mxfp4Config(ignored_layers=[], fp8_block_layer_names=[kv_a])
+    calls.clear()
+    model.load_weights([(f"{kv_a}.weight_scale", loaded_scale)])
+
+    assert calls == [(scale, loaded_scale, 12)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_nextn_drafts_through_an_fp8_copy_of_the_shared_head(monkeypatch) -> None:
+    mapping = Mapping(rank=0, world_size=1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "attention_backend", "dsa")
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    checkpoint_config = _tiny_config().to_dict()
+    # A head wide enough for the registered FP8-weight GEMV (K >= 64).
+    vocab, hidden = 1024, 256
+    checkpoint_config["text_config"].update(vocab_size=vocab, hidden_size=hidden)
+    draft = Glm53FlashForConditionalGenerationNextN(
+        Glm53FlashConfig.from_dict(checkpoint_config), mapping
+    )
+    torch.manual_seed(7)
+    target = ParallelLMHead(
+        vocab, hidden, params_dtype=torch.bfloat16, tp_rank=0, tp_size=1, tp_group=(0,)
+    ).cuda()
+    with torch.no_grad():
+        target.weight.copy_(torch.randn_like(target.weight) * 0.05)
+    source = target.weight.detach().clone()
+    embed = torch.randn(vocab, hidden, device="cuda", dtype=torch.bfloat16)
+    draft.set_embed_and_head(embed, target.weight)
+    draft.quantize_lm_head("fp8_weight_only")
+
+    head = draft.lm_head
+    assert isinstance(head, Fp8WeightOnlyLMHead)
+    hidden_states = torch.randn(6, hidden, device="cuda", dtype=torch.bfloat16)
+    metadata = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
+    logits = draft.logits_processor._get_logits(
+        hidden_states, head, metadata, require_full_vocab=False
+    )
+    exact = (
+        hidden_states.double()
+        @ (head.weight.double() * head.weight_scale.double()[:, None]).T
+    )
+    torch.testing.assert_close(logits, exact.bfloat16(), rtol=2**-7, atol=1e-3)
+    # The copy dequantizes to the shared rows within E4M3's half-ULP, and the
+    # target's verify keeps its BF16 head, untouched.
+    dequantized = head.weight.float() * head.weight_scale[:, None]
+    torch.testing.assert_close(dequantized, source.float(), rtol=2**-4, atol=1e-6)
+    assert target.weight.dtype == torch.bfloat16 and torch.equal(target.weight, source)
+    with pytest.raises(ValueError, match="unknown draft LM head quantization"):
+        draft.quantize_lm_head("fp4")
+
+
+def test_glm53_flash_mtp_takes_only_the_draft_head_quantization() -> None:
+    for arch in (
+        "Glm53FlashForConditionalGeneration",
+        "Glm5NextForConditionalGeneration",
+    ):
+        assert (
+            draft_quantization_refusal(
+                [arch], "MTP", DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES
+            )
+            is None
+        )
+        # The draft's experts are not re-quantized: the MoE flag stays refused
+        # rather than silently ignored.
+        assert "MTP drafts of" in draft_quantization_refusal(
+            [arch], "MTP", DRAFT_MOE_QUANTIZATION_ARCHITECTURES
+        )

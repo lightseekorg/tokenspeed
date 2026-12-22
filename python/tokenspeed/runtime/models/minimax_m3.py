@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Iterable, Sequence
+from typing import Any
 
 import torch
 from tokenspeed_kernel.ops.attention.prologue import qk_norm_rope
@@ -32,6 +33,7 @@ from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 from transformers import MiniMaxM3VLTextConfig
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.minimax_m3_config import (
     MiniMaxM3Config,
@@ -51,7 +53,6 @@ from tokenspeed.runtime.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.layers.mlp import GatedMLP
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
@@ -160,6 +161,7 @@ class MiniMaxM3SparseMoeBlock(MoEBlock):
             correction_bias=routing_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=experts.topk_output_format,
+            router_bias_space="score",
         )
         # The routed+shared sum is reduced once over the MoE tp_ep group.
         shared_experts = GatedMLP.tensor_parallel(
@@ -360,9 +362,7 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         loaded_weight: torch.Tensor,
         loaded_shard_id: str | None = None,
     ):
-        # Unquantized (bf16) path; MXFP8 checkpoints use weight_loader_v2. Handles
-        # the plain output_dim layout only (no bitsandbytes/marlin packing, which
-        # MiniMax-M3 does not use).
+        # Unquantized (bf16) path; MXFP8 checkpoints use weight_loader_v2.
         assert loaded_shard_id in ("q", "k", "v", "index_q", "index_k")
         output_dim = getattr(param, "output_dim", None)
         assert output_dim is not None
@@ -406,12 +406,13 @@ class MiniMaxM3Indexer(nn.Module):
                 "MiniMax-M3 requires one index-query head per GQA group: "
                 f"index_heads={total_index_heads}, kv_heads={config.num_key_value_heads}."
             )
-        if mapping.attn.tp_size > total_index_heads:
-            raise ValueError(
-                f"TP={mapping.attn.tp_size} exceeds {total_index_heads} index "
-                "heads; index-head replication is not supported."
-            )
-        self.num_index_heads = total_index_heads // mapping.attn.tp_size
+        validate_attention_partition(
+            config.num_attention_heads, total_index_heads, mapping.attn.tp_size
+        )
+        # The fused projection replicates index-query heads with their KV heads
+        # when TP exceeds the GQA group count. Norm/RoPE use that same local
+        # layout, including one head per rank in the replicated case.
+        self.num_index_heads = max(1, total_index_heads // mapping.attn.tp_size)
         self.head_dim = config.index_head_dim
         # index_q/index_k projections are fused into the attention's
         # MinimaxM3QKVParallelLinearWithIndexer; the indexer receives them
@@ -672,15 +673,8 @@ class MiniMaxM3Model(BaseTransformerModel):
             prefix=add_prefix("layers", prefix),
         )
 
-    def __init__(
-        self,
-        config: MiniMaxM3VLTextConfig,
-        mapping: Mapping,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
-    ) -> None:
-        super().__init__(config, mapping, quant_config, prefix)
-        self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+    def resolve_norm(self, config: MiniMaxM3VLTextConfig) -> nn.Module:
+        return GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
 
 class MiniMaxM3SparseForCausalLM(BaseCausalLM):
@@ -1508,55 +1502,31 @@ class MiniMaxM3SparseForConditionalGeneration(MiniMaxM3SparseForCausalLM):
     def get_input_embeddings(self):
         return self.model.embed_tokens
 
-    @torch.no_grad()
-    def forward(
-        self,
-        ctx: ForwardContext,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        **kwargs,
-    ) -> torch.Tensor:
-        multimodal_context = kwargs.pop("multimodal_context", None)
-        has_multimodal_prefill = (
-            multimodal_context is not None
-            and multimodal_context.has_extend_inputs()
-            and not ctx.forward_mode.is_decode_or_idle()
-        )
-        if not has_multimodal_prefill:
-            return super().forward(
-                ctx,
-                input_ids,
-                positions,
-                **kwargs,
-            )
+    @override
+    def prepare_model_kwargs(
+        self, ctx: ForwardContext, input_ids: torch.Tensor, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        model_kwargs = super().prepare_model_kwargs(ctx, input_ids, kwargs)
+        multimodal_context = kwargs.get("multimodal_context")
+        if (
+            multimodal_context is None
+            or not multimodal_context.has_extend_inputs()
+            or ctx.forward_mode.is_decode_or_idle()
+        ):
+            return model_kwargs
         if self.multimodal_embedder is None:
             raise RuntimeError(
                 "MiniMax-M3 received image or video input while running with "
                 "--language-model-only."
             )
-
-        input_embeds, model_kwargs = self.multimodal_embedder.apply(
+        input_embeds, embed_kwargs = self.multimodal_embedder.apply(
             input_ids=input_ids,
             text_embedding=self.model.embed_tokens,
             ctx=multimodal_context,
             encoders=self.get_multimodal_encoder_specs(),
             multimodal_model=self,
         )
-        hidden_states, aux_hidden_states = self.model(
-            input_ids,
-            positions,
-            ctx,
-            input_embeds=input_embeds,
-            **model_kwargs,
-        )
-        logits_metadata = LogitsMetadata.from_forward_context(ctx)
-        return self.logits_processor(
-            input_ids,
-            hidden_states,
-            self.lm_head,
-            logits_metadata,
-            aux_hidden_states,
-        )
+        return {**model_kwargs, **embed_kwargs, "input_embeds": input_embeds}
 
     def _load_non_language_weight(
         self,

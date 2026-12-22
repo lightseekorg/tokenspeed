@@ -20,7 +20,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -357,6 +357,8 @@ def prepare_kda_paged_prefill(
             cu_seqlens=kernel_cu_seqlens,
             cu_seqlens_cpu=cu_seqlens_cpu,
             capacity=None,
+            plan=None,
+            plan_layer=0,
             lower_bound=lower_bound,
             override=request.registration,
             solution=request.solution,
@@ -580,7 +582,25 @@ def _require_state_pages(state_pages: int, required: int) -> None:
         )
 
 
-def _retained_benchmark_layer(common, window, generator, reads, live, metadata, stamps):
+_DEFAULT_HISTORY_CAPACITY = 16
+
+
+def _history_capacity(parameters: Mapping[str, Any], window: int) -> int:
+    # Match KDA's runtime default for --linear-attn-history-capacity.
+    raw = parameters.get("history_capacity")
+    capacity = _DEFAULT_HISTORY_CAPACITY if raw is None else raw
+    if type(capacity) is not int or capacity < window:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            f"KDA history_capacity must be an integer at least draft_token_num ({window})",
+        )
+    return capacity
+
+
+def _retained_benchmark_layer(
+    common, window, capacity, generator, reads, live, slots, replay, verified, heads
+):
+    """Build one layer of retained KDA benchmark state, QKV ring, and active slots."""
     from tokenspeed_kernel.ops.attention import kda as kda_ops
 
     profile = common["profile"]
@@ -598,22 +618,22 @@ def _retained_benchmark_layer(common, window, generator, reads, live, metadata, 
         common["conv_kernel_size"],
     )
     _fill_state_pages(conv, state, reads.long(), generator=generator)
-    capacity = max(16, window)
+    ring = torch.zeros(
+        reads.numel(), window + 3, conv.shape[1], dtype=conv.dtype, device="cuda"
+    )
+    ring[:, :3] = conv[reads.long()].transpose(1, 2)
     shape = (reads.numel(), profile.heads, capacity, profile.head_dim)
     history = kda_ops.KdaRetainedHistory(
         torch.zeros(shape, device="cuda"),
         torch.zeros(shape, device="cuda"),
         torch.zeros(shape, device="cuda"),
-        # One accepted-record count per request slot, beside its records.
-        torch.zeros(reads.numel(), 1, device="cuda", dtype=torch.int32),
+        verified,
         live,
-        metadata[:, 0],
+        slots,
     )
     records = kda_ops.KdaRetainedRecords(
-        torch.empty_like(projection.mixed_qkv),
+        kda_ops.KdaQkvRing(ring, heads),
         history,
-        metadata,
-        stamps,
         torch.arange(reads.numel() + 1, device="cuda", dtype=torch.int32) * window,
     )
     return dict(
@@ -622,6 +642,7 @@ def _retained_benchmark_layer(common, window, generator, reads, live, metadata, 
         conv=conv,
         state=state,
         records=records,
+        replay=replay,
         reads=reads,
         window=window,
     )
@@ -649,25 +670,26 @@ def _invoke_retained_layer(layer, common, *, override, solution):
         producers["g_raw"] = torch.nn.functional.linear(
             projection.f_a_out, weights.f_b_weight
         )
-        # As in serving, the convolution keeps the pre-convolution rows, so
-        # the split verify has none to copy.
+        # As in serving, the convolution reads and keeps the pre-convolution
+        # rows in the ring, so the split verify takes none.
         producers["conv_qkv"] = kda_ops.kda_verify_conv_update(
             projection.mixed_qkv,
             weights.conv_weights,
-            layer["conv"],
             layer["reads"],
+            live_indices=records.history.live_state_indices,
+            qkv_ring=records.qkv_ring,
+            record_slots=records.history.record_slots,
+            page_count=layer["state"].shape[0],
             num_heads=profile.heads,
             head_dim=profile.head_dim,
             draft_token_num=layer["window"],
             query_start_loc=records.query_start_loc,
-            original_qkv=records.original_qkv,
             recurrent_layout=common["recurrent_layout"],
         )
-        records = replace(records, original_qkv=None)
+        records = replace(records, qkv_ring=None)
     return kda_ops.kda_fused_paged_verify(
         projection.mixed_qkv,
         weights.conv_weights,
-        layer["conv"],
         projection.f_a_out,
         weights.f_b_weight,
         projection.beta_logits,
@@ -695,7 +717,7 @@ def prepare_kda_fused_paged_verify(
     common = _fused_common(request)
     profile, batch = common["profile"], common["batch"]
     window = _positive_parameter(request.parameters, "draft_token_num")
-    capacity = max(16, window)
+    capacity = _history_capacity(request.parameters, window)
     history_length = request.parameters.get("history_length", 0)
     if type(history_length) is not int or not 0 <= history_length <= capacity - window:
         raise BenchmarkCaseError(
@@ -718,13 +740,22 @@ def prepare_kda_fused_paged_verify(
         },
     )
     reads = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
-    metadata = torch.zeros(batch, 3, device="cuda", dtype=torch.int64)
-    metadata[:, 0] = torch.arange(batch, device="cuda")
-    metadata[:, 2] = history_length
-    stamps = torch.full((batch, window, 2), -1, device="cuda", dtype=torch.int64)
+    slots = torch.arange(batch, device="cuda", dtype=torch.int64)
     generator = _generator(request.seed)
+    # No commit follows, so the verify reads the count itself.
+    replay = torch.zeros(batch, 2, device="cuda", dtype=torch.int32)
+    heads = torch.full((batch,), 3, device="cuda", dtype=torch.int32)
     layer = _retained_benchmark_layer(
-        common, window, generator, reads, reads.clone(), metadata, stamps
+        common,
+        window,
+        capacity,
+        generator,
+        reads,
+        reads.clone(),
+        slots,
+        replay,
+        replay[:, :1],
+        heads,
     )
     initial_conv, initial_state = layer["conv"].clone(), layer["state"].clone()
     history = layer["records"].history
@@ -745,7 +776,6 @@ def prepare_kda_fused_paged_verify(
         history.length.fill_(history_length)
         for records in (history.correction, history.key, history.decay):
             records[:, :, history_length : history_length + window].zero_()
-        stamps.fill_(-1)
 
     def invoke():
         return _invoke_retained_layer(layer, common, override=spec.name, solution=None)
@@ -767,10 +797,11 @@ def prepare_kda_fused_paged_verify(
 def prepare_kda_retained_commit(
     request: BenchmarkRequest, platform: PlatformInfo
 ) -> PreparedBenchmark:
-    """Time all-layer retained commit from fresh verify-derived records each replay."""
+    """Prepare inputs for benchmarking the batched retained KDA commit kernel."""
     common = _fused_common(request)
     profile, batch = common["profile"], common["batch"]
     window = _positive_parameter(request.parameters, "draft_token_num")
+    capacity = _history_capacity(request.parameters, window)
     take = _positive_parameter(request.parameters, "accepted_length")
     layers = _positive_parameter(request.parameters, "layers")
     groups = _positive_parameter(request.parameters, "state_groups")
@@ -795,38 +826,49 @@ def prepare_kda_retained_commit(
     kernel = KernelRegistry.get().get_impl(spec.name)
     reads = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
     live = reads + batch
-    metadata = torch.zeros(batch, 3, device="cuda", dtype=torch.int64)
-    metadata[:, 0] = torch.arange(batch, device="cuda")
-    stamps = torch.full(
-        (layers, batch, window, 2), -1, device="cuda", dtype=torch.int64
-    )
+    slots = torch.arange(batch, device="cuda", dtype=torch.int64)
     generator = _generator(request.seed)
-    layer_inputs, descriptors, before = [], [], []
+    # Every layer shares a request's count and ring state; its verify read
+    # the round's start, and the prepare's snapshot holds the applied count
+    # and the ring head of a first round.
+    retained_slot_state = torch.zeros(batch, 2, device="cuda", dtype=torch.int32)
+    verified = retained_slot_state[:, :1].clone()
+    snapshot = torch.zeros(batch, 2, device="cuda", dtype=torch.int32)
+    snapshot[:, 1] = 3
+    layer_inputs, descriptors = [], []
     for layer_idx in range(layers):
         layer = _retained_benchmark_layer(
-            common, window, generator, reads, live, metadata, stamps[layer_idx]
+            common,
+            window,
+            capacity,
+            generator,
+            reads,
+            live,
+            slots,
+            retained_slot_state,
+            verified,
+            snapshot[:, 1],
         )
         _invoke_retained_layer(layer, common, override=None, solution=None)
-        conv, history = layer["conv"], layer["records"].history
-        qkv, state = layer["records"].original_qkv, layer["state"]
+        conv = layer["conv"]
+        ring, state = layer["records"].qkv_ring.rows, layer["state"]
         descriptors.append(
             [
-                qkv.data_ptr(),
+                ring.data_ptr(),
                 conv.data_ptr(),
-                history.length.data_ptr(),
                 conv.shape[0],
-                qkv.stride(0),
+                ring.stride(1),
                 conv.stride(0),
-                history.length.stride(0),
                 conv.stride(1),
                 conv.stride(2),
                 state.data_ptr(),
                 *state.stride(),
+                ring.stride(0),
             ]
         )
         layer_inputs.append(layer)
-        before.append((conv.clone(), history.length.clone()))
     descriptors = torch.tensor(descriptors, device="cuda", dtype=torch.uint64)
+    initial_state = retained_slot_state.clone()
     group_indices = torch.arange(layers, device="cuda", dtype=torch.int32) // (
         layers // groups
     )
@@ -840,14 +882,14 @@ def prepare_kda_retained_commit(
         field[:, None].expand(-1, layers, -1, -1, -1)
         for field in (first.correction, first.key, first.decay)
     ]
+    # Serving passes the rows' request-pool rows, a contiguous INT32 vector.
+    request_slots = torch.arange(batch, device="cuda", dtype=torch.int32)
     request_stopped = torch.zeros(batch, device="cuda", dtype=torch.bool)
-    # No request ends in the measured rounds, so no row's report changes.
-    request_ends = torch.zeros(batch, device="cuda", dtype=torch.int32)
 
     def reset():
-        for layer, (conv, length) in zip(layer_inputs, before):
-            layer["conv"].copy_(conv)
-            layer["records"].history.length.copy_(length)
+        # Only the counts and ring states change: the ring keeps the requests'
+        # convolution inputs, so no page is written.
+        retained_slot_state.copy_(initial_state)
 
     def invoke():
         # Keep the layers' tensors alive while descriptors contain their addresses.
@@ -859,21 +901,20 @@ def prepare_kda_retained_commit(
             write_indices=write_indices,
             accepted_length=accepted,
             query_start_loc=layer_inputs[0]["records"].query_start_loc,
-            record_slots=metadata[:, 0],
+            record_slots=slots,
             record_slot_count=batch,
-            record_metadata=metadata,
-            record_stamps=stamps,
             retained_correction=records[0],
             retained_key=records[1],
             retained_decay=records[2],
+            retained_slot_state=retained_slot_state,
+            prepared_round_state=snapshot,
+            request_slots=request_slots,
             request_stopped=request_stopped,
-            request_ends=request_ends,
             draft_token_num=window,
-            history_capacity=max(16, window),
+            history_capacity=capacity,
             num_heads=profile.heads,
             head_dim=profile.head_dim,
             conv_width=common["conv_kernel_size"],
-            activation_dtype=common["dtype"],
             conv_state_dtype=layer_inputs[0]["conv"].dtype,
             recurrent_state_dtype=layer_inputs[0]["state"].dtype,
         )
@@ -887,7 +928,7 @@ def prepare_kda_retained_commit(
             "accepted_length": take,
             "layers": layers,
             "state_groups": groups,
-            "history_capacity": max(16, window),
+            "history_capacity": capacity,
             "write_page_relation": "distinct",
         },
         validation=None,

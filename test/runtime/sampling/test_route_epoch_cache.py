@@ -64,13 +64,13 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 def _backend(backend_cls: type[TritonSamplingBackend]) -> TritonSamplingBackend:
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=8,
         max_req_pool_size=4,
         vocab_size=512,
         device=torch.device("cuda"),
+        enable_packed_verify=False,
     )
     return backend_cls(config)
 

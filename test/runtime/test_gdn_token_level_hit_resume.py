@@ -72,6 +72,10 @@ def _scheduler(ts, make_config):
     ]
     return ts.Scheduler(
         make_config(
+            prefix_cache_evict_policy="lru",
+            prefix_cache_gds_prefill_cost=None,
+            prefix_cache_gds_disk_block_costs=(),
+            evict_host_tail_checkpoints_first=False,
             num_device_pages=65,
             max_scheduled_tokens=256,
             max_batch_size=4,
@@ -85,6 +89,8 @@ def _scheduler(ts, make_config):
             host_group_packing=(),
             max_retracted_requests=0,
             host_write_policy="write_through",
+            host_store_hold_max_plans=None,
+            host_store_hold_max_blocks=None,
             prefill_decode_interval=0,
             prefill_decode_min_interval=0,
             max_consecutive_prefill_rounds=0,

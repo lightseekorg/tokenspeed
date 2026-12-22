@@ -35,7 +35,7 @@ groups existed, minus the scheduler-table gather the router now performs.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -110,6 +110,8 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
     # degrades to plain sliding-window attention: no error, only a quality
     # loss. Declared alongside the window flag for the same reason.
     supports_layer_window_sink: bool = False
+    # Bitwise DFLASH requires batch-invariant decode on every attention path.
+    supports_draft_forward_batch_invariance: bool = False
     supports_mla_dcp: bool = False
     prefill_needs_host_page_table: bool = False
 
@@ -204,16 +206,27 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         self, bs: int, q_len: int, page_table: torch.Tensor, seq_lens: torch.Tensor
     ) -> TreeCascadeRows | None:
         """The verify cascade when a tree is bound and this forward verifies
-        (``q_len > 1``), else None; ``seq_lens`` include the window."""
+        (``q_len > 1``), else None; ``seq_lens`` include the window.
+
+        A narrower verify of one request (``q_len`` below the window,
+        ``EagleHarness.decode_graph_query_capacities``) forwards the window's
+        first ``q_len`` nodes, which see no later node; the window keys past
+        them, never written this round, are masked out.
+        """
         if self.tree_verify is None or q_len <= 1:
             return None
         nodes = self.tree_verify.num_nodes
+        if q_len != nodes and bs != 1:
+            raise ValueError(
+                f"a {q_len}-row verify of a {nodes}-node window takes one request, "
+                f"not {bs}"
+            )
         return TreeCascadeRows(
             page_table=page_table,
             seq_lens=seq_lens,
             prefix_lens=self.tree_prefix_lens_buf[:bs],
-            mask=self.tree_verify.mask[: bs * nodes],
-            rows=nodes,
+            mask=self.tree_verify.mask[: bs * q_len],
+            rows=q_len,
             window=nodes,
         )
 
@@ -389,6 +402,11 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
                 seeding). Branch on it only for graph-mechanics asymmetries
                 a shared in-place refresh cannot express.
         """
+
+    def validate_cache_group_read_range(
+        self, cache_pool: CachePool, group_id: str
+    ) -> None:
+        """Check a leaf-specific read index limit for the group bound by its router."""
 
     def decode_buffer_targets(
         self, bs: int
@@ -605,6 +623,14 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
 class PagedMLABackend(PagedAttentionBackend):
     """An MLA leaf: extend requests lead, decode requests follow them."""
 
+    def validate_cache_group_read_range(
+        self, cache_pool: CachePool, group_id: str
+    ) -> None:
+        # Prefix chunks expand virtual pages into int32 indices before the KVP gather.
+        cache_pool.validate_int32_read_slots(
+            group_id, self.kernel_page_size, consumer="MLA prefill"
+        )
+
     def init_forward_metadata(
         self,
         bs: int,
@@ -622,6 +648,74 @@ class PagedMLABackend(PagedAttentionBackend):
         page_table_cpu: torch.Tensor | None,
         **kwargs,
     ) -> None:
+        self._init_forward_metadata(
+            self._init_prefill_metadata,
+            bs,
+            num_extends,
+            seq_lens,
+            page_table,
+            forward_mode,
+            extend_seq_lens=extend_seq_lens,
+            extend_seq_lens_cpu=extend_seq_lens_cpu,
+            extend_prefix_lens=extend_prefix_lens,
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+            extend_with_prefix=extend_with_prefix,
+            query_shard=query_shard,
+            page_table_cpu=page_table_cpu,
+        )
+
+    def init_forward_metadata_without_prefix_loops(
+        self,
+        bs: int,
+        num_extends: int,
+        seq_lens: torch.Tensor,
+        page_table: torch.Tensor,
+        forward_mode: ForwardMode,
+        *,
+        extend_seq_lens: torch.Tensor,
+        extend_seq_lens_cpu: torch.Tensor,
+        extend_prefix_lens: torch.Tensor,
+        extend_prefix_lens_cpu: torch.Tensor,
+        extend_with_prefix: bool,
+        query_shard: QueryShardPlan | None,
+        page_table_cpu: torch.Tensor | None,
+    ) -> None:
+        """:meth:`init_forward_metadata` for an owner that never runs the dense
+        chunked-prefix path (a sparse leaf's delegate): the prefill metadata
+        carries no prefix loops (:meth:`_init_prefill_lengths`)."""
+        self._init_forward_metadata(
+            self._init_prefill_lengths,
+            bs,
+            num_extends,
+            seq_lens,
+            page_table,
+            forward_mode,
+            extend_seq_lens=extend_seq_lens,
+            extend_seq_lens_cpu=extend_seq_lens_cpu,
+            extend_prefix_lens=extend_prefix_lens,
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+            extend_with_prefix=extend_with_prefix,
+            query_shard=query_shard,
+            page_table_cpu=page_table_cpu,
+        )
+
+    def _init_forward_metadata(
+        self,
+        init_prefill: Callable[..., None],
+        bs: int,
+        num_extends: int,
+        seq_lens: torch.Tensor,
+        page_table: torch.Tensor,
+        forward_mode: ForwardMode,
+        *,
+        extend_seq_lens: torch.Tensor,
+        extend_seq_lens_cpu: torch.Tensor,
+        extend_prefix_lens: torch.Tensor,
+        extend_prefix_lens_cpu: torch.Tensor,
+        extend_with_prefix: bool,
+        query_shard: QueryShardPlan | None,
+        page_table_cpu: torch.Tensor | None,
+    ) -> None:
         reject_query_shard(query_shard, type(self).__name__)
         if not (forward_mode.is_extend_or_mixed() or forward_mode.is_idle()):
             raise RuntimeError(
@@ -630,7 +724,7 @@ class PagedMLABackend(PagedAttentionBackend):
                 f"extend/mixed ({forward_mode})"
             )
         if forward_mode.is_extend_or_mixed():
-            self._init_prefill_metadata(
+            init_prefill(
                 seq_lens=seq_lens[:num_extends],
                 extend_prefix_lens=extend_prefix_lens[:num_extends],
                 extend_prefix_lens_cpu=extend_prefix_lens_cpu[:num_extends],
@@ -660,6 +754,25 @@ class PagedMLABackend(PagedAttentionBackend):
         page_table_cpu: torch.Tensor | None,
     ) -> None:
         """Build the prefill metadata of the leading extend requests."""
+
+    def _init_prefill_lengths(
+        self,
+        *,
+        seq_lens: torch.Tensor,
+        extend_prefix_lens: torch.Tensor,
+        extend_prefix_lens_cpu: torch.Tensor,
+        extend_seq_lens: torch.Tensor,
+        extend_seq_lens_cpu: torch.Tensor,
+        extend_with_prefix: bool,
+        page_table: torch.Tensor,
+        page_table_cpu: torch.Tensor | None,
+    ) -> None:
+        """:meth:`_init_prefill_metadata` without the prefix-chunk loops, which
+        only the dense chunked-prefix path reads; a leaf that serves as a
+        sparse leaf's delegate implements it."""
+        raise NotImplementedError(
+            f"{type(self).__name__} builds no prefill metadata without prefix loops"
+        )
 
     @contextmanager
     def override_num_extends(self, num_extends: int):

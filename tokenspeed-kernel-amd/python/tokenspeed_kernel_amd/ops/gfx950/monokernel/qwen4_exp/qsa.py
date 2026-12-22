@@ -28,34 +28,49 @@ the positions and the staging have one entry a row, the lengths and the
 page tables one a request (a row's length is its request's, less the tokens
 of the request that follow the row's).
 
-* projection (Q1), 218 tasks of 64 rows: ``qkv_proj`` (``[q | gate]`` per
-  head, then k and v) and ``index_qk_proj`` (4 index q heads, then the index
-  key), BF16 weights (320 KiB a task) on the BF16 mixed row, BF16 out.
-* prologue (Q2), 31 tasks:
-  - 24 q heads and 2 k heads: Gemma RMS norm (``1 + w`` in FP32), then NeoX
+The plan's dimensions (``dims.QsaDims``) give ``HEADS`` query heads of 256
+over 2 KV heads (``GROUP`` query heads each) and ``HIDDEN`` (Qwen3.8 Flash
+Next: 24, 12, 2560; Qwen4-35B-A3B: 16, 8, 2048).
+
+* projection (Q1), ``QKV_N / 64 + 10`` tasks of 64 rows: ``qkv_proj``
+  (``[q | gate]`` per head, then k and v: ``QKV_N = 512 (HEADS + 2)`` rows)
+  and ``index_qk_proj`` (4 index q heads, then the index key), BF16 weights
+  (``128 HIDDEN`` bytes a task) or weight-only FP8 ones (E4M3 rows widened
+  to BF16, each FP32 sum times its row scale) on the BF16 mixed row, BF16
+  out.
+* prologue (Q2), ``HEADS + 7`` tasks:
+  - ``HEADS`` q heads and 2 k heads: Gemma RMS norm (``1 + w`` in FP32), then NeoX
     MRoPE on dims 0-63 of the FP32 normed values. A k task also writes the
-    rotated k and the raw v to the KV cache slot of position ``L``.
+    rotated k and the raw v to the KV cache slot of position ``L``, each
+    rounded once to the cache dtype (BF16, or FP8 E4M3 at unit scale).
   - 4 index q heads: Gemma RMS norm with the BF16 ``1 + w``, then MRoPE.
   - the index key: writes the raw key to its recent ring slot (and the
     group's rope position at a group start). When ``L`` completes a 4-token
     block, the task mean-pools the raw keys of the block. Then it normalizes
     the result, rotates it at the group start and stores the compressed key.
-* block scores (Q3), 255 tasks: ``sum_h relu(q_h . k_b)`` of every complete
-  block, only when there are more than ``TOPK_BLOCKS``.
-* top-k (Q4), ``SELECT_CHUNKS`` tasks: each selects the ``TOPK_BLOCKS`` best
-  blocks of its chunk of ``SELECT_CHUNK`` blocks. The task polls the scores
-  once into LDS and runs four 8-bit radix passes there. A tie goes to the
-  lower block. With one chunk, this is the selection. Else the candidates
-  of each chunk go to top-k final (Q4F), 1 task, which selects the best of
-  them. In both cases the ids land in ascending order (TokenSpeed's
-  selection). A block of the global top-k is in the top-k of its chunk, so
-  the two levels select exactly.
+* block scores (Q3), 255 tasks per group of up to ``SCORE_ROWS`` rows of a
+  request: ``sum_h relu(q_h . k_b)`` of every complete block, only when
+  there are more than ``TOPK_BLOCKS``. The group's rows share each key tile
+  (one MFMA of their 16 index heads).
+* top-k (Q4), a task per chunk of ``SELECT_CHUNK`` blocks
+  (``QsaDims.select_chunks`` a row): the ``TOPK_BLOCKS`` best blocks of the
+  row, in ascending order (TokenSpeed's selection). A tie goes to the lower
+  block. Each task polls the scores of its chunk once into LDS and runs up
+  to four 8-bit radix passes there. In a context of more than one chunk,
+  the chunks run each pass together: every chunk publishes its digit counts
+  and takes the digit from the sum of all chunks' counts, so all of them
+  end with the row's threshold, and with the selected blocks of the chunks
+  before them. Each chunk then publishes its own selected blocks at their
+  places in the selection: no task reads another's keys.
 * attention (Q5), ``KV_HEADS * SPLITS`` tasks: the attended tokens are the
-  tokens of the selected blocks, then the tokens of the partial block. Split
+  tokens of the selected blocks, then the tokens of the partial block. An
+  FP8 cache's K / V widen to BF16 (exact), as the regular sparse kernel
+  reads them; BF16 MFMAs either way. Split
   ``s`` takes tokens ``SPLIT_TOKENS * s ..`` (:func:`used_splits`), so the
   splits past the tokens have no work. Each task of a used split publishes
-  its FP32 ``acc / l`` and base-2 ``lse`` for the 12 q heads of its KV head.
-* merge (Q6), 48 tasks of 128 dims of a head: LSE merge of the used splits,
+  its FP32 ``acc / l`` and base-2 ``lse`` for the ``GROUP`` q heads of its
+  KV head.
+* merge (Q6), ``2 HEADS`` tasks of 128 dims of a head: LSE merge of the used splits,
   BF16, then ``bf16(a * sigmoid(gate))`` published as BF16 for ``o_proj``.
 
 The current token's k and v come from mailboxes, not from the cache. The
@@ -76,6 +91,14 @@ TokenSpeed fills the recent ring for the accepted tokens.
 An MTP draft step (one row per request) stages its index key in the QSA
 indexer's draft scratch instead of the ring, tagged with its position. A
 block member that an earlier draft step staged comes from there.
+
+The prefix launch of an MTP draft's first step (``accepted``) is the one
+launch of chained rows that writes the ring. A ring page holds one block's
+keys and rope position, so the rows after a block's last row write over what
+that row reads for its compressed key (the block's members before the
+launch, the block's rope position). No order holds between the rows' tasks,
+so the block's last row makes those writes itself, after its reads
+(:func:`_ring_ahead`).
 """
 
 from __future__ import annotations
@@ -89,37 +112,30 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     trace,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import EPS, HIDDEN
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp.dims import EPS
 
-HEADS = gl.constexpr(24)
 KV_HEADS = gl.constexpr(2)
-GROUP = gl.constexpr(12)  # q heads per KV head
-HEAD = gl.constexpr(256)
-Q_GATE = gl.constexpr(12288)  # [q | gate] per head
-K_OFF = gl.constexpr(12288)
-V_OFF = gl.constexpr(12800)
-QKV_N = gl.constexpr(13312)
+HEAD = gl.constexpr(_dims.QSA_HEAD)
 IDX_HEADS = gl.constexpr(4)
 IDX_DIM = gl.constexpr(128)
-IDX_Q_OFF = gl.constexpr(13312)
-IDX_K_OFF = gl.constexpr(13824)
-PROJ_N = gl.constexpr(13952)
-ROWS = gl.constexpr(64)  # projection rows of a Q1 task
-QKV_TASKS = gl.constexpr(208)  # QKV_N / ROWS
-PROJ_TASKS = gl.constexpr(218)  # PROJ_N / ROWS
-PROLOGUE_TASKS = gl.constexpr(31)  # 24 q + 2 k + 4 index q + index key
+ROWS = gl.constexpr(_dims.TILE_ROWS)  # projection rows of a Q1 task
 ROT_HALF = gl.constexpr(32)  # NeoX pairs (i, i + 32) over the 64 rotary dims
-COMPRESS = gl.constexpr(4)
+COMPRESS = gl.constexpr(_dims.INDEX_COMPRESS)
 TOPK_BLOCKS = gl.constexpr(512)
-MAX_BLOCKS = gl.constexpr(65536)  # 262144-token context / COMPRESS
-SELECT_CHUNK = gl.constexpr(8192)  # blocks a Q4 task selects from
-SELECT_CHUNKS = gl.constexpr(8)  # Q4 tasks per row: MAX_BLOCKS / SELECT_CHUNK
+# The blocks of the longest context (``QsaDims.max_blocks``) size the score
+# region, Q4's chunks per row (``QsaDims.select_chunks``) and the pages of
+# compressed keys (64 blocks each) that a Q3 task's run spans
+# (``QsaDims.score_pages``).
+SELECT_CHUNK = gl.constexpr(_dims.SELECT_CHUNK)  # blocks of a Q4 task
 SELECT_TILE = gl.constexpr(4096)  # keys per pass of the select loops
 HIST_COPIES = gl.constexpr(16)  # radix histogram copies (see _radix_select)
-SCORE_TASKS = gl.constexpr(255)  # every CTA but the one of Q4F
+SCORE_TASKS = gl.constexpr(_dims.SCORE_TASKS)  # every CTA but the one of Q4F
 SCORE_CHUNK = gl.constexpr(128)  # blocks a Q3 task scores per pass
+# Rows of one request a Q3 task scores together: their 4 index heads each
+# fill the 16 rows of one MFMA, which reads each key tile once for them.
+SCORE_ROWS = gl.constexpr(4)
 SPLITS = gl.constexpr(32)
-TILE = gl.constexpr(16)
 # The tokens of a split. 17 splits hold the most attended tokens,
 # COMPRESS * TOPK_BLOCKS + COMPRESS - 1. A split that holds every token
 # it can makes few splits to publish and merge: a merge task polls 1 KiB
@@ -127,69 +143,90 @@ TILE = gl.constexpr(16)
 SPLIT_TOKENS = gl.constexpr(128)
 ATTN_TASKS = gl.constexpr(64)  # KV_HEADS * SPLITS
 assert int(SPLITS) * int(SPLIT_TOKENS) >= int(COMPRESS) * (int(TOPK_BLOCKS) + 1) - 1
-MERGE_TASKS = gl.constexpr(48)  # HEADS * 2 halves of 128 dims
 # Q6 runs at most this many rows of merge tasks at once. Its tasks then fit
 # on the CTAs before C1's, so C1's weights stream while Q6 runs. A task of a
 # plan with more rows merges one task of each further row too.
 MERGE_ROWS = 2
 QK_SCALE = gl.constexpr(0.09016844005556021)  # HEAD ** -0.5 * log2(e)
 
-REGIONS = (
-    ("qp", 6976),  # BF16 pairs of the projections
-    ("qn", 3072),  # normed, rotated q (BF16 pairs)
-    ("kn", 256),  # normed, rotated k of the current token (BF16 pairs)
-    ("iq", 256),  # normed, rotated index q (BF16 pairs)
-    ("ck", 64),  # compressed key the current token completes (BF16 pairs)
-    ("isc", 65536),  # FP32 block scores
-    ("csc", 4096),  # Q4 candidates' ordered score keys [chunk, TOPK_BLOCKS]
-    ("cid", 4096),  # their block ids (-1: unused)
-    ("sel", 512),  # selected block ids
-    ("part", 196608),  # FP32 split outputs [split, kv head, head, dim]
-    ("lse", 768),  # FP32 split base-2 LSE [split, head]
-    ("obf", 3072),  # BF16 pairs of the gated attention output
-)
+
+def regions(dims: _dims.QsaDims) -> tuple[tuple[str, int], ...]:
+    """The mailbox regions of Q1 to Q6."""
+    return (
+        ("qp", dims.proj_n // 2),  # BF16 pairs of the projections
+        ("qn", dims.heads * int(HEAD) // 2),  # normed, rotated q (BF16 pairs)
+        ("kn", int(KV_HEADS * HEAD) // 2),  # normed, rotated k of the token
+        ("iq", int(IDX_HEADS * IDX_DIM) // 2),  # normed, rotated index q
+        ("ck", int(IDX_DIM) // 2),  # compressed key the token completes
+        ("isc", dims.max_blocks),  # FP32 block scores
+        # The Q4 chunks' radix digit counts [pass, chunk, 128] (two bins a
+        # word), and the selected block ids.
+        ("sh", 4 * dims.select_chunks * 128),
+        ("sel", int(TOPK_BLOCKS)),
+        # FP32 split outputs [split, kv head, head, dim], split base-2 LSE
+        # [split, head], and BF16 pairs of the gated attention output.
+        ("part", int(SPLITS * HEAD) * dims.heads),
+        ("lse", int(SPLITS) * dims.heads),
+        ("obf", dims.heads * int(HEAD) // 2),
+    )
+
+
+def prologue_tasks(dims: _dims.QsaDims) -> int:
+    """Q2 tasks a row: the q heads, 2 k heads, 4 index q heads, the index
+    key."""
+    return dims.heads + int(KV_HEADS) + int(IDX_HEADS) + 1
+
+
+def score_groups(rows: int, chain: int) -> int:
+    """Q3's row groups of a launch of ``rows`` rows, ``chain`` per request:
+    each request's rows in groups of up to ``SCORE_ROWS``."""
+    return rows // chain * -(-chain // int(SCORE_ROWS))
 
 
 def stages(
-    bases: dict[str, int], rows: int, attended: int, X: str
+    bases: dict[str, int], rows: int, chain: int, X: str, dims: _dims.QsaDims
 ) -> tuple[Stage, ...]:
-    """Q1-Q6, placed by ``bases``. Q1 and Q2 run for ``rows`` rows, Q3-Q6
-    (the attention) for ``attended`` rows: ``rows``, or one row per request
-    in an MTP draft catch-up step. ``X`` is the region prefix of the mixed
-    row (the row of the attention mixer)."""
-    q1, q2, q3, q4, q4f, q5, q6 = placement(
-        bases, ("q1", "q2", "q3", "q4", "q4f", "q5", "q6")
-    )
+    """Q1-Q6 for ``rows`` rows, ``chain`` per request, placed by ``bases``.
+    ``X`` is the region prefix of the mixed row (the row of the attention
+    mixer)."""
+    q1, q2, q3, q4, q5, q6 = placement(bases, ("q1", "q2", "q3", "q4", "q5", "q6"))
+    # Q4's tasks exchange their digit counts (``sh``) within the stage, so
+    # the stage is one round of tasks: each on its own CTA
+    # (:func:`_shared_counts`).
+    assert dims.select_chunks * rows <= _dims.GRID
     return (
-        Stage("q1", int(PROJ_TASKS), q1, reads=(X + "xbf",), writes=("qp",)),
+        Stage("q1", dims.proj_tasks, q1, reads=(X + "xbf",), writes=("qp",)),
         Stage(
             "q2",
-            int(PROLOGUE_TASKS) * rows,
+            prologue_tasks(dims) * rows,
             q2,
             reads=("qp",),
             writes=("qn", "kn", "iq", "ck"),
         ),
         Stage(
-            "q3", int(SCORE_TASKS) * attended, q3, reads=("iq", "ck"), writes=("isc",)
+            "q3",
+            int(SCORE_TASKS) * score_groups(rows, chain),
+            q3,
+            reads=("iq", "ck"),
+            writes=("isc",),
         ),
         Stage(
             "q4",
-            int(SELECT_CHUNKS) * attended,
+            dims.select_chunks * rows,
             q4,
             reads=("isc",),
-            writes=("csc", "cid", "sel"),
+            writes=("sh", "sel"),
         ),
-        Stage("q4f", attended, q4f, reads=("csc", "cid"), writes=("sel",)),
         Stage(
             "q5",
-            int(ATTN_TASKS) * attended,
+            int(ATTN_TASKS) * rows,
             q5,
             reads=("sel", "qn", "kn", "qp"),
             writes=("part", "lse"),
         ),
         Stage(
             "q6",
-            int(MERGE_TASKS) * min(attended, MERGE_ROWS),
+            dims.merge_tasks * min(rows, MERGE_ROWS),
             q6,
             reads=("part", "lse", "qp"),
             writes=("obf",),
@@ -201,12 +238,17 @@ def stages(
 class Weights:
     """A QSA attention layer's weights (``weights.QsaLayerWeights``)."""
 
-    qkv_w: gl.tensor  # qkv_proj, BF16 [QKV_N, HIDDEN] (weights.bf16_tiles)
-    idx_w: gl.tensor  # index_qk_proj, BF16 [PROJ_N - QKV_N, HIDDEN]
+    # qkv_proj [QKV_N, HIDDEN] and index_qk_proj [640, HIDDEN], BF16 or FP8
+    # E4M3 (weights.bf16_tiles).
+    qkv_w: gl.tensor
+    idx_w: gl.tensor
     q_norm_w: gl.tensor  # Gemma weight [HEAD] (raw w)
     k_norm_w: gl.tensor  # Gemma weight [HEAD] (raw w)
     iq_norm_w: gl.tensor  # the indexer's BF16 1 + w [IDX_DIM]
     ik_norm_w: gl.tensor  # the indexer's BF16 1 + w [IDX_DIM]
+    # FP32 row scales of FP8 qkv_w / idx_w, or None for BF16.
+    qkv_s: gl.tensor | gl.constexpr
+    idx_s: gl.tensor | gl.constexpr
 
 
 @aggregate
@@ -255,7 +297,7 @@ class Cache:
     draft_k: gl.tensor | gl.constexpr
     draft_positions: gl.tensor | gl.constexpr
     draft_logical: gl.tensor | gl.constexpr
-    # None, or in an MTP draft catch-up step (the draft's first step, over the
+    # None, or in the prefix launch of an MTP draft's first step (over the
     # verified rows) the request's int32 accepted length: a row at or past it
     # is a rejected token. It writes its K / V, but no index or compressed key.
     accepted: gl.tensor | gl.constexpr
@@ -331,19 +373,24 @@ def projection_stage(mb, task, weights, X: gl.constexpr, STAGE: gl.constexpr):
     """Q1 task ``task``: 64 projection rows of ``qkv_proj`` or
     ``index_qk_proj`` (``X``: region prefix of the mixed row)."""
     mb.stamp(STAGE, trace.START)
-    tiles = _projection_issue(task, weights)
+    tiles = _projection_issue(task, weights, mb.plan)
     gl.amd.hint.sched_barrier()
     _projection_finish(mb, task, tiles, X, STAGE)
 
 
 @gluon.jit
-def _projection_issue(task, weights):
+def _projection_issue(task, weights, PLAN: gl.constexpr):
     """Issue Q1 task ``task``'s weight loads: 4 16-row blocks, each split
-    over two waves along K (320 KiB per task)."""
+    over two waves along K (``128 HIDDEN`` bytes per task, half of it for
+    FP8), and their row scales for an FP8 weight. Returns ``(tiles,
+    scales)``."""
+    D: gl.constexpr = schedule.dims(PLAN)
+    HIDDEN: gl.constexpr = D.hidden
+    QKV_TASKS: gl.constexpr = D.qkv_tasks
     is_idx = task >= QKV_TASKS
     w = gl.where(is_idx, weights.idx_w, weights.qkv_w)
     nb0 = gl.where(is_idx, task - QKV_TASKS, task) * (ROWS // 16)
-    return bf16.load_weight_tiles(
+    tiles = bf16.load_weight_tiles(
         w,
         nb0=nb0,
         K=HIDDEN,
@@ -354,32 +401,45 @@ def _projection_issue(task, weights):
         GROUP=4,
         GROUP_STRIDE=0,
     )
+    if weights.qkv_s is None:
+        scale = weights.qkv_s
+    else:
+        scale = gl.where(is_idx, weights.idx_s, weights.qkv_s)
+    return tiles, bf16.load_row_scales(scale, nb0, 4, 4, 0)
 
 
 @gluon.jit
-def _projection_finish(mb, task, tiles, X: gl.constexpr, STAGE: gl.constexpr):
+def _projection_finish(mb, task, loaded, X: gl.constexpr, STAGE: gl.constexpr):
     """Q1 task ``task`` after its weight loads: GEMV and publish, for every
     row."""
+    tiles, scales = loaded
+    HIDDEN: gl.constexpr = schedule.dims(mb.plan).hidden
     R: gl.constexpr = schedule.rows(mb.plan)
     x_smem, _ = bf16.load_rows(mb, X + "xbf", 0, HIDDEN, R)
     mb.stamp(STAGE, trace.READY)
-    projs = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)
+    projs = bf16.scale_rows(bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R), scales)
     mb.stamp(STAGE, trace.COMPUTED)
     mx.put_bf16_rows(mb, "qp", task * (ROWS // 2), projs)
     mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
-def _rope_tables(cos_sin, pos_ptr, pos_stride, d):
+def _rope_tables(cos_sin, pos_ptr, pos_stride, d, valid):
     """MRoPE ``(cos, sin)`` of dims ``d`` (interleaved sections [11, 11, 10]).
 
     Pair ``i = d % 32`` reads the position of axis 1 when ``i % 3 == 1``,
     axis 2 when ``i % 3 == 2`` and ``i < 30``, else axis 0. For text the
     three positions are equal.
+
+    ``valid``: None, or whether ``pos_ptr`` holds positions yet. Where it
+    does not, the tables are those of position 0: what is there instead must
+    not index the rotary cache.
     """
     i = d % ROT_HALF
     axis = gl.where(i % 3 == 1, 1, gl.where((i % 3 == 2) & (i < 30), 2, 0))
     pos = gl.load(pos_ptr + axis * pos_stride)
+    if valid is not None:
+        pos = gl.where(valid, pos, 0)
     row = cos_sin + pos * (2 * ROT_HALF)
     return gl.load(row + i), gl.load(row + ROT_HALF + i)
 
@@ -425,6 +485,7 @@ def prologue_stage(mb, task, tok, weights, cache, STAGE: gl.constexpr):
     """Q2 task ``task`` of a row that is token ``tok`` of its request (see
     the module docstring). ``mb`` and ``cache`` are the views of the row."""
     mb.stamp(STAGE, trace.START)
+    HEADS: gl.constexpr = schedule.dims(mb.plan).heads
     L = cache.length() - 1
     if task < HEADS + KV_HEADS:
         _qk_head(mb, task, L, weights, cache, STAGE)
@@ -438,6 +499,10 @@ def prologue_stage(mb, task, tok, weights, cache, STAGE: gl.constexpr):
 @gluon.jit
 def _qk_head(mb, task, L, weights, cache, STAGE: gl.constexpr):
     """A q head (``task < HEADS``) or a k head, with the KV cache write."""
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HEADS: gl.constexpr = D.heads
+    K_OFF: gl.constexpr = D.q_gate
+    V_OFF: gl.constexpr = D.v_off
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     d = gl.arange(0, HEAD, lanes)
     dp = _partner(d)
@@ -446,7 +511,9 @@ def _qk_head(mb, task, L, weights, cache, STAGE: gl.constexpr):
     norm_w = gl.where(is_k, weights.k_norm_w, weights.q_norm_w)
     w1 = gl.load(norm_w + d).to(gl.float32) + 1.0
     w1p = gl.load(norm_w + dp).to(gl.float32) + 1.0
-    cos, sin = _rope_tables(cache.cos_sin, cache.positions, cache.pos_stride, d)
+    cos, sin = _rope_tables(
+        cache.cos_sin, cache.positions, cache.pos_stride, d, valid=None
+    )
     gl.amd.hint.sched_barrier()
     vbase = V_OFF + gl.maximum(task - HEADS, 0) * HEAD
     got, gotp, got_v = mb.poll_many(
@@ -455,32 +522,39 @@ def _qk_head(mb, task, L, weights, cache, STAGE: gl.constexpr):
     mb.stamp(STAGE, trace.READY)
     x = mx.bf16_half(got, base + d)
     xp = mx.bf16_half(gotp, base + dp)
-    o = _gemma_rotate(x, xp, w1, w1p, cos, sin, d, HEAD).to(gl.bfloat16)
+    o = _gemma_rotate(x, xp, w1, w1p, cos, sin, d, HEAD)
     mb.stamp(STAGE, trace.COMPUTED)
     if is_k:
         kh = task - HEADS
-        mx.put_bf16(mb, "kn", kh * (HEAD // 2), o.to(gl.float32))
+        # The cache row rounds once from FP32 to the cache dtype (BF16, or
+        # unit-scale FP8 E4M3 as the regular prologue writes it). The
+        # mailbox carries the k the cache holds: FP8 values are BF16 values.
+        kv_dtype: gl.constexpr = cache.k_cache.dtype.element_ty
+        k = o.to(kv_dtype)
+        mx.put_bf16(mb, "kn", kh * (HEAD // 2), k)
         page_size = cache.page_size
         page = gl.load(cache.full_table + L // page_size)
-        loc = gl.where(page > 0, page * page_size + L % page_size, 0).to(gl.int64)
-        gl.store(cache.k_cache + loc * cache.kv_stride + kh * HEAD + d, o)
+        # Page ids are int32; their token slots pass int32 on large pools.
+        loc = gl.where(page > 0, page.to(gl.int64) * page_size + L % page_size, 0)
+        gl.store(cache.k_cache + loc * cache.kv_stride + kh * HEAD + d, k)
         v = mx.bf16_half(got_v, vbase + d)
-        gl.store(
-            cache.v_cache + loc * cache.kv_stride + kh * HEAD + d, v.to(gl.bfloat16)
-        )
+        gl.store(cache.v_cache + loc * cache.kv_stride + kh * HEAD + d, v.to(kv_dtype))
     else:
-        mx.put_bf16(mb, "qn", task * (HEAD // 2), o.to(gl.float32))
+        mx.put_bf16(mb, "qn", task * (HEAD // 2), o)
 
 
 @gluon.jit
 def _index_q_head(mb, j, weights, cache, STAGE: gl.constexpr):
     """Index q head ``j``."""
+    IDX_Q_OFF: gl.constexpr = schedule.dims(mb.plan).qkv_n
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     d = gl.arange(0, IDX_DIM, lanes)
     dp = _partner(d)
     w = gl.load(weights.iq_norm_w + d).to(gl.float32)
     wp = gl.load(weights.iq_norm_w + dp).to(gl.float32)
-    cos, sin = _rope_tables(cache.cos_sin, cache.positions, cache.pos_stride, d)
+    cos, sin = _rope_tables(
+        cache.cos_sin, cache.positions, cache.pos_stride, d, valid=None
+    )
     gl.amd.hint.sched_barrier()
     base = IDX_Q_OFF + j * IDX_DIM
     got, gotp = mb.poll_many(("qp", "qp"), ((base + d) // 2, (base + dp) // 2))
@@ -503,6 +577,7 @@ def _index_key(mb, L, tok, weights, cache, STAGE: gl.constexpr):
     earlier steps wrote. In a draft step, a member that an earlier draft step
     staged comes from the draft scratch, where its position tag matches.
     """
+    IDX_K_OFF: gl.constexpr = schedule.dims(mb.plan).qkv_n + IDX_HEADS * IDX_DIM
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     d = gl.arange(0, IDX_DIM, lanes)
     dp = _partner(d)
@@ -543,7 +618,12 @@ def _index_key(mb, L, tok, weights, cache, STAGE: gl.constexpr):
             cache.draft_positions,
             start,
         )
-    cos, sin = _rope_tables(cache.cos_sin, start, gl.where(head_here, pos_stride, 1), d)
+    # Only a row that completes its block uses the tables. The ring page of
+    # another row may not hold its block's position yet (the block's first
+    # token writes it).
+    cos, sin = _rope_tables(
+        cache.cos_sin, start, gl.where(head_here, pos_stride, 1), d, completes
+    )
     gl.amd.hint.sched_barrier()
     # The raw keys of the members that can be rows of this launch, the last
     # min(chain, COMPRESS) members. Member L - M + 1 + m is at row offset
@@ -610,19 +690,80 @@ def _index_key(mb, L, tok, weights, cache, STAGE: gl.constexpr):
             mask=(a < 3) & (slot == 0) & recent_ok,
         )
     elif cache.staged_k is None:
-        gl.store(ring_row + (L % COMPRESS) * IDX_DIM + d, k3.to(gl.bfloat16), mask=keep)
+        own = keep
+        if schedule.chain(mb.plan) > 1:
+            # A row whose block follows one that a row of this launch
+            # completes leaves its ring writes to that row
+            # (:func:`_ring_ahead`).
+            own = keep & ~(
+                (L % COMPRESS < COMPRESS - 1) & (tok > L % COMPRESS) & (L >= COMPRESS)
+            )
+        gl.store(ring_row + (L % COMPRESS) * IDX_DIM + d, k3.to(gl.bfloat16), mask=own)
         # A block's first token writes the block's rope position to the ring
         # page. (``start`` can point at a row of this launch instead.)
         header = cache.rope_position + ring * cache.rope_stride
-        gl.store(header + a, pos, mask=(a < 3) & (L % COMPRESS == 0) & keep)
+        gl.store(header + a, pos, mask=(a < 3) & (L % COMPRESS == 0) & own)
+        if schedule.chain(mb.plan) > 1:
+            _ring_ahead(mb, L, tok, completes & (L >= 0), cache)
     else:
         # A verify writes no ring: TokenSpeed commits the accepted tokens'
         # staged keys after acceptance.
         gl.store(cache.staged_k + d, k3.to(gl.bfloat16))
         gl.store(cache.staged_positions + a, pos, mask=a < 3)
         gl.store(cache.staged_logical + a, (L + a * 0).to(gl.int64), mask=a < 1)
-        recent_loc = gl.where(recent_ok, rpage * 64 + L % 64, 0)
-        gl.store(cache.staged_recent + a, (recent_loc + a * 0).to(gl.int32), mask=a < 1)
+        recent_loc = gl.where(recent_ok, ring * 64 + L % 64, 0)
+        gl.store(cache.staged_recent + a, recent_loc + a * 0, mask=a < 1)
+
+
+@gluon.jit
+def _ring_ahead(mb, L, tok, completes, cache):
+    """The ring writes of the request's rows after a row that ``completes``
+    its block, in a launch of chained rows that writes the ring (the prefix
+    launch of a draft's first step): the raw keys of the up to ``COMPRESS -
+    1`` rows that follow in the launch, and the next block's rope position.
+
+    Those rows' keys go to the ring slots of this block's members before
+    the launch, and the next block's position replaces this block's on the
+    ring page. This row reads both for its compressed key. So it writes them
+    itself, after its reads: a row of another CTA could write before them.
+    """
+    CHAIN: gl.constexpr = schedule.chain(mb.plan)
+    IDX_K_OFF: gl.constexpr = schedule.dims(mb.plan).qkv_n + IDX_HEADS * IDX_DIM
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+    d = gl.arange(0, IDX_DIM, lanes)
+    a = gl.arange(0, 4, lanes)
+    for f in gl.static_range(1, _rows_ahead(CHAIN) + 1):
+        there = completes & (tok + f < CHAIN)
+        kept = there
+        if cache.accepted is not None:
+            kept = there & (L + f < gl.load(cache.accepted))
+        # A row past the request's reads this row (and writes nothing).
+        ahead = gl.where(there, f, 0)
+        got = mb.poll("qp", mb.row_offset(ahead) + (IDX_K_OFF + d) // 2)
+        key = mx.bf16_half(got, IDX_K_OFF + d).to(gl.bfloat16)
+        rpage = gl.load(cache.recent_table + (L + ahead) // 64)
+        ring = gl.where(rpage > 0, rpage, 0).to(gl.int64)
+        slot = (L + f) % COMPRESS
+        gl.store(
+            cache.raw_key + ring * cache.raw_stride + slot * IDX_DIM + d,
+            key,
+            mask=(d >= 0) & kept,
+        )
+        if f == 1:
+            # The row after a block's last is the next block's first.
+            pos = gl.load(cache.positions + ahead + gl.minimum(a, 2) * cache.pos_stride)
+            gl.store(
+                cache.rope_position + ring * cache.rope_stride + a,
+                pos,
+                mask=(a < 3) & kept,
+            )
+
+
+@gluon.constexpr_function
+def _rows_ahead(chain):
+    """Rows after a block's last row whose ring writes that row makes
+    (:func:`_ring_ahead`): up to the row before the next block's last."""
+    return min(chain, COMPRESS) - 1
 
 
 @gluon.jit
@@ -650,93 +791,168 @@ def _member(x, m, M: gl.constexpr, layout: gl.constexpr):
 
 
 @gluon.constexpr_function
-def _score_layout(num_warps):
-    """``[SCORE_CHUNK blocks, IDX_DIM]`` compressed keys, 8 dims per lane."""
-    return gl.BlockedLayout([1, 8], [4, 16], [num_warps, 1], [1, 0])
+def _score_layouts(num_warps):
+    """(MFMA, compressed-key operand, query poll) layouts of Q3. MFMA row ``m``
+    is index head ``m % IDX_HEADS`` of the group's row ``m // IDX_HEADS``. In
+    the untransposed layout a lane holds four consecutive MFMA rows of one
+    block, so a row's heads sum within the lane."""
+    mma = gl.amd.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=False,
+        warps_per_cta=[1, num_warps],
+    )
+    return (
+        mma,
+        gl.DotOperandLayout(1, mma, 8),
+        gl.BlockedLayout([1, 1], [2, 32], [num_warps, 1], [1, 0]),
+    )
 
 
 @gluon.jit
-def score_stage(mb, task, tok, cache, STAGE: gl.constexpr):
-    """Q3 task ``task`` of a row that is token ``tok`` of its request: scores
-    of a contiguous run of complete blocks.
+def score_stage(
+    mb, task, tok, cache, CHAIN: gl.constexpr, PAGES: gl.constexpr, STAGE: gl.constexpr
+):
+    """Q3 task ``task`` of a group of up to ``SCORE_ROWS`` rows of one
+    request, tokens ``tok ..`` of a launch of ``CHAIN`` tokens per request
+    (``mb`` and ``cache`` are the views of the group's first row): the
+    scores of a contiguous run of complete blocks, for every row of the
+    group. A run spans at most ``PAGES`` pages of compressed keys
+    (``QsaDims.score_pages``).
 
-    The run's first ``SCORE_CHUNK`` compressed keys need no mailbox input,
-    so they load before the task polls the index query.
+    The rows share each compressed key tile: their index heads are the 16
+    rows of one MFMA. A row's score of a block does not depend on the other
+    rows. The run's first ``SCORE_CHUNK`` keys need no mailbox input, so
+    they load before the task polls the index queries, and each later tile
+    loads while the task scores the one before it.
     """
     mb.stamp(STAGE, trace.START)
+    rows = gl.minimum(CHAIN - tok, SCORE_ROWS)
     L = cache.length() - 1
-    complete = (L + 1) // COMPRESS
+    # The group's last row has the most complete blocks.
+    complete = (L + rows) // COMPRESS
     if complete > TOPK_BLOCKS:
         per = (complete + SCORE_TASKS - 1) // SCORE_TASKS
         first = task * per
         last = gl.minimum(complete, first + per)
-        kl: gl.constexpr = _score_layout(gl.num_warps())
-        d = gl.arange(0, IDX_DIM, gl.SliceLayout(0, kl))
-        h = gl.arange(0, IDX_HEADS, gl.SliceLayout(1, kl))
-        b, k = _score_keys(first, last, cache)
+        mma: gl.constexpr = _score_layouts(gl.num_warps())[0]
+        k_layout: gl.constexpr = _score_layouts(gl.num_warps())[1]
+        ql: gl.constexpr = _score_layouts(gl.num_warps())[2]
+        lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+        # The run's pages of compressed keys go through LDS once, so a tile's
+        # gather waits on no global load behind the tiles in flight.
+        pages = gl.allocate_shared_memory(
+            gl.int32, [PAGES], gl.SwizzledSharedLayout(1, 1, 1, [0])
+        )
+        page0 = first // 64
+        pi = gl.arange(0, PAGES, lanes)
+        pages.store(
+            gl.load(
+                cache.qsa_table + page0 + pi,
+                mask=page0 + pi <= (last - 1) // 64,
+                other=0,
+            )
+        )
+        gl.barrier()
+        keys = _score_keys(first, last, page0, pages, cache)
         gl.amd.hint.sched_barrier()
         # The tokens of this launch complete at most one block: a request has
-        # at most COMPRESS tokens in a launch. The task reads that block from
-        # the mailbox of the token that completes it. The cache write of that
-        # block need not be visible yet.
-        end = L - (L + 1) % COMPRESS
+        # at most COMPRESS tokens in a launch. A row reads that block from the
+        # mailbox of the token that completes it (the group's rows that
+        # complete it all see the same block). The cache write of that block
+        # need not be visible yet.
+        Ln = L + rows - 1
+        end = Ln - (Ln + 1) % COMPRESS
         here = end >= L - tok
         back = gl.where(here, end - L, 0)
+        m = gl.arange(0, 16, gl.SliceLayout(1, ql))[:, None]
+        p = gl.arange(0, IDX_DIM // 2, gl.SliceLayout(0, ql))[None, :]
+        dc = gl.arange(0, IDX_DIM, lanes)
         qw, cw = mb.poll_many(
             ("iq", "ck"),
-            ((h[:, None] * IDX_DIM + d[None, :]) // 2, mb.row_offset(back) + d // 2),
+            (
+                mb.row_offset(gl.minimum(m // IDX_HEADS, rows - 1))
+                + (m % IDX_HEADS) * (IDX_DIM // 2)
+                + p,
+                mb.row_offset(back) + dc // 2,
+            ),
         )
-        q = mx.bf16_half(qw, d[None, :])
-        ck = mx.bf16_half(cw, d)
         mb.stamp(STAGE, trace.READY)
+        q = _bf16_values(qw)
+        q_rows = gl.arange(0, 16, gl.SliceLayout(1, q.type.layout))[:, None]
+        q = gl.where(q_rows // IDX_HEADS < rows, q, 0.0).to(gl.bfloat16)
+        q = gl.convert_layout(q, gl.DotOperandLayout(0, mma, 8))
+        ck = gl.convert_layout(
+            mx.bf16_half(cw, dc).to(gl.bfloat16), gl.SliceLayout(1, k_layout)
+        )
         fresh = gl.where(here, (end + 1) // COMPRESS - 1, -1)
-        _score_put(mb, b, last, k, q, ck, fresh)
-        for c in range(first + SCORE_CHUNK, last, SCORE_CHUNK):
-            b, k = _score_keys(c, last, cache)
-            _score_put(mb, b, last, k, q, ck, fresh)
+        for c in range(first, last, SCORE_CHUNK):
+            score = _score_tile(c, keys, q, ck, fresh)
+            keys = _score_keys(c + SCORE_CHUNK, last, page0, pages, cache)
+            # The next tile's loads issue before the puts, not after them.
+            gl.amd.hint.sched_barrier()
+            _score_put(mb, c, score, rows, L, last)
         mb.stamp(STAGE, trace.COMPUTED)
     mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
-def _score_keys(c, last, cache):
-    """Blocks ``c .. c + SCORE_CHUNK - 1`` (below ``last``) and their FP32
-    compressed keys."""
-    kl: gl.constexpr = _score_layout(gl.num_warps())
-    b = c + gl.arange(0, SCORE_CHUNK, gl.SliceLayout(1, kl))
-    d = gl.arange(0, IDX_DIM, gl.SliceLayout(0, kl))
+def _score_keys(c, last, page0, pages, cache):
+    """BF16 compressed keys ``[IDX_DIM, SCORE_CHUNK]`` of blocks ``c ..``
+    below ``last`` (zero past it), in the MFMA operand layout. ``pages``
+    holds the run's pages from page ``page0``."""
+    k_layout: gl.constexpr = _score_layouts(gl.num_warps())[1]
+    b = c + gl.arange(0, SCORE_CHUNK, gl.SliceLayout(0, k_layout))
+    d = gl.arange(0, IDX_DIM, gl.SliceLayout(1, k_layout))
     ok = b < last
-    page = gl.load(cache.qsa_table + b // 64, mask=ok, other=0)
+    page = pages.gather(gl.where(ok, b // 64 - page0, 0), 0)
     src = (
         cache.compressed
         + page.to(gl.int64) * cache.compressed_stride
         + (b % 64) * IDX_DIM
     )
-    k = gl.load(src[:, None] + d[None, :], mask=ok[:, None], other=0.0)
-    return b, k.to(gl.float32)
+    return gl.load(src[None, :] + d[:, None], mask=ok[None, :], other=0.0)
 
 
 @gluon.jit
-def _score_put(mb, b, last, k, q, ck, fresh):
-    """Publish ``sum_h relu(q_h . k_b)`` of blocks ``b`` (below ``last``).
-    Block ``fresh`` takes the mailbox key ``ck``."""
-    kl: gl.constexpr = _score_layout(gl.num_warps())
-    h = gl.arange(0, IDX_HEADS, gl.SliceLayout(1, kl))
-    k = gl.where((b == fresh)[:, None], ck[None, :], k)
-    score = gl.zeros([SCORE_CHUNK], gl.float32, gl.SliceLayout(1, kl))
-    for hh in gl.static_range(IDX_HEADS):
-        qh = gl.sum(gl.where(h[:, None] == hh, q, 0.0), axis=0)
-        score += gl.maximum(gl.sum(k * qh[None, :], axis=1), 0.0)
-    mb.put("isc", b, score.to(gl.int32, bitcast=True), mask=b < last)
+def _score_tile(c, keys, q, ck, fresh):
+    """``relu(q_m . k_b)`` summed over each row's heads, ``[SCORE_ROWS,
+    SCORE_CHUNK]``, of blocks ``c ..``. Block ``fresh`` takes the mailbox key
+    ``ck``."""
+    mma: gl.constexpr = _score_layouts(gl.num_warps())[0]
+    k_layout: gl.constexpr = _score_layouts(gl.num_warps())[1]
+    b = c + gl.arange(0, SCORE_CHUNK, gl.SliceLayout(0, k_layout))
+    keys = gl.where((b == fresh)[None, :], ck[:, None], keys)
+    acc = gl.amd.cdna4.mfma(q, keys, gl.zeros([16, SCORE_CHUNK], gl.float32, mma))
+    acc = gl.maximum(acc, 0.0)
+    # Heads (h, h + 2) first, then the two sums: the lane's tree order.
+    halves = gl.sum(gl.reshape(acc, [SCORE_ROWS, 2, 2, SCORE_CHUNK]), axis=1)
+    return gl.sum(gl.reshape(halves, [SCORE_ROWS, 2, SCORE_CHUNK]), axis=1)
+
+
+@gluon.jit
+def _score_put(mb, c, score, rows, L, last):
+    """Publish the scores of blocks ``c ..`` of the group's rows ``r <
+    rows``, each below ``last`` and the row's own complete blocks."""
+    r = gl.arange(0, SCORE_ROWS, gl.SliceLayout(1, score.type.layout))[:, None]
+    b = c + gl.arange(0, SCORE_CHUNK, gl.SliceLayout(0, score.type.layout))[None, :]
+    ok = (r < rows) & (b < last) & (b < (L + r + 1) // COMPRESS)
+    mb.put(
+        "isc",
+        mb.row_offset(gl.minimum(r, rows - 1)) + b,
+        score.to(gl.int32, bitcast=True),
+        mask=ok,
+    )
 
 
 @gluon.constexpr_function
 def _select_layouts(num_warps):
     """(layout of ``[SELECT_TILE]`` keys with 8 per lane, layout of ``[256]``
-    histogram bins)."""
+    histogram bins: every wave holds all of them, so a scan of the bins
+    stays within the wave)."""
     return (
         gl.BlockedLayout([8], [64], [num_warps], [0]),
-        gl.BlockedLayout([1], [64], [num_warps], [0]),
+        gl.BlockedLayout([4], [64], [num_warps], [0]),
     )
 
 
@@ -748,29 +964,35 @@ def _ordered_key(values):
 
 
 @gluon.jit
-def _radix_select(keys_smem, N: gl.constexpr, count):
-    """``(prefix, remaining, bits)`` for the ``TOPK_BLOCKS`` largest of the
-    first ``count`` keys in LDS.
+def _radix_select(mb, chunk, chunks, keys_smem, count):
+    """``(prefix, remaining, bits, before, equal_before)`` for the
+    ``TOPK_BLOCKS`` largest keys of a row's ``chunks`` chunks, seen from
+    chunk ``chunk``, whose first ``count`` keys are in LDS.
 
     Key 0 marks an unused entry, and used keys are above 0. The function does
     not read the tiles past ``count``. On their high ``bits`` bits, the top
     keys are the keys above ``prefix`` and the first ``remaining`` keys equal
-    to it (in index order).
+    to it (in block order, over all chunks). ``before`` of the keys above
+    ``prefix`` and ``equal_before`` of the keys equal to it are in earlier
+    chunks.
 
     The function runs up to four 8-bit radix passes over LDS. Each pass has
     its own histogram. The function zeroes all histograms first, so no pass
-    waits to clear one. The passes stop when the top keys include every key
-    that is left in the chosen bin.
+    waits to clear one. With more than one chunk, each pass publishes the
+    chunk's counts and takes its digit from the counts of every chunk
+    (:func:`_shared_counts`), so every chunk of the row follows the same
+    digits. The passes stop when the top keys include every key that is left
+    in the chosen bin.
     """
     NW: gl.constexpr = gl.num_warps()
     kl: gl.constexpr = _select_layouts(NW)[0]
-    bl: gl.constexpr = _select_layouts(NW)[1]
     # HIST_COPIES copies of each bin, picked by lane. The top digits of the
     # scores are mostly equal. With one copy, the atomics of a wave would
     # serialize on one bin (64-way).
     C: gl.constexpr = HIST_COPIES
     copies: gl.constexpr = gl.BlockedLayout([1, C], [64, 1], [NW, 1], [1, 0])
     cols = gl.arange(0, SELECT_TILE, kl)
+    bl: gl.constexpr = _select_layouts(NW)[1]
     bins = gl.arange(0, 256, bl)
     copy = (cols // 8) % C
     hist_smem = gl.allocate_shared_memory(
@@ -784,16 +1006,23 @@ def _radix_select(keys_smem, N: gl.constexpr, count):
     remaining = gl.to_tensor(TOPK_BLOCKS)
     bits = gl.to_tensor(0)
     done = gl.to_tensor(0)
+    before = gl.to_tensor(0)
+    equal_before = gl.to_tensor(0)
     for p in gl.static_range(4):
         if done == 0:
-            for start in gl.static_range(0, N, SELECT_TILE):
+            for start in gl.static_range(0, SELECT_CHUNK, SELECT_TILE):
                 if start < count:
                     keys = keys_smem.slice(start, SELECT_TILE).load(kl)
                     _count_digits(keys, flat_hist, prefix, p, copy, C)
             gl.barrier()
-            counts = gl.convert_layout(
-                gl.sum(hist_smem.slice(p * 256, 256).load(copies), axis=1), bl
-            )
+            if chunks > 1:
+                counts, earlier = _shared_counts(mb, hist_smem, chunk, chunks, p)
+            else:
+                counts = gl.convert_layout(
+                    gl.sum(hist_smem.slice(p * 256, 256).load(copies), axis=1),
+                    bl,
+                )
+                earlier = gl.zeros_like(counts)
             # at_least[b]: matching keys with digit >= b. The chosen digit is
             # the highest b with at_least[b] >= remaining. The keys above it
             # are at_least[digit + 1], the largest at_least below remaining.
@@ -810,11 +1039,94 @@ def _radix_select(keys_smem, N: gl.constexpr, count):
                 _select_combine,
             )
             prefix = prefix | ((digit_plus - 1).to(gl.uint32) << (24 - 8 * p))
+            before += gl.sum(gl.where(bins >= digit_plus, earlier, 0), axis=0)
+            equal_before = gl.sum(gl.where(bins + 1 == digit_plus, earlier, 0), axis=0)
             remaining = remaining - above
             bits = bits * 0 + (8 * p + 8)
             # Done when the rest of the chosen bin is exactly what is left.
             done = (through - above == remaining).to(gl.int32)
-    return prefix, remaining, bits
+    return prefix, remaining, bits, before, equal_before
+
+
+@gluon.constexpr_function
+def _shared_groups(chunks):
+    """Groups of ``SELECT_GROUP`` chunks that hold ``chunks`` chunks, a
+    power of two (tensor shapes are)."""
+    return 1 << (chunks // _dims.SELECT_GROUP - 1).bit_length()
+
+
+@gluon.constexpr_function
+def _shared_layouts(chunks, num_warps):
+    """Layouts of :func:`_shared_counts` for ``chunks`` chunks a row:
+    (the poll's ``[groups, SELECT_GROUP, 128]`` count words, where a thread
+    holds the chunks of one group and the waves share out the groups;
+    ``[groups, 128]`` sums of a group's chunks, where a thread holds every
+    group; ``[256, HIST_COPIES]`` with a pair of bins per thread)."""
+    groups = _shared_groups(chunks)
+    # QsaDims.unsupported bounds a row's chunks: a wave holds every pair of
+    # bins of its group.
+    assert groups * 2 <= num_warps
+    return (
+        gl.BlockedLayout(
+            [1, _dims.SELECT_GROUP, 1],
+            [1, 1, 64],
+            [groups, 1, num_warps // groups],
+            [2, 1, 0],
+        ),
+        gl.BlockedLayout([groups, 2], [1, 64], [1, num_warps], [1, 0]),
+        gl.BlockedLayout([2, int(HIST_COPIES)], [64, 1], [num_warps, 1], [1, 0]),
+    )
+
+
+@gluon.jit
+def _shared_counts(mb, hist_smem, chunk, chunks, P: gl.constexpr):
+    """Radix pass ``P`` of a row of ``chunks`` chunks, from chunk ``chunk``:
+    publish the chunk's digit counts (histogram ``P`` in LDS), poll every
+    chunk's, and return ``(counts, earlier)``: per digit, the keys of all
+    chunks and of the chunks before this one.
+
+    A word carries the counts of bins ``2 j`` (low half) and ``2 j + 1``: a
+    chunk has fewer than 2^16 keys. Every chunk puts a pass's counts before
+    it polls that pass, and a row's chunks are on distinct CTAs, so no chunk
+    waits on one that waits on it.
+    """
+    NW: gl.constexpr = gl.num_warps()
+    CHUNKS: gl.constexpr = schedule.dims(mb.plan).select_chunks
+    GROUP: gl.constexpr = _dims.SELECT_GROUP
+    G: gl.constexpr = _shared_groups(CHUNKS)
+    pl: gl.constexpr = _shared_layouts(CHUNKS, NW)[0]
+    gl_: gl.constexpr = _shared_layouts(CHUNKS, NW)[1]
+    pairs: gl.constexpr = _shared_layouts(CHUNKS, NW)[2]
+    bl: gl.constexpr = _select_layouts(NW)[1]
+    own = gl.sum(hist_smem.slice(P * 256, 256).load(pairs), axis=1)
+    own_lo, own_hi = gl.split(gl.reshape(own, [128, 2]))
+    j = gl.arange(0, 128, own_lo.type.layout)
+    mb.put("sh", (P * CHUNKS + chunk) * 128 + j, own_lo | (own_hi << 16))
+    g = gl.arange(0, G, gl.SliceLayout(1, gl.SliceLayout(2, pl)))[:, None, None]
+    i = gl.arange(0, GROUP, gl.SliceLayout(0, gl.SliceLayout(2, pl)))[None, :, None]
+    j = gl.arange(0, 128, gl.SliceLayout(0, gl.SliceLayout(1, pl)))[None, None, :]
+    source = g * GROUP + i
+    got = mb.poll("sh", (P * CHUNKS + gl.minimum(source, chunks - 1)) * 128 + j)
+    # Each thread sums the chunks of its group. The sums of every group
+    # then meet in LDS, where a thread reads all groups of its bins.
+    flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    sums = ()
+    for part in gl.static_range(4):
+        words = (got >> (16 * (part % 2))) & 0xFFFF
+        used = source < gl.where(part < 2, chunks, chunk)
+        partial = gl.sum(gl.where(used, words, 0), axis=1)
+        sums += (gl.allocate_shared_memory(gl.int32, [G, 128], flat, partial),)
+    gl.barrier()
+    counts = gl.join(
+        gl.sum(sums[0].load(gl_), axis=0), gl.sum(sums[1].load(gl_), axis=0)
+    )
+    earlier = gl.join(
+        gl.sum(sums[2].load(gl_), axis=0), gl.sum(sums[3].load(gl_), axis=0)
+    )
+    return (
+        gl.convert_layout(gl.reshape(counts, [256]), bl),
+        gl.convert_layout(gl.reshape(earlier, [256]), bl),
+    )
 
 
 @gluon.jit
@@ -837,51 +1149,45 @@ def _select_combine(a0, a1, a2, b0, b1, b2):
 
 @gluon.jit
 def _emit_top(
-    mb,
-    keys_smem,
-    ids_smem,
-    N: gl.constexpr,
-    count,
-    prefix,
-    remaining,
-    bits,
-    KEYS: gl.constexpr,
-    IDS: gl.constexpr,
-    base,
+    mb, keys_smem, first, count, prefix, remaining, bits, before, equal_before
 ):
-    """Publish the top keys (see :func:`_radix_select`) of the first
-    ``count`` in index order: ids to ``IDS[base ..]`` and, unless ``KEYS``
-    is "", keys to ``KEYS[base ..]``.
-
-    Returns the number published.
-    """
+    """Publish to ``sel`` the top keys' blocks (see :func:`_radix_select`) of
+    the chunk whose first ``count`` keys are in LDS, blocks ``first ..``, in
+    block order, after the ``before + min(equal_before, remaining)`` that
+    the earlier chunks publish."""
     kl: gl.constexpr = _select_layouts(gl.num_warps())[0]
+    cols = gl.arange(0, SELECT_TILE, kl)
     threshold = prefix >> (32 - bits)
-    written = gl.to_tensor(0)
-    equal_seen = gl.to_tensor(0)
-    for start in gl.static_range(0, N, SELECT_TILE):
+    # The equal keys the earlier chunks publish, and those still to take.
+    equal_taken = gl.minimum(equal_before, remaining)
+    written = before + equal_taken
+    for start in gl.static_range(0, SELECT_CHUNK, SELECT_TILE):
         if start < count:
             keys = keys_smem.slice(start, SELECT_TILE).load(kl)
             valid = keys != 0
             high = keys >> (32 - bits)
+            above = valid & (high > threshold)
             equal = valid & (high == threshold)
-            equal_rank = equal_seen + gl.cumsum(equal.to(gl.int32), axis=0) - 1
-            take = (valid & (high > threshold)) | (equal & (equal_rank < remaining))
-            equal_seen += gl.sum(equal.to(gl.int32), axis=0)
-            position = base + written + gl.cumsum(take.to(gl.int32), axis=0) - 1
-            ids = ids_smem.slice(start, SELECT_TILE).load(kl)
-            mb.put(IDS, position, ids, mask=take)
-            if KEYS != "":
-                mb.put(KEYS, position, keys.to(gl.int32, bitcast=True), mask=take)
-            written += gl.sum(take.to(gl.int32), axis=0)
-    return written
+            # One scan counts both: the keys above in the low half of a
+            # word, the equal keys in the high half (a tile has fewer than
+            # 2^16 keys).
+            seen = gl.cumsum(above.to(gl.int32) + (equal.to(gl.int32) << 16), axis=0)
+            equal_rank = (seen >> 16) - 1
+            left = remaining - equal_taken
+            take = above | (equal & (equal_rank < left))
+            position = written + (seen & 0xFFFF) + gl.minimum(seen >> 16, left) - 1
+            mb.put("sel", position, first + start + cols, mask=take)
+            total = gl.max(seen, axis=0)
+            taken = gl.minimum(total >> 16, left)
+            written += (total & 0xFFFF) + taken
+            equal_taken += taken
 
 
 @gluon.jit
 def topk_stage(mb, task, length, STAGE: gl.constexpr):
-    """Q4 task ``task`` = chunk ``c`` of ``SELECT_CHUNK`` blocks: the chunk's
-    top ``TOPK_BLOCKS`` blocks (ties: the lower block) as candidates for
-    Q4F, or, when the chunk holds every block, the final selection."""
+    """Q4 task ``task`` = chunk ``c`` of ``SELECT_CHUNK`` blocks: the blocks
+    of the chunk that are among the row's top ``TOPK_BLOCKS`` (ties: the
+    lower block), published at their places in the ascending selection."""
     mb.stamp(STAGE, trace.START)
     n = length // COMPRESS
     first = task * SELECT_CHUNK
@@ -889,7 +1195,6 @@ def topk_stage(mb, task, length, STAGE: gl.constexpr):
         kl: gl.constexpr = _select_layouts(gl.num_warps())[0]
         flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
         keys_smem = gl.allocate_shared_memory(gl.uint32, [SELECT_CHUNK], flat)
-        ids_smem = gl.allocate_shared_memory(gl.int32, [SELECT_CHUNK], flat)
         cols = gl.arange(0, SELECT_TILE, kl)
         # Poll the scores of the chunk once. The radix passes read LDS. Key 0
         # marks the entries past the last block.
@@ -900,118 +1205,30 @@ def topk_stage(mb, task, length, STAGE: gl.constexpr):
                 got = mb.poll("isc", gl.minimum(b, n - 1))
                 keys = _ordered_key(got.to(gl.float32, bitcast=True))
                 keys_smem.slice(start, SELECT_TILE).store(gl.where(b < n, keys, 0))
-                ids_smem.slice(start, SELECT_TILE).store(b)
         gl.barrier()
         mb.stamp(STAGE, trace.READY)
-        prefix, remaining, bits = _chunk_threshold(keys_smem, count)
-        mb.stamp(STAGE, trace.COMPUTED)
-        if n <= SELECT_CHUNK:
-            _emit_top(
-                mb,
-                keys_smem,
-                ids_smem,
-                SELECT_CHUNK,
-                count,
-                prefix,
-                remaining,
-                bits,
-                "",
-                "sel",
-                0,
-            )
-        else:
-            _emit_candidates(
-                mb, task, keys_smem, ids_smem, count, prefix, remaining, bits
-            )
-    mb.stamp(STAGE, trace.END)
-
-
-@gluon.jit
-def _chunk_threshold(keys_smem, blocks):
-    """:func:`_radix_select` of a chunk, or (take all) when it holds at most
-    ``TOPK_BLOCKS`` blocks."""
-    if blocks > TOPK_BLOCKS:
-        prefix, remaining, bits = _radix_select(keys_smem, SELECT_CHUNK, blocks)
-    else:
-        prefix = gl.to_tensor(0).to(gl.uint32)
-        remaining = gl.to_tensor(TOPK_BLOCKS)
-        bits = gl.to_tensor(32)
-    return prefix, remaining, bits
-
-
-@gluon.jit
-def _emit_candidates(mb, task, keys_smem, ids_smem, count, prefix, remaining, bits):
-    """Publish chunk ``task``'s candidates for Q4F, every slot once per
-    launch: a chunk with fewer than ``TOPK_BLOCKS`` blocks marks the rest
-    unused (key 0)."""
-    base = task * TOPK_BLOCKS
-    written = _emit_top(
-        mb,
-        keys_smem,
-        ids_smem,
-        SELECT_CHUNK,
-        count,
-        prefix,
-        remaining,
-        bits,
-        "csc",
-        "cid",
-        base,
-    )
-    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-    slot = gl.arange(0, TOPK_BLOCKS, lanes)
-    unused = slot >= written
-    mb.put("cid", base + slot, gl.full_like(slot, -1), mask=unused)
-    mb.put("csc", base + slot, gl.zeros_like(slot), mask=unused)
-
-
-@gluon.jit
-def topk_final_stage(mb, task, length, STAGE: gl.constexpr):
-    """Q4F: the best ``TOPK_BLOCKS`` of the Q4 chunks' candidates, in
-    ascending block order (the candidates are in block order), when there
-    is more than one chunk."""
-    mb.stamp(STAGE, trace.START)
-    n = length // COMPRESS
-    if n > SELECT_CHUNK:
-        count = (n + SELECT_CHUNK - 1) // SELECT_CHUNK * TOPK_BLOCKS
-        kl: gl.constexpr = _select_layouts(gl.num_warps())[0]
-        flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-        N: gl.constexpr = SELECT_CHUNKS * TOPK_BLOCKS
-        keys_smem = gl.allocate_shared_memory(gl.uint32, [N], flat)
-        ids_smem = gl.allocate_shared_memory(gl.int32, [N], flat)
-        cols = gl.arange(0, SELECT_TILE, kl)
-        for start in gl.static_range(0, N, SELECT_TILE):
-            c = start + cols
-            got_k, got_i = mb.poll_many(
-                ("csc", "cid"), (gl.minimum(c, count - 1), gl.minimum(c, count - 1))
-            )
-            keys = got_k.to(gl.uint32, bitcast=True)
-            keys_smem.slice(start, SELECT_TILE).store(gl.where(c < count, keys, 0))
-            ids_smem.slice(start, SELECT_TILE).store(got_i)
-        gl.barrier()
-        mb.stamp(STAGE, trace.READY)
-        prefix, remaining, bits = _radix_select(keys_smem, N, count)
+        chunks = (n + SELECT_CHUNK - 1) // SELECT_CHUNK
+        prefix, remaining, bits, before, equal_before = _radix_select(
+            mb, task, chunks, keys_smem, count
+        )
         mb.stamp(STAGE, trace.COMPUTED)
         _emit_top(
-            mb, keys_smem, ids_smem, N, count, prefix, remaining, bits, "", "sel", 0
+            mb, keys_smem, first, count, prefix, remaining, bits, before, equal_before
         )
     mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
-def _attend_tokens(mb, L, tok, j, n, nsel, complete, cache):
+def _attend_tokens(blk, L, tok, j, n, nsel, complete, cache):
     """``(slot, valid, launch, position)`` of attended tokens ``j``: their KV
     slots, and whether each is a token of this launch (position ``L - tok``
     or later: its K / V come from its row's mailbox, not the cache).
 
-    Token ``j < 4 * nsel`` is ``4 * sel[j // 4] + j % 4``. Later tokens are
-    the tokens of the partial block, ``4 * complete ..``.
+    Token ``j < 4 * nsel`` is ``4 * sel[j // 4] + j % 4`` (``blk``: the
+    polled ``sel`` entry of ``j // 4``, or ``j // 4`` without the top-k).
+    Later tokens are the tokens of the partial block, ``4 * complete ..``.
     """
     ok = j < n
-    if complete > TOPK_BLOCKS:
-        blk = mb.poll("sel", gl.minimum(j // COMPRESS, TOPK_BLOCKS - 1))
-    else:
-        blk = j // COMPRESS
     head = j < COMPRESS * nsel
     pos = gl.where(
         head, blk * COMPRESS + j % COMPRESS, COMPRESS * complete + (j - COMPRESS * nsel)
@@ -1022,7 +1239,8 @@ def _attend_tokens(mb, L, tok, j, n, nsel, complete, cache):
         cache.full_table + gl.where(ok, pos, 0) // page_size, mask=ok, other=0
     )
     ok = ok & (page > 0)
-    slot = (page * page_size + pos % page_size).to(gl.int64)
+    # Page ids are int32; their token slots pass int32 on large pools.
+    slot = page.to(gl.int64) * page_size + pos % page_size
     return gl.where(ok, slot, 0), ok, ok & (pos >= L - tok), pos
 
 
@@ -1062,16 +1280,36 @@ def attention_stage(mb, task, tok, cache, CHAIN: gl.constexpr, STAGE: gl.constex
 
 @gluon.constexpr_function
 def _attention_layouts(nw):
-    """(qk MFMA, pv MFMA, K operand, V load) layouts of Q5."""
+    """(qk MFMA, pv MFMA, K operand, V operand, K load, V load) layouts of
+    Q5. The loads give each lane 16 consecutive dims of a token: a token's
+    row of a head is one contiguous run across 16 lanes."""
     qk_mma = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, nw]
     )
     pv_mma = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[16, 16, 16], transposed=True, warps_per_cta=[1, nw]
     )
-    k_layout = gl.DotOperandLayout(1, qk_mma, 8)
-    v_load = gl.BlockedLayout([1, 8], [2, 32], [nw, 1], [1, 0])
-    return qk_mma, pv_mma, k_layout, v_load
+    return (
+        qk_mma,
+        pv_mma,
+        gl.DotOperandLayout(1, qk_mma, 8),
+        gl.DotOperandLayout(1, pv_mma, 4),
+        gl.BlockedLayout([16, 1], [16, 4], [1, nw], [0, 1]),
+        gl.BlockedLayout([1, 16], [4, 16], [nw, 1], [1, 0]),
+    )
+
+
+@gluon.constexpr_function
+def _attention_smem_layouts():
+    """LDS layouts of Q5's K ``[HEAD, BN]`` and V ``[BN, HEAD]`` tiles: K's
+    16-byte chunks swizzled by token, V's rows padded, so the MFMA operand
+    reads hit distinct banks."""
+    return (
+        gl.SwizzledSharedLayout(vec=8, per_phase=1, max_phase=16, order=[0, 1]),
+        gl.PaddedSharedLayout.with_identity_for(
+            [[int(HEAD), 16]], [int(SPLIT_TOKENS), int(HEAD)], [1, 0]
+        ),
+    )
 
 
 @gluon.jit
@@ -1080,8 +1318,9 @@ def _attention_issue(mb, task, tok, cache):
 
     Returns ``(keys [HEAD, BN], values [BN, HEAD], valid, the launch masks
     and the positions of the keys and of the values, and the position of the
-    request's first token in this launch)``. The entries of the tokens of
-    this launch are zero (they come from the mailbox).
+    request's first token in this launch)``, in the load layouts and the
+    cache dtype. The entries of the tokens of this launch are zero (they
+    come from the mailbox).
     """
     g = task // SPLITS
     s = task % SPLITS
@@ -1089,23 +1328,36 @@ def _attention_issue(mb, task, tok, cache):
     complete = (L + 1) // COMPRESS
     nsel = gl.minimum(complete, TOPK_BLOCKS)
     n = COMPRESS * nsel + (L + 1 - COMPRESS * complete)
-    per = SPLIT_TOKENS
-    first = s * per
-    k_layout: gl.constexpr = _attention_layouts(gl.num_warps())[2]
-    v_load: gl.constexpr = _attention_layouts(gl.num_warps())[3]
+    first = s * SPLIT_TOKENS
+    k_load: gl.constexpr = _attention_layouts(gl.num_warps())[4]
+    v_load: gl.constexpr = _attention_layouts(gl.num_warps())[5]
     BN: gl.constexpr = SPLIT_TOKENS
 
     # Token slots in the K (columns) and V (rows) load layouts.
-    jk = first + gl.arange(0, BN, gl.SliceLayout(0, k_layout))
+    jk = first + gl.arange(0, BN, gl.SliceLayout(0, k_load))
     jv = first + gl.arange(0, BN, gl.SliceLayout(1, v_load))
-    end = gl.minimum(n, first + per)
+    end = gl.minimum(n, first + SPLIT_TOKENS)
+    jk = gl.where(jk < end, jk, n)
+    jv = gl.where(jv < end, jv, n)
+    # Both layouts' block ids in one poll round trip.
+    if complete > TOPK_BLOCKS:
+        bk, bv = mb.poll_many(
+            ("sel", "sel"),
+            (
+                gl.minimum(jk // COMPRESS, TOPK_BLOCKS - 1),
+                gl.minimum(jv // COMPRESS, TOPK_BLOCKS - 1),
+            ),
+        )
+    else:
+        bk = jk // COMPRESS
+        bv = jv // COMPRESS
     slot_k, ok_k, cur_k, pos_k = _attend_tokens(
-        mb, L, tok, gl.where(jk < end, jk, n), n, nsel, complete, cache
+        bk, L, tok, jk, n, nsel, complete, cache
     )
     slot_v, ok_v, cur_v, pos_v = _attend_tokens(
-        mb, L, tok, gl.where(jv < end, jv, n), n, nsel, complete, cache
+        bv, L, tok, jv, n, nsel, complete, cache
     )
-    dk = gl.arange(0, HEAD, gl.SliceLayout(1, k_layout))
+    dk = gl.arange(0, HEAD, gl.SliceLayout(1, k_load))
     dv = gl.arange(0, HEAD, gl.SliceLayout(0, v_load))
     keys = gl.load(
         cache.k_cache + g * HEAD + slot_k[None, :] * cache.kv_stride + dk[:, None],
@@ -1126,6 +1378,10 @@ def _attention_finish(mb, task, tok, kv, CHAIN: gl.constexpr, STAGE: gl.constexp
     the request's tokens in this launch (rows ``-tok .. 0`` from this one),
     attend, publish the split's output and LSE."""
     keys, values, ok_k, cur_k, pos_k, cur_v, pos_v, start = kv
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HEADS: gl.constexpr = D.heads
+    GROUP: gl.constexpr = D.group
+    V_OFF: gl.constexpr = D.v_off
     N: gl.constexpr = CHAIN
     NP: gl.constexpr = triton.next_power_of_2(N)
     g = task // SPLITS
@@ -1136,11 +1392,13 @@ def _attention_finish(mb, task, tok, kv, CHAIN: gl.constexpr, STAGE: gl.constexp
     q_layout: gl.constexpr = gl.DotOperandLayout(0, qk_mma, 8)
     k_layout: gl.constexpr = _attention_layouts(nw)[2]
     p_layout: gl.constexpr = gl.DotOperandLayout(0, pv_mma, 4)
-    v_layout: gl.constexpr = gl.DotOperandLayout(1, pv_mma, 4)
-    v_load: gl.constexpr = _attention_layouts(nw)[3]
+    v_layout: gl.constexpr = _attention_layouts(nw)[3]
+    k_load: gl.constexpr = _attention_layouts(nw)[4]
+    v_load: gl.constexpr = _attention_layouts(nw)[5]
     BN: gl.constexpr = SPLIT_TOKENS
+    kv_dtype: gl.constexpr = keys.dtype
 
-    # q of the 12 heads of the KV head (rows 12 .. 15 are zero), and k, v of
+    # q of the GROUP heads of the KV head (rows GROUP .. 15 are zero), and k, v of
     # the tokens of the request in the launch ([token, HEAD]). Token u is row
     # u - tok from this one, and later tokens read this row. The poll uses
     # plain blocked layouts: the asm of the poll wants one value per register,
@@ -1169,26 +1427,36 @@ def _attention_finish(mb, task, tok, kv, CHAIN: gl.constexpr, STAGE: gl.constexp
     q = gl.where(q_rows < GROUP, q, 0.0).to(gl.bfloat16)
     q = gl.convert_layout(q, q_layout)
     # The tokens' k and v go through LDS once; each token's row then loads
-    # in the layout it merges into. (Per-token register reductions and
-    # layout conversions cost an LDS round trip each and spilled registers.)
+    # in the layout it merges into, in the cache dtype: Q2 published each k
+    # rounded to it, and each v rounds here as Q2 wrote it (an FP8 E4M3
+    # cache at unit scale holds values that BF16 represents exactly).
     line: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-    tok_k = gl.allocate_shared_memory(gl.bfloat16, [NP * HEAD], line)
-    tok_v = gl.allocate_shared_memory(gl.bfloat16, [NP * HEAD], line)
-    tok_k.store(gl.reshape(_bf16_values(got_k).to(gl.bfloat16), [NP * HEAD]))
-    tok_v.store(gl.reshape(_bf16_values(got_v).to(gl.bfloat16), [NP * HEAD]))
+    tok_k = gl.allocate_shared_memory(kv_dtype, [NP * HEAD], line)
+    tok_v = gl.allocate_shared_memory(kv_dtype, [NP * HEAD], line)
+    tok_k.store(gl.reshape(_bf16_values(got_k).to(kv_dtype), [NP * HEAD]))
+    tok_v.store(gl.reshape(_bf16_values(got_v).to(kv_dtype), [NP * HEAD]))
     gl.barrier()
     # Each column's token of this launch (-1: from the cache).
     tok_col = gl.where(cur_k, pos_k - start, -1)
     for t in gl.static_range(N):
-        k_t = tok_k.slice(t * HEAD, HEAD).load(gl.SliceLayout(1, k_layout))
+        k_t = tok_k.slice(t * HEAD, HEAD).load(gl.SliceLayout(1, k_load))
         keys = gl.where((tok_col == t)[None, :], k_t[:, None], keys)
     tok_row = gl.where(cur_v, pos_v - start, -1)
     for t in gl.static_range(N):
         v_t = tok_v.slice(t * HEAD, HEAD).load(gl.SliceLayout(0, v_load))
         values = gl.where((tok_row == t)[:, None], v_t[None, :], values)
-
+    # The gathered tiles reach the MFMA layouts through LDS in the cache
+    # dtype (the gathers read whole rows; the operand layouts' 8-byte
+    # pieces of 16 tokens would not), and widen to BF16 there, as the
+    # regular sparse kernel reads an FP8 cache.
+    k_smem_layout: gl.constexpr = _attention_smem_layouts()[0]
+    v_smem_layout: gl.constexpr = _attention_smem_layouts()[1]
+    k_smem = gl.allocate_shared_memory(kv_dtype, [HEAD, BN], k_smem_layout, keys)
+    v_smem = gl.allocate_shared_memory(kv_dtype, [BN, HEAD], v_smem_layout, values)
+    gl.barrier()
+    k_op = k_smem.load(k_layout).to(gl.bfloat16)
     scores = gl.zeros([16, BN], gl.float32, qk_mma)
-    scores = gl.amd.cdna4.mfma(q, keys, scores)
+    scores = gl.amd.cdna4.mfma(q, k_op, scores)
     valid = gl.convert_layout(ok_k, gl.SliceLayout(0, qk_mma))
     scores = gl.where(valid[None, :], scores * QK_SCALE, float("-inf"))
     m = gl.max(scores, axis=1)
@@ -1196,12 +1464,7 @@ def _attention_finish(mb, task, tok, kv, CHAIN: gl.constexpr, STAGE: gl.constexp
     p = gl.exp2(scores - m_safe[:, None])
     l = gl.sum(p, axis=1)
     p_op = gl.convert_layout(p.to(gl.bfloat16), p_layout)
-    v_smem = gl.allocate_shared_memory(
-        gl.bfloat16, [BN, HEAD], gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
-    )
-    v_smem.store(values)
-    gl.barrier()
-    v_op = v_smem.load(v_layout)
+    v_op = v_smem.load(v_layout).to(gl.bfloat16)
     acc = gl.zeros([16, HEAD], gl.float32, pv_mma)
     acc = gl.amd.cdna4.mfma(p_op, v_op, acc)
     mb.stamp(STAGE, trace.COMPUTED)
@@ -1237,6 +1500,9 @@ def merge_stage(mb, task, cache, STAGE: gl.constexpr):
     """Q6 task ``task`` = (head ``h``, dims ``128 * half ..``) of
     ``cache``'s row: the LSE merge of the splits that hold its tokens."""
     mb.stamp(STAGE, trace.START)
+    D: gl.constexpr = schedule.dims(mb.plan)
+    HEADS: gl.constexpr = D.heads
+    GROUP: gl.constexpr = D.group
     h = task // 2
     half = task % 2
     g = h // GROUP
@@ -1276,18 +1542,17 @@ __all__ = [
     "ATTN_TASKS",
     "Cache",
     "MERGE_ROWS",
-    "MERGE_TASKS",
-    "PROJ_TASKS",
-    "PROLOGUE_TASKS",
-    "REGIONS",
+    "SCORE_ROWS",
     "SCORE_TASKS",
     "Weights",
     "attention_stage",
     "merge_stage",
     "projection_stage",
     "prologue_stage",
+    "prologue_tasks",
+    "regions",
+    "score_groups",
     "score_stage",
-    "topk_final_stage",
     "topk_stage",
     "used_splits",
 ]

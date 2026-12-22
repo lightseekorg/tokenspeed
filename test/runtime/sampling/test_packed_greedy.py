@@ -20,6 +20,8 @@
 
 """Packed verification must retain the target bonus without overcommitting KV."""
 
+from test.runtime.sampling.proposal_fixtures import point_proposals
+
 import pytest
 import torch
 
@@ -77,17 +79,21 @@ def _assert_packed_logprobs(
     """Independently map flat request/column indices through the packed CSR."""
     width = accept_index.shape[1]
     starts = query_start_loc.tolist()
-    rows = []
-    for request, indices in enumerate(accept_index.tolist()):
-        for index in indices:
-            column = index - request * width if index >= 0 else 0
-            rows.append(starts[request] + column)
+    rows = [
+        starts[request] + index - request * width
+        for request, indices in enumerate(accept_index.tolist())
+        for index in indices
+        if index >= 0
+    ]
+    emitted = (accept_index >= 0).flatten()
     row_indices = torch.tensor(rows, dtype=torch.int64, device=logits.device)
     reference = _masked_reference(logits, vocab_mask).index_select(0, row_indices)
     expected = torch.log_softmax(reference, dim=-1, dtype=torch.float32).gather(
-        1, predict.long().unsqueeze(1)
+        1, predict[emitted].long().unsqueeze(1)
     )
-    torch.testing.assert_close(actual, expected.squeeze(1), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(
+        actual[emitted], expected.squeeze(1), atol=1e-6, rtol=1e-6
+    )
 
 
 def test_packed_accepted_path_rows_subtracts_flat_request_base(device):
@@ -113,7 +119,7 @@ def test_packed_greedy_caps_matches_and_preserves_bonus(device):
     # to accept input 11 as well. Second rejects at its second prediction.
     target = torch.tensor([11, 21, 99, 23, 31, 32, 33, 34, -9], device=device)
     starts = torch.tensor([0, 1, 4, 8], device=device)
-    output = torch.empty(12, dtype=torch.int32, device=device)
+    output = torch.full((12,), 71, dtype=torch.int32, device=device)
     indices = torch.empty((3, 4), dtype=torch.int32, device=device)
     lengths = torch.empty(3, dtype=torch.int32, device=device)
     verify_packed_chain_greedy(output, indices, lengths, candidates, target, starts)
@@ -125,6 +131,7 @@ def test_packed_greedy_caps_matches_and_preserves_bonus(device):
             range(row * 4, row * 4 + len(tokens))
         )
         assert (indices[row, len(tokens) :] == -1).all()
+        assert (output.view(3, 4)[row, len(tokens) :] == 0).all()
 
 
 def test_packed_greedy_empty_requests_and_changed_graph_lengths(device):
@@ -175,7 +182,6 @@ def test_backend_verification_and_nan_guard_keep_request_ownership(
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=3,
@@ -183,6 +189,7 @@ def test_backend_verification_and_nan_guard_keep_request_ownership(
             max_req_pool_size=4,
             vocab_size=128,
             device=device,
+            enable_packed_verify=False,
         )
     )
     candidates = torch.tensor(
@@ -212,7 +219,13 @@ def test_backend_verification_and_nan_guard_keep_request_ownership(
     )
     guard = NanGuard.create(True, 3, device)
     guard.reset(3)
-    info = SamplingBatchInfo(vocab_size=128, device=device)
+    slots = torch.arange(3, device=device)
+    info = SamplingBatchInfo(
+        vocab_size=128,
+        device=device,
+        req_pool_indices=slots,
+        draft_probs=point_proposals(slots, candidates, 4, 128),
+    )
     if through_executor:
         from tokenspeed.runtime.execution.model_executor import ModelExecutor
 
@@ -222,6 +235,9 @@ def test_backend_verification_and_nan_guard_keep_request_ownership(
         executor.sampling_backend = backend
         executor.tree_spec = None
         executor._simulated_accept_length = None
+        from tokenspeed.runtime.execution.input_buffer import InputBuffers
+
+        executor.input_buffers = InputBuffers(3, 12, 4, device=device)
         tokens, lengths = executor._sample_and_verify(output, info, ctx, candidates)
     else:
         tokens, lengths = backend.verify(
@@ -249,7 +265,6 @@ def test_packed_greedy_logprobs_match_fullwidth_and_follow_grammar_csr(device):
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             enable_output_logprobs=True,
@@ -258,6 +273,7 @@ def test_packed_greedy_logprobs_match_fullwidth_and_follow_grammar_csr(device):
             max_req_pool_size=4,
             vocab_size=vocab,
             device=device,
+            enable_packed_verify=False,
         )
     )
     targets = torch.tensor(
@@ -282,7 +298,10 @@ def test_packed_greedy_logprobs_match_fullwidth_and_follow_grammar_csr(device):
         raw = logits if selected is None else logits.index_select(0, selected)
         mask = vocab_mask if selected is None else vocab_mask.index_select(0, selected)
         output = LogitsProcessorOutput(next_token_logits=raw.clone())
+        slots = torch.arange(3, device=device)
         info = SamplingBatchInfo(
+            req_pool_indices=slots,
+            draft_probs=point_proposals(slots, candidates, 4, vocab),
             vocab_size=vocab,
             vocab_mask=mask,
             apply_vocab_mask=_vocab_mask_applier(),
@@ -304,9 +323,14 @@ def test_packed_greedy_logprobs_match_fullwidth_and_follow_grammar_csr(device):
     fullwidth = run()
     uniform_starts = torch.arange(4, dtype=torch.int64, device=device) * width
     uniform_packed = run(starts=uniform_starts)
-    for got, reference in zip(uniform_packed[:3], fullwidth[:3], strict=True):
+    for got, reference in zip(uniform_packed[1:3], fullwidth[1:3], strict=True):
         torch.testing.assert_close(got, reference, atol=0, rtol=0)
     full_live = torch.arange(width, device=device)[None, :] < fullwidth[1][:, None]
+    torch.testing.assert_close(
+        uniform_packed[0].view(3, width)[full_live],
+        fullwidth[0].view(3, width)[full_live],
+    )
+    assert (uniform_packed[0].view(3, width)[~full_live] == 0).all()
     torch.testing.assert_close(
         uniform_packed[3].view(3, width)[full_live],
         fullwidth[3].view(3, width)[full_live],
@@ -322,8 +346,21 @@ def test_packed_greedy_logprobs_match_fullwidth_and_follow_grammar_csr(device):
     live = torch.arange(width, device=device)[None, :] < lengths[:, None]
     assert predict.view(3, width)[live].tolist() == [11, 21, 99, 31, 32, 33, 34]
     # Request 1 and request 2 have different flat candidate and packed-logit
-    # bases. Score every output slot, including the anchor-scored unused tail.
+    # bases. Compare the scores that will be returned for both requests.
     _assert_packed_logprobs(logprobs, raw, mask, predict, indices, short_starts)
+
+    # No graph-padding row exists at the final inactive request's CSR offset.
+    for selected, starts, expected_lengths in (
+        ([0], [0, 1, 1, 1], [1, 0, 0]),
+        ([], [0, 0, 0, 0], [0, 0, 0]),
+    ):
+        selected = torch.tensor(selected, dtype=torch.long, device=device)
+        starts = torch.tensor(starts, device=device)
+        tokens, lengths, _, scores, _, _ = run(selected, starts)
+        assert lengths.tolist() == expected_lengths
+        assert scores.shape == tokens.shape
+        live = torch.arange(width, device=device)[None, :] < lengths[:, None]
+        assert (tokens.view(3, width)[~live] == 0).all()
 
 
 @pytest.mark.parametrize("length", [2.5, 4.0])
@@ -336,7 +373,6 @@ def test_packed_verification_rejects_synthetic_acceptance(device, length):
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=length,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=1,
@@ -344,6 +380,7 @@ def test_packed_verification_rejects_synthetic_acceptance(device, length):
             max_req_pool_size=2,
             vocab_size=128,
             device=device,
+            enable_packed_verify=False,
         )
     )
     candidates = torch.tensor([[10, 11, 12, 13]], dtype=torch.int32, device=device)

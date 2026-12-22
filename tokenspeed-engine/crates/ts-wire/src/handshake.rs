@@ -173,6 +173,12 @@ wire_struct! {
         pub image_token_id: Option<i64> = None,
         /// The video placeholder token id.
         pub video_token_id: Option<i64> = None,
+        /// Effective target output vocabulary, after revision/config overrides.
+        /// Absent for encoders and older engine registrations.
+        pub output_vocab_size: Option<i64> = None,
+        /// A local sender may publish image tensors using the claim protocol
+        /// in [`crate::multimodal::IMAGE_SHM_PREFIX`]. Older hosts omit this.
+        pub image_shm_claim: bool = false,
     }
 }
 

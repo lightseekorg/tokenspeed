@@ -25,11 +25,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.ops.residual import (
+    prepare_mhc_decode_weight,
+    try_mhc_decode_boundary,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from utils import assert_no_cute_compile
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -111,15 +115,37 @@ def test_shifted_mhc_matches_reference(tokens, hidden, iters):
         torch.testing.assert_close(args[name], original, atol=0, rtol=0)
 
 
-def _group32_reference(y):
-    """UE8M0 exponents and E4M3 codes the group-32 quantizers write for y."""
-    groups = y.float().unflatten(-1, (-1, 32))
-    raw = groups.abs().amax(-1).clamp_min(1e-4) * (1.0 / 448.0)
-    bits = raw.view(torch.int32)
-    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
-    inverse = (exponent << 23).view(torch.float32)
-    codes = (groups / inverse[..., None]).flatten(-2).to(torch.float8_e4m3fn)
-    return exponent, codes
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_packed_decode_mhc_replays_new_inputs_and_weights(enable_pdl, request):
+    previous = pdl_enabled()
+    request.addfinalizer(lambda: pdl_enabled(previous))
+    pdl_enabled(enable_pdl)
+    args = _inputs(16, 5120, 20)
+    packed = prepare_mhc_decode_weight(args.pop("weight"), 20, out=None)
+    if packed is None:
+        pytest.skip("requires the 16-CTA CuTe DSL mHC boundary")
+
+    with assert_no_cute_compile():
+        args["pre"] = args["pre"].t().contiguous().t()
+        assert try_mhc_decode_boundary(**args, packed_weight=packed) is None
+        for rows in (0, 1, 15, 126, 224, 230, 336, 337):
+            args = _inputs(rows, 5120, 20)
+            weight = args.pop("weight")
+            if rows in (0, 337):
+                assert try_mhc_decode_boundary(**args, packed_weight=packed) is None
+                continue
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                outputs = try_mhc_decode_boundary(**args, packed_weight=packed)
+            assert outputs is not None
+            for _ in range(2):
+                args["residual"].normal_()
+                weight.neg_()
+                assert prepare_mhc_decode_weight(weight, 20, out=packed) is packed
+                graph.replay()
+                expected = _reference(dict(args, weight=weight))
+                for got, ref in zip(outputs, expected, strict=True):
+                    torch.testing.assert_close(got, ref, atol=0.02, rtol=0.01)
 
 
 @pytest.mark.parametrize(
@@ -139,7 +165,7 @@ def test_shifted_mhc_quantize_fp8_matches_group32_reference(tokens, hidden):
     assert packed.stride() == (1, (tokens + 3) // 4 * 4)
     shifts = torch.arange(4, device=packed.device) * 8
     exponent = ((packed[..., None] >> shifts) & 255).flatten(-2).to(torch.int32)
-    expected_exponent, expected_codes = _group32_reference(y)
+    expected_codes, expected_exponent = quantize_fp8_ue8m0_groups(y, 32, min_amax=1e-4)
     torch.testing.assert_close(exponent, expected_exponent, atol=0, rtol=0)
     torch.testing.assert_close(
         codes.view(torch.uint8), expected_codes.view(torch.uint8), atol=0, rtol=0
@@ -149,9 +175,7 @@ def test_shifted_mhc_quantize_fp8_matches_group32_reference(tokens, hidden):
 @pytest.mark.parametrize("tokens", [33, 512, 8192])
 def test_shifted_mhc_refresh_on_two_streams(tokens):
     args = _inputs(tokens, 5120, 20)
-    # A fresh stream needs its own native barrier initialization. CUDA graph
-    # replay is unsupported: split barriers can read the previous replay's
-    # partials.
+    # A fresh stream needs its own native barrier initialization.
     streams = [torch.cuda.Stream(), torch.cuda.Stream()]
     for stream in streams:
         stream.wait_stream(torch.cuda.current_stream())
@@ -164,6 +188,35 @@ def test_shifted_mhc_refresh_on_two_streams(tokens):
                 for got, ref in zip(actual, _reference(args), strict=True):
                     torch.testing.assert_close(got, ref, atol=0.02, rtol=0.01)
         stream.synchronize()
+
+
+@pytest.mark.parametrize("quantize_fp8", [False, True], ids=["bf16", "fp8"])
+def test_shifted_mhc_consecutive_graph_replays(quantize_fp8):
+    args = _inputs(33, 5120, 20)
+    join = (
+        try_mhc_shifted_post_pre_norm_quantize_fp8
+        if quantize_fp8
+        else try_mhc_shifted_post_pre_norm
+    )
+    residual = args["residual"]
+    inputs = (residual.clone(), -residual)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        # Compute both references during stream warmup. Interleaved eager
+        # MegaMHC calls would overwrite the barrier state we want to exercise.
+        expected = [join(**{**args, "residual": value}) for value in inputs]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            outputs = join(**args)
+        assert outputs is not None
+        for i in range(32):
+            residual.copy_(inputs[i % 2])
+            graph.replay()
+            for actual, ref in zip(outputs, expected[i % 2], strict=True):
+                if actual.dtype == torch.float8_e4m3fn:
+                    actual, ref = actual.view(torch.uint8), ref.view(torch.uint8)
+                torch.testing.assert_close(actual, ref, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -210,6 +263,136 @@ def test_shifted_mhc_unsupported_returns_none(monkeypatch, case):
         monkeypatch.setattr(
             impl,
             "platform",
-            SimpleNamespace(is_nvidia=True, arch_version=SimpleNamespace(major=9)),
+            SimpleNamespace(
+                is_nvidia=True,
+                is_ascend_950=False,
+                arch_version=SimpleNamespace(major=9),
+            ),
         )
     assert try_mhc_shifted_post_pre_norm(**args) is None
+
+
+def test_shifted_mhc_direct_staging_needs_a_capable_mega_mhc(monkeypatch):
+    """Verify direct staging requires capable mega_mhc signatures or docs.
+
+    A mega_mhc without the MegaMoE staging keywords keeps its other joins and
+    declines direct staging; bindings that list the keywords only in their
+    docstring take it.
+    """
+    from tokenspeed_kernel.thirdparty.cuda import mega_mhc as native
+
+    real_api = native._api()
+    real_fn = real_api.mega_mhc
+    calls = []
+
+    def legacy_mega_mhc(
+        *,
+        x,
+        residual,
+        shifted_prev_mix,
+        post_mix,
+        comb_res_mix,
+        fn,
+        mix_scales,
+        mix_bases,
+        hc_mult,
+        hc_norm_eps,
+        hc_pre_eps,
+        hc_post_scale,
+        sinkhorn_eps,
+        num_sinkhorn_iters,
+        rmsnorm_weight,
+        rmsnorm_eps,
+        rmsnorm_scale,
+        new_residual,
+        new_prev_mix,
+        new_post_mix,
+        new_comb_res_mix,
+        y_bf16,
+        y_fp8=None,
+        y_gemm_sf=None,
+    ):
+        calls.append(y_fp8 is not None)
+        return real_fn(
+            x=x,
+            residual=residual,
+            shifted_prev_mix=shifted_prev_mix,
+            post_mix=post_mix,
+            comb_res_mix=comb_res_mix,
+            fn=fn,
+            mix_scales=mix_scales,
+            mix_bases=mix_bases,
+            hc_mult=hc_mult,
+            hc_norm_eps=hc_norm_eps,
+            hc_pre_eps=hc_pre_eps,
+            hc_post_scale=hc_post_scale,
+            sinkhorn_eps=sinkhorn_eps,
+            num_sinkhorn_iters=num_sinkhorn_iters,
+            rmsnorm_weight=rmsnorm_weight,
+            rmsnorm_eps=rmsnorm_eps,
+            rmsnorm_scale=rmsnorm_scale,
+            new_residual=new_residual,
+            new_prev_mix=new_prev_mix,
+            new_post_mix=new_post_mix,
+            new_comb_res_mix=new_comb_res_mix,
+            y_bf16=y_bf16,
+            y_fp8=y_fp8,
+            y_gemm_sf=y_gemm_sf,
+        )
+
+    class DocumentedBinding:
+        """A native binding whose signature inspect cannot read."""
+
+        def __init__(self, doc):
+            self.__doc__ = doc
+
+        def __call__(self, *args, **kwargs):
+            return real_fn(*args, **kwargs)
+
+    tokens, hidden = 8, 1024
+    args = _inputs(tokens, hidden, 20)
+    staging = dict(
+        y_fp8_out=torch.empty(tokens, hidden, device="cuda", dtype=torch.float8_e4m3fn),
+        y_routed_sf_out=torch.empty(
+            tokens, hidden // 128, device="cuda", dtype=torch.int32
+        ),
+        y_shared_sf_out=torch.empty(
+            hidden // 128, 128, device="cuda", dtype=torch.int32
+        ).mT[:tokens],
+        shared_sf_block_m=64,
+    )
+    monkeypatch.setattr(real_api, "mega_mhc", legacy_mega_mhc)
+    native.is_mega_mhc_direct_staging_available.cache_clear()
+    try:
+        assert not native.is_mega_mhc_direct_staging_available()
+        assert try_mhc_shifted_post_pre_norm(**args) is not None
+        assert try_mhc_shifted_post_pre_norm_quantize_fp8(**args) is not None
+        assert calls == [False, True]
+        assert try_mhc_shifted_post_pre_norm_quantize_fp8(**args, **staging) is None
+        assert calls == [False, True]
+        with pytest.raises(ValueError, match="together"):
+            try_mhc_shifted_post_pre_norm_quantize_fp8(
+                **args, y_fp8_out=staging["y_fp8_out"]
+            )
+        with pytest.raises(ValueError, match="together"):
+            native.shifted_post_pre_norm_quantize_fp8(
+                **args, y_fp8_out=staging["y_fp8_out"]
+            )
+        with pytest.raises(ValueError, match="together"):
+            native.shifted_post_pre_norm_quantize_fp8(
+                **args, shared_sf_block_m=staging["shared_sf_block_m"]
+            )
+
+        for doc, available in (
+            (
+                "mega_mhc(..., y_routed_sf: Tensor, y_shared_sf: Tensor, "
+                "shared_sf_block_m: int)",
+                True,
+            ),
+            ("mega_mhc(...)", False),
+        ):
+            monkeypatch.setattr(real_api, "mega_mhc", DocumentedBinding(doc))
+            native.is_mega_mhc_direct_staging_available.cache_clear()
+            assert native.is_mega_mhc_direct_staging_available() is available
+    finally:
+        native.is_mega_mhc_direct_staging_available.cache_clear()

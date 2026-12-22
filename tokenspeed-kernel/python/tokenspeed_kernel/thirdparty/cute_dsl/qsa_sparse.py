@@ -29,6 +29,8 @@
 
 """Blackwell QSA attention with grouped query and KV operand reuse."""
 
+import math
+
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -48,6 +50,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.common import (
     _wide_cluster_capacity,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.kernel import (
+    ByteUnionPrefill,
     MixedInputFusedMultiHeadAttentionDecode,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.prefix import (
@@ -55,6 +58,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.prefix import (
 )
 
 _COMPILED_KERNELS = {}
+_BYTE_UNION_FP8_KERNELS = {}
 _WARMED = set()
 
 
@@ -103,7 +107,34 @@ def _select_head_tile(heads_per_kv: int, bf16_kv: bool, query_group: int) -> int
     return _head_tile_for_geometry(heads_per_kv * query_group, bf16_kv, query_group)
 
 
-def _configuration(rows, q_heads, kv_heads, max_seqlen_q, bf16_kv, sm_count, device):
+def _fp8_tail_geometry(
+    bf16_kv: bool,
+    heads_per_kv: int,
+    kv_heads: int,
+    kv_splits: int,
+    query_rows_per_cta: int,
+) -> bool:
+    """Whether a launch leaves its spare MMA warp free for the FP8 private tail."""
+    return (
+        not bf16_kv
+        and heads_per_kv == 12
+        and kv_heads == 2
+        and kv_splits == 1
+        and query_rows_per_cta == 1
+    )
+
+
+def _configuration(
+    rows: int,
+    q_heads: int,
+    kv_heads: int,
+    max_seqlen_q: int,
+    bf16_kv: bool,
+    sm_count: int,
+    device: int,
+    *,
+    prefill: bool,
+) -> tuple[int, int, int, int, int, int, bool, bool, bool]:
     heads_per_kv = q_heads // kv_heads
     query_group = _query_group_size(
         rows, kv_heads, heads_per_kv, max_seqlen_q, bf16_kv, sm_count
@@ -121,6 +152,15 @@ def _configuration(rows, q_heads, kv_heads, max_seqlen_q, bf16_kv, sm_count, dev
             else 0
         ),
     )
+    if prefill and not _fp8_tail_geometry(
+        bf16_kv, heads_per_kv, kv_heads, kv_splits, query_rows_per_cta
+    ):
+        raise ValueError(
+            f"QSA FP8 prefill tactic has no launch for {rows} rows of {q_heads} "
+            f"query and {kv_heads} {'BF16' if bf16_kv else 'FP8'} KV heads: it "
+            "needs FP8 K/V, 12 query heads per KV head over 2 KV heads, and one "
+            "query row and one KV split per CTA"
+        )
     return (
         head_tile,
         query_group,
@@ -130,6 +170,7 @@ def _configuration(rows, q_heads, kv_heads, max_seqlen_q, bf16_kv, sm_count, dev
         smem_slots,
         async_ready,
         heads_per_kv == 12 and kv_heads == 2 and query_group == 2 and rows > 128,
+        prefill,
     )
 
 
@@ -173,6 +214,7 @@ def warmup(query, key_cache, value_cache, *, max_rows, enable_pdl):
                     bf16_kv,
                     sm_count,
                     query.device.index,
+                    prefill=False,
                 )
                 configurations.setdefault(config, (rows, width))
     warmup_rows = max(rows for rows, _ in configurations.values())
@@ -194,6 +236,7 @@ def warmup(query, key_cache, value_cache, *, max_rows, enable_pdl):
             k_scale=None,
             v_scale=None,
             enable_pdl=enable_pdl,
+            prefill=False,
         )
     _WARMED.add(key)
 
@@ -214,6 +257,7 @@ def _compile_kernel(
     query_group: int,
     prefix_shared: torch.Tensor,
     distinct_bf16_smem_slots: int,
+    prefill: bool,
 ):
     bf16_kv = key_cache.dtype is torch.bfloat16
     kv_heads = key_cache.shape[1]
@@ -248,12 +292,8 @@ def _compile_kernel(
         )
     else:
         register_budget = None
-    prefetch_fp8_tail = (
-        not bf16_kv
-        and heads_per_kv == 12
-        and kv_heads == 2
-        and kv_splits == 1
-        and query_rows_per_cta == 1
+    prefetch_fp8_tail = not prefill and _fp8_tail_geometry(
+        bf16_kv, heads_per_kv, kv_heads, kv_splits, query_rows_per_cta
     )
     fmha = MixedInputFusedMultiHeadAttentionDecode(
         kv_splits,
@@ -304,13 +344,30 @@ def _compile_kernel(
         # private K/V, and the remaining shared-memory budget for copy lookahead.
         fp8_gather_depth=4 if prefetch_fp8_tail else 3,
         prefetch_fp8_tail=prefetch_fp8_tail,
+        fp8_tail_worker=prefill,
     )
 
-    def dynamic_rows(tensor):
-        return _to_tvm_meta(tensor, 16).mark_compact_shape_dynamic(
-            mode=0, stride_order=(0, 1, 2)
-        )
+    return _compile_qsa(
+        fmha,
+        query,
+        _dynamic_rows(original_query),
+        key_cache,
+        value_cache,
+        output,
+        query_group,
+        _SELECTED_WIDTH,
+    )
 
+
+def _dynamic_rows(tensor):
+    return _to_tvm_meta(tensor, 16).mark_compact_shape_dynamic(
+        mode=0, stride_order=(0, 1, 2)
+    )
+
+
+def _compile_qsa(
+    fmha, query, source_meta, key_cache, value_cache, output, query_group, slot_width
+):
     prefix_meta = make_fake_tensor(
         cutlass.Int32,
         (cute.sym_int64(),),
@@ -319,18 +376,18 @@ def _compile_kernel(
     )
     return cute.compile(
         fmha,
-        dynamic_rows(query),
-        dynamic_rows(original_query),
+        _dynamic_rows(query),
+        source_meta,
         _to_tvm_meta(key_cache, 16),
         _to_tvm_meta(value_cache, 16),
         make_fake_tensor(
             cutlass.Int32,
-            (cute.sym_int64(divisibility=query_group), _SELECTED_WIDTH),
+            (cute.sym_int64(divisibility=query_group), slot_width),
             stride=(cute.sym_int64(), cute.sym_int64()),
             assumed_align=16,
         ),
         prefix_meta,
-        dynamic_rows(output),
+        _dynamic_rows(output),
         1.0,
         1.0,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
@@ -349,6 +406,7 @@ def kernel(
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
     enable_pdl: bool,
+    prefill: bool,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run direct-slot QSA with exact prefix reuse within uniform requests.
@@ -359,6 +417,8 @@ def kernel(
     last 128-entry tile holding a positive id (at least one tile); the skipped
     tiles hold only masked entries, so the output matches the full loop. K/V
     offsets are 64-bit. The enable_pdl flag is retained by CUDA graph capture.
+    ``prefill`` selects the FP8 prefill tactic (QSA README) and raises
+    ValueError for a launch configuration without one.
     Returns BF16 output with the query's shape, written into ``out`` when
     given (contiguous, the query's shape and dtype).
     """
@@ -414,6 +474,7 @@ def kernel(
         bf16_kv,
         sm_count,
         query.device.index,
+        prefill=prefill,
     )
     (
         head_tile,
@@ -423,6 +484,7 @@ def kernel(
         bf16_smem_slots,
         distinct_bf16_smem_slots,
         bf16_async_ready,
+        _,
         _,
     ) = config
     query_head_tile = _query_head_tile(heads_per_kv, head_tile, bf16_kv)
@@ -480,6 +542,7 @@ def kernel(
             query_group,
             prefix_shared,
             distinct_bf16_smem_slots,
+            prefill,
         )
         _COMPILED_KERNELS[cache_key] = compiled
     compiled(
@@ -494,3 +557,167 @@ def kernel(
         scale_o,
     )
     return output
+
+
+def byte_union_fp8_direct_output_kernel(
+    packed_q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    slots: torch.Tensor,
+    byte_words: torch.Tensor,
+    meta: torch.Tensor,
+    scale: float,
+    out: torch.Tensor,
+    *,
+    enable_pdl: bool,
+) -> torch.Tensor:
+    """Attend directly to physical FP8 slots for six adjacent queries per group.
+
+    packed_q [groups,6*Hq,256] packs heads in KV, query, GQA-head order.
+    slots [groups,capacity] and byte_words [groups,capacity/4] cover 128-token
+    tiles. Each low-to-high byte in a word specifies the queries selecting
+    its physical token. meta [groups,4] holds first query, query count,
+    valid token count and tile count. These tensors must come from the
+    matching byte-union producer. A readable padding row is required in KV.
+    Returns BF16 out [rows,Hq,256] for 16 or 24 query heads.
+    """
+    if out.shape[1:] not in ((16, _HEAD_DIM), (24, _HEAD_DIM)):
+        raise ValueError("out must have 16 or 24 query heads of dimension 256")
+    query_heads = out.shape[1]
+    if packed_q.shape[1:] != (6 * query_heads, _HEAD_DIM):
+        raise ValueError(
+            "packed_q must contain six rows of output query heads per group"
+        )
+    groups = packed_q.shape[0]
+    if groups > 2**31 - 1:
+        raise ValueError("union group count exceeds the CUDA grid.x limit")
+    if (
+        not groups <= out.shape[0] <= 6 * groups
+        or packed_q.dtype != torch.bfloat16
+        or out.dtype != packed_q.dtype
+    ):
+        raise ValueError(
+            "Q and output must be BF16 and the union groups must cover the output rows"
+        )
+    if (
+        k.ndim != 3
+        or k.shape[1:] != (2, _HEAD_DIM)
+        or k.shape[0] < 2
+        or v.shape != k.shape
+        or k.dtype != torch.float8_e4m3fn
+        or v.dtype != k.dtype
+    ):
+        raise ValueError(
+            "K/V must be E4M3FN [physical_slots,2,256] with a readable padding slot"
+        )
+    if slots.ndim != 2 or slots.shape[0] != groups:
+        raise ValueError("slots must have shape [groups,capacity]")
+    capacity = slots.shape[1]
+    # This SMEM tactic concurrently stages a complete six-query union and six
+    # FP8 gather buffers. Budget for all six full-width native selections, including tails.
+    max_capacity = ((6 * _SELECTED_WIDTH + 127) // 128) * 128
+    if not 128 <= capacity <= max_capacity or capacity % 128:
+        raise ValueError(
+            f"union capacity must be a multiple of 128, up to {max_capacity}"
+        )
+    if byte_words.shape != (groups, capacity // 4) or meta.shape != (groups, 4):
+        raise ValueError(
+            "byte_words and meta must match the group count and union capacity"
+        )
+    if any(t.dtype != torch.int32 for t in (slots, byte_words, meta)):
+        raise ValueError("union slots, byte_words and meta must be int32")
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError(
+            "byte-union attention requires a finite positive softmax scale"
+        )
+    operands = (
+        ("packed_q", packed_q, 16),
+        ("k", k, 16),
+        ("v", v, 16),
+        ("slots", slots, 16),
+        ("byte_words", byte_words, 4),
+        ("meta", meta, 4),
+    )
+    if not out.is_cuda or any(
+        t.device != out.device or not t.is_contiguous()
+        for t in (packed_q, k, v, slots, byte_words, meta, out)
+    ):
+        raise ValueError(
+            "all byte-union operands must be contiguous on one CUDA device"
+        )
+    if out.data_ptr() % 16:
+        raise ValueError("out must be 16-byte aligned")
+    for name, operand, alignment in operands:
+        if operand.data_ptr() % alignment:
+            raise ValueError(f"{name} must be {alignment}-byte aligned")
+        if _tensor_byte_ranges_overlap(out, operand):
+            raise ValueError(f"out overlaps {name}")
+    if not groups:
+        return out
+    mask_words = byte_words.view(-1)
+    key = (out.device.index, query_heads, k.shape[0], capacity, enable_pdl)
+    compiled = _BYTE_UNION_FP8_KERNELS.get(key)
+    if compiled is None:
+        # A packed input row holds six original queries. MMA covers all their
+        # heads for one KV head, while the output stays in original query order.
+        kv_heads = k.shape[1]
+        logical_heads_per_kv = query_heads // kv_heads
+        packed_heads_per_kv = packed_q.shape[1] // kv_heads
+        fmha = ByteUnionPrefill(
+            kv_splits=1,
+            enable_pdl=enable_pdl,
+            query_rows_per_cta=1,
+            bf16_smem_slots=1,
+            bf16_async_ready=False,
+            head_tile=packed_heads_per_kv,
+            problem_shape=(None, packed_q.shape[1], kv_heads, k.shape[0], _HEAD_DIM),
+            query_group=1,
+            original_heads_per_kv=logical_heads_per_kv,
+            caller_allocates_scratch=False,
+            reuse_work=False,
+            softmax_warpgroups=3,
+            device_sm_count=_sm_count(out.device.index),
+            register_budget=(112, 48, 80),
+            distinct_bf16_smem_slots=1,
+            launch_threads_per_cta=None,
+            scalar_softmax_stats=True,
+            direct_query=False,
+            bucket_prefix=False,
+            leader_first=False,
+            producer_warpgroups=_CONVERT_WARPGROUPS,
+            private_tail_workers=0,
+            cached_bf16_lookahead=False,
+            work_sync_threads=0,
+            prefix_in_cta=False,
+            large_query_grid=False,
+            fp8_gather_depth=2,
+            prefetch_fp8_tail=False,
+            fp8_tail_worker=False,
+        )
+        group_meta = make_fake_tensor(
+            cutlass.Int32, (cute.sym_int64(), 4), stride=(4, 1), assumed_align=4
+        )
+        with torch.cuda.device(out.device):
+            compiled = _compile_qsa(fmha, packed_q, group_meta, k, v, out, 1, capacity)
+        _BYTE_UNION_FP8_KERNELS[key] = compiled
+    with torch.cuda.device(out.device):
+        compiled(
+            packed_q,
+            meta,
+            k.view(torch.uint8),
+            v.view(torch.uint8),
+            slots,
+            mask_words,
+            out,
+            float(scale),
+            1.0,
+        )
+    return out
+
+
+def _tensor_byte_ranges_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Test the byte ranges occupied by two contiguous views."""
+    if a.device != b.device or not a.numel() or not b.numel():
+        return False
+    a_ptr, b_ptr = a.data_ptr(), b.data_ptr()
+    return a_ptr < b_ptr + b.nbytes and b_ptr < a_ptr + a.nbytes

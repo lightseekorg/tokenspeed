@@ -42,9 +42,9 @@ from __future__ import annotations
 
 from abc import ABC
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 import torch
 
@@ -66,6 +66,9 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
         TreeDraftInputs,
         TreeVerifyInputs,
+    )
+    from tokenspeed.runtime.layers.attention.backends.remote_cache import (
+        RemoteCacheAdmission,
     )
     from tokenspeed.runtime.layers.attention.configs.base import (
         AttnConfig,
@@ -156,6 +159,7 @@ class SparseTopKShare:
     verify window); each family stores its own record type. ``qsa_metadata``
     holds QSA's layer-invariant row geometry so it is built once per forward;
     ``qsa_selection`` retains its logical candidates alongside physical slots.
+    ``qsa_draft_rows`` memoizes the logical inputs for narrowed draft attention.
     ``write_slots`` holds the KVP-local write slots the layers resolved from
     the round's virtual write slots (``placement.resolve_write_slots``).
     """
@@ -164,18 +168,44 @@ class SparseTopKShare:
     decode: Any | None = None
     qsa_metadata: Any | None = None
     qsa_selection: Any | None = None
+    qsa_draft_rows: Any | None = None
     write_slots: list = field(default_factory=list)
 
     def clear(self) -> None:
         self.prefill = None
         self.decode = None
+        self.clear_qsa()
+        self.write_slots = []
+
+    def clear_qsa(self) -> None:
+        """Drop QSA inputs while keeping the physical slots carried to another step."""
         self.qsa_metadata = None
         self.qsa_selection = None
-        self.write_slots = []
+        self.qsa_draft_rows = None
 
 
 class CachePoolBinding:
     """A node's bound cache pool."""
+
+    def warmup_prefill_kernels(self) -> None:
+        """Compile prefill kernels the startup's dummy extends never reach.
+
+        Runs inside ``kernel_warmup`` after those extends, so it must leave
+        the cache and every request's state unchanged. Default: warm the
+        composed nodes; a leaf has none."""
+        for child in self.child_backends():
+            child.warmup_prefill_kernels()
+
+    def warmup_decode_kernels(self) -> None:
+        """Compile decode kernels only a round with live requests runs.
+
+        Capture and the dummy decodes run padding rows alone, so a node's
+        per-round work on live rows (paging, commits) first runs on a served
+        batch. Runs inside ``kernel_warmup``; it must leave the cache and
+        every request's state unchanged. Default: warm the composed nodes;
+        a leaf has none."""
+        for child in self.child_backends():
+            child.warmup_decode_kernels()
 
     def preallocate_prefill_workspace(self, pool_options: object | None = None) -> int:
         """Allocate recipe-budgeted Prefill storage; options belong to its owner."""
@@ -202,6 +232,17 @@ class CachePoolBinding:
         """The nodes this one composes (graph support, pointer walk, binding); leaves: ()."""
         return ()
 
+    def mask_draft_write_locations(self, missing: torch.Tensor) -> None:
+        """Route unavailable MTP history rows to the padding slot in every cache group."""
+        for backend in self.child_backends():
+            backend.mask_draft_write_locations(missing)
+
+    def replay_retirement_enabled(self) -> bool:
+        """Whether the host must order request-exit replay before cache reuse."""
+        return any(
+            backend.replay_retirement_enabled() for backend in self.child_backends()
+        )
+
     def prepare_pending_recurrent_state(
         self, slots: torch.Tensor, frontier: torch.Tensor, *, allow_defer: bool
     ) -> None:
@@ -224,11 +265,6 @@ class CachePoolBinding:
         """Replay unique device slots, or all rows when slots is None."""
         for backend in self.child_backends():
             backend.materialize_recurrent_state(slots)
-
-    def discard_recurrent_state(self, slots: torch.Tensor) -> None:
-        """Retire pending replay for unique device slots without writing state."""
-        for backend in self.child_backends():
-            backend.discard_recurrent_state(slots)
 
     def fixed_workspace_bytes(self) -> int:
         """Return recipe-reserved workspace bytes, excluding the shared arena.
@@ -335,38 +371,41 @@ class CachePoolBinding:
         del slot
         return []
 
-    def bind_request_stop_flags(
-        self, stopped: torch.Tensor, request_ends: torch.Tensor
-    ) -> None:
-        """Share the request-end flags with the nodes that read them.
+    def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
+        """Share the request-end stop flags with the nodes that read them.
 
         ``stopped`` is ``RuntimeStates.stopped``, one bool per request slot.
         The sampling epilogue sets it in the forward that ends a request,
-        before the decode commit runs. ``request_ends`` is the executor's
-        INT32 per-row report of a forward's requests (``apply_stop_conditions``
-        writes it in the sampling epilogue): a commit that cannot complete
-        the deferred decode state of a request that ended raises its row to
-        ``REQUEST_ENDED_INCOMPLETE``, and the control plane then stops rather
-        than publish it. The executor binds both once; their storage lives as
-        long as the executor. Broadcast to child backends; a node whose
-        commit leaves no deferred state ignores them.
+        before the decode commit runs. The executor binds it once; its storage
+        lives as long as the executor. Broadcast to child backends; a node
+        whose commit leaves no deferred state ignores it.
         """
         for child in self.child_backends():
-            child.bind_request_stop_flags(stopped, request_ends)
+            child.bind_request_stop_flags(stopped)
+
+    def bind_execution_slots(self, execution_slots: torch.Tensor) -> None:
+        """Bind the per-row device INT64 execution slots buffer; broadcast to children."""
+        for child in self.child_backends():
+            child.bind_execution_slots(execution_slots)
+
+    def reset_execution_workspace(
+        self, execution_slots: torch.Tensor, *, stream: torch.Stream
+    ) -> None:
+        """Clear execution-slot workspace for fresh rows on ``stream``; broadcast to children."""
+        for child in self.child_backends():
+            child.reset_execution_workspace(execution_slots, stream=stream)
 
     def fold_deferred_state(
         self, state_folds: Mapping[str, torch.Tensor], *, stream: torch.Stream
     ) -> None:
         """Fold retraction victims' deferred decode state into their live blocks.
 
-        ``state_folds`` is the plan's ``state_folds``: per State group id in
-        ``deferred_decode_state_groups``, an ``(n, 2)`` int32 CPU tensor of
-        (request slot, page id), each a victim's live block, which its image
-        and every reader of the endpoint its retraction published read. The
-        data plane calls this on ``stream`` ahead of the plan's stores, device
-        copies, zeroing and forward. Broadcast to child backends; a node whose
-        pages always hold complete state does nothing. KDA folds each slot's
-        accepted decode records into the block.
+        ``state_folds`` maps each State group id in
+        ``deferred_decode_state_groups`` to an ``(n, 2)`` int32 CPU tensor of
+        (page id, execution slot). The data plane calls this on
+        ``stream`` ahead of the plan's stores, device copies, zeroing and
+        forward. Broadcast to child backends; a node whose pages always hold
+        complete state does nothing.
         """
         for child in self.child_backends():
             child.fold_deferred_state(state_folds, stream=stream)
@@ -469,6 +508,17 @@ class CachePoolBinding:
         for child in self.child_backends():
             child.invalidate_cache_residency(request_slots, stream=stream)
 
+    def prepare_kv_release(self) -> None:
+        """Drop transient per-step KV offload references before sleep."""
+        for child in self.child_backends():
+            child.prepare_kv_release()
+
+    def release_forward_caches(self) -> None:
+        """Drop host-side caches of ordinary device allocations built for past
+        forwards, before any memory release (weights-only included)."""
+        for child in self.child_backends():
+            child.release_forward_caches()
+
     def prefetch_sparse_kv(
         self,
         layer: PagedAttention,
@@ -483,6 +533,22 @@ class CachePoolBinding:
         Each consumer must still call prepare_sparse_kv_access to join its
         ready event and publish compute slots before projection/attention.
         """
+
+
+class GraphStateCommit(Protocol):
+    """A target state commit owned by one captured decode graph."""
+
+    def during_draft(
+        self, accepted_lengths: torch.Tensor
+    ) -> AbstractContextManager[None]:
+        """Record publication from final, unclamped counts. Join before exit.
+
+        The graph covers the whole bucket. Zero counts and padding must not
+        publish state. Nothing may read or reuse the records before the join.
+        """
+
+    def prepare_replay(self) -> None:
+        """Take ownership of refreshed metadata and reject stale graph bindings."""
 
 
 class AttentionBackend(CachePoolBinding, ABC):
@@ -535,6 +601,8 @@ class AttentionBackend(CachePoolBinding, ABC):
     # degrades to plain sliding-window attention: no error, only a quality
     # loss, so a drafter refuses the pairing up front.
     supports_layer_window_sink: bool = False
+    # Bitwise DFLASH requires batch-invariant decode on every attention path.
+    supports_draft_forward_batch_invariance: bool = False
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig) -> None:
         self.device = config.device
@@ -555,6 +623,12 @@ class AttentionBackend(CachePoolBinding, ABC):
         super()._init_pool_binding()
         self._sparse_topk = SparseTopKShare()
         self._prefill_request_layout: PrefillRequestLayout | None = None
+
+    def release_forward_caches(self) -> None:
+        # KVP-local write slots resolved by past rounds (and their ownership
+        # masks) would pin an ordinary allocator segment through the sleep.
+        self._sparse_topk.clear()
+        super().release_forward_caches()
 
     def prefill_request_layout(self) -> PrefillRequestLayout | None:
         """Return this forward's extend request layout, or None outside an extend.
@@ -586,6 +660,11 @@ class AttentionBackend(CachePoolBinding, ABC):
     def configure_runtime(self, **kwargs) -> None:
         """Post-load configuration hook (information unavailable at
         construction, e.g. sliding window sizes). Default: no-op."""
+
+    @contextmanager
+    def prefill_graph_scope(self):
+        """Keep per-forward scratch alive across encoder/narrowing/decoder replay."""
+        yield
 
     def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
         """Allocate static buffers the breakable prefill graphs bake.
@@ -630,6 +709,11 @@ class AttentionBackend(CachePoolBinding, ABC):
         """Whether the current execution metadata supports a captured forward."""
         return False
 
+    @property
+    def prefill_graph_allows_empty_slots(self) -> bool:
+        """Whether unused request slots can have zero scan tokens."""
+        return False
+
     def admits_prefill_graph(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode
     ) -> bool:
@@ -662,6 +746,18 @@ class AttentionBackend(CachePoolBinding, ABC):
     # ------------------------------------------------------------------
     # Metadata (docs/design/unified_path.md)
     # ------------------------------------------------------------------
+
+    def decode_graph_capture_variants(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> tuple[str, ...]:
+        """Declare graph names, excluding query packing."""
+        return (variant,)
+
+    def decode_graph_replay_variant(
+        self, variant: str, bs: int, query_tokens: int
+    ) -> str:
+        """Select a captured graph after refreshing this step's host metadata."""
+        return variant
 
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
         """Allocate the persistent decode buffers, sized by ``max_bs`` (the
@@ -956,6 +1052,22 @@ class AttentionBackend(CachePoolBinding, ABC):
         """
         return self.write_locations(layer, forward_mode)
 
+    def offloads_sparse_kv(self, layer: PagedAttention) -> bool:
+        """Whether this layer reads and writes through sparse KV offloading."""
+        del layer
+        return False
+
+    def sparse_kv_read_indices(
+        self, layer: PagedAttention, selection: torch.Tensor
+    ) -> torch.Tensor:
+        """Return prepared hot-buffer read slots for an offloaded layer.
+
+        Non-offloaded layers return ``selection`` unchanged. Offloaded layers
+        require a matching :meth:`prepare_sparse_kv_access` for the current step.
+        """
+        del layer
+        return selection
+
     # ------------------------------------------------------------------
     # PD / speculative side state
     # ------------------------------------------------------------------
@@ -964,12 +1076,35 @@ class AttentionBackend(CachePoolBinding, ABC):
         """Clear model-specific restore state before remote cache admission."""
         del slot_indices
 
+    @property
+    def needs_remote_cache_admissions(self) -> bool:
+        """Whether remote landing needs request frontiers and destination page tables."""
+        return False
+
+    def prepare_remote_cache_admissions(
+        self, admissions: Mapping[int, RemoteCacheAdmission]
+    ) -> None:
+        """Prepare before transfer. Slot-only backends keep their existing hook."""
+        self.prepare_remote_cache_slots(list(admissions))
+
     def mark_remote_cache_ready(self, slot_index: int) -> None:
         """Arm model-specific hydration after a remote cache transfer succeeds."""
         del slot_index
 
     def register_step_counter(self, step_counter: StepCounter) -> None:
         self.step_counter = step_counter
+
+    def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
+        """Optionally take over the entire post-acceptance step for this graph.
+
+        Called for fixed-width chain verification with an independent drafter.
+        This runs after the warmup forwards and before capture. Finish any
+        lazy setup here so the first ``during_draft`` is safe to record.
+        A binding replaces both ``prepare_recurrent_state_acceptance`` and
+        ``commit_state_after_acceptance`` for the whole target. Return ``None``
+        if any child still needs either call, including for deferred state.
+        """
+        return None
 
     def commit_state_after_acceptance(
         self,

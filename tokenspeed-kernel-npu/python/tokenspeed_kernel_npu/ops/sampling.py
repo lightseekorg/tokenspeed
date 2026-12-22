@@ -57,14 +57,17 @@ class SamplingWorkspace:
     residuals: torch.Tensor
     rejected_ids: torch.Tensor
     sample_positions: torch.Tensor
+    mega_scratch: torch.Tensor | None = None
 
     @classmethod
     def create(cls, max_rows: int, vocab_size: int, device: torch.device | str):
-        return cls(
-            *torch.ops.custom.npu_sampling_workspace(
-                max_rows, vocab_size, torch.device(device)
-            )
+        dev = torch.device(device)
+        base = torch.ops.custom.npu_sampling_workspace(max_rows, vocab_size, dev)
+        mega_rows = max(int(max_rows), 1)
+        mega_scratch = torch.empty(
+            (max(48 * 256, mega_rows * 64),), dtype=torch.float32, device=dev
         )
+        return cls(*base, mega_scratch=mega_scratch)
 
 
 def fused_topk_topp_renorm(probs, top_ks, top_ps, *, out=None):
@@ -143,12 +146,207 @@ def verify_chain_greedy(
 
 min_p_renorm_prob = torch.ops.custom.npu_min_p_renorm
 
+_SCORE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_NATIVE_SCORE_DTYPES = (torch.bfloat16, torch.float32)
+
+
+def _native_prepare_sampling_scores():
+    return getattr(torch.ops.custom, "npu_prepare_sampling_scores", None)
+
+
+def _torch_prepare_sampling_scores(
+    logits: torch.Tensor,
+    pool_indices: torch.Tensor,
+    counts: torch.Tensor,
+    logit_bias: torch.Tensor,
+    repetition_penalty: torch.Tensor,
+    frequency_penalty: torch.Tensor,
+    presence_penalty: torch.Tensor,
+    temperature: torch.Tensor,
+    candidates: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply pooled penalties, logit bias, and temperature scaling in FP32."""
+    scores = logits.float()
+    if scores.shape[0] == 0:
+        return scores
+    slots = pool_indices.long()
+    if candidates is not None and candidates.shape[1] > 1:
+        slots = torch.repeat_interleave(slots, candidates.shape[1], dim=0)
+    row_counts = counts.index_select(0, slots)
+    if candidates is not None and candidates.shape[1] > 1:
+        bs, width = candidates.shape
+        vocab = row_counts.shape[1]
+        positions = torch.arange(width, device=candidates.device)
+        drafts = candidates[:, 1:].long()
+        valid = (drafts >= 0) & (drafts < vocab)
+        weights = (positions[:, None] >= positions[None, 1:]) & valid[:, None, :]
+        indices = drafts.clamp(0, vocab - 1)[:, None, :].expand_as(weights)
+        row_counts.view(bs, width, vocab).scatter_add_(
+            2, indices, weights.to(row_counts.dtype)
+        )
+    active = row_counts > 0
+    rep = repetition_penalty.index_select(0, slots).to(scores.dtype).unsqueeze(-1)
+    freq = frequency_penalty.index_select(0, slots).to(scores.dtype).unsqueeze(-1)
+    pres = presence_penalty.index_select(0, slots).to(scores.dtype).unsqueeze(-1)
+    scales = torch.where(active, rep.expand_as(scores), torch.ones_like(scores))
+    scores = torch.where(scores > 0, scores / scales, scores * scales)
+    scores = (
+        scores
+        - freq * row_counts.to(scores.dtype)
+        - pres * active.to(scores.dtype)
+        + logit_bias.index_select(0, slots)
+    )
+    return scores / temperature.index_select(0, slots).float().unsqueeze(-1)
+
+
+def prepare_sampling_scores(
+    logits: torch.Tensor,
+    pool_indices: torch.Tensor,
+    counts: torch.Tensor,
+    logit_bias: torch.Tensor,
+    repetition_penalty: torch.Tensor,
+    frequency_penalty: torch.Tensor,
+    presence_penalty: torch.Tensor,
+    temperature: torch.Tensor,
+    candidates: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply pooled penalties, logit bias, and temperature scaling on Ascend.
+
+    Leaves input logits available for selected-token logprobs.
+
+    Uses ``torch.ops.custom.npu_prepare_sampling_scores`` when provided by
+    ``flash_ops`` for BF16/FP32 NPU logits, and falls back to the portable
+    FP32 Torch implementation otherwise.
+    """
+    if logits.dim() != 2 or logits.dtype not in _SCORE_DTYPES:
+        raise ValueError(
+            f"prepare_sampling_scores requires 2D float logits, "
+            f"got shape={tuple(logits.shape)} dtype={logits.dtype}"
+        )
+    if logits.shape[0] == 0:
+        return logits.float()
+    native_op = _native_prepare_sampling_scores()
+    if (
+        native_op is not None
+        and logits.device.type == "npu"
+        and logits.dtype in _NATIVE_SCORE_DTYPES
+    ):
+        return native_op(
+            logits,
+            pool_indices,
+            counts,
+            logit_bias,
+            repetition_penalty,
+            frequency_penalty,
+            presence_penalty,
+            temperature,
+            candidates,
+        )
+    return _torch_prepare_sampling_scores(
+        logits,
+        pool_indices,
+        counts,
+        logit_bias,
+        repetition_penalty,
+        frequency_penalty,
+        presence_penalty,
+        temperature,
+        candidates,
+    )
+
+
+def has_mega_verify_sampling() -> bool:
+    """Return whether native AscendC ``custom::npu_mega_verify_sampling`` is available."""
+    return getattr(torch.ops.custom, "npu_mega_verify_sampling", None) is not None
+
+
+def mega_verify_sampling(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_length: torch.Tensor,
+    logits: torch.Tensor,
+    slots: torch.Tensor,
+    counts: torch.Tensor,
+    bias: torch.Tensor,
+    repetition: torch.Tensor,
+    frequency: torch.Tensor,
+    presence: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    candidates: torch.Tensor | None,
+    coins: torch.Tensor,
+    final_coins: torch.Tensor,
+    workspace: SamplingWorkspace,
+    *,
+    has_bias: torch.Tensor | None = None,
+    nan_flags: torch.Tensor | None = None,
+    vocab_size: int = -1,
+    threshold_single: float = 1.0,
+    threshold_acc: float = 1.0,
+    sanitize_nan_inf: bool,
+    audit_nan: bool,
+    add_one_to_accept_length: bool,
+    accumulate_counts: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-launch AscendC verify-sampling kernel for 2-D or 3-D sharded logits.
+
+    Fuses deferred NaN audit/sanitization, pooled penalty/bias/temperature
+    scoring, top-k/top-p/min-p filtering, speculative chain acceptance,
+    optional ``+1`` accept-length increment, and optional accepted-prefix count
+    accumulation. ``logits`` may be either 2-D ``[rows, vocab]`` or a zero-copy
+    3-D untransposed view ``[rows, tp_size, vocab_shard]`` with ``vocab_size``
+    naming the true vocabulary width.
+    """
+    op = getattr(torch.ops.custom, "npu_mega_verify_sampling", None)
+    if op is None:
+        raise RuntimeError(
+            "Missing custom::npu_mega_verify_sampling; rebuild flash_ops"
+        )
+    if workspace.mega_scratch is None:
+        raise RuntimeError("SamplingWorkspace.mega_scratch is not initialized")
+    if audit_nan and nan_flags is None:
+        raise ValueError("audit_nan=True requires nan_flags")
+    return op(
+        predicts,
+        accept_index,
+        accept_length,
+        logits,
+        slots,
+        counts,
+        bias,
+        has_bias,
+        repetition,
+        frequency,
+        presence,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        candidates,
+        coins,
+        final_coins,
+        nan_flags,
+        workspace.mega_scratch,
+        int(vocab_size),
+        float(threshold_single),
+        float(threshold_acc),
+        bool(sanitize_nan_inf),
+        bool(audit_nan),
+        bool(add_one_to_accept_length),
+        bool(accumulate_counts),
+    )
+
 
 __all__ = [
     "SamplingWorkspace",
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_renorm",
+    "has_mega_verify_sampling",
+    "mega_verify_sampling",
     "min_p_renorm_prob",
+    "prepare_sampling_scores",
     "sample_from_probs",
     "verify_chain_greedy",
 ]

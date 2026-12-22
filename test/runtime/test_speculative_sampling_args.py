@@ -18,15 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""``--enable-speculative-sampling`` resolution: what it needs, what it refuses."""
+"""Speculative decoding defaults and rejection-sampling admission."""
+
+import json
 
 import pytest
 
-from tokenspeed.runtime.utils.env import global_server_args_dict
-from tokenspeed.runtime.utils.server_args import (
-    SPEC_REJECT_DRAFT_PROB_THRESHOLD_MAX,
-    ServerArgs,
-)
+from tokenspeed.runtime.execution.drafter import needs_pd_draft_probs
+from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
 def _args(**overrides) -> ServerArgs:
@@ -35,91 +34,138 @@ def _args(**overrides) -> ServerArgs:
         speculative_algorithm="EAGLE3",
         speculative_draft_model_path="draft",
         sampling_backend="flashinfer",
-        enable_speculative_sampling=True,
     )
     kwargs.update(overrides)
     return ServerArgs(**kwargs)
 
 
-def test_default_is_off_and_the_flags_travel_by_config_not_global_dict():
+def test_autoregressive_default_has_no_proposal_requirement():
+    from tokenspeed.runtime.execution.drafter.eagle import Eagle
+
     args = ServerArgs(model="x")
-    assert args.enable_speculative_sampling is False
-    assert args.speculative_rejection_sample_method == "standard"
-    assert args.spec_reject_draft_prob_threshold == 2.0
-    # The executor and sampling-backend configs carry the flags explicitly;
-    # nothing reads them from the process-global dict.
-    assert "enable_speculative_sampling" not in global_server_args_dict
-    assert "spec_reject_draft_prob_threshold" not in global_server_args_dict
+    assert args.speculative_algorithm is None
+    assert not needs_pd_draft_probs(args, Eagle)
 
 
-@pytest.mark.parametrize("algorithm", ["EAGLE3", "MTP", "DSPARK"])
-@pytest.mark.parametrize("backend", ["flashinfer", "flashinfer_full"])
+@pytest.mark.parametrize("algorithm", ["EAGLE3", "MTP", "DSPARK", "DFLASH"])
+@pytest.mark.parametrize(
+    "backend",
+    ["flashinfer", "flashinfer_full", "triton", "triton_full", "sonic", "greedy"],
+)
 def test_chain_drafters_with_a_draft_prob_verifier_resolve(algorithm, backend):
-    args = _args(
-        speculative_algorithm=algorithm,
-        sampling_backend=backend,
-        spec_reject_draft_prob_threshold=1.5,
-    )
-    assert args.enable_speculative_sampling
-    assert args.spec_reject_draft_prob_threshold == 1.5
-
-
-def test_decode_role_accepts_the_flag_and_the_prefill_role_refuses_it():
-    args = _args(disaggregation_mode="decode")
-    assert args.enable_speculative_sampling
-    with pytest.raises(ValueError, match="prefill role"):
-        _args(disaggregation_mode="prefill")
-
-
-def test_rl_bitwise_accepts_the_flag_with_a_flashinfer_verifier():
-    args = _args(numerics="rl-bitwise")
-    assert args.enable_speculative_sampling and args.sampling_backend == "flashinfer"
-
-
-def test_refuses_without_speculative_decoding():
-    with pytest.raises(ValueError, match="needs speculative decoding"):
-        ServerArgs(model="x", enable_speculative_sampling=True)
-
-
-def test_dspark_token_wise_rejection_refuses_the_triton_verifier():
-    # Triton reads the dense q only under block verification.
-    with pytest.raises(ValueError, match="draft-prob chain kernel"):
-        _args(speculative_algorithm="DSPARK", sampling_backend="triton")
-
-
-def test_dflash_resolves_with_the_triton_verifier():
-    # DFlash2's walk records a sparse q only the triton verify reads.
-    args = _args(speculative_algorithm="DFLASH", sampling_backend="triton")
-    assert args.enable_speculative_sampling
-    assert args.sampling_backend == "triton"
-
-
-@pytest.mark.parametrize("backend", ["flashinfer", "flashinfer_full", "sonic"])
-def test_dflash_resolves_with_a_draft_prob_verifier(backend):
-    # A base DFLASH draft records the dense q the FlashInfer backends and sonic
-    # read. ServerArgs cannot tell it from DFlash2, so it admits both pairings
-    # and the drafter refuses the wrong one at bind.
-    args = _args(speculative_algorithm="DFLASH", sampling_backend=backend)
-    assert args.enable_speculative_sampling
+    args = _args(speculative_algorithm=algorithm, sampling_backend=backend)
+    assert args.speculative_rejection_sample_method == "standard"
     assert args.sampling_backend == backend
 
 
+@pytest.fixture
+def local_model(tmp_path):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]})
+    )
+    return str(tmp_path)
+
+
+def test_rl_bitwise_uses_standard_rejection_with_a_flashinfer_verifier(local_model):
+    args = _args(model=local_model, numerics="rl-bitwise")
+    assert args.sampling_backend == "flashinfer"
+
+
+@pytest.mark.parametrize("disable_prefill_graph", [True, False])
+def test_bitwise_dflash_prefill_samples_proposals(local_model, disable_prefill_graph):
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+    args = _args(
+        model=local_model,
+        device="cuda",
+        numerics="rl-bitwise",
+        speculative_algorithm="DFLASH",
+        disaggregation_mode="prefill",
+        disable_prefill_graph=disable_prefill_graph,
+    )
+    assert needs_pd_draft_probs(args, DFlash)
+
+
+@pytest.mark.parametrize(
+    "algorithm,backend,method",
+    [
+        ("DFLASH", "flashinfer", "standard"),
+        ("DFLASH", "triton", "standard"),
+        ("DFLASH", "triton", "block"),
+        ("EAGLE3", "flashinfer", "standard"),
+        ("MTP", "flashinfer", "standard"),
+        ("MTP", "flashinfer_full", "standard"),
+    ],
+)
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_dense_handoff_follows_loaded_drafter(algorithm, backend, method, role):
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
+    from tokenspeed.runtime.execution.drafter.eagle import Eagle
+
+    args = _args(
+        disaggregation_mode=role,
+        speculative_algorithm=algorithm,
+        sampling_backend=backend,
+        speculative_rejection_sample_method=method,
+    )
+    impl = DFlash2 if backend == "triton" else DFlash
+    if algorithm != "DFLASH":
+        impl = Eagle
+    assert needs_pd_draft_probs(args, impl)
+    assert not needs_pd_draft_probs(args, None)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_dspark_variants_require_pd_draft_probs_on_both_roles(role):
+    from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
+        DeepseekV41DSpark,
+    )
+    from tokenspeed.runtime.execution.drafter.dspark import DSpark
+
+    args = _args(disaggregation_mode=role, speculative_algorithm="DSPARK")
+    assert needs_pd_draft_probs(args, DSpark)
+    assert needs_pd_draft_probs(args, DeepseekV41DSpark)
+
+
+@pytest.mark.parametrize("role,tp", [("prefill", 8), ("decode", 1)])
+@pytest.mark.parametrize("steps", [1, 3])
+def test_mtp_pd_uses_the_loaded_chain_implementation(role, tp, steps):
+    from tokenspeed.runtime.execution.drafter.eagle import Eagle
+    from tokenspeed.runtime.execution.drafter.mtp import Mtp
+
+    args = _args(
+        device="cuda",
+        disaggregation_mode=role,
+        world_size=tp,
+        nprocs_per_node=tp,
+        attn_tp_size=tp,
+        speculative_algorithm="MTP",
+        speculative_num_steps=steps,
+        speculative_num_draft_tokens=steps + 1,
+        sampling_stream="per-request",
+    )
+    args.mapping.rank = 0
+    assert needs_pd_draft_probs(args, Eagle)
+    assert needs_pd_draft_probs(args, Mtp)
+
+
+def test_ascend_refuses_chains_without_a_draft_probability_kernel():
+    with pytest.raises(ValueError, match="draft probabilities"):
+        _args(sampling_backend="ascend_full")
+
+
 @pytest.mark.parametrize("backend", ["flashinfer", "triton"])
-def test_dflash_refuses_block_verification(backend):
-    # Block verification reads a dense q over a chain the DFlash2 walk never
-    # records, and is validated only for DSPARK and EAGLE3 chains.
-    with pytest.raises(ValueError, match="block with sampled drafts requires"):
-        _args(
-            speculative_algorithm="DFLASH",
-            sampling_backend=backend,
-            speculative_rejection_sample_method="block",
-        )
-
-
-@pytest.mark.parametrize("backend", ["triton_full", "greedy"])
-def test_dflash_refuses_a_verifier_that_reads_no_recorded_q(backend):
-    with pytest.raises(ValueError, match="DFLASH needs --sampling-backend triton"):
-        _args(speculative_algorithm="DFLASH", sampling_backend=backend)
+def test_dflash_resolves_block_verification(backend):
+    # Block verification reads a dense q, which every DFLASH draft records
+    # under it.
+    args = _args(
+        speculative_algorithm="DFLASH",
+        sampling_backend=backend,
+        speculative_rejection_sample_method="block",
+    )
+    assert args.speculative_rejection_sample_method == "block"
+    assert args.sampling_backend == backend
 
 
 @pytest.mark.parametrize("algorithm", ["DSPARK", "EAGLE3"])
@@ -128,13 +174,7 @@ def test_block_verification_requires_sampled_drafts(algorithm):
         speculative_algorithm=algorithm, speculative_rejection_sample_method="block"
     )
     assert args.speculative_rejection_sample_method == "block"
-    assert args.enable_speculative_sampling and args.speculative_eagle_topk == 1
-    with pytest.raises(ValueError, match="block with sampled drafts requires"):
-        _args(
-            speculative_algorithm=algorithm,
-            speculative_rejection_sample_method="block",
-            enable_speculative_sampling=False,
-        )
+    assert args.speculative_eagle_topk == 1
 
 
 @pytest.mark.parametrize("algorithm", ["DSPARK", "EAGLE3"])
@@ -146,10 +186,12 @@ def test_block_verification_resolves_on_the_triton_verifier(algorithm):
         speculative_rejection_sample_method="block",
     )
     assert args.speculative_rejection_sample_method == "block"
-    assert args.enable_speculative_sampling and args.sampling_backend == "triton"
+    assert args.sampling_backend == "triton"
 
 
-def test_triton_refuses_the_other_sampled_draft_rules():
+def test_triton_refuses_synthetic_rules_over_sampled_drafts():
+    # Standard rejection resolves on triton (the dense chain rule, above);
+    # synthetic acceptance does not.
     with pytest.raises(
         ValueError,
         match="synthetic-acceptance-length requires --sampling-backend greedy",
@@ -159,18 +201,16 @@ def test_triton_refuses_the_other_sampled_draft_rules():
             sampling_backend="triton",
             synthetic_acceptance_length=3.0,
         )
-    with pytest.raises(ValueError, match="target-sampled exact match"):
-        _args(
-            sampling_backend="triton",
-            speculative_rejection_sample_method="standard",
-        )
+    args = _args(
+        sampling_backend="triton", speculative_rejection_sample_method="standard"
+    )
+    assert args.speculative_rejection_sample_method == "standard"
 
 
 @pytest.mark.parametrize(
     "changes",
     [
         {"speculative_algorithm": "MTP"},
-        {"speculative_algorithm": "DFLASH"},
         # Block verification is defined on one chain, not a draft tree.
         {
             "speculative_algorithm": "EAGLE3",
@@ -181,7 +221,7 @@ def test_triton_refuses_the_other_sampled_draft_rules():
         {"sampling_backend": "flashinfer_full"},
         {"sampling_backend": "triton_full"},
         {"sampling_backend": "greedy"},
-        {"disaggregation_mode": "decode"},
+        {"world_size": 2, "pipeline_parallel_size": 2},
     ],
 )
 def test_block_verification_refuses_unvalidated_execution_modes(changes):
@@ -196,10 +236,9 @@ def test_block_verification_refuses_unvalidated_execution_modes(changes):
 
 @pytest.mark.parametrize("algorithm", ["DSPARK", "EAGLE3"])
 def test_synthetic_rejection_over_sampled_drafts(algorithm):
-    # vLLM's draft_sample_method=probabilistic + rejection_sample_method=synthetic.
     args = _args(speculative_algorithm=algorithm, synthetic_acceptance_length=3.36)
     assert args.speculative_rejection_sample_method == "synthetic"
-    assert args.enable_speculative_sampling and args.sampling_backend == "flashinfer"
+    assert args.sampling_backend == "flashinfer"
     assert args.synthetic_acceptance_length == 3.36
     explicit = _args(
         speculative_algorithm=algorithm,
@@ -207,6 +246,102 @@ def test_synthetic_rejection_over_sampled_drafts(algorithm):
         synthetic_acceptance_length=3.36,
     )
     assert explicit.speculative_rejection_sample_method == "synthetic"
+
+
+@pytest.mark.parametrize("role", ["null", "prefill", "decode"])
+@pytest.mark.parametrize("method", ["block", "synthetic"])
+@pytest.mark.parametrize(
+    "topology",
+    [
+        {},
+        {"world_size": 4, "data_parallel_size": 4, "ep_size": 4},
+        {"world_size": 2, "dp_sampling": True},
+    ],
+)
+def test_sampled_verification_supports_dp_and_pd_roles(role, method, topology):
+    args = _args(
+        speculative_algorithm="DSPARK",
+        speculative_rejection_sample_method=method,
+        synthetic_acceptance_length=3.363 if method == "synthetic" else None,
+        disaggregation_mode=role,
+        **topology,
+    )
+    assert args.speculative_rejection_sample_method == method
+    assert args.disaggregation_mode == role
+
+
+@pytest.mark.parametrize("role", ["null", "prefill", "decode"])
+@pytest.mark.parametrize(
+    ("algorithm", "backend", "prefill_handoff"),
+    [
+        ("EAGLE3", "flashinfer", True),
+        ("DFLASH", "flashinfer", True),
+        ("DFLASH", "triton", True),
+    ],
+)
+def test_prefill_sampled_draft_state(
+    tmp_path, role, algorithm, backend, prefill_handoff
+):
+    import torch
+    from transformers import LlamaConfig
+
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
+    from tokenspeed.runtime.execution.drafter.eagle import Eagle
+    from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+
+    hf_config = LlamaConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+        architectures=["LlamaForCausalLM"],
+    )
+    hf_config.save_pretrained(tmp_path)
+    synthetic_length = 2.6 if backend == "flashinfer" else None
+    args = _args(
+        model=str(tmp_path),
+        device="cpu",
+        disaggregation_mode=role,
+        speculative_algorithm=algorithm,
+        sampling_backend=backend,
+        synthetic_acceptance_length=synthetic_length,
+    )
+    args.mapping.rank = 0
+    model_config = ModelConfig(
+        str(tmp_path), model_override_args="{}", server_args=args
+    )
+    impl = DFlash2 if backend == "triton" else DFlash
+    if algorithm == "EAGLE3":
+        impl = Eagle
+    executor_config = ModelExecutorConfig.from_server_args(
+        args,
+        model_config,
+        torch.nn.Module(),
+        max_req_pool_size=4,
+        gpu_id=0,
+        global_rank=0,
+        prefix_granularity=1,
+    )
+    sampling_config = SamplingBackendConfig.from_server_args(
+        args,
+        hf_config=hf_config,
+        max_bs=4,
+        max_draft_tokens_per_req=executor_config.output_length,
+        device="cpu",
+    )
+    assert args.synthetic_acceptance_length == synthetic_length
+    assert needs_pd_draft_probs(args, impl) == (role != "null" and prefill_handoff)
+    assert executor_config.spec_num_tokens == 4
+    assert sampling_config.max_draft_tokens_per_req == (1 if role == "prefill" else 4)
+    assert sampling_config.synthetic_acceptance_length == (
+        None if role == "prefill" else synthetic_length
+    )
 
 
 def test_synthetic_rejection_needs_a_length_and_excludes_block():
@@ -219,14 +354,6 @@ def test_synthetic_rejection_needs_a_length_and_excludes_block():
         )
 
 
-def test_flashinfer_synthetic_acceptance_requires_sampled_drafts():
-    # Without sampled drafts, synthetic acceptance stays on the greedy backend.
-    with pytest.raises(
-        ValueError, match="flashinfer with --enable-speculative-sampling"
-    ):
-        _args(enable_speculative_sampling=False, synthetic_acceptance_length=2.0)
-
-
 def test_greedy_synthetic_acceptance_is_unchanged():
     args = ServerArgs(
         model="x",
@@ -236,15 +363,12 @@ def test_greedy_synthetic_acceptance_is_unchanged():
         synthetic_acceptance_length=2.0,
     )
     assert args.speculative_rejection_sample_method == "synthetic"
-    assert not args.enable_speculative_sampling
 
 
-@pytest.mark.parametrize("sampled_drafts", [False, True])
-def test_sonic_synthetic_acceptance_over_either_draft_kind(sampled_drafts):
+def test_sonic_synthetic_acceptance():
     args = _args(
         speculative_algorithm="DSPARK",
         sampling_backend="sonic",
-        enable_speculative_sampling=sampled_drafts,
         synthetic_acceptance_length=3.0,
     )
     assert args.speculative_rejection_sample_method == "synthetic"
@@ -259,80 +383,53 @@ def test_synthetic_rejection_over_sampled_drafts_keeps_its_refusals():
         )
 
 
-def test_speculative_config_accepts_the_vllm_method_names():
-    config = (
-        '{"draft_sample_method": "probabilistic", '
-        '"rejection_sample_method": "block"}'
-    )
+def test_speculative_config_selects_only_rejection_methods():
     args = _args(
         speculative_algorithm="DSPARK",
-        enable_speculative_sampling=False,
-        speculative_config=config,
+        speculative_config='{"rejection_sample_method":"block"}',
     )
-    assert args.enable_speculative_sampling
     assert args.speculative_rejection_sample_method == "block"
     with pytest.raises(ValueError, match="conflicts with rejection_sample_method"):
         _args(
             speculative_rejection_sample_method="block",
-            speculative_config='{"rejection_sample_method": "standard"}',
+            speculative_config='{"rejection_sample_method":"standard"}',
         )
-    with pytest.raises(ValueError, match="draft_sample_method='greedy'"):
-        _args(speculative_config='{"draft_sample_method": "greedy"}')
-    with pytest.raises(ValueError, match="rejection_sample_method must be one of"):
-        _args(speculative_config='{"rejection_sample_method": "tree"}')
+    for method in ("target_only", "tree"):
+        with pytest.raises(ValueError, match="rejection_sample_method must be one of"):
+            _args(speculative_config=json.dumps({"rejection_sample_method": method}))
 
 
-def test_refuses_the_greedy_verifier():
-    with pytest.raises(ValueError, match="greedy verifies by exact match"):
-        _args(sampling_backend="greedy")
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("draft_sample_method", "greedy"),
+        ("draft_sample_method", "probabilistic"),
+        ("enable_speculative_sampling", False),
+        ("spec_reject_draft_prob_threshold", 0.1),
+    ],
+)
+def test_removed_options_report_json_migration(key, value):
+    with pytest.raises(ValueError, match=f"Remove {key}"):
+        _args(speculative_config=json.dumps({key: value}))
 
 
-@pytest.mark.parametrize("backend", ["triton", "triton_full"])
-def test_refuses_the_triton_verifiers(backend):
-    with pytest.raises(ValueError, match="target-sampled exact match"):
-        _args(sampling_backend=backend)
-
-
-def test_threshold_must_lie_in_the_fp32_sentinel_range():
-    with pytest.raises(ValueError, match="spec-reject-draft-prob-threshold"):
-        _args(spec_reject_draft_prob_threshold=0.9)
-    # Exactly 1.0 is the lowest safe value: no probability exceeds it.
-    assert (
-        _args(spec_reject_draft_prob_threshold=1.0).spec_reject_draft_prob_threshold
-        == 1.0
-    )
-    # The sentinel is threshold + 1.0 in fp32; the cap keeps it distinguishable.
-    top = SPEC_REJECT_DRAFT_PROB_THRESHOLD_MAX
-    assert (
-        _args(spec_reject_draft_prob_threshold=top).spec_reject_draft_prob_threshold
-        == top
-    )
-    with pytest.raises(ValueError, match="spec-reject-draft-prob-threshold"):
-        _args(spec_reject_draft_prob_threshold=top * 2)
-    with pytest.raises(ValueError, match="spec-reject-draft-prob-threshold"):
-        _args(spec_reject_draft_prob_threshold=float("nan"))
-
-
-def test_cli_flags_parse():
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--enable-speculative-sampling"],
+        ["--spec-reject-draft-prob-threshold", "2.0"],
+        ["--enable-draft-forward-batch-invariant"],
+    ],
+)
+def test_removed_cli_options_are_refused(options):
     import argparse
 
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)
-    ns = parser.parse_args(
-        [
-            "--model",
-            "x",
-            "--enable-speculative-sampling",
-            "--speculative-rejection-sample-method",
-            "block",
-            "--spec-reject-draft-prob-threshold",
-            "3.5",
-        ]
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["--model", "x", *options])
+    assert exc.value.code == 2
+    assert (
+        parser.parse_args(["--model", "x"]).speculative_rejection_sample_method
+        == "standard"
     )
-    assert ns.enable_speculative_sampling is True
-    assert ns.speculative_rejection_sample_method == "block"
-    assert ns.spec_reject_draft_prob_threshold == 3.5
-    ns = parser.parse_args(["--model", "x"])
-    assert ns.enable_speculative_sampling is False
-    assert ns.speculative_rejection_sample_method == "standard"
-    assert ns.spec_reject_draft_prob_threshold == 2.0

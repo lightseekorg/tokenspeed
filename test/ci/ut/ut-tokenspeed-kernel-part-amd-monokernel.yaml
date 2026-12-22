@@ -1,0 +1,28 @@
+api_version: ci.tokenspeed.io/v1
+name: ut-tokenspeed-kernel-part-amd-monokernel
+type: ut
+workflow_stage: unit-test
+# AMD splits the kernel suite across ut-tokenspeed-kernel,
+# ut-tokenspeed-kernel-part-amd-monokernel and ut-tokenspeed-kernel-part-amd-ops.
+triggers:
+  - per-commit
+  - manual
+# Kernel tests never import the runtime (a pre-commit hook checks it).
+ignore_changes:
+  - python/tokenspeed
+  - test/runtime
+changed_paths: true
+runner:
+  labels:
+    - amd-mi350-1gpu
+env:
+  CI: "true"
+# Kernel tests never import the runtime, so the job installs the kernel
+# packages only, without building the engine.
+install:
+  - bash test/ci_system/install_kernel_deps_rocm.sh
+ut:
+  commands:
+    - python3 -m pytest tokenspeed-kernel/test/amd/gfx950/ops/monokernel/ -v --durations=25
+report:
+  github_step_summary: true

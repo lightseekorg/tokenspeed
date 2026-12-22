@@ -60,6 +60,8 @@ def _retraction_config() -> "ts.SchedulerConfig":
     cfg = _fused_config(decode_input_tokens=1)
     cfg.disable_l2_cache = False
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
     cfg.num_host_pages = cfg.num_snapshot_pages = 33
     cfg.host_group_packing = [1] * len(cfg.cache_groups)
     cfg.max_retracted_requests = 1
@@ -174,10 +176,9 @@ class TestFusedStateTwoSlots:
         assert result["active"] == 0
 
     def test_two_slots_rotate_into_the_first_decode_and_decode_in_place(self):
-        """The prefill row reads a fresh zeroed block (slot 0) and writes slot 1;
-        the first decode rotates (the prompt-end state becomes slot 0, a fresh
-        slot 1 is written); every later decode releases slot 0 and writes slot 1
-        in place."""
+        """A cold-start prefill leaves slot 0 null and writes slot 1; the first
+        decode rotates (the prompt-end state becomes slot 0, a fresh slot 1 is
+        written); every later decode releases slot 0 and writes slot 1 in place."""
         scheduler = ts.Scheduler(_fused_config(decode_input_tokens=1))
         scheduler.submit_requests([_spec("r0", [1, 2, 3, 4], MAX_NEW_TOKENS)])
         plan = scheduler.next_execution_plan()
@@ -186,8 +187,8 @@ class TestFusedStateTwoSlots:
         zeroed = dict(plan.pages_to_zero)
         prefill_rows = _state_rows(prefill, "r0")
         for group, (slot0, slot1) in prefill_rows.items():
-            assert slot0 > 0 and slot1 > 0 and slot0 != slot1, (group, slot0, slot1)
-            assert slot0 in zeroed[group] and slot1 in zeroed[group], group
+            assert slot0 == 0 and slot1 > 0, (group, slot0, slot1)
+            assert zeroed[group] == [slot1], group
 
         _advance(scheduler, "r0", [201])
         plan = scheduler.next_execution_plan()
@@ -258,9 +259,12 @@ class TestDeferredDecodeState:
                 hard_pin_us=1000,
                 lookup_timeout_us=100,
                 min_fetch_tokens=cfg.prefix_granularity,
-                landing_tier=ts.PeerLandingTier.Device,
-                max_host_landing_blocks=0,
-                host_ready_timeout_us=0,
+                landing_tier=ts.PeerLandingTier.Host,
+                max_host_landing_bytes=cfg.num_host_pages - 1,
+                host_block_bytes=[1] * len(cfg.cache_groups),
+                host_rank_count=1,
+                host_ready_timeout_us=1000,
+                versioned_shards=False,
             )
         groups = cfg.cache_groups
         for group in groups:
@@ -308,7 +312,8 @@ class TestDeferredDecodeState:
             group: pairs.tolist()
             for group, pairs in retraction.state_folds_arrays().items()
         }
-        expected = {group: [[slot, page]] for group, page in live.items()}
+        # (page, execution slot): fused rows are their own execution slots.
+        expected = {group: [[page, slot]] for group, page in live.items()}
         assert folds == (expected if deferred else {})
 
 

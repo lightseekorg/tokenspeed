@@ -31,13 +31,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from tokenspeed_kernel.numerics.torch.activation import torch_silu_and_mul
 from tokenspeed_kernel.numerics.torch.moe import (
-    DequantizedExperts,
+    mxfp4_silu_moe_experts,
     mxfp4_situ_moe_experts,
-    torch_moe_experts,
 )
-from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
 from tokenspeed_kernel.ops.moe.marlin import (
     _swiglu_limit,
     marlin_mxfp4_moe_weights,
@@ -248,28 +245,6 @@ def test_marlin_mxfp4_silu_without_situ_beta() -> None:
     torch.testing.assert_close(actual.float(), expected.float(), atol=5e-2, rtol=5e-2)
 
 
-def _clamped_swiglu_moe_reference(
-    x, raw, topk_ids, topk_weights, limit: float | None
-) -> torch.Tensor:
-    """Routed MXFP4 experts with the checkpoint's SwiGLU clamp: ``gate`` is
-    clipped from above only, ``up`` on both sides, before ``silu(gate) * up``
-    (DeepSeek-V4.1 ``inference/model.py`` ``Expert.forward``)."""
-    return torch_moe_experts(
-        x,
-        DequantizedExperts(dequantize_mxfp4, raw["w13_weight"], raw["w13_scale"]),
-        DequantizedExperts(dequantize_mxfp4, raw["w2_weight"], raw["w2_scale"]),
-        topk_ids,
-        topk_weights,
-        activation=lambda gate_up: torch_silu_and_mul(gate_up.bfloat16(), limit),
-        w13_bias=None,
-        w2_bias=None,
-        quantize_input=None,
-        quantize_intermediate=None,
-        round_expert_output=torch.Tensor.bfloat16,
-        first_expert=0,
-    ).to(x.dtype)
-
-
 @pytest.mark.parametrize("ep_size", [1, 2])
 def test_marlin_mxfp4_swiglu_honors_checkpoint_clamp_limit(ep_size: int) -> None:
     """``w.swiglu_arg.limit`` must reach the GEMM1 epilogue. Weights are scaled
@@ -305,8 +280,26 @@ def test_marlin_mxfp4_swiglu_honors_checkpoint_clamp_limit(ep_size: int) -> None
     )
     topk_weights = topk_weights / topk_weights.sum(-1, keepdim=True)
 
-    expected = _clamped_swiglu_moe_reference(x, raw, topk_ids, topk_weights, limit)
-    unclamped = _clamped_swiglu_moe_reference(x, raw, topk_ids, topk_weights, None)
+    expected = mxfp4_silu_moe_experts(
+        x,
+        raw["w13_weight"],
+        raw["w13_scale"],
+        raw["w2_weight"],
+        raw["w2_scale"],
+        topk_ids,
+        topk_weights,
+        limit=limit,
+    )
+    unclamped = mxfp4_silu_moe_experts(
+        x,
+        raw["w13_weight"],
+        raw["w13_scale"],
+        raw["w2_weight"],
+        raw["w2_scale"],
+        topk_ids,
+        topk_weights,
+        limit=None,
+    )
     magnitude = expected.float().abs().max()
     assert (
         expected.float() - unclamped.float()

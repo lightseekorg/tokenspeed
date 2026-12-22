@@ -232,13 +232,73 @@ class Qwen3ForCausalLM(BaseCausalLM):
             (".gate_up_proj.", ".up_proj.", 1),
         ]
 
-    def load_weights(
-        self, weights: Iterable[tuple[str, torch.Tensor]], **kwargs: Any
-    ) -> set[str]:
-        # Qwen3-Embedding checkpoints omit the backbone's model prefix.
-        if "Embedding" in self.config.name_or_path:
-            weights = ((add_prefix(name, "model"), w) for name, w in weights)
-        return super().load_weights(weights, **kwargs)
+    @property
+    def supports_weight_discard(self) -> bool:
+        # Enable the new recovery contract on NPU without changing GPU support.
+        return all(parameter.device.type == "npu" for parameter in self.parameters())
+
+    def required_weight_update_names(self) -> set[str]:
+        stacked = self.get_stacked_params_mapping()
+        names = set()
+        for name, _ in self.named_parameters():
+            sources = {
+                name.replace(fused, source)
+                for fused, source, _ in stacked
+                if fused in name
+            }
+            names.update(sources or {name})
+        return names
+
+    def weight_discard_redundant_checkpoint_names(self) -> frozenset[str]:
+        # Some tied checkpoints also export the head. The canonical embedding
+        # key must still arrive and is the only writer of the shared storage.
+        return (
+            frozenset({"lm_head.weight"})
+            if self.lm_head is self.model.embed_tokens
+            else frozenset()
+        )
+
+    def weight_discard_ignored_disk_checkpoint_names(self) -> frozenset[str]:
+        # Rotary frequencies are derived on startup. Checkpoints can store
+        # them on the backbone or on each attention layer.
+        prefixes = ["model"]
+        prefixes.extend(
+            f"model.layers.{layer_id}.self_attn"
+            for layer_id in range(len(self.model.layers))
+        )
+        names = {
+            f"{prefix}.{name}"
+            for prefix in prefixes
+            for name in self.get_skip_weight_names()
+        }
+        # Qwen3 builds its decoder and embedding on every rank, but only
+        # the last pipeline rank owns the output head.
+        if not self.mapping.is_last_pp_rank:
+            names.add("lm_head.weight")
+        return frozenset(names)
+
+    def weight_discard_preserved_tensors(self) -> tuple[torch.Tensor, ...]:
+        return tuple(self.buffers())
+
+    @staticmethod
+    def canonical_checkpoint_items(
+        items: Iterable[tuple[str, Any]],
+    ) -> Iterable[tuple[str, Any]]:
+        """Qwen3-Embedding exports the same backbone without the model prefix."""
+        sources: dict[str, str] = {}
+        for name, value in items:
+            canonical = (
+                f"model.{name}"
+                if name.startswith(("layers.", "embed_tokens.", "norm.", "rotary_emb."))
+                else name
+            )
+            previous = sources.setdefault(canonical, name)
+            if previous != name:
+                raise ValueError(
+                    f"Conflicting checkpoint names {previous!r} and {name!r} "
+                    f"both supply {canonical!r}"
+                )
+            yield canonical, value
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

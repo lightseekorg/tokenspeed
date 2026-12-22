@@ -272,6 +272,10 @@ class TestFinishTailHitCopyCudaTest:
         page_count = arena.plan.group("kv").page_count
         scheduler = ts.Scheduler(
             make_config(
+                prefix_cache_evict_policy="lru",
+                prefix_cache_gds_prefill_cost=None,
+                prefix_cache_gds_disk_block_costs=(),
+                evict_host_tail_checkpoints_first=False,
                 num_device_pages=page_count,
                 max_scheduled_tokens=256,
                 max_batch_size=4,
@@ -285,6 +289,8 @@ class TestFinishTailHitCopyCudaTest:
                 host_group_packing=(),
                 max_retracted_requests=0,
                 host_write_policy="write_through",
+                host_store_hold_max_plans=None,
+                host_store_hold_max_blocks=None,
                 prefill_decode_interval=0,
                 prefill_decode_min_interval=0,
                 max_consecutive_prefill_rounds=0,
@@ -459,6 +465,10 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         )
         executor = HostCacheExecutor(
             pool,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
             draft_pool=None,
             l2_tier=True,
             host_ratio=1.0,
@@ -471,6 +481,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             ),
             slot_state_exporters=None,
             io_backend="kernel",
+            huffman_config=None,
             attn_tp_rank=0,
             kvp_rank=0,
             nprocs_per_node=1,
@@ -490,11 +501,19 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         model_executor._cache_runtime_contract = arena.runtime_contract
         model_executor._cache_kvp_rank = 0
         model_executor.drafter = None
-        handle = DeviceHandle(model_executor, host_cache_executor=executor)
+        handle = DeviceHandle(
+            model_executor,
+            host_cache_executor=executor,
+            fence_l2_transfers_before_forward=False,
+        )
         # This thread is the forward thread: the handle's work runs here.
-        handle.bind_forward_thread()
+        handle.bind_device_thread()
         try:
             scheduler_config = make_config(
+                prefix_cache_evict_policy="lru",
+                prefix_cache_gds_prefill_cost=None,
+                prefix_cache_gds_disk_block_costs=(),
+                evict_host_tail_checkpoints_first=False,
                 num_device_pages=scheduler_cache_geometry_from_pool(
                     pool
                 ).num_device_pages,
@@ -511,6 +530,8 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                 max_retracted_requests=0,
                 storage_config=None,
                 host_write_policy="write_back",
+                host_store_hold_max_plans=None,
+                host_store_hold_max_blocks=None,
                 prefill_decode_interval=0,
                 prefill_decode_min_interval=0,
                 max_consecutive_prefill_rounds=0,
@@ -784,6 +805,10 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         )
         executor = HostCacheExecutor(
             pool,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
             draft_pool=None,
             l2_tier=True,
             host_ratio=1.0,
@@ -797,6 +822,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             ),
             slot_state_exporters=(),
             io_backend="kernel",
+            huffman_config=None,
             attn_tp_rank=0,
             kvp_rank=0,
             nprocs_per_node=1,
@@ -815,8 +841,12 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         model_executor._cache_runtime_contract = arena.runtime_contract
         model_executor._cache_kvp_rank = 0
         model_executor.drafter = None
-        handle = DeviceHandle(model_executor, host_cache_executor=executor)
-        handle.bind_forward_thread()
+        handle = DeviceHandle(
+            model_executor,
+            host_cache_executor=executor,
+            fence_l2_transfers_before_forward=False,
+        )
+        handle.bind_device_thread()
 
         x, y, z = 1, 2, 3
         x_segments, y_segments, z_segments = (
@@ -1001,6 +1031,10 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         )
         executor = HostCacheExecutor(
             pool,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
             draft_pool=None,
             l2_tier=True,
             host_ratio=1.0,
@@ -1014,6 +1048,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             ),
             slot_state_exporters=(),
             io_backend="kernel",
+            huffman_config=None,
             attn_tp_rank=0,
             kvp_rank=0,
             nprocs_per_node=1,
@@ -1031,8 +1066,12 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         model_executor._cache_runtime_contract = arena.runtime_contract
         model_executor._cache_kvp_rank = 0
         model_executor.drafter = None
-        handle = DeviceHandle(model_executor, host_cache_executor=executor)
-        handle.bind_forward_thread()
+        handle = DeviceHandle(
+            model_executor,
+            host_cache_executor=executor,
+            fence_l2_transfers_before_forward=False,
+        )
+        handle.bind_device_thread()
 
         x, y, z = 1, 2, 3
         x_segments, y_segments, z_segments = (
