@@ -328,7 +328,24 @@ def test_packed_rejection_reads_original_slot_and_skips_unavailable_proposals():
         draft_pool_indices=torch.tensor([3, 1]),
     )
     assert count.tolist() == [0, 0]
-    torch.testing.assert_close(residual, torch.tensor([[0.5, 0.0], [0.6, 0.4]]))
+    torch.testing.assert_close(residual, torch.tensor([[1.0, 0.0], [0.6, 0.4]]))
+
+
+@pytest.mark.parametrize("token", [-1, 2, 0])
+def test_packed_rejection_stops_at_invalid_or_zero_probability_token(token):
+    probs = torch.tensor([[0.75, 0.25], [0.0, 1.0]])
+    q = torch.tensor([[[0.0, 1.0], [0.0, 0.0]]])
+    count, residual = packed_acceptance(
+        probs,
+        torch.tensor([[1, token]]),
+        torch.tensor([0, 2]),
+        torch.full((1, 2), 0.5),
+        draft_probs=q,
+        draft_pool_indices=torch.tensor([0]),
+    )
+    assert count.tolist() == [0]
+    expected = probs[0] if token != 0 else torch.tensor([1.0, 0.0])
+    torch.testing.assert_close(residual[0], expected)
 
 
 def test_bind_target_verify_backend_rejects_unpacked_target_attention():
@@ -395,8 +412,10 @@ def test_ascend_full_capture_variants_gate_packed_full_behind_diag_env(monkeypat
 
 
 @pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend NPU")
+@pytest.mark.parametrize("role", [None, "decode"])
 def test_ascend_full_verify_packed_broadcasts_output_pack_and_accumulates_prefix(
     monkeypatch,
+    role,
 ):
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.ascend_full import (
@@ -413,7 +432,7 @@ def test_ascend_full_verify_packed_broadcasts_output_pack_and_accumulates_prefix
         assert len(tensors) == 1
         assert tensors[0] is self._output_pack_buf
         # Broadcast must happen before prefix counts are accumulated.
-        assert self._counts.sum().item() == 0
+        assert self._counts.sum().item() == (batch if role == "decode" else 0)
         pack = tensors[0]
         local_predict = pack[: batch * width].cpu().tolist()
         local_lengths = (
@@ -437,6 +456,7 @@ def test_ascend_full_verify_packed_broadcasts_output_pack_and_accumulates_prefix
             synthetic_acceptance_length=None,
             sampling_stream="batch",
             logprob_order="torch",
+            disaggregation_mode=role,
             max_bs=batch,
             max_draft_tokens_per_req=width,
             max_req_pool_size=batch,
@@ -495,6 +515,8 @@ def test_ascend_full_verify_packed_broadcasts_output_pack_and_accumulates_prefix
     assert lengths.cpu().tolist() == [2, 3]
 
     expected_counts = torch.zeros((batch + 1, vocab), dtype=torch.int32)
+    if role == "decode":
+        expected_counts[1:, 0] = 1
     expected_counts[1, [20, 21]] = 1
     expected_counts[2, [30, 31, 32]] = 1
     assert torch.equal(backend._counts.cpu(), expected_counts)

@@ -14,8 +14,9 @@ and fail fast in `DFlash.bind_target_verify_backend` until a packed-capable targ
 attention backend is selected.
 
 The built-in `ascend_full` sampler handles fixed-width chain rejection and
-packed verification with dense proposals. Native
-tiers still run during adaptive serving. The packed path reads FP32
+packed verification with dense proposals. Both paths count the first anchor
+from Prefill once on Decode and use the same random draw selection.
+The packed path reads FP32
 `draft_probs[slot, step]` with the original request slots and the shared
 `DRAFT_REJECT_THRESHOLD`. Greedy draws require one-hot rows. Producers record
 the sampled IDs at the write slots before publishing the draft window.

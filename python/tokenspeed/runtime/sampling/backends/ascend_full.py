@@ -469,6 +469,18 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         )
         return sampled, lengths
 
+    def _consume_remote_anchor(
+        self, sampling_info: SamplingBatchInfo, candidates: torch.Tensor
+    ) -> None:
+        if self._pending_remote_anchor is not None:
+            # Column zero came from Prefill on first use. Later anchors are
+            # already in the emitted prefix. Keep all TP replicas in sync.
+            slots = sampling_info.req_pool_indices.long()
+            pending = self._pending_remote_anchor.index_select(0, slots)
+            anchors = candidates[:, 0].long().clamp(0, self.config.vocab_size - 1)
+            self._accumulate_counts(slots, anchors, pending)
+            self._pending_remote_anchor.index_fill_(0, slots, 0)
+
     def _verification_coins(
         self, info: SamplingBatchInfo, bs: int, width: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -656,14 +668,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             if candidates_local.dtype == torch.int32
             else candidates_local.to(torch.int32)
         )
-        if self._pending_remote_anchor is not None:
-            # Column zero came from Prefill on first use. Later anchors are
-            # already in the emitted prefix. Keep all TP replicas in sync.
-            slots = sampling_info.req_pool_indices.long()
-            pending = self._pending_remote_anchor.index_select(0, slots)
-            anchors = candidates[:, 0].long().clamp(0, self.config.vocab_size - 1)
-            self._accumulate_counts(slots, anchors, pending)
-            self._pending_remote_anchor.index_fill_(0, slots, 0)
+        self._consume_remote_anchor(sampling_info, candidates)
 
         # The fused operator has no input for the proposal distribution.
         can_mega_verify = (
@@ -858,6 +863,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         if sampling_info.draft_q is not None:
             raise ValueError("Packed Ascend verify requires a dense chain verifier")
         recorded = self._validate_draft_probs(sampling_info.draft_probs, width)
+        self._consume_remote_anchor(sampling_info, candidates)
         rows = torch.arange(
             logits_output.next_token_logits.shape[0], device=candidates.device
         )
@@ -875,13 +881,13 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         probs = self._sampling_probs(
             logits, temperatures[owners], top_ks[owners], top_ps[owners], min_ps[owners]
         )
-        row0 = sampling_info.batch_row_offset
+        coins, final_coins = self._verification_coins(sampling_info, batch, width)
         predict, lengths = verify_packed_chain(
             probs,
             candidates,
             query_start_loc,
-            self._coins_buf[row0 : row0 + batch, :width],
-            self._final_coins_buf[row0 : row0 + batch],
+            coins,
+            final_coins,
             self._sampling_workspace,
             draft_probs=recorded,
             draft_pool_indices=slots,

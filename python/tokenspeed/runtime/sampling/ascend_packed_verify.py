@@ -33,11 +33,13 @@ def packed_acceptance(
     lengths = indptr.diff()
     rows = (indptr[:-1, None] + columns).clamp_max(probs.shape[0] - 1)
     next_ids = candidates[:, 1:].long()
-    px = probs[rows, next_ids]
+    in_vocab = (next_ids >= 0) & (next_ids < probs.shape[1])
+    safe_ids = next_ids.clamp(0, probs.shape[1] - 1)
+    px = probs[rows, safe_ids]
     valid = columns < lengths[:, None] - 1
-    qx = draft_probs[draft_pool_indices[:, None], columns, next_ids]
-    available = qx <= DRAFT_REJECT_THRESHOLD
-    accepted = available & (coins[:, :-1] * qx < px)
+    qx = draft_probs[draft_pool_indices[:, None], columns, safe_ids]
+    available = in_vocab & (qx <= DRAFT_REJECT_THRESHOLD)
+    accepted = available & (qx > 0) & (coins[:, :-1] * qx < px)
     count = (accepted & valid).long().cumprod(1).sum(1)
     final_row = (indptr[:-1] + count).clamp_max(probs.shape[0] - 1)
     residual = probs.index_select(0, final_row)
@@ -46,8 +48,10 @@ def packed_acceptance(
     step = count.clamp_max(width - 2)
     q_final = draft_probs[draft_pool_indices, step]
     subtract = rejected & available.gather(1, step[:, None]).squeeze(1)
+    difference = (residual - q_final).clamp_min(0)
+    mass = difference.sum(1, keepdim=True)
     residual = torch.where(
-        subtract[:, None], (residual - q_final).clamp_min(0), residual
+        subtract[:, None] & (mass > 0), difference / mass.clamp_min(1e-38), residual
     )
     return count, residual
 
@@ -73,7 +77,8 @@ def verify_packed_chain(
         draft_probs=draft_probs,
         draft_pool_indices=draft_pool_indices,
     )
-    # The native primitive performs its own CDF normalization; no extra sort.
+    if final_coins.ndim == 2:
+        final_coins = final_coins.gather(1, count[:, None]).squeeze(1)
     bonus = sample_from_probs(residual.contiguous(), final_coins, workspace)
     columns = torch.arange(candidates.shape[1], device=probs.device)[None, :]
     next_ids = torch.cat((candidates[:, 1:], candidates[:, -1:]), dim=1)
