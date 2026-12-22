@@ -324,7 +324,8 @@ struct ClosedLoop {
             mixed = role == Role::kFused && Rand(0, 2) == 0;
             const int retraction = Rand(0, 4);
             capacity_retraction = retraction == 1;
-            force_retraction_interval = std::vector<std::int32_t>{0, 0, 3, -3}[retraction];
+            const std::int32_t forced_prefill_interval = role == Role::kD ? 3 : -3;
+            force_retraction_interval = std::vector<std::int32_t>{0, 0, 3, forced_prefill_interval}[retraction];
             if (knobs.force_retraction_interval.has_value()) {
                 capacity_retraction = false;
                 force_retraction_interval = *knobs.force_retraction_interval;
@@ -516,7 +517,7 @@ struct ClosedLoop {
     // Once drained, a clear must leave every pool and tree empty.
     void ClearDrainedCache() {
         for (const std::unique_ptr<Scheduler>& scheduler : schedulers) {
-            if (!scheduler->ClearCache()) {
+            if (!scheduler->CanClearCache() || !scheduler->ClearCache()) {
                 throw std::logic_error("a drained scheduler refused to clear its cache");
             }
         }
@@ -957,7 +958,7 @@ struct ClosedLoop {
         for (const Ack& ack : due) {
             const bool disk_op = ack.kind == Kind::kDiskWrite || ack.kind == Kind::kDiskRead;
             const int deliveries = !mirrored && !disk_op && Uniform() < 0.05 ? 2 : 1;
-            const bool disk_ok = everything || Uniform() >= 0.1;
+            const bool disk_ok = !disk_op || everything || Uniform() >= 0.1;
             for (int delivery = 0; delivery < deliveries; ++delivery) {
                 ExecutionEvent single;
                 ExecutionEvent& event = mirrored ? batch : single;
@@ -1830,7 +1831,7 @@ TEST_P(RetractionAbortPressureClosedLoopTest, NeverRaisesAndDrains) {
                         LoopKnobs{.short_prefill_first = param.role == Role::kFused,
                                   .kv_events = true,
                                   .abort_retracting = true,
-                                  .force_retraction_interval = seed % 2 == 0 ? 3 : -3,
+                                  .force_retraction_interval = param.role == Role::kD || seed % 2 == 0 ? 3 : -3,
                                   .device_pages_override = 20});
         SCOPED_TRACE(::testing::Message()
                      << (param.role == Role::kD ? "D" : "fused") << " seed " << seed

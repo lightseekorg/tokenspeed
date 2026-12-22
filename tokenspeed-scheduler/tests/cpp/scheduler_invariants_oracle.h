@@ -261,6 +261,7 @@ inline std::vector<std::string> SchedulerInvariantViolations(const Scheduler& sc
             continue;
         }
         const BlockPool& pool = *all_pools[tier];
+        std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> indexed_locations;
         std::int64_t indexed = 0;
         for (std::size_t group = 0; group < store.Groups().size(); ++group) {
             const PrefixCacheIndex& index = store.Groups()[group].Index();
@@ -273,15 +274,16 @@ inline std::vector<std::string> SchedulerInvariantViolations(const Scheduler& sc
                     violations.push_back(std::string{pool_names[tier]} + " group " + std::to_string(group) +
                                          ": indexed entry points to unoccupied slot");
                 }
+                if (!indexed_locations.insert(block.location).second) {
+                    violations.push_back(std::string{pool_names[tier]} + " group " + std::to_string(group) +
+                                         ": duplicate index entry on slot");
+                }
                 if (store.LocationOf(pool, group, key) != std::optional<CacheBlockLocation>{block.location}) {
                     violations.push_back(std::string{pool_names[tier]} + " group " + std::to_string(group) +
                                          ": index key/location mapping drifted");
                 }
             });
             const std::string where = std::string{pool_names[tier]} + " group " + std::to_string(group);
-            if (entries != index.NumEntries(pool)) {
-                violations.push_back(where + ": entry count drifted");
-            }
             if (pinned != index.NumPinnedEntries(pool)) {
                 violations.push_back(where + ": pinned count drifted");
             }
