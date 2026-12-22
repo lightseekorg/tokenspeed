@@ -648,7 +648,6 @@ private:
     };
     template <bool TrackStats>
     std::vector<ContentHash> refreshBoundaryRoutesImpl(bool disk_enabled, BoundaryRouteRefreshStats* stats);
-    std::vector<ContentHash> refreshBoundaryRoutesForTest(bool disk_enabled, BoundaryRouteRefreshStats& stats);
 
     struct AcquiredPrefix {
         CoordinatorMatch device;

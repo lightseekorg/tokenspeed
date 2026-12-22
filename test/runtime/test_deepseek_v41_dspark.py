@@ -1896,6 +1896,7 @@ def test_adaptive_v41_launch_contract(field, value):
     args.disable_prefill_graph = True
     args.grammar_backend = "none"
     args.mapping = _mapping(0, 1, 1)
+    args.normalize_adaptive_verify()
     if field is not None:
         setattr(args, field, value)
         with pytest.raises(ValueError):
@@ -1904,6 +1905,7 @@ def test_adaptive_v41_launch_contract(field, value):
         args.validate_dsv41_adaptive_dspark()
     # With no opt-in, existing launch configurations incur no new restrictions.
     args.enable_dsv41_adaptive_dspark = False
+    args.enable_adaptive_verify = False
     args.validate_dsv41_adaptive_dspark()
     sonic_args = ServerArgs.__new__(ServerArgs)
     sonic_args.enable_dsv41_adaptive_dspark = True
@@ -2024,7 +2026,7 @@ def test_small_or_padded_batches_keep_full_verification(actual, padded):
     drafter.spec_num_tokens = 6
     drafter.block_size = 5
     drafter.adaptive_verify = drafter._new_adaptive_verify(
-        VerifyBudgetPolicy(True, 32, 6, 0.02)
+        VerifyBudgetPolicy(True, 32, 6, 0.02, reserve_padding_anchors=True)
     )
     drafter.draft_model = SimpleNamespace(mapping=_mapping(0, 1, 1))
     ctx = ForwardContext(
@@ -2157,7 +2159,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 4
     drafter.adaptive_verify = drafter._new_adaptive_verify(
-        VerifyBudgetPolicy(True, 4, 6, 0.02)
+        VerifyBudgetPolicy(True, 4, 6, 0.02, reserve_padding_anchors=True)
     )
     drafter.confidence_scores = torch.empty(1, device="cuda")
     drafter.verify_graph_token_step = 4
@@ -2490,7 +2492,7 @@ def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
                 "per-request",
                 "--disable-prefill-graph",
             ],
-            "adaptive DSpark requires real acceptance",
+            "adaptive verification requires real acceptance",
         ),
     ],
 )
@@ -2536,7 +2538,9 @@ def test_bind_sampling_backend_contracts_for_sonic():
         )
         drafter.block_size = width - 1
         drafter.adaptive_verify = (
-            drafter._new_adaptive_verify(VerifyBudgetPolicy(True, 1, width, 0.02))
+            drafter._new_adaptive_verify(
+                VerifyBudgetPolicy(True, 1, width, 0.02, reserve_padding_anchors=True)
+            )
             if adaptive
             else None
         )
@@ -3031,7 +3035,7 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 2
     drafter.adaptive_verify = drafter._new_adaptive_verify(
-        VerifyBudgetPolicy(True, 2, 6, 0.02)
+        VerifyBudgetPolicy(True, 2, 6, 0.02, reserve_padding_anchors=True)
     )
     drafter.confidence_scores = torch.full((8, 5), float("inf"), device="cuda")
     drafter._confidence_admission_ids = [None] * 8

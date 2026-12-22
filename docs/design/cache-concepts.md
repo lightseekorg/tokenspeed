@@ -4123,7 +4123,8 @@ starts with an empty history slot.
 
 Under pressure, `PublicationPreview` describes the completed components that
 the admission will publish. It reuses `CompletedBlockRanges` and the recovery
-resolver, and augments plan-local lineage and coverage. A new intermediate
+resolver. It keeps the hashes of recoverable checkpoints and the locations
+their routes need, without copying the completed token span. A new intermediate
 State can shorten a descendant's fallback and reduce its exclusive suffix
 before the next victim is chosen. The preview changes no live registration,
 stamp, watermark or reference count.
