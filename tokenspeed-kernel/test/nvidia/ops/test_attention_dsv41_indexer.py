@@ -61,7 +61,7 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
-from utils import assert_no_triton_compile
+from utils import assert_no_triton_compile, recorded_triton_launches
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -496,7 +496,7 @@ def test_full_score_bf16_producer_masking_and_selection(
         )
         # Dense scoring masks the MQA logits in place whether or not block
         # candidates follow; select_candidates then reads the same view.
-        scores = deep_gemm._dense_scores(
+        scores, actual_ends = deep_gemm._dense_scores(
             queries,
             keys,
             weights,
@@ -505,7 +505,10 @@ def test_full_score_bf16_producer_masking_and_selection(
             capacity,
             torch.zeros_like(ends),
             table[0],
+            None,
+            0,
         )
+        torch.testing.assert_close(actual_ends, ends, rtol=0, atol=0)
         blocks = None
     assert scores.dtype == torch.bfloat16
     position = torch.arange(capacity, device="cuda")[None, :]
@@ -776,6 +779,64 @@ def test_packed_dense_histories_match_paged_scoring(history_rows):
     torch.testing.assert_close(dense_counts, paged_counts, rtol=0, atol=0)
     for row in range(tokens):
         assert set(dense_ids[row].tolist()) == set(paged_ids[row].tolist())
+
+
+def test_full_prefill_shares_only_geometry_across_layers_and_tiles():
+    _, _, cache, pages, lengths, _, _ = _sparse_inputs(7, 8, False)
+    table = torch.cat((pages[:1].expand(3, -1), pages[1:2].expand(4, -1)))
+    lengths.copy_(torch.tensor([0, 77, 8192, 64, 129, 301, 65535], device="cuda"))
+    q = torch.randn((7, 32, 128), device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn_like(q[..., 0])
+    layer_a = cache[:, :4352].view(-1, 64, 68)
+    layer_b = layer_a.flip(0)
+
+    def select(keys, chunk, metadata):
+        return dsv41.index_topk(
+            q,
+            weights,
+            keys,
+            table,
+            lengths,
+            None,
+            32,
+            0,
+            8,
+            chunk,
+            256,
+            None,
+            None,
+            solution="deep_gemm",
+            index_metadata=metadata,
+        )[:2]
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), recorded_triton_launches() as launches:
+        shared = dsv41.new_index_metadata(table, lengths, None, history_rows=(3, 4))
+        first = select(layer_a, 3, shared)
+    assert launches.count("_dense_ranges") == 3
+    with recorded_triton_launches() as launches:
+        second = select(layer_b, 3, shared)
+    assert "_dense_ranges" not in launches
+    torch.cuda.current_stream().wait_stream(stream)
+    assert not torch.equal(first[0], second[0])
+    for chunk in (3, 4):
+        actual = second if chunk == 3 else select(layer_b, chunk, shared)
+        fresh = dsv41.new_index_metadata(table, lengths, None, history_rows=(3, 4))
+        expected = select(layer_b, chunk, fresh)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    # Capture on the producer stream after warmup. The graph must still
+    # record the table and range producers even with a populated eager cache.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        replayed = select(layer_b, 3, shared)
+    lengths.copy_(torch.tensor([0, 0, 23, 1, 128, 4096, 32768], device="cuda"))
+    table[:, 0] = -1
+    graph.replay()
+    refreshed = dsv41.new_index_metadata(table, lengths, None, history_rows=(3, 4))
+    expected = select(layer_b, 3, refreshed)
+    torch.testing.assert_close(replayed, expected, rtol=0, atol=0)
 
 
 def test_dense_scoring_rejects_windows_over_the_logits_budget(monkeypatch):
@@ -1505,6 +1566,73 @@ def _check_full_live_scores(actual, expected, lengths):
     torch.testing.assert_close(
         actual[initialized], expected[initialized], rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize(
+    "queries, capacity, histories, scheduled",
+    [
+        (64, 16_384 - 64, 2, False),
+        (64, 16_384, 2, True),
+        (64, 131_072 - 64, 1, False),
+        (64, 131_072, 1, True),
+        (131_072, 16_384, 2, False),  # Shared memory limit.
+        (8192, 524_288, 1024, False),  # Unsigned 32-bit cost limit.
+    ],
+)
+def test_dense_schedule_width_and_resource_limits(
+    queries, capacity, histories, scheduled
+):
+    starts = torch.zeros(queries, device="cuda", dtype=torch.int32)
+    ends = torch.full_like(starts, 127)
+    api = deep_gemm._api_for(32, starts.device)
+    schedule = deep_gemm._dense_schedule(
+        api, starts, ends, histories * capacity, capacity, 32
+    )
+    assert (schedule is not None) == scheduled
+
+
+def test_packed_prefill_graph_tracks_changed_history_ranges(full_mqa_dtype):
+    queries, weights, cache, pages, lengths, _, _ = _sparse_inputs(7, 8, False)
+    weights = weights.to(full_mqa_dtype)
+    table = torch.cat((pages[:1].expand(3, -1), pages[1:2].expand(4, -1)))
+    width = table.shape[1] * 64
+    keys, history, starts = deep_gemm._pack_index_keys(cache, table, (3, 4), None)
+
+    def score():
+        return deep_gemm._dense_scores(
+            queries,
+            keys,
+            weights,
+            lengths,
+            cache.shape[0],
+            width,
+            starts,
+            history,
+            None,
+            0,
+        )[0]
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        score()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            scores = score()
+    torch.cuda.current_stream().wait_stream(stream)
+
+    # The first four-row query block straddles the two packed histories.
+    for counts in (
+        [0, 0, 0, 1, 257, 32767, width],
+        [512, 49152, width - 1, 0, 1, 33, 99],
+    ):
+        lengths.copy_(torch.tensor(counts, device="cuda", dtype=torch.int32))
+        scores.fill_(torch.nan)
+        graph.replay()
+        expected = _run_full_scores(
+            queries, weights, cache, table, lengths, width, 64, None
+        )
+        _check_full_live_scores(scores, expected, lengths)
 
 
 def test_full_grouped_scores_match_independent_native_rows():

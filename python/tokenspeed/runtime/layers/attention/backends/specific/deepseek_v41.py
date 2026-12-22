@@ -2169,8 +2169,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         Full scans device-visible history; Reindex scans shape-bounded candidates.
         Replicated-cache decode scores the caller's complete query batch;
         owner-local history retains per-request windows. Canonical replicated-cache
-        prefill batches request windows into one index_topk call within the
-        index_logit_rows budget. TP gathers Q/weight once per call.
+        prefill bounds each logits tile by index_logit_rows. A long request
+        can reuse one packed history across tiles. TP gathers Q/weight once per call.
         """
         from tokenspeed_kernel.ops.attention import dsv41
 
@@ -2357,7 +2357,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         )
         block_lens = torch.empty(n, dtype=torch.int32, device=self.device)
         # Canonical replicated-cache prefill batches request windows so one
-        # index_topk call covers the index_logit_rows budget. KVP windows stay
+        # logits tile fits the index_logit_rows budget. KVP windows stay
         # per request; other prefill windows use 256-row tiles and decode
         # scores its whole batch.
         canonical_prefill = window is not None
@@ -2599,6 +2599,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 packed = all_gather(packed, self.kvp_group, dim=1)
                 dsv41.merge_index_candidates(packed, rows[start:stop], lens[start:stop])
                 continue
+            query_chunk = _indexer_query_chunk_size(stop - start)
+            if len(members) == 1 and not reindex:
+                # A single packed history may span several logits tiles.
+                query_chunk = min(
+                    query_chunk, dsv41.index_logit_rows(geometry.table.shape[1] * 64)
+                )
             topk_args = (
                 index_q[start:stop],
                 index_weights[start:stop],
@@ -2609,7 +2615,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 self.spec.index_topk,
                 candidate_capacity if produce_candidates else 0,
                 self.spec.candidate_block_size,
-                _indexer_query_chunk_size(stop - start),
+                query_chunk,
                 256,
                 index_process_group,
                 outputs,
@@ -4934,7 +4940,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         return pieces
 
     def _merge_index_windows(self, windows, ratio, reindex):
-        """Merge request windows, splitting a request whose own Q×K exceeds one call."""
+        """Batch requests by logits budget and share long histories across tiles."""
         from tokenspeed_kernel.ops.attention import dsv41
 
         # Hopper and portable scorers tile each request internally; merging
@@ -4975,6 +4981,17 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             start = batch[0][0]
             stop = batch[-1][1]
             members = tuple((item[2], item[1] - item[0]) for item in batch)
+            # Join only consecutive tiles owned entirely by the same span.
+            # A partial last tile can still batch with the following request.
+            if (
+                len(members) == 1
+                and merged
+                and merged[-1][1] == start
+                and len(merged[-1][2]) == 1
+                and merged[-1][2][0][0] is members[0][0]
+            ):
+                start, _, _ = merged.pop()
+                members = ((members[0][0], stop - start),)
             merged.append((start, stop, members))
             batch = []
             rows = 0
