@@ -4908,6 +4908,7 @@ def clean_logits(values, lengths, table, pages, capacity, page_size):
 
 @triton.jit(
     do_not_specialize=["X0", "L0", "T0", "S0", "TC", "NP"],
+    do_not_specialize_on_alignment=["S"],
 )
 def _mask_invalid_pages(
     X,
@@ -5089,6 +5090,7 @@ def mask_invalid_table_pages(values, lengths, table, pages, page_size):
 
 @triton.jit(
     do_not_specialize=["L0", "O0", "N", "CAP"],
+    do_not_specialize_on_alignment=["OFFSET"],
 )
 def _dense_ranges(L, OFFSET, START, END, L0, O0, N, CAP, B: tl.constexpr):
     row = tl.program_id(0) * B + tl.arange(0, B)

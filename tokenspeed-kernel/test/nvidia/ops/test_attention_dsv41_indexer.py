@@ -46,10 +46,12 @@ from tokenspeed_kernel.ops.attention.dsv41.deep_select import (
 )
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _clean_logits,
+    _dense_ranges,
     _mask_invalid_pages,
     _mask_invalid_table_pages,
     clean_logits,
     clean_logits_for_selection,
+    dense_ranges,
     finish_selection,
     global_slots,
     mask_invalid_pages,
@@ -61,7 +63,11 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
-from utils import assert_no_triton_compile, recorded_triton_launches
+from utils import (
+    assert_no_triton_compile,
+    assert_warmup_covers,
+    recorded_triton_launches,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -570,6 +576,31 @@ def test_full_score_bf16_producer_masking_and_selection(
     )
     selected = _select_topk_prepared(scores, ends, 512)
     _check_selection(expected, ends, selected)
+
+
+def test_dense_history_tiles_reuse_warmup_across_offset_alignments():
+    # The logits budget can cut a packed window at any query row.
+    origins = torch.tensor([0, 64] * 4, device="cuda", dtype=torch.int32)
+    table = torch.tensor([0, -1], device="cuda", dtype=torch.int32)
+    lengths = torch.full((4,), 64, device="cuda", dtype=torch.int32)
+
+    def run(begin):
+        offsets = origins[begin : begin + 4]
+        starts, ends = dense_ranges(lengths, 64, offsets)
+        torch.testing.assert_close(starts, offsets)
+        torch.testing.assert_close(ends, offsets + lengths)
+        logits = torch.zeros((4, 64), device="cuda", dtype=torch.bfloat16)
+        mask_invalid_pages(logits, lengths, table, offsets, 1, 64)
+        assert torch.equal(
+            torch.isneginf(logits), (offsets[:, None] == 64).expand_as(logits)
+        )
+
+    assert_warmup_covers(
+        (_dense_ranges, _mask_invalid_pages),
+        warm=lambda: run(0),
+        run=run,
+        sweep=(1, 2, 3),
+    )
 
 
 def test_mask_invalid_pages_in_place_without_recompiling():
