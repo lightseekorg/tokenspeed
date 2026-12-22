@@ -313,11 +313,6 @@ KvEventBatch KvEventPrefixView::ApplyMutations(std::span<const KvEventMutation> 
     return applyMutationsImpl<false>(mutations, nullptr);
 }
 
-KvEventBatch KvEventPrefixView::applyMutationsForTest(std::span<const KvEventMutation> mutations, ApplyStats& stats) {
-    stats = {};
-    return applyMutationsImpl<true>(mutations, &stats);
-}
-
 template <bool TrackStats>
 KvEventBatch KvEventPrefixView::applyMutationsImpl(std::span<const KvEventMutation> mutations, ApplyStats* stats) {
     if (mutations.empty()) return {};
@@ -506,6 +501,10 @@ KvEventBatch KvEventPrefixView::applyMutationsImpl(std::span<const KvEventMutati
     removed_candidates_.clear();
     return result;
 }
+
+#ifdef TOKENSPEED_SCHEDULER_TESTING
+template KvEventBatch KvEventPrefixView::applyMutationsImpl<true>(std::span<const KvEventMutation>, ApplyStats*);
+#endif
 
 void KvEventBatch::Reserve(std::size_t events, std::size_t hashes, std::size_t tokens) {
     if (events == 0) return;

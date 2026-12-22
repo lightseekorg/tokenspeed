@@ -119,11 +119,6 @@ bool PeerHostLandings::HasProgressPending() const {
     return std::ranges::any_of(landings_, [](const auto& entry) { return !entry.second.completed; });
 }
 
-bool PeerHostLandings::Completed(std::uint64_t id) const {
-    const auto it = landings_.find(id);
-    return it == landings_.end() || it->second.completed;
-}
-
 std::int32_t PeerHostLandings::PublishedPrefixTokens(const StorageLease& lease) const {
     if (!lease.IssuedBy(*this)) return 0;
     const Landing& landing = landings_.at(lease.OperationId());

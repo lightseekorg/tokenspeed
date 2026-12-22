@@ -5,6 +5,12 @@ include dependencies, reproduce sanitizer builds, and run the custom
 `clang-tidy` checks. Run commands from the repository root unless the command
 specifies a different working directory.
 
+The route refresh and KV event tests count visited nodes using the same
+algorithms as the scheduler. Only builds with
+`TOKENSPEED_SCHEDULER_BUILD_TESTS=ON` instantiate the versions that collect
+these counters. The standalone wheel and embedded scheduler use the
+uninstrumented versions.
+
 ## Benchmark admission with a full prefix cache
 
 The `tokenspeed_scheduler_full_cache_benchmark` target measures a batch of
