@@ -4909,7 +4909,37 @@ TEST(DiskTierTest, CleaningBacksOffUnderUnadmittedChurnAndWakesOnQualifyingEvent
         EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(chain[0]));
     }
 
-    // 4. require_reuse_for_cleaning=true + dirty repair ancestor at
+    // 4. Undemoting a qualifying Host branch wakes cleaning immediately.
+    {
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 2 * kGrain;
+        DiskTierCache cache(FullAndState(), /*disk_parents=*/32, limits, /*host_parents=*/16);
+        cache.coordinator.SetCheckpointDemotion(true);
+
+        const auto keys = cache.OnHostOnly(Prompt(2, 88));
+        ASSERT_FALSE(keys.empty());
+        ASSERT_EQ(keys.back().group_id, 1u);
+        ASSERT_EQ(cache.coordinator.DemoteEntries(std::span{keys}.last(1)), 1);
+
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        cache.disks.StartCleaning();
+        EXPECT_TRUE(cache.disks.TakeCommands().empty());
+        EXPECT_EQ(cache.disks.IdleScanSkips(), 1u);
+
+        cache.coordinator.Host().TouchHostKeys(keys);
+        const std::uint64_t skips_before = cache.disks.IdleScanSkips();
+        cache.disks.StartCleaning();
+        EXPECT_EQ(cache.disks.IdleScanSkips(), skips_before);
+        const auto writes = cache.disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u) << "undemoting a qualifying Host branch must wake cleaning immediately";
+        cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+        for (const auto& key : keys) {
+            EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+        }
+    }
+
+    // 5. require_reuse_for_cleaning=true + dirty repair ancestor at
     //    boundary_tokens >= min_clean_tokens landing on Host under an existing
     //    Disk tip/checkpoint wakes repair immediately (even without Host reuse).
     //    Tests both FullOnly() (is_primary_group == true, directly exercising
