@@ -9,6 +9,8 @@ metrics.
 
 The attention tensor-parallel (TP) group's first rank reports logical requests,
 image items, queues, cache decisions, batching, and copy-complete outcomes.
+Each dispatched item counts as one cache lookup. A hit requires a local
+hit on every rank.
 Every encode TP rank reports its physical writes with a `tp_rank` label. A write
 timeout is counted as a transfer failure. Vision and ring-copy failures belong
 to the logical failed-item counter and do not increment transfer failures.
@@ -22,11 +24,10 @@ carry one item; an original HTTP request with multiple images can create
 multiple encode items.
 
 Queue snapshots refresh on state changes and at most once per second while
-unchanged. Oldest age reads each FIFO queue head. Execution timing covers
-data-plane submission through the already-existing device-copy completion
-event; it includes forward-thread queueing and is not a synchronized GPU-only
-measurement. Transfer timing covers the successful room-write worker and
-excludes the wait for the full peer fanout.
+unchanged. Oldest age reads the head of the admission queue. Execution
+timing runs from data-plane submission to device-copy completion and
+includes time queued on the forward thread. Transfer timing covers the
+successful room-write worker and excludes the wait for the full peer fanout.
 
 Model plugins can provide `EncoderSpec.make_metrics_observer`. The optional
 factory receives the standard metric labels, enabled flag, reporter selection,

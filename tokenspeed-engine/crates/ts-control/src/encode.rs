@@ -29,25 +29,26 @@
 //! the same vision-tower batches (the tower is TP-sharded); each rank then
 //! sends to its own block of prefill ranks.
 //!
-//! A request is admitted by the data plane, whose embedding cache may hold
-//! its item; the others wait in arrival order for a batch under the token
-//! and item budgets. An item is batched only once every prefill rank of its
-//! room has asked for its destination, or the room can no longer write (it
-//! was cancelled): an item the prefill ranks have no receive slot for would
-//! otherwise hold a send ring slot while the receive slot it needs waits for
-//! that slot. A room whose prefill ranks never asked past the bootstrap
-//! timeout is failed and its admission returned to the data plane, so it
-//! never takes a send slot at all. The tower therefore batches what the
-//! prefill ranks can accept rather than filling the ring ahead of them. Each
-//! batched item leases a slot of the send ring, which the data plane copies
-//! its rows into; once the copy finished, the rows go to the sender, and the
-//! slot returns when the room concludes. Only what is the same on every rank
-//! decides a batch: the ranks agree on which queued admissions are ready and
-//! which timed out in the exchange, and a room's conclusion, which each rank
-//! sees at its own time, only frees its slot.
+//! Each round intersects cache hits for ready rooms. Only items selected
+//! for a send slot acquire their embeddings. A queued item keeps its pixels
+//! and is probed again because an intervening batch may change residency.
+//! Every rank charges the same misses against the tower budgets.
+//!
+//! An item without a prefill destination could hold the send slot needed
+//! to free its receive slot. It waits until all destinations are ready.
+//! A cancelled or expired room returns its admission to the data plane.
+//! The data plane copies each selected item's rows into its leased slot.
+//! The sender takes the rows after copy completion and returns the slot
+//! when the room concludes, independently on each rank.
+
+mod cache;
+
+pub use cache::CachePlan;
+use cache::EmbeddingCache;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    num::NonZeroU64,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -89,13 +90,20 @@ pub struct EncodedRows {
     pub deepstack_nbytes: u64,
 }
 
-/// An encode rank's device side, as the loop drives it. Every rank of the
-/// attention-TP group makes the same calls in the same order.
+/// An encode rank's device side. TP ranks run the same tower batches
+/// but may move different embeddings between cache tiers.
 pub trait EncodeDataPlane {
     /// Take encode requests (each one's wire frames, under its admission
-    /// number), and say for each whether the embedding cache holds its
-    /// first item.
+    /// number). Report inputs already embedded by the data plane. With a
+    /// native cache all inputs keep their pixels until dispatch.
     fn admit(&mut self, requests: &[(u64, Vec<Bytes>)]) -> Result<Vec<bool>, DataPlaneError>;
+
+    /// Apply a change to the rank's device tensors and Host pages in queue order.
+    fn apply_cache(&mut self, _plan: CachePlan) -> Result<(), DataPlaneError> {
+        Err(DataPlaneError(
+            "the encode data plane has no embedding storage".into(),
+        ))
+    }
 
     /// Embed these admitted items in one vision-tower forward (those the
     /// cache held skip it) and copy each one's rows into its send slot:
@@ -169,6 +177,10 @@ pub enum EncodeError {
 /// One admitted request, until its rows go to the sender.
 #[derive(Debug)]
 struct Admitted {
+    key: Option<u64>,
+    /// The data plane already holds the embedding, either at intake or
+    /// through a cache hit committed at dispatch.
+    cached: bool,
     room: u64,
     /// Its item's rows, the batch budget's unit.
     rows: i64,
@@ -189,8 +201,8 @@ struct Round {
     free: usize,
     /// Some rank has work in flight.
     busy: bool,
-    /// The queued admissions every rank can hand over now.
-    ready: HashSet<u64>,
+    /// Ready admissions and whether every rank has their embedding this round.
+    ready: HashMap<u64, bool>,
     /// The queued admissions some rank can no longer write: its room timed
     /// out waiting for the prefill ranks, they cancelled it, or it already
     /// concluded and was reclaimed. Every rank drops them, so the queues stay
@@ -210,10 +222,9 @@ pub struct EncodeLoop<D: EncodeDataPlane, S: EmbeddingSender> {
     group: Group,
     next_admission: u64,
     requests: HashMap<u64, Admitted>,
-    /// Admissions the cache held, waiting for a slot.
-    hits: VecDeque<u64>,
-    /// Admissions waiting for a forward, in arrival order.
-    misses: VecDeque<u64>,
+    cache: EmbeddingCache,
+    /// Both hits and misses keep admission order until their destinations are ready.
+    queued: VecDeque<u64>,
     /// Free send slots, the lowest last.
     free: Vec<usize>,
     /// The slot each item in flight holds, by admission.
@@ -248,8 +259,8 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             group,
             next_admission: 0,
             requests: HashMap::new(),
-            hits: VecDeque::new(),
-            misses: VecDeque::new(),
+            cache: EmbeddingCache::new(0, 0, NonZeroU64::MIN),
+            queued: VecDeque::new(),
             free,
             leased: HashMap::new(),
             sending: HashMap::new(),
@@ -258,6 +269,17 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             metrics: None,
             last_snapshot: None,
         }
+    }
+
+    /// Match this rank's device byte budget and the allocated Host arena.
+    pub fn with_embedding_cache(
+        mut self,
+        device_bytes: u64,
+        host_pages: usize,
+        page_bytes: NonZeroU64,
+    ) -> Self {
+        self.cache = EmbeddingCache::new(device_bytes, host_pages, page_bytes);
+        self
     }
 
     /// Enable logical metrics on the first attention-TP rank.
@@ -298,25 +320,16 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         let Some(metrics) = &self.metrics else {
             return;
         };
-        let state = (
-            self.hits.len() + self.misses.len(),
-            self.encoding,
-            self.sending.len(),
-        );
+        let state = (self.queued.len(), self.encoding, self.sending.len());
         if self.last_snapshot.is_some_and(|(at, previous)| {
             previous == state && at.elapsed() < Duration::from_secs(1)
         }) {
             return;
         }
         self.last_snapshot = Some((Instant::now(), state));
-        let oldest = self
-            .hits
-            .front()
-            .into_iter()
-            .chain(self.misses.front())
-            .filter_map(|id| self.requests.get(id))
-            .map(|request| request.queued_at.elapsed().as_secs_f64())
-            .fold(0.0, f64::max);
+        let oldest = self.queued.front().map_or(0.0, |id| {
+            self.requests[id].queued_at.elapsed().as_secs_f64()
+        });
         metrics.snapshot(state.0, state.1, state.2, oldest);
     }
 
@@ -350,11 +363,15 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         // already ready; a waiting duplicate stays out, and a terminal one
         // rides the dropped set only in the round it is dropped. Neither set
         // tracks the waiting queue.
-        for set in [&ready, &dropped] {
-            part.count(set.len());
-            for admission in set {
-                part.count(usize::try_from(*admission).map_err(|_| EncodeError::Exchange)?);
-            }
+        part.count(ready.len());
+        for (&admission, &hit) in &ready {
+            part.count(usize::try_from(admission).map_err(|_| EncodeError::Exchange)?);
+            part.flag(self.requests[&admission].cached);
+            part.flag(hit);
+        }
+        part.count(dropped.len());
+        for admission in &dropped {
+            part.count(usize::try_from(*admission).map_err(|_| EncodeError::Exchange)?);
         }
         if self.group.index() == 0 {
             part.flag(stop);
@@ -382,13 +399,28 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             round.busy |= reader.flag().ok_or(EncodeError::Exchange)?;
             round.free = round.free.min(reader.count().ok_or(EncodeError::Exchange)?);
             let count = reader.count().ok_or(EncodeError::Exchange)?;
-            let mut theirs = HashSet::with_capacity(count);
+            let mut theirs = HashMap::with_capacity(count);
             for _ in 0..count {
                 let admission = u64::try_from(reader.count().ok_or(EncodeError::Exchange)?)
                     .map_err(|_| EncodeError::Exchange)?;
-                theirs.insert(admission);
+                let item = self.requests.get(&admission).ok_or(EncodeError::Exchange)?;
+                // A plane with pre-encoded inputs has already released
+                // the pixels, so a mismatch must fail on every rank.
+                if reader.flag().ok_or(EncodeError::Exchange)? != item.cached {
+                    return Err(DataPlaneError(
+                        "inconsistent pre-encoded inputs across TP ranks".into(),
+                    )
+                    .into());
+                }
+                theirs.insert(admission, reader.flag().ok_or(EncodeError::Exchange)?);
             }
-            round.ready.retain(|admission| theirs.contains(admission));
+            round.ready.retain(|admission, hit| {
+                let Some(&peer_hit) = theirs.get(admission) else {
+                    return false;
+                };
+                *hit &= peer_hit;
+                true
+            });
             let count = reader.count().ok_or(EncodeError::Exchange)?;
             for _ in 0..count {
                 let admission = u64::try_from(reader.count().ok_or(EncodeError::Exchange)?)
@@ -464,6 +496,8 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                         (start >= 0 && count > 0).then(|| total.checked_add(count))?
                     })
                     .map(|rows| Admitted {
+                        key: item.hash,
+                        cached: false,
                         room,
                         rows,
                         duplicate: !self.sender.begin(room),
@@ -532,16 +566,10 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         for ((admission, item), cached) in taken.into_iter().zip(cached) {
             match item {
                 Some(mut item) => {
-                    if let Some(metrics) = &self.metrics {
-                        metrics.cache_lookup(cached);
-                    }
+                    item.cached = cached;
                     item.queued_at = Instant::now();
                     self.requests.insert(admission, item);
-                    if cached {
-                        self.hits.push_back(admission);
-                    } else {
-                        self.misses.push_back(admission);
-                    }
+                    self.queued.push_back(admission);
                 }
                 None => refused.push(admission),
             }
@@ -561,10 +589,10 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
     /// owns it, and a duplicate of a room the prefill ranks have not asked
     /// for yet stays out of the ready set, so the exchange payload tracks
     /// the pools rather than the retry queue.
-    fn hand_over_states(&self) -> (HashSet<u64>, HashSet<u64>) {
-        let mut ready = HashSet::new();
+    fn hand_over_states(&self) -> (HashMap<u64, bool>, HashSet<u64>) {
+        let mut ready = HashMap::new();
         let mut dropped = HashSet::new();
-        for admission in self.hits.iter().chain(self.misses.iter()).copied() {
+        for admission in self.queued.iter().copied() {
             let request = &self.requests[&admission];
             match self.sender.readiness(request.room) {
                 // A room the sender already failed or cancelled can never be
@@ -575,7 +603,9 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                     dropped.insert(admission);
                 }
                 Readiness::Ready => {
-                    ready.insert(admission);
+                    let hit =
+                        request.cached || request.key.is_some_and(|key| self.cache.contains(key));
+                    ready.insert(admission, hit);
                 }
                 Readiness::Waiting => {}
             }
@@ -593,24 +623,13 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             return Ok(false);
         }
         let mut dropped = Vec::new();
-        let mut hits = VecDeque::with_capacity(self.hits.len());
-        for admission in self.hits.drain(..) {
-            if unwritable.contains(&admission) {
-                dropped.push(admission);
-            } else {
-                hits.push_back(admission);
+        self.queued.retain(|admission| {
+            if unwritable.contains(admission) {
+                dropped.push(*admission);
+                return false;
             }
-        }
-        self.hits = hits;
-        let mut misses = VecDeque::with_capacity(self.misses.len());
-        for admission in self.misses.drain(..) {
-            if unwritable.contains(&admission) {
-                dropped.push(admission);
-            } else {
-                misses.push_back(admission);
-            }
-        }
-        self.misses = misses;
+            true
+        });
         if dropped.is_empty() {
             return Ok(false);
         }
@@ -634,89 +653,70 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
     /// Only the admissions ready on every rank are batched: handing over an
     /// item the prefill ranks have no receive slot for would park it on its
     /// send slot while the receive slot it needs waits for that slot.
-    fn batch(&mut self, free: usize, ready: &HashSet<u64>) -> Result<bool, EncodeError> {
+    fn batch(&mut self, free: usize, ready: &HashMap<u64, bool>) -> Result<bool, EncodeError> {
         if free == 0 || ready.is_empty() {
             return Ok(false);
         }
-        let mut batch = Vec::new();
+        let mut leased = Vec::new();
+        let mut hits = Vec::new();
+        let mut batch_rows = 0i64;
         let (mut tokens, mut items): (i64, usize) = (0, 0);
         // What waits stays queued, in order: items not ready yet and, once
         // the forward is full, items behind it.
-        let mut kept_hits = VecDeque::with_capacity(self.hits.len());
-        let mut kept_misses = VecDeque::with_capacity(self.misses.len());
-        while batch.len() < free {
-            let take_hit = match (self.hits.front(), self.misses.front()) {
-                (Some(hit), Some(miss)) => hit < miss,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
+        let mut kept = VecDeque::new();
+        while leased.len() < free {
+            let Some(admission) = self.queued.pop_front() else {
+                break;
             };
-            if take_hit {
-                let Some(hit) = self.hits.pop_front() else {
+            let Some(&hit) = ready.get(&admission) else {
+                kept.push_back(admission);
+                continue;
+            };
+            let item = self.requests.get_mut(&admission).expect("queued admission");
+            if !hit {
+                // A first miss always runs. Following misses must fit both budgets.
+                if items > 0
+                    && (tokens
+                        .checked_add(item.rows)
+                        .is_none_or(|total| total > self.config.max_batch_tokens)
+                        || items >= self.config.max_batch_items)
+                {
+                    kept.push_back(admission);
                     break;
-                };
-                if ready.contains(&hit) {
-                    batch.push(hit);
-                } else {
-                    kept_hits.push_back(hit);
                 }
-                continue;
+                tokens += item.rows;
+                items += 1;
             }
-            let Some(&admission) = self.misses.front() else {
-                break;
-            };
-            if !ready.contains(&admission) {
-                self.misses.pop_front();
-                kept_misses.push_back(admission);
-                continue;
+            let slot = self
+                .free
+                .pop()
+                .expect("every rank has the agreed slots free");
+            self.leased.insert(admission, slot);
+            leased.push((admission, slot));
+            if hit && !item.cached {
+                hits.push((admission, item.key.expect("cache hit has a key")));
+                item.cached = true;
             }
-            let rows = self.requests[&admission].rows;
-            // The first miss always runs, even past the budget; a later one
-            // must fit, and a sum that does not fit an i64 never does.
-            if items > 0
-                && (tokens
-                    .checked_add(rows)
-                    .is_none_or(|total| total > self.config.max_batch_tokens)
-                    || items >= self.config.max_batch_items)
-            {
-                break;
+            item.started = Some(Instant::now());
+            if let Some(metrics) = &self.metrics {
+                batch_rows = batch_rows.saturating_add(item.rows);
+                metrics.cache_lookup(hit);
+                metrics.dispatched(item.queued_at.elapsed().as_secs_f64());
             }
-            self.misses.pop_front();
-            batch.push(admission);
-            tokens += rows;
-            items += 1;
         }
-        kept_misses.extend(self.misses.drain(..));
-        self.misses = kept_misses;
-        kept_hits.extend(self.hits.drain(..));
-        self.hits = kept_hits;
-        if batch.is_empty() {
+        kept.append(&mut self.queued);
+        self.queued = kept;
+        if leased.is_empty() {
             return Ok(false);
         }
         if let Some(metrics) = &self.metrics {
-            // Counts come from the wire; a sum that does not fit an i64
-            // reports the largest representable count instead of wrapping.
-            let rows = batch
-                .iter()
-                .try_fold(0i64, |total, id| total.checked_add(self.requests[id].rows));
-            metrics.batch(batch.len(), rows.unwrap_or(i64::MAX));
+            metrics.batch(leased.len(), batch_rows);
         }
-        let leased: Vec<(u64, usize)> = batch
-            .into_iter()
-            .map(|admission| {
-                let request = self.requests.get_mut(&admission).expect("queued admission");
-                request.started = Some(Instant::now());
-                if let Some(metrics) = &self.metrics {
-                    metrics.dispatched(request.queued_at.elapsed().as_secs_f64());
-                }
-                let slot = self
-                    .free
-                    .pop()
-                    .expect("every rank has the agreed slots free");
-                self.leased.insert(admission, slot);
-                (admission, slot)
-            })
-            .collect();
+        // A tensor attached to a waiting admission would survive eviction
+        // outside the device budget. Only leased slots can hold such tensors.
+        if !hits.is_empty() {
+            self.data_plane.apply_cache(self.cache.lookup(hits))?;
+        }
         self.encoding += leased.len();
         self.data_plane.encode(&leased)?;
         Ok(true)
@@ -749,6 +749,17 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                         request.received_at.elapsed().as_secs_f64(),
                         outcome.is_ok(),
                     );
+                }
+            }
+            // The ring event also fences the tower output. Cache copies
+            // may now run independently of the sender.
+            if let (false, Some(key), Ok(rows)) = (request.cached, request.key, &outcome) {
+                let bytes = rows
+                    .nbytes
+                    .checked_add(rows.deepstack_nbytes)
+                    .ok_or_else(|| DataPlaneError("embedding size overflow".into()))?;
+                if let Some(plan) = self.cache.fill(admission, key, bytes) {
+                    self.data_plane.apply_cache(plan)?;
                 }
             }
             if request.duplicate {
@@ -833,6 +844,15 @@ mod tests {
     use super::*;
 
     fn request(request_id: &str, room: u64, offsets: Vec<Vec<(i64, i64)>>) -> Vec<Bytes> {
+        request_with_hash(request_id, room, room, offsets)
+    }
+
+    fn request_with_hash(
+        request_id: &str,
+        room: u64,
+        hash: u64,
+        offsets: Vec<Vec<(i64, i64)>>,
+    ) -> Vec<Bytes> {
         ts_wire::encode_frames(&EncodeRequest {
             rid: None,
             http_worker_ipc: None,
@@ -844,7 +864,7 @@ mod tests {
                 .into_iter()
                 .map(|offsets| MultimodalDataItem {
                     modality: Modality::Image,
-                    hash: Some(room),
+                    hash: Some(hash),
                     pad_value: None,
                     offsets: Some(offsets),
                     feature: None,
@@ -861,6 +881,7 @@ mod tests {
     #[derive(Default)]
     struct Log {
         admitted: Vec<u64>,
+        hits: Vec<u64>,
         batches: Vec<Vec<u64>>,
         released: Vec<u64>,
     }
@@ -887,6 +908,15 @@ mod tests {
                 cached.push(request.bootstrap_room == 1000);
             }
             Ok(cached)
+        }
+
+        fn apply_cache(&mut self, plan: CachePlan) -> Result<(), DataPlaneError> {
+            self.log
+                .lock()
+                .unwrap()
+                .hits
+                .extend(plan.hits.iter().map(|&(id, _)| id));
+            Ok(())
         }
 
         fn encode(&mut self, batch: &[(u64, usize)]) -> Result<(), DataPlaneError> {
@@ -1219,6 +1249,141 @@ mod tests {
             assert_eq!(sources.len(), 2);
             assert_eq!(rank.encode.free.len(), 2);
         }
+    }
+
+    // One 64-byte embedding fits in each tier.
+    fn ranks_with_cache(slots: usize, delays: &[usize], requests: Vec<Vec<Bytes>>) -> Vec<Rank> {
+        let mut ranks = ranks(slots, delays, vec![requests]);
+        for rank in &mut ranks {
+            rank.encode.cache = EmbeddingCache::new(64, 1, NonZeroU64::new(64).unwrap());
+        }
+        ranks
+    }
+
+    #[test]
+    fn a_one_sided_hit_consumes_the_tower_budget_on_every_rank() {
+        let mut ranks = ranks_with_cache(
+            4,
+            &[0, 0],
+            vec![
+                request("one sided", 1, vec![vec![(0, 5)]]),
+                request("miss", 2, vec![vec![(0, 5)]]),
+            ],
+        );
+        ranks[0].encode.cache.fill(0, 1, 64).unwrap();
+        run(&mut ranks, 6);
+        for rank in &ranks {
+            let log = rank.log.lock().unwrap();
+            assert!(log.hits.is_empty());
+            assert_eq!(log.batches, [vec![1], vec![2]]);
+        }
+    }
+
+    #[test]
+    fn a_device_hit_and_a_host_hit_agree_without_an_extra_round() {
+        let mut ranks = ranks_with_cache(
+            4,
+            &[0, 0],
+            vec![
+                request("miss", 1, vec![vec![(0, 5)]]),
+                request("hit", 2, vec![vec![(0, 5)]]),
+            ],
+        );
+        for rank in &mut ranks {
+            rank.encode.cache.fill(0, 2, 64).unwrap();
+        }
+        ranks[1].encode.cache.fill(0, 3, 64).unwrap();
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        for rank in &ranks {
+            let log = rank.log.lock().unwrap();
+            assert_eq!(log.hits, [2]);
+            assert_eq!(log.batches, [vec![1, 2]]);
+        }
+    }
+
+    #[test]
+    fn waiting_hits_do_not_pin_tensors_or_change_residency() {
+        let mut ranks = ranks_with_cache(
+            1,
+            &[0, 0],
+            vec![
+                request("host", 1, vec![vec![(0, 3)]]),
+                request("device", 2, vec![vec![(0, 3)]]),
+            ],
+        );
+        for rank in &mut ranks {
+            rank.encode.cache.fill(0, 1, 64).unwrap();
+            rank.encode.cache.fill(0, 2, 64).unwrap();
+        }
+        ranks[1].sends.lock().unwrap().unready.extend([1, 2]);
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        for rank in &ranks {
+            assert!(rank.log.lock().unwrap().hits.is_empty());
+        }
+        // A single rank loses the Host entry before the destinations open.
+        // Every rank must run the tower for it. The cancelled hit never loads.
+        ranks[1].encode.cache.fill(0, 3, 64).unwrap();
+        ranks[1].sends.lock().unwrap().unready.clear();
+        ranks[0].sends.lock().unwrap().cancelled.insert(2);
+        run(&mut ranks, 4);
+        for rank in &ranks {
+            let log = rank.log.lock().unwrap();
+            assert!(log.hits.is_empty());
+            assert_eq!(log.batches, [vec![1]]);
+            assert_eq!(log.released, [2]);
+        }
+    }
+
+    #[test]
+    fn a_host_hit_waits_for_a_free_send_slot_on_every_rank() {
+        let mut ranks = ranks_with_cache(
+            1,
+            &[0, 2],
+            vec![
+                request("device", 1, vec![vec![(0, 3)]]),
+                request("host", 2, vec![vec![(0, 3)]]),
+            ],
+        );
+        for rank in &mut ranks {
+            rank.encode.cache.fill(0, 2, 64).unwrap();
+            rank.encode.cache.fill(0, 1, 64).unwrap();
+        }
+        // Rank zero's slot is free before rank one's.
+        for _ in 0..4 {
+            assert!(run_round(&mut ranks, false));
+        }
+        for rank in &ranks {
+            let log = rank.log.lock().unwrap();
+            assert_eq!(log.hits, [1]);
+            assert_eq!(log.batches, [vec![1]]);
+        }
+        assert!(run_round(&mut ranks, false));
+        for rank in &ranks {
+            let log = rank.log.lock().unwrap();
+            assert_eq!(log.hits, [1, 2]);
+            assert_eq!(log.batches, [vec![1], vec![2]]);
+        }
+    }
+
+    #[test]
+    fn a_deferred_miss_can_hit_a_completed_forward() {
+        let mut ranks = ranks_with_cache(
+            2,
+            &[0],
+            vec![
+                request("first", 1, vec![vec![(0, 5)]]),
+                request_with_hash("repeat", 2, 1, vec![vec![(0, 5)]]),
+                request("other", 3, vec![vec![(0, 5)]]),
+            ],
+        );
+        // Two six-row misses exceed the ten-row budget. The first one's
+        // completed output lets the repeat share a batch with the next miss.
+        run(&mut ranks, 5);
+        let log = ranks[0].log.lock().unwrap();
+        assert_eq!(log.hits, [2]);
+        assert_eq!(log.batches, [vec![1], vec![2, 3]]);
     }
 
     #[test]

@@ -38,6 +38,7 @@ from time import sleep
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
 logger = logging.getLogger(__name__)
 
+_KV_MEMORY_HINT = "lower host_gb in --kv-offload-config (remember host_gb is per rank)"
 _MPOL_BIND = 2
 _MADV_COLLAPSE = 25
 # MADV_COLLAPSE fails with EAGAIN or ENOMEM while no free huge page can be
@@ -228,8 +229,9 @@ def check_host_memory_available(
     required_bytes: int,
     *,
     numa_node: int | None,
+    config_hint: str = _KV_MEMORY_HINT,
 ) -> None:
-    """Reject a Host KV allocation before prefaulting can trigger Linux OOM.
+    """Reject a Host allocation before prefaulting can trigger Linux OOM.
 
     When ``numa_node`` is set, checks that node's local reclaimable memory
     (matching ``MPOL_BIND`` semantics) rather than aggregate cross-NUMA RAM.
@@ -250,8 +252,7 @@ def check_host_memory_available(
                 f"{scope} has {available_bytes / (1 << 30):.2f} GiB available "
                 f"(total {total_bytes / (1 << 30):.2f} GiB), which cannot safely "
                 f"pin {required_bytes / (1 << 30):.2f} GiB while keeping "
-                f"{reserve_bytes / (1 << 30):.2f} GiB headroom; lower host_gb in "
-                "--kv-offload-config (remember host_gb is per rank)"
+                f"{reserve_bytes / (1 << 30):.2f} GiB headroom; {config_hint}"
             )
 
 
@@ -518,6 +519,7 @@ def allocate_registered_host_buffer(
     chunk_alignment_bytes: int,
     min_chunk_bytes: int | None = None,
     prefault: bool = False,
+    config_hint: str = _KV_MEMORY_HINT,
 ) -> _RegisteredHostBuffer:
     """Allocate the page-aligned mapping retained by a registered Host tensor.
 
@@ -553,7 +555,9 @@ def allocate_registered_host_buffer(
         with lock:
             mapped_bytes = registered_host_bytes(nbytes)
             if prefault:
-                check_host_memory_available(mapped_bytes, numa_node=numa_node)
+                check_host_memory_available(
+                    mapped_bytes, numa_node=numa_node, config_hint=config_hint
+                )
             backing = _RegisteredHostBuffer(mapped_bytes)
             if prefault:
                 try:
