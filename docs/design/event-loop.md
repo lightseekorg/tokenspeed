@@ -2501,6 +2501,13 @@ per series is approximately active decode requests times decode steps per
 second, summed across ranks. A sink that expands weights must handle the
 higher output token rate. Disabled metrics and prefill output skip collection.
 
+The Rust event loop drains each TPOT chunk with its token count and calls
+`observe_tpot_sample` once for the overall and optional classified series.
+The public `take_request_metrics` drain still returns one mean per chunk in
+`tpot_seconds` and the corresponding classified samples. The scalar
+`observe_time_per_output_token` and `RequestMetricKind::Tpot` entry points
+each record one observation in their respective series.
+
 ## Request-level PD transfer metrics
 
 The first prefill replica member reports one `tokenspeed:kv_handoffs_total`

@@ -2109,7 +2109,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             metrics.record_generation_tokens(self.outputs.take_generated_tokens());
             let (prompt_tokens, cache_hit_tokens) = self.outputs.take_request_tokens();
             metrics.record_request_tokens(prompt_tokens, cache_hit_tokens);
-            let request = self.outputs.take_request_metrics();
+            let (request, tpot_samples) = self.outputs.take_weighted_request_metrics();
             for (phase, seconds) in request.pd_phase_seconds {
                 metrics.observe_pd_phase(phase, seconds);
             }
@@ -2150,8 +2150,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             for seconds in request.decode_seconds {
                 metrics.observe_decode_time(seconds);
             }
-            for sample in request.tpot_samples {
-                metrics.observe_time_per_output_token(sample);
+            for sample in tpot_samples {
+                metrics.observe_tpot_sample(sample);
             }
             for seconds in request.e2e_tpot_seconds {
                 metrics.observe_e2e_time_per_output_token(seconds);

@@ -577,8 +577,8 @@ pub struct RequestMetrics {
     pub request_seconds: Vec<f64>,
     /// Decode phase: first token to request end (plain and decode roles).
     pub decode_seconds: Vec<f64>,
-    /// Gaps between nonempty output chunks and the later chunks' token counts.
-    pub tpot_samples: Vec<TpotSample>,
+    /// Gap between consecutive nonempty output blocks, per token in the later block.
+    pub tpot_seconds: Vec<f64>,
     /// First actual output to request end, per token after the first output block.
     pub e2e_tpot_seconds: Vec<f64>,
     /// Output tokens the requests produced, including the bootstrap token.
@@ -699,7 +699,26 @@ impl OutputProcessor {
 
     /// Per-request latency samples and token totals since the last drain.
     pub fn take_request_metrics(&mut self) -> RequestMetrics {
-        RequestMetrics {
+        let (mut request, samples) = self.take_weighted_request_metrics();
+        request.tpot_seconds.reserve(samples.len());
+        for sample in samples {
+            let seconds = sample.interval_seconds / sample.num_tokens as f64;
+            request.tpot_seconds.push(seconds);
+            if let Some(media) = sample.media {
+                request.classified_samples.push((
+                    ts_metrics::RequestMetricKind::Tpot,
+                    seconds,
+                    media,
+                ));
+            }
+        }
+        request
+    }
+
+    /// Drain TPOT chunks separately so the event loop can report each weight
+    /// once without constructing the scalar or classified per-chunk copies.
+    pub(crate) fn take_weighted_request_metrics(&mut self) -> (RequestMetrics, Vec<TpotSample>) {
+        let request = RequestMetrics {
             pd_phase_seconds: std::mem::take(&mut self.pd_phase_seconds),
             peer_stops: std::mem::take(&mut self.peer_stops),
             peer_local_reasons: std::mem::take(&mut self.peer_local_reasons),
@@ -710,14 +729,15 @@ impl OutputProcessor {
             classified_samples: std::mem::take(&mut self.classified_samples),
             request_seconds: std::mem::take(&mut self.request_seconds),
             decode_seconds: std::mem::take(&mut self.decode_seconds),
-            tpot_samples: std::mem::take(&mut self.tpot_samples),
+            tpot_seconds: Vec::new(),
             e2e_tpot_seconds: std::mem::take(&mut self.e2e_tpot_seconds),
             completion_tokens: std::mem::take(&mut self.completion_tokens),
             completion_token_samples: std::mem::take(&mut self.completion_token_samples),
             spec_decode_accept_length_samples: std::mem::take(
                 &mut self.spec_decode_accept_length_samples,
             ),
-        }
+        };
+        (request, std::mem::take(&mut self.tpot_samples))
     }
 
     /// Generated tokens committed since the last drain.
@@ -3347,28 +3367,17 @@ mod tests {
             ts_metrics::RequestMedia::Multimodal,
             ts_metrics::RequestMedia::Video,
         ] {
-            let mut state = RequestState::new(vec![1, 2], 10, BTreeSet::new(), true, None, false);
+            let mut p = processor(None);
+            register(&mut p, "r", 2, 10, &[]);
+            let state = p.states.get_mut("r").unwrap();
             state.metric_media = Some(mm);
-            state.output_ids = vec![7];
-            let mut samples = Vec::new();
-            OutputProcessor::stream_state(
-                "r",
-                &mut state,
-                1,
-                None,
-                true,
-                Some((&mut samples, 10.0)),
-            );
-            assert!(samples.is_empty());
-            state.output_ids.extend([8, 9]);
-            OutputProcessor::stream_state(
-                "r",
-                &mut state,
-                1,
-                None,
-                true,
-                Some((&mut samples, 10.5)),
-            );
+            state.output_ids.push(7);
+            stream_at(&mut p, "r", 10.0).unwrap();
+            p.states.get_mut("r").unwrap().output_ids.extend([8, 9]);
+            stream_at(&mut p, "r", 10.5).unwrap();
+            let (request, samples) = p.take_weighted_request_metrics();
+            assert!(request.tpot_seconds.is_empty());
+            assert!(request.classified_samples.is_empty());
             assert_eq!(
                 samples,
                 [TpotSample {
@@ -3443,7 +3452,7 @@ mod tests {
         assert_eq!(metrics.request_seconds.len(), 1);
         // A prefill role has no decode phase of its own.
         assert!(metrics.decode_seconds.is_empty());
-        assert!(metrics.tpot_samples.is_empty());
+        assert!(metrics.tpot_seconds.is_empty());
         assert_eq!(metrics.completion_tokens, 1);
         assert_eq!(p.take_request_metrics().completion_tokens, 0);
     }
@@ -3457,6 +3466,33 @@ mod tests {
             p.metrics_enabled,
             (p.metrics_enabled && p.role != Role::Prefill).then_some((&mut p.tpot_samples, now)),
         )
+    }
+
+    #[test]
+    fn public_drain_keeps_per_chunk_means_and_classified_samples() {
+        use ts_metrics::{RequestMedia, RequestMetricKind};
+        let mut p = processor(None);
+        register(&mut p, "r", 4, 20, &[]);
+        let state = p.states.get_mut("r").unwrap();
+        state.metric_media = Some(RequestMedia::Video);
+        state.output_ids.push(1);
+        stream_at(&mut p, "r", 100.0).unwrap();
+        p.states.get_mut("r").unwrap().output_ids.extend([2, 3]);
+        stream_at(&mut p, "r", 101.0).unwrap();
+        p.states.get_mut("r").unwrap().output_ids.push(4);
+        stream_at(&mut p, "r", 103.0).unwrap();
+        let request = p.take_request_metrics();
+        assert_eq!(request.tpot_seconds, [0.5, 2.0]);
+        assert_eq!(
+            request.classified_samples,
+            [
+                (RequestMetricKind::Tpot, 0.5, RequestMedia::Video),
+                (RequestMetricKind::Tpot, 2.0, RequestMedia::Video),
+            ]
+        );
+        let (drained, samples) = p.take_weighted_request_metrics();
+        assert!(samples.is_empty());
+        assert!(drained.classified_samples.is_empty());
     }
 
     #[test]
@@ -3481,9 +3517,9 @@ mod tests {
         assert!(stream_at(&mut p, "r", 118.0).unwrap().output_ids.is_empty());
         let state = p.states.remove("r").unwrap();
         p.collect_stream_end(&state, 118.0);
-        let samples = p.take_request_metrics();
+        let (samples, tpot_samples) = p.take_weighted_request_metrics();
         assert_eq!(
-            samples.tpot_samples,
+            tpot_samples,
             [
                 TpotSample {
                     interval_seconds: 6.0,
@@ -3499,7 +3535,7 @@ mod tests {
         );
         assert_eq!(samples.e2e_tpot_seconds, [18.0 / 5.0]);
         let drained = p.take_request_metrics();
-        assert!(drained.tpot_samples.is_empty());
+        assert!(drained.tpot_seconds.is_empty());
         assert!(drained.e2e_tpot_seconds.is_empty());
     }
 
@@ -3521,7 +3557,7 @@ mod tests {
             assert!(state.stream_output_timing.is_none());
             p.collect_stream_end(&state, 106.0);
             let samples = p.take_request_metrics();
-            assert!(samples.tpot_samples.is_empty());
+            assert!(samples.tpot_seconds.is_empty());
             assert!(samples.e2e_tpot_seconds.is_empty());
         }
     }
@@ -3550,9 +3586,9 @@ mod tests {
         let before = wall_seconds();
         assert!(p.finish_remote_prefill_only("r").outputs.is_empty());
         let after = wall_seconds();
-        let samples = p.take_request_metrics();
+        let (samples, tpot_samples) = p.take_weighted_request_metrics();
         assert_eq!(
-            samples.tpot_samples,
+            tpot_samples,
             [TpotSample {
                 interval_seconds: 6.0,
                 num_tokens: 2,
@@ -3596,7 +3632,7 @@ mod tests {
             assert_eq!(ended.released, ["r"]);
             let samples = p.take_request_metrics();
             assert_eq!(
-                samples.tpot_samples.len(),
+                samples.tpot_seconds.len(),
                 if transfer_failed { 1 } else { 2 }
             );
             assert_eq!(samples.e2e_tpot_seconds.len(), 1);
@@ -3622,7 +3658,7 @@ mod tests {
             let state = p.states.remove("r").unwrap();
             p.collect_stream_end(&state, 105.0);
             let samples = p.take_request_metrics();
-            assert!(samples.tpot_samples.is_empty());
+            assert!(samples.tpot_seconds.is_empty());
             assert!(samples.e2e_tpot_seconds.is_empty());
         }
     }
@@ -3889,7 +3925,7 @@ mod tests {
         assert!(samples.ttft_seconds.is_empty());
         assert!(samples.request_seconds.is_empty());
         assert!(samples.decode_seconds.is_empty());
-        assert!(samples.tpot_samples.is_empty());
+        assert!(samples.tpot_seconds.is_empty());
     }
 
     #[test]
@@ -4845,7 +4881,7 @@ mod tests {
                 assert_eq!(metrics.request_seconds.len(), 1);
                 assert_eq!(metrics.decode_seconds.len(), 1);
                 // Bootstrap and decode tokens are emitted together in this test.
-                assert!(metrics.tpot_samples.is_empty());
+                assert!(metrics.tpot_seconds.is_empty());
                 assert!(metrics.e2e_tpot_seconds.is_empty());
                 assert_eq!(metrics.completion_tokens, max_new as u64);
                 assert_eq!(metrics.completion_token_samples, [max_new as u64]);
@@ -4854,7 +4890,7 @@ mod tests {
                 assert!(metrics.ttft_seconds.is_empty());
                 assert!(metrics.request_seconds.is_empty());
                 assert!(metrics.decode_seconds.is_empty());
-                assert!(metrics.tpot_samples.is_empty());
+                assert!(metrics.tpot_seconds.is_empty());
                 assert_eq!(metrics.completion_tokens, 0);
                 assert!(metrics.completion_token_samples.is_empty());
                 assert_eq!(p.take_request_tokens(), (0, 0));

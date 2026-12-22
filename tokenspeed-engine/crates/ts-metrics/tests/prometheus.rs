@@ -90,14 +90,9 @@ fn run_scenario(directory: &Path) -> Arc<Exporter> {
     engine.observe_time_to_first_token(0.25);
     engine.observe_request_time(1.5);
     engine.observe_decode_time(1.2);
-    for (interval_seconds, num_tokens) in [
-        (f64::INFINITY, 1),
-        (-0.02, 1),
-        (0.02, 0),
-        (0.02, 1),
-        (0.02, 7),
-    ] {
-        engine.observe_time_per_output_token(TpotSample {
+    engine.observe_time_per_output_token(0.02);
+    for (interval_seconds, num_tokens) in [(f64::INFINITY, 1), (-0.02, 1), (0.02, 0), (0.02, 7)] {
+        engine.observe_tpot_sample(TpotSample {
             interval_seconds,
             num_tokens,
             media: None,
@@ -1357,14 +1352,13 @@ fn classified_samples_keep_video_separate_from_images_and_text() {
         (RequestMedia::Multimodal, 2.0),
         (RequestMedia::Video, 3.0),
     ] {
-        for kind in [RequestMetricKind::Ttft, RequestMetricKind::PromptTokens] {
+        for kind in [
+            RequestMetricKind::Ttft,
+            RequestMetricKind::Tpot,
+            RequestMetricKind::PromptTokens,
+        ] {
             engine.observe_classified_request(kind, value, media);
         }
-        engine.observe_time_per_output_token(TpotSample {
-            interval_seconds: value,
-            num_tokens: 1,
-            media: Some(media),
-        });
     }
     let text = render(&directory).expect("prometheus_client is required for this test");
     for (label, value) in [("text", 1), ("multimodal", 2), ("video", 3)] {
@@ -1374,7 +1368,7 @@ fn classified_samples_keep_video_separate_from_images_and_text() {
         }
     }
     for (interval_seconds, num_tokens) in [(0.021, 7), (0.009, 1)] {
-        engine.observe_time_per_output_token(TpotSample {
+        engine.observe_tpot_sample(TpotSample {
             interval_seconds,
             num_tokens,
             media: Some(RequestMedia::Text),
