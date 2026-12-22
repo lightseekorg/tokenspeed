@@ -78,6 +78,8 @@ CUDA_GRAPH_VARIANT_TRITON_FULL_TOP_K_TOP_P_MIN_P = "triton_full_top_k_top_p_min_
 class TritonFullSamplingBackend(TritonSamplingBackend):
     """Full sampling backend with TokenSpeed-owned state and Triton kernels."""
 
+    ignored_request_features = frozenset()
+
     # verify() here adds penalties and logit processors with no tree path yet.
     supports_tree_verify = False
 

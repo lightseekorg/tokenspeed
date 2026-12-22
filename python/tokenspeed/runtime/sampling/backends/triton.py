@@ -212,9 +212,22 @@ def block_target_probs(
 
 
 class TritonSamplingBackend(SamplingBackend):
-    """TokenSpeed pool-state backend using Triton Gumbel-Max kernels."""
+    """TokenSpeed pool-state backend using Triton Gumbel-Max kernels.
+
+    Applies temperature / top_k / top_p; ``triton_full`` adds min_p,
+    penalties and logit_bias, which admission refuses here.
+    """
 
     _HAS_POOL_STATE = True
+    ignored_request_features = frozenset(
+        (
+            "frequency_penalty",
+            "logit_bias",
+            "min_p",
+            "presence_penalty",
+            "repetition_penalty",
+        )
+    )
     supports_tree_verify = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
 

@@ -93,6 +93,32 @@ fn normalize(params: &mut SamplingParams) {
     params.is_normalized = true;
 }
 
+/// The request features beyond temperature / top-k / top-p that a sampler
+/// may not apply, by their `SamplingParams.requested_features()` names.
+pub fn requested_sampling_features(params: &SamplingParams) -> Vec<&'static str> {
+    let mut features = Vec::new();
+    if params.min_p > 0.0 {
+        features.push("min_p");
+    }
+    if params.frequency_penalty != 0.0 {
+        features.push("frequency_penalty");
+    }
+    if params.presence_penalty != 0.0 {
+        features.push("presence_penalty");
+    }
+    if params.repetition_penalty != 1.0 {
+        features.push("repetition_penalty");
+    }
+    if params
+        .logit_bias
+        .as_ref()
+        .is_some_and(|bias| !bias.0.is_empty())
+    {
+        features.push("logit_bias");
+    }
+    features
+}
+
 /// `verify(vocab_size)`: the reason the parameters are invalid, if they are.
 pub fn verify(params: &SamplingParams, vocab_size: i64) -> Result<(), String> {
     verify_with_top_k_limit(params, vocab_size, Some(TOP_K_FUSED_MAX))

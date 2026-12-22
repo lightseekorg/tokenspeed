@@ -34,6 +34,7 @@ fn register(p: &mut OutputProcessor, request: TokenizedGenerateReqInput) {
         vocab_size: 128,
         eos_token_ids: vec![2],
         top_k_exclusive_max: None,
+        ignored_sampling_features: Vec::new(),
         max_model_len: 128,
         max_req_input_len: 120,
         enable_output_logprobs: true,

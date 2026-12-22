@@ -50,6 +50,10 @@ pub struct IngressLimits {
     /// The selected sampler's exclusive finite top-k bound; `None` when
     /// that backend normalizes all positive finite values on admission.
     pub top_k_exclusive_max: Option<i64>,
+    /// Request features the selected sampler does not apply
+    /// (`SamplingBackend.ignored_request_features`): a request asking for
+    /// one is refused rather than sampled as if it were absent.
+    pub ignored_sampling_features: Vec<String>,
     /// The longest request the engine admits, prompt and output.
     pub max_model_len: i64,
     /// The longest prompt.
@@ -800,7 +804,25 @@ fn refusal(
             limits.vocab_size - 1
         ));
     }
-    sampling::verify_with_top_k_limit(params, limits.vocab_size, limits.top_k_exclusive_max).err()
+    sampling::verify_with_top_k_limit(params, limits.vocab_size, limits.top_k_exclusive_max)
+        .err()
+        .or_else(|| ignored_sampling_feature(params, limits))
+}
+
+/// A requested feature the selected sampler would drop.
+fn ignored_sampling_feature(params: &SamplingParams, limits: &IngressLimits) -> Option<String> {
+    let feature = sampling::requested_sampling_features(params)
+        .into_iter()
+        .find(|feature| {
+            limits
+                .ignored_sampling_features
+                .iter()
+                .any(|f| f == feature)
+        })?;
+    Some(format!(
+        "{feature} is not applied by this server's --sampling-backend; start the server \
+         with a backend that applies it (flashinfer_full or triton_full on CUDA)"
+    ))
 }
 
 /// More stop tokens than the sampler's stop table holds.
@@ -835,6 +857,7 @@ mod tests {
             vocab_size: 1000,
             eos_token_ids: vec![2],
             top_k_exclusive_max: Some(sampling::TOP_K_FUSED_MAX),
+            ignored_sampling_features: Vec::new(),
             max_model_len: 100,
             max_req_input_len: 90,
             enable_output_logprobs: false,
@@ -883,6 +906,85 @@ mod tests {
             },
             Admitted::Run(admission) => panic!("expected a refusal, admitted {}", admission.rid),
         }
+    }
+
+    #[test]
+    fn features_the_sampler_ignores_are_refused() {
+        let narrow = IngressLimits {
+            ignored_sampling_features: [
+                "frequency_penalty",
+                "logit_bias",
+                "min_p",
+                "presence_penalty",
+                "repetition_penalty",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..limits()
+        };
+        let cases = [
+            (
+                "repetition_penalty",
+                SamplingParams {
+                    repetition_penalty: 1.05,
+                    ..Default::default()
+                },
+            ),
+            (
+                "frequency_penalty",
+                SamplingParams {
+                    frequency_penalty: 0.5,
+                    ..Default::default()
+                },
+            ),
+            (
+                "presence_penalty",
+                SamplingParams {
+                    presence_penalty: -0.5,
+                    ..Default::default()
+                },
+            ),
+            (
+                "min_p",
+                SamplingParams {
+                    min_p: 0.05,
+                    ..Default::default()
+                },
+            ),
+            (
+                "logit_bias",
+                SamplingParams {
+                    logit_bias: Some(ts_wire::Dict(vec![("7".to_owned(), -100.0)])),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (feature, params) in cases {
+            let refused = admit(request(feature, vec![1], params.clone()), &narrow).unwrap();
+            let message = refused_message(refused);
+            assert!(
+                message.contains(&format!("{feature} is not applied")),
+                "{message}"
+            );
+            // A sampler that applies the feature admits the same request.
+            assert!(matches!(
+                admit(request(feature, vec![1], params), &limits()),
+                Some(Admitted::Run(_))
+            ));
+        }
+        // Neutral values and the features every sampler applies pass.
+        let plain = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 20,
+            repetition_penalty: 1.0,
+            logit_bias: Some(ts_wire::Dict(Vec::new())),
+            ..Default::default()
+        };
+        assert!(matches!(
+            admit(request("plain", vec![1], plain), &narrow),
+            Some(Admitted::Run(_))
+        ));
     }
 
     #[test]
