@@ -50,7 +50,7 @@ def booked_batch_sizes(cost_batch_sizes: Iterable[int], max_bs: int) -> list[int
     """Live batch size (0 to ``max_bs``) -> the cost data batch size its
     rounds book under: the verify width table row it reads, the largest cost
     data batch size not above it (0: none). A decode graph's batch and an
-    eager one verify alike (``EagleHarness.eager_decode_layout``)."""
+    eager one verify alike (``EagleHarness.prepare_target_forward``)."""
     sizes = sorted(cost_batch_sizes)
     return [0] + [
         max((m for m in sizes if m <= bs), default=0) for bs in range(1, max_bs + 1)

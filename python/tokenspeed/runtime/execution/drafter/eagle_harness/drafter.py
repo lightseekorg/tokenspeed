@@ -267,8 +267,10 @@ class EagleHarness(Eagle4):
         # outputs are ones a narrower verify can pad.
         self._target_logits_processor: LogitsProcessor | None = None
         # The target rows the decode graph being captured, or the eager decode
-        # running (eager_decode_layout), verifies (None: the forward's own).
+        # running (prepare_target_forward), verifies (None: the forward's own).
         self._graph_query_tokens: int | None = None
+        # Whether an eager decode set them, which hold until the next forward.
+        self._eager_layout = False
         # Each request's verify rows in the round prepare_decode_graph_token_layout
         # last laid out (mark_packed_verify_rows).
         self._verify_query_width: int | None = None
@@ -421,7 +423,20 @@ class EagleHarness(Eagle4):
 
     @override
     def prepare_target_forward(self, ctx: ForwardContext) -> None:
+        """An eager decode (no decode graph serves its batch, or
+        ``--enforce-eager``) verifies as a decode graph of its batch replays,
+        after its metadata refresh: at the narrowest width holding the round's
+        ``verify_num`` (``prepare_decode_graph_token_layout``), its forward
+        narrowed as a capture's (``target_forward_context``) and its draft
+        step a W=0 round's when the width is one row (``draft``)."""
         super().prepare_target_forward(ctx)
+        if self._eager_layout:
+            self._graph_query_tokens, self._eager_layout = None, False
+        if self._graph_query_tokens is None and ctx.forward_mode.is_decode():
+            self._graph_query_tokens = self.prepare_decode_graph_token_layout(
+                ctx, actual_bs=ctx.bs, padded_bs=ctx.bs
+            )
+            self._eager_layout = True
         if self.measurement is not None and ctx.num_extends == 0:
             # Inside the decode graph: the verify the measurement times starts here.
             self.measurement.verify_start.record()
@@ -1133,7 +1148,7 @@ class EagleHarness(Eagle4):
         each request's tree puts its nodes first, so the rows past them are
         never accepted and need no forward. An eager decode (a batch no
         decode graph serves) verifies at the same width
-        (``eager_decode_layout``). The rounds ``_verify_full_only`` names
+        (``prepare_target_forward``). The rounds ``_verify_full_only`` names
         verify the full window."""
         full_only = self._verify_full_only()
         widths = verify_graph_widths(bs, self.spec_num_tokens, full_only=full_only)
@@ -1194,11 +1209,11 @@ class EagleHarness(Eagle4):
             if self._accept_stats is not None:
                 self._accept_stats.verify_width(self.spec_num_tokens)
             return capacities[0]
-        # An idle replay (no request) reads no tree, and no round may have
-        # published since a recapture.
-        if actual_bs > 0 and self._round_slots.issuperset(
-            self.input_buffers.req_pool_indices_host[:actual_bs]
-        ):
+        # An idle replay (no request) reads no tree, nor a warmup's dummy
+        # decode (no request staged), and no round may have published since a
+        # recapture.
+        slots = self.input_buffers.req_pool_indices_host[:actual_bs]
+        if 0 < len(slots) == actual_bs and self._round_slots.issuperset(slots):
             verify_num = max(self._carried_verify_num, self._last_verify_num())
             rows = next(c for c in capacities if c >= padded_bs * verify_num)
             if (
@@ -1244,22 +1259,7 @@ class EagleHarness(Eagle4):
 
     @override
     def set_decode_graph_query_extent(self, num_tokens: int | None) -> None:
-        self._graph_query_tokens = num_tokens
-
-    @override
-    @contextmanager
-    def eager_decode_layout(self, ctx: ForwardContext, *, bs: int) -> Iterator[None]:
-        """An eager decode verifies as a decode graph of ``bs`` requests
-        replays: at the narrowest width holding the round's ``verify_num``
-        (``prepare_decode_graph_token_layout``), its forward narrowed as a
-        capture's (``target_forward_context``)."""
-        self._graph_query_tokens = self.prepare_decode_graph_token_layout(
-            ctx, actual_bs=bs, padded_bs=bs
-        )
-        try:
-            yield
-        finally:
-            self._graph_query_tokens = None
+        self._graph_query_tokens, self._eager_layout = num_tokens, False
 
     @override
     def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:

@@ -1979,12 +1979,7 @@ class ForwardStepRunner:
 
             result = live_graph_outputs(captured.outputs, bs, self.max_tokens_per_req)
         else:
-            with (
-                self.drafter.eager_decode_layout(ctx, bs=bs)
-                if self.drafter is not None and ctx.forward_mode.is_decode()
-                else nullcontext()
-            ):
-                result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
+            result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
 
         # Adaptive graphs can commit through their layout even without a
         # graph state writer. Ordinary forwards still publish acceptance here.

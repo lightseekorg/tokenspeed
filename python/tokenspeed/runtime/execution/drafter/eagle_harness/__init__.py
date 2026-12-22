@@ -43,7 +43,7 @@ window ``N`` (a batch's start at 4) and at ``N``
 (``decode_graph_query_capacities``), and the next forward replays the
 narrowest that holds the round's ``verify_num`` nodes
 (``prepare_decode_graph_token_layout``); a batch no decode graph serves
-forwards eagerly at that width (``eager_decode_layout``). A batch forwards
+forwards eagerly at that width (``prepare_target_forward``). A batch forwards
 each request's leading ``R`` window rows, gathered request-major with their
 tree metadata (``target_forward_context``). The round's finalize mirrors
 ``verify_num`` to a pinned host word, tagged with the round as the go flags

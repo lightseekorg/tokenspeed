@@ -456,14 +456,14 @@ class _Rounds:
     def verify_rows(self, bs: int) -> int:
         """The rows the next forward of ``bs`` requests verifies: its decode
         graph's (``prepare_decode_graph_token_layout``) when round graphs
-        replay, else an eager decode's (``eager_decode_layout``)."""
+        replay, else an eager decode's (``prepare_target_forward``)."""
         drafter, ctx = self.drafter, self.decode_ctx(bs)
         if self.ladder:
             return drafter.prepare_decode_graph_token_layout(
                 ctx, actual_bs=bs, padded_bs=bs
             )
-        with drafter.eager_decode_layout(ctx, bs=bs):
-            return drafter._graph_query_tokens
+        drafter.prepare_target_forward(ctx)
+        return drafter._graph_query_tokens
 
     def verify_tree(self, slots: list[int]) -> torch.Tensor:
         """The next round's verify trees of ``slots`` (tokens, then parents),
@@ -899,13 +899,13 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
         "; verify " + " ".join(f"{n}@w{w} {c}" for (n, w), c in sorted(widths.items()))
     )
     drafter.complete_round()
+    # The round's one request replays the two-request graph.
     rows = drafter.prepare_decode_graph_token_layout(
-        rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+        rounds.decode_ctx(2), actual_bs=1, padded_bs=2
     )
     verify_num = int(drafter.policy.verify_num.item())
     assert rows == 2 * next(w for w in (4, 8, 16, NODES) if w >= verify_num)
-    # With expert load recording, one live request in the two-request graph
-    # counts its own rows only.
+    # With expert load recording, the live request counts its own rows only.
     mask = torch.zeros((rows,), dtype=torch.bool, device="cuda")
     drafter.mark_packed_verify_rows(mask, bs=1)
     assert mask[: rows // 2].all() and not mask[rows // 2 :].any()
@@ -1297,7 +1297,9 @@ def test_w0_rounds_follow_the_batchs_context(tmp_path, graphs) -> None:
                 assert (rounds.verify_tree(slots)[:, NODES:] == -1).all()
             else:
                 assert rows > 2 and not drafter._kv_only_round
-        drafter.set_decode_graph_query_extent(rows)
+        if graphs:
+            # The verify graph's width; an eager decode's holds from its layout.
+            drafter.set_decode_graph_query_extent(rows)
         kv_only = runner.kv_only_forwards
         rounds.draft(2, rng, slots)
         # Only the one-row verify drafts K/V alone.
@@ -1352,7 +1354,9 @@ def test_served_sampled_trees_take_w0_rounds(tmp_path, graphs) -> None:
         """A round of the first ``bs`` requests behind a ``rows``-row verify
         (None: the first round), whose draft step drafts K/V only when
         ``kv_only``; returns their next verify trees."""
-        drafter.set_decode_graph_query_extent(rows)
+        if graphs:
+            # The verify graph's width; an eager decode's holds from its layout.
+            drafter.set_decode_graph_query_extent(rows)
         kv_only_forwards = runner.kv_only_forwards
         rounds.draft(bs, rng, slots[:bs])
         assert runner.kv_only_forwards == kv_only_forwards + kv_only
@@ -1558,13 +1562,11 @@ def _verify_width(rounds: _Rounds, slot: int) -> int:
 
 def _eager_verify_width(rounds: _Rounds, slot: int) -> int:
     """The rows an eager decode of the request in ``slot`` forwards
-    (``eager_decode_layout``); the forward's own after it."""
+    (``prepare_target_forward``)."""
     rounds.buffers.req_pool_indices_host = (slot,)
     drafter = rounds.drafter
-    with drafter.eager_decode_layout(rounds.decode_ctx(1), bs=1):
-        rows = drafter._graph_query_tokens
-    assert drafter._graph_query_tokens is None
-    return rows
+    drafter.prepare_target_forward(rounds.decode_ctx(1))
+    return drafter._graph_query_tokens
 
 
 def _executor(rounds: _Rounds) -> SimpleNamespace:
@@ -2197,7 +2199,7 @@ def test_full_window_rounds_take_no_verify_width_table_but_an_explicit_one(
 def test_eager_batches_take_the_verify_width_cap(tmp_path, monkeypatch) -> None:
     """Batch sizes no decode graph serves (past the capture size, or every
     batch under ``--enforce-eager``) verify packed eagerly
-    (``eager_decode_layout``), so the table caps them as it caps graphed
+    (``prepare_target_forward``), so the table caps them as it caps graphed
     ones."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
@@ -2275,8 +2277,9 @@ class _GraphBackend:
 
 
 class _Target:
-    """Stands in for the target forward as ``ModelExecutor`` runs it inside
-    the drafter's ``target_forward_context``: each row's logits and hidden
+    """Stands in for the target forward as ``ModelExecutor`` runs it, after
+    the drafter's ``prepare_target_forward`` and inside its
+    ``target_forward_context``: each row's logits and hidden
     state a function of its input token alone, written (padded to the window
     by ``target_forward_outputs``) to fixed buffers of ``bs`` requests the
     test reads after a replay. Logs the rows each captured width forwards."""
@@ -2291,6 +2294,7 @@ class _Target:
         self.forwarded: dict[int | None, int] = {}
 
     def __call__(self, *, bs: int, ctx: ForwardContext, sampling_info) -> tuple:
+        self.drafter.prepare_target_forward(ctx)
         with self.drafter.target_forward_context(ctx):
             rows = ctx.input_num_tokens
             self.forwarded[self.drafter._graph_query_tokens] = rows
@@ -2492,6 +2496,17 @@ def _decode(runner: ForwardStepRunner, rounds: _Rounds, bs: int) -> torch.Tensor
     )[0].clone()
 
 
+def _forward_full_window(target: _Target, rounds: _Rounds, bs: int) -> torch.Tensor:
+    """An eager forward of ``bs`` requests at the full window, its extent set
+    as a full-window graph's capture sets it; its tokens."""
+    drafter = rounds.drafter
+    drafter.set_decode_graph_query_extent(bs * NODES)
+    try:
+        return target(bs=bs, ctx=rounds.decode_ctx(bs), sampling_info=None)[0]
+    finally:
+        drafter.set_decode_graph_query_extent(None)
+
+
 def _assert_leading_rows(
     target: _Target,
     tokens: torch.Tensor,
@@ -2596,7 +2611,7 @@ def test_an_eager_decode_verifies_at_the_width_a_graph_would(tmp_path, bs) -> No
     graph_widths = verify_graph_widths(bs, NODES, full_only=False)
 
     def forward_full() -> torch.Tensor:
-        return target(bs=bs, ctx=rounds.decode_ctx(bs), sampling_info=None)[0]
+        return _forward_full_window(target, rounds, bs)
 
     rng = random.Random(5)
     widths = set()
@@ -2611,10 +2626,11 @@ def test_an_eager_decode_verifies_at_the_width_a_graph_would(tmp_path, bs) -> No
         verify_num = int(drafter.policy.verify_num.item())
         width = next(w for w in graph_widths if w >= verify_num)
         assert target.forwarded == {bs * width: bs * width}
-        assert drafter._graph_query_tokens is None
+        # Held for the round's draft step, until the next forward.
+        assert drafter._graph_query_tokens == bs * width
         widths.add(width)
         _assert_leading_rows(target, tokens, forward_full, bs, width)
-        assert target.forwarded[None] == bs * NODES
+        assert target.forwarded[bs * NODES] == bs * NODES
     assert widths == {8, 16}
 
 
@@ -2646,7 +2662,7 @@ def test_an_eager_w0_decode_forwards_each_requests_root_alone(tmp_path, bs) -> N
     runner.max_capture_bs = 0
 
     def forward_full() -> torch.Tensor:
-        return target(bs=bs, ctx=rounds.decode_ctx(bs), sampling_info=None)[0]
+        return _forward_full_window(target, rounds, bs)
 
     rng = random.Random(7)
     for _ in range(3):
@@ -2659,9 +2675,9 @@ def test_an_eager_w0_decode_forwards_each_requests_root_alone(tmp_path, bs) -> N
         target.forwarded.clear()
         tokens = _decode(runner, rounds, bs)
         assert target.forwarded == {bs: bs}
-        assert drafter._kv_only_round and drafter._graph_query_tokens is None
+        assert drafter._kv_only_round and drafter._graph_query_tokens == bs
         _assert_leading_rows(target, tokens, forward_full, bs, 1)
-        assert target.forwarded[None] == bs * NODES
+        assert target.forwarded[bs * NODES] == bs * NODES
 
 
 @needs_host_chain
@@ -2896,7 +2912,7 @@ def test_acceptance_curves_book_each_verify_at_the_width_it_forwarded(
 ) -> None:
     """``ACCEPT_STATS`` books a verify at the width it forwarded: a decode
     graph's or an eager decode's (``prepare_decode_graph_token_layout``,
-    ``eager_decode_layout``), and the full window for a graph of one
+    ``prepare_target_forward``), and the full window for a graph of one
     (full-window) capacity after a narrower one, not its stale width."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
