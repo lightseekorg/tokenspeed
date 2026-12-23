@@ -503,6 +503,19 @@ def test_preconnect_does_not_restrict_existing_peer_roles(role, saver, preconnec
     args.validate_peer_prefix_options()
 
 
+@pytest.mark.parametrize("role, expected", [("decode", True), ("prefill", False)])
+def test_requested_preconnect_warns_only_for_non_readers(role, expected, monkeypatch):
+    from tokenspeed.runtime.utils import server_args
+
+    args = _memory_peer_args(disaggregation_mode=role, peer_prefix_preconnect=True)
+    warnings = []
+    monkeypatch.setattr(server_args.logger, "warning", warnings.append)
+    args.validate_peer_prefix_options()
+    assert (
+        any("Skipping --peer-prefix-preconnect" in msg for msg in warnings) is expected
+    )
+
+
 def test_preconnect_without_peer_does_not_enable_sharing():
     args = _peer_args(
         peer_prefix_port=None,

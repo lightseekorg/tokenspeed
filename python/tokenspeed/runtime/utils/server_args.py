@@ -3196,8 +3196,9 @@ class ServerArgs:
     def validate_peer_prefix_options(self):
         """``--peer-prefix-port`` and its settings: what peer prefix sharing
         runs with (``docs/rfcs/0004-peer-prefix-sharing.md``)."""
+        decode_only = self.disaggregation_mode == "decode"
         if self.peer_prefix_preconnect and (
-            self.peer_prefix_port is None or not self.enable_memory_saver
+            self.peer_prefix_port is None or not self.enable_memory_saver or decode_only
         ):
             logger.warning(
                 "Skipping --peer-prefix-preconnect because there are no peer links "
@@ -3213,7 +3214,6 @@ class ServerArgs:
                     "--peer-prefix-landing-tier requires --peer-prefix-port"
                 )
             return
-        decode_only = self.disaggregation_mode == "decode"
         # Decode only exports cached prefixes. Accept tier values from older launchers.
         if not decode_only or self.peer_prefix_landing_tier is not None:
             _require_choice(
