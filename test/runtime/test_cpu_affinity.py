@@ -211,6 +211,7 @@ def test_rocm_fair_share_ignores_whole_core_rounding(monkeypatch, amd_launcher):
         "one_core_for_two",
         "unequal",
         "one_node",
+        "mixed_threads",
         "remote_only",
         "overlap",
         "unknown_node",
@@ -227,6 +228,9 @@ def test_rocm_workers_share_the_launcher_mask_without_a_full_plan(
     if mode in ("unequal", "one_node"):
         # One thread for each GPU of node 0, all eight of node 1.
         amd_launcher.difference_update({2, 3, *range(8, 12)})
+    if mode == "mixed_threads":
+        # Node 0 keeps two threads of core 0 and one each of cores 1 and 2.
+        amd_launcher.difference_update({3, 9, 10, 11})
     if mode == "overlap":
         near = [[*range(16)]] * 2 + [[*range(4), *range(8, 12)]] * 2
         monkeypatch.setattr(amd_affinity, "run_device_probe", lambda *_, **__: near)
@@ -238,7 +242,7 @@ def test_rocm_workers_share_the_launcher_mask_without_a_full_plan(
     if mode == "no_probe":
         monkeypatch.setattr(amd_affinity, "run_device_probe", lambda *_, **__: None)
     # Two workers run on the two GPUs of node 0.
-    workers = 2 if mode == "one_node" else 4
+    workers = 2 if mode in ("one_node", "mixed_threads") else 4
     assert _amd_worker_masks(amd_launcher, workers) == [amd_launcher] * workers
     assert ("host node of GPUs [3] is unknown" in caplog.text) == (
         mode == "unknown_node"
