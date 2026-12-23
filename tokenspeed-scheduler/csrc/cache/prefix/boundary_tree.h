@@ -1208,6 +1208,10 @@ private:
     // configured page width, so nodes and member arrays reuse two size classes.
     // The order and all its segments must die before the backing resource.
     struct DeviceRanking {
+        // Clang 18 needs a user-provided constructor for optional::emplace
+        // to recognize this nested type while BoundaryTree is incomplete.
+        DeviceRanking() {}
+
         std::pmr::unsynchronized_pool_resource memory;
         DeviceOrder order{&memory};
         // A hit refreshes consecutive boundaries in the same access epoch.
