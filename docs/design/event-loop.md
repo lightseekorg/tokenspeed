@@ -1409,23 +1409,12 @@ through the scheduler's storage tick and suppresses idle forwards. This covers
 staggered and partial resumes without building a batch that cannot execute;
 control operations and cache acknowledgments continue to progress.
 
-**Diagnosing a slow memory resume.** Each rank logs the start, outcome and
-elapsed host time of region restore, each communication owner, the Gloo
-agreement, DP projection setup and graph capture. Match the global rank and
-PID across the Python and host logs. A start without an end identifies the
-last stage entered. These timings add no device synchronization.
-
-The Python host watches each wake independently. A partial wake disarms the
-watch when it returns. After the final region of a collective wake, the watch
-continues through the all-rank gate and the deferred rebuild. If any of these
-three phases takes 30 seconds, search for `memory resume stalled` and
-`memory resume stack`. The host takes one nonblocking Python stack sample
-per stalled rank and wake request, with up to 64 frames per thread. This
-requires `py-spy`, GNU `timeout` and permission to inspect the rank process.
-Sampling failures log `memory resume stack unavailable` and leave recovery
-unchanged. Set `TOKENSPEED_MEMORY_RESUME_DUMP_TIMEOUT_SECS` on the rank
-processes to change the threshold, or set it to 0 to disable sampling.
-The threshold does not change control deadlines.
+[Memory resume diagnostics](../configuration/observability.md#memory-resume-diagnostics)
+observe each rank without adding a device synchronization or changing control
+deadlines. Partial wakes stop timing between calls. Only coordinated wakes time
+the all-rank gate, since independent ranks can intentionally stay asleep.
+Both paths time the deferred rebuild. A stalled rank takes at most one
+nonblocking Python stack sample per wake, even across phase changes.
 
 **Coordinated memory transitions (protocol 3)** extend the same control gate
 from 12 columns under protocol 2 to 15. The three added values coordinate

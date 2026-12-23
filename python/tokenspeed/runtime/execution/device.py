@@ -1393,11 +1393,8 @@ class DeviceHandle:
         with allow_host_sync("restore DP projection workspaces and CUDA graphs"):
             owner_errors: list[Exception] = []
             for index, owner in enumerate(self._released_comm_owners):
-                try:
-                    with memory_resume_stage(f"owner[{index}].{type(owner).__name__}"):
-                        owner.restore()
-                except Exception as exc:  # All ranks must reach the error vote.
-                    owner_errors.append(exc)
+                stage = memory_resume_stage(f"owner[{index}].{type(owner).__name__}")
+                _collect_lifecycle_error(stage(owner.restore), owner_errors)
             with memory_resume_stage("owner_agreement"):
                 _raise_lifecycle_errors(
                     "restore", owner_errors, _any_rank(bool(owner_errors))

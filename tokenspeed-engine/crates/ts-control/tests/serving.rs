@@ -366,7 +366,8 @@ type ExecutedPlan = (usize, Vec<String>, Vec<CacheOpView>);
 /// One prefill row as a rank ran it: its plan's index, its request and the
 /// prefix it started behind.
 type PrefillRow = (usize, String, i32);
-type ResumeObservations = std::sync::mpsc::Sender<(usize, std::sync::mpsc::Receiver<&'static str>)>;
+type ResumeObservations =
+    std::sync::mpsc::Sender<(usize, std::sync::mpsc::Receiver<Option<&'static str>>)>;
 
 /// Stands in for the device: results are ready when the forward returns,
 /// and a cache op is acknowledged once, on the first poll after it ran or
@@ -11204,8 +11205,8 @@ fn dp_memory_resume_waits_for_every_rank_and_region_before_forwarding() {
             assert!(rank.outcome.is_ok(), "{:?}", rank.outcome);
             assert!(outcome(rank.replies.clone()).iter().all(|(_, ok)| *ok));
         }
-        // Partial wakes finish locally. Only the final region can carry
-        // diagnostics across the collective gate, even with staggered peers.
+        // A staggered peer may stay asleep indefinitely. Suspend the timer
+        // at the gate and rearm it only for the actual rebuild.
         let mut observed = [Vec::new(), Vec::new()];
         for (rank, rx) in watches.try_iter() {
             observed[rank].push(rx.try_iter().collect::<Vec<_>>());
@@ -11219,9 +11220,9 @@ fn dp_memory_resume_waits_for_every_rank_and_region_before_forwarding() {
             if rank == 0 || wake_peer {
                 let mut last = vec![];
                 if nccl {
-                    last.push("all_rank_gate");
+                    last.push(None);
                     if wake_peer {
-                        last.push("finish_memory_resume");
+                        last.push(Some("finish_memory_resume"));
                     }
                 }
                 phases.push(last);

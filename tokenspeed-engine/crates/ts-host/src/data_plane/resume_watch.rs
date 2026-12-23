@@ -22,33 +22,59 @@
 //! holds the GIL. No process-wide timers or signal handlers are installed.
 
 use std::{
+    path::{Path, PathBuf},
     process::Command,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread,
     time::Duration,
 };
 
-const TIMEOUT_ENV: &str = "TOKENSPEED_MEMORY_RESUME_DUMP_TIMEOUT_SECS";
+pub(super) const TIMEOUT_ENV: &str = "TOKENSPEED_MEMORY_RESUME_DUMP_TIMEOUT_SECS";
 const DEFAULT_SECS: u64 = 30;
 
-pub(super) fn start(rank: usize) -> Option<Sender<&'static str>> {
-    let seconds = std::env::var(TIMEOUT_ENV).map_or(DEFAULT_SECS, |s| {
-        s.parse().unwrap_or_else(|_| {
-            tracing::warn!(rank, "invalid {TIMEOUT_ENV}, using {DEFAULT_SECS}s");
-            DEFAULT_SECS
-        })
-    });
-    if seconds == 0 {
-        return None;
-    }
+pub(super) fn sampler(executable: Option<&Path>) -> PathBuf {
+    // Keep the venv path even when its Python is a symlink.
+    executable
+        .filter(|path| path.is_absolute())
+        .map(|path| path.with_file_name("py-spy"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("py-spy"))
+}
+
+pub(super) fn resolve_timeout(
+    env: Result<String, std::env::VarError>,
+) -> Result<Option<Duration>, String> {
+    let seconds = match env {
+        Err(std::env::VarError::NotPresent) => DEFAULT_SECS,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!("{TIMEOUT_ENV} must be valid Unicode"))
+        }
+        Ok(value) => value.parse::<u64>().map_err(|_| {
+            format!("{TIMEOUT_ENV} must be a non-negative integer number of seconds")
+        })?,
+    };
+    Ok((seconds != 0).then(|| Duration::from_secs(seconds)))
+}
+
+pub(super) fn start(
+    rank: usize,
+    sampler: PathBuf,
+    timeout: Duration,
+) -> Option<Sender<Option<&'static str>>> {
     let (tx, rx) = mpsc::channel();
     match thread::Builder::new()
         .name("ts-resume-watch".into())
         .spawn(move || {
-            if let Some(phase) = stalled_phase(rx, Duration::from_secs(seconds)) {
+            if let Some(phase) = stalled_phase(rx, timeout) {
                 let pid = std::process::id();
-                tracing::warn!(rank, pid, phase, seconds, "memory resume stalled");
-                match sample(pid) {
+                tracing::warn!(
+                    rank,
+                    pid,
+                    phase,
+                    seconds = timeout.as_secs(),
+                    "memory resume stalled"
+                );
+                match sample(pid, &sampler) {
                     Ok(stacks) => {
                         for stack in stacks {
                             tracing::warn!(rank, pid, phase, %stack, "memory resume stack");
@@ -68,33 +94,100 @@ pub(super) fn start(rank: usize) -> Option<Sender<&'static str>> {
     }
 }
 
-fn stalled_phase(rx: Receiver<&'static str>, timeout: Duration) -> Option<&'static str> {
-    let mut phase = "resume_memory";
+fn stalled_phase(rx: Receiver<Option<&'static str>>, timeout: Duration) -> Option<&'static str> {
+    let mut phase = Some("resume_memory");
     loop {
-        match rx.recv_timeout(timeout) {
-            Ok(next) => phase = next,
-            Err(RecvTimeoutError::Disconnected) => return None,
-            Err(RecvTimeoutError::Timeout) => return Some(phase),
-        }
+        phase = if phase.is_none() {
+            // An operator can intentionally leave another rank asleep.
+            rx.recv().ok()?
+        } else {
+            match rx.recv_timeout(timeout) {
+                Ok(next) => next,
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => return phase,
+            }
+        };
     }
 }
 
-fn sample(pid: u32) -> Result<Vec<String>, String> {
+// Yama mode 1 allows a process to nominate a debugger. Keep the child
+// behind a pipe until the grant is installed, since spawn alone races dump.
+#[cfg(target_os = "linux")]
+fn scoped_output(command: &Command) -> std::io::Result<std::process::Output> {
+    use std::{
+        io::{self, Write},
+        process::Stdio,
+        sync::Mutex,
+    };
+
+    // Yama stores one exception per process. A later wake cannot replace
+    // or revoke an in-flight sampler's grant.
+    static SAMPLING: Mutex<()> = Mutex::new(());
+    let _lock = SAMPLING
+        .try_lock()
+        .map_err(|_| io::Error::other("sampler already active"))?;
+
+    #[allow(unsafe_code)]
+    fn set_tracer(pid: libc::c_ulong) -> io::Result<()> {
+        // SAFETY: PR_SET_PTRACER takes a PID (zero to revoke) and no pointers.
+        if unsafe { libc::prctl(libc::PR_SET_PTRACER, pid, 0_usize, 0_usize, 0_usize) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    struct Grant;
+    impl Drop for Grant {
+        fn drop(&mut self) {
+            if let Err(error) = set_tracer(0) {
+                tracing::warn!(%error, "cannot revoke resume sampler grant");
+            }
+        }
+    }
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", r#"read -r ready && exec "$@""#, "ts-resume"])
+        .arg(command.get_program())
+        .args(command.get_args())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // The shell execs timeout with the same PID. Its py-spy child is
+    // covered too. On failure, closing stdin without a line cancels exec.
+    let mut gate = child.stdin.take().expect("piped sampler stdin");
+    if let Err(error) = set_tracer(child.id().into()) {
+        drop(gate);
+        let _ = child.wait();
+        return Err(error);
+    }
+    let _grant = Grant;
+    let sent = gate.write_all(b"go\n");
+    drop(gate);
+    let output = child.wait_with_output();
+    sent?;
+    output
+}
+
+fn sample(pid: u32, sampler: &Path) -> Result<Vec<String>, String> {
     // Never stop the target. JSON lets us omit the command line and locals.
-    let output = Command::new("timeout")
-        .args([
-            "-k",
-            "1s",
-            "5s",
-            "py-spy",
-            "dump",
-            "--nonblocking",
-            "--json",
-            "--pid",
-        ])
-        .arg(pid.to_string())
-        .output()
-        .map_err(|e| format!("cannot run timeout/py-spy: {e}"))?;
+    let mut command = Command::new("timeout");
+    command
+        .args(["-k", "1s", "5s"])
+        .arg(sampler)
+        .args(["dump", "--nonblocking", "--json", "--pid"])
+        .arg(pid.to_string());
+    #[cfg(target_os = "linux")]
+    let output = if std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .is_ok_and(|mode| mode.trim() == "1")
+    {
+        scoped_output(&command)
+    } else {
+        command.output()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let output = command.output();
+    let output = output.map_err(|e| format!("cannot run timeout/py-spy: {e}"))?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -139,11 +232,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timeout_defaults_only_when_unset_and_zero_disables_sampling() {
+        use std::env::VarError;
+        assert_eq!(
+            resolve_timeout(Err(VarError::NotPresent)),
+            Ok(Some(Duration::from_secs(30)))
+        );
+        assert_eq!(resolve_timeout(Ok("0".into())), Ok(None));
+        assert_eq!(
+            resolve_timeout(Ok("17".into())),
+            Ok(Some(Duration::from_secs(17)))
+        );
+        for value in ["", "30s", "-1", "18446744073709551616"] {
+            assert!(resolve_timeout(Ok(value.into()))
+                .unwrap_err()
+                .contains(TIMEOUT_ENV));
+        }
+        assert!(
+            resolve_timeout(Err(VarError::NotUnicode(Default::default())))
+                .unwrap_err()
+                .contains(TIMEOUT_ENV)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scoped_sampler_passes_arguments_literally_and_reaps_the_child() {
+        crate::tests::run_in_child(
+            "data_plane::resume_watch::tests::scoped_sampler_passes_arguments_literally_and_reaps_the_child",
+            || {
+                if !Path::new("/proc/sys/kernel/yama/ptrace_scope").exists() {
+                    return;
+                }
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", r#"printf '%s' "$1"; exit 7"#, "probe", "a $HOME path"]);
+                let output = scoped_output(&command).unwrap();
+                assert_eq!(output.status.code(), Some(7));
+                assert_eq!(output.stdout, b"a $HOME path");
+                let next = scoped_output(&Command::new("/bin/true")).unwrap();
+                assert!(next.status.success());
+            },
+        );
+    }
+
+    #[test]
+    fn sampler_prefers_the_interpreters_own_directory() {
+        let dir = std::env::temp_dir().join(format!("ts-sampler-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let python = dir.join("python");
+        let spy = dir.join("py-spy");
+        assert_eq!(sampler(None), Path::new("py-spy"));
+        assert_eq!(sampler(Some(&python)), Path::new("py-spy"));
+        std::fs::File::create(&spy).unwrap();
+        assert_eq!(sampler(Some(&python)), spy);
+        std::fs::remove_file(spy).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn waiting_for_an_independent_wake_suspends_only_the_gate_timer() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(None).unwrap();
+        let observer = thread::spawn(move || stalled_phase(rx, Duration::ZERO));
+        thread::sleep(Duration::from_millis(10));
+        tx.send(Some("finish_memory_resume")).unwrap();
+        assert_eq!(observer.join().unwrap(), Some("finish_memory_resume"));
+    }
+
+    #[test]
     fn completed_or_failed_resume_disarms_the_watch() {
         for phases in [
             vec![],
-            vec!["all_rank_gate"],
-            vec!["all_rank_gate", "finish_memory_resume"],
+            vec![None],
+            vec![Some("all_rank_gate")],
+            vec![Some("all_rank_gate"), Some("finish_memory_resume")],
         ] {
             let (tx, rx) = mpsc::channel();
             for phase in phases {
@@ -157,13 +319,13 @@ mod tests {
     #[test]
     fn a_stall_reports_the_last_progress_once() {
         let (tx, rx) = mpsc::channel();
-        tx.send("all_rank_gate").unwrap();
-        tx.send("finish_memory_resume").unwrap();
+        tx.send(Some("all_rank_gate")).unwrap();
+        tx.send(Some("finish_memory_resume")).unwrap();
         assert_eq!(
             stalled_phase(rx, Duration::ZERO),
             Some("finish_memory_resume")
         );
-        assert!(tx.send("late").is_err());
+        assert!(tx.send(Some("late")).is_err());
         let (_tx, rx) = mpsc::channel();
         assert_eq!(stalled_phase(rx, Duration::ZERO), Some("resume_memory"));
     }

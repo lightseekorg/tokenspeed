@@ -313,9 +313,9 @@ pub struct DataPlaneError(pub String);
 /// Slot, candidate IDs, and optional FP32 proposal rows.
 pub type SpeculativeLanding = (i32, Vec<i32>, Option<bytes::Bytes>);
 
-/// The rank's progress notifications for a single memory resume. Dropping
-/// the last sender disarms the observer, including on early return.
-pub type ResumeWatch = std::sync::mpsc::Sender<&'static str>;
+/// Progress for one wake. A phase name starts a fresh timer, `None` suspends
+/// timing during an intentional wait, and dropping the sender ends the watch.
+pub type ResumeWatch = std::sync::mpsc::Sender<Option<&'static str>>;
 
 /// The device side: what the loop asks of it.
 pub trait DataPlane {
@@ -1376,7 +1376,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if memory_resident && self.collective_resume_pending {
             let watch = self.resume_watch.take();
             if let Some(tx) = &watch {
-                let _ = tx.send("finish_memory_resume");
+                let _ = tx.send(Some("finish_memory_resume"));
             }
             self.data_plane.finish_memory_resume()?;
             self.collective_resume_pending = false;
@@ -3359,7 +3359,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Partial wakes can be separated by a lengthy, intentional weight update.
         if !tags.is_empty() && self.collective_resume_pending && !self.controls.memory_released() {
             if let Some(tx) = &watch {
-                let _ = tx.send("all_rank_gate");
+                // Independent ranks may stay asleep until a later operator request.
+                let phase = self
+                    .config
+                    .controls
+                    .replica_memory_transitions
+                    .then_some("all_rank_gate");
+                let _ = tx.send(phase);
             }
             self.resume_watch = watch;
         }
