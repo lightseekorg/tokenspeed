@@ -1201,17 +1201,28 @@ class EagleHarness(Eagle4):
 
     @override
     def profile_startup(self, executor: ModelExecutor) -> None:
-        """Without decode graphs (``--enforce-eager``) no capture warms the
-        narrower verify widths eager decodes forward
-        (``target_forward_context``): dummy decodes of one request and of a
-        batch forward each, inside ``kernel_warmup`` as the startup's own
-        dummy forwards are (a kernel also compiles the variants larger batches
+        """Warm the narrower verify widths eager decodes forward
+        (``target_forward_context``) that no captured decode graph warmed:
+        one request's (8, 16, ...) unless a one-request graph serves it, and a
+        batch's (from 4, packed, which one request's never are) unless a
+        graph of two or more requests was captured. Without decode graphs
+        (``--enforce-eager``) that is both; a ladder of one-request graphs
+        (``--max-cudagraph-capture-size 1``) leaves a batch's. A dummy decode
+        forwards each, inside ``kernel_warmup`` as the startup's own dummy
+        forwards are (a kernel also compiles the variants larger batches
         reach), so none compiles its kernels on a live round."""
         runner = executor.forward_step
-        if not runner.disable or executor.config.prefill_only:
+        if executor.config.prefill_only:
+            return
+        batch_sizes = []
+        if runner.disable or (runner.disable_padding and 1 not in runner.capture_bs):
+            batch_sizes.append(1)
+        if runner.max_decode_bs >= 2 and (runner.disable or runner.max_capture_bs < 2):
+            batch_sizes.append(2)
+        if not batch_sizes:
             return
         with torch.no_grad(), kernel_warmup(enabled=True):
-            for bs in sorted({1, min(2, runner.max_decode_bs)}):
+            for bs in batch_sizes:
                 for rows in self.decode_graph_query_capacities(bs)[:-1]:
                     self.set_decode_graph_query_extent(rows)
                     try:

@@ -2088,11 +2088,13 @@ def test_back_to_back_eager_decodes_each_verify_at_their_own_width(
 def test_an_eager_server_warms_each_narrower_verify_width_at_startup(
     tmp_path, monkeypatch
 ) -> None:
-    """Without decode graphs (``--enforce-eager``), whose capture warms every
-    verify width, the drafter's startup forwards a dummy decode of one
-    request and of a batch at each width below the window (inside
-    ``kernel_warmup``), and leaves no extent or round slots behind; with
-    decode graphs it forwards none."""
+    """The drafter's startup forwards a dummy decode at each width below the
+    window (inside ``kernel_warmup``) of one request and of a batch where no
+    captured decode graph of that kind warms them, and leaves no extent or
+    round slots behind: none with graphs of both, a batch's with a ladder of
+    one-request graphs (``--max-cudagraph-capture-size 1``), one request's
+    with no one-request graph and no padding, and both without decode graphs
+    (``--enforce-eager``)."""
     _write_cost_data(str(tmp_path))
     rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
     drafter = rounds.drafter
@@ -2111,20 +2113,27 @@ def test_an_eager_server_warms_each_narrower_verify_width_at_startup(
         warmed.append((batch_sizes, target.forwarded.copy(), is_warming_up()))
 
     monkeypatch.setattr(runner, "warmup_decode_path", logged_warmup)
-    drafter.profile_startup(executor)
-    assert warmed == []
-    runner.disable = True
-    drafter.profile_startup(executor)
     # One request's widths 8 and 16; a batch's 4, 8 and 16 (of 32), each
     # inside kernel_warmup.
-    assert warmed == [
-        ((1,), {8: 8}, True),
-        ((1,), {16: 16}, True),
-        ((2,), {8: 8}, True),
-        ((2,), {16: 16}, True),
-        ((2,), {32: 32}, True),
+    one_request = [((1,), {8: 8}, True), ((1,), {16: 16}, True)]
+    batch = [((2,), {8: 8}, True), ((2,), {16: 16}, True), ((2,), {32: 32}, True)]
+    ladders = [
+        # Two-request graphs: one request pads to one.
+        ([2], False, False, []),
+        # One-request graphs only: every batch decodes eagerly.
+        ([1], False, False, batch),
+        # No one-request graph, nor padding to one: one request decodes eagerly.
+        ([2], True, False, one_request),
+        # No decode graphs.
+        ([2], False, True, one_request + batch),
     ]
-    assert drafter._graph_query_tokens is None and not drafter._round_slots
+    for capture_bs, disable_padding, disable, expected in ladders:
+        runner.capture_bs, runner.max_capture_bs = capture_bs, max(capture_bs)
+        runner.disable_padding, runner.disable = disable_padding, disable
+        warmed.clear()
+        drafter.profile_startup(executor)
+        assert warmed == expected, (capture_bs, disable_padding, disable)
+        assert drafter._graph_query_tokens is None and not drafter._round_slots
 
 
 @needs_host_chain
