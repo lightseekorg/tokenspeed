@@ -87,16 +87,19 @@ def _band_gates(
     Rows past the sequence read a zero gate and beta, so the cumsum stays flat
     there and their rows of Akk vanish.
     """
-    row = (
-        gl.arange(0, NB, layout=gl.SliceLayout(1, layout))[:, None] * BC
-        + gl.arange(0, BC, layout=gl.SliceLayout(0, layout))[None, :]
-    )
+    band = gl.arange(0, NB, layout=gl.SliceLayout(1, layout))[:, None]
+    row = band * BC + gl.arange(0, BC, layout=gl.SliceLayout(0, layout))[None, :]
     mask = row < rows_left
     gate = gl.load(g + base + row * HV, mask=mask, other=0.0).to(gl.float32)
     b = gl.load(beta + base + row * HV, mask=mask, other=0.0).to(gl.float32)
     in_band = gl.cumsum(gate, 1)
     band_total = gl.sum(gate, 1)[:, None] + gl.zeros_like(gate)
-    pivot = gl.cumsum(band_total, 0) - band_total
+    # Adding and then subtracting the current band's total lets later gates
+    # affect earlier rows through FP32 rounding. Sum only preceding bands.
+    pivot = gl.zeros_like(gate)
+    for previous in gl.static_range(NB - 1):
+        prior = gl.sum(gl.where(band == previous, band_total, 0.0), axis=0)
+        pivot = gl.where(band > previous, pivot + prior[None, :], pivot)
     return pivot + in_band, b, row, mask
 
 

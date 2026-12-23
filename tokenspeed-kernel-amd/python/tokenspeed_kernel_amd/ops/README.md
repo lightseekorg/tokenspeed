@@ -3527,6 +3527,10 @@ never reach memory. Q/K stay per key head: the decays are applied to the new
 values (`e^(gc_last - gc)`) and to the output rows (`e^gc`), not to Q/K. Few
 long sequences use the KDA time-group split (summary, chain, walk).
 
+Each 16-row band adds the totals of earlier bands to its own gate prefix
+sum. Including the current band's total and subtracting it again would let
+a later gate change earlier outputs through FP32 rounding.
+
 ### KDA chunked prefill (gfx950 / gfx1250)
 
 `gluon_kda_paged_prefill_gfx950` and `gluon_kda_paged_prefill_gfx1250` run

@@ -135,6 +135,23 @@ def test_gluon_prefill_matches_triton(lengths: list[int], qk_l2norm: bool) -> No
     )
 
 
+@pytest.mark.parametrize("row", [31, 47, 63])
+def test_gluon_prefill_future_gate_preserves_prefix(row: int) -> None:
+    inputs = _inputs([64])
+    g, beta = inputs[3:5]
+    # Zero beta isolates the decay of the initial state.
+    beta.zero_()
+    g.zero_()
+    # In FP32, adding this first-band total to -64 rounds back to -64.
+    # Subtracting the current band would lose the decay for its earlier rows.
+    g[:, 0] = -(2.0**-18)
+    before = _run("gluon", inputs).out
+    g[:, row] = -64.0
+    after = _run("gluon", inputs).out
+    torch.testing.assert_close(after[:, :row], before[:, :row], atol=0, rtol=0)
+    assert not torch.equal(before[:, row], after[:, row])
+
+
 def test_gluon_prefill_time_split_matches_triton(monkeypatch) -> None:
     lengths = [8192]
     planned = []
