@@ -1168,7 +1168,12 @@ class ModelExecutor:
         A graph owner is built for one pool: a rebind releases its graphs and
         replaces it rather than re-pointing it at a new arena.
         """
-        self.forward_step = ForwardStepRunner(
+        runner_cls = (
+            self.drafter.decode_step_runner_type(ForwardStepRunner)
+            if self.drafter is not None and not self.config.prefill_only
+            else ForwardStepRunner
+        )
+        self.forward_step = runner_cls(
             forward_func=self._forward_step,
             attn_backend=self.attn_backend,
             token_to_kv_pool=self.token_to_kv_pool,
@@ -1872,6 +1877,10 @@ class ModelExecutor:
     @property
     def _pp_is_first_stage(self) -> bool:
         return self.config.pp_rank == 0
+
+    def run_target_forward(self, ctx: ForwardContext):
+        """Execute the target model forward pass for a prepared decode/capture context."""
+        return self._run_target_forward(ctx)
 
     @nvtx_range("target_forward", color="red")
     def _run_target_forward(self, ctx: ForwardContext):
@@ -3314,6 +3323,8 @@ class ModelExecutor:
                 nonlocal grammar_completion, mrope_ms, invalid_drafts
                 # The previous round's drafts are this forward's inputs.
                 self.complete_pending_drafting()
+                if self.config.enable_adaptive_verify and self.drafter is not None:
+                    self.drafter.reset_verify_step_inputs(self.input_buffers)
                 invalid_drafts = self.input_buffers.load_round_inputs(
                     forward_op,
                     self.runtime_states,
@@ -3380,6 +3391,8 @@ class ModelExecutor:
                     forward_op.request_pool_indices,
                     num_extends,
                 )
+                if self.config.enable_adaptive_verify:
+                    self.drafter.prepare_verify_context_bounds(stop_criteria)
             if timing_enabled:
                 input_fill_done = time.perf_counter()
                 input_fill_ms = (input_fill_done - timing_start) * 1000.0

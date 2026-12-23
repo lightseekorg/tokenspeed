@@ -215,6 +215,7 @@ class SamplingBackend(ABC):
     # outputs retain their fixed per-request width (see verify()).
     supports_packed_verify: bool = False
     supports_packed_verify_filters: bool = False
+    supports_packed_verify_output_logprobs: bool = True
     # Backends that can consume a deferred decode NanGuard logits audit inside
     # their fused verify-sampling kernel.
     supports_deferred_nan_audit: bool = False
@@ -608,6 +609,18 @@ class SamplingBackend(ABC):
         raise NotImplementedError(
             f"{type(self).__name__} reads whole rows only; it has no "
             "vocab-shard sampling to warm"
+        )
+
+    def create_dflash_verify(self, drafter):
+        """Bind a provider for the sampler's recorded proposal law."""
+        from tokenspeed.runtime.execution.drafter.dflash_verify import DFlashVerifyState
+
+        return DFlashVerifyState.create(
+            width=drafter.spec_num_tokens,
+            max_bs=drafter.input_buffers.max_bs,
+            device=drafter.device,
+            mapping=drafter.target_model.mapping,
+            variants=self.cuda_graph_capture_variants(drafter.spec_num_tokens),
         )
 
     def packed_profile_variants(self, verify_width: int) -> tuple[str, ...]:
