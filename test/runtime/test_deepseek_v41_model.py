@@ -68,6 +68,7 @@ from tokenspeed_kernel.ops.gemm import (
 from tokenspeed_kernel.ops.moe import (
     MEGA_GATE_MIN_TOKENS,
     MegaMoEStagingBuffers,
+    deep_gemm,
     mega_gate_warmup_token_counts,
     moe_topk,
 )
@@ -1013,6 +1014,18 @@ def test_ordinary_dp_ep_rejects_tensor_parallel_layouts(
         (MoeBackend.TRITON, 2, 2, 1, 2, False),
         (MoeBackend.TRITON, 2, 2, 2, 1, False),
         (MoeBackend.MEGA_MOE, 1, 1, 1, 2, False),
+        pytest.param(
+            MoeBackend.GLUON_PETIT,
+            1,
+            1,
+            1,
+            2,
+            False,
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or not current_platform().is_cdna4,
+                reason="Gluon Petit's pair lives on an AMD CDNA4 GPU",
+            ),
+        ),
     ],
 )
 def test_model_constructor_accepts_supported_parallel_layouts(
@@ -1059,16 +1072,25 @@ def test_model_constructor_accepts_supported_parallel_layouts(
     config.engram_layer_ids = []
     with torch.device("meta"):
         model = DeepseekV41Model(config, mapping, _quant(), "model", host_table=False)
-    if backend.is_mega_moe():
-        # Isolate the meta-device count pair from other tests' CUDA graphs.
-        monkeypatch.setattr(v41.deep_gemm, "_live_requests", None)
-        counts = v41.deep_gemm.mega_moe_live_requests(model.embed_tokens.weight.device)
-        native_kernel = "deep_gemm_mxfp4_mega_moe_apply"
+    if backend.is_mega_moe() or backend.is_gluon_petit():
+        # Each prefill stage writes the very pair the layers' MegaMoE kernel
+        # reads; a layer running another kernel reads none.
+        if backend.is_mega_moe():
+            # Isolate the meta-device count pair from other tests' CUDA graphs.
+            monkeypatch.setattr(deep_gemm, "_live_requests", None)
+            counts = deep_gemm.mega_moe_live_requests(model.embed_tokens.weight.device)
+            native_kernel = "deep_gemm_mxfp4_mega_moe_apply"
+            other_kernel = "trtllm_nvfp4_mega_moe_apply"
+        else:
+            from tokenspeed_kernel.ops.moe.gluon import gluon_petit_live_requests
+
+            counts = gluon_petit_live_requests(model.embed_tokens.weight.device)
+            native_kernel = "gluon_petit_mxfp4_megamoe_apply"
+            other_kernel = "gluon_mxfp4_a8w4_situ_ep_precomputed_moe_apply"
         for layer in model.layers:
             layer.ffn.experts.plan["apply_kernel_name"] = native_kernel
         assert model.dp_prefill_graph_live_counts() is counts
-        last_plan = model.layers[-1].ffn.experts.plan
-        last_plan["apply_kernel_name"] = "trtllm_nvfp4_mega_moe_apply"
+        model.layers[-1].ffn.experts.plan["apply_kernel_name"] = other_kernel
     assert model.dp_prefill_graph_live_counts() is None
 
 
