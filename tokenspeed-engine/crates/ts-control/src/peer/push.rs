@@ -1091,45 +1091,49 @@ struct QueuedPush {
     items: Vec<PushItem>,
 }
 
-/// Owns a push job's registration in `HolderState.running`. Dropping it removes
-/// the job from `running`, fences the key, and sends `Done`/`Unknown` (plus any
-/// pending `Cancelled`/`Unknown`) if `retire_writes()` has not already sent
-/// them before in-flight Disk reads finished draining.
+/// Owns a push job's registration in `HolderState.running`; dropping it removes
+/// the job from `running`, fences the key, and sends any reply not already sent
+/// when writes retired.
 struct JobGuard {
     state: Arc<HolderState>,
     sockets: Weak<Sockets>,
     key: JobKey,
     running: Arc<Running>,
     outcome: RunOutcome,
-    replied: AtomicBool,
+    replied: bool,
 }
 
 impl JobGuard {
-    /// Send the terminal push reply (`Done { ok: false }` or `Unknown`) and
-    /// acknowledge pending/future `Cancel` requests as soon as a stopped job's
-    /// RDMA writes have retired, while keeping this guard in
-    /// `HolderState.running` until in-flight Disk reads drain so
-    /// `cancel_offer()` still protects source Disk pins.
-    fn retire_writes(&self, unknown: bool) {
-        if !self.replied.swap(true, Ordering::AcqRel) {
-            if let Some(sockets) = self.sockets.upgrade() {
-                let reply = if unknown {
-                    Message::Unknown { job: self.key.job }
-                } else {
-                    Message::Done {
-                        job: self.key.job,
-                        ok: false,
-                    }
-                };
-                send(&sockets, &self.key.reply_to, &reply);
-            }
-        }
-        self.ack_cancel(unknown);
+    /// Reply early once writes have retired while Disk reads keep draining.
+    fn retire_writes(&mut self, unknown: bool) {
+        self.send_reply(if unknown {
+            RunOutcome::UnknownRetirement
+        } else {
+            RunOutcome::RetiredFailed
+        });
     }
 
-    fn ack_cancel(&self, unknown: bool) {
-        if let Some(acknowledge) = self.running.retire_writes(unknown) {
-            if let Some(sockets) = self.sockets.upgrade() {
+    fn send_reply(&mut self, outcome: RunOutcome) {
+        if self.replied {
+            return;
+        }
+        self.replied = true;
+        let unknown = matches!(outcome, RunOutcome::UnknownRetirement);
+        let ack = self.running.retire_writes(unknown);
+        if let Some(sockets) = self.sockets.upgrade() {
+            let reply = match outcome {
+                RunOutcome::Landed => Message::Done {
+                    job: self.key.job,
+                    ok: true,
+                },
+                RunOutcome::RetiredFailed => Message::Done {
+                    job: self.key.job,
+                    ok: false,
+                },
+                RunOutcome::UnknownRetirement => Message::Unknown { job: self.key.job },
+            };
+            send(&sockets, &self.key.reply_to, &reply);
+            if let Some(acknowledge) = ack {
                 let cancel_reply = if unknown {
                     Message::Unknown { job: self.key.job }
                 } else {
@@ -1149,23 +1153,7 @@ impl Drop for JobGuard {
             running_map.remove(&self.key);
             self.state.fenced.lock().insert(self.key.clone(), unknown);
         }
-        if !self.replied.swap(true, Ordering::AcqRel) {
-            if let Some(sockets) = self.sockets.upgrade() {
-                let reply = match self.outcome {
-                    RunOutcome::Landed => Message::Done {
-                        job: self.key.job,
-                        ok: true,
-                    },
-                    RunOutcome::RetiredFailed => Message::Done {
-                        job: self.key.job,
-                        ok: false,
-                    },
-                    RunOutcome::UnknownRetirement => Message::Unknown { job: self.key.job },
-                };
-                send(&sockets, &self.key.reply_to, &reply);
-            }
-        }
-        self.ack_cancel(unknown);
+        self.send_reply(self.outcome);
     }
 }
 
@@ -1440,14 +1428,15 @@ impl Holder {
                         // (e.g. an external writer/FFI panic). During unwind, `SlotGuard`
                         // quarantines potentially active slots until the access bound,
                         // while `JobGuard` reports unknown retirement to the reader.
+                        let running = queued.guard.running.clone();
                         let outcome =
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 state.run(
                                     &queued.session,
                                     deadline,
                                     &queued.items,
-                                    &queued.guard.running,
-                                    Some(&queued.guard),
+                                    &running,
+                                    |unknown| queued.guard.retire_writes(unknown),
                                 )
                             })) {
                                 Ok(outcome) => outcome,
@@ -1637,7 +1626,7 @@ impl Holder {
             key,
             running,
             outcome: RunOutcome::RetiredFailed,
-            replied: AtomicBool::new(false),
+            replied: false,
         };
         let mut deadline = arrived + budget.min(MAX_PUSH_BUDGET);
         if let Some(cap) = offer_deadline {
@@ -2047,7 +2036,7 @@ impl HolderState {
         deadline: Instant,
         items: &[PushItem],
         job: &Running,
-        guard: Option<&JobGuard>,
+        on_writes_retired: impl FnOnce(bool),
     ) -> RunOutcome {
         static PUSHES: Lanes = Lanes::new("Peer push");
         let lane = PUSHES.hold();
@@ -2081,7 +2070,7 @@ impl HolderState {
         let mut next = 0;
         let mut healthy = true;
         let mut unknown = false;
-        let mut writes_retired_acked = false;
+        let mut on_writes_retired = Some(on_writes_retired);
         loop {
             // Snapshot before attempting to acquire: a completion racing a
             // failed acquisition must leave a wake-up for this iteration.
@@ -2115,26 +2104,17 @@ impl HolderState {
                     healthy = false;
                 }
                 job.cancelled.store(true, Ordering::Release);
-                // Discard completed reads waiting for RDMA writes, but keep
-                // in-flight Disk reads pinned in `reads` until their executor
-                // completion callbacks retire so `cancel_offer()` does not
-                // unpin source Disk blocks while `O_DIRECT` is still reading
-                // them. Abandon `reads` only when the executor broke
-                // permanently (callbacks may never arrive) or the holder is
-                // shutting down (where `shutdown_with_budget` hands slot/ring
-                // retirement to `CallbackEntryGuard`).
                 ready.clear();
+                // Keep in-flight Disk reads draining so `cancel_offer()` holds
+                // source pins; abandon only on a broken executor or shutdown.
                 if executor_broken || shutting_down {
                     reads.clear();
                 }
-                // Only send the terminal reply early while in-flight Disk reads
-                // still keep `JobGuard` alive; when `reads` is empty, the loop
-                // breaks immediately and `JobGuard::drop` removes/fences the
-                // job before replying.
-                if !writes_retired_acked && writes == 0 && !reads.is_empty() {
-                    writes_retired_acked = true;
-                    if let Some(guard) = guard {
-                        guard.retire_writes(unknown);
+                // Reply early only while reads still drain; when empty, Drop
+                // removes and fences the job immediately before replying.
+                if writes == 0 && !reads.is_empty() {
+                    if let Some(notify) = on_writes_retired.take() {
+                        notify(unknown);
                     }
                 }
             }
@@ -2160,10 +2140,6 @@ impl HolderState {
                         };
                         healthy &= read;
                         if !healthy || stopped() {
-                            if !healthy {
-                                job.cancelled.store(true, Ordering::Release);
-                            }
-                            ready.clear();
                             continue;
                         }
                         if writes >= write_depth {
@@ -2199,8 +2175,6 @@ impl HolderState {
                 .collect::<Option<Vec<_>>>();
             let Some(batches) = batches else {
                 healthy = false;
-                job.cancelled.store(true, Ordering::Release);
-                ready.clear();
                 continue;
             };
             let writer = self.source.writer.clone();
@@ -2214,8 +2188,6 @@ impl HolderState {
             let write_guard = self.writes.lock();
             let Some(write_pool) = write_guard.as_ref() else {
                 healthy = false;
-                job.cancelled.store(true, Ordering::Release);
-                ready.clear();
                 continue;
             };
             writes += 1;
@@ -6463,7 +6435,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(5),
                 &items,
                 &Running::new(Some((1, 1, 1))),
-                None,
+                |_| {},
             ),
             RunOutcome::UnknownRetirement
         );
