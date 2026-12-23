@@ -1164,9 +1164,10 @@ if current_platform().is_amd:
         page_size: int,
         topk: int,
         scores_out: torch.Tensor | None,
+        ascending: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Each row's exact top-k over its first ``lengths`` compact scores,
-        as logical offsets and scores."""
+        as logical offsets and scores, by ascending offset if ``ascending``."""
         from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
             gather_index_candidates,
         )
@@ -1179,7 +1180,7 @@ if current_platform().is_amd:
         select_width = next(width for width in (512, 1024, 2048) if width >= topk)
         # Owned rows are a fraction of the table-wide scores buffer.
         offsets, _ = gluon_dsa_row_bounded_logical_topk_gfx950(
-            scores, None, lengths, topk=select_width
+            scores, None, lengths, topk=select_width, ascending=ascending
         )
         if select_width != topk:
             # Small generic/test top-k counts refine only this bounded
@@ -1187,6 +1188,8 @@ if current_platform().is_amd:
             selected = scores.gather(1, offsets.clamp_min(0).long())
             selected = torch.where(offsets >= 0, selected, -float("inf"))
             order = torch.topk(selected, topk, dim=1).indices
+            if ascending:
+                order = order.sort(dim=1).values
             offsets = offsets.gather(1, order)
         return gather_index_candidates(
             offsets,
@@ -1363,8 +1366,10 @@ if current_platform().is_amd:
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,
         )
+        # Attention sums a row's keys in this order. It must not depend on the
+        # time at which the top-k's waves arrive.
         return _select_compact_candidates(
-            scores, positions, lengths, page_size, topk, scores_out
+            scores, positions, lengths, page_size, topk, scores_out, ascending=True
         )
 
     # mxfp4 queries over mxfp4 pages take the same owned-page scorer.

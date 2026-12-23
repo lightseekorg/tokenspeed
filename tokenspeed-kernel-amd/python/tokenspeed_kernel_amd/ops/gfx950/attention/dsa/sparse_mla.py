@@ -3377,7 +3377,10 @@ def _dsa_sort_topk_kernel(
         req, candidate_len = _multi_cta_decode_row(row, row_ends, q_len_per_req)
     else:
         req = row
-        candidate_start = gl.load(row_starts + row).to(gl.int32)
+        if row_starts is None:
+            candidate_start = gl.full([], 0, gl.int32)
+        else:
+            candidate_start = gl.load(row_starts + row).to(gl.int32)
         candidate_len = gl.maximum(
             gl.load(row_ends + row).to(gl.int32) - candidate_start, 0
         )
@@ -6059,7 +6062,7 @@ def _check_slot_order(slot_order: str) -> None:
 def _sort_topk_rows(
     out: torch.Tensor,
     block_table: torch.Tensor,
-    row_starts: torch.Tensor,
+    row_starts: torch.Tensor | None,
     row_ends: torch.Tensor,
     *,
     block_table_cols: int,
@@ -6156,6 +6159,7 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
     topk: int,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
+    ascending: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """:func:`gluon_dsa_logical_topk_gfx950` for rows whose ranges are far
     narrower than ``logits``, such as KVP ranks' owned candidates in a
@@ -6168,7 +6172,10 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
 
     Args and returns as :func:`gluon_dsa_logical_topk_gfx950`, except that
     ``row_starts`` may be None: every row then starts at column 0, without
-    a launch filling zeros to say so.
+    a launch filling zeros to say so. Without ``ascending`` the order of a
+    row's columns and the choice among scores that tie at the cutoff can
+    differ from launch to launch. With it the columns ascend and the tied ones
+    follow FlashInfer's order, for one more launch.
     """
     topk = int(topk)
     out, lens_out = _check_logical_topk_args(
@@ -6192,7 +6199,7 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
             lens_out=lens_out,
             emit_positions=False,
         )
-    return _dsa_oneblock_topk_indices(
+    _dsa_oneblock_topk_indices(
         logits,
         # No block table outside decode; any int32 pointer stands in.
         row_ends,
@@ -6204,12 +6211,26 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
         q_len_per_req=1,
         is_decode=False,
         emit_positions=False,
-        flashinfer_ties=False,
+        flashinfer_ties=ascending,
         plan=_ROW_BOUNDED_ONEBLOCK_PLAN,
         out=out,
         lens_out=lens_out,
         compile_only=False,
     )
+    if ascending:
+        _sort_topk_rows(
+            out,
+            row_ends,
+            row_starts,
+            row_ends,
+            block_table_cols=0,
+            page_size=1,
+            topk=topk,
+            q_len_per_req=1,
+            is_decode=False,
+            compile_only=False,
+        )
+    return out, lens_out
 
 
 def _check_logical_topk_args(

@@ -548,8 +548,8 @@ def _portable_scores(q, weights, cache, table, requests, lens, **windows):
 
 def _assert_same_selection(got, want):
     """Both selections have the same scores in each row and the same keys above
-    the row's lowest score. The kernel leaves the order of a row's keys open,
-    and the choice among keys that tie at the cutoff."""
+    the row's lowest score. Two leaves can order a row's keys differently, and
+    choose differently among keys that tie at the cutoff."""
     (offsets, scores), (want_offsets, want_scores) = got, want
     assert torch.equal(scores.sort(dim=1).values, want_scores.sort(dim=1).values)
     cutoff = scores.min(dim=1, keepdim=True).values
@@ -616,7 +616,7 @@ def test_gluon_bf16_candidates_have_the_portable_score_bits(
         count = min(owned.numel(), topk)
         picked = offsets[row, :count].long()
         assert torch.isin(picked, owned).all(), f"row {row}"
-        assert picked.unique().numel() == count, f"row {row} repeats a key"
+        assert (picked[1:] > picked[:-1]).all(), f"row {row} does not ascend"
         assert (offsets[row, count:] == -1).all()
         assert torch.equal(scores[row, :count], dense[row, picked])
         assert (scores[row, count:] == float("-inf")).all()
@@ -631,7 +631,8 @@ def test_gluon_bf16_candidates_have_the_portable_score_bits(
 
     _assert_same_selection((offsets, scores), (portable_offsets, portable_scores))
     for _ in range(5):
-        _assert_same_selection(candidates(None, pages), (offsets, scores))
+        again, again_scores = candidates(None, pages)
+        assert torch.equal(again, offsets) and torch.equal(again_scores, scores)
 
 
 def test_gluon_bf16_candidates_replay_live_lengths(device):

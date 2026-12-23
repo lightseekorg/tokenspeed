@@ -1071,10 +1071,12 @@ the same interface. On gfx950, BF16 queries with 32 or 64 heads of width 128 and
 an `fp8_scaled` index take `gluon_dsa_index_candidates_bf16_gfx950`, for every
 model. It scores the compact owned pages with the portable scorer's arithmetic,
 so each score has the same bits. Among keys that tie at the cutoff, it can keep
-other keys than the portable leaf. The order of a row's keys is not fixed, so
-sums over them can round differently from run to run. It selects
-with the row-bounded gfx950 top-k, so its cost follows the owned keys of a row
-and not the width of the page table.
+other keys than the portable leaf. The order of a row's keys and the choice
+among tied keys are fixed: keys ascend by position. So a sum over them does not
+depend on the order in which they arrive. It still depends on which ranks hold
+the pages. The leaf selects with the row-bounded gfx950 top-k and one launch
+that orders the rows, so its cost follows the owned keys of a row and not the
+width of the page table.
 
 Query tiling bounds scratch memory, and fixed-shape GPU
 metadata supports CUDA graph replay without host reads. The runtime bounds
