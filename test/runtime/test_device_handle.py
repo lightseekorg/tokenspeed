@@ -2044,6 +2044,8 @@ class _SleepExecutor:
         self.token_to_kv_pool = _SleepPool(trace)
         self.model_runner = None
         self.draft_model_runner = None
+        self.attn_backend = None
+        self.draft_attn_backend = None
 
     def complete_pending_drafting(self) -> None:
         # No drafter.
@@ -2151,6 +2153,63 @@ def test_replica_kv_resume_completes_clear_before_registration_and_reply():
         "peer.register",
         "device.synchronize",
     ]
+
+
+@pytest.mark.parametrize("draft", ["none", "distinct", "shared"])
+def test_every_release_drops_attention_forward_caches(draft):
+    """Both a KV release and a weights-only release drop the caches of past
+    forwards' ordinary allocations, before the weights pause, on the target's
+    attention backend and on a distinct draft backend (MTP or a block
+    drafter). A draft sharing the target's backend is released once."""
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.model_runner = SimpleNamespace(model=torch.nn.Identity())
+
+    def backend(name):
+        return SimpleNamespace(
+            prepare_kv_release=lambda: trace.append(f"{name}.prepare_kv_release"),
+            release_forward_caches=lambda: trace.append(
+                f"{name}.release_forward_caches"
+            ),
+        )
+
+    executor.attn_backend = backend("attn")
+    released = ["attn"]
+    if draft == "distinct":
+        executor.draft_attn_backend = backend("draft")
+        released.append("draft")
+    elif draft == "shared":
+        executor.draft_attn_backend = executor.attn_backend
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    adapter = SimpleNamespace(pause=lambda tag: trace.append(tag))
+    handle.release_weights(adapter)
+    for name in released:
+        assert trace.count(f"{name}.release_forward_caches") == 1
+        assert trace.index(f"{name}.release_forward_caches") < trace.index("weights")
+    trace.clear()
+    handle.prepare_kv_release()
+    for name in released:
+        assert trace.count(f"{name}.prepare_kv_release") == 1
+        assert trace.count(f"{name}.release_forward_caches") == 1
+
+
+def test_release_forward_caches_empties_resolved_write_slots():
+    """release_forward_caches leaves no resolved KVP write slots on the
+    backend's share. The memory-saver test in the sparse MQA PR checks the
+    ordinary allocator itself."""
+    from tokenspeed.runtime.layers.attention.backends.base import (
+        AttentionBackend,
+        SparseTopKShare,
+    )
+
+    backend = object.__new__(AttentionBackend)
+    backend._sparse_topk = SparseTopKShare()
+    slots = torch.arange(8)
+    backend._sparse_topk.write_slots.append(
+        (slots, 0, None, False, (slots, torch.ones(8, dtype=torch.bool)))
+    )
+    backend.release_forward_caches()
+    assert backend._sparse_topk.write_slots == []
 
 
 def test_host_sleep_follows_weights_and_failed_registration_blocks_wake():

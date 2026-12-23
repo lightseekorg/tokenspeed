@@ -34,6 +34,7 @@ from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
 )
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
+from tokenspeed_kernel.ops.quantization import rmsnorm_quantize_fp8_group32
 from utils import assert_no_triton_compile
 
 _LAYOUTS = {
@@ -244,6 +245,58 @@ def test_cache_gather_output_rows_past_int32(device):
     )
     sentinel = storage[: tail * dim]
     torch.testing.assert_close(sentinel, torch.full_like(sentinel, -7.0))
+
+
+@pytest.mark.parametrize("fmt", ["index", "global", "swa"])
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+def test_cache_gather_vectorized_matches_strided_fallback(device, fmt, slot_dtype):
+    """Vectorized u32 gather matches fallback bit-for-bit across LCM strides."""
+    from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton
+
+    row_bytes = _LAYOUTS[fmt][3]
+    pages = 6
+    # Strided LCM-style pool (page stride > 64 * row_bytes, multiple of 4)
+    # alongside a shifted non-4-byte-aligned view that exercises _gather_kernel.
+    lcm_page_stride = 64 * row_bytes + 512
+    raw = torch.randint(
+        0, 256, (pages * lcm_page_stride + 3,), dtype=torch.uint8, device=device
+    )
+    # Cover all 16 E2M1 nibbles (including -0.0 code 8) and edge scale bytes.
+    raw[:256] = torch.arange(256, dtype=torch.uint8, device=device)
+    vec_cache = raw[:-3].as_strided(
+        (pages, 64, row_bytes), (lcm_page_stride, row_bytes, 1)
+    )
+    ref_backing = torch.empty(
+        (pages, 64, row_bytes + 1), dtype=torch.uint8, device=device
+    )
+    ref_backing[:, :, 1:] = vec_cache
+    ref_cache = ref_backing[:, :, 1:]
+
+    # Non-multiple-of-8 row count with valid, negative, and out-of-range slots.
+    slots = torch.tensor(
+        [-1, 0, 1, 63, 64, 65, 127, 191, 255, 383, pages * 64, 17, 130],
+        dtype=slot_dtype,
+        device=device,
+    )
+    assert dsv41_triton._can_use_vectorized_gather(
+        vec_cache,
+        slots,
+        fmt,
+        torch.empty(
+            (slots.numel(), _LAYOUTS[fmt][0]), dtype=torch.bfloat16, device=device
+        ),
+    )
+    assert not dsv41_triton._can_use_vectorized_gather(
+        ref_cache,
+        slots,
+        fmt,
+        torch.empty(
+            (slots.numel(), _LAYOUTS[fmt][0]), dtype=torch.bfloat16, device=device
+        ),
+    )
+    got = dsv41.cache_gather(vec_cache, slots, fmt, None)
+    want = dsv41.cache_gather(ref_cache, slots, fmt, None)
+    assert torch.equal(got.view(torch.uint16), want.view(torch.uint16))
 
 
 def test_cache_scatter_input_rows_past_int32(device):
@@ -1076,6 +1129,105 @@ def test_rope_pad_query_swa_scatter_matches_the_separate_operations(device, head
     assert torch.equal(got, want)
     assert torch.equal(cache, expected)
     assert cache.any()
+
+
+@pytest.mark.parametrize("scale_layout", ["packed", "swizzled"])
+@pytest.mark.parametrize("return_normalized", [False, True])
+def test_rmsnorm_quantize_fp8_group32_swa_scatter_matches_separate_operations(
+    device, scale_layout, return_normalized
+):
+    """Check fused q-norm + SWA scatter matches the separate kernels.
+
+    Verifies bit-for-bit parity on normalized outputs, quantized codes, scales,
+    and SWA cache bytes, including pad slot 0 and a >2 GiB cache byte offset,
+    and confirms varying batch sizes and cache page counts do not recompile.
+    """
+    generator = torch.Generator(device=device).manual_seed(17)
+    tokens = 19
+    qkv = torch.randn(
+        tokens, 1280 + 512, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    if not dsv41.has_rmsnorm_quantize_fp8_group32_swa_scatter(qkv[:, :1280]):
+        pytest.skip("fused q-norm + SWA scatter kernel is not registered here")
+    qr, swa = qkv.split((1280, 512), dim=-1)
+    q_weight = torch.randn(
+        1280, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    swa_weight = torch.randn(
+        512, device=device, dtype=torch.bfloat16, generator=generator
+    )
+    positions = torch.arange(tokens, device=device, dtype=torch.int64) * 37 + 5
+    rope = _rope_table(device)
+    # Include pad slot 0 and a page whose byte offset exceeds 2**31.
+    slots = torch.arange(tokens, device=device, dtype=torch.int64) + 8 * 64
+    slots[3] = 0
+    cache = torch.empty_strided(
+        (9, 64, 528), (2**28 + 16, 528, 1), dtype=torch.uint8, device=device
+    )
+    pad_sentinel = 0xA5
+    cache[0].fill_(pad_sentinel)
+    cache[8].zero_()
+    expected = cache.clone()
+
+    want_norm, want_q, want_s = rmsnorm_quantize_fp8_group32(
+        qr,
+        q_weight,
+        1e-6,
+        scale_layout=scale_layout,
+        return_normalized=return_normalized,
+        override=None,
+        solution="triton",
+    )
+    dsv41.swa_rope_scatter(
+        swa, positions, rope, expected, slots, "swa", None, swa_weight, 1e-6
+    )
+    got_norm, got_q, got_s = dsv41.rmsnorm_quantize_fp8_group32_swa_scatter(
+        qr,
+        q_weight,
+        1e-6,
+        scale_layout,
+        return_normalized,
+        swa,
+        positions,
+        rope,
+        cache,
+        slots,
+        "swa",
+        swa_weight,
+        1e-6,
+        None,
+    )
+    if return_normalized:
+        assert torch.equal(got_norm, want_norm)
+    else:
+        assert got_norm is None and want_norm is None
+    assert torch.equal(got_q.view(torch.uint8), want_q.view(torch.uint8))
+    assert torch.equal(got_s.contiguous(), want_s.contiguous())
+    assert torch.equal(cache[8], expected[8])
+    assert cache[8].any()
+    # Reserved pad page 0 must remain untouched by the pad-slot-0 token.
+    assert bool((cache[0] == pad_sentinel).all())
+
+    # Varying batch sizes and cache page counts must not recompile the kernel.
+    with assert_no_triton_compile(implementation._rmsnorm_fp8_group32_swa_insert):
+        for rows in (1, 7, tokens):
+            small_slots = torch.arange(rows, device=device, dtype=torch.int64) + 64
+            dsv41.rmsnorm_quantize_fp8_group32_swa_scatter(
+                qr[:rows],
+                q_weight,
+                1e-6,
+                scale_layout,
+                return_normalized,
+                swa[:rows],
+                positions[:rows],
+                rope,
+                cache[:2],
+                small_slots,
+                "swa",
+                swa_weight,
+                1e-6,
+                None,
+            )
 
 
 def test_swa_graph_snapshots_old_prefix_before_publishing_live_rows(device):

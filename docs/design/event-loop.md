@@ -933,14 +933,11 @@ scheduler's state advances, and why:
   updates (`advance_peer`), cache acknowledgments (`advance_head`),
   provisional lookup replies (`prepare_provisional_lookups`) and completed
   PD transfers (`advance`).
-* **Peer holder synchronization** — in coordinated mode, after a lock-release
-  window where `ts-peer-servicer` may have answered `Lookup`/`Pin`/`Release`
-  RPCs (`warm_up`, `gate()` when single-member with no in-flight forward or
-  unconfirmed device copy batch, and `finish_drain`), `sync_peer_holder_changes`
-  drains queued holder events and applies them through `advance_peer` before
-  the next plan or cache clear runs. Single-member replicas in autonomous mode
-  apply holder exports directly on the peer worker thread without using this
-  point.
+* **Peer holder synchronization** — the control loop and peer worker hold
+  the scheduler lock while applying `pin_peer_offer` and `close_peer_offer`.
+  Each member holds the source pages until the protocol allows close.
+  `advance_peer` advances the reader clock and applies reader feedback in
+  the agreed order.
 
 Anything that produces scheduler events (a new transfer backend, a new async
 op kind) either returns events into one of these points or adds a new
@@ -2475,26 +2472,38 @@ additive subqueues. The broad scheduler pending gauge continues to include
 restore, permit, and pause waits.
 
 
-## Output-chunk TPOT and request e2e_TPOT
+## Per-token TPOT and request e2e_TPOT
 
-TPOT observes each nonempty output chunk after the first: elapsed time
-since the previous nonempty emitted chunk divided by newly emitted tokens.
-The independent e2e_TPOT observes request end minus the first emitted chunk's
-time, divided by all output tokens minus the first chunk's token count. The
-first chunk may contain several tokens under speculation or stream batching;
-subtracting a fixed one is incorrect. Empty outputs do not advance the TPOT
-clock, and single-chunk requests have neither metric. These clocks are the
-engine's role-local output boundary; the native frontend exposes the same
-formulas at its client-facing output boundary, including transport overhead.
-Both observations preserve their distributions without window averaging.
-With `stream_interval=1`, the raw TPOT rate is the number of noninitial
-output chunks: approximately active decode requests times decode steps per
-second, summed across ranks. Do not replace a round's distinct samples with
-`observe_batched` of their mean: that preserves the sum but loses quantiles.
-Capacity checks must cover the relay and the chosen sink separately; a slow
-sink can fill the relay queue even when transport alone sustains the rate.
-Each output observation pairs its sample destination and timestamp together;
-disabled metrics and prefill output do not create an observation.
+Each request's first nonempty output starts the TPOT clock. For every later
+nonempty chunk, the engine measures the gap `dt` from the previous nonempty
+output and counts the `k` tokens actually emitted. The TPOT histogram records
+`k` observations of `dt / k`. Its sum grows by `dt` and its count by `k`,
+so the mean across chunks and ranks is `sum(dt) / sum(k)`. For example, two
+20 ms gaps that deliver one and seven tokens give 40 ms / 8 = 5 ms per token.
+Tokens in one chunk share a timestamp, so quantiles describe the distribution
+of these per-token estimates.
+
+The independent e2e_TPOT records one sample per ended request. It divides the
+time from first output to request end by the number of tokens emitted after
+the first chunk. Both metrics exclude the entire first chunk, even when
+speculation or stream batching delivers several tokens at once. Empty outputs
+do not advance the clock. Single-chunk requests have neither metric. These
+are role-local output times. Frontend measurements have their own delivery
+boundaries and can include transport overhead.
+
+Keep each chunk's gap and token count together. The relay carries one weighted
+event per chunk per series. Combining distinct chunks into one round average
+would lose their distribution. With `stream_interval=1`, the relay event rate
+per series is approximately active decode requests times decode steps per
+second, summed across ranks. A sink that expands weights must handle the
+higher output token rate. Disabled metrics and prefill output skip collection.
+
+The Rust event loop drains each TPOT chunk with its token count and calls
+`observe_tpot_sample` once for the overall and optional classified series.
+The public `take_request_metrics` drain still returns one mean per chunk in
+`tpot_seconds` and the corresponding classified samples. The scalar
+`observe_time_per_output_token` and `RequestMetricKind::Tpot` entry points
+each record one observation in their respective series.
 
 ## Request-level PD transfer metrics
 
@@ -2568,7 +2577,7 @@ Multimodal-enabled ingress snapshots the request media type before consuming the
 payload. Video takes precedence over other media in mixed requests. Request state
 retains this classification through remote
 encoding, cached execution and completion. The output processor emits additional
-classified TTFT, output-chunk TPOT and per-ended-request prompt length samples.
+classified TTFT, per-token TPOT and per-ended-request prompt length samples.
 They retain the original role boundaries; the unclassified series are unchanged.
 The metrics relay carries a bounded `request_type` of `text`, `multimodal` or `video`;
 reporter-specific names belong to the output plugin. Pre-extracted frames are video when the processor marks their item as video;
@@ -2590,8 +2599,8 @@ Classification is enabled only for multimodal engines: text-only requests to
 such engines receive `text`, whereas `--language-model-only` deployments keep
 only the existing unclassified series. This intentionally avoids adding a
 second set of observations to text-only engines.
-Classified TTFT and TPOT histograms share the unclassified series' bucket bounds;
-relay events retain each original sample value.
+Classified TTFT and TPOT histograms share the unclassified series' bucket bounds.
+The classified TPOT series uses the same chunk mean and token weight.
 
 ## Process replacement boundary
 
@@ -2641,8 +2650,7 @@ entries separately. Pinned entries are a subset of cached entries; one parent
 can contain many entries, so entry counts may exceed physical block capacity.
 Neither metric reports process RSS or host-memory residency. These four values
 are sampled together at most once per second, including while idle; each group
-maintains its pinned-entry count in O(1) on `CacheBlockControl` (including
-entries with a deferred peer release pending on the scheduler thread), so
+maintains its pinned-entry count in O(1) on `CacheBlockControl`, so
 sampling sums per-group counts without walking the Host index. They may be up
 to one second old.
 Shared-L2 clients do not export these gauges: their local Host allocators hold

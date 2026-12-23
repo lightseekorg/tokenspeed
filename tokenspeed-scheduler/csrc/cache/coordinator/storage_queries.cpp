@@ -219,13 +219,17 @@ StorageReservation StorageQueries::ReserveStoragePrefix(const PromptPrefix& prom
     return reserveStoragePrefix(prompt, hits, max_blocks, nullptr, nullptr);
 }
 
-bool HostLandingBudget::Charge(std::uint32_t group, std::int32_t bucket, std::int32_t shards) {
+bool HostLandingBudget::Charge(std::uint32_t group, std::int32_t bucket, std::int32_t shards, const CacheBlock* warm) {
+    const bool shared = warm && pinned.erase(warm) != 0;
     const auto bytes = block_bytes[group];
     for (std::size_t rank = bucket; rank < held.size(); rank += shards) {
         if (bytes > limit - requested[rank]) {
             retry = false;  // This boundary cannot fit even after all other leases retire.
             return false;
         }
+        // Count the entire boundary for the standalone fit test. Transfer
+        // shared credit out of held so the union charges this block once.
+        if (shared) held[rank] -= bytes;
         requested[rank] += bytes;
         retry |= requested[rank] > limit - held[rank];
     }
@@ -256,7 +260,7 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
         prober_.ProbeTier(prompt, group_keys, store_.MatchOrder(), /*claim_partial=*/true);
     auto candidate = prompt;
     StorageReservation result;
-    std::vector<CacheBlockRef> warm_blocks;
+    std::vector<WarmHostBlock> warm_blocks;
     std::vector<std::uint32_t> groups;
     std::vector<std::int32_t> buckets;
     while (candidate.max_tokens > device_only.num_common_tokens) {
@@ -284,12 +288,12 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
             const auto shards = cache_group.Spec().shard_count;
             auto bucket = logical_block % shards;
             if (budget && ref) bucket = cache_group.Allocator().BucketOf(ref->Location());
-            if (budget && !budget->Charge(key.group_id, bucket, shards)) {
+            if (budget && !budget->Charge(key.group_id, bucket, shards, ref ? &*ref : nullptr)) {
                 unavailable = true;
                 return;
             }
             if (ref) {
-                warm_blocks.push_back(std::move(ref));
+                warm_blocks.push_back({key.group_id, std::move(ref)});
             } else {
                 if (source_pool != nullptr) {
                     auto source = store_.Groups()[key.group_id].Index().Find(*source_pool, key);

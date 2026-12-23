@@ -85,6 +85,18 @@ def _results(
     waiting_1024_admit: float = 100.0,
     waiting_1024_api: float = 1200.0,
     aged_512_admit: float = 105.0,
+    hit_reacquire_64k_admit: float = 105.0,
+    hit_reacquire_64k_step: float = 205.0,
+    all_pinned_reject_4k_admit: float = 102.0,
+    all_pinned_wt_16k_admit: float = 102.0,
+    gds_recovery_512_plan: float = 310.0,
+    gds_intervals_wb_256_plan: float = 105.0,
+    gds_intervals_wt_256_plan: float = 105.0,
+    hybrid_gds_partial_512_step: float = 205.0,
+    forward_batch_16k_build: float = 102.0,
+    block_pool_6144_acquire: float = 110.0,
+    block_pool_6144_release: float = 110.0,
+    group_allocator_16k_step: float = 202.0,
 ) -> dict[str, dict[str, float]]:
     results = {}
     for case in guard.INSTRUCTION_CASES:
@@ -92,7 +104,7 @@ def _results(
             metric: (
                 1000.0
                 if metric in ("api", "mutate")
-                else (200.0 if metric == "query" else 100.0)
+                else (200.0 if metric in ("query", "step") else 100.0)
             )
             for metric, _ in case.metrics
         }
@@ -105,6 +117,18 @@ def _results(
     results["waiting_full_slots_1024"]["admit"] = waiting_1024_admit
     results["waiting_full_slots_1024"]["api"] = waiting_1024_api
     results["aged_cache_512_dspark"]["admit"] = aged_512_admit
+    results["hit_reacquire_64k"]["admit"] = hit_reacquire_64k_admit
+    results["hit_reacquire_64k"]["step"] = hit_reacquire_64k_step
+    results["all_pinned_reject_4k"]["admit"] = all_pinned_reject_4k_admit
+    results["all_pinned_wt_16k"]["admit"] = all_pinned_wt_16k_admit
+    results["gds_recovery_512"]["plan"] = gds_recovery_512_plan
+    results["gds_intervals_wb_256"]["plan"] = gds_intervals_wb_256_plan
+    results["gds_intervals_wt_256"]["plan"] = gds_intervals_wt_256_plan
+    results["hybrid_gds_partial_512"]["step"] = hybrid_gds_partial_512_step
+    results["forward_batch_16k"]["build"] = forward_batch_16k_build
+    results["block_pool_frag_6144"]["acquire"] = block_pool_6144_acquire
+    results["block_pool_frag_6144"]["release"] = block_pool_6144_release
+    results["group_allocator_16k"]["step"] = group_allocator_16k_step
     return results
 
 
@@ -208,6 +232,137 @@ def test_waiting_queue_and_aged_cache_scaling_checks_block_on_bootstrap():
     )
     assert aged_scan["status"] == "regression"
     assert _status(aged_scan, "aged_cache_admit_vs_parents") == "regression"
+
+
+def test_hit_and_pinned_scaling_checks_block_on_bootstrap():
+    base = _results(1.0, 100.0)
+    for case in guard.INSTRUCTION_CASES:
+        if case.binary == guard.HIT_AND_PINNED:
+            del base[case.name]
+
+    ok = guard.instruction_report(base, _results(1.0, 100.0))
+    assert ok["status"] == "bootstrap"
+    assert _status(ok, "hit_reacquire_vs_cache_size") == "passed"
+    assert _status(ok, "hit_reacquire_step_vs_cache_size") == "passed"
+    assert _status(ok, "all_pinned_reject_vs_entries") == "passed"
+    assert _status(ok, "all_pinned_wt_reject_vs_entries") == "passed"
+
+    hit_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, hit_reacquire_64k_admit=300.0)
+    )
+    assert hit_scan["status"] == "regression"
+    assert _status(hit_scan, "hit_reacquire_vs_cache_size") == "regression"
+
+    hit_step_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, hit_reacquire_64k_step=400.0)
+    )
+    assert hit_step_scan["status"] == "regression"
+    assert _status(hit_step_scan, "hit_reacquire_step_vs_cache_size") == "regression"
+    assert _status(hit_step_scan, "hit_reacquire_vs_cache_size") == "passed"
+
+    pinned_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, all_pinned_reject_4k_admit=390.0)
+    )
+    assert pinned_scan["status"] == "regression"
+    assert _status(pinned_scan, "all_pinned_reject_vs_entries") == "regression"
+    assert _status(pinned_scan, "all_pinned_wt_reject_vs_entries") == "passed"
+
+    wt_pinned_scan = guard.instruction_report(
+        base, _results(1.0, 100.0, all_pinned_wt_16k_admit=390.0)
+    )
+    assert wt_pinned_scan["status"] == "regression"
+    assert _status(wt_pinned_scan, "all_pinned_wt_reject_vs_entries") == "regression"
+    assert _status(wt_pinned_scan, "all_pinned_reject_vs_entries") == "passed"
+
+
+def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
+    new_binaries = {
+        guard.GDS_RECOVERY,
+        guard.GDS_INTERVALS,
+        guard.HYBRID_POLICY,
+        guard.FORWARD_BATCH,
+        guard.BLOCK_POOL,
+        guard.GROUP_ALLOCATOR,
+    }
+    base = _results(1.0, 100.0)
+    for case in guard.INSTRUCTION_CASES:
+        if case.binary in new_binaries:
+            del base[case.name]
+
+    ok = guard.instruction_report(base, _results(1.0, 100.0))
+    assert ok["status"] == "bootstrap"
+    for check_name in (
+        "gds_recovery_vs_chain_depth",
+        "gds_intervals_wb_vs_checkpoints",
+        "gds_intervals_wt_vs_checkpoints",
+        "hybrid_gds_partial_vs_checkpoints",
+        "forward_batch_vs_released_prefix",
+        "block_pool_acquire_vs_parents",
+        "block_pool_release_vs_parents",
+        "group_allocator_vs_logical_slots",
+    ):
+        assert _status(ok, check_name) == "passed"
+
+    regressions = [
+        ("gds_recovery_vs_chain_depth", {"gds_recovery_512_plan": 900.0}),
+        ("gds_intervals_wb_vs_checkpoints", {"gds_intervals_wb_256_plan": 350.0}),
+        ("gds_intervals_wt_vs_checkpoints", {"gds_intervals_wt_256_plan": 350.0}),
+        ("hybrid_gds_partial_vs_checkpoints", {"hybrid_gds_partial_512_step": 350.0}),
+        ("forward_batch_vs_released_prefix", {"forward_batch_16k_build": 350.0}),
+        ("block_pool_acquire_vs_parents", {"block_pool_6144_acquire": 350.0}),
+        ("block_pool_release_vs_parents", {"block_pool_6144_release": 350.0}),
+        ("group_allocator_vs_logical_slots", {"group_allocator_16k_step": 350.0}),
+    ]
+    for check_name, kwargs in regressions:
+        report = guard.instruction_report(base, _results(1.0, 100.0, **kwargs))
+        assert report["status"] == "regression"
+        assert _status(report, check_name) == "regression"
+
+
+def test_instruction_case_commands_place_samples_in_cli_positions(tmp_path):
+    cases_by_name = {case.name: case for case in guard.INSTRUCTION_CASES}
+    assert cases_by_name["gds_recovery_128"].command(tmp_path, 12) == [
+        str(tmp_path / guard.GDS_RECOVERY),
+        "128",
+        "12",
+        "4",
+    ]
+    assert cases_by_name["gds_intervals_wb_64"].command(tmp_path, 12) == [
+        str(tmp_path / guard.GDS_INTERVALS),
+        "64",
+        "4",
+        "4",
+        "write_back",
+        "12",
+    ]
+    assert cases_by_name["hybrid_gds_partial_128"].command(tmp_path, 12) == [
+        str(tmp_path / guard.HYBRID_POLICY),
+        "gds",
+        "partial",
+        "128",
+        "12",
+        "4",
+    ]
+    assert cases_by_name["forward_batch_4k"].command(tmp_path, 12) == [
+        str(tmp_path / guard.FORWARD_BATCH),
+        "64",
+        "4096",
+        "12",
+    ]
+    assert cases_by_name["block_pool_frag_1536"].command(tmp_path, 3) == [
+        str(tmp_path / guard.BLOCK_POOL),
+        "1536",
+        "1152",
+        "3",
+    ]
+    assert cases_by_name["group_allocator_4k"].command(tmp_path, 25) == [
+        str(tmp_path / guard.GROUP_ALLOCATOR),
+        "32",
+        "4096",
+        "1",
+        "4",
+        "25",
+    ]
 
 
 def test_timing_uses_the_median_round():
@@ -318,6 +473,36 @@ fi
 if [ "$name" = "tokenspeed_scheduler_aged_cache_benchmark" ] && [ "$side" = "candidate" ]; then
   echo "0000000000003000 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)"
 fi
+if [ "$name" = "tokenspeed_scheduler_hit_and_pinned_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "0000000000004000 W tokenspeed::benchmark::HitAndPinnedWorkload::RunHitReacquireStep(unsigned long)"
+  echo "0000000000004010 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedRejectStep()"
+  echo "0000000000004020 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedWriteThroughRejectStep()"
+fi
+if [ "$name" = "tokenspeed_scheduler_gds_benchmark" ]; then
+  echo "0000000000005000 T tokenspeed::PlanGdsEviction(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_gds_intervals_benchmark" ]; then
+  echo "0000000000005010 T tokenspeed::PlanTieredDeviceEviction(int)"
+  if [ "$side" = "candidate" ]; then
+    echo "0000000000005020 T tokenspeed::benchmark::RunGdsIntervalsStep(int)"
+  fi
+fi
+if [ "$name" = "tokenspeed_scheduler_hybrid_policy_benchmark" ]; then
+  echo "0000000000005030 T tokenspeed::PlanGdsEviction(int)"
+  if [ "$side" = "candidate" ]; then
+    echo "0000000000005040 T tokenspeed::benchmark::RunHybridPolicyStep(int)"
+  fi
+fi
+if [ "$name" = "tokenspeed_scheduler_forward_batch_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "0000000000005050 T tokenspeed::benchmark::BuildForwardBatchStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_block_pool_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "0000000000005060 T tokenspeed::benchmark::RunBlockPoolAcquireStep(int)"
+  echo "0000000000005070 T tokenspeed::benchmark::RunBlockPoolReleaseStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_group_allocator_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "0000000000005080 T tokenspeed::benchmark::RunGroupAllocatorStep(int)"
+fi
 """,
     )
 
@@ -353,6 +538,10 @@ cost=$((500 + samples * 50))
 printf '  %d (50.00%%)  ???:tokenspeed::CacheCoordinator::Admit(int) [/bench]\\n' "$cost"
 printf '  %d (50.00%%)  ???:tokenspeed::HostCache::NumPinnedHostCachedBlocks() [/bench]\\n' "$cost"
 printf '  %d (50.00%%)  ???:tokenspeed::HostCache::CacheHostBlock(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::PlanGdsEviction(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::PlanTieredDeviceEviction(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolAcquireStep(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolReleaseStep(int) [/bench]\\n' "$cost"
 """,
     )
 
@@ -400,10 +589,46 @@ printf '  %d (50.00%%)  ???:tokenspeed::HostCache::CacheHostBlock(int) [/bench]\
         item for item in report["comparisons"] if item["case"].startswith("full_cache_")
     ]
     assert {item["classification"] for item in full_comparisons} == {"within_budget"}
+    gds_recovery_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith("gds_recovery_")
+    ]
+    assert {item["classification"] for item in gds_recovery_comparisons} == {
+        "within_budget"
+    }
+    for prefix in (
+        "gds_intervals_",
+        "hybrid_gds_",
+        "forward_batch_",
+        "block_pool_",
+        "group_allocator_",
+    ):
+        bootstrapped = [
+            item for item in report["comparisons"] if item["case"].startswith(prefix)
+        ]
+        assert {item["classification"] for item in bootstrapped} == {"bootstrap"}
     assert _status(report, "aged_cache_admit_vs_parents") == "passed"
+    hit_and_pinned_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith(("hit_reacquire_", "all_pinned_"))
+    ]
+    assert {item["classification"] for item in hit_and_pinned_comparisons} == {
+        "bootstrap"
+    }
+    assert _status(report, "hit_reacquire_vs_cache_size") == "passed"
+    assert _status(report, "hit_reacquire_step_vs_cache_size") == "passed"
+    assert _status(report, "all_pinned_reject_vs_entries") == "passed"
+    assert _status(report, "all_pinned_wt_reject_vs_entries") == "passed"
     assert not (out_dir / "base" / "aged_cache_128_dspark-1.callgrind").exists()
     assert not (out_dir / "base" / "host_stats_query_4k-1.callgrind").exists()
+    assert not (out_dir / "base" / "gds_intervals_wb_64-2.callgrind").exists()
+    assert not (out_dir / "base" / "all_pinned_wt_4k-2.callgrind").exists()
+    assert (out_dir / "base" / "gds_recovery_128-2.callgrind").exists()
     assert (out_dir / "candidate" / "aged_cache_128_dspark-1.callgrind").exists()
+    assert (out_dir / "candidate" / "gds_intervals_wb_64-2.callgrind").exists()
+    assert (out_dir / "candidate" / "all_pinned_wt_16k-6.callgrind").exists()
 
     # Candidate missing a required toggle or metric symbol must fail immediately.
     bad_nm = tmp_path / "fake-nm-missing-candidate"
@@ -433,6 +658,149 @@ echo "0000000000001020 T tokenspeed::Scheduler::Advance(int)"
         ]
     )
     assert bad_exit == 2
+
+
+def test_run_instructions_bootstraps_write_through_when_base_has_write_back_only(
+    tmp_path,
+):
+    candidate_dir = tmp_path / "candidate"
+    base_dir = tmp_path / "base"
+    candidate_dir.mkdir()
+    base_dir.mkdir()
+
+    all_binaries = {case.binary for case in guard.INSTRUCTION_CASES}
+    for binary in all_binaries:
+        (candidate_dir / binary).write_text("candidate\n", encoding="utf-8")
+        (base_dir / binary).write_text("base\n", encoding="utf-8")
+
+    nm_script = tmp_path / "fake-nm"
+    _write_executable(
+        nm_script,
+        """#!/bin/sh
+set -eu
+for arg do bin="$arg"; done
+name="${bin##*/}"
+dir="${bin%/*}"
+side="${dir##*/}"
+echo "0000000000001000 T tokenspeed::Scheduler::SubmitRequests(int)"
+echo "0000000000001010 T tokenspeed::Scheduler::NextExecutionPlan(int)"
+echo "0000000000001020 T tokenspeed::Scheduler::Advance(int)"
+echo "0000000000001030 T tokenspeed::CacheCoordinator::Admit(int)"
+if [ "$name" = "tokenspeed_scheduler_host_stats_benchmark" ]; then
+  echo "0000000000002000 W tokenspeed::benchmark::HostStatsWorkload::RunQueryStep(int)"
+  echo "0000000000002010 W tokenspeed::benchmark::HostStatsWorkload::RunMutationStep(int)"
+  echo "0000000000002020 T tokenspeed::HostCache::CacheHostBlock(int)"
+  echo "0000000000002030 T tokenspeed::HostCache::NumPinnedHostCachedBlocks() const"
+fi
+if [ "$name" = "tokenspeed_scheduler_aged_cache_benchmark" ]; then
+  echo "0000000000003000 W tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_hit_and_pinned_benchmark" ]; then
+  echo "0000000000004000 W tokenspeed::benchmark::HitAndPinnedWorkload::RunHitReacquireStep(unsigned long)"
+  echo "0000000000004010 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedRejectStep()"
+  if [ "$side" = "candidate" ]; then
+    echo "0000000000004020 W tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedWriteThroughRejectStep()"
+  fi
+fi
+if [ "$name" = "tokenspeed_scheduler_gds_benchmark" ]; then
+  echo "0000000000005000 T tokenspeed::PlanGdsEviction(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_gds_intervals_benchmark" ]; then
+  echo "0000000000005010 T tokenspeed::PlanTieredDeviceEviction(int)"
+  echo "0000000000005020 T tokenspeed::benchmark::RunGdsIntervalsStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_hybrid_policy_benchmark" ]; then
+  echo "0000000000005030 T tokenspeed::PlanGdsEviction(int)"
+  echo "0000000000005040 T tokenspeed::benchmark::RunHybridPolicyStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_forward_batch_benchmark" ]; then
+  echo "0000000000005050 T tokenspeed::benchmark::BuildForwardBatchStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_block_pool_benchmark" ]; then
+  echo "0000000000005060 T tokenspeed::benchmark::RunBlockPoolAcquireStep(int)"
+  echo "0000000000005070 T tokenspeed::benchmark::RunBlockPoolReleaseStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_group_allocator_benchmark" ]; then
+  echo "0000000000005080 T tokenspeed::benchmark::RunGroupAllocatorStep(int)"
+fi
+""",
+    )
+
+    valgrind_script = tmp_path / "fake-valgrind"
+    _write_executable(
+        valgrind_script,
+        """#!/bin/sh
+set -eu
+out=""
+for arg do
+  case "$arg" in
+    --callgrind-out-file=*) out="${arg#--callgrind-out-file=}" ;;
+  esac
+done
+stem="${out##*/}"
+stem="${stem%.callgrind}"
+samples="${stem##*-}"
+total=$((1000 + samples * 100))
+printf 'events: Ir\\nsummary: %d\\ntotals: %d\\n' "$total" "$total" > "$out"
+""",
+    )
+
+    annotate_script = tmp_path / "fake-annotate"
+    _write_executable(
+        annotate_script,
+        """#!/bin/sh
+set -eu
+for arg do callgrind_file="$arg"; done
+stem="${callgrind_file##*/}"
+stem="${stem%.callgrind}"
+samples="${stem##*-}"
+cost=$((500 + samples * 50))
+printf '  %d (50.00%%)  ???:tokenspeed::CacheCoordinator::Admit(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::HostCache::NumPinnedHostCachedBlocks() [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::HostCache::CacheHostBlock(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::PlanGdsEviction(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::PlanTieredDeviceEviction(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolAcquireStep(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolReleaseStep(int) [/bench]\\n' "$cost"
+""",
+    )
+
+    out_dir = tmp_path / "out"
+    exit_code = guard.main(
+        [
+            "instructions",
+            "--candidate",
+            str(candidate_dir),
+            "--base",
+            str(base_dir),
+            "--output",
+            str(out_dir),
+            "--valgrind",
+            str(valgrind_script),
+            "--callgrind-annotate",
+            str(annotate_script),
+            "--nm",
+            str(nm_script),
+        ]
+    )
+    assert exit_code == 0
+    report = json.loads((out_dir / "instructions.json").read_text(encoding="utf-8"))
+    assert report["status"] == "bootstrap"
+    wb_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith(("hit_reacquire_", "all_pinned_reject_"))
+    ]
+    assert {item["classification"] for item in wb_comparisons} == {"within_budget"}
+    wt_comparisons = [
+        item
+        for item in report["comparisons"]
+        if item["case"].startswith("all_pinned_wt_")
+    ]
+    assert {item["classification"] for item in wt_comparisons} == {"bootstrap"}
+    assert (out_dir / "base" / "all_pinned_reject_1k-2.callgrind").exists()
+    assert not (out_dir / "base" / "all_pinned_wt_4k-2.callgrind").exists()
+    assert (out_dir / "candidate" / "all_pinned_wt_4k-2.callgrind").exists()
 
 
 def test_a_candidate_without_benchmarks_is_an_error(tmp_path):

@@ -103,6 +103,11 @@ selected score multisets against the same BF16 input, while model-quality
 checks must assess the precision change separately. The Hopper score producer
 retains FP32 output.
 
+The native DeepGEMM indexer and the DeepSelect selectors stay on SM100 and
+SM103: the pinned `tokenspeed-deepselect` wheel has no SM107 cubins, so raising
+their caps makes serving fail at startup. SM107 scores and selects with the
+portable Triton kernels until a wheel with that target is pinned.
+
 Blackwell with DeepGEMM and DeepSelect, and Ascend 950 with DeepGEMM, support
 batching MXFP4 prefill queries across requests. The dense scorer packs each
 request's keys once per batch and passes its own K range for each query.
@@ -302,3 +307,45 @@ Decode derives packed query owners, SWA read slots and compressor addresses from
 the same live row spans. Full index layers gather selection pages and lengths on
 device. The Ascend host page-table upload transfers only the live segments when
 the device reconstructs the complete graph input.
+
+For 4-byte-aligned, 64-row page-planar `global`, `index`, and `swa` caches
+(including LCM pools with strided page offsets), `cache_gather` uses tiled
+32-bit vectorized Triton kernels (`_gather_fp4_u32_kernel` and
+`_gather_swa_u32_kernel`) into contiguous BF16 outputs with exact bitwise E2M1
+decoding, falling back to the general byte-strided `_gather_kernel` for FP32,
+V4, unpack (`slots=None`), or unaligned views.
+On Blackwell, the global KV path handles four rows per CTA and converts
+E2M1 pairs to FP16 in hardware before scaling and packing the BF16 output.
+
+### Sixteen-head Blackwell decode
+
+Compressed layers with 16 local heads and two FP8 projection groups use
+CuTe DSL on SM100, SM103 and SM107 with PTX 9.2 or newer. The fast path budgets
+two waves of CTAs at ten tiles per row (128 SWA and up to 512 global
+slots). This covers 30 rows on a 152-SM GB200 and 29 on a 148-SM B300.
+The count includes graph padding and never depends on live KV lengths.
+Short contexts can lose the speedup on the third wave. The fast path
+requires the canonical V4.1 SWA and global fields, whole 64-slot selection
+tiles and a complete local softmax. SWA-only layers, the draft workspace,
+larger graphs, prefill and KV-parallel partials keep their existing attention.
+
+The paged backend selects the grouped FP8 output before the query prologue
+chooses its head count. The projection accepts either BF16 heads or the
+grouped codes and scales produced by this epilogue. Both use the canonical
+output weights and the same tensor-parallel reduction.
+
+Each CuTe CTA decodes a 64-slot SWA or global tile to BF16. Four lanes
+read each row. QK and PV share the decoded tile in shared memory. Both
+matrix products put the 16 heads on the N axis. The value product uses BF16
+probabilities and FP32 accumulation. A second CuTe kernel merges one head's 128
+output channels across tiles, includes the sink once, rounds to BF16, and
+applies inverse RoPE and the canonical per-32 FP8 quantizer. Partial sums
+and statistics live for one invocation. The split reduction can
+change token decisions relative to FlashMLA.
+
+With programmatic dependent launch enabled, the split kernel releases the
+merge during tensor-core work. The merge waits before reading the tile
+statistics and partials. It then releases the following projection so that
+the weight reads can overlap the output conversion. The projection waits
+before reading its activation and scales. Disabling PDL keeps all launches
+ordered by the stream.

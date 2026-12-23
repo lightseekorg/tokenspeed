@@ -15,6 +15,12 @@ Compute precision, fusion, and parallelism are local choices. The transfer plann
 checks both descriptors before constructing member reads. Persistent storage has
 its own identity.
 
+Peer readers validate the offered pages against each group's transfer policy.
+Aggregated engines publish missing policies in the peer descriptor even when
+memory saving is disabled. Full-history and sliding-window groups transfer
+their retained pages (`full_suffix`), and state groups transfer one checkpoint
+(`latest_snapshot`). The local cache recipe stays unchanged.
+
 The registered descriptor declares whether the replica reads as well as holds.
 A single-member reader uses the same offer, grant and close as a sharded one.
 Reader and holder count their own members. A one-member vote is local.
@@ -30,6 +36,17 @@ read. A matching Complete requires a successful DONE from every reader member.
 Only the original holder's matching CLOSED/COMPLETE reply can publish a hit.
 Unknown retirement freezes the landing. A restarted holder or a conflicting
 close ends the business attempt with zero reused tokens.
+
+The Rust offer protocol owns lookup deadlines, votes and retirement. A lookup
+holds no source pages. Under the scheduler lock, `PinPeerOffer` rechecks
+Device readiness and the entire page mapping before storing one ticket per
+lease. A failed or duplicate PIN leaves existing tickets intact. After the
+members agree on closure, `ClosePeerOffer` drops the ticket's block references
+once, with no change to the source's eviction priority. A reader clock tick
+can expire a wait or a Host ready hold, but cannot release a holder ticket.
+
+The registered protocol reports current lease and pinned block counts.
+The legacy hard-pin timing samples were never populated by registered offers.
 
 Wire revision 5 retains cross-layout peer reads to holder Disk-tier pages while
 preserving revision 2's bounded submission window. When every member of a holder
@@ -297,10 +314,12 @@ pool; no capacity is reserved for State or history. Peer Host landing admission
 charges each block's aligned local bytes to its owning ranks. Replicated
 blocks count on every rank. The entire boundary must fit on each rank before
 eviction or transfer. Each peer reservation charges both its destinations
-and the warm Host entries it depends on. The reader holds these existing entries through I/O
+and the warm Host entries it depends on. Concurrent reservations share the
+charge for the same physical block. Separate destinations for the same key
+still count separately. The reader holds these existing entries through I/O
 and the Ready interval so eviction cannot open a hole in the fetched prefix.
-Cancellation drops warm references immediately. The reservation stays charged
-until its in-flight destinations retire.
+Cancellation drops warm references immediately. In-flight destinations remain
+charged until they retire.
 
 Device pages remain evictable while the reader fetches a Host suffix.
 Admission probes both tiers again. A missing full page can invalidate a
@@ -435,8 +454,8 @@ in LRU order. Request reclaims and lone-request recovery use the block walk.
 Only ranked trees pool segment storage and retain it until teardown.
 Protected hits block ancestors for one admission. After each attempt,
 `BoundaryTree` remembers one pin per blocked Device subtree, rechecks it
-on reuse, and clears the path on removal. Peer exports disable pin reuse
-because a peer can release a reference during a scan.
+on reuse, and clears the path on removal. Peer-enabled schedulers continue
+to recheck pins on each scan.
 
 Set both parameters to enable proactive eviction or omit both to keep it
 disabled. For example,
@@ -2381,7 +2400,7 @@ cache entries and credits this step's releasable State input and newly expired
 window slots, never the live history or State output. Expired slots may still
 be shared or null. The bound ignores bucket and segment constraints.
 It counts unpinned entries when pin reuse is enabled and uses the available
-order otherwise, since the pin counter can lag a peer's release.
+order otherwise.
 The bound counts the allocator's unreclaimed expired-slot range; the full
 pass filters that same range by ownership. State inputs use the same
 release-eligibility check in both passes, so the bound cannot fall below the
@@ -3831,11 +3850,9 @@ RAII binding (`CacheBlockPinnedCounterBinding`), so admission, metrics, and
 clearability checks read pinned counts without walking the index; Host L2
 entries also bind their `BoundaryTree::Node` pinned counter as the secondary
 counter on `CacheBlockControl` for eviction. Each physical `CacheBlock` can
-bind to at most one `PrefixCacheIndex` entry at a time. While a cross-thread
-peer unpin (`PeerPinRelease::Release()`) is pending completion on the scheduler
-thread (`kPending` set before `finishPeerRelease()`), the entry remains counted
-as pinned until `finishPeerRelease()` drains it, keeping clearability checks
-conservative and Debug exact-walk assertions race-free.
+bind to at most one `PrefixCacheIndex` entry at a time. Closing a peer offer
+updates these counters and runs unique-owner callbacks under the same
+exclusive scheduler access as ordinary block release.
 The normal scheduler tables and PD transfer manifests carry the pages of
 each group, so the prefill and decode ranks may use different placements.
 Device history, hot rows and metadata fit the ordinary device budget.
@@ -4122,7 +4139,8 @@ starts with an empty history slot.
 
 Under pressure, `PublicationPreview` describes the completed components that
 the admission will publish. It reuses `CompletedBlockRanges` and the recovery
-resolver, and augments plan-local lineage and coverage. A new intermediate
+resolver. It keeps the hashes of recoverable checkpoints and the locations
+their routes need, without copying the completed token span. A new intermediate
 State can shorten a descendant's fallback and reduce its exclusive suffix
 before the next victim is chosen. The preview changes no live registration,
 stamp, watermark or reference count.
@@ -4135,8 +4153,7 @@ the only operation that creates readable cache identities.
 
 Typed residency, reserved-promise and checkpoint-use events connect existing
 RAII owners to dependency metadata. Peer use and last-use release retain
-distinct causes, and precise demotion results identify the keys and tiers
-actually changed. They do not introduce a second event queue or allocator.
+distinct causes without a second event queue or allocator.
 
 Recovery availability counters update with the index and are sampled in O(1).
 Metrics distinguish Host-loaded KV suffix tokens from the additional resume
@@ -4277,9 +4294,8 @@ orphan rather than bypassing logical selection. Explicit lifecycle cleanup
 remains separate from pressure ranking.
 
 Superseded-checkpoint hints do not override GDS on either tier or in-flight
-stores. Explicit peer handoff keeps its no-write-back disposition and access
-epoch race checks. Imports hold metadata through their owning transfer;
-metadata alone makes no recovery point readable.
+stores. Imports hold metadata through their owning transfer. Metadata alone
+makes no recovery point readable.
 
 Disk is a source for the existing logical Host suffix, not a third GDS domain.
 The range index tracks published Disk residency and distinguishes a ready
@@ -4347,9 +4363,9 @@ exponential cooldown unconditionally until expiry or placement/completion.
 Fallback LRU repair scans bound both raw RB-tree steps and surviving dirty
 repair candidates per tick and rotate a resume-epoch cursor across ticks so
 newer repairable ancestors behind thousands of older clean entries are reached
-without starving or stalling a single scheduling step. Maintenance
-source handles let peer no-write-back demotion reach queued and issued
-cleaning; issued buffers retire at ACK and demoted results are not published.
+without starving or stalling a single scheduling step. Superseding a checkpoint
+can cancel queued LRU cleaning or suppress publication of an issued write.
+Issued buffers retire at ACK.
 A newer real use cancels an older demotion. Failed reads invalidate only their
 exact source incarnation, even if another I/O owner still holds its bytes.
 

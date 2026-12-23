@@ -298,6 +298,9 @@ def _load_builtin_generators() -> None:
         ("attention", "dsa_index_candidates"), prepare_dsa_index_candidates
     )
     _BENCHMARK_GENERATORS.setdefault(
+        ("attention", "dsa_decode_index_candidates"), prepare_dsa_index_candidates
+    )
+    _BENCHMARK_GENERATORS.setdefault(
         ("attention", "dsa_select_owned_candidates"),
         prepare_dsa_select_owned_candidates,
     )

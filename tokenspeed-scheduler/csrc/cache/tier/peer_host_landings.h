@@ -61,9 +61,7 @@ public:
     // boundary within the credits: a partial landing is never kept.
     std::optional<Started> Start(const PromptPrefix& prompt, const std::string& request_id, const PeerLeaseId& lease,
                                  const std::string& holder, std::int32_t local_tokens, bool* retry = nullptr);
-    // Whether the landing finished; an unknown one counts as finished.
     bool ContainsRequest(const std::string& rid) const { return by_request_.contains(rid); }
-    bool Completed(std::uint64_t id) const;
     // Absolute prefix end published under this live lease, or zero if unavailable.
     std::int32_t PublishedPrefixTokens(const StorageLease& lease) const;
     const std::vector<CacheBlockRef>& Blocks(std::uint64_t id) const { return landings_.at(id).host_blocks; }
@@ -97,8 +95,7 @@ private:
         std::int32_t end_tokens{0};
         std::vector<CacheKey> keys;
         std::vector<CacheBlockRef> host_blocks;
-        std::vector<CacheBlockRef> warm_host;
-        std::vector<std::int64_t> bytes_by_rank;
+        std::vector<WarmHostBlock> warm_host;
         std::vector<std::string> prefix_hashes;
         ContentHash tail_prior;
         std::optional<TailPublication> tail;

@@ -20,7 +20,7 @@
 
 #pragma once
 
-#include <unordered_map>
+#include <algorithm>
 #include <vector>
 
 #include "cache/coordinator/cache_store.h"
@@ -34,26 +34,14 @@ class PublicationPreview {
 public:
     PublicationPreview(const CacheStore& store, std::span<const GroupDemand> demands,
                        const CheckpointPublication& publication);
-    std::vector<RecoveryIndex::Leaf> Leaves(const CacheStore& store) const;
-    std::vector<CheckpointTree::RecoveryPoint> Points(const CacheStore& store) const;
     void Apply(RecoveryIndex::View& view) const { view.Apply(publications_); }
-    const RecoveryIndex::Entry& At(const ContentHash& hash, const RecoveryIndex::View& view) const;
-    RecoveryIndex::Entry Resolve(const ContentHash& hash, const RecoveryIndex::View& view,
-                                 bool allow_device_copy) const;
-    bool Holds(const ContentHash& hash) const { return routes_.contains(hash); }
+    bool Holds(const ContentHash& hash) const { return std::ranges::find(points_, hash) != points_.end(); }
     const auto& Protected() const { return protected_; }
 
 private:
-    struct Point {
-        ContentHash hash;
-        std::int32_t tokens{0};
-    };
-    std::vector<Point> points_;
-    std::vector<RecoveryIndex::Leaf> leaves_;
+    // At most the in-forward checkpoint and the endpoint, each with a complete recovery route.
+    std::vector<ContentHash> points_;
     std::vector<RecoveryIndex::View::Change> publications_;
     std::vector<std::pair<CacheTier, CacheBlockLocation>> protected_;
-    std::unordered_map<ContentHash, RecoveryIndex::Entry> routes_;
-    std::vector<std::int32_t> tokens_;
-    std::vector<ContentHash> hashes_;
 };
 }  // namespace tokenspeed
