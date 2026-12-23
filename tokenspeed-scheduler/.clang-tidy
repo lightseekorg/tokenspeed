@@ -18,6 +18,15 @@
 # google-*: the Google style checks that catch bugs or ambiguity, not layout
 # (clang-format owns layout, and the code base does not brace every if).
 #
+# cppcoreguidelines-pro-type-member-init: require constructors and local
+# aggregate objects to initialize scalar and pointer members (IgnoreArrays: true
+# avoids forcing zero-fill on large C-style stack and member scratch arrays).
+#
+# readability-isolate-declaration: keep one variable per declaration in
+# production code (csrc/ and bindings/) so type qualifiers, pointers, and
+# initializers stay unambiguous. Enforces function-scope declarations; tests
+# opt out in tests/.clang-tidy.
+#
 # performance-*: catch accidental copies and defeated moves on hot scheduler
 # and cache paths, minus checks that add layout or formatting noise:
 # - avoid-endl: stream flush style in tests and benchmark tools.
@@ -38,10 +47,12 @@ Checks: >-
   -bugprone-narrowing-conversions,
   -bugprone-exception-escape,
   -bugprone-branch-clone,
+  cppcoreguidelines-pro-type-member-init,
   performance-*,
   -performance-avoid-endl,
   -performance-enum-size,
   -performance-inefficient-string-concatenation,
+  readability-isolate-declaration,
   google-build-explicit-make-pair,
   google-build-namespaces,
   google-build-using-namespace,
@@ -56,5 +67,6 @@ Checks: >-
 WarningsAsErrors: '*'
 HeaderFilterRegex: 'tokenspeed-scheduler/(csrc|bindings|tests)/'
 CheckOptions:
+  cppcoreguidelines-pro-type-member-init.IgnoreArrays: true
   performance-move-const-arg.CheckTriviallyCopyableMove: false
 ...

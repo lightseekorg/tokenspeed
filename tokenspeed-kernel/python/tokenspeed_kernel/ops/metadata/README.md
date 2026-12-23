@@ -42,6 +42,9 @@ only needs device tables and the transfer saves at least 2 MiB, including
 span metadata. One kernel expands all groups into their absolute device
 rows. For smaller savings, host mirrors and other Ascend devices, the
 bridge fills the shared pinned host buffer and uploads the absolute rows.
+Groups requested in `compact_group_ids` ride the same upload without
+expansion so decode backends can update persistent tables in place via
+`update_windowed_page_table`.
 
 ## Last accepted rows
 

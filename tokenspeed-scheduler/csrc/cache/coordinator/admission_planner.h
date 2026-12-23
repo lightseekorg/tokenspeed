@@ -187,8 +187,7 @@ protected:
                     request_reclaim = groups_[i].Allocator().ExpiredBlockSlotsAt(table, expired_block_end).size();
                 }
             }
-            // Ranked scans bypass the available order. A peer can drop a pin
-            // before its counter callback runs, so only use counts without peers.
+            // Ranked scans with pin reuse bypass the available order.
             const auto& index = groups_[i].Index();
             const std::int64_t cached = store_.Boundaries().ReusesDevicePins()
                                             ? index.NumEntries(pool_) - index.NumPinnedEntries(pool_)

@@ -76,6 +76,9 @@ def configure_prefill(backend, heads=8):
     backend._scan_stores_checkpoints = False
     backend._state_checkpoint_interval = None
     backend._prefill_uses_state_pages = False
+    # As MambaAttnBackend.__init__ for KDA's LinearAttnConfig (no GDP).
+    backend._num_householder = 1
+    backend._decay_lower_bound = None
     backend.kda_backend = "cutedsl_kda"
     backend._prefill_metadata = {}
     backend._prefill_metadata_pool = None
@@ -1449,6 +1452,7 @@ def kimi_host_cache():
         ),
         slot_state_exporters=None,
         io_backend="kernel",
+        huffman_config=None,
         attn_tp_rank=0,
         kvp_rank=0,
         nprocs_per_node=1,

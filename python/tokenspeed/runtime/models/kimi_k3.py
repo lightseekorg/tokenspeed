@@ -2871,6 +2871,7 @@ class KimiLinearMoE(nn.Module):
                 else self.experts.topk_output_format
             ),
             topk_weights_dtype=self.experts.topk_weights_dtype,
+            router_bias_space="score",
         )
         self.expert_dispatch_info: ExpertLocationDispatchInfo | None = None
         if self.expert_placement is not None:

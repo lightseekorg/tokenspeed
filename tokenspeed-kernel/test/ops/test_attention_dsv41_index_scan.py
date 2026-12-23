@@ -33,6 +33,7 @@ from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
 )
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
+from tokenspeed_kernel.ops.attention.dsv41._deep_gemm import indexer as dsv41_indexer
 from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import gather_index_pages
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     pack_index_inputs,
@@ -40,7 +41,7 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     prepare_candidate_scores,
 )
 from torch.utils._python_dispatch import TorchDispatchMode
-from utils import recorded_triton_launches
+from utils import assert_warmup_covers, recorded_triton_launches
 
 
 class _TorchOps(TorchDispatchMode):
@@ -986,3 +987,128 @@ def test_prefill_gather_page_zero_and_invalid_page_bytes(dtype):
         ].view(torch.int32)
     torch.testing.assert_close(data, expected_data, rtol=0, atol=0)
     torch.testing.assert_close(scales, expected_scales, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_prefill_gather_3d_aligned_and_fallback_views():
+    """Verify 3D contiguous, 16-byte-aligned, and unaligned fallback views."""
+    torch.manual_seed(733)
+    pages = torch.tensor([0, 3, -1, 5, 1, 99], device="cuda", dtype=torch.int32)
+    cache_3d = torch.randint(0, 256, (6, 64, 68), device="cuda", dtype=torch.uint8)
+    cache_16b = torch.randint(0, 256, (6, 4384), device="cuda", dtype=torch.uint8)[
+        :, 16:4368
+    ]
+    assert cache_16b.data_ptr() % 16 == 0 and cache_16b.data_ptr() % 64 != 0
+    cache_unaligned = torch.randint(
+        0, 256, (6, 4360), device="cuda", dtype=torch.uint8
+    )[:, 4:4356]
+    assert cache_unaligned.data_ptr() % 16 != 0
+    cache_strided_3d = torch.randint(
+        0, 256, (6, 64, 136), device="cuda", dtype=torch.uint8
+    )[..., ::2]
+
+    for cache, flat, expected_kernel in (
+        (cache_3d, cache_3d.reshape(6, 4352), "_gather_index_pages_i32"),
+        (cache_16b, cache_16b, "_gather_index_pages_i32"),
+        (cache_unaligned, cache_unaligned, "_gather_index_pages"),
+        (
+            cache_strided_3d,
+            cache_strided_3d.contiguous().reshape(6, 4352),
+            "_gather_index_pages",
+        ),
+    ):
+        with recorded_triton_launches() as names:
+            actual = gather_index_pages(cache, pages, 64)
+        assert names == [expected_kernel]
+        expected = torch_dsv41_index_cache_gather(flat, pages)
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_prefill_gather_does_not_recompile_across_runtime_shapes():
+    """Verify vectorized gather reuses one binary across serving shapes."""
+    torch.manual_seed(734)
+    warm_cache = torch.randint(0, 256, (16, 4608), device="cuda", dtype=torch.uint8)[
+        :, :4352
+    ]
+    warm_pages = torch.tensor([0, -1, 15, 1], device="cuda", dtype=torch.int32)
+    # Cross 16B-not-64B pointer alignment, non-multiple-of-16 vector stride,
+    # unaligned strided page table, 3D contiguous cache, and odd sizes.
+    cache_16b = torch.randint(0, 256, (31, 4384), device="cuda", dtype=torch.uint8)[
+        :, 16:4368
+    ]
+    backing = torch.tensor(
+        [7, 0, 7, 30, 7, -1, 7, 5, 7, 1], device="cuda", dtype=torch.int32
+    )
+    strided_pages = backing[1::2]
+    cache_3d = torch.randint(0, 256, (19, 64, 68), device="cuda", dtype=torch.uint8)
+    cases = (
+        (cache_16b, cache_16b, strided_pages),
+        (cache_3d, cache_3d.reshape(19, 4352), strided_pages[:3]),
+    )
+
+    def _run_case(case):
+        cache, flat, page_ids = case
+        with recorded_triton_launches() as names:
+            actual = gather_index_pages(cache, page_ids, 64)
+        assert names == ["_gather_index_pages_i32"]
+        expected = torch_dsv41_index_cache_gather(flat, page_ids)
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    assert_warmup_covers(
+        (dsv41_indexer._gather_index_pages_i32,),
+        warm=lambda: gather_index_pages(warm_cache, warm_pages, 64),
+        run=_run_case,
+        sweep=cases,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_prefill_gather_addresses_past_int32_word_offset():
+    """Verify 64-bit page indexing past 2**31 int32 words and INT64_MAX."""
+    page_bytes = 4352
+    page_words = page_bytes // 4
+    num_pages = (1 << 31) // page_words + 4
+    required_bytes = num_pages * page_bytes
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < required_bytes + 512 * 1024**2:
+        pytest.skip("large-offset regression requires about 8.5 GiB free")
+
+    cache = None
+    try:
+        cache = torch.empty((num_pages, page_bytes), device="cuda", dtype=torch.uint8)
+        assert (num_pages - 1) * page_words > (1 << 31)
+        torch.manual_seed(735)
+        cache[0].random_(0, 256)
+        cache[-2].random_(0, 256)
+        cache[-1].random_(0, 256)
+        pages = torch.tensor(
+            [num_pages - 2, -1, torch.iinfo(torch.int64).max, 0, num_pages - 1],
+            device="cuda",
+            dtype=torch.int64,
+        )
+        with recorded_triton_launches() as names:
+            data, scales = gather_index_pages(cache, pages, 64)
+        assert names == ["_gather_index_pages_i32"]
+        expected_data = torch.zeros((320, 64), device="cuda", dtype=torch.uint8)
+        expected_scales = torch.full(
+            (320,), 0x7F7F7F7F, device="cuda", dtype=torch.int32
+        )
+        for out_page, physical_page in (
+            (0, num_pages - 2),
+            (3, 0),
+            (4, num_pages - 1),
+        ):
+            expected_data[out_page * 64 : (out_page + 1) * 64] = cache[
+                physical_page, :4096
+            ].reshape(64, 64)
+            expected_scales[out_page * 64 : (out_page + 1) * 64] = cache[
+                physical_page, 4096:
+            ].view(torch.int32)
+        torch.testing.assert_close(data, expected_data, rtol=0, atol=0)
+        torch.testing.assert_close(scales, expected_scales, rtol=0, atol=0)
+    finally:
+        del cache
+        torch.cuda.empty_cache()

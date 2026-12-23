@@ -58,43 +58,55 @@ def recompute_w_u_fwd_kernel(
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_t = tl.program_id(0).to(tl.int64)
+    i_bh = tl.program_id(1)
+    i_b = (i_bh // H).to(tl.int64)
+    i_h = i_bh % H
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
-        T = eos - bos
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T_seq = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        T_seq = T.to(tl.int64)
+        bos = i_b * T_seq
+    chunk_start = bos + i_t * BT
+    T_rem = (T_seq - i_t * BT).to(tl.int32)
     p_beta = tl.make_block_ptr(
-        beta + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,)
+        beta + chunk_start * H + i_h, (T_rem,), (H,), (0,), (BT,), (0,)
     )
-    p_g = tl.make_block_ptr(g + (bos * H + i_h), (T,), (H,), (i_t * BT,), (BT,), (0,))
+    p_g = tl.make_block_ptr(
+        g + chunk_start * H + i_h, (T_rem,), (H,), (0,), (BT,), (0,)
+    )
     p_A = tl.make_block_ptr(
-        A + (bos * H + i_h) * BT, (T, BT), (H * BT, 1), (i_t * BT, 0), (BT, BT), (1, 0)
+        A + (chunk_start * H + i_h) * BT,
+        (T_rem, BT),
+        (H * BT, 1),
+        (0, 0),
+        (BT, BT),
+        (1, 0),
     )
     b_beta = tl.load(p_beta, boundary_check=(0,))
     b_A = tl.load(p_A, boundary_check=(0, 1))
     b_g = tl.exp(tl.load(p_g, boundary_check=(0,)))
 
+    v_base = v + (chunk_start * H + i_h) * V
+    u_base = u + (chunk_start * H + i_h) * V
     for i_v in range(tl.cdiv(V, BV)):
         p_v = tl.make_block_ptr(
-            v + (bos * H + i_h) * V,
-            (T, V),
+            v_base,
+            (T_rem, V),
             (H * V, 1),
-            (i_t * BT, i_v * BV),
+            (0, i_v * BV),
             (BT, BV),
             (1, 0),
         )
         p_u = tl.make_block_ptr(
-            u + (bos * H + i_h) * V,
-            (T, V),
+            u_base,
+            (T_rem, V),
             (H * V, 1),
-            (i_t * BT, i_v * BV),
+            (0, i_v * BV),
             (BT, BV),
             (1, 0),
         )
@@ -103,20 +115,22 @@ def recompute_w_u_fwd_kernel(
         b_u = tl.dot(b_A, b_vb, allow_tf32=False)
         tl.store(p_u, b_u.to(p_u.dtype.element_ty), boundary_check=(0, 1))
 
+    k_base = k + (chunk_start * Hg + i_h // (H // Hg)) * K
+    w_base = w + (chunk_start * H + i_h) * K
     for i_k in range(tl.cdiv(K, BK)):
         p_k = tl.make_block_ptr(
-            k + (bos * Hg + i_h // (H // Hg)) * K,
-            (T, K),
+            k_base,
+            (T_rem, K),
             (Hg * K, 1),
-            (i_t * BT, i_k * BK),
+            (0, i_k * BK),
             (BT, BK),
             (1, 0),
         )
         p_w = tl.make_block_ptr(
-            w + (bos * H + i_h) * K,
-            (T, K),
+            w_base,
+            (T_rem, K),
             (H * K, 1),
-            (i_t * BT, i_k * BK),
+            (0, i_k * BK),
             (BT, BK),
             (1, 0),
         )

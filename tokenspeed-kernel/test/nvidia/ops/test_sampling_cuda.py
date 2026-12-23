@@ -95,13 +95,14 @@ def test_compact_empty_batch_and_invalid_vocab() -> None:
 
 
 @pytest.mark.parametrize("vocab", [2047, 2048, 2049, 163840])
-def test_compact_replay_changes_active_rows(vocab: int) -> None:
+@pytest.mark.parametrize("in_place_skip", [False, True])
+def test_compact_replay_changes_active_rows(vocab: int, in_place_skip: bool) -> None:
     # A previously skipped tile must not leak values on the next replay.
-    probs = torch.zeros((4, vocab), device="cuda")
     ks = torch.tensor([2, 128, _TOP_K_DISABLED, 64], dtype=torch.int32, device="cuda")
     ps = torch.ones(4, device="cuda")
     storage = torch.empty(4 * vocab + 2, device="cuda")
-    out = storage[1:-1].view_as(probs)
+    out = storage[1:-1].view(4, vocab)
+    probs = out if in_place_skip else torch.empty_like(out)
     workspace = torch.empty(
         fused_topk_topp_workspace_size(4, vocab), device="cuda", dtype=torch.uint8
     )
@@ -109,14 +110,14 @@ def test_compact_replay_changes_active_rows(vocab: int) -> None:
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         fused_topk_topp_renorm(
-            probs, ks, ps, workspace=workspace, out=out, in_place_skip=False
+            probs, ks, ps, workspace=workspace, out=out, in_place_skip=in_place_skip
         )
     for step in range(4):
         ks.copy_(ks.roll(1))
+        storage.fill_(-1)
         probs.zero_()
         start = 0 if step % 2 else vocab - 256
         probs[:, start : start + 256] = 1 / 256
-        storage.fill_(-1)
         workspace.fill_(0xA5)
         graph.replay()
         count = ks.clamp_max(256)[:, None]

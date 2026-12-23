@@ -297,7 +297,6 @@ def _worker(
             softmax_scale=0.1,
             initial_tokens=0,
             local_tokens=0,
-            query_group_size=_Q_LEN,
         )
 
         def metadata_of(q, weights, plane, table, seq_lens, placement):
@@ -311,6 +310,7 @@ def _worker(
                 causal,
                 placement=placement,
                 page_size=_PAGE,
+                topk=_TOPK,
                 query_group_size=_Q_LEN,
                 logits_dtype=logits_dtype,
             )
@@ -323,15 +323,11 @@ def _worker(
                 q,
                 weights,
                 plane,
-                table,
-                metadata.query_requests,
-                metadata.causal_lens,
-                placement=placement,
+                metadata,
+                row_owner=False,
                 max_logits_bytes=None,
-                metadata=metadata,
                 q_scales=q_scales,
                 **kwargs,
-                logits_dtype=logits_dtype,
             )
             slots, lens = local_topk_to_global_slots(
                 local_topk_offsets=offsets,

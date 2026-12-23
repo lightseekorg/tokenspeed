@@ -8,6 +8,7 @@ Use the following table to select weight, activation, and KV-cache precision and
 | `--kv-cache-dtype` | Storage format for attention K/V. Defaults to `auto`. See [KV cache formats](#kv-cache-formats). |
 | `--kv-cache-quant-method` | KV cache quantization method. |
 | `--mamba-ssm-dtype` | Stored linear-attention recurrent state dtype (GDN and KDA): `float32` (default) or `bfloat16`. Scans still accumulate in FP32; `bfloat16` halves state memory. |
+| `--gdn-verify-backend` | Retained GDN chain verification backend. Defaults to `triton`. On Rubin, `flashinfer` requires `--mamba-ssm-dtype bfloat16` and BF16 activations (`--dtype bfloat16` or `auto` resolving to BF16). Experimental `flashinfer_paged` has the same requirements and stores the FP16 base in the exclusive live State page. Both publish BF16 checkpoints. |
 | `--enable-deferred-gdn-state` | Enable single-round GDN replay when `--linear-attn-history-capacity` is omitted. Uses NVIDIA BF16 state and K128/V128 chain MTP3/T4 with value-head counts divisible by four and one pipeline stage. Convolution and stopped rows commit immediately, as do distinct source/destination state blocks. Unsupported forwards first materialize pending rows. Reserves a second batch payload bank (about 291 MiB at batch 128 and 36 GDN layers) plus small slot metadata. See [the execution contract](../design/unified_path.md#deferred-gdn-accepted-state). |
 | `--linear-attn-history-capacity` | FP32 decode records per execution slot and GDN or KDA layer. Supported KDA targets and GDN verify windows wider than one token default to 16 records; GDN at verify width 1 (ordinary decode, or MTP with `--speculative-num-steps 0`) retains history only when set. See [retained linear-attention history](scheduler-memory.md#retained-linear-attention-history). |
 | `--quantization` | Weight quantization mode such as `fp8`, `nvfp4`, `w8a8_fp8`, or `compressed-tensors`. |
@@ -46,7 +47,7 @@ projections follow the checkpoint.
 
 Group128 quantizes floating weights once after loading with 128×128 block
 scales and dynamically quantizes activation rows in groups of 128 channels.
-The GEMM returns the model's floating activation dtype. On SM100/SM103,
+The GEMM returns the model's floating activation dtype. On SM100/SM103/SM107,
 `--dense-gemm-backend deepgemm` prepares UE8M0 weight scales and writes
 activation scales directly into the packed layout. The `auto` backend uses
 FP32 scales for this online block FP8 path.
