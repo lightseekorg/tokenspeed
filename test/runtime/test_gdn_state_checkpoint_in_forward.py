@@ -494,19 +494,35 @@ class TestGdnStateCheckpointInForward:
         assert torch.equal(conv[row[2]], ref_conv)
         assert torch.equal(recurrent[row[2]], ref_recurrent)
 
+    @pytest.mark.parametrize("normed", [False, True], ids=["raw", "output_norm"])
     def test_a_mixed_forward_with_verify_rows_stores_the_extend_rows_checkpoints(
-        self, state_dtype
+        self, state_dtype, normed
     ):
         # The MIXED round of a target verifying 3-token drafts runs its extend
         # rows apart from its verify rows. It must leave what an EXTEND forward
         # of the extend rows leaves, checkpoint blocks included, and what a
-        # verify of the verify rows and its commit leave, bit for bit.
+        # verify of the verify rows and its commit leave, bit for bit. With an
+        # output norm (Qwen4-Exp's sigmoid-gated GDN norm) the extend rows come
+        # back normed as [tokens, Hv * V] and the verify rows as [1, T, Hv, V].
+        from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
+
         h, d, width = self.H, self.D, 3
         prefill_tokens = sum(MIXED_EXTEND_LENS)
         total = prefill_tokens + 2 * width
         raw = torch.randn(total, 3 * h * d, device="cuda", dtype=torch.bfloat16)
         a = torch.randn(total, h, device="cuda", dtype=torch.bfloat16)
         b = torch.randn_like(a)
+        # z is a column view of a wider projection row, as in the model.
+        projection = torch.randn(total, 2 * h * d, device="cuda", dtype=torch.bfloat16)
+        output_norm = (
+            KdaOutputNorm(
+                projection[:, h * d :],
+                (1 + 0.1 * torch.randn(d, device="cuda")).bfloat16(),
+                1e-6,
+            )
+            if normed
+            else None
+        )
         # The blocks the rows resume from: the chunk's input and the verify
         # rows' committed states.
         resumed = [1, 7, 9]
@@ -538,9 +554,14 @@ class TestGdnStateCheckpointInForward:
                 mixed_qkv=raw.clone()[tokens],
                 a=a.clone()[tokens],
                 b=b.clone()[tokens],
+                output_norm=(
+                    None
+                    if output_norm is None
+                    else output_norm.rows(tokens.start, tokens.stop)
+                ),
             )
 
-        def forward(backend, bs, forward_mode, tokens):
+        def forward(backend, bs, forward_mode, tokens, padded_rows=0):
             return backend.forward_extend(
                 None,
                 None,
@@ -550,7 +571,7 @@ class TestGdnStateCheckpointInForward:
                 token_to_kv_pool=backend.kv_pool,
                 bs=bs,
                 forward_mode=forward_mode,
-                seq_len=tokens.stop - tokens.start,
+                seq_len=tokens.stop - tokens.start + padded_rows,
                 **inputs(tokens),
                 **self.common,
             )
@@ -559,7 +580,10 @@ class TestGdnStateCheckpointInForward:
         _init_mixed_round(
             mixed, self.ForwardMode.MIXED, 4, checkpoints=True, device="cuda"
         )
-        output = forward(mixed, 4, self.ForwardMode.MIXED, slice(0, total))
+        # A prefill-graph replay sizes the forward to its bucket: padding rows
+        # follow the live ones.
+        padded_rows = 3
+        output = forward(mixed, 4, self.ForwardMode.MIXED, slice(0, total), padded_rows)
         mixed.commit_state_after_acceptance(accepted, num_extends=2, accepted_path=None)
 
         extend, extend_conv, extend_recurrent = resuming_backend()
@@ -602,13 +626,26 @@ class TestGdnStateCheckpointInForward:
         # The EXTEND stores both checkpoints, into blocks 3 and 6.
         assert extend_conv[[3, 6]].abs().amax().item() > 0
         assert extend_recurrent[[3, 6]].abs().amax().item() > 0
+        # The MIXED output keeps the layout an EXTEND forward hands a prefill
+        # graph's break (HybridLinearAttnBackend drops the scan's leading batch
+        # dimension): token rows of heads, or of normed heads with a norm.
+        handed = (
+            extend_output.flatten(0, 1) if extend_output.ndim == 4 else extend_output
+        )
+        assert output.ndim == handed.ndim
+        assert output.shape[1:] == handed.shape[1:]
+        assert output.shape[0] == total + padded_rows
+        assert not output[total:].any()
         # The extend rows, their blocks and their checkpoints match the EXTEND;
         # the verify rows and their blocks match the verify round.
-        tokens = extend_output[0].shape[0]
-        assert torch.equal(output[:tokens], extend_output[0])
+        rows = output[:total].reshape(total, h * d)
+        extend_rows = extend_output.reshape(prefill_tokens, h * d)
+        verify_rows = verify_output.reshape(2 * width, h * d)
+        tokens = prefill_tokens
+        assert torch.equal(rows[:tokens], extend_rows)
         assert torch.equal(conv[:7], extend_conv[:7])
         assert torch.equal(recurrent[:7], extend_recurrent[:7])
-        assert torch.equal(output[tokens:], verify_output[0])
+        assert torch.equal(rows[tokens:], verify_rows)
         assert torch.equal(conv[7:], verify_conv[7:])
         assert torch.equal(recurrent[7:], verify_recurrent[7:])
 
