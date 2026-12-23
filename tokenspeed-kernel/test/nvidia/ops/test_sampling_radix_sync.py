@@ -18,7 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Check multi-CTA radix last-block acq_rel synchronization, including graph replay."""
+"""Check radix CTA join before completion publication, including graph replay.
+
+This runtime test delays a non-warp-0 global histogram write in CTA 0 so a
+missing ``__syncthreads()`` before thread 0 increments the completion counter
+causes an undelayed peer CTA to read an incomplete histogram. GPU-scope
+acquire-release ordering across CTAs is verified by PTX memory-model and
+generated-code checks rather than this timing harness.
+"""
 
 import shutil
 import subprocess

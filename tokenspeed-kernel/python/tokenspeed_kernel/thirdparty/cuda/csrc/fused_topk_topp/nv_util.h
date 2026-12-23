@@ -49,19 +49,12 @@ constexpr int WARP_SIZE = 32;
 #ifdef __CUDACC__
 // GPU-scope acquire-release increment with wrap-around for last-CTA handoff.
 __device__ __forceinline__ uint32_t atomic_inc_acq_rel_gpu(uint32_t* addr, uint32_t val) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     uint32_t ret;
     asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;"
                  : "=r"(ret)
                  : "l"(__cvta_generic_to_global(addr)), "r"(val)
                  : "memory");
     return ret;
-#else
-    __threadfence();
-    uint32_t ret = atomicInc(addr, val);
-    if (ret == val) __threadfence();
-    return ret;
-#endif
 }
 #endif
 

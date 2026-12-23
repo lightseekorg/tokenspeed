@@ -81,10 +81,12 @@ each consumer waits via `cudaGridDependencySynchronize()` before reading its
 producer's output. `test/nvidia/ops/test_sampling_topk_sync.py` delays actual
 candidate writes and checks each iteration for delayed writes, candidate
 bounds, stable IDs, values and adjacent Top-P pointers.
-`test/nvidia/ops/test_sampling_radix_sync.py` delays non-warp-0 global
-histogram updates across CTAs to exercise the `.gpu` acquire-release
-last-block handoff in both `air_top_p::AirTopPRadixKernel` and
-`air_topk_stable::radix_kernel` in eager and graph-replay modes. In
+`test/nvidia/ops/test_sampling_radix_sync.py` delays a non-warp-0 global
+histogram update in CTA 0 to verify the CTA join before completion
+publication in both `air_top_p::AirTopPRadixKernel` and
+`air_topk_stable::radix_kernel` in eager and graph-replay modes; the `.gpu`
+acquire-release ordering across CTAs is supported by PTX memory-model and
+generated-code checks. In
 `test_sampling_topk_pdl.py`, a producer signals before replacing stale peaks
 that would otherwise make the sampled bound exclude fresh winners.
 

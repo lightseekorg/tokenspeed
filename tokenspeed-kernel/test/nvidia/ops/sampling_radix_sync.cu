@@ -18,8 +18,11 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Exercise multi-CTA last-block synchronization in both AirTopPRadixKernel and
-// air_topk_stable::radix_kernel with delayed non-warp-0 global histogram adds.
+// Exercise the CTA join before completion publication in AirTopPRadixKernel
+// and air_topk_stable::radix_kernel by delaying CTA 0's non-warp-0 global
+// histogram write. GPU acquire-release ordering is verified via PTX-MCM and
+// generated-code checks (current toolchains lower __threadfence() to
+// MEMBAR.SC.GPU + CCTL.IVALL, which masks the relaxed-atomic race at runtime).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -40,27 +43,19 @@
 __device__ uintptr_t delay_range_begin;
 __device__ uintptr_t delay_range_end;
 __device__ int delayed_cta0_once;
-__device__ int delayed_cta1_once;
 __device__ int delayed_writes;
 
 template <typename T, typename U>
 __device__ T delayed_atomic_add(T* address, U value) {
-    if (__isGlobal(address) && threadIdx.x >= 32) {
+    if (__isGlobal(address) && blockIdx.x == 0 && threadIdx.x >= 32) {
         const auto addr = reinterpret_cast<uintptr_t>(address);
-        if (addr >= delay_range_begin && addr < delay_range_end) {
-            unsigned long long cycles = 0;
-            if (blockIdx.x == 0 && atomicCAS(&delayed_cta0_once, 0, 1) == 0) {
-                cycles = 10000000ULL;
-            } else if (blockIdx.x == 1 && atomicCAS(&delayed_cta1_once, 0, 1) == 0) {
-                cycles = 20000000ULL;
+        if (addr >= delay_range_begin && addr < delay_range_end &&
+            atomicCAS(&delayed_cta0_once, 0, 1) == 0) {
+            const auto start = clock64();
+            while (clock64() - start < 20000000ULL) {
+                __nanosleep(1000);
             }
-            if (cycles != 0) {
-                const auto start = clock64();
-                while (clock64() - start < cycles) {
-                    __nanosleep(1000);
-                }
-                atomicAdd(&delayed_writes, 1);
-            }
+            atomicAdd(&delayed_writes, 1);
         }
     }
     return atomicAdd(address, static_cast<T>(value));
@@ -99,8 +94,6 @@ void reset_delay_state(uintptr_t begin, uintptr_t end, cudaStream_t stream) {
                                        cudaMemcpyHostToDevice, stream));
     check_cuda(cudaMemcpyToSymbolAsync(delayed_cta0_once, &zero, sizeof(zero), 0,
                                        cudaMemcpyHostToDevice, stream));
-    check_cuda(cudaMemcpyToSymbolAsync(delayed_cta1_once, &zero, sizeof(zero), 0,
-                                       cudaMemcpyHostToDevice, stream));
     check_cuda(cudaMemcpyToSymbolAsync(delayed_writes, &zero, sizeof(zero), 0,
                                        cudaMemcpyHostToDevice, stream));
 }
@@ -128,31 +121,22 @@ int run_topp(bool graph_mode) {
     air_top_p::resolveWorkspace<float>(batch, vocab, parts[3], topp_counters,
                                        topp_histograms, topp_counts, topp_buf1, topp_buf2);
 
-    // Three close probabilities share the same pass-0 bucket (547, warp 1) and
-    // diverge in pass 1 and pass 2, exercising all three radix passes and the
-    // pass-0 group-level bitmap across CTA 0 and CTA 1.
-    const float v_hi = bits_to_float(0x3c000000u);
-    const float v_mid_a = bits_to_float(0x3b801007u);
-    const float v_mid_b = bits_to_float(0x3b801003u);
-    const float v_mid_c = bits_to_float(0x3b800001u);
+    // Concentrate all top-mass tokens (pass-0 bucket 547, warp 1) in CTA 0 and
+    // lower-mass tokens (pass-0 bucket 551, warp 1) in CTA 1. Missing CTA 0's
+    // delayed warp-1 write lets an undelayed peer CTA become last block, miss
+    // bucket 547 completely, and choose v_lo instead of v_hi.
+    const float v_hi = bits_to_float(0x3b801007u);
+    const float v_mid = bits_to_float(0x3b801003u);
+    const float v_lo = bits_to_float(0x3b000000u);
 
     std::vector<float> row(vocab, 0.0f);
-    for (int i = 0; i < 16; ++i) {
-        row[i] = v_hi;
-        row[2048 + i] = v_hi;
-    }
-    for (int i = 0; i < 32; ++i) {
-        row[16 + i] = v_mid_a;
-        row[2064 + i] = v_mid_a;
-        row[48 + i] = v_mid_b;
-        row[2096 + i] = v_mid_b;
-        row[80 + i] = v_mid_c;
-        row[2128 + i] = v_mid_c;
-    }
+    std::fill(row.begin(), row.begin() + 128, v_hi);
+    std::fill(row.begin() + 128, row.begin() + 192, v_mid);
+    std::fill(row.begin() + 2048, row.begin() + 2176, v_lo);
 
     double kept_sum = 0.0;
     for (float x : row) {
-        if (x >= v_mid_a) kept_sum += static_cast<double>(x);
+        if (x >= v_hi) kept_sum += static_cast<double>(x);
     }
 
     std::vector<int> host_ks(batch, 1 << 30);
@@ -203,8 +187,8 @@ int run_topp(bool graph_mode) {
 
         int delayed = 0;
         check_cuda(cudaMemcpyFromSymbol(&delayed, delayed_writes, sizeof(delayed)));
-        if (delayed < 2) {
-            std::fprintf(stderr, "topp iter=%d expected both CTAs delayed, got %d\n", iter,
+        if (delayed <= 0) {
+            std::fprintf(stderr, "topp iter=%d expected delayed CTA 0 write, got %d\n", iter,
                          delayed);
             return 1;
         }
@@ -212,7 +196,7 @@ int run_topp(bool graph_mode) {
         check_cuda(cudaMemcpy(result.data(), output.data + size_t(batch - 1) * vocab,
                               vocab * sizeof(float), cudaMemcpyDeviceToHost));
         for (int i = 0; i < vocab; ++i) {
-            const bool keep = row[i] >= v_mid_a;
+            const bool keep = row[i] >= v_hi;
             const float expected = keep ? static_cast<float>(row[i] / kept_sum) : 0.0f;
             if (keep) {
                 if (std::fabs(result[i] - expected) > 1e-6f) {
@@ -304,8 +288,8 @@ int run_topk_radix(bool graph_mode) {
 
         int delayed = 0;
         check_cuda(cudaMemcpyFromSymbol(&delayed, delayed_writes, sizeof(delayed)));
-        if (delayed < 2) {
-            std::fprintf(stderr, "topk_radix iter=%d expected both CTAs delayed, got %d\n", iter,
+        if (delayed <= 0) {
+            std::fprintf(stderr, "topk_radix iter=%d expected delayed CTA 0 write, got %d\n", iter,
                          delayed);
             return 1;
         }
