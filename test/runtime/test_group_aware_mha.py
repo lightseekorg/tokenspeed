@@ -80,6 +80,7 @@ class TestRouterOverMhaLeavesTest:
             speculative_num_draft_tokens=draft_tokens,
             context_len=24,
             kv_cache_dtype=torch.bfloat16,
+            kv_cache_quant_method="none",
             kv_cache_mxfp8=False,
             draft_block_decode=False,
             draft_block_causal=False,

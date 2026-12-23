@@ -305,12 +305,12 @@ def test_cpu_oracle_handles_empty_request_and_residual_walk() -> None:
     assert result[0].tolist() == [2, 0, 0, 0]
 
 
-@pytest.mark.parametrize(("rows", "vocab"), [(257, 8), (32, 4099)])
+@pytest.mark.parametrize(("rows", "vocab"), [(257, 8), (32, 4099), (4, 163840)])
 def test_sample_probs_matches_stateless_cpu_philox(rows: int, vocab: int) -> None:
     _need_cuda()
     api = _api()
     probs = torch.zeros((rows, vocab), device="cuda", dtype=torch.float32)
-    tokens = [0, 1, 2, 3] if vocab == 8 else [0, 1023, 1024, 4098]
+    tokens = [0, 1, 2, 3] if vocab == 8 else [0, 1023, 1024, vocab - 1]
     probs[:, tokens] = torch.tensor([0.125, 0.5, 0.25, 0.125], device="cuda")
     seeds = torch.arange(rows, device="cuda", dtype=torch.int64) * 31 + 7
     positions = torch.arange(rows, device="cuda", dtype=torch.int64) * 1009 - 5
@@ -868,3 +868,31 @@ def test_verify_proposal_sentinel_cutoff_is_a_runtime_argument() -> None:
     with assert_no_cute_compile():
         draft.fill_(2.0)
         run(1.0)
+
+
+def test_verify_packed_large_vocabulary_crossing_tiles():
+    _need_cuda()
+    vocab = 163840
+    device = "cuda"
+    candidates = torch.tensor(
+        [[0, 1024, vocab - 1], [0, 1024, vocab - 1]], dtype=torch.int32, device=device
+    )
+    target = torch.zeros((5, vocab), dtype=torch.float32, device=device)
+    draft = torch.zeros((2, 3, vocab), dtype=torch.float32, device=device)
+    tokens = [0, 1023, 1024, vocab - 1]
+    target[:, tokens] = torch.tensor([0.125, 0.125, 0.25, 0.5], device=device)
+    draft[:, :, tokens] = torch.tensor([0.125, 0.125, 0.5, 0.25], device=device)
+    starts = torch.tensor([0, 3, 5], device=device)
+    seeds = torch.tensor([37, 51], device=device)
+    positions = torch.tensor([11, 19], device=device)
+    actual = _run_verify(_api(), (candidates, target, draft, starts, seeds, positions))
+    expected = _oracle_verify(
+        candidates=candidates.cpu(),
+        target_probs=target.cpu(),
+        draft_probs=draft.cpu(),
+        query_start_loc=starts.cpu(),
+        seeds=seeds.cpu(),
+        positions=positions.cpu(),
+    )
+    for got, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got.cpu(), ref, atol=0, rtol=0)

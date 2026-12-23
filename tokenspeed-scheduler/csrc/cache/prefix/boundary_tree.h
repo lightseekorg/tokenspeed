@@ -914,6 +914,7 @@ private:
             const std::int32_t lower_delta = (has_lower_ckpt ? 1 : 0) - (had_lower_ckpt ? 1 : 0);
             if (any_delta != 0 || lower_delta != 0) {
                 std::int32_t carry_dev_nodes = 0;
+                std::vector<Node*> disk_observer_nodes;
                 for (Node* ancestor = &node; ancestor != nullptr; ancestor = ancestor->parent) {
                     const bool was_dev_node = ancestor->IsDeviceCheckpointNode();
                     const bool anc_was_disk_orphan = (ancestor == &node) ? was_disk_orphan : isDiskOrphan(*ancestor);
@@ -933,9 +934,11 @@ private:
                     FatalCheck(ancestor->device_checkpoint_nodes_in_subtree >= 0,
                                "a subtree holds a negative device checkpoint node count");
                     if (disk_gds_observer_ && prev_any > 1 && ancestor->any_tier_checkpoints_in_subtree == 1 &&
-                        ancestor->state_entries_[kDisk] > 0) {
-                        disk_gds_observer_(*ancestor, /*state_removed=*/false);
-                    }
+                        ancestor->state_entries_[kDisk] > 0)
+                        disk_observer_nodes.push_back(ancestor);
+                }
+                for (Node* affected : disk_observer_nodes) {
+                    disk_gds_observer_(*affected, /*state_removed=*/false);
                 }
             }
         }

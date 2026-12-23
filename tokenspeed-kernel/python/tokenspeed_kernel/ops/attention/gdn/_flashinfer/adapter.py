@@ -34,6 +34,10 @@ from flashinfer.gdn_kernels.gdn_decode_mtp import (
     get_vec_size_mtp,
 )
 from flashinfer.gdn_prefill import chunk_gated_delta_rule as _original_prefill
+from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import (
+    _clone_function,
+    compatibility_error,
+)
 
 
 def prefill_supports_state_pages() -> bool:
@@ -45,8 +49,6 @@ def prefill_supports_state_pages() -> bool:
 
 def is_rubin_prefill_available() -> bool:
     """Whether FlashInfer includes the SM107 prefill implementation."""
-    from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error
-
     return compatibility_error("prefill") is None
 
 
@@ -238,10 +240,7 @@ def _decode_runner(enable_pdl: bool):
 
     from flashinfer import gdn_decode
     from flashinfer.gdn_kernels import gdn_decode_pretranspose
-    from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import (
-        _adapt_module,
-        _clone_function,
-    )
+    from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import _adapt_module
 
     pretranspose = _adapt_module(
         gdn_decode_pretranspose,
@@ -272,7 +271,6 @@ def _decode_runner(enable_pdl: bool):
 @functools.cache
 def _prefill_runner(enable_pdl: bool):
     from tokenspeed_kernel.platform import ArchVersion, current_platform
-    from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error
 
     if current_platform().arch_version == ArchVersion(10, 7):
         reason = compatibility_error("prefill")
@@ -285,7 +283,6 @@ def _prefill_runner(enable_pdl: bool):
     from flashinfer.gdn_kernels.blackwell import gdn_prefill as sm100
     from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import (
         _adapt_module,
-        _clone_function,
         _PdlKernel,
     )
 

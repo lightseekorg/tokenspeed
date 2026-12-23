@@ -97,7 +97,7 @@ public:
     // a shorter call would convert a pool pointer to bool and silently disable
     // a tier instead of failing to compile. A leaf distance of 0 ranks only
     // the newest checkpoint on a branch as a leaf. Pin reuse requires
-    // that no peer can release a Device reference during admission.
+    // stable Device references throughout admission.
     CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool,
                      bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool,
                      bool stream_device_cache_to_host, bool write_back_evictions,
@@ -206,21 +206,12 @@ public:
     struct PrefixExport {
         std::int32_t num_tokens{0};
         std::vector<ExportedBlock> blocks;
-        // The access epoch the hits were dated with.
-        std::uint64_t access_epoch{0};
     };
     PrefixExport ExportPrefix(PrefixProbe&& probe);
     // The pages of a listing that names a holder's Disk pages too
     // (StorageQueries::ListWithDisk), held and refreshed as ExportPrefix
     // holds and refreshes a probe's: each from the tier the listing names.
     PrefixExport ExportListing(const PrefixProber::PrefixListing& listing);
-    // After a peer read in full the prefix an export dated `access_epoch`,
-    // whose entries are `keys`: demotes its leaf chain as DemoteEntries does.
-    // From the deepest boundary toward the root, a boundary joins the chain
-    // while it has no child off the chain and none of its entries was
-    // accessed since, so the chain leaves first and its leaving opens no gap
-    // under another branch. Returns the entries demoted.
-    std::int32_t DemoteExportedChain(std::span<const CacheKey> keys, std::uint64_t access_epoch);
 
     // A coordinator that is a Host tier alone -- the owner of a shared L2
     // pool (SharedL2Pool) -- has no admission and no Device publication to
@@ -547,16 +538,8 @@ public:
     // acquisition (PrefixCacheIndex::Demote), skipping one a request or a
     // transfer holds or one demoted there already. A later hit, touch or
     // republication dates an entry forward again and ends its demotion.
-    // Returns the entries demoted.
-    enum class DemotionCause { kPeerHandoff, kSupersededCheckpoint };
-    struct DemotionEvent {
-        CacheKey key;
-        CacheTier tier{CacheTier::kDevice};
-        CacheBlockLocation location;
-        DemotionCause cause{DemotionCause::kPeerHandoff};
-    };
-    std::vector<DemotionEvent> DemoteEntriesWithEvents(std::span<const CacheKey> keys, DemotionCause cause);
-    std::int32_t DemoteEntries(std::span<const CacheKey> keys, DemotionCause cause);
+    // GDS ignores superseded checkpoint hints. Returns the number of entries demoted.
+    std::int32_t DemoteEntries(std::span<const CacheKey> keys);
     // The newest access epoch any acquisition or publication of a State
     // checkpoint under `hash` carried, on either tier, while either tier
     // holds the boundary; 0 when neither does.
@@ -666,7 +649,6 @@ private:
     };
     template <bool TrackStats>
     std::vector<ContentHash> refreshBoundaryRoutesImpl(bool disk_enabled, BoundaryRouteRefreshStats* stats);
-    std::vector<ContentHash> refreshBoundaryRoutesForTest(bool disk_enabled, BoundaryRouteRefreshStats& stats);
 
     struct AcquiredPrefix {
         CoordinatorMatch device;
@@ -814,7 +796,7 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  std::int64_t checkpoint_retention_requests,
                                  std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins);
 
-// Standalone coordinators have no peer releasing Device references.
+// Standalone coordinators use the ranked planner's pin reuse.
 inline CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int32_t prefix_granularity,
                                         BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool,
                                         BlockPool* disk_pool, BlockPool* snapshot_pool,

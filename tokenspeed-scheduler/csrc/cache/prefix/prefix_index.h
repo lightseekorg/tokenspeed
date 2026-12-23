@@ -1059,8 +1059,7 @@ public:
         return cache_index == nullptr ? 0 : static_cast<std::int32_t>(cache_index->entries.size());
     }
     // O(1) across all tiers: maintained directly on CacheBlockControl's
-    // 1 <-> 2 ownership transitions (including deferred peer releases awaiting
-    // finishPeerRelease).
+    // 1 <-> 2 ownership transitions.
     std::int32_t NumPinnedEntries(const BlockPool& pool) const {
         const CacheEntries* cache_index = findCacheEntries(pool);
         if (cache_index == nullptr) {
@@ -1663,7 +1662,7 @@ private:
 
     static std::int32_t countPinnedEntriesExact(const CacheEntries& cache_index) noexcept {
         return static_cast<std::int32_t>(std::ranges::count_if(
-            cache_index.entries, [](const CacheEntry& entry) { return entry.block_ref.IsSharedOrPending(); }));
+            cache_index.entries, [](const CacheEntry& entry) { return entry.block_ref.use_count() > 1; }));
     }
 
     static void recordCheckpointRelease(void* context) noexcept {

@@ -1077,6 +1077,7 @@ def test_executor_input_capacity_covers_decode_capture(
         vocab_size=VOCAB_SIZE,
         output_length=width,
         enable_nan_detection=False,
+        enable_adaptive_verify=False,
         state_checkpoint_in_forward=False,
         enforce_eager=False,
         acl_graph_memory_policy="discard",
@@ -1238,8 +1239,12 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         assert "engram_token_mask" not in vars(ctx)
         events.append("forward")
 
+    class Model(nn.Module):
+        def forward(self, ctx, input_ids, positions, **kwargs):
+            return forward(ctx, input_ids, positions, **kwargs)
+
     runner = ModelRunner.__new__(ModelRunner)
-    runner.model = SimpleNamespace(forward=forward)
+    runner.model = Model()
     runner.is_generation = True
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = ib.device
@@ -1547,16 +1552,14 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
         events.append("load")
         return model
 
-    def get_tokenizer(path, **kwargs):
+    def get_tokenizer_dir(path, **kwargs):
         assert path == "configured-tokenizer"
-        assert kwargs == dict(
-            tokenizer_mode="auto",
-            trust_remote_code=False,
-            revision="revision",
-            architectures=["DeepseekV41ForCausalLM"],
-            download_dir=None,
-        )
+        assert kwargs == dict(revision="revision", download_dir=None)
         events.append("tokenizer")
+        return "tokenizer-dir"
+
+    def load_tokenizer(path):
+        assert path == "tokenizer-dir"
         return tokenizer
 
     class FixtureLoader:
@@ -1569,7 +1572,8 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
     monkeypatch.setattr(
         weight_loader, "get_model_loader", lambda config: FixtureLoader()
     )
-    monkeypatch.setattr(weight_loader, "get_tokenizer", get_tokenizer)
+    monkeypatch.setattr(weight_loader, "get_tokenizer_dir", get_tokenizer_dir)
+    monkeypatch.setattr(weight_loader, "SmgTokenizer", load_tokenizer)
     monkeypatch.setattr(weight_loader, "get_available_gpu_memory", lambda *args: 1.0)
     monkeypatch.setattr(weight_loader, "set_cuda_arch", lambda: None)
     monkeypatch.setattr(weight_loader, "LoadConfig", lambda **kwargs: kwargs)

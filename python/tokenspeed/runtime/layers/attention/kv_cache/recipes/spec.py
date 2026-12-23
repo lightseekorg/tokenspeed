@@ -214,7 +214,9 @@ _LAYER_TYPE_ATTN_KIND: dict[str, AttnKind] = {
     LINEAR_ATTENTION: "state",
     # DSA attends sparsely but retains the full KV history (the indexer
     # selects from it), so its layers publish as full-history groups.
+    # Newer transformers releases call the same layers "indexed_attention".
     "deepseek_sparse_attention": "full_history",
+    "indexed_attention": "full_history",
 }
 
 # Labels whose group holds recurrent-state checkpoints, not rows of KV history.

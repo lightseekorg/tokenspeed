@@ -154,6 +154,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_PYTHON)
 endif()
 
 if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
+    target_compile_definitions(tokenspeed_scheduler_core PRIVATE TOKENSPEED_SCHEDULER_TESTING)
     enable_testing()
     FetchContent_Declare(
         googletest
@@ -248,6 +249,14 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
 
     # Not registered with CTest: it reports timings on stdout rather than
     # asserting, so it is built on demand and read by a human.
+    add_executable(tokenspeed_scheduler_gds_benchmark tests/cpp/benchmark_gds_recovery.cpp)
+    target_link_libraries(tokenspeed_scheduler_gds_benchmark PRIVATE tokenspeed_scheduler_core)
+    target_include_directories(tokenspeed_scheduler_gds_benchmark PRIVATE csrc tests/cpp)
+
+    add_executable(tokenspeed_scheduler_gds_intervals_benchmark tests/cpp/benchmark_gds_intervals.cpp)
+    target_link_libraries(tokenspeed_scheduler_gds_intervals_benchmark PRIVATE tokenspeed_scheduler_core)
+    target_include_directories(tokenspeed_scheduler_gds_intervals_benchmark PRIVATE csrc tests/cpp)
+
     add_executable(tokenspeed_scheduler_hybrid_policy_benchmark tests/cpp/benchmark_hybrid_policy.cpp)
     target_link_libraries(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE tokenspeed_scheduler_core)
     target_include_directories(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE csrc tests/cpp)

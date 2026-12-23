@@ -1052,6 +1052,48 @@ const dsv41FlashDspark = (blockSize: number) => [
   ...draftSteps(blockSize)
 ];
 
+// One TP4 engine on a Vera Rubin tray, tuned on SWE-smith multi-turn sessions at 1 to 16 concurrent requests.
+const dsv41FlashVeraRubin: Variant = {
+  id: "vera-rubin-agentic",
+  platforms: ["vera-rubin"],
+  topology: "1 {tray} tray × 4 GPUs",
+  weights: "DSpark, Engram tables in HBM",
+  bin: "ts serve",
+  env: dsv41FlashEnv,
+  model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  modelFlag: true,
+  args: [
+    "--served-model-name deepseek-v41-flash",
+    "--trust-remote-code",
+    "--language-model-only",
+    "--reasoning-parser deepseek_v41",
+    "--tool-call-parser deepseek_v41",
+    "--max-model-len 1048576",
+    "--tensor-parallel-size 4",
+    "--disable-kvstore",
+    "--retraction-snapshot-ratio 0",
+    "--gpu-memory-utilization 0.93",
+    ...decodeGraphs(16, upTo(16)),
+    "--chunked-prefill-size 32768",
+    "--enable-mixed-batch",
+    "--prefill-decode-interval 8",
+    "--speculative-algorithm DSPARK",
+    ...dsv41FlashDspark(7),
+    "--sampling-backend greedy",
+    "--stream-interval 20"
+  ],
+  options: [
+    {
+      id: "sampling",
+      label: "Sampling parameters",
+      help: "Samples with each request's temperature, top_p, and top_k instead of greedily.",
+      default: "off",
+      on: { set: ["--sampling-backend flashinfer"] }
+    }
+  ],
+  verify: readiness
+};
+
 const dsv41FlashPdGateway = (prefillEngines: number) =>
   pdGateway(dsv41FlashModel, prefillEngines, 1, [
     "--reasoning-parser deepseek_v41",
@@ -1474,6 +1516,7 @@ export const recipes: Recipe[] = [
       },
       dsv41FlashAgg,
       dsv41FlashPd,
+      dsv41FlashVeraRubin,
       dsv41FlashMi355x
     ]
   },

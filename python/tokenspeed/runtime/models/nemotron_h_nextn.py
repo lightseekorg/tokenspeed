@@ -95,7 +95,7 @@ class NemotronHForCausalLMNextN(nn.Module):
         super().__init__()
         del prefix
         require_single_tp_group(mapping)
-        block_types = tuple(config.mtp_layers_block_type)
+        block_types = tuple(config.mtp_block_types)
         if (
             config.num_nextn_predict_layers != 1
             or block_types[:1] != ("attention",)

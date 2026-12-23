@@ -570,7 +570,7 @@ private:
         // Drains remaining lossless Disk KV pages of the currently active kDiskMemBacked
         // checkpoint, stopping as soon as `plan_.Fits(demands_)`.
         // Safe in O(1) when:
-        // - Host/Promise holds a copy (Host strictly dominates Disk for all descendants), OR
+        // - Host/Promise holds a copy for an exclusive page, OR
         // - Exclusive to this checkpoint (`liveAnySubtree(*p) <= 1`), on Device, and the
         //   checkpoint itself is 100% Device-ready (needs no Disk blocks at all).
         void drainActiveMemBackedKv() {
@@ -582,8 +582,9 @@ private:
                     break;
                 }
                 const bool page_safe = collectDiskKvPage(*p, page_victims, [&](std::size_t g, const CacheKey& key) {
+                    if (liveAnySubtree(*p) > 1) return false;
                     if (owner_.keyOnHost(g, key)) return true;
-                    if (liveAnySubtree(*p) > 1 || !owner_.keyOnDevice(g, key)) return false;
+                    if (!owner_.keyOnDevice(g, key)) return false;
                     if (!active_kv_device_ready_.has_value()) {
                         active_kv_device_ready_ = ResolveBoundaryRecovery(owner_.store_, *active_kv_root_).ready;
                     }

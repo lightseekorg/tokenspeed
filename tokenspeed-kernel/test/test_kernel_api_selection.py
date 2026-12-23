@@ -3478,6 +3478,8 @@ def _attention_gdn_chunk_prefill() -> object:
         cu_seqlens=cu_seqlens,
         qk_l2norm=True,
         solution="triton",
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
 

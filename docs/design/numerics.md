@@ -190,10 +190,12 @@ Every selection point that pins a batch-invariant leaf tests `numerics in
 BITWISE_ENVELOPES`, never the one name, so an envelope added above
 rl-bitwise would inherit every pin.
 
-Unquantized FP16/BF16 MoE on `flashinfer_cutlass` and NVFP4 SiTU MoE on
-`flashinfer_cutedsl` default to GEMM2 atomic expert combine, so the expert sum
-is not run-to-run reproducible. `--no-moe-cutlass-fused-finalize` selects a separate finalize
-reduction for both target and draft; `rl-bitwise` forces fusion off. The
+Unquantized FP16/BF16 MoE on `flashinfer_cutlass`, NVFP4 SiTU MoE on
+`flashinfer_cutedsl`, and MXFP4 ClampedRelu2 MoE on `flashinfer_cutedsl` up to
+1024 tokens on SM103 (always below SM103) default to GEMM2 atomic expert
+combine, so the expert sum is not run-to-run reproducible.
+`--no-moe-cutlass-fused-finalize` selects a separate finalize reduction for both
+target and draft; `rl-bitwise` forces fusion off. The
 setting is fixed in each expert plan before warmup and CUDA graph capture.
 
 <a id="alignmenttrainer"></a>
@@ -650,6 +652,22 @@ ties select the lowest global index. Ascend prepares this state before graph
 capture and uses HCCL for the reduction. Full-vocabulary callers retain the
 ordinary gather, dtype, and sampling arithmetic described in the preceding
 paragraphs.
+
+Outside bitwise envelopes, dense FlashInfer block and synthetic verification
+can reuse the FP32 softmax for unfiltered target rows when fused filtering is
+available and the vocabulary has at least 65,536 tokens. This skips a second
+FP32 sum and scale, so rounding can change a draw at a probability boundary
+even with a fixed seed. Greedy rows use the lowest ID with a maximal logit.
+Filtered stochastic rows retain their usual Top-K and Top-P normalization.
+Standard chain verification keeps the second normalization for residual
+sampling, as do bitwise envelopes for every verification method.
+
+Sampled DSpark drafts can record greedy and unfiltered proposals directly
+when the fused filter skips those rows. Aligned vector reads can change
+the FP32 summation order for the per-block draw masses. The Philox counters
+are unchanged, but a draw near a cumulative probability boundary can pick
+a different token and change later Markov steps. Bitwise envelopes keep
+the original scatter reduction and draw from the filtered workspace.
 
 Greedy verification keeps the selected canonical argmax and applies its chain
 result only to GPU rows whose top-k is one. The shared chain verifier accepts

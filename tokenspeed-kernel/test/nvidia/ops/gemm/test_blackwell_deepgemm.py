@@ -35,8 +35,8 @@ from tokenspeed_kernel.platform import pdl_enabled
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="requires SM100 or SM103",
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="requires SM100, SM103 or SM107",
 )
 
 

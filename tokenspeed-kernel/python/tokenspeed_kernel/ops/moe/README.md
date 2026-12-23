@@ -300,7 +300,8 @@ parameters come from the model.
 The SiTU kernel (`flashinfer_trtllm_mxfp4_situ_moe_apply`) serves SM100
 through SM107: on SM107 FlashInfer builds `fused_moe_trtllm_sm107`, whose
 MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
-SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply`) stay on SM100 and SM103.
+SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply` and its FP16 variant) also
+serve SM100 through SM107, from the same SM107 build.
 
 With precomputed routes, the SiTU kernel plans the routes in the launch that
 quantizes its input to MXFP8 (`triton_mxfp8_quantize_routing`), and FlashInfer
@@ -1278,6 +1279,26 @@ TP x EP size, the layouts that give whole batches (the padding contract in
 DP4/TP2/EP8, it stays (1, 1). The kernel reads the counts at launch, so new
 values do not recompile it.
 
+## Gluon Petit MegaMoE filler rows (`gluon.py`)
+
+Every Petit launch reads its device's int32 `(live, padded)` pair from
+`gluon_petit_live_requests`, a pointer argument of Stage 1 and the combine.
+Stage 1 counts and sends, and the combine writes, only the first
+`num_tokens * live // padded` rows (a 64-bit product), so a row past that
+share reaches no expert on any rank. The combine leaves those output rows
+unwritten; a captured Petit call zeroes them in the graph
+(`zero_padded_rows`, one program a row that reads the pair when it runs), so
+a filler row's routed output is zero, as with DeepGEMM. The workspace build
+creates the pair eagerly; a first request inside a CUDA graph capture
+raises, since the pair's (1, 1) fill would only run on replay. Eager calls
+run at (1, 1), which routes every row.
+
+The runtime takes either backend's pair from `moe_live_requests`
+(`tokenspeed.runtime.layers.moe.utils`) and writes it in two places, each
+before its replay and (1, 1) after: the decode runner around a padded decode
+replay, under the whole-batch layouts above, and the prefill graph around
+each stage of a narrowed attention-DP prefill replay, as token counts.
+
 ## DeepSeek V4 MegaMoE direct staging (`deep_gemm.py`)
 
 With a fused shared expert, `moe_prepare_mega_moe_staging_buffers` returns the
@@ -1555,3 +1576,38 @@ execution are rejected. The aligner requires fewer than 2^24 tokens, at most
 
 Prepare weights inside the caller's CPU-backed weights region. The provider
 retains no auxiliary device bank and requires no external expert library.
+
+## FlashInfer CuTe DSL and Triton MXFP4 ClampedRelu2 (`flashinfer_cutedsl.py`, `_triton/relu2.py`)
+
+NemoChonk Flash and Nano routed experts are non-gated packed MXFP4 (`w1`, `w2`)
+with tanh-clamped squared ReLU (`relu(L * tanh(x / L)) ** 2`, `L = 16.0`) and
+precomputed FP32 top-k routing (in `"logit"` bias space for Flash and `"score"`
+bias space for Nano).
+
+- On SM100/SM103, `flashinfer_cutedsl_mxfp4_clamped_relu2_routed_moe_apply`
+  (`solution="flashinfer_cutedsl"`, `Priority.SPECIALIZED`) quantizes BF16 latent
+  inputs to MXFP8 (`mxfp8_quantize`, linear E8M0 scales) and runs FlashInfer's
+  `cute_dsl_fused_moe` with `quant_mode="w4a8"`, `ActivationType.ClampedRelu2`,
+  `swap_ab=True`, and `local_expert_offset` for EP. Its weight preprocessor
+  swizzles linear E8M0 scales into expert-major 128x4 MMA tile storage read via
+  `convert_sf_to_mma_layout(..., sf_vec_size=32)`, and stores all persistent
+  tensors (`cutedsl_w*_alpha`, `cutedsl_clamped_relu2_limit`) as parameters so
+  they live in the memory-saver `weights` region. Tactics are bucketed by mean
+  routes per expert (`tile_size` 16/32/64/128). The atomic fused finalize
+  is not run-to-run reproducible; `plan["cutlass_fused_finalize"] = False`
+  always takes the deterministic non-fused finalize, and SM103 takes it above
+  1024 tokens regardless. `_tokenspeed_warmup` compiles every reachable `(tactic,
+  use_fused_finalize)` combination up to `max_num_tokens`.
+- On SM90, AMD, and as a GPU reference (`solution="triton"`,
+  `Priority.PORTABLE`), `triton_mxfp4_clamped_relu2_moe_apply` extends
+  `_triton/relu2.py` with the tanh clamp (rounding the clamped activation to
+  BF16 before `relu` and square, as the checkpoint's MoE does) and a slot-order FP32 route combine.
+
+## Biased sigmoid top-k bias space
+
+`moe_topk(..., score_function="sigmoid", bias_space=...)`,
+`_moe_sigmoid_bias_topk`, and `minimax_biased_grouped_topk` accept an explicit
+`bias_space` (`"score"` for `sigmoid(logits) + bias`, or `"logit"` for
+`logits + bias`). Weights are always the unbiased `sigmoid(logits)` at the
+selected ids. Kernels supporting `"logit"` declare the `logit_bias_space`
+feature so kernels that implement only `"score"` are excluded automatically.

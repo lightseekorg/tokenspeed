@@ -20,7 +20,7 @@
 
 #pragma once
 
-#include <unordered_set>
+#include <algorithm>
 #include <vector>
 
 #include "cache/coordinator/cache_store.h"
@@ -34,21 +34,14 @@ class PublicationPreview {
 public:
     PublicationPreview(const CacheStore& store, std::span<const GroupDemand> demands,
                        const CheckpointPublication& publication);
-    std::vector<CheckpointTree::RecoveryPoint> Points(const CacheStore& store) const;
-    bool Holds(const ContentHash& hash) const { return ready_hashes_.contains(hash); }
-    const auto& Protected() const { return protected_; }
+    bool Holds(const ContentHash& hash) const { return std::ranges::find(points_, hash) != points_.end(); }
     const auto& ProducedDeviceKeys() const { return produced_device_keys_; }
+    const auto& Protected() const { return protected_; }
 
 private:
-    struct Point {
-        ContentHash hash;
-        std::int32_t tokens{0};
-    };
-    std::vector<Point> points_;
+    // At most the in-forward checkpoint and the endpoint, each with a complete recovery route.
+    std::vector<ContentHash> points_;
     std::vector<CacheKey> produced_device_keys_;
     std::vector<std::pair<CacheTier, CacheBlockLocation>> protected_;
-    std::unordered_set<ContentHash> ready_hashes_;
-    std::vector<std::int32_t> tokens_;
-    std::vector<ContentHash> hashes_;
 };
 }  // namespace tokenspeed

@@ -178,6 +178,7 @@ def bounded_group_slots(
 # Columns per load, and about how many programs a copy launches in all.
 _COPY_BLOCK = 1024
 _COPY_PROGRAMS = 8192
+_WINDOWED_BLOCK = 128
 
 
 @triton.jit(
@@ -248,3 +249,188 @@ def copy_page_table(source: torch.Tensor, out: torch.Tensor, live_rows: int) -> 
             out.stride(0),
             BLOCK=block,
         )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "live_rows",
+        "window_width",
+        "window_stride",
+        "first_cols_stride",
+        "out_cols",
+        "out_stride",
+        "prev_spans_stride",
+    ],
+    do_not_specialize_on_alignment=["Windows", "FirstCols", "Out", "PrevSpans"],
+)
+def _update_windowed_page_table_kernel(
+    Windows,
+    FirstCols,
+    Out,
+    PrevSpans,
+    live_rows,
+    window_width,
+    window_stride,
+    first_cols_stride,
+    out_cols,
+    out_stride,
+    prev_spans_stride,
+    block_size: tl.constexpr,
+):
+    row = tl.program_id(0)
+    row_i64 = row.to(tl.int64)
+    out = Out + row_i64 * out_stride
+    span_ptr = PrevSpans + row_i64 * prev_spans_stride
+    prev_start = tl.load(span_ptr)
+    prev_end = tl.load(span_ptr + 1)
+
+    live = row < live_rows
+    has_new = live & (window_width > 0)
+    raw_start = tl.load(FirstCols + row_i64 * first_cols_stride, has_new, other=0)
+    clamped_start = tl.minimum(tl.maximum(raw_start, 0), out_cols)
+    clamped_end = tl.minimum(
+        clamped_start.to(tl.int64) + window_width, out_cols.to(tl.int64)
+    ).to(tl.int32)
+    has_new &= clamped_end > clamped_start
+    new_start = tl.where(has_new, clamped_start, 0)
+    new_end = tl.where(has_new, clamped_end, 0)
+
+    prev_lo = tl.maximum(prev_start, 0)
+    prev_hi = tl.minimum(prev_end, out_cols)
+    prev_len = prev_hi - prev_lo
+    if prev_len > 0:
+        prev_lo_i64 = prev_lo.to(tl.int64)
+        prev_hi_i64 = prev_hi.to(tl.int64)
+        new_start_i64 = new_start.to(tl.int64)
+        new_end_i64 = new_end.to(tl.int64)
+        for off in range(0, prev_len, block_size):
+            col = prev_lo_i64 + off + tl.arange(0, block_size)
+            in_prev = col < prev_hi_i64
+            in_new = has_new & (col >= new_start_i64) & (col < new_end_i64)
+            tl.store(out + col, 0, in_prev & (~in_new))
+
+    if has_new:
+        win = Windows + row_i64 * window_stride
+        new_start_i64 = new_start.to(tl.int64)
+        new_len = new_end - new_start
+        for off in range(0, new_len, block_size):
+            idx = off + tl.arange(0, block_size)
+            in_win = idx < new_len
+            val = tl.load(win + idx.to(tl.int64), in_win, other=0)
+            tl.store(out + new_start_i64 + idx.to(tl.int64), val, in_win)
+
+    # Every warp in the CTA reads PrevSpans at the top of the kernel; ensure
+    # those loads finish before any warp publishes the updated bounds.
+    tl.debug_barrier()
+    tl.store(span_ptr, new_start)
+    tl.store(span_ptr + 1, new_end)
+
+
+def update_windowed_page_table(
+    windows: torch.Tensor,
+    first_cols: torch.Tensor,
+    out: torch.Tensor,
+    prev_spans: torch.Tensor,
+    live_rows: int,
+) -> None:
+    """Update a persistent page table in place from compact per-row windows.
+
+    Clears each row's previously written span ``[prev_start, prev_end)`` outside
+    its new span ``[first_cols[r], first_cols[r] + window_width)``, writes the
+    new window entries for rows ``0..live_rows-1``, and records each row's new
+    dirty span back into ``prev_spans``. Entries outside the tracked spans must
+    already be zero.
+
+    Args:
+        windows: ``[src_rows, window_width]`` int32 compact page IDs with unit
+            column stride.
+        first_cols: ``[src_rows]`` int32 starting column index per live row.
+        out: ``[rows, out_cols]`` int32 persistent page table with unit column
+            stride.
+        prev_spans: ``[rows, 2]`` int32 ``(start, end)`` dirty column spans
+            maintained across calls, with unit column stride.
+        live_rows: Number of active rows to populate; rows ``[live_rows, rows)``
+            are cleared to zero.
+    """
+    if (
+        windows.dtype != torch.int32
+        or first_cols.dtype != torch.int32
+        or out.dtype != torch.int32
+        or prev_spans.dtype != torch.int32
+    ):
+        raise ValueError("windowed page table tensors must be int32")
+    if (
+        windows.ndim != 2
+        or first_cols.ndim != 1
+        or out.ndim != 2
+        or prev_spans.ndim != 2
+    ):
+        raise ValueError("windowed page table requires 2-D tables and 1-D starts")
+    if windows.stride(1) != 1 or out.stride(1) != 1 or prev_spans.stride(1) != 1:
+        raise ValueError("windowed page table columns must be contiguous")
+    if prev_spans.shape != (out.shape[0], 2):
+        raise ValueError("prev_spans must have shape [out.shape[0], 2]")
+    if (
+        not 0 <= live_rows <= min(windows.shape[0], first_cols.shape[0], out.shape[0])
+        or windows.shape[1] > out.shape[1]
+    ):
+        raise ValueError("windowed page table update exceeds capacity")
+    if not out.shape[0]:
+        return
+    if not out.shape[1]:
+        prev_spans.zero_()
+        return
+    ascend = out.device.type == "npu" and current_platform().is_ascend_950
+    same_device = (
+        windows.device == out.device
+        and first_cols.device == out.device
+        and prev_spans.device == out.device
+    )
+    if not same_device or not (out.is_cuda or ascend):
+        window_width = windows.shape[1]
+        out_cols = out.shape[1]
+        starts_cpu = first_cols[:live_rows].cpu().tolist()
+        spans_cpu = prev_spans.cpu().tolist()
+        new_spans: list[list[int]] = []
+        for row in range(out.shape[0]):
+            prev_start, prev_end = spans_cpu[row]
+            if row < live_rows and window_width > 0:
+                new_start = max(int(starts_cpu[row]), 0)
+                new_end = min(new_start + window_width, out_cols)
+                if new_end <= new_start:
+                    new_start = 0
+                    new_end = 0
+            else:
+                new_start = 0
+                new_end = 0
+            lo = max(int(prev_start), 0)
+            hi = min(int(prev_end), out_cols)
+            if hi > lo:
+                if new_end <= new_start:
+                    out[row, lo:hi] = 0
+                else:
+                    if lo < new_start:
+                        out[row, lo : min(hi, new_start)] = 0
+                    if hi > new_end:
+                        out[row, max(lo, new_end) : hi] = 0
+            if new_end > new_start:
+                out[row, new_start:new_end].copy_(windows[row, : new_end - new_start])
+            new_spans.append([new_start, new_end])
+        prev_spans.copy_(
+            torch.tensor(new_spans, dtype=torch.int32, device=prev_spans.device)
+        )
+        return
+    _update_windowed_page_table_kernel[(out.shape[0],)](
+        windows if windows.numel() else out,
+        first_cols if first_cols.numel() else prev_spans.reshape(-1),
+        out,
+        prev_spans,
+        live_rows,
+        windows.shape[1],
+        windows.stride(0),
+        first_cols.stride(0),
+        out.shape[1],
+        out.stride(0),
+        prev_spans.stride(0),
+        block_size=_WINDOWED_BLOCK,
+    )

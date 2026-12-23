@@ -220,6 +220,17 @@ def merge_index_candidates(
     return result, valid.sum(dim=-1, dtype=torch.int32)
 
 
+def warmup_index_candidate_merge(
+    offsets: torch.Tensor, scores: torch.Tensor, *, topk: int, degree: int
+) -> None:
+    """Run :func:`merge_index_candidates`' merge of packed records, without
+    the gather, on ``degree`` copies of one rank's candidates laid out as the
+    gather lands them: its kernels compile for this group and score dtype."""
+    packed = pack_index_candidates(offsets, scores)
+    records = packed.unsqueeze(0).expand(degree, *packed.shape).contiguous()
+    dsa_merge_candidates(records, topk=topk, solution=None)
+
+
 def merge_index_candidates_row_owner(
     records: torch.Tensor,
     rows: int,

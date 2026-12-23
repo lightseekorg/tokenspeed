@@ -489,18 +489,15 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .value("Device", tokenspeed::PeerLandingTier::kDevice)
         .value("Host", tokenspeed::PeerLandingTier::kHost);
     nb::class_<tokenspeed::PeerConfig>(m, "PeerConfig")
-        .def(nb::init<std::string, std::uint64_t, std::int32_t, std::int64_t, std::int64_t, std::int64_t, std::int32_t,
-                      tokenspeed::PeerLandingTier, std::int64_t, std::int64_t, bool, std::vector<std::int64_t>,
-                      std::int32_t>(),
-             nb::arg("name"), nb::arg("incarnation"), nb::arg("max_leases"), nb::arg("soft_pin_us"),
-             nb::arg("hard_pin_us"), nb::arg("lookup_timeout_us"), nb::arg("min_fetch_tokens"), nb::arg("landing_tier"),
-             nb::arg("max_host_landing_bytes"), nb::arg("host_ready_timeout_us"), nb::arg("versioned_shards"),
-             nb::arg("host_block_bytes"), nb::arg("host_rank_count"))
+        .def(nb::init<std::string, std::uint64_t, std::int32_t, std::int64_t, std::int32_t, tokenspeed::PeerLandingTier,
+                      std::int64_t, std::int64_t, bool, std::vector<std::int64_t>, std::int32_t>(),
+             nb::arg("name"), nb::arg("incarnation"), nb::arg("max_leases"), nb::arg("lookup_timeout_us"),
+             nb::arg("min_fetch_tokens"), nb::arg("landing_tier"), nb::arg("max_host_landing_bytes"),
+             nb::arg("host_ready_timeout_us"), nb::arg("versioned_shards"), nb::arg("host_block_bytes"),
+             nb::arg("host_rank_count"))
         .def_ro("name", &tokenspeed::PeerConfig::name)
         .def_ro("incarnation", &tokenspeed::PeerConfig::incarnation)
         .def_ro("max_leases", &tokenspeed::PeerConfig::max_leases)
-        .def_ro("soft_pin_us", &tokenspeed::PeerConfig::soft_pin_us)
-        .def_ro("hard_pin_us", &tokenspeed::PeerConfig::hard_pin_us)
         .def_ro("lookup_timeout_us", &tokenspeed::PeerConfig::lookup_timeout_us)
         .def_ro("min_fetch_tokens", &tokenspeed::PeerConfig::min_fetch_tokens)
         .def_ro("landing_tier", &tokenspeed::PeerConfig::landing_tier)

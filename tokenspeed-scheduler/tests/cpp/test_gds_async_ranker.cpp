@@ -3383,9 +3383,9 @@ TEST(GdsAsyncRankerTest, DiskGdsMinimizeRestoresSiblingLeafWhenDeviceHoldsShared
 TEST(GdsAsyncRankerTest, DiskGdsMinimizeLargeSiblingFanoutReusesDevicePrefix) {
     // Regression: S = 128 sibling leaves share a D = 256-page forkless prefix cached on both
     // Device and Disk, with 1 private KV block + 1 State block per leaf on Disk only (packing=1
-    // unified LCM pool, so each leaf frees 2 empty LCM parents). Requesting 255 blocks pops all
-    // 128 leaves (first 127 free 254 empty LCM parents < 255; the 128th frees 2 + 256 = 258
-    // empty LCM parents >= 255), then Minimize() restores all 127 earlier siblings in O(S + D)
+    // unified LCM pool, so each leaf frees 1 KV parent and 1 State parent). Requesting 255 KV
+    // blocks pops all 128 leaves (first 127 free 127 KV parents < 255; the 128th frees 1 + 256
+    // = 257 KV parents >= 255), then Minimize() restores all 127 earlier siblings in O(S + D)
     // by reusing memoized Device prefix coverage across siblings.
     constexpr int kSharedPages = 256;
     constexpr int kNumSiblings = 128;

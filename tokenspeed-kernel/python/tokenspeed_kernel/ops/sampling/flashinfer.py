@@ -7,6 +7,9 @@
 # copies of the Software, and to permit persons to whom the Software is
 # furnished to do so, subject to the following conditions:
 #
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
 # THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 # IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 # FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -17,8 +20,25 @@
 
 """FlashInfer sampling kernels."""
 
-from tokenspeed_kernel.platform import current_platform
+from __future__ import annotations
+
+from typing import Optional, Union
+
+import torch
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.registry import error_fn
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+_LARGE_VOCAB_TRITON_THRESHOLD = 24576
+# At 32K the in-place verify path regresses filtered rows. Keep the usual
+# softmax and out-of-place filter below the first larger measured vocabulary.
+_IN_PLACE_VERIFY_MIN_VOCAB = 65536
+_SUPPORTED_SOFTMAX_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+_LARGE_VOCAB_SOFTMAX_SIGNATURES = {
+    dtype: format_signature(logits=dense_tensor_format(dtype))
+    for dtype in _SUPPORTED_SOFTMAX_DTYPES
+}
 
 min_p_sampling_from_probs = error_fn
 softmax = error_fn
@@ -43,12 +63,145 @@ if current_platform().is_nvidia:
         pass
 
     try:
+        from tokenspeed_kernel.ops.sampling.triton import (
+            large_vocab_softmax as _large_vocab_softmax_module,
+        )
         from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import (
-            softmax,
-            softmax_batch_invariant,
+            softmax as _cuda_softmax,
         )
     except ImportError:
         pass
+    else:
+        del _large_vocab_softmax_module
+
+        def softmax(
+            logits: torch.Tensor,
+            temperature: Optional[Union[float, torch.Tensor]] = None,
+            enable_pdl: bool | None = None,
+            skip_greedy_top_ks: torch.Tensor | None = None,
+            out: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            """Compute FP32 ``softmax(logits / temperature)`` on CUDA.
+
+            Vocabularies of at least 24,576 tokens dispatch through the kernel
+            registry's ``large_vocab_softmax`` op (batch-invariant two-pass
+            Triton); smaller vocabularies use the vendored CUDA kernel.
+            """
+            if not logits.is_cuda or logits.dim() != 2 or not logits.is_contiguous():
+                raise ValueError("softmax expects contiguous 2D CUDA logits")
+            if logits.dtype not in _SUPPORTED_SOFTMAX_DTYPES:
+                raise ValueError(f"softmax: unsupported logits dtype {logits.dtype}")
+            if isinstance(temperature, torch.Tensor):
+                if (
+                    not temperature.is_contiguous()
+                    or temperature.dtype != torch.float32
+                    or temperature.device != logits.device
+                ):
+                    raise ValueError(
+                        "softmax temperature tensor must be contiguous fp32 on "
+                        "the logits device"
+                    )
+                temp_arr: Optional[torch.Tensor] = temperature.view(-1)
+                temp_val = 0.0
+            else:
+                temp_arr = None
+                temp_val = 1.0 if temperature is None else float(temperature)
+
+            if logits.shape[1] >= _LARGE_VOCAB_TRITON_THRESHOLD:
+                resolved_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
+                output = (
+                    torch.empty_like(logits, dtype=torch.float32)
+                    if out is None
+                    else out
+                )
+                if (
+                    not output.is_contiguous()
+                    or output.dtype != torch.float32
+                    or output.shape != logits.shape
+                    or output.device != logits.device
+                ):
+                    raise ValueError(
+                        f"softmax output must be contiguous fp32 matching "
+                        f"{tuple(logits.shape)} on {logits.device}"
+                    )
+                if skip_greedy_top_ks is not None and (
+                    not skip_greedy_top_ks.is_contiguous()
+                    or skip_greedy_top_ks.dtype != torch.int32
+                    or skip_greedy_top_ks.device != logits.device
+                ):
+                    raise ValueError(
+                        "skip_greedy_top_ks must be contiguous int32 on the "
+                        "logits device"
+                    )
+                kernel = select_kernel(
+                    "sampling",
+                    "large_vocab_softmax",
+                    _LARGE_VOCAB_SOFTMAX_SIGNATURES[logits.dtype],
+                )
+                return kernel(
+                    logits,
+                    output,
+                    temp_arr=temp_arr,
+                    temp_val=float(temp_val),
+                    skip_greedy_top_ks=skip_greedy_top_ks,
+                    enable_pdl=resolved_pdl,
+                )
+            return _cuda_softmax(
+                logits,
+                temperature=temperature,
+                enable_pdl=enable_pdl,
+                skip_greedy_top_ks=skip_greedy_top_ks,
+                out=out,
+            )
+
+        def softmax_batch_invariant(
+            logits: torch.Tensor,
+            *,
+            temperature: torch.Tensor,
+            enable_pdl: bool | None = None,
+        ) -> torch.Tensor:
+            """Normalize rows using the same reduction as a single request.
+
+            Both the registered large-vocabulary Triton softmax (>= 24,576
+            tokens) and the small-vocabulary CUDA kernel (< 24,576 tokens)
+            reduce each row independently of batch size.
+            """
+            return softmax(logits, temperature=temperature, enable_pdl=enable_pdl)
+
+
+def try_verify_softmax(
+    logits: torch.Tensor, temperatures: torch.Tensor, top_ks: torch.Tensor
+) -> torch.Tensor | None:
+    """Return large-vocabulary target probabilities with one-hot greedy rows.
+
+    Args:
+        logits: Contiguous CUDA verify logits of shape ``[rows, vocab]``.
+        temperatures: Per-row FP32 temperatures.
+        top_ks: Per-row int32 limits. A limit of one selects the first argmax.
+
+    Returns:
+        FP32 probabilities, or None when the regular softmax is required.
+    """
+    if (
+        logits.shape[1] < _IN_PLACE_VERIFY_MIN_VOCAB
+        or logits.dtype not in _SUPPORTED_SOFTMAX_DTYPES
+    ):
+        return None
+    kernel = select_kernel(
+        "sampling",
+        "large_vocab_softmax",
+        _LARGE_VOCAB_SOFTMAX_SIGNATURES[logits.dtype],
+    )
+    return kernel(
+        logits,
+        torch.empty_like(logits, dtype=torch.float32),
+        temp_arr=temperatures,
+        temp_val=0.0,
+        skip_greedy_top_ks=None,
+        verify_top_ks=top_ks,
+        enable_pdl=pdl_enabled(),
+    )
+
 
 __all__ = [
     "min_p_sampling_from_probs",
@@ -59,4 +212,5 @@ __all__ = [
     "top_k_top_p_sampling_from_probs",
     "top_p_renorm_prob",
     "top_p_renorm_probs",
+    "try_verify_softmax",
 ]

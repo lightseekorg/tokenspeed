@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
     all_gather_single,
@@ -60,6 +61,7 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
     SpeculativeSamplingPools,
 )
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
 def uses_sampled_dspark_proposals(backend: type[SamplingBackend]) -> bool:
@@ -256,12 +258,19 @@ def dspark_sampled_workspace(
     device: torch.device | str,
 ) -> DsparkSampledWorkspace:
     """Allocate static scratch buffers for :func:`sample_dspark_block_sampled`."""
+    # Only the fused in-place filter guarantees that it never reads an
+    # already recorded row. Keep the original reduction for bitwise draws.
+    record_uncut = (
+        topk_topp_workspace_bytes > 0
+        and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+    )
     kernel_ws = dspark_markov_sample_workspace(
         max_rows=max_rows,
         vocab_size=vocab_size,
         rank=rank,
         embed_dtype=embed_dtype,
         device=device,
+        record_uncut_rows=record_uncut,
     )
     topk_topp_ws = (
         torch.empty((topk_topp_workspace_bytes,), dtype=torch.uint8, device=device)
@@ -313,6 +322,7 @@ def sample_dspark_block_sampled(
     pools = workspace.pools
     kernel_ws = workspace.kernel_ws
     base_positions = start_pos.to(torch.int64)
+    direct = kernel_ws.draw_stats is not None
     for step in range(block):
         probs = dspark_markov_softmax(
             base_logits,
@@ -328,6 +338,8 @@ def sample_dspark_block_sampled(
             kernel_ws,
             vocab_size,
             prepare_step_inputs=(step == 0),
+            write_slots=write_slots if direct else None,
+            draft_probs=draft_probs if direct else None,
         )
         filtered = workspace.renorm_probs(
             probs,

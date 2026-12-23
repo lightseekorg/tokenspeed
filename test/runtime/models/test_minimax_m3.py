@@ -171,7 +171,7 @@ def test_minimax_m3_config() -> None:
 
     assert _CONFIG_REGISTRY["minimax_m3_vl"] is MiniMaxM3Config
     assert config.runtime_attention_arch == "MSA"
-    assert config.text_config.layer_types[-1] == "minimax_m3_sparse"
+    assert config.text_config.layer_types[-1] in config.runtime_attention_layer_types
     assert config.text_config.mlp_layer_types[-1] == "sparse"
     assert config.text_config.index_block_size == 128
     assert isinstance(config.vision_config, MiniMaxM3VisionConfig)

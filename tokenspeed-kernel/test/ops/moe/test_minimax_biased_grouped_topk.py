@@ -53,6 +53,7 @@ def _run_both(num_tokens, num_experts, topk, renormalize, scale, seed):
         num_expert_group=1,
         topk_group=1,
         routed_scaling_factor=scale,
+        bias_space="score",
     )
     ref_w, ref_i = _biased_grouped_topk_reference(
         hidden,
@@ -63,6 +64,7 @@ def _run_both(num_tokens, num_experts, topk, renormalize, scale, seed):
         num_expert_group=1,
         topk_group=1,
         routed_scaling_factor=scale,
+        bias_space="score",
     )
     return fused_w, fused_i, ref_w, ref_i
 
@@ -121,6 +123,7 @@ def test_nan_padding_rows_stay_in_range(num_experts, topk):
         num_expert_group=1,
         topk_group=1,
         routed_scaling_factor=1.0,
+        bias_space="score",
     )
     w, i = minimax_biased_grouped_topk(
         torch.empty(5, 8, device="cuda"), logits, bias, **kw
@@ -151,6 +154,7 @@ def test_static_expert_map_applied_in_range():
         num_expert_group=1,
         topk_group=1,
         routed_scaling_factor=1.0,
+        bias_space="score",
     )
     _, mapped = minimax_biased_grouped_topk(
         torch.empty(4, 8, device="cuda"),
@@ -184,6 +188,7 @@ def test_k3_shape_takes_fused_path():
             num_expert_group=1,
             topk_group=1,
             routed_scaling_factor=1.0,
+            bias_space="score",
         )
 
 
@@ -200,6 +205,7 @@ def test_bf16_weights_output(renormalize):
         num_expert_group=1,
         topk_group=1,
         routed_scaling_factor=1.0,
+        bias_space="score",
     )
     w32, i32 = minimax_biased_grouped_topk(
         torch.empty(4, 8, device="cuda"), logits, bias, **kw
@@ -214,3 +220,69 @@ def test_bf16_weights_output(renormalize):
     assert w16.dtype == torch.bfloat16
     assert torch.equal(i32, i16)
     torch.testing.assert_close(w16, w32.to(torch.bfloat16))
+
+
+def test_score_space_multi_group_keeps_the_logits_precision():
+    """Score-space routing runs the sigmoid in the logits' dtype: with BF16
+    logits both leading scores round to 0.5, so the bias picks expert 0. A
+    FP32 sigmoid would separate them and pick expert 1. Logit space adds the
+    bias to the FP32 logits."""
+    logits = torch.tensor([[0.0, 0.00390625, -4.0, -4.0]], dtype=torch.bfloat16)
+    bias = torch.tensor([0.0005, 0.0, 0.0, 0.0])
+    kw = dict(
+        topk=1,
+        renormalize=False,
+        num_expert_group=2,
+        topk_group=1,
+        routed_scaling_factor=1.0,
+    )
+    hidden = torch.empty(1, 8)
+    _, score_ids = _biased_grouped_topk_reference(
+        hidden, logits, bias, bias_space="score", **kw
+    )
+    _, logit_ids = _biased_grouped_topk_reference(
+        hidden, logits, bias, bias_space="logit", **kw
+    )
+    assert score_ids.tolist() == [[0]]
+    assert logit_ids.tolist() == [[1]]
+
+
+def test_reference_zeroes_padded_weights_with_their_ids():
+    """The reference path (shapes past the fused kernel) gives padded rows
+    weight 0 as well as id -1, as the fused kernel does."""
+    logits = torch.zeros(3, 8)
+    bias = torch.zeros(8)
+    weights, ids = _biased_grouped_topk_reference(
+        torch.empty(3, 8),
+        logits,
+        bias,
+        topk=2,
+        renormalize=True,
+        num_expert_group=1,
+        topk_group=1,
+        routed_scaling_factor=1.0,
+        num_token_non_padded=torch.tensor([1], dtype=torch.int32),
+        bias_space="score",
+    )
+    assert (ids[1:] == -1).all() and (weights[1:] == 0).all()
+    assert (ids[0] >= 0).all() and (weights[0] > 0).all()
+
+
+def test_strided_correction_bias_is_read_by_element():
+    """A strided bias view is read element by element: with bias
+    [0, 10, 0, 0][::2] = [0, 0] and logits [1, 0], top-1 is expert 0."""
+    bias = torch.tensor([0.0, 10.0, 0.0, 0.0], device="cuda")[::2]
+    logits = torch.tensor([[1.0, 0.0]], device="cuda")
+    _, ids = minimax_biased_grouped_topk(
+        torch.empty(1, 8, device="cuda"),
+        logits,
+        bias,
+        topk=1,
+        renormalize=True,
+        num_expert_group=1,
+        topk_group=1,
+        routed_scaling_factor=1.0,
+        num_token_non_padded=torch.ones(1, device="cuda", dtype=torch.int32),
+        bias_space="score",
+    )
+    assert ids.tolist() == [[0]]

@@ -1964,6 +1964,8 @@ private:
         // ancestor in `fallback_nodes`.
         std::vector<const BoundaryTree::Node*> roots;
         roots.reserve(fallback_nodes.size());
+        // Roots only seed the DFS. Broken checkpoints are ordered before use.
+        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration)
         for (const BoundaryTree::Node* n : fallback_nodes) {
             bool covered = false;
             for (const BoundaryTree::Node* p = n->parent; p != nullptr; p = p->parent) {

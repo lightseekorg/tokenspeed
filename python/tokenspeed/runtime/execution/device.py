@@ -212,7 +212,10 @@ logger = get_colorful_logger(__name__)
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.cache.host_allocation import HostCacheSleep
-    from tokenspeed.runtime.cache.host_storage import HostCacheResources
+    from tokenspeed.runtime.cache.host_storage import (
+        HostCacheResources,
+        HostL2Allocator,
+    )
     from tokenspeed.runtime.cache.peer import PeerGeometry
     from tokenspeed.runtime.cache.shared_l2.client import SharedL2ClientConfig
     from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -1142,9 +1145,10 @@ class DeviceHandle:
             offload = getattr(arena, "offload", None)
             if offload is not None:
                 offload.clear_step_state()
-        attn_backend = getattr(self._executor, "attn_backend", None)
-        if attn_backend is not None and hasattr(attn_backend, "prepare_kv_release"):
-            attn_backend.prepare_kv_release()
+        for attn_backend in self._attention_backends():
+            if hasattr(attn_backend, "prepare_kv_release"):
+                attn_backend.prepare_kv_release()
+        self._release_attention_forward_caches()
         self._executor.device_module.synchronize()
         if self._kv_transfer is not None:
             self._kv_transfer.release_cache_registration()
@@ -1153,6 +1157,21 @@ class DeviceHandle:
             release_host(synchronized=True)
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
+
+    def _attention_backends(self) -> list:
+        """The target's attention backend and a distinct draft backend (MTP or
+        a block drafter), which holds its own per-forward caches."""
+        backends = []
+        for name in ("attn_backend", "draft_attn_backend"):
+            backend = getattr(self._executor, name, None)
+            if backend is not None and all(backend is not seen for seen in backends):
+                backends.append(backend)
+        return backends
+
+    def _release_attention_forward_caches(self) -> None:
+        for attn_backend in self._attention_backends():
+            if hasattr(attn_backend, "release_forward_caches"):
+                attn_backend.release_forward_caches()
 
     def describe_resumed_peer_cache(self, weight_version: str) -> PeerGeometry:
         """Fence restored KV and describe the mappings the peer will register."""
@@ -1212,6 +1231,8 @@ class DeviceHandle:
     def release_weights(self, adapter) -> None:
         """Discard or back up weights only after device and KV work drained."""
         self.synchronize()
+        # A weights-only sleep skips prepare_kv_release.
+        self._release_attention_forward_caches()
         controllers = self._external_weight_controllers()
         backup = (
             self._weight_memory is None or self._weight_memory.policy == "cpu_backup"
@@ -2175,6 +2196,7 @@ def build_device_side(
     kv_transfer_builder,
     peer_outbox,
     shared_l2_handle,
+    host_l2_allocator: HostL2Allocator | None,
 ) -> DeviceBuild:
     """Construct the whole device side and return the three views of it.
 
@@ -2217,6 +2239,7 @@ def build_device_side(
             pool's owner and hands over its loads (see
             ``cache/shared_l2/rank.py``); a rank without a pool leaves it
             unused.
+        host_l2_allocator: Local pool selected at startup, or None for built-in allocation.
 
     Returns:
         A ``DeviceBuild``. No device object escapes except inside the
@@ -2449,6 +2472,7 @@ def build_device_side(
     from tokenspeed.runtime.plugins.registry import (
         PostModelInitContext,
         get_post_model_init_hooks,
+        get_post_profile_reserve_hooks,
     )
 
     hooks = get_post_model_init_hooks()
@@ -2477,6 +2501,18 @@ def build_device_side(
             "EPD receive pool (TOKENSPEED_EPD_RECV_POOL_SLOTS x "
             "TOKENSPEED_EPD_RECV_POOL_SLOT_MB)"
         )
+    for hook_name, reserve_hook in get_post_profile_reserve_hooks():
+        extra_bytes = reserve_hook(server_args, max_batch_size)
+        if extra_bytes < 0:
+            raise ValueError(
+                f"Post-profile reserve hook {hook_name!r} returned negative bytes: {extra_bytes}"
+            )
+        if extra_bytes:
+            post_profile_bytes += extra_bytes
+            logger.info(
+                f"KV cache budget leaves out {extra_bytes / (1 << 30):.2f} GiB "
+                f"for plugin workspace ({hook_name})"
+            )
 
     @startup_phase("kv.build")
     def build_components(
@@ -2751,6 +2787,7 @@ def build_device_side(
                 server_args.kvstore_host_register_chunk_size * 1024**3
             ),
             host_register_serialize=server_args.kvstore_host_register_serialize,
+            host_l2_allocator=host_l2_allocator,
             release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
             release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
             host_headroom_bytes=server_args.kvstore_host_headroom_gib * 1024**3,

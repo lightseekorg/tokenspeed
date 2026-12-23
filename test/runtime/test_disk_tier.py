@@ -269,6 +269,7 @@ def _host_storage(monkeypatch) -> HostCacheStorage:
         num_host_lcm_blocks=8,
         block_alignment=DIRECT_IO_ALIGNMENT,
         align_host_buffer=True,
+        host_l2_allocator=None,
     )
 
 
