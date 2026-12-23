@@ -18,12 +18,11 @@ Requests name the model by the path or ID that the server was started with.
 The model always reasons. `reasoning_effort` accepts `low` and `high`. The other
 values that the gateway accepts, or no value, select the maximum effort.
 
-For FP8 KV on B300, use `--kv-cache-dtype fp8_e4m3`.
-
-The text model pre-packs MXFP8 linear weight scales for FlashInfer on Blackwell.
-On Blackwell with TP1 and DP=EP>1, `--moe-backend mega_moe` runs the target
-and native MTP routed experts on DeepGEMM. The target's shared expert keeps
-its pre-packed FlashInfer path on each rank's local rows.
+The B300 recipe runs one attention replica per GPU and shards the routed
+experts across all four GPUs (DP4, EP4, TP1). DeepGEMM MegaMoE runs the
+routed experts for both the target and the native MTP draft. FlashInfer
+uses pre-packed MXFP8 linear weight scales and runs the target's shared
+expert locally on each GPU. For FP8 KV, use `--kv-cache-dtype fp8_e4m3`.
 
 The KV cache keeps the full history of the physical layers and, separately, a
 128-token sliding window for the repeat visit. Prefix reuse requires both the
