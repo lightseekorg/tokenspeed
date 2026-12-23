@@ -493,6 +493,16 @@ def torch_top_k_top_p_support(
     return set(top_ids[keep].int().cpu().tolist())
 
 
+def _descending_order(values: torch.Tensor, nan_last: bool) -> torch.Tensor:
+    """Each row's columns in descending value order, lowest column first among
+    equal values; NaNs first as ``torch.topk`` ranks them, or last."""
+    order = torch.sort(values, dim=-1, descending=True, stable=True).indices
+    if nan_last:
+        is_nan = torch.gather(values, 1, order).isnan().int()
+        order = torch.gather(order, 1, torch.sort(is_nan, dim=-1, stable=True).indices)
+    return order
+
+
 @register_kernel(
     "sampling",
     "vocab_shard_topk",
@@ -515,6 +525,7 @@ def torch_vocab_shard_topk(
     vocab_mask: torch.Tensor | None,
     values_out: torch.Tensor | None,
     halo_out: torch.Tensor | None,
+    skip_nan: bool = False,
 ) -> None:
     """Reference ``vocab_shard_topk``: a stable descending sort, so equal
     values keep the lowest column first. Both softcap forms compute
@@ -534,9 +545,13 @@ def torch_vocab_shard_topk(
     if values_out is not None:
         values_out[:, vocab_start : vocab_start + scaled.shape[1]] = scaled
         halo_out.copy_(scaled[:, : halo_out.shape[1]])
-    order = torch.sort(scaled, dim=-1, descending=True, stable=True).indices[:, :k]
-    out[:, :k] = torch.gather(scaled, 1, order)
-    out[:, k:] = (order + vocab_start).float()
+    order = _descending_order(scaled, skip_nan)[:, :k]
+    values = torch.gather(scaled, 1, order)
+    ids = (order + vocab_start).float()
+    if skip_nan:
+        ids = ids.masked_fill(values.isnan(), -1.0)
+    out[:, :k] = values
+    out[:, k:] = ids
 
 
 @register_kernel(
@@ -553,13 +568,14 @@ def torch_vocab_topk_merge(
     softcap: float | None,
     ids_out: torch.Tensor,
     values_out: torch.Tensor,
+    skip_nan: bool = False,
 ) -> None:
     """Reference ``vocab_topk_merge``: a stable descending sort over the
     rank-major candidates, so equal values keep the lowest slot first."""
     ranks, rows, _ = pairs.shape
     values = pairs[:, :, :k].transpose(0, 1).reshape(rows, ranks * k)
     ids = pairs[:, :, k:].transpose(0, 1).reshape(rows, ranks * k)
-    order = torch.sort(values, dim=-1, descending=True, stable=True).indices[:, :k]
+    order = _descending_order(values, skip_nan)[:, :k]
     kept = torch.gather(values, 1, order)
     if softcap is not None:
         kept = softcap * torch.tanh(kept / softcap)

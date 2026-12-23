@@ -112,6 +112,7 @@ def _vocab_shard_topk_kernel(
     SOFTCAP: tl.constexpr,
     MASK: tl.constexpr,
     VALUES: tl.constexpr,
+    SKIP_NAN: tl.constexpr,
 ):
     # Program (row, chunk) writes the chunk's best K pairs at pair block
     # ``chunk`` of the row.
@@ -154,9 +155,18 @@ def _vocab_shard_topk_kernel(
     # Value key above, reversed column below: the largest selection keys are
     # the largest values, lowest column first among equal ones.
     if logits_ptr.dtype.element_ty.primitive_bitwidth == 16:
-        key = (_ordered_key16(x) << 15) | (BLOCK - 1 - local)
+        order = _ordered_key16(x)
+        if SKIP_NAN:
+            # -0.0 ties with +0.0, as in a float comparison.
+            order = tl.where(order == 0x7FFF, 0x8000, order)
     else:
-        key = (_ordered_key32(x) << 15) | (BLOCK - 1 - local)
+        order = _ordered_key32(x)
+        if SKIP_NAN:
+            order = tl.where(order == 0x7FFFFFFF, 0x80000000, order)
+    key = (order << 15) | (BLOCK - 1 - local)
+    if SKIP_NAN:
+        # Below every number's key, -inf included.
+        valid = valid & (x == x)
     key = tl.where(valid, key, -1)
     # The bitonic selection keeps a power of two; the first K are the best K.
     best = tl.topk(key, K_PAD)
@@ -173,9 +183,17 @@ def _vocab_shard_topk_kernel(
     slots = tl.arange(0, K_PAD)
     kept = slots < K
     out_row = out_ptr + row * stride_o + chunk * 2 * K
-    tl.store(out_row + slots, value.to(tl.float32), mask=kept)
+    value = value.to(tl.float32)
+    if SKIP_NAN:
+        # A slot no number fills: the merge skips its NaN in turn.
+        value = tl.where(best < 0, float("nan"), value)
+    tl.store(out_row + slots, value, mask=kept)
     # Global ids in fp32: exact below 2**24, which the caller checks.
-    tl.store(out_row + K + slots, (col + vocab_start).to(tl.float32), mask=kept)
+    out_ids = out_row + K + slots
+    token = (col + vocab_start).to(tl.float32)
+    if SKIP_NAN:
+        token = tl.where(best < 0, -1.0, token)
+    tl.store(out_ids, token, mask=kept)
 
 
 @register_kernel(
@@ -200,6 +218,7 @@ def triton_vocab_shard_topk(
     vocab_mask: torch.Tensor | None,
     values_out: torch.Tensor | None,
     halo_out: torch.Tensor | None,
+    skip_nan: bool = False,
 ) -> None:
     """Write each row's ``k`` best shard logits and their global ids.
 
@@ -230,6 +249,9 @@ def triton_vocab_shard_topk(
         halo_out: fp32 ``[M, H]`` unit-column-stride tensor receiving the
             final logits of the shard's first ``H`` columns (those past ``N``
             left as they are), or None.
+        skip_nan: Drop NaNs (after the mask) instead of ranking them largest,
+            and tie -0.0 with +0.0. A slot without a number gets value NaN
+            and id -1.
     """
     rows, n_cols = logits.shape
     if not vocab_shard_topk_supports(logits.dtype, n_cols, k):
@@ -309,6 +331,7 @@ def triton_vocab_shard_topk(
         SOFTCAP=_SOFTCAP_FORMS[softcap_form],
         MASK=vocab_mask is not None,
         VALUES=values_out is not None,
+        SKIP_NAN=skip_nan,
         num_warps=4,
     )
     if chunks > 1:
@@ -319,6 +342,7 @@ def triton_vocab_shard_topk(
             None,
             out[:, k:],
             out[:, :k],
+            skip_nan,
         )
 
 
@@ -337,6 +361,7 @@ def _vocab_topk_merge_kernel(
     K_PAD: tl.constexpr,
     BLOCK: tl.constexpr,
     SOFTCAP: tl.constexpr,
+    SKIP_NAN: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     slot = tl.arange(0, BLOCK)
@@ -348,6 +373,8 @@ def _vocab_topk_merge_kernel(
     # Value key above, reversed rank-major slot below: lowest slot first
     # among equal values.
     key = (_ordered_key32(value) << 16) | (BLOCK - 1 - slot)
+    if SKIP_NAN:
+        valid = valid & (value == value)
     key = tl.where(valid, key, -1)
     best = tl.topk(key, K_PAD)
     source = BLOCK - 1 - (best & (BLOCK - 1))
@@ -358,6 +385,9 @@ def _vocab_topk_merge_kernel(
     kept = out < K
     value = tl.load(picked, mask=kept, other=0.0)
     token = tl.load(picked + K, mask=kept, other=0.0)
+    if SKIP_NAN:
+        value = tl.where(best < 0, float("nan"), value)
+        token = tl.where(best < 0, -1.0, token)
     if SOFTCAP:
         # The same steps as the logits processor's fused softcap.
         value = value / softcap
@@ -385,6 +415,7 @@ def triton_vocab_topk_merge(
     softcap: float | None,
     ids_out: torch.Tensor,
     values_out: torch.Tensor,
+    skip_nan: bool = False,
 ) -> None:
     """Merge every rank's ``triton_vocab_shard_topk`` pairs into each row's
     sorted ``k`` best.
@@ -399,6 +430,8 @@ def triton_vocab_topk_merge(
         ids_out: Contiguous ``[M, k]`` int64 or int32 global ids, descending
             value order, lowest rank-major slot first among equal values.
         values_out: Contiguous ``[M, k]`` fp32 values, in the same order.
+        skip_nan: Drop the pairs whose value is NaN, as the shard selection
+            did; a slot without a number gets value NaN and id -1.
     """
     ranks, rows, width = pairs.shape
     if width != 2 * k or pairs.stride(2) != 1:
@@ -417,7 +450,7 @@ def triton_vocab_topk_merge(
             raise ValueError(f"{name} must be a contiguous [{rows}, {k}] {dtypes}")
     if rows == 0:
         return
-    _launch_merge(pairs, k, softcap, ids_out, values_out)
+    _launch_merge(pairs, k, softcap, ids_out, values_out, skip_nan)
 
 
 def _launch_merge(
@@ -426,6 +459,7 @@ def _launch_merge(
     softcap: float | None,
     ids_out: torch.Tensor,
     values_out: torch.Tensor,
+    skip_nan: bool,
 ) -> None:
     """One program per row over ``[B, M, 2 * k]`` pair blocks; ids are stored
     in ``ids_out``'s dtype (int64, or fp32 to pack them again)."""
@@ -445,5 +479,6 @@ def _launch_merge(
         K_PAD=triton.next_power_of_2(k),
         BLOCK=max(triton.next_power_of_2(blocks * k), triton.next_power_of_2(k)),
         SOFTCAP=softcap is not None,
+        SKIP_NAN=skip_nan,
         num_warps=1 if blocks * k <= 256 else 4,
     )
