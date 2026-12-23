@@ -72,6 +72,7 @@ def _dflash2_sample_path_kernel(
     TOP_K_OFF: tl.constexpr,
     TOP_P_ONE: tl.constexpr,
     DRAFT_SALT: tl.constexpr,
+    POINT_IDS: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     pool_idx = tl.load(req_pool_indices_ptr + req).to(tl.int64)
@@ -117,7 +118,11 @@ def _dflash2_sample_path_kernel(
         row_max = tl.max(row, axis=0)
         has_nan = tl.sum(tl.where(lane_ok & (row != row), 1, 0), axis=0) > 0
         finite = (row_max > float("-inf")) & (row_max < float("inf")) & ~has_nan
-        best_lane = tl.min(tl.where(row == row_max, lanes, TOP_K), axis=0)
+        best = row == row_max
+        if POINT_IDS:
+            # Candidate ids are distinct within a step: one lane keeps the tie.
+            best = best & (ids == tl.min(tl.where(best, ids, 2147483647), axis=0))
+        best_lane = tl.min(tl.where(best, lanes, TOP_K), axis=0)
         best_lane = tl.where(best_lane < TOP_K, best_lane, 0)
 
         # A row with no finite distribution proposes nothing for the request.
@@ -150,10 +155,12 @@ def _dflash2_sample_path_kernel(
         tl.store(q_ids_ptr + table_base + lanes, ids, mask=lane_ok)
         tl.store(pos_ptr + table_row * (NUM_STEPS + 1) + step + 1, lane.to(tl.int32))
         token = tl.load(candidate_ids_ptr + step_base + lane).to(tl.int32)
-        tl.store(
-            tokens_ptr + tokens_base + step + 1,
-            tl.minimum(tl.maximum(token, 0), max_token_id),
-        )
+        if POINT_IDS:
+            in_vocab = (token >= 0) & (token <= max_token_id)
+            token = tl.where(finite & in_vocab, token, -1)
+        else:
+            token = tl.minimum(tl.maximum(token, 0), max_token_id)
+        tl.store(tokens_ptr + tokens_base + step + 1, token)
         previous = lane
 
     # The anchor (node 0) has no q and no lane. Node l + 1 reads q row l when
@@ -183,6 +190,8 @@ def dflash2_sample_path(
     q_ids: torch.Tensor,
     pos: torch.Tensor,
     slot: torch.Tensor,
+    *,
+    point_ids: bool,
 ) -> torch.Tensor:
     """Walk the lattice, sampling each step's lane or taking the best one.
 
@@ -225,6 +234,11 @@ def dflash2_sample_path(
         q_ids: ``[rows, L, K]`` int32 table; each step's candidate ids.
         pos: ``[rows, L + 1]`` int32 table; each node's lane (0 for node 0).
         slot: ``[rows, L + 1]`` int32 table; each node's q row, or -1.
+        point_ids: For greedy callers that keep only ``tokens``. The picks
+            follow ``draft_sample_and_record``: an exact tie goes to the lowest
+            token id instead of the lowest lane, and a step whose scores are
+            not finite or whose pick is outside the vocabulary stores -1
+            instead of a clamped token.
 
     Returns:
         ``tokens``, filled in place.
@@ -339,5 +353,6 @@ def dflash2_sample_path(
         TOP_K_OFF=TOP_K_DISABLED,
         TOP_P_ONE=1.0 - TOP_P_ONE_EPS,
         DRAFT_SALT=DRAFT_SAMPLE_OFFSET_SALT,
+        POINT_IDS=point_ids,
     )
     return tokens

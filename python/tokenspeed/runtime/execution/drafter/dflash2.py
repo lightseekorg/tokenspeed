@@ -22,9 +22,11 @@
 
 The candidate selector scores, for every draft step, ``K`` candidate tokens
 against each of the previous step's ``K`` candidates; the walk then picks one
-candidate per step. Greedy requests take the best edge (lowest index on ties).
-A stochastic row draws from the conditional softmax over those edges.
-Triton can verify the sparse walk directly. Dense verifiers use the shared
+candidate per step. Greedy requests take the best edge. An exact tie goes to
+the lowest lane in the sparse walk, and to the lowest token id on the greedy
+backend and on dense rows. A stochastic row draws from the conditional softmax
+over those edges. Triton can verify the sparse walk directly. The greedy
+backend needs only the walk's token ids. Dense verifiers use the shared
 proposal sampler with -inf outside the candidate set, recording a full row.
 """
 
@@ -87,16 +89,26 @@ class DFlash2(DFlash):
         self._walk_pools: SpeculativeSamplingPools | None = None
         self._walk_positions: torch.Tensor | None = None
         self._draft_q: DraftTreeQ | None = None
+        # The point-proposal walk's read rows (all row 0 of one greedy pool)
+        # and its private table rows, one per batch row.
+        self._point_rows: tuple[torch.Tensor, torch.Tensor] | None = None
         # Each dense draw's logits over the whole vocabulary, -inf off the
         # step's candidates; allocated by bind_sampling_backend under block
         # verification.
         self._pick_logits: torch.Tensor | None = None
 
     @override
+    def supports_point_proposals(self) -> bool:
+        # The best-edge walk is deterministic, so its token ids are the whole
+        # proposal. Adaptive verify reads each proposal's probability row.
+        return not self._adaptive_enabled
+
+    @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
         """Arm the sampled walk for rejection sampling.
 
-        The executor allocates dense rows for verifiers that require them.
+        The executor allocates dense rows for verifiers that require them. With
+        point proposals the walk takes the best edges and publishes ids only.
         Otherwise the selector records its K conditional probabilities and
         global token IDs per step in the request slot.
 
@@ -111,6 +123,10 @@ class DFlash2(DFlash):
         """
         super().bind_sampling_backend(sampling_backend)
         self._walk_positions = None
+        self._point_rows = None
+        if self.runtime_states.point_proposals:
+            self._bind_point_walk()
+            return
         if self.runtime_states.draft_probs is not None:
             width = self.runtime_states.draft_probs.shape[2]
             if width != self.runtime_states.vocab_size or width < self.draft_vocab_size:
@@ -150,6 +166,31 @@ class DFlash2(DFlash):
         )
         self._draft_q = self.runtime_states.future_draft_q
         self.runtime_states.init_draft_sample_ids(self.spec_num_tokens)
+
+    def _bind_point_walk(self) -> None:
+        """Best-edge walk for the greedy backend, whose q nothing reads.
+
+        The walk kernel still writes its chain tables, so they are private
+        scratch here. ``publish_draft_window`` records the drawn ids.
+        """
+        max_bs = self.input_buffers.max_bs
+        self._walk_pools = SpeculativeSamplingPools(
+            temperature=torch.ones(1, dtype=torch.float32, device=self.device),
+            top_k=torch.ones(1, dtype=torch.int32, device=self.device),
+            top_p=torch.ones(1, dtype=torch.float32, device=self.device),
+            seed=torch.zeros(1, dtype=torch.int64, device=self.device),
+        )
+        self._draft_q = DraftTreeQ.zeros(
+            max_bs,
+            self.spec_num_tokens - 1,
+            self.selector_top_k,
+            self.spec_num_tokens,
+            self.device,
+        )
+        self._point_rows = (
+            torch.zeros(max_bs, dtype=torch.int64, device=self.device),
+            torch.arange(max_bs, dtype=torch.int64, device=self.device),
+        )
 
     @override
     def _prepare_proposal_sampling(
@@ -353,13 +394,26 @@ class DFlash2(DFlash):
         anchor_token_ids: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
-        """Sample conditional edges and publish probabilities at the write slots."""
+        """Sample conditional edges and publish probabilities at the write slots.
+
+        With point proposals every row takes its best edges, exact ties going to
+        the lowest token id as in the dense walk, and only ``out`` is published
+        (``publish_draft_window`` also records its ids). A step without finite
+        scores stores id -1. Only a PD handoff or restore checks the recorded
+        ids, and there it fails the request, as an invalid probability row does.
+        A local round does not check them: ``load_round_inputs`` clamps the id
+        to token 0 and the target verifies that token like any other proposal.
+        """
         bs = candidate_ids.shape[0]
         tables, pools = self._draft_q, self._walk_pools
         if tables is None or pools is None:
             raise RuntimeError("The DFlash2 selector requires bound proposal tables")
-        pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
-        table_rows = self.input_buffers.state_write_req_pool_indices_buf[:bs]
+        point_rows = self._point_rows
+        if point_rows is not None:
+            pool_indices, table_rows = (rows[:bs] for rows in point_rows)
+        else:
+            pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
+            table_rows = self.input_buffers.state_write_req_pool_indices_buf[:bs]
         # The batch stream retains its pre-round position. Per-request draws
         # use the same frontier as DraftProposalSampler.prepare_round.
         dflash2_sample_path(
@@ -384,7 +438,10 @@ class DFlash2(DFlash):
             tables.q_ids,
             tables.pos,
             tables.slot,
+            point_ids=point_rows is not None,
         )
+        if point_rows is not None:
+            return
         # A greedy selector reports -1 slots but does write one-hot q.
         # Preserve -1 for stochastic rows with non-finite proposal scores.
         steps = torch.arange(
