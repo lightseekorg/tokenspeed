@@ -86,8 +86,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
     verify_widths,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
-    keep_full_window,
+    read_full_window,
     verify_graph_width,
+    write_full_window,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (
     canonicalize_stride,
@@ -346,20 +347,6 @@ def _full_attention_layers(config) -> int:
     return sum(t == "full_attention" for t in types)
 
 
-def measured_verify_rows(
-    batch_size: int, verifies, window: int, *, full_window: bool
-) -> dict[int, list[int]]:
-    """The rows per request each verify width forwards (the narrowest verify
-    graph of the ``window`` holding it) -> those widths; the window for every
-    width when the engine verified the batch so (``full_window``, its record:
-    chains and rounds chained on the device)."""
-    verify_rows: dict[int, list[int]] = {}
-    for w in verifies:
-        rows = verify_graph_width(batch_size, w, window, full_only=full_window)
-        verify_rows.setdefault(rows, []).append(w)
-    return verify_rows
-
-
 def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) -> bool:
     """Measure one batch size; whether its averages converged."""
     from tokenspeed.runtime.entrypoints.wire_driver import generate_request
@@ -392,22 +379,26 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     repeat = 8 if args.fast else 16
     if args.context_stop >= 16384:
         repeat = max(repeat // 2, 1)
-    # Kept with the cost: offline_w costs the batch's verifies the same way.
-    full_window = keep_full_window(test, cost)
-    verify_rows = measured_verify_rows(
-        batch_size, verifies, args.num_draft_tokens, full_window=full_window
-    )
-    timings = [
-        ("llm", widths, rows, args.num_draft_tokens, (heads, kv_heads, head_dim), 0)
-        for rows, widths in sorted(verify_rows.items())
-    ]
-    timings.append(
+    # The engine's full-window record, kept with the cost: offline_w costs
+    # the batch's verifies the same way.
+    full_window = read_full_window(test)
+    if full_window is None:
+        raise RuntimeError(f"{test}: the engine wrote no full-window record")
+    write_full_window(cost, full_window)
+    # Each verify graph's rows per request, timed once for the widths it serves.
+    verify_rows: dict[int, list[int]] = {}
+    for w in verifies:
+        rows = verify_graph_width(
+            batch_size, w, args.num_draft_tokens, full_only=full_window
+        )
+        verify_rows.setdefault(rows, []).append(w)
+    for kind, widths, rows, window, shape, sliding in (
+        *(("llm", widths, rows, args.num_draft_tokens, (heads, kv_heads, head_dim), 0)
+          for rows, widths in sorted(verify_rows.items())),
         ("slm", drafts, args.topk, (args.num_steps - 1) * args.topk,
-         (d_heads, d_kv_heads, d_head_dim), d_window)
-    )  # fmt: skip
-    records = []
-    for kind, widths, rows, window, shape, sliding in timings:
-        records += attention_samples(
+         (d_heads, d_kv_heads, d_head_dim), d_window),
+    ):  # fmt: skip
+        records = attention_samples(
             attention_backend=args.attention_backend,
             kv_cache_dtype=_KV_CACHE_DTYPES[args.kv_cache_dtype], batch_size=batch_size, rows=rows, window=window,
             num_q_heads=shape[0] // tp, num_kv_heads=max(1, shape[1] // tp),
@@ -415,7 +406,7 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
             context_stop=args.context_stop, fast=args.fast, repeat=repeat,
             widths=widths, category=f"cache_{kind}",
         )  # fmt: skip
-    save_records(test, records)
+        save_records(test, records)
     rates = []
     for kind, widths, max_q, layers, window_layers, sliding in (
         ("slm", drafts, args.topk, 1, 1 if d_window else 0, d_window),
@@ -443,8 +434,7 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     return all(rates)
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """measure_run's command line, checked against the measured shapes."""
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--model", required=True)
     parser.add_argument("--draft-model", required=True)
@@ -540,37 +530,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             f"got {args.max_bs} * {args.topk}: lower --max-bs or measure argmax "
             "rounds with --sampling-backend greedy"
         )
-    return args
-
-
-def engine_argv(args: argparse.Namespace, max_model_len: int) -> list[str]:
-    """The exec-mode-2 engine's command line: serving's draft shape, TP size,
-    attention backend, sampling backend, KV-cache and state dtypes, and
-    capture size."""
-    return [
-        "--model", args.model, "--attn-tp-size", str(args.tp_size),
-        "--dtype", "bfloat16", "--max-model-len", str(max_model_len),
-        "--max-num-seqs", str(args.max_bs), "--attention-backend", args.attention_backend,
-        "--kv-cache-dtype", args.kv_cache_dtype,
-        "--sampling-backend", args.sampling_backend, "--disable-kvstore",
-        "--speculative-algorithm", "EAGLE4",
-        "--speculative-draft-model-path", args.draft_model,
-        "--speculative-eagle-topk", str(args.topk),
-        "--speculative-num-steps", str(args.num_steps),
-        "--speculative-num-draft-tokens", str(args.num_draft_tokens),
-        "--speculative-exec-mode", "2", "--speculative-data-path", args.run_dir,
-        "--speculative-compute-intensity", args.compute_intensity,
-        "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
-        "--gpu-memory-utilization", str(args.gpu_memory_utilization),
-    ] + (
-        []
-        if args.max_cudagraph_capture_size is None
-        else ["--max-cudagraph-capture-size", str(args.max_cudagraph_capture_size)]
-    )  # fmt: skip
-
-
-def main(argv: list[str] | None = None) -> None:
-    args = parse_args(argv)
 
     from transformers import AutoConfig, AutoTokenizer
 
@@ -586,12 +545,34 @@ def main(argv: list[str] | None = None) -> None:
     max_model_len = max(
         4096, len(input_ids) + _MAX_NEW_TOKENS + 2 * args.num_draft_tokens
     )
+    capture_size = []
+    if args.max_cudagraph_capture_size is not None:
+        capture_size = [
+            "--max-cudagraph-capture-size",
+            str(args.max_cudagraph_capture_size),
+        ]
     engine = WireDriver(
-        engine_argv(args, max_model_len),
+        [
+            "--model", args.model, "--attn-tp-size", str(args.tp_size),
+            "--dtype", "bfloat16", "--max-model-len", str(max_model_len),
+            "--max-num-seqs", str(args.max_bs), "--attention-backend", args.attention_backend,
+            "--kv-cache-dtype", args.kv_cache_dtype,
+            "--sampling-backend", args.sampling_backend, "--disable-kvstore",
+            "--speculative-algorithm", "EAGLE4",
+            "--speculative-draft-model-path", args.draft_model,
+            "--speculative-eagle-topk", str(args.topk),
+            "--speculative-num-steps", str(args.num_steps),
+            "--speculative-num-draft-tokens", str(args.num_draft_tokens),
+            "--speculative-exec-mode", "2", "--speculative-data-path", args.run_dir,
+            "--speculative-compute-intensity", args.compute_intensity,
+            "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
+            "--gpu-memory-utilization", str(args.gpu_memory_utilization),
+            *capture_size,
+        ],
         num_engines=1,
         routing="round_robin",
         startup_timeout_s=3600,
-    )
+    )  # fmt: skip
     try:
         for batch_size in COST_BATCH_SIZES:
             if not args.start_bs <= batch_size <= args.max_bs:

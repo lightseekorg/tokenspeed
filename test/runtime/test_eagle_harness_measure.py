@@ -45,9 +45,8 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
     DEFAULT_SPECULATIVE_CAPTURE_SIZE,
-    keep_full_window,
     read_full_window,
-    write_full_window,
+    verify_graph_width,
 )
 
 register_cuda_ci(est_time=2, suite="runtime-1gpu")
@@ -178,7 +177,6 @@ def test_measurement_counts_rounds_from_the_last_prefill_and_ends_with_eos(
         CostMeasurement(
             run_dir=str(tmp_path), tree_depth=13, tp_group=None, file_group=None,
             rank=rank, eos_token=7, device=torch.device("cuda"),
-            verify_full_window=lambda: True,
         )  # fmt: skip
         for rank in (0, 1)
     ]
@@ -206,7 +204,7 @@ def test_measurement_counts_rounds_from_the_last_prefill_and_ends_with_eos(
         round_(m, 3, False)
         assert m.finished and m.commit_token.item() == 7
     assert ranks[0].complete() and not ranks[1].complete() and not ranks[1].records
-    test_dir = ranks[0].write_model_records()
+    test_dir = ranks[0].write_model_records(True)
     counts = {
         category: sum(
             len(load_records(os.path.join(test_dir, category, name)))
@@ -217,23 +215,6 @@ def test_measurement_counts_rounds_from_the_last_prefill_and_ends_with_eos(
     assert counts == {"model_slm": MEASURED_ROUNDS, "model_llm": MEASURED_ROUNDS}
     # With the engine's full-window record.
     assert read_full_window(test_dir) is True
-
-
-def test_measure_run_keeps_the_engines_full_window_record_with_the_cost(
-    tmp_path,
-) -> None:
-    """measure_run copies the engine's record of a batch (test/bs_<n>) to its
-    cost (cost/bs_<n>), where offline_w reads it; a batch the engine kept no
-    record for fails rather than guessing."""
-    test_dir = str(tmp_path / "test" / "bs_16")
-    cost_dir = str(tmp_path / "cost" / "bs_16")
-    with pytest.raises(RuntimeError, match="no full-window record"):
-        keep_full_window(test_dir, cost_dir)
-    assert read_full_window(cost_dir) is None
-    for full_window in (True, False):
-        write_full_window(test_dir, full_window)
-        assert keep_full_window(test_dir, cost_dir) is full_window
-        assert read_full_window(cost_dir) is full_window
 
 
 @pytest.mark.parametrize(
@@ -299,27 +280,60 @@ def test_attention_samples_cover_the_context_grid(
 
 
 def test_a_full_window_batch_measures_full_window_verifies() -> None:
-    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
-
+    """measure_run times each width at the rows of the narrowest verify graph
+    holding it, or at the full window for a batch the engine verified so."""
     widths = [1, 4, 8, 16, 32]
-    graphed = {4: [1, 4], 8: [8], 16: [16], 32: [32]}
-    rows = measure_run.measured_verify_rows(16, widths, 32, full_window=False)
-    assert rows == graphed
+    graphed = [verify_graph_width(16, w, 32, full_only=False) for w in widths]
+    assert graphed == [4, 4, 8, 16, 32]
     # The engine verified the batch at the full window (_verify_full_only):
     # so does every width's timing.
-    rows = measure_run.measured_verify_rows(16, widths, 32, full_window=True)
-    assert rows == {32: widths}
+    full = [verify_graph_width(16, w, 32, full_only=True) for w in widths]
+    assert full == [32] * len(widths)
 
 
-def test_measure_run_engine_samples_as_serving() -> None:
+def _measure_run_engines(monkeypatch, *argvs: list[str]) -> list[list[str]]:
+    """The engine command line ``measure_run.main`` starts for each of
+    ``argvs``, with no model loaded and no batch measured."""
+    import transformers
+
+    from tokenspeed.runtime.configs import model_config
+    from tokenspeed.runtime.entrypoints import wire_driver
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+    from tokenspeed.runtime.utils import hf_transformers_utils
+
+    engines = []
+
+    class Engine:
+        def __init__(self, args, **_) -> None:
+            engines.append(args)
+
+        def shutdown(self) -> None:
+            pass
+
+    def tokenizer(*_, **__):
+        return lambda text, add_special_tokens: {"input_ids": [1, 2, 3]}
+
+    monkeypatch.setattr(wire_driver, "WireDriver", Engine)
+    monkeypatch.setattr(hf_transformers_utils, "get_config", lambda *_, **__: None)
+    monkeypatch.setattr(model_config, "get_hf_text_config", lambda config: config)
+    monkeypatch.setattr(
+        transformers.AutoConfig, "from_pretrained", lambda *_, **__: None
+    )
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", tokenizer)
+    monkeypatch.setattr(measure_run, "measure_batch", lambda *_: True)
+    for argv in argvs:
+        measure_run.main(argv)
+    return engines
+
+
+def test_measure_run_engine_samples_as_serving(monkeypatch) -> None:
     """measure_run's engine runs serving's tree rejection sampler (triton by
     default), so its rounds' verifies time that sampler on the greedy
     requests it sends; --sampling-backend greedy keeps argmax rounds. The
     engine takes 0.80 of the GPU: a triton engine leaves a 256-request
     attention microbenchmark too little at 0.85."""
-    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
     from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
-        samples_trees,
+        uses_sampled_trees,
     )
     from tokenspeed.runtime.utils.server_args import prepare_server_args
 
@@ -329,17 +343,15 @@ def test_measure_run_engine_samples_as_serving() -> None:
         "--compute-intensity", "high_intensity", "--topk", "4", "--num-steps", "12",
         "--num-draft-tokens", "16", "--max-bs", "32", "--mamba-ssm-dtype", "float32",
     ]  # fmt: skip
-    for extra, backend in (
-        ([], "triton"),
-        (["--sampling-backend", "greedy"], "greedy"),
-    ):
-        args = measure_run.parse_args(argv + extra)
-        assert args.sampling_backend == backend
-        server_args = prepare_server_args(measure_run.engine_argv(args, 4096))
+    engines = _measure_run_engines(
+        monkeypatch, argv, argv + ["--sampling-backend", "greedy"]
+    )
+    for engine, backend in zip(engines, ("triton", "greedy"), strict=True):
+        server_args = prepare_server_args(engine)
         assert server_args.sampling_backend == backend
         assert server_args.gpu_memory_utilization == 0.80
         assert server_args.speculative_exec_mode == 2
-        assert samples_trees(server_args) is (backend != "greedy")
+        assert uses_sampled_trees(server_args) is (backend != "greedy")
 
 
 def test_measure_run_refuses_sampled_rows_past_the_limit_up_front(
@@ -360,18 +372,16 @@ def test_measure_run_refuses_sampled_rows_past_the_limit_up_front(
         "--num-draft-tokens", "64", "--mamba-ssm-dtype", "float32",
     ]  # fmt: skip
     assert measure_run.eagle_harness_sampled_max_rows() == 1024
-    assert measure_run.parse_args(argv + ["--max-bs", "128"]).max_bs == 128
     for backend in ("triton", "flashinfer"):
         with pytest.raises(
             SystemExit,
             match=r"got 256 \* 8: lower --max-bs or measure argmax rounds with "
             "--sampling-backend greedy",
         ):
-            measure_run.parse_args(
-                argv + ["--max-bs", "256", "--sampling-backend", backend]
-            )
+            measure_run.main(argv + ["--max-bs", "256", "--sampling-backend", backend])
     greedy = argv + ["--max-bs", "256", "--sampling-backend", "greedy"]
-    assert measure_run.parse_args(greedy).max_bs == 256
+    engines = _measure_run_engines(monkeypatch, argv + ["--max-bs", "128"], greedy)
+    assert len(engines) == 2
 
 
 @pytest.mark.parametrize(
@@ -410,33 +420,6 @@ def test_speculative_serving_graphs_batches_up_to_its_capture_size(
 def test_measure_run_engine_runs_at_the_given_capture_size(monkeypatch) -> None:
     """measure_run's engine graphs batches up to --max-cudagraph-capture-size,
     as serving does; without it, up to the server's default."""
-    import transformers
-
-    from tokenspeed.runtime.configs import model_config
-    from tokenspeed.runtime.entrypoints import wire_driver
-    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
-    from tokenspeed.runtime.utils import hf_transformers_utils
-
-    engines = []
-
-    class Engine:
-        def __init__(self, args, **_) -> None:
-            engines.append(args)
-
-        def shutdown(self) -> None:
-            pass
-
-    def tokenizer(*_, **__):
-        return lambda text, add_special_tokens: {"input_ids": [1, 2, 3]}
-
-    monkeypatch.setattr(wire_driver, "WireDriver", Engine)
-    monkeypatch.setattr(hf_transformers_utils, "get_config", lambda *_, **__: None)
-    monkeypatch.setattr(model_config, "get_hf_text_config", lambda config: config)
-    monkeypatch.setattr(
-        transformers.AutoConfig, "from_pretrained", lambda *_, **__: None
-    )
-    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", tokenizer)
-    monkeypatch.setattr(measure_run, "measure_batch", lambda *_: True)
     argv = [
         "--model", "target", "--draft-model", "draft", "--run-dir", "run",
         "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",
@@ -444,8 +427,9 @@ def test_measure_run_engine_runs_at_the_given_capture_size(monkeypatch) -> None:
         "--num-draft-tokens", "16", "--start-bs", "8", "--max-bs", "8",
         "--mamba-ssm-dtype", "float32",
     ]  # fmt: skip
-    measure_run.main(argv)
-    measure_run.main(argv + ["--max-cudagraph-capture-size", "256"])
+    engines = _measure_run_engines(
+        monkeypatch, argv, argv + ["--max-cudagraph-capture-size", "256"]
+    )
     assert "--max-cudagraph-capture-size" not in engines[0]
     assert engines[1][-2:] == ["--max-cudagraph-capture-size", "256"]
 

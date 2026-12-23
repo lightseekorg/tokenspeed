@@ -51,7 +51,7 @@ __all__ = [
     "decode_graph_floors",
     "first_rank_value",
     "load_run_config",
-    "samples_trees",
+    "uses_sampled_trees",
     "validate_server_args",
 ]
 
@@ -170,7 +170,7 @@ class EagleHarnessConfig:
     """``--speculative-exec-mode``, ``--speculative-data-path``,
     ``--speculative-compute-intensity`` and ``--speculative-chain-width-table``;
     ``sampled_trees`` is active outside cost measurement, and in it under a
-    tree rejection sampling backend (:func:`samples_trees`)."""
+    tree rejection sampling backend (:func:`uses_sampled_trees`)."""
 
     exec_mode: int
     data_path: str
@@ -205,7 +205,7 @@ class EagleHarnessConfig:
             data_path=server_args.speculative_data_path,
             compute_intensity=server_args.speculative_compute_intensity,
             is_moe_target=_routes_experts(model_config.hf_text_config),
-            sampled_trees=samples_trees(server_args),
+            sampled_trees=uses_sampled_trees(server_args),
             seed=server_args.seed,
             eos_token_id=min(eos_token_ids) if eos_token_ids else None,
             chain_width_table=chain_width_table(server_args),
@@ -281,7 +281,7 @@ _T = TypeVar("_T")
 TREE_REJECTION_SAMPLING_BACKENDS = ("flashinfer", "triton")
 
 
-def samples_trees(server_args: ServerArgs) -> bool:
+def uses_sampled_trees(server_args: ServerArgs) -> bool:
     """Whether rounds draw sampled children and verify against a draft q:
     serving (exec modes 0 and 1) always; exec mode 2 when it runs a tree
     rejection sampling backend, so the draft and verify costs it measures
@@ -418,7 +418,7 @@ def validate_server_args(server_args: ServerArgs) -> None:
             f"requests per rank{' in exec mode 2' if mode == 2 else ''}; got "
             f"--max-num-seqs {server_args.max_num_seqs}"
         )
-    if samples_trees(server_args) and not chain:
+    if uses_sampled_trees(server_args) and not chain:
         # Imported here: the kernel package needs a device at import; ServerArgs does not.
         from tokenspeed_kernel.ops.sampling.eagle_harness import (
             eagle_harness_sampled_max_rows,

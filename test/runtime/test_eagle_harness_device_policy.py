@@ -60,7 +60,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     DevicePolicy,
-    publishes_verify_num,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
     WTable,
@@ -654,23 +653,6 @@ def test_device_chained_rounds_refuse_a_w_table(tmp_path) -> None:
         pytest.raises(ValueError, match="no verify width table"),
     ):
         _policy(cost_data, topk=s.topk, depth=s.depth, verify=s.verify, w_table=table)
-
-
-@pytest.mark.parametrize(
-    "intensity, device_chain, publishes",
-    [
-        ("high_intensity", False, True),
-        ("low_intensity", False, True),
-        ("high_intensity", True, False),
-        ("chain_intensity", False, False),
-    ],
-)
-def test_only_host_launched_tree_rounds_publish_verify_num(
-    intensity: str, device_chain: bool, publishes: bool
-) -> None:
-    """The one predicate the policy and the drafter's table resolution share:
-    chains and device-chained tree rounds publish no verify_num."""
-    assert publishes_verify_num(intensity, device_chain) is publishes
 
 
 def _round_cap(

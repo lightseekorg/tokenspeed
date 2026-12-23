@@ -43,7 +43,6 @@ instead, which ends the batch at the same round on every rank.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
@@ -213,11 +212,8 @@ class CostMeasurement:
         rank: int,
         eos_token: int,
         device: torch.device,
-        verify_full_window: Callable[[], bool],
     ) -> None:
         self.run_dir = run_dir
-        # Whether every verify forwards the full window.
-        self.verify_full_window = verify_full_window
         self.config_path = os.path.join(run_dir, "config", "measure_config.json")
         self.tree_depth = tree_depth
         self.tp_group = tp_group
@@ -331,11 +327,12 @@ class CostMeasurement:
         """Whether rank 0 holds the finished batch's samples, not written yet."""
         return self.recorder and self.finished and not self.written
 
-    def write_model_records(self) -> str:
-        """Write the batch's raw stage samples and full-window record under
-        ``test/bs_<n>``; returns that directory."""
+    def write_model_records(self, full_window: bool) -> str:
+        """Write the batch's raw stage samples and full-window record (whether
+        every verify forwarded the full window) under ``test/bs_<n>``; returns
+        that directory."""
         test_dir = os.path.join(self.run_dir, "test", f"bs_{self.measured_batch_size}")
         save_records(test_dir, self.records)
-        write_full_window(test_dir, self.verify_full_window())
+        write_full_window(test_dir, full_window)
         self.written = True
         return test_dir

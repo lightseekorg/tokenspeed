@@ -88,7 +88,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.device_chain import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     DevicePolicy,
-    publishes_verify_num,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.lanes import (
     Eagle4TreeLanes,
@@ -509,7 +508,6 @@ class EagleHarness(Eagle4):
                 rank=mapping.rank,
                 eos_token=harness.eos_token_id,
                 device=self.device,
-                verify_full_window=self._verify_full_only,
             )
             return MeasurePolicy(
                 verify_num=verify_num,
@@ -539,8 +537,10 @@ class EagleHarness(Eagle4):
         # an explicit table caps nothing.)
         full_only = self._verify_full_only()
         if full_only and caps.w_table is not None:
-            publishes = publishes_verify_num(
-                harness.compute_intensity, self._device_chain_available
+            # Only host-launched tree rounds publish a verify_num to cap.
+            publishes = (
+                harness.compute_intensity != "chain_intensity"
+                and not self._device_chain_available
             )
             if caps.source == "env" and publishes:
                 logger.warning(
@@ -833,7 +833,8 @@ class EagleHarness(Eagle4):
             # whose next verify reads this round's width: cap it by both
             # (else a small prefill makes the whole batch verify full trees).
             ctx_len = self.input_buffers.mean_context_len
-            joined = self._cap_batch_size(bs, num_extends)
+            # The batch the next verify reads (_join_round_slots).
+            joined = bs if num_extends < bs else max(bs, len(self._round_slots))
             if joined > bs:
                 # The joined requests' mean, the rest at the batch's before.
                 ctx_len = (bs * ctx_len + (joined - bs) * self._decode_ctx) // joined
@@ -879,38 +880,19 @@ class EagleHarness(Eagle4):
             self._carried_verify_num = 0
             return
         self._round_slots |= slots
+        # Only where some batch's verify may forward fewer rows per request
+        # than the full window does the joined batch's verify read it.
         if (
             self.measurement is None
             and self._round_published
-            and self._verify_narrows()
+            and any(
+                len(self.decode_graph_query_capacities(n)) > 1
+                for n in {1, min(2, self.input_buffers.max_bs)}
+            )
         ):
             self._carried_verify_num = max(
                 self._carried_verify_num, self._wait_verify_num()
             )
-
-    def _verify_narrows(self) -> bool:
-        """Whether some batch's verify may forward fewer rows per request
-        than the full window (``verify_graph_widths``), so a joined batch's
-        verify reads the carried ``verify_num``."""
-        if self._verify_full_only():
-            return False
-        window = self.spec_num_tokens
-        return any(
-            len(verify_graph_widths(bs, window, full_only=False)) > 1
-            for bs in {1, min(2, self.input_buffers.max_bs)}
-        )
-
-    def _cap_batch_size(self, bs: int, num_extends: int) -> int:
-        """The batch size whose verify width caps a round of ``bs`` requests
-        takes (after ``_join_round_slots``): a prefill-only round's requests
-        join the decode batch, whose next verify reads their trees with the
-        batch's, so it takes the joined batch's (the last decode round's
-        requests and the prefill-only rounds' since; else its small batch
-        drafts trees as wide as an uncapped one, which the whole batch's next
-        verify then forwards)."""
-        if num_extends < bs:
-            return bs
-        return max(bs, len(self._round_slots))
 
     def _check_round_graphs(self, bs: int, graph_bs: int) -> None:
         """Refuse a round of ``bs`` requests on padded batch ``graph_bs`` that
@@ -941,7 +923,7 @@ class EagleHarness(Eagle4):
             bs, policy.draft_width, policy.verify_width_now, average_cache_len
         )
         if measurement.complete():
-            test_dir = measurement.write_model_records()
+            test_dir = measurement.write_model_records(self._verify_full_only())
             logger.info(f"EAGLE-Harness cost measurement: wrote {test_dir}")
 
     @override

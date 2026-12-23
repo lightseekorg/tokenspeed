@@ -20,50 +20,25 @@
 
 """EAGLE-Harness offline verify width tables: the builder.
 
-A verify width table (:class:`~.verify_caps.WTable`) caps each round's
-verify width per (live batch size, mean cached length bucket). The best
-width of ``bs`` requests at context ``L`` has the most accepted tokens per
-round time: ``AL(W) / t(W, L)``, where
+A verify width table (:class:`~.verify_caps.WTable`) caps each round's verify
+width per (live batch size, mean cached length bucket) at the width with the
+most accepted tokens per round time, ``AL(W) / t(W, L)``:
 
-* ``AL(W)`` is the accepted length per request had the round verified its
-  first ``W`` ranked nodes: the acceptance curves
-  ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` logs (exact counterfactuals:
-  a tree lists its nodes in rank order);
-* ``t(W, L)`` is a settled round's host time logged with the curves at width
-  ``R`` (``W`` itself when well measured, else the widest well-measured
-  width), plus the target's verify cost difference (measure_run's cost
-  data) ``cost(W, L) - cost(R, 0)``. The reference is taken at the first
-  context interval (a logged round's context is unknown), so an estimate
-  carries the offset ``cost(R, L_calib) - cost(R, 0)`` of a calibration at
-  mean context ``L_calib``.
+* ``AL(W)``: the accepted length per request had the round verified its first
+  ``W`` ranked nodes, from the curves ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS``
+  logs;
+* ``t(W, L)``: a settled round's logged host time at width ``R`` (``W`` when
+  well measured, else the widest well-measured width) plus measure_run's
+  verify cost difference ``cost(W, L) - cost(R, 0)``.
 
-Calibrate, then build::
+Batch sizes the cost data's full-window record marks (or, without one, those
+past speculative serving's default capture size of 80) verified the full
+window at every width: they score the full window alone and cap nothing.
 
-    # 1. cost data (measure_run), e.g. into RUN
-    # 2. serve on RUN logging the curves (ACCEPT_STATS turns the table off),
-    #    at the batch sizes of interest (a benchmark at a few concurrencies):
-    TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1 tokenspeed serve ... \\
-        --speculative-data-path RUN > acc_c64.log
-    # 3. the table, into RUN/w_table_h<W>.json for verify window W (serving
-    #    on RUN at that window then runs it):
+Usage (docs/configuration/speculative-decoding.md)::
+
     python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \\
         build --run-dir RUN --accept-log acc_*.log
-
-Batch sizes whose measured verifies forwarded the full window at every
-width (the cost data's full-window record: the measuring engine's
-``EagleHarness._verify_full_only``) have no narrower costs: the build costs
-them so. Cost
-data without the record was measured when eager batches, past speculative
-serving's default capture size of 80, verified the full window: the build
-takes those so.
-
-The build warns of logged round times not monotone in the batch size
-(:func:`_nonmonotone_round_times`; in the table's meta too).
-
-Batch sizes the logs or the cost data miss get no row (a batch reads its
-nearest lower row), except full-window batches with cost data, which keep an
-uncapped row; rows equal to the one below them, leading uncapped rows
-and trailing equal buckets are dropped (the table reads the same).
 """
 
 from __future__ import annotations
@@ -101,50 +76,35 @@ _ACCEPT = re.compile(r"bs(\d+) w(\d+) (\d+)r(?: ([\d.]+)ms)?(?: (\d+)q \[([^\]]*
 
 def parse_accept_logs(paths: list[str]) -> dict[int, dict[int, dict]]:
     """The last ``EAGLE-Harness accept curves`` line of each server log
-    (cumulative over its run), merged over the logs: cost data batch size ->
-    verify width -> ``{"rounds", "ms", "requests", "al": {w: accepted
-    length per request at width w}}`` (time rounds-weighted, curves
-    requests-weighted)."""
-    sums: dict[int, dict[int, dict]] = {}
+    (cumulative over its run), merged over the logs: batch size -> verify
+    width -> ``{"rounds", "ms", "requests", "al": {w: accepted length per
+    request at width w}}`` (time rounds-weighted, curves requests-weighted)."""
+    merged: dict[int, dict[int, dict]] = {}
     for path in paths:
-        last = None
+        last = ""
         with open(path, errors="replace") as f:
             for line in f:
                 if "EAGLE-Harness accept curves:" in line:
                     last = line.split("accept curves:", 1)[1]
-        if last is None:
-            continue
-        for part in last.split("|"):
-            m = _ACCEPT.search(part)
+        for m in map(_ACCEPT.search, last.split("|")):
             if m is None:
                 continue
-            bs, width, rounds = int(m[1]), int(m[2]), int(m[3])
-            e = sums.setdefault(bs, {}).setdefault(
-                width, {"rounds": 0, "ms_sum": 0.0, "requests": 0, "al_sum": {}}
+            rounds, requests = int(m[3]), int(m[5] or 0)
+            e = merged.setdefault(int(m[1]), {}).setdefault(
+                int(m[2]), {"rounds": 0, "ms": 0.0, "requests": 0, "al": {}}
             )
+            # Weighted sums, made means below.
             e["rounds"] += rounds
-            e["ms_sum"] += float(m[4] or 0.0) * rounds
-            requests = int(m[5] or 0)
+            e["ms"] += float(m[4] or 0.0) * rounds
             e["requests"] += requests
             for item in (m[6] or "").split():
                 w, actual = item.split(":")
-                w = int(w)
-                e["al_sum"][w] = (
-                    e["al_sum"].get(w, 0.0) + float(actual.split("/")[0]) * requests
-                )
-    merged: dict[int, dict[int, dict]] = {}
-    for bs, widths in sums.items():
-        for width, e in widths.items():
-            merged.setdefault(bs, {})[width] = {
-                "rounds": e["rounds"],
-                "ms": e["ms_sum"] / e["rounds"] if e["rounds"] else 0.0,
-                "requests": e["requests"],
-                "al": (
-                    {w: s / e["requests"] for w, s in e["al_sum"].items()}
-                    if e["requests"]
-                    else {}
-                ),
-            }
+                al = float(actual.split("/")[0]) * requests
+                e["al"][int(w)] = e["al"].get(int(w), 0.0) + al
+    for e in (e for widths in merged.values() for e in widths.values()):
+        e["ms"] = e["ms"] / e["rounds"] if e["rounds"] else 0.0
+        n = e["requests"]
+        e["al"] = {w: s / n for w, s in e["al"].items()} if n else {}
     return merged
 
 
@@ -153,10 +113,9 @@ def _nonmonotone_round_times(
 ) -> list[str]:
     """Each well-measured logged round time (``min_rounds``) above the
     smallest of the larger batch sizes' at its width by more than
-    ``MONOTONE_SLACK``, one line per (batch size, width) naming that batch
-    size. A round of more requests at one width takes no less time, unless
-    other work ran inside its rounds or its logs ran at a longer mean context
-    (say long-prefix runs at only some concurrencies)."""
+    ``MONOTONE_SLACK``. A round of more requests at one width takes no less
+    time, unless other work ran inside its rounds or its logs ran at a longer
+    mean context."""
     by_width: dict[int, list[tuple[int, float]]] = {}
     for bs in sorted(accept):
         for width, e in accept[bs].items():
@@ -164,11 +123,8 @@ def _nonmonotone_round_times(
                 by_width.setdefault(width, []).append((bs, e["ms"]))
     lines = []
     for width, times in sorted(by_width.items()):
-        for i, (bs, ms) in enumerate(times):
-            larger = times[i + 1 :]
-            if not larger:
-                continue
-            low_bs, low_ms = min(larger, key=lambda t: t[1])
+        for i, (bs, ms) in enumerate(times[:-1]):
+            low_bs, low_ms = min(times[i + 1 :], key=lambda t: t[1])
             if ms > low_ms * (1 + MONOTONE_SLACK):
                 lines.append(
                     f"bs{bs} w{width} {ms:.2f}ms > bs{low_bs}'s {low_ms:.2f}ms"
@@ -194,12 +150,6 @@ def _interp(points: dict[int, float], w: int) -> float | None:
     return points[a] + (points[b] - points[a]) * (w - a) / (b - a)
 
 
-def _cost_context(cost_data: dict[int, BatchCost]) -> int:
-    """The start of the last interval the cost data tells apart: interval
-    ``n - 1`` of ``n`` starts at ``n * step`` (and holds longer contexts)."""
-    return max(len(c.intervals) * c.cache_length_step for c in cost_data.values())
-
-
 def build_w_table(
     cost_data: dict[int, BatchCost],
     accept: dict[int, dict[int, dict]],
@@ -210,23 +160,12 @@ def build_w_table(
     min_rounds: int = MIN_ROUNDS,
     full_window: Container[int],
 ) -> tuple[WTable, dict[int, list[dict[int, tuple[float, float, float]]]]]:
-    """Per batch size with cost data and acceptance curves and per context
-    bucket of ``step`` tokens up to the one holding ``max_context`` (0: the
-    cost data's last interval start, so every interval is scored): the verify
-    graph width (of the graphs the cost data's widths verify on) with the
-    most accepted tokens per round time (module docstring).
-
-    The curve is the widest well-measured verify's (``min_rounds``), with
-    widths past it from wider verifies; the reference width ``R`` also needs
-    a cost. A graph width the cost data did not measure takes the cost of the
-    widest measured width timed on that graph: width 1's for a batch's 4-row
-    graph, and the widest measured width's for the narrowest graph holding
-    it. A window below the widest measured width interpolates its cost
-    instead (the widths past it ran on wider graphs). A batch in
-    ``full_window`` (the batch sizes the cost data measured at the full
-    window) forwards the full window at every width, so it scores the full
-    window alone, and its row caps nothing (also when its curve does not
-    reach ``verify_num``).
+    """Per batch size with cost data and a well-measured (``min_rounds``)
+    curve and per context bucket of ``step`` tokens up to the one holding
+    ``max_context`` (0: the cost data's last interval start): the verify graph
+    width with the most accepted tokens per round time. A batch in
+    ``full_window`` scores the full window alone; one unscored still gets an
+    uncapped row.
 
     Returns:
         The table (uncompacted), and per batch size and bucket each width's
@@ -236,29 +175,28 @@ def build_w_table(
         ValueError: No batch size has both cost data and a well-measured
             curve.
     """
-    max_context = max_context or _cost_context(cost_data)
-    # The last bucket holds max_context (and, read past the table, longer).
+    # Interval n - 1 of n starts at n * step (and holds longer contexts).
+    max_context = max_context or max(
+        len(c.intervals) * c.cache_length_step for c in cost_data.values()
+    )
     buckets = max_context // step + 1
     rows, report = [], {}
     for bs in sorted(accept):
         cost = cost_data.get(bs)
-        if cost is None:
-            continue
         logged = accept[bs]
         measured = {w: e for w, e in logged.items() if e["rounds"] >= min_rounds}
         curves = [w for w, e in logged.items() if e["al"]]
-        if not measured or not curves:
+        if cost is None or not measured or not curves:
             continue
+        # The widest well-measured curve, with wider widths from wider verifies.
         al: dict[int, float] = {}
         for w in sorted(curves, key=lambda w: (w in measured, w)):
             al.update(logged[w]["al"])
         base = _verify_ms(cost, 0)
-        # measure_run times a width on the narrowest verify graph holding it,
-        # or at the full window for a full-window batch: a graph costs its own
-        # width's time, else that of the widest measured width that ran on it
-        # (width 1 runs on a batch's 4-row graph; the widest measured width,
-        # on the narrowest graph holding it). A window below the widest
-        # measured width interpolates: the widths past it ran on wider graphs.
+        # measure_run times a width on the narrowest verify graph holding it
+        # (a full-window batch: the full window). A graph costs its own width's
+        # time, else the widest measured width's that ran on it; a window
+        # below the widest measured width interpolates.
         full = bs in full_window
         graph = {w: verify_graph_width(bs, w, verify_num, full_only=full) for w in base}
 
@@ -274,10 +212,8 @@ def build_w_table(
         )
         if ref is None:
             continue
-        # Each verify graph measure_run timed, once (a cap between two graph
-        # widths forwards the wider one's rows and accepts fewer).
-        # A full-window batch forwards the full window at every width: only
-        # it scores (narrower widths would differ by timing noise alone).
+        # Each verify graph once (a cap between two graph widths forwards the
+        # wider one's rows and accepts fewer).
         if full:
             widths = [verify_num]
         else:
@@ -285,11 +221,9 @@ def build_w_table(
         row, scores = [], []
         for k in range(buckets):
             # begin_round's interval of the bucket's middle.
-            middle = k * step + step // 2
-            interval = min(
-                max(middle // cost.cache_length_step - 1, 0), len(cost.intervals) - 1
+            at = _verify_ms(
+                cost, max((k * step + step // 2) // cost.cache_length_step - 1, 0)
             )
-            at = _verify_ms(cost, interval)
             best, best_score, entry = None, 0.0, {}
             for w in widths:
                 a = _interp(al, w)
@@ -316,8 +250,8 @@ def build_w_table(
             "verify width table: no batch size has cost data and an acceptance "
             f"curve of {min_rounds}+ rounds"
         )
-    # A full-window batch caps nothing, scored or not (say its curve stops
-    # short of the window): its row keeps the caps below it out.
+    # A full-window batch caps nothing, scored or not: its row keeps the caps
+    # below it out.
     scored = {bs for bs, _ in rows}
     rows += [
         (bs, (verify_num,) * buckets)
@@ -346,53 +280,34 @@ def compact_w_table(table: WTable, verify_num: int) -> WTable:
     return WTable(step=table.step, rows=tuple(rows))
 
 
-def _report(report: dict, out) -> None:
-    for bs, scores in report.items():
-        cells = []
-        for k, entry in enumerate(scores):
-            if k and entry == scores[k - 1]:
-                continue
-            cells.append(
-                f"ctx>={k}: "
-                + " ".join(f"w{w}={a}/{ms}ms/{t}t/s" for w, (a, ms, t) in entry.items())
-            )
-        print(f"  bs{bs}: " + " | ".join(cells), file=out)
-
-
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(
         prog="python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w",
         description=__doc__.split("\n\n")[0],
     )
-    sub = ap.add_subparsers(dest="command", required=True)
-    b = sub.add_parser("build", help="build a verify width table")
+    b = ap.add_subparsers(dest="command", required=True).add_parser(
+        "build", help="build a verify width table"
+    )
     b.add_argument("--run-dir", required=True, help="measure_run's run directory")
     b.add_argument(
-        "--accept-log",
-        nargs="+",
-        required=True,
+        "--accept-log", nargs="+", required=True,
         help="server logs with TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1",
-    )
+    )  # fmt: skip
     b.add_argument(
-        "--out",
-        default="",
+        "--out", default="",
         help="the table's path (default <run-dir>/w_table_h<verify window>.json; "
         "-: stdout only)",
-    )
+    )  # fmt: skip
     b.add_argument(
-        "--verify-num",
-        type=int,
-        default=0,
+        "--verify-num", type=int, default=0,
         help="the verify window (default: the cost data's widest width)",
-    )
+    )  # fmt: skip
     b.add_argument("--step", type=int, default=1024, help="context bucket tokens")
     b.add_argument(
-        "--max-context",
-        type=int,
-        default=0,
+        "--max-context", type=int, default=0,
         help="a context the last bucket holds (default: the cost data's last "
         "interval start)",
-    )
+    )  # fmt: skip
     b.add_argument("--min-rounds", type=int, default=MIN_ROUNDS)
     a = ap.parse_args(argv)
     cost_dir = os.path.join(a.run_dir, "cost")
@@ -401,9 +316,7 @@ def main(argv: list[str] | None = None) -> None:
     full_window = set()
     for bs in cost_data:
         recorded = read_full_window(os.path.join(cost_dir, f"bs_{bs}"))
-        if recorded is None:
-            recorded = bs > DEFAULT_SPECULATIVE_CAPTURE_SIZE
-        if recorded:
+        if bs > DEFAULT_SPECULATIVE_CAPTURE_SIZE if recorded is None else recorded:
             full_window.add(bs)
     accept = parse_accept_logs(a.accept_log)
     suspect = _nonmonotone_round_times(accept, a.min_rounds)
@@ -413,16 +326,18 @@ def main(argv: list[str] | None = None) -> None:
             file=sys.stderr,
         )
     table, report = build_w_table(
-        cost_data,
-        accept,
-        verify_num=verify_num,
-        step=a.step,
-        max_context=a.max_context,
-        min_rounds=a.min_rounds,
-        full_window=full_window,
-    )
+        cost_data, accept, verify_num=verify_num, step=a.step,
+        max_context=a.max_context, min_rounds=a.min_rounds, full_window=full_window,
+    )  # fmt: skip
     print(f"verify window {verify_num}; per batch size and context bucket:")
-    _report(report, sys.stdout)
+    for bs, scores in report.items():
+        cells = [
+            f"ctx>={k}: "
+            + " ".join(f"w{w}={al}/{ms}ms/{t}t/s" for w, (al, ms, t) in entry.items())
+            for k, entry in enumerate(scores)
+            if not k or entry != scores[k - 1]
+        ]
+        print(f"  bs{bs}: " + " | ".join(cells))
     data = compact_w_table(table, verify_num).to_json()
     # Served only at this verify window.
     data["window"] = verify_num

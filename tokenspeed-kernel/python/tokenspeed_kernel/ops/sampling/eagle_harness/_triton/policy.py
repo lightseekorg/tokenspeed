@@ -124,18 +124,6 @@ def _batch_cut(bench_batch_size, exec_mode, bs):
 
 
 @triton.jit
-def _verify_floor(tier_table_ptr, tiny, tier, verify_cap):
-    """A tree round's verify floor: its cost variant's, bounded by the
-    round's verify cap (state ``_VERIFY_CAP``, which the host writes; 0:
-    none), so a capped round drafts for the width it verifies."""
-    # The cost variant (and verify floor) of a tiny round.
-    _TINY_VARIANT: tl.constexpr = 4
-
-    floor = tl.load(tier_table_ptr + tl.where(tiny != 0, _TINY_VARIANT, tier))
-    return tl.where(verify_cap > 0, tl.minimum(floor, verify_cap), floor)
-
-
-@triton.jit
 def _commit(
     d,
     width,
@@ -167,6 +155,9 @@ def _commit(
     """Takes depth d's decision (a sampled round stops only at its planned
     depth): stops the round (its counts, the next sampled round's plan) or
     returns depth d + 1's slots."""
+    # The cost variant (and verify floor) of a tiny round.
+    _TINY_VARIANT: tl.constexpr = 4
+
     is_sampled = sampled != 0
     sampled_seen = tl.where(
         is_sampled & cost_stop & (sampled_seen < 0), d, sampled_seen
@@ -179,7 +170,10 @@ def _commit(
         stop_flat = flat
     else:
         # past * 2 in int64: a cut round records a measured width up to 2**31 - 1.
-        floor = _verify_floor(tier_table_ptr, tiny, tier, verify_cap)
+        floor = tl.load(tier_table_ptr + tl.where(tiny != 0, _TINY_VARIANT, tier))
+        # Bounded by the round's verify cap (0: none): a capped round drafts
+        # for the width it verifies.
+        floor = tl.where(verify_cap > 0, tl.minimum(floor, verify_cap), floor)
         past = tl.maximum(hist_max, floor).to(tl.int64)
         stop_verify_count = tl.minimum(
             tl.minimum(verify_num, start).to(tl.int64),
@@ -361,7 +355,8 @@ def _policy_begin_round_kernel(
     else:
         # The round's verify cap, which the host writes (0: none).
         verify_cap = tl.load(state_ptr + _VERIFY_CAP)
-        floor = _verify_floor(tier_table_ptr, tiny, tier, verify_cap)
+        floor = tl.load(tier_table_ptr + tl.where(tiny != 0, _TINY_VARIANT, tier))
+        floor = tl.where(verify_cap > 0, tl.minimum(floor, verify_cap), floor)
         past_verify_num = tl.where(live, tl.maximum(hist_max, floor), 0)
         state_hist_max = tl.where(live, hist_max, 0)
         # Only chains have width table rounds.

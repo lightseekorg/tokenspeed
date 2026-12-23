@@ -56,13 +56,6 @@ def booked_batch_sizes(cost_batch_sizes: Iterable[int], max_bs: int) -> list[int
     ]
 
 
-def _curve_widths(width: int) -> list[int]:
-    """The widths a ``width`` verify's curve is logged at: the powers of two
-    up to ``width``, and ``width``."""
-    widths = [1 << i for i in range(width.bit_length()) if 1 << i < width]
-    return widths + [width]
-
-
 class AcceptStats:
     """Actual and predicted accepted lengths per verify width.
 
@@ -196,10 +189,11 @@ class AcceptStats:
                 s = sums.cpu()
                 requests = float(s[2, 0])
                 if requests > 0:
+                    pow2 = [1 << i for i in range(width.bit_length()) if 1 << i < width]
                     curve = " ".join(
                         f"{w}:{float(s[0, w - 1]) / requests:.3f}/"
                         f"{float(s[1, w - 1]) / requests:.3f}"
-                        for w in _curve_widths(width)
+                        for w in [*pow2, width]
                     )
                     text += f" {int(requests)}q [{curve}]"
                 if float(s[2, 1]) > 0:

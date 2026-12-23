@@ -35,7 +35,6 @@ __all__ = [
     "DEFAULT_SPECULATIVE_CAPTURE_SIZE",
     "FULL_WINDOW_RECORD",
     "MIN_VERIFY_WIDTH",
-    "keep_full_window",
     "read_full_window",
     "verify_graph_width",
     "verify_graph_widths",
@@ -116,14 +115,3 @@ def read_full_window(batch_dir: str) -> bool | None:
         return None
     with open(path, encoding="utf-8") as f:
         return bool(json.load(f)["full_window"])
-
-
-def keep_full_window(test_dir: str, cost_dir: str) -> bool:
-    """The measurement engine's full-window record of a batch (its
-    ``test_dir`` samples), kept with the batch's cost (``cost_dir``) for
-    ``offline_w``; raises without one."""
-    full_window = read_full_window(test_dir)
-    if full_window is None:
-        raise RuntimeError(f"{test_dir}: the engine wrote no full-window record")
-    write_full_window(cost_dir, full_window)
-    return full_window
