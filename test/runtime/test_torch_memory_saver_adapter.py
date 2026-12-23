@@ -1332,6 +1332,62 @@ def test_qwen_flat_kv_survives_repeated_release():
     _run_with_cuda_memory_saver(_check_qwen_flat_kv_on_cuda)
 
 
+@torch.inference_mode()
+def _check_ple_device_lookup_on_cuda():
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.layers.ple_lookup import PLELookup
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    source = torch.arange(256).view(64, 4).float().to(torch.float8_e4m3fn)
+    with saver.region(tag="weights", enable_cpu_backup=True), torch.device("cuda"):
+        lookup = PLELookup(
+            Mapping(rank=0, world_size=1),
+            vocab_size=64,
+            ngram_heads=2,
+            head_dim=4,
+            storage_dtype=source.dtype,
+            output_dtype=torch.bfloat16,
+            offload=False,
+            table_layout="global_sharded",
+            enable_hot_cache=False,
+            prefix="",
+        )
+        lookup.load_shard(source, 0, 1, prescanned=False)
+    lookup.load_scale(torch.tensor(0.25))
+    with saver.named_region("executor_inputs"):
+        ids = torch.arange(48, device="cuda").view(-1, 2)
+
+    def run(tokens):
+        layout = lookup.make_layout(None, tokens)
+        return lookup.finish(lookup.start(ids[:tokens], layout))
+
+    run(1)
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+        output = run(1)
+
+    weight = lookup.ngram_embedding.weight.view(torch.uint8)
+    for tokens in (1, 24, 3):
+        ids.add_(1)
+        expected = (source.float()[ids.cpu()] * 0.25).bfloat16().flatten(-2)
+        torch.testing.assert_close(run(tokens).cpu(), expected[:tokens], rtol=0, atol=0)
+        snapshots = [(t, t.data_ptr(), t.cpu()) for t in (weight, ids)]
+        _assert_sleep_cycle_zero_ordinary_bytes(saver, snapshots)
+        graph.replay()
+        torch.testing.assert_close(output.cpu(), expected[:1], rtol=0, atol=0)
+        torch.testing.assert_close(run(tokens).cpu(), expected[:tokens], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_ple_device_lookup_survives_repeated_release():
+    _run_with_cuda_memory_saver(_check_ple_device_lookup_on_cuda)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
