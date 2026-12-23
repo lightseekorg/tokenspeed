@@ -4120,8 +4120,7 @@ program histograms all route ids, so programs need no communication.
 Each projection launches a static grid bound of row tiles times output column
 blocks, tile-major, so active tiles dispatch first and the trailing programs
 exit after reading the tile ends. A program owns `BLOCK_M` routes of one
-expert (16 rows while experts average at most 12 routes, `routes / num_experts`,
-32 up to 16, else 64) and `BLOCK_N`
+expert (16 rows up to 3072 routes, 32 up to 4096, else 64) and `BLOCK_N`
 output columns, and streams K in `BLOCK_K` blocks: the packed weights, their
 E8M0 scales and the gathered input rows go straight to LDS (`buffer_load ...
 lds`, `STAGES` blocks in flight), into the padded operand layouts of
@@ -4137,6 +4136,12 @@ accumulator columns that are never stored. The up projection gathers each
 route's token row of `x` and stores its activations in plan order; the down
 projection reads a tile's rows from one int64 base, so the intermediate has
 no 32-bit bound, and stores each output row by route.
+
+The row-tile bounds count every route in `topk_ids`; on any EP layout a local
+expert averages `routes / num_experts` of them. The router's expert count is
+not an input, so the bounds are 12 and 16 routes an expert of a 256-expert
+router. Other routers get the same results, since every tile height
+accumulates in the same K order, at a tile height that may be slower.
 
 Three details keep the copies pipelined. The expert index and the tile's
 first row go through `readfirstlane`, since buffer descriptors built from a

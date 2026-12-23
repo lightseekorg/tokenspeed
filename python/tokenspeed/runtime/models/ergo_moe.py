@@ -217,7 +217,6 @@ class ErgoRoutedExperts(nn.Module):
             self.down_proj,
             self.up_proj_scale,
             self.down_proj_scale,
-            num_experts=self.num_experts,
             output_dtype=torch.float32 if self.mapping.has_tp else x.dtype,
         )
         # The TP/EP group sums each selected expert's TP slices and the

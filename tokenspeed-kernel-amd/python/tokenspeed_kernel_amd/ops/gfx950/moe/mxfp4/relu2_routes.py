@@ -380,8 +380,6 @@ def launch_gluon_relu2_moe_routes_gfx950(
     up_scale: torch.Tensor,
     down_scale: torch.Tensor,
     output_dtype: torch.dtype,
-    *,
-    num_experts: int,
 ) -> torch.Tensor:
     """Compute unweighted squared-ReLU projections of MXFP4 expert routes.
 
@@ -399,8 +397,6 @@ def launch_gluon_relu2_moe_routes_gfx950(
         up_scale: E8M0 scale bytes [E, I, H / 32].
         down_scale: E8M0 scale bytes [E, H, I / 32].
         output_dtype: BF16 for complete projections or FP32 for TP partials.
-        num_experts: Number of experts the router selects from, on all EP
-            ranks; the routes an expert gets on average set the row tiles.
 
     Returns:
         Contiguous [tokens * top_k, H] projections in flattened route order.
@@ -421,10 +417,9 @@ def launch_gluon_relu2_moe_routes_gfx950(
     if routes == 0:
         return torch.empty((0, hidden), dtype=output_dtype, device=x.device)
     # Taller row tiles once an expert's routes span several 16-row tiles, each
-    # streaming its weights: past 12 routes an expert on average.
-    block_rows = (
-        16 if routes <= 12 * num_experts else 32 if routes <= 16 * num_experts else 64
-    )
+    # streaming its weights. The bounds are 12 and 16 routes an expert of a
+    # 256-expert router; the inputs do not carry the router's expert count.
+    block_rows = 16 if routes <= 3072 else 32 if routes <= 4096 else 64
     outputs, sorted_routes, starts, tile_ends = (
         launch_gluon_relu2_moe_routes_plan_gfx950(
             topk_ids, expert_start, local_experts, block_rows, hidden, output_dtype

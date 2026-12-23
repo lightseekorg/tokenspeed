@@ -132,8 +132,6 @@ def triton_relu2_moe_routes(
     up_scale: torch.Tensor | None,
     down_scale: torch.Tensor | None,
     output_dtype: torch.dtype,
-    *,
-    num_experts: int,
 ) -> torch.Tensor:
     """Compute unweighted squared-ReLU projections for selected routes.
 
@@ -149,8 +147,6 @@ def triton_relu2_moe_routes(
         up_scale: E8M0 scale bytes [E, I, H / 32] for MXFP4, or None for BF16.
         down_scale: E8M0 scale bytes [E, H, I / 32] for MXFP4, or None for BF16.
         output_dtype: BF16 for complete projections or FP32 for TP partials.
-        num_experts: Number of experts the router selects from, on all EP
-            ranks. This kernel's row tiles do not depend on it.
 
     Returns:
         Contiguous [tokens * top_k, H] projections in flattened route order.

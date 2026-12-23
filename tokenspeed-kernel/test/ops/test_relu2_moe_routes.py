@@ -62,15 +62,7 @@ def test_relu2_routes_and_per_expert_norm(packed):
         ids = torch.randint(experts + start + 1, (tokens, top_k), device="cuda")
         weights = torch.rand(tokens, top_k, device="cuda").bfloat16()
         routes = relu2_moe_routes(
-            x,
-            ids,
-            start,
-            up,
-            down,
-            up_scale,
-            down_scale,
-            num_experts=experts + start + 1,
-            output_dtype=x.dtype,
+            x, ids, start, up, down, up_scale, down_scale, output_dtype=x.dtype
         )
         output = expert_norm_combine(routes, ids, weights, scale, start, 1e-12)
         reference = torch.zeros(
@@ -109,14 +101,6 @@ def test_relu2_expert_weight_offsets_above_int32():
     x = torch.full((1, width), 0.5, device="cuda", dtype=torch.bfloat16)
     ids = torch.full((1, 1), experts - 1, device="cuda", dtype=torch.int32)
     actual = relu2_moe_routes(
-        x,
-        ids,
-        0,
-        weight,
-        weight,
-        None,
-        None,
-        num_experts=experts,
-        output_dtype=torch.float32,
+        x, ids, 0, weight, weight, None, None, output_dtype=torch.float32
     )
     torch.testing.assert_close(actual, x.float().square(), rtol=0, atol=0)
