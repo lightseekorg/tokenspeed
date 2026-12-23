@@ -388,11 +388,17 @@ TEST(DeviceSegmentAdmissionTest, IneligibleWriteBackLayoutsStillEvictThroughTheB
         const CacheKey key{.group_id = 0, .content_hash = ContentHash{"old"}};
         auto block = device.AcquireBlock(0);
         cache.CacheDeviceBlock(block, key, 0, CacheBoundaryKind::kChunk, 1);
-        block.reset();
         // A cold request needs one parent per group, including the cached one.
         std::vector<BlockTable> tables(specs.size());
+        // On an unranked layout the walk discovers the pin and sets it aside.
+        const auto& index = cache.GroupPrefixIndex(0);
+        ASSERT_EQ(index.PotentiallyEvictableEntries(device), 1u);
+        ASSERT_FALSE(AdmitForTest(cache, tables, 1));
+        EXPECT_EQ(index.PotentiallyEvictableEntries(device), 0u);
+        block.reset();
+        EXPECT_EQ(index.PotentiallyEvictableEntries(device), 1u);
         ASSERT_TRUE(AdmitForTest(cache, tables, 1));
-        EXPECT_FALSE(cache.GroupPrefixIndex(0).Contains(device, key));
+        EXPECT_FALSE(index.Contains(device, key));
         cache.Free(tables);
     };
     const CacheGroupSpec full{.attn_kind = AttnKind::kFull, .block_granularity = kPage};

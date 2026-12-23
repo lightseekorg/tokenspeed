@@ -385,7 +385,7 @@ protected:
         // A peer offer can release capacity between plans. If even every
         // unpinned entry would fall short, keep the ordinary scan and retry
         // cadence. This hint never rejects an admission.
-        const bool reuse_pins = boundary_tree_.UsesPinnedEntryBound() ||
+        const bool reuse_pins = store_.UsesDevicePinnedEntryBound() ||
                                 CouldFitAfterEviction(
                                     demands,
                                     [&](std::size_t i) {

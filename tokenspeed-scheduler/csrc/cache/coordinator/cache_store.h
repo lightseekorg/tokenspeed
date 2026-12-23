@@ -151,6 +151,9 @@ public:
     }
     const PrefixCacheEvictionConfig& EvictionConfig() const { return eviction_config_; }
     bool WritesBackEvictions() const { return write_back_evictions_; }
+    bool UsesDevicePinnedEntryBound() const noexcept {
+        return use_pinned_entry_bound_ && boundary_tree_.RanksDeviceSegments();
+    }
     bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
     const RecoveryIndex& RecoveryDependencies() const { return recovery_index_; }
     GdsRankWorker* GdsRanker() const noexcept { return gds_ranker_.get(); }
@@ -455,6 +458,7 @@ private:
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
     GdsEvictionStats gds_stats_;
     bool write_back_evictions_;
+    const bool use_pinned_entry_bound_;
     PrefixCacheEvictionConfig eviction_config_{PrefixCacheEvictionConfig::Lru()};
     BlockPool& pool_;
     BlockPool* const host_pool_;

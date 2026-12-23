@@ -1117,7 +1117,7 @@ TEST(PrefixCacheIndexDeviceOrderTest, RankTracksTiesRelocationAndRemoval) {
                                            .has_disk_tier = false,
                                            .queue_dead_candidates = false},
                       nullptr};
-    tree.EnableDeviceSegmentRanking(/*use_pinned_entry_bound=*/true);
+    tree.EnableDeviceSegmentRanking();
     PrefixCacheIndex index(kGroupId);
     index.TrackBoundaries(tree, device, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*state=*/false, /*closed=*/true);
     std::vector<CacheKey> keys;
@@ -1183,7 +1183,7 @@ TEST(PrefixCacheIndexDeviceOrderTest, DestroyingAnIndexDetachesOnlyItsRankedDevi
                                            .has_disk_tier = false,
                                            .queue_dead_candidates = true},
                       nullptr};
-    tree.EnableDeviceSegmentRanking(/*use_pinned_entry_bound=*/true);
+    tree.EnableDeviceSegmentRanking();
     const std::vector<std::string> hashes{"shared"};
     const auto publication = tree.LinkPublication(CompletedPages{.prefix_hashes = hashes, .first_new_prefix_page = 0});
     const auto* node = tree.Find(ContentHash{"shared"});

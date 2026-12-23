@@ -207,7 +207,7 @@ public:
         const auto& index = coordinator.GroupPrefixIndex(0);
         Require(index.NumEntries(device_pool) == config_.TotalPages(), "all setup pages must be cached on Device");
         Require(index.NumEntries(*host_pool) == config_.TotalPages(), "all setup pages must be cached on Host");
-        uses_pinned_entry_bound_ = store.Boundaries().UsesPinnedEntryBound();
+        uses_pinned_entry_bound_ = store.UsesDevicePinnedEntryBound();
         switch (config_.mode) {
             case HitAndPinnedMode::kHitReacquire:
                 Require(index.NumPinnedEntries(device_pool) == 0,

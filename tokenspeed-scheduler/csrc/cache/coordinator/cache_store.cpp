@@ -108,6 +108,7 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
                        BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
                        std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound)
     : write_back_evictions_{write_back_evictions},
+      use_pinned_entry_bound_{use_pinned_entry_bound},
       pool_{pool},
       host_pool_{host_pool},
       disk_pool_{disk_pool},
@@ -137,7 +138,7 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
             if (!group.Spec().replayable) blocks += BlocksPerBoundary(group.Id());
         }
         if (blocks > 0 && blocks <= kMaxRankedBlocksPerPage) {
-            boundary_tree_.EnableDeviceSegmentRanking(use_pinned_entry_bound);
+            boundary_tree_.EnableDeviceSegmentRanking();
         }
     }
     for (CacheGroup& group : groups_) {

@@ -436,12 +436,14 @@ blocks per page, evicting any Device block at a boundary removes the same
 subtree. `selectClosedSegments` ranks each boundary by its earliest block
 in LRU order. Request reclaims and lone-request recovery use the block walk.
 Only ranked trees pool segment storage and retain it until teardown.
-Protected hits block ancestors for one admission. A live pin also blocks
-consecutive ancestors in rank order. `BoundaryTree` can remember one
-borrowed pin per blocked Device subtree. It rechecks the reference count
-on reuse and clears the path on removal. A peer CLOSE releases the offer
-under the scheduler lock. The next scan can evict the subtree once no
-other owner holds its blocks.
+Protected hits block ancestors for one admission. A live pin blocks every
+Device ancestor. When the scan finds a pin it can reuse, it skips ancestors
+that come next in rank order without recording a visit. It marks all other
+Device ancestors as blocked.
+`BoundaryTree` can remember one borrowed pin per blocked Device subtree.
+It rechecks the reference count on reuse and clears the path on removal.
+A peer CLOSE releases the offer under the scheduler lock. The next scan
+can evict the subtree once no other owner holds its blocks.
 
 Set both parameters to enable proactive eviction or omit both to keep it
 disabled. For example,
