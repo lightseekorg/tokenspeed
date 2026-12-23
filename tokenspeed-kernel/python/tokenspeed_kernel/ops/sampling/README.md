@@ -86,6 +86,11 @@ arithmetic and residual scan, replacing the batch gather with 64-bit row
 addressing so every sampling backend (chain, block, synthetic, and full) reads
 the proposal pool directly without a gather buffer.
 
+For finite top-k, Triton's `target_probs_from_pools` clears each tile of the
+dense target row while selecting that tile's candidates. The next launch
+merges candidates, applies top-p and scatters the normalized probabilities.
+This keeps excluded tokens at zero when the output buffer is reused.
+
 ## Packed probability sampling
 
 `sample_probs` draws from already filtered and normalized FP32 rows.
