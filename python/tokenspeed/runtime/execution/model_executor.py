@@ -3137,7 +3137,6 @@ class ModelExecutor:
             The rows' request slots, an int64 device tensor.
         """
         self.execution_stream.wait_stream(self.default_stream)
-        self._verify_step_id += 1
         with self.device_module.stream(self.execution_stream):
             if fuses_admission_rows(self.device):
                 # The reset and any downstream workspace invalidation share
@@ -3229,7 +3228,6 @@ class ModelExecutor:
             # the multimodal features. The runtime-state reads below need no
             # cross-stream wait -- their writers ran on execution_stream too.
             self.execution_stream.wait_stream(self.default_stream)
-        self._verify_step_id += 1
         with self.device_module.stream(self.execution_stream):
             bs = len(forward_op.request_ids)
             # Outside the graph: in-graph sites only OR into the flag buffer.
@@ -3958,7 +3956,6 @@ class ModelExecutor:
         """
         slots = [int(slot) for slot in req_pool_indices]
         self.execution_stream.wait_stream(self.default_stream)
-        self._verify_step_id += 1
         with self.device_module.stream(self.execution_stream):
             if self.attn_backend.needs_remote_cache_admissions:
                 admissions = RemoteCacheAdmission.from_prefill(remote_prefill, slots)
