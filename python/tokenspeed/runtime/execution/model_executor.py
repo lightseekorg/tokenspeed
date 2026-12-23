@@ -991,6 +991,7 @@ class ModelExecutor:
         # Throttles the mm_timing line inside execute_forward_op; the
         # per-round batch lines have their own counter on the control plane.
         self.log_step = 0
+        self._verify_step_id = 0
         self._prev_decode_bs: int = 0
         with self.memory_saver_adapter.named_region("executor_inputs"):
             self._sentinel_neg1 = torch.tensor(
@@ -2740,6 +2741,7 @@ class ModelExecutor:
         ranks to participate.
         """
         self.execution_stream.wait_stream(self.default_stream)
+        self._verify_step_id += 1
         with self.device_module.stream(self.execution_stream):
             graph_forward_mode = ForwardMode.DECODE
             ctx = ForwardContext(
@@ -2801,6 +2803,20 @@ class ModelExecutor:
                         block_tables_cpu={},
                         # A task, not a forward: the thread settled any pending round.
                         settle=lambda: None,
+                    )
+                if (
+                    self.drafter is not None
+                    and self.drafter.observes_verify_rounds
+                    and dp_metadata.all_decode_or_idle
+                ):
+                    empty = torch.empty(0, dtype=torch.int32, device=self.device)
+                    self.drafter.observe_round_outcomes(
+                        ctx,
+                        output_lengths=empty,
+                        request_ends=empty,
+                        graph_bs=self.forward_step.last_graph_bs,
+                        replay_variant=self.forward_step.last_graph_variant,
+                        step_id=self._verify_step_id,
                     )
                 return
 
@@ -2893,6 +2909,19 @@ class ModelExecutor:
                         **draft_kwargs,
                     )
                 self.drafter.finish_idle_forward(ctx)
+            if (
+                self.drafter is not None
+                and self.drafter.observes_verify_rounds
+                and dp_metadata.all_decode_or_idle
+            ):
+                self.drafter.observe_round_outcomes(
+                    ctx,
+                    output_lengths=empty,
+                    request_ends=empty,
+                    graph_bs=1,
+                    replay_variant="native",
+                    step_id=self._verify_step_id,
+                )
 
     # ------------------------------------------------------------------
     # Slot-state image (SlotStateExporter): the retraction snapshot's blob
@@ -3108,6 +3137,7 @@ class ModelExecutor:
             The rows' request slots, an int64 device tensor.
         """
         self.execution_stream.wait_stream(self.default_stream)
+        self._verify_step_id += 1
         with self.device_module.stream(self.execution_stream):
             if fuses_admission_rows(self.device):
                 # The reset and any downstream workspace invalidation share
@@ -3179,6 +3209,7 @@ class ModelExecutor:
         if not packed_extend:
             self._reset_valid_cache_length(forward_op)
         self.log_step += 1
+        self._verify_step_id += 1
         total_tokens = sum(forward_op.input_lengths)
         self._active_multimodal_context = multimodal_context
         self._active_positions_override = None
@@ -3198,6 +3229,7 @@ class ModelExecutor:
             # the multimodal features. The runtime-state reads below need no
             # cross-stream wait -- their writers ran on execution_stream too.
             self.execution_stream.wait_stream(self.default_stream)
+        self._verify_step_id += 1
         with self.device_module.stream(self.execution_stream):
             bs = len(forward_op.request_ids)
             # Outside the graph: in-graph sites only OR into the flag buffer.
@@ -3619,13 +3651,22 @@ class ModelExecutor:
                     num_extends=num_extends,
                     output_layout=ctx.output_layout,
                 )
-            if self.drafter is not None and total_tokens > 0:
+            if self.drafter is not None and (
+                total_tokens > 0 or self.drafter.observes_verify_rounds
+            ):
                 self.drafter.observe_round_outcomes(
                     ctx,
                     output_lengths=output_lengths,
                     request_ends=self.request_ends[:bs],
-                    graph_bs=self.forward_step.last_graph_bs,
-                    replay_variant=self.forward_step.last_graph_variant,
+                    graph_bs=(
+                        None if total_tokens == 0 else self.forward_step.last_graph_bs
+                    ),
+                    replay_variant=(
+                        "native"
+                        if total_tokens == 0
+                        else self.forward_step.last_graph_variant
+                    ),
+                    step_id=self._verify_step_id,
                 )
             with nvtx_range("output_d2h", color="green"):
                 output_d2h_start = time.perf_counter() if timing_enabled else 0.0
@@ -3917,6 +3958,7 @@ class ModelExecutor:
         """
         slots = [int(slot) for slot in req_pool_indices]
         self.execution_stream.wait_stream(self.default_stream)
+        self._verify_step_id += 1
         with self.device_module.stream(self.execution_stream):
             if self.attn_backend.needs_remote_cache_admissions:
                 admissions = RemoteCacheAdmission.from_prefill(remote_prefill, slots)

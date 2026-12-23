@@ -762,7 +762,8 @@ def test_observer_sees_raw_and_committed_lengths(
     assert data["proposal_kind"] == "point"
     if _HAS_NPU:
         torch.testing.assert_close(
-            data["draft_confidence"], torch.full((1, width - 1, 3), 0.5)
+            data["draft_confidence"],
+            torch.full((1, width - 1, 3), 0.5, device=data["draft_confidence"].device),
         )
 
 
@@ -1034,3 +1035,115 @@ def test_ascend_draft_proposal_sampler_logs_branch_once(monkeypatch):
     assert len(messages) == 1
     assert "writer=_sample_unfused" in messages[0]
     assert "draft_op_bound=False" in messages[0]
+
+
+def test_dflash_auto_registers_verify_observer_from_env(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+    created = []
+
+    class FakeObserver:
+        @classmethod
+        def from_env(cls, **kwargs):
+            created.append(kwargs)
+            return lambda obs: None
+
+    fake_mod = ModuleType("tokenspeed.runtime.execution.drafter.verify_observer")
+    fake_mod.VerifyObserver = FakeObserver
+    monkeypatch.setitem(
+        sys.modules, "tokenspeed.runtime.execution.drafter.verify_observer", fake_mod
+    )
+    monkeypatch.setenv("TOKENSPEED_VERIFY_DUMP_DIR", str(tmp_path))
+    monkeypatch.setenv("TOKENSPEED_VERIFY_REPLICA_ID", "1")
+    monkeypatch.setenv("TOKENSPEED_VERIFY_EP_GROUP_ID", "2")
+
+    @dataclass
+    class Buffers:
+        max_bs = 4
+
+    drafter = DFlash.__new__(DFlash)
+    BaseDrafter.__init__(drafter, 8, input_buffers=Buffers())
+    drafter.device = torch.device("cpu")
+    drafter._adaptive_enabled = False
+    drafter._native_bs1 = False
+    drafter._verify_dump_dir = str(tmp_path)
+    drafter.target_model = SimpleNamespace(mapping=SimpleNamespace(rank=5))
+    drafter.initialize_verify_capture()
+
+    assert drafter._verify_observer is not None
+    assert created == [
+        {
+            "max_bs": 4,
+            "device": torch.device("cpu"),
+            "spec_num_tokens": 8,
+            "replica_id": 1,
+            "ep_group_id": 2,
+            "rank": 5,
+        }
+    ]
+
+
+def test_observer_receives_step_id_and_idle_rounds():
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+
+    @dataclass
+    class States:
+        future_draft_q = None
+        draft_probs = None
+        point_proposals = True
+        vocab_size = 16
+        draft_confidence = None
+
+    @dataclass
+    class Buffers:
+        max_bs = 4
+
+    observed = []
+    drafter = DFlash.__new__(DFlash)
+    BaseDrafter.__init__(drafter, 8, runtime_states=States(), input_buffers=Buffers())
+    drafter.device = torch.device("cpu")
+    drafter._adaptive_enabled = False
+    drafter._native_bs1 = False
+    drafter._adaptive_verify = None
+    drafter._adaptive_npu = None
+    drafter._verify_dump_dir = None
+    drafter._observed_confidence = None
+    drafter.register_verify_observer(observed.append)
+    drafter.initialize_verify_capture()
+
+    idle_ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=0,
+        num_extends=0,
+        output_layout=ForwardOutputLayout(0, 0, 0, 8),
+        input_num_tokens=0,
+        forward_mode=ForwardMode.IDLE,
+    )
+    empty = torch.empty(0, dtype=torch.int32)
+    drafter.observe_round_outcomes(
+        idle_ctx,
+        output_lengths=empty,
+        request_ends=empty,
+        graph_bs=1,
+        replay_variant="native",
+        step_id=7,
+    )
+    (snap,) = observed
+    assert snap.step_id == 7
+    assert snap.actual_bs == 0
+    assert snap.graph_bs == 1
+    assert snap.query_capacity == 8
+    assert snap.padded is True
+    assert snap.replay_variant == "native"
+    assert snap.proposal_kind == "point"
+    assert snap.raw_verify_accept_len.numel() == 0
+    assert snap.seq_lens.numel() == 0
