@@ -1073,30 +1073,6 @@ TEST_F(GdsWriteBack, HostWithoutCapacityRequiresJointLogicalEviction) {
     EXPECT_EQ(cache.Prober().ProbePrefix(r8.hashes).device.num_common_tokens, 16);
 }
 
-TEST_F(GdsWriteBack, ExplicitPeerDemotionIsDroppedWithoutWriteBack) {
-    Point r4{16}, r8{32};
-    Publish(r4);
-    Publish(r8);
-    Use(r4);
-    Use(r8);
-    cache.SetCheckpointDemotion(true);
-    const std::array keys{CacheKey{.group_id = 1, .content_hash = r4.Hash()}};
-    const auto demoted = cache.DemoteEntriesWithEvents(keys, CacheCoordinator::DemotionCause::kPeerHandoff);
-    ASSERT_EQ(demoted.size(), 1u);
-    EXPECT_EQ(demoted[0].key, keys[0]);
-    EXPECT_EQ(demoted[0].tier, CacheTier::kDevice);
-    EXPECT_EQ(demoted[0].cause, CacheCoordinator::DemotionCause::kPeerHandoff);
-    Fill();
-    auto plan = Plan(1);
-    ASSERT_TRUE(plan);
-    ASSERT_EQ(Blocks(*plan), 1u);
-    CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
-    EXPECT_FALSE(Holds(r4));
-    EXPECT_TRUE(Holds(r8));
-    EXPECT_FALSE(transfers.StartEvictionStores());
-    EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0);
-}
-
 TEST_F(GdsEviction, SupersededRetentionHintDoesNotOverrideDeviceGds) {
     Point r4{16}, r8{32};
     Publish(r4);
@@ -1105,7 +1081,7 @@ TEST_F(GdsEviction, SupersededRetentionHintDoesNotOverrideDeviceGds) {
     Use(r8);
     cache.SetCheckpointDemotion(true);
     const std::array keys{CacheKey{.group_id = 1, .content_hash = r4.Hash()}};
-    EXPECT_EQ(cache.DemoteEntries(keys, CacheCoordinator::DemotionCause::kSupersededCheckpoint), 0);
+    EXPECT_EQ(cache.DemoteEntries(keys), 0);
     Fill();
     auto plan = Plan(1);
     ASSERT_TRUE(plan);
@@ -1422,7 +1398,7 @@ TEST_F(GdsWriteBack, SupersededHintDoesNotOverrideHostGds) {
         cache.Host().CacheHostBlock(block, key, std::nullopt);
     }
     cache.SetCheckpointDemotion(true);
-    EXPECT_EQ(cache.DemoteEntries(std::span{&key, 1}, CacheCoordinator::DemotionCause::kSupersededCheckpoint), 0);
+    EXPECT_EQ(cache.DemoteEntries(std::span{&key, 1}), 0);
     EXPECT_FALSE(cache.GroupPrefixIndex(1).Inspect(host, key)->metadata.demoted);
     EXPECT_FALSE(cache.GroupPrefixIndex(1).Inspect(device, key)->metadata.demoted);
 }

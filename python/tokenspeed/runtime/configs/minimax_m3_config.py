@@ -151,7 +151,8 @@ class MiniMaxM3Config(PretrainedConfig):
 
     model_type = "minimax_m3_vl"
     runtime_attention_arch = "MSA"
-    runtime_attention_layer_type = "minimax_m3_sparse"
+    # Newer transformers releases rename "minimax_m3_sparse" to "indexed_attention".
+    runtime_attention_layer_types = ("minimax_m3_sparse", "indexed_attention")
     sub_configs = {
         "text_config": MiniMaxM3VLTextConfig,
         "vision_config": MiniMaxM3VisionConfig,
@@ -196,8 +197,8 @@ class MiniMaxM3Config(PretrainedConfig):
             vision_config = MiniMaxM3VisionConfig(**vision_values)
 
         self.text_config = text_config
-        self.text_config.runtime_attention_layer_type = (
-            self.runtime_attention_layer_type
+        self.text_config.runtime_attention_layer_types = (
+            self.runtime_attention_layer_types
         )
         self.vision_config = vision_config
         self.image_token_index = image_token_index

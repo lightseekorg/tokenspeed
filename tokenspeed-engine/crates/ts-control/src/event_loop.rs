@@ -4559,9 +4559,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok((inputs, reports))
     }
 
-    /// The round's peer agreement, fed to the scheduler: the holder's
-    /// changes and the reader's answers and landings, then the clock its
-    /// deadlines run on. Returns whether anything happened.
+    /// Apply holder votes during agreement, then advance the peer clock
+    /// and deliver reader feedback. Returns whether the reader had events.
     fn peer_round(&mut self, reports: &[Vec<u8>]) -> Result<bool, LoopError> {
         let Some(peer) = self.peer.as_mut() else {
             return Ok(false);
@@ -4600,7 +4599,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
         }
-        peer.sample_scheduler(&mut self.scheduler, round.now_us);
+        peer.sample_scheduler(&self.scheduler, round.now_us);
         self.scheduler
             .advance_peer(round.now_us, &round.events)
             .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;

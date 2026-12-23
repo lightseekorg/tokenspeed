@@ -47,18 +47,33 @@ def _triton_softmax_pass1(
     logits_row_stride,
     has_temp_arr: tl.constexpr,
     has_skip: tl.constexpr,
+    write_greedy: tl.constexpr,
     block_size: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
     if has_skip:
         if tl.load(skip_top_ks_ptr + row) == 1:
+            if write_greedy:
+                # Greedy rows use the two existing scratch slots for the
+                # tile maximum and its lowest index instead of an exp sum.
+                cols = tile * block_size + tl.arange(0, block_size)
+                x = tl.load(
+                    logits_ptr + row * logits_row_stride + cols.to(tl.int64),
+                    mask=cols < vocab_size,
+                    other=float("nan"),
+                ).to(tl.float32)
+                maximum = tl.max(tl.where(x == x, x, -float("inf")), axis=0)
+                first = tl.min(tl.where(x == maximum, cols, vocab_size), axis=0)
+                off = row * tiles + tile
+                tl.store(pmax_ptr + off, maximum)
+                tl.store(psum_ptr + off, first.to(tl.float32, bitcast=True))
             if enable_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
             return
-    tile = tl.program_id(1)
     if has_temp_arr:
         temp = tl.load(temp_arr_ptr + row).to(tl.float32)
     else:
@@ -107,6 +122,7 @@ def _triton_softmax_pass2(
     out_row_stride,
     has_temp_arr: tl.constexpr,
     has_skip: tl.constexpr,
+    write_greedy: tl.constexpr,
     pad_tiles: tl.constexpr,
     block_size: tl.constexpr,
     enable_pdl: tl.constexpr,
@@ -114,12 +130,27 @@ def _triton_softmax_pass2(
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
     if has_skip:
         if tl.load(skip_top_ks_ptr + row) == 1:
+            if write_greedy:
+                parts = tl.arange(0, pad_tiles)
+                off = row * tiles + parts
+                maxima = tl.load(pmax_ptr + off, parts < tiles, -float("inf"))
+                first = tl.load(psum_ptr + off, parts < tiles, 0.0).to(
+                    tl.int32, bitcast=True
+                )
+                winners = (parts < tiles) & (maxima == tl.max(maxima, axis=0))
+                token = tl.min(tl.where(winners, first, vocab_size), axis=0)
+                cols = tile * block_size + tl.arange(0, block_size)
+                tl.store(
+                    out_ptr + row * out_row_stride + cols.to(tl.int64),
+                    (cols == token).to(tl.float32),
+                    mask=cols < vocab_size,
+                )
             if enable_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
             return
-    tile = tl.program_id(1)
     if has_temp_arr:
         temp = tl.load(temp_arr_ptr + row).to(tl.float32)
     else:
@@ -184,6 +215,7 @@ def triton_large_vocab_softmax(
     temp_val: float,
     skip_greedy_top_ks: torch.Tensor | None,
     enable_pdl: bool,
+    verify_top_ks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute row-wise FP32 softmax via a batch-invariant two-pass reduction.
 
@@ -203,6 +235,9 @@ def triton_large_vocab_softmax(
             rows equal to ``1`` are skipped and left untouched in ``output``.
         enable_pdl: Whether to launch with programmatic dependent launch and
             wait on preceding stores before reading inputs.
+        verify_top_ks: Alternative int32 limits for verification. Greedy rows
+            receive one-hot probabilities at the first non-NaN maximum.
+            All-NaN greedy rows have no winner and receive all zeros.
 
     Returns:
         ``output``, populated with normalized FP32 probabilities for every
@@ -244,16 +279,19 @@ def triton_large_vocab_softmax(
             f"temp_arr must be a contiguous 1D FP32 CUDA tensor of length "
             f"{rows} on {logits.device}"
         )
-    if skip_greedy_top_ks is not None and (
-        not skip_greedy_top_ks.is_cuda
-        or skip_greedy_top_ks.device != logits.device
-        or skip_greedy_top_ks.dtype != torch.int32
-        or skip_greedy_top_ks.ndim != 1
-        or not skip_greedy_top_ks.is_contiguous()
-        or skip_greedy_top_ks.shape[0] != rows
+    if verify_top_ks is not None and skip_greedy_top_ks is not None:
+        raise ValueError("greedy rows cannot be both skipped and written")
+    top_ks = verify_top_ks if verify_top_ks is not None else skip_greedy_top_ks
+    if top_ks is not None and (
+        not top_ks.is_cuda
+        or top_ks.device != logits.device
+        or top_ks.dtype != torch.int32
+        or top_ks.ndim != 1
+        or not top_ks.is_contiguous()
+        or top_ks.shape[0] != rows
     ):
         raise ValueError(
-            "skip_greedy_top_ks must be a contiguous 1D int32 CUDA tensor "
+            "skip_greedy_top_ks or verify_top_ks must be a contiguous 1D int32 CUDA tensor "
             f"of length {rows} on {logits.device}"
         )
     if rows == 0 or vocab_size == 0:
@@ -261,9 +299,9 @@ def triton_large_vocab_softmax(
     tiles = triton.cdiv(vocab_size, _SOFTMAX_BLOCK)
     pad_tiles = triton.next_power_of_2(tiles)
     has_temp_arr = temp_arr is not None
-    has_skip = skip_greedy_top_ks is not None
+    has_skip = top_ks is not None
     temp_ptr = temp_arr if has_temp_arr else output
-    skip_ptr = skip_greedy_top_ks if has_skip else output
+    skip_ptr = top_ks if has_skip else output
     launch_options = {"launch_pdl": True} if enable_pdl else {}
 
     with torch.cuda.device(logits.device):
@@ -281,6 +319,7 @@ def triton_large_vocab_softmax(
             logits.stride(0),
             has_temp_arr=has_temp_arr,
             has_skip=has_skip,
+            write_greedy=verify_top_ks is not None,
             block_size=_SOFTMAX_BLOCK,
             enable_pdl=enable_pdl,
             num_warps=4,
@@ -300,6 +339,7 @@ def triton_large_vocab_softmax(
             output.stride(0),
             has_temp_arr=has_temp_arr,
             has_skip=has_skip,
+            write_greedy=verify_top_ks is not None,
             pad_tiles=pad_tiles,
             block_size=_SOFTMAX_BLOCK,
             enable_pdl=enable_pdl,

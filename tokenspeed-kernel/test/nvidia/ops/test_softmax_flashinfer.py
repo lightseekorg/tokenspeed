@@ -30,6 +30,7 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.sampling.flashinfer import (
     softmax,
     softmax_batch_invariant,
+    try_verify_softmax,
 )
 from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
     _triton_softmax_pass1,
@@ -191,6 +192,37 @@ def test_softmax_skips_greedy_rows(
     assert (actual[~computed] == 7.0).all()
 
 
+@pytest.mark.parametrize("enable_pdl", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_verify_softmax_greedy_ties_and_partial_tiles(dtype, enable_pdl, device):
+    """Select the first non-NaN maximum even across tiles and padded lanes."""
+    vocab = 24577
+    logits = torch.full((7, vocab), -float("inf"), device=device, dtype=dtype)
+    logits[0, [11, 2048, vocab - 1]] = 5
+    logits[1, -1] = 2
+    logits[2, :4096] = float("nan")
+    logits[3].fill_(float("nan"))
+    logits[4, 17] = -0.0
+    logits[4, 8100] = 0.0
+    logits[5, [2049, vocab - 1]] = float("inf")
+    logits[6].normal_()
+    top_ks = torch.tensor([1] * 6 + [50], dtype=torch.int32, device=device)
+    temperatures = torch.linspace(0.5, 1.5, len(top_ks), device=device)
+    actual = triton_large_vocab_softmax(
+        logits,
+        torch.empty_like(logits, dtype=torch.float32),
+        temp_arr=temperatures,
+        temp_val=0.0,
+        skip_greedy_top_ks=None,
+        enable_pdl=enable_pdl,
+        verify_top_ks=top_ks,
+    )
+    expected = torch.zeros_like(actual)
+    expected[[0, 1, 2, 4, 5], [11, vocab - 1, 4096, 17, 2049]] = 1
+    expected[-1:] = softmax(logits[-1:], temperature=temperatures[-1:])
+    assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize("vocab", [129280, 151936])
 def test_large_vocab_softmax_reuses_compilation_across_row_counts(
     vocab: int, device: str
@@ -199,11 +231,17 @@ def test_large_vocab_softmax_reuses_compilation_across_row_counts(
     logits = torch.randn(257, vocab, dtype=torch.bfloat16, device=device)
     temperature = torch.linspace(0.5, 1.5, 257, device=device)
     softmax(logits[:4], temperature=temperature[:4], enable_pdl=False)
+    top_ks = torch.full((257,), 50, device=device, dtype=torch.int32)
+    try_verify_softmax(logits[:4], temperature[:4], top_ks[:4])
     with assert_no_triton_compile(_triton_softmax_pass1, _triton_softmax_pass2):
         for rows in (1, 16, 48, 128, 257):
             actual = softmax(
                 logits[:rows], temperature=temperature[:rows], enable_pdl=False
             )
+            verify = try_verify_softmax(
+                logits[:rows], temperature[:rows], top_ks[:rows]
+            )
+            assert torch.equal(actual, verify)
             expected = torch.softmax(
                 logits[:rows].float() / temperature[:rows, None], dim=-1
             )

@@ -99,6 +99,9 @@ __all__ = [
     "PostModelInitHook",
     "register_post_model_init_hook",
     "get_post_model_init_hooks",
+    "PostProfileReserveHook",
+    "register_post_profile_reserve_hook",
+    "get_post_profile_reserve_hooks",
     "PeerHostRegionPlanner",
     "register_peer_host_region_planner",
     "get_peer_host_region_planner",
@@ -295,6 +298,42 @@ def get_post_model_init_hooks() -> tuple[PostModelInitHook, ...]:
     """Return an immutable snapshot of the hooks in deterministic name order."""
     return tuple(
         _POST_MODEL_INIT_HOOKS[name] for name in sorted(_POST_MODEL_INIT_HOOKS)
+    )
+
+
+PostProfileReserveHook = Callable[["ServerArgs", int], int]
+_POST_PROFILE_RESERVE_HOOKS: dict[str, PostProfileReserveHook] = {}
+
+
+def register_post_profile_reserve_hook(name: str, hook: PostProfileReserveHook) -> None:
+    """Register a synchronous callback returning extra post-profile bytes to reserve."""
+    if not name or name != name.strip():
+        raise ValueError(
+            "Post-profile reserve hook name must be nonempty without surrounding whitespace"
+        )
+    if not callable(hook):
+        raise TypeError("Post-profile reserve hook must be callable")
+    for target in (hook, hook.__call__):
+        if (
+            inspect.iscoroutinefunction(target)
+            or inspect.isasyncgenfunction(target)
+            or inspect.isgeneratorfunction(target)
+        ):
+            raise TypeError("Post-profile reserve hook must be synchronous")
+    _put(
+        _POST_PROFILE_RESERVE_HOOKS,
+        name,
+        hook,
+        kind="post_profile_reserve",
+        override=False,
+    )
+
+
+def get_post_profile_reserve_hooks() -> tuple[tuple[str, PostProfileReserveHook], ...]:
+    """Return an immutable snapshot of (name, hook) pairs in deterministic name order."""
+    return tuple(
+        (name, _POST_PROFILE_RESERVE_HOOKS[name])
+        for name in sorted(_POST_PROFILE_RESERVE_HOOKS)
     )
 
 

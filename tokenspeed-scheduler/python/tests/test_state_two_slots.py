@@ -255,8 +255,6 @@ class TestDeferredDecodeState:
                 name="holder",
                 incarnation=1,
                 max_leases=4,
-                soft_pin_us=1000,
-                hard_pin_us=1000,
                 lookup_timeout_us=100,
                 min_fetch_tokens=cfg.prefix_granularity,
                 landing_tier=ts.PeerLandingTier.Host,

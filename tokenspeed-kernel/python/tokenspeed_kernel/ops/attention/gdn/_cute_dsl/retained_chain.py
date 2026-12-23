@@ -33,7 +33,7 @@ from cutlass.cute.runtime import from_dlpack, make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.memory import SmemAllocator
 from tokenspeed_kernel.ops.tuning import is_warming_up
-from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.platform import ArchVersion, current_platform, pdl_enabled
 
 _COMPILED: dict[tuple, object] = {}
 
@@ -3532,16 +3532,26 @@ def launch_gdn_retained(
     max_tokens = 4 if T_val <= 4 else 8
     max_hist = 16 if pending_replay.records.shape[1] <= 16 else 32
     gqa = HV // H
-    sm_count = current_platform().sm_count
+    platform = current_platform()
+    sm_count = platform.sm_count
     is_fp32_state = initial_state.dtype == torch.float32
     if is_fp32_state:
-        if B * HV <= 3 * sm_count:
+        # On SM107 the FP32 K = 32 ring returns wrong products for the first
+        # two slabs of a head on warps other than the one issuing the TMA
+        # loads, in both of its tiers, so every batch takes the K = 64 tier.
+        k32_ring = platform.arch_version != ArchVersion(10, 7)
+        if B * HV <= 3 * sm_count or not k32_ring:
             selected_tier = (1, 64)
         elif B * HV <= 5 * sm_count or gqa == 1:
             selected_tier = (1, 32)
         else:
             selected_tier = (gqa, 32)
-        all_tiers = ((1, 64), (1, 32), (gqa, 32)) if gqa > 1 else ((1, 64), (1, 32))
+        if not k32_ring:
+            all_tiers = ((1, 64),)
+        elif gqa > 1:
+            all_tiers = ((1, 64), (1, 32), (gqa, 32))
+        else:
+            all_tiers = ((1, 64), (1, 32))
     else:
         bf16_wave_ctas = 6 if (max_tokens == 4 and max_hist == 16) else 5
         if gqa > 1 and B * HV > bf16_wave_ctas * sm_count:

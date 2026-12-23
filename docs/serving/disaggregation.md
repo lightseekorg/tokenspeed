@@ -199,6 +199,25 @@ configuration as in the PD example.
 4. [Check worker registration](#check-worker-registration), and then
    [verify the EPD request path](#verify-encode-prefill-and-decode).
 
+### Encoder embedding cache
+
+Each encode TP rank caches vision embeddings, including deepstack rows.
+The vision tower skips an item only when every TP rank has its embedding
+in either tier. Encode ranks require a `tokenspeed-engine` build with
+native embedding cache support, even when caching is disabled.
+
+- `TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB` sets the device budget per rank
+  (default 4096 MiB). Zero disables both tiers.
+- `TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB` sets the pinned host budget
+  per rank for entries evicted from the device (default 0, disabled).
+  Each entry occupies whole 2 MiB pages. Positive budgets round down to
+  whole pages with a minimum of one page.
+
+Each rank allocates and pins its entire host buffer at startup. On NVIDIA,
+the encoder binds the buffer to the GPU's local NUMA node when the GPU
+reports one. On other accelerators, pinned allocator rounding can reduce
+the number of pages that fit in the budget.
+
 ### Optional: Send RVQ embeddings over HTTP
 
 RVQ-based VLMs can enable `TOKENSPEED_EPD_RVQ_TRANSPORT=http` on the native Encoder

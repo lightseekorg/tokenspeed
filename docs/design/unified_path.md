@@ -1115,7 +1115,7 @@ the same stage gathers the Engram layer's rows on the HC stream beside the
 preceding layer's own FFN and joins the fork before returning complete rows.
 The fork opens after the attention break, so this overlap relies on the FFN
 holding no graph break; a decode monokernel launch skips Engram prefetch.
-On SM100/SM103, target and DSpark decode use packed CuTe mHC for up to 16
+On SM100/SM103/SM107, target and DSpark decode use packed CuTe mHC for up to 16
 local attention rows or 336 local FFN rows after padding and row selection.
 Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.
 Eligible shifted MegaMHC joins run inside the prefill graph segments. Warmup
@@ -3391,10 +3391,10 @@ KDA and GDN verify windows wider than one token default to 16 records on
 supported configurations. GDN at verify width 1 (ordinary decode, or MTP with
 `--speculative-num-steps 0`) retains history only when
 `--linear-attn-history-capacity` is set. The option sets the capacity and
-selects retained history when both GDN options are given. Each execution slot
-owns its accepted count, FP32 records, and pre-convolution ring. These survive
-reordering and rounds where the request is absent. A fresh owner starts with
-an empty slot.
+selects retained history when both GDN options are given. With the default
+Triton backend each execution slot owns its accepted count, FP32 records,
+and pre-convolution ring. These survive reordering and rounds where the
+request is absent. A fresh owner starts with an empty slot.
 
 One cross-layer launch prepares the live rows before eager or graph decode.
 It folds accepted records when the next full window would exceed capacity. A
@@ -3415,15 +3415,14 @@ their verify history. Retraction uses the same State fold and peer
 acknowledgment as KDA. The cache recipe budgets the records, rings, and verify
 metadata in the CPU-backed `attention_state` region.
 
-On a Rubin GDN target, the optional FlashInfer retained verifier keeps private
-FP16 state per execution slot. A fresh slot imports its public BF16 checkpoint.
-The backend publishes accepted state and convolution taps on stop, retraction,
-or transition to prefill. It budgets one verify output shared by sequential
-layers and clears padded output rows when refreshing the decode metadata.
-This verifier selects rows by their execution slots, not by the padded State
-pages. A capture or idle replay, which prepares no round, therefore marks
-every row's slot as padding so that the verifier skips the slots of an
-earlier round.
+On Rubin, both FlashInfer verifiers keep the history ring per execution
+slot. The FP16 base lives in a private slot for `flashinfer` or in the
+[exclusive State page](cache-concepts.md#recurrent-state-two-slots-natural-checkpoints)
+for `flashinfer_paged`. The paged verifier imports the BF16 checkpoint at
+first use because metadata can be refreshed without running a forward.
+Sequential layers share one output buffer. Metadata refresh clears padded
+output rows. Capture and idle replay mark every execution slot as padding
+to prevent a second verify of the previous batch.
 
 ## Canonical draft sampling scratch
 

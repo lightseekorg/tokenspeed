@@ -37,6 +37,7 @@ global_server_args_dict: dict = {
     "disaggregation_layerwise_interval": ServerArgs.disaggregation_layerwise_interval,
     "attention_backend": ServerArgs.attention_backend,
     "sampling_backend": ServerArgs.sampling_backend,
+    "enable_adaptive_verify": ServerArgs.enable_adaptive_verify,
     "enable_dsv41_adaptive_dspark": ServerArgs.enable_dsv41_adaptive_dspark,
     "enable_dp_local_cuda_graph": ServerArgs.enable_dp_local_cuda_graph,
     "dsv41_dspark_min_batch_size": ServerArgs.dsv41_dspark_min_batch_size,
@@ -139,6 +140,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "disaggregation_layerwise_interval": server_args.disaggregation_layerwise_interval,
             "attention_backend": server_args.attention_backend,
             "sampling_backend": server_args.sampling_backend,
+            "enable_adaptive_verify": server_args.enable_adaptive_verify,
             "enable_dsv41_adaptive_dspark": server_args.enable_dsv41_adaptive_dspark,
             "enable_dp_local_cuda_graph": server_args.enable_dp_local_cuda_graph,
             "dsv41_dspark_min_batch_size": server_args.dsv41_dspark_min_batch_size,
@@ -459,6 +461,7 @@ class Envs:
     TOKENSPEED_QWEN_FLAT_KV = EnvBool(True)
     TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH = EnvStr("auto")
     TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB = EnvInt(256)
+    TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX = EnvBool(False)
     TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY = EnvBool(False)
 
     # Multimodal / VLM

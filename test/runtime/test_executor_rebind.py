@@ -59,6 +59,7 @@ class _Holder:
     """A backend, drafter or context producer; logs what it is handed."""
 
     cache_consumer_attn_kinds = ("full_history", "sliding_window")
+    decode_step_runner_type = BaseDrafter.decode_step_runner_type
 
     def __init__(self, name, log, pool=None):
         self.name, self.log, self.token_to_kv_pool = name, log, pool
@@ -84,6 +85,7 @@ def _executor(monkeypatch, log, *, with_draft: bool):
     )
     executor.config = SimpleNamespace(
         spec_algo=None,
+        prefill_only=False,
         enforce_eager=False,
         pp_size=1,
         max_req_pool_size=3,
@@ -187,13 +189,7 @@ def test_a_block_drafter_is_rechecked_against_the_targets_new_pool(
 ):
     log = []
     executor = _executor(monkeypatch, log, with_draft=True)
-    executor.config = SimpleNamespace(
-        spec_algo=spec_algo,
-        enforce_eager=False,
-        pp_size=1,
-        max_req_pool_size=3,
-        state_checkpoint_in_forward=False,
-    )
+    executor.config.spec_algo = spec_algo
     monkeypatch.setattr(
         module, "check_block_drafter_storage", lambda m, p: log.append(("check", m, p))
     )
