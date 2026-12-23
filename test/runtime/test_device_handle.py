@@ -1067,9 +1067,9 @@ def test_state_commit_fence_orders_behind_copy_cache_pages_without_forward(wire_
     lane_handle = _handle(
         lane_trace,
         host_cache_executor=None,
-        signal_emitter=emitter,
         fence_l2_transfers_before_forward=False,
     )
+    lane_handle._signal_emitter = emitter
     lane_handle._executor.copy_cache_pages = lambda copies: lane_trace.append(
         ("copy", {g: pairs.tolist() for g, pairs in copies.items()})
     )
@@ -1083,6 +1083,7 @@ def test_state_commit_fence_orders_behind_copy_cache_pages_without_forward(wire_
         ("emit", 2, "StateCommitDoneEvent", [19], "execution-stream"),
         ("zero", {"kv": [7]}),
     ]
+    assert lane_handle.poll_cache_results() == []
 
 
 def test_a_victims_slot_regranted_in_the_same_plan_is_read_behind_the_fence(

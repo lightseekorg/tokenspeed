@@ -523,7 +523,7 @@ class DeviceHandle:
         self._executor = executor
         self._signal_emitter: HostSignalEmitter | None = None
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
-        # one's ACK waits on an event behind its plan's retraction commits.
+        # one's ACK waits on an event behind its plan's folds and device copies.
         # Its own queue, as the fence needs no Host cache.
         self._state_commits = CompletionQueue()
         self._weight_memory = weight_memory
