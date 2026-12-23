@@ -207,7 +207,7 @@ def fixed_peer_plan(world: int) -> Plan:
         stages=(
             Stage("first", 1, 0, writes=("go",), rearms=("add",)),
             Stage("store", TASKS, 0, reads=("go",), writes=("z", "add")),
-            Stage("sum", TASKS, TASKS, reads=("z", "add")),
+            Stage("sum", TASKS, TASKS, reads=("z", "add"), clears=("z",)),
         ),
         regions=(("go", world),),
         rows=1,

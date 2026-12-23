@@ -153,7 +153,7 @@ def test_a_wait_on_a_zero_sentinel_word_names_the_word():
         grid=GRID,
         stages=(
             Stage("a", 2, 0, writes=("x", "z")),
-            Stage("b", 4, 2, reads=("x", "z")),
+            Stage("b", 4, 2, reads=("x", "z"), clears=("z",)),
         ),
         regions=(("x", 64),),
         rows=2,
@@ -184,7 +184,10 @@ def test_locate_in_a_plan_with_only_fixed_regions():
     alignment padding) is outside the layout."""
     plan = Plan(
         grid=GRID,
-        stages=(Stage("a", 1, 0, writes=("z",)), Stage("b", 1, 1, reads=("z",))),
+        stages=(
+            Stage("a", 1, 0, writes=("z",)),
+            Stage("b", 1, 1, reads=("z",), clears=("z",)),
+        ),
         regions=(),
         rows=1,
         chain=1,

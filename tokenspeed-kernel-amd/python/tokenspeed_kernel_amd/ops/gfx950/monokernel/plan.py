@@ -122,7 +122,9 @@ class Plan:
             tokens). Row ``r`` is token ``r % chain`` of request
             ``r // chain``. A request's state carries from token to token.
         external: Regions the host fills before the launch (for example in a
-            test that runs a suffix of a layer's stages).
+            test that runs a suffix of a layer's stages). The host also
+            zeroes a fixed region that a slice (:meth:`only`) writes when
+            the stage that would zero it is left out.
         world: Ranks that run the plan together (a tensor-parallel group).
             Every rank runs the same plan, so the deadlock rule holds across
             ranks too: the earliest unfinished stage on any rank reads only
@@ -394,11 +396,24 @@ class Plan:
                 writers.setdefault(region, []).append(stage.name)
             unread.update((r, stage.name) for r in stage.writes if r in fixed)
         if unread:
-            # The reader zeroes a fixed region's words: without one, the next
-            # launch would find them set.
             raise ValueError(
                 f"fixed regions {sorted(unread)} are written but no later stage "
                 "reads them"
+            )
+        # Words that nothing zeroes would read as arrived in the next launch.
+        set_forever = [
+            region
+            for region in fixed
+            if region in writers
+            and region not in rearmed
+            and region not in clearers
+            and region not in self.external
+        ]
+        if set_forever:
+            raise ValueError(
+                f"fixed regions {set_forever} are written but no stage zeroes "
+                "them: name them in Stage.clears of a stage after their readers, "
+                "or in Stage.rearms of one before their writers"
             )
 
     def _check_rearms(self, stage: Stage, fixed: dict, written: set) -> None:
@@ -448,7 +463,9 @@ class Plan:
     def only(self, names: tuple[str, ...]) -> Plan:
         """This plan with only the stages ``names`` (for example, to test a
         module's stages alone). The regions that those stages read before one
-        of them writes become ``external``, for the host to fill."""
+        of them writes become ``external``, for the host to fill, and so do
+        the fixed regions they write whose zeroing stage is left out, for the
+        host to zero."""
         stages = tuple(stage for stage in self.stages if stage.name in names)
         missing = set(names) - {stage.name for stage in stages}
         if missing:
@@ -457,6 +474,11 @@ class Plan:
         for stage in stages:
             external += [r for r in stage.reads + stage.clears if r not in written]
             written.update(stage.reads + stage.writes)
+        kept = {r for stage in stages for r in stage.rearms + stage.clears}
+        for stage in self.stages:
+            for region in stage.rearms + stage.clears:
+                if region in written and region not in kept:
+                    external.append(region)
         return Plan(
             grid=self.grid,
             stages=stages,
@@ -516,6 +538,11 @@ class Plan:
     def is_rearmed(self, region: str) -> bool:
         """Whether a stage of the plan re-arms ``region`` (``Stage.rearms``)."""
         return any(region in stage.rearms for stage in self.stages)
+
+    def is_zeroed(self, region: str) -> bool:
+        """Whether a stage of the plan zeroes fixed region ``region``'s words
+        (``Stage.rearms``, ``Stage.clears``)."""
+        return any(region in stage.rearms + stage.clears for stage in self.stages)
 
     def mixed_pairs(self, regions: tuple[str, ...]) -> int:
         """How many of ``regions``, the regions of one

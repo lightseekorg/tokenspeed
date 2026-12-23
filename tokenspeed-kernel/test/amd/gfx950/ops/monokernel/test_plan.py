@@ -236,12 +236,13 @@ def test_plan_dims_are_part_of_the_key_and_kept_by_slices():
 
 
 def _fixed_plan(rows=2) -> Plan:
-    # Stage w writes row region x and fixed region z; stage r reads both.
+    # Stage w writes row region x and fixed region z; stage r reads both and
+    # clears z.
     return Plan(
         grid=8,
         stages=(
             Stage("w", 1, 0, writes=("x", "z")),
-            Stage("r", 1, 1, reads=("x", "z")),
+            Stage("r", 1, 1, reads=("x", "z"), clears=("z",)),
         ),
         regions=(("x", 40),),
         rows=rows,
@@ -305,8 +306,8 @@ def test_plan_rejects_a_base_without_fixed_regions():
 
 
 def test_plan_rejects_a_fixed_region_no_later_stage_reads():
-    """The reader of a fixed region's words zeroes them: a region written
-    after its last reader would stay set into the next launch."""
+    """A fixed region written after its last reader would hold words that no
+    stage of the launch takes."""
     with pytest.raises(ValueError, match=r"fixed regions \['z'\] are written"):
         replace(
             _fixed_plan(),
@@ -375,6 +376,17 @@ def test_plan_rejects_a_clear_that_is_not_after_every_reader(tail, match):
         _cleared_plan(*tail)
 
 
+def test_plan_rejects_a_fixed_region_that_nothing_zeroes():
+    """Without a stage that zeroes them, z's words would read as arrived in
+    the next launch. A slice without that stage leaves it to the host."""
+    with pytest.raises(ValueError, match=r"fixed regions \['z'\] .* no stage zeroes"):
+        _cleared_plan()
+    plan = _cleared_plan(Stage("late", 1, 2, reads=("y",), clears=("z",)))
+    assert plan.only(("w", "r")).external == ("z",)
+    rearmed = _peer_fixed_plan()
+    assert rearmed.only(("second", "store", "read")).external == ("a", "z")
+
+
 def test_plan_rejects_a_clear_of_a_rearmed_region_or_before_its_writer():
     plan = _peer_fixed_plan()
     reader = Stage("read", 1, 3, reads=("c", "z"), clears=("z",))
@@ -432,8 +444,12 @@ def test_plan_rearms_are_in_the_key_only_when_present():
     assert stages[0]["rearms"] == ["z"]
     for stage in stages[1:]:
         assert set(stage) == {"name", "tasks", "base", "reads", "writes"}
+    # The same plan with the words cleared by their reader.
     plain = replace(
-        plan, stages=(replace(plan.stages[0], rearms=()),) + plan.stages[1:]
+        plan,
+        stages=(replace(plan.stages[0], rearms=()),)
+        + plan.stages[1:3]
+        + (replace(plan.stages[3], clears=("z",)),),
     )
     assert "rearms" not in json.loads(plain.key)["stages"][0]
     assert plain.key != plan.key
@@ -554,12 +570,13 @@ def test_plan_refuses_a_mixed_poll_of_a_rearmed_region():
         (
             Stage("first", 1, 0, writes=("a",), rearms=("z",)),
             Stage("store", 1, 2, reads=("a",), writes=("z", "y", "c")),
-            Stage("read", 1, 3, reads=("c", "y", "z")),
+            Stage("read", 1, 3, reads=("c", "y", "z"), clears=("y",)),
         ),
         peers=("a", "b", "z", "y"),
         fixed=(("z", 100), ("y", 100)),
     )
     assert plan.is_rearmed("z") and not plan.is_rearmed("y")
+    assert plan.is_zeroed("z") and plan.is_zeroed("y") and not plan.is_zeroed("a")
     assert plan.mixed_pairs(("z", "z")) == 0
     assert plan.mixed_pairs(("c", "y")) == 1
     for mix in (("c", "z"), ("y", "z"), ("z", "y"), ("c", "y", "z")):
@@ -596,7 +613,10 @@ def test_plan_keeps_fixed_region_words_within_an_int32_offset():
     def plan(pairs, base):
         return Plan(
             grid=2,
-            stages=(Stage("w", 1, 0, writes=("z",)), Stage("r", 1, 1, reads=("z",))),
+            stages=(
+                Stage("w", 1, 0, writes=("z",)),
+                Stage("r", 1, 1, reads=("z",), clears=("z",)),
+            ),
             regions=(("x", 8),),
             rows=1,
             chain=1,
@@ -627,7 +647,10 @@ def test_plan_put_reach_counts_from_the_region_base():
     assert two.put_reach("x") > PUT_RECORD_BYTES
     fixed = Plan(
         grid=2,
-        stages=(Stage("w", 1, 0, writes=("z",)), Stage("r", 1, 1, reads=("z",))),
+        stages=(
+            Stage("w", 1, 0, writes=("z",)),
+            Stage("r", 1, 1, reads=("z",), clears=("z",)),
+        ),
         regions=(("x", 8),),
         rows=4,
         chain=1,

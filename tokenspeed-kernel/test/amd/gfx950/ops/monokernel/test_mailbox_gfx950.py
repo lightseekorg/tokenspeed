@@ -63,7 +63,7 @@ def _zs_plan() -> Plan:
         stages=(
             Stage("go", 2, 0, writes=("go",)),
             Stage("produce", 2, 2, reads=("go",), writes=("p0", "p1", "p2", "z")),
-            Stage("consume", 2, 0, reads=("p0", "p1", "p2", "z")),
+            Stage("consume", 2, 0, reads=("p0", "p1", "p2", "z"), clears=("z",)),
         ),
         regions=(("pad", 3), ("go", 2), ("p0", 512), ("p1", 512), ("p2", 512)),
         rows=1,
@@ -1069,6 +1069,32 @@ if is_cdna4():
             mb.poll("d", i)
             (word,) = mb.poll_mixed(("z",), (i,))
         gl.store(out + i, word)
+
+    @gluon.jit
+    def _zero_kernel(scratch, step_ptr, PLAN: gl.constexpr):
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 0), PLAN, None)
+        mb.rearm_zs("z", gl.arange(0, 256, mailbox.lane_layout(gl.num_warps())))
+
+    def test_zeroing_a_region_that_no_stage_names_does_not_compile():
+        """rearm_zs needs a stage that names the region in Stage.rearms or
+        Stage.clears, so that the plan has checked its order."""
+        reader = Stage("read", 1, 0, reads=("z",))
+        plan = Plan(
+            grid=1,
+            stages=(reader,),
+            regions=(),
+            rows=1,
+            chain=1,
+            external=("z",),
+            fixed=(("z", 128),),
+        )
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
+        _does_not_compile(
+            "names the region in rearms or clears", _zero_kernel, scratch, step, plan
+        )
+        named = replace(plan, stages=(replace(reader, clears=("z",)),))
+        _zero_kernel.warmup(scratch, step, named.key, grid=(1,), num_warps=4)
 
     def test_a_mixed_poll_of_a_rearmed_region_does_not_compile():
         """Pairs that prove a re-arm and the re-armed words in one poll fail

@@ -121,6 +121,13 @@ def is_fixed(plan, name):
 
 
 @gluon.constexpr_function
+def is_zeroed(plan, name):
+    """Whether a stage of the plan zeroes fixed region ``name``'s words
+    (``Plan.is_zeroed``)."""
+    return plan.plan.is_zeroed(name)
+
+
+@gluon.constexpr_function
 def peer_copy(plan, name):
     """Pairs between the two copies of peer region ``name``."""
     return plan.plan.peer_copy(name)

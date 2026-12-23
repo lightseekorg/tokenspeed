@@ -1693,6 +1693,10 @@ class Mailbox:
             schedule.is_fixed(self.plan, region),
             "zero-sentinel words need a fixed region",
         )
+        gl.static_assert(
+            schedule.is_zeroed(self.plan, region),
+            "rearm_zs needs a stage that names the region in rearms or clears",
+        )
         gl.amd.cdna4.buffer_store(
             gl.zeros_like(index),
             self._words(region),
