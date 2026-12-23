@@ -227,7 +227,7 @@ if platform.is_amd:
             decode = gluon_mxfp8_moe_routes_decode_mm_gfx950, (16, 64, 256)
             if rows >= 4096:
                 w13_kernel, w13_tiles = prefill
-            elif rows == 128:
+            elif 64 <= rows <= 128:
                 w13_kernel, w13_tiles = decode
             if rows >= 2048:
                 w2_kernel, w2_tiles = prefill
