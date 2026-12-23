@@ -1535,6 +1535,12 @@ class ServerArgs:
 
         self.resolve_config_aliases()
 
+        if self.tokenizer_mode == "slow":
+            logger.warning(
+                "--tokenizer-mode slow is ignored: the engine always reads the "
+                "gateway's tokenizer."
+            )
+
         # Set missing default values
         if self.tokenizer is None:
             self.tokenizer = self.model
@@ -4492,9 +4498,8 @@ class ServerArgs:
             type=str,
             default=ServerArgs.tokenizer_mode,
             choices=["auto", "slow"],
-            help="Tokenizer mode. 'auto' will use the fast "
-            "tokenizer and model-specific tokenizer hooks if available, "
-            "'slow' will always use the slow tokenizer.",
+            help="Accepted for compatibility and ignored: the engine always "
+            "reads the gateway's tokenizer.",
         )
         parser.add_argument(
             "--language-model-only",
@@ -4976,8 +4981,9 @@ class ServerArgs:
             type=int,
             default=ServerArgs.kvstore_size,
             help="The size of the KVStore host memory pool in gigabytes, which will override kvstore_ratio if set. "
-            "Refused at startup if it does not fit in this rank's share of the Host memory its node has available, "
-            "or if the ranks resolve it to different page counts, as pipeline stages may (use --kvstore-ratio there).",
+            "An external Host L2 allocator caps it to the smallest requested or available block count across ranks. "
+            "With the built-in allocator, refused at startup if it does not fit in this rank's share of Host memory, "
+            "or if ranks resolve different page counts, as pipeline stages may (use --kvstore-ratio there).",
         )
         parser.add_argument(
             "--kvstore-io-backend",

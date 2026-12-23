@@ -47,8 +47,9 @@ from tokenspeed.runtime.utils import (
     get_colorful_logger,
     set_cuda_arch,
 )
-from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer
+from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer_dir
 from tokenspeed.runtime.utils.server_args import ServerArgs
+from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = get_colorful_logger(__name__)
@@ -248,16 +249,15 @@ class WeightLoader:
             if callable(initialize_engram):
                 # Immutable tokenizer/hash tensors belong to the weight lifetime,
                 # before cache budgeting or the first warmup/captured forward.
-                tokenizer = get_tokenizer(
-                    server_args.tokenizer,
-                    tokenizer_mode=server_args.tokenizer_mode,
-                    trust_remote_code=server_args.trust_remote_code,
-                    revision=server_args.revision,
-                    architectures=model_config.hf_config.architectures,
-                    download_dir=server_args.download_dir,
-                    **model_config.tokenizer_kwargs,
+                initialize_engram(
+                    SmgTokenizer(
+                        get_tokenizer_dir(
+                            server_args.tokenizer,
+                            revision=server_args.revision,
+                            download_dir=server_args.download_dir,
+                        )
+                    )
                 )
-                initialize_engram(tokenizer)
 
         dtype = model_config.dtype
 

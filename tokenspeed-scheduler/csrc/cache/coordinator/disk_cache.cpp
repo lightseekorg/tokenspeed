@@ -118,15 +118,45 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(std::span<cons
         std::vector<TierEvictionPlanner::VictimSet> victims;
         std::vector<std::size_t> accepted;
         bool skipped_any = false;
-        {
+        const bool use_gds_disk =
+            store_.UsesGds() && store_.NumStateGroups() > 0 && store_.EvictionConfig().prefill_cost.has_value();
+        if (use_gds_disk) {
+            std::vector<GdsDiskEvictionIndex::VictimMember> gds_victims;
+            gds_eviction_.PlanPrefix(pool, group_ids, buckets, first_miss, avoid_victim, gds_victims, accepted,
+                                     skipped_any);
+            if (!gds_victims.empty()) {
+                TierEvictionPlanner::VictimSet set;
+                set.members.reserve(gds_victims.size());
+                for (const auto& vm : gds_victims) {
+                    set.members.push_back({vm.group_id, vm.location});
+                }
+                victims.push_back(std::move(set));
+            }
+        }
+        // Under LRU / non-State models, use block-level TierEvictionPlanner directly.
+        // Under GDS, only allow a guarded leaf-only fallback when GDS stages (orphans ->
+        // kDiskMemBacked -> kDiskUnbacked) produced no victims and were not declined by
+        // clean-reserve avoidance (e.g., Disk 100% full of partial cleaning KV writes with no
+        // complete Disk State yet), and strictly forbid evicting any shared ancestor
+        // (AnyTierCheckpointsInSubtree() > 1).
+        if (!use_gds_disk || (accepted.empty() && !skipped_any)) {
             TierEvictionPlanner planner{store_, history_, pool, CacheTier::kDisk};
             std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store_);
             TierEvictionPlanner::VictimSkipPredicate wrapped;
-            if (avoid_victim) {
+            if (avoid_victim || use_gds_disk) {
                 wrapped = [&](std::uint32_t gid, CacheBlockLocation loc) {
-                    if (avoid_victim(gid, loc)) {
+                    if (avoid_victim && avoid_victim(gid, loc)) {
                         skipped_any = true;
                         return true;
+                    }
+                    if (use_gds_disk) {
+                        const auto key_opt = store_.Groups()[gid].Index().KeyOf(pool, loc);
+                        if (key_opt) {
+                            const auto* node = store_.Boundaries().Find(key_opt->content_hash);
+                            if (node != nullptr && node->AnyTierCheckpointsInSubtree() > 1) {
+                                return true;
+                            }
+                        }
                     }
                     return false;
                 };
@@ -183,6 +213,9 @@ void DiskCache::CacheDiskBlock(CacheBlockRef& block_ref, const CacheKey& key,
         _assert(node != nullptr, "an indexed checkpoint has a tree node");
         node->latest_state_access_epoch =
             std::max({node->latest_state_access_epoch, metadata.eviction.last_access_epoch, metadata.max_access_epoch});
+        if (store_.UsesGds()) {
+            gds_eviction_.ObserveDiskCheckpoint(*node);
+        }
     }
 }
 
@@ -203,6 +236,7 @@ CacheBlockRef DiskCache::AcquireDiskCachedBlock(const CacheKey& key) const {
 }
 
 void DiskCache::InvalidateAll() {
+    gds_eviction_.Clear();
     evictor_.InvalidateDiskEntries();
 }
 
@@ -210,7 +244,15 @@ bool DiskCache::DropUnreadableEntry(const CacheKey& key) {
     if (store_.DiskPool() == nullptr) {
         return false;
     }
-    return evictor_.InvalidateDiskEntry(key);
+    const bool dropped = evictor_.InvalidateDiskEntry(key);
+    if (dropped && store_.UsesGds() && store_.GroupIsState(key.group_id)) {
+        if (const auto rp = store_.Checkpoints().FindRecoveryPoint(key.content_hash); rp && rp->parent) {
+            if (const auto* pnode = store_.Boundaries().Find(*rp->parent)) {
+                gds_eviction_.ObserveDiskCheckpoint(*pnode);
+            }
+        }
+    }
+    return dropped;
 }
 
 bool DiskCache::DropUnreadableEntry(const CacheKey& key, const CacheBlockRef& source) {
