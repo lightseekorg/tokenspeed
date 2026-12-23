@@ -8648,6 +8648,7 @@ def _snapshot_swa_prefix(
             SCALE_BYTES,
             FORMAT,
             True,
+            False,
         )
         row += tl.num_programs(0)
 
