@@ -2127,10 +2127,11 @@ impl HolderState {
                 if executor_broken || shutting_down {
                     reads.clear();
                 }
-                // Once stopped and all RDMA writes have retired, send the
-                // terminal push reply and acknowledge pending/future CANCELs
-                // immediately without waiting for slow Disk reads to drain.
-                if !writes_retired_acked && writes == 0 {
+                // Only send the terminal reply early while in-flight Disk reads
+                // still keep `JobGuard` alive; when `reads` is empty, the loop
+                // breaks immediately and `JobGuard::drop` removes/fences the
+                // job before replying.
+                if !writes_retired_acked && writes == 0 && !reads.is_empty() {
                     writes_retired_acked = true;
                     if let Some(guard) = guard {
                         guard.retire_writes(unknown);
@@ -6148,6 +6149,9 @@ mod tests {
         reading.recv_timeout(Duration::from_secs(5)).unwrap();
         completing.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
+        let reply = Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(reply, Some(Message::Done { job: 1, ok: false }));
+        assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
 
         // Break the executor on its second worker while the push read callback
         // remains blocked on `resume`.
@@ -6171,9 +6175,8 @@ mod tests {
         }
 
         // Even though the push read callback never fired, the job must exit
-        // promptly instead of deadlocking on a broken executor.
-        let reply = Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap());
-        assert_eq!(reply, Some(Message::Done { job: 1, ok: false }));
+        // promptly instead of deadlocking on a broken executor, without
+        // repeating the terminal reply.
         let wait = Instant::now();
         while !holder.cancel_offer(offer.0, offer.1, offer.2) {
             assert!(wait.elapsed() < Duration::from_secs(5));
