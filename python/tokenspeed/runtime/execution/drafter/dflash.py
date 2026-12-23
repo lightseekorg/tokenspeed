@@ -268,6 +268,7 @@ class DFlash(BaseDrafter):
     _observed_confidence: torch.Tensor | None = None
     _verify_inputs: _VerifyInputCapture | None = None
     _verify_request_ids: tuple[int, ...] = ()
+    _verify_slot_owners: dict[int, tuple[int, int]] | None = None
     _verify_dump_dir: str | None = None
     _verify_checkpoint_path: str | None = None
     _verify_external_request_ids: tuple[str, ...] = ()
@@ -853,6 +854,9 @@ class DFlash(BaseDrafter):
         if self._raw_verify_accept_len is not None:
             request_ids = tuple(admission_ids)
             owners = self._verify_slot_owners
+            if owners is None:
+                owners = {}
+                self._verify_slot_owners = owners
             generations = []
             for request_id, slot in zip(request_ids, request_pool_indices, strict=True):
                 owner, generation = owners.get(slot, (None, -1))

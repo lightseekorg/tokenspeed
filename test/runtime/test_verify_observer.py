@@ -1236,3 +1236,46 @@ def test_dflash_new_initialize_verify_capture_has_npu_confidence_defaults(
         assert drafter._observed_confidence is not None
         assert drafter._next_draft_confidence is None
         assert drafter._confidence_recorder is None
+
+
+def test_dflash_new_prepare_request_state_owns_verify_slot_owners(
+    tmp_path, monkeypatch
+):
+    if not (_HAS_NPU or torch.cuda.is_available()):
+        from tokenspeed_kernel._triton import triton
+
+        if getattr(triton.runtime.driver, "_active", None) is None:
+            monkeypatch.setattr(
+                triton.runtime.driver,
+                "_active",
+                SimpleNamespace(
+                    get_current_target=lambda: SimpleNamespace(backend="cuda")
+                ),
+            )
+
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    def new_drafter():
+        buffers = InputBuffers(1, 8, device="cpu", state_write_padding_pool_index=1)
+        states = RuntimeStates(1, 16, 16, 8, device="cpu")
+        drafter = DFlash.__new__(DFlash)
+        BaseDrafter.__init__(drafter, 8, input_buffers=buffers, runtime_states=states)
+        drafter.device = torch.device("cpu")
+        return drafter
+
+    first = new_drafter()
+    second = new_drafter()
+    with VerifyObserver(tmp_path, max_bs=1, device="cpu", async_writer=False) as obs:
+        for drafter in (first, second):
+            drafter.register_verify_observer(obs)
+            drafter.initialize_verify_capture()
+
+        first.prepare_request_state([101], [0], 0)
+        second.prepare_request_state([202], [0], 0)
+
+    assert first._verify_slot_owners == {0: (101, 0)}
+    assert second._verify_slot_owners == {0: (202, 0)}
+    assert first._verify_slot_owners is not second._verify_slot_owners
