@@ -1885,6 +1885,24 @@ def _rotate_interleaved(value, partner, cosine, sine, odd):
     return tl.where(odd, first + second, first - second)
 
 
+@triton.jit
+def _rotate_pairs(x, cos_sin, position, row_stride, rope_dim: tl.constexpr, valid):
+    # Rotate the trailing rope_dim dims in adjacent (even, odd) pairs in
+    # registers so callers share one bit-exact sequence without tl.gather.
+    even, odd = tl.split(tl.reshape(x, (256, 2)))
+    pair = tl.arange(0, 256) - (256 - rope_dim // 2)
+    rope_pair = pair >= 0
+    cosine = tl.load(cos_sin + position * row_stride + pair, rope_pair & valid, 1.0)
+    sine = tl.load(
+        cos_sin + position * row_stride + rope_dim // 2 + pair,
+        rope_pair & valid,
+        0.0,
+    )
+    rot_even = tl.where(rope_pair, even * cosine - odd * sine, even)
+    rot_odd = tl.where(rope_pair, odd * cosine + even * sine, odd)
+    return tl.reshape(tl.join(rot_even, rot_odd), (512,))
+
+
 @triton.jit(do_not_specialize=["NP"], do_not_specialize_on_alignment=["POS", "SLOTS"])
 def _swa_rope_insert(
     X,
@@ -2014,12 +2032,12 @@ def _swa_rope_insert_row(
         normalized = (
             (x * rstd * tl.load(W + d).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
         )
-    partner = tl.gather(normalized, d ^ 1, axis=0)
-    pair = (d - 448) // 2
-    rope = d >= 448
-    cosine = tl.load(CS + position * CS0 + pair, rope & position_valid, 1.0)
-    sine = tl.load(CS + position * CS0 + 32 + pair, rope & position_valid, 0.0)
     if ASCEND:
+        partner = tl.gather(normalized, d ^ 1, axis=0)
+        pair = (d - 448) // 2
+        rope = d >= 448
+        cosine = tl.load(CS + position * CS0 + pair, rope & position_valid, 1.0)
+        sine = tl.load(CS + position * CS0 + 32 + pair, rope & position_valid, 0.0)
         # Complex64 multiplication on NPU accumulates the signed cross term
         # before the final BF16 rounding, including values near a midpoint.
         signed_sine = tl.where((d & 1) != 0, sine, -sine)
@@ -2028,9 +2046,11 @@ def _swa_rope_insert_row(
             tl.fma(partner, signed_sine, normalized * cosine),
             tl.fma(normalized, cosine, partner * signed_sine),
         )
+        rotated = tl.where(rope, rotation.to(tl.bfloat16), normalized.to(tl.bfloat16))
     else:
-        rotation = _rotate_interleaved(normalized, partner, cosine, sine, (d & 1) != 0)
-    rotated = tl.where(rope, rotation.to(tl.bfloat16), normalized.to(tl.bfloat16))
+        rotated = _rotate_pairs(normalized, CS, position, CS0, 64, position_valid).to(
+            tl.bfloat16
+        )
     # The V4 row stores only the 448 NoPE dims as E4M3; its RoPE tail -- exactly
     # the dims rotated above -- travels as raw BF16 in a plane of its own. The
     # reduction still covers all 512 so one divide serves both layouts; the
@@ -2043,7 +2063,13 @@ def _swa_rope_insert_row(
     # Use the same IEEE exponent rule as the portable cache codec.
     exponent = _ue8m0_exponent(amax * (1.0 / 448.0))
     scale = (exponent << 23).to(tl.float32, bitcast=True)
-    quantized = tl.reshape(tl.div_rn(values, scale[:, None]), (512,)).to(tl.float8e4nv)
+    if ASCEND:
+        quantized = tl.reshape(tl.div_rn(values, scale[:, None]), (512,)).to(
+            tl.float8e4nv
+        )
+    else:
+        inv_scale = _ue8m0_inverse(exponent)
+        quantized = tl.reshape(values * inv_scale[:, None], (512,)).to(tl.float8e4nv)
     if HAS_OUT:
         write_out = True
         if PREFILL_COUNTS is not None:
@@ -3217,19 +3243,31 @@ def _dspark_row_value(
         position = tl.maximum(tl.load(POS + token * POS0).to(tl.int64), 0)
         valid = position < MAX_POS
         tl.device_assert(valid, "DSpark RoPE position is outside the cosine/sine table")
-        partner = tl.gather(x, d ^ 1, axis=0)
-        tail = d >= 512 - R
-        pair = (d - (512 - R)) // 2
-        cosine = tl.load(CS + position * CS0 + pair, tail & valid, 1.0)
-        sine = tl.load(CS + position * CS0 + R // 2 + pair, tail & valid, 0.0)
-        rotated = _rotate_interleaved(x, partner, cosine, sine, (d & 1) != 0)
-        x = tl.where(tail, rotated.to(tl.bfloat16), x.to(tl.bfloat16)).to(tl.float32)
+        if _ASCEND_DSPARK:
+            partner = tl.gather(x, d ^ 1, axis=0)
+            tail = d >= 512 - R
+            pair = (d - (512 - R)) // 2
+            cosine = tl.load(CS + position * CS0 + pair, tail & valid, 1.0)
+            sine = tl.load(CS + position * CS0 + R // 2 + pair, tail & valid, 0.0)
+            rotated = _rotate_interleaved(x, partner, cosine, sine, (d & 1) != 0)
+            x = tl.where(tail, rotated.to(tl.bfloat16), x.to(tl.bfloat16)).to(
+                tl.float32
+            )
+        else:
+            x = (
+                _rotate_pairs(x, CS, position, CS0, R, valid)
+                .to(tl.bfloat16)
+                .to(tl.float32)
+            )
     # All-channel 1x32 E4M3/E8M0 round trip, the reference SWA row codec.
     values = tl.reshape(x, (16, 32))
     amax = tl.maximum(tl.max(tl.abs(values), 1), 1.0e-4)
     exponent = _ue8m0_exponent(amax * (1.0 / 448.0))
     scale = (exponent << 23).to(tl.float32, bitcast=True)
-    quantized = tl.div_rn(values, scale[:, None]).to(tl.float8e4nv)
+    if _ASCEND_DSPARK:
+        quantized = tl.div_rn(values, scale[:, None]).to(tl.float8e4nv)
+    else:
+        quantized = (values * _ue8m0_inverse(exponent)[:, None]).to(tl.float8e4nv)
     if _ASCEND_DSPARK:
         # Decode the stored E4M3 bits so the compiler preserves the FP8 rounding.
         bits = quantized.to(tl.uint8, bitcast=True)
