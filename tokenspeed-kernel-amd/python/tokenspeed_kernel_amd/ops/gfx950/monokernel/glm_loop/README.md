@@ -16,7 +16,10 @@ launches. They have no launch of their own. The plans follow the
 
 The projections read the regular row-major E4M3 weights and UE8M0 scales in
 place. Mailbox regions of codes hold tagged words of four bytes in column
-order, the code bytes first and the scale bytes next.
+order, the code bytes first and the scale bytes next. The attention front
+transposes each 4 × 4 block of its input scales: the scale of group `i` is byte
+`i // 16 * 16 + i % 4 * 4 + i // 4 % 4`. One word then holds the scales that one
+lane needs for four K128 MFMAs.
 
 ## Repeat visit attention
 
@@ -193,6 +196,8 @@ The three projection stages use separate CTAs and issue their weight loads
 before polling. In kind S, CTAs without input quantization or Q/K norm
 tasks wait 4096 clocks at entry. This gives the code and scale stores
 time to reach memory before the weight streams compete with them.
+Each projection issues its weight scales before its weights and packs
+them into words while the weights arrive.
 The largest projection holds the first 16 weight tiles in LDS and the
 last eight in registers. The launch requires 256 compute
 units with two resident CTAs each on the benchmark GPU.

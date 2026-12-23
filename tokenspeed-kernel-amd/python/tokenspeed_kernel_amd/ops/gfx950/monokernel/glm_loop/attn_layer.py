@@ -290,7 +290,13 @@ def _write_codes(
         mask=(g < GROUPS)[:, None],
         cache=".wt",
     )
-    gl.amd.cdna4.buffer_store(scales, base + K, index, mask=g < GROUPS, cache=".wt")
+    # Transpose each 4x4 block of scales: one word then holds the scales that one
+    # lane needs for four consecutive K tiles. ``_projection`` reads this order.
+    # A block can hold bytes of two chunks, so a reader polls every chunk's flag.
+    scale_index = index // 16 * 16 + index % 4 * 4 + index // 4 % 4
+    gl.amd.cdna4.buffer_store(
+        scales, base + K, scale_index, mask=g < GROUPS, cache=".wt"
+    )
     mb.raise_flag(READY, chunk)
 
 
@@ -358,10 +364,22 @@ def _projection(
     n0 = task // SPLITS * 32
     w += n0.to(gl.int64) * K + split * SPAN
     scale += n0.to(gl.int64) * (K // 32) + split * (SPAN // 32)
+    # Loads retire in order: issue the scales before the weight copies, so that
+    # packing them overlaps the copies. Consecutive scale bytes stay together.
+    scale_layout: gl.constexpr = gl.BlockedLayout([1, 16], [32, 2], [1, 4], [1, 0])
+    sn_load = gl.arange(0, 32, gl.SliceLayout(1, scale_layout))
+    sk_load = gl.arange(0, 128 if TILES > 8 else 32, gl.SliceLayout(0, scale_layout))
+    scales = gl.amd.cdna4.buffer_load(
+        scale,
+        sn_load[:, None] * (K // 32) + sk_load[None, :],
+        mask=(sk_load < SPAN // 32)[None, :],
+        other=127,
+    )
+    gl.amd.hint.sched_barrier()
     bk = gl.arange(0, 128, gl.SliceLayout(1, copy_b))
     bn = gl.arange(0, 32, gl.SliceLayout(0, copy_b))
     at = bn[None, :] * K + bk[:, None]
-    for tile in range(LDS_TILES):
+    for tile in gl.static_range(LDS_TILES):
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             lds.index(tile), w + tile * 128, at
         )
@@ -376,17 +394,22 @@ def _projection(
                 w + tile * 128, bn_reg[None, :] * K + bk_reg[:, None]
             ),
         )
-    # Keep consecutive scale bytes together for the early vector loads.
-    scale_layout: gl.constexpr = gl.BlockedLayout([1, 16], [32, 2], [1, 4], [1, 0])
-    sn_load = gl.arange(0, 32, gl.SliceLayout(1, scale_layout))
-    sk_load = gl.arange(0, 128 if TILES > 8 else 32, gl.SliceLayout(0, scale_layout))
-    scales = gl.amd.cdna4.buffer_load(
-        scale,
-        sn_load[:, None] * (K // 32) + sk_load[None, :],
-        mask=(sk_load < SPAN // 32)[None, :],
-        other=127,
-    )
     gl.amd.hint.sched_barrier()
+    # Pack the scales of four K tiles into one word, in the order of the input scales.
+    SCALE_GROUPS: gl.constexpr = scales.shape[1] // 16
+    blocks = gl.permute(gl.reshape(scales, [32, SCALE_GROUPS, 4, 4]), (1, 0, 3, 2))
+    even, odd = gl.split(gl.reshape(blocks, [SCALE_GROUPS * 32, 4, 2, 2]))
+    s0, s2 = gl.split(even)
+    s1, s3 = gl.split(odd)
+    words = (
+        s0.to(gl.uint32)
+        | (s1.to(gl.uint32) << 8)
+        | (s2.to(gl.uint32) << 16)
+        | (s3.to(gl.uint32) << 24)
+    )
+    b_scales = gl.allocate_shared_memory(
+        gl.uint32, words.shape, gl.SwizzledSharedLayout(1, 1, 1, [1, 0]), words
+    )
 
     flag_layout: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     f = gl.arange(0, 16 * INPUT_FLAGS, flag_layout)
@@ -397,39 +420,30 @@ def _projection(
     gl.amd.cdna4.async_copy.wait_group(0)
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
-    b_scales = gl.allocate_shared_memory(
-        gl.uint8, scales.shape, gl.SwizzledSharedLayout(1, 1, 1, [1, 0]), scales
-    )
-    sk = gl.arange(0, 4, gl.SliceLayout(0, bs_layout))
-    sn = gl.arange(0, 32, gl.SliceLayout(1, bs_layout))
 
     a = mb._words(INPUT).to(gl.pointer_type(gl.float8e4nv), bitcast=True) + split * SPAN
-    a_scales = (
-        mb._words(INPUT).to(gl.pointer_type(gl.uint8), bitcast=True)
-        + K
-        + split * (SPAN // 32)
-    )
     am = gl.arange(0, 16, gl.SliceLayout(1, a_layout))
     ak = gl.arange(0, 128, gl.SliceLayout(0, a_layout))
     apos = 8 * mb.row_offset(gl.minimum(am, R - 1))[:, None] + ak[None, :]
     asm_row = gl.arange(0, 16, gl.SliceLayout(1, as_layout))
     ask = gl.arange(0, 4, gl.SliceLayout(0, as_layout))
-    aspos = 8 * mb.row_offset(gl.minimum(asm_row, R - 1))[:, None] + ask[None, :]
+    # Word positions; ``row_offset`` clamps the padding rows.
+    aspos = 2 * mb.row_offset(asm_row)[:, None] + K // 4 + split * TILES + ask[None, :]
     acc = gl.zeros((16, 32), gl.float32, mma)
-    for tile in range(LDS_TILES):
-        av = gl.amd.cdna4.buffer_load(a + tile * 128, apos, cache=".cv")
-        avs = gl.amd.cdna4.buffer_load(a_scales + tile * 4, aspos, cache=".cv")
-        bvs = b_scales.gather(tile * 4 + sk[None, :] + sn[:, None] * 0, 1)
-        acc = gl.amd.cdna4.mfma_scaled(
-            av, avs, "e4m3", lds.index(tile).load(b_layout), bvs, "e4m3", acc
-        )
-    for tile in gl.static_range(LDS_TILES, TILES):
-        av = gl.amd.cdna4.buffer_load(a + tile * 128, apos, cache=".cv")
-        avs = gl.amd.cdna4.buffer_load(a_scales + tile * 4, aspos, cache=".cv")
-        bvs = b_scales.slice(tile * 4, 4, dim=1).load(bs_layout)
-        acc = gl.amd.cdna4.mfma_scaled(
-            av, avs, "e4m3", tail[tile - LDS_TILES], bvs, "e4m3", acc
-        )
+    # One ordered accumulator: the order of the sums is part of the result.
+    gl.static_assert(TILES % 4 == 0)
+    for group in gl.static_range(0, TILES, 4):
+        packed = mb.load_words(INPUT, aspos + group)
+        packed_b = b_scales.slice(group // 4 * 32, 32, dim=0).load(bs_layout)
+        for tile in gl.static_range(group, group + 4):
+            av = gl.amd.cdna4.buffer_load(a + tile * 128, apos, cache=".cv")
+            avs = (packed >> (8 * (tile % 4))).to(gl.uint8)
+            bvs = (packed_b >> (8 * (tile % 4))).to(gl.uint8)
+            if tile < LDS_TILES:
+                bv = lds.index(tile).load(b_layout)
+            else:
+                bv = tail[tile - LDS_TILES]
+            acc = gl.amd.cdna4.mfma_scaled(av, avs, "e4m3", bv, bvs, "e4m3", acc)
 
     mb.stamp(STAGE, trace.COMPUTED)
     row = gl.arange(0, 16, gl.SliceLayout(1, mma))
@@ -534,15 +548,18 @@ def _absorb_finish(mb, task, query, low, high):
         version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, 4]
     )
     a_layout: gl.constexpr = gl.DotOperandLayout(0, mma, 8)
-    layout: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [4, 1], [1, 0])
-    row = gl.arange(0, 32, gl.SliceLayout(1, layout))
-    flags = gl.arange(0, 16, gl.SliceLayout(0, layout))
+    flag_layout: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [4, 1], [1, 0])
+    row = gl.arange(0, 16, gl.SliceLayout(1, flag_layout))
+    flags = gl.arange(0, 16, gl.SliceLayout(0, flag_layout))
     row_at = mb.row_offset(gl.minimum(row, R - 1))
     mb.poll_flags(
         "q_b_ready", row_at[:, None] + head * 16 + gl.minimum(flags, 11)[None, :]
     )
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
+    # Each lane joins four consecutive K values.
+    layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [4, 1], [1, 0])
+    row_at = gl.convert_layout(row_at, gl.SliceLayout(1, layout))
     k0 = gl.arange(0, 128, gl.SliceLayout(0, layout))
     k1 = gl.arange(0, 64, gl.SliceLayout(0, layout)) + 128
     a0 = 2 * row_at[:, None] + head * _HEAD + k0[None, :]
@@ -550,11 +567,11 @@ def _absorb_finish(mb, task, query, low, high):
     x0 = _join_at(mb, a0, _Q_B, "q_b_partial")
     x1 = _join_at(mb, a1, _Q_B, "q_b_partial")
     acc = gl.amd.cdna4.mfma(
-        gl.convert_layout(x0, a_layout), low, gl.zeros((32, 64), gl.float32, mma)
+        gl.convert_layout(x0, a_layout), low, gl.zeros((16, 64), gl.float32, mma)
     )
     acc = gl.amd.cdna4.mfma(gl.convert_layout(x1, a_layout), high, acc)
     mb.stamp(STAGE, trace.COMPUTED)
-    r = gl.arange(0, 32, gl.SliceLayout(1, mma))
+    r = gl.arange(0, 16, gl.SliceLayout(1, mma))
     c = gl.arange(0, 64, gl.SliceLayout(0, mma))
     gl.store(
         query + r[:, None].to(gl.int64) * (_HEADS * _KV) + head * _KV + n0 + c[None, :],

@@ -725,6 +725,51 @@ def test_regular_parity_on_dirty_scratch(rows, diagnostic, kind):
         assert torch.count_nonzero(records[:-1]) == 0
 
 
+@pytest.mark.parametrize("rows", range(1, 17))
+@pytest.mark.parametrize("kind", ["S", "I", "Ib"])
+def test_every_group_uses_its_own_scale(rows, kind):
+    from tokenspeed_kernel_amd.ops.gfx950.quantization import (
+        launch_gluon_quantize_fp8_group32_ue8m0_gfx950,
+    )
+    from utils import is_cdna4
+
+    if not torch.cuda.is_available() or not is_cdna4():
+        pytest.skip("Requires gfx950")
+    inputs = _gpu_inputs(rows, kind)
+    # The 16 scales of a block all differ, so any other order changes the result.
+    group = torch.arange(192, device="cuda").repeat_interleave(32)
+    row = torch.arange(rows, device="cuda")[:, None]
+    inputs["hidden"].mul_(torch.exp2(((group * 5 + row) % 16 - 8).float()))
+    inputs["q_norm_weight"].mul_(torch.exp2((group[:2048] * 5 % 16 - 8).float()))
+    plan = front.attn_front_plan(kind, rows, poll_timeout_shift=None)
+    buffers = front.AttnFrontBuffers.allocate(plan, "cuda")
+    cache = inputs["kv_cache"].clone()
+    query, q_norm = _regular(inputs, cache)
+    if kind != "S":
+        reference = dict(inputs)
+        if rows == 1:  # the index query does not depend on the key
+            reference["index_wk"] = torch.zeros(
+                (1, 160), dtype=torch.bfloat16, device="cuda"
+            )
+        index_query = _regular_index(reference, q_norm, inputs["index_cache"].clone())
+    out = front.launch_gluon_glm_loop_attn_front_gfx950(
+        plan, buffers, inputs, ticks=None, stuck=None
+    )
+    for region, x in (("norm_codes", inputs["hidden"]), ("q_codes", q_norm)):
+        _, scales = launch_gluon_quantize_fp8_group32_ue8m0_gfx950(x)
+        assert scales[0, :16].unique().numel() > 8
+        start, width = plan.offset(region), x.shape[1]
+        for r in range(rows):
+            pairs = buffers.scratch[r * plan.row_pairs + start :][: width * 33 // 256]
+            stored = pairs.view(torch.uint8)[width:]
+            expected = scales[r].view(-1, 4, 4).transpose(1, 2).reshape(-1)
+            assert torch.equal(stored, expected.view(torch.uint8)), (region, r)
+    assert torch.equal(out["query"], query)
+    assert torch.equal(out["kv_cache"].view(torch.int16), cache.view(torch.int16))
+    if kind != "S":
+        assert torch.equal(out["index_query"], index_query)
+
+
 @pytest.mark.parametrize("kind", ["S", "I"])
 def test_large_cache_offset(kind):
     if not torch.cuda.is_available() or not is_cdna4():
