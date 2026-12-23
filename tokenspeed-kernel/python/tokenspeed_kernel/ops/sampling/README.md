@@ -320,6 +320,29 @@ Masking, softcapping before selection and full-logit outputs use Triton. The
 ordinary sampler's 64/128-candidate selections use the same capability and
 static shape rules.
 
+## Truncated binary scores
+
+`truncated_scores(logits, limits, k=K)` takes prediction rows and a device
+FP32 `[rows, 2]` table of request top-k and top-p. The static deployment width
+`K` is at most 128. A zero request k leaves an ordinary row untouched.
+The selector uses the existing exact CUDA radix leaf when available. The
+portable selector merges Triton tile winners using integer keys with descending
+logit and ascending token ID, including ties across tiles.
+
+`truncate` uses a fixed 128-lane reduction and inclusive prefix scan. It keeps
+the crossing element and computes FP32 log weights on the retained support.
+`draw_truncated` uses the token ID for its per-request Gumbel stream.
+`write_truncated` installs these log weights or their exponentials in the
+dense sampler and verifier inputs. `pack_truncated` copies selected score bits
+to both the head and the private sampled column. The tail is exactly negative
+infinity. Only the first `2 + 2*K` words of each row go on the wire.
+
+The independent reference in `test/truncated_reference.py` uses Python
+floating-point arithmetic for semantic comparisons. `test/ops/test_truncated_gpu.py`
+checks actual CUDA output, threshold neighbors, tied IDs, graph replay and
+Triton specialization reuse. See the
+[binary output contract](../../../../../docs/design/full-vocabulary-output.md).
+
 ## Full-vocabulary binary scores
 
 `full_vocab_sum` folds `[rows, blocks]` FP32 partials in block order, starting

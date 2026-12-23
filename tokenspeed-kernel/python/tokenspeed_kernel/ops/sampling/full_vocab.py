@@ -333,3 +333,120 @@ def full_vocab_active_rows(
         padding_index=padding_index,
         prediction_rows=prediction_rows,
     )
+
+
+@dataclass(frozen=True)
+class TruncatedScores:
+    """One bounded distribution for sampling, verification and export.
+
+    Inactive rows contain only padding. Their sampler inputs are never changed.
+    """
+
+    ids: torch.Tensor
+    logq: torch.Tensor
+    vocab_size: int
+
+    def rows(self, rows: slice) -> TruncatedScores:
+        return TruncatedScores(self.ids[rows], self.logq[rows], self.vocab_size)
+
+    def write_(self, target: torch.Tensor, *, probabilities: bool) -> None:
+        """Install probabilities for verification or log weights for Gumbel-max."""
+        if (
+            target.ndim != 2
+            or target.shape != (self.ids.shape[0], self.vocab_size)
+            or target.device != self.ids.device
+            or target.dtype != torch.float32
+            or not target.is_contiguous()
+        ):
+            raise ValueError("truncated target must be contiguous FP32 [rows, vocab]")
+        _helper("write_truncated", target)(
+            target, self.ids, self.logq, probabilities=probabilities
+        )
+
+    def probabilities(self) -> torch.Tensor:
+        """Expand for a dense verifier when all live requests use this head."""
+        target = self.logq.new_zeros((self.ids.shape[0], self.vocab_size))
+        _helper("write_truncated", target)(
+            target, self.ids, self.logq, probabilities=True, zeroed=True
+        )
+        return target
+
+    def draw(
+        self,
+        slots: torch.Tensor,
+        seeds: torch.Tensor,
+        offsets: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """Write per-request Gumbel-max draws directly from the selected IDs."""
+        if (
+            slots.shape != self.ids.shape[:1]
+            or out.shape != slots.shape
+            or seeds.ndim != 1
+            or offsets.shape != seeds.shape
+            or any(
+                not t.is_contiguous() or t.device != self.ids.device
+                for t in (slots, seeds, offsets, out)
+            )
+        ):
+            raise ValueError("truncated draws require contiguous row and slot vectors")
+        _helper("draw_truncated", self.logq)(
+            self.ids, self.logq, slots, seeds, offsets, out
+        )
+
+    def pack(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return fixed-width chain rows and the sampled column sharing storage."""
+        if (
+            tokens.shape != self.ids.shape[:1]
+            or tokens.device != self.ids.device
+            or tokens.dtype not in (torch.int32, torch.int64)
+            or not tokens.is_contiguous()
+        ):
+            raise ValueError("truncated token count must match prediction rows")
+        out = _helper("pack_truncated", self.logq)(self.ids, self.logq, tokens)
+        return out[:, :-1], out[:, -1].view(torch.float32)
+
+
+def truncated_scores(
+    logits: torch.Tensor,
+    limits: torch.Tensor,
+    *,
+    k: int,
+) -> TruncatedScores:
+    """Build a bounded distribution in prediction-row order.
+
+    Args:
+        logits: Raw floating-point [rows, vocab] target scores.
+        limits: Contiguous FP32 [rows, 2] with admitted (top_k, top_p).
+            A zero top_k marks ordinary or padding rows.
+        k: Static deployment capacity, independent of the request cutoffs.
+
+    Returns:
+        Padded candidate IDs and normalized FP32 log probabilities.
+    """
+    if (
+        logits.ndim != 2
+        or logits.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or logits.shape[1] > 2**31 - 1
+        or not 1 <= k <= min(logits.shape[1], 128)
+    ):
+        raise ValueError("truncated scores require 1 <= k <= min(vocab, 128)")
+    if (
+        limits.shape != (logits.shape[0], 2)
+        or limits.dtype != torch.float32
+        or not limits.is_contiguous()
+        or limits.device != logits.device
+    ):
+        raise ValueError("expected contiguous device FP32 cutoffs [rows, 2]")
+    values = logits.float().contiguous()
+    if _helper("full_vocab_row_selection_supports", values)(values):
+        # Canonicalize signed zeros before radix selection. At the boundary
+        # the CUDA gather keeps the earliest IDs in vocabulary order.
+        head, ids = _helper("full_vocab_topk", values)(
+            values + 0.0, k=k, active_rows=limits[:, 0] > 0
+        )
+    else:
+        # Let the portable kernel select exact (value, token) pairs.
+        head, ids = values, None
+    selected, logq = _helper("truncate", values)(head, ids, limits, k=k)
+    return TruncatedScores(selected, logq, values.shape[1])
