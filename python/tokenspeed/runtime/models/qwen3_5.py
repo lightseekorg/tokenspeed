@@ -90,7 +90,11 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     mamba_v2_sharded_weight_loader,
     sharded_weight_loader,
 )
-from tokenspeed.runtime.models.base import BaseCausalLM, BaseTransformerModel
+from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
+    BaseCausalLM,
+    BaseTransformerModel,
+)
 from tokenspeed.runtime.models.base.decoder_layer import capture_layer_input
 from tokenspeed.runtime.models.qwen3_5_moe import (
     Qwen3_5MoeMLP,
@@ -1226,11 +1230,10 @@ class Qwen3_5MoeModel(Qwen3_5ForCausalLM):
     the registry entry class for text-only flat checkpoints below."""
 
 
-class Qwen3_5ForConditionalGeneration(BaseCausalLM):
+class Qwen3_5ForConditionalGeneration(AuxCaptureCausalLMMixin, BaseCausalLM):
     supports_packed_verify = True
 
     model_cls = Qwen3_5ForCausalLM
-    supports_aux_capture = True
 
     def __init__(
         self,
