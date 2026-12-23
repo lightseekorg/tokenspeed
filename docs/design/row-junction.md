@@ -127,4 +127,8 @@ other symmetric buffers they keep the communication lifecycle: a memory
 release keeps them, so the ranks' rounds stay equal across release and resume.
 The junction's peer-pointer tables are ordinary tensors and live in the memory
 saver's `runtime_states` region, so a release leaves no ordinary allocator
-segment.
+segment. The AttnRes junction does the same with its peer tables and its
+`reduced`, `columns`, `mixed` and `residual` rows: on resume they come back
+with their contents and addresses, so the -0.0 Lamport markers `mix_owned`
+waits on and the addresses decode graphs captured stay valid. Its mailboxes and
+gather buffers are symmetric and keep the communication lifecycle.
