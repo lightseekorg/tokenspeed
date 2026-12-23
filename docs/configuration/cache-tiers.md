@@ -693,7 +693,7 @@ The following table lists the peer prefix sharing flags and their defaults:
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--peer-prefix-port` | off | One public peer control port per node, shared by its attention-DP ranks. |
-| `--peer-prefix-preconnect` | off | Warm peer links during KV resume before publishing the restored layout. Without peer sharing or Memory Saver, this option logs a warning and has no effect. |
+| `--peer-prefix-preconnect` | off | Warm reader links within one memory domain on KV resume before publishing the restored layout. Decode-only domains skip the rotation. Cross-engine links remain cold. Without peer sharing or Memory Saver, this option logs a warning and has no effect. |
 | `--peer-prefix-host` | detected | The host others reach the endpoint at. Rank zero is named `host:PORT` and rank `r > 0` is named `host:PORT/r`, and a holder hint must name it exactly so. |
 | `--peer-prefix-answer-timeout-ms` | 50 | How long a request waits for each of the holder's answers (lookup, pin, release). |
 | `--peer-prefix-min-fetch-tokens` | 256 | Minimum possible gain over the local prefix needed to issue a lookup. A valid reply can extend the prefix by fewer tokens. |

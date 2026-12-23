@@ -5024,7 +5024,7 @@ class ServerArgs:
         parser.add_argument(
             "--peer-prefix-preconnect",
             action="store_true",
-            help="Warm peer links on KV resume. Inactive without peer sharing and memory saver.",
+            help="Warm reader links within the memory domain on KV resume. Skipped for decode-only workers.",
         )
         parser.add_argument(
             "--peer-prefix-port",

@@ -81,6 +81,24 @@ impl Buffer {
     }
 }
 
+// Even a rank that skips the rotation participates in the agreement. No
+// rank may start registration while another has already left the collective.
+fn agree(
+    mesh: &mut Mesh,
+    domain: &Group,
+    requested: bool,
+    accepts_reads: bool,
+) -> Result<bool, String> {
+    let enabled = requested && accepts_reads;
+    let flags = mesh
+        .all_gather_i64(domain, &[i64::from(requested), i64::from(enabled)])
+        .map_err(|e| e.to_string())?;
+    if flags.iter().any(|v| v != &flags[0]) {
+        return Err("inconsistent peer preconnect settings across the memory domain".into());
+    }
+    Ok(enabled)
+}
+
 pub(super) fn warm(
     registration: &mut NativeRegistration,
     mesh: &mut Mesh,
@@ -89,13 +107,12 @@ pub(super) fn warm(
     if domain.size() < 2 {
         return Ok(());
     }
-    let flags = mesh
-        .all_gather_i64(domain, &[i64::from(registration.preconnect)])
-        .map_err(|e| e.to_string())?;
-    if flags.iter().any(|v| v != &flags[0]) {
-        return Err("inconsistent peer preconnect settings across the memory domain".into());
-    }
-    if !registration.preconnect {
+    if !agree(
+        mesh,
+        domain,
+        registration.preconnect,
+        registration.accepts_reads,
+    )? {
         return Ok(());
     }
     let start = Instant::now();
@@ -181,7 +198,7 @@ mod tests {
     use std::{thread, time::Duration};
     use ts_collective::Listener;
 
-    fn run(size: usize, fail: Option<(usize, usize)>) -> Vec<(Vec<usize>, bool)> {
+    fn run(size: usize, fail: Option<(usize, usize)>, readers: usize) -> Vec<(Vec<usize>, bool)> {
         let listeners: Vec<_> = (0..size)
             .map(|_| Listener::bind("127.0.0.1").unwrap())
             .collect();
@@ -199,6 +216,11 @@ mod tests {
                         Mesh::connect(rank, listener, &addrs, Duration::from_secs(5)).unwrap();
                     let domain = Group::new(0, (0..size).collect(), rank).unwrap();
                     let mut visited = Vec::new();
+                    match agree(&mut mesh, &domain, true, rank < readers) {
+                        Ok(false) => return (visited, true),
+                        Err(_) => return (visited, false),
+                        Ok(true) => {}
+                    }
                     let result = rotate(&mut mesh, &domain, |peer| {
                         visited.push(peer);
                         if fail == Some((rank, peer)) {
@@ -214,9 +236,19 @@ mod tests {
         jobs.into_iter().map(|job| job.join().unwrap()).collect()
     }
     #[test]
+    fn decode_only_skips_rotation_and_mixed_flags_fail_together() {
+        for (readers, expected) in [(0, true), (1, false)] {
+            let rows = run(3, None, readers);
+            assert!(rows
+                .iter()
+                .all(|(peers, ok)| peers.is_empty() && *ok == expected));
+        }
+    }
+
+    #[test]
     fn every_direction_once_without_hotspots() {
         for n in [1, 2, 3, 4, 8] {
-            let rows = run(n, None);
+            let rows = run(n, None, n);
             for (rank, (peers, ok)) in rows.iter().enumerate() {
                 assert!(ok);
                 let mut sorted = peers.clone();
@@ -232,7 +264,7 @@ mod tests {
     }
     #[test]
     fn a_failed_direction_stops_every_rank_at_the_same_step() {
-        let rows = run(4, Some((3, 1)));
+        let rows = run(4, Some((3, 1)), 4);
         assert!(rows.iter().all(|(peers, ok)| !ok && peers.len() == 2));
     }
 }

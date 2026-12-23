@@ -456,7 +456,10 @@ bound to its original generation. A cold prefix or an unavailable holder falls
 back to local prefill.
 
 With `--peer-prefix-preconnect` and Memory Saver, KV resume warms the
-fresh sessions before discovery reopens. Each rank reads a separate 4 KiB
+reader sessions inside the same memory domain before discovery reopens.
+Decode-only ranks participate in the agreement but skip buffer registration
+and rotation. A prefill reader reaching a decode holder in another engine
+still establishes its session on demand. Each rank reads a separate 4 KiB
 pinned host buffer from one other rank per step, in a rotation over the
 memory domain. A domain of N ranks needs N − 1 steps and two 4 KiB buffers
 per rank. The buffers belong to the registration and never contain model or
