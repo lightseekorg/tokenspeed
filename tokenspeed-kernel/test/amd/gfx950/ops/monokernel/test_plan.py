@@ -692,38 +692,6 @@ def test_plan_rejects_standins_that_are_not_some_of_the_ranks(standins):
         _peer_fixed_plan(world=8, standins=standins)
 
 
-def test_plan_options_are_in_the_key_only_when_set():
-    """Named compile-time choices (Plan.options) are part of the key only
-    when set, so the plans without them keep their keys; they reach the
-    compile-time helpers, change no layout, and slices and row parts keep
-    them."""
-    plain = Plan(
-        grid=2,
-        stages=(Stage("s", 1, 0, writes=("a",)),),
-        regions=(("a", 33),),
-        rows=2,
-        chain=1,
-    )
-    named = replace(plain, options=("deal",))
-    assert plain.options == ()
-    assert "options" not in json.loads(plain.key)
-    assert json.loads(named.key)["options"] == ["deal"]
-    assert named.key != plain.key
-    assert named.key.plan.options == ("deal",)
-    assert named.offset("a") == plain.offset("a")
-    assert named.scratch_pairs == plain.scratch_pairs
-    assert named.only(("s",)).options == ("deal",)
-    assert named.only(("s",)).key == named.key
-    assert named.with_rows(1).options == ("deal",)
-
-
-# Not sorted, or repeated.
-@pytest.mark.parametrize("options", [("b", "a"), ("a", "a")])
-def test_plan_rejects_options_that_are_not_sorted_distinct_names(options):
-    with pytest.raises(ValueError, match="options"):
-        Plan(grid=1, stages=(), regions=(), rows=1, chain=1, options=options)
-
-
 # Bounds past what the kernel's poll counters hold.
 @pytest.mark.parametrize(
     "bounds", [dict(poll_check=2**32), dict(poll_timeout_shift=57)]

@@ -146,10 +146,6 @@ class Plan:
             every peer region, as they would have put it. A stage that
             re-arms a fixed peer region leaves their part as the host wrote
             it. Empty in serving; the key holds it only when set.
-        options: Names of compile-time choices that the stages and regions
-            do not show, sorted and distinct: a model's compile-time helpers
-            read them (for example, a deal of work that only some launches
-            of a row count take). The key holds them only when set.
         dims: The model's dimensions that the stages read at compile time
             (``schedule.dims``), a frozen dataclass that is part of the plan
             key; None for a model whose stages hold them as constants.
@@ -197,7 +193,6 @@ class Plan:
     dims: Any = None
     flag_poll_loop: bool = False
     standins: tuple[int, ...] = ()
-    options: tuple[str, ...] = ()
     fixed: tuple[tuple[str, int], ...] = ()
     fixed_base: int = 0
     # __post_init__ derives these fields: the pairs of one row of every
@@ -253,8 +248,6 @@ class Plan:
                 f"standins {self.standins}: sorted distinct ranks of the "
                 f"{self.world}, not all of them"
             )
-        if list(self.options) != sorted(set(self.options)):
-            raise ValueError(f"options {self.options}: sorted distinct names")
         not_peers = [r for r in self.flags if r not in self.peers]
         if not_peers:
             raise ValueError(f"flag regions {not_peers} are not peer regions")
@@ -442,7 +435,6 @@ class Plan:
             dims=self.dims,
             flag_poll_loop=self.flag_poll_loop,
             standins=self.standins,
-            options=self.options,
         )
 
     def with_rows(self, rows: int) -> Plan:
@@ -536,8 +528,6 @@ class Plan:
             fields["flag_poll_loop"] = True
         if self.standins:
             fields["standins"] = self.standins
-        if self.options:
-            fields["options"] = self.options
         return PlanKey(json.dumps(fields, separators=(",", ":")), self)
 
 
