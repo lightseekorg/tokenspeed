@@ -114,7 +114,10 @@ def _external_l2_rank(rank, rendezvous):
     import torch
     import torch.distributed as dist
 
-    from tokenspeed.runtime.cache.host_allocation import allocate_host_buffer
+    from tokenspeed.runtime.cache.host_allocation import (
+        HOST_BUFFER_ALIGNMENT_BYTES,
+        allocate_host_buffer,
+    )
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
     from tokenspeed.runtime.cache.transfer.layout import (
         CacheField,
@@ -142,7 +145,7 @@ def _external_l2_rank(rank, rendezvous):
             assert nbytes <= capacity
             return allocate_host_buffer(
                 nbytes,
-                align=False,
+                align=True,
                 register_chunk_bytes=0,
                 serialize=False,
                 numa_node=None,
@@ -184,20 +187,22 @@ def _external_l2_rank(rank, rendezvous):
             (torch.empty(6 * 32, dtype=torch.uint8),),
             (("k",),),
         )
-        # A missing or exhausted pool on one rank must fail on both ranks.
+        # Uneven stages must report missing or sub-block capacity on both ranks
+        # before comparing the different counts requested by an explicit size.
         for gb in (0, 320 / 1e9):
             capacity = 256
             unavailable = True
             with pytest.raises(
                 MemoryError, match="capacity unavailable on at least one rank"
             ):
-                build(uniform_layout, gb)
+                build(layout, gb)
             unavailable = False
-            capacity = 0 if rank == 1 else 256
-            with pytest.raises(
-                MemoryError, match="need .* blocks per rank, tightest rank fits 0"
-            ):
-                build(uniform_layout, gb)
+            for tight_capacity in (0, 63):
+                capacity = tight_capacity if rank == 1 else 256
+                with pytest.raises(
+                    MemoryError, match="need .* blocks per rank, tightest rank fits 0"
+                ):
+                    build(layout, gb)
 
         # Different block sizes fit 8 and 4 parents at 256 bytes. Either size
         # mode caps to 4. An explicit size may itself resolve different counts,
@@ -220,6 +225,7 @@ def _external_l2_rank(rank, rendezvous):
                 buffer = storage.host_buffer
                 assert buffer.numel() == expected * storage.host_lcm_block_bytes
                 assert buffer.is_pinned()
+                assert buffer.data_ptr() % HOST_BUFFER_ALIGNMENT_BYTES == 0
                 buffer.fill_(rank + 23)
                 assert buffer.tolist() == [rank + 23] * buffer.numel()
             finally:

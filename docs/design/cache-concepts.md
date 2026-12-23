@@ -353,9 +353,13 @@ launch arguments and returns `None` for built-in allocation or a
 `HostL2Allocator` backed by a separate pool. Select the same allocator type
 on every rank from launch arguments alone. The NPU startup handshake rejects
 mixed selections. If a local pool is absent or unreadable, raise `OSError`
-from `available_bytes` so all ranks finish the capacity check. The allocator reports the
-payload capacity per rank sharing the external pool, including any page rounding.
-All ranks must agree on the block count and fit the full requested size.
+from `available_bytes` so all ranks finish the capacity check. The allocator
+reports the payload capacity per rank sharing the external pool, including
+any page rounding. Both `--kvstore-ratio` and `--kvstore-size` cap L2 to the
+smallest requested or available whole-LCM block count across ranks and log
+the reduced size. Once capacities are agreed, an unreadable pool or capacity
+for no block on any rank stops startup before further checks or allocation.
+All ranks agree on the resulting block count before allocation.
 Snapshots and slot-state rows still count against ordinary Host memory.
 An external L2 with neither reservation needs no ordinary Host memory budget,
 even when the available share falls below the per-rank headroom.

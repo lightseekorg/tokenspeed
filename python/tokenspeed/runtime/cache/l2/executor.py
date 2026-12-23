@@ -599,6 +599,15 @@ class HostCacheExecutor:
             # Keep the agreed capacity within every rank's requested block count.
             fitting_l2_blocks = min(fitting_l2_blocks, aligned_l2_blocks)
         fitting_l2_blocks = _min_over_ranks(fitting_l2_blocks, world_cpu_group)
+        if host_l2_allocator is not None and fitting_l2_blocks <= 0:
+            if fitting_l2_blocks < 0:
+                raise MemoryError(
+                    "External Host L2 capacity unavailable on at least one rank"
+                )
+            raise MemoryError(
+                f"Insufficient external Host L2 capacity: need {host_lcm_blocks} "
+                f"blocks per rank, tightest rank fits {fitting_l2_blocks}"
+            )
         if (
             l2_tier
             and (host_size_gb <= 0 or host_l2_allocator is not None)
@@ -677,15 +686,6 @@ class HostCacheExecutor:
             self.host_group_packing,
             cpu_group=world_cpu_group,
         )
-        if host_l2_allocator is not None and fitting_l2_blocks < host_lcm_blocks:
-            if fitting_l2_blocks < 0:
-                raise MemoryError(
-                    "External Host L2 capacity unavailable on at least one rank"
-                )
-            raise MemoryError(
-                f"Insufficient external Host L2 capacity: need {host_lcm_blocks} "
-                f"blocks per rank, tightest rank fits {fitting_l2_blocks}"
-            )
         l2_bytes = host_lcm_blocks * host_lcm_block_bytes
         l2_pinned_bytes = (
             page_pool_reservation(l2_bytes + alignment_padding)
