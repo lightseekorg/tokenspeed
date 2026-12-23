@@ -303,6 +303,11 @@ impl Control {
         self.admission = false;
         self.known.clear();
         self.rediscover.clear();
+        // Drop unpinned soft offers and queued proposals so a late Release
+        // during KV sleep cannot reopen a soft record into Phase::Closing
+        // after memory_drained() already observed active_count() == 0.
+        self.offers.clear_soft();
+        self.proposals.clear();
         for a in self.attempts.values_mut() {
             a.invalidate();
         }
@@ -685,7 +690,7 @@ impl Control {
         // proposal timestamps and expiry, even if member process origins differ.
         let now = round.now_us;
         for (issued_at, q, a) in first.proposals.drain(..) {
-            if self.rank == 0 {
+            if self.rank == 0 || !self.admission {
                 continue;
             }
             self.offers.install(

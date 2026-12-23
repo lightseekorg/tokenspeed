@@ -1256,20 +1256,36 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .is_some_and(|fences| fences.issued != fences.completed)
     }
 
+    fn sync_device_pin_gate(&self) {
+        if let Some(peer) = self.peer.as_ref() {
+            peer.block_device_pins(
+                self.replay_retirements_pending() || self.copies_confirmed_at.is_some(),
+            );
+        }
+    }
+
+    /// Record unconfirmed `pages_to_copy` while the scheduler mutex still hides
+    /// their relocated Device destinations from the peer servicer.
+    fn note_device_copies(&mut self) {
+        // If this plan queues a forward, that forward is `forwards_dispatched + 1`
+        // and runs behind the copies; without one, the next forward dispatched does.
+        self.copies_confirmed_at = Some(self.forwards_dispatched + 1);
+        self.sync_device_pin_gate();
+    }
+
     /// Set the gate while the scheduler mutex still hides the batch's new
     /// publications from the peer servicer.
     fn issue_replay_retirement(&mut self) -> Option<u64> {
-        let fences = self.replay_retirements.as_mut()?;
-        if fences.issued == fences.completed {
-            if let Some(peer) = self.peer.as_ref() {
-                peer.block_device_pins(true);
-            }
-        }
-        fences.issued = fences
-            .issued
-            .checked_add(1)
-            .expect("replay retirement ID overflow");
-        Some(fences.issued)
+        let issued = {
+            let fences = self.replay_retirements.as_mut()?;
+            fences.issued = fences
+                .issued
+                .checked_add(1)
+                .expect("replay retirement ID overflow");
+            fences.issued
+        };
+        self.sync_device_pin_gate();
+        Some(issued)
     }
 
     fn poll_replay_retirements(&mut self) -> Result<Option<u64>, LoopError> {
@@ -1301,11 +1317,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if let Some(pool) = &mut self.shared_l2 {
             pool.replay_retired(completed)?;
         }
-        if completed == fences.issued {
-            if let Some(peer) = self.peer.as_ref() {
-                peer.block_device_pins(false);
-            }
-        }
+        self.sync_device_pin_gate();
         Ok(true)
     }
 
@@ -1381,6 +1393,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let plan = self
                 .scheduler
                 .next_execution_plan(false, self.config.prefill_delay.is_some());
+            if plan.has_pages_to_copy() {
+                self.note_device_copies();
+            }
             busy |= self.dispatch_prefetch(&plan)?;
             if let Some(shared_l2) = self.shared_l2.as_mut() {
                 busy |= shared_l2.dispatch(&plan, self.in_flight.len())?;
@@ -1399,7 +1414,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // The storage tick disabled forward planning: scheduler aborts arise
             // only in that build, and frozen rounds reset the no-progress streak.
             self.record_scheduler_metrics(None, &cache_ops, 0);
-            let frozen_has_copies = plan.has_pages_to_copy();
             let device_work = plan.needs_device() || retirement_id.is_some();
             busy |= device_work;
             if device_work {
@@ -1410,10 +1424,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         ..Dispatch::default()
                     },
                 )?;
-            }
-            if device_work && frozen_has_copies {
-                // No forward of its own: the next one dispatched is behind it.
-                self.copies_confirmed_at = Some(self.forwards_dispatched + 1);
             }
             let copies_clear = self.copies_confirmed_at.is_none();
             let mut forwarded = false;
@@ -1817,7 +1827,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let plan = self
             .scheduler
             .next_execution_plan(allow_prefill, self.config.prefill_delay.is_some());
-        let has_device_copies = plan.has_pages_to_copy();
+        if plan.has_pages_to_copy() {
+            self.note_device_copies();
+        }
         let collect_pd_timings = self.outputs.role() != crate::output::Role::Plain;
         let debug = tracing::enabled!(tracing::Level::DEBUG);
         // Reading the batch crosses FFI and copies its arrays.
@@ -1875,7 +1887,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // single-member peer can safely use the scheduler during the DP
         // collective when no device copy batch is unconfirmed.
         let dp_unlock = self.peer.as_ref().is_some_and(Peer::lends_scheduler)
-            && !has_device_copies
             && self.copies_confirmed_at.is_none();
         // Share the actual chunk plan with the batch counts, including when a
         // request's scoring range starts in a later chunk.
@@ -1951,7 +1962,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         let has_forward = forward.is_some();
         let mut forwarded = idle_forward;
-        let mut queued = false;
         let device_work = plan.needs_device() || idle_forward || retirement_id.is_some();
         if device_work {
             let prefill = if self.prefill_estimator.is_some() {
@@ -1966,7 +1976,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 None
             };
-            let copies_clear = !has_device_copies && self.copies_confirmed_at.is_none();
+            let copies_clear = self.copies_confirmed_at.is_none();
             let executed = if copies_clear
                 && (idle_forward || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
             {
@@ -1992,13 +2002,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 });
                 self.forwards_dispatched += 1;
                 forwarded = true;
-                queued = true;
             }
-        }
-        if device_work && has_device_copies {
-            // Its own forward runs behind the copies; without one, the next
-            // forward dispatched does.
-            self.copies_confirmed_at = Some(self.forwards_dispatched + u64::from(!queued));
         }
         self.note_forward(forwarded)?;
 
@@ -5099,6 +5103,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .is_some_and(|at| self.forwards_completed >= at)
             {
                 self.copies_confirmed_at = None;
+                self.sync_device_pin_gate();
             }
             if let Some(shared_l2) = self.shared_l2.as_mut() {
                 shared_l2.forward_landed()?;
