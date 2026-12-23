@@ -516,7 +516,9 @@ FP32 tile:
   five CTAs/SM (`B * HV <= 5 * sm_count`) uses `heads_per_cta = 1` with the
   two-stage 16 KiB `K = 32` (`K_SW128`) ring at five resident CTAs/SM; larger
   batches use `heads_per_cta = HV // H` on the same 16 KiB `K = 32` TF32×2
-  ring (vs three CTAs/SM for a 64 KiB full-head tile).
+  ring (vs three CTAs/SM for a 64 KiB full-head tile). On SM107 every FP32
+  batch uses the `K = 64` tier: the FP32 `K = 32` ring returns wrong products
+  there for the first two slabs of a head.
 Startup warmup compiles every reachable launch tier for the active `(max_tokens, max_hist)`
 bucket so serving batch or runtime token/history changes within the bucket
 trigger no recompilation. Other head dimensions, capacities above 32, and
