@@ -102,6 +102,16 @@ and registry both use the `("gemm", "mv")` operation. The gfx950 row-CTA GEMV
 declares its minimum N and K through the shared shape traits, and takes more
 than one row only for measured shapes, through its `mnk_problem_filter`.
 
+`mv` and `mm`'s `mv` branch take contiguous activations, and row-strided ones
+(unit inner stride, rows a multiple of 16 elements apart and the furthest
+element within 2^30, such as a column slice of a wider projection's rows)
+only on a kernel whose registration declares the `x_row_strided` trait: such
+an `x` takes the kernel a contiguous `x` of its shape would select when that
+kernel declares it, and otherwise the path it took before. The gfx950 decode
+GEMV (`gluon_gemv_a16w16_gfx950`) declares it; its row stride is a runtime
+argument, and a stride that is a multiple of 16 keeps a contiguous `K`'s
+specialization, so no stride compiles a binary of its own.
+
 On CDNA4, ordinary GEMM dispatch admits the measured single-row
 `[1,8192] @ [4608,8192].T` projection alongside the multirow cases.
 The gfx950 skinny GEMM, `gluon_mm_a16w16_skinny_gfx950`, is an `mv` kernel
@@ -423,18 +433,18 @@ keeps a row's result independent of the batch, and its PDL order.
 
 `solution="deepgemm"` selects the appropriate block-FP8 kernel for the GPU.
 Explicit overrides are `deepgemm_mm_fp8_blockscale` on SM90 and
-`deepgemm_mm_fp8_blockscale_packed` on SM100/SM103. Serving can opt in with
+`deepgemm_mm_fp8_blockscale_packed` on SM100/SM103/SM107. Serving can opt in with
 `--dense-gemm-backend deepgemm` for standard block-FP8 dense linears. The
 default `auto` route remains unchanged; routed experts use their own backend.
 
-This optional DeepGEMM integration supports SM90, SM100 and SM103, contiguous
+This optional DeepGEMM integration supports SM90, SM100, SM103 and SM107, contiguous
 E4M3 operands A[M,K]/B[N,K], BF16 output, N divisible by 64, and K divisible
 by 128. On Hopper it converts canonical FP32 1x128 activation and 128x128
 weight scales to the required layout without UE8M0 rounding. Conversion is part of each call,
 including graph capture; no persistent weight cache is created. Unsupported
 forced calls fail explicitly. It does not claim batch-invariant numerics.
 
-On SM100/SM103, dense FP8 layers configured for DeepGEMM call
+On SM100/SM103/SM107, dense FP8 layers configured for DeepGEMM call
 `prepare_deepgemm_fp8_weight` after loading. It requantizes weights onto
 power-of-two scales and packs them once. The layer pins DeepGEMM for forward.
 Activations use the registered `packed_ue8m0` quantizer,
@@ -452,7 +462,7 @@ canonical `[groups * N, K / 32]` weight scales out once for the serving kernel
 and returns None where no kernel serves the weights, so callers keep their
 dequantized BF16 path. `has_grouped_fp8_projection` answers the same question
 from the device and shape alone, before any weight is loaded. The DeepGEMM
-kernel (SM100/SM103) takes activation scales packed four per int32, MN-major
+kernel (SM100/SM103/SM107) takes activation scales packed four per int32, MN-major
 and TMA-aligned, which is what `dsv41.rope_quantize_fp8_grouped` writes.
 `grouped_fp8_projection_quantize_fp8` instead writes E4M3 codes of the
 BF16-rounded result with packed scales in that same layout, which
@@ -483,7 +493,7 @@ rows and refreshes a separate MN-major scale buffer at its original address.
 A reload that changes a prepared joint projection's scale format requires a
 new model instance.
 
-On SM100/SM103, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
+On SM100/SM103/SM107, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
 and JIT-compiles each on first use. `warmup_fp8_projections` launches every
 configuration up to a token bound at startup so serving never compiles.
 
@@ -608,3 +618,16 @@ the block decoder plus planned BF16 GEMM, including partial blocks.
 This compatibility choice does not depend on the serving batch size; an
 explicit unavailable kernel override still fails. Both paths read canonical
 codes and scales on every forward, including after in-place weight updates.
+
+### Low-row MXFP8 grouped output projection
+
+Blackwell uses split-K for grouped projections with BF16 or quantized output
+for up to 64 rows, 2,048 total output channels and 65,536 output elements.
+This admits 64 rows at 1,024 channels and 32 rows at 2,048 channels.
+K is 4,096. Read-only weights and packed 32-channel scales must have the
+prepared DeepGEMM layout. Each CTA computes 128 output channels over one
+of 16 slices of 256 input channels. Both outputs use the same FP32 sum
+of partials rounded to BF16. The FP8 epilogue quantizes that BF16 result
+and packs its UE8M0 scales. The per-call temporary
+has one FP32 entry per split and output in the rounded row bucket.
+The different FP32 addition order can change rounding near an FP8 boundary.

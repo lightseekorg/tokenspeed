@@ -247,8 +247,9 @@ def _destroy_ipc_workspace(
 # Match flashinfer's one-shot traffic threshold. Traffic includes the payload
 # sent by every rank, so the token boundary varies with hidden width, dtype,
 # and TP size.
-MNNVL_ONESHOT_BYTES = int(
-    os.environ.get("TOKENSPEED_MNNVL_ONESHOT_BYTES", 64 * 1024 * 8 * 2)
+_ONESHOT_BYTES_OVERRIDE = os.environ.get("TOKENSPEED_MNNVL_ONESHOT_BYTES")
+MNNVL_ONESHOT_BYTES = (
+    int(_ONESHOT_BYTES_OVERRIDE) if _ONESHOT_BYTES_OVERRIDE is not None else 1024**2
 )
 
 
@@ -382,6 +383,24 @@ class MnnvlAllReduceFusionWorkspace:
         cap = self.oneshot_token_cap * self.hidden_dim // hidden_dim
         return token_num <= min(cap, self.max_token_num)
 
+    def supports_routed_mhc(self, rows: int, world_size: int) -> bool:
+        """Check the dedicated BF16 one-shot layout for the six-route mHC kernel."""
+        if (
+            world_size != self.tp_size
+            or world_size not in _MNNVL_SUPPORTED_WORLD_SIZES
+            or not 0 < rows <= min(self.max_token_num, 128)
+        ):
+            return False
+        # Fusing finalization beats a separate two-shot through the full
+        # 128-row scale tile on TP2/4. Respect explicit traffic limits and
+        # keep the ordinary crossover on larger groups.
+        if world_size > 4 or _ONESHOT_BYTES_OVERRIDE is not None:
+            if not self.resolve_use_oneshot(rows, None, 5120):
+                return False
+        # The generic supports() may size a two-shot instead. This launch
+        # always writes one vector per rank and row into a single buffer.
+        return rows * world_size * 5120 * 2 <= self.buffer_size_bytes
+
     def supports(
         self,
         token_num: int,
@@ -478,8 +497,8 @@ def trtllm_create_mnnvl_workspace_for_all_reduce_fusion(
     # ONE buffer serves BOTH kernels, so it must fit whichever layout is larger:
     #   two-shot: 2 stages of ceil(T/tp)*tp vectors (SCATTER is shard-local);
     #   one-shot: T*tp vectors, but only through its creation-time traffic cap.
-    # Do not "fix" this back to ws_max_token: the byte rule can never select
-    # one-shot above this cap, and dispatch is pinned to the same stored value.
+    # Routed mHC can reuse spare two-shot capacity for its one-shot exchange.
+    # It checks the actual buffer size and never grows this allocation.
     stage_tokens = -(-ws_max_token // tp_size) * tp_size
     lane_tokens = max(
         2 * stage_tokens,

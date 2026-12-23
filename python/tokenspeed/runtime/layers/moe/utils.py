@@ -21,12 +21,14 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import TYPE_CHECKING
 
 from tokenspeed_kernel.platform import current_platform
 
 if TYPE_CHECKING:
+    import torch
     from tokenspeed_kernel.ops.moe.gluon import GluonPetitCapacity
 
     from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -248,6 +250,69 @@ def get_deepep_mode() -> DeepEPMode:
         logger.warning("DEEPEP_MODE is not initialized, using auto mode")
         DEEPEP_MODE = DeepEPMode.AUTO
     return DEEPEP_MODE
+
+
+@dataclass(frozen=True)
+class MoeLiveRequests:
+    """A MoE apply kernel that routes only a padded replay's live rows.
+
+    Attributes:
+        apply_kernel_name: The registered MoE apply kernel that reads ``pair``.
+        pair: The device's int32 ``(live, padded)`` counts, shape ``[2]``:
+            requests in a padded decode replay, token rows in a prefill
+            stage; ``(1, 1)`` routes every row.
+    """
+
+    apply_kernel_name: str
+    pair: torch.Tensor
+
+
+def moe_live_requests(
+    backend: MoeBackend, device: torch.device | str
+) -> MoeLiveRequests | None:
+    """The live-request pair ``backend``'s MegaMoE kernel reads, or None.
+
+    Every launch of that kernel, target and drafter alike, dispatches and
+    combines only the first ``num_tokens * live // padded`` of its rows. A
+    padded graph replay writes its counts into the pair before it runs and
+    (1, 1) after, so its filler rows reach no expert. Both writers take the
+    pair from here, so a backend serves both or neither: ForwardStepRunner
+    around a padded decode replay, and PrefillGraph around each stage of a
+    narrowed attention-DP prefill replay (``dp_prefill_graph_live_counts``).
+
+    A prefill stage writes token-row counts, one row per token with its live
+    rows first. A padded decode replay writes request counts, so its share is
+    exactly the live rows only when every model calling the kernel passes it
+    its attention-DP group's whole padded batch, request-major, with the same
+    number of rows for every request and the filler requests last.
+    ForwardStepRunner arms the pair only under such layouts
+    (``mega_moe_stages_whole_batches``) and unpacked queries; a model that
+    reorders or slices those rows before the MoE would lose live rows.
+
+    Args:
+        backend: The configured MoE backend.
+        device: The device whose pair to return.
+
+    Returns:
+        The kernel and its pair, or None when the backend's kernels route
+        every row.
+    """
+    # The pair is staging state shared by every MegaMoE layer, target and
+    # drafter alike, not a kernel op: hooks on a registered kernel are reached
+    # through a MoE layer's plan, and the decode runner holds no MoE layer.
+    if backend.is_mega_moe():
+        from tokenspeed_kernel.ops.moe.deep_gemm import mega_moe_live_requests
+
+        return MoeLiveRequests(
+            "deep_gemm_mxfp4_mega_moe_apply", mega_moe_live_requests(device)
+        )
+    if backend.is_gluon_petit():
+        from tokenspeed_kernel.ops.moe.gluon import gluon_petit_live_requests
+
+        return MoeLiveRequests(
+            "gluon_petit_mxfp4_megamoe_apply", gluon_petit_live_requests(device)
+        )
+    return None
 
 
 def decode_tokens_per_rank(

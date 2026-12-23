@@ -134,13 +134,13 @@ def _resolve_registered_config(
         return _CONFIG_REGISTRY[model_type]
     architectures = raw_config.get("architectures") or ()
     architecture = architectures[0] if architectures else ""
-    # Allow exports identified by architecture when Transformers has no parser.
-    if model_type not in CONFIG_MAPPING and not (
-        trust_remote_code and "AutoConfig" in (raw_config.get("auto_map") or {})
-    ):
-        config_class = QWEN4_MOE_CONFIGS.get(model_type) or (
-            QWEN4_MOE_ARCHITECTURE_CONFIGS.get(architecture)
-        )
+    if not (trust_remote_code and "AutoConfig" in (raw_config.get("auto_map") or {})):
+        # Newer Transformers releases parse these types too, but default
+        # indexer_n_heads, which enables QSA for checkpoints without an indexer.
+        config_class = QWEN4_MOE_CONFIGS.get(model_type)
+        # Allow exports identified by architecture when Transformers has no parser.
+        if config_class is None and model_type not in CONFIG_MAPPING:
+            config_class = QWEN4_MOE_ARCHITECTURE_CONFIGS.get(architecture)
         if config_class is not None:
             return config_class
     return _ARCHITECTURE_CONFIG_REGISTRY.get(architecture)

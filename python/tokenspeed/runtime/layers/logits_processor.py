@@ -73,6 +73,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
+from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLayout
 from tokenspeed.runtime.execution.context import ForwardContext, InputLogprobRows
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
@@ -296,6 +297,7 @@ class LogitsMetadata:
     all_decode_or_idle: bool = False
     global_num_tokens: list[int] | None = None
     collective_global_num_tokens: list[int] | None = None
+    adaptive_verify_layout: AdaptiveVerifyLayout | None = None
 
     # DP attention metadata. Not needed when DP attention is not used.
     # Number of tokens in the request.
@@ -334,6 +336,7 @@ class LogitsMetadata:
             all_decode_or_idle=ctx.all_decode_or_idle,
             global_num_tokens=ctx.global_num_tokens,
             collective_global_num_tokens=ctx.collective_global_num_tokens,
+            adaptive_verify_layout=ctx.adaptive_verify_layout,
         )
 
 

@@ -977,7 +977,12 @@ if platform.is_amd:
         # Above gluon_rowcta_bf16_gemv_gfx950, which takes any single row:
         # this kernel claims only the shapes where it measured faster.
         priority=Priority.SPECIALIZED + 2,
-        traits={"mnk_problem_filter": frozenset({_gemv_a16w16_filter})},
+        # The activations' row stride is a runtime argument: mm and mv hand
+        # it row-strided views (column slices of a wider projection).
+        traits={
+            "mnk_problem_filter": frozenset({_gemv_a16w16_filter}),
+            "x_row_strided": frozenset({True}),
+        },
     )
     def gluon_gemv_a16w16_gfx950(
         x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
@@ -989,7 +994,8 @@ if platform.is_amd:
         shape.
 
         Args:
-            x: ``[M, K]`` fp16/bf16 activation with unit inner stride.
+            x: ``[M, K]`` fp16/bf16 activation with unit inner stride (rows
+                any number of elements apart).
             weight: Contiguous ``[N, K]`` weight in ``x``'s dtype.
             out: Optional ``[M, N]`` row-major destination.
 

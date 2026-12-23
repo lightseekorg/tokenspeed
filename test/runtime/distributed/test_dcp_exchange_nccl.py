@@ -285,7 +285,7 @@ def _row_owner_case(rank):
         cache = torch.zeros(1, device=device)
 
         def select(count, budget, row_owner):
-            return indexer.select_dsa_topk(
+            metadata = indexer.build_dcp_index_metadata(
                 q[:count],
                 weights[:count],
                 cache,
@@ -294,13 +294,21 @@ def _row_owner_case(rank):
                 causal[:count],
                 placement=placement,
                 page_size=64,
+                query_group_size=None,
+                logits_dtype=torch.float32,
+            )
+            return indexer.select_dsa_topk(
+                q[:count],
+                weights[:count],
+                cache,
+                metadata,
+                page_size=64,
                 topk=_OWNER_TOPK,
                 softmax_scale=0.1,
                 initial_tokens=0,
                 local_tokens=0,
                 max_logits_bytes=budget,
                 row_owner=row_owner,
-                logits_dtype=torch.float32,
             )
 
         def check(result, count, budget, active_ranks):

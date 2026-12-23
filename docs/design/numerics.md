@@ -190,9 +190,12 @@ Every selection point that pins a batch-invariant leaf tests `numerics in
 BITWISE_ENVELOPES`, never the one name, so an envelope added above
 rl-bitwise would inherit every pin.
 
-Unquantized FP16/BF16 MoE on `flashinfer_cutlass` defaults to GEMM2 atomic
-expert combine. `--no-moe-cutlass-fused-finalize` selects a separate finalize
-reduction for both target and draft; `rl-bitwise` forces fusion off. The
+Unquantized FP16/BF16 MoE on `flashinfer_cutlass`, NVFP4 SiTU MoE on
+`flashinfer_cutedsl`, and MXFP4 ClampedRelu2 MoE on `flashinfer_cutedsl` up to
+1024 tokens on SM103 (always below SM103) default to GEMM2 atomic expert
+combine, so the expert sum is not run-to-run reproducible.
+`--no-moe-cutlass-fused-finalize` selects a separate finalize reduction for both
+target and draft; `rl-bitwise` forces fusion off. The
 setting is fixed in each expert plan before warmup and CUDA graph capture.
 
 <a id="alignmenttrainer"></a>
@@ -262,9 +265,10 @@ construction error. The hook receives the resolved launch
 can name the plane its leaves score under `server_args.numerics` and keep
 the FP8 plane under `auto`. The ordinary recipe plans that plane, the
 pool writes keys in the plane's own dtype and never converts between the
-two, and `dsa_decode_topk` / `dsa_prefill_topk` read `index_k_format` and
-`index_k_layout` off the plane's dtype and shape, so a bf16 plane selects
-only a leaf declaring `index_k_format={"bf16"}` (the kernel package's DSA
+two. Decode plans select for the configured format and layout and validate
+the actual plane on each call. Prefill reads both traits from the plane's
+dtype and shape. A bf16 plane selects only a leaf declaring
+`index_k_format={"bf16"}` (the kernel package's DSA
 README has the table); the GLM-5.3-Flash recipe plans pooled `fp8_scaled`
 rows and refuses any other plane. `candidate_lens_cpu` reaches every top-k
 leaf registered with the `candidate_lens_cpu` feature and no other. Index
@@ -467,12 +471,18 @@ provider's declaration covers its internal choices across the varying rows.
 `plan_dsa_topk` and `plan_mla_project_value` offer the same contract for the
 DSA indexer top-k and the MLA value projection: the index-key format, head
 geometry and slot order are static, while request counts and history lengths
-vary without provider selection. These operators run inside the model, so the
-model builds their plans and passes them in (`kernel_plan=` on
-`dsa_prefill_topk` / `dsa_decode_topk`, `plan=` on `mla_project_value`). No
-in-tree model plans them yet, since none is verified under `rl-bitwise` (see
-the [per-model verification criteria](#acceptance)); out-of-tree models that
-are verified are the current callers.
+vary without provider selection. For replicated DSA decode, the backend
+pins one top-k scorer for a batch-invariant indexer during initialization.
+It passes that `KernelPlan` to `dsa_plan` on every forward to validate the
+width and refresh any GPU schedule for the pinned provider. Layers call
+`dsa_decode_topk(plan=...)` with the resulting forward plan. They must use
+the pinned query and weight formats even if the scorer supports others.
+Prefill and MLA value projection retain their model-owned plans
+(`kernel_plan=` on `dsa_prefill_topk`, `plan=` on `mla_project_value`).
+Out-of-tree models using `kernel_plan=` on `dsa_decode_topk` must move the
+pin to `dsa_plan` and pass only the forward plan at execution. Binding a
+scorer alone does not establish a model's `rl-bitwise` verification
+(see the [per-model verification criteria](#acceptance)).
 Plans for different operators or phases still require cross-phase numerical
 acceptance; an individual capability declaration does not establish that.
 
@@ -532,9 +542,10 @@ DFlash checks that capability at construction and rejects `fa3`, `fa4`,
 
 A planned attention leaf that can be recorded into a CUDA graph also declares
 the `cuda_graph` feature. `MLAAttnBackend` and `DSABackend` derive their graph
-support from the leaves they planned (`CudaGraphSupport.from_plans`), so a
-leaf without the feature runs eagerly instead of being captured; startup logs
-which backend disabled which graph.
+support from the leaves they planned (`CudaGraphSupport.from_plans`).
+For DSA decode, both the pinned indexer and the sparse core must allow
+capture. A leaf without the feature runs eagerly. Startup logs which
+backend disabled which graph.
 
 ### Absorbed MLA
 
@@ -641,6 +652,22 @@ ties select the lowest global index. Ascend prepares this state before graph
 capture and uses HCCL for the reduction. Full-vocabulary callers retain the
 ordinary gather, dtype, and sampling arithmetic described in the preceding
 paragraphs.
+
+Outside bitwise envelopes, dense FlashInfer block and synthetic verification
+can reuse the FP32 softmax for unfiltered target rows when fused filtering is
+available and the vocabulary has at least 65,536 tokens. This skips a second
+FP32 sum and scale, so rounding can change a draw at a probability boundary
+even with a fixed seed. Greedy rows use the lowest ID with a maximal logit.
+Filtered stochastic rows retain their usual Top-K and Top-P normalization.
+Standard chain verification keeps the second normalization for residual
+sampling, as do bitwise envelopes for every verification method.
+
+Sampled DSpark drafts can record greedy and unfiltered proposals directly
+when the fused filter skips those rows. Aligned vector reads can change
+the FP32 summation order for the per-block draw masses. The Philox counters
+are unchanged, but a draw near a cumulative probability boundary can pick
+a different token and change later Markov steps. Bitwise envelopes keep
+the original scatter reduction and draw from the filtered workspace.
 
 Greedy verification keeps the selected canonical argmax and applies its chain
 result only to GPU rows whose top-k is one. The shared chain verifier accepts

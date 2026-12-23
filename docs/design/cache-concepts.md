@@ -15,6 +15,12 @@ Compute precision, fusion, and parallelism are local choices. The transfer plann
 checks both descriptors before constructing member reads. Persistent storage has
 its own identity.
 
+Peer readers validate the offered pages against each group's transfer policy.
+Aggregated engines publish missing policies in the peer descriptor even when
+memory saving is disabled. Full-history and sliding-window groups transfer
+their retained pages (`full_suffix`), and state groups transfer one checkpoint
+(`latest_snapshot`). The local cache recipe stays unchanged.
+
 The registered descriptor declares whether the replica reads as well as holds.
 A single-member reader uses the same offer, grant and close as a sharded one.
 Reader and holder count their own members. A one-member vote is local.
@@ -30,6 +36,17 @@ read. A matching Complete requires a successful DONE from every reader member.
 Only the original holder's matching CLOSED/COMPLETE reply can publish a hit.
 Unknown retirement freezes the landing. A restarted holder or a conflicting
 close ends the business attempt with zero reused tokens.
+
+The Rust offer protocol owns lookup deadlines, votes and retirement. A lookup
+holds no source pages. Under the scheduler lock, `PinPeerOffer` rechecks
+Device readiness and the entire page mapping before storing one ticket per
+lease. A failed or duplicate PIN leaves existing tickets intact. After the
+members agree on closure, `ClosePeerOffer` drops the ticket's block references
+once, with no change to the source's eviction priority. A reader clock tick
+can expire a wait or a Host ready hold, but cannot release a holder ticket.
+
+The registered protocol reports current lease and pinned block counts.
+The legacy hard-pin timing samples were never populated by registered offers.
 
 Wire revision 5 retains cross-layout peer reads to holder Disk-tier pages while
 preserving revision 2's bounded submission window. When every member of a holder
@@ -284,6 +301,10 @@ bytes per cached token at an assumed State checkpoint density
 The scheduler receives their virtual packing explicitly, including each group's
 shard count. Enabling either Host pool requires `host_group_packing` with one
 value per group, in `cache_groups` order; Device packing is never a fallback.
+When prefix blocks use a different representation, supply the raw
+`snapshot_group_packing` separately. An empty vector means both pools
+share the same packing. Validate each tier's block IDs against its own
+parent count and packing before constructing the pools.
 A block reference's owner pool determines its exported block ID;
 the same location can encode different IDs on Device and Host. Placement,
 eviction's shadow fit and snapshot sizing all use the destination pool's
@@ -417,8 +438,8 @@ in LRU order. Request reclaims and lone-request recovery use the block walk.
 Only ranked trees pool segment storage and retain it until teardown.
 Protected hits block ancestors for one admission. After each attempt,
 `BoundaryTree` remembers one pin per blocked Device subtree, rechecks it
-on reuse, and clears the path on removal. Peer exports disable pin reuse
-because a peer can release a reference during a scan.
+on reuse, and clears the path on removal. Peer-enabled schedulers continue
+to recheck pins on each scan.
 
 Set both parameters to enable proactive eviction or omit both to keep it
 disabled. For example,
@@ -684,8 +705,13 @@ request never wedges. From the second decode step on -- from the first, with
 nothing to publish or after a tight-pool fallback -- slot 0 is null and decode
 evolves slot 1 in place. A null slot 0 also means "read slot 1" for the rows
 the runtime fabricates (capture dummies) and for the decode role's landing row.
-Speculative verify commits the accepted state into slot 1 unconditionally
-(`commit_state_pages`).
+Slot 1 owns the accepted state. A retained GDN verify can defer materializing
+it until stop, retraction, or prefill reentry. With `flashinfer_paged` the
+unpublished, exclusive SSM field temporarily holds the FP16 base and the
+execution slot holds the accepted updates and convolution history. Only the
+owner may interpret these bits. A move copies the base without rounding.
+Before exposing a checkpoint to another reader, fold the accepted entries,
+restore BF16 and write back convolution taps. A shared slot 0 stays immutable.
 
 A slot's state block is a whole snapshot, so the token count that keys it
 must be exactly the tokens it consumed. The device therefore ends a request
@@ -1118,6 +1144,56 @@ hold its tickets forever.
 A load-back's source is a published Host entry. L3 may return partial or
 missing objects before admission; publication requires complete rows and proven
 native retirement. The existing group matcher chooses the reusable boundary.
+
+### Lossless Host KV compression
+
+`HostCachePlan` derives raw packing and field offsets from the merged target
+and draft layout. The executor selects a `PrefixTransfer` once at startup.
+The executor takes an explicit compression configuration or `None` for raw
+prefixes. Both formats share the same streams, consumer tracking and ACK
+queue. Ordinary fields in a mixed batch use the same transfer backend policy
+as raw prefixes. The codec itself requires mapped Host access.
+
+`HuffmanPrefix` exposes two views of the same Host allocation. The scheduler
+binds each LCM parent to one group at a time, including a Host-only group
+for overflow slots. This group has no prefix keys and no Device counterpart.
+Allocation and eviction use the same calculation of required parents, with
+live or simulated holes respectively. Removing one KV block can free its
+primary parent and up to one parent per retained spill. The eviction planner
+uses this upper bound to decide when to recheck capacity.
+Placement updates the indexes for the primary blocks before placing the
+reserved slots in the same pool. Only the transfer layer interprets codec
+headers. The allocator sees slot references and the subset retained by each
+block.
+Flat overflow rows that straddle a parent boundary are left unused.
+The selected full-history group uses denser slots. Other groups and
+retraction snapshots keep raw packing. The [scheduler](scheduler.md)
+owns the spill slots through the references to each KV block.
+The executor reports actual spills after the write fence and before the
+first ACK in that batch. The rank keeps cache acknowledgments on the Python
+completion queue so the report runs before the scheduler receives the ACK.
+The forward stall check uses its own signal lane when async completion is enabled.
+A failed submission drains without acknowledging
+a partial copy.
+
+`HuffmanPool` orders K/V pairs by consumer. Each direction has bounded scratch
+in the memory saver's `cache_transfer` region. Each load copies ordinary
+fields first, using the transfer lane for its tracker index. This keeps
+in-flight block IDs separate while the codec reuses scratch in stream order.
+The load publishes each consumer after its last scatter, including consumers
+without KV fields. Image restores use separate lanes and wait for both tiers
+without publishing layer events.
+
+The pool loads a saved codebook or samples the first configured number of
+pages, excluding warmup. A worker waits for the histogram copy and builds
+the table while writes continue in raw format. A later write uploads the
+table on the writer stream before encoding. Its fence orders subsequent
+reads. Raw pages remain readable without a table.
+
+See [configuration and calibration](../configuration/cache-tiers.md#lossless-host-kv-compression)
+for setup. The
+[kernel README](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/kvcache/README.md#huffman-coding-for-byte-pages)
+describes the page format.
 
 ### Retraction image: two Host tiers, one executor, one ownership translation
 
@@ -1900,10 +1976,12 @@ Its responsibilities:
   the group and page offset. Transfer batches check for duplicate rows
   before moving content hashes into columns. Only snapshot operations may
   have no page rows because they also transfer a slot-state blob.
-  Settlement consumes the segment and releases its Host and preservation
-  references before the next segment, including when placement fails or
-  every block is already on the Host. At each ACK the transfer manager
-  settles ready segments in drain order and compacts pending waits once.
+  Settlement takes the segment by value and clears its members before
+  returning, releasing every member's Host and preservation references
+  before the call returns (and before the next segment settles), including
+  when placement fails or every block is already on the Host. At each ACK
+  the transfer manager settles ready segments in drain order and compacts
+  pending waits once.
   A superseded input (above) an admission or a restore evicts is dropped, as
   the reclaim of the request that superseded it.
   Write-through's publication and finish stores and L3 prefetches take Host
@@ -2311,7 +2389,7 @@ cache entries and credits this step's releasable State input and newly expired
 window slots, never the live history or State output. Expired slots may still
 be shared or null. The bound ignores bucket and segment constraints.
 It counts unpinned entries when pin reuse is enabled and uses the available
-order otherwise, since the pin counter can lag a peer's release.
+order otherwise.
 The bound counts the allocator's unreclaimed expired-slot range; the full
 pass filters that same range by ownership. State inputs use the same
 release-eligibility check in both passes, so the bound cannot fall below the
@@ -3761,11 +3839,9 @@ RAII binding (`CacheBlockPinnedCounterBinding`), so admission, metrics, and
 clearability checks read pinned counts without walking the index; Host L2
 entries also bind their `BoundaryTree::Node` pinned counter as the secondary
 counter on `CacheBlockControl` for eviction. Each physical `CacheBlock` can
-bind to at most one `PrefixCacheIndex` entry at a time. While a cross-thread
-peer unpin (`PeerPinRelease::Release()`) is pending completion on the scheduler
-thread (`kPending` set before `finishPeerRelease()`), the entry remains counted
-as pinned until `finishPeerRelease()` drains it, keeping clearability checks
-conservative and Debug exact-walk assertions race-free.
+bind to at most one `PrefixCacheIndex` entry at a time. Closing a peer offer
+updates these counters and runs unique-owner callbacks under the same
+exclusive scheduler access as ordinary block release.
 The normal scheduler tables and PD transfer manifests carry the pages of
 each group, so the prefill and decode ranks may use different placements.
 Device history, hot rows and metadata fit the ordinary device budget.
@@ -4037,9 +4113,10 @@ checkpoints and snapshots. Until then the bank and live block together
 describe the logical frontier. This adds no State slot or cache span.
 
 Retained GDN history uses `RequestSlotLayout(max_bs).capacity` rows, the
-same execution-slot layout as KDA. Each row owns an FP32 record arena for
-normalized keys, corrections, and log decays, plus a pre-convolution ring
-and its accepted count and head. The workspace keeps its addresses and
+same execution-slot layout as KDA. Each row owns its accepted count,
+pre-convolution ring and head. The default Triton verifier also stores FP32
+records for normalized keys, corrections and log decays per row.
+The workspace keeps its addresses and
 contents in the restorable `attention_state` region across `weights`
 release and resume. A prefill continuation restores recurrent history into
 its gathered input before the scan writes the next dense checkpoint.
@@ -4052,7 +4129,8 @@ starts with an empty history slot.
 
 Under pressure, `PublicationPreview` describes the completed components that
 the admission will publish. It reuses `CompletedBlockRanges` and the recovery
-resolver, and augments plan-local lineage and coverage. A new intermediate
+resolver. It keeps the hashes of recoverable checkpoints and the locations
+their routes need, without copying the completed token span. A new intermediate
 State can shorten a descendant's fallback and reduce its exclusive suffix
 before the next victim is chosen. The preview changes no live registration,
 stamp, watermark or reference count.
@@ -4065,8 +4143,7 @@ the only operation that creates readable cache identities.
 
 Typed residency, reserved-promise and checkpoint-use events connect existing
 RAII owners to dependency metadata. Peer use and last-use release retain
-distinct causes, and precise demotion results identify the keys and tiers
-actually changed. They do not introduce a second event queue or allocator.
+distinct causes without a second event queue or allocator.
 
 Recovery availability counters update with the index and are sampled in O(1).
 Metrics distinguish Host-loaded KV suffix tokens from the additional resume
@@ -4207,9 +4284,8 @@ orphan rather than bypassing logical selection. Explicit lifecycle cleanup
 remains separate from pressure ranking.
 
 Superseded-checkpoint hints do not override GDS on either tier or in-flight
-stores. Explicit peer handoff keeps its no-write-back disposition and access
-epoch race checks. Imports hold metadata through their owning transfer;
-metadata alone makes no recovery point readable.
+stores. Imports hold metadata through their owning transfer. Metadata alone
+makes no recovery point readable.
 
 Disk is a source for the existing logical Host suffix, not a third GDS domain.
 The range index tracks published Disk residency and distinguishes a ready
@@ -4277,9 +4353,9 @@ exponential cooldown unconditionally until expiry or placement/completion.
 Fallback LRU repair scans bound both raw RB-tree steps and surviving dirty
 repair candidates per tick and rotate a resume-epoch cursor across ticks so
 newer repairable ancestors behind thousands of older clean entries are reached
-without starving or stalling a single scheduling step. Maintenance
-source handles let peer no-write-back demotion reach queued and issued
-cleaning; issued buffers retire at ACK and demoted results are not published.
+without starving or stalling a single scheduling step. Superseding a checkpoint
+can cancel queued LRU cleaning or suppress publication of an issued write.
+Issued buffers retire at ACK.
 A newer real use cancels an older demotion. Failed reads invalidate only their
 exact source incarnation, even if another I/O owner still holds its bytes.
 

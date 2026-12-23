@@ -22,6 +22,7 @@
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/pair.h>
@@ -195,6 +196,19 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_prop_ro("medium",
                      [medium_name](const tokenspeed::KvBlockRemovedEvent& event) { return medium_name(event.medium); });
 
+    using tokenspeed::HostTailPool;
+    nb::class_<HostTailPool::Write>(m, "HostTailWrite").def_ro("ids", &HostTailPool::Write::ids);
+    nb::class_<HostTailPool>(m, "HostTailPool")
+        .def_prop_ro("group", [](const HostTailPool& p) { return p.Config().group; })
+        .def_prop_ro("parts", [](const HostTailPool& p) { return p.Config().parts; })
+        .def_prop_ro("tail_slots_per_parent", [](const HostTailPool& p) { return p.Config().tail_slots_per_parent; })
+        .def_prop_ro("parents", &HostTailPool::Parents)
+        .def_prop_ro("packing", &HostTailPool::Packing)
+        .def_prop_ro("occupied", &HostTailPool::Occupied)
+        .def("begin_write", &HostTailPool::BeginWrite)
+        .def("report", &HostTailPool::Report)
+        .def("read_ids", &HostTailPool::ReadIds);
+
     auto scheduler_config = nb::class_<tokenspeed::SchedulerConfig>(m, "SchedulerConfig");
 
     nb::enum_<tokenspeed::Role>(scheduler_config, "Role")
@@ -205,6 +219,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
     nb::enum_<tokenspeed::ShortPrefillAging>(scheduler_config, "ShortPrefillAging")
         .value("Bypass", tokenspeed::ShortPrefillAging::kBypass)
         .value("WaitRounds", tokenspeed::ShortPrefillAging::kWaitRounds)
+        .value("WaitTime", tokenspeed::ShortPrefillAging::kWaitTime)
         .value("Disabled", tokenspeed::ShortPrefillAging::kDisabled);
     nb::enum_<tokenspeed::PrefillSchedulingPolicyKind>(scheduler_config, "PrefillSchedulingPolicy")
         .value("Fifo", tokenspeed::PrefillSchedulingPolicyKind::kFifo)
@@ -279,6 +294,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("prefill_scheduling_policy", &tokenspeed::SchedulerConfig::prefill_scheduling_policy)
         .def_rw("enable_short_prefill_first", &tokenspeed::SchedulerConfig::enable_short_prefill_first)
         .def_rw("short_prefill_aging", &tokenspeed::SchedulerConfig::short_prefill_aging)
+        .def_rw("short_prefill_wait_seconds", &tokenspeed::SchedulerConfig::short_prefill_wait_seconds)
         .def_rw("max_kv_page_num", &tokenspeed::SchedulerConfig::max_kv_page_num)
         .def_rw("max_batch_size", &tokenspeed::SchedulerConfig::max_batch_size)
         .def_rw("max_resident_requests", &tokenspeed::SchedulerConfig::max_resident_requests)
@@ -311,7 +327,15 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("debug_force_retraction_max_per_request",
                 &tokenspeed::SchedulerConfig::debug_force_retraction_max_per_request)
         .def_rw("cache_groups", &tokenspeed::SchedulerConfig::cache_groups)
+        .def(
+            "set_host_tails",
+            [](tokenspeed::SchedulerConfig& config, std::uint32_t group, std::int32_t parts,
+               std::int32_t tail_slots_per_parent) {
+                config.host_tails = tokenspeed::HostTailConfig{group, parts, tail_slots_per_parent};
+            },
+            nb::arg("group"), nb::arg("parts"), nb::arg("tail_slots_per_parent"))
         .def_rw("host_group_packing", &tokenspeed::SchedulerConfig::host_group_packing)
+        .def_rw("snapshot_group_packing", &tokenspeed::SchedulerConfig::snapshot_group_packing)
         .def_rw("disable_l2_cache", &tokenspeed::SchedulerConfig::disable_l2_cache)
         .def_rw("host_write_policy", &tokenspeed::SchedulerConfig::host_write_policy)
         .def_rw("host_store_hold_max_plans", &tokenspeed::SchedulerConfig::host_store_hold_max_plans)
@@ -464,18 +488,15 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .value("Device", tokenspeed::PeerLandingTier::kDevice)
         .value("Host", tokenspeed::PeerLandingTier::kHost);
     nb::class_<tokenspeed::PeerConfig>(m, "PeerConfig")
-        .def(nb::init<std::string, std::uint64_t, std::int32_t, std::int64_t, std::int64_t, std::int64_t, std::int32_t,
-                      tokenspeed::PeerLandingTier, std::int64_t, std::int64_t, bool, std::vector<std::int64_t>,
-                      std::int32_t>(),
-             nb::arg("name"), nb::arg("incarnation"), nb::arg("max_leases"), nb::arg("soft_pin_us"),
-             nb::arg("hard_pin_us"), nb::arg("lookup_timeout_us"), nb::arg("min_fetch_tokens"), nb::arg("landing_tier"),
-             nb::arg("max_host_landing_bytes"), nb::arg("host_ready_timeout_us"), nb::arg("versioned_shards"),
-             nb::arg("host_block_bytes"), nb::arg("host_rank_count"))
+        .def(nb::init<std::string, std::uint64_t, std::int32_t, std::int64_t, std::int32_t, tokenspeed::PeerLandingTier,
+                      std::int64_t, std::int64_t, bool, std::vector<std::int64_t>, std::int32_t>(),
+             nb::arg("name"), nb::arg("incarnation"), nb::arg("max_leases"), nb::arg("lookup_timeout_us"),
+             nb::arg("min_fetch_tokens"), nb::arg("landing_tier"), nb::arg("max_host_landing_bytes"),
+             nb::arg("host_ready_timeout_us"), nb::arg("versioned_shards"), nb::arg("host_block_bytes"),
+             nb::arg("host_rank_count"))
         .def_ro("name", &tokenspeed::PeerConfig::name)
         .def_ro("incarnation", &tokenspeed::PeerConfig::incarnation)
         .def_ro("max_leases", &tokenspeed::PeerConfig::max_leases)
-        .def_ro("soft_pin_us", &tokenspeed::PeerConfig::soft_pin_us)
-        .def_ro("hard_pin_us", &tokenspeed::PeerConfig::hard_pin_us)
         .def_ro("lookup_timeout_us", &tokenspeed::PeerConfig::lookup_timeout_us)
         .def_ro("min_fetch_tokens", &tokenspeed::PeerConfig::min_fetch_tokens)
         .def_ro("landing_tier", &tokenspeed::PeerConfig::landing_tier)
@@ -1180,6 +1201,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def("host_pool_cached_blocks", &tokenspeed::Scheduler::HostPoolCachedBlocks)
         .def("host_pool_free_blocks", &tokenspeed::Scheduler::HostPoolFreeBlocks,
              "Empty Host L2 pool parents; a parent with any occupied slot counts as used.")
+        .def_prop_ro("host_tails", &tokenspeed::Scheduler::HostTails)
         .def("host_pool_total_blocks", &tokenspeed::Scheduler::HostPoolTotalBlocks,
              "Host L2 pool parents (0 without a Host pool).")
         .def("host_cache_stats", &tokenspeed::Scheduler::GetHostCacheStats,

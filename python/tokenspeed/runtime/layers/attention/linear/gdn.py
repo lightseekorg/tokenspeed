@@ -29,7 +29,7 @@ from tokenspeed.runtime.utils.triton import tl, triton
 
 
 @triton.jit(
-    do_not_specialize=["stride_a", "num_rows"],
+    do_not_specialize=["stride_a", "num_rows", "lower_bound"],
     do_not_specialize_on_alignment=["a"],
 )
 def fused_gdn_gating_kernel(
@@ -39,11 +39,13 @@ def fused_gdn_gating_kernel(
     stride_a,
     dt_bias,
     num_rows,
+    lower_bound,
     NUM_HEADS: tl.constexpr,
     beta: tl.constexpr,
     threshold: tl.constexpr,
     BLK_ROWS: tl.constexpr,
     BLK_HEADS: tl.constexpr,
+    HAS_LOWER_BOUND: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     if ENABLE_PDL:
@@ -64,6 +66,8 @@ def fused_gdn_gating_kernel(
         beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
     )
     blk_g = -tl.exp(blk_A_log.to(tl.float32))[None, :] * softplus_x
+    if HAS_LOWER_BOUND:
+        blk_g = tl.maximum(blk_g, lower_bound)
     tl.store(
         g + rows[:, None] * NUM_HEADS + heads[None, :],
         blk_g.to(g.dtype.element_ty),
@@ -82,6 +86,8 @@ def fused_gdn_gating(
     dt_bias: torch.Tensor,
     beta: float = 1.0,
     threshold: float = 20.0,
+    *,
+    lower_bound: float | None = None,
 ) -> torch.Tensor:
     enable_pdl = pdl_enabled()
     num_rows, num_heads = a.shape
@@ -95,11 +101,13 @@ def fused_gdn_gating(
         a.stride(0),
         dt_bias,
         num_rows,
+        0.0 if lower_bound is None else float(lower_bound),
         num_heads,
         beta,
         threshold,
         _GATING_BLOCK_ROWS,
         triton.next_power_of_2(num_heads),
+        HAS_LOWER_BOUND=lower_bound is not None,
         num_warps=4,
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),

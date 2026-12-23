@@ -184,7 +184,7 @@ def load_model_config(
             list(getattr(config.hf_config, "architectures", None) or []),
         )
         # Declared on every draft's config as well; only a draft that
-        # ServerArgs admits for it (DRAFT_QUANTIZATION_ARCHITECTURES) reads it.
+        # ServerArgs admits for it (DRAFT_MOE_QUANTIZATION_ARCHITECTURES) reads it.
         config.hf_text_config.draft_moe_quantization = (
             server_args.speculative_draft_moe_quantization
         )
@@ -452,6 +452,9 @@ def scheduler_config_from_args(
     config.peer_config = peer_config
     if server_args.short_prefill_aging == "wait-rounds":
         config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.WaitRounds
+    elif server_args.short_prefill_aging == "wait-time":
+        config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.WaitTime
+        config.short_prefill_wait_seconds = server_args.short_prefill_wait_seconds
     elif server_args.short_prefill_aging == "none":
         config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.Disabled
     return config

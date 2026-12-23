@@ -53,6 +53,13 @@ DECODE_ROUNDS = "tokenspeed_scheduler_decode_rounds_benchmark"
 HOST_STATS = "tokenspeed_scheduler_host_stats_benchmark"
 WAITING_QUEUE = "tokenspeed_scheduler_waiting_queue_benchmark"
 AGED_CACHE = "tokenspeed_scheduler_aged_cache_benchmark"
+HIT_AND_PINNED = "tokenspeed_scheduler_hit_and_pinned_benchmark"
+GDS_RECOVERY = "tokenspeed_scheduler_gds_benchmark"
+GDS_INTERVALS = "tokenspeed_scheduler_gds_intervals_benchmark"
+HYBRID_POLICY = "tokenspeed_scheduler_hybrid_policy_benchmark"
+FORWARD_BATCH = "tokenspeed_scheduler_forward_batch_benchmark"
+BLOCK_POOL = "tokenspeed_scheduler_block_pool_benchmark"
+GROUP_ALLOCATOR = "tokenspeed_scheduler_group_allocator_benchmark"
 
 # The scheduler API calls a benchmark process makes inside its measured region.
 API_FUNCTIONS = (
@@ -72,6 +79,28 @@ HOST_MUTATION_FUNCTIONS = (
 )
 HOST_REGISTER_FUNCTION = "tokenspeed::HostCache::CacheHostBlock("
 AGED_ADMIT_FUNCTIONS = ("tokenspeed::benchmark::AgedCacheWorkload::RunAdmitStep(",)
+HIT_REACQUIRE_FUNCTIONS = (
+    "tokenspeed::benchmark::HitAndPinnedWorkload::RunHitReacquireStep(",
+)
+ALL_PINNED_REJECT_FUNCTIONS = (
+    "tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedRejectStep(",
+)
+ALL_PINNED_WT_REJECT_FUNCTIONS = (
+    "tokenspeed::benchmark::HitAndPinnedWorkload::RunAllPinnedWriteThroughRejectStep(",
+)
+GDS_EVICTION_FUNCTION = "tokenspeed::PlanGdsEviction("
+GDS_TIERED_EVICTION_FUNCTION = "tokenspeed::PlanTieredDeviceEviction("
+GDS_RECOVERY_FUNCTIONS = (GDS_EVICTION_FUNCTION,)
+GDS_INTERVALS_FUNCTIONS = ("tokenspeed::benchmark::RunGdsIntervalsStep(",)
+HYBRID_POLICY_FUNCTIONS = ("tokenspeed::benchmark::RunHybridPolicyStep(",)
+FORWARD_BATCH_FUNCTIONS = ("tokenspeed::benchmark::BuildForwardBatchStep(",)
+BLOCK_POOL_ACQUIRE_FUNCTION = "tokenspeed::benchmark::RunBlockPoolAcquireStep("
+BLOCK_POOL_RELEASE_FUNCTION = "tokenspeed::benchmark::RunBlockPoolReleaseStep("
+BLOCK_POOL_FUNCTIONS = (
+    BLOCK_POOL_ACQUIRE_FUNCTION,
+    BLOCK_POOL_RELEASE_FUNCTION,
+)
+GROUP_ALLOCATOR_FUNCTIONS = ("tokenspeed::benchmark::RunGroupAllocatorStep(",)
 
 SCHEDULER_API_METRICS: tuple[tuple[str, str | None], ...] = (
     ("api", None),
@@ -86,6 +115,26 @@ HOST_MUTATION_METRICS: tuple[tuple[str, str | None], ...] = (
     ("register", HOST_REGISTER_FUNCTION),
 )
 AGED_ADMIT_METRICS: tuple[tuple[str, str | None], ...] = (("admit", ADMIT_FUNCTION),)
+HIT_AND_PINNED_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("step", None),
+    ("admit", ADMIT_FUNCTION),
+)
+GDS_RECOVERY_METRICS: tuple[tuple[str, str | None], ...] = (("plan", None),)
+GDS_INTERVALS_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("step", None),
+    ("plan", GDS_TIERED_EVICTION_FUNCTION),
+)
+HYBRID_POLICY_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("step", None),
+    ("gds", GDS_EVICTION_FUNCTION),
+)
+FORWARD_BATCH_METRICS: tuple[tuple[str, str | None], ...] = (("build", None),)
+BLOCK_POOL_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("total", None),
+    ("acquire", BLOCK_POOL_ACQUIRE_FUNCTION),
+    ("release", BLOCK_POOL_RELEASE_FUNCTION),
+)
+GROUP_ALLOCATOR_METRICS: tuple[tuple[str, str | None], ...] = (("step", None),)
 
 # Instruction counts are exact, so the budget only absorbs incidental code
 # changes (a check, a branch) rather than measurement noise.
@@ -161,6 +210,41 @@ class InstructionCase:
             # PARENTS PACKING GRANULARITY HISTORY AGE_ROUNDS EVICT_PERCENT CHUNK,
             # then WARMUPS REPEATS.
             return [str(bin_dir / self.binary), *self.args, "0", str(samples)]
+        if self.binary == HIT_AND_PINNED:
+            # BRANCHES PAGES_PER_BRANCH QUERY_PAGES OPS_PER_SAMPLE MODE;
+            # WARMUPS REPEATS precede the explicit MODE argument.
+            branches, pages_per_branch, query_pages, ops_per_sample, mode = self.args
+            return [
+                str(bin_dir / self.binary),
+                branches,
+                pages_per_branch,
+                query_pages,
+                ops_per_sample,
+                "0",
+                str(samples),
+                mode,
+            ]
+        if self.binary == GDS_RECOVERY:
+            # CHECKPOINT_COUNT ITERATIONS DEMANDED_STATE_BLOCKS.
+            points, demand = self.args
+            return [str(bin_dir / self.binary), points, str(samples), demand]
+        if self.binary == GDS_INTERVALS:
+            # POINTS PAGES_PER_CHECKPOINT CUT_PAGES POLICY ITERATIONS.
+            return [str(bin_dir / self.binary), *self.args, str(samples)]
+        if self.binary == HYBRID_POLICY:
+            # POLICY HOST_MODE POINTS ITERATIONS KV_BLOCKS.
+            policy, host_mode, points, kv_blocks = self.args
+            return [
+                str(bin_dir / self.binary),
+                policy,
+                host_mode,
+                points,
+                str(samples),
+                kv_blocks,
+            ]
+        if self.binary in (FORWARD_BATCH, BLOCK_POOL, GROUP_ALLOCATOR):
+            # Fixed workload args followed by sample/repeat count.
+            return [str(bin_dir / self.binary), *self.args, str(samples)]
         raise GuardError(f"unsupported instruction benchmark {self.binary}")
 
 
@@ -294,6 +378,186 @@ INSTRUCTION_CASES = (
         AGED_ADMIT_FUNCTIONS,
         AGED_ADMIT_METRICS,
     ),
+    InstructionCase(
+        "hit_reacquire_16k",
+        HIT_AND_PINNED,
+        ("1024", "16", "16", "4", "hit_reacquire"),
+        1,
+        11,
+        HIT_REACQUIRE_FUNCTIONS,
+        HIT_AND_PINNED_METRICS,
+    ),
+    InstructionCase(
+        "hit_reacquire_64k",
+        HIT_AND_PINNED,
+        ("4096", "16", "16", "4", "hit_reacquire"),
+        1,
+        11,
+        HIT_REACQUIRE_FUNCTIONS,
+        HIT_AND_PINNED_METRICS,
+    ),
+    InstructionCase(
+        "all_pinned_reject_1k",
+        HIT_AND_PINNED,
+        ("64", "16", "4", "4", "all_pinned_reject"),
+        2,
+        12,
+        ALL_PINNED_REJECT_FUNCTIONS,
+        HIT_AND_PINNED_METRICS,
+    ),
+    InstructionCase(
+        "all_pinned_reject_4k",
+        HIT_AND_PINNED,
+        ("256", "16", "4", "4", "all_pinned_reject"),
+        2,
+        12,
+        ALL_PINNED_REJECT_FUNCTIONS,
+        HIT_AND_PINNED_METRICS,
+    ),
+    InstructionCase(
+        "all_pinned_wt_4k",
+        HIT_AND_PINNED,
+        ("256", "16", "4", "4", "all_pinned_reject_write_through"),
+        2,
+        6,
+        ALL_PINNED_WT_REJECT_FUNCTIONS,
+        HIT_AND_PINNED_METRICS,
+    ),
+    InstructionCase(
+        "all_pinned_wt_16k",
+        HIT_AND_PINNED,
+        ("1024", "16", "4", "4", "all_pinned_reject_write_through"),
+        2,
+        6,
+        ALL_PINNED_WT_REJECT_FUNCTIONS,
+        HIT_AND_PINNED_METRICS,
+    ),
+    InstructionCase(
+        "gds_recovery_128",
+        GDS_RECOVERY,
+        ("128", "4"),
+        2,
+        12,
+        GDS_RECOVERY_FUNCTIONS,
+        GDS_RECOVERY_METRICS,
+    ),
+    InstructionCase(
+        "gds_recovery_512",
+        GDS_RECOVERY,
+        ("512", "4"),
+        2,
+        12,
+        GDS_RECOVERY_FUNCTIONS,
+        GDS_RECOVERY_METRICS,
+    ),
+    InstructionCase(
+        "gds_intervals_wb_64",
+        GDS_INTERVALS,
+        ("64", "4", "4", "write_back"),
+        2,
+        12,
+        GDS_INTERVALS_FUNCTIONS,
+        GDS_INTERVALS_METRICS,
+    ),
+    InstructionCase(
+        "gds_intervals_wb_256",
+        GDS_INTERVALS,
+        ("256", "4", "4", "write_back"),
+        2,
+        12,
+        GDS_INTERVALS_FUNCTIONS,
+        GDS_INTERVALS_METRICS,
+    ),
+    InstructionCase(
+        "gds_intervals_wt_64",
+        GDS_INTERVALS,
+        ("64", "4", "4", "write_through"),
+        2,
+        12,
+        GDS_INTERVALS_FUNCTIONS,
+        GDS_INTERVALS_METRICS,
+    ),
+    InstructionCase(
+        "gds_intervals_wt_256",
+        GDS_INTERVALS,
+        ("256", "4", "4", "write_through"),
+        2,
+        12,
+        GDS_INTERVALS_FUNCTIONS,
+        GDS_INTERVALS_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_gds_partial_128",
+        HYBRID_POLICY,
+        ("gds", "partial", "128", "4"),
+        2,
+        12,
+        HYBRID_POLICY_FUNCTIONS,
+        HYBRID_POLICY_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_gds_partial_512",
+        HYBRID_POLICY,
+        ("gds", "partial", "512", "4"),
+        2,
+        12,
+        HYBRID_POLICY_FUNCTIONS,
+        HYBRID_POLICY_METRICS,
+    ),
+    InstructionCase(
+        "forward_batch_4k",
+        FORWARD_BATCH,
+        ("64", "4096"),
+        2,
+        12,
+        FORWARD_BATCH_FUNCTIONS,
+        FORWARD_BATCH_METRICS,
+    ),
+    InstructionCase(
+        "forward_batch_16k",
+        FORWARD_BATCH,
+        ("64", "16384"),
+        2,
+        12,
+        FORWARD_BATCH_FUNCTIONS,
+        FORWARD_BATCH_METRICS,
+    ),
+    InstructionCase(
+        "block_pool_frag_1536",
+        BLOCK_POOL,
+        ("1536", "1152"),
+        1,
+        3,
+        BLOCK_POOL_FUNCTIONS,
+        BLOCK_POOL_METRICS,
+    ),
+    InstructionCase(
+        "block_pool_frag_6144",
+        BLOCK_POOL,
+        ("6144", "4608"),
+        1,
+        3,
+        BLOCK_POOL_FUNCTIONS,
+        BLOCK_POOL_METRICS,
+    ),
+    InstructionCase(
+        "group_allocator_4k",
+        GROUP_ALLOCATOR,
+        ("32", "4096", "1", "4"),
+        5,
+        25,
+        GROUP_ALLOCATOR_FUNCTIONS,
+        GROUP_ALLOCATOR_METRICS,
+    ),
+    InstructionCase(
+        "group_allocator_16k",
+        GROUP_ALLOCATOR,
+        ("32", "16384", "1", "4"),
+        5,
+        25,
+        GROUP_ALLOCATOR_FUNCTIONS,
+        GROUP_ALLOCATOR_METRICS,
+    ),
 )
 
 
@@ -381,6 +645,102 @@ SCALING_CHECKS = (
         "aged_cache_512_dspark",
         1.25,
         "multi-group packed eviction in an aged cache stays bounded as parent count grows 4x",
+    ),
+    ScalingCheck(
+        "hit_reacquire_vs_cache_size",
+        "admit",
+        "hit_reacquire_16k",
+        "hit_reacquire_64k",
+        1.25,
+        "mirrored write-back prefix hit reacquisition does not scale with total cache size",
+    ),
+    ScalingCheck(
+        "hit_reacquire_step_vs_cache_size",
+        "step",
+        "hit_reacquire_16k",
+        "hit_reacquire_64k",
+        1.25,
+        "mirrored write-back prefix hit probe, admit, and release do not scale with total cache size",
+    ),
+    ScalingCheck(
+        "all_pinned_reject_vs_entries",
+        "admit",
+        "all_pinned_reject_1k",
+        "all_pinned_reject_4k",
+        1.25,
+        "write-back all-pinned rejection short-circuits via pinned counters without walking ranked segments",
+    ),
+    ScalingCheck(
+        "all_pinned_wt_reject_vs_entries",
+        "admit",
+        "all_pinned_wt_4k",
+        "all_pinned_wt_16k",
+        1.25,
+        "write-through all-pinned rejection lazily suspends pinned entries once and stays O(groups) without rescanning",
+    ),
+    ScalingCheck(
+        "gds_recovery_vs_chain_depth",
+        "plan",
+        "gds_recovery_128",
+        "gds_recovery_512",
+        4.50,
+        "single-chain GDS eviction planning scales at most linearly with chain depth",
+    ),
+    ScalingCheck(
+        "gds_intervals_wb_vs_checkpoints",
+        "plan",
+        "gds_intervals_wb_64",
+        "gds_intervals_wb_256",
+        1.25,
+        "tiered write-back GDS eviction planning stays bounded as checkpoints grow 4x",
+    ),
+    ScalingCheck(
+        "gds_intervals_wt_vs_checkpoints",
+        "plan",
+        "gds_intervals_wt_64",
+        "gds_intervals_wt_256",
+        1.25,
+        "tiered write-through GDS eviction planning stays bounded as checkpoints grow 4x",
+    ),
+    ScalingCheck(
+        "hybrid_gds_partial_vs_checkpoints",
+        "step",
+        "hybrid_gds_partial_128",
+        "hybrid_gds_partial_512",
+        1.25,
+        "hybrid GDS admission planning with partial Host mirroring stays bounded as checkpoints grow 4x",
+    ),
+    ScalingCheck(
+        "forward_batch_vs_released_prefix",
+        "build",
+        "forward_batch_4k",
+        "forward_batch_16k",
+        1.15,
+        "ForwardBatch construction does not scale with released sliding-window prefix slots",
+    ),
+    ScalingCheck(
+        "block_pool_acquire_vs_parents",
+        "acquire",
+        "block_pool_frag_1536",
+        "block_pool_frag_6144",
+        1.35,
+        "fragmented BlockPool acquire stays logarithmic as parent count grows 4x",
+    ),
+    ScalingCheck(
+        "block_pool_release_vs_parents",
+        "release",
+        "block_pool_frag_1536",
+        "block_pool_frag_6144",
+        1.35,
+        "fragmented BlockPool release stays logarithmic as parent count grows 4x",
+    ),
+    ScalingCheck(
+        "group_allocator_vs_logical_slots",
+        "step",
+        "group_allocator_4k",
+        "group_allocator_16k",
+        1.15,
+        "steady-state sparse GroupAllocator append does not scale with logical prefix length",
     ),
 )
 
