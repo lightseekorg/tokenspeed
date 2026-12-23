@@ -1058,6 +1058,63 @@ if is_cdna4():
             pytest.fail(f"no {match!r} in {chain}")
 
     @gluon.jit
+    def _row_view_kernel(
+        scratch,
+        step_ptr,
+        bases,
+        OP: gl.constexpr,
+        ROW: gl.constexpr,
+        PLAN: gl.constexpr,
+    ):
+        peers = mailbox.load_peers(bases, 0, gl.load(step_ptr) & 1, 2)
+        mb = mailbox.Mailbox(
+            scratch, mailbox.launch_tag(step_ptr, 0), PLAN, None, peers
+        )
+        i = gl.arange(0, 256, mailbox.lane_layout(gl.num_warps()))
+        if ROW:
+            mb = mb.row(1)
+        if OP == "store_zs":
+            mb.store_zs("z", i, i)
+        elif OP == "store_zs_peer":
+            mb.store_zs_peer("zp", 1, i, i)
+        elif OP == "zs_peer_words":
+            mb.store_zs_words(mb.zs_peer_words("zp", 1), i, i)
+        elif OP == "poll_mixed":
+            mb.store_zs("z", i, mb.poll_mixed(("z",), (i,))[0])
+        else:
+            mb.rearm_zs("z", i)
+
+    @pytest.mark.parametrize(
+        "op", ["store_zs", "store_zs_peer", "zs_peer_words", "poll_mixed", "rearm_zs"]
+    )
+    def test_a_fixed_region_through_a_row_view_does_not_compile(op):
+        """A fixed region has one place for every row; a row view would shift
+        it by the row. The same call on the launch's mailbox compiles."""
+        plan = Plan(
+            grid=1,
+            stages=(
+                Stage("go", 1, 0, writes=("go",)),
+                Stage("store", 1, 0, reads=("go",), writes=("z", "zp")),
+                Stage("read", 1, 0, reads=("z", "zp"), clears=("z", "zp")),
+            ),
+            regions=(("go", 2),),
+            rows=2,
+            chain=1,
+            world=2,
+            peers=("go", "zp"),
+            fixed=(("z", 128), ("zp", 128)),
+            fixed_base=1024,
+        )
+        args = (
+            torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda"),
+            torch.full((1,), 5, dtype=torch.int32, device="cuda"),
+            torch.zeros(2, dtype=torch.int64, device="cuda"),
+            op,
+        )
+        _does_not_compile("not a row view", _row_view_kernel, *args, True, plan)
+        _row_view_kernel.warmup(*args, False, plan.key, grid=(1,), num_warps=4)
+
+    @gluon.jit
     def _rearmed_poll_kernel(
         scratch, step_ptr, out, MIXED: gl.constexpr, PLAN: gl.constexpr
     ):

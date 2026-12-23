@@ -1114,7 +1114,9 @@ class Mailbox:
 
     A caller addresses a region by name, with pair indices relative to the
     region's row 0. :meth:`row` gives the view of another row, so a
-    stage written for one row serves any row through that view.
+    stage written for one row serves any row through that view. A fixed
+    region does not move with the rows: only the launch's mailbox, not a
+    :meth:`row` view (``row_view``), addresses it.
     """
 
     scratch: gl.tensor
@@ -1123,15 +1125,19 @@ class Mailbox:
     trace: gl.shared_memory_descriptor | gl.constexpr
     peers: Peers | gl.constexpr
     stuck: gl.tensor | gl.constexpr
+    row_view: gl.constexpr
 
     @gluon.constexpr_function
-    def __init__(self, scratch, tag, plan, trace_table, peers=None, stuck=None):
+    def __init__(
+        self, scratch, tag, plan, trace_table, peers=None, stuck=None, row_view=False
+    ):
         self.scratch = scratch
         self.tag = tag
         self.plan = gl.constexpr(plan)
         self.trace = gl.constexpr(None) if trace.disabled(trace_table) else trace_table
         self.peers = gl.constexpr(None) if peers is None else peers
         self.stuck = gl.constexpr(None) if _no_buffer(stuck) else stuck
+        self.row_view = gl.constexpr(row_view)
 
     @gluon.jit
     def row_offset(self, row):
@@ -1145,7 +1151,8 @@ class Mailbox:
     @gluon.jit
     def row(self, row):
         """This mailbox as seen by row ``row``: every region index
-        addresses that row's copy of the region."""
+        addresses that row's copy of the region. The view does not compile
+        with a fixed region, whose place it would shift."""
         return Mailbox(
             self.scratch + row * schedule.row_pairs(self.plan),
             self.tag,
@@ -1153,6 +1160,17 @@ class Mailbox:
             self.trace,
             self.peers,
             self.stuck,
+            True,
+        )
+
+    @gluon.jit
+    def _check_fixed(self):
+        """A fixed region is addressed from the launch's mailbox: a row
+        view's ``scratch`` starts at the row."""
+        gl.static_assert(
+            not self.row_view,
+            "a fixed region does not move with the rows: use the launch's "
+            "mailbox, not a row view",
         )
 
     @gluon.jit
@@ -1186,6 +1204,7 @@ class Mailbox:
         peer region, the one copy of a fixed region (a fixed peer region
         too)."""
         if schedule.is_fixed(self.plan, region):
+            self._check_fixed()
             return schedule.region(self.plan, region)
         elif schedule.is_peer(self.plan, region):
             return schedule.region(self.plan, region) + self.peers.parity * (
@@ -1568,10 +1587,8 @@ class Mailbox:
         ``region`` as zero-sentinel words (:func:`zs_enc`), write-through
         (``sc0 sc1``). Each word is its own ready flag: the producer neither
         waits for its stores nor raises a flag. Word indices count from the
-        region's start, so call it on the launch's mailbox, not a
-        :meth:`row` view: a fixed region does not move with the rows. The
-        word's one reader polls it (:meth:`poll_mixed`) and zeroes it
-        (:meth:`rearm_zs`)."""
+        region's start, for every row. The word's one reader polls it
+        (:meth:`poll_mixed`) and zeroes it (:meth:`rearm_zs`)."""
         gl.static_assert(
             schedule.is_fixed(self.plan, region),
             "zero-sentinel words need a fixed region",
@@ -1658,10 +1675,11 @@ class Mailbox:
 
         Every wave spins, and leaves only when one check finds all of its
         pairs and words in, after every load has returned; the values are
-        the registers that check read. Call it on the launch's mailbox, not
-        a :meth:`row` view, and add the row offset to the pairs' indices
-        (:meth:`row_offset`)."""
+        the registers that check read. Add the row offset to the pairs'
+        indices (:meth:`row_offset`): the poll does not compile on a
+        :meth:`row` view."""
         PAIRS: gl.constexpr = _leading_pairs(self.plan, regions)
+        self._check_fixed()
         pairs = ()
         for k in gl.static_range(PAIRS):
             gl.static_assert(
