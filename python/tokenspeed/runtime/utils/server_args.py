@@ -423,6 +423,7 @@ ALLREDUCE_QUANTIZATIONS = ("none", "int8", "fp8")
 
 
 DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY = 16
+FLASHINFER_GDN_VERIFY_BACKENDS = ("flashinfer", "flashinfer_paged")
 
 
 def validate_linear_attn_history_capacity(capacity: int, *, verify_width: int) -> int:
@@ -4126,7 +4127,7 @@ class ServerArgs:
     def resolve_linear_attn_history_capacity(self, backend: str | None) -> int | None:
         """Resolve the target's explicit history capacity after model selection."""
         capacity = self.linear_attn_history_capacity
-        if self.gdn_verify_backend == "flashinfer":
+        if self.gdn_verify_backend in FLASHINFER_GDN_VERIFY_BACKENDS:
             if backend != "gdn" or self.disaggregation_mode == "prefill":
                 raise ValueError(
                     "FlashInfer retained verify requires a GDN decode target"
@@ -4193,12 +4194,12 @@ class ServerArgs:
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
         if (
-            self.gdn_verify_backend == "flashinfer"
+            self.gdn_verify_backend in FLASHINFER_GDN_VERIFY_BACKENDS
             and self.mamba_ssm_dtype != "bfloat16"
         ):
             raise ValueError(
-                "--gdn-verify-backend flashinfer requires --mamba-ssm-dtype bfloat16 "
-                f"(got {self.mamba_ssm_dtype})"
+                f"--gdn-verify-backend {self.gdn_verify_backend} requires "
+                f"--mamba-ssm-dtype bfloat16 (got {self.mamba_ssm_dtype})"
             )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
@@ -6315,10 +6316,11 @@ class ServerArgs:
         )
         parser.add_argument(
             "--gdn-verify-backend",
-            choices=("triton", "flashinfer"),
+            choices=("triton", *FLASHINFER_GDN_VERIFY_BACKENDS),
             default=ServerArgs.gdn_verify_backend,
             help="Retained GDN chain verify implementation. FlashInfer on Rubin "
-            "requires BF16 activations and --mamba-ssm-dtype bfloat16.",
+            "requires BF16 activations and --mamba-ssm-dtype bfloat16. "
+            "Experimental flashinfer_paged stores the FP16 base in the live State page.",
         )
         parser.add_argument(
             "--enable-deferred-gdn-state",
