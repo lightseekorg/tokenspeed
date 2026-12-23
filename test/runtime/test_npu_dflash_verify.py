@@ -1362,6 +1362,7 @@ def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
         return executor, observed
 
     active, active_obs = make_rank()
+    extend_rank, extend_obs = make_rank()
     idle, idle_obs = make_rank()
 
     class ForwardOp:
@@ -1383,23 +1384,31 @@ def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
     assert active._verify_step_id == 0
 
     dp_prefill = SimpleNamespace(
-        global_num_tokens=[8, 0],
-        global_batch_size=[1, 0],
-        global_num_decodes=[0, 0],
+        global_num_tokens=[8, 8, 0],
+        global_batch_size=[1, 1, 0],
+        global_num_decodes=[0, 0, 0],
         prompt_logprob_ranks=(),
         all_decode_or_idle=False,
         all_extend=True,
     )
+    dp_mixed = SimpleNamespace(
+        global_num_tokens=[8, 8, 0],
+        global_batch_size=[1, 1, 0],
+        global_num_decodes=[1, 0, 0],
+        prompt_logprob_ranks=(),
+        all_decode_or_idle=False,
+        all_extend=False,
+    )
     dp_decode = SimpleNamespace(
-        global_num_tokens=[8, 0],
-        global_batch_size=[1, 0],
-        global_num_decodes=[1, 0],
+        global_num_tokens=[8, 8, 0],
+        global_batch_size=[1, 1, 0],
+        global_num_decodes=[1, 1, 0],
         prompt_logprob_ranks=(),
         all_decode_or_idle=True,
         all_extend=False,
     )
 
-    # Step 1: active prefill + idle peer
+    # Step 1: pure prefill across all ranks -> zero observations, step_id=1
     active.execute_forward_op(
         ForwardOp(1, [8]),
         [SimpleNamespace()],
@@ -1411,14 +1420,63 @@ def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
         stop_criteria=[StopCriteria((), 64)],
         admission_ids=[10],
     )
+    extend_rank.execute_forward_op(
+        ForwardOp(1, [8]),
+        [SimpleNamespace()],
+        dp_metadata=dp_prefill,
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=[StopCriteria((), 64)],
+        admission_ids=[11],
+    )
     idle.execute_idle_forward(dp_prefill)
+    assert (
+        active._verify_step_id
+        == extend_rank._verify_step_id
+        == idle._verify_step_id
+        == 1
+    )
+    assert active_obs == [] and extend_obs == [] and idle_obs == []
 
     # Interleave another cache length write before Step 2
     active._write_valid_cache_lengths([0], [17])
 
-    # Step 2 and Step 3: active decode + idle peer
-    for step_idx, adm in enumerate((10, 10), start=2):
-        active.execute_forward_op(
+    # Step 2: mixed prefill + decode across 3 DP ranks (DECODE, EXTEND, IDLE)
+    active.execute_forward_op(
+        ForwardOp(0, [8]),
+        [SimpleNamespace()],
+        dp_metadata=dp_mixed,
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=[StopCriteria((), 64)],
+        admission_ids=[10],
+    )
+    extend_rank.execute_forward_op(
+        ForwardOp(1, [8]),
+        [SimpleNamespace()],
+        dp_metadata=dp_mixed,
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=[StopCriteria((), 64)],
+        admission_ids=[12],
+    )
+    idle.execute_idle_forward(dp_mixed)
+    assert (
+        active._verify_step_id
+        == extend_rank._verify_step_id
+        == idle._verify_step_id
+        == 2
+    )
+
+    # Step 3: active decode + active decode + idle peer
+    for rank, adm in ((active, 10), (extend_rank, 12)):
+        rank.execute_forward_op(
             ForwardOp(0, [8]),
             [SimpleNamespace()],
             dp_metadata=dp_decode,
@@ -1429,10 +1487,18 @@ def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
             stop_criteria=[StopCriteria((), 64)],
             admission_ids=[adm],
         )
-        idle.execute_idle_forward(dp_decode)
-        assert active._verify_step_id == idle._verify_step_id == step_idx
+    idle.execute_idle_forward(dp_decode)
+    assert (
+        active._verify_step_id
+        == extend_rank._verify_step_id
+        == idle._verify_step_id
+        == 3
+    )
 
-    assert [obs.step_id for obs in active_obs] == [2, 3]
-    assert [obs.step_id for obs in idle_obs] == [2, 3]
+    for obs_list in (active_obs, extend_obs, idle_obs):
+        assert [obs.step_id for obs in obs_list] == [2, 3]
+        assert [obs.proposal_step_id for obs in obs_list] == [2, 3]
+        assert [obs.feedback_available_step for obs in obs_list] == [4, 5]
     assert [obs.actual_bs for obs in active_obs] == [1, 1]
+    assert [obs.actual_bs for obs in extend_obs] == [0, 1]
     assert [obs.actual_bs for obs in idle_obs] == [0, 0]

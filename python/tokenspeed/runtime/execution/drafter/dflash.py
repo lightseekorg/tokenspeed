@@ -571,6 +571,24 @@ class DFlash(BaseDrafter):
                 c.token_limit + self.spec_num_tokens for c in stop_criteria
             )
 
+    def _emit_verify_observation(self, observation: VerifyObservation) -> None:
+        if self._verify_observer is not None:
+            self._verify_observer(observation)
+        elif self._verify_dump_dir:
+            directory = Path(self._verify_dump_dir)
+            directory.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    name: (
+                        value.detach().to("cpu", copy=True)
+                        if isinstance(value, torch.Tensor)
+                        else value
+                    )
+                    for name, value in vars(observation).items()
+                },
+                directory / f"verify-{os.getpid()}-{uuid4().hex}.pt",
+            )
+
     @override
     def observe_round_outcomes(
         self,
@@ -582,9 +600,49 @@ class DFlash(BaseDrafter):
         replay_variant: str = "native",
         step_id: int | None = None,
     ) -> None:
-        if ctx.num_extends != 0:
-            return
         raw = self._raw_verify_accept_len
+        feedback_available_step = step_id + 2 if step_id is not None else None
+        if ctx.num_extends != 0:
+            has_global_decode = bool(
+                ctx.global_num_decodes and any(ctx.global_num_decodes)
+            )
+            if raw is None or not has_global_decode:
+                return
+            resolved_graph_bs = max(1, ctx.bs) if graph_bs is None else graph_bs
+            query_capacity = resolved_graph_bs * self.spec_num_tokens
+            proposal_kind = (
+                "sparse"
+                if self.runtime_states.future_draft_q is not None
+                else (
+                    "dense" if self.runtime_states.draft_probs is not None else "point"
+                )
+            )
+            empty_i32 = output_lengths.new_empty(0)
+            observation = VerifyObservation(
+                raw_verify_accept_len=raw[:0],
+                committed_len=output_lengths[:0],
+                request_ends=request_ends[:0],
+                query_lengths=empty_i32,
+                draft_confidence=None,
+                seq_lens=empty_i32,
+                frontier=empty_i32,
+                candidate_ids=empty_i32.view(0, max(0, self.spec_num_tokens - 1)),
+                request_id=(),
+                slot_id=raw.new_empty(0, dtype=torch.int64),
+                slot_generation=raw.new_empty(0, dtype=torch.int64),
+                forced_single=None,
+                actual_bs=0,
+                graph_bs=resolved_graph_bs,
+                query_capacity=query_capacity,
+                padded=True,
+                replay_variant=replay_variant,
+                proposal_kind=proposal_kind,
+                step_id=step_id,
+                proposal_step_id=step_id,
+                feedback_available_step=feedback_available_step,
+            )
+            self._emit_verify_observation(observation)
+            return
         native_bs1 = self._native_bs1 and ctx.bs == 1
         if raw is None and (self._adaptive_verify is None or native_bs1):
             return
@@ -631,6 +689,8 @@ class DFlash(BaseDrafter):
                     replay_variant=replay_variant,
                     proposal_kind=proposal_kind,
                     step_id=step_id,
+                    proposal_step_id=step_id,
+                    feedback_available_step=feedback_available_step,
                 )
             else:
                 observed = self._observed_confidence
@@ -667,23 +727,10 @@ class DFlash(BaseDrafter):
                     replay_variant=replay_variant,
                     proposal_kind=proposal_kind,
                     step_id=step_id,
+                    proposal_step_id=step_id,
+                    feedback_available_step=feedback_available_step,
                 )
-            if self._verify_observer is not None:
-                self._verify_observer(observation)
-            elif self._verify_dump_dir:
-                directory = Path(self._verify_dump_dir)
-                directory.mkdir(parents=True, exist_ok=True)
-                torch.save(
-                    {
-                        name: (
-                            value.detach().to("cpu", copy=True)
-                            if isinstance(value, torch.Tensor)
-                            else value
-                        )
-                        for name, value in vars(observation).items()
-                    },
-                    directory / f"verify-{os.getpid()}-{uuid4().hex}.pt",
-                )
+            self._emit_verify_observation(observation)
         if ctx.bs == 0 or self._adaptive_verify is None or native_bs1:
             return
         state = (

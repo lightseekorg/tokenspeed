@@ -2807,7 +2807,13 @@ class ModelExecutor:
                 if (
                     self.drafter is not None
                     and self.drafter.observes_verify_rounds
-                    and dp_metadata.all_decode_or_idle
+                    and (
+                        dp_metadata.all_decode_or_idle
+                        or (
+                            bool(dp_metadata.global_num_decodes)
+                            and any(dp_metadata.global_num_decodes)
+                        )
+                    )
                 ):
                     empty = torch.empty(0, dtype=torch.int32, device=self.device)
                     self.drafter.observe_round_outcomes(
@@ -2912,7 +2918,13 @@ class ModelExecutor:
             if (
                 self.drafter is not None
                 and self.drafter.observes_verify_rounds
-                and dp_metadata.all_decode_or_idle
+                and (
+                    dp_metadata.all_decode_or_idle
+                    or (
+                        bool(dp_metadata.global_num_decodes)
+                        and any(dp_metadata.global_num_decodes)
+                    )
+                )
             ):
                 self.drafter.observe_round_outcomes(
                     ctx,
