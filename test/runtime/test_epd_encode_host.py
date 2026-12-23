@@ -37,6 +37,7 @@ import time
 from dataclasses import replace
 from datetime import timedelta
 from multiprocessing import shared_memory
+from pathlib import Path
 
 import pytest
 import torch
@@ -284,10 +285,18 @@ def test_an_item_larger_than_its_slot_fails_alone():
 def test_a_request_with_two_items_is_taken_but_not_kept():
     plane, _ = _plane(_Tower())
     # The host refuses it and releases it; the cache is not consulted.
-    plane.admit([(1, _frames(_item(7, 1), _item(8, 1), room=1))])
-    plane.release([1])
-    with pytest.raises(KeyError):
-        plane.encode([(1, 0)])
+    item = _item(7, 1)
+    handle = ShmTensorHandle.publish(item.feature)
+    item.feature, item.feature_shm = None, handle
+    try:
+        plane.admit([(1, _frames(item, _item(8, 1), room=1))])
+        assert not Path("/dev/shm", handle.shm_name).exists()
+        assert handle.shm_name not in Path("/proc/self/maps").read_text()
+        plane.release([1])
+        with pytest.raises(KeyError):
+            plane.encode([(1, 0)])
+    finally:
+        handle.release()
 
 
 def test_a_full_collection_runs_every_interval_of_batches():
@@ -332,7 +341,7 @@ def test_a_copy_is_reported_only_once_it_finished():
     )
     item = _item(7, 3)
     item.feature = item.feature.cuda()
-    plane._items[1] = item
+    plane._items[1] = (item, False)
     torch.cuda.synchronize()
     # Hold the stream behind a long kernel so the copy is still queued.
     torch.cuda._sleep(1 << 30)
@@ -343,6 +352,50 @@ def test_a_copy_is_reported_only_once_it_finished():
 
 
 # --- shared-memory pixels across the TP ranks ---
+
+
+def test_queued_pixels_keep_only_the_mapping_until_hit_miss_or_release():
+    class PinnedTower(_Tower):
+        def image_encoder(self, items):
+            assert all(item.feature.is_pinned() for item in items)
+            return super().image_encoder(items)
+
+    tower = PinnedTower()
+    plane, ring = _plane(tower)
+    plane._cache.stage(0, (torch.full((3, HIDDEN), 7.0), None))
+    plane.apply_cache([], [], (0, 7), [], [])
+    handles = {}
+
+    def mapped():
+        regions = Path("/proc/self/maps").read_text()
+        return {key for key, handle in handles.items() if handle.shm_name in regions}
+
+    try:
+        requests = []
+        for key in (7, 8, 9):
+            item = _item(key, 3)
+            handles[key] = ShmTensorHandle.publish(item.feature)
+            item.feature, item.feature_shm = None, handles[key]
+            requests.append((key, _frames(item, room=key)))
+        plane.admit(requests)
+        assert mapped() == {7, 8, 9}
+        targets = [fd.resolve().name for fd in Path("/proc/self/fd").iterdir()]
+        for handle in handles.values():
+            assert not Path("/dev/shm", handle.shm_name).exists()
+            assert all(handle.shm_name not in target for target in targets)
+
+        plane.release([9])
+        assert mapped() == {7, 8}
+        plane.apply_cache([], [(7, 7)], None, [], [])
+        assert mapped() == {8}
+        plane.encode([(7, 0), (8, 1)])
+        assert not mapped()
+        assert tower.calls == [[8]]
+        assert torch.equal(_slot(ring, 0, 3), torch.full((3, HIDDEN), 7.0))
+        assert torch.equal(_slot(ring, 1, 3), torch.full((3, HIDDEN), 8.0))
+    finally:
+        for handle in handles.values():
+            handle.release()
 
 
 def _admit_on_rank(rank, rendezvous, metadata, cached):
@@ -377,19 +430,36 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
         # opened it.
         if rank == 1:
             time.sleep(0.5)
-        plane.admit([(1, _frames(item))])
+        # Both requests refer to one publication. Reuse its name while the
+        # original pixels are still queued on both ranks.
+        plane.admit([(1, _frames(item)), (2, _frames(item, room=2))])
+        dist.barrier()
+        if rank == 0:
+            replacement = shared_memory.SharedMemory(
+                name=metadata[0], create=True, size=3
+            )
+            replacement.buf[:] = b"new"
+            replacement.close()
+        dist.barrier()
+        plane.release([2])
         if cached:
             plane.apply_cache([], [(1, 0)], None, [], [])
-            assert torch.equal(plane._items[1].encoded, torch.zeros(3, HIDDEN))
-        else:
-            assert torch.equal(plane._items[1].feature, torch.arange(12).reshape(3, 4))
+        plane.encode([(1, 0)])
+        expected = (
+            torch.zeros(3, HIDDEN)
+            if cached
+            else torch.arange(12, dtype=torch.float32).reshape(3, HIDDEN)
+        )
+        assert torch.equal(_slot(plane._ring, 0, 3), expected)
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("cached", [False, True], ids=["cache-miss", "cache-hit"])
-def test_the_ranks_open_every_segment_before_any_consumes_one(tmp_path, cached):
-    handle = ShmTensorHandle.publish(torch.arange(12).reshape(3, 4))
+def test_ranks_keep_original_pixels_when_the_producer_reuses_a_name(tmp_path, cached):
+    handle = ShmTensorHandle.publish(
+        torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    )
     try:
         mp.spawn(
             _admit_on_rank,
@@ -400,9 +470,11 @@ def test_the_ranks_open_every_segment_before_any_consumes_one(tmp_path, cached):
             ),
             nprocs=2,
         )
-        # Consumed on a hit too.
-        with pytest.raises(FileNotFoundError):
-            shared_memory.SharedMemory(name=handle.shm_name)
+        replacement = shared_memory.SharedMemory(name=handle.shm_name)
+        try:
+            assert bytes(replacement.buf) == b"new"
+        finally:
+            replacement.close()
     finally:
         handle.release()
 
@@ -482,7 +554,7 @@ def test_npu_encode_lands_rows_on_selected_device():
         item = _item(7, 3)
         item.feature = item.feature.to(device)
         # Admission reads CPU wire frames; seed an NPU tensor to test the device copy.
-        plane._items[1] = item
+        plane._items[1] = (item, False)
         plane.encode([(1, 0)])
         torch.npu.synchronize()
         assert plane.encoded()[0][:3] == (1, None, 3)

@@ -29,8 +29,8 @@ leases each item a slot of the send ring, and the sender (``ts-pd``'s
 tower, the cached tensors and the ring's memory. Its data plane, on the
 forward thread:
 
-* ``admit``: take requests, open their shared-memory pixels on every rank
-  before any rank consumes them;
+* ``admit``: take requests, map shared pixels on every rank before the first
+  rank unlinks their names;
 * ``apply_cache``: execute the host's placements and attach TP-agreed hits;
 * ``encode``: run the tower on a batch's other items, cache the results, and
   copy each item's rows into its send slot;
@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import faulthandler
 import logging
+import math
 import os
 import threading
 from dataclasses import dataclass
@@ -67,6 +68,7 @@ from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.multimodal.embedder import _item_token_count
 from tokenspeed.runtime.multimodal.inputs import MultimodalDataItem
+from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle
 from tokenspeed.runtime.pd.host_peer import (
     enable_mooncake_ipv6_for_host,
     mooncake_library,
@@ -329,8 +331,8 @@ class EncodeDataPlane:
         # None with one rank.
         self._tp_cpu_group = tp_cpu_group
         self._decoder = MsgpackDecoder(EncodeRequest)
-        # Admission -> the request's item, until it is encoded or released.
-        self._items: dict[int, MultimodalDataItem] = {}
+        # Admission -> (item, whether its feature is a private SHM mapping).
+        self._items: dict[int, tuple[MultimodalDataItem, bool]] = {}
         # (the event after a batch's ring copies, its items' outcomes), in
         # batch order: appended by the forward thread, read by the control
         # thread.
@@ -367,43 +369,67 @@ class EncodeDataPlane:
                     logger.warning("encoder metric observer unavailable", exc_info=True)
         self._observe("start", [])
 
-    def admit(self, requests: list[tuple[int, list[bytes]]]) -> None:
-        """Keep pixels until the host resolves cache hits across the TP group.
+    def _map_pixels(
+        self, handles: list[ShmTensorHandle]
+    ) -> dict[ShmTensorHandle, torch.Tensor]:
+        """Keep private mappings valid even after the producer reuses a name."""
+        mappings = {}
+        owners = {}
+        for handle in handles:
+            name = handle.shm_name.removeprefix("/")
+            if not name or "/" in name or name in (".", ".."):
+                raise ValueError(f"Invalid pixel SHM name {handle.shm_name!r}")
+            # from_file closes the descriptor after mmap. A queued image only
+            # holds the mapping, even if prefill has no receive slot yet.
+            mappings[handle] = torch.from_file(
+                f"/dev/shm/{name}",
+                shared=False,
+                size=math.prod(handle.shape),
+                dtype=handle.dtype,
+                device="cpu",
+            ).reshape(handle.shape)
+            owners[name] = handle
 
-        A request carries one item; one that does not is still taken, so its
-        shared-memory pixels are consumed, and the host releases it.
-        """
+        group = self._tp_cpu_group
+        if group is not None:
+            dist.barrier(group=group)
+        # One unlink per publication. A late reader must never unlink a new
+        # segment published under the same name.
+        if group is None or dist.get_rank(group) == 0:
+            for handle in owners.values():
+                handle.release()
+        return mappings
+
+    def admit(self, requests: list[tuple[int, list[bytes]]]) -> None:
+        """Map shared inputs until the TP group agrees on hits or drops the item."""
         decoded = [
             (admission, self._decoder.decode(frames)) for admission, frames in requests
         ]
+        # Even a malformed multi-item request transfers ownership of its pixels.
         handles = [
             item.feature_shm
             for _, request in decoded
             for item in request.items
             if item.feature_shm is not None
         ]
-        for handle in handles:
-            handle.attach()
-        if handles and self._tp_cpu_group is not None:
-            # Consuming a segment unlinks it, even on a cache hit: every rank
-            # opens all of them before any rank consumes one.
-            dist.barrier(group=self._tp_cpu_group)
+        mappings = self._map_pixels(handles) if handles else {}
         for admission, request in decoded:
-            for item in request.items:
-                if item.feature_shm is not None:
-                    handle, item.feature_shm = item.feature_shm, None
-                    item.feature = handle.consume()
-            if len(request.items) == 1:
-                item = request.items[0]
-                self._observe("admit", [item])
-                self._items[admission] = item
+            if len(request.items) != 1:
+                continue
+            item = request.items[0]
+            handle = item.feature_shm
+            if handle is not None:
+                item.feature = mappings.pop(handle)
+                item.feature_shm = None
+            self._observe("admit", [item])
+            self._items[admission] = (item, handle is not None)
 
     def apply_cache(self, loads, hits, fill, evictions, discard) -> None:
         """Apply one ordered cache plan from the encode loop."""
         for admission, value in self._cache.apply(
             loads, hits, fill, evictions, discard
         ):
-            item = self._items[admission]
+            item, _ = self._items[admission]
             item.feature = None
             item.encoded, item.encoded_deepstack = value
 
@@ -428,9 +454,13 @@ class EncodeDataPlane:
         rooms."""
         hits, misses = [], []
         for admission, slot in batch:
-            item = self._items.pop(admission)
-            entries = misses if item.encoded is None else hits
-            entries.append((admission, slot, item))
+            item, mapped = self._items.pop(admission)
+            if item.encoded is not None:
+                hits.append((admission, slot, item))
+            else:
+                if mapped:
+                    item.feature = item.feature.pin_memory()
+                misses.append((admission, slot, item))
 
         # Let the sender see completed hits while the tower runs on misses.
         if hits:

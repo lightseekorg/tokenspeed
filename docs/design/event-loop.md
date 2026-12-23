@@ -677,10 +677,12 @@ under TP and row sharding, with replica-wide agreement on request admission.
 The lease-aware E/P wire requires matching versions.
 
 An EPD encode rank runs its own loop with the same split. The first
-attention-TP rank relays requests to the others. The rank's forward thread
-opens every pixel-SHM segment behind a CPU-group barrier before any rank
-unlinks it. Each rank retains the pixels until the group decides which
-items need the TP-sharded vision tower.
+attention-TP rank relays requests to the others. Each rank maps the shared
+pixels and closes the file descriptor. After a CPU-group barrier, the
+first rank unlinks each name once. Queued mappings keep the pages in
+`/dev/shm` until dispatch or cancellation. Only cache misses copy pixels
+into pinned memory for the vision tower. Hits and cancellations release
+the mappings without reading the pixels.
 
 The Rust `EncodeLoop` owns the embedding index, byte budgets, LRU order and
 Host page allocation. Each readiness exchange intersects cache hits for
