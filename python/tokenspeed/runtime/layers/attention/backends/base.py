@@ -442,6 +442,27 @@ class CachePoolBinding:
             *(child.deferred_decode_state_groups() for child in self.child_backends())
         )
 
+    def compact_decode_block_table_groups(self) -> frozenset[str]:
+        """Return cache groups refreshed directly from compact decode windows.
+
+        Groups listed here skip full-width expansion during pure decode; every
+        pure-decode consumer must read the persistent decode table populated by
+        ``refresh_decode_metadata`` rather than indexing ``block_tables[gid]``.
+        Default: none.
+        """
+        return frozenset()
+
+    def adjust_profile_context(self, context: int, *, verify_width: int) -> int:
+        """Choose a representative context compatible with every cache owner."""
+        for backend in self.child_backends():
+            context = backend.adjust_profile_context(context, verify_width=verify_width)
+        return context
+
+    def prepare_profile_blocks(self, blocks, *, prefix_len: int) -> None:
+        """Seed recurrent headers outside each synthetic replay's timer."""
+        for backend in self.child_backends():
+            backend.prepare_profile_blocks(blocks, prefix_len=prefix_len)
+
     def slot_state_exporters(self) -> tuple[CachePoolBinding, ...]:
         """This node and every node below it, each imaging its own rows.
 
@@ -513,6 +534,12 @@ class CachePoolBinding:
         for child in self.child_backends():
             child.prepare_kv_release()
 
+    def release_forward_caches(self) -> None:
+        """Drop host-side caches of ordinary device allocations built for past
+        forwards, before any memory release (weights-only included)."""
+        for child in self.child_backends():
+            child.release_forward_caches()
+
     def prefetch_sparse_kv(
         self,
         layer: PagedAttention,
@@ -564,6 +591,10 @@ class AttentionBackend(CachePoolBinding, ABC):
     # cannot attend a shard refuses one (``reject_query_shard``). A subclass that
     # skips ``__init__`` sets it from its config or the child it wraps.
     query_sharded: bool = False
+
+    supports_packed_verify = False
+    # ACLGraph backends with device-resident lengths can opt out.
+    requires_npu_graph_update = True
 
     @property
     def stores_in_forward_state_checkpoints(self) -> bool:
@@ -617,6 +648,12 @@ class AttentionBackend(CachePoolBinding, ABC):
         super()._init_pool_binding()
         self._sparse_topk = SparseTopKShare()
         self._prefill_request_layout: PrefillRequestLayout | None = None
+
+    def release_forward_caches(self) -> None:
+        # KVP-local write slots resolved by past rounds (and their ownership
+        # masks) would pin an ordinary allocator segment through the sleep.
+        self._sparse_topk.clear()
+        super().release_forward_caches()
 
     def prefill_request_layout(self) -> PrefillRequestLayout | None:
         """Return this forward's extend request layout, or None outside an extend.

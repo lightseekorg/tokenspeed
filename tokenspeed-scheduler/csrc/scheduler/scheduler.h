@@ -277,25 +277,15 @@ public:
     // A reader's lookups since the last take; mirrored ranks produce the
     // same, and the runtime sends one replica's.
     std::vector<PeerLookupRequest> TakePeerLookups() { return std::exchange(peer_lookups_, {}); }
-    // A holder's answers: reads of the cache as it stands, which the runtime
-    // gives between rounds (PeerExports). What a message changes reaches
-    // every member as its event at the next round's head.
+    // The holder only probes here. The offer protocol checks actual ticket
+    // capacity when all members try to pin the same checkpoint.
     PeerAnswer AnswerPeerLookup(const cache::PeerLookup& lookup, std::size_t pending_new_leases,
                                 bool include_disk) const {
-        if (peer_exports_ && !peer_exports_->CanAcceptLookup(lookup.lease, pending_new_leases)) {
-            return PeerAnswer{.lease = lookup.lease, .kind = PeerAnswerKind::kLookup, .pages = {}};
+        if (config_.peer_config && pending_new_leases >= static_cast<std::size_t>(config_.peer_config->max_leases)) {
+            return PeerAnswer{.lease = lookup.lease, .pages = {}};
         }
         return PeerExports::AnswerLookup(coordinator_, lookup, include_disk);
     }
-    bool PeerPagesMatch(const cache::PeerLookup& lookup, std::int32_t num_tokens,
-                        std::span<const PeerPage> pages) const;
-    bool PeerLeaseCanPin(const PeerLeaseId& lease) const { return peer_exports_ && peer_exports_->CanPin(lease); }
-    std::shared_ptr<PeerPinRelease> PeerReleaseHandle(const PeerLeaseId& id) {
-        return peer_exports_ ? peer_exports_->ReleaseHandle(id) : nullptr;
-    }
-    bool PeerLeaseHeld(const PeerLeaseId& lease) const { return peer_exports_ && peer_exports_->Held(lease); }
-    // Plans built so far: no cache entry leaves between two plans.
-    std::int64_t PlanCalls() const { return plan_calls_; }
     // Pinned Host stores started but not yet carried by any plan
     // (SchedulerConfig::host_store_hold_max_plans). While true, the engine is
     // not idle: a held store names Device pages and Host blocks, and only a
@@ -317,18 +307,11 @@ public:
     PeerStats GetPeerStats() const;
     bool EnableAsyncHostPeer();
     std::optional<PeerFetchOperation> ReservePeerHost(const PeerLeaseId& lease, std::int32_t num_tokens, bool& retry);
-    bool ApplyPeerExport(const cache::PeerLookup& event, std::int64_t now_us);
-    void ApplyPeerExport(const cache::PeerPin& event, std::int64_t now_us, const cache::PeerLookup* checkpoint);
-    void ApplyPeerExport(const cache::PeerRelease& event, std::int64_t now_us);
-    // v1 member tickets are independent of legacy messages and timers.
-    bool PinPeerOffer(const cache::PeerLookup& checkpoint, const cache::PeerPin& pin, std::int64_t now_us);
+    bool PinPeerOffer(const cache::PeerLookup& checkpoint, const PeerAnswer& answer, std::int64_t now_us);
     bool ClosePeerOffer(const PeerLeaseId& lease, std::int64_t now_us);
     void RetirePeerTarget(const PeerLeaseId& lease) {
         peer_target_holds_.erase(lease);
         peer_frozen_targets_.erase(lease);
-    }
-    std::vector<PeerExports::PinSample> TakePeerPinSamples() {
-        return peer_exports_ ? peer_exports_->TakePinSamples() : std::vector<PeerExports::PinSample>{};
     }
 
     // Lifecycle counters read the current FSM state; they do not schedule work.
@@ -417,6 +400,7 @@ public:
     std::int32_t HostPoolCachedBlocks() const { return coordinator_.Host().NumHostCachedBlocks(); }
     std::int32_t HostPoolFreeBlocks() const { return coordinator_.Host().NumFreeLcmBlocks(); }
     // Host pool parents, empty or not (0 without a Host pool).
+    std::shared_ptr<HostTailPool> HostTails() const { return host_pool_.HostTails(); }
     std::int32_t HostPoolTotalBlocks() const { return host_pool_.NumLcmBlocks(); }
     std::int32_t HostPoolPinnedBlocks() const { return coordinator_.Host().NumPinnedHostCachedBlocks(); }
     HostCacheStats GetHostCacheStats() const;
@@ -795,9 +779,6 @@ private:
                                                              std::optional<TailPublication>& tail);
     void startPeerHostLanding(Request& request);
     void handleEvent(const cache::PeerTick& event);
-    void handleEvent(const cache::PeerLookup& event);
-    void handleEvent(const cache::PeerPin& event);
-    void handleEvent(const cache::PeerRelease& event);
     void handleEvent(const cache::PeerLookupAnswered& event);
     void handleEvent(const cache::PeerFetchDone& event);
     void handleEvent(const cache::PeerTargetRetired& event);
@@ -1104,7 +1085,6 @@ private:
     std::vector<SharedL2WriteOperation> early_shared_l2_writes_;
     // Peer prefix sharing, when configured: the holder's leases, the peer
     // clock, the reader's lease counter and what goes out to other replicas.
-    std::unique_ptr<PeerExports> peer_exports_;
     std::unique_ptr<PeerExports> peer_offer_tickets_;
     std::unordered_map<std::string, PeerLeaseId> peer_target_attempts_;
     std::unordered_map<PeerLeaseId, std::vector<CacheBlockRef>, PeerLeaseIdHash> peer_target_holds_;
@@ -1141,7 +1121,7 @@ private:
     // published while peers can pin: gathered while a plan is built, then
     // held under that plan's state_commit_fence until the runtime
     // acknowledges the commit (cache::StateCommitDone). No PIN exports any of
-    // them (PeerPagesMatch).
+    // them (peerPagesReady).
     StateCommitPages uncommitted_state_pages_;
     std::map<std::uint32_t, StateCommitPages> state_commit_fences_;
     std::uint32_t next_state_commit_fence_{0};

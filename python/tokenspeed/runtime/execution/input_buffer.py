@@ -205,6 +205,10 @@ class InputBuffers:
             device=self.device,
             out=self.input_start_offsets_buf[: padded_bs + 1],
         )
+        self.prepare_active_request_mask(active_bs=active_bs, padded_bs=padded_bs)
+
+    def prepare_active_request_mask(self, *, active_bs: int, padded_bs: int) -> None:
+        """Publish live decode rows, including an all-padding idle rank."""
         self.active_request_mask_buf[:active_bs].fill_(True)
         self.active_request_mask_buf[active_bs:padded_bs].fill_(False)
 

@@ -436,7 +436,22 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         tl.store(o_ptrs, acc, mask=mask_1d)
 
 
-@triton.jit(do_not_specialize=["batch", "num_cache_lines", "replay_bank_stride"])
+@triton.jit
+def _load_conv_taps(base, stride: tl.constexpr, mask, count: tl.constexpr):
+    taps = ()
+    for tap in tl.static_range(count):
+        taps += (tl.load(base + tap * stride, mask, other=0.0),)
+    return taps
+
+
+@triton.jit(
+    do_not_specialize=[
+        "batch",
+        "num_cache_lines",
+        "replay_bank_stride",
+        "ready_history_row_step",
+    ]
+)
 def _causal_conv1d_update_kernel(
     # Pointers to matrices
     x_ptr,  # (batch, dim, seqlen)
@@ -495,19 +510,39 @@ def _causal_conv1d_update_kernel(
     BLOCK_N: tl.constexpr,
     SAVE_INTERMEDIATE: tl.constexpr,
     HAS_OUTPUT_STATE_INDICES: tl.constexpr,
+    ready_history_row_step,
     HAS_REPLAY_PAYLOAD: tl.constexpr,
     REPLAY_FIRST_CHANNEL: tl.constexpr,
-    GATE_HEADS: tl.constexpr,
-    GATE_BLOCK: tl.constexpr,
+    GATE_A_HEADS: tl.constexpr,
+    GATE_B_HEADS: tl.constexpr,
+    GATE_A_BLOCK: tl.constexpr,
+    GATE_B_BLOCK: tl.constexpr,
     NP2_SEQLEN: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     # ruff: noqa: E501
+    idx_seq = tl.program_id(0).to(tl.int64)
+    idx_feats = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_w = idx_feats < dim
+    prefetch_history: tl.constexpr = ENABLE_PDL and ready_history_row_step is not None
+    if prefetch_history:
+        # Only seeded history and model weights are independent of the GEMM.
+        row = idx_seq.to(tl.int64) * ready_history_row_step
+        history = _load_conv_taps(
+            conv_state_ptr
+            + row * stride_conv_state_seq
+            + idx_feats * stride_conv_state_dim,
+            stride_conv_state_tok,
+            mask_w,
+            KERNEL_WIDTH - 1,
+        )
+        weights = _load_conv_taps(
+            w_ptr + idx_feats * stride_w_dim, stride_w_width, mask_w, KERNEL_WIDTH
+        )
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    idx_seq = tl.program_id(0)
     if idx_seq >= batch:
         return
 
@@ -517,36 +552,42 @@ def _causal_conv1d_update_kernel(
         # Channel block 0 copies the gates: payload row = [REPLAY_FIRST_CHANNEL on | a | b].
         if tl.program_id(1) == 0:
             gate_tokens = tl.arange(0, NP2_SEQLEN)
-            gate_heads = tl.arange(0, GATE_BLOCK)
-            gate_rows = (idx_seq * seqlen + gate_tokens).to(tl.int64)
-            gate_mask = (gate_tokens < seqlen)[:, None] & (gate_heads < GATE_HEADS)[
-                None, :
-            ]
-            gate_dst = (
+            gate_rows = idx_seq * seqlen + gate_tokens.to(tl.int64)
+            gate_base = (
                 replay_ptr
                 + gate_rows[:, None] * stride_replay_row
                 + (dim - REPLAY_FIRST_CHANNEL)
-                + gate_heads[None, :]
             )
+            gate_a_heads = tl.arange(0, GATE_A_BLOCK)
+            gate_a_mask = (gate_tokens < seqlen)[:, None] & (
+                gate_a_heads < GATE_A_HEADS
+            )[None, :]
             gate_a = tl.load(
                 replay_a_ptr
                 + gate_rows[:, None] * stride_replay_a_row
-                + gate_heads[None, :],
-                mask=gate_mask,
+                + gate_a_heads[None, :],
+                mask=gate_a_mask,
             )
+            tl.store(gate_base + gate_a_heads[None, :], gate_a, mask=gate_a_mask)
+            gate_b_heads = tl.arange(0, GATE_B_BLOCK)
+            gate_b_mask = (gate_tokens < seqlen)[:, None] & (
+                gate_b_heads < GATE_B_HEADS
+            )[None, :]
             gate_b = tl.load(
                 replay_b_ptr
                 + gate_rows[:, None] * stride_replay_b_row
-                + gate_heads[None, :],
-                mask=gate_mask,
+                + gate_b_heads[None, :],
+                mask=gate_b_mask,
             )
-            tl.store(gate_dst, gate_a, mask=gate_mask)
-            tl.store(gate_dst + GATE_HEADS, gate_b, mask=gate_mask)
+            tl.store(
+                gate_base + GATE_A_HEADS + gate_b_heads[None, :],
+                gate_b,
+                mask=gate_b_mask,
+            )
 
-    # [BLOCK_N,] elements along the feature-dimension (channel)
-    idx_feats = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-
-    if IS_CONTINUOUS_BATCHING:
+    if ready_history_row_step is not None:
+        conv_state_batch_coord = idx_seq.to(tl.int64) * ready_history_row_step
+    elif IS_CONTINUOUS_BATCHING:
         conv_state_batch_coord = tl.load(
             conv_state_indices_ptr + idx_seq * stride_state_indices
         ).to(tl.int64)
@@ -583,19 +624,19 @@ def _causal_conv1d_update_kernel(
     )
     mask_w = idx_feats < dim
 
-    prior_tokens = conv_states_base + conv_state_token_offset * stride_conv_state_tok
+    if not prefetch_history:
+        history = _load_conv_taps(
+            conv_states_base + conv_state_token_offset * stride_conv_state_tok,
+            stride_conv_state_tok,
+            mask_w,
+            KERNEL_WIDTH - 1,
+        )
     if KERNEL_WIDTH >= 2:
-        conv_states_ptrs = prior_tokens  # [BLOCK_N]
-        col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        col0 = history[0]
     if KERNEL_WIDTH >= 3:
-        conv_states_ptrs = prior_tokens + 1 * stride_conv_state_tok  # [BLOCK_N]
-        col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        col1 = history[1]
     if KERNEL_WIDTH >= 4:
-        conv_states_ptrs = prior_tokens + 2 * stride_conv_state_tok  # [BLOCK_N]
-        col2 = tl.load(conv_states_ptrs, mask_w, 0.0)
-    if KERNEL_WIDTH == 5:
-        conv_states_ptrs = prior_tokens + 3 * stride_conv_state_tok  # [BLOCK_N]
-        col3 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        col2 = history[2]
 
     x_base = x_ptr + (idx_seq * stride_x_seq) + (idx_feats * stride_x_dim)  # [BLOCK_N]
 
@@ -659,22 +700,10 @@ def _causal_conv1d_update_kernel(
     else:
         acc_preload = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
-    # STEP 4:
-    # PRE-LOAD WEIGHTS
-    # first kernel column, configured for weights to handle BLOCK_N features in range
-    w_base = w_ptr + (idx_feats * stride_w_dim)  # [BLOCK_N,]
-    mask_w = idx_feats < dim
-    if KERNEL_WIDTH >= 2:
-        w_ptrs = w_base + (0 * stride_w_width)  # [BLOCK_N] tensor
-        w_col0 = tl.load(w_ptrs, mask_w, other=0.0)
-        w_ptrs = w_base + (1 * stride_w_width)  # [BLOCK_N] tensor
-        w_col1 = tl.load(w_ptrs, mask_w, other=0.0)
-    if KERNEL_WIDTH >= 3:
-        w_ptrs = w_base + (2 * stride_w_width)  # [BLOCK_N] tensor
-        w_col2 = tl.load(w_ptrs, mask_w, other=0.0)
-    if KERNEL_WIDTH >= 4:
-        w_ptrs = w_base + (3 * stride_w_width)  # [BLOCK_N] tensor
-        w_col3 = tl.load(w_ptrs, mask_w, other=0.0)
+    if not prefetch_history:
+        weights = _load_conv_taps(
+            w_ptr + idx_feats * stride_w_dim, stride_w_width, mask_w, KERNEL_WIDTH
+        )
 
     x_base_1d = x_base  # starting of chunk [BLOCK_N]
     mask_x_1d = idx_feats < dim
@@ -688,29 +717,29 @@ def _causal_conv1d_update_kernel(
     for idx_token in tl.static_range(seqlen):
         acc = acc_preload
 
-        matrix_w = w_col0
+        matrix_w = weights[0]
         matrix_x = col0
         for j in tl.static_range(KERNEL_WIDTH):
             if KERNEL_WIDTH == 2:
                 if j == 1:  # KERNEL_WIDTH-1:
-                    matrix_w = w_col1
+                    matrix_w = weights[1]
                     matrix_x = x_tokens[idx_token]
             elif KERNEL_WIDTH == 3:
                 if j == 1:
-                    matrix_w = w_col1
+                    matrix_w = weights[1]
                     matrix_x = col1
                 elif j == 2:
-                    matrix_w = w_col2
+                    matrix_w = weights[2]
                     matrix_x = x_tokens[idx_token]
             elif KERNEL_WIDTH == 4:
                 if j == 1:
-                    matrix_w = w_col1
+                    matrix_w = weights[1]
                     matrix_x = col1
                 elif j == 2:
-                    matrix_w = w_col2
+                    matrix_w = weights[2]
                     matrix_x = col2
                 elif j == 3:
-                    matrix_w = w_col3
+                    matrix_w = weights[3]
                     matrix_x = x_tokens[idx_token]
 
             acc += matrix_x * matrix_w  # [BLOCK_N]

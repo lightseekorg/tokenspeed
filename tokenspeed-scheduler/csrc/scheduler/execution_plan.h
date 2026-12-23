@@ -119,7 +119,7 @@ public:
     // while peers can pin. The runtime commits the victims' state before the
     // plan's stores, copies and forward, then acknowledges this op id with
     // cache::StateCommitDone; until then no PIN exports those blocks
-    // (PeerPagesMatch), because a remote read does not observe device order.
+    // (PinPeerOffer), because a remote read does not observe device order.
     std::optional<std::uint32_t> state_commit_fence;
 
     // The plan separates its streams by executor, and the two remote

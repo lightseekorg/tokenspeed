@@ -152,6 +152,129 @@ class GdnStateCheckpoints:
 _DEVICE_BOUNDS_CHUNK_PREFILL = frozenset({"flashinfer_gdn_chunk_prefill"})
 
 
+def _validate_gdp_params(num_householder: int, decay_lower_bound: float | None) -> None:
+    if (
+        isinstance(num_householder, bool)
+        or not isinstance(num_householder, int)
+        or num_householder < 1
+    ):
+        raise ValueError(
+            f"num_householder must be a positive int, got {num_householder!r}"
+        )
+    # A log-decay floor: chunked prefill clamps causal log-gate differences to
+    # at most 0, so a positive floor would make decode and prefill disagree.
+    if decay_lower_bound is not None:
+        if (
+            isinstance(decay_lower_bound, bool)
+            or not isinstance(decay_lower_bound, (int, float))
+            or not math.isfinite(decay_lower_bound)
+            or decay_lower_bound > 0
+        ):
+            raise ValueError(
+                "decay_lower_bound must be a finite nonpositive float or None, "
+                f"got {decay_lower_bound!r}"
+            )
+
+
+def _validate_householder_shapes(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    num_householder: int,
+) -> tuple[int, int, int, int]:
+    """Validate q/k/v/beta shapes for ``num_householder`` updates per token.
+
+    For ``num_householder == 1``, ``k``, ``v``, and ``beta`` accept either the
+    classic layout (``[..., H, K]``, ``[..., HV, V]``, ``[..., HV]``) or the
+    explicit Householder axis of size 1 (``[..., H, 1, K]``, ``[..., HV, 1, V]``,
+    ``[..., HV, 1]``). For ``num_householder > 1``, the explicit head-major
+    Householder axis is required.
+
+    Returns:
+        ``(num_q_heads, num_v_heads, head_dim, value_head_dim)``.
+    """
+    if q.ndim not in (3, 4):
+        raise ValueError(f"q must be 3D or 4D, got shape {tuple(q.shape)}")
+    prefix = q.shape[:-2]
+    num_q_heads, head_dim = q.shape[-2], q.shape[-1]
+    if num_householder == 1 and k.ndim == q.ndim:
+        if k.shape != q.shape:
+            raise ValueError(
+                f"k shape {tuple(k.shape)} must match q shape {tuple(q.shape)}"
+            )
+    elif k.ndim == q.ndim + 1:
+        expected_k = (*prefix, num_q_heads, num_householder, head_dim)
+        if k.shape != expected_k:
+            raise ValueError(f"k shape {tuple(k.shape)} must be {expected_k}")
+    else:
+        raise ValueError(
+            f"k shape {tuple(k.shape)} is incompatible with q {tuple(q.shape)} "
+            f"and num_householder={num_householder}"
+        )
+
+    if num_householder == 1 and v.ndim == q.ndim:
+        if v.shape[:-2] != prefix:
+            raise ValueError(
+                f"v leading shape {tuple(v.shape[:-2])} must match q {prefix}"
+            )
+        num_v_heads, value_head_dim = v.shape[-2], v.shape[-1]
+    elif v.ndim == q.ndim + 1:
+        if v.shape[:-3] != prefix or v.shape[-2] != num_householder:
+            raise ValueError(
+                f"v shape {tuple(v.shape)} must be "
+                f"{(*prefix, 'HV', num_householder, 'V')}"
+            )
+        num_v_heads, value_head_dim = v.shape[-3], v.shape[-1]
+    else:
+        raise ValueError(
+            f"v shape {tuple(v.shape)} is incompatible with q {tuple(q.shape)} "
+            f"and num_householder={num_householder}"
+        )
+
+    if num_householder == 1 and beta.ndim == q.ndim - 1:
+        if beta.shape != (*prefix, num_v_heads):
+            raise ValueError(
+                f"beta/b shape {tuple(beta.shape)} must be {(*prefix, num_v_heads)}"
+            )
+    elif beta.ndim == q.ndim:
+        expected_beta = (*prefix, num_v_heads, num_householder)
+        if beta.shape != expected_beta:
+            raise ValueError(
+                f"beta/b shape {tuple(beta.shape)} must be {expected_beta}"
+            )
+    else:
+        raise ValueError(
+            f"beta/b shape {tuple(beta.shape)} is incompatible with "
+            f"num_v_heads={num_v_heads}, num_householder={num_householder}"
+        )
+    return num_q_heads, num_v_heads, head_dim, value_head_dim
+
+
+def _classic_householder_layout(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    num_householder: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Drop the explicit size-1 Householder axis of validated GDN inputs.
+
+    ``num_householder == 1`` accepts ``[..., H, 1, K]``, ``[..., HV, 1, V]``
+    and ``[..., HV, 1]``; every GDN path takes the classic layout, so they are
+    viewed as ``[..., H, K]``, ``[..., HV, V]`` and ``[..., HV]``.
+    """
+    if num_householder != 1:
+        return k, v, beta
+    if k.ndim == q.ndim + 1:
+        k = k.squeeze(-2)
+    if v.ndim == q.ndim + 1:
+        v = v.squeeze(-2)
+    if beta.ndim == q.ndim:
+        beta = beta.squeeze(-1)
+    return k, v, beta
+
+
 def _chunk_prefill_traits(
     head_dim: int,
     value_head_dim: int,
@@ -160,6 +283,8 @@ def _chunk_prefill_traits(
     output_h: bool,
     qk_l2norm: bool,
     state_checkpoints: bool,
+    num_householder: int,
+    decay_lower_bound: float | None,
 ) -> dict[str, int | bool]:
     return {
         "head_dim": head_dim,
@@ -168,6 +293,8 @@ def _chunk_prefill_traits(
         "output_h": output_h,
         "qk_l2norm": qk_l2norm,
         "state_checkpoints": state_checkpoints,
+        "num_householder": num_householder,
+        "decay_lower_bound": decay_lower_bound is not None,
     }
 
 
@@ -180,6 +307,8 @@ def gdn_chunk_prefill_capturable(
     num_v_heads: int,
     qk_l2norm: bool,
     state_checkpoints: bool,
+    num_householder: int,
+    decay_lower_bound: float | None,
 ) -> bool:
     """Whether a CUDA graph can capture ``gdn_chunk_prefill`` at a fixed sequence count.
 
@@ -197,10 +326,13 @@ def gdn_chunk_prefill_capturable(
         num_v_heads: Value head count.
         qk_l2norm: Whether the scan L2-normalizes Q/K.
         state_checkpoints: Whether the captured scan stores state checkpoints.
+        num_householder: Number of Householder updates per real token.
+        decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
 
     Returns:
         ``True`` when the selected kernel can be captured that way.
     """
+    _validate_gdp_params(num_householder, decay_lower_bound)
     probe = torch.empty(0, dtype=dtype, device="meta")
     try:
         kernel = select_kernel(
@@ -215,6 +347,8 @@ def gdn_chunk_prefill_capturable(
                 False,
                 qk_l2norm,
                 state_checkpoints,
+                num_householder,
+                decay_lower_bound,
             ),
         )
     except NoKernelFoundError:
@@ -236,6 +370,8 @@ def gdn_chunk_prefill_stores_state_checkpoints(
     num_v_heads: int,
     qk_l2norm: bool,
     interval_granularity: int,
+    num_householder: int,
+    decay_lower_bound: float | None,
 ) -> bool:
     """Whether a ``gdn_chunk_prefill`` kernel stores checkpoints at these intervals.
 
@@ -251,15 +387,19 @@ def gdn_chunk_prefill_stores_state_checkpoints(
         num_v_heads: Value head count.
         qk_l2norm: Whether the scan L2-normalizes Q/K.
         interval_granularity: Every interval the caller asks for is a multiple
-            of it; the scan stores only at multiples of
+            of it; the scan stores only where ``interval_granularity *
+            num_householder`` is a multiple of
             ``GDN_STATE_CHECKPOINT_GRANULARITY``.
+        num_householder: Number of Householder updates per real token.
+        decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
 
     Returns:
         ``True`` when kernel selection finds one and the intervals fit it.
     """
+    _validate_gdp_params(num_householder, decay_lower_bound)
     if (
         interval_granularity <= 0
-        or interval_granularity % GDN_STATE_CHECKPOINT_GRANULARITY
+        or (interval_granularity * num_householder) % GDN_STATE_CHECKPOINT_GRANULARITY
     ):
         return False
     probe = torch.empty(0, dtype=dtype, device="meta")
@@ -276,6 +416,8 @@ def gdn_chunk_prefill_stores_state_checkpoints(
                 False,
                 qk_l2norm,
                 True,
+                num_householder,
+                decay_lower_bound,
             ),
         )
     except NoKernelFoundError:
@@ -293,6 +435,8 @@ def gdn_chunk_prefill_supports_state_pages(
     num_v_heads: int,
     qk_l2norm: bool,
     state_checkpoints: bool,
+    num_householder: int,
+    decay_lower_bound: float | None,
 ) -> bool:
     """Check whether the selected scan can read and write the state pool.
 
@@ -305,10 +449,13 @@ def gdn_chunk_prefill_supports_state_pages(
         num_v_heads: Value head count.
         qk_l2norm: Whether to L2-normalize Q/K in the scan.
         state_checkpoints: Whether the scan stores in-forward checkpoints.
+        num_householder: Number of Householder updates per real token.
+        decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
 
     Returns:
         True when indexing the state pool preserves kernel selection.
     """
+    _validate_gdp_params(num_householder, decay_lower_bound)
     probe = torch.empty(0, dtype=dtype, device="meta")
     signature = attention_format_signature(q=probe, k=probe, v=probe)
     traits = _chunk_prefill_traits(
@@ -319,6 +466,8 @@ def gdn_chunk_prefill_supports_state_pages(
         False,
         qk_l2norm,
         state_checkpoints,
+        num_householder,
+        decay_lower_bound,
     )
     try:
         dense = select_kernel(
@@ -346,6 +495,8 @@ def gdn_chunk_prefill(
     scale: float | None,
     initial_state: torch.Tensor | GdnPrefillStatePages,
     cu_seqlens: torch.Tensor,
+    num_householder: int,
+    decay_lower_bound: float | None,
     qk_l2norm: bool = False,
     output_final_state: bool = True,
     output_h: bool = False,
@@ -353,19 +504,30 @@ def gdn_chunk_prefill(
     override: str | None = None,
     solution: str | None = None,
 ) -> GdnChunkPrefillResult:
-    """Run Gated Delta Net chunked prefill through kernel selection.
+    """Run Gated Delta Net / Gated DeltaProduct chunked prefill through kernel selection.
 
     Args:
         q: Query tensor shaped ``[1, total_tokens, num_q_heads, head_dim]``.
-        k: Key tensor shaped ``[1, total_tokens, num_k_heads, head_dim]``.
-        v: Value tensor shaped ``[1, total_tokens, num_v_heads, head_v_dim]``.
+        k: Key tensor shaped ``[1, total_tokens, num_k_heads, head_dim]`` for
+            ``num_householder == 1``, or head-major
+            ``[1, total_tokens, num_k_heads, num_householder, head_dim]``.
+        v: Value tensor shaped ``[1, total_tokens, num_v_heads, head_v_dim]``
+            for ``num_householder == 1``, or head-major
+            ``[1, total_tokens, num_v_heads, num_householder, head_v_dim]``.
         g: Log-space forget gate shaped ``[1, total_tokens, num_v_heads]``.
-        beta: Beta gate shaped ``[1, total_tokens, num_v_heads]``.
+        beta: Beta gate shaped ``[1, total_tokens, num_v_heads]`` for
+            ``num_householder == 1``, or head-major
+            ``[1, total_tokens, num_v_heads, num_householder]``.
         scale: Attention scale. ``None`` lets the implementation use its default.
         initial_state: Dense recurrent state, K-last ``[batch, num_v_heads,
             head_v_dim, head_dim]``, or a pool and its per-sequence read and
             write indices. Indexed state requires ``output_final_state=True``.
-        cu_seqlens: Cumulative sequence lengths for variable-length prefill.
+        cu_seqlens: Cumulative sequence lengths (in real tokens) for
+            variable-length prefill. The Triton scan caches chunk plans by
+            this tensor's identity: call ``clear_chunk_plan_cache()`` before
+            reusing a tensor rewritten in place.
+        num_householder: Number of Householder delta updates per real token.
+        decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
         qk_l2norm: Whether the selected kernel should L2-normalize Q/K.
         output_final_state: Whether to return the final recurrent state.
         output_h: Whether to return intermediate recurrent checkpoints in the
@@ -380,10 +542,11 @@ def gdn_chunk_prefill(
         ``GdnChunkPrefillResult`` with output, final state (the updated pool
         for indexed state), and optional backend-native recurrent checkpoints.
     """
-    head_dim = q.shape[-1]
-    value_head_dim = v.shape[-1]
-    num_q_heads = q.shape[-2]
-    num_v_heads = v.shape[-2]
+    _validate_gdp_params(num_householder, decay_lower_bound)
+    num_q_heads, num_v_heads, head_dim, value_head_dim = _validate_householder_shapes(
+        q, k, v, beta, num_householder
+    )
+    k, v, beta = _classic_householder_layout(q, k, v, beta, num_householder)
     if output_h and state_checkpoints is not None:
         raise ValueError(
             "gdn_chunk_prefill: output_h and state_checkpoints are exclusive"
@@ -396,6 +559,8 @@ def gdn_chunk_prefill(
         output_h,
         qk_l2norm,
         state_checkpoints is not None,
+        num_householder,
+        decay_lower_bound,
     )
     features = None
     if isinstance(initial_state, GdnPrefillStatePages):
@@ -423,6 +588,7 @@ def gdn_chunk_prefill(
         "num_v_heads": num_v_heads,
         "head_dim": head_dim,
         "head_v_dim": value_head_dim,
+        "num_householder": num_householder,
     }
     ShapeCapture.get().record(
         "attention",
@@ -448,6 +614,8 @@ def gdn_chunk_prefill(
             scale=scale,
             initial_state=initial_state,
             cu_seqlens=cu_seqlens,
+            num_householder=num_householder,
+            decay_lower_bound=decay_lower_bound,
             qk_l2norm=qk_l2norm,
             output_final_state=output_final_state,
             output_h=output_h,
@@ -460,16 +628,20 @@ def _qkv_rows_strided(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool
 
     Contiguous tensors, and the sections of one dense ``[..., q | k | v]``
     row split apart (as the dense decode path hands them over), are not
-    strided; views into a wider projection row are.
+    strided; views into a wider projection row are. Handles both 4D
+    ``[B, T, H, D]`` and 5D ``[B, T, H, n, D]`` Householder layouts.
     """
-    width = sum(t.shape[-2] * t.shape[-1] for t in (q, k, v))
+    width = sum(math.prod(t.shape[2:]) for t in (q, k, v))
     for t in (q, k, v):
         if t.is_contiguous():
             continue
-        if t.stride(-1) != 1 or t.stride(-2) != t.shape[-1]:
-            return True
+        expected = 1
+        for dim in reversed(range(2, t.ndim)):
+            if t.shape[dim] != 1 and t.stride(dim) != expected:
+                return True
+            expected *= t.shape[dim]
         row = width
-        for dim in reversed(range(t.ndim - 2)):
+        for dim in (1, 0):
             if t.shape[dim] != 1 and t.stride(dim) != row:
                 return True
             row *= t.shape[dim]
@@ -495,18 +667,24 @@ def gdn_decode_step(
     b: torch.Tensor,
     initial_state: torch.Tensor,
     initial_state_indices: torch.Tensor,
+    num_householder: int,
+    decay_lower_bound: float | None,
     scale: float | None = None,
     output_state_indices: torch.Tensor | None = None,
     use_qk_l2norm: bool = True,
     override: str | None = None,
     solution: str | None = None,
 ) -> torch.Tensor:
-    """Run one single-token (T=1) GDN decode step through kernel selection.
+    """Run one single-token (T=1) GDN / GDP decode step through kernel selection.
 
     Args:
         q: Query tensor shaped ``[B, 1, num_q_heads, head_dim]``.
-        k: Key tensor shaped ``[B, 1, num_q_heads, head_dim]``.
-        v: Value tensor shaped ``[B, 1, num_v_heads, head_v_dim]``.
+        k: Key tensor shaped ``[B, 1, num_q_heads, head_dim]`` for
+            ``num_householder == 1``, or head-major
+            ``[B, 1, num_q_heads, num_householder, head_dim]``.
+        v: Value tensor shaped ``[B, 1, num_v_heads, head_v_dim]`` for
+            ``num_householder == 1``, or head-major
+            ``[B, 1, num_v_heads, num_householder, head_v_dim]``.
             q/k/v may be sections of one packed ``q | k | v`` row. Rows
             spaced wider (views into a projection row; heads stay
             contiguous) only reach kernels declaring the ``strided_qkv``
@@ -516,12 +694,16 @@ def gdn_decode_step(
         a: Input-dependent decay shaped ``[B, 1, num_v_heads]``.
         dt_bias: Floating-point decay bias shaped ``[num_v_heads]``. Backends
             that require FP32 normalize it internally.
-        b: Update-gate (beta) input shaped ``[B, 1, num_v_heads]``.
+        b: Update-gate (beta) input shaped ``[B, 1, num_v_heads]`` for
+            ``num_householder == 1``, or head-major
+            ``[B, 1, num_v_heads, num_householder]``.
         initial_state: SSM state pool, K-last ``[pool_size, num_v_heads,
             head_v_dim, head_dim]`` (matches the runtime's SSM state pool).
         initial_state_indices: Per-batch read row, shaped ``[B]``. ``-1``
             marks CUDA-graph padding; handled internally, no caller clamp
             needed.
+        num_householder: Number of Householder delta updates per real token.
+        decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
         scale: Attention scale. ``None`` lets the implementation use its default.
         output_state_indices: Per-batch write row, shaped ``[B]``. ``None``
             writes back to ``initial_state_indices`` (the common, non-flat
@@ -533,11 +715,17 @@ def gdn_decode_step(
     Returns:
         Decode output shaped ``[B, 1, num_v_heads, head_v_dim]`` (q.dtype).
     """
-    head_dim = q.shape[-1]
+    _validate_gdp_params(num_householder, decay_lower_bound)
+    _, num_v_heads, head_dim, value_head_dim = _validate_householder_shapes(
+        q, k, v, b, num_householder
+    )
+    k, v, b = _classic_householder_layout(q, k, v, b, num_householder)
     signature = attention_format_signature(q=q, k=k, v=v)
     traits = {
         "head_dim": head_dim,
-        "value_head_dim": v.shape[-1],
+        "value_head_dim": value_head_dim,
+        "num_householder": num_householder,
+        "decay_lower_bound": decay_lower_bound is not None,
         "padding_safe": _requires_padding_safe_decode(
             initial_state.dtype, output_only=False, solution=solution
         ),
@@ -563,9 +751,9 @@ def gdn_decode_step(
         q.dtype,
         kernel_name=kernel.name,
         batch_size=q.shape[0],
-        num_v_heads=v.shape[-2],
+        num_v_heads=num_v_heads,
         head_dim=head_dim,
-        head_v_dim=v.shape[-1],
+        head_v_dim=value_head_dim,
     ):
         return kernel(
             q=q,
@@ -577,6 +765,8 @@ def gdn_decode_step(
             b=b,
             initial_state=initial_state,
             initial_state_indices=initial_state_indices,
+            num_householder=num_householder,
+            decay_lower_bound=decay_lower_bound,
             scale=scale,
             output_state_indices=output_state_indices,
             use_qk_l2norm=use_qk_l2norm,
@@ -616,7 +806,8 @@ def gdn_tree_verify_needs_node_states(
     ``intermediate_states_buffer``: trees outside
     ``gdn_tree_verify_chunked_min_nodes(state_dtype, q_dtype)`` to
     ``GDN_TREE_VERIFY_CHUNKED_MAX_NODES`` nodes verify step by step and reload
-    their branch points' states from it."""
+    their branch points' states from it. GDN only: ``gdn_decode_mtp`` rejects a
+    GDP (``num_householder > 1``) tree without ``output_state_indices``."""
     return not (
         gdn_tree_verify_chunked_min_nodes(state_dtype, q_dtype)
         <= num_nodes
@@ -746,6 +937,44 @@ class GdnRetainedReplay:
     previous_lengths: torch.Tensor
 
 
+@dataclass(frozen=True)
+class GdnFlashInferReplay:
+    """FP16 base, private slot history, prepared cursors and caller-owned verify output.
+
+    Attributes:
+        state: FP16 recurrent bases [rows, HV, V, K] for one layer.
+            Rows are physical pages when state_pages or packed_page_bits
+            is set, otherwise execution slots. Verify folds history in place.
+        keys: BF16 ring of normalized keys ``[slots, H, 32, K]``.
+        updates: FP16 ring of corrections ``[slots, HV, 32, V]``.
+        gates: FP32 ring of cumulative log decays ``[slots, HV, 32]``.
+        slots: INT32 ``[B]`` execution slots, optionally packed with page IDs.
+            A negative value skips the row.
+        lengths: INT32 ``[B]`` accepted history entries of each row's slot.
+        bases: INT32 ``[B]`` ring index of each row's first history entry.
+        output: Contiguous BF16 ``[B, T, HV, V]`` buffer that verify writes
+            and returns. The caller owns it until its last consumer and
+            clears the rows that verify skips.
+        flush_min: History length from which verify folds a row's history
+            into ``state`` before appending its candidates.
+        state_pages: Separate INT32 [B] physical page IDs for unpacked rows.
+        packed_page_bits: Number of low bits of slots holding the state page
+            when execution slots and physical pages share one int32.
+    """
+
+    state: torch.Tensor
+    keys: torch.Tensor
+    updates: torch.Tensor
+    gates: torch.Tensor
+    slots: torch.Tensor
+    lengths: torch.Tensor
+    bases: torch.Tensor
+    output: torch.Tensor
+    flush_min: int
+    state_pages: torch.Tensor | None = None
+    packed_page_bits: int | None = None
+
+
 def _validate_retained_replay(replay, q, k, v, a, b, state, indices) -> None:
     batch, tokens, heads, key_dim = q.shape
     value_heads, value_dim = v.shape[2:]
@@ -789,7 +1018,12 @@ def _validate_retained_replay(replay, q, k, v, a, b, state, indices) -> None:
 
 
 def gdn_retained_replay_supported(
-    dtype: torch.dtype, *, state_dtype: torch.dtype, verify_width: int
+    dtype: torch.dtype,
+    *,
+    state_dtype: torch.dtype,
+    verify_width: int,
+    num_householder: int,
+    decay_lower_bound: float | None,
 ) -> bool:
     """Check retained-replay kernel support for a chain verify window.
 
@@ -797,10 +1031,15 @@ def gdn_retained_replay_supported(
         dtype: Data type of the query, key, and value tensors.
         state_dtype: Data type of the recurrent state pool.
         verify_width: Number of tokens per chain verify window.
+        num_householder: Number of Householder updates per real token.
+        decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
 
     Returns:
         True if a registered retained-replay verify kernel matches.
     """
+    _validate_gdp_params(num_householder, decay_lower_bound)
+    if num_householder != 1 or decay_lower_bound is not None:
+        return False
     probe = torch.empty(0, dtype=dtype, device="meta")
     try:
         select_kernel(
@@ -871,16 +1110,24 @@ def _validate_pending_replay(pending, q, k, v, a, b, state, indices) -> None:
 
 
 def gdn_pending_replay_supported(
-    dtype: torch.dtype, *, geometry: tuple[int, int, int, int], state_dtype: torch.dtype
+    dtype: torch.dtype,
+    *,
+    geometry: tuple[int, int, int, int],
+    state_dtype: torch.dtype,
+    num_householder: int,
+    decay_lower_bound: float | None,
 ) -> bool:
     """Return registry support for activation/state dtypes and (H, HV, K, V).
 
     The contract is output-only four-token chain verify with in-place BF16
     state. No payloads are allocated or device data read by this query.
     """
+    _validate_gdp_params(num_householder, decay_lower_bound)
     heads, vheads, _, _ = geometry
     if (
-        dtype != torch.bfloat16
+        num_householder != 1
+        or decay_lower_bound is not None
+        or dtype != torch.bfloat16
         or state_dtype != torch.bfloat16
         or geometry[2:] != (128, 128)
         or heads < 1
@@ -903,6 +1150,8 @@ def gdn_pending_replay_supported(
                 "head_dim": 128,
                 "value_head_dim": 128,
                 "verify_tokens": 4,
+                "num_householder": 1,
+                "decay_lower_bound": False,
                 "output_only": True,
                 "tree": False,
                 "varlen": False,
@@ -913,6 +1162,123 @@ def gdn_pending_replay_supported(
         return False
     return True in KernelRegistry.get().get_by_name(kernel.name).traits.get(
         "pending_replay", ()
+    )
+
+
+def gdn_decode_packed(
+    q,
+    k,
+    v,
+    *,
+    A_log,
+    a,
+    dt_bias,
+    b,
+    initial_state,
+    initial_state_indices,
+    output_state,
+    output_state_indices,
+    query_start_loc,
+    verify_width,
+    scale=None,
+    use_qk_l2norm=True,
+):
+    """Scan packed [1, T, heads, dim] rows by device CSR bounds.
+
+    initial_state_indices is [B]. Optional output_state_indices [B,W] stage
+    each live endpoint in private scratch; None leaves committed state intact
+    for ReplaySSM. Returned capacity-shaped output has zero inactive tail.
+    """
+    bs = query_start_loc.numel() - 1
+    if (
+        query_start_loc.dtype not in (torch.int32, torch.int64)
+        or not query_start_loc.is_contiguous()
+        or verify_width < 1
+    ):
+        raise ValueError(
+            "packed GDN requires contiguous integer CSR and positive width"
+        )
+    if (
+        q.ndim != 4
+        or q.shape[0] != 1
+        or k.shape != q.shape
+        or v.ndim != 4
+        or v.shape[:2] != q.shape[:2]
+        or a.shape != v.shape[:3]
+        or b.shape != v.shape[:3]
+        or query_start_loc.ndim != 1
+        or initial_state_indices.shape != (bs,)
+        or (
+            output_state_indices is not None
+            and output_state_indices.shape != (bs, verify_width)
+        )
+    ):
+        raise ValueError("invalid packed GDN geometry")
+    for indices in (initial_state_indices, output_state_indices):
+        if indices is not None and (
+            indices.dtype not in (torch.int32, torch.int64)
+            or not indices.is_contiguous()
+        ):
+            raise ValueError("packed GDN requires contiguous integer state indices")
+    kernel = select_kernel(
+        "attention",
+        "gdn_decode_packed",
+        attention_format_signature(q=q, k=k, v=v),
+        traits={
+            "head_dim": q.shape[-1],
+            "value_head_dim": v.shape[-1],
+            "verify_tokens": verify_width,
+            "output_only": output_state is None and output_state_indices is None,
+            "wy_compatible": (
+                q.dtype == k.dtype == v.dtype
+                and q.shape[2] > 0
+                and v.shape[2] > 0
+                and v.shape[2] % q.shape[2] == 0
+                and initial_state.shape[1:] == (v.shape[2], 128, 128)
+                and initial_state.stride()[1:] == (16384, 128, 1)
+                and initial_state.stride(0) >= v.shape[2] * 16384
+                and A_log.shape == dt_bias.shape == (v.shape[2],)
+                and all(
+                    t.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                    for t in (a, b, A_log, dt_bias, initial_state)
+                )
+                and A_log.is_contiguous()
+                and dt_bias.is_contiguous()
+                and initial_state_indices.is_contiguous()
+                and initial_state_indices.dtype in (torch.int32, torch.int64)
+            ),
+        },
+    )
+    ShapeCapture.get().record(
+        "attention",
+        "gdn_decode_packed",
+        kernel.name,
+        q.dtype,
+        {
+            "batch_size": bs,
+            "query_capacity": q.shape[1],
+            "verify_width": verify_width,
+            "num_v_heads": v.shape[-2],
+            "head_dim": q.shape[-1],
+            "head_v_dim": v.shape[-1],
+        },
+    )
+    return kernel(
+        q=q,
+        k=k,
+        v=v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=initial_state,
+        initial_state_indices=initial_state_indices,
+        output_state=output_state,
+        output_state_indices=output_state_indices,
+        query_start_loc=query_start_loc,
+        verify_width=verify_width,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm,
     )
 
 
@@ -927,6 +1293,8 @@ def gdn_decode_mtp(
     b: torch.Tensor,
     initial_state: torch.Tensor,
     initial_state_indices: torch.Tensor,
+    num_householder: int,
+    decay_lower_bound: float | None,
     scale: float | None = None,
     disable_state_update: bool = True,
     use_qk_l2norm: bool = True,
@@ -934,18 +1302,22 @@ def gdn_decode_mtp(
     output_state_indices: torch.Tensor | None = None,
     output_state: torch.Tensor | None = None,
     tree_ancestors: torch.Tensor | None,
-    pending_replay: GdnPendingReplay | GdnRetainedReplay | None,
+    pending_replay: GdnPendingReplay | GdnRetainedReplay | GdnFlashInferReplay | None,
     replay_payload: torch.Tensor | None = None,
     output_norm: KdaOutputNorm | None = None,
     override: str | None = None,
     solution: str | None = None,
 ) -> torch.Tensor:
-    """Run one multi-token (T>1) GDN MTP verify step through kernel selection.
+    """Run one multi-token (T>1) GDN / GDP MTP verify step through kernel selection.
 
     Args:
         q: Query tensor shaped ``[B, T, num_q_heads, head_dim]``.
-        k: Key tensor shaped ``[B, T, num_q_heads, head_dim]``.
-        v: Value tensor shaped ``[B, T, num_v_heads, head_v_dim]``.
+        k: Key tensor shaped ``[B, T, num_q_heads, head_dim]`` for
+            ``num_householder == 1``, or head-major
+            ``[B, T, num_q_heads, num_householder, head_dim]``.
+        v: Value tensor shaped ``[B, T, num_v_heads, head_v_dim]`` for
+            ``num_householder == 1``, or head-major
+            ``[B, T, num_v_heads, num_householder, head_v_dim]``.
         A_log: Floating-point log decay parameter shaped ``[num_v_heads]``.
             Backends that require FP32 normalize it internally.
         a: Input-dependent decay shaped ``[B, T, num_v_heads]``. Its rows may
@@ -953,7 +1325,9 @@ def gdn_decode_mtp(
             a and b by stride.
         dt_bias: Floating-point decay bias shaped ``[num_v_heads]``. Backends
             that require FP32 normalize it internally.
-        b: Update-gate (beta) input shaped ``[B, T, num_v_heads]``.
+        b: Update-gate (beta) input shaped ``[B, T, num_v_heads]`` for
+            ``num_householder == 1``, or head-major
+            ``[B, T, num_v_heads, num_householder]``.
         initial_state: SSM state pool, K-last ``[pool_size, num_v_heads,
             head_v_dim, head_dim]`` (matches the runtime's SSM state pool).
         initial_state_indices: Per-batch read row, shaped ``[B]``. When
@@ -964,6 +1338,8 @@ def gdn_decode_mtp(
             state reads and writes for negative rows, while FlashInfer's BF16
             fast path redirects them to row 0 and requires the caller to
             reserve that row.
+        num_householder: Number of Householder delta updates per real token.
+        decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
         scale: Attention scale. ``None`` lets the implementation use its default.
         disable_state_update: When True (default), never write back to
             ``initial_state_indices``.
@@ -996,20 +1372,28 @@ def gdn_decode_mtp(
             state (the initial state for a root) instead of step ``t - 1``.
             With ``output_state_indices`` every node's state goes to the pool;
             without it (ReplaySSM verify) the pool is left untouched, which
-            needs ``disable_state_update``, and an ``intermediate_states_buffer``
-            is given exactly when ``gdn_tree_verify_needs_node_states(T,
-            state_dtype=initial_state.dtype, q_dtype=q.dtype)``.
+            needs ``disable_state_update`` and ``num_householder == 1``, and an
+            ``intermediate_states_buffer`` is given exactly when
+            ``gdn_tree_verify_needs_node_states(T, state_dtype=initial_state.dtype,
+            q_dtype=q.dtype)``.
             Kernel selection requires tree support; ``None`` is a chain.
-        pending_replay: Pass None for committed-state verify. Both replay descriptors
-            require an output-only chain verify with ``replay_payload=None``.
+        pending_replay: Pass None for committed-state verify. Every replay descriptor
+            requires an output-only chain verify with ``replay_payload=None``.
             ``GdnPendingReplay`` replays accepted prefixes from payload banks.
             ``GdnRetainedReplay`` reads accepted FP32 history records and writes
             candidate records into the same arena. It requires ``output_norm=None``.
-        replay_payload: Optional contiguous ``[B * T, num_q_heads * head_dim +
-            num_v_heads * head_v_dim + 2 * num_v_heads]`` ReplaySSM payload, in
-            the inputs' dtype, that a chunked ReplaySSM tree verify fills with
-            each token's ``[k | v | a | b]`` as read. The CuTe DSL solution
-            also fills this payload for a chain.
+            ``GdnFlashInferReplay`` verifies against the FP16 base in the
+            descriptor and returns its caller-owned ``output``.
+            It requires ``output_norm=None``, ``use_qk_l2norm=True``, no
+            ``override`` or ``solution``, and the GDN recurrence
+            (``num_householder=1``, ``decay_lower_bound=None``).
+        replay_payload: Optional contiguous ``[B * T, num_q_heads * n * head_dim +
+            num_v_heads * n * head_v_dim + (1 + n) * num_v_heads]`` ReplaySSM
+            payload, in the inputs' dtype, that a chunked ReplaySSM tree verify
+            fills with each token's ``[k | v | a | b]`` as read. The CuTe DSL
+            solution also fills this payload for a chain. Requires
+            ``use_qk_l2norm=True``: ``gdn_replay_commit`` normalizes the raw
+            keys it reads back.
         output_norm: The layer's gated output RMSNorm (``rmsnorm(o) * weight *
             sigmoid(gate)`` per head over ``head_v_dim``, gate rows ``[B * T,
             num_v_heads * head_v_dim]``) for the kernel to apply, or None for
@@ -1024,6 +1408,15 @@ def gdn_decode_mtp(
         initial-state indices are undefined and must be ignored, including on
         the FlashInfer FP32 path.
     """
+    _validate_gdp_params(num_householder, decay_lower_bound)
+    _, num_v_heads, head_dim, value_head_dim = _validate_householder_shapes(
+        q, k, v, b, num_householder
+    )
+    k, v, b = _classic_householder_layout(q, k, v, b, num_householder)
+    if not use_qk_l2norm and replay_payload is not None:
+        # gdn_replay_commit always L2-normalizes the payload's raw keys, so it
+        # would commit a different recurrent state from the one verified here.
+        raise ValueError("a replay_payload verify requires use_qk_l2norm=True")
     if output_state_indices is not None:
         if output_state_indices.shape != q.shape[:2]:
             raise ValueError(
@@ -1073,6 +1466,14 @@ def gdn_decode_mtp(
                     "a draft tree without output_state_indices leaves the pool "
                     "untouched: disable_state_update must be True"
                 )
+            if num_householder > 1:
+                # Only GDN has a ReplaySSM tree verify (chunked, or step by
+                # step reloading branch states); a GDP tree must write every
+                # node's state to the pool through output_state_indices.
+                raise ValueError(
+                    "a GDP (num_householder > 1) draft tree requires "
+                    "output_state_indices; ReplaySSM tree verify is GDN-only"
+                )
             if gdn_tree_verify_needs_node_states(
                 q.shape[1], state_dtype=initial_state.dtype, q_dtype=q.dtype
             ) != (intermediate_states_buffer is not None):
@@ -1082,7 +1483,6 @@ def gdn_decode_mtp(
                     "gdn_tree_verify_needs_node_states"
                 )
 
-    head_dim = q.shape[-1]
     signature = attention_format_signature(q=q, k=k, v=v)
     output_only = (
         disable_state_update
@@ -1090,10 +1490,56 @@ def gdn_decode_mtp(
         and output_state_indices is None
         and output_state is None
     )
+    if isinstance(pending_replay, GdnFlashInferReplay):
+        if (
+            not output_only
+            or tree_ancestors is not None
+            or replay_payload is not None
+            or output_norm is not None
+            or not use_qk_l2norm
+            or override
+            or solution
+            or num_householder != 1
+            or decay_lower_bound is not None
+        ):
+            # The FlashInfer verify kernel implements the GDN recurrence only.
+            raise ValueError(
+                "FlashInfer retained replay requires the raw output-only normalized "
+                "GDN chain (num_householder=1, no decay lower bound)"
+            )
+        # The descriptor owns a kernel-specific state layout selected at allocation.
+        from tokenspeed_kernel.thirdparty.flashinfer.gdn_fp16_history import (
+            verify_fp16_history,
+        )
+
+        h = pending_replay
+        return verify_fp16_history(
+            q,
+            k,
+            v,
+            a=a,
+            b=b,
+            A_log=A_log.float(),
+            dt_bias=dt_bias.float(),
+            state=h.state,
+            keys=h.keys,
+            updates=h.updates,
+            gates=h.gates,
+            pages=h.slots,
+            lengths=h.lengths,
+            bases=h.bases,
+            output=h.output,
+            scale=head_dim**-0.5 if scale is None else scale,
+            flush_min=h.flush_min,
+            state_pages=h.state_pages,
+            packed_page_bits=h.packed_page_bits,
+        )
     traits = {
         "head_dim": head_dim,
-        "value_head_dim": v.shape[-1],
+        "value_head_dim": value_head_dim,
         "verify_tokens": q.shape[1],
+        "num_householder": num_householder,
+        "decay_lower_bound": decay_lower_bound is not None,
         "tree": tree_ancestors is not None,
         "output_only": output_only,
         "padding_safe": _requires_padding_safe_decode(
@@ -1101,8 +1547,10 @@ def gdn_decode_mtp(
         ),
         "chunked_chain": output_only
         and tree_ancestors is None
+        and num_householder == 1
+        and decay_lower_bound is None
         and _chunked_chain_supported(
-            q.shape[1], head_dim, v.shape[-1], initial_state.dtype
+            q.shape[1], head_dim, value_head_dim, initial_state.dtype
         )
         and _chain_rows_dense(q, k, v, a, b),
         "replay_payload": replay_payload is not None,
@@ -1114,6 +1562,11 @@ def gdn_decode_mtp(
     extra = {}
     retained = isinstance(pending_replay, GdnRetainedReplay)
     if pending_replay is not None:
+        if num_householder != 1 or decay_lower_bound is not None:
+            raise ValueError(
+                "pending/retained replay requires num_householder=1 and "
+                "decay_lower_bound=None"
+            )
         if not output_only or tree_ancestors is not None:
             raise ValueError("pending replay requires uniform output-only chain verify")
         if replay_payload is not None:
@@ -1126,8 +1579,8 @@ def gdn_decode_mtp(
     if output_norm is not None:
         if output_norm.gate.shape != (
             q.shape[0] * q.shape[1],
-            v.shape[2] * v.shape[3],
-        ) or output_norm.weight.shape != (v.shape[3],):
+            num_v_heads * value_head_dim,
+        ) or output_norm.weight.shape != (value_head_dim,):
             raise ValueError(
                 "output_norm needs [B * T, HV * V] gate rows and a [V] weight"
             )
@@ -1146,8 +1599,37 @@ def gdn_decode_mtp(
     if retained:
         if output_norm is not None:
             raise ValueError("the retained GDN kernel returns unnormalized outputs")
+        for parameter in (A_log, dt_bias):
+            if parameter.shape != (v.shape[2],) or not parameter.is_contiguous():
+                raise ValueError(
+                    "retained GDN verify requires contiguous [HV] A_log and dt_bias"
+                )
         op = "gdn_decode_mtp_retained"
-        traits = {"state_dtype": initial_state.dtype, "verify_tokens": q.shape[1]}
+        traits = {
+            "state_dtype": initial_state.dtype,
+            "verify_tokens": q.shape[1],
+            "head_dim": head_dim,
+            "value_head_dim": v.shape[-1],
+            "history_capacity_32": pending_replay.records.shape[1] <= 32,
+            "dense_chain_rows": _chain_rows_dense(q, k, v, a, b),
+            "aligned_tma_state": (
+                initial_state.data_ptr() % 16 == 0
+                and initial_state.stride(0) >= v.shape[2] * v.shape[3] * head_dim
+                and initial_state.stride(0) * initial_state.element_size() % 16 == 0
+            ),
+            "aligned_qk": (
+                q.data_ptr() % 8 == 0
+                and k.data_ptr() % 8 == 0
+                and q.stride(1) * q.element_size() % 8 == 0
+                and k.stride(1) * k.element_size() % 8 == 0
+            ),
+            "supported_gate_params": (
+                a.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and b.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and A_log.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and dt_bias.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            ),
+        }
     kernel = select_kernel(
         "attention",
         op,
@@ -1177,9 +1659,10 @@ def gdn_decode_mtp(
         {
             "batch_size": q.shape[0],
             "seq_len": q.shape[1],
-            "num_v_heads": v.shape[-2],
+            "num_v_heads": num_v_heads,
             "head_dim": head_dim,
-            "head_v_dim": v.shape[-1],
+            "head_v_dim": value_head_dim,
+            "num_householder": num_householder,
         },
     )
     with kernel_scope(
@@ -1189,9 +1672,9 @@ def gdn_decode_mtp(
         kernel_name=kernel.name,
         batch_size=q.shape[0],
         seq_len=q.shape[1],
-        num_v_heads=v.shape[-2],
+        num_v_heads=num_v_heads,
         head_dim=head_dim,
-        head_v_dim=v.shape[-1],
+        head_v_dim=value_head_dim,
     ):
         if not retained:
             extra.update(
@@ -1201,6 +1684,8 @@ def gdn_decode_mtp(
                 output_state=output_state,
                 tree_ancestors=tree_ancestors,
                 replay_payload=replay_payload,
+                num_householder=num_householder,
+                decay_lower_bound=decay_lower_bound,
             )
         return kernel(
             q=q,
@@ -1229,6 +1714,8 @@ def gdn_chain_verify(
     b: torch.Tensor,
     initial_state: torch.Tensor,
     initial_state_indices: torch.Tensor,
+    num_householder: int,
+    decay_lower_bound: float | None,
     scale: float | None,
     use_qk_l2norm: bool,
     override: str | None = None,
@@ -1246,6 +1733,8 @@ def gdn_chain_verify(
         b: Update-gate (beta) input shaped like ``a``.
         initial_state: K-last 16-bit pool ``[pages, num_v_heads, head_v_dim, head_dim]``.
         initial_state_indices: Per-request page ``[B]``; negative marks padding (zero outputs).
+        num_householder: Number of Householder delta updates per real token.
+        decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
         scale: Attention scale; ``None`` uses ``head_dim ** -0.5``.
         use_qk_l2norm: Whether to L2-normalize q and k in the kernel.
         override: Optional kernel override name.
@@ -1254,7 +1743,11 @@ def gdn_chain_verify(
     Returns:
         Verify output shaped ``[B, T, num_v_heads, head_v_dim]`` (q.dtype).
     """
-    head_dim = q.shape[-1]
+    _validate_gdp_params(num_householder, decay_lower_bound)
+    _, num_v_heads, head_dim, value_head_dim = _validate_householder_shapes(
+        q, k, v, b, num_householder
+    )
+    k, v, b = _classic_householder_layout(q, k, v, b, num_householder)
     signature = attention_format_signature(q=q, k=k, v=v)
     kernel = select_kernel(
         "attention",
@@ -1262,6 +1755,8 @@ def gdn_chain_verify(
         signature,
         traits={
             "head_dim": head_dim,
+            "num_householder": num_householder,
+            "decay_lower_bound": decay_lower_bound is not None,
             "strided_state": not initial_state.is_contiguous(),
         },
         solution=solution,
@@ -1274,9 +1769,9 @@ def gdn_chain_verify(
         kernel_name=kernel.name,
         batch_size=q.shape[0],
         seq_len=q.shape[1],
-        num_v_heads=v.shape[-2],
+        num_v_heads=num_v_heads,
         head_dim=head_dim,
-        head_v_dim=v.shape[-1],
+        head_v_dim=value_head_dim,
     ):
         return kernel(
             q=q,
@@ -1288,6 +1783,8 @@ def gdn_chain_verify(
             b=b,
             initial_state=initial_state,
             initial_state_indices=initial_state_indices,
+            num_householder=num_householder,
+            decay_lower_bound=decay_lower_bound,
             scale=scale,
             use_qk_l2norm=use_qk_l2norm,
         )
@@ -1299,8 +1796,10 @@ def validate_replay_commit_setup(
     *,
     geometry: tuple[int, int, int, int],
     state_dtype: torch.dtype,
+    num_householder: int,
+    decay_lower_bound: float | None,
 ) -> None:
-    """Validate fixed GDN/Mamba2 replay storage when the workspace is created.
+    """Validate fixed GDN/GDP/Mamba2 replay storage when the workspace is created.
 
     Call again after replacing the workspace. Metadata allocation supplies
     contiguous uint64 address, int64 stride, and int32 index tables on the
@@ -1311,7 +1810,10 @@ def validate_replay_commit_setup(
         parameters: FP32 A_log/dt_bias table shaped [layers, 2, value_heads].
         geometry: (key_heads, value_heads, key_dim, value_dim).
         state_dtype: Element dtype shared by every recurrent-state pool.
+        num_householder: Number of Householder delta updates per real token.
+        decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
     """
+    _validate_gdp_params(num_householder, decay_lower_bound)
     num_k_heads, num_v_heads, head_k_dim, head_v_dim = geometry
     if num_v_heads <= 0 or num_k_heads <= 0 or num_v_heads % num_k_heads:
         raise ValueError("num_v_heads must be divisible by num_k_heads")
@@ -1321,7 +1823,9 @@ def validate_replay_commit_setup(
         raise ValueError(f"unsupported replay state dtype: {state_dtype}")
 
     payload_width = (
-        num_k_heads * head_k_dim + num_v_heads * head_v_dim + 2 * num_v_heads
+        num_k_heads * num_householder * head_k_dim
+        + num_v_heads * num_householder * head_v_dim
+        + num_v_heads * (1 + num_householder)
     )
     if (
         payload.ndim != 3
@@ -1422,6 +1926,8 @@ def _gdn_decode_feature_kernel(
             "chunked_chain",
             traits["output_only"]
             and not traits["tree"]
+            and traits.get("num_householder", 1) == 1
+            and not traits.get("decay_lower_bound", False)
             and _chunked_chain_supported(
                 traits["verify_tokens"],
                 traits["head_dim"],
@@ -1901,10 +2407,12 @@ def gdn_replay_commit(
     geometry: tuple[int, int, int, int],
     state_dtype: torch.dtype,
     rows_aligned: bool,
+    num_householder: int,
+    decay_lower_bound: float | None,
     override: str | None = None,
     solution: str | None = None,
 ) -> None:
-    """Replay every GDN layer's accepted prefix in one batched commit.
+    """Replay every GDN / GDP layer's accepted prefix in one batched commit.
 
     K/V/a/b share one layer-major allocation. Recurrent slabs may remain
     physically disjoint: ``state_addresses`` and ``state_row_strides`` expose
@@ -1914,8 +2422,9 @@ def gdn_replay_commit(
 
     Args:
         payload: Contiguous packed K/V/a/b storage shaped
-            ``[L, token_capacity, H*K + HV*V + 2*HV]``. The first ``B*T``
-            rows of each layer hold the current request-major verify window.
+            ``[L, token_capacity, H*n*K + HV*n*V + (1+n)*HV]``. The first
+            ``B*T`` rows of each layer hold the current request-major verify
+            window.
         parameters: FP32 A_log/dt_bias table shaped ``[L, 2, HV]``.
         state_addresses: uint64 base-address table shaped ``[L]`` for the
             K-last recurrent-state pools.
@@ -1937,9 +2446,12 @@ def gdn_replay_commit(
             multiple of 16 bytes, as the caller knows from its host-side pool
             tables. Passed to the selected solution; the Triton one may then
             take its pipelined kernel.
+        num_householder: Number of Householder delta updates per real token.
+        decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
         override: Optional exact registered kernel name.
         solution: Optional registered solution name.
     """
+    _validate_gdp_params(num_householder, decay_lower_bound)
     if not validate_replay_commit_args(
         payload,
         parameters,
@@ -1989,7 +2501,11 @@ def gdn_replay_commit(
         "attention",
         "gdn_replay_commit",
         signature,
-        traits={"flat_state": True},
+        traits={
+            "flat_state": True,
+            "num_householder": num_householder,
+            "decay_lower_bound": decay_lower_bound is not None,
+        },
         solution=solution,
         override=override,
     )
@@ -2023,24 +2539,31 @@ def gdn_replay_commit(
             head_v_dim=head_v_dim,
             state_dtype=state_dtype,
             rows_aligned=rows_aligned,
+            num_householder=num_householder,
+            decay_lower_bound=decay_lower_bound,
         )
 
 
 def gdn_replay_commit_supported(
     dtype: torch.dtype = torch.bfloat16,
     *,
+    num_householder: int,
+    decay_lower_bound: float | None,
     solution: str | None = None,
 ) -> bool:
-    """Whether ReplaySSM can replace per-draft GDN recurrent-state scratch.
+    """Whether ReplaySSM can replace per-draft GDN/GDP recurrent-state scratch.
 
     Args:
         dtype: Activation dtype used by the target verify pass.
+        num_householder: Number of Householder delta updates per real token.
+        decay_lower_bound: Optional minimum log-decay clamp, or ``None``.
         solution: Optional registered solution restriction.
 
     Returns:
         ``True`` when a compatible GDN replay kernel is registered for the
         current platform.
     """
+    _validate_gdp_params(num_householder, decay_lower_bound)
     probe = torch.empty(0, dtype=dtype, device="meta")
     signature = attention_format_signature(q=probe, k=probe, v=probe)
     try:
@@ -2048,7 +2571,11 @@ def gdn_replay_commit_supported(
             "attention",
             "gdn_replay_commit",
             signature,
-            traits={"flat_state": True},
+            traits={
+                "flat_state": True,
+                "num_householder": num_householder,
+                "decay_lower_bound": decay_lower_bound is not None,
+            },
             solution=solution,
         )
     except NoKernelFoundError:
@@ -2060,6 +2587,7 @@ def gdn_replay_commit_supported(
 # isort: off
 import tokenspeed_kernel.ops.attention.gdn.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.gluon  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.gdn.packed_triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 

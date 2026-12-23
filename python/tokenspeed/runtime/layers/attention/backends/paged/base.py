@@ -89,6 +89,7 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
 
     # Static CUDA-graph capability of this leaf class (see support.py).
     cuda_graph_support: CudaGraphSupport = CudaGraphSupport()
+    supports_packed_verify = False
     # Whether a block draft (DFLASH/DSpark) runs its whole non-causal block
     # in one decode forward (see block_decode_active / block_decode_expansion);
     # set from config by leaves that support it.
@@ -441,11 +442,13 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         )
 
     def init_forward_metadata_capture_cuda_graph(
-        self, bs: int, seq_lens: torch.Tensor, page_table: torch.Tensor
+        self, bs: int, seq_lens: torch.Tensor, page_table: torch.Tensor, **kwargs
     ) -> None:
         """Capture seeding: the idle refresh over the same buffers replay
         refreshes. Override only for a kernel-imposed capture asymmetry."""
-        self.refresh_decode_metadata(bs, 0, seq_lens, page_table, for_graph_replay=True)
+        self.refresh_decode_metadata(
+            bs, 0, seq_lens, page_table, for_graph_replay=True, **kwargs
+        )
 
     def preallocate_history_gather_workspace(self, max_model_len: int) -> int:
         """A leaf without the sharded extend arm reserves nothing; the router

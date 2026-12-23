@@ -31,6 +31,7 @@ See also:
 | Model directory | Model |
 | --- | --- |
 | [`deepseek_v41/`](deepseek_v41/README.md) | DeepSeek V4.1 Flash: the FFN half of every decoder layer, TP2 or TP4 with MXFP4 routed experts. |
+| [`glm53_flash/`](glm53_flash/README.md) | GLM-5.3-Flash: the FFN half of every MoE layer, TP2 or TP4 with MXFP4 routed and shared experts (A4W4). |
 | [`inkling2/`](inkling2/README.md) | Inkling2: TP4 decoder layers with expert EP4 and NVFP4 or MXFP8 experts. |
 | [`muse_spark/`](muse_spark/README.md) | Muse Spark Open: TP8 decoder layers with MXFP4 routed experts. |
 | [`qwen4_exp/`](qwen4_exp/README.md) | Qwen4-Exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B): Gated DeltaNet and QSA attention layers, their dimensions a plan parameter. |

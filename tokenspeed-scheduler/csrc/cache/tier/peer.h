@@ -70,7 +70,7 @@ inline std::string_view CanonicalPeerEndpoint(std::string_view endpoint) {
 // may select kDevice to serve its resident history.
 enum class PeerLandingTier { kDevice, kHost };
 
-// Explicit at the runtime/scheduler boundary; nothing here has a default.
+// Validate() rejects zero for required limits, timeouts and incarnation.
 struct PeerConfig {
     // The name other replicas address this one by, as the router's holder
     // hint carries it. A lease names its reader by it.
@@ -79,26 +79,23 @@ struct PeerConfig {
     // ids count from it, so no lease of a restarted reader meets a holder's
     // lease of the reader it replaced. Nonzero and 32-bit: the ids count up
     // from incarnation << 32.
-    std::uint64_t incarnation;
-    // Holder: leases held at once. A lookup past it is answered with a miss.
-    std::int32_t max_leases;
-    // Holder: how long a soft pin (a lookup's) and a hard pin last.
-    std::int64_t soft_pin_us;
-    std::int64_t hard_pin_us;
+    std::uint64_t incarnation{0};
+    // Maximum number of simultaneously pinned offers on this member.
+    std::int32_t max_leases{0};
     // Reader: how long a request waits for a lookup's answer.
-    std::int64_t lookup_timeout_us;
+    std::int64_t lookup_timeout_us{0};
     // Reader: the smallest extension of the local hit worth a fetch.
-    std::int32_t min_fetch_tokens;
+    std::int32_t min_fetch_tokens{0};
     // Reader: where landings go.
-    PeerLandingTier landing_tier;
+    PeerLandingTier landing_tier{PeerLandingTier::kDevice};
     // Reader, Host landings: the bytes landings hold per rank, and how
     // long a landed prefix is held for its request's admission. Zero with
     // a Device-only exporter.
-    std::int64_t max_host_landing_bytes;
-    std::int64_t host_ready_timeout_us;
+    std::int64_t max_host_landing_bytes{0};
+    std::int64_t host_ready_timeout_us{0};
     bool versioned_shards{false};
     std::vector<std::int64_t> host_block_bytes;
-    std::int32_t host_rank_count;
+    std::int32_t host_rank_count{0};
     void Validate() const;
 };
 
@@ -149,19 +146,11 @@ struct PeerLookupRequest {
     bool operator==(const PeerLookupRequest&) const = default;
 };
 
-enum class PeerAnswerKind { kLookup, kPin, kRelease };
-
-// Holder -> reader, answered at once from the holder's cache as it stands,
-// without a scheduling round: a lookup's answer carries the boundary the
-// holder can resume the prompt at (0: a miss) and the pages to read; a pin's,
-// whether those pages are still the ones (held: true); a release's, whether
-// the pages stayed untouched from the pin to the release.
+// A read-only lookup result. Only an exact PIN acquires the listed pages.
 struct PeerAnswer {
     PeerLeaseId lease;
-    PeerAnswerKind kind{PeerAnswerKind::kLookup};
     std::int32_t num_tokens{0};
     std::vector<PeerPage> pages;
-    bool held{false};
 
     bool operator==(const PeerAnswer&) const = default;
 };
@@ -185,36 +174,17 @@ struct PeerFetchOperation {
 
 namespace cache {
 
-// The peer clock, agreed by the replica's members; it times leases and waits.
-// Setting expire=false advances peer_now_us_ without sweeping leases/waits yet
-// so holder events answered against the pre-tick state (Lookup, Pin, Release)
-// can be applied at now_us before expiration runs.
+// The replica's agreed clock advances reader waits and Host ready holds.
 struct PeerTick {
     std::int64_t now_us{0};
-    bool expire{true};
 };
 
-// Holder: a reader's lookup, pin and release, as every member applies them
-// at the head of the round after the holder answered them: the lookup's soft
-// pin, the pin's block references, the release's demotion.
+// A holder probes the prompt and revalidates the offered checkpoint at PIN.
 struct PeerLookup {
     PeerLeaseId lease;
     std::vector<std::string> prefix_hashes;
     std::vector<std::int32_t> tokens;
     std::int32_t max_tokens{0};
-};
-struct PeerPin {
-    PeerLeaseId lease;
-    // The boundary and pages the holder told the reader it may read: the pin
-    // holds exactly these, or nothing.
-    std::int32_t num_tokens{0};
-    std::vector<PeerPage> pages;
-};
-struct PeerRelease {
-    PeerLeaseId lease;
-    // The reader read and published the whole pinned prefix: the holder's
-    // copy becomes the spare one.
-    bool demote{false};
 };
 
 // Reader: a lookup's answer, and a landing's outcome: the end of the prefix

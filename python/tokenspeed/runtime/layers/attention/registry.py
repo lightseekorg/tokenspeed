@@ -25,6 +25,7 @@ import logging
 from functools import partial
 from typing import TYPE_CHECKING
 
+import torch
 from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import current_platform
 
@@ -99,14 +100,13 @@ from tokenspeed.runtime.layers.attention.utils import (
     reserve_cache_budget,
 )
 from tokenspeed.runtime.pd.host_peer import cache_arena_pool
+from tokenspeed.runtime.utils.server_args import FLASHINFER_GDN_VERIFY_BACKENDS
 
 logger = logging.getLogger(__name__)
 
 _ORDINARY_CACHE_FAMILIES = frozenset({"mha", "mla", "dsa", "msa"})
 
 if TYPE_CHECKING:
-    import torch
-
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -794,8 +794,18 @@ def _create_attn_config(
         )
         if history_capacity is not None:
             assert linear_attn is not None
+            if (
+                server_args.gdn_verify_backend in FLASHINFER_GDN_VERIFY_BACKENDS
+                and config.dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    f"--gdn-verify-backend {server_args.gdn_verify_backend} requires "
+                    f"BF16 activations (got {config.dtype}). Set --dtype bfloat16."
+                )
             linear_attn = dataclasses.replace(
-                linear_attn, history_capacity=history_capacity
+                linear_attn,
+                history_capacity=history_capacity,
+                gdn_verify_backend=server_args.gdn_verify_backend,
             )
     if linear_attn is not None:
         config = dataclasses.replace(
@@ -1373,7 +1383,7 @@ def create_attn_components(
     model_config: ModelConfig,
     gpu_id: int,
     rank: int,
-    gpu_memory: int,
+    gpu_memory: float,
     enable_memory_saver: bool = False,
     draft_model_config: ModelConfig | None = None,
     decode_input_tokens: int = 1,
@@ -1487,8 +1497,10 @@ def create_attn_components(
         profiled_cache_bytes = profile_available_cache_memory_bytes(
             attn_config=config,
             gpu_id=gpu_id,
+            rank=rank,
             tp_size=server_args.mapping.world_size,
             gpu_memory_utilization=server_args.gpu_memory_utilization,
+            gpu_memory_reserve_gib=server_args.gpu_memory_reserve_gib,
             total_gpu_memory=gpu_memory,
             post_profile_bytes=post_profile_bytes,
             world_group=server_args.mapping.world_group,

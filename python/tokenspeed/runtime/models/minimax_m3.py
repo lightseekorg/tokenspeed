@@ -161,6 +161,7 @@ class MiniMaxM3SparseMoeBlock(MoEBlock):
             correction_bias=routing_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=experts.topk_output_format,
+            router_bias_space="score",
         )
         # The routed+shared sum is reduced once over the MoE tp_ep group.
         shared_experts = GatedMLP.tensor_parallel(
@@ -470,7 +471,9 @@ class MiniMaxM3Attention(nn.Module):
         self.head_dim = config.head_dim
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
-        self.is_sparse = config.layer_types[layer_id] == "minimax_m3_sparse"
+        self.is_sparse = (
+            config.layer_types[layer_id] in config.runtime_attention_layer_types
+        )
         if self.is_sparse:
             # Sparse layers fuse the indexer's index_q/index_k into the QKV GEMM:
             # a single projection emits [q | k | v | index_q | index_k].

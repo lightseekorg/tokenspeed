@@ -677,3 +677,25 @@ def deterministic_decode_topk(
         dsa_graph_safe=True,
     )
     out.copy_(indices.to(torch.int32))
+
+
+def row_invariant_topk(
+    logits: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor, topk: int
+) -> None:
+    """Select each row's top-k over its first ``lengths`` columns, row-locally.
+
+    Equal scores resolve toward the lowest column, so the selected set is a
+    function of the row alone: batch composition, row count and tiling cannot
+    change it (the cluster and ragged top-k kernels switch algorithms and
+    CTA splits with the row count). Columns past a row's length come back as
+    local offsets >= its length; ``logits`` is masked in place.
+    """
+    col_ids = torch.arange(logits.shape[1], dtype=torch.int32, device=logits.device)
+    logits.masked_fill_(
+        col_ids.view(1, -1) >= lengths.to(torch.int32).view(-1, 1), float("-inf")
+    )
+    if logits.shape[1] < int(topk):
+        logits = torch.nn.functional.pad(
+            logits, (0, int(topk) - logits.shape[1]), value=float("-inf")
+        )
+    deterministic_decode_topk(logits, out, int(topk))

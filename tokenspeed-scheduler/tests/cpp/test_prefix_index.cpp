@@ -460,9 +460,10 @@ TEST(FlatPointerIndex, CollidingKeysSurviveGrowthWrappedClustersAndChurn) {
         const int& operator()(const Entry* entry) const { return entry->key; }
     };
     struct CollisionHash {
+        struct is_avalanching {};
         std::size_t operator()(int) const { return 15; }
     };
-    std::array<Entry, 256> entries;
+    std::array<Entry, 256> entries{};
     FlatPointerIndex<const Entry*, int, KeyOfEntry, CollisionHash> index{/*empty=*/nullptr};
     std::map<int, const Entry*> expected;
     for (int i = 0; i < 256; ++i) {
@@ -511,13 +512,14 @@ TEST(FlatPointerIndex, ExtractObjectRemovesOnlyThatObjectAmongCollidingKeys) {
         const int& operator()(const Entry* entry) const { return entry->key; }
     };
     struct WrappingHash {
+        struct is_avalanching {};
         std::size_t operator()(int key) const {
             constexpr std::array<std::size_t, 4> kHomes{~std::size_t{0}, ~std::size_t{0} - 1, ~std::size_t{0}, 3};
             return kHomes[static_cast<std::size_t>(key) % kHomes.size()];
         }
     };
     using Index = FlatPointerIndex<const Entry*, int, KeyOfEntry, WrappingHash>;
-    std::array<Entry, 300> entries;
+    std::array<Entry, 300> entries{};
     Index index{/*empty=*/nullptr};
     const Entry absent{0};
     EXPECT_EQ(index.ExtractObject(absent.key, absent), nullptr);
@@ -577,6 +579,7 @@ TEST(FlatPointerIndex, ListIteratorsUseTheListEndForAbsentKeys) {
         const int& operator()(List::iterator node) const { return *node; }
     };
     struct ShortHash {
+        struct is_avalanching {};
         std::size_t operator()(int key) const { return static_cast<std::size_t>(key % 5); }
     };
     List nodes;
@@ -615,6 +618,7 @@ TEST(FlatPointerIndex, FindOrInsertCreatesOnlyAbsentKeysAndSurvivesAThrowingCrea
         const int& operator()(List::iterator node) const { return *node; }
     };
     struct ShortHash {
+        struct is_avalanching {};
         std::size_t operator()(int key) const { return static_cast<std::size_t>(key % 7); }
     };
     List nodes;
@@ -642,6 +646,74 @@ TEST(FlatPointerIndex, FindOrInsertCreatesOnlyAbsentKeysAndSurvivesAThrowingCrea
     for (auto node = nodes.begin(); node != nodes.end(); ++node) {
         EXPECT_EQ(index.Find(*node), node) << *node;
     }
+}
+
+// A non-avalanching integer hash (such as boost-style hash_combine over
+// power-of-two strided page IDs) collapses low bits when masked directly, so
+// FlatPointerIndex mixes it automatically unless the functor opts in with
+// `struct is_avalanching {};`.
+TEST(FlatPointerIndex, StridedNonAvalanchingHashSpreadsAcrossSlots) {
+    static_assert(kIsAvalanchingHash<CacheKeyHash>);
+    static_assert(kIsAvalanchingHash<std::hash<ContentHash>>);
+    static_assert(kIsAvalanchingHash<std::hash<std::string>>);
+    static_assert(kIsAvalanchingHash<std::hash<std::string_view>>);
+    static_assert(!kIsAvalanchingHash<std::hash<int>>);
+    static_assert(!kIsAvalanchingHash<std::hash<std::uint64_t>>);
+
+    struct StridedKey {
+        std::int32_t src{0};
+        std::int32_t dst{0};
+        bool operator==(const StridedKey&) const = default;
+    };
+    struct KeyOfEntry {
+        const StridedKey& operator()(const StridedKey* entry) const { return *entry; }
+    };
+    struct BoostCombineHash {
+        std::size_t operator()(const StridedKey& key) const noexcept {
+            std::size_t seed = 0;
+            seed ^= static_cast<std::size_t>(key.src) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+            seed ^= static_cast<std::size_t>(key.dst) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+            return seed;
+        }
+    };
+    struct OptInRawHash : BoostCombineHash {
+        struct is_avalanching {};
+    };
+    static_assert(!kIsAvalanchingHash<BoostCombineHash>);
+    static_assert(kIsAvalanchingHash<OptInRawHash>);
+
+    constexpr std::size_t kCapacity = 1024;
+    constexpr std::int32_t kCount = 512;
+    constexpr std::int32_t kStride = 256;
+    using MixedIndex = FlatPointerIndex<const StridedKey*, StridedKey, KeyOfEntry, BoostCombineHash>;
+    using RawIndex = FlatPointerIndex<const StridedKey*, StridedKey, KeyOfEntry, OptInRawHash>;
+
+    std::vector<StridedKey> entries;
+    entries.reserve(kCount);
+    std::array<bool, kCapacity> mixed_homes{};
+    std::array<bool, kCapacity> raw_homes{};
+    MixedIndex index{/*empty=*/nullptr};
+    for (std::int32_t i = 0; i < kCount; ++i) {
+        entries.push_back(StridedKey{.src = i * kStride, .dst = (i + 3) * kStride});
+        mixed_homes[MixedIndex::HomeSlot(entries.back(), kCapacity)] = true;
+        raw_homes[RawIndex::HomeSlot(entries.back(), kCapacity)] = true;
+    }
+    // Without mixing, stride-256 keys collapse onto at most 1/64 of the table.
+    EXPECT_LE(std::ranges::count(raw_homes, true), static_cast<std::ptrdiff_t>(kCapacity / 64));
+    // With default splitmix64 mixing, 512 keys spread across well over a third
+    // of the 1024 slots (expected ~402 distinct home slots).
+    EXPECT_GT(std::ranges::count(mixed_homes, true), 300);
+
+    for (const StridedKey& entry : entries) {
+        ASSERT_TRUE(IndexHandle(index, entry, &entry));
+    }
+    for (const StridedKey& entry : entries) {
+        EXPECT_EQ(index.Find(entry), &entry);
+    }
+    for (const StridedKey& entry : entries) {
+        EXPECT_EQ(index.ExtractObject(entry, entry), &entry);
+    }
+    EXPECT_TRUE(index.empty());
 }
 
 TEST(PrefixCacheIndexInspectionTest, CompleteDigestIdentitySurvivesCommonLeadingBytes) {
@@ -1935,63 +2007,6 @@ TEST(PrefixCacheIndexTest, DestructionWithOutlivingRefsUnbindsPinnedCountersClea
     outliving_device.reset();
     EXPECT_EQ(host.NumEmptyLcmBlocks(), 2);
     EXPECT_EQ(device.NumEmptyLcmBlocks(), 2);
-}
-
-TEST(PrefixCacheIndexTest, TracksHostAndDiskPinnedEntriesAcrossPeerPinRelease) {
-    BlockPool device(2, {1});
-    BlockPool host(2, {1});
-    BlockPool disk(2, {1});
-    BoundaryTree tree(BoundaryTree::Config{.prefix_granularity = 8,
-                                           .closed_blocks_per_page = 1,
-                                           .num_state_groups = 0,
-                                           .has_prefix_closed_groups = true,
-                                           .has_host_tier = true,
-                                           .has_disk_tier = true,
-                                           .queue_dead_candidates = true},
-                      /*checkpoints=*/nullptr);
-    PrefixCacheIndex index(0);
-    index.TrackBoundaries(tree, device, &host, &disk, /*state=*/false, /*closed=*/true);
-    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"peer-page"}, .page_offset = 0};
-
-    for (BlockPool* pool : {&host, &disk}) {
-        {
-            CacheBlockRef blk = pool->AcquireBlock(0);
-            index.Register(*pool, blk, key, /*access_epoch=*/1, /*logical_block_index=*/0, CacheBoundaryKind::kChunk,
-                           /*newly_cached=*/nullptr, /*session=*/nullptr);
-            EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
-        }
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
-
-        std::vector<CacheBlockRef> peer_pins{index.Find(*pool, key)};
-        ASSERT_TRUE(peer_pins[0]);
-        const auto* node = tree.Find(key.content_hash);
-        ASSERT_NE(node, nullptr);
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
-        EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
-
-        PeerPinRelease ticket(peer_pins);
-        std::thread peer([&] { EXPECT_TRUE(ticket.Release()); });
-        peer.join();
-        // Still tracked as pinned until Close() drains kPending on scheduler thread.
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
-        EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
-
-        ticket.Close();
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
-        EXPECT_EQ(node->PinnedHostEntries(), 0);
-
-        // Evict while kPending is armed must unbind cleanly without underflow on Close().
-        peer_pins[0] = index.Find(*pool, key);
-        const CacheBlockLocation loc = peer_pins[0]->Location();
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
-        PeerPinRelease ticket2(peer_pins);
-        std::thread peer2([&] { EXPECT_TRUE(ticket2.Release()); });
-        peer2.join();
-        EXPECT_TRUE(index.Evict(*pool, loc).has_value());
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
-        ticket2.Close();
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
-    }
 }
 
 }  // namespace tokenspeed::test

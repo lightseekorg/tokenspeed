@@ -562,14 +562,16 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
-V4.1 can skip that staging: its MegaMHC join writes the FFN input's FP8 codes
-and scales, and its fused router the routes, straight into MegaMoE's buffer
-(`MegaMoEStagingBuffers`). Only uncaptured forwards do this, since they are
-unpadded and see (1, 1); captured decode graphs and prefill graph segments
-stage through the kernel. Under expert placement the kernel still stages the
-routes, mapping and counting them. The fused router allocates its per-stream
-barrier at its first uncaptured launch on a stream, inside the persistent
-workspace region, so a capture must follow a warmup on its stream.
+V4.1 can skip activation staging: its MegaMHC join writes the FFN input's FP8
+codes and scales straight into MegaMoE's buffer (`MegaMoEStagingBuffers`) on
+uncaptured forwards and captured decode graphs above `_MHC_FFN_MAX_ROWS`, and
+the fused router writes the routes directly on uncaptured forwards without
+expert placement. Captured decode graphs and prefill graph segments still stage
+routing through the kernel so padded replays mask filler rows via
+`mega_moe_live_requests`; under expert placement the kernel also maps and
+counts the routes. The fused router allocates its per-stream barrier at its
+first uncaptured launch on a stream, inside the persistent workspace region, so
+a capture must follow a warmup on its stream.
 
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.
@@ -610,6 +612,14 @@ Kernel page tables store int32 page IDs. Token write slots are computed in
 int64 before multiplying a page by its size. Eager, captured and draft
 windows all publish int64 slots, including after ownership translation.
 Cache binding checks the translated page and slot ranges before allocation.
+
+Replayable sliding-window groups declared via
+`compact_decode_block_table_groups()` (DeepSeek V4.1's SWA and compressor-tail
+groups) skip full-width expansion during pure decode: the scheduler bridge
+carries their compact `(windows, first_cols)` views inside the same single H2D
+upload, and `refresh_decode_metadata` updates the persistent decode tables in
+place with `update_windowed_page_table`, tracking each row's active column span
+in `attention_state` so stale spans clear without touching reclaimed columns.
 
 Helpers that memoize tensors created inside capture must not return those
 tensors to eager callers. Keeping a Python reference preserves the allocation,
@@ -1105,7 +1115,7 @@ the same stage gathers the Engram layer's rows on the HC stream beside the
 preceding layer's own FFN and joins the fork before returning complete rows.
 The fork opens after the attention break, so this overlap relies on the FFN
 holding no graph break; a decode monokernel launch skips Engram prefetch.
-On SM100/SM103, target and DSpark decode use packed CuTe mHC for up to 16
+On SM100/SM103/SM107, target and DSpark decode use packed CuTe mHC for up to 16
 local attention rows or 336 local FFN rows after padding and row selection.
 Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.
 Eligible shifted MegaMHC joins run inside the prefill graph segments. Warmup
@@ -2283,6 +2293,13 @@ buffer after the bias projection consumes it.
 The verifier keeps its recorded-probability contract; scratch is
 allocated with sampled-drafting state before serving.
 
+V4.1 DSpark replicates the Markov projection for FlashInfer and Sonic on
+both Prefill and Decode. Other backends load attention TP shards. When
+drafting is required, the drafter validates the backend at binding and
+allocates its workspace in `runtime_states`. Sampled drafting gathers sharded
+LM head logits once per block. Each rank records full-vocabulary proposal
+probabilities even when Sonic verifies sharded target logits.
+
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
 mixer, before input-layer normalization or snapshot mutation; the final tap
@@ -3312,19 +3329,14 @@ counts distinguish packed selection, full selection, missing feedback and
 missing calibration without adding device reads or collectives. Startup clears
 these counters before serving.
 
-Sampled V4.1 DSpark uses the same packed-query boundary for full-width and
-shortened verification. That adaptive verifier applies the token-wise rule
-only. Fixed-width sampled drafts verify on Sonic by the token-wise rule or on
-FlashInfer by block or synthetic verification
-(`--speculative-rejection-sample-method block` or `synthetic`), under shared or
-DP-local graphs.
+Adaptive sampled verification requires attention TP1. Full-width and
+shortened verification share the packed-query boundary and token-wise rule.
 
 The sampler returns ordinary fixed-width outputs and an accepted length
 including the residual or bonus token, so runtime frontier and Engram commit
 remain shared. Proposal distributions belong to `RuntimeStates`, are
 invalidated at PD landing and slot reuse, and are exported with retraction
 state. Query capacity does not shorten the scheduler's reserved write extent.
-The sampled path currently requires attention TP1.
 
 ## Deferred GDN accepted state
 
@@ -3379,10 +3391,10 @@ KDA and GDN verify windows wider than one token default to 16 records on
 supported configurations. GDN at verify width 1 (ordinary decode, or MTP with
 `--speculative-num-steps 0`) retains history only when
 `--linear-attn-history-capacity` is set. The option sets the capacity and
-selects retained history when both GDN options are given. Each execution slot
-owns its accepted count, FP32 records, and pre-convolution ring. These survive
-reordering and rounds where the request is absent. A fresh owner starts with
-an empty slot.
+selects retained history when both GDN options are given. With the default
+Triton backend each execution slot owns its accepted count, FP32 records,
+and pre-convolution ring. These survive reordering and rounds where the
+request is absent. A fresh owner starts with an empty slot.
 
 One cross-layer launch prepares the live rows before eager or graph decode.
 It folds accepted records when the next full window would exceed capacity. A
@@ -3402,6 +3414,15 @@ rows restore only their own inputs, while the trailing decode rows carry
 their verify history. Retraction uses the same State fold and peer
 acknowledgment as KDA. The cache recipe budgets the records, rings, and verify
 metadata in the CPU-backed `attention_state` region.
+
+On Rubin, both FlashInfer verifiers keep the history ring per execution
+slot. The FP16 base lives in a private slot for `flashinfer` or in the
+[exclusive State page](cache-concepts.md#recurrent-state-two-slots-natural-checkpoints)
+for `flashinfer_paged`. The paged verifier imports the BF16 checkpoint at
+first use because metadata can be refreshed without running a forward.
+Sequential layers share one output buffer. Metadata refresh clears padded
+output rows. Capture and idle replay mark every execution slot as padding
+to prevent a second verify of the previous batch.
 
 ## Canonical draft sampling scratch
 
@@ -3426,7 +3447,11 @@ Retraction images continue to carry q, the request parameters and the committed
 frontier through their existing owners. Batch-local round offsets are rebuilt
 from that frontier before each proposal round, including after a slot move.
 
-The DSA wrapper refreshes mixed-forward indexer metadata through the same
-per-batch-size buffers as decode. Context rows, causal KV lengths and the
-retained plan allocate on first use; later forwards overwrite them in place.
-Only decode rows enter a mixed-forward indexer plan.
+The DSA wrapper publishes per-token context rows and causal KV lengths.
+For replicated decode, `dsa_plan` uses the scorer pinned at initialization
+or selects one for the current forward. Every layer uses this forward plan.
+The plan contains a GPU schedule only when the scorer needs one. In a
+mixed batch, the plan covers just the decode rows. The backend refreshes
+the plan and schedule storage in place for graph replay, single-row Eagle
+steps and full-width MTP updates. KVP prepares the candidate metadata for
+each tile once per forward.
