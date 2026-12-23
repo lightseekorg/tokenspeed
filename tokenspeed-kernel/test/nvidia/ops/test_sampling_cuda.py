@@ -476,3 +476,37 @@ def test_uncut_graph_producer_and_verifier(
             )
         )
     assert not torch.stack(failures).any().item()
+
+
+@pytest.mark.parametrize("bonus", [False, True])
+def test_sparse_chain_final_coin_never_selects_zero_mass(bonus):
+    # The largest FP32 coin below 1 can expose a one-ulp discrepancy
+    # between the total-mass reduction and the prefix scan.
+    n, vocab = 64, 16384
+    generator = torch.Generator(device="cuda").manual_seed(425)
+    target = torch.zeros(n, 2, vocab, device="cuda")
+    target[:, :, :128] = torch.rand(n, 2, 128, device="cuda", generator=generator)
+    target /= target.sum(-1, keepdim=True)
+    draft = torch.zeros_like(target)
+    draft[:, 0, -1] = 1
+    if bonus:
+        target[:, 0] = draft[:, 0]
+    candidates = torch.full((n, 2), vocab - 1, device="cuda", dtype=torch.int32)
+    pred = torch.full_like(candidates, -1)
+    lengths = candidates.new_empty(n)
+    chain_speculative_sampling_target_only(
+        predicts=pred.flatten(),
+        accept_index=torch.full_like(pred, -1),
+        accept_token_num=lengths,
+        candidates=candidates,
+        uniform_samples=target.new_full((n, 2), 0.5),
+        uniform_samples_for_final_sampling=target.new_full((n,), 1 - 2**-24),
+        target_probs=target,
+        draft_probs=draft,
+        use_draft_prob=True,
+        reject_draft_prob_threshold=1.0,
+    )
+    assert (lengths == int(bonus)).all()
+    tokens = pred[:, int(bonus)]
+    assert ((tokens >= 0) & (tokens < 128)).all()
+    assert (target[torch.arange(n, device="cuda"), int(bonus), tokens] > 0).all()
