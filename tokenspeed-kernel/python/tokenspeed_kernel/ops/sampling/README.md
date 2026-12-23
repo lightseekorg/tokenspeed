@@ -230,6 +230,15 @@ a point mass at the canonical argmax. Other rows draw from the distribution.
   strict `CDF > u * mass` rule with lowest-index argmax fallback. The draw
   writes `next_tokens_out[:, step]` and prefetches the next bigram embedding.
 
+For direct recording on the CUDA matrix-multiply path, the first Markov
+stage specializes on the alignment of the vocabulary bound, pointers and
+row strides. This lets Triton vectorize masked loads and stores on aligned
+rows. The reduction can round differently. Bitwise and non-fused calls
+keep the existing reduction layout. L2 hints favor the intermediate
+workspace over base logits that are read only once. Scatter marks its
+proposal stores for early eviction. Normalization uses the default store
+policy for proposals recorded directly.
+
 ## Synthetic verify outputs
 
 A benchmark run with a synthetic acceptance length `L` replaces each verify
