@@ -28,7 +28,10 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.metadata import torch_expand_block_table_rows
-from tokenspeed_kernel.ops.metadata import expand_block_table_rows
+from tokenspeed_kernel.ops.metadata import (
+    expand_block_table_rows,
+    uses_compact_block_table_upload,
+)
 from tokenspeed_kernel.ops.metadata.block_table_rows import (
     _expand_block_table_rows_kernel,
 )
@@ -100,6 +103,22 @@ def _aligned_values(total_values: int, byte_offset: int, device) -> torch.Tensor
         1, byte_offset + total_values + 1, dtype=torch.int32, device=device
     )
     return pool[byte_offset:]
+
+
+@pytest.mark.parametrize("host_tables", [False, True])
+def test_full_width_windows_need_no_expansion(host_tables):
+    # One history group and one two-column state group.
+    def needs_expansion(history_width):
+        return uses_compact_block_table_upload(
+            torch.device("cuda"),
+            host_tables=host_tables,
+            absolute_entries=3 * (16 + 2),
+            window_shapes=iter(((3, history_width), (3, 2))),
+        )
+
+    assert not needs_expansion(16)
+    assert needs_expansion(15)
+    assert needs_expansion(0)
 
 
 @pytest.mark.parametrize("shapes", _ROW_SHAPES)
