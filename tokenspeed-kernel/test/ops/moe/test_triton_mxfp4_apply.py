@@ -152,6 +152,75 @@ def test_triton_mxfp4_moe_matches_torch(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_triton_mxfp4_moe_zeroes_values_far_below_their_scale() -> None:
+    """A value under a quarter of its group's scale is zero, however small it is."""
+    if not current_platform().is_amd:
+        pytest.skip("Only AMD GPUs wrap a shift by 32 or more")
+
+    # One row per binade, down to the smallest normal BF16. Every 32-value
+    # group has maximum 1.0, so its scale is 0.25 and each small value beside
+    # that maximum rounds to zero.
+    exponents = torch.arange(-5, -127, -1, device="cuda")
+    zeroed = torch.zeros(len(exponents), 128, device="cuda", dtype=torch.bfloat16)
+    zeroed[:, ::32] = 1.0
+    small = torch.ldexp(torch.full(exponents.shape, 1.5, device="cuda"), exponents)
+    x = zeroed.clone()
+    x[:, 1::32] = small[:, None].to(x.dtype)
+    assert torch.count_nonzero(x) == 2 * torch.count_nonzero(zeroed)
+
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    weights = torch.nn.Module()
+    weights.w13_weight = torch.randint(
+        0, 256, (4, 256, 64), device="cuda", dtype=torch.uint8, generator=generator
+    )
+    weights.w13_weight_scale = torch.full(
+        (4, 256, 4), 125, device="cuda", dtype=torch.uint8
+    )
+    weights.w2_weight = torch.randint(
+        0, 256, (4, 128, 64), device="cuda", dtype=torch.uint8, generator=generator
+    )
+    weights.w2_weight_scale = torch.full(
+        (4, 128, 4), 125, device="cuda", dtype=torch.uint8
+    )
+    weights.w13_input_layout = "concatenated"
+    plan = kernel_moe_plan(
+        "mxfp4",
+        input_dtype=torch.bfloat16,
+        activation="silu",
+        routing_mode="precomputed_topk",
+        ispp=128,
+        internal_activation_dtype="mxfp4",
+        solution="triton",
+        hidden=None,
+        swiglu_form=None,
+        activation_clamped=False,
+        expert_id_repeats=False,
+        fast_math=True,
+        combine_order="rank",
+        features=frozenset(),
+    )
+    kernel_moe_process_weights(plan, weights)
+    rows = torch.arange(len(exponents), device="cuda", dtype=torch.int32)
+    topk_ids = torch.stack((rows % 4, (rows + 1) % 4), dim=1)
+    topk_weights = torch.full_like(topk_ids, 0.5, dtype=torch.float32)
+
+    def apply(inputs: torch.Tensor) -> torch.Tensor:
+        return kernel_moe_apply(
+            plan,
+            inputs,
+            weights,
+            None,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            routing_staged=False,
+        )
+
+    expected = apply(zeroed)
+    assert torch.count_nonzero(expected) > 0
+    torch.testing.assert_close(apply(x), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_triton_mxfp4_moe_defers_local_ep_routes() -> None:
     """Deferred EP keeps local routes canonical and marks remote routes absent."""
     if not current_platform().is_amd:
