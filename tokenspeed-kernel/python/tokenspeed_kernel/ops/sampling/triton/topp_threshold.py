@@ -300,7 +300,12 @@ def _top_p_select_kernel(
                 NUM_CANDIDATES,
                 ALL_PAD,
             )
-        if not found:
+        if row_max == float("inf"):
+            # Masses relative to an infinite maximum are NaN, so no path can
+            # sum them: the nucleus is the row's infinite tokens.
+            threshold = row_max
+            limit = tl.full((), 2147483647, tl.int32)
+        elif not found:
             # Rare path: the per-row search (_top_p_threshold_exact_kernel),
             # unless _top_p_rare_slots_kernel gives the row a histogram slot.
             rare = RARE_SEARCH

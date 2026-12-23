@@ -121,18 +121,21 @@ holds little mass.)
    each block by bin and adds once per bin, since a flat row puts most of a
    block in one bin. The 64 histogram slots go to the first such rows in row
    order, so a row takes the same path on every run; the rest take a
-   single-program search over the row. Its final scan compares the prefix
-   within the bracket to the mass still needed, so the first prefix is
-   exactly zero. A token adds at most 2**40 units, so vocabularies of 2**23
-   tokens or more are rejected: a row's total must stay within int64.
+   single-program search over the row. Its final scan finds the first value
+   whose mass, together with all mass above it, reaches the target, then
+   keeps the lowest ids tied at that value. A token adds at most 2**40 units,
+   so vocabularies of 2**23 tokens or more are rejected: a row's total must
+   stay within int64.
 
 The histograms and the per-row search both sum fixed-point masses against one
 fp64 target and keep ties by one rule, so a rare row gets the same boundary
-whether or not it took a histogram slot. A token's mass that is NaN or above
-one (an infinite maximum) counts as zero, which keeps every key's bin in
-range. The candidates sum masses in fp32, so a token whose mass before it is
-within rounding of the target may fall on either side of the boundary there;
-which path a row takes depends only on that row.
+whether or not it took a histogram slot. A NaN mass (a NaN logit) counts as
+zero, which keeps every key's bin in range. A row whose maximum is infinite
+(an overflowing logit bias, say) has no finite masses: its nucleus is its
+infinite tokens, set before either rare path. The candidates sum masses in
+fp32, so a token whose mass before it is within rounding of the target may
+fall on either side of the boundary there; which path a row takes depends only
+on that row.
 
 ## Packed probability sampling
 

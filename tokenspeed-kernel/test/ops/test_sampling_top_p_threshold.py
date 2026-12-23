@@ -262,9 +262,8 @@ def test_rare_path_thresholds_repeat_bitwise(device) -> None:
 
 
 def test_the_first_rare_rows_in_row_order_take_the_histogram_slots(device) -> None:
-    """The histograms and the per-row search can place a boundary differently,
-    so a row must take the same path on every run, whichever programs finish
-    first: the slots go to the rare rows in row order."""
+    """The histogram slots go to the rare rows in row order, so each row takes
+    the same path on every run, whichever programs finish first."""
     rows, vocab = topp_threshold._MAX_RARE_ROWS + 24, 8192
     generator = torch.Generator().manual_seed(11)
     logits = (torch.randn(rows, vocab, generator=generator) * 0.3).to(device)
@@ -394,6 +393,42 @@ def test_a_nan_logit_leaves_the_other_rows_nucleus(device) -> None:
     assert thresholds.rare.tolist() == [topp_threshold._RARE_HISTOGRAM] * rows
     assert int((kept[0] != _reference_kept(logits[:1], 1.0, 0.9)[0]).sum()) <= 2
     assert not bool(kept[1, 77])
+
+
+@pytest.mark.parametrize("infinite", [(777,), (777, 4000)])
+def test_a_row_with_an_infinite_maximum_samples_its_infinite_tokens(
+    infinite, device
+) -> None:
+    """An overflowing logit bias leaves +inf in a row. The masses relative to
+    that maximum are NaN, so the row's nucleus is its infinite tokens, both
+    alone and behind enough flat rows to use up the histogram slots."""
+    vocab = 8192
+    generator = torch.Generator().manual_seed(3)
+    for rows in (1, topp_threshold._MAX_RARE_ROWS + 2):
+        logits = (torch.randn(rows, vocab, generator=generator) * 0.3).to(device)
+        logits[-1, list(infinite)] = float("inf")
+        ones = torch.ones(rows, device=device)
+        thresholds = _Thresholds(rows, vocab, device)
+        kept = thresholds.kept(logits, ones, torch.full_like(ones, 0.9))
+        assert kept[-1].nonzero().flatten().tolist() == list(infinite)
+        assert int(thresholds.rare[-1]) == 0
+        ids, scores = (
+            torch.empty(gumbel_scratch_shape(rows, vocab), dtype=dtype, device=device)
+            for dtype in (torch.int32, torch.float32)
+        )
+        sampled = gumbel_sample_from_pools_in_nucleus(
+            logits,
+            thresholds.pool,
+            ones,
+            torch.arange(rows, dtype=torch.int64, device=device),
+            torch.zeros(rows, dtype=torch.int64, device=device),
+            ids,
+            scores,
+            torch.empty(rows, dtype=torch.int32, device=device),
+            (thresholds.threshold, thresholds.limit),
+            num_tokens_per_req=1,
+        )
+        assert int(sampled[-1]) in infinite
 
 
 def test_a_rare_row_keeps_one_nucleus_on_either_side_of_the_slot_cutoff(
