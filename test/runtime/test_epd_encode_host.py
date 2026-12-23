@@ -377,7 +377,35 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
         # opened it.
         if rank == 1:
             time.sleep(0.5)
-        plane.admit([(1, _frames(item))])
+
+        # Pause rank 1 on an inline item after all mappings are open. Rank 0
+        # consumes the first reference, then the producer reuses its name
+        # before rank 1 or the second reference on rank 0 reads the pixels.
+        def republish(phase, items):
+            if phase != "admit":
+                return
+            if rank == 1 and items[0].hash == 7:
+                dist.barrier()
+            if rank == 0 and items[0].hash == 0:
+                replacement = shared_memory.SharedMemory(
+                    name=metadata[0], create=True, size=3
+                )
+                replacement.buf[:] = b"new"
+                replacement.close()
+                dist.barrier()
+
+        first = _frames(item)
+        item.hash = 8
+        plane._metric_observers.append(republish)
+        plane.admit(
+            [
+                (0, _frames(_item(7, 1), room=0)),
+                (1, first),
+                (2, _frames(item, room=2)),
+            ]
+        )
+        assert plane._items[2].feature.is_pinned()
+        assert torch.equal(plane._items[2].feature, torch.arange(12).reshape(3, 4))
         if cached:
             plane.apply_cache([], [(1, 0)], None, [], [])
             assert torch.equal(plane._items[1].encoded, torch.zeros(3, HIDDEN))
@@ -388,7 +416,7 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
 
 
 @pytest.mark.parametrize("cached", [False, True], ids=["cache-miss", "cache-hit"])
-def test_the_ranks_open_every_segment_before_any_consumes_one(tmp_path, cached):
+def test_late_tp_readers_preserve_republished_pixels(tmp_path, cached):
     handle = ShmTensorHandle.publish(torch.arange(12).reshape(3, 4))
     try:
         mp.spawn(
@@ -400,9 +428,11 @@ def test_the_ranks_open_every_segment_before_any_consumes_one(tmp_path, cached):
             ),
             nprocs=2,
         )
-        # Consumed on a hit too.
-        with pytest.raises(FileNotFoundError):
-            shared_memory.SharedMemory(name=handle.shm_name)
+        replacement = shared_memory.SharedMemory(name=handle.shm_name)
+        try:
+            assert bytes(replacement.buf) == b"new"
+        finally:
+            replacement.close()
     finally:
         handle.release()
 
