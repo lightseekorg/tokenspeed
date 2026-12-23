@@ -56,6 +56,8 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E4
     attention,
     attn_tail,
     draft_context,
+    draft_head,
+    draft_layer,
     layer,
     moe_experts,
     moe_tail,
@@ -2203,6 +2205,64 @@ def test_every_layer_plan_places_the_fixed_regions_past_every_plans_rows(
     assert 2 * dict(layer.FIXED)["rz"] == layer.MAX_ROWS * WORLD * 8 * 512 // 2
     # cmbz (8 rows' zero-sentinel cmb) comes past rz.
     assert [name for name, _ in layer.FIXED][-4:] == ["ffz", "ffzs", "rz", "cmbz"]
+
+
+def _layout(plan) -> tuple:
+    """Where ``plan`` places every pair of its scratch buffer."""
+    regions = plan.regions + plan.fixed
+    offsets = tuple((name, plan.offset(name), pairs) for name, pairs in regions)
+    return plan.row_pairs, offsets, plan.peers, plan.flags
+
+
+@pytest.mark.parametrize("check_parity", [False, True])
+def test_every_layer_plan_places_the_regions_alike(check_parity: bool):
+    """The launches of all layers and row counts share one scratch buffer. A
+    tag, or a zero, guards a word only while each place belongs to one region
+    in all of them, and the attention hands its LSE over in one of two
+    regions: plain words in lse, or tagged pairs in lse_zs. A plain word can
+    have the bits of a tag, so the two must not overlap. (The parity check of
+    tests and benches adds a region, so it has a layout of its own.)"""
+    layouts = set()
+    shapes = [
+        (rows, chain)
+        for rows in range(1, layer.MAX_ROWS + 1)
+        for chain in range(1, rows + 1)
+        if rows % chain == 0
+    ]
+    for rows, chain in shapes:
+        for full, own_qkvg, next_qkvg in itertools.product((False, True), repeat=3):
+            if next_qkvg and rows == 1:
+                continue
+            plan = layer.layer_plan(
+                full=full,
+                rows=rows,
+                chain=chain,
+                warm_next=False,
+                own_qkvg=own_qkvg,
+                next_qkvg=next_qkvg,
+                check_parity=check_parity,
+            )
+            layouts.add(_layout(plan))
+            attn, merge = plan.stage("attn"), plan.stage("merge")
+            zs = "part_zs" in attn.writes
+            lse, other = ("lse_zs", "lse") if zs else ("lse", "lse_zs")
+            for used in (attn.writes, merge.reads):
+                assert lse in used and other not in used, (rows, chain, full)
+    ((_, offsets, _, _),) = layouts
+    spans = {name: (at, at + pairs) for name, at, pairs in offsets}
+    (first, end), (after, _) = sorted((spans["lse"], spans["lse_zs"]))
+    assert first < end <= after
+
+
+def test_every_draft_plan_of_a_scratch_places_the_regions_alike():
+    """The draft's layer, context and head launches keep a scratch buffer
+    each: one layout for all row counts of each."""
+    for plans in (
+        [draft_layer.layer_plan(r, last) for r in (8, 16) for last in (False, True)],
+        [draft_context.context_plan(r) for r in range(1, layer.MAX_ROWS + 1)],
+        [draft_head.head_plan(r) for r in (8, 16)],
+    ):
+        assert len({_layout(plan) for plan in plans}) == 1
 
 
 @pytest.mark.parametrize(
