@@ -196,7 +196,10 @@ def test_rocm_workers_divide_the_allowed_cpus_near_their_gpu(
     assert _amd_worker_masks(amd_launcher) == expected
 
 
-@pytest.mark.parametrize("mode", ["off", "one_core_for_two", "remote_only", "no_probe"])
+@pytest.mark.parametrize(
+    "mode",
+    ["off", "one_core_for_two", "unequal", "remote_only", "overlap", "no_probe"],
+)
 def test_rocm_workers_share_the_launcher_mask_without_a_full_plan(
     monkeypatch, amd_launcher, mode
 ):
@@ -204,6 +207,12 @@ def test_rocm_workers_share_the_launcher_mask_without_a_full_plan(
         monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "false")
     if mode == "one_core_for_two":
         amd_launcher.difference_update({1, 2, 3, 9, 10, 11})
+    if mode == "unequal":
+        # One thread for each worker of node 0, four for each worker of node 1.
+        amd_launcher.difference_update({2, 3, *range(8, 12)})
+    if mode == "overlap":
+        near = [list(range(16)), *[[0, 1, 2, 3, 8, 9, 10, 11]] * 3]
+        monkeypatch.setattr(amd_affinity, "run_device_probe", lambda *_, **__: near)
     if mode == "remote_only":
         amd_launcher.difference_update({*range(4), *range(8, 12)})
     if mode == "no_probe":
@@ -211,12 +220,24 @@ def test_rocm_workers_share_the_launcher_mask_without_a_full_plan(
     assert _amd_worker_masks(amd_launcher) == [amd_launcher] * 4
 
 
-def test_rocm_local_cpus_follow_the_visible_device_order(tmp_path, monkeypatch):
-    # Visible device 0 is the GPU at the higher PCI address.
-    for bus, cpus in ((0x16, "0-1,4\n"), (0xF6, "2-3\n")):
+@pytest.mark.parametrize(
+    "nodes,expected",
+    [(1, [[2, 3], [0, 1, 4]]), (2, [[], [0, 1, 4]])],
+    ids=["one_node", "two_nodes"],
+)
+def test_rocm_local_cpus_follow_the_visible_device_order(
+    tmp_path, monkeypatch, nodes, expected
+):
+    # Visible device 0 is the GPU at the higher PCI address. It reports no host
+    # node, so its CPU list counts only on a host with a single node.
+    for node in range(nodes):
+        (tmp_path / f"node{node}").mkdir()
+    monkeypatch.setattr(amd_affinity, "_NODE_ROOT", tmp_path)
+    for bus, cpus, node in ((0x16, "0-1,4\n", 0), (0xF6, "2-3\n", -1)):
         device = tmp_path / f"0000:{bus:02x}:00.0"
         device.mkdir()
         (device / "local_cpulist").write_text(cpus)
+        (device / "numa_node").write_text(f"{node}\n")
     monkeypatch.setattr(amd_affinity, "_PCI_ROOT", tmp_path)
     monkeypatch.setattr(
         kernel_platform.torch.cuda,
@@ -225,7 +246,7 @@ def test_rocm_local_cpus_follow_the_visible_device_order(tmp_path, monkeypatch):
             pci_domain_id=0, pci_bus_id=(0xF6, 0x16)[i], pci_device_id=0
         ),
     )
-    assert amd_affinity._read_local_cpus((0, 1)) == [[2, 3], [0, 1, 4]]
+    assert amd_affinity._read_local_cpus((0, 1)) == expected
 
 
 def test_nvidia_permission_errors_propagate(monkeypatch, nvidia_launcher):
