@@ -145,3 +145,12 @@ only set the launch grid; `eps` and `max_forget` are runtime scalars
 (`do_not_specialize`), and row strides are specialized only on their
 16-alignment, which keeps row bases vectorizable. Varying batch sizes never
 trigger Triton recompilation.
+
+## Gated loop boundary
+
+`gated_blend_rmsnorm` closes one pass of a gated layer loop.
+It adds the residual, blends the sum with the rows that the pass started from, `entry + sigmoid(logits) * (sum - entry)`, and applies the next layer's input RMSNorm.
+Without `entry` it only adds and normalizes, for the first pass.
+Every step rounds to BF16 as the separate tensor ops do, so the results have the same bits.
+It returns the blend twice, because a layer may update its residual in place while the next pass still needs its entry.
+AMD GPUs run one Triton launch, whose row sum follows `layernorm`'s `rmsnorm`; other devices run the separate ops.

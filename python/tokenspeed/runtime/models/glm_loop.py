@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.communication import prepare_iris_prefill_all_reduce
 from tokenspeed_kernel.ops.embedding import apply_rope
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.metadata import causal_window_slots
+from tokenspeed_kernel.ops.residual import gated_blend_rmsnorm
 from tokenspeed_kernel.ops.transform import hadamard_transform
 from tokenspeed_kernel.ops.tuning import extra_warmup_forward_rows
 from torch import nn
@@ -493,21 +494,43 @@ class GlmLoopDecoderLayer(GlmMoeDsaDecoderLayer):
             hidden_states, residual, ctx, num_global_tokens, max_num_tokens_per_gpu
         )
 
-    def complete_output(self, hidden_states, residual, ctx) -> torch.Tensor:
-        """Return the complete layer output for a loop gate or blend.
-
-        The loop reads the output before the next layer's input norm.
-        """
-        return self.comm_manager.complete_output(hidden_states, residual, ctx)
+    def forward_normed(self, positions, hidden_states, ctx, residual):
+        """``forward`` for rows that the loop boundary already normalized."""
+        comm = self.comm_manager
+        hidden_states = self.self_attn(
+            positions=positions,
+            hidden_states=hidden_states,
+            ctx=ctx,
+            comm_manager=comm,
+        )
+        hidden_states, residual = comm.post_attn_reduce_norm(
+            hidden_states, residual, ctx
+        )
+        hidden_states = self.forward_mlp(
+            hidden_states, residual, ctx, *comm.get_num_tokens(ctx)
+        )
+        return hidden_states, residual
 
     def forward_repeat(
-        self, positions, hidden_states, ctx, residual, repeat, selection, window
+        self,
+        positions,
+        hidden_states,
+        ctx,
+        residual,
+        repeat,
+        selection,
+        window,
+        *,
+        normed: bool,
     ):
+        """Run repeat visit ``repeat``. ``normed``: the loop boundary already
+        normalized the rows."""
         comm = self.comm_manager
         if not ctx.forward_mode.is_idle():
-            hidden_states, residual = comm.input_reduce_norm(
-                hidden_states, residual, ctx=ctx
-            )
+            if not normed:
+                hidden_states, residual = comm.input_reduce_norm(
+                    hidden_states, residual, ctx=ctx
+                )
             hidden_states = self.self_attn.forward_repeat(
                 positions, hidden_states, ctx, comm, repeat, *selection, window
             )
@@ -548,6 +571,8 @@ class GlmLoopModel(GlmMoeDsaModel):
         super().__init__(config, mapping, quant_config, prefix)
         self.core_start = config.loop_prelude_layers
         self.core_end = self.core_start + config.loop_layers
+        if not 0 < self.core_start < self.core_end < len(self.layers):
+            raise ValueError("a GLM Loop core needs a layer before and after it")
         self.window = config.loop_swa_window
         self.loop_gates = nn.ModuleList(
             nn.Linear(config.hidden_size, 1) for _ in range(config.loop_cycles)
@@ -561,10 +586,22 @@ class GlmLoopModel(GlmMoeDsaModel):
             hidden, residual = self.layers[layer_id](positions, hidden, ctx, residual)
 
         selection = []
+        entry = None
         topk = ctx.attn_backend.sparse_topk
         window = None
+        logits = None
         for cycle, gate in enumerate(self.loop_gates):
             if not idle:
+                hidden, residual, entry = self._cross_loop_boundary(
+                    self.core_end - 1 if cycle else self.core_start - 1,
+                    self.core_start,
+                    hidden,
+                    residual,
+                    ctx,
+                    entry,
+                    logits,
+                )
+                logits = gate(F.rms_norm(entry, (entry.shape[-1],)))
                 if cycle == 1:
                     repeat_layer = self.layers[self.core_start].self_attn.loop_attn[0]
                     window = _loop_window(
@@ -574,17 +611,12 @@ class GlmLoopModel(GlmMoeDsaModel):
                         repeat_layer,
                         self.window,
                     )
-                if residual is not None:
-                    hidden = self.layers[self.core_start - 1].complete_output(
-                        hidden, residual, ctx
-                    )
-                entry = hidden.clone()
-                beta = gate(F.rms_norm(entry, (entry.shape[-1],))).sigmoid()
-                residual = None
             for layer_id in range(self.core_start, self.core_end):
                 layer = self.layers[layer_id]
+                normed = not idle and layer_id == self.core_start
                 if cycle == 0:
-                    hidden, residual = layer(positions, hidden, ctx, residual)
+                    visit = layer.forward_normed if normed else layer
+                    hidden, residual = visit(positions, hidden, ctx, residual)
                     selection.append((topk.prefill, topk.decode))
                 else:
                     hidden, residual = layer.forward_repeat(
@@ -595,20 +627,42 @@ class GlmLoopModel(GlmMoeDsaModel):
                         cycle - 1,
                         selection[layer_id - self.core_start],
                         window,
+                        normed=normed,
                     )
-            if not idle:
-                loop_out = self.layers[self.core_end - 1].complete_output(
-                    hidden, residual, ctx
-                )
-                hidden = entry + beta * (loop_out - entry)
-                residual = None
 
-        for layer_id in range(self.core_end, len(self.layers)):
+        coda = self.layers[self.core_end]
+        if idle:
+            hidden, residual = coda(positions, hidden, ctx, residual)
+        else:
+            hidden, residual, _ = self._cross_loop_boundary(
+                self.core_end - 1, self.core_end, hidden, residual, ctx, entry, logits
+            )
+            hidden, residual = coda.forward_normed(positions, hidden, ctx, residual)
+        for layer_id in range(self.core_end + 1, len(self.layers)):
             hidden, residual = self.layers[layer_id](positions, hidden, ctx, residual)
         hidden, _ = self.layers[-1].comm_manager.final_norm(
             hidden, residual, ctx, self.norm
         )
         return hidden, None
+
+    def _cross_loop_boundary(
+        self, producer, consumer, hidden, residual, ctx, entry, logits
+    ):
+        """Complete layer ``producer``'s output and blend it with the pass's
+        ``entry``, if any. Return layer ``consumer``'s normalized input, its
+        residual, and the rows as the next pass's entry."""
+        hidden, residual = self.layers[producer].comm_manager.reduce_output(
+            hidden, residual, ctx
+        )
+        norm = self.layers[consumer].input_layernorm
+        return gated_blend_rmsnorm(
+            hidden,
+            residual,
+            norm.weight,
+            norm.variance_epsilon,
+            entry=entry,
+            logits=logits,
+        )
 
 
 def _warmup_mega_moe(model: nn.Module) -> None:

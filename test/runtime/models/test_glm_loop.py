@@ -26,7 +26,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from test.ci_system.ci_register import register_cuda_ci
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -128,7 +128,7 @@ def _text_config(**overrides):
     return text | overrides
 
 
-def _one_layer_config():
+def _small_config():
     return GlmLoopConfig(
         text_config=_text_config(
             hidden_size=128,
@@ -139,8 +139,7 @@ def _one_layer_config():
             rms_norm_eps=1e-6,
             num_attention_heads=1,
             num_key_value_heads=1,
-            num_hidden_layers=1,
-            loop_prelude_layers=0,
+            loop_prelude_layers=1,
             q_lora_rank=128,
             kv_lora_rank=128,
             qk_nope_head_dim=128,
@@ -154,7 +153,7 @@ def test_model_without_vision(target):
     assert target.get_multimodal_encoder_specs() == {}
     with pytest.raises(ValueError, match="no vision_config"):
         glm_loop.GlmLoopForConditionalGeneration(
-            _one_layer_config(), Mapping(rank=0, world_size=1), None
+            _small_config(), Mapping(rank=0, world_size=1), None
         )
 
 
@@ -171,7 +170,7 @@ def test_loaders_derive_attention_weights(tmp_path, monkeypatch, load_format):
 
     def build(*_):
         return glm_loop.GlmLoopForConditionalGeneration(
-            _one_layer_config(),
+            _small_config(),
             mapping,
             Mxfp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[1, 32]),
             is_multimodal_active=False,
@@ -215,7 +214,7 @@ def test_loaders_derive_attention_weights(tmp_path, monkeypatch, load_format):
 
 
 def _check_glm_loop_mxfp8_scales():
-    config = _one_layer_config()
+    config = _small_config()
     mapping = Mapping(rank=0, world_size=1)
     global_server_args_dict["mapping"] = mapping
     quant = Mxfp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[1, 32])
@@ -725,6 +724,7 @@ def test_prefill_staging_skips_expert_parallelism(monkeypatch):
 
 @pytest.mark.parametrize("fused", [False, True])
 def test_loop_boundaries_reduce_pending_layer_outputs(monkeypatch, fused):
+    from tokenspeed_kernel.ops.residual import gated_blend
     from torch.nn import functional as F
 
     from tokenspeed.runtime.layers import deferred_moe_combine
@@ -738,8 +738,14 @@ def test_loop_boundaries_reduce_pending_layer_outputs(monkeypatch, fused):
     # The finalize kernel needs a GPU.
     monkeypatch.setattr(deferred_moe_combine, "moe_finalize_add_shared", finalize)
 
+    def rmsnorm(x, weight, eps):
+        return F.rms_norm(x, (4,), weight, eps)
+
+    # So does the AMD norm.
+    monkeypatch.setattr(gated_blend, "rmsnorm", rmsnorm)
+
     class Comm:
-        complete_output = CommManager.complete_output
+        reduce_output = CommManager.reduce_output
 
         # Two TP ranks: a fused layer leaves half of its output pending.
         def should_use_prefill_two_shot(self, num_tokens, ctx):
@@ -759,17 +765,24 @@ def test_loop_boundaries_reduce_pending_layer_outputs(monkeypatch, fused):
             return hidden_states + residual, None
 
     class Layer:
-        complete_output = glm_loop.GlmLoopDecoderLayer.complete_output
-
         def __init__(self, layer_id, deferred):
             self.layer_id = layer_id
             self.deferred = deferred
             self.comm_manager = Comm()
             self.self_attn = SimpleNamespace(loop_attn=[None])
+            self.input_layernorm = SimpleNamespace(
+                weight=torch.full((4,), layer_id + 1.0, dtype=torch.bfloat16),
+                variance_epsilon=1e-5,
+            )
 
         def __call__(self, positions, hidden_states, ctx, residual):
             if residual is not None:
-                hidden_states = self.complete_output(hidden_states, residual, ctx)
+                hidden_states = sum(
+                    self.comm_manager.reduce_output(hidden_states, residual, ctx)
+                )
+            return self.add(hidden_states)
+
+        def add(self, hidden_states):
             # Layer i adds i + 1 to feature i % 4.
             output = torch.zeros_like(hidden_states)
             output[:, self.layer_id % 4] = self.layer_id + 1
@@ -782,16 +795,32 @@ def test_loop_boundaries_reduce_pending_layer_outputs(monkeypatch, fused):
                 )
             return output, hidden_states
 
-        def forward_repeat(self, positions, hidden_states, ctx, residual, *_):
-            return self(positions, hidden_states, ctx, residual)
+        def forward_normed(self, positions, hidden_states, ctx, residual):
+            norm = self.input_layernorm
+            expected = rmsnorm(residual, norm.weight, norm.variance_epsilon)
+            assert torch.equal(hidden_states, expected)
+            normed_visits.append(self.layer_id)
+            # A layer may update its residual in place.
+            output, residual_out = self.add(residual.clone())
+            residual.fill_(torch.nan)
+            return output, residual_out
 
-    gates = [torch.nn.Linear(4, 1) for _ in range(2)]
+        def forward_repeat(
+            self, positions, hidden_states, ctx, residual, *_, normed: bool
+        ):
+            visit = self.forward_normed if normed else self
+            return visit(positions, hidden_states, ctx, residual)
+
+    normed_visits = []
+    gates = [torch.nn.Linear(4, 1, dtype=torch.bfloat16) for _ in range(2)]
     for gate in gates:
         # The gate reads feature 1, so it depends on the reduced loop entry.
-        gate.weight.data = torch.tensor([[0.0, 1.0, 0.0, 0.0]])
+        gate.weight.data = torch.tensor([[0.0, 1.0, 0.0, 0.0]]).bfloat16()
         torch.nn.init.zeros_(gate.bias)
     model = SimpleNamespace(
-        embed_tokens=lambda input_ids: torch.zeros(input_ids.shape[0], 4),
+        embed_tokens=lambda input_ids: torch.zeros(
+            input_ids.shape[0], 4, dtype=torch.bfloat16
+        ),
         # The layers before the loop entry and the loop exit defer their MoE
         # combine.
         layers=[Layer(layer_id, layer_id in (1, 3)) for layer_id in range(5)],
@@ -800,6 +829,9 @@ def test_loop_boundaries_reduce_pending_layer_outputs(monkeypatch, fused):
         core_end=4,
         window=128,
         norm=None,
+    )
+    model._cross_loop_boundary = MethodType(
+        glm_loop.GlmLoopModel._cross_loop_boundary, model
     )
     ctx = SimpleNamespace(
         forward_mode=SimpleNamespace(is_idle=lambda: False),
@@ -817,13 +849,17 @@ def test_loop_boundaries_reduce_pending_layer_outputs(monkeypatch, fused):
         return gate(F.rms_norm(entry, (4,))).sigmoid()
 
     # The cycles add layers 2 and 3 to the entry, then the coda adds layer 4.
-    entry = torch.tensor([1.0, 2.0, 0.0, 0.0])
-    loop = torch.tensor([0.0, 0.0, 3.0, 4.0])
+    entry = torch.tensor([1.0, 2.0, 0.0, 0.0], dtype=torch.bfloat16)
+    loop = torch.tensor([0.0, 0.0, 3.0, 4.0], dtype=torch.bfloat16)
     with torch.no_grad():
         hidden_1 = entry + beta(gates[0], entry) * loop
         expected = hidden_1 + beta(gates[1], hidden_1) * loop
     expected = expected + torch.tensor([5.0, 0.0, 0.0, 0.0])
-    torch.testing.assert_close(hidden, expected.expand(3, -1))
+    torch.testing.assert_close(
+        hidden, expected.bfloat16().expand(3, -1), rtol=2**-7, atol=0
+    )
+    # The loop entry, the second cycle and the coda.
+    assert normed_visits == [2, 2, 4]
 
 
 @pytest.mark.parametrize(
@@ -1230,6 +1266,15 @@ def test_monokernel_visits(target, monkeypatch, mode, rows, launched):
     target.post_quant_warmup()
     model = target.model
     window_rows = torch.empty(rows, 128), torch.empty(rows)
+
+    def boundary(x, residual, weight, eps, *, entry, logits):
+        """Without a norm; ``CpuComm`` layers start from a zero residual too."""
+        blend = x + residual
+        if entry is not None:
+            blend = entry + logits.sigmoid() * (blend - entry)
+        return blend, torch.zeros_like(blend), blend
+
+    monkeypatch.setattr(glm_loop, "gated_blend_rmsnorm", boundary)
     monkeypatch.setattr(glm_loop, "_loop_window", lambda *args: window_rows)
     model.loop_gates = torch.nn.ModuleList(
         torch.nn.Linear(1, 1, bias=False) for _ in range(3)
@@ -1586,8 +1631,8 @@ class CpuComm:
     def post_mlp_fused(self, x, residual, ctx):
         return x + 3, residual
 
-    def complete_output(self, x, residual, ctx):
-        return x + residual
+    def reduce_output(self, x, residual, ctx):
+        return x, residual
 
     def final_norm(self, x, residual, ctx, norm):
         return x, residual

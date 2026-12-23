@@ -21,9 +21,9 @@
 """The served GLM-5.4 grids fit two CTAs of four waves on each compute unit.
 
 A monokernel hangs when one of its CTAs is not resident, so every row count
-of every served launch kind is compiled here. The launch of the loop
-window runs one CTA a row and waits for no other CTA, so it is compiled for
-spills alone.
+of every served launch kind is compiled here. The one-launch forms of the
+loop window and the loop boundary run one CTA a row and wait for no other CTA.
+They are compiled for spills alone.
 """
 
 import re
@@ -177,6 +177,16 @@ def test_window_slots_launch_does_not_spill(explicit_requests):
     else:
         constants["row_requests_ptr"] = None
     _check_row_launch(window_slots._causal_window_slots_kernel, signature, constants)
+
+
+@pytest.mark.parametrize("blends", [False, True])
+def test_loop_boundary_launch_does_not_spill(blends):
+    names = ["x_ptr", "residual_ptr", "weight_ptr", "blend_ptr", "copy_ptr"]
+    signature = dict.fromkeys(names + ["normed_ptr"], "*bf16")
+    constants = dict(N=6144, EPS=1e-5, BLOCK=8192)
+    gate = dict.fromkeys(["entry_ptr", "logits_ptr"], "*bf16" if blends else None)
+    (signature if blends else constants).update(gate)
+    _check_row_launch(gated_blend._gated_blend_rmsnorm_kernel, signature, constants)
 
 
 def _check_row_launch(kernel, signature, constants):
