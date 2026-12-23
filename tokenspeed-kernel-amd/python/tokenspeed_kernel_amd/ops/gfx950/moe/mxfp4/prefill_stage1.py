@@ -307,13 +307,19 @@ def _load_b_data_vgpr(
     b_data_k_off,
     mask=None,
     other=None,
+    WEIGHT_NT: gl.constexpr = False,
 ):
+    # WEIGHT_NT: the launch reads each weight byte about once (every expert
+    # fits one row tile), so the stream loads non-temporal and does not evict
+    # data the next kernels reread. With several row tiles per expert, the
+    # weights stay cached for the rereads.
+    CACHE: gl.constexpr = ".cg" if WEIGHT_NT else ""
     return gl.amd.cdna4.buffer_load(
         ptr=b_base_ptr,
         offsets=offs_b + b_data_k_off,
         mask=mask,
         other=other,
-        cache=".cg",
+        cache=CACHE,
     )
 
 
@@ -382,8 +388,11 @@ def _load_b_pair_vgpr(
     SCALE_LAYOUT: gl.constexpr,
     SCALE_DWORD: gl.constexpr,
     RAW_SCALE: gl.constexpr = False,
+    WEIGHT_NT: gl.constexpr = False,
 ):
-    primary = _load_b_data_vgpr(b_base_ptr, offs_b_primary, b_data_k_off)
+    primary = _load_b_data_vgpr(
+        b_base_ptr, offs_b_primary, b_data_k_off, WEIGHT_NT=WEIGHT_NT
+    )
     if INTERLEAVED:
         if SCALE_DWORD:
             primary_scale = _load_b_scale_dword(
@@ -405,7 +414,9 @@ def _load_b_pair_vgpr(
         secondary = primary
         secondary_scale = primary_scale
     else:
-        secondary = _load_b_data_vgpr(b_base_ptr, offs_b_secondary, b_data_k_off)
+        secondary = _load_b_data_vgpr(
+            b_base_ptr, offs_b_secondary, b_data_k_off, WEIGHT_NT=WEIGHT_NT
+        )
         primary_scale = _load_b_scale_vgpr(
             b_scales_ptr,
             b_scale_offs_primary,
@@ -1111,6 +1122,7 @@ def gluon_mxfp4_moe_stage1_kernel(
     INPUT_SORTED: gl.constexpr,
     NUM_XCDS: gl.constexpr = 1,
     EARLY_A: gl.constexpr = False,
+    WEIGHT_NT: gl.constexpr = False,
 ):
     """Stage 1 kernel with per-token A gather and fused SwiGLU.
 
@@ -1572,6 +1584,7 @@ def gluon_mxfp4_moe_stage1_kernel(
         b_scale_shift,
         b_scale_layout,
         B_SCALE_DWORD,
+        WEIGHT_NT=WEIGHT_NT,
     )
     if EARLY_A and num_k_iter > 1:
         next_b_gate, next_b_up, next_bsc_gate, next_bsc_up = _load_b_pair_vgpr(
@@ -1589,6 +1602,7 @@ def gluon_mxfp4_moe_stage1_kernel(
             b_scale_layout,
             B_SCALE_DWORD,
             RAW_SCALES,
+            WEIGHT_NT=WEIGHT_NT,
         )
 
     gl.amd.cdna4.async_copy.wait_group(0)
@@ -1687,6 +1701,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 b_scale_shift,
                 b_scale_layout,
                 B_SCALE_DWORD,
+                WEIGHT_NT=WEIGHT_NT,
             )
         if EARLY_A:
             _prefetch_a_data_lds(
@@ -1739,6 +1754,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 b_scale_layout,
                 B_SCALE_DWORD,
                 RAW_SCALES,
+                WEIGHT_NT=WEIGHT_NT,
             )
         # MFMA groups 0,1 with current A[k] + current B[k].
         gate_acc_group0, up_acc_group0 = _compute_gate_up_group(
@@ -1928,6 +1944,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 b_scale_shift,
                 b_scale_layout,
                 B_SCALE_DWORD,
+                WEIGHT_NT=WEIGHT_NT,
             )
         if EARLY_A:
             _prefetch_a_data_lds(
@@ -1980,6 +1997,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 b_scale_layout,
                 B_SCALE_DWORD,
                 RAW_SCALES,
+                WEIGHT_NT=WEIGHT_NT,
             )
         gate_acc_group0, up_acc_group0 = _compute_gate_up_group(
             cur_a_group0,
@@ -2162,6 +2180,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 b_scale_shift,
                 b_scale_layout,
                 B_SCALE_DWORD,
+                WEIGHT_NT=WEIGHT_NT,
             )
         if EARLY_A:
             _prefetch_a_data_lds(
@@ -2214,6 +2233,7 @@ def gluon_mxfp4_moe_stage1_kernel(
                 b_scale_layout,
                 B_SCALE_DWORD,
                 RAW_SCALES,
+                WEIGHT_NT=WEIGHT_NT,
             )
         gate_acc_group0, up_acc_group0 = _compute_gate_up_group(
             cur_a_group0,
@@ -2699,6 +2719,7 @@ def _wide_load_operands(
     a_scale_group_stride,
     tile_k,
     B_DATA_K_STEP: gl.constexpr,
+    WEIGHT_NT: gl.constexpr = False,
 ):
     # Both groups' activation-scale dwords, the weight-scale dwords and the
     # weights of one K tile of the wide stage-1 tile. Loads complete in issue
@@ -2725,7 +2746,9 @@ def _wide_load_operands(
     b_words = _load_b_scale_vgpr(
         b_scales_words_ptr, b_scale_offs, tile_k, SCALE_WORDS_PER_K_TILE
     )
-    b = _load_b_data_vgpr(b_base_ptr, offs_b, tile_k * B_DATA_K_STEP)
+    b = _load_b_data_vgpr(
+        b_base_ptr, offs_b, tile_k * B_DATA_K_STEP, WEIGHT_NT=WEIGHT_NT
+    )
     return b, b_words, a_words_group0, a_words_group1
 
 
@@ -2758,6 +2781,7 @@ def _wide_k_tile(
     dot_a_layout: gl.constexpr,
     a_scale_layout: gl.constexpr,
     b_scale_layout: gl.constexpr,
+    WEIGHT_NT: gl.constexpr = False,
 ):
     # One K tile of the wide stage-1 tile: issue tile k + 1's register
     # operands (LOAD_NEXT) and tile k + 2's activation copy into
@@ -2776,6 +2800,7 @@ def _wide_k_tile(
                 a_scale_group_stride,
                 tile_k + 1,
                 B_DATA_K_STEP,
+                WEIGHT_NT=WEIGHT_NT,
             )
         )
     else:
@@ -2848,6 +2873,7 @@ def _wide_tile_gemm(
     N_TOTAL: gl.constexpr,
     NUM_K_TILES: gl.constexpr,
     INPUT_SORTED: gl.constexpr,
+    WEIGHT_NT: gl.constexpr = False,
 ):
     """E2M1 x E2M1 GEMM of one 64-row x 256-column tile over sorted routes.
 
@@ -3004,6 +3030,7 @@ def _wide_tile_gemm(
         a_scale_group_stride,
         0,
         B_DATA_K_STEP,
+        WEIGHT_NT=WEIGHT_NT,
     )
     acc_group0 = gl.zeros((GROUP_M, BLOCK_N), dtype=gl.float32, layout=mfma_layout)
     acc_group1 = gl.zeros((GROUP_M, BLOCK_N), dtype=gl.float32, layout=mfma_layout)
@@ -3043,6 +3070,7 @@ def _wide_tile_gemm(
                 dot_a_layout,
                 a_scale_layout,
                 b_scale_layout,
+                WEIGHT_NT=WEIGHT_NT,
             )
         )
         slot_cur, slot_next, slot_free = slot_next, slot_free, slot_cur
@@ -3075,6 +3103,7 @@ def _wide_tile_gemm(
                 dot_a_layout,
                 a_scale_layout,
                 b_scale_layout,
+                WEIGHT_NT=WEIGHT_NT,
             )
         )
         slot_cur, slot_next, slot_free = slot_next, slot_free, slot_cur
@@ -3108,6 +3137,7 @@ def _wide_tile_gemm(
                 dot_a_layout,
                 a_scale_layout,
                 b_scale_layout,
+                WEIGHT_NT=WEIGHT_NT,
             )
         )
         slot_cur, slot_next, slot_free = slot_next, slot_free, slot_cur
@@ -3142,6 +3172,7 @@ def _wide_tile_gemm(
             dot_a_layout,
             a_scale_layout,
             b_scale_layout,
+            WEIGHT_NT=WEIGHT_NT,
         )
     )
     acc_group0, acc_group1, _, _, _, _ = _wide_k_tile(
@@ -3172,6 +3203,7 @@ def _wide_tile_gemm(
         dot_a_layout,
         a_scale_layout,
         b_scale_layout,
+        WEIGHT_NT=WEIGHT_NT,
     )
 
     return acc_group0, acc_group1
@@ -3235,6 +3267,7 @@ def gluon_mxfp4_moe_stage1_e2m1_wide_gfx950(
     SWIGLU_BETA: gl.constexpr,
     DO_SITU: gl.constexpr,
     SITU_LINEAR_BETA: gl.constexpr,
+    WEIGHT_NT: gl.constexpr = False,
 ):
     """E2M1 stage 1 on 64-row x 256-weight-row tiles (128 outputs), 4 waves.
 
@@ -3291,6 +3324,7 @@ def gluon_mxfp4_moe_stage1_e2m1_wide_gfx950(
         2 * I_r,
         NUM_K_TILES,
         INPUT_SORTED=False,
+        WEIGHT_NT=WEIGHT_NT,
     )
 
     # ---- epilogue: one pass over the 64 x 128 output tile -----------------
@@ -3328,6 +3362,13 @@ def gluon_mxfp4_moe_stage1_e2m1_wide_gfx950(
         True,
         False,
     )
+
+
+def weights_read_once(
+    num_tokens: int, topk: int, num_experts: int, block_m: int
+) -> bool:
+    """Whether the routes average at most one ``block_m``-row tile an expert."""
+    return num_tokens * topk <= num_experts * block_m
 
 
 def invoke_gluon_mxfp4_moe_stage1(
@@ -3614,6 +3655,7 @@ def invoke_gluon_mxfp4_moe_stage1(
             f"got block_m={BLOCK_M}, a_format={a_format}"
         )
     NUM_WARPS = num_warps
+    weight_nt = weights_read_once(num_tokens, topk, E_w, BLOCK_M)
     # Four-wave 64-row E2M1 tiles over N16 weights cover 256 weight columns at
     # two waves per SIMD (see RAW_SCALES in the kernel).
     WIDE_N = (
@@ -3745,6 +3787,7 @@ def invoke_gluon_mxfp4_moe_stage1(
             SITU_LINEAR_BETA=(
                 1.0 if situ_linear_beta is None else float(situ_linear_beta)
             ),
+            WEIGHT_NT=weight_nt,
             num_warps=4,
         )
         return out
@@ -3797,6 +3840,7 @@ def invoke_gluon_mxfp4_moe_stage1(
         # issuing it ahead of the MFMAs hides its latency. The 128-row tile
         # already overlaps it with its second half.
         EARLY_A=BLOCK_M <= 64,
+        WEIGHT_NT=weight_nt,
         num_warps=NUM_WARPS,
         **({"waves_per_eu": 2} if WIDE_N else {}),
         # Interleaving the MFMAs with the next K tile's loads makes the 128-row
