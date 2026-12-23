@@ -763,6 +763,11 @@ class PrefillGraph:
             if self._narrowing is not None:
                 self._capture_decoders(decode_wrapper, entries, observer)
 
+    @property
+    def full_capture_warmups(self) -> int:
+        """Number of eager forwards per variant that this rank will run."""
+        return 0 if self.disable else self._bucket_warmup_count(entries=None)
+
     def _bucket_warmup_count(self, *, entries: int | None) -> int:
         """Only full, non-narrowing captures can opt out of repeated warmups."""
         if (
@@ -2102,6 +2107,31 @@ class PrefillGraph:
         )
 
 
+def _agree_on_prefill_values(server_args: ServerArgs, **values: int) -> None:
+    if server_args.mapping.world_size == 1:
+        return
+    group = pg_manager.get_process_group("gloo", server_args.mapping.world_group)
+    low = torch.tensor(list(values.values()), dtype=torch.int64, device="cpu")
+    high = low.clone()
+    torch.distributed.all_reduce(low, op=torch.distributed.ReduceOp.MIN, group=group)
+    torch.distributed.all_reduce(high, op=torch.distributed.ReduceOp.MAX, group=group)
+    if not torch.equal(low, high):
+        raise RuntimeError(
+            f"prefill graph plan differs across ranks: ({', '.join(values)}) ranges "
+            f"from {low.tolist()} to {high.tolist()}. Check launch arguments and "
+            "TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP on every rank."
+        )
+
+
+def check_rank_uniform_prefill_warmups(
+    prefill_graph: PrefillGraph, server_args: ServerArgs
+) -> None:
+    """Compare full-capture warmups even on ranks with prefill graphs disabled."""
+    _agree_on_prefill_values(
+        server_args, warmups_per_variant=prefill_graph.full_capture_warmups
+    )
+
+
 def check_rank_uniform_prefill_plan(
     prefill_graph: PrefillGraph, server_args: ServerArgs
 ) -> None:
@@ -2126,35 +2156,24 @@ def check_rank_uniform_prefill_plan(
     enabled = not prefill_graph.disable
     plan = prefill_graph.capture_plan
     max_logits_mb = server_args.deepseek_v4_indexer_prefill_max_logits_mb
-    # Eager warmups issue collectives too. A different count can hang capture.
-    num_warmup = prefill_graph._bucket_warmup_count(entries=None) if enabled else 0
-    key = repr((sorted(plan.items()), max_logits_mb, num_warmup)).encode()
+    num_warmup = prefill_graph.full_capture_warmups
+    key = repr((sorted(plan.items()), max_logits_mb)).encode()
     digest = zlib.crc32(key) & 0x7FFFFFFF
     mixing_off = os.environ.get("NCCL_GRAPH_MIXING_SUPPORT", "1") == "0"
     entries = sum(len(graphs) for graphs in plan.values())
-    local = torch.tensor(
-        [int(enabled), entries, digest, int(mixing_off)], dtype=torch.int64
-    )
     logger.info(
         f"prefill graph plan: enabled={enabled!s} entries={entries:d} "
         f"digest={digest:08x} indexer_prefill_max_logits_mb={max_logits_mb:d} "
         f"warmups_per_variant={num_warmup:d}"
     )
-    if server_args.mapping.world_size > 1:
-        group = pg_manager.get_process_group("gloo", server_args.mapping.world_group)
-        low, high = local.clone(), local.clone()
-        torch.distributed.all_reduce(
-            low, op=torch.distributed.ReduceOp.MIN, group=group
-        )
-        torch.distributed.all_reduce(
-            high, op=torch.distributed.ReduceOp.MAX, group=group
-        )
-        if not torch.equal(low, high):
-            raise RuntimeError(
-                "prefill graph plan differs across ranks: (enabled, entries, "
-                f"digest, mixing_off) ranges from {low.tolist()} to "
-                f"{high.tolist()}; launch every rank with the same arguments"
-            )
+    _agree_on_prefill_values(
+        server_args,
+        enabled=int(enabled),
+        entries=entries,
+        digest=digest,
+        mixing_off=int(mixing_off),
+        warmups_per_variant=num_warmup,
+    )
     if enabled and mixing_off:
         raise RuntimeError(
             "prefill graphs interleave captured and eager NCCL collectives; "

@@ -221,6 +221,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.forward_reload import ForwardReloader
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.execution.model_runner import ModelRunner
+    from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.attention.registry import AttentionBuild
@@ -1884,12 +1885,21 @@ def _forward_reloader(server_args: ServerArgs, global_rank: int) -> ForwardReloa
     )
 
 
-def _replays_prefill_graphs(server_args: ServerArgs, model_config) -> bool:
-    """Whether breaks of the prefill graphs may run collectives; an instance-wide fact, so ranks agree."""
-    return server_args.disaggregation_mode == "prefill" or (
-        server_args.disaggregation_mode == "null"
-        and model_config.dsa_padded_prefill_replay
+def _check_prefill_graph_startup(
+    prefill_graph: PrefillGraph, server_args: ServerArgs, model_config: ModelConfig
+) -> None:
+    """Choose the collective from instance-wide facts, never a rank's local graph settings."""
+    from tokenspeed.runtime.execution.prefill_graph import (
+        check_rank_uniform_prefill_plan,
+        check_rank_uniform_prefill_warmups,
     )
+
+    role = server_args.disaggregation_mode
+    if role == "prefill" or (role == "null" and model_config.dsa_padded_prefill_replay):
+        check_rank_uniform_prefill_plan(prefill_graph, server_args)
+    elif role == "null" and server_args.mapping.world_size > 1:
+        # Even without collectives at eager breaks, warmup forwards can issue them.
+        check_rank_uniform_prefill_warmups(prefill_graph, server_args)
 
 
 def _warm_rebound_draft(executor, server_args: ServerArgs, *, has_draft: bool) -> None:
@@ -2265,10 +2275,7 @@ def build_device_side(
         NULL_MEMORY_DELTA_OBSERVER,
         DriverMemoryDeltaObserver,
     )
-    from tokenspeed.runtime.execution.prefill_graph import (
-        check_rank_uniform_prefill_plan,
-        narrowing_prefill_model,
-    )
+    from tokenspeed.runtime.execution.prefill_graph import narrowing_prefill_model
     from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
     from tokenspeed.runtime.layers.attention.dcp.cache import (
         prepare_prefix_history_transport,
@@ -2582,10 +2589,7 @@ def build_device_side(
             draft_attn_backend=attention.draft_attn_backend,
             draft_token_to_kv_pool=views.draft_token_to_kv_pool,
         )
-    replays_prefill_graphs = _replays_prefill_graphs(server_args, model_config)
-    if replays_prefill_graphs:
-        # Ranks must plan alike: one rank eager while its peers replay hangs them.
-        check_rank_uniform_prefill_plan(executor.prefill_graph, server_args)
+    _check_prefill_graph_startup(executor.prefill_graph, server_args, model_config)
     # Once per process, before the probe: a graph keeps its capture-time tactic.
     with (
         startup_memory.measure("startup"),

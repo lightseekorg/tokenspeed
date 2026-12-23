@@ -1890,6 +1890,8 @@ class TestPrefillRoleGraphsTest:
         *,
         world_size: int,
         peer=None,
+        role: str = "prefill",
+        padded_replay: bool = False,
         max_logits_mb: int = 512,
     ):
         """Run the boot check with emulated peers holding ``peer(local)``
@@ -1901,6 +1903,7 @@ class TestPrefillRoleGraphsTest:
         from tokenspeed.runtime.distributed.process_group_manager import (
             process_group_manager as pg_manager,
         )
+        from tokenspeed.runtime.execution import device
 
         groups = []
 
@@ -1920,17 +1923,19 @@ class TestPrefillRoleGraphsTest:
         monkeypatch.setattr(pg_manager, "get_process_group", get_process_group)
         monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
         server_args = SimpleNamespace(
+            disaggregation_mode=role,
             mapping=SimpleNamespace(
                 world_size=world_size, world_group=tuple(range(world_size))
             ),
             deepseek_v4_indexer_prefill_max_logits_mb=max_logits_mb,
         )
-        self.prefill_graph.check_rank_uniform_prefill_plan(owner, server_args)
+        device._check_prefill_graph_startup(
+            owner, server_args, SimpleNamespace(dsa_padded_prefill_replay=padded_replay)
+        )
         return groups
 
-    def _agreed_tuple(self, monkeypatch, owner, *, max_logits_mb: int):
-        """The tuple a rank launched with this indexer prefill logits budget
-        brings to the boot check, as its peers see it."""
+    def _agreed_tuple(self, monkeypatch, owner, **launch):
+        """The values a rank brings to the boot check, as its peers see them."""
         seen = []
 
         def record(local):
@@ -1942,7 +1947,7 @@ class TestPrefillRoleGraphsTest:
             owner,
             world_size=2,
             peer=record,
-            max_logits_mb=max_logits_mb,
+            **launch,
         )
         return seen[0]
 
@@ -1998,20 +2003,52 @@ class TestPrefillRoleGraphsTest:
                     peer=lambda local, other=other: other.clone(),
                 )
 
-    def test_prefill_plan_rejects_different_warmup_counts(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "role,padded_replay", [("prefill", False), ("null", True), ("null", False)]
+    )
+    def test_prefill_plan_rejects_different_warmup_counts(
+        self, monkeypatch, role, padded_replay
+    ):
+        from tokenspeed.runtime.utils.env import envs
+
         monkeypatch.delenv("NCCL_GRAPH_MIXING_SUPPORT", raising=False)
-        option = "TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP"
-        monkeypatch.delenv(option, raising=False)
         owner = self._planning_owner(enforce_eager=False)
-        other = self._agreed_tuple(monkeypatch, owner, max_logits_mb=512)
-        monkeypatch.setenv(option, "1")
-        with pytest.raises(RuntimeError, match="differs across ranks"):
+        launch = dict(role=role, padded_replay=padded_replay)
+        with envs.TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP.override(False):
+            peer = self._agreed_tuple(monkeypatch, owner, **launch)
+        with envs.TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP.override(True):
+            with pytest.raises(RuntimeError, match="differs across ranks.*warmups"):
+                self._check_plan(
+                    monkeypatch, owner, world_size=2, peer=lambda _: peer, **launch
+                )
+
+    def test_fused_rank_with_disabled_graphs_still_checks_warmups(self, monkeypatch):
+        peer = self._agreed_tuple(
+            monkeypatch, self._planning_owner(enforce_eager=False), role="null"
+        )
+        with pytest.raises(RuntimeError, match="differs across ranks.*warmups"):
             self._check_plan(
                 monkeypatch,
-                self._planning_owner(enforce_eager=False),
+                self._planning_owner(enforce_eager=True),
                 world_size=2,
-                peer=lambda _: other.clone(),
+                role="null",
+                peer=lambda _: peer,
             )
+
+    def test_warmup_agreement_preserves_the_role_specific_plan_checks(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("NCCL_GRAPH_MIXING_SUPPORT", "0")
+        owner = self._planning_owner(enforce_eager=False)
+        # Ordinary fused boots only compare warmups. DSA breaks also mix NCCL.
+        self._check_plan(monkeypatch, owner, world_size=2, role="null")
+        with pytest.raises(RuntimeError, match="NCCL_GRAPH_MIXING_SUPPORT"):
+            self._check_plan(
+                monkeypatch, owner, world_size=2, role="null", padded_replay=True
+            )
+        assert not self._check_plan(
+            monkeypatch, owner, world_size=2, role="decode", padded_replay=True
+        )
 
     def test_prefill_graphs_refuse_nccl_graph_mixing_off(self, monkeypatch):
         monkeypatch.setenv("NCCL_GRAPH_MIXING_SUPPORT", "0")

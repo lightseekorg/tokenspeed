@@ -972,14 +972,14 @@ before capture begins. This applies to ordinary, encoder, and decoder captures.
 Graph-memory observation wraps only capture; eager warmups, decoder rearming
 and smoke-test replay stay outside the measured region.
 
-`TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP=1` opts into one eager forward
-per ordinary and inline target variant during full capture. The default is
-three. Each shape still warms its capture stream, checks the shared output
-layout and runs a smoke replay. The sampled memory probe, narrowing stages,
-drafter and decode keep their own warmup counts. Use the same setting on
-all ranks because warmups may run collectives. The prefill plan agreement
-check includes the count wherever that check runs. Verify lazy initialization
-and replay on the intended model and backend before enabling this option.
+Only full captures of ordinary and inline target variants can use a
+[single warmup](../configuration/scheduler-memory.md#prefill-graph-warmup).
+Each variant still checks the shared output layout and runs a smoke replay.
+The sampled memory probe, narrowing stages, drafter and decode keep their
+own warmup counts. Eager warmups can issue collectives, so prefill and
+fused workers compare the effective count across ranks before capture.
+The full plan check includes this count. Other fused workers compare only
+the count, with zero for a disabled prefill graph.
 
 An eager break returns a tensor or a fixed plain-tuple structure of tensors
 and optional `None` leaves. Each tensor lands in stable handoff storage before
