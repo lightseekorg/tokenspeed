@@ -291,11 +291,36 @@ def _poll_asm(outputs, inputs, cache, stuck, flag=False):
             "s_cmp_eq_u64 vcc, 0",
             "s_cbranch_scc1 2f",
         ]
-    lines += [f"s_mov_b32 {retries}, 0", f"s_mov_b64 {start}, 0"]
-    lines += [f"global_load_dwordx2 {p}, {a}, off {cache}" for p, a in zip(pairs, ptrs)]
+    record = []
+    if stuck:
+        (rec,), (slot,) = inputs[groups + 1], inputs[groups + 2]
+        record = _stuck_record(
+            pairs, ptrs, tmp, retries, save, tag, start, acc, rec, slot, flag
+        )
+    operands = [
+        (f"global_load_dwordx2 {p}, {a}, off {cache}", _late(p, tag, tmp, flag))
+        for p, a in zip(pairs, ptrs)
+    ]
+    lines += _poll_loop(
+        operands, tmp, acc, retries, save, start, poll_check, timeout_shift, record
+    )
+    return "\n".join(lines)
+
+
+@gluon.constexpr_function
+def _poll_loop(
+    operands, tmp, acc, retries, save, start, poll_check, timeout_shift, record
+):
+    """The lines of every poll's retry loop, for :func:`_poll_asm` and
+    :func:`_poll_mixed_asm`. ``operands``: for each, the line that loads it
+    and the lines that set VCC on the lanes where it is late. ``record``: the
+    lines that write the stuck-poll record before the trap. The loop ends at
+    label 2, past the trap."""
+    lines = [f"s_mov_b32 {retries}, 0", f"s_mov_b64 {start}, 0"]
+    lines += [load for load, _ in operands]
     lines += ["1:", "s_waitcnt vmcnt(0)", f"s_mov_b64 {acc}, 0"]
-    for p in pairs:
-        lines += _late(p, tag, tmp, flag) + [f"s_or_b64 {acc}, {acc}, vcc"]
+    for _, late in operands:
+        lines += late + [f"s_or_b64 {acc}, {acc}, vcc"]
     lines += [f"s_cmp_eq_u64 {acc}, 0", "s_cbranch_scc1 2f"]
     # Only a retry counts, so a poll that succeeds at once costs nothing more,
     # and only every plan.poll_check-th retry reads the clock.
@@ -322,22 +347,15 @@ def _poll_asm(outputs, inputs, cache, stuck, flag=False):
         "s_sleep 1",
         f"s_mov_b64 {save}, exec",
     ]
-    # Load again the stale pairs only: each load runs on the lanes whose
-    # pair still holds another tag. EXEC returns to the saved mask after.
-    for p, a in zip(pairs, ptrs):
-        lines += _late(p, tag, tmp, flag) + [
+    # Load again the late operands only, each on its late lanes. EXEC returns
+    # to the saved mask after each.
+    for load, late in operands:
+        lines += late + [
             f"s_and_b64 exec, {save}, vcc",
-            f"global_load_dwordx2 {p}, {a}, off {cache}",
+            load,
             f"s_mov_b64 exec, {save}",
         ]
-    lines += ["s_branch 1b", "3:"]
-    if stuck:
-        (rec,), (slot,) = inputs[groups + 1], inputs[groups + 2]
-        lines += _stuck_record(
-            pairs, ptrs, tmp, retries, save, tag, start, acc, rec, slot, flag
-        )
-    lines += ["s_trap 2", "2:"]
-    return "\n".join(lines)
+    return lines + ["s_branch 1b", "3:"] + record + ["s_trap 2", "2:"]
 
 
 @gluon.constexpr_function
@@ -362,27 +380,41 @@ def _stuck_record(
     the record keeps its tag half, as for a tagged poll. ``failed``: None,
     or a gl.atomic_poll flag poll's per-pair failure bits, which then tell
     the stale pairs (:func:`_record_flag_timeout`)."""
-    lines = []
-    for j, p in enumerate(pairs):
-        if failed is None:
-            lines += _late(p, tag, tmp, flag)
-        else:
-            lines += [f"v_cmp_ne_u32 vcc, 0, {failed[j]}"]
-        lines += ["s_cmp_eq_u64 vcc, 0", f"s_cbranch_scc0 {10 + j}f"]
-    lines += ["s_branch 9f"]
+    operands = []
     for j, (p, a) in enumerate(zip(pairs, ptrs)):
+        late = (
+            _late(p, tag, tmp, flag)
+            if failed is None
+            else [f"v_cmp_ne_u32 vcc, 0, {failed[j]}"]
+        )
+        observed = [f"global_store_dwordx2 {tmp}, {p}, off offset:8 sc0 sc1"]
+        operands += [(late, a, observed, p)]
+    return _record_lines(operands, tmp, lane, mask, tag, start, now, rec, slot, flag)
+
+
+@gluon.constexpr_function
+def _record_lines(operands, tmp, lane, mask, tag, start, now, rec, slot, flag):
+    """The lines of every stuck-poll record (:func:`_stuck_record`,
+    :func:`_stuck_record_mixed`). ``operands``: for each, the lines that set
+    VCC on the lanes where it is late, its address, the lines that store what
+    the poll observed, and a VGPR pair that may then stage the other
+    fields."""
+    lines = []
+    for j, (late, _, _, _) in enumerate(operands):
+        lines += late + ["s_cmp_eq_u64 vcc, 0", f"s_cbranch_scc0 {10 + j}f"]
+    lines += ["s_branch 9f"]
+    for j, (_, a, observed, stage) in enumerate(operands):
         lines += [
             f"{10 + j}:",
-            # The stale lane alone writes: its pair and address are its own.
+            # The late lane alone writes: its operand and address are its own.
             f"s_ff1_i32_b64 {lane}, vcc",
             f"s_lshl_b64 {mask}, 1, {lane}",
             f"s_mov_b64 exec, {mask}",
             f"v_mov_b64 {tmp}, {rec}",
             f"v_lshl_add_u64 {tmp}, {slot}, 0, {tmp}",
-            f"global_store_dwordx2 {tmp}, {p}, off offset:8 sc0 sc1",
-            f"global_store_dwordx2 {tmp}, {a}, off offset:16 sc0 sc1",
-            # X2 stores have no Table 11 writedata VGPR overwrite hazard.
         ]
+        # X2 and X1 stores have no Table 11 writedata VGPR overwrite hazard.
+        lines += observed + [f"global_store_dwordx2 {tmp}, {a}, off offset:16 sc0 sc1"]
         for offset, value in (
             (24, start),
             (32, now),
@@ -392,13 +424,14 @@ def _stuck_record(
         ):
             # A flag's tag operand is its whole pair: record the tag half.
             if flag and offset == 0:
-                lines += [f"v_lshrrev_b64 {p}, 32, {tag}"]
+                lines += [f"v_lshrrev_b64 {stage}, 32, {tag}"]
             else:
-                lines += [f"v_mov_b64 {p}, {value}"]
-            lines += [f"global_store_dwordx2 {tmp}, {p}, off offset:{offset} sc0 sc1"]
+                lines += [f"v_mov_b64 {stage}, {value}"]
+            lines += [
+                f"global_store_dwordx2 {tmp}, {stage}, off offset:{offset} sc0 sc1"
+            ]
         lines += ["s_waitcnt vmcnt(0)", "s_branch 9f"]
-    lines += ["9:"]
-    return lines
+    return lines + ["9:"]
 
 
 @gluon.constexpr_function
@@ -708,7 +741,7 @@ def _poll_mixed_types(pairs, words, num_warps, stage=False):
 
 @gluon.constexpr_function
 def _poll_mixed_asm(outputs, inputs, pair_groups, stuck):
-    """:func:`_poll_asm`'s loop over a thread's tagged pairs (the first
+    """:func:`_poll_loop` over a thread's tagged pairs (the first
     ``pair_groups`` operand groups: ``sc1`` loads, in when the tag half
     matches) and zero-sentinel words (the other groups: ``sc0 sc1`` loads,
     past the L2 that another XCD's store does not update, in when not 0).
@@ -731,78 +764,36 @@ def _poll_mixed_asm(outputs, inputs, pair_groups, stuck):
     (tmp,), (acc,), (retries,), (save,), (start,) = outputs[groups : groups + 5]
     (tag,) = inputs[groups]
     pair_cache, word_cache = _POLL_CACHE["agent"], _POLL_CACHE["system"]
-    lines = [f"s_mov_b32 {retries}, 0", f"s_mov_b64 {start}, 0"]
-    lines += [
-        f"global_load_dwordx2 {p}, {a}, off {pair_cache}"
-        for p, a in zip(pairs, pair_ptrs)
-    ]
-    lines += [
-        f"global_load_dword {w}, {a}, off {word_cache}"
-        for w, a in zip(words, word_ptrs)
-    ]
-    lines += ["1:", "s_waitcnt vmcnt(0)", f"s_mov_b64 {acc}, 0"]
-    for p in pairs:
-        lines += [
-            f"v_lshrrev_b64 {tmp}, 32, {p}",
-            f"v_cmp_ne_u64 vcc, {tag}, {tmp}",
-            f"s_or_b64 {acc}, {acc}, vcc",
-        ]
-    for w in words:
-        lines += [f"v_cmp_eq_u32 vcc, 0, {w}", f"s_or_b64 {acc}, {acc}, vcc"]
-    lines += [f"s_cmp_eq_u64 {acc}, 0", "s_cbranch_scc1 2f"]
-    # The retry count and the time bound as in _poll_asm.
-    lines += [
-        f"s_add_u32 {retries}, {retries}, 1",
-        f"s_cmp_lt_u32 {retries}, {poll_check}",
-        "s_cbranch_scc1 4f",
-        f"s_mov_b32 {retries}, 0",
-        f"s_memrealtime {acc}",
-        "s_waitcnt lgkmcnt(0)",
-        f"s_cmp_eq_u64 {start}, 0",
-        "s_cbranch_scc0 5f",
-        f"s_mov_b64 {start}, {acc}",
-        "s_branch 4f",
-        "5:",
-        f"s_mov_b64 {save}, {POLL_TIMEOUT_MANTISSA}",
-        f"s_lshl_b64 {save}, {save}, {timeout_shift}",
-        f"v_mov_b64 {tmp}, {start}",
-        f"v_lshl_add_u64 {tmp}, {save}, 0, {tmp}",
-        f"v_cmp_lt_u64 vcc, {tmp}, {acc}",
-        "s_cmp_lg_u64 vcc, 0",
-        "s_cbranch_scc1 3f",
-        "4:",
-        "s_sleep 1",
-        f"s_mov_b64 {save}, exec",
-    ]
-    # Load again the late operands only, each on its late lanes. EXEC
-    # returns to the saved mask after each.
-    for p, a in zip(pairs, pair_ptrs):
-        lines += [
-            f"v_lshrrev_b64 {tmp}, 32, {p}",
-            f"v_cmp_ne_u64 vcc, {tag}, {tmp}",
-            f"s_and_b64 exec, {save}, vcc",
-            f"global_load_dwordx2 {p}, {a}, off {pair_cache}",
-            f"s_mov_b64 exec, {save}",
-        ]
-    for w, a in zip(words, word_ptrs):
-        lines += [
-            f"v_cmp_eq_u32 vcc, 0, {w}",
-            f"s_and_b64 exec, {save}, vcc",
-            f"global_load_dword {w}, {a}, off {word_cache}",
-            f"s_mov_b64 exec, {save}",
-        ]
-    lines += ["s_branch 1b", "3:"]
+    record = []
     if stuck:
         (rec,), (slot,) = inputs[groups + 1], inputs[groups + 2]
         # The first pair's registers stage the record's fields; a poll of
         # words alone has a VGPR pair of its own for them.
         stage = pairs[0] if pairs else outputs[groups + 5][0]
-        lines += _stuck_record_mixed(
+        record = _stuck_record_mixed(
             pairs, pair_ptrs, words, word_ptrs, tmp, retries, save, tag, start,
             acc, rec, slot, stage,
         )  # fmt: skip
-    lines += ["s_trap 2", "2:"]
-    return "\n".join(lines)
+    operands = [
+        (f"global_load_dwordx2 {p}, {a}, off {pair_cache}", _late(p, tag, tmp, False))
+        for p, a in zip(pairs, pair_ptrs)
+    ]
+    operands += [
+        (f"global_load_dword {w}, {a}, off {word_cache}", _late_word(w))
+        for w, a in zip(words, word_ptrs)
+    ]
+    return "\n".join(
+        _poll_loop(
+            operands, tmp, acc, retries, save, start, poll_check, timeout_shift, record
+        )
+    )
+
+
+@gluon.constexpr_function
+def _late_word(word):
+    """The lines that set VCC on the lanes whose zero-sentinel ``word`` has
+    not arrived."""
+    return [f"v_cmp_eq_u32 vcc, 0, {word}"]
 
 
 @gluon.constexpr_function
@@ -828,49 +819,28 @@ def _stuck_record_mixed(
     launch's, which is never 0 (an empty record's is). ``stage``, a VGPR
     pair (the first pair's registers when the poll has pairs), stages the
     other fields."""
-    tests = [
-        [f"v_lshrrev_b64 {tmp}, 32, {p}", f"v_cmp_ne_u64 vcc, {tag}, {tmp}"]
-        for p in pairs
-    ] + [[f"v_cmp_eq_u32 vcc, 0, {w}"] for w in words]
-    lines = []
-    for j, test in enumerate(tests):
-        lines += test + ["s_cmp_eq_u64 vcc, 0", f"s_cbranch_scc0 {10 + j}f"]
-    lines += ["s_branch 9f"]
-    operands = [(p, a, None) for p, a in zip(pairs, pair_ptrs)]
-    operands += [(None, a, w) for w, a in zip(words, word_ptrs)]
-    for j, (p, a, w) in enumerate(operands):
-        lines += [
-            f"{10 + j}:",
-            # The late lane alone writes: its operand and address are its own.
-            f"s_ff1_i32_b64 {lane}, vcc",
-            f"s_lshl_b64 {mask}, 1, {lane}",
-            f"s_mov_b64 exec, {mask}",
-            f"v_mov_b64 {tmp}, {rec}",
-            f"v_lshl_add_u64 {tmp}, {slot}, 0, {tmp}",
-        ]
-        if w is None:
-            lines += [f"global_store_dwordx2 {tmp}, {p}, off offset:8 sc0 sc1"]
-        else:
-            lines += [
+    operands = [
+        (
+            _late(p, tag, tmp, False),
+            a,
+            [f"global_store_dwordx2 {tmp}, {p}, off offset:8 sc0 sc1"],
+            stage,
+        )
+        for p, a in zip(pairs, pair_ptrs)
+    ]
+    operands += [
+        (
+            _late_word(w),
+            a,
+            [
                 f"global_store_dword {tmp}, {w}, off offset:8 sc0 sc1",
                 f"global_store_dword {tmp}, {w}, off offset:12 sc0 sc1",
-            ]
-        # X2 and X1 stores have no Table 11 writedata VGPR overwrite hazard.
-        lines += [f"global_store_dwordx2 {tmp}, {a}, off offset:16 sc0 sc1"]
-        for offset, value in (
-            (24, start),
-            (32, now),
-            (40, str(j)),
-            (48, slot),
-            (0, tag),
-        ):
-            lines += [
-                f"v_mov_b64 {stage}, {value}",
-                f"global_store_dwordx2 {tmp}, {stage}, off offset:{offset} sc0 sc1",
-            ]
-        lines += ["s_waitcnt vmcnt(0)", "s_branch 9f"]
-    lines += ["9:"]
-    return lines
+            ],
+            stage,
+        )
+        for w, a in zip(words, word_ptrs)
+    ]
+    return _record_lines(operands, tmp, lane, mask, tag, start, now, rec, slot, False)
 
 
 @gluon.constexpr_function
