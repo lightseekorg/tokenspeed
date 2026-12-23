@@ -363,8 +363,10 @@ def summarize(t: torch.Tensor, plan_of) -> list[str]:
 
 
 __all__ = [
+    "MAGIC",
     "StuckBuffer",
     "TICKS_PER_SECOND",
+    "buffer_rows",
     "close",
     "decode",
     "describe",
