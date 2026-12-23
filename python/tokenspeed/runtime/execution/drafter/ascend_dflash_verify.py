@@ -23,6 +23,8 @@
 import json
 import logging
 import os
+import sys
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -57,6 +59,125 @@ from tokenspeed.runtime.execution.drafter.verify_online import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def ascend_verify_query_capacities(
+    batch_size: int, *, width: int = 8
+) -> tuple[int, ...]:
+    """Return configured Ascend tiers, always including the native window.
+
+    An explicit B:T matrix lists the packed tiers to capture. Native-only
+    mode takes priority over the matrix and the diagnostic flags.
+    """
+    full = batch_size * width
+    if (
+        os.environ.get("TOKENSPEED_VERIFY_NATIVE_ONLY") == "1"
+        or os.environ.get("TOKENSPEED_ADAPTIVE_VERIFY_MODE") == "adaptive-native"
+    ):
+        return (full,)
+    # The server publishes its resolved args before graph capture. Inspect
+    # those args when present without initializing the server for host tooling.
+    env = sys.modules.get("tokenspeed.runtime.utils.env")
+    server_args = getattr(env, "global_server_args_dict", {})
+    if server_args.get("adaptive_verify_mode") == "adaptive-native":
+        return (full,)
+
+    buckets = os.environ.get("TOKENSPEED_VERIFY_BUCKETS")
+    if buckets is not None:
+        capacities = {full}
+        for pair in buckets.replace(",", " ").split():
+            try:
+                bs, capacity = map(int, pair.split(":"))
+            except ValueError as exc:
+                raise ValueError(
+                    f"TOKENSPEED_VERIFY_BUCKETS expects B:T pairs, got {pair!r}"
+                ) from exc
+            if bs < 1 or not bs <= capacity <= bs * width:
+                raise ValueError(
+                    f"TOKENSPEED_VERIFY_BUCKETS entry {pair!r} must satisfy "
+                    f"1 <= B <= T <= B * {width}"
+                )
+            if bs == batch_size:
+                capacities.add(capacity)
+        return tuple(sorted(capacities))
+
+    if width == 8:
+        if batch_size == 1:
+            return (
+                (4, 8) if os.environ.get("TOKENSPEED_VERIFY_DIAG_T4") == "1" else (8,)
+            )
+        if batch_size == 3:
+            return (full,)
+        if batch_size in (4, 8):
+            if os.environ.get("TOKENSPEED_VERIFY_DENSE_BUCKETS") == "1":
+                return tuple(range(8, full + 1, batch_size))
+            capacities = {batch_size * 4, batch_size * 6, full}
+            if os.environ.get("TOKENSPEED_VERIFY_DIAG_T12_T20") == "1":
+                capacities.update((12, 20))
+            return tuple(sorted(capacities))
+    widths = {max(1, width // 2), width}
+    if width >= 16:
+        widths.add(width // 4)
+    return tuple(batch_size * w for w in sorted(widths))
+
+
+@dataclass(frozen=True)
+class AscendVerifyCapturePlan:
+    graph_bs: int
+    candidate_width: int
+    query_capacity: int
+    replay_variant: str
+    target_projection_rows: int
+    draft_projection_rows: int
+    kda_layout: str
+    dsa_layout: str
+    sampling_layout: str
+    moe_physical_rows: int
+
+
+def build_ascend_verify_capture_plan(
+    graph_bs: int,
+    query_capacity: int,
+    *,
+    candidate_width: int = 8,
+    replay_variant: str = "default",
+) -> AscendVerifyCapturePlan:
+    """Describe the row extents and layouts for one Ascend verify capture."""
+    full = graph_bs * candidate_width
+    return AscendVerifyCapturePlan(
+        graph_bs=graph_bs,
+        candidate_width=candidate_width,
+        query_capacity=query_capacity,
+        replay_variant=replay_variant,
+        target_projection_rows=(
+            query_capacity
+            if candidate_width == 8 and query_capacity in (8, 16, 24, 32, 48, 64)
+            else full
+        ),
+        draft_projection_rows=graph_bs * max(1, candidate_width - 1),
+        kda_layout="bridge",
+        dsa_layout="bridge",
+        sampling_layout="bridge",
+        moe_physical_rows=query_capacity,
+    )
+
+
+def ascend_verify_capture_plans(
+    batch_sizes: Iterable[int],
+    *,
+    candidate_width: int = 8,
+    replay_variants: tuple[str, ...] = ("default",),
+) -> tuple[AscendVerifyCapturePlan, ...]:
+    """Describe configured tiers, including full-width diagnostic captures."""
+    return tuple(
+        build_ascend_verify_capture_plan(
+            bs, capacity, candidate_width=candidate_width, replay_variant=variant
+        )
+        for bs in batch_sizes
+        for capacity in ascend_verify_query_capacities(bs, width=candidate_width)
+        for variant in replay_variants
+        if variant != "packed_full" or (bs > 1 and capacity == bs * candidate_width)
+    )
 
 
 def ascend_prefix_lengths(pred_a, active, capacity, force_full_width=None):
@@ -346,6 +467,9 @@ class DefaultDFlashVerifyProvider:
             variants=drafter._adaptive_sampler.packed_profile_variants(width),
             transport_type=select_verify_transport(mapping),
         )
+        # DFlash starts with a diagnostic-only BS1 default before binding.
+        # Keep its target-forward shortcut in step with the actual ladder.
+        drafter._native_bs1 = width == 8 and provider.query_capacities(1) == (width,)
         if mapping.attn.tp_size > 1:
             from tokenspeed.runtime.distributed.process_group_manager import (
                 process_group_manager,
@@ -371,25 +495,28 @@ class DefaultDFlashVerifyProvider:
 
         return global_graph_batch(self._global_graph_scope, ctx, graph_bs)
 
-    def query_capacities(self, batch_size):
-        if self.width == 8:
-            if batch_size == 1:
-                return (
-                    (4, 8)
-                    if os.environ.get("TOKENSPEED_VERIFY_DIAG_T4") == "1"
-                    else (8,)
-                )
-            if batch_size in (4, 8):
-                if os.environ.get("TOKENSPEED_VERIFY_DENSE_BUCKETS") == "1":
-                    return tuple(range(8, batch_size * 8 + 1, batch_size))
-                capacities = {batch_size * 4, 24, batch_size * 8}
-                if os.environ.get("TOKENSPEED_VERIFY_DIAG_T12_T20") == "1":
-                    capacities.update((12, 20))
-                return tuple(sorted(capacities))
-        widths = {max(1, self.width // 2), self.width}
-        if self.width >= 16:
-            widths.add(self.width // 4)
-        return tuple(batch_size * w for w in sorted(widths))
+    def query_capacities(self, batch_size: int) -> tuple[int, ...]:
+        return ascend_verify_query_capacities(batch_size, width=self.width)
+
+    def capture_plan(
+        self, graph_bs: int, query_capacity: int, *, replay_variant: str = "default"
+    ) -> AscendVerifyCapturePlan:
+        return build_ascend_verify_capture_plan(
+            graph_bs,
+            query_capacity,
+            candidate_width=self.width,
+            replay_variant=replay_variant,
+        )
+
+    def capture_plans(
+        self,
+        batch_sizes: Iterable[int],
+        *,
+        replay_variants: tuple[str, ...] = ("default",),
+    ) -> tuple[AscendVerifyCapturePlan, ...]:
+        return ascend_verify_capture_plans(
+            batch_sizes, candidate_width=self.width, replay_variants=replay_variants
+        )
 
     def _fill(self, bs, query_capacity, *, replay_variant="default"):
         # Only shape and graph identity are selected on the host. Device CSR
@@ -1083,9 +1210,11 @@ class DefaultDFlashVerifyProvider:
                                 drafter._adaptive_layout = (
                                     None
                                     if capacity == bs * self.width
+                                    and variant != "packed_full"
                                     else self.allocate(
                                         graph_bs=bs,
                                         query_capacity=capacity,
+                                        replay_variant=variant,
                                     )
                                 )
                                 prepare_metadata(capacity)

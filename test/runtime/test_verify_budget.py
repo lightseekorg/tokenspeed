@@ -84,6 +84,25 @@ def test_native_cost_is_not_adaptive_full_graph_cost():
     assert choose(policy(), scores, overhead=10.0, costs={4: 4.0}) == 12
 
 
+@pytest.mark.parametrize("graph_bs,capacity", [(4, 24), (8, 48)])
+def test_ascend_six_queries_per_request_tier(graph_bs, capacity):
+    p = policy(width=8, reserve_padding_anchors=False)
+    scores = [[10.0] * 7 for _ in range(graph_bs)]
+    costs = {graph_bs * 4: 6.0, capacity: 7.0}
+    assert choose(p, scores, costs=costs) == capacity
+    assert choose(p, scores, costs=costs, overhead=0.5) == graph_bs * 8
+    assert (
+        p.select_distributed(
+            (scores, scores[: graph_bs // 2], []),
+            graph_batch_size=graph_bs,
+            native_step_ms=10.0,
+            adaptive_step_ms=costs,
+            policy_ms=0.0,
+        )
+        == capacity
+    )
+
+
 def test_missing_costs_and_unknown_feedback_use_native():
     assert choose(policy(), [[0.0] * 5] * 2) == 12
     assert choose(policy(), [[math.inf] * 5] * 2, costs={4: 1.0}) == 12

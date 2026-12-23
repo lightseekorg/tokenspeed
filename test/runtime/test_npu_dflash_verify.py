@@ -20,8 +20,11 @@
 
 """Host contracts and Ascend sampling checks for adaptive DFlash verification."""
 
+import json
+import sys
 from dataclasses import dataclass, replace
 from importlib.util import find_spec
+from types import ModuleType
 
 import pytest
 import torch
@@ -32,15 +35,22 @@ from tokenspeed.runtime.execution.adaptive_verify_layout import (
     scatter_valid_mask,
 )
 from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (
+    AscendVerifyCapturePlan,
     DefaultDFlashVerifyProvider,
     ascend_prefix_lengths,
+    ascend_verify_capture_plans,
+    ascend_verify_query_capacities,
+    build_ascend_verify_capture_plan,
 )
 from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
 from tokenspeed.runtime.execution.drafter.verify_online import (
     prefix_lengths,
     write_prefix_layout,
 )
-from tokenspeed.runtime.execution.drafter.verify_sync import global_graph_batch
+from tokenspeed.runtime.execution.drafter.verify_sync import (
+    configure_early_native,
+    global_graph_batch,
+)
 from tokenspeed.runtime.sampling.ascend_packed_verify import packed_acceptance
 
 if find_spec("torch_npu") is not None:
@@ -52,8 +62,16 @@ _HAS_ACCELERATOR = _HAS_NPU or torch.cuda.is_available()
 
 @pytest.fixture
 def provider(monkeypatch):
-    for key in ("PARTIAL_FEEDBACK", "DIAG_T4", "DIAG_T12_T20", "DENSE_BUCKETS"):
+    for key in (
+        "BUCKETS",
+        "NATIVE_ONLY",
+        "PARTIAL_FEEDBACK",
+        "DIAG_T4",
+        "DIAG_T12_T20",
+        "DENSE_BUCKETS",
+    ):
         monkeypatch.delenv("TOKENSPEED_VERIFY_" + key, raising=False)
+    monkeypatch.delenv("TOKENSPEED_ADAPTIVE_VERIFY_MODE", raising=False)
     return DefaultDFlashVerifyProvider(
         width=8, max_bs=8, device="cpu", single_rank=True
     )
@@ -62,16 +80,105 @@ def provider(monkeypatch):
 def test_ladder(provider, monkeypatch):
     assert provider.query_capacities(1) == (8,)
     assert provider.query_capacities(2) == (8, 16)
+    assert provider.query_capacities(3) == (24,)
     assert provider.query_capacities(4) == (16, 24, 32)
-    assert provider.query_capacities(8) == (24, 32, 64)
+    assert provider.query_capacities(8) == (32, 48, 64)
+    assert ascend_verify_query_capacities(3, width=16) == (12, 24, 48)
     monkeypatch.setenv("TOKENSPEED_VERIFY_DIAG_T4", "1")
     monkeypatch.setenv("TOKENSPEED_VERIFY_DIAG_T12_T20", "1")
     assert provider.query_capacities(1) == (4, 8)
     assert provider.query_capacities(4) == (12, 16, 20, 24, 32)
-    assert provider.query_capacities(8) == (12, 20, 24, 32, 64)
+    assert provider.query_capacities(8) == (12, 20, 32, 48, 64)
     monkeypatch.setenv("TOKENSPEED_VERIFY_DENSE_BUCKETS", "1")
     assert provider.query_capacities(4) == (8, 12, 16, 20, 24, 28, 32)
     assert provider.query_capacities(8) == (8, 16, 24, 32, 40, 48, 56, 64)
+
+
+@pytest.mark.parametrize("source", ["native_only", "mode_env", "server_args"])
+def test_native_only_ladder(provider, monkeypatch, source):
+    monkeypatch.setenv("TOKENSPEED_VERIFY_BUCKETS", "1:4,2:8,4:16,8:48")
+    if source == "native_only":
+        monkeypatch.setenv("TOKENSPEED_VERIFY_NATIVE_ONLY", "1")
+    elif source == "mode_env":
+        monkeypatch.setenv("TOKENSPEED_ADAPTIVE_VERIFY_MODE", "adaptive-native")
+    else:
+        env = ModuleType("tokenspeed.runtime.utils.env")
+        env.global_server_args_dict = {"adaptive_verify_mode": "adaptive-native"}
+        monkeypatch.setitem(sys.modules, env.__name__, env)
+    for bs in (1, 2, 3, 4, 8):
+        assert provider.query_capacities(bs) == (bs * 8,)
+    assert [
+        (plan.graph_bs, plan.query_capacity) for plan in provider.capture_plans((4, 8))
+    ] == [
+        (4, 32),
+        (8, 64),
+    ]
+
+
+@pytest.mark.parametrize(
+    "buckets", ["4:16,4:24,8:32,8:48", "8:48  4:16,8:32 4:24 8:48"]
+)
+def test_configured_ladder(provider, monkeypatch, buckets):
+    monkeypatch.setenv("TOKENSPEED_VERIFY_BUCKETS", buckets)
+    monkeypatch.setenv("TOKENSPEED_VERIFY_DENSE_BUCKETS", "1")
+    assert provider.query_capacities(2) == (16,)
+    assert provider.query_capacities(4) == (16, 24, 32)
+    assert provider.query_capacities(8) == (32, 48, 64)
+
+    monkeypatch.setenv("TOKENSPEED_VERIFY_BUCKETS", "1:5,4:20,8:24")
+    assert provider.query_capacities(1) == (5, 8)
+    assert provider.query_capacities(4) == (20, 32)
+    assert provider.query_capacities(8) == (24, 64)
+
+
+@pytest.mark.parametrize("buckets", ["4=16", "4:3", "4:33", "0:0"])
+def test_invalid_configured_ladder(provider, monkeypatch, buckets):
+    monkeypatch.setenv("TOKENSPEED_VERIFY_BUCKETS", buckets)
+    with pytest.raises(ValueError, match="TOKENSPEED_VERIFY_BUCKETS"):
+        provider.query_capacities(4)
+
+
+def test_capture_plans_match_configured_ladder(provider, monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_VERIFY_DIAG_T12_T20", "1")
+    variants = ("default", "packed_full")
+    plans = ascend_verify_capture_plans((4, 8), replay_variants=variants)
+    assert plans == provider.capture_plans((4, 8), replay_variants=variants)
+    assert plans == tuple(
+        AscendVerifyCapturePlan(
+            bs,
+            8,
+            capacity,
+            variant,
+            target_rows,
+            draft_rows,
+            "bridge",
+            "bridge",
+            "bridge",
+            capacity,
+        )
+        for bs, capacity, variant, target_rows, draft_rows in (
+            (4, 12, "default", 32, 28),
+            (4, 16, "default", 16, 28),
+            (4, 20, "default", 32, 28),
+            (4, 24, "default", 24, 28),
+            (4, 32, "default", 32, 28),
+            (4, 32, "packed_full", 32, 28),
+            (8, 12, "default", 64, 56),
+            (8, 20, "default", 64, 56),
+            (8, 32, "default", 32, 56),
+            (8, 48, "default", 48, 56),
+            (8, 64, "default", 64, 56),
+            (8, 64, "packed_full", 64, 56),
+        )
+    )
+    for plan in plans:
+        assert plan == provider.capture_plan(
+            plan.graph_bs, plan.query_capacity, replay_variant=plan.replay_variant
+        )
+    assert (
+        build_ascend_verify_capture_plan(4, 4, candidate_width=1).draft_projection_rows
+        == 4
+    )
 
 
 def test_layout_positional_construction_preserves_replay_variant():
@@ -99,6 +206,52 @@ def test_no_local_shortcut_for_imbalanced_dp():
     assert global_graph_batch(scope, HostBatch([0, 8] * 16), 1)
     assert not global_graph_batch(scope, HostBatch([8] * 31 + [40]), 1)
     assert not global_graph_batch(scope, HostBatch([8], False), 1)
+
+
+@pytest.mark.parametrize(
+    "buckets, native_only, expected",
+    [(None, "0", True), ("1:5", "0", False), ("1:5", "1", True)],
+)
+def test_bs1_shortcuts_respect_configured_ladder(
+    provider, monkeypatch, buckets, native_only, expected
+):
+    from tokenspeed.runtime.distributed.mapping import Mapping
+
+    class GlobalGraphRunner:
+        disable = False
+        dp_local_graph = False
+        dp_size = 2
+        capture_bs = (1,)
+        max_tokens_per_req = 8
+
+    class Buffers:
+        max_bs = 8
+
+    class Target:
+        mapping = Mapping(rank=0, world_size=1)
+
+    class Sampler:
+        def packed_profile_variants(self, width):
+            return ("default",)
+
+    class Drafter:
+        spec_num_tokens = 8
+        device = torch.device("cpu")
+        input_buffers = Buffers()
+        target_model = Target()
+        _adaptive_sampler = Sampler()
+        _native_bs1 = True
+
+    if buckets is not None:
+        monkeypatch.setenv("TOKENSPEED_VERIFY_BUCKETS", buckets)
+    monkeypatch.setenv("TOKENSPEED_VERIFY_NATIVE_ONLY", native_only)
+    monkeypatch.delenv("TOKENSPEED_VERIFY_EARLY_NATIVE", raising=False)
+    drafter = Drafter()
+    adaptive = DefaultDFlashVerifyProvider.create(drafter)
+    assert drafter._native_bs1 is expected
+    monkeypatch.setattr(adaptive.provider, "world_size", 2)
+    configure_early_native(adaptive.provider, adaptive.controller, GlobalGraphRunner())
+    assert adaptive.global_graph_batch(HostBatch([8, 0]), 1) is expected
 
 
 @pytest.mark.parametrize(
@@ -146,6 +299,35 @@ def test_scatter_valid_isolates_uncomputed_suffixes(provider):
     assert not layout.live_rows[13:].any()
     assert not mask.view(4, 8)[3, 5:].any()
     assert torch.equal(layout.scatter_rows[mask], torch.arange(13))
+
+
+@pytest.mark.parametrize(
+    "bs,capacity,variant",
+    [
+        (4, 24, "default"),
+        (8, 32, "default"),
+        (8, 48, "default"),
+        (8, 64, "packed_full"),
+    ],
+)
+def test_capture_and_replay_publish_scatter_valid(provider, bs, capacity, variant):
+    capture = provider.capture_layout(
+        batch_size=bs, query_capacity=capacity, replay_variant=variant
+    )
+    replay = provider.allocate(
+        graph_bs=bs, query_capacity=capacity, replay_variant=variant
+    )
+    assert capture.replay_variant == replay.replay_variant == variant
+    mask = scatter_valid_mask(capture)
+    assert int(mask.sum()) == capacity
+    assert mask.data_ptr() == scatter_valid_mask(replay).data_ptr()
+    assert torch.equal(capture.scatter_rows[mask], torch.arange(capacity))
+
+    qlens = torch.tensor([2, 0, 6, 8] + [1] * (bs - 4))
+    write_prefix_layout(qlens, replay)
+    assert torch.equal(mask.view(bs, 8), torch.arange(8) < qlens[:, None])
+    assert torch.equal(capture.scatter_rows[mask], torch.arange(int(qlens.sum())))
+    assert not replay.live_rows[qlens.sum() :].any()
 
 
 def test_choose_24_and_reserve_unknown():
@@ -592,9 +774,9 @@ def test_sample_native_block_records_point_confidence_at_bs1(observe):
 
 @pytest.mark.skipif(not _HAS_ACCELERATOR, reason="runtime requires an accelerator")
 @pytest.mark.parametrize("native_bs1", [False, True])
-@pytest.mark.parametrize("dump", [False, True])
+@pytest.mark.parametrize("dump", [None, "jsonl", "pt"])
 def test_observer_sees_raw_and_committed_lengths(
-    native_bs1, dump, tmp_path, monkeypatch
+    native_bs1, dump, tmp_path, monkeypatch, request
 ):
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
@@ -632,6 +814,10 @@ def test_observer_sees_raw_and_committed_lengths(
         monkeypatch.setenv("TOKENSPEED_VERIFY_DUMP_DIR", str(tmp_path))
     else:
         monkeypatch.delenv("TOKENSPEED_VERIFY_DUMP_DIR", raising=False)
+    if dump == "pt":
+        monkeypatch.setitem(
+            sys.modules, "tokenspeed.runtime.execution.drafter.verify_observer", None
+        )
     snapshots = []
     drafter = DFlash.__new__(DFlash)
     BaseDrafter.__init__(drafter, width, runtime_states=states, input_buffers=Buffers())
@@ -650,6 +836,10 @@ def test_observer_sees_raw_and_committed_lengths(
     if not dump:
         drafter.register_verify_observer(snapshots.append)
     drafter.initialize_verify_capture()
+    if dump == "jsonl":
+        request.addfinalizer(drafter._verify_observer.close)
+    elif dump == "pt":
+        assert drafter._verify_observer is None
     drafter.prepare_request_state([1], [0], 0)
     if _HAS_NPU:
         states.draft_confidence[0].fill_(0.5)
@@ -731,7 +921,38 @@ def test_observer_sees_raw_and_committed_lengths(
             ctx, output_lengths=lengths, request_ends=executor.request_ends
         )
     assert ctx.adaptive_verify_layout is None
-    if dump:
+    raw = 6 if _HAS_NPU else 8
+    if dump == "jsonl":
+        drafter._verify_observer.flush()
+        (artifact,) = tmp_path.glob("verify-*.jsonl")
+        (row,) = [json.loads(line) for line in artifact.read_text().splitlines()]
+        assert not list(tmp_path.glob("verify-*.pt"))
+        expected = {
+            "raw_verify_accept_len": raw,
+            "committed_len": 2,
+            "ended": True,
+            "qlen": width,
+            "candidate_ids": list(range(1, width)),
+            "seq_lens": 24,
+            "frontier": 16,
+            "slot_id": 0,
+            "slot_generation": 0,
+            "forced_single": False,
+            "request_id": 1,
+            "actual_bs": 1,
+            "graph_bs": 1,
+            "query_capacity": width,
+            "padded": False,
+            "replay_variant": "native",
+            "proposal_kind": "point",
+            "valid_flag": _HAS_NPU,
+        }
+        assert {key: row[key] for key in expected} == expected
+        for field in ("q_max", "q_selected", "excluded_mass"):
+            assert row[field] == [0.5 if _HAS_NPU else 0.0] * (width - 1)
+        return
+    if dump == "pt":
+        assert not list(tmp_path.glob("verify-*.jsonl"))
         (artifact,) = tmp_path.glob("verify-*.pt")
         data = torch.load(artifact, weights_only=True)
     else:
@@ -744,7 +965,7 @@ def test_observer_sees_raw_and_committed_lengths(
             == drafter._raw_verify_accept_len.data_ptr()
         )
         assert snapshot.candidate_ids.device == lengths.device
-    assert data["raw_verify_accept_len"].tolist() == ([6] if _HAS_NPU else [8])
+    assert data["raw_verify_accept_len"].tolist() == [raw]
     assert data["committed_len"].tolist() == [2]
     assert data["request_ends"].bool().tolist() == [True]
     assert data["query_lengths"].tolist() == [8]
@@ -765,6 +986,8 @@ def test_observer_sees_raw_and_committed_lengths(
             data["draft_confidence"],
             torch.full((1, width - 1, 3), 0.5, device=data["draft_confidence"].device),
         )
+    else:
+        assert data["draft_confidence"] is None
 
 
 @pytest.mark.skipif(not _HAS_ACCELERATOR, reason="runtime requires an accelerator")
@@ -1038,8 +1261,7 @@ def test_ascend_draft_proposal_sampler_logs_branch_once(monkeypatch):
 
 
 def test_dflash_auto_registers_verify_observer_from_env(tmp_path, monkeypatch):
-    import sys
-    from types import ModuleType, SimpleNamespace
+    from types import SimpleNamespace
 
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.execution.drafter.dflash import DFlash

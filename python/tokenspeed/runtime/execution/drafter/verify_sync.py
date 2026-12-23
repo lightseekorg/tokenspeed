@@ -258,13 +258,6 @@ def native_short_circuit_batches(controller, variants):
                 for q, step in profile.adaptive_step_ms
             ):
                 result.discard(profile.batch_size)
-    # A global BS1 graph uses the native W8 sampler even when a noisy
-    # startup measurement makes four rows look profitable.
-    if controller.policy.verify_width == 8 and any(1 in sizes for sizes in sets):
-        if os.environ.get("TOKENSPEED_VERIFY_DIAG_T4") == "1":
-            result.discard(1)
-        else:
-            result.add(1)
     return frozenset(result)
 
 
@@ -286,13 +279,13 @@ def configure_early_native(provider, controller, runner):
     if not enabled:
         batches = batches & {1}
     capture = tuple(runner.capture_bs)
-    if (
-        scope_ok
-        and 1 in capture
-        and runner.max_tokens_per_req == 8
-        and os.environ.get("TOKENSPEED_VERIFY_DIAG_T4") != "1"
-    ):
-        batches = batches | {1}
+    if scope_ok and 1 in capture and runner.max_tokens_per_req == 8:
+        # The global BS1 shortcut is safe without profiles only when the
+        # configured ladder has no packed tier to replay.
+        if provider.query_capacities(1) == (runner.max_tokens_per_req,):
+            batches = batches | {1}
+        else:
+            batches = batches - {1}
     # Profiles are rank-MAX reduced, but verify the branch contract explicitly
     # once at startup so no per-step scalar agreement is introduced.
     identity = [
