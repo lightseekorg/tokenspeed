@@ -6062,7 +6062,7 @@ def finish_write_selection(rows, pool, out, slots, short_rows_unscored):
         triton.next_power_of_2(k),
         triton.next_power_of_2(pool_k) if pool is not None else 1,
         enable_pdl=enable_pdl,
-        num_warps=4,
+        num_warps=8,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
 
