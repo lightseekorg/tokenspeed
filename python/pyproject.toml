@@ -76,7 +76,7 @@ dependencies = [
     "tokenspeed-smg-grpc-servicer==0.18.1.post20261217",
     "tokenspeed-xgrammar==0.2.9.post20261125",
     "tqdm",
-    "transformers==5.12.0",
+    "transformers>=5.12.0",
     "uv",
     "uvicorn",
     "viztracer",
