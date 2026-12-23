@@ -4571,6 +4571,12 @@ class FlashAttentionDecodeSm100Bias:
         # Reduction Dispatch
         ##############################
         if warp_idx == reduction_warp_id:
+            if cutlass.const_expr(self.use_pdl):
+                if exit_early:
+                    # Active CTAs wait in the Q/O warp before writing partials
+                    # or releasing reduction_kernel (which loads gate/sink
+                    # before its own wait); exit_early CTAs skip that warp.
+                    cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(do_kernel_red):
                 self.reduction_epilogue(
                     blk_tile_hp,
