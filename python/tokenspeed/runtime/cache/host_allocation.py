@@ -42,7 +42,10 @@ _KV_MEMORY_HINT = "lower host_gb in --kv-offload-config (remember host_gb is per
 _MPOL_BIND = 2
 _MADV_COLLAPSE = 25
 # MADV_COLLAPSE fails with EAGAIN or ENOMEM while no free huge page can be
-# made; the reclaim it starts can free one for a later attempt.
+# made; the reclaim it starts can free one for a later attempt. It fails with
+# EINVAL when it meets a page that is not present, which a page being migrated
+# is until its migration ends.
+_RETRYABLE_COLLAPSE_ERRORS = (errno.EAGAIN, errno.ENOMEM, errno.EINVAL)
 _COLLAPSE_ATTEMPTS = 10
 _COLLAPSE_RETRY_SECONDS = 1.0
 # x86-64's PMD page, the transparent huge page the launcher's glibc tunable maps.
@@ -357,9 +360,10 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
     cache. The launcher already has glibc map such buffers with huge pages;
     the pages faulted while the host had no free huge page stay 4 KiB, and
     ``MADV_COLLAPSE`` (Linux 6.1+) replaces them now. It fails while no free
-    huge page can be made, which the reclaim it starts can change, so it is
-    retried a few times a second apart; a few hundred MiB left in 4 KiB pages
-    still cost their rank a multi-second stall each time compaction moves one.
+    huge page can be made or while one of the pages is being migrated, and
+    both can pass, so it is retried a few times a second apart; a few hundred
+    MiB left in 4 KiB pages still cost their rank a multi-second stall each
+    time compaction moves one.
 
     Args:
         buffer: A pinned CPU tensor from the PyTorch allocator, whose pages
@@ -371,9 +375,9 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
     registration gets here, and its 4 KiB pages stay movable.
 
     Raises:
-        OSError: ``MADV_COLLAPSE`` failed for a reason other than finding no
-            free huge page (``EAGAIN``, ``ENOMEM``), which is logged instead
-            with the coverage reached.
+        OSError: ``MADV_COLLAPSE`` failed with an error that is not in
+            ``_RETRYABLE_COLLAPSE_ERRORS``. One of those that outlasts the
+            retries is logged instead, with the coverage reached.
     """
     import time
 
@@ -401,7 +405,7 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
             ctypes.c_void_p(begin), ctypes.c_size_t(end - begin), _MADV_COLLAPSE
         )
         error = ctypes.get_errno() if failed else 0
-        if error not in (errno.EAGAIN, errno.ENOMEM) or attempt == _COLLAPSE_ATTEMPTS:
+        if error not in _RETRYABLE_COLLAPSE_ERRORS or attempt == _COLLAPSE_ATTEMPTS:
             break
         time.sleep(_COLLAPSE_RETRY_SECONDS)
     size, huge = _mapping_huge_page_bytes(start)
@@ -409,10 +413,10 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
         f"{huge / (1 << 30):.1f} of {size / (1 << 30):.1f} GiB in huge pages "
         f"after {attempt} MADV_COLLAPSE calls in {time.monotonic() - began:.1f} s"
     )
-    if error in (errno.EAGAIN, errno.ENOMEM):
+    if error in _RETRYABLE_COLLAPSE_ERRORS:
         logger.warning(
-            f"{purpose}: {coverage}; MADV_COLLAPSE found no free huge page for the "
-            f"rest ({os.strerror(error)}), whose migrations will stall this rank"
+            f"{purpose}: {coverage}; MADV_COLLAPSE left the rest in 4 KiB pages "
+            f"({os.strerror(error)}), whose migrations will stall this rank"
         )
     elif error:
         raise OSError(error, f"MADV_COLLAPSE of {purpose} failed: {os.strerror(error)}")
