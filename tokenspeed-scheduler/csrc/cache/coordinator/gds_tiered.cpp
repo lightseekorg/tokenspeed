@@ -1217,6 +1217,7 @@ private:
                 CacheBlockLocation dev_loc;
             };
             std::vector<NeededCopy> needed_copies;
+            needed_copies.reserve(wb_count);
             std::vector<CacheKey> needed_kept;
             std::int64_t host_copy_units = 0;
             bool migration_valid = true;
@@ -1249,7 +1250,6 @@ private:
 
             // Every removed KV block in items[0..wb_count) that is not yet on Host/Promise/Disk must be copied.
             if (migration_valid) {
-                needed_copies.reserve(needed_copies.size() + wb_count);
                 for (std::size_t k = 0; k < wb_count; ++k) {
                     const auto& item = items[k];
                     if (item.is_state) continue;

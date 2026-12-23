@@ -720,6 +720,7 @@ void DiskTransferManager::StartCleaning() {
             }
             const bool have_key_toks = candidate.key_boundary_tokens.size() == candidate.keys.size();
             branch.rows.reserve(candidate.keys.size());
+            branch.disk_deps.reserve(candidate.disk_dependencies.size());
             for (std::size_t i = 0; i < candidate.keys.size(); ++i) {
                 const auto& key = candidate.keys[i];
                 const std::int32_t boundary_tokens = [&]() -> std::int32_t {
@@ -738,7 +739,6 @@ void DiskTransferManager::StartCleaning() {
             if (!branch.rows.empty()) {
                 const bool have_dep_toks =
                     candidate.disk_dependency_boundary_tokens.size() == candidate.disk_dependencies.size();
-                branch.disk_deps.reserve(branch.disk_deps.size() + candidate.disk_dependencies.size());
                 for (std::size_t i = 0; i < candidate.disk_dependencies.size(); ++i) {
                     const auto& key = candidate.disk_dependencies[i];
                     const std::int32_t boundary_tokens = [&]() -> std::int32_t {
