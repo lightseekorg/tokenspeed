@@ -193,7 +193,10 @@ from tokenspeed.runtime.utils import (
     get_colorful_logger,
 )
 from tokenspeed.runtime.utils.env import envs
-from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer
+from tokenspeed.runtime.utils.hf_transformers_utils import (
+    get_tokenizer,
+    get_tokenizer_dir,
+)
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.jit_compile_check import (
     install_jit_compile_check,
@@ -208,6 +211,7 @@ from tokenspeed.runtime.utils.network import (
 )
 from tokenspeed.runtime.utils.process import set_parent_death_signal
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
+from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -2027,8 +2031,19 @@ class HostBootstrap:
                 ),
                 pg_manager=pg_manager,
             )
+            # The gateway's tokenizer: these marker ids are matched against
+            # the prompts it sends.
             reasoning = (
-                reasoning_grammar(server_args.reasoning_parser, tokenizer)
+                reasoning_grammar(
+                    server_args.reasoning_parser,
+                    SmgTokenizer(
+                        get_tokenizer_dir(
+                            server_args.tokenizer,
+                            revision=server_args.revision,
+                            download_dir=server_args.download_dir,
+                        )
+                    ),
+                )
                 if server_args.reasoning_parser
                 else None
             )
