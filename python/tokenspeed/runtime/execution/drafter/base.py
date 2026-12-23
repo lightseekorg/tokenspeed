@@ -136,9 +136,6 @@ class BaseDrafter:
 
     @property
     def reads_mean_context_len(self) -> bool:
-        """Whether the drafter reads the batch's mean cached length on the
-        host (``InputBuffers.mean_context_len``), which the input buffers
-        track only for a drafter that does (EAGLE-Harness verify caps)."""
         return False
 
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``

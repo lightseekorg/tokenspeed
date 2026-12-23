@@ -169,8 +169,7 @@ def check_cost_tp_size(data_path: str, tp_size: int) -> None:
 class EagleHarnessConfig:
     """``--speculative-exec-mode``, ``--speculative-data-path``,
     ``--speculative-compute-intensity`` and ``--speculative-chain-width-table``;
-    ``sampled_trees`` is active outside cost measurement, and in it under a
-    tree rejection sampling backend (:func:`uses_sampled_trees`)."""
+    ``sampled_trees``: :func:`uses_sampled_trees`."""
 
     exec_mode: int
     data_path: str
@@ -282,10 +281,6 @@ TREE_REJECTION_SAMPLING_BACKENDS = ("flashinfer", "triton")
 
 
 def uses_sampled_trees(server_args: ServerArgs) -> bool:
-    """Whether rounds draw sampled children and verify against a draft q:
-    serving (exec modes 0 and 1) always; exec mode 2 when it runs a tree
-    rejection sampling backend, so the draft and verify costs it measures
-    are those of serving's sampler path (greedy times argmax verifies)."""
     return (
         server_args.speculative_exec_mode != 2
         or server_args.sampling_backend in TREE_REJECTION_SAMPLING_BACKENDS
@@ -424,9 +419,8 @@ def validate_server_args(server_args: ServerArgs) -> None:
             eagle_harness_sampled_max_rows,
         )
 
-        # Sampled rounds (serving's, and a measurement's under a tree
-        # rejection sampling backend): each depth draws children for
-        # requests * topk rows (a chain's 512 requests always fit).
+        # Sampled rounds: each depth draws children for requests * topk rows
+        # (a chain's 512 requests always fit).
         sampled_rows = eagle_harness_sampled_max_rows()
         if server_args.max_num_seqs * topk > sampled_rows:
             raise ValueError(

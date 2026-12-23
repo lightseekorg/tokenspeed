@@ -171,8 +171,7 @@ def _commit(
     else:
         # past * 2 in int64: a cut round records a measured width up to 2**31 - 1.
         floor = tl.load(tier_table_ptr + tl.where(tiny != 0, _TINY_VARIANT, tier))
-        # Bounded by the round's verify cap (0: none): a capped round drafts
-        # for the width it verifies.
+        # A capped round drafts for the width it verifies (cap 0: none).
         floor = tl.where(verify_cap > 0, tl.minimum(floor, verify_cap), floor)
         past = tl.maximum(hist_max, floor).to(tl.int64)
         stop_verify_count = tl.minimum(
@@ -264,9 +263,7 @@ def _policy_begin_round_kernel(
     decision and writes depths 0 and 1's slots and ``go_host[1]``. It copies
     the round's cost row of ``cost_f64`` (a tree: thresholds then the
     variant's ``TREE_DEPTH`` stop thresholds; a chain: ``CHAIN_F64``
-    entries per depth) into ``round_f64`` for the decisions. A tree round's
-    verify floor is bounded by state ``_VERIFY_CAP`` (the host writes it; 0:
-    none).
+    entries per depth) into ``round_f64`` for the decisions.
 
     A chain round whose table width ``W`` is positive instead writes every
     depth's slots (depths 1..W-2 draft) and go flags up to
@@ -867,11 +864,10 @@ def _policy_select_verify_kernel(
     receives this round's. Widths are sized from the measured widths and
     cost deltas of the round's interval (``interval_i32`` / ``interval_f64``
     from column ``cost_delta_col``) and the stability thresholds of
-    ``verify_f64``; the width, bounded by the round's verify cap (state
-    ``_VERIFY_CAP``, which the host writes; 0: none), is written to the
-    state and shifted into the batch size's ``hist`` row (``recent`` takes
-    the uncapped width), and
-    ``verify_i32`` gives the next tier. With ``PUBLISH``, the width is also stored to
+    ``verify_f64``; the width, bounded by state ``_VERIFY_CAP`` (0: none), is
+    written to the state and shifted into the batch size's ``hist`` row
+    (``recent`` takes it uncapped), and ``verify_i32`` gives the next tier.
+    With ``PUBLISH``, the width is also stored to
     ``verify_host`` tagged with ``seq`` (int64 ``[1]``, not read otherwise).
     All parameters but ``PUBLISH`` are runtime values.
     """
@@ -1124,9 +1120,7 @@ def _policy_select_verify_kernel(
             cut | (r != last), planned, tl.where(largest == 0, 1, chosen)
         )
         verify_num = tl.where(unranked, unranked_width, planned_width)
-        # A tree's verify cap (0: none) bounds the width the state, the host
-        # mirror and the batch size's history book, which sizes its next draft
-        # budgets.
+        # Capped for the state, host mirror and history (it sizes the next drafts).
         verify_cap = tl.load(state_ptr + _VERIFY_CAP)
         verify_num = tl.where(
             verify_cap > 0, tl.minimum(verify_num, verify_cap), verify_num

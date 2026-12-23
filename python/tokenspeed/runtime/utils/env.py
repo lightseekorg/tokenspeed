@@ -358,14 +358,11 @@ class Envs:
     # Rank 0 logs EAGLE-Harness rounds per batch bucket and verify width every N rounds (0: off,
     # or every 200 rounds while TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS is on).
     TOKENSPEED_EAGLE_HARNESS_ROUND_STATS = EnvInt(0)
-    # EAGLE-Harness verify width table (the Verify CAP matrix): caps per (live batch
-    # size, mean cached length bucket), inline JSON or a JSON file's path ("": none,
-    # uncapped verifies). Unset: the run directory's or the target's shipped table
-    # (the lookup order: eagle_harness/verify_caps.py).
+    # EAGLE-Harness verify width table: inline JSON or a JSON file path ("": none).
+    # Unset: the run directory's or the target's shipped table (verify_caps.py).
     TOKENSPEED_EAGLE_HARNESS_W_TABLE = EnvStr("")
-    # EAGLE-Harness acceptance curves per verify width, logged with the round stats (0: off;
-    # on, the round stats default to every 200 rounds).
-    # On, the drafter runs no verify width table unless TOKENSPEED_EAGLE_HARNESS_W_TABLE is set.
+    # Log EAGLE-Harness acceptance curves per verify width with round stats (0: off).
+    # On, no verify width table applies unless TOKENSPEED_EAGLE_HARNESS_W_TABLE is set.
     TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS = EnvInt(0)
     TOKENSPEED_PROFILER_DIR = EnvStr("/tmp")
     # torch.cuda sync-debug mode, always armed once serving starts (after

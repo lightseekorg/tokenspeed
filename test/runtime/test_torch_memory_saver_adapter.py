@@ -3283,9 +3283,7 @@ def _check_draft_tree_state_on_cuda():
     from tokenspeed.runtime.execution.tree_spec import TreeSpec, TreeSpecConfig
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
-    # As ModelExecutor._init_tree_spec builds its tree state, in the runtime
-    # states region: the tree state and the slots' next-round trees (not the
-    # drafter's state, which bind_tree allocates there too).
+    # As ModelExecutor._init_tree_spec: the tree state in the runtime states region.
     with saver.named_region("runtime_states"):
         states = RuntimeStates(8, 32, 32, 3, "cuda")
         tree = TreeSpec(

@@ -19,10 +19,6 @@
 # SOFTWARE.
 
 
-"""EAGLE-Harness offline verify width table builder: acceptance log
-parsing, the per (batch size, context bucket) widths, compaction and the
-build CLI (host only)."""
-
 from __future__ import annotations
 
 import json
@@ -64,8 +60,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (  
 
 
 def _cost(ms_per_width: list[dict[int, float]], step: int = 1024) -> BatchCost:
-    """Cost data with one interval per ``ms_per_width`` entry (its target
-    verify ms per width)."""
     intervals = []
     for ms in ms_per_width:
         widths = sorted(ms)
@@ -129,8 +123,7 @@ def test_build_takes_the_most_tokens_per_round_time() -> None:
     accept = {
         # bs4: w16 well measured, cheap: 4.0 / 20 ms beats 3.6 / 19.5 ms.
         4: {16: {"rounds": 100, "ms": 20.0, "requests": 400, "al": _AL}},
-        # bs16 at width 16: 4.0 / 30 ms vs 3.6 / (30 - 5) ms at width 8
-        # (from width 16's time); a curve without enough rounds still counts.
+        # bs16: 4.0 / 30 ms at 16 vs 3.6 / (30 - 5) ms at 8; few rounds still count.
         16: {
             16: {"rounds": 100, "ms": 30.0, "requests": 1600, "al": _AL},
             8: {"rounds": 5, "ms": 1.0, "requests": 80, "al": {8: 3.0}},
@@ -141,9 +134,7 @@ def test_build_takes_the_most_tokens_per_round_time() -> None:
     table, report = build_w_table(
         data, accept, verify_num=16, full_window=(), step=1024
     )
-    # The cost data's last interval (1) starts at 2k: buckets [0, 1k),
-    # [1k, 2k), [2k, 3k); begin_round puts the middles 512, 1536 in interval
-    # 0 and 2560 in interval 1.
+    # Bucket middles 512 and 1536 read interval 0, 2560 interval 1 (from 2k).
     assert table == WTable(step=1024, rows=((4, (16, 16, 16)), (16, (8, 8, 8))))
     assert set(report[16][0]) == {4, 8, 16}
     a, ms, tps = report[16][0][8]
@@ -179,17 +170,14 @@ def test_build_scores_the_cost_datas_last_interval_by_default() -> None:
 
 
 def test_build_costs_a_verify_past_the_widest_measured_width() -> None:
-    # Window 32 (graphs 4, 8, 16, 32): measure_run timed width 24 on the
-    # 32-row graph, which the full-window verify logged at w32 replays.
+    # Window 32: width 24 was timed on the 32-row graph the w32 verify replays.
     data = {16: _cost([{1: 15.0, 4: 15.0, 8: 21.0, 16: 23.0, 24: 33.0}])}
     al = {**_AL, 24: 4.2, 32: 4.3}
     accept = {16: {32: {"rounds": 100, "ms": 40.0, "requests": 1600, "al": al}}}
     table, report = build_w_table(
         data, accept, verify_num=32, full_window=(), step=1024
     )
-    # Width 16: 4.0 / (40 - 10) ms beats 2.6 / 22 ms at 4, 3.6 / 28 at 8
-    # and 4.3 / 40 ms at 32. Width 24 is no graph: a cap of 24 forwards the
-    # 32-row graph.
+    # Width 16: 4.0 / (40 - 10) ms beats 2.6 / 22 at 4, 3.6 / 28 at 8, 4.3 / 40 at 32.
     assert table.rows == ((16, (16, 16)),)
     assert set(report[16][0]) == {4, 8, 16, 32}
     assert report[16][0][32][1] == 40.0
@@ -201,8 +189,7 @@ def test_build_costs_a_verify_past_the_widest_measured_width() -> None:
 
 
 def test_build_scores_the_4_row_graph_width_1_timed() -> None:
-    # High intensity at 4 requests measures widths 1, 8 and 16: width 1 ran
-    # on the batch's 4-row graph, which a cap of 4 replays.
+    # Width 1 ran on the batch's 4-row graph, which a cap of 4 replays.
     data = {4: _cost([{1: 10.0, 8: 20.0, 16: 30.0}])}
     accept = {4: {16: {"rounds": 100, "ms": 40.0, "requests": 400, "al": _AL}}}
     table, report = build_w_table(data, accept, verify_num=16, full_window=())
@@ -224,8 +211,7 @@ def test_build_scores_the_4_row_graph_width_1_timed() -> None:
 
 
 def test_build_interpolates_a_window_below_the_widest_measured_width() -> None:
-    # Cost data to 32, served at window 12 (graphs 4, 8, 12): widths 16 and
-    # 32 ran on wider graphs than the 12-row one, which interpolates 22 ms.
+    # Window 12: widths 16 and 32 ran wider; the 12-row graph interpolates 22 ms.
     data = {16: _cost([{1: 15.0, 4: 15.0, 8: 21.0, 16: 23.0, 32: 40.0}])}
     al = {1: 1.0, 2: 1.7, 4: 2.6, 8: 3.6, 12: 3.8}
     accept = {16: {12: {"rounds": 100, "ms": 31.0, "requests": 1600, "al": al}}}
@@ -237,9 +223,7 @@ def test_build_interpolates_a_window_below_the_widest_measured_width() -> None:
 
 
 def test_build_costs_a_full_window_batchs_verifies_at_the_full_window() -> None:
-    # Window 32, bs16 measured at the full window (the cost data's
-    # full-window record): measure_run timed every width at 32 rows;
-    # serving logged the full window (w32).
+    # bs16 measured at the full window: every width was timed at 32 rows.
     data = {16: _cost([{1: 30.0, 4: 30.0, 8: 30.2, 16: 30.4}])}
     al = {**_AL, 32: 4.2}
     accept = {16: {32: {"rounds": 100, "ms": 40.0, "requests": 1600, "al": al}}}
@@ -249,8 +233,7 @@ def test_build_costs_a_full_window_batchs_verifies_at_the_full_window() -> None:
     table, report = build_w_table(
         data, accept, verify_num=32, step=1024, full_window={16}
     )
-    # Every width forwards the same 32 rows: only the full window scores,
-    # however the timings of the narrower widths jitter.
+    # Only the full window scores, however the narrower timings jitter.
     assert table.rows == ((16, (32, 32)),)
     assert set(report[16][0]) == {32} and report[16][0][32][1] == 40.0
     data = {16: _cost([{1: 30.0, 4: 30.0, 8: 20.0, 16: 30.4}])}
@@ -272,9 +255,7 @@ def test_nonmonotone_round_times_lists_times_above_a_larger_batch_size() -> None
     def logged(ms: float, rounds: int = 100) -> dict:
         return {"rounds": rounds, "ms": ms, "requests": 0, "al": {}}
 
-    # bs192's rounds at width 8 logged dearer than bs256's (say rounds holding
-    # other work); width 16 within the 10% slack; bs256's width 4 is not
-    # well measured, so bs192's is not checked against it.
+    # bs192 w8 above bs256's; w16 within the 10% slack; bs256 w4 has too few rounds.
     accept = {
         128: {8: logged(100.0), 16: logged(140.0)},
         192: {8: logged(253.0), 4: logged(120.0), 16: logged(300.0)},
@@ -383,8 +364,7 @@ def test_build_cli_follows_the_cost_datas_full_window_record(
         )
         return json.loads((run / run_dir_w_table(16)).read_text())
 
-    # measure_run's engine verified bs16 at the full window
-    # (_verify_full_only): it has no narrower costs, so it caps nothing.
+    # The engine verified bs16 at the full window: it caps nothing.
     write_full_window(str(run / "cost" / "bs_16"), True)
     written = build()
     assert written["caps"] == {"1": [16]}
@@ -392,8 +372,7 @@ def test_build_cli_follows_the_cost_datas_full_window_record(
     write_full_window(str(run / "cost" / "bs_16"), False)
     assert build()["caps"] == {"16": [8]}
     assert build()["meta"]["full_window_batch_sizes"] == []
-    # Cost data from before the record: its engine verified the batches past
-    # speculative serving's default capture size eagerly, at the full window.
+    # No record: batches past the default capture size verified the full window.
     (run / "cost" / "bs_16" / FULL_WINDOW_RECORD).unlink()
     assert build()["caps"] == {"16": [8]}
     monkeypatch.setattr(offline_w, "DEFAULT_SPECULATIVE_CAPTURE_SIZE", 8)
@@ -403,10 +382,8 @@ def test_build_cli_follows_the_cost_datas_full_window_record(
 
 
 def test_build_cli_keeps_an_unscored_full_window_row(tmp_path, monkeypatch) -> None:
-    # Cost data from before the full-window record: 96 requests, past the
-    # default capture size of 80, were verified at the full window (16). Its
-    # curve stops at width 8, so the full window scores nothing there; its
-    # row still caps nothing, not reading 64's cap of 8 below it.
+    # No record: 96 (past 80) verified the full window, which its curve does not
+    # reach; its row still caps nothing, not reading 64's cap of 8.
     data = {bs: _cost([{1: 5.0, 8: 10.0, 16: 12.0}]) for bs in (64, 96)}
     monkeypatch.setattr(offline_w, "load_cost_data", lambda path: data)
     log = tmp_path / "acc.log"
@@ -428,8 +405,6 @@ def test_build_cli_keeps_an_unscored_full_window_row(tmp_path, monkeypatch) -> N
 
 
 def test_the_builder_loads_no_device_kernels() -> None:
-    """offline_w runs on hosts without an accelerator: importing it must not
-    load tokenspeed_kernel's platform or ops (they need a device)."""
     probe = (
         "import sys\n"
         "import tokenspeed.runtime.execution.drafter.eagle_harness.offline_w\n"

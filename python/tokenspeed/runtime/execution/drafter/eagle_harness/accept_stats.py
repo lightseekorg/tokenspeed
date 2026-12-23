@@ -18,22 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""EAGLE-Harness acceptance curves for tuning the verify width
-(``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS``, off by default; logged with the
-round stats, every 200 rounds unless ``TOKENSPEED_EAGLE_HARNESS_ROUND_STATS``
-sets the interval).
-
-A verify tree lists its nodes in rank order (root first, every node after
-its ancestors), so the accepted path of a round verified at width ``W``
-also gives the accepted length the round would have had at every narrower
-width ``w``: the path's nodes in the first ``w`` slots. Per cost data batch
-size (:func:`booked_batch_sizes`) and verify width this books, over the
-requests of clean rounds (same batch as the round that drafted the tree, no
-prefill; not ranked flat across requests, unless there is only one), the
-actual accepted length at each width ``w <= W`` next to the policy's
-prediction (its ranked scores' prefix sums, which size the verify), and the
-settled rounds' host time (:meth:`AcceptStats.open_round`).
-"""
+"""EAGLE-Harness acceptance curves per verify width
+(``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS``), logged with the round stats."""
 
 from __future__ import annotations
 
@@ -46,10 +32,6 @@ __all__ = ["AcceptStats", "booked_batch_sizes"]
 
 
 def booked_batch_sizes(cost_batch_sizes: Iterable[int], max_bs: int) -> list[int]:
-    """Live batch size (0 to ``max_bs``) -> the cost data batch size its
-    rounds book under: the verify width table row it reads, the largest cost
-    data batch size not above it (0: none). A decode graph's batch and an
-    eager one verify alike (``EagleHarness.target_forward_context``)."""
     sizes = sorted(cost_batch_sizes)
     return [0] + [
         max((m for m in sizes if m <= bs), default=0) for bs in range(1, max_bs + 1)
@@ -57,19 +39,9 @@ def booked_batch_sizes(cost_batch_sizes: Iterable[int], max_bs: int) -> list[int
 
 
 class AcceptStats:
-    """Actual and predicted accepted lengths per verify width.
-
-    ``draft`` (inside the decode graph) copies the verify's accepted paths
-    into :attr:`path`; the host books them at the next round's start.
-
-    Args:
-        window: The verify window (widest verify, slots per request).
-        cost_batch_size: Live batch size -> the cost data batch size its
-            rounds book under (a list indexed by live batch size, entry 0
-            unused; 0: not booked; :func:`booked_batch_sizes`).
-        max_bs: The largest batch.
-        device: The accepted paths' device.
-    """
+    """Actual and predicted accepted lengths per verify width. A tree lists its
+    nodes in rank order, so a round verified at width W also gives its accepted
+    length at every narrower width (the path's nodes in the first w slots)."""
 
     def __init__(
         self, window: int, cost_batch_size, max_bs: int, device: torch.device
@@ -78,48 +50,32 @@ class AcceptStats:
         self.path = torch.full((max_bs, window), -1, dtype=torch.int32, device=device)
         self.cost_batch_size = cost_batch_size
         self.device = device
-        # Per cost batch size and verify width, float64 [3, window]: actual
-        # sums, predicted sums, [requests, flat rounds, ...] in row 2.
-        # Allocated here, with the drafter (in the memory saver's runtime
-        # states region): serving books into views of it.
+        # Rows: actual sums, predicted sums, [requests, flat rounds]. Allocated
+        # with the drafter (memory saver region): serving books into views.
         buckets = sorted(set(cost_batch_size[1:]) - {0})
         self._bucket = {b: i for i, b in enumerate(buckets)}
         self._all_sums = torch.zeros(
             (len(buckets), window, 3, window), dtype=torch.float64, device=device
         )
-        # (cost batch size, verify width) -> its booked view.
         self._sums: dict[tuple[int, int], torch.Tensor] = {}
         # (cost batch size, verify width) -> [rounds, host seconds].
         self._times: dict[tuple[int, int], list[float]] = {}
         self._widths = torch.arange(1, window + 1, device=device)
         self._tree_bs: int | None = None
         self._verify_width: int | None = None
-        # The last open: (time, its batch size; None: a prefill round or an
-        # interrupted one, whose time books nothing; the width it consumed).
+        # The last open: (time, batch size or None if it books no time, width).
         self._last: tuple[float, int | None, int | None] | None = None
-        # Whether the round before the pending one was clean (its open and
-        # the next at the same batch size, no prefill): the pending round, if
-        # clean too, may book its time.
+        # The round before the pending one was clean (same batch, no prefill).
         self._settled = False
 
     def open_round(self, bs: int, extends: bool) -> None:
-        """At a round's start (the tree it drafts is verified by the next
-        forward); books the last round's host time at its verify width and
-        clears the pending width.
-
-        A round books its time when it is settled: it and the round before it
-        are clean (their open and the next at the same batch size, no
-        prefill) and verify at one width. The host runs a forward ahead of
-        the device, so a round's time also holds the device time of the
-        verify before it: after a batch change, the change's verify (a wider
-        one when requests joined, which a calibration at a large batch would
-        book as a round of two to three times the time); after a width
-        change, the verify at the old width."""
         now = time.perf_counter()
         # Consumed: a verify that sets no width books nothing, not a stale one.
         width, self._verify_width = self._verify_width, None
         last, self._last = self._last, (now, None if extends else bs, width)
         clean = last is not None and last[1] == bs and not extends
+        # The host runs a forward ahead, so a round's time holds the verify
+        # before it: only a clean round after a clean one at one width books.
         if clean and self._settled and width == last[2]:
             if width is not None and self.cost_batch_size[bs]:
                 key = (self.cost_batch_size[bs], width)
@@ -130,28 +86,16 @@ class AcceptStats:
         self._tree_bs = None if extends else bs
 
     def interrupt(self) -> None:
-        """Host work the round's time must not hold ran since its open: a
-        forward that opens no round (a prefill-only forward of mid-chunk
-        extends, whose chunk would read as a slow decode round) or a host
-        sync logging the curves. The round books no time, nor (unsettled)
-        the next; its curve (the next verify's) still books."""
+        """Host work ran since the open (a mid-chunk prefill, a log sync): no time."""
         if self._last is not None:
             self._last = (self._last[0], None, self._last[2])
 
     def verify_width(self, width: int) -> None:
-        """The width the pending tree is verified at."""
         self._verify_width = width
 
     def accepted(
         self, bs: int, num_extends: int, ranked: torch.Tensor, flat: torch.Tensor
     ) -> None:
-        """Book the verified round of ``bs`` requests whose accepted paths
-        :attr:`path` holds (flat indices, -1 past the path), before the next
-        round opens: ``ranked`` the policy's published prefix sums of the
-        tree's ranked scores, ``flat`` its flat flag. A flat round's scores
-        rank the flattened batch, not each request's nodes: it is only
-        counted, unless it has one request, whose flattened scores are its
-        own."""
         width = self._verify_width
         if num_extends > 0 or width is None or self._tree_bs != bs or bs <= 0:
             return
@@ -168,6 +112,7 @@ class AcceptStats:
         slots = torch.where(valid, path % n, n)
         # Accepted length at width w: the path's slots below w (root included).
         actual = (slots[:, :, None] < self._widths[None, None, :]).sum(dim=(0, 1))
+        # A flat round ranks the flattened batch: counted only, unless bs == 1.
         keep = ((flat.reshape(()) == 0) | (bs == 1)).to(torch.float64)
         sums[0].add_(actual.to(torch.float64) * keep)
         sums[1].add_(ranked[:n].to(torch.float64) * (bs * keep))
@@ -175,8 +120,6 @@ class AcceptStats:
         sums[2, 1].add_(1 - keep)
 
     def summary(self) -> str:
-        """Per ``bs<B> w<W>``: rounds, mean round ms, and at the powers of two
-        up to W (and W) the actual / predicted accepted length per request."""
         parts = []
         for key in sorted(set(self._sums) | set(self._times)):
             bucket, width = key

@@ -30,9 +30,8 @@ so the context grows by one token a round. Rank 0 times each round's draft
 depths (one draft step per sample, wall time between drained GPUs and a TP
 barrier) and the next forward's verify (target forward through the accept,
 events recorded inside the decode graph), and appends the samples
-:mod:`cost` processes. With them it records whether the batch verified the
-full window at every width (:func:`~.verify_graphs.write_full_window`), which
-the driver's attention timings and the offline width table follow.
+:mod:`cost` processes, with its full-window record
+(:func:`~.verify_graphs.write_full_window`).
 
 Only the rounds of a batch at the configured size count, and each prefill
 starts them afresh. Every rank counts them; once the batch has its
@@ -328,9 +327,8 @@ class CostMeasurement:
         return self.recorder and self.finished and not self.written
 
     def write_model_records(self, full_window: bool) -> str:
-        """Write the batch's raw stage samples and full-window record (whether
-        every verify forwarded the full window) under ``test/bs_<n>``; returns
-        that directory."""
+        """Write the batch's raw stage samples and full-window record under
+        ``test/bs_<n>``; returns that directory."""
         test_dir = os.path.join(self.run_dir, "test", f"bs_{self.measured_batch_size}")
         save_records(test_dir, self.records)
         write_full_window(test_dir, full_window)

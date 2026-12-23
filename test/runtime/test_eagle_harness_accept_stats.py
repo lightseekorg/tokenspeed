@@ -18,8 +18,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""EAGLE-Harness acceptance curves (CPU)."""
-
 import os
 import sys
 from types import SimpleNamespace
@@ -54,8 +52,7 @@ def _stats() -> AcceptStats:
 
 def test_counterfactual_curve():
     stats = _stats()
-    # The batch's round before, at the same width (settled: the next round
-    # books its time).
+    # A settled round before, at the same width.
     stats.open_round(2, extends=False)
     stats.verify_width(8)
     stats.open_round(2, extends=False)
@@ -80,15 +77,13 @@ def test_skips_unclean_rounds():
     stats = _stats()
     flat = torch.zeros(1, dtype=torch.int32)
     ranked = torch.ones(8)
-    # No tree drafted yet, then a prefill round: each verify sets its width,
-    # so only the round's state skips it.
     stats.verify_width(4)
     stats.accepted(2, 0, ranked, flat)
     stats.open_round(2, extends=True)
     stats.verify_width(4)
     stats.accepted(2, 0, ranked, flat)
     stats.open_round(3, extends=False)
-    # The round's open consumed the width: a verify that set none books nothing.
+    # The open consumed the width: nothing books.
     stats.accepted(3, 0, ranked, torch.ones(1, dtype=torch.int32))
     assert stats.summary() == ""
     # A batch change, then a mixed round.
@@ -102,9 +97,6 @@ def test_skips_unclean_rounds():
 
 
 def test_a_single_request_calibration_builds_its_row(tmp_path, monkeypatch):
-    # One request's tree rounds rank flat (the policy's tiny batch): its
-    # flattened scores are its own, so the curve counts them, and the
-    # offline build makes the batch size's row from the logged curve.
     clock = iter(0.02 * i for i in range(MIN_ROUNDS + 2))
     monkeypatch.setattr(
         accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
@@ -140,9 +132,7 @@ def test_a_single_request_calibration_builds_its_row(tmp_path, monkeypatch):
 def test_rounds_book_under_the_row_their_batch_reads():
     sizes = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
     booked = booked_batch_sizes(sizes, 130)
-    # The largest cost data batch size not above it, whose table row it
-    # reads: a decode graph's batch (1 to 80 by default) and an eager one
-    # (past 80) alike.
+    # The largest cost data batch size not above it, graph or eager.
     rows = {1: 1, 3: 2, 13: 12, 15: 12, 16: 16, 23: 16, 80: 64}
     rows |= {81: 64, 96: 96, 97: 96, 128: 128, 129: 128}
     assert {bs: booked[bs] for bs in rows} == rows
@@ -151,8 +141,7 @@ def test_rounds_book_under_the_row_their_batch_reads():
 
 
 def test_a_calibrated_batch_reads_its_own_row(tmp_path, monkeypatch):
-    # 15 requests, cost data at 12 and 16: the rounds build row 12, which
-    # 15 requests read (row 16 starts at 16).
+    # Cost data at 12 and 16: 15 requests book and read row 12.
     clock = iter(0.02 * i for i in range(MIN_ROUNDS + 2))
     monkeypatch.setattr(
         accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
@@ -216,8 +205,6 @@ def test_curve_reaches_a_window_of_32():
 
 
 def _clocked(monkeypatch, opens: list[tuple[int, bool, float]]) -> AcceptStats:
-    """Stats over rounds opened at ``(batch size, extends, ms since the last
-    open)``, each verified at width 8."""
     times = []
     for _, _, ms in opens:
         times.append((times[-1] if times else 0.0) + ms / 1000)
@@ -233,16 +220,10 @@ def _clocked(monkeypatch, opens: list[tuple[int, bool, float]]) -> AcceptStats:
 
 
 def test_the_round_after_a_batch_change_books_no_time(monkeypatch):
-    """The host runs a forward ahead of the device: the first clean round
-    after a prefill joined the batch also holds the device time of the
-    join's verify (the full window), so it books nothing; nor does the
-    round after a batch size change or the join itself."""
     steady = [(3, False, 10.0)] * 3
     join = [(1, True, 12.0), (3, False, 6.0), (3, False, 40.0)]
     stats = _clocked(monkeypatch, steady + join + steady)
-    # The 10 ms rounds alone book (3 requests book under row 4): not the
-    # first (nothing settled before it), the join, the round it joined nor
-    # the 40 ms one holding the join's verify.
+    # Only the settled 10 ms rounds book (3 requests: row 4).
     assert stats.summary() == "bs4 w8 4r 10.00ms"
     shrink = [(3, False, 10.0)] * 3 + [(2, False, 30.0), (2, False, 30.0)]
     stats = _clocked(monkeypatch, shrink + [(2, False, 10.0)] * 2)
@@ -250,8 +231,6 @@ def test_the_round_after_a_batch_change_books_no_time(monkeypatch):
 
 
 def test_the_round_after_a_width_change_books_no_time(monkeypatch):
-    """A round's time holds the verify before it: a round verified at
-    another width than the round before it books nothing."""
     clock = iter(0.01 * i for i in range(6))
     monkeypatch.setattr(
         accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))
@@ -260,15 +239,11 @@ def test_the_round_after_a_width_change_books_no_time(monkeypatch):
     for width in (8, 8, 8, 4, 4, 4):
         stats.open_round(2, extends=False)
         stats.verify_width(width)
-    # The first round has no clean round before it; of the rest, all but the
-    # first width 4 round book.
+    # Neither the first round nor the first width 4 round books.
     assert stats.summary() == "bs2 w4 1r 10.00ms | bs2 w8 2r 10.00ms"
 
 
 def test_an_interrupted_round_books_no_time(monkeypatch):
-    """A forward that opens no round (a prefill-only forward of mid-chunk
-    extends) or a host sync logging the curves inside a round: neither the
-    round nor the next books its time; the curve still books."""
     clock = iter(0.01 * i for i in range(7))
     monkeypatch.setattr(
         accept_stats, "time", SimpleNamespace(perf_counter=lambda: next(clock))

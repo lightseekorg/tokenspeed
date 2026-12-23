@@ -595,11 +595,6 @@ def test_triton_policy_kernels_do_not_recompile_across_rounds(tmp_path) -> None:
     reason="the verify cap bounds the verify floor in the Triton policy build (AMD)",
 )
 def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
-    """A round's verify cap (its width table entry at its cap batch size and
-    context bucket) bounds its verify floor, so a capped round sizes its work
-    deltas for the width it verifies; an uncapped batch size keeps its floor.
-    Device-chained rounds (CUDA) refuse a table
-    (test_device_chained_rounds_refuse_a_w_table)."""
     s = _HIGH
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
@@ -637,9 +632,6 @@ def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
 
 
 def test_device_chained_rounds_refuse_a_w_table(tmp_path) -> None:
-    """Device-chained tree rounds (CUDA) never publish their verify_num, so
-    they verify the full window: the drafter passes them no verify width
-    table, and the policy refuses one."""
     s = _HIGH
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
@@ -661,9 +653,6 @@ def _round_cap(
     context_len: int | None,
     cap_batch_size: int | None = None,
 ) -> int:
-    """The verify cap (the full window: none) next_round writes for a round
-    of ``bs`` requests at mean cached length ``context_len`` taking the caps
-    of ``cap_batch_size`` requests."""
     policy.next_round(bs, cap_batch_size, context_len)
     cap = int(policy._state[device_policy._VERIFY_CAP].item())
     return cap or policy.verify_num_limit
@@ -674,11 +663,6 @@ def _round_cap(
     reason="only a published verify_num (the Triton policy build, AMD) is capped",
 )
 def test_w_table_caps_per_context_bucket(tmp_path) -> None:
-    """A table that varies with context keeps the per-bucket entries (each
-    batch size's widest bounds its starting history): a round's verify cap
-    is its (cap batch size, mean cached length // step) entry, which bounds
-    its verify floor, its verify_num and the width its batch's history
-    books."""
     s = _HIGH
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
@@ -717,14 +701,12 @@ def test_w_table_caps_per_context_bucket(tmp_path) -> None:
     for _ in range(3):
         assert step(2, 256).verify_num <= 4  # bucket 0
         assert step(2, 1536).verify_num <= 8  # bucket 1
-    # Once the batch's history holds bucket 0's widths alone, its floor
-    # (tier small's 16) is bucket 0's cap too.
+    # With bucket 0's widths alone in the history, the floor is capped at 4.
     for _ in range(device_policy._PAST_VERIFY_ROUNDS + 1):
         outcome = step(2, 256)
     assert outcome.past_verify_num == 4 and max(outcome.work_sizes) <= 4
 
-    # Rounds on the host alone (after the device rounds, which they would
-    # put out of step with the go mirror).
+    # Host-only rounds last: they would put the go mirror out of step.
     def capped(
         bs: int, context_len: int | None, cap_batch_size: int | None = None
     ) -> int:
@@ -738,8 +720,7 @@ def test_w_table_caps_per_context_bucket(tmp_path) -> None:
     assert capped(1, 0) == s.verify  # an uncapped batch size
     for bs, length in ((2, 100), (2, 1500), (3, 700), (4, 3000)):
         assert capped(bs, length) == table.cap(bs, length, s.verify)
-    # A prefill-only round of one request joining a batch: the joined
-    # batch's entry at the context given (the joined batch's).
+    # One request joining a batch takes the joined batch's entry.
     assert capped(1, 0, 2) == 4
     assert capped(1, 1536, 2) == 8
     assert capped(1, 9000, 2) == 8  # past the table: its last bucket
@@ -753,9 +734,6 @@ def test_w_table_caps_per_context_bucket(tmp_path) -> None:
     reason="only a published verify_num (the Triton policy build, AMD) is capped",
 )
 def test_w_table_buckets_need_not_match_the_cost_intervals(tmp_path) -> None:
-    """The table's buckets, not the cost data's context intervals, pick a
-    round's entry: a table step of 256 splits the first cost interval
-    (``[0, 1024)`` at a cost step of 512) into its first entries."""
     s = _HIGH
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
@@ -779,8 +757,6 @@ def test_w_table_buckets_need_not_match_the_cost_intervals(tmp_path) -> None:
     reason="only a published verify_num (the Triton policy build, AMD) is capped",
 )
 def test_w_table_caps_a_context_of_an_otherwise_uncapped_batch_size(tmp_path) -> None:
-    """A row capped at short contexts alone leaves its batch size's cap (its
-    widest entry) uncapped, yet its rounds take the per-context entry."""
     s = _HIGH
     _write_cost_dir(
         str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0

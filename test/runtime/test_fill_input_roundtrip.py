@@ -323,10 +323,6 @@ def test_mid_chunk_predicate_excludes_mixed_batches(buffers):
 
 
 def test_mean_context_len_reads_the_cached_lengths(buffers):
-    """The host's mean cached length of a batch (EAGLE-Harness verify caps
-    read it): an extend row's tokens through its chunk, and the decode rows'
-    device lengths of the batch staged two forwards before (any staging
-    counts), copied without a wait; 0 when no drafter reads it."""
     ib, runtime = buffers
     if ib.device == "cpu":
         pytest.skip("decode rows' lengths come over a device copy")
@@ -361,10 +357,8 @@ def test_mean_context_len_reads_the_cached_lengths(buffers):
         stage(decode, (43, 63)),
         stage(decode, (44, 64)),
     ]
-    # None staged two forwards before the first two decodes; the prefill's
-    # rows count their tokens; a decode reads the cached lengths of the
-    # decode two stagings before (seq lens less its 2 rows per request), or
-    # the last it read after a prefill's staging.
+    # A decode reads the decode staged two before (less its 2 rows each), or
+    # after a prefill the last one read; the prefill counts its tokens.
     assert means == [0, 0, (10 + 8) // 2, (41 + 61) // 2, (41 + 61) // 2, 52]
 
 

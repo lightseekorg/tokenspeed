@@ -176,8 +176,7 @@ class TestEagleHarnessConfig:
                     self._resolve_tree(
                         "EAGLE4", topk, steps, nodes, **harness, max_num_seqs=seqs + 1
                     )
-        # Cost measurement (exec mode 2) samples as serving does under a tree
-        # rejection sampling backend, within the same bound; greedy draws no noise.
+        # Exec mode 2 samples as serving does, except under greedy.
         measure = {**harness, "speculative_exec_mode": 2}
         with pytest.raises(
             ValueError, match=r"got 256 \* 8 \(exec mode 2 measures more under"
@@ -191,8 +190,6 @@ class TestEagleHarnessConfig:
         assert sa.max_num_seqs == 256
 
     def test_measurement_uses_sampled_trees_as_serving(self):
-        """Serving rounds always sample; a measurement's do under a tree
-        rejection sampling backend, so it times serving's sampler path."""
         harness = {"speculative_data_path": "/cost/data", "max_num_seqs": 32}
         assert uses_sampled_trees(
             self._resolve_tree("EAGLE4", 4, 12, 16, **harness, speculative_exec_mode=0)
@@ -296,10 +293,6 @@ class TestEagleHarnessConfig:
         assert ladder == {1: 0, 32: 1, 63: 32, 64: 63}
 
     def test_enforce_eager_serves_trees_as_decode_graphs_do(self):
-        """The harness config carries no graph mode: under --enforce-eager it
-        is the graphed server's, so its rounds read the same verify width
-        table and its eager decodes verify at the widths a graph would
-        replay (``EagleHarness.target_forward_context``)."""
         model_config = SimpleNamespace(
             hf_eos_token_id=None,
             hf_text_config=PretrainedConfig(

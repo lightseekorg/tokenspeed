@@ -42,10 +42,8 @@ decode graph is captured at 8, 16, 32, ... rows per request below the full
 window ``N`` (a batch's start at 4) and at ``N``
 (``decode_graph_query_capacities``), and the next forward replays the
 narrowest that holds the round's ``verify_num`` nodes
-(``prepare_decode_graph_token_layout``); a batch no decode graph serves
-forwards eagerly at that width (``target_forward_context``). A batch forwards
-each request's leading ``R`` window rows, gathered request-major with their
-tree metadata (``target_forward_context``). The round's finalize mirrors
+(``prepare_decode_graph_token_layout``); an eager decode forwards the same
+width (``target_forward_context``). The round's finalize mirrors
 ``verify_num`` to a pinned host word, tagged with the round as the go flags
 (``eagle_harness_policy_select_verify``); after ``complete_round`` the host
 waits on the finalize's event, which the depths' launches already waited

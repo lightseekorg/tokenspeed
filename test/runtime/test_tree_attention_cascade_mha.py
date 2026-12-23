@@ -441,8 +441,7 @@ def test_a_narrower_tree_verify_matches_the_padded_window(rows, bs):
     (the EAGLE-Harness verify width buckets) attend as those rows of the
     full-window verify do: each node sees only itself and earlier nodes, so
     the window keys past ``rows``, unwritten in a narrower round (here NaN),
-    are masked out. Several requests read their leading mask words, gathered
-    request-major to the front."""
+    are masked out."""
     gen = torch.Generator().manual_seed(rows + bs)
     nodes, dim = 32, 128
     seq_lens = [300 + 17 * i + nodes for i in range(bs)]

@@ -214,7 +214,6 @@ class EagleHarness(Eagle4):
         super().__init__(*args, **kwargs)
         self.harness = harness
         self.policy: DevicePolicy | MeasurePolicy | None = None
-        # The device policy's verify caps (None: no device policy).
         self._verify_caps: VerifyCaps | None = None
         # Exec mode 2: the cost measurement this drafter's rounds sample.
         self.measurement: CostMeasurement | None = None
@@ -226,17 +225,12 @@ class EagleHarness(Eagle4):
         # What _round["live_rows"] and ["sampled"] hold (written on change).
         self._live_rows = 0
         self._live_sampled = False
-        # The request pool rows whose trees the next verify reads: the last
-        # decode round's, joined by the prefill-only rounds since (whose
-        # requests join that batch). A slot leaves when anything but a round
-        # rewrites its tree (an admission, a restore); all leave when the
-        # mirror is reset (``_forget_round_slots``).
+        # The request pool rows whose trees the next verify reads: the last decode
+        # round's and the prefill-only rounds' since (``_forget_round_slots``).
         self._round_slots: frozenset[int] = frozenset()
-        # The widest verify_num of the rounds since that decode round but the
-        # last (0: none), which the last round's mirror no longer holds.
+        # The widest verify_num of those rounds but the last (0: none).
         self._carried_verify_num = 0
-        # Whether a tree round ran since the mirror was last reset
-        # (``_forget_round_slots``), which published a verify_num.
+        # A tree round published a verify_num since ``_forget_round_slots``.
         self._round_published = False
         # Recorded behind each depth the host launches (index 0: before depth 1).
         self._depth_done: list[torch.cuda.Event] = []
@@ -255,13 +249,11 @@ class EagleHarness(Eagle4):
         # The target's logits processor (wire_target): whether its decode
         # outputs are ones a narrower verify can pad.
         self._target_logits_processor: LogitsProcessor | None = None
-        # The target rows the decode graph being captured, or the eager decode
-        # running (target_forward_context), verifies (None: the forward's own).
+        # The rows a captured graph or an eager decode verifies (None: all).
         self._graph_query_tokens: int | None = None
         # Whether an eager decode set them, which hold until the next forward.
         self._eager_layout = False
-        # Each request's verify rows in the round prepare_decode_graph_token_layout
-        # last laid out (mark_packed_verify_rows).
+        # Rows per request of the last laid-out verify (mark_packed_verify_rows).
         self._verify_query_width: int | None = None
         # The padded batch whose round replay_decode_graph launched, until finish_round.
         self._launched_rows: int | None = None
@@ -275,9 +267,7 @@ class EagleHarness(Eagle4):
         self._pools: SpeculativeSamplingPools | None = None
         self._sampled: dict[str, torch.Tensor] = {}
         self._sampled_q: DraftTreeQ | None = None
-        # Rank 0's round counts (TOKENSPEED_EAGLE_HARNESS_ROUND_STATS, else
-        # every 200 rounds while TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS logs
-        # with them; None: off).
+        # Rank 0's round counts (TOKENSPEED_EAGLE_HARNESS_ROUND_STATS; None: off).
         interval = envs.TOKENSPEED_EAGLE_HARNESS_ROUND_STATS.get()
         if interval <= 0 and envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.get():
             interval = 200
@@ -288,8 +278,7 @@ class EagleHarness(Eagle4):
         )
         # Rank 0's acceptance curves (TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS; None: off).
         self._accept_stats: AcceptStats | None = None
-        # The mean context length of the batch a prefill's requests join (the
-        # last round's, joins included).
+        # The mean context length of the batch a prefill's requests join.
         self._decode_ctx = 0
 
     @override
@@ -531,13 +520,10 @@ class EagleHarness(Eagle4):
             )
         key = (harness.target, verify_num, gpu_arch(self.device), harness.data_path)
         caps = first_rank_value(lambda: resolve_verify_caps(*key), file_group)
-        # Full-window verifies gain nothing from a table: its caps would only
-        # shrink each round's tree. Only an explicit table still applies.
-        # (Chains and device-chained rounds never verify narrower: there even
-        # an explicit table caps nothing.)
+        # Full-window verifies gain nothing from a table (its caps only shrink
+        # trees): only an explicit one applies, to host-launched tree rounds.
         full_only = self._verify_full_only()
         if full_only and caps.w_table is not None:
-            # Only host-launched tree rounds publish a verify_num to cap.
             publishes = (
                 harness.compute_intensity != "chain_intensity"
                 and not self._device_chain_available
@@ -592,9 +578,6 @@ class EagleHarness(Eagle4):
     @property
     @override
     def reads_mean_context_len(self) -> bool:
-        """The verify caps of a table that varies with context
-        (``DevicePolicy.next_round``) read the table's entry for the batch's
-        mean context length; nothing else reads the host estimate."""
         policy = self.policy
         return isinstance(policy, DevicePolicy) and policy.w_table_buckets > 0
 
@@ -829,9 +812,8 @@ class EagleHarness(Eagle4):
             else:
                 measurement.record_verify(bs)
         else:
-            # A prefill-only forward's requests join the running decode batch,
-            # whose next verify reads this round's width: cap it by both
-            # (else a small prefill makes the whole batch verify full trees).
+            # A prefill-only round joins the decode batch, whose next verify reads
+            # this round's width: cap it as the joined batch, not the prefill alone.
             ctx_len = self.input_buffers.mean_context_len
             # The batch the next verify reads (_join_round_slots).
             joined = bs if num_extends < bs else max(bs, len(self._round_slots))
@@ -845,7 +827,6 @@ class EagleHarness(Eagle4):
                     bs, num_extends, self.policy.ranked, self.policy.flat
                 )
                 self._accept_stats.open_round(bs, num_extends > 0)
-            # Its verify takes the caps of the same batch and context.
             self.policy.next_round(bs, joined, ctx_len)
             self._round_published = True
             if self._round_stats is not None:
@@ -867,21 +848,13 @@ class EagleHarness(Eagle4):
             self._live_sampled = self._round_sampled
 
     def _join_round_slots(self, bs: int, num_extends: int) -> None:
-        """Before the round opens (its policy round not counted yet): the
-        request rows the next verify reads. A decode (or mixed) round drafts
-        every request's tree, so its rows replace them. A prefill-only round's
-        requests join the decode batch, whose trees an earlier round drafted:
-        its rows add to them, and that round's ``verify_num``, which this
-        round's publish overwrites, is read first (the next forward's verify
-        would wait for it anyway) and carried."""
         slots = frozenset(self.input_buffers.req_pool_indices_host[:bs])
         if num_extends < bs:
             self._round_slots = slots
             self._carried_verify_num = 0
             return
         self._round_slots |= slots
-        # Only where some batch's verify may forward fewer rows per request
-        # than the full window does the joined batch's verify read it.
+        # Carry the verify_num this publish overwrites, where a batch can narrow.
         if (
             self.measurement is None
             and self._round_published
@@ -962,34 +935,19 @@ class EagleHarness(Eagle4):
 
     @override
     def decode_graph_query_capacities(self, bs: int) -> tuple[int, ...]:
-        """Tree rounds verify every request at the narrowest of the widths
-        ``verify_graph_widths`` (8, 16, 32, ... below the full window, then the
-        full window; a batch's start at 4) that holds the
-        round's ``verify_num`` nodes (``prepare_decode_graph_token_layout``): ``bs``
-        times that width rows. EAGLE-4 picks one ``verify_num`` per round and
-        each request's tree puts its nodes first, so the rows past them are
-        never accepted and need no forward. An eager decode (a batch no
-        decode graph serves) verifies at the same width
-        (``target_forward_context``). The rounds ``_verify_full_only`` names
-        verify the full window."""
         widths = verify_graph_widths(
             bs, self.spec_num_tokens, full_only=self._verify_full_only()
         )
         return tuple(bs * w for w in widths)
 
     def _verify_full_only(self) -> bool:
-        """Whether every verify forwards the full window: chains, and
-        rounds chained on the device (the host never waits for their
-        ``verify_num``). So do attention DP ranks, whose decode graphs are
-        padded globally (the harness has no DP-local graphs): every rank must
-        replay the same width, but each reads its own round's ``verify_num``.
-        And so does a target whose decode logits come as a vocabulary shard
-        or a DP sampling layout plan, which ``pad_verify_rows`` cannot pad."""
         processor = self._target_logits_processor
         return (
             self.harness.compute_intensity == "chain_intensity"
             or self._device_chain_available
+            # DP ranks replay one globally padded width; each reads its own verify_num.
             or self.draft_model_runner.mapping.attn.dp_size > 1
+            # pad_verify_rows cannot pad a vocab shard or a DP sampling layout.
             or self.harness.dp_sampling
             or (processor is not None and processor.sampled_logits_vocab_sharded)
         )
@@ -1007,25 +965,16 @@ class EagleHarness(Eagle4):
     def prepare_decode_graph_token_layout(
         self, ctx: ForwardContext, *, actual_bs: int, padded_bs: int
     ) -> int:
-        """The verify graph's rows: the narrowest capacity holding every
-        request's ``verify_num`` nodes, which the round's finalize (run by
-        ``complete_round``, before this) mirrors to the host. The state
-        backends learn the rows per request, which their commit reads. The
-        mirror holds the last round's alone: a batch a prefill-only round
-        joined verifies at the wider of its and the decode round's before it
-        (``_join_round_slots``), and a batch with a request none of those
-        rounds drafted for (or whose slot an admission, a retraction restore
-        or a recapture reset since: ``_forget_round_slots``) verifies the full
-        window."""
+        """The verify's rows: the narrowest capacity holding every request's
+        ``verify_num`` (carried over joins), or the full window for a request no
+        tracked round drafted. The state backends learn the rows per request."""
         capacities = self.decode_graph_query_capacities(padded_bs)
         if len(capacities) == 1:
-            # Full window (no narrower bucket, or _verify_full_only).
             if self._accept_stats is not None:
                 self._accept_stats.verify_width(self.spec_num_tokens)
             return capacities[0]
-        # An idle replay (no request) reads no tree, nor a warmup's dummy
-        # decode (no request staged), and no round may have published since a
-        # recapture.
+        # An idle replay or a warmup's dummy decode reads no tree, and no round
+        # may have published since a recapture.
         slots = self.input_buffers.req_pool_indices_host[:actual_bs]
         if 0 < len(slots) == actual_bs and self._round_slots.issuperset(slots):
             verify_num = max(self._carried_verify_num, self._wait_verify_num())
@@ -1063,11 +1012,6 @@ class EagleHarness(Eagle4):
 
     @override
     def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:
-        """A narrower verify forwards each request's first ``width`` window
-        rows, request-major (``prepare_decode_graph_token_layout``): the
-        ``bs`` live requests' rows lead and are all live, as the full
-        window's are (the rows past each tree included); the padding
-        requests' rows behind them are not."""
         width = self._verify_query_width
         if width is None or mask.shape[0] % width or bs * width > mask.shape[0]:
             raise ValueError(
@@ -1079,12 +1023,9 @@ class EagleHarness(Eagle4):
 
     @override
     def target_forward_context(self, ctx: ForwardContext) -> AbstractContextManager:
-        """A narrower verify (a graph's, or an eager decode's) forwards the
-        window's first rows only. An eager decode (no decode graph serves its
-        batch, or ``--enforce-eager``) verifies as a decode graph of its batch
-        replays: entered after its metadata refresh, it lays the round out
-        here, at the narrowest width holding its ``verify_num``
-        (``prepare_decode_graph_token_layout``)."""
+        """A narrower verify forwards each request's first rows only. Entered after
+        the metadata refresh, an eager decode lays its round out here as its graph
+        would (``prepare_decode_graph_token_layout``)."""
         if self._eager_layout:
             self._graph_query_tokens, self._eager_layout = None, False
         if self._graph_query_tokens is None and ctx.forward_mode.is_decode():
@@ -1093,8 +1034,7 @@ class EagleHarness(Eagle4):
             )
             self._eager_layout = True
         if self.measurement is not None and ctx.num_extends == 0:
-            # Inside the decode graph: the verify the measurement times starts
-            # here, its narrowing included.
+            # Inside the decode graph: the verify the measurement times starts here.
             self.measurement.verify_start.record()
         rows = self._graph_query_tokens
         if rows is None or ctx.num_extends > 0 or rows == ctx.input_num_tokens:
@@ -1103,11 +1043,6 @@ class EagleHarness(Eagle4):
 
     @contextmanager
     def _narrow_verify(self, ctx: ForwardContext, rows: int) -> Iterator[None]:
-        """Forward each request's leading ``rows / bs`` window rows. One
-        request's are the window's first rows; several requests' are gathered
-        request-major to the front of the input buffers and the tree
-        metadata, and the buffers restored afterwards, as the sampler and the
-        commit read the full window. Graph-capturable."""
         full, global_num_tokens = ctx.input_num_tokens, ctx.global_num_tokens
         bs = ctx.bs
         width = rows // bs
@@ -1117,6 +1052,8 @@ class EagleHarness(Eagle4):
                 f"{full}-row window"
             )
         snapshots = []
+        # Device copies (graph-capturable), restored after: the sampler and the
+        # commit read the full window.
         if bs > 1:
             snapshots = self._gather_leading_rows(bs, width)
         ctx.input_num_tokens = rows
@@ -1133,11 +1070,7 @@ class EagleHarness(Eagle4):
     def _gather_leading_rows(
         self, bs: int, width: int
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        """Move each request's leading ``width`` rows of the per-token input
-        buffers (ids, positions, M-RoPE positions, n-gram inputs) and of the
-        tree's mask words and parents to the front, request-major (a mask
-        word's ancestor bits index the leading rows as they index the
-        window's); returns each window view with its saved copy."""
+        # Mask bits index the leading rows as they index the window: copied as is.
         window = self.spec_num_tokens
         full = bs * window
         buffers = self.input_buffers
@@ -1170,9 +1103,6 @@ class EagleHarness(Eagle4):
     def target_forward_outputs(
         self, ctx: ForwardContext, logits_output: LogitsProcessorOutput
     ) -> LogitsProcessorOutput:
-        """A narrower verify's outputs padded with zero rows to each request's
-        window: the sampler and the commit read the full window, whose rows
-        past the tree are never accepted."""
         rows = self._graph_query_tokens
         if rows is None or ctx.num_extends > 0 or rows == ctx.input_num_tokens:
             return logits_output
@@ -1182,16 +1112,7 @@ class EagleHarness(Eagle4):
 
     @override
     def profile_startup(self, executor: ModelExecutor) -> None:
-        """Warm the narrower verify widths eager decodes forward
-        (``target_forward_context``) that no captured decode graph warmed:
-        one request's (8, 16, ...) unless a one-request graph serves it, and a
-        batch's (from 4, packed, which one request's never are) unless a
-        graph of two or more requests was captured. Without decode graphs
-        (``--enforce-eager``) that is both; a ladder of one-request graphs
-        (``--max-cudagraph-capture-size 1``) leaves a batch's. A dummy decode
-        forwards each, inside ``kernel_warmup`` as the startup's own dummy
-        forwards are (a kernel also compiles the variants larger batches
-        reach), so none compiles its kernels on a live round."""
+        """Warm the narrower verify widths eager decodes reach before serving."""
         runner = executor.forward_step
         if executor.config.prefill_only:
             return
@@ -1545,8 +1466,7 @@ def pad_verify_rows(
     logits_output: LogitsProcessorOutput, rows: int, *, num_requests: int
 ) -> LogitsProcessorOutput:
     """``logits_output`` with its per-row outputs (logits, argmax ids, hidden
-    states), ``num_requests`` requests' rows request-major, padded with zero
-    rows to ``rows`` (each request's to ``rows / num_requests``); zero
+    states) padded with zero rows to ``rows``, request-major per request; zero
     logits are finite, so the NaN audit passes them.
 
     Raises:

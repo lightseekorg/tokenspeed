@@ -282,13 +282,10 @@ def test_attention_samples_cover_the_context_grid(
 
 
 def test_a_full_window_batch_measures_full_window_verifies() -> None:
-    """measure_run times each width at the rows of the narrowest verify graph
-    holding it, or at the full window for a batch the engine verified so."""
     widths = [1, 4, 8, 16, 32]
     graphed = [verify_graph_width(16, w, 32, full_only=False) for w in widths]
     assert graphed == [4, 4, 8, 16, 32]
-    # The engine verified the batch at the full window (_verify_full_only):
-    # so does every width's timing.
+    # The engine verified the batch at the full window: so does every timing.
     full = [verify_graph_width(16, w, 32, full_only=True) for w in widths]
     assert full == [32] * len(widths)
 
@@ -296,20 +293,15 @@ def test_a_full_window_batch_measures_full_window_verifies() -> None:
 def test_measure_batch_keeps_the_engines_full_window_record_with_the_cost(
     tmp_path, monkeypatch
 ) -> None:
-    """measure_batch copies the engine's record of a batch (test/bs_<n>) to
-    its cost (cost/bs_<n>), where offline_w reads it, before timing a width; a
-    batch the engine kept no record for fails rather than guessing."""
     from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
 
     class Timed(Exception):
-        """The batch's first attention timing began."""
+        pass
 
     def attention_samples(**_):
         raise Timed
 
     class Engine:
-        """Serves the batch, recording ``full_window`` (None: no record)."""
-
         def __init__(self, full_window: bool | None) -> None:
             self.full_window = full_window
 
@@ -337,8 +329,6 @@ def test_measure_batch_keeps_the_engines_full_window_record_with_the_cost(
 
 
 def _measure_run_engines(monkeypatch, *argvs: list[str]) -> list[list[str]]:
-    """The engine command line ``measure_run.main`` starts for each of
-    ``argvs``, with no model loaded and no batch measured."""
     import transformers
 
     from tokenspeed.runtime.configs import model_config
@@ -372,11 +362,6 @@ def _measure_run_engines(monkeypatch, *argvs: list[str]) -> list[list[str]]:
 
 
 def test_measure_run_engine_samples_as_serving(monkeypatch) -> None:
-    """measure_run's engine runs serving's tree rejection sampler (triton by
-    default), so its rounds' verifies time that sampler on the greedy
-    requests it sends; --sampling-backend greedy keeps argmax rounds. The
-    engine takes 0.80 of the GPU: a triton engine leaves a 256-request
-    attention microbenchmark too little at 0.85."""
     from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
         uses_sampled_trees,
     )
@@ -402,10 +387,6 @@ def test_measure_run_engine_samples_as_serving(monkeypatch) -> None:
 def test_measure_run_refuses_sampled_rows_past_the_limit_up_front(
     monkeypatch,
 ) -> None:
-    """Under a tree rejection sampling backend, measure_run refuses more
-    --max-bs * --topk rows than a sampled round draws per depth before its
-    engine starts (the engine refuses them once the driver has loaded);
-    --sampling-backend greedy measures them."""
     from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
 
     # AMD CDNA's tree cap, so the row limit binds on every platform.
@@ -436,9 +417,6 @@ def test_measure_run_refuses_sampled_rows_past_the_limit_up_front(
 def test_speculative_serving_graphs_batches_up_to_its_capture_size(
     monkeypatch, gpu_memory_mib: int, capture_size: int
 ) -> None:
-    """Speculative serving's decode graphs reach its default capture size
-    (offline_w's for cost data without the full-window record) on GPUs of
-    25 GB or more, 8 on a smaller one with fewer than four ranks."""
     from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
         decode_graph_floors,
     )
@@ -463,8 +441,6 @@ def test_speculative_serving_graphs_batches_up_to_its_capture_size(
 
 
 def test_measure_run_engine_runs_at_the_given_capture_size(monkeypatch) -> None:
-    """measure_run's engine graphs batches up to --max-cudagraph-capture-size,
-    as serving does; without it, up to the server's default."""
     argv = [
         "--model", "target", "--draft-model", "draft", "--run-dir", "run",
         "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",

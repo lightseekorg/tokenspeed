@@ -262,9 +262,7 @@ class CachePoolBinding:
             )
 
     def set_verify_query_width(self, rows_per_request: int | None) -> None:
-        """The rows per request this round's verify graph forwards (``None``:
-        the full window), set after the decode metadata refresh; state
-        backends whose commit reads per-row verify outputs keep it."""
+        """Rows per request this round's verify forwards (None: full window)."""
         for backend in self.child_backends():
             backend.set_verify_query_width(rows_per_request)
 

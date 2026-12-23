@@ -215,8 +215,7 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         A narrower verify (``q_len`` below the window,
         ``EagleHarness.decode_graph_query_capacities``) forwards each request's
         first ``q_len`` nodes, which see no later node; the window keys past
-        them, never written this round, are masked out. Several requests' rows
-        lead the mask words request-major (``EagleHarness._narrow_verify``).
+        them, never written this round, are masked out (rows request-major).
         """
         if self.tree_verify is None or q_len <= 1:
             return None

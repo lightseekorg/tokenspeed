@@ -912,8 +912,7 @@ class ModelExecutor:
 
         self.tree_spec: TreeSpec | None = None
         if config.spec_draft_tree:
-            # The tree state and the drafter's policy persist across memory
-            # saver releases, as the runtime states do.
+            # Tree state and the drafter's policy persist across memory saver releases.
             with self.memory_saver_adapter.named_region("runtime_states"):
                 self._init_tree_spec(max_bs)
 
@@ -1928,8 +1927,7 @@ class ModelExecutor:
             else:
                 positions = self.input_buffers.positions_buf[rows]
         else:
-            # An eager forward's override spans the packed span, as the
-            # buffers do: a narrower verify forwards its leading rows.
+            # The override spans the packed rows: a narrower verify takes its own.
             positions = positions[..., rows]
         input_ids = self.input_buffers.input_ids_buf[rows]
         model_kwargs = self._model_input_kwargs(ctx.input_num_tokens, ctx.bs, rows)

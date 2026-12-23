@@ -28,18 +28,12 @@
 
 For each sampled batch size the driver writes ``config/measure_config.json``,
 serves that many identical greedy requests on an exec-mode-2 engine (whose
-rounds record the draft and verify stage samples, see :mod:`measurement`;
-under ``--sampling-backend`` triton or flashinfer, the tree rejection
-sampler serving verifies greedy requests with),
+rounds record the draft and verify stage samples, see :mod:`measurement`),
 then times one attention layer of the target's verify and of the draft's
 lanes over the context range with the kernels serving runs
-(:func:`attention_samples`), at the rows the engine's verifies forwarded
-(its full-window record: chains and rounds chained on the device verify
-the full window; batches no decode graph serves verify eagerly at the
-graphs' widths), and processes everything
-into ``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`), keeping the record
-there for ``offline_w``. A batch whose averages do not converge is measured
-again (three retries).
+(:func:`attention_samples`, at the rows the engine's verifies forwarded), and
+processes everything into ``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`). A
+batch whose averages do not converge is measured again (three retries).
 
 Serving reads the run directory as its ``--speculative-data-path``, with the
 same draft shape, TP size, attention backends, KV-cache dtype and state dtype.
@@ -138,8 +132,7 @@ def attention_samples(
     it instead: one pass over the prefix and the window.
 
     Each sample stands for every width in ``widths``: the caller times each
-    verify graph's rows once (``verify_graph_width``: serving forwards a
-    round's width at the narrowest captured width holding it).
+    verify graph's rows once (``verify_graph_width``).
 
     Returns:
         A sample per (context, width): microseconds over ``repeat`` layers.
@@ -379,8 +372,7 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     repeat = 8 if args.fast else 16
     if args.context_stop >= 16384:
         repeat = max(repeat // 2, 1)
-    # The engine's full-window record, kept with the cost: offline_w costs
-    # the batch's verifies the same way.
+    # The engine's full-window record, kept with the cost for offline_w.
     full_window = read_full_window(test)
     if full_window is None:
         raise RuntimeError(f"{test}: the engine wrote no full-window record")

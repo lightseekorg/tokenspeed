@@ -571,11 +571,6 @@ def test_qwen_replay_chain_matches_staged_verify(state_dtype, draft_tokens):
 def test_qwen_replay_tree_keeps_node_states_for_its_step_by_step_widths(
     state_dtype, size, packed
 ):
-    """A tree verified step by step keeps its nodes' states; a chunked one
-    those of its packed width-4 verify where that one runs step by step, only
-    where a batch may verify packed (EAGLE-Harness trees; none where
-    device-side graph launch verifies the full window only, nor for other
-    draft trees, e.g. EAGLE3 with topk > 1)."""
     low = gdn_tree_verify_chunked_min_nodes(state_dtype, torch.bfloat16)
     draft_tokens = {
         "3": 3,
@@ -658,10 +653,6 @@ _HARNESS_TREE = dict(
     ],
 )
 def test_an_eagle_harness_tree_verifies_packed(overrides, packed):
-    """A decode graph's replay and an eager decode (past the capture size, or
-    any under ``--enforce-eager``) both narrow a batch's verify, so an
-    EAGLE-Harness tree keeps width-4 node states; chains and other trees
-    do not."""
     server_args = ServerArgs(**{**_HARNESS_TREE, **overrides})
     assert packed_tree_verify(server_args) is packed
 
@@ -714,8 +705,7 @@ def test_a_narrower_tree_verify_matches_the_padded_window(replay, rows):
     verify and commits the same accepted path: the nodes come in tree order,
     so none of the first ``rows`` reads a later one."""
     nodes = 32
-    # A binary tree: node i's parent is (i - 1) // 2; accept 0 -> 1 -> 3 -> 7
-    # (its nodes below ``rows``).
+    # A binary tree (parent (i - 1) // 2); accept 0 -> 1 -> 3 -> 7 below ``rows``.
     tree = _tree_verify_inputs([[-1] + [(i - 1) // 2 for i in range(1, nodes)]] * 2)
     conv, recurrent = _initial_pools(state_dtype=torch.float32)
     inputs = _inputs(seed=5, draft_tokens=nodes)
@@ -754,9 +744,6 @@ def test_a_narrower_tree_verify_matches_the_padded_window(replay, rows):
 
 
 def _verify_requests(backend, pool, inputs, width, nodes):
-    """Verify each of ``BATCH`` requests' leading ``width`` window nodes
-    (gathered request-major from ``inputs``' ``nodes``-node windows), with
-    four and nine committed tokens ahead of their windows."""
     bs = BATCH
     backend.refresh_decode_metadata(
         bs,
@@ -820,18 +807,12 @@ def _verify_requests(backend, pool, inputs, width, nodes):
 def test_a_narrower_tree_verify_of_a_batch_matches_the_padded_windows(
     replay, nodes, rows
 ):
-    """Two requests verifying the first ``rows`` nodes of their ``nodes``-node
-    trees, request-major (the EAGLE-Harness verify width buckets at bs>1),
-    output those rows of the full verify and commit the same accepted
-    paths: the scratch rows keep the window's spacing, the ReplaySSM payload
-    the narrower one. A chunked tree's width-4 verify runs step by step."""
     if replay and not gdn_tree_verify_needs_node_states(
         nodes, state_dtype=torch.float32, q_dtype=torch.bfloat16
     ):
         if eagle_harness_device_chain_available():
             pytest.skip("device-side graph launch verifies the full window only")
-    # Request 0: a binary tree, accept 0 -> 1 -> 3 -> 7; request 1: a chain,
-    # accept 0 -> 1 -> 2 (each its nodes below ``rows``).
+    # Request 0: binary tree, accept 0 -> 1 -> 3 -> 7; request 1: chain, 0 -> 1 -> 2.
     tree = _tree_verify_inputs(
         [[-1] + [(i - 1) // 2 for i in range(1, nodes)], list(range(-1, nodes - 1))]
     )

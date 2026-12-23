@@ -18,38 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""EAGLE-Harness verify width tables.
-
-Whether a narrower verify pays depends on the target, the draft head, the
-GPU and the batch's context: the share of accepted tokens the narrower width
-keeps, against how much faster its rounds run. A verify width table
-(:class:`WTable`, the Verify CAP matrix) caps each tree round's verify width
-per (live batch size, mean cached length bucket). It is built offline, before
-serving: ``measure_run`` measures the cost data, a serving run with
-``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` (which turns the table off) logs
-the acceptance curves, and ``offline_w build`` scores each width by accepted tokens per
-round millisecond and writes ``<speculative-data-path>/w_table_h<W>.json``
-for verify window ``W`` (``--speculative-num-draft-tokens``).
-
-A drafter's table, the first that applies:
-
-1. ``TOKENSPEED_EAGLE_HARNESS_W_TABLE`` when set: inline JSON or a JSON
-   file's path; empty for none (uncapped verifies).
-2. None while ``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS`` calibrates: the
-   acceptance curves are measured uncapped.
-3. The run directory's table of the verify window
-   (``<speculative-data-path>/w_table_h<W>.json``, :func:`run_dir_w_table`).
-4. The shipped table of the (target, verify window, GPU)
-   (:data:`MEASURED_W_TABLES`).
-5. None: every round verifies uncapped (the drafter warns that the
-   run directory has no table).
-
-A table that names another verify window (``"window"``) than the server's
-runs with its caps limited to the narrower of the two windows: a server
-limited to window 16 runs a window-32 table with its 32s clamped to 16, and
-a server at window 32 runs a window-16 table at most at 16 (it scored no
-wider width). The server logs it.
-"""
+"""EAGLE-Harness verify width tables (W tables): verify width caps per live batch
+size and mean cached length bucket, built offline by ``offline_w build``."""
 
 from __future__ import annotations
 
@@ -77,20 +47,9 @@ logger = logging.getLogger(__name__)
 
 @dataclasses.dataclass(frozen=True)
 class WTable:
-    """Verify width caps per live batch size and mean cached length bucket.
-
-    ``rows`` holds (batch size, caps per bucket) sorted by batch size: a
-    batch of ``bs`` requests reads the row of the largest batch size not
-    above ``bs`` (the nearest lower measured one; no cap below the first),
-    and a round whose mean cached length is ``L`` reads that row's entry
-    ``L // step``, its last for longer contexts.
-
-    ``window`` is the verify window it was built for (None: any).
-
-    Its JSON (``TOKENSPEED_EAGLE_HARNESS_W_TABLE``, ``w_table_h<W>.json``):
-    ``{"step": 1024, "caps": {"BS": [W_0, W_1, ...], ...}}``, optionally
-    with ``"window": W`` and a ``"meta"`` object (provenance, ignored).
-    """
+    """Verify width caps: a batch reads the row of the largest batch size not above
+    it (no cap below the first), a round at mean cached length L that row's entry
+    L // step. JSON: ``{"step": S, "caps": {"BS": [W, ...]}, "window": W}``."""
 
     step: int
     rows: tuple[tuple[int, tuple[int, ...]], ...]
@@ -114,13 +73,6 @@ class WTable:
 
     @classmethod
     def from_json(cls, data: dict) -> WTable:
-        """A table from its JSON object.
-
-        Raises:
-            ValueError: ``data`` is not ``{"step": S, "caps": {"BS": [W,
-                ...]}}`` (plus ``"window"`` and ``"meta"``) with integers
-                ``S, BS, W >= 1`` (and window).
-        """
         if not isinstance(data, dict) or set(data) - {"step", "caps", "window", "meta"}:
             raise ValueError(
                 "verify width table: a JSON object of step, caps (window and meta)"
@@ -141,14 +93,12 @@ class WTable:
         return cls(step=step, rows=tuple(sorted(rows)), window=window)
 
     def to_json(self) -> dict:
-        """The table's JSON object (no meta)."""
         data = {"step": self.step, "caps": {str(bs): list(w) for bs, w in self.rows}}
         if self.window is not None:
             data["window"] = self.window
         return data
 
     def widths(self, bs: int) -> tuple[int, ...] | None:
-        """The caps per context bucket of ``bs`` requests (None: no cap)."""
         found = None
         for first_bs, widths in self.rows:
             if first_bs > bs:
@@ -157,15 +107,12 @@ class WTable:
         return found
 
     def cap(self, bs: int, cached_len: int, verify_num: int) -> int:
-        """The verify width cap of ``bs`` requests at mean cached length
-        ``cached_len`` and verify window ``verify_num``."""
         widths = self.widths(bs)
         if widths is None:
             return verify_num
         return min(widths[min(cached_len // self.step, len(widths) - 1)], verify_num)
 
     def summary(self) -> str:
-        """The rows, one ``BS:[W, ...]`` each."""
         return " ".join(f"{bs}:{list(w)}" for bs, w in self.rows)
 
 
@@ -174,13 +121,6 @@ def _is_int(value) -> bool:
 
 
 def parse_w_table(spec: str) -> WTable | None:
-    """``TOKENSPEED_EAGLE_HARNESS_W_TABLE``: inline JSON (``{...}``) or a
-    JSON file's path (empty: none).
-
-    Raises:
-        ValueError: Not a table (:meth:`WTable.from_json`).
-        OSError: The file does not read.
-    """
     spec = spec.strip()
     if not spec:
         return None
@@ -195,11 +135,6 @@ def parse_w_table(spec: str) -> WTable | None:
 
 
 def w_table_caps(table: WTable, max_bs: int, verify_num: int) -> list[list[int]]:
-    """``table``'s caps (:meth:`WTable.cap`) per live batch size 0..max_bs
-    (0: none) and context bucket ``b`` (mean cached lengths ``[b step, (b +
-    1) step)``; the columns: the most buckets a row has, the last also
-    every longer context). The policy reads a round's (batch size, mean
-    cached length // step) entry."""
     num_buckets = max(len(widths) for _, widths in table.rows)
     caps = [[verify_num] * num_buckets]
     for bs in range(1, max_bs + 1):
@@ -210,23 +145,15 @@ def w_table_caps(table: WTable, max_bs: int, verify_num: int) -> list[list[int]]
 
 
 def run_dir_w_table(window: int) -> str:
-    """The run directory's verify width table file of verify ``window``
-    (offline_w build's default output)."""
     return f"w_table_h{window}.json"
 
 
-# (target model_type, hidden size, layers, verify window, GPU arch) -> verify
-# width table measured (offline_w build), each at the capture size
-# (--max-cudagraph-capture-size) its comment states: batches within it were
-# timed on decode graphs, batches past it eagerly, as they serve.
+# (target model_type, hidden size, layers, verify window, GPU arch) -> W table
+# (offline_w build). Batches within the capture size noted were timed on decode
+# graphs, the rest eagerly; no entry is W=0, so they read alike at any capture size.
 MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
-    # Qwen3.8-27B + EAGLE-4 draft (H16), MI355X, calibrated at capture size
-    # 256 equal to --max-num-seqs 256 (every batch on decode graphs), built
-    # from cost data to 16k tokens (8k from 192 requests) and the settled
-    # round times and curves of a chat (60 rounds, c1-c256) and an 8k-prefix
-    # (c32, c64) benchmark: width 16 below 12 requests (9-18% ahead of 8 at
-    # 1-4 and 8-11 requests; at 5-7 the two are within 5.2%, and 8 takes
-    # some contexts), 8 from 12 (1-14% ahead of the next width).
+    # Qwen3.8-27B + EAGLE-4 H16, MI355X, capture size 256; chat c1-c256 and
+    # 8k-prefix c32/c64 runs: 16 below 12 requests, 8 from 12 at every context.
     ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
         {
             "step": 1024,
@@ -240,13 +167,8 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
             "window": 16,
         }
     ),
-    # The same with H32 at capture size 80 (window 32 runs out of memory
-    # capturing at 256), the same benchmarks: width 32 below 4 requests and
-    # at 5, 16 at 4 (3-9% ahead of the other), 16 from 6 to 31 and 8 from 32
-    # at every context (8 also at 3 requests from 14k, 12 from 1k and 24 from
-    # 11k, within 2.3% of 16). Its logs also booked rounds that had not
-    # settled (right after a prefill or a batch size change, or at a verify
-    # width change), so its margins are less exact than H16's.
+    # The same with H32 at capture size 80 (256 runs out of memory capturing);
+    # its logs also booked unsettled rounds, so its margins are less exact.
     ("qwen3_5_text", 5120, 64, 32, "gfx950"): WTable.from_json(
         {
             "step": 1024,
@@ -268,16 +190,11 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
 
 @dataclasses.dataclass(frozen=True)
 class VerifyCaps:
-    """A drafter's verify width table ``w_table`` (None: no cap) and where it
-    came from (``env``, ``accept_stats``, ``run_dir``, ``measured`` or
-    ``none``)."""
-
     w_table: WTable | None
     source: str
 
 
 def target_key(hf_text_config) -> tuple[str, int, int]:
-    """A target's (model_type, hidden size, layers) for the measured table."""
     return (
         str(getattr(hf_text_config, "model_type", "") or ""),
         int(getattr(hf_text_config, "hidden_size", 0) or 0),
@@ -286,7 +203,6 @@ def target_key(hf_text_config) -> tuple[str, int, int]:
 
 
 def gpu_arch(device: torch.device | str) -> str:
-    """The GPU architecture (``gfx950``, ``sm_90``; empty off the GPU)."""
     device = torch.device(device)
     if device.type != "cuda" or not torch.cuda.is_available():
         return ""
@@ -296,10 +212,6 @@ def gpu_arch(device: torch.device | str) -> str:
 
 
 def _fit_window(table: WTable | None, window: int, where: str) -> WTable | None:
-    """``table`` to run at verify ``window``: as it is when it names no
-    window or that one; else its caps limited to the narrower of its window
-    and ``window`` (a narrower server window clamps a wider table's caps,
-    and a table never scored widths past its own window), logged."""
     if table is None or table.window in (None, window):
         return table
     limit = min(table.window, window)
@@ -322,19 +234,10 @@ def resolve_verify_caps(
     arch: str,
     run_dir: str = "",
 ) -> VerifyCaps:
-    """The verify width table of ``target`` (:func:`target_key`) at verify
-    ``window`` on ``arch`` with cost data in ``run_dir``: the first that
-    applies in the module docstring's order. A table of another verify
-    window runs with its caps limited to the narrower window
-    (:func:`_fit_window`).
-
-    Raises:
-        ValueError: A table (the environment's or the run directory's) is
-            not one (:func:`parse_w_table`).
-        OSError: The environment's table file does not read.
-    """
-    # Imported here: env imports server_args, which imports the config that
-    # imports this module.
+    """The first that applies: TOKENSPEED_EAGLE_HARNESS_W_TABLE, none while the
+    acceptance curves are measured, the run directory's w_table_h<W>.json, the
+    shipped table, else none. A table of another window is clamped to the narrower."""
+    # Imported here: env -> server_args -> config imports this module.
     from tokenspeed.runtime.utils.env import envs
 
     table_env = envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE

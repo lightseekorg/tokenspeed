@@ -18,10 +18,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""EAGLE-Harness default verify caps: verify width tables (parsing,
-lookup, per cost interval), the measured and run directory tables, the
-automatic fallback and the environment's override (host only)."""
-
 from __future__ import annotations
 
 import os
@@ -109,8 +105,6 @@ def test_w_table_reads_the_nearest_lower_batch_and_last_bucket() -> None:
 
 
 def test_w_table_caps_per_context_bucket() -> None:
-    """The device entries are WTable.cap's at each bucket's start: per live
-    batch size (row 0: none) and bucket, a shorter row repeating its last."""
     table = parse_w_table('{"step": 64, "caps": {"2": [4, 8, 16], "3": [8]}}')
     caps = w_table_caps(table, 4, 16)
     assert caps == [[16] * 3, [16] * 3, [4, 8, 16], [8] * 3, [8] * 3]
@@ -160,8 +154,7 @@ def test_run_dir_table_of_the_verify_window(tmp_path) -> None:
     (tmp_path / run_dir_w_table(16)).write_text(h16)
     (tmp_path / run_dir_w_table(32)).write_text(h32)
     (tmp_path / "w_table.json").write_text(_TABLE)
-    # Each window its own table; another window has none (no other window's
-    # table, no window-free file name).
+    # Each window reads only its own table.
     assert resolve_verify_caps(QWEN, 16, "gfx950", run).w_table == parse_w_table(h16)
     assert resolve_verify_caps(QWEN, 32, "gfx950", run).w_table == parse_w_table(h32)
     assert resolve_verify_caps(QWEN, 8, "gfx950", run) == VerifyCaps(None, "none")
@@ -176,9 +169,6 @@ def test_run_dir_table_of_the_verify_window(tmp_path) -> None:
 
 
 def test_wider_window_table_clamps_to_the_server_window(tmp_path) -> None:
-    """A window-32 table on a server limited to window 16 runs with its
-    width-32 caps clamped to 16; the run directory's table of another window
-    never runs."""
     run = str(tmp_path)
     h32 = '{"step": 1024, "caps": {"1": [32, 16], "5": [16], "16": [8]}, "window": 32}'
     (tmp_path / run_dir_w_table(32)).write_text(h32)
@@ -198,8 +188,6 @@ def test_wider_window_table_clamps_to_the_server_window(tmp_path) -> None:
 
 
 def test_narrower_window_table_verifies_at_most_its_window(tmp_path) -> None:
-    """A window-16 table on a window-32 server never verifies past 16, also
-    below its first batch size."""
     (tmp_path / run_dir_w_table(32)).write_text(
         '{"step": 1024, "caps": {"24": [8]}, "window": 16}'
     )
@@ -254,8 +242,7 @@ def test_environment_table(monkeypatch, tmp_path) -> None:
     path.write_text(_TABLE)
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", str(path))
     assert resolve_verify_caps(("llama", 1, 1), 16, "") == VerifyCaps(table, "env")
-    # W_TABLE="": no table, not even the run directory's or the
-    # measured one.
+    # W_TABLE="": no table at all.
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", "")
     assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == VerifyCaps(
         None, "env"
@@ -268,8 +255,7 @@ def test_environment_table(monkeypatch, tmp_path) -> None:
 def test_accept_stats_calibration_runs_no_table(monkeypatch, tmp_path) -> None:
     (tmp_path / run_dir_w_table(16)).write_text(_TABLE)
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS", "1")
-    # The acceptance curves are measured uncapped: neither the run
-    # directory's table nor the measured one.
+    # The acceptance curves are measured uncapped.
     want = VerifyCaps(None, "accept_stats")
     assert resolve_verify_caps(QWEN, 16, "gfx950", str(tmp_path)) == want
     assert resolve_verify_caps(QWEN, 16, "gfx950") == want

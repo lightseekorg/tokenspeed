@@ -393,7 +393,6 @@ class MambaAttnBackend(AttentionBackend):
         # itself (resolved when a pool binds; see GdnAttnBackend).
         self._verify_fuses_output_norm = False
         self._verify_commit_ctx = None
-        # Rows per request of the round's narrower verify graph (None: window).
         self._verify_payload_width: int | None = None
         self._verify_copy_tables: dict[str, torch.Tensor | int | None] | None = None
 
@@ -877,31 +876,23 @@ class MambaAttnBackend(AttentionBackend):
         self.tree_verify = inputs
 
     def _tree_parents(self, bs: int, nodes: int) -> torch.Tensor | None:
-        """Each request's parents of its ``nodes`` leading (verified) nodes,
-        request-major at the buffer's front (a narrower verify gathers them
-        there: ``EagleHarness._narrow_verify``)."""
         if self.tree_verify is None:
             return None
         return self.tree_verify.parent.view(-1)[: bs * nodes].view(bs, nodes)
 
     def _verify_ancestors(self, bs: int, nodes: int) -> torch.Tensor | None:
-        """The draft tree's ancestor masks of the ``nodes`` leading nodes, as
-        ``_tree_parents`` lays them out; a chain needs no runtime tree
-        metadata."""
+        """The draft tree's ancestor masks of the ``nodes`` leading nodes; a
+        chain needs no runtime tree metadata."""
         if self.tree_verify is not None:
             return self.tree_verify.mask[: bs * nodes].view(bs, nodes)
         return None
 
     def set_verify_query_width(self, rows_per_request: int | None) -> None:
-        """The rows per request the round's verify graph forwards: its ReplaySSM
-        payload holds them request-major at that spacing (``None``: the
-        window). Cleared by the next verify metadata refresh."""
         self._verify_payload_width = rows_per_request
 
     def _verify_node_states(self, bs: int, nodes: int) -> torch.Tensor | None:
         """Per-node recurrent states a ``nodes``-node tree verify writes, or
-        None where its kernel needs none (or the workspace is off): the
-        workspace's leading ``bs * nodes`` rows as ``[bs, nodes, ...]``."""
+        None where its kernel needs none (or the workspace is off)."""
         if self._tree_node_states is None or not gdn_tree_verify_needs_node_states(
             nodes, state_dtype=self._tree_node_states.dtype, q_dtype=self.dtype
         ):
@@ -1066,8 +1057,7 @@ class MambaAttnBackend(AttentionBackend):
         )
         if self.replay_ssm:
             replay = self._gdn_replay
-            # A narrower verify wrote each request's payload rows at its own
-            # spacing (the scratch rows above keep the window's).
+            # Payload rows use the verified width's spacing, scratch rows the window's.
             payload_width = self._verify_payload_width or draft_token_num
             if accepted_path is not None:
                 if payload_width != draft_token_num:

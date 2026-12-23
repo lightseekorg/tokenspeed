@@ -18,12 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""EAGLE-Harness verify graph widths and the speculative CUDA graph sizes.
-
-Pure helpers (no device kernels: ``offline_w`` imports them on hosts
-without an accelerator) that serving, ``measure_run`` and ``offline_w``
-share, and the full-window record a measured batch keeps with its cost.
-"""
+"""EAGLE-Harness verify graph widths, shared by serving, measure_run and offline_w;
+no device kernels, so offline_w runs on hosts without an accelerator."""
 
 from __future__ import annotations
 
@@ -41,40 +37,26 @@ __all__ = [
     "write_full_window",
 ]
 
-# The largest batch speculative serving runs in a CUDA graph by default
-# (ServerArgs' --max-cudagraph-capture-size; 8 on GPUs under 25 GB with
-# fewer than 4 ranks). Cost data without a full-window record was measured
-# by an engine whose eager batches, above it, verified the full window:
-# offline_w costs them so.
+# ServerArgs' default speculative --max-cudagraph-capture-size (8 under 25 GB with
+# fewer than 4 ranks). Cost data without a full-window record verified the batches
+# past it at the full window.
 DEFAULT_SPECULATIVE_CAPTURE_SIZE = 80
-# A measured batch's record, beside its samples (test/bs_<n>) and its cost
-# (cost/bs_<n>): {"full_window": whether the measurement engine verified the
-# batch at the full window at every width}.
+# In test/bs_<n> and cost/bs_<n>: whether the engine verified every width at the
+# full window.
 FULL_WINDOW_RECORD = "verify_graph.json"
 
 # The narrowest verify width a one-request decode graph captures below the
-# full window (num_draft_tokens, always captured too); the next ones double
-# it. EAGLE-4's measured verify widths.
+# full window (num_draft_tokens, always captured too); the next ones double it.
 MIN_VERIFY_WIDTH = 8
-# A batch's ladder starts at width 4: a batch's verify cost grows with its
-# rows, and EAGLE-4 normalizes every width's cost by width 1's and tiers the
-# batch size by width 8's ratio to it. Padding widths 1 and 4 to 8 rows reads
-# as a flat cost up to width 8 (the cheapest tier at every batch size) and
-# prices the step to 16 in units of a width-8 verify. Width 1 (the root alone)
-# runs as 4 rows: a one-row verify would take the attention backends' decode
-# path, and a batch's verify is weight-bound up to about 128 rows. Linear
-# attention packs a batch's tree verify from width 4 (tree_node_state_nodes).
+# A batch's ladder starts at width 4: padded to 8 rows, widths 1 and 4 would cost
+# as width 8, flattening the cost ratio EAGLE-4 tiers batches by. Width 1 runs as
+# 4 rows: a one-row verify would take the attention backends' decode path.
 BATCH_MIN_VERIFY_WIDTH = 4
 
 
 def verify_graph_widths(
     batch_size: int, window: int, *, full_only: bool
 ) -> tuple[int, ...]:
-    """The rows per request a tree round's verify graphs of ``batch_size``
-    requests forward, ascending: 8, 16, 32, ... below the ``window``
-    (num_draft_tokens; ``MIN_VERIFY_WIDTH`` doubled, a batch's start at
-    ``BATCH_MIN_VERIFY_WIDTH``, 4), then the window; the window alone when
-    ``full_only`` (chains, and rounds chained on the device)."""
     if full_only:
         return (window,)
     widths = []
@@ -88,8 +70,6 @@ def verify_graph_widths(
 def verify_graph_width(
     batch_size: int, verify_num: int, window: int, *, full_only: bool
 ) -> int:
-    """The rows per request the verify of a round's ``verify_num`` nodes
-    forwards: the narrowest :func:`verify_graph_widths` holding them."""
     return next(
         w
         for w in verify_graph_widths(batch_size, window, full_only=full_only)
@@ -98,9 +78,6 @@ def verify_graph_width(
 
 
 def write_full_window(batch_dir: str, full_window: bool) -> None:
-    """Record under ``batch_dir`` (``test/bs_<n>`` or ``cost/bs_<n>``)
-    whether the batch's verifies forwarded the full window at every width
-    (:data:`FULL_WINDOW_RECORD`)."""
     os.makedirs(batch_dir, exist_ok=True)
     path = os.path.join(batch_dir, FULL_WINDOW_RECORD)
     with open(path, "w", encoding="utf-8") as f:
@@ -108,8 +85,6 @@ def write_full_window(batch_dir: str, full_window: bool) -> None:
 
 
 def read_full_window(batch_dir: str) -> bool | None:
-    """:func:`write_full_window`'s record under ``batch_dir``; None without
-    one (cost data measured before the record)."""
     path = os.path.join(batch_dir, FULL_WINDOW_RECORD)
     if not os.path.exists(path):
         return None

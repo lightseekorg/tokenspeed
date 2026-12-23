@@ -484,8 +484,6 @@ def test_compact_window_rows_moves_every_buffer(nodes):
 
 
 def test_compact_window_rows_compiles_once_across_window_widths():
-    """A narrower verify's window width is a runtime value: once warm at one
-    width, every other width (4, 8, ... below the window) compiles nothing."""
     rows = torch.zeros(128, 64, dtype=torch.int32, device="cuda")
     addresses = torch.tensor([rows.data_ptr()], dtype=torch.int64, device="cuda")
 
