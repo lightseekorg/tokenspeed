@@ -342,12 +342,15 @@ or `sonic` under standard verification, or with
 walk records a dense `q` instead: each step draws through the shared proposal
 sampler over a whole-vocabulary logit row holding the `K` edges' scores at
 their candidates and `-inf` elsewhere, recording `q` as a whole-vocabulary row
-(zero off the candidates) in `RuntimeStates.draft_probs`. Because these
-verifiers evaluate the exact filtered target distribution, requests with top-p
+(zero off the candidates) in `RuntimeStates.draft_probs`. Requests with top-p
 only (top-k disabled, `top_p < 1`) also sample proposals on this path rather
 than falling back to the greedy best edge, and
 `--spec-reject-draft-prob-threshold` applies (fresh admissions and PD landings
-hold the sentinel and reject on their first verify).
+hold the sentinel and reject on their first verify). `flashinfer`,
+`flashinfer_full`, and block verification evaluate the exact filtered target
+distribution over the full vocabulary; `sonic` applies the draft-probability
+rule over its top-128 target candidates (with `top_p` taken over those
+candidates' mass).
 
 - Memory: the same persistent full-vocabulary proposal table as the step
   drafters, `(C + 2) x num_draft_tokens x vocab_size x 4` bytes per rank (about

@@ -32,9 +32,11 @@ dense verifier (``flashinfer``, ``flashinfer_full``, ``sonic``) or under block
 verification, each step's draw goes through the shared proposal sampler over a
 vocabulary row holding the edges' scores at their candidates and ``-inf``
 elsewhere, recording ``q`` as a whole-vocabulary row (zero off the candidates)
-in ``RuntimeStates.draft_probs``; because those verifiers evaluate the exact
-filtered target law, requests served by top-p alone also sample proposals on
-the dense path, where the sparse verify falls back to exact match.
+in ``RuntimeStates.draft_probs``. Requests served by top-p alone also sample
+proposals on the dense path, where the sparse verify falls back to exact match.
+``flashinfer``, ``flashinfer_full``, and block verification check ``q`` against
+the exact filtered target law; ``sonic`` applies the draft-probability rule
+over its top-128 target candidates (with ``top_p`` over those candidates' mass).
 """
 
 from __future__ import annotations
