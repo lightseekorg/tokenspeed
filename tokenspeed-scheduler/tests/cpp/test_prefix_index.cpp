@@ -2043,7 +2043,7 @@ TEST(PrefixCacheIndexParentEntriesTest, PackedParentSuspensionHandlesPinRelocate
 
     // First scan discovers pin on slot 0 and suspends parent 1.
     EXPECT_TRUE(collect_parents().empty());
-    // While suspended, parent 1 is absent from parent_order so PeekParentEpoch is nullopt.
+    // While suspended, parent 1 is absent from parent_eviction_order so PeekParentEpoch is nullopt.
     EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
 
     // Touch slot 0 to a newer epoch while parent 1 is suspended; epoch update must carry over on resume.
@@ -2055,7 +2055,7 @@ TEST(PrefixCacheIndexParentEntriesTest, PackedParentSuspensionHandlesPinRelocate
     ASSERT_EQ(b2->Location(), (CacheBlockLocation{1, 2}));
     index.Relocate(pool, {1, 0}, b2);
     b0.reset();  // Releases old slot 0 without touching parent 1's resumed state.
-    // Still pinned by b2, so scan suspends parent 1 on watched_slot == 2.
+    // Still pinned by b2, so scan suspends parent 1 on pinned_slot == 2.
     EXPECT_TRUE(collect_parents().empty());
     EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
 
@@ -2089,7 +2089,8 @@ TEST(PrefixCacheIndexParentEntriesTest, PackedParentSuspensionHandlesPinRelocate
     priv3.reset();  // Last private occupant leaves (remaining_occupied == parent.count) -> resumes!
     EXPECT_EQ(collect_parents(), (std::vector<std::pair<std::uint64_t, std::int32_t>>{{60, 1}}));
 
-    // 4) Suspend parent 1 on a pin, then Invalidate() the tier -> must leave parent_order empty with no dangling refs.
+    // 4) Suspend parent 1 on a pin, then Invalidate() the tier -> must leave parent_eviction_order empty with no
+    // dangling refs.
     CacheBlockRef pin = index.Find(pool, k2);
     ASSERT_TRUE(pin);
     EXPECT_TRUE(collect_parents().empty());
@@ -2125,7 +2126,7 @@ TEST(PrefixCacheIndexParentEntriesTest, PackedParentInvalidatingWatchedSlotResum
 
     // Case 1: Extra copy keeps b0's refcount above 1 across Invalidate(k0) so
     // finishRelease does not fire pin_observer and resuming parent 1 depends on
-    // resumeWatchedSlotOnUncount.
+    // uncountInParent calling ParentEvictionOrder::OnSlotRemoved.
     CacheBlockRef b0 = pool.AcquireBlock(kGroupId);
     CacheBlockRef b0_extra = b0;
     CacheBlockRef b1 = pool.AcquireBlock(kGroupId);
