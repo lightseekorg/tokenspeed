@@ -22,6 +22,7 @@
 
 import ctypes
 import ctypes.util
+import errno
 import gc
 import json
 import logging
@@ -35,6 +36,7 @@ import psutil
 import pytest
 import torch
 
+from tokenspeed.runtime.cache import host_allocation
 from tokenspeed.runtime.cache.host_allocation import (
     _mapping_huge_page_bytes,
     allocate_host_buffer,
@@ -264,6 +266,55 @@ def test_collapse_warns_on_a_kernel_without_madv_collapse(
     assert "no MADV_COLLAPSE" in caplog.text
     del buffer
     mapping.close()
+
+
+class _FailingMadvise:
+    """Answers ``failures`` calls with EINVAL, as the kernel does for a page
+    under migration, which a test cannot cause on demand."""
+
+    def __init__(self, failures: int):
+        self.failures = failures
+        self.calls = 0
+
+    def madvise(self, address, length, advice) -> int:
+        self.calls += 1
+        if self.calls > self.failures:
+            return 0
+        ctypes.set_errno(errno.EINVAL)
+        return -1
+
+
+@pytest.mark.parametrize(
+    ("failures", "huge_bytes", "calls", "outcome"),
+    [
+        (1, 0, 2, "collapsed"),
+        (99, 2 << 20, 10, "warned"),
+        (99, 0, 10, "raised"),
+    ],
+)
+def test_collapse_retries_a_page_under_migration(
+    monkeypatch, caplog, failures, huge_bytes, calls, outcome
+):
+    libc = _FailingMadvise(failures)
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: libc)
+    monkeypatch.setattr(host_allocation, "_COLLAPSE_RETRY_SECONDS", 0.0)
+    monkeypatch.setattr(launcher, "kernel_supports_madv_collapse", lambda release: True)
+    monkeypatch.setattr(
+        host_allocation,
+        "_mapping_huge_page_bytes",
+        lambda address: (8 << 20, huge_bytes),
+    )
+    buffer = torch.empty(8 << 20, dtype=torch.uint8)
+    with caplog.at_level(
+        logging.WARNING, logger="tokenspeed.runtime.cache.host_allocation"
+    ):
+        if outcome == "raised":
+            with pytest.raises(OSError, match="MADV_COLLAPSE"):
+                collapse_to_huge_pages(buffer, purpose="test buffer")
+        else:
+            collapse_to_huge_pages(buffer, purpose="test buffer")
+    assert libc.calls == calls
+    assert ("left the rest in 4 KiB pages" in caplog.text) == (outcome == "warned")
 
 
 @pytest.mark.skipif(

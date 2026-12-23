@@ -190,6 +190,9 @@ Beam heading). Keep them when you edit this list. -->
   from the base checkpoint.
 - <a id="glm-5-3-flash"></a>[GLM-5.3-Flash](glm-5-3-flash.md): Serve on NVIDIA
   or AMD with MTP and optional multimodal requests.
+- <a id="glm-5-4"></a>[GLM-5.4](glm-5-4.md): Serve the MXFP8 checkpoint
+  with native MTP: on four B300 GPUs with attention data parallelism, expert
+  parallelism, and optional MegaMoE, or on eight AMD GPUs.
 
 ### gpt-oss
 

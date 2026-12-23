@@ -845,6 +845,15 @@ class Mailbox:
             )
 
     @gluon.jit
+    def raise_flags_at(self, region: gl.constexpr, indices, mask):
+        """Publish a tensor of local flags after this CTA's bulk stores."""
+        gl.static_assert(not schedule.is_peer(self.plan, region))
+        _extern.release_wait_vmem()
+        gl.barrier()
+        values = gl.full(indices.shape, 1, gl.int32, indices.type.layout)
+        self.put(region, indices, values, mask)
+
+    @gluon.jit
     def store_words_peer(self, region: gl.constexpr, peer, index, values, mask=None):
         """:meth:`store_words` into rank ``peer``'s copy of peer region
         ``region`` (``peer`` may be this rank), published with

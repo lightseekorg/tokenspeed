@@ -3526,12 +3526,17 @@ parameter; a group of one rank selects every row whole.
 * **Exactness.** Either split selects the set of pools the replicated
   selection does, except pools whose FP32 scores tie a row's
   `topk_pools`-th within rounding. The gfx950 scorers round a row's scores
-  with its place in a tile, and the radix selectors break exact ties in
-  arrival order, so the replicated selection already swaps such pools
-  between ranks and runs (about one pool in one row of a thousand on random
-  keys); a split hands every rank the same selection instead. Neither
-  fixes the order of a row's pools, which the radix selectors emit in a
-  run-dependent order.
+  with its place in a tile, so such pools can swap between the replicated
+  and the split selections (about one pool in one row of a thousand on
+  random keys). A radix selector that breaks exact ties in arrival order
+  also swaps them between ranks and runs. The gfx950 selector does not. By
+  default it keeps the tied pools that FlashInfer's deterministic top-k
+  keeps: ascending `p % 1024`, then `p`, for the offset `p` from the row's
+  first pool or part column, with `-0.0` below `+0.0` (see the
+  tokenspeed-kernel-amd ops README). It emits a row's pools in ascending pool order. The merge of a
+  split keeps its own rule instead: zeros tie, and the first tied
+  candidates in candidate order fill the places. A split hands every rank
+  the same selection.
 
 ## Code placement
 

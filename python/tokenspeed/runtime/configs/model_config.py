@@ -82,6 +82,8 @@ _MLA_ARCHITECTURES = frozenset(
 )
 _DSA_ARCHITECTURES = frozenset(
     {
+        "GlmLoopForConditionalGeneration",
+        "GlmLoopForConditionalGenerationNextN",
         "GlmMoeDsaForCausalLM",
         "GlmMoeDsaForCausalLMNextN",
         "Glm53FlashForConditionalGeneration",
@@ -110,6 +112,7 @@ _DOUBLE_ATTENTION_LAYER_ARCHITECTURES = frozenset(
 # per visit.
 _CACHE_LAYER_VIEW_ARCHITECTURES = frozenset(
     {
+        "GlmLoopForConditionalGeneration",
         "Inkling2ForConditionalGeneration",
         "Inkling2LoopForConditionalGeneration",
         "NemotronHForCausalLM",
@@ -1449,6 +1452,7 @@ def is_multimodal_model(model_architectures: list[str] | None):
         "KimiK25ForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
         "Glm53FlashForConditionalGeneration",
         "InklingForConditionalGeneration",
         "Inkling2ForConditionalGeneration",

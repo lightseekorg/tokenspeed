@@ -45,6 +45,8 @@ _MADV_COLLAPSE = 25
 # made; the reclaim it starts can free one for a later attempt.
 _COLLAPSE_ATTEMPTS = 10
 _COLLAPSE_RETRY_SECONDS = 1.0
+# The kernel also answers EINVAL when it meets a page that is being migrated.
+_COLLAPSE_RETRY_ERRORS = (errno.EAGAIN, errno.ENOMEM, errno.EINVAL)
 # x86-64's PMD page, the transparent huge page the launcher's glibc tunable maps.
 _HUGE_PAGE_BYTES = 2 << 20
 # Node mask width passed to the memory-policy calls; covers any host's node ids.
@@ -371,9 +373,10 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
     registration gets here, and its 4 KiB pages stay movable.
 
     Raises:
-        OSError: ``MADV_COLLAPSE`` failed for a reason other than finding no
-            free huge page (``EAGAIN``, ``ENOMEM``), which is logged instead
-            with the coverage reached.
+        OSError: ``MADV_COLLAPSE`` failed for a reason that a retry cannot
+            change. Finding no free huge page (``EAGAIN``, ``ENOMEM``) or a
+            page under migration (``EINVAL`` in a range that holds huge
+            pages) is logged instead with the coverage reached.
     """
     import time
 
@@ -401,7 +404,7 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
             ctypes.c_void_p(begin), ctypes.c_size_t(end - begin), _MADV_COLLAPSE
         )
         error = ctypes.get_errno() if failed else 0
-        if error not in (errno.EAGAIN, errno.ENOMEM) or attempt == _COLLAPSE_ATTEMPTS:
+        if error not in _COLLAPSE_RETRY_ERRORS or attempt == _COLLAPSE_ATTEMPTS:
             break
         time.sleep(_COLLAPSE_RETRY_SECONDS)
     size, huge = _mapping_huge_page_bytes(start)
@@ -409,10 +412,11 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
         f"{huge / (1 << 30):.1f} of {size / (1 << 30):.1f} GiB in huge pages "
         f"after {attempt} MADV_COLLAPSE calls in {time.monotonic() - began:.1f} s"
     )
-    if error in (errno.EAGAIN, errno.ENOMEM):
+    # A range that already holds huge pages is valid, so its EINVAL is temporary.
+    if error in (errno.EAGAIN, errno.ENOMEM) or (error == errno.EINVAL and huge):
         logger.warning(
-            f"{purpose}: {coverage}; MADV_COLLAPSE found no free huge page for the "
-            f"rest ({os.strerror(error)}), whose migrations will stall this rank"
+            f"{purpose}: {coverage}; MADV_COLLAPSE left the rest in 4 KiB pages "
+            f"({os.strerror(error)}), whose migrations will stall this rank"
         )
     elif error:
         raise OSError(error, f"MADV_COLLAPSE of {purpose} failed: {os.strerror(error)}")

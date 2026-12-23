@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 
 # ===-----------------------------------------------------------------------===#
-# MXFP4 MegaMoE: DeepSeek V4/V4.1 (NVIDIA Blackwell)
+# MXFP4 and MXFP8 MegaMoE (NVIDIA Blackwell)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -81,7 +81,9 @@ _DISABLE_WARMUP_ENV = "TOKENSPEED_DISABLE_MEGA_MOE_WARMUP"
 # The (live, padded) request counts of the forward being run; see
 # mega_moe_live_requests.
 _live_requests: torch.Tensor | None = None
-_symm_buffer_cache: dict[tuple[int, int, int, int, int, int, int, int], object] = {}
+_symm_buffer_cache: dict[tuple[int, int, int, int, int, int, int, int, str], object] = (
+    {}
+)
 _warmed_configs: set[
     tuple[
         int,
@@ -94,6 +96,7 @@ _warmed_configs: set[
         int,
         float | None,
         bool,
+        str,
         tuple[int, int, bool] | None,
     ]
 ] = set()
@@ -111,6 +114,12 @@ class _DeepGemmMegaMoEState:
     @property
     def num_shared_experts(self) -> int:
         return 0 if self.shared_l1_weights is None else 1
+
+    @property
+    def mma_type(self) -> str:
+        return (
+            "fp8xfp8" if self.l1_weights[0].dtype == torch.float8_e4m3fn else "fp8xfp4"
+        )
 
 
 def _expected_shapes(
@@ -226,7 +235,37 @@ def deep_gemm_mxfp4_mega_moe_process_weights(
     if w13_weight.dtype != torch.uint8 or w2_weight.dtype != torch.uint8:
         raise ValueError("MegaMoE packed checkpoint weights must have dtype uint8")
 
-    w13_weight = _interleave_gate_up_(w13_weight.view(torch.int8), 8)
+    return _prepare_mega_moe_weights(
+        w,
+        w13_weight.view(torch.int8),
+        w13_weight_scale,
+        w2_weight.view(torch.int8),
+        w2_weight_scale,
+    )
+
+
+def deep_gemm_mxfp8_mega_moe_process_weights(
+    plan: dict, w: torch.nn.Module
+) -> _DeepGemmMegaMoEState:
+    return _prepare_mega_moe_weights(
+        w,
+        w.w13_weight.data,
+        w.w13_weight_scale_inv.data,
+        w.w2_weight.data,
+        w.w2_weight_scale_inv.data,
+    )
+
+
+def _prepare_mega_moe_weights(
+    w: torch.nn.Module,
+    w13_weight: torch.Tensor,
+    w13_weight_scale: torch.Tensor,
+    w2_weight: torch.Tensor,
+    w2_weight_scale: torch.Tensor,
+) -> _DeepGemmMegaMoEState:
+    w13_weight = _interleave_gate_up_(w13_weight.view(torch.int8), 8).view(
+        w13_weight.dtype
+    )
     w13_scale = _pack_ue8m0_scale_(w13_weight_scale)
     w13_scale = _reorder_scale_rows_(w13_scale, True, 8)
     w2_scale = _pack_ue8m0_scale_(w2_weight_scale)
@@ -234,7 +273,7 @@ def deep_gemm_mxfp4_mega_moe_process_weights(
 
     state = _DeepGemmMegaMoEState(
         l1_weights=(w13_weight, w13_scale),
-        l2_weights=(w2_weight.view(torch.int8), w2_scale),
+        l2_weights=(w2_weight, w2_scale),
         device=w13_weight.device,
         shared_l1_weights=None,
         shared_l2_weights=None,
@@ -374,6 +413,7 @@ def _get_symm_buffer(
         hidden_size,
         intermediate_size,
         state.num_shared_experts,
+        state.mma_type,
     )
     buffer = _symm_buffer_cache.get(key)
     if buffer is None:
@@ -385,6 +425,7 @@ def _get_symm_buffer(
             hidden_size,
             intermediate_size,
             num_shared_experts=state.num_shared_experts,
+            mma_type=state.mma_type,
         )
         _symm_buffer_cache[key] = buffer
     return buffer
@@ -611,7 +652,7 @@ def _warmup_mega_moe_jit(
     torch.cuda.synchronize()
 
 
-def warmup_deep_gemm_mxfp4_mega_moe(
+def warmup_deep_gemm_mega_moe(
     plan: dict, w: torch.nn.Module, *, eplb_dispatch: EplbDispatch | None = None
 ) -> None:
     if get_pdl() != pdl_enabled():
@@ -650,6 +691,7 @@ def warmup_deep_gemm_mxfp4_mega_moe(
         state.num_shared_experts,
         activation_clamp,
         fast_math,
+        state.mma_type,
         eplb_key,
     )
     if warmup_key in _warmed_configs:
@@ -684,28 +726,21 @@ def warmup_deep_gemm_mxfp4_mega_moe(
     _warmed_configs.add(warmup_key)
 
 
-if _HAS_DEEP_GEMM:
-
-    @register_kernel(
+def _register_mega_moe(name, weight_dtype, tensor_core, preprocessor, **traits):
+    return register_kernel(
         "moe",
         "apply",
-        name="deep_gemm_mxfp4_mega_moe_apply",
+        name=name,
         solution="mega_moe",
         capability=CapabilityRequirement(
             vendors=frozenset({"nvidia"}),
             min_arch_version=ArchVersion(10, 0),
             max_arch_version=ArchVersion(10, 9),
-            required_features=frozenset({"tensor_core:f4"}),
+            required_features=frozenset({tensor_core}),
         ),
-        signatures=frozenset(
-            {
-                format_signature(
-                    x=dense_tensor_format(torch.bfloat16),
-                )
-            }
-        ),
+        signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
         traits={
-            "weight_dtype": frozenset({"mxfp4"}),
+            "weight_dtype": frozenset({weight_dtype}),
             "activation": frozenset({"silu", "swiglu"}),
             "routing_mode": frozenset({"precomputed_topk"}),
             "supports_deferred_finalize": frozenset({False}),
@@ -718,11 +753,16 @@ if _HAS_DEEP_GEMM:
             "activation_clamped": frozenset({False, True}),
             "internal_activation_dtype": frozenset({"input"}),
             "supports_bias": frozenset({False}),
+            **traits,
         },
         priority=Priority.SPECIALIZED,
-        weight_preprocessor=deep_gemm_mxfp4_mega_moe_process_weights,
+        weight_preprocessor=preprocessor,
     )
-    def deep_gemm_mxfp4_mega_moe_apply(
+
+
+if _HAS_DEEP_GEMM:
+
+    def _deep_gemm_mega_moe_apply(
         plan: dict,
         x: torch.Tensor,
         w: torch.nn.Module,
@@ -838,8 +878,30 @@ if _HAS_DEEP_GEMM:
             topk_idx=symm_buffer.topk_idx[:num_tokens],
         )
 
+    @_register_mega_moe(
+        "deep_gemm_mxfp4_mega_moe_apply",
+        "mxfp4",
+        "tensor_core:f4",
+        deep_gemm_mxfp4_mega_moe_process_weights,
+    )
+    def deep_gemm_mxfp4_mega_moe_apply(*args, **kwargs):
+        return _deep_gemm_mega_moe_apply(*args, **kwargs)
+
+    @_register_mega_moe(
+        "deep_gemm_mxfp8_mega_moe_apply",
+        "fp8",
+        "tensor_core:f8",
+        deep_gemm_mxfp8_mega_moe_process_weights,
+        fp8_scale_block_shape=frozenset({(1, 32)}),
+    )
+    def deep_gemm_mxfp8_mega_moe_apply(*args, **kwargs):
+        return _deep_gemm_mega_moe_apply(*args, routing_staged=False, **kwargs)
+
     deep_gemm_mxfp4_mega_moe_apply._tokenspeed_warmup = (  # type: ignore[attr-defined]
-        warmup_deep_gemm_mxfp4_mega_moe
+        warmup_deep_gemm_mega_moe
+    )
+    deep_gemm_mxfp8_mega_moe_apply._tokenspeed_warmup = (  # type: ignore[attr-defined]
+        warmup_deep_gemm_mega_moe
     )
     deep_gemm_mxfp4_mega_moe_apply._tokenspeed_fuse_shared_expert = (  # type: ignore[attr-defined]
         fuse_deep_gemm_mxfp4_mega_moe_shared_expert

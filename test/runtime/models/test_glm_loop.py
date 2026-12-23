@@ -1,0 +1,1398 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+import json
+import math
+import subprocess
+import sys
+from dataclasses import replace
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.multiprocessing as mp
+from tokenspeed_kernel.numerics.torch.attention.mha import torch_merge_attention_states
+from tokenspeed_kernel.ops.attention.prologue import LatentKVCache, MLAPrologueOutput
+from tokenspeed_kernel.ops.gemm.flashinfer import (
+    has_flashinfer_mxfp8,
+    swizzle_mxfp8_scale,
+)
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.traits import FLASHINFER_TIE_ORDER_FEATURE
+
+from tokenspeed.runtime.configs.glm_loop_config import GlmLoopConfig
+from tokenspeed.runtime.configs.model_config import ModelConfig
+from tokenspeed.runtime.distributed.comm_manager import CommManager
+from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+from tokenspeed.runtime.execution.weight_loader import weights_region
+from tokenspeed.runtime.layers import rotary_embedding
+from tokenspeed.runtime.layers.attention.backends.paged.router import PagedGroupView
+from tokenspeed.runtime.layers.attention.configs.glm_loop import GlmLoopDSAConfig
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import cache_recipe
+from tokenspeed.runtime.layers.attention.registry import (
+    _create_attn_config,
+    _resolve_attn_side,
+    _resolve_cache_family,
+)
+from tokenspeed.runtime.layers.paged_attention import PagedAttention
+from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
+from tokenspeed.runtime.layers.rotary_embedding import RotaryEmbedding
+from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK, GlmDsaPrefillTopK
+from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.server_args import (
+    PortArgs,
+    ServerArgs,
+    draft_takes_decode_monokernel,
+)
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+if current_platform().is_cdna4 and not torch.cuda.is_available():
+    # The vision import probes the Triton driver even for a text-only model.
+    from tokenspeed_kernel._triton import triton
+
+    with patch.object(type(triton.runtime.driver), "active") as driver:
+        driver.get_current_target.return_value.backend = "hip"
+        from tokenspeed.runtime.models import glm_loop
+else:
+    from tokenspeed.runtime.models import glm_loop
+
+
+def _text_config(**overrides):
+    text = dict(
+        dtype="bfloat16",
+        vocab_size=256,
+        hidden_size=6144,
+        num_attention_heads=64,
+        num_key_value_heads=64,
+        num_hidden_layers=3,
+        num_nextn_predict_layers=1,
+        loop_layers=1,
+        loop_cycles=2,
+        loop_swa_window=128,
+        kv_lora_rank=512,
+        q_lora_rank=2048,
+        qk_nope_head_dim=192,
+        qk_rope_head_dim=64,
+        v_head_dim=256,
+        index_head_dim=128,
+        index_n_heads=32,
+        index_topk=2048,
+        max_position_embeddings=2048,
+        rope_parameters=dict(
+            rope_type="default", rope_theta=10000, mrope_section=[8, 12, 12]
+        ),
+    )
+    return text | overrides
+
+
+def _check_glm_loop_mxfp8_scales():
+    config = GlmLoopConfig(
+        text_config=_text_config(
+            hidden_size=128,
+            intermediate_size=128,
+            hidden_act="silu",
+            first_k_dense_replace=1,
+            n_routed_experts=None,
+            rms_norm_eps=1e-6,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+            num_hidden_layers=1,
+            loop_prelude_layers=0,
+            q_lora_rank=128,
+            kv_lora_rank=128,
+            qk_nope_head_dim=128,
+            v_head_dim=128,
+            index_n_heads=1,
+        )
+    )
+    mapping = Mapping(rank=0, world_size=1)
+    global_server_args_dict["mapping"] = mapping
+    quant = Mxfp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[1, 32])
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    pdl_enabled(True)
+    with (
+        weights_region(
+            saver, ServerArgs(model=""), device="cuda", is_draft_worker=False
+        ),
+        torch.device("cuda"),
+    ):
+        model = glm_loop.GlmLoopForConditionalGeneration(
+            config, mapping, quant, is_multimodal_active=False
+        )
+        proj = model.model.layers[0].self_attn.o_proj
+        proj.weight_scale_inv.fill_(127)
+        model.post_quant_warmup()
+    prepared = proj.quant_method.prepared_weight_scales
+    address = prepared.data_ptr()
+    torch.testing.assert_close(
+        prepared, swizzle_mxfp8_scale(proj.weight_scale_inv, *proj.weight.shape)
+    )
+    for scale in (128, 129):
+        proj.weight_scale_inv.fill_(scale)
+        model.post_quant_warmup()
+        expected = swizzle_mxfp8_scale(proj.weight_scale_inv, *proj.weight.shape).cpu()
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        assert not any(
+            segment["device"] == torch.cuda.current_device()
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+            for segment in torch.cuda.memory_snapshot()
+        )
+        saver.resume(tag="weights")
+        assert proj.quant_method.prepared_weight_scales.data_ptr() == address
+        torch.testing.assert_close(prepared.cpu(), expected)
+
+
+@pytest.mark.skipif(not has_flashinfer_mxfp8(), reason="requires FlashInfer MXFP8")
+def test_glm_loop_prepared_mxfp8_scales_survive_weight_release():
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.models.test_glm_loop import "
+                "_check_glm_loop_mxfp8_scales; _check_glm_loop_mxfp8_scales()",
+            ],
+            cwd=Path(__file__).resolve().parents[3],
+            check=True,
+            timeout=90,
+        )
+
+
+@pytest.mark.parametrize("decode_monokernel", [False, True])
+def test_glm_loop_checkpoint_plans_separate_lcm_groups(
+    tmp_path, monkeypatch, decode_monokernel
+):
+    if current_platform().is_amd and not torch.cuda.is_available():
+        monkeypatch.setattr(
+            "tokenspeed.runtime.utils.server_args.get_amdgpu_memory_capacity",
+            lambda: current_platform().total_memory // (1024 * 1024),
+        )
+    text = _text_config()
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            dict(
+                model_type="glm_loop",
+                architectures=["GlmLoopForConditionalGeneration"],
+                text_config=text,
+            )
+        )
+    )
+    args = ServerArgs(
+        model=str(tmp_path),
+        device="cpu",
+        decode_monokernel=decode_monokernel,
+        world_size=1,
+        max_model_len=2048,
+        max_num_seqs=2,
+        chunked_prefill_size=256,
+        kv_cache_dtype="bfloat16",
+        enable_prefix_caching=True,
+        enforce_eager=True,
+    )
+    args.mapping.rank = 0
+    model = ModelConfig(args.model, model_override_args="{}", server_args=args)
+    attn = _create_attn_config(args, model)
+    draft = ModelConfig(
+        args.model, model_override_args="{}", server_args=args, is_draft_worker=True
+    )
+    assert model.hf_text_config.decode_monokernel is decode_monokernel
+    assert not draft.hf_text_config.decode_monokernel
+    draft_attn = _create_attn_config(args, draft, is_draft=True)
+    if current_platform().is_cdna4:
+        # Both read the full-history index and must break score ties alike.
+        for config in (attn, draft_attn):
+            spec = config.component(GlmLoopDSAConfig)
+            assert spec.indexer_topk_features == {FLASHINFER_TIE_ORDER_FEATURE}
+    family = _resolve_cache_family(
+        _resolve_attn_side(model, requested_backend=args.attention_backend), attn
+    )
+    setup = cache_recipe(
+        family,
+        server_args=args,
+        model_config=model,
+        attn_config=attn,
+        draft_model_config=draft,
+        draft_attn_config=draft_attn,
+        cache_budget_bytes=32 << 20,
+        probe_batch_rows=None,
+        decode_input_tokens=4,
+        overlap_schedule_depth=0,
+    ).setup()
+
+    full, window = setup.spec.cache_group_specs
+    assert full.attn_kind == "full_history"
+    assert window.attn_kind == "sliding_window"
+    assert window.sliding_window_tokens == 128
+    assert not window.replayable
+    assert [
+        field.field_id
+        for field in setup.spec.memory_plan.fields
+        if field.group_id == window.group_id
+    ] == ["layer.3.latent_kv"]
+    assert {
+        field.field_id
+        for field in setup.spec.memory_plan.fields
+        if field.group_id == full.group_id and field.field_id.startswith("layer.4.")
+    } == {"layer.4.latent_kv", "layer.4.index_k"}
+
+
+def _check_eager_prefill_after_startup(rank, args, ports):
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager as pg_manager,
+    )
+    from tokenspeed.runtime.engine.rank_setup import init_distributed
+    from tokenspeed.runtime.execution.device import build_device_side
+    from tokenspeed.runtime.utils.jit_compile_check import (
+        install_jit_compile_check,
+        mark_jit_compile_serving,
+    )
+
+    args.mapping.rank = rank
+    torch.cuda.set_device(rank)
+    install_jit_compile_check()
+    config = ModelConfig(args.model, model_override_args="{}", server_args=args)
+    free_gib = init_distributed(
+        args, ports, gpu_id=rank, global_rank=rank, hidden_size=config.hidden_size
+    )
+    try:
+        built = build_device_side(
+            server_args=args,
+            model_config=config,
+            draft_model_config=None,
+            gpu_id=rank,
+            global_rank=rank,
+            attn_tp_rank=rank,
+            min_per_gpu_mem=free_gib,
+            overlap_schedule_depth=0,
+            decode_input_tokens=1,
+            max_batch_size=1,
+            max_resident_requests=1,
+            kv_transfer_builder=lambda *args, **kwargs: None,
+            peer_outbox=None,
+            shared_l2_handle=None,
+        )
+        executor = built.handle._executor
+        assert executor.prefill_graph.disable and executor.prefill_graph.capture_buckets
+        assert executor.input_buffers.max_num_tokens >= args.chunked_prefill_size
+        comm = executor.model_runner.model.model.layers[0].comm_manager
+        assert comm.prefill_all_reduce_max_rows == args.chunked_prefill_size
+
+        mark_jit_compile_serving()
+        with torch.no_grad():
+            executor._warm_extend(128)
+        torch.cuda.synchronize()
+    finally:
+        pg_manager.shutdown()
+
+
+def test_eager_prefill_after_full_chunk_startup(tmp_path, monkeypatch):
+    if torch.cuda.device_count() < 8 or not current_platform().is_cdna4:
+        pytest.skip("The GLM Loop prefill startup test requires eight gfx950 GPUs.")
+    text = _text_config(
+        intermediate_size=1024,
+        hidden_act="silu",
+        first_k_dense_replace=1,
+        n_routed_experts=None,
+        rms_norm_eps=1e-6,
+        loop_prelude_layers=1,
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            dict(
+                model_type="glm_loop",
+                architectures=["GlmLoopForConditionalGeneration"],
+                text_config=text,
+            )
+        )
+    )
+    args = ServerArgs(
+        model=str(tmp_path),
+        load_format="dummy",
+        language_model_only=True,
+        dtype="bfloat16",
+        kv_cache_dtype="bfloat16",
+        world_size=8,
+        attn_tp_size=8,
+        dense_tp_size=8,
+        moe_tp_size=8,
+        max_model_len=2048,
+        max_num_seqs=1,
+        max_total_tokens=4096,
+        chunked_prefill_size=2048,
+        comm_fusion_max_num_tokens=2048,
+        disaggregation_mode="prefill",
+        enforce_eager=True,
+        disable_autotune=True,
+        disable_kvstore=True,
+    )
+    monkeypatch.setenv("TOKENSPEED_JIT_COMPILE_CHECK", "error")
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
+    mp.spawn(
+        _check_eager_prefill_after_startup,
+        args=(args, PortArgs.init_new(args)),
+        nprocs=8,
+        join=True,
+    )
+
+
+def test_loop_window_reads_only_causal_slots():
+    page_table = torch.tensor([[0, 0, 2, 5, 1], [4, 3, 0, 0, 0]], dtype=torch.int32)
+    slots, lengths = glm_loop.window_slots(
+        page_table, torch.tensor([1, 0]), torch.tensor([1, 258]), 64, 128
+    )
+
+    expected = torch.cat(
+        (torch.arange(131, 192), torch.arange(320, 384), torch.arange(64, 67))
+    )
+    torch.testing.assert_close(lengths, torch.tensor([2, 128], dtype=torch.int32))
+    torch.testing.assert_close(
+        slots[0, :2], torch.tensor([256, 257], dtype=torch.int32)
+    )
+    torch.testing.assert_close(slots[1, :128], expected.to(torch.int32))
+    assert (slots[0, 2:] == -1).all() and (slots[1, 128:] == -1).all()
+
+
+@pytest.mark.parametrize(
+    "num_prefill,decode_width,shard",
+    [
+        (2, 0, False),
+        (0, 1, False),
+        (0, 4, False),
+        (2, 4, False),
+        (2, 0, True),
+        (2, 1, True),
+        (2, 4, True),
+    ],
+)
+def test_repeat_attention_reads_history_for_each_row(
+    monkeypatch, num_prefill, decode_width, shard
+):
+    rows = num_prefill + decode_width
+    hidden = torch.arange(rows, dtype=torch.bfloat16)[:, None]
+    slots = torch.arange(rows, dtype=torch.int32)[:, None].expand(-1, 2).contiguous()
+    lengths = 1 + slots[:, 0] % 2
+    history_kv = torch.arange(16, dtype=torch.bfloat16)[:, None]
+    window_kv = history_kv + 16
+
+    class Router:
+        def forward_row_shard_prefill_pair(
+            self, *, q, token_to_kv_pool, history, window, **kwargs
+        ):
+            assert num_prefill and q.shape[0] == num_prefill
+            if not shard:
+                return None
+
+            def state(layer_id, selected, lens, page):
+                assert page == 64 and len(selected) == len(lens) == num_prefill
+                return read_slots(
+                    q=q,
+                    kv_cache=token_to_kv_pool.get_key_buffer(layer_id),
+                    topk_slots=selected,
+                    topk_lens=lens,
+                    return_lse=True,
+                )
+
+            return glm_loop.attn_merge_state(*state(*history), *state(*window))[0]
+
+        def write_locations(self, layer, mode):
+            return (
+                slots[:num_prefill, 0] if mode.is_extend() else slots[num_prefill:, 0]
+            )
+
+        def group_view(self, group_id, bs):
+            return PagedGroupView(slots, 64)
+
+    class Pool:
+        def get_key_buffer(self, layer_id):
+            return (history_kv, window_kv)[layer_id]
+
+    def read_slots(*, q, kv_cache, topk_slots, topk_lens, return_lse, **kwargs):
+        value = q + kv_cache[topk_slots[:, 0], None] + topk_lens[:, None, None]
+        return (value, topk_lens[:, None].float().log()) if return_lse else value
+
+    def decode_slots(*, q_len_per_req, **kwargs):
+        assert q_len_per_req == decode_width
+        assert torch.equal(kwargs["q"][:, 0], hidden[num_prefill:])
+        value, lse = read_slots(**kwargs)
+        return value + q_len_per_req, lse
+
+    # Replace GPU operations and checkpoint weights with CPU inputs.
+    monkeypatch.setattr(glm_loop, "dsa_prefill", read_slots)
+    monkeypatch.setattr(glm_loop, "dsa_decode", decode_slots)
+    monkeypatch.setattr(
+        glm_loop,
+        "attn_merge_state",
+        partial(torch_merge_attention_states, lse_scale_log2=math.log2(math.e)),
+    )
+    monkeypatch.setattr(
+        PagedAttention,
+        "latent_prologue",
+        lambda self, query, *a, **kw: MLAPrologueOutput(query, None, None),
+    )
+    monkeypatch.setitem(global_server_args_dict, "dsa_slot_order", "selection")
+    attention = glm_loop.GlmLoopAttention.__new__(glm_loop.GlmLoopAttention)
+    torch.nn.Module.__init__(attention)
+    attention.attn_mqa = PagedAttention(1, 1, 1.0, 1, 0, rotary_emb=None, qk_norm=None)
+    attention.loop_attn = torch.nn.ModuleList(
+        [PagedAttention(1, 1, 1.0, 1, 1, rotary_emb=None, qk_norm=None)]
+    )
+    attention.attn_mqa.bind_cache_group("history")
+    attention.loop_attn[0].bind_cache_group("window")
+    attention.num_local_heads = attention.qk_nope_head_dim = attention.kv_lora_rank = 1
+    attention.v_head_dim = 1
+    attention.qk_rope_head_dim = 0
+    attention.w_vc = torch.ones((1, 1, 1), dtype=torch.bfloat16)
+    attention.project_dsa_input = lambda hidden, ctx, comm: (hidden, hidden, None)
+    attention.q_b_proj = attention.o_proj = lambda x: (x, None)
+    attention.absorb_query = lambda q, _: (q[:, None], None)
+
+    prefill = None
+    if num_prefill:
+        prefill = GlmDsaPrefillTopK(
+            topk_slots=slots[:num_prefill],
+            topk_lens=lengths[:num_prefill],
+            kv_seq_lens=lengths[:num_prefill],
+            max_seq_len=2,
+            page_table=slots,
+            kv_workspace_slots=slots[:, 0],
+            row_starts=torch.zeros_like(lengths[:num_prefill]),
+            row_ends=lengths[:num_prefill],
+            row_requests=torch.arange(num_prefill),
+            candidate_lens_cpu=lengths[:num_prefill],
+            dcp_index=None,
+        )
+    decode = GlmDsaDecodeTopK(slots + 4, 3 - lengths) if decode_width else None
+    num_extends, num_decodes = int(bool(num_prefill)), int(bool(decode_width))
+    bs = num_extends + num_decodes
+    ctx = ForwardContext(
+        attn_backend=Router(),
+        token_to_kv_pool=Pool(),
+        bs=bs,
+        num_extends=num_extends,
+        input_num_tokens=rows,
+        forward_mode=ForwardMode.from_num_extends(num_extends, bs),
+        output_layout=ForwardOutputLayout(
+            num_extends, num_extends, num_decodes, max(1, decode_width)
+        ),
+    )
+    actual = attention.forward_repeat(
+        torch.arange(rows), hidden, ctx, None, 0, prefill, decode, (slots, lengths)
+    )
+    expected_history = hidden + history_kv[slots[:, 0]] + lengths[:, None]
+    expected_history[num_prefill:] = (
+        hidden[num_prefill:]
+        + history_kv[slots[num_prefill:, 0] + 4]
+        + (3 - lengths[num_prefill:, None])
+        + decode_width
+    )
+    expected_window = hidden + window_kv[slots[:, 0]] + lengths[:, None]
+    history_lengths = torch.cat((lengths[:num_prefill], 3 - lengths[num_prefill:]))[
+        :, None
+    ]
+    window_lengths = lengths[:, None]
+    expected = (
+        expected_history.float() * history_lengths
+        + expected_window.float() * window_lengths
+    ) / (history_lengths + window_lengths)
+    torch.testing.assert_close(actual, expected.bfloat16())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="The encoder needs a GPU.")
+@torch.no_grad()
+def test_vision_tower_matches_glm_ocr():
+    """GLM-OCR's public tower has the same blocks and merger."""
+    from transformers.models.glm_ocr.configuration_glm_ocr import GlmOcrVisionConfig
+    from transformers.models.glm_ocr.modeling_glm_ocr import GlmOcrVisionModel
+
+    shape = dict(
+        depth=2,
+        hidden_size=128,
+        num_heads=2,
+        intermediate_size=256,
+        out_hidden_size=192,
+        image_size=112,
+    )
+    torch.manual_seed(0)
+    reference = GlmOcrVisionModel(GlmOcrVisionConfig(**shape)).float().eval()
+    config = GlmLoopConfig(
+        vision_config=shape | dict(projection_intermediate_size=3 * 192)
+    ).vision_config
+    with torch.device("cuda"):
+        tower = glm_loop.Glm53FlashVision(config, Mapping(rank=0, world_size=1))
+    tower.load_state_dict(
+        {
+            name.replace(".attn.qkv.", ".attn.qkv_proj."): weight
+            for name, weight in reference.state_dict().items()
+        }
+    )
+    grid = torch.tensor([[1, 4, 6], [1, 10, 2]])
+    pixels = torch.randn(int(grid.prod(-1).sum()), 3 * 2 * 14 * 14)
+    expected = reference(pixels, grid_thw=grid).pooler_output
+    torch.testing.assert_close(
+        tower(pixels, grid).cpu(), expected, rtol=1e-3, atol=1e-4
+    )
+    assert tower.embed_media(tower.make_warmup_items()).shape == (16, 192)
+
+
+def test_glm_mrope_redistributes_pairs_after_temporal_axis_runs_out():
+    base = RotaryEmbedding(64, 64, 16, 8_000_000, False, torch.bfloat16)
+    rope = glm_loop.GlmLoopRotaryEmbedding(base, (8, 12, 12))
+    positions = torch.tensor([[2, 3], [4, 5], [6, 7]])
+    rotary = rope.as_rotary(positions)
+    # After the first eight THW triples, H and W split the remaining pairs.
+    axes = torch.tensor([0, 1, 2] * 8 + [1, 1, 2, 1, 1, 2, 2, 2])
+    expected = base.cos_sin_cache[positions[axes.repeat(2)].T, torch.arange(64)]
+    torch.testing.assert_close(rotary.cos_sin_cache, expected)
+
+
+def test_prefill_staging_skips_expert_parallelism(monkeypatch):
+    mapping = Mapping(
+        rank=0,
+        world_size=8,
+        attn_tp_size=8,
+        dense_tp_size=8,
+        moe_tp_size=4,
+        moe_ep_size=2,
+        nnodes=1,
+    )
+    for key, value in {
+        "enable_allreduce_fusion": True,
+        "disaggregation_mode": "null",
+        "comm_fusion_max_num_tokens": 2048,
+        "chunked_prefill_size": 2048,
+        "layer_boundary_norm": "fused",
+        "moe_combine_order": "rank",
+    }.items():
+        monkeypatch.setitem(global_server_args_dict, key, value)
+    norm = torch.nn.RMSNorm(6144, dtype=torch.bfloat16)
+    manager = CommManager(
+        mapping, 1, True, True, False, norm, norm, query_sharded=False
+    )
+
+    assert mapping.attn.tp_group == mapping.moe.tp_ep_group
+    assert not glm_loop._prepare_prefill_all_reduce([manager], norm.weight, 2048)
+    assert manager.prefill_all_reduce is None
+    assert manager.should_fuse(848, ctx=None)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_loop_boundaries_reduce_pending_layer_outputs(monkeypatch, fused):
+    from torch.nn import functional as F
+
+    from tokenspeed.runtime.layers import deferred_moe_combine
+    from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
+    from tokenspeed.runtime.models import glm_loop
+
+    def finalize(route_outputs, row_map, route_weights, shared_outputs, hidden):
+        routes = route_outputs.float().unflatten(0, route_weights.shape)
+        return (routes * route_weights[..., None]).sum(dim=1).bfloat16()
+
+    # The finalize kernel needs a GPU.
+    monkeypatch.setattr(deferred_moe_combine, "moe_finalize_add_shared", finalize)
+
+    class Comm:
+        complete_output = CommManager.complete_output
+
+        # Two TP ranks: a fused layer leaves half of its output pending.
+        def should_use_prefill_two_shot(self, num_tokens, ctx):
+            return False
+
+        def should_fuse(self, num_tokens, *, ctx):
+            return fused
+
+        def post_mlp_comm(self, hidden_states, residual, ctx):
+            return hidden_states * 2, residual
+
+        def final_norm(self, hidden_states, residual, ctx, norm):
+            if fused:
+                hidden_states, residual = self.post_mlp_comm(
+                    hidden_states, residual, ctx
+                )
+            return hidden_states + residual, None
+
+    class Layer:
+        complete_output = glm_loop.GlmLoopDecoderLayer.complete_output
+
+        def __init__(self, layer_id, deferred):
+            self.layer_id = layer_id
+            self.deferred = deferred
+            self.comm_manager = Comm()
+            self.self_attn = SimpleNamespace(loop_attn=[None])
+
+        def __call__(self, positions, hidden_states, ctx, residual):
+            if residual is not None:
+                hidden_states = self.complete_output(hidden_states, residual, ctx)
+            # Layer i adds i + 1 to feature i % 4.
+            output = torch.zeros_like(hidden_states)
+            output[:, self.layer_id % 4] = self.layer_id + 1
+            if fused:
+                output = output / 2
+            if self.deferred:
+                # One route per token with weight one.
+                output = DeferredMoECombine(
+                    output.bfloat16(), torch.ones(output.shape[0], 1), None
+                )
+            return output, hidden_states
+
+        def forward_repeat(self, positions, hidden_states, ctx, residual, *_):
+            return self(positions, hidden_states, ctx, residual)
+
+    gates = [torch.nn.Linear(4, 1) for _ in range(2)]
+    for gate in gates:
+        # The gate reads feature 1, so it depends on the reduced loop entry.
+        gate.weight.data = torch.tensor([[0.0, 1.0, 0.0, 0.0]])
+        torch.nn.init.zeros_(gate.bias)
+    model = SimpleNamespace(
+        embed_tokens=lambda input_ids: torch.zeros(input_ids.shape[0], 4),
+        # The layers before the loop entry and the loop exit defer their MoE
+        # combine.
+        layers=[Layer(layer_id, layer_id in (1, 3)) for layer_id in range(5)],
+        loop_gates=gates,
+        core_start=2,
+        core_end=4,
+        window=128,
+        norm=None,
+    )
+    ctx = SimpleNamespace(
+        forward_mode=SimpleNamespace(is_idle=lambda: False),
+        attn_backend=SimpleNamespace(
+            sparse_topk=SimpleNamespace(prefill=None, decode=None)
+        ),
+    )
+    monkeypatch.setattr(glm_loop, "_loop_window", lambda *args: None)
+    with torch.no_grad():
+        hidden, _ = glm_loop.GlmLoopModel.forward(
+            model, torch.zeros(3, dtype=torch.long), torch.arange(3), ctx
+        )
+
+    def beta(gate, entry):
+        return gate(F.rms_norm(entry, (4,))).sigmoid()
+
+    # The cycles add layers 2 and 3 to the entry, then the coda adds layer 4.
+    entry = torch.tensor([1.0, 2.0, 0.0, 0.0])
+    loop = torch.tensor([0.0, 0.0, 3.0, 4.0])
+    with torch.no_grad():
+        hidden_1 = entry + beta(gates[0], entry) * loop
+        expected = hidden_1 + beta(gates[1], hidden_1) * loop
+    expected = expected + torch.tensor([5.0, 0.0, 0.0, 0.0])
+    torch.testing.assert_close(hidden, expected.expand(3, -1))
+
+
+def test_sharded_kv_is_rejected():
+    mapping = Mapping(rank=0, world_size=2, attn_tp_size=2, attn_kvp_size=2)
+    config = GlmLoopConfig(text_config=_text_config()).text_config
+    with pytest.raises(ValueError, match="requires --kv-parallel-size 1"):
+        glm_loop.GlmLoopModel(config, mapping)
+
+
+@pytest.fixture
+def target(monkeypatch):
+    if not current_platform().is_cdna4:
+        pytest.skip("requires the gfx950 route plan")
+    from tokenspeed_kernel.ops.moe.block_scaled import block_scaled_moe_routes_plan
+
+    mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=8, dense_tp_size=8, moe_tp_size=8, nnodes=1
+    )
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "enable_memory_saver", False)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: None)
+    monkeypatch.setattr(
+        glm_loop, "prepare_fp8_linear_weight_scales", lambda model: None
+    )
+    config = GlmLoopConfig(
+        text_config=_text_config(
+            loop_prelude_layers=1,
+            loop_cycles=3,
+            hidden_act="silu",
+            intermediate_size=12288,
+            rms_norm_eps=1e-5,
+            indexer_types=["full", "shared", "full"],
+            indexer_rope_interleave=True,
+            first_k_dense_replace=1,
+            n_routed_experts=256,
+            n_shared_experts=1,
+            moe_intermediate_size=2048,
+            moe_router_dtype="float32",
+            topk_method="noaux_tc",
+            n_group=1,
+            topk_group=1,
+            num_experts_per_tok=8,
+            norm_topk_prob=True,
+            routed_scaling_factor=2.5,
+        )
+    )
+    assert not config.text_config.decode_monokernel
+    config.text_config.decode_monokernel = True
+    quant = Mxfp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[1, 32])
+    with torch.device("meta"), set_default_torch_dtype(torch.bfloat16):
+        model = glm_loop.GlmLoopForConditionalGeneration(
+            config, mapping, quant, is_multimodal_active=False
+        )
+        for layer in model.model.layers:
+            attn = layer.self_attn
+            attn.w_kc = torch.empty(8, 512, 192).transpose(1, 2)
+            attn.w_vc = torch.empty(8, 256, 512).transpose(1, 2)
+            if attn.indexer is not None:
+                attn.indexer.set_wk_weights_proj_loaded()
+    for layer in model.model.layers[1:]:
+        routes = block_scaled_moe_routes_plan(
+            formats=("mxfp8", "mxfp8"),
+            hidden=6144,
+            intermediate=256,
+            device=torch.device("cuda"),
+            solution="gluon",
+        )
+        layer.mlp.experts.plan["block_scaled_routes"] = replace(routes, w13_tiled=True)
+    return model
+
+
+@pytest.mark.parametrize("mega_moe", [False, True])
+def test_router_logits_are_fp32_on_both_moe_routes(target, monkeypatch, mega_moe):
+    layer = target.model.layers[1]
+    assert layer.mlp.gate.float32_logits and not layer.mlp.router_topk_fused
+    built = {}
+    monkeypatch.setattr(
+        glm_loop,
+        "DeepseekV3MoE",
+        lambda *args, **options: built.update(options) or SimpleNamespace(),
+    )
+    backend = SimpleNamespace(is_mega_moe=lambda: mega_moe)
+    monkeypatch.setattr(glm_loop, "get_moe_backend", lambda: backend)
+    monkeypatch.setattr(glm_loop, "mega_moe_capacity", lambda dp_size: 1024)
+    if mega_moe:
+        layer.mapping = Mapping(
+            rank=0, world_size=8, attn_dp_size=8, dense_tp_size=1, moe_ep_size=8
+        )
+    layer.resolve_mlp("")
+    assert built["float32_router_logits"] is True
+    assert ("mega_moe_capacity" in built) == mega_moe
+
+
+def test_monokernel_switch(target, caplog):
+
+    arch = ["GlmLoopForConditionalGeneration"]
+    assert not draft_takes_decode_monokernel(
+        True, arch, ["GlmLoopForConditionalGenerationNextN"]
+    )
+    with caplog.at_level("INFO"):
+        target.post_quant_warmup()
+    assert (
+        caplog.messages.count(
+            "GLM Loop decode monokernel: packed the MoE FFN launch for 2 layers"
+        )
+        == 1
+    )
+
+    assert (
+        "GLM Loop decode monokernel: packed attention fronts for 1 S and 2 Ib layers"
+        in caplog.messages
+    )
+
+    with torch.device("meta"), set_default_torch_dtype(torch.bfloat16):
+        draft = glm_loop.GlmLoopModelNextN(
+            target.config, target.mapping, target.quant_config
+        )
+        target.config.decode_monokernel = False
+        regular = glm_loop.GlmLoopModel(
+            target.config, target.mapping, target.quant_config
+        )
+    assert (
+        type(draft.decoder) is type(regular.layers[1]) is glm_loop.GlmLoopDecoderLayer
+    )
+
+
+def test_monokernel_pack_errors(target):
+    first, second = target.model.layers[1:]
+    first.mlp.gate.float32_logits = False
+    first.mlp.router_topk_fused = True
+    cfg = first.mlp.topk.topk_config
+    cfg.top_k = 7
+    second.mlp.topk.topk_config.num_expert_group = 2
+    cfg.renormalize = False
+    cfg.routed_scaling_factor = 1
+    plan = first.mlp.experts.plan
+    plan["block_scaled_routes"] = replace(plan["block_scaled_routes"], w13_tiled=False)
+    second.mlp.experts.plan.pop("block_scaled_routes")
+    second.mlp.shared_experts = None
+    second.mlp.experts.ep_size = 2
+    with pytest.raises(ValueError) as exc:
+        target.post_quant_warmup()
+    message = str(exc.value)
+    assert "2 GLM Loop MoE layers have no monokernel" in message
+    assert "sigmoid-bias top-8: layers 1, 2" in message
+    for reason in (
+        "FP32 router logits",
+        "router_topk_fused=False",
+        "renormalize=True",
+        "routed_scaling_factor=2.5",
+        "tiled gate/up weights",
+    ):
+        assert f"{reason}: layer 1" in message
+    for reason in (
+        "gluon_block_scaled_moe_routes_gfx950",
+        "a separate shared expert",
+        "TP8 and EP1",
+    ):
+        assert f"{reason}: layer 2" in message
+
+
+def test_monokernel_front_pack_errors(target):
+    first, shared, last = (layer.self_attn for layer in target.model.layers)
+    first.indexer.set_wk_weights_proj_loaded(False)
+    shared.w_kc = None
+    shared.w_vc = shared.w_vc.contiguous()
+    shared.q_b_proj.weight_scale_inv = None
+    last.indexer.k_norm.weight.data = last.indexer.k_norm.weight.bfloat16()
+    last.indexer.wq_b.weight.data = last.indexer.wq_b.weight.T
+    with pytest.raises(ValueError) as exc:
+        target.post_quant_warmup()
+    message = str(exc.value)
+    assert "3 GLM Loop attention layers have no monokernel" in message
+    assert "loaded merged WK and head weights: layer 0" in message
+    assert "K-major BF16 w_vc (8, 512, 256): layer 1" in message
+    for name, layer in (
+        ("w_kc", 1),
+        ("q_b_scale", 1),
+        ("index_norm_weight", 2),
+        ("index_q_weight", 2),
+    ):
+        assert f"invalid {name}," in message
+        assert f": layer {layer}" in message.split(f"invalid {name},")[1].split(";")[0]
+
+
+def test_monokernel_front_layout(target, monkeypatch):
+    monkeypatch.setitem(global_server_args_dict, "dsa_index_k_format", "bf16")
+    target.model.layers[1].self_attn.q_a_layernorm.variance_epsilon = 1e-6
+    with pytest.raises(ValueError) as exc:
+        target.post_quant_warmup()
+    assert "fp8_scaled index cache: layers 0, 2" in str(exc.value)
+    assert "RMSNorm epsilon 1e-5: layer 1" in str(exc.value)
+
+
+def test_monokernel_platform(target, monkeypatch):
+    from tokenspeed.runtime.models import glm_loop_monokernel as mk
+
+    monkeypatch.setattr(mk, "moe_ffn", None)
+    with pytest.raises(
+        ValueError, match="no monokernel for this platform: layers 1, 2"
+    ):
+        target.post_quant_warmup()
+
+
+@pytest.mark.parametrize("fault", ["shape", "dtype", "stride"])
+def test_monokernel_pack_shards(target, fault):
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import moe_ffn
+
+    layer = target.model.layers[1]
+    shared = layer.mlp.shared_experts
+    bank = layer.mlp.experts
+    gate = layer.mlp.gate
+    for weight in (
+        gate.weight,
+        gate.e_score_correction_bias,
+        bank.w13_weight,
+        bank.w13_weight_scale_inv,
+        bank.w2_weight,
+        bank.w2_weight_scale_inv,
+        shared.gate_up_proj.weight,
+        shared.gate_up_proj.weight_scale_inv,
+        shared.down_proj.weight,
+        shared.down_proj.weight_scale_inv,
+    ):
+        if fault == "shape":
+            weight.data = weight.flatten()[:-1]
+        elif fault == "dtype":
+            weight.data = (
+                weight.float() if weight.dtype != torch.float32 else weight.bfloat16()
+            )
+        else:
+            weight.data = weight.new_empty(1).expand_as(weight)
+    with pytest.raises(ValueError) as exc:
+        target.post_quant_warmup()
+    for name in moe_ffn.INPUT_KEYS[1:]:
+        assert f"contiguous {name} " in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "mode, rows, launched",
+    [
+        *((ForwardMode.DECODE, rows, True) for rows in range(1, 17)),
+        (ForwardMode.DECODE, 17, False),
+        (ForwardMode.DECODE, 0, False),
+        (ForwardMode.EXTEND, 4, False),
+        (ForwardMode.MIXED, 4, False),
+        (ForwardMode.IDLE, 0, False),
+    ],
+)
+def test_monokernel_visits(target, monkeypatch, mode, rows, launched):
+    from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
+    from tokenspeed.runtime.models import glm_loop_monokernel as mk
+
+    positions = torch.arange(rows).repeat(3, 1)
+    slots = torch.arange(rows) + 64
+    # Layers 0 to 2, then the two repeat visits of layer 1.
+    kv = [torch.empty(128, 1, 576, dtype=torch.bfloat16) for _ in range(5)]
+    order = [0, 1, 3, 4, 2]
+    index = {
+        0: torch.empty(128, 132, dtype=torch.uint8),
+        2: torch.empty(2, 65, 132, dtype=torch.uint8)[:, :64],
+    }
+
+    class Pool:
+        index_k_page_size = 64
+
+        def get_key_buffer(self, layer_id):
+            return kv[layer_id]
+
+        def get_index_k_buffer(self, layer_id):
+            return index[layer_id]
+
+    class Backend:
+        sparse_topk = SparseTopKShare()
+
+        def write_locations(self, layer, mode):
+            assert mode == ForwardMode.DECODE
+            assert layer.layer_id == order[len(fronts)]
+            return slots
+
+    width = 4 if mode.is_decode() and rows % 4 == 0 else 1
+    bs = rows // width
+    extends = bs if mode.is_extend() else int(mode.is_mixed())
+    ctx = ForwardContext(
+        attn_backend=Backend(),
+        token_to_kv_pool=Pool(),
+        bs=bs,
+        num_extends=extends,
+        input_num_tokens=rows,
+        forward_mode=mode,
+        output_layout=ForwardOutputLayout(extends, extends, bs - extends, width),
+    )
+    target.post_quant_warmup()
+    model = target.model
+    window_rows = torch.empty(rows, 128), torch.empty(rows)
+    monkeypatch.setattr(glm_loop, "_loop_window", lambda *args: window_rows)
+    model.loop_gates = torch.nn.ModuleList(
+        torch.nn.Linear(1, 1, bias=False) for _ in range(3)
+    )
+    for gate in model.loop_gates:
+        gate.weight.data.zero_()
+    for layer in model.layers:
+        assert not layer.defers_moe_combine(rows, ctx)
+        layer.comm_manager = CpuComm()
+        monkeypatch.setattr(layer.mlp, "forward", lambda hidden, *args: hidden * 2)
+
+        monkeypatch.setattr(
+            layer.self_attn.o_proj, "forward", lambda x, scale=None: (x[:, :1], None)
+        )
+
+    fronts = []
+    repeats = []
+    regular = []
+    regular_repeats = []
+
+    def regular_front(attn, positions, hidden_states, *args):
+        regular.append(attn.attn_mqa.layer_id)
+        return hidden_states
+
+    def repeat(
+        attn, positions, hidden_states, ctx, comm, repeat, prefill, decode, window
+    ):
+        repeats.append(repeat)
+        if launched:
+            assert decode.topk_indices[0, 0] == 0
+        layer = attn.loop_attn[repeat]
+        query = attn.repeat_query(positions, hidden_states, ctx, comm, layer, slots)
+        return query - 1
+
+    def repeat_launch(query, history, window, weight, *, softmax_scale):
+        assert launched and rows >= 3
+        repeat = len(repeats)
+        attn = model.layers[1].self_attn
+        assert history[0].data_ptr() == kv[1].data_ptr()
+        assert (history[1] == 0).all() and (history[2] == 1).all()
+        assert window[0].data_ptr() == kv[3 + repeat].data_ptr()
+        assert window[1] is window_rows[0] and window[2] is window_rows[1]
+        assert weight.shape == (8, 256, 512) and weight.is_contiguous()
+        assert weight.data_ptr() == attn.w_vc.data_ptr()
+        assert softmax_scale == attn.loop_attn[repeat].scaling
+        repeats.append(repeat)
+        return None, query - 1, None
+
+    def regular_repeat_query(attn, positions, hidden_states, ctx, comm, layer, slots):
+        regular_repeats.append(layer.layer_id)
+        return hidden_states + 1
+
+    def front(plan, buffers, inputs, *, ticks, stuck):
+        i = order[len(fronts)]
+        attn = model.layers[i if i < 3 else 1].self_attn
+        kind = "Ib" if i in (0, 2) else "S"
+        assert plan == mk.attn_layer.attn_front_plan(
+            kind, rows, poll_timeout_shift=None
+        )
+        assert inputs.keys() == set(mk.attn_layer.INPUT_KEYS[kind])
+        assert inputs["positions"] is positions
+        assert inputs["write_slots"] is slots
+        assert inputs["kv_cache"].shape == (2, 64, 576)
+        assert inputs["kv_cache"].data_ptr() == kv[i].data_ptr()
+        assert inputs["w_kc"] is attn.w_kc
+        assert inputs["q_norm_weight"] is attn.q_a_layernorm.weight
+        assert inputs["kv_norm_weight"] is attn.kv_a_layernorm.weight
+        rope = attn.attn_mqa.rotary_emb
+        assert inputs["rope_axes"] is rope._axis_rows
+        assert inputs["cos_sin_cache"] is rope.rope.cos_sin_cache
+        projections = {"qkv_a": attn.fused_qkv_a_proj_with_mqa, "q_b": attn.q_b_proj}
+        out = dict(query=inputs["hidden"] + 1, kv_cache=inputs["kv_cache"])
+        if kind == "Ib":
+            idx = attn.indexer
+            projections["index_q"] = idx.wq_b
+            assert inputs["index_wk"] is idx.wk_weights_proj.weight
+            assert inputs["index_norm_weight"] is idx.k_norm.weight
+            assert inputs["index_norm_bias"] is idx.k_norm.bias
+            assert inputs["index_rope_axes"] is idx.rotary_emb._axis_rows
+            assert inputs["index_cos_sin_cache"] is idx.rotary_emb.rope.cos_sin_cache
+            assert inputs["index_write_slots"] is slots
+            pages = inputs["index_cache"]
+            assert pages.shape == (2, 8448)
+            assert pages.data_ptr() == index[i].data_ptr()
+            assert pages.stride(0) == (64 if i == 0 else 65) * 132
+            out.update(
+                index_query=buffers.index_query,
+                index_head_weights=buffers.index_head_weights,
+                index_cache=pages,
+            )
+        for name, proj in projections.items():
+            assert inputs[f"{name}_weight"] is proj.weight
+            assert inputs[f"{name}_scale"] is proj.weight_scale_inv
+        fronts.append(buffers)
+        return out
+
+    def score(attn, result, ctx):
+        i = attn.attn_mqa.layer_id
+        assert result.query is fronts[-1].index_query
+        assert result.weights is fronts[-1].index_head_weights
+        assert result.key is None
+        return GlmDsaDecodeTopK(torch.full((rows, 1), i), torch.ones(rows))
+
+    def core(attn, query, ctx, output, *, topk_indices, topk_lens):
+        i = attn.attn_mqa.layer_id
+        assert (topk_indices == (2 if i == 2 else 0)).all()
+        assert (topk_lens == 1).all()
+        output[:, :1] = query - 1
+
+    monkeypatch.setattr(glm_loop.GlmLoopAttention, "forward", regular_front)
+    monkeypatch.setattr(glm_loop.GlmLoopAttention, "forward_repeat", repeat)
+    monkeypatch.setattr(glm_loop.GlmLoopAttention, "repeat_query", regular_repeat_query)
+    monkeypatch.setattr(
+        glm_loop.GlmLoopAttention, "_compute_decode_topk_indices", score
+    )
+    monkeypatch.setattr(glm_loop.GlmLoopAttention, "forward_absorb_attn_v_proj", core)
+    monkeypatch.setattr(mk.attn_layer, "launch_gluon_glm_loop_attn_front_gfx950", front)
+    monkeypatch.setattr(
+        mk.repeat_attn, "launch_gluon_glm_loop_repeat_attn_gfx950", repeat_launch
+    )
+    visits = []
+    workspaces = set()
+
+    def launch(
+        plan, buffers, inputs, *, routed_scaling_factor, renormalize, ticks, stuck
+    ):
+        assert inputs.keys() == set(mk.moe_ffn.INPUT_KEYS)
+        assert renormalize and routed_scaling_factor == 2.5
+        visits.append(inputs["router_weight"])
+        workspaces.add(id(buffers))
+        assert plan.rows == rows
+        assert buffers.outputs["partial"].shape == (rows, 6144)
+        return {"partial": inputs["hidden"] * 3}
+
+    monkeypatch.setattr(mk.moe_ffn, "launch_gluon_glm_loop_moe_ffn_gfx950", launch)
+    x = torch.ones(rows, 1)
+    out, _ = model(None, positions, ctx, input_embeds=x)
+    assert repeats == ([] if mode.is_idle() else [0, 1])
+    assert regular == ([] if launched or mode.is_idle() else [0, 1, 2])
+    assert regular_repeats == ([] if launched or mode.is_idle() else [3, 4])
+    assert len(fronts) == (5 if launched else 0)
+    assert len(visits) == (4 if launched else 0)
+    if launched:
+        assert fronts[0] is fronts[4]
+        assert fronts[1] is fronts[2] is fronts[3]
+        assert len(workspaces) == 1
+        assert all(
+            weight is model.layers[i].mlp.gate.weight
+            for weight, i in zip(visits, (1, 1, 1, 2), strict=True)
+        )
+
+    def mlp(x):
+        return (x + 1) * (3 if launched else 2) + 3
+
+    expected = (x + 1) * 2 + 3
+    for _ in range(3):
+        expected = (expected + mlp(expected)) / 2
+    torch.testing.assert_close(out, mlp(expected))
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 8, 16])
+def test_repeat_front_matches_regular_caches(target, monkeypatch, rows):
+    """Decode past the loop window. Each repeat visit must write only its own
+    cache, and both visits must read the same rows as on the regular path."""
+    from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
+    from tokenspeed.runtime.models import glm_loop_monokernel as mk
+
+    device = torch.device("cuda", 0)
+    # The fixture replaces streams to build the model. The kernels need real ones.
+    monkeypatch.setattr(torch.cuda, "Stream", torch.cuda.streams.Stream)
+    generator = torch.Generator(device).manual_seed(5)
+    layer = target.model.layers[1]
+    kwargs = layer.attention_kwargs("layers.1") | {"max_position_embeddings": 4096}
+    # get_rope shares its tables, which the fixture built on the meta device.
+    monkeypatch.setattr(rotary_embedding, "_ROPE_DICT", {})
+    with torch.device(device), set_default_torch_dtype(torch.bfloat16):
+        attn = layer.attention_cls(**kwargs)
+        regular_attn = glm_loop.GlmLoopAttention(**kwargs)
+        w_kc = torch.randn((8, 512, 192), generator=generator) / 16
+    attn.w_kc = w_kc.transpose(1, 2)
+    for param in attn.parameters():
+        if param.dtype == torch.uint8:
+            param.data.random_(118, 126, generator=generator)
+        else:
+            values = torch.randn(param.shape, device=device, generator=generator)
+            param.data.copy_(values.to(param.dtype))
+    w_vc = torch.randn(
+        (8, 256, 512), device=device, dtype=torch.bfloat16, generator=generator
+    )
+    attn.w_vc = w_vc.transpose(1, 2)
+    regular_attn.load_state_dict(attn.state_dict())
+    regular_attn.w_kc, regular_attn.w_vc = attn.w_kc, attn.w_vc
+    for module in (attn, regular_attn):
+        tensors = dict([*module.named_parameters(), *module.named_buffers()])
+        assert [name for name, t in tensors.items() if not t.is_cuda] == []
+        module.attn_mqa.bind_cache_group("history")
+        for visit in module.loop_attn:
+            visit.bind_cache_group("window")
+    layer.self_attn = attn
+    layer_ids = [attn.attn_mqa.layer_id, *(x.layer_id for x in attn.loop_attn)]
+    assert len(set(layer_ids)) == 3
+
+    prompt, window, steps = 2048, 128, 2 + 160 // rows
+    tokens = rows * steps
+    pages = 1 + math.ceil((prompt + tokens) / 64)
+    # Each cache has its own page order, as the cache groups do.
+    tables = {
+        i: torch.randperm(pages, device=device, generator=generator) for i in layer_ids
+    }
+    initial = {
+        i: torch.randn(
+            (pages * 64, 1, 576),
+            device=device,
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        for i in layer_ids
+    }
+    hidden = torch.randn(
+        (2, steps, rows, 6144), device=device, dtype=torch.bfloat16, generator=generator
+    )
+
+    def slots_of(layer_id, positions):
+        return tables[layer_id][positions // 64] * 64 + positions % 64
+
+    def run(attn):
+        kv = {i: cache.clone() for i, cache in initial.items()}
+
+        class Pool:
+            def get_key_buffer(self, layer_id):
+                return kv[layer_id]
+
+            def kv_write_target(self, layer_id, slots, write_mask):
+                return LatentKVCache(
+                    kv_cache=kv[layer_id],
+                    sanitize=False,
+                    slots=slots,
+                    write_mask=write_mask,
+                )
+
+        class Backend:
+            sparse_topk = SparseTopKShare()
+
+            def cache_placement(self, layer):
+                return None
+
+            def write_locations(self, layer, mode):
+                return slots_of(layer.layer_id, positions)
+
+            def group_view(self, group_id, bs):
+                return PagedGroupView(tables[layer_ids[0]][None], 64)
+
+        ctx = ForwardContext(
+            attn_backend=Backend(),
+            token_to_kv_pool=Pool(),
+            bs=rows,
+            num_extends=0,
+            input_num_tokens=rows,
+            forward_mode=ForwardMode.DECODE,
+            output_layout=ForwardOutputLayout(0, 0, rows, 1),
+        )
+        outputs = []
+        for step in range(steps):
+            positions = prompt + step * rows + torch.arange(rows, device=device)
+            recent = positions[:, None] - torch.arange(prompt, device=device)
+            lens = torch.full((rows,), prompt, dtype=torch.int32, device=device)
+            first = slots_of(layer_ids[0], recent).int()
+            for repeat, visit in enumerate(attn.loop_attn):
+                own = glm_loop.window_slots(
+                    tables[visit.layer_id][None].int(),
+                    torch.zeros_like(positions),
+                    positions,
+                    64,
+                    window,
+                )
+                out = attn.forward_repeat(
+                    positions.repeat(3, 1),
+                    hidden[repeat, step],
+                    ctx,
+                    layer.comm_manager,
+                    repeat,
+                    None,
+                    GlmDsaDecodeTopK(first, lens),
+                    own,
+                )
+                outputs.append(out.clone())
+        return kv, torch.stack(outputs)
+
+    regular_kv, regular = run(regular_attn)
+    attn.repeat_plans = mk._allocate_plans(device, {"S"})[1]["S"]
+    attn.front_weights = mk._front_weights(layer, device)
+    launches = []
+    launch = mk.repeat_attn.launch_gluon_glm_loop_repeat_attn_gfx950
+
+    def counted(*args, **kwargs):
+        launches.append(rows)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(
+        mk.repeat_attn, "launch_gluon_glm_loop_repeat_attn_gfx950", counted
+    )
+    kv, actual = run(attn)
+    assert len(launches) == (2 * steps if rows >= 3 else 0)
+
+    assert regular.isfinite().all() and regular.any()
+    assert torch.equal(kv[layer_ids[0]], initial[layer_ids[0]])
+    positions = prompt + torch.arange(tokens, device=device)
+    for i in layer_ids[1:]:
+        written = (kv[i] != initial[i]).any(-1).flatten().nonzero().flatten()
+        assert torch.equal(written, slots_of(i, positions).sort().values)
+    for i in layer_ids:
+        assert torch.equal(kv[i].view(torch.int16), regular_kv[i].view(torch.int16)), i
+    assert torch.equal(actual, regular)
+
+
+class CpuComm:
+    def get_num_tokens(self, ctx):
+        return ctx.input_num_tokens, ctx.input_num_tokens
+
+    def input_reduce_norm(self, x, residual, *, ctx):
+        return x, torch.zeros_like(x)
+
+    def post_attn_reduce_norm(self, x, residual, ctx):
+        return x, residual
+
+    def pre_mlp_comm(self, x, ctx):
+        return x + 1
+
+    def post_mlp_fused(self, x, residual, ctx):
+        return x + 3, residual
+
+    def complete_output(self, x, residual, ctx):
+        return x + residual
+
+    def final_norm(self, x, residual, ctx, norm):
+        return x, residual
+
+
+def _check_buffer_release():
+    from tokenspeed.runtime.models.glm_loop_monokernel import _allocate_plans
+
+    global_server_args_dict["enable_memory_saver"] = True
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    plans, fronts = _allocate_plans(torch.device("cuda"), {"S", "Ib"})
+    tensors = [
+        t
+        for _, b in plans.values()
+        for t in (
+            b.storage,
+            b.steps,
+            b.scratch,
+            b.splits,
+            b.outputs["logits"],
+            b.outputs["ids"],
+            b.outputs["gamma"],
+        )
+    ]
+    for by_rows in fronts.values():
+        for _, buffers in by_rows.values():
+            tensors.extend((buffers.query, buffers.scratch, buffers.steps))
+            if buffers.index_query is not None:
+                tensors.extend((buffers.index_query, buffers.index_head_weights))
+    addresses = [t.data_ptr() for t in tensors]
+    for value in (1, 2):
+        for t in tensors:
+            t.fill_(value)
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        assert not any(
+            segment["device"] == torch.cuda.current_device()
+            and tuple(segment["segment_pool_id"]) == (0, 0)
+            for segment in torch.cuda.memory_snapshot()
+        )
+        saver.resume(tag="weights")
+        assert [t.data_ptr() for t in tensors] == addresses
+        for t in tensors:
+            assert (t.cpu() == value).all()
+
+
+@pytest.mark.skipif(
+    not current_platform().is_cdna4 or not torch.cuda.is_available(),
+    reason="requires a visible gfx950 GPU",
+)
+def test_monokernel_buffers_survive_weight_release():
+    saver = pytest.importorskip("torch_memory_saver")
+    with saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.models.test_glm_loop import "
+                "_check_buffer_release; _check_buffer_release()",
+            ],
+            cwd=Path(__file__).resolve().parents[3],
+            check=True,
+            timeout=90,
+        )

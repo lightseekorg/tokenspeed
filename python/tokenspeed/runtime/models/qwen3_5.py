@@ -216,7 +216,7 @@ def _input_norm(
         or comm_manager.layer_boundary_norm == "unfused"
     ):
         hidden_states, residual = comm_manager.input_reduce_norm(
-            hidden_states, residual
+            hidden_states, residual, ctx=None
         )
         return hidden_states, None, residual
     return norm.add_norm_with_fp8(hidden_states, residual, fp8_scale)

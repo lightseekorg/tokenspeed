@@ -44,6 +44,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
 )
 
 if is_cdna4():
+    from tokenspeed_kernel_amd._extern import extern_compile_options
     from tokenspeed_kernel_amd._triton import gl, gluon
     from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule
 
@@ -190,6 +191,53 @@ if is_cdna4():
         assert out[:192].tolist() == (lanes * 3 + tag).tolist()
         assert out[512:704].tolist() == (lanes * 5 + tag).tolist()
         assert (out[192:512] == -1).all() and (out[704:] == -1).all()
+
+    @gluon.jit
+    def _flags_kernel(scratch, step_ptr, out, PLAN: gl.constexpr):
+        # CTA 1 stores words and raises the flags of all rows but row 2 at
+        # once. CTA 0 polls those flags and copies the words.
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 3), PLAN, None)
+        lanes = gl.arange(0, 64 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
+        rows = lanes % 4
+        if gl.program_id(0) == 1:
+            mb.store_words("words", lanes, lanes * 7 + mb.tag)
+            flags = gl.arange(0, 8, mailbox.lane_layout(gl.num_warps()))
+            mb.raise_flags_at(
+                "ready", mb.row_offset(flags) + 1, (flags < 4) & (flags != 2)
+            )
+        else:
+            mb.poll_flags("ready", mb.row_offset(gl.where(rows == 2, 0, rows)) + 1)
+            gl.barrier()
+            gl.store(out + lanes, mb.load_words("words", lanes))
+
+    def test_raise_flags_at_publishes_the_masked_rows():
+        plan = Plan(
+            grid=2,
+            stages=(
+                Stage("produce", 1, 1, writes=("words", "ready")),
+                Stage("consume", 1, 0, reads=("words", "ready")),
+            ),
+            regions=(("words", 128), ("ready", 2)),
+            rows=4,
+            chain=1,
+        )
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        out = torch.zeros(256, dtype=torch.int32, device="cuda")
+        step = torch.zeros(1, dtype=torch.int32, device="cuda")
+        for value in (5, 6):
+            step.fill_(value)
+            _flags_kernel[(2,)](
+                scratch, step, out, plan.key, num_warps=4, **extern_compile_options()
+            )
+            torch.cuda.synchronize()
+            tag = launch_tag(value, 3)
+            assert out.tolist() == (torch.arange(256) * 7 + tag).tolist()
+            first = plan.offset("ready")
+            flags = [
+                scratch[first + row * plan.row_pairs :][:2].tolist() for row in range(4)
+            ]
+            raised, missing = [0, (tag << 32) | 1], [0, 0]
+            assert flags == [raised, raised, missing, raised]
 
     # A poll whose pair never arrives, with a short timeout (11 << 10 ticks
     # of the 100 MHz clock: about 0.1 ms, checked every 64 retries) so that

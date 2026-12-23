@@ -126,7 +126,9 @@ class Qwen3_5DraftAttentionDecoderLayer(Qwen3_5AttentionDecoderLayer):
     ) -> None:
         """The layer up to its attention prologue: write each row's K/V to ``slots``."""
         # The layer's input norm as forward opens it without a residual.
-        hidden_states, _ = self.comm_manager.input_reduce_norm(hidden_states, None)
+        hidden_states, _ = self.comm_manager.input_reduce_norm(
+            hidden_states, None, ctx=None
+        )
         hidden_states = self.comm_manager.pre_attn_comm(hidden_states, ctx)
         q, k, v, _ = self._project_qkv(hidden_states)
         self.attn.write_kv_at(q, k, v, positions, slots, ctx)

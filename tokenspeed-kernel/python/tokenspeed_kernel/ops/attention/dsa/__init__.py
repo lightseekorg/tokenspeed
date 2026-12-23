@@ -65,6 +65,7 @@ from tokenspeed_kernel.signature import (
 )
 from tokenspeed_kernel.traits import (
     CANDIDATE_LENS_CPU_FEATURE,
+    FLASHINFER_TIE_ORDER_FEATURE,
     INDEX_K_WORKSPACE_ROWS_FEATURE,
     ROW_STARTS_CPU_FEATURE,
     SLOT_ORDERS,
@@ -452,6 +453,21 @@ def _index_k_rows_kwargs(
     if index_k_bf16 is not None:
         return {"index_k_bf16": index_k_bf16}
     return {"index_k_fp8": index_k_fp8, "index_k_scale": index_k_scale}
+
+
+def dsa_topk_tie_order_features() -> frozenset[str]:
+    """Features that a model with FlashInfer's tie order requires of its DSA
+    top-k leaves: ``FLASHINFER_TIE_ORDER_FEATURE`` where this platform has a
+    decode and a prefill leaf that declare it. Other platforms keep the leaves
+    they select."""
+    required = frozenset({FLASHINFER_TIE_ORDER_FEATURE})
+    declared = all(
+        KernelRegistry.get().get_for_operator(
+            "attention", operator, features=required, platform=current_platform()
+        )
+        for operator in ("dsa_decode_topk", "dsa_prefill_topk")
+    )
+    return required if declared else frozenset()
 
 
 def select_dsa_prefill_topk_for_rows(
@@ -2424,6 +2440,7 @@ def dsa_prefill_topk(
     solution: str | None = None,
     kernel_plan: KernelPlan | None = None,
     index_k_format: str | None = None,
+    required_features: frozenset[str] = frozenset(),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute DSA prefill top-k over packed workspace rows.
 
@@ -2508,6 +2525,9 @@ def dsa_prefill_topk(
         index_k_format: The plane's format: ``"fp8_scaled"``, ``"bf16"`` or
             ``"mxfp4"``. None reads it off ``index_k_cache``'s dtype as above;
             an ``mxfp4`` plane, uint8 too, must be named.
+        required_features: Registry features the leaf must declare besides
+            those that the inputs need, such as
+            ``FLASHINFER_TIE_ORDER_FEATURE``. No leaf with them is an error.
 
     Implementations may accept a strided outer weight dimension, including the
     fused model projection view. q, kv_workspace_slots, row_starts, and row_ends
@@ -2601,15 +2621,15 @@ def dsa_prefill_topk(
         )
     initial_tokens = int(initial_tokens)
     local_tokens = int(local_tokens)
-    required_features = set()
+    features = set(required_features)
     if initial_tokens or local_tokens:
-        required_features.add("forced_initial_local")
+        features.add("forced_initial_local")
     if batch_invariant:
-        required_features.add("batch_invariant")
+        features.add("batch_invariant")
     if has_workspace_rows:
-        required_features.add(INDEX_K_WORKSPACE_ROWS_FEATURE)
+        features.add(INDEX_K_WORKSPACE_ROWS_FEATURE)
     if row_starts_cpu is not None:
-        required_features.add(ROW_STARTS_CPU_FEATURE)
+        features.add(ROW_STARTS_CPU_FEATURE)
     signature = _index_query_signature(q.dtype, weights.dtype)
     if kernel_plan is None:
         kernel = select_kernel(
@@ -2617,7 +2637,7 @@ def dsa_prefill_topk(
             "dsa_prefill_topk",
             signature,
             traits=traits,
-            features=frozenset(required_features) if required_features else None,
+            features=frozenset(features) or None,
             solution=solution,
             override=override,
         )
@@ -2629,7 +2649,7 @@ def dsa_prefill_topk(
             "dsa_prefill_topk",
             signature,
             traits=traits,
-            features=frozenset(required_features),
+            features=frozenset(features),
             solution=solution,
             override=override,
         )
@@ -2791,6 +2811,8 @@ class DSADecodeTopKConfig:
     topk_layout: str
     index_k_format: str
     index_k_layout: str
+    # Registry features the scorer must declare besides those of the settings.
+    required_features: frozenset[str] = frozenset()
 
     def traits_and_features(self, q_len: int) -> tuple[dict, frozenset[str]]:
         traits = dict(
@@ -2806,7 +2828,7 @@ class DSADecodeTopKConfig:
         )
         if self.batch_invariant or self.slot_order == "sorted":
             traits["deterministic_logits_dtype"] = self.logits_dtype
-        features = set()
+        features = set(self.required_features)
         if self.topk_layout == "logical_offsets":
             features.add("logical_offsets")
         elif self.topk_layout != "global_slots":
@@ -3274,6 +3296,7 @@ __all__ = [
     "dsa_prefill_dcp_records",
     "dsa_prefill_dcp_records_supported",
     "dsa_prefill_topk",
+    "dsa_topk_tie_order_features",
     "warmup_dsa_prefill_topk",
     "dsa_decode_topk",
     "dsa_plan",

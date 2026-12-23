@@ -298,14 +298,16 @@ class _Comm:
     def get_num_tokens(self, ctx):
         return 0, 0
 
-    def input_reduce_norm(self, hidden_states, residual):
+    def input_reduce_norm(self, hidden_states, residual, *, ctx):
         self.reduced = hidden_states * TP + (0 if residual is None else residual)
         return hidden_states * 0.5, self.reduced
 
-    def input_reduce_norm_group_fp8(self, hidden_states, residual):
+    def input_reduce_norm_group_fp8(self, hidden_states, residual, *, ctx):
         """The same reduce + add, also handing over the normalized rows as
         E4M3 codes and per-128-column scales."""
-        hidden_states, residual = self.input_reduce_norm(hidden_states, residual)
+        hidden_states, residual = self.input_reduce_norm(
+            hidden_states, residual, ctx=ctx
+        )
         rows = hidden_states.shape[0]
         codes = torch.zeros(rows, 128, dtype=torch.float8_e4m3fn)
         return hidden_states, residual, (codes, torch.ones(rows, 1))

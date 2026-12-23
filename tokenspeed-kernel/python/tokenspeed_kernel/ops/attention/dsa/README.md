@@ -700,6 +700,14 @@ and order a row's selection by position in one extra launch. For more
 information, see the
 [AMD operations documentation](../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
 
+A model whose reference breaks ties as FlashInfer's deterministic top-k does
+passes `required_features={FLASHINFER_TIE_ORDER_FEATURE}` in
+`DSADecodeTopKConfig` and `dsa_prefill_topk`. On gfx950 this selects
+`gluon_dsa_decode_topk_flashinfer_gfx950` and
+`gluon_dsa_prefill_topk_flashinfer_gfx950`. A request that no leaf with the
+feature serves is a `NoKernelFoundError`. Without the feature, these leaves
+have the lowest priority, so the other leaves keep serving every caller.
+
 ## Hopper BF16 paged scoring
 
 `dsa_paged_score` takes consecutive `q_len_per_req` query rows per request and
