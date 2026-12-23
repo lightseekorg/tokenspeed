@@ -2369,7 +2369,42 @@ TEST(AsyncWarmLanding, SharesWarmHostCreditButStillChargesDistinctDestinations) 
             const auto fetch = reader.ReservePeerHost(lookup.lease, 13 * kP, retry);
             EXPECT_EQ(fetch.has_value(), i == 0 || limit >= 16);
             EXPECT_EQ(retry, i == 1 && limit < 16);
-            if (fetch) EXPECT_EQ(fetch->destinations.size(), 3u);
+            if (fetch) {
+                EXPECT_EQ(fetch->destinations.size(), 3u);
+            }
+        }
+    }
+}
+
+TEST(AsyncWarmLanding, SharesPublishedDestinationsWithAReadyReader) {
+    // The first reader still holds its ten published destinations. The second
+    // needs those same ten blocks as warm dependencies and three more to land.
+    for (int limit : {12, 13}) {
+        auto cfg = PeerConfigFor("reader");
+        cfg.peer_config->max_host_landing_bytes = limit;
+        Scheduler reader{cfg};
+        ASSERT_TRUE(reader.EnableAsyncHostPeer());
+        const auto prompt = MakeAlignedTokens(14, kP);
+        reader.SubmitRequests({RequestSpec{.request_id = "first", .peer_holder = "holder", .tokens = prompt}});
+        Plan(reader);
+        const auto first = reader.TakePeerLookups().at(0);
+        bool retry = false;
+        const auto landing = reader.ReservePeerHost(first.lease, 10 * kP, retry);
+        ASSERT_TRUE(landing);
+        ASSERT_EQ(landing->destinations.size(), 10u);
+        Send(reader, cache::PeerFetchDone{.request_id = "first", .num_tokens = landing->end_tokens});
+
+        reader.SubmitRequests({RequestSpec{.request_id = "second", .peer_holder = "holder", .tokens = prompt}});
+        const auto held = reader.NextExecutionPlan({.allow_prefill = false, .apply_prefill_watermark = false});
+        ASSERT_TRUE(PrefillRows(held).empty());
+        const auto lookups = reader.TakePeerLookups();
+        ASSERT_EQ(lookups.size(), 1u);
+        const auto fetch = reader.ReservePeerHost(lookups.front().lease, 13 * kP, retry);
+        EXPECT_EQ(fetch.has_value(), limit == 13);
+        // The second boundary alone needs 13 blocks. Retiring the first cannot help at 12.
+        EXPECT_FALSE(retry);
+        if (fetch) {
+            EXPECT_EQ(fetch->destinations.size(), 3u);
         }
     }
 }
