@@ -674,6 +674,88 @@ def test_from_env_defaults_to_async_writer(tmp_path, monkeypatch):
     assert len(_read_rows(observer.trace_path)) == 1
 
 
+def test_from_env_rank_distinct_paths_and_idle_observation(
+    tmp_path, monkeypatch, validate_trace
+):
+    monkeypatch.setenv("TOKENSPEED_VERIFY_DUMP_DIR", str(tmp_path))
+    obs_r0 = VerifyObserver.from_env(
+        max_bs=4,
+        device="cpu",
+        spec_num_tokens=8,
+        replica_id=0,
+        ep_group_id=0,
+        rank=0,
+        async_writer=False,
+    )
+    obs_r1 = VerifyObserver.from_env(
+        max_bs=4,
+        device="cpu",
+        spec_num_tokens=8,
+        replica_id=0,
+        ep_group_id=0,
+        rank=1,
+        async_writer=False,
+    )
+    assert obs_r0 is not None and obs_r1 is not None
+    assert obs_r0.trace_path != obs_r1.trace_path
+    assert "verify-r0-0-" in obs_r0.trace_path.name
+    assert "verify-r0-1-" in obs_r1.trace_path.name
+
+    with obs_r0, obs_r1:
+        active_obs = SimpleNamespace(
+            **_tensors(2),
+            slot_id=torch.tensor([0, 1], dtype=torch.int64),
+            slot_generation=torch.tensor([0, 0], dtype=torch.int64),
+            request_id=(11, 12),
+            query_lengths=torch.tensor([8, 8], dtype=torch.int32),
+            actual_bs=2,
+            graph_bs=4,
+            query_capacity=32,
+            padded=True,
+            replay_variant="native",
+            proposal_kind="point",
+            step_id=3,
+        )
+        empty_i32 = torch.empty(0, dtype=torch.int32)
+        idle_obs = SimpleNamespace(
+            raw_verify_accept_len=empty_i32,
+            committed_len=empty_i32,
+            request_ends=empty_i32,
+            query_lengths=empty_i32,
+            draft_confidence=None,
+            seq_lens=empty_i32,
+            frontier=empty_i32,
+            candidate_ids=empty_i32.view(0, 7),
+            request_id=(),
+            slot_id=torch.empty(0, dtype=torch.int64),
+            slot_generation=torch.empty(0, dtype=torch.int64),
+            forced_single=None,
+            actual_bs=0,
+            graph_bs=4,
+            query_capacity=32,
+            padded=True,
+            replay_variant="native",
+            proposal_kind="point",
+            step_id=3,
+        )
+        assert obs_r0(active_obs)
+        assert obs_r1(idle_obs)
+
+    r0_rows = _read_rows(obs_r0.trace_path)
+    r1_rows = _read_rows(obs_r1.trace_path)
+    assert len(r0_rows) == 2
+    assert len(r1_rows) == 1
+    assert r1_rows[0]["padded"] is True
+    assert r1_rows[0]["actual_bs"] == 0
+    assert r1_rows[0]["graph_bs"] == 4
+    assert r1_rows[0]["query_capacity"] == 32
+    assert r1_rows[0]["step_id"] == 3
+    report = validate_trace(tmp_path, replicas=1, ep_size=2)
+    assert report["status"] == "PASS", report["errors"]
+    assert report["ep_steps_total"] == 1
+    assert report["ep_consensus_steps"] == 1
+
+
 @pytest.mark.skipif(
     not (_HAS_NPU or torch.cuda.is_available()),
     reason="DFlash runtime imports require an accelerator",
