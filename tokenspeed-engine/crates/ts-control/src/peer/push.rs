@@ -1097,6 +1097,25 @@ struct JobGuard {
     outcome: RunOutcome,
 }
 
+impl JobGuard {
+    /// Acknowledge pending and future `Cancel` requests as soon as all RDMA
+    /// writes have retired, while keeping this guard in `HolderState.running`
+    /// until in-flight Disk reads drain so `cancel_offer()` still protects
+    /// source Disk pins.
+    fn ack_writes_retired(&self, unknown: bool) {
+        if let Some(acknowledge) = self.running.finish(unknown) {
+            if let Some(sockets) = self.sockets.upgrade() {
+                let cancel_reply = if unknown {
+                    Message::Unknown { job: self.key.job }
+                } else {
+                    Message::Cancelled { job: self.key.job }
+                };
+                send(&sockets, &acknowledge, &cancel_reply);
+            }
+        }
+    }
+}
+
 impl Drop for JobGuard {
     fn drop(&mut self) {
         let unknown = matches!(self.outcome, RunOutcome::UnknownRetirement);
@@ -1105,7 +1124,6 @@ impl Drop for JobGuard {
             running_map.remove(&self.key);
             self.state.fenced.lock().insert(self.key.clone(), unknown);
         }
-        let ack = self.running.finish(unknown);
         if let Some(sockets) = self.sockets.upgrade() {
             let reply = match self.outcome {
                 RunOutcome::Landed => Message::Done {
@@ -1119,15 +1137,8 @@ impl Drop for JobGuard {
                 RunOutcome::UnknownRetirement => Message::Unknown { job: self.key.job },
             };
             send(&sockets, &self.key.reply_to, &reply);
-            if let Some(acknowledge) = ack {
-                let cancel_reply = if unknown {
-                    Message::Unknown { job: self.key.job }
-                } else {
-                    Message::Cancelled { job: self.key.job }
-                };
-                send(&sockets, &acknowledge, &cancel_reply);
-            }
         }
+        self.ack_writes_retired(unknown);
     }
 }
 
@@ -1409,6 +1420,7 @@ impl Holder {
                                     deadline,
                                     &queued.items,
                                     &queued.guard.running,
+                                    Some(&queued.guard),
                                 )
                             })) {
                                 Ok(outcome) => outcome,
@@ -2007,6 +2019,7 @@ impl HolderState {
         deadline: Instant,
         items: &[PushItem],
         job: &Running,
+        guard: Option<&JobGuard>,
     ) -> RunOutcome {
         static PUSHES: Lanes = Lanes::new("Peer push");
         let lane = PUSHES.hold();
@@ -2040,6 +2053,7 @@ impl HolderState {
         let mut next = 0;
         let mut healthy = true;
         let mut unknown = false;
+        let mut writes_retired_acked = false;
         loop {
             // Snapshot before attempting to acquire: a completion racing a
             // failed acquisition must leave a wake-up for this iteration.
@@ -2072,9 +2086,7 @@ impl HolderState {
                 if executor_unhealthy {
                     healthy = false;
                 }
-                if !healthy {
-                    job.cancelled.store(true, Ordering::Release);
-                }
+                job.cancelled.store(true, Ordering::Release);
                 // Discard completed reads waiting for RDMA writes, but keep
                 // in-flight Disk reads pinned in `reads` until their executor
                 // completion callbacks retire so `cancel_offer()` does not
@@ -2086,6 +2098,15 @@ impl HolderState {
                 ready.clear();
                 if executor_broken || shutting_down {
                     reads.clear();
+                }
+                // Once stopped and all RDMA writes have retired, acknowledge
+                // pending/future reader CANCELs immediately without waiting for
+                // slow Disk reads to finish draining.
+                if !writes_retired_acked && writes == 0 {
+                    writes_retired_acked = true;
+                    if let Some(guard) = guard {
+                        guard.ack_writes_retired(unknown);
+                    }
                 }
             }
             if reads.is_empty()
@@ -5663,6 +5684,142 @@ mod tests {
     }
 
     #[test]
+    fn reader_cancel_replies_immediately_while_inflight_disk_read_keeps_pin_held() {
+        use std::sync::atomic::AtomicUsize;
+        use ts_disk::{Backend, DiskFile, ExecutorConfig, ALIGNMENT};
+
+        struct CountWrites(Arc<AtomicUsize>);
+        impl PageWriter for CountWrites {
+            fn write(&self, _: &str, _: &Spans) -> Result<(), String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!(
+            "ts-push-reader-cancel-read-{}-{}.bin",
+            std::process::id(),
+            profile::now_ns()
+        ));
+        let file = DiskFile::create(&path, ALIGNMENT as u64).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let ring = Arc::new(Memory::map(ALIGNMENT).unwrap());
+        let executor = Arc::new(
+            Executor::start(
+                file,
+                &[(ring.address(), ring.size())],
+                ExecutorConfig {
+                    backend: Backend::Psync,
+                    queue_depth: 1,
+                    write_queue_depth: 1,
+                    max_io_bytes: ALIGNMENT,
+                    write_bytes_per_second: 1 << 30,
+                },
+            )
+            .unwrap(),
+        );
+        let writes = Arc::new(AtomicUsize::new(0));
+        let (registered, reading) = mpsc::channel();
+        let (entered_callback, completing) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let holder = Holder::new_with_offer_windows(
+            PushSource {
+                pack_slots: 0,
+                read_ahead: 1,
+                verifier: None,
+                executor: executor.clone(),
+                disk_layout: HostLayout {
+                    groups: vec![ts_l3::GroupLayout {
+                        packing: 1,
+                        block_bytes: ALIGNMENT,
+                        shard_count: 1,
+                    }],
+                    lcm_block_bytes: ALIGNMENT,
+                    num_lcm_blocks: 1,
+                    owner_rank: 0,
+                    tp_rank: 0,
+                },
+                ring,
+                slot_bytes: ALIGNMENT,
+                writer: Arc::new(CountWrites(writes.clone())),
+            },
+            OFFER_PUSH_ACCEPT_WINDOW,
+            OFFER_PUSH_DEADLINE,
+            Some(Arc::new(ReadCompletionGate {
+                registered,
+                entered_callback,
+                resume: Mutex::new(resume),
+            })),
+        )
+        .unwrap();
+
+        let (received, replies) = mpsc::channel();
+        let reader = Sockets::start_at("127.0.0.1", 0, received).unwrap();
+        let (unused, _requests) = mpsc::channel();
+        let sockets = Arc::new(Sockets::start_at("127.0.0.1", 0, unused).unwrap());
+        let offer = (1, 1, 1);
+        let key = JobKey {
+            reply_to: format!("127.0.0.1:{}", reader.port()),
+            job: 1,
+        };
+        holder.activate_offer(offer.0, offer.1, offer.2, &pinned_slots());
+        holder.enqueue(
+            Arc::downgrade(&sockets),
+            key.clone(),
+            offer,
+            "peer".into(),
+            Duration::from_secs(10),
+            vec![PushItem {
+                slot_gen: 1,
+                group: 0,
+                block: 1,
+                spans: vec![PushSpan {
+                    offset: 0,
+                    address: 0x10000,
+                    length: 256,
+                }],
+            }],
+        );
+
+        reading.recv_timeout(Duration::from_secs(5)).unwrap();
+        completing.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Reader CANCEL arrives while the Disk read is still held and no RDMA
+        // writes are in flight: CANCEL must be acknowledged immediately without
+        // waiting for the slow Disk read, while the job stays in `running` so
+        // `cancel_offer()` continues protecting the source Disk pin.
+        holder.cancel(&sockets, key.clone());
+        let cancel_reply =
+            Message::decode(&replies.recv_timeout(Duration::from_millis(500)).unwrap());
+        assert_eq!(cancel_reply, Some(Message::Cancelled { job: 1 }));
+        assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
+        assert_eq!(holder.state.running.lock().len(), 1);
+
+        // A retried CANCEL while the Disk read is still draining is also
+        // answered immediately.
+        holder.cancel(&sockets, key);
+        let retry_reply =
+            Message::decode(&replies.recv_timeout(Duration::from_millis(500)).unwrap());
+        assert_eq!(retry_reply, Some(Message::Cancelled { job: 1 }));
+        assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
+
+        // Once the in-flight Disk read retires, `JobGuard` drops, emits `Done`,
+        // and `cancel_offer()` reports drained.
+        release.send(()).unwrap();
+        let done_reply = Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(done_reply, Some(Message::Done { job: 1, ok: false }));
+        assert!(holder.cancel_offer(offer.0, offer.1, offer.2));
+        assert!(holder.state.running.lock().is_empty());
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+
+        holder.shutdown();
+        executor.close(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
     fn read_failure_drains_other_inflight_disk_reads_before_retiring_job() {
         use std::sync::atomic::AtomicUsize;
         use ts_disk::{Backend, DiskFile, ExecutorConfig, ALIGNMENT};
@@ -6245,6 +6402,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(5),
                 &items,
                 &Running::new(Some((1, 1, 1))),
+                None,
             ),
             RunOutcome::UnknownRetirement
         );

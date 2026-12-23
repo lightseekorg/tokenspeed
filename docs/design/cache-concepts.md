@@ -163,9 +163,12 @@ cancellation or shutdown. Before each RDMA WRITE, the write worker checks the
 job's cancellation flag and deadline, and fences both the sub-chunk lease and
 any reserved pack slot if a write returns `Unknown` retirement. A failed read,
 write error, cancellation, executor fault, or deadline expiry stops admitting
-new sub-chunks, drops pending read leases so shared cache entries release once
-unreferenced, waits for in-flight writes to retire, and evicts uncertain entries
-before replying. A final WRITE started before the deadline can finish after it
+new sub-chunks, discards completed reads waiting on write depth, waits for
+in-flight writes to retire before acknowledging `Cancel` (`Cancelled` or
+`Unknown`), keeps in-flight Disk reads draining so source Disk pins remain held
+until their executor callbacks retire (abandoning them only when the executor
+breaks permanently or during holder shutdown), and evicts uncertain entries
+before dropping the job. A final WRITE started before the deadline can finish after it
 and still land the push if all sub-chunks land and the job is still live.
 
 After all reader members have retired their reads (or finished quarantining an
