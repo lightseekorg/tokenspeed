@@ -993,13 +993,8 @@ def _poll_mixed(scratch, pairs, words, tag, stuck, plan: gl.constexpr):
 @gluon.constexpr_function
 def _leading_pairs(plan, regions):
     """How many of ``regions`` (a :meth:`Mailbox.poll_mixed`'s) are pair
-    regions: those before the first fixed region. Every later one must be
-    fixed."""
-    fixed = [plan.plan.is_fixed(region) for region in regions]
-    first = fixed.index(True) if True in fixed else len(fixed)
-    if not all(fixed[first:]):
-        raise ValueError(f"poll_mixed: pair regions come first, got {regions}")
-    return first
+    regions. Fails to compile for a mix that ``Plan.mixed_pairs`` refuses."""
+    return plan.plan.mixed_pairs(regions)
 
 
 @gluon.constexpr_function

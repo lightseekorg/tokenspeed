@@ -474,6 +474,31 @@ class Plan:
         does not move with the rows."""
         return region in dict(self.fixed)
 
+    def is_rearmed(self, region: str) -> bool:
+        """Whether a stage of the plan re-arms ``region`` (``Stage.rearms``)."""
+        return any(region in stage.rearms for stage in self.stages)
+
+    def mixed_pairs(self, regions: tuple[str, ...]) -> int:
+        """How many of ``regions``, the regions of one
+        ``Mailbox.poll_mixed``, are pair regions: those before the first
+        fixed region. Raises ``ValueError`` when a pair region follows a
+        fixed one, or when a re-armed region shares the poll with any other
+        kind. A re-armed word can hold the last launch's value until the
+        re-arm has run, and a retry reloads only the words that are still 0:
+        polled together with the pair or word that proves the re-arm, the
+        old value would stay. So the proof is polled first, on its own."""
+        fixed = [self.is_fixed(region) for region in regions]
+        first = fixed.index(True) if True in fixed else len(fixed)
+        if not all(fixed[first:]):
+            raise ValueError(f"poll_mixed: pair regions come first, got {regions}")
+        rearmed = [region for region in regions if self.is_rearmed(region)]
+        if rearmed and len(rearmed) < len(regions):
+            raise ValueError(
+                f"poll_mixed: re-armed regions {rearmed} are polled on their own, "
+                f"after what proves their re-arm, got {regions}"
+            )
+        return first
+
     def peer_copy(self, region: str) -> int:
         """Pairs between the two copies of peer region ``region``. A fixed
         peer region has one copy."""

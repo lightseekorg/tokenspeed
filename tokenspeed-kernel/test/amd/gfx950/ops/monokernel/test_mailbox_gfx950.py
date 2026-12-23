@@ -1037,6 +1037,69 @@ if is_cdna4():
         assert torch.equal(got[False], want)
         assert torch.equal(got[True], want)
 
+    def _does_not_compile(match, kernel, *args):
+        """``kernel`` of ``args``, the last of them a plan, fails to compile
+        with ``match`` in its errors."""
+        # warmup compiles without launching, so a lost guard fails the test
+        # instead of running the kernel.
+        with pytest.raises(Exception) as err:
+            kernel.warmup(
+                *args[:-1],
+                args[-1].key,
+                grid=(1,),
+                num_warps=4,
+                **extern_compile_options(),
+            )
+        chain, e = [], err.value
+        while e is not None:
+            chain.append(str(e))
+            e = e.__cause__ or e.__context__
+        if not any(match in m for m in chain):
+            pytest.fail(f"no {match!r} in {chain}")
+
+    @gluon.jit
+    def _rearmed_poll_kernel(
+        scratch, step_ptr, out, MIXED: gl.constexpr, PLAN: gl.constexpr
+    ):
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 0), PLAN, None)
+        i = gl.arange(0, 256, mailbox.lane_layout(gl.num_warps()))
+        if MIXED:
+            _, word = mb.poll_mixed(("d", "z"), (i, i))
+        else:
+            mb.poll("d", i)
+            (word,) = mb.poll_mixed(("z",), (i,))
+        gl.store(out + i, word)
+
+    def test_a_mixed_poll_of_a_rearmed_region_does_not_compile():
+        """Pairs that prove a re-arm and the re-armed words in one poll fail
+        to compile: a word read before its re-arm would keep the last
+        launch's value (``Plan.mixed_pairs``). One poll after the other
+        compiles."""
+        plan = Plan(
+            grid=1,
+            stages=(
+                Stage("first", 1, 0, writes=("c",), rearms=("z",)),
+                Stage("store", 1, 0, reads=("c",), writes=("d", "z")),
+                Stage("read", 1, 0, reads=("d", "z")),
+            ),
+            regions=(("c", 1), ("d", 256)),
+            rows=1,
+            chain=1,
+            world=2,
+            peers=("c", "z"),
+            fixed=(("z", 128),),
+            fixed_base=1024,
+        )
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
+        out = torch.zeros(256, dtype=torch.int32, device="cuda")
+        _does_not_compile(
+            "polled on their own", _rearmed_poll_kernel, scratch, step, out, True, plan
+        )
+        _rearmed_poll_kernel.warmup(
+            scratch, step, out, False, plan.key, grid=(1,), num_warps=4
+        )
+
     def test_a_branch_free_put_past_its_reach_does_not_compile():
         """A region whose last pair a branch-free put's descriptor does not
         reach (here 2**28 pairs, one past PUT_RECORD_BYTES) fails at compile
@@ -1046,20 +1109,6 @@ if is_cdna4():
         assert not plan.put_reach_fits("a")
         scratch = torch.zeros(64, dtype=torch.int64, device="cuda")
         step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
-        # warmup compiles without launching, so a lost guard fails the test
-        # instead of storing out of bounds.
-        with pytest.raises(Exception) as err:
-            _branch_free_kernel.warmup(
-                scratch,
-                step,
-                True,
-                plan.key,
-                grid=(1,),
-                num_warps=4,
-                **extern_compile_options(),
-            )
-        chain, e = [], err.value
-        while e is not None:
-            chain.append(str(e))
-            e = e.__cause__ or e.__context__
-        assert any("a branch-free put reaches" in m for m in chain), chain
+        _does_not_compile(
+            "a branch-free put reaches", _branch_free_kernel, scratch, step, True, plan
+        )

@@ -478,6 +478,30 @@ def test_plan_rejects_a_peer_writer_that_waits_only_through_a_rearmed_region():
         )
 
 
+def test_plan_refuses_a_mixed_poll_of_a_rearmed_region():
+    """A re-armed word can hold the last launch's value until its re-arm has
+    run, and a poll's retry reloads only the words that are still 0. Polled
+    together with the pairs or words that prove the re-arm, that value would
+    stay: a re-armed region is polled on its own."""
+    plan = _peer_fixed_plan(
+        (
+            Stage("first", 1, 0, writes=("a",), rearms=("z",)),
+            Stage("store", 1, 2, reads=("a",), writes=("z", "y", "c")),
+            Stage("read", 1, 3, reads=("c", "y", "z")),
+        ),
+        peers=("a", "b", "z", "y"),
+        fixed=(("z", 100), ("y", 100)),
+    )
+    assert plan.is_rearmed("z") and not plan.is_rearmed("y")
+    assert plan.mixed_pairs(("z", "z")) == 0
+    assert plan.mixed_pairs(("c", "y")) == 1
+    for mix in (("c", "z"), ("y", "z"), ("z", "y"), ("c", "y", "z")):
+        with pytest.raises(ValueError, match=r"re-armed regions \['z'\] are polled"):
+            plan.mixed_pairs(mix)
+    with pytest.raises(ValueError, match="pair regions come first"):
+        plan.mixed_pairs(("y", "c"))
+
+
 def test_plan_without_fixed_regions_rejects_rearms():
     with pytest.raises(ValueError, match="re-arms 'a', which is not a fixed region"):
         Plan(
