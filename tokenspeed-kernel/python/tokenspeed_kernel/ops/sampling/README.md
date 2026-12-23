@@ -21,6 +21,13 @@ histogram still receives the exact 64-bit sum.
 
 The final block of each radix pass reuses shared memory for global bucket
 counts, keeping the serial boundary search local and in its original order.
+In both `air_top_p::AirTopPRadixKernel` and `air_topk_stable::radix_kernel`,
+each CTA joins all writers with `__syncthreads()` before thread 0 increments
+the per-row completion counter with a `.gpu`-scoped acquire-release atomic
+(`atom.acq_rel.gpu.global.inc.u32`). The release side publishes every warp's
+histogram, level, and survivor-buffer writes across CTAs, and the acquire side
+on the last CTA orders peer updates (and invalidates L1) before
+`__syncthreads_or` fans out to the consumer warps.
 Only the first pass computes the full row total, used locally to set the
 mass budget. It is not the denominator for normalization. The last pass
 uses 1024 buckets for its 10-bit digit; the global row stride is unchanged.
@@ -73,7 +80,11 @@ The eager and captured paths use the same kernel boundaries. With PDL,
 each consumer waits via `cudaGridDependencySynchronize()` before reading its
 producer's output. `test/nvidia/ops/test_sampling_topk_sync.py` delays actual
 candidate writes and checks each iteration for delayed writes, candidate
-bounds, stable IDs, values and adjacent Top-P pointers. In
+bounds, stable IDs, values and adjacent Top-P pointers.
+`test/nvidia/ops/test_sampling_radix_sync.py` delays non-warp-0 global
+histogram updates across CTAs to exercise the `.gpu` acquire-release
+last-block handoff in both `air_top_p::AirTopPRadixKernel` and
+`air_topk_stable::radix_kernel` in eager and graph-replay modes. In
 `test_sampling_topk_pdl.py`, a producer signals before replacing stale peaks
 that would otherwise make the sampled bound exclude fresh winners.
 
