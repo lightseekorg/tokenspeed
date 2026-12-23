@@ -705,6 +705,46 @@ std::vector<std::vector<Member>> VictimsOf(const AdmissionPlan& plan) {
     return victims;
 }
 
+TEST(DeviceSegmentAdmissionTest, PinnedChainKeepsAnInterleavedSiblingInVictimOrder) {
+    BlockPool device(6, {1});
+    BlockPool host(6, {1});
+    const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = kPage}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    auto& tree = cache.Store().Boundaries();
+    const std::vector<std::string> left{"root", "middle", "tip"};
+    const std::vector<std::string> right{"root", "sibling", "tail"};
+    const auto first = tree.LinkPublication(CompletedPages{.prefix_hashes = left, .first_new_prefix_page = 0});
+    const auto second = tree.LinkPublication(CompletedPages{.prefix_hashes = right, .first_new_prefix_page = 1});
+    const auto add = [&](const std::string& hash, int position, std::uint64_t epoch) {
+        auto block = device.AcquireBlock(0);
+        cache.CacheDeviceBlock(block, {.group_id = 0, .content_hash = ContentHash{hash}}, position,
+                               CacheBoundaryKind::kChunk, epoch);
+        return block;
+    };
+    // The pin skips middle immediately. The shared root ranks after the
+    // sibling, so the scan must still remember it is blocked.
+    add("root", 0, 4);
+    add("middle", 1, 2);
+    auto pin = add("tip", 2, 1);
+    add("sibling", 1, 3);
+    add("tail", 2, 6);
+    add("other", 0, 5);
+
+    BlockTable table;
+    const std::array demands{GroupDemand{.table = &table, .extent = DenseGrowth{3 * kPage}}};
+    const auto plan = [&]<typename Planner>() {
+        return planAdmissionWith<Planner>(cache.Store(), CheckpointAging{}, cache.Prober().ProbePrefix({}), demands,
+                                          std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/true, nullptr);
+    };
+    const auto expected = plan.template operator()<WalkPlanner>();
+    ASSERT_TRUE(expected);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto ranked = plan.template operator()<DeviceEvictionPlanner>();
+        ASSERT_TRUE(ranked);
+        EXPECT_EQ(VictimsOf(*ranked), VictimsOf(*expected));
+    }
+}
+
 struct Request {
     std::vector<std::int32_t> tokens;
     std::vector<std::string> hashes;

@@ -41,12 +41,12 @@ enum class HitAndPinnedMode {
     kHitReacquire,
     // Full write-back Device pool with 100% of cached entries pinned by active
     // requests. With one prefix-closed write-back group, Device segment ranking
-    // with pin reuse is enabled, so rejected admissions short-circuit via
+    // uses the pinned-entry bound, so rejected admissions short-circuit via
     // NumEntries - NumPinnedEntries == 0 in CouldFitAfterEviction without
     // walking ranked segments or touching available_order.
     kAllPinnedReject,
     // Full write-through Device pool with 100% of cached entries pinned by
-    // active requests. Without pin reuse, the first rejected admission lazily
+    // active requests. The first rejected admission lazily
     // suspends every pinned entry out of available_order, and steady-state
     // rejections stay O(groups) via PotentiallyEvictableEntries() == 0 without
     // rescanning pinned entries.
@@ -147,10 +147,9 @@ struct HitAndPinnedSample {
 //   cached and unpinned, then measures 100% prefix-hit reacquisition (Device
 //   touch + paired Host refresh) with zero evictions.
 // - kAllPinnedReject uses write-back and keeps every setup handle alive so 100%
-//   of Device capacity is pinned; Device segment ranking with pin reuse is
-//   active, so steady-state rejections guard the pinned-counter short-circuit
+//   of Device capacity is pinned. Steady-state rejections guard the pinned-entry bound
 //   and protect against walking ranked segments.
-// - kAllPinnedRejectWriteThrough uses write-through (no pin reuse) and keeps
+// - kAllPinnedRejectWriteThrough uses write-through and keeps
 //   every setup handle alive; sample 1 lazily suspends pinned entries out of
 //   available_order, and steady-state rejections guard against rescanning them.
 class HitAndPinnedWorkload {
@@ -163,7 +162,7 @@ public:
           pinned_tables_{},
           next_branch_(0),
           checksum_(0),
-          reuses_device_pins_(false) {
+          uses_pinned_entry_bound_(false) {
         CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler_);
         CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
         const BlockPool& device_pool = store.DevicePool();
@@ -208,21 +207,21 @@ public:
         const auto& index = coordinator.GroupPrefixIndex(0);
         Require(index.NumEntries(device_pool) == config_.TotalPages(), "all setup pages must be cached on Device");
         Require(index.NumEntries(*host_pool) == config_.TotalPages(), "all setup pages must be cached on Host");
-        reuses_device_pins_ = store.Boundaries().ReusesDevicePins();
+        uses_pinned_entry_bound_ = store.Boundaries().UsesPinnedEntryBound();
         switch (config_.mode) {
             case HitAndPinnedMode::kHitReacquire:
                 Require(index.NumPinnedEntries(device_pool) == 0,
                         "hit_reacquire setup must leave Device entries unpinned");
                 break;
             case HitAndPinnedMode::kAllPinnedReject:
-                Require(reuses_device_pins_, "all_pinned_reject requires write-back Device pin reuse");
+                Require(uses_pinned_entry_bound_, "all_pinned_reject requires the pinned-entry bound");
                 Require(index.NumPinnedEntries(device_pool) == config_.TotalPages(),
                         "all_pinned_reject setup must pin every Device entry");
                 Require(device_pool.NumEmptyLcmBlocks() == 0, "all_pinned_reject setup must fill Device capacity");
                 miss_hashes_ = MakePromptHashes(config_.branches + 1, config_.query_pages);
                 break;
             case HitAndPinnedMode::kAllPinnedRejectWriteThrough:
-                Require(!reuses_device_pins_, "all_pinned_reject_write_through requires Device pin reuse disabled");
+                Require(!uses_pinned_entry_bound_, "all_pinned_reject_write_through excludes the pinned-entry bound");
                 Require(index.NumPinnedEntries(device_pool) == config_.TotalPages(),
                         "all_pinned_reject_write_through setup must pin every Device entry");
                 Require(device_pool.NumEmptyLcmBlocks() == 0,
@@ -332,7 +331,7 @@ public:
     }
 
     const HitAndPinnedConfig& Config() const { return config_; }
-    bool ReusesDevicePins() const { return reuses_device_pins_; }
+    bool UsesPinnedEntryBound() const { return uses_pinned_entry_bound_; }
     std::int64_t PotentiallyEvictableDevicePages() {
         CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler_);
         const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
@@ -380,7 +379,7 @@ private:
     std::vector<std::vector<BlockTable>> pinned_tables_;
     std::size_t next_branch_;
     std::uint64_t checksum_;
-    bool reuses_device_pins_;
+    bool uses_pinned_entry_bound_;
 };
 
 }  // namespace tokenspeed::benchmark

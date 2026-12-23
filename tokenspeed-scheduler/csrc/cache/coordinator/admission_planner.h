@@ -187,9 +187,10 @@ protected:
                     request_reclaim = groups_[i].Allocator().ExpiredBlockSlotsAt(table, expired_block_end).size();
                 }
             }
-            // Ranked scans with pin reuse bypass the available order.
+            // Peer admissions keep the available-order bound even when a ranked
+            // scan can skip a subtree blocked by a live offer.
             const auto& index = groups_[i].Index();
-            const std::int64_t cached = store_.Boundaries().ReusesDevicePins()
+            const std::int64_t cached = store_.Boundaries().UsesPinnedEntryBound()
                                             ? index.NumEntries(pool_) - index.NumPinnedEntries(pool_)
                                             : static_cast<std::int64_t>(index.PotentiallyEvictableEntries(pool_));
             return cached + request_reclaim;

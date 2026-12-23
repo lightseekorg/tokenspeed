@@ -2100,6 +2100,49 @@ TEST(PeerSchedulerLeaseSafetyTest, PinnedOffersBlockClearUntilCloseAndStaleOffer
     EXPECT_EQ(holder.GetPeerStats().leases, 0u);
 }
 
+TEST(PeerSchedulerLeaseSafetyTest, WriteBackRemembersBlockedSubtreeUntilLastOfferCloses) {
+    auto cfg = PeerConfigFor("holder");
+    cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    cfg.device_allocator.total_pages = cfg.cache_groups[0].total_pages = 9;
+    Scheduler holder{cfg};
+    const auto tokens = MakeAlignedTokens(4, kP);
+    auto warm = tokens;
+    warm.push_back(999);
+    WarmOnHolder(holder, warm);
+
+    PeerLookupRequest lookup{.lease = {.reader = "reader", .id = 1},
+                             .prefix_hashes = holder.PrefixHashesForTokens(warm),
+                             .tokens = tokens,
+                             .max_tokens = 4 * kP};
+    const auto first = MakeOffer(holder, lookup);
+    ASSERT_TRUE(holder.PinPeerOffer(first.checkpoint, first.answer, 1));
+    ++lookup.lease.id;
+    const auto second = MakeOffer(holder, lookup);
+    ASSERT_TRUE(holder.PinPeerOffer(second.checkpoint, second.answer, 2));
+
+    WarmOnHolder(holder, MakeAlignedTokens(2, kP, 100));
+    auto& cache = SchedulerTestAccess::Coordinator(holder);
+    const auto& tree = cache.Store().Boundaries();
+    const auto* root = tree.Find(ContentHash{lookup.prefix_hashes.front()});
+    ASSERT_NE(root, nullptr);
+
+    // Four of eight pages are pinned. An impossible request keeps the peer
+    // scan, while a smaller one can skip the pins and evict newer pages.
+    std::vector<BlockTable> tables(1);
+    EXPECT_FALSE(AdmitForTest(cache, tables, 5 * kP));
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root));
+    ASSERT_TRUE(AdmitForTest(cache, tables, 4 * kP));
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(root));
+
+    std::vector<BlockTable> waiting(1);
+    ASSERT_TRUE(holder.ClosePeerOffer(first.answer.lease, 3));
+    EXPECT_FALSE(AdmitForTest(cache, waiting, kP));
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(root));
+    ASSERT_TRUE(holder.ClosePeerOffer(second.answer.lease, 4));
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root));
+    EXPECT_TRUE(AdmitForTest(cache, waiting, kP));
+}
+
 TEST(PeerSchedulerLeaseSafetyTest, FusedAbortKeepsHostTargetsUntilFetchCompletion) {
     Scheduler holder{PeerConfigFor("holder")};
     const auto prefix = MakeAlignedTokens(4, kP, 100);
