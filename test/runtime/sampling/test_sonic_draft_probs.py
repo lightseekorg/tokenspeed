@@ -418,6 +418,7 @@ def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
         dspark_markov._dspark_markov_stage1_vector_kernel,
         dspark_markov._dspark_markov_stage2_norm_kernel,
         dspark_markov._dspark_scatter_and_mass_kernel,
+        dspark_markov._dspark_scatter_filtered_kernel,
         dspark_markov._dspark_select_and_embed_kernel,
     )
     with utils.assert_no_triton_compile(*kernels):
