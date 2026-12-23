@@ -375,8 +375,11 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
         lambda *a, **k: _FakeModelConfig(),
     )
     monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.get_tokenizer",
-        lambda *a, **k: SimpleNamespace(eos_token_id=2),
+        "tokenspeed.runtime.engine.rust_host.get_tokenizer_dir", lambda *a, **k: ""
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.SmgTokenizer",
+        lambda path: SimpleNamespace(eos_token_id=2),
     )
     monkeypatch.setattr(
         "tokenspeed.runtime.engine.rust_host.init_distributed", lambda *a, **k: 1.0
