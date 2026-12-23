@@ -27,7 +27,7 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
     gdn_gate,
     torch_gdn_recurrence,
 )
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, is_cdna4, recorded_triton_launches
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.attention._signature import (  # noqa: E402
     attention_format_signature,
 )
 from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
+    GdnRetainedReplay,
     gdn_decode_mtp,
     gdn_decode_step,
     gdn_verify_fuses_output_norm,
@@ -47,6 +48,9 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.decode_mtp import (  # noqa:
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.decode_step import (  # noqa: E402
     gluon_gdn_decode_step_gfx950,
+)
+from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.retained import (  # noqa: E402
+    gluon_gdn_decode_mtp_retained_gfx950,
 )
 
 DEVICE = "cuda"
@@ -368,3 +372,67 @@ def test_output_only_verify_fuses_gated_output_norm():
         * torch.sigmoid(gate.double()).view(batch, tokens, HV_TP1, D)
     )
     torch.testing.assert_close(out.double(), expected, rtol=4e-3, atol=2e-4)
+
+
+@pytest.mark.parametrize(
+    "state_dtype,dim,capacity,normalize",
+    [
+        (torch.bfloat16, 128, 16, True),
+        (torch.float32, 31, 40, False),
+        (torch.float16, 24, 12, True),
+    ],
+)
+def test_retained_verify_matches_chunked_outputs_and_records(
+    state_dtype, dim, capacity, normalize
+):
+    heads, value_heads = 2, 6
+    width = heads * D + value_heads * (dim + 1)
+    gen = torch.Generator(device=DEVICE).manual_seed(791)
+    state = torch.randn(4, value_heads, dim, D, device=DEVICE, generator=gen)
+    state = state.to(state_dtype)
+    original = state.clone()
+    pages = torch.tensor([3, -1, 0, -1, 2, -1, -1, -1], device=DEVICE)[::2]
+    slots = torch.tensor([2, 1, 0, 3], device=DEVICE)
+    previous = torch.tensor([7, -1, 6, 6], device=DEVICE, dtype=torch.int32)
+    lengths = torch.zeros(2, 4, device=DEVICE, dtype=torch.int32)
+    records = torch.randn(5, capacity, width, device=DEVICE, generator=gen) * 0.02
+    records[..., -value_heads:] = -records[..., -value_heads:].abs()
+
+    def check(batch, tokens):
+        q, k, v, a, b, A_log, dt_bias = _packed_inputs(
+            batch, tokens, heads=heads, value_heads=value_heads
+        )
+        if dim != D:
+            k = k.contiguous()
+            v = v[..., :dim].contiguous()
+        if state_dtype == torch.float16:
+            q, k, v = q.half(), k.half(), v.half()
+        lengths[1, 3] = capacity - tokens
+        A_log[0] = 12.0
+        candidates = records.clone()
+        reference = records.clone()
+
+        def verify(arena, indices, solution):
+            return gdn_decode_mtp(
+                q, k, v, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
+                initial_state=state, initial_state_indices=indices,
+                scale=-0.25, use_qk_l2norm=normalize, tree_ancestors=None,
+                num_householder=1, decay_lower_bound=None, solution=solution,
+                pending_replay=GdnRetainedReplay(
+                    arena, slots[:batch], previous[:batch], lengths
+                ),
+            )  # fmt: skip
+
+        with recorded_triton_launches() as launches:
+            actual = verify(candidates, pages[:batch], None)
+        assert "gluon_gdn_decode_mtp_retained_gfx950" in launches
+        expected = verify(reference, pages[:batch].contiguous(), "triton")
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(candidates, reference, atol=0, rtol=0)
+        torch.testing.assert_close(state, original, atol=0, rtol=0)
+
+    check(1, 4)
+    with assert_no_triton_compile(gluon_gdn_decode_mtp_retained_gfx950):
+        check(4, 3)
+        check(2, 2)
+        check(1, 1)

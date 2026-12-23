@@ -3494,6 +3494,20 @@ state's latency instead of following it. State writes (non-ReplaySSM
 verify) replay the tokens on the FP32 state in a blocked
 layout; the ReplaySSM verify writes none.
 
+### gfx950 retained GDN verification
+
+For request-major chains of one to four tokens with 128 keys per head,
+`gluon_gdn_decode_mtp_retained_gfx950` reads the K-last checkpoint and
+appends candidates to the FP32 record arena. It accepts packed projections,
+grouped value heads, and FP16, BF16 or FP32 checkpoints with a page stride.
+
+The kernel packs checkpoint rows and the current keys into one matrix.
+Projecting the queries and keys together gives the checkpoint products and
+Gram matrices in a single FP32 matrix product. It applies accepted history
+in tiles of 16 records, then solves the short causal system in registers.
+The checkpoint is read-only. A negative page index produces zero output.
+Neither a negative page index nor a reserved slot writes candidate records.
+
 ### gfx950 GDN chunked prefill
 
 `gluon_gdn_chunk_prefill_gfx950` serves `gdn_chunk_prefill` in place of the
