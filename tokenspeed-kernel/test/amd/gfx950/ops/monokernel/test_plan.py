@@ -383,6 +383,8 @@ def test_plan_rejects_a_fixed_region_that_nothing_zeroes():
         _cleared_plan()
     plan = _cleared_plan(Stage("late", 1, 2, reads=("y",), clears=("z",)))
     assert plan.only(("w", "r")).external == ("z",)
+    # The writer alone: its reader, which also clears z, is left out too.
+    assert _fixed_plan().only(("w",)).external == ("z",)
     rearmed = _peer_fixed_plan()
     assert rearmed.only(("second", "store", "read")).external == ("a", "z")
 

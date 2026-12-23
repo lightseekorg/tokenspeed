@@ -370,7 +370,11 @@ class Plan:
             written.update(stage.writes)
             for region in stage.writes:
                 writers.setdefault(region, []).append(stage.name)
-            unread.update((r, stage.name) for r in stage.writes if r in fixed)
+            unread.update(
+                (r, stage.name)
+                for r in stage.writes
+                if r in fixed and r not in self.external
+            )
         if unread:
             raise ValueError(
                 f"fixed regions {sorted(unread)} are written but no later stage "

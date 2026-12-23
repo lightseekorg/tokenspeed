@@ -261,8 +261,13 @@ only the stage's author can make sure of.
 3. **One stage zeroes them,** and names the region. (Plan) It zeroes them with
    `rearm_zs`, or a slice of the plan leaves that to the host (`external`).
    - `Stage.clears`: after the last use in the same launch. The stage is the
-     words' one reader, or it waits for every stage that reads them, and no
-     later stage reads or writes them. (Plan)
+     region's one reader, or it waits for every other stage that reads it, and
+     no later stage reads or writes it. (Plan) `Plan` compares stages, not
+     tasks: a word is zeroed only after every task that reads it has finished
+     its poll of it. So a stage clears words that it reads itself only if one
+     task reads each word. A task that clears words that other tasks read
+     first waits for a put that each of those tasks makes after its poll.
+     (author)
    - `Stage.rearms`: at the start of the next launch, before its writers.
      This is for fixed peer regions only, where a stage that waits for every
      reader may cost a wait at the end of the launch. (Plan)
