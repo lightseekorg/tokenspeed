@@ -321,16 +321,16 @@ def test_plan_rejects_a_fixed_region_no_later_stage_reads():
 def _peer_fixed_plan(stages=None, **change) -> Plan:
     # A fixed peer region z: "first" re-arms its words that several tasks
     # read, then puts into peer region a; "second" polls a and puts into
-    # peer region b; "store" polls b and stores z on every rank; "read"
-    # polls z.
+    # peer region b; "store" polls b, stores z on every rank and puts into
+    # c; "read" polls c, then z.
     fields = dict(
         grid=8,
         stages=stages
         or (
             Stage("first", 1, 0, writes=("a",), rearms=("z",)),
             Stage("second", 1, 1, reads=("a",), writes=("b",)),
-            Stage("store", 1, 2, reads=("b",), writes=("z",)),
-            Stage("read", 1, 3, reads=("z",)),
+            Stage("store", 1, 2, reads=("b",), writes=("z", "c")),
+            Stage("read", 1, 3, reads=("c", "z")),
         ),
         regions=(("a", 8), ("b", 8), ("c", 8)),
         rows=2,
@@ -373,23 +373,70 @@ def test_plan_rearms_are_in_the_key_only_when_present():
     assert plan.only(("first", "second", "store", "read")).key == plan.key
 
 
-def test_plan_takes_a_local_fixed_region_rearmed_before_its_writer():
-    """A re-armed local fixed region needs its writer to wait for the
-    re-arming stage, through any region."""
-    plan = Plan(
+def _local_rearm_plan(read: tuple[str, ...], **change) -> Plan:
+    # "first" re-arms local fixed region z; "store" waits for it through c,
+    # stores z and puts into d; "read" polls ``read``.
+    fields = dict(
         grid=8,
         stages=(
             Stage("first", 1, 0, writes=("c",), rearms=("z",)),
-            Stage("store", 1, 1, reads=("c",), writes=("z",)),
-            Stage("read", 2, 2, reads=("z",)),
+            Stage("store", 1, 1, reads=("c",), writes=("z", "d")),
+            Stage("read", 2, 2, reads=read),
         ),
-        regions=(("c", 8),),
+        regions=(("c", 8), ("d", 8)),
         rows=1,
         chain=1,
         fixed=(("z", 100),),
         fixed_base=1024,
     )
+    fields.update(change)
+    return Plan(**fields)
+
+
+@pytest.mark.parametrize("other", ["c", "d"])
+def test_plan_takes_a_local_fixed_region_rearmed_before_its_writer(other):
+    """A re-armed local fixed region needs its writer and its reader to wait
+    for the re-arming stage, through any region that is not re-armed: the
+    reader directly (c) or through the writer (d)."""
+    plan = _local_rearm_plan((other, "z"))
     assert plan.stage("first").rearms == ("z",)
+
+
+def test_plan_rejects_a_reader_that_does_not_wait_for_the_rearm():
+    """Until "first" zeroes z, it holds the last launch's words: a reader
+    that polls only z can take them."""
+    with pytest.raises(
+        ValueError, match="'read' reads 'z' but does not wait for stage 'first'"
+    ):
+        _local_rearm_plan(("z",))
+
+
+def test_plan_rejects_a_reader_that_waits_only_through_a_rearmed_region():
+    """Two re-armed regions give each other's reader no wait: both can hold
+    the last launch's words."""
+    with pytest.raises(
+        ValueError, match="'read' reads 'z' but does not wait for stage 'first'"
+    ):
+        _local_rearm_plan(
+            ("z", "y"),
+            stages=(
+                Stage("first", 1, 0, writes=("c",), rearms=("z", "y")),
+                Stage("store", 1, 1, reads=("c",), writes=("z", "y")),
+                Stage("read", 2, 2, reads=("z", "y")),
+            ),
+            fixed=(("z", 100), ("y", 100)),
+        )
+
+
+def test_plan_rejects_a_reader_of_a_fixed_peer_region_without_the_rearm_wait():
+    """The same for a fixed peer region. The reader reads its own rank's
+    copy, so a wait through a local region is enough
+    (``_peer_fixed_plan``'s "read" polls c)."""
+    plan = _peer_fixed_plan()
+    with pytest.raises(
+        ValueError, match="'read' reads 'z' but does not wait for stage 'first'"
+    ):
+        replace(plan, stages=plan.stages[:3] + (Stage("read", 1, 3, reads=("z",)),))
 
 
 def test_plan_rejects_a_writer_that_waits_only_through_a_rearmed_region():

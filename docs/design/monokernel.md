@@ -183,9 +183,11 @@ same offset for every row count, zero when the buffer is made. A word with
 one reader in a launch is stored 0 by that reader after its last use, and
 the plan refuses a fixed region that no later stage reads. A word that
 several tasks read is stored 0 in the next launch by a stage that the
-plan names as its re-arm, before that launch's writers store it; its
-readers poll it only after words of this launch, so they never take the
-last launch's value. Launches on one rank run in stream order. A peer's
+plan names as its re-arm, before that launch's writers store it. Such words
+have a region of their own: their readers first wait for this launch's
+re-arm through another region, so they never take the last launch's value,
+and the plan refuses other readers. Launches on one rank run in stream
+order. A peer's
 next launch may start before this rank's launch ends, so a fixed region
 that peers write (one copy on each rank) needs a wait: a writer stores into
 a rank's copy only after it waited, through a peer region, for that rank's

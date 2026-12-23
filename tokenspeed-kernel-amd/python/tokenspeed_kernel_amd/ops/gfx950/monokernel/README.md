@@ -226,8 +226,9 @@ Memory rules on gfx950 (coarse-grained VRAM):
   word with one reader in a launch is stored 0 by that reader after its
   last use. A word that several tasks read is stored 0 by a stage that
   re-arms the region (`Stage.rearms`) in the next launch, before its
-  writers store it; its readers poll it only after words that this launch's
-  writers stored, so they never take the last launch's value. Launches on
+  writers store it. Such words have a region of their own: their readers
+  first wait for this launch's re-arm through another region, so they never
+  take the last launch's value (`Plan` refuses other readers). Launches on
   one rank run in stream order. A peer's next launch may start before this
   one ends, so a writer stores into a rank's copy of a fixed peer region
   (`store_zs_peer`) only after it waited, through a peer region, for that

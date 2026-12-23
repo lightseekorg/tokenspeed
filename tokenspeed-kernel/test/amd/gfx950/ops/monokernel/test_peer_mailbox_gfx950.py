@@ -204,17 +204,19 @@ def fixed_peer_plan(world: int) -> Plan:
     return Plan(
         grid=2 * TASKS,
         stages=(
-            Stage("first", 1, 0, writes=("go",), rearms=("z",)),
-            Stage("store", TASKS, 0, reads=("go",), writes=("z",)),
-            Stage("sum", TASKS, TASKS, reads=("z",)),
+            Stage("first", 1, 0, writes=("go",), rearms=("add",)),
+            Stage("store", TASKS, 0, reads=("go",), writes=("z", "add")),
+            Stage("sum", TASKS, TASKS, reads=("z", "add")),
         ),
         regions=(("go", world),),
         rows=1,
         chain=1,
         world=world,
-        peers=("go", "z"),
-        # Every rank's values, then every rank's offset.
-        fixed=(("z", (world * int(N) + world + 1) // 2),),
+        peers=("go", "z", "add"),
+        # Every rank's values, which their one reader zeroes, and every
+        # rank's offset, which "first" re-arms: "sum" reads the offsets only
+        # after the values, whose writers waited for "first".
+        fixed=(("z", world * int(N) // 2), ("add", (world + 1) // 2)),
         fixed_base=64,
     )
 
@@ -232,7 +234,7 @@ def fixed_peer_kernel(
     if active:
         # Every rank's offset word, which every sum task reads: zero, and
         # landed before this rank's go lets any rank store this launch's.
-        mb.rearm_zs("z", W * N + gl.minimum(i, W - 1))
+        mb.rearm_zs("add", gl.minimum(i, W - 1))
         _extern.release_wait_vmem()
         gl.barrier()
         for p in gl.static_range(W):
@@ -247,7 +249,7 @@ def fixed_peer_kernel(
         if task == 0:
             add = gl.load(offset + i * 0)
             for p in gl.static_range(W):
-                mb.store_zs_peer("z", p, W * N + RANK + i * 0, add, i == 0)
+                mb.store_zs_peer("add", p, RANK + i * 0, add, i == 0)
     task, active = schedule.stage_task(PLAN, "sum")
     if active:
         L2: gl.constexpr = gl.BlockedLayout(
@@ -260,7 +262,7 @@ def fixed_peer_kernel(
         mb.rearm_zs("z", at)
         # Only now the offsets: these words were stored after this rank's
         # first re-armed them in this launch.
-        adds = mb.poll_mixed(("z",), (W * N + src + col * 0,))[0]
+        adds = mb.poll_mixed(("add",), (src + col * 0,))[0]
         total = gl.sum(values + adds, axis=0)
         gl.store(out + task * SLICE + gl.arange(0, SLICE, gl.SliceLayout(0, L2)), total)
 
@@ -330,7 +332,7 @@ def _fixed_worker(rank: int, init_method: str, world: int) -> None:
         z = 2 * plan.offset("z")
         assert not words[z : z + world * int(N)].any()
         last = torch.tensor([_values(r, LAUNCHES - 1)[1] for r in range(world)])
-        got = words[z + world * int(N) : z + world * int(N) + world]
+        got = words[2 * plan.offset("add") :][:world]
         assert torch.equal(got, ~last.to(torch.int32))
     finally:
         dist.destroy_process_group()

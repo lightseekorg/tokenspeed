@@ -89,7 +89,8 @@ class Stage:
             before this launch's writers store them: words that more than
             one task reads, so no reader can zero them (``Plan.fixed``).
             Every writer of such a region comes after the stage and waits
-            for it, through a peer region for a fixed peer region.
+            for it, through a peer region for a fixed peer region. Every
+            reader waits for it too, through the other regions it reads.
     """
 
     name: str
@@ -173,7 +174,11 @@ class Plan:
             for, and that every writer waits for each stage that re-arms the
             region through a peer region; that the wait covers every rank is
             the writer's code. A read of a re-armed region counts as no wait
-            here: until its re-arm, it holds the last launch's words.
+            here: until its re-arm, it holds the last launch's words. So
+            every reader of one also waits for each stage that re-arms it,
+            through regions that are not re-armed, and its code polls those
+            first. Words that their reader zeroes need no such wait: keep
+            them in another region.
         fixed_base: Pair offset of the first fixed region: past
             ``rows * row_pairs`` of every plan that shares the buffer.
     """
@@ -299,7 +304,8 @@ class Plan:
         rearmers = {}
         # A re-armed region holds the last launch's words until the stage
         # that re-arms it runs, so a poll of it can pass at once: reading it
-        # is no wait. Re-arms precede every writer, so every reader too.
+        # is no wait, and its reader needs one through its other reads.
+        # Re-arms precede every writer, so every reader too.
         rearmed = {r for stage in self.stages for r in stage.rearms}
         for stage in self.stages:
             if stage.name in names:
@@ -321,8 +327,8 @@ class Plan:
                     "writes them"
                 )
             self._check_rearms(stage, fixed, written)
-            # Only a fixed region's writers need the waits, so a plan without
-            # fixed regions skips tracking them.
+            # Only fixed regions need the waits, so a plan without them skips
+            # tracking them.
             if fixed:
                 mine, peer = {}, False
                 for region in stage.reads:
@@ -339,6 +345,14 @@ class Plan:
                 for region in stage.writes:
                     if region in fixed:
                         self._check_fixed_writer(stage, region, rearmers, mine, peer)
+                for region in stage.reads:
+                    for name in rearmers.get(region, ()):
+                        if name not in mine:
+                            raise ValueError(
+                                f"stage {stage.name!r} reads {region!r} but does "
+                                f"not wait for stage {name!r}, which re-arms it, "
+                                "through its other reads"
+                            )
             for region in stage.rearms:
                 rearmers.setdefault(region, []).append(stage.name)
             for region in stage.reads:
