@@ -99,6 +99,8 @@ __all__ = [
 
 NUM_WARPS = 4
 MAX_M = 16
+# The furthest activation element a launch may read (32-bit byte offsets).
+_X_MAX_ELEMENTS = 1 << 30
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _WAVE = 64
 # FMA tile: a lane loads 16 bytes (8 elements) of every 512-element chunk.
@@ -251,7 +253,7 @@ def _gemv_launch_metadata(grid, kernel, args):
 
 
 @gluon.constexpr_function
-def _fma_layout(block_n: int, chunk: int, num_warps: int):
+def _fma_layout(chunk: int, num_warps: int):
     # [rows, chunk / 8, 8]: lane l holds 8 * (chunk // 512) consecutive
     # elements of each row; waves own interleaved rows.
     return gl.BlockedLayout(
@@ -269,7 +271,7 @@ def _fma_weight_offsets(
     KC: gl.constexpr,
 ):
     """Offsets and mask of chunk 0 of the tile's weight rows."""
-    L3: gl.constexpr = _fma_layout(BLOCK_N, KC, gl.num_warps())
+    L3: gl.constexpr = _fma_layout(KC, gl.num_warps())
     LW: gl.constexpr = gl.SliceLayout(2, L3)
     rn = gl.arange(0, BLOCK_N, gl.SliceLayout(1, LW))
     rc = gl.arange(0, KC // 8, gl.SliceLayout(0, LW))
@@ -308,7 +310,7 @@ def _fma_tile(
     BLOCK_N: gl.constexpr,
     KC: gl.constexpr,
 ):
-    L3: gl.constexpr = _fma_layout(BLOCK_N, KC, gl.num_warps())
+    L3: gl.constexpr = _fma_layout(KC, gl.num_warps())
     LW: gl.constexpr = gl.SliceLayout(2, L3)
     LX: gl.constexpr = gl.SliceLayout(0, L3)
     CHUNKS: gl.constexpr = (K + KC - 1) // KC
@@ -380,7 +382,7 @@ def _staged_tile(
     CHUNK: gl.constexpr = _STAGED_CHUNK
     CHUNKS: gl.constexpr = (K + CHUNK - 1) // CHUNK
     XCHUNKS: gl.constexpr = _next_power_of_2(CHUNKS)
-    L3: gl.constexpr = _fma_layout(BLOCK_N, CHUNK, gl.num_warps())
+    L3: gl.constexpr = _fma_layout(CHUNK, gl.num_warps())
     LW: gl.constexpr = gl.SliceLayout(2, L3)
     LX: gl.constexpr = gl.SliceLayout(0, L3)
     # The first STAGES chunks of the weight rows, one commit group each.
@@ -1136,7 +1138,12 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (160, 4096): frozenset({4}),
     (288, 4096): frozenset({4, 16}),  # MoE router gate
     (4096, 1536): frozenset({4, 16}),
-    (4096, 2048): frozenset({16}),
+    # KDA o_proj, fused q|k|v|beta|f_a|g_a projection and output-gate up
+    # projection: 13-41%, 13-27% and 29-38% faster than the default at 1-16
+    # rows in cold-weight graph replay on MI350X (the o_proj ties it at 5-16).
+    (4096, 2048): frozenset({1, 4, 16}),
+    (6416, 4096): frozenset({1, 4, 16}),
+    (2048, 128): frozenset({1, 4, 16}),
     # DeepSeek V4.1 Flash TP4.
     (32, 5120): frozenset({1, 4, 16}),
     # Attention QKV with the output gate, 8192-wide hidden.
@@ -1252,7 +1259,8 @@ def launch_gluon_gemv_a16w16_gfx950(
     """Run the decode GEMV ``out = x @ weight.T``.
 
     Args:
-        x: ``[M, K]`` fp16/bf16 activations with unit inner stride,
+        x: ``[M, K]`` fp16/bf16 activations with unit inner stride (rows any
+            number of elements apart, up to 2^30 elements in all),
             ``1 <= M <= 16`` and ``K`` a multiple of 16.
         weight: Contiguous ``[N, K]`` weight in ``x``'s dtype.
         out: ``[M, N]`` destination in ``x``'s dtype with unit inner stride.
@@ -1275,6 +1283,11 @@ def launch_gluon_gemv_a16w16_gfx950(
         raise ValueError(f"out must be [{m}, {n}] and x and out row-major")
     if not supports_gluon_gemv_a16w16_gfx950(m, n, k):
         raise ValueError(f"decode GEMV does not support M={m}, N={n}, K={k}")
+    # The tile's activation offsets (row x stride_xm + k) are 32-bit buffer
+    # offsets in elements, and a byte offset must stay below 2^31: rows that
+    # far apart would wrap.
+    if (m - 1) * x.stride(0) + k > _X_MAX_ELEMENTS:
+        raise ValueError(f"decode GEMV rows {x.stride(0)} elements apart overflow")
     cus = torch.cuda.get_device_properties(x.device).multi_processor_count
     rows, block_m, block_n, block_k, stages, num_warps = _config(m, n, k, cus)
     gluon_gemv_a16w16_gfx950[(triton.cdiv(n, rows),)](

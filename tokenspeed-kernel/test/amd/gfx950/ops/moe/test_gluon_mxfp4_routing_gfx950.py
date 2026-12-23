@@ -87,6 +87,7 @@ def test_public_sigmoid_bias_topk_dispatch_uses_gluon_kernel(
         logits,
         correction_bias,
         8,
+        bias_space="score",
         routed_scaling_factor=2.827,
         normalize_topk_weights=True,
     )
@@ -119,6 +120,7 @@ def test_public_sigmoid_bias_topk_uses_per_token_float32_route(
         logits,
         correction_bias,
         16,
+        bias_space="score",
         routed_scaling_factor=2.827,
         normalize_topk_weights=True,
     )
@@ -155,6 +157,7 @@ def test_public_sigmoid_bias_topk_retains_decode_route_above_prefill_topk(
         logits,
         correction_bias,
         32,
+        bias_space="score",
         routed_scaling_factor=2.827,
         normalize_topk_weights=True,
         solution="gluon",

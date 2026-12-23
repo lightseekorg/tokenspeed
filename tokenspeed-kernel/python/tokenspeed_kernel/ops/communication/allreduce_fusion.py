@@ -47,6 +47,21 @@ if TYPE_CHECKING:
     )
 
 
+@dataclass(frozen=True)
+class DeferredExpertRows:
+    """Per-route output before the weighted sum and shared-expert add.
+
+    The flat int32 index maps token/choice pairs to padded BF16 routed
+    rows. Negative entries are absent on this rank. Weights already
+    include routing scale. The shared BF16 contribution is optional.
+    """
+
+    routed: torch.Tensor
+    weights: torch.Tensor
+    index: torch.Tensor
+    shared: torch.Tensor | None
+
+
 class AllReduceFusionPattern(Enum):
     """Whether the input is a local contribution or deferred expert rows."""
 

@@ -23,6 +23,13 @@ people and average people is more than tenfold.
 
 ## Code changes
 
+* Avoid breaking changes. Public APIs, command-line options, configuration
+  schemas, kernel signatures, and runtime contracts must remain backward
+  compatible. Do not remove or rename parameters, remove accepted values,
+  change defaults, or narrow supported inputs in a way that breaks startup or
+  existing workloads. Reject such changes unless a concrete, documented need
+  makes the break unavoidable and the PR explicitly justifies it and includes
+  a migration plan.
 * Add tests for the changed code. A unit test must fail only when the code
   under test is wrong: test behavior through real classes, not structure
   (symbol existence, hierarchies, signatures, source text), mock call
@@ -140,6 +147,8 @@ change.
   what triggers retraction in each engine role, and the recovery protocol.
 * `docs/design/prefill-delay.md` — the fused prefill gate: attention-DP
   agreement, ALL/ANY windows, live admission watermarks, and resident progress.
+* `docs/design/adaptive-verify.md` — adaptive target query geometry, policy
+  feedback, and accepted-prefix semantics.
 * `docs/design/unified_path.md` — the unified decode path: one
   refresh-in-place metadata contract for eager and CUDA-graph decode, the
   padding contract, buffer sizing, and what stays graph-only.

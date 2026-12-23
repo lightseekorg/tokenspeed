@@ -15,6 +15,12 @@ speculative decoding, and Engram table settings.
     access to `deepseek-ai/DeepSeek-V4.1-Flash`. Prefill/decode
     disaggregation also needs RDMA between the trays and Mooncake on every
     tray.
+  - Vera Rubin: one tray for the
+    [agentic configuration](#serve-agentic-traffic-on-vera-rubin) and access
+    to `deepseek-ai/DeepSeek-V4.1-Flash-1214`.
+  - MI355X: four GPUs for the
+    [agentic configuration](#serve-agentic-traffic-on-mi355x) and access to
+    `deepseek-ai/DeepSeek-V4.1-Flash`.
 
 ## Launch the server
 
@@ -87,6 +93,56 @@ table:
   InfiniBand fabric. Automatic discovery also includes Ethernet RNICs, which
   can pair RoCE and InfiniBand endpoints that can't connect.
 
+## Serve agentic traffic on Vera Rubin
+
+The **DSpark, Engram tables in HBM** configuration serves one TP4 engine on a
+Vera Rubin tray with up to 16 running requests, mixed prefill and decode
+batches, and no host KV cache. Its settings are tuned on SWE-smith multi-turn
+sessions with 50,000-token first turns, at 1 to 16 concurrent requests.
+
+These settings and the comparisons below were measured with a
+`tokenspeed-deepselect` build that supports Vera Rubin. The pinned release
+doesn't, so index selection runs on a slower portable kernel, throughput is
+lower, and the best settings may differ.
+
+- The Engram tables stay in HBM, which is faster than `--engram-host-table`
+  at one request.
+- 32,768-token prefill chunks. A 65,536-token chunk runs out of HBM.
+- With `--prefill-decode-interval 8`, up to 8 decode rounds run after each
+  prefill chunk. An interval of 24 is about 5% faster at 16 concurrent
+  requests and slower at 4.
+- DSpark runs 7 steps with a matching block size
+  (`--hf-overrides '{"dspark_block_size":7}'`). Longer blocks are slower.
+
+The command samples greedily, so requests' `temperature`, `top_p`, and `top_k`
+are ignored. To sample with them, turn on **Sampling parameters**, which
+passes `--sampling-backend flashinfer` and is 2% to 8% slower at one or two
+requests.
+
+## Serve agentic traffic on MI355X
+
+The **DSpark, decode monokernel** configuration serves one TP4 engine on four
+MI355X GPUs. Its settings are tuned on the InferenceX AgentX benchmark at 64
+concurrent sessions:
+
+- Up to 64 running requests, with a decode graph for each batch size from 1 to
+  32 and for 48 and 64.
+- `--decode-monokernel` runs each decoder layer as persistent kernels on
+  gfx950 in decode steps of up to 12 token rows (2 requests of 6 DSpark verify
+  rows). Larger steps take the regular path, which is faster from 3 requests
+  on at TP4.
+- `--deepseek-v41-indexer-query-parallel-size 4` splits the long-prefill
+  indexer's query projections and scoring over the four attention ranks. The
+  KV cache stays replicated.
+- 16,384-token prefill chunks. `--chunk-prefill-kv-size 1310720` caps the KV,
+  cached prefixes included, that one prefill batch reads.
+- With `--prefill-decode-interval 48`, up to 48 decode rounds run after each
+  prefill chunk. A longer interval raises the running requests' tokens per
+  second at the cost of a later first token for new requests.
+
+The command samples greedily, the AMD default, so requests' `temperature`,
+`top_p`, and `top_k` are ignored.
+
 ## Prefix replay and prefill graphs
 
 DeepSeek-V4.1 runs on its own FlatKV attention backend with a four-group KV
@@ -144,15 +200,18 @@ EP8 rank of an H20 with CUDA graph replay:
 
 ## Enable DSpark speculative decoding
 
-To use same-checkpoint DSpark decoding, turn on **DSpark speculative
-decoding**, which adds `--speculative-algorithm DSPARK`. No draft checkpoint
-is needed. The draft seeds its context windows from the decoder's kept rows.
-With fixed-width FlashInfer verification and attention TP greater than one,
-DSpark selects each proposal by distributed Markov argmax and records a
-one-hot distribution. FlashInfer uses these distributions for rejection
-sampling and honors the target request's sampling parameters.
-For adaptive verification, see
-[Adaptive DSpark verification](#adaptive-dspark-verification).
+Turn on **DSpark speculative decoding** (`--speculative-algorithm DSPARK`)
+to use the draft weights in the target checkpoint. The draft seeds its
+context windows from the decoder's kept rows and uses the first sampled
+token to propose a block when the prompt completes. For PD, run matching
+versions and block widths on both roles. The first block travels with its
+[proposal distributions](../configuration/speculative-decoding.md#dense-proposals-across-pd)
+so Decode can verify it on its first step.
+
+Fixed-width sampling supports attention TP greater than one with
+`--sampling-backend` set to `flashinfer`, `flashinfer_full`, or `sonic`.
+[Block verification](../configuration/speculative-decoding.md#block-verification-experimental)
+requires `flashinfer`.
 
 ## Adaptive DSpark verification
 
@@ -252,18 +311,14 @@ verification. There is no online exploration or per-step timing calibration.
 Confidence feedback is updated asynchronously, and weight reload invalidates
 the costs.
 
-The greedy verifier uses point proposals. At attention TP1, Sonic and
-FlashInfer support fixed-width and packed verification with recorded
-Markov distributions. For the adaptive FlashInfer sampler, see
-[Sampled verification behavior](#sampled-verification-behavior).
-
 #### Sampled verification behavior
 
-The draft applies the request's temperature, top-k, and top-p filters and
-records its proposal distribution in `RuntimeStates`. The first
-decode after a PD landing has no local proposal distribution, so it draws from
-the full target distribution before generating local proposals. Retraction
-carries the recorded distributions with the existing slot state.
+With adaptive FlashInfer, the draft applies the request's temperature, top-k,
+and top-p filters and records its proposal distributions in `RuntimeStates`.
+After a PD handoff, Decode uses these distributions to verify the transferred
+block on its first step. If the request needs more tokens and the distributions
+are missing, Decode aborts the request. Retraction carries the recorded
+distributions with the existing slot state.
 
 Both full-width and packed execution use the same verifier. It accepts a
 proposal with probability `min(1, p(token)/q(token))`, samples a rejection from

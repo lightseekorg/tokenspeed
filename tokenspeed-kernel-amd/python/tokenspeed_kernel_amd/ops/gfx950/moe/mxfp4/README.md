@@ -1,22 +1,21 @@
 # CDNA4 MXFP4 MoE kernels
 
-Gluon MXFP4-weight MoE for AMD CDNA4/gfx950, covering BF16, FP8, and
-dynamically quantized MXFP4 activation paths. The package contains two kernel
-families that play the same roles (routing, GEMMs, decode) with different
-execution strategies:
+This package provides Gluon MoE kernels with MXFP4 weights for AMD
+CDNA4/gfx950. It supports BF16, FP8, and dynamically quantized MXFP4
+activation paths through two kernel families:
 
-* **Staged "package" pipeline** — files directly in this directory. Separate
-  kernel launches per stage with precomputed top-k
-  (`topk_ids`/`topk_weights`) as the interface between them.
-* **Fused single-launch family** — the `fused/` subpackage. Routing, GEMM,
-  activation, and quantization collapse into as few launches as possible,
-  communicating through `RaggedTensorMetadata` plus gather/scatter index
-  tensors.
+- **Staged package pipeline**: files directly in this directory. Separate
+  kernel launches implement each stage, with precomputed top-k
+  (`topk_ids` and `topk_weights`) as the interface between stages.
+- **Fused single-launch family**: the `fused/` subpackage. Routing, GEMM,
+  activation, and quantization are combined into as few launches as possible,
+  using `RaggedTensorMetadata` and gather/scatter index tensors for
+  communication.
 
-The fused dispatch policy (`fused/moe.py`) is the top of the funnel: it calls
-*into* the staged package for the shapes where that wins (package prefill for
-`M >= 9`, staged MFMA decode), so the kernel dependency arrow points from
-`fused/` to the staged files, never back.
+The fused dispatch policy in `fused/moe.py` is the entry point. It calls the
+staged package for shapes where that implementation performs better, including
+package prefill for `M >= 9` and staged MFMA decode. Dependencies therefore
+point from `fused/` to the staged files, never in the reverse direction.
 
 Both direct decode and E2M1 package prefill accept token-ordered, prequantized
 activations. Package prefill reuses their packed data and gathers the existing
@@ -93,13 +92,13 @@ Organized by approach; every module states which regime owns it:
 | `pipelined_program.py` | Pipelined ragged GEMM program aggregates: `MoEConfig`, async-copy descriptors, pipelined / slice-MN / slice-N shapes. |
 | `pipelined_kernel.py` | Pipelined ragged GEMM tile runners, tile compute body, kernel entry. |
 | `medium_decode.py` | M=8/16 single-buffer direct-load body (runs under the pipelined kernel's `IS_MEDIUM_DECODE` constexpr switch). |
-| `warp_decode.py` | M<=4 FP8×MXFP4 two-stage warp decode (in-kernel top-k, split-K stage 2). |
+| `warp_decode.py` | `M <= 4` FP8 × MXFP4 two-stage warp decode (in-kernel top-k, split-K stage 2). |
 | `routing.py` | Single-launch route kernels emitting full ragged metadata + gather/scatter + gate scales; torch references; capability predicates. |
 | `quantize.py` | FP8 and dynamic-MXFP4 activation quantization (optionally fused with routed gather). |
 | `launch.py` | Host launch marshaling for the pipelined kernel; AMDGCN static-profile / spill checks. |
 | `tuning.py` | Shape-based grouped MoE configurations, block autotuning and launch heuristics. |
 | `_common.py` / `_layouts.py` | Shared host floor (constants, ragged helpers, wrapped-tensor extraction) and shared constexpr layout factories / device helpers. |
 
-The same-named file at both levels is deliberate: each fills the
-routing role for its own family, and the import path says which family you are
-in.
+Files with the same name at both levels intentionally serve the same role for
+their respective kernel family. Use the import path to distinguish the staged
+and fused implementations.

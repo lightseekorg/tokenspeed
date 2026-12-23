@@ -125,7 +125,7 @@ pub struct PeerSettings {
     pub weight_version: String,
     /// The waits a landing allows itself.
     pub timeouts: Timeouts,
-    /// How long a holder keeps a lease's record past its last request.
+    /// Kept for settings compatibility. Registered offers use their own deadlines.
     pub record_lifetime: Duration,
 }
 
@@ -180,7 +180,7 @@ pub enum PeerError {
 pub struct PeerRound {
     /// The agreed peer clock.
     pub now_us: i64,
-    /// The holder's changes first, then the reader's answers and landings.
+    /// Reader feedback in agreed order. The offer protocol applies holder votes separately.
     pub events: Vec<PeerEventView>,
     /// Confirmed remote intervals for per-request usage attribution.
     pub landed: Vec<(String, i32, i32)>,

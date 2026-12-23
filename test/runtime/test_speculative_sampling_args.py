@@ -117,7 +117,7 @@ def test_dense_handoff_follows_loaded_drafter(algorithm, backend, method, role):
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
-def test_dspark_handoff_only_for_a_real_prefill_window(role):
+def test_dspark_variants_require_pd_draft_probs_on_both_roles(role):
     from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
         DeepseekV41DSpark,
     )
@@ -125,7 +125,7 @@ def test_dspark_handoff_only_for_a_real_prefill_window(role):
 
     args = _args(disaggregation_mode=role, speculative_algorithm="DSPARK")
     assert needs_pd_draft_probs(args, DSpark)
-    assert not needs_pd_draft_probs(args, DeepseekV41DSpark)
+    assert needs_pd_draft_probs(args, DeepseekV41DSpark)
 
 
 @pytest.mark.parametrize("role,tp", [("prefill", 8), ("decode", 1)])
@@ -150,9 +150,22 @@ def test_mtp_pd_uses_the_loaded_chain_implementation(role, tp, steps):
     assert needs_pd_draft_probs(args, Mtp)
 
 
-def test_ascend_refuses_chains_without_a_draft_probability_kernel():
-    with pytest.raises(ValueError, match="draft probabilities"):
-        _args(sampling_backend="ascend_full")
+@pytest.mark.parametrize("algorithm", ["MTP", "EAGLE3", "DFLASH", "DSPARK", "DUMMY"])
+def test_ascend_chain_w8(algorithm):
+    args = _args(
+        sampling_backend="ascend_full",
+        speculative_algorithm=algorithm,
+        speculative_draft_model_path=None if algorithm == "DUMMY" else "draft",
+        speculative_num_steps=7,
+        speculative_num_draft_tokens=8,
+    )
+    assert args.speculative_num_draft_tokens == 8
+    assert args.speculative_rejection_sample_method == "standard"
+
+
+def test_ascend_cannot_sample_static_eagle4_candidate_heads():
+    with pytest.raises(ValueError, match="does not expose full chain proposal logits"):
+        _args(sampling_backend="ascend_full", speculative_algorithm="EAGLE4")
 
 
 @pytest.mark.parametrize("backend", ["flashinfer", "triton"])

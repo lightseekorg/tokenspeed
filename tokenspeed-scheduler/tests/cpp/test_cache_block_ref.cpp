@@ -18,9 +18,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include <array>
 #include <gtest/gtest.h>
 
-#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -44,57 +44,6 @@ static_assert(std::is_copy_constructible_v<CacheBlockRef>);
 static_assert(std::is_copy_assignable_v<CacheBlockRef>);
 static_assert(std::is_nothrow_move_constructible_v<CacheBlockRef>);
 static_assert(std::is_same_v<decltype(std::declval<const CacheBlockRef&>().operator->()), const CacheBlock*>);
-
-TEST(CacheBlockRefTest, PeerUnpinDropsStrongReferenceBeforeOwnerCallbacks) {
-    BlockPool pool(4, {1});
-    const auto initial = pool.NumEmptyLcmBlocks();
-    auto owner = pool.AcquireBlock(0);
-    std::vector<CacheBlockRef> held{owner};
-    PeerPinRelease ticket(held);
-    int callbacks = 0;
-    CacheBlockUniqueObserver observer;
-    observer.Observe(owner, [](void* count) noexcept { ++*static_cast<int*>(count); }, &callbacks);
-    std::thread peer([&] {
-        EXPECT_TRUE(ticket.Release());
-        EXPECT_TRUE(ticket.Release());
-    });
-    peer.join();
-    EXPECT_EQ(owner.use_count(), 1);
-    EXPECT_EQ(callbacks, 0);
-    ticket.Close();
-    EXPECT_EQ(callbacks, 1);
-    EXPECT_EQ(owner.use_count(), 1);
-    owner.reset();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), initial);
-}
-
-TEST(CacheBlockRefTest, TwoRemoteUnpinsKeepControlUntilOwnerRetiresIt) {
-    BlockPool pool(4, {1});
-    const auto initial = pool.NumEmptyLcmBlocks();
-    auto owner = pool.AcquireBlock(0);
-    std::vector<CacheBlockRef> left{owner};
-    std::vector<CacheBlockRef> right{std::move(owner)};
-    PeerPinRelease a(left), b(right);
-    std::thread first([&] { EXPECT_TRUE(a.Release()); });
-    std::thread second([&] { EXPECT_TRUE(b.Release()); });
-    first.join();
-    second.join();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), initial - 1);
-    b.Close();
-    a.Close();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), initial);
-}
-
-TEST(CacheBlockRefTest, ClosingUnreleasedTicketRevokesItsSpan) {
-    BlockPool pool(4, {1});
-    auto owner = pool.AcquireBlock(0);
-    std::vector<CacheBlockRef> held{owner};
-    PeerPinRelease ticket(held);
-    ticket.Close();
-    held.clear();
-    EXPECT_FALSE(ticket.Release());
-    EXPECT_TRUE(owner.unique());
-}
 
 TEST(CacheBlockRefTest, AcquireReturnsUniqueOwningHandle) {
     BlockPool pool(/*num_lcm_blocks=*/4, {1});
@@ -130,6 +79,110 @@ TEST(CacheBlockRefTest, CopySharesControlAndLastOwnerReturnsBlock) {
     }
 
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), free_before);
+}
+
+TEST(CacheBlockRefTest, LastOwnerRetiresHostReservationEvenWithOutstandingWriteTicket) {
+    BlockPool pool(2, {2}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 2});
+    const auto& tails = pool.HostTails();
+    EXPECT_TRUE(pool.AcquireBlocks(0, 2).empty());
+    EXPECT_TRUE(pool.AcquireBlocksInBuckets(0, std::array{0, 0}).empty());
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
+
+    CacheBlockRef first = pool.AcquireBlock(0);
+    const auto block = pool.ResolveCacheBlockId(0, first->Location());
+    const auto stale = tails->BeginWrite({block});
+    CacheBlockRef pin = first;
+    first.reset();
+    EXPECT_FALSE(pool.AcquireBlock(0));
+    pin.reset();
+    EXPECT_EQ(tails->Occupied(), 0);
+
+    // Returning the last owner releases its spill parent first. Rotate the FIFO to reuse the same KV ID.
+    pool.AcquireBlock(0).reset();
+    CacheBlockRef replacement = pool.AcquireBlock(0);
+    ASSERT_EQ(pool.ResolveCacheBlockId(0, replacement->Location()), block);
+    const auto current = tails->BeginWrite({block});
+    EXPECT_THROW(tails->Report(stale, {1, 1}), std::logic_error);
+    tails->Report(current, {1, 0});
+    tails->Commit({block});
+    EXPECT_EQ(tails->Occupied(), 1);
+    replacement.reset();
+    EXPECT_EQ(tails->Occupied(), 0);
+}
+
+TEST(CacheBlockRefTest, HostSpillsShareWholeParentsWithOtherGroups) {
+    BlockPool pool(4, {3, 1}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 4});
+    const auto& tails = pool.HostTails();
+    auto kv = pool.AcquireBlocksInBuckets(0, std::array{0, 0, 0});
+    ASSERT_EQ(kv.size(), 3);
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+    auto state = pool.AcquireBlock(1);
+    EXPECT_TRUE(state);
+    EXPECT_FALSE(pool.AcquireBlock(0));
+    std::vector<std::int32_t> ids;
+    for (const auto& block : kv) ids.push_back(pool.ResolveCacheBlockId(0, block->Location()));
+    auto write = tails->BeginWrite(ids);
+    tails->Report(write, {0, 0, 0, 0, 1, 0});
+    EXPECT_FALSE(pool.AcquireBlock(1));
+    tails->Commit(ids);
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+    EXPECT_EQ(tails->Occupied(), 1);
+    EXPECT_EQ(tails->ReadIds(ids), (std::vector<std::int32_t>{-1, -1, -1, -1, write.ids[4], -1}));
+    auto second_state = pool.AcquireBlock(1);
+    ASSERT_TRUE(second_state);
+    auto held = kv.back();
+    kv.pop_back();
+    EXPECT_FALSE(pool.AcquireBlock(1));
+    held.reset();
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+    EXPECT_EQ(tails->Occupied(), 0);
+    auto third_state = pool.AcquireBlock(1);
+    EXPECT_TRUE(third_state);
+    EXPECT_FALSE(pool.AcquireBlock(0));
+}
+
+TEST(CacheBlockRefTest, JointAllocationRejectsOverflowBeforeTouchingTheFifo) {
+    BlockPool pool(4, {3}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 2});
+    EXPECT_EQ(pool.NumAvailableSlots(0), 3);
+    EXPECT_TRUE(pool.AcquireBlocksInBuckets(0, std::array{0, 0, 0, 0}).empty());
+    EXPECT_TRUE(pool.AcquireBlocks(0, 4).empty());
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 4);
+    auto kv = pool.AcquireUpToBlocks(0, 100);
+    ASSERT_EQ(kv.size(), 3);
+    EXPECT_EQ(kv.front()->Location().lcm_block_id, 1);
+    EXPECT_EQ(pool.HostTails()->Occupied(), 6);
+    kv.clear();
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 4);
+    EXPECT_EQ(pool.NumOccupiedSlots(), 0);
+}
+
+TEST(CacheBlockRefTest, PlacementAtAHoleReservesTailsBeforeHandingOutTheBlock) {
+    BlockPool pool(2, {3}, HostTailConfig{.group = 0, .parts = 2, .tail_slots_per_parent = 2});
+    const auto& tails = pool.HostTails();
+    const auto first = pool.AcquireBlock(0);
+    ASSERT_TRUE(first);
+    const CacheBlockLocation hole{first->Location().lcm_block_id, 2};
+    EXPECT_FALSE(pool.AcquireBlockAt(0, hole));
+    EXPECT_FALSE(pool.IsOccupied(hole));
+
+    const auto id = pool.ResolveCacheBlockId(0, first->Location());
+    tails->Report(tails->BeginWrite({id}), {0, 0});
+    tails->Commit({id});
+    auto placed = pool.AcquireBlockAt(0, hole);
+    ASSERT_TRUE(placed);
+    EXPECT_EQ(placed->Location(), hole);
+    const auto placed_id = pool.ResolveCacheBlockId(0, hole);
+    const auto write = tails->BeginWrite({placed_id});
+    tails->Report(write, {1, 0});
+    tails->Commit({placed_id});
+    EXPECT_EQ(tails->ReadIds({placed_id}), (std::vector<std::int32_t>{write.ids[0], -1}));
+    placed.reset();
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+}
+
+TEST(CacheBlockRefTest, SpillIdsMustFitInt32) {
+    const HostTailConfig config{.group = 0, .parts = 1, .tail_slots_per_parent = 1 << 30};
+    EXPECT_THROW(BlockPool(2, {1}, config), std::invalid_argument);
 }
 
 TEST(CacheBlockRefTest, CopyAssignmentReleasesPreviousBlock) {
@@ -385,13 +438,13 @@ TEST(CacheBlockRefTest, PinnedCounterBindingTracksPrimaryAndSecondaryAcrossTrans
         binding.Bind(owner, &primary, &secondary);
         EXPECT_EQ(primary, 0);
         EXPECT_EQ(secondary, 0);
-        EXPECT_FALSE(owner.IsSharedOrPending());
+        EXPECT_TRUE(owner.unique());
 
         {
             CacheBlockRef pin1 = owner;
             EXPECT_EQ(primary, 1);
             EXPECT_EQ(secondary, 1);
-            EXPECT_TRUE(owner.IsSharedOrPending());
+            EXPECT_FALSE(owner.unique());
 
             CacheBlockRef pin2 = pin1;
             EXPECT_EQ(primary, 1);
@@ -403,7 +456,7 @@ TEST(CacheBlockRefTest, PinnedCounterBindingTracksPrimaryAndSecondaryAcrossTrans
         }
         EXPECT_EQ(primary, 0);
         EXPECT_EQ(secondary, 0);
-        EXPECT_FALSE(owner.IsSharedOrPending());
+        EXPECT_TRUE(owner.unique());
 
         // Binding an already-shared block immediately counts it; leaving scope
         // unbinds before the external reference dies.
@@ -416,102 +469,6 @@ TEST(CacheBlockRefTest, PinnedCounterBindingTracksPrimaryAndSecondaryAcrossTrans
     external.reset();
     EXPECT_EQ(primary, 0);
     EXPECT_EQ(secondary, 0);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
-}
-
-TEST(CacheBlockRefTest, PinnedCounterBindingStaysConsistentAcrossPeerReleaseAndClose) {
-    BlockPool pool(2, {1});
-    std::int32_t primary = 0;
-    std::int32_t secondary = 0;
-    CacheBlockRef owner = pool.AcquireBlock(0);
-    std::vector<CacheBlockRef> held{owner};
-    CacheBlockPinnedCounterBinding binding;
-    binding.Bind(owner, &primary, &secondary);
-    EXPECT_EQ(primary, 1);
-    EXPECT_EQ(secondary, 1);
-
-    PeerPinRelease ticket(held);
-    std::thread peer([&] { EXPECT_TRUE(ticket.Release()); });
-    peer.join();
-    EXPECT_EQ(owner.use_count(), 1u);
-    EXPECT_TRUE(owner.IsSharedOrPending());
-    EXPECT_EQ(primary, 1);
-    EXPECT_EQ(secondary, 1);
-
-    // Retaining while kPending is set must not double-count.
-    {
-        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): holds a scoped pin reference
-        CacheBlockRef local = owner;
-        EXPECT_EQ(primary, 1);
-        EXPECT_EQ(secondary, 1);
-        ticket.Close();
-        EXPECT_EQ(primary, 1);
-        EXPECT_EQ(secondary, 1);
-    }
-    EXPECT_EQ(primary, 0);
-    EXPECT_EQ(secondary, 0);
-    EXPECT_FALSE(owner.IsSharedOrPending());
-    binding.Reset();
-    owner.reset();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
-}
-
-TEST(CacheBlockRefTest, PinnedCounterBindingUnbindsCleanlyBeforeDeferredPeerClose) {
-    BlockPool pool(2, {1});
-    std::int32_t primary = 0;
-    std::int32_t secondary = 0;
-    CacheBlockRef owner = pool.AcquireBlock(0);
-    std::vector<CacheBlockRef> held{owner};
-    CacheBlockPinnedCounterBinding binding;
-    binding.Bind(owner, &primary, &secondary);
-    ASSERT_EQ(primary, 1);
-
-    PeerPinRelease ticket(held);
-    std::thread peer([&] { EXPECT_TRUE(ticket.Release()); });
-    peer.join();
-    EXPECT_TRUE(owner.IsSharedOrPending());
-
-    // Simulate eviction while kPending is still armed: unbind and drop owner
-    // before Close() runs on the scheduler thread.
-    binding.Reset();
-    EXPECT_EQ(primary, 0);
-    EXPECT_EQ(secondary, 0);
-    owner.reset();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
-
-    ticket.Close();
-    EXPECT_EQ(primary, 0);
-    EXPECT_EQ(secondary, 0);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
-}
-
-TEST(CacheBlockRefTest, PinnedCounterBindingHandlesConcurrentRetainAndReleaseWithPeerUnpin) {
-    BlockPool pool(2, {1});
-    std::int32_t primary = 0;
-    std::int32_t secondary = 0;
-    for (int iter = 0; iter < 200; ++iter) {
-        CacheBlockRef owner = pool.AcquireBlock(0);
-        std::vector<CacheBlockRef> held{owner};
-        CacheBlockPinnedCounterBinding binding;
-        binding.Bind(owner, &primary, &secondary);
-        ASSERT_EQ(primary, 1);
-        ASSERT_EQ(secondary, 1);
-
-        PeerPinRelease ticket(held);
-        std::thread peer([&] { EXPECT_TRUE(ticket.Release()); });
-        {
-            // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): holds a scoped pin reference
-            CacheBlockRef local = owner;
-            EXPECT_EQ(primary, 1);
-            EXPECT_EQ(secondary, 1);
-        }
-        peer.join();
-        ticket.Close();
-        EXPECT_EQ(primary, 0);
-        EXPECT_EQ(secondary, 0);
-        binding.Reset();
-        owner.reset();
-    }
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
 }
 

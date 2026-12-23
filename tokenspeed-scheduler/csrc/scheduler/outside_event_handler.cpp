@@ -154,6 +154,15 @@ void Scheduler::settleFinishedRequests() {
     }
 }
 
+void Scheduler::holdWriteBack(WriteBackOperation store) {
+    _assert(store.source_pinned, "only a pinned Host store may wait for a later plan");
+    if (!held_since_plan_) {
+        held_since_plan_ = plan_calls_;
+    }
+    held_blocks_ += store.transfers.size();
+    held_write_backs_.push_back(std::move(store));
+}
+
 void Scheduler::publishCompletedPages(Request& request) {
     ProfileSpan profile_span{"Scheduler::publishCompletedPages"};
     // All of this request's forwards have landed. Advance its progress in
@@ -228,10 +237,11 @@ void Scheduler::publishCompletedPages(Request& request) {
 
 void Scheduler::startL2WritesAtFinish(CacheCoordinator::PinnedStoreSources pinned_sources) {
     if (!shared_l2_proxy_) {
-        // The request releases its pages next. The Host write-back holds them until the copy ACK.
+        // The request releases its pages next. The Host write-back holds them
+        // until the copy ACK, so it may wait for a later plan (holdWriteBack).
         if (auto store =
                 tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kFinish)) {
-            pending_write_back_operations_.push_back(std::move(*store));
+            holdWriteBack(std::move(*store));
         }
         return;
     }
@@ -406,7 +416,7 @@ void Scheduler::demoteSupersededCheckpoint(const fsm::CacheProgress& progress) {
     const std::array<std::int32_t, 2> kept_boundaries{resumed, checkpoint};
     const std::vector<CacheKey> keys =
         coordinator_.BoundaryCheckpointKeys(chain.first(static_cast<std::size_t>(superseded / page)), kept_boundaries);
-    std::int32_t demoted = coordinator_.DemoteEntries(keys, CacheCoordinator::DemotionCause::kSupersededCheckpoint);
+    std::int32_t demoted = coordinator_.DemoteEntries(keys);
     // Under the write-back policy an eviction may still be carrying one of
     // them to the Host: it lands demoted as well.
     demoted += tier_transfers_.DemoteInFlightEvictions(keys);

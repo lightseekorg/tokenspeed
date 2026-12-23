@@ -176,6 +176,7 @@ def _fused_a4w4_block(fusions):
         correction_bias=bias,
         routed_scaling_factor=2.5,
         output_format=experts.topk_output_format,
+        router_bias_space="score",
     )
     block = MoEBlock(gate, topk, experts, shared, None, fusions)
     run_post_load_hooks(block, torch.device("cuda"))

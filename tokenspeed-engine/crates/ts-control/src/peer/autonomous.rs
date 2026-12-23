@@ -336,7 +336,7 @@ impl Peer {
         self.control.lock().invalidate();
     }
     /// The native counters survive gaps between scrapes; gauges are sampled once per second.
-    pub fn sample_scheduler(&mut self, scheduler: &mut Scheduler, now_us: i64) {
+    pub fn sample_scheduler(&mut self, scheduler: &Scheduler, now_us: i64) {
         if let Some(metrics) = &self.physical_metrics {
             if now_us >= self.next_push_sample_us {
                 self.next_push_sample_us = now_us.saturating_add(1_000_000);
@@ -353,9 +353,6 @@ impl Peer {
         let Some(metrics) = self.metrics.as_ref().filter(|_| self.member == 0) else {
             return;
         };
-        for sample in scheduler.take_peer_pin_samples() {
-            metrics.pin(sample.held_us, sample.remaining_us, sample.expired);
-        }
         if now_us < self.next_sample_us {
             return;
         }

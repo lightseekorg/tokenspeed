@@ -343,11 +343,17 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         def prepare_request_state(self, *args) -> None:
             pass
 
+        def on_slots_reset(self, slots) -> None:
+            pass
+
         def prepare_round_sampling(self, *args) -> None:
             pass
 
         def finish_round(self, ctx, graph_bs) -> None:
             trace.append("finish_round")
+
+        def observe_round_outcomes(self, *args, **kwargs) -> None:
+            pass
 
         def complete_round(self) -> None:
             trace.append("complete_round")

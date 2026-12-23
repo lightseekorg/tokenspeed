@@ -9,7 +9,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | `--speculative-draft-model-path` | Draft model path or repo ID. |
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
 | `--speculative-draft-model-quantization` | Draft model quantization. Defaults to `unquant`. |
-| `--speculative-draft-lm-head-quantization {none,fp8_weight_only}` | Qwen3.8 and Qwen4 MoE MTP: `fp8_weight_only` makes a copy of the target's 16-bit LM head with E4M3 rows and one FP32 scale per vocabulary row at startup (allocated with the draft's weights, counted before the KV-cache budget; releasing `weights` releases it), and the draft steps project through it (`gemm.mv_fp8_weight`, half the bytes of the BF16 head); the target's verify keeps the BF16 head, so target outputs are unchanged. A draft numerics change: it can change acceptance, refused under `--numerics rl-bitwise` and `--model-update-config`. `none` (default) shares the target's head. |
+| `--speculative-draft-lm-head-quantization {none,fp8_weight_only}` | Qwen3.8, Qwen4 MoE and GLM-5.3-Flash MTP: `fp8_weight_only` makes a copy of the target's 16-bit LM head with E4M3 rows and one FP32 scale per vocabulary row at startup (allocated with the draft's weights, counted before the KV-cache budget; releasing `weights` releases it), and the draft steps project through it (`gemm.mv_fp8_weight`, half the bytes of the BF16 head); the target's verify keeps the BF16 head, so target outputs are unchanged. A draft numerics change: it can change acceptance, refused under `--numerics rl-bitwise` and `--model-update-config`. `none` (default) shares the target's head. |
 | `--speculative-draft-moe-quantization {none,mxfp4}` | Qwen3.8 and Qwen4 MoE MTP: `mxfp4` quantizes the draft layer's BF16 routed experts to MXFP4 while they load, with the target's AMD Quark scheme (E8M0 scales from the group amax rounded to E2M1's mantissa, round-half-even codes; a serialized Quark expert re-quantizes to the same bits), so the draft runs the target's MXFP4 MoE kernels; the draft's other modules stay BF16. A draft numerics change, refused under `--numerics rl-bitwise`, `--model-update-config`, and `--decode-monokernel`. `none` (default) keeps them BF16. |
 | `--speculative-num-steps` | Number of draft model steps. Defaults to `3`. |
 | `--speculative-num-draft-tokens` | Number of draft tokens. Defaults to `--speculative-num-steps + 1`; required for draft trees. |
@@ -139,7 +139,13 @@ children and verifies narrowly. Harness rounds, chains included,
 run on the draft-tree path and share its requirements, with these limits:
 
 - Trees: `--speculative-eagle-topk` 2, 4 or 8 with `high_intensity` or
-  `low_intensity`, at most 32 requests per rank.
+  `low_intensity`, at most 256 requests per rank on AMD CDNA GPUs (32 on
+  others), and within the serving modes' row limit below. The cost data
+  should cover the served batch sizes
+  (`measure_run --max-bs`): a larger batch uses the largest measured one's
+  costs. Speculative serving runs batches above 80 eagerly unless
+  `--max-cudagraph-capture-size` is raised; `measure_run` keeps the default,
+  so its costs above 80 are eager ones.
 - Chains: `--speculative-eagle-topk 1` with `chain_intensity`, at most 15
   steps and 16 draft tokens, and at most 512 requests per rank (256 when
   measuring). The
@@ -150,10 +156,11 @@ run on the draft-tree path and share its requirements, with these limits:
 - `--speculative-num-steps` 2 to 32 (64 when measuring), with
   `(steps - 1) * topk` at most 128 and `1 + topk + (steps - 1) * topk^2` at
   most 1024.
-- Serving modes 0 and 1 use `flashinfer` or `triton`. The harness samples
-  siblings without replacement from the parent's conditional distribution
-  and records the probabilities for recursive tree rejection sampling.
-  Mode 2 measures execution costs.
+- Serving modes 0 and 1 use `flashinfer` or `triton`, with at most 1024
+  `--max-num-seqs * --speculative-eagle-topk` rows (128 requests at top-k 8).
+  The harness samples siblings without replacement from the parent's
+  conditional distribution and records the probabilities for recursive tree
+  rejection sampling. Mode 2 measures execution costs.
 
 ## Draft-prob rejection sampling
 
@@ -171,11 +178,12 @@ request records a point mass. When both the target and the draft are point
 masses, rejection sampling reduces to matching their deterministic picks.
 The greedy backend uses this specialization after proposal validation.
 
-For Eagle and MTP chains on the `greedy` backend, each request slot stores
-one int32 token ID per proposal step. This identifies the entire point mass
-and lets the draft head keep its fused argmax where available. Prefill still
-exports full FP32 one-hot rows across PD. Decode checks that each row has
-unit mass only at the transmitted candidate before publishing its window.
+For Eagle, MTP, and DeepSeek V4.1 DSpark chains on the `greedy` backend,
+each request slot stores one int32 token ID per proposal step. This
+identifies the entire point mass and lets the draft head keep its fused
+argmax where available. When Prefill sends proposals across PD, it still
+exports full FP32 one-hot rows. Decode checks that each row has unit mass
+only at the transmitted candidate before publishing its window.
 Greedy requests on a mixed sampling backend retain that backend's q storage.
 
 | Backend | Verification scope |
@@ -183,7 +191,15 @@ Greedy requests on a mixed sampling backend retain that backend's q storage.
 | `flashinfer` and `flashinfer_full` | Pool-indexed FP32 chains. Full also applies penalties, bias and min-p. FlashInfer supports recursive trees. |
 | `triton` and `triton_full` | Dense chain rejection sampling, including top-p-only and mixed batches. Full applies the supported logit processors. Triton also supports sparse selector chains and recursive trees. |
 | `sonic` | Chain rejection against the full target softmax for unfiltered requests. Filtered draws use the top 128 candidates. Recursive tree rejection is unsupported. |
-| `ascend_full` | Single-step sampling. Its current chain operator cannot consume `q`. |
+| `ascend_full` | Single-step sampling and standard chain rejection sampling for stepwise and block proposals with full-vocabulary FP32 proposal rows and matching sampled IDs for PD handoff. The target-only fused operator runs only for single-step sampling. |
+
+On Ascend, disaggregated Decode uses a separate CPU random stream so its
+first acceptance test cannot reuse Prefill's first token draw. Before its
+first verification, Decode counts the token emitted by Prefill once for
+frequency, presence and repetition penalties. A retraction preserves that
+accounting and the random stream.
+Only sampled draft writers draw proposal noise. Deterministic point proposals
+leave the target stream unchanged.
 
 Sonic captures a separate decode graph for batches containing unfiltered
 stochastic requests. It computes full target probabilities for the batch
@@ -251,9 +267,9 @@ verifier reads the recorded dense distribution for every position.
 Match the model, draft, output vocabulary, numerical mode, sampling parameters
 and backend on both roles. Dense chains include base DFlash, Eagle, multi-depth MTP and
 Markov DSpark. DFlash2 expands its sparse representation at the wire boundary.
-DeepSeek V4.1 DSpark only writes context during prefill. Its first decode
-uses one target draw before proposing locally. A later missing proposal
-fails the request. Trees require topology and remain outside this protocol.
+DeepSeek V4.1 DSpark sends its first block with the final prompt chunk.
+Decode verifies it immediately using the transferred SWA context and
+proposal distributions. Trees require topology and remain outside this protocol.
 
 Prefill samples one target token, the anchor. Each autoregressive draft step
 feeds its sampled token into the next step. The final prompt chunk sends the
@@ -403,16 +419,18 @@ supports DP sampling. Prefill-only workers perform no verification.
 allocates draft probabilities for handoff. Pipeline parallelism is not
 supported.
 
-The native DeepSeek V4.1 `DSPARK` drafter runs block or synthetic verification
-on the fixed-width FlashInfer verifier (`--sampling-backend flashinfer`), with
-shared or DP-local CUDA graphs (`--enable-dp-local-cuda-graph`). Adaptive
-verification (`--enable-dsv41-adaptive-dspark`) keeps the token-wise rule, and
-this drafter does not record proposals for the Triton backend. Compare throughput at the same
-filter settings. Unfiltered verification on both backends normalizes full
-target rows.
+For native DeepSeek V4.1 `DSPARK`, block verification requires fixed-width
+drafts and `--sampling-backend flashinfer`. It supports shared and DP-local
+CUDA graphs. Adaptive DSpark uses token-wise verification. This drafter
+does not support `triton` or `triton_full`.
 
-Sampled drafts follow the request temperature. Greedy drafts and fixed-width
-DeepSeek V4.1 DSpark drafts with attention TP greater than one record one-hot
+Compare throughput at the same filter settings. Unfiltered block verification
+on both FlashInfer and Triton normalizes full target rows. For dense
+FlashInfer verification with at least 65,536 tokens in the vocabulary and
+fused filtering, unfiltered requests can use the softmax output directly.
+Other requests in the batch still apply their own Top-K and Top-P limits.
+
+Sampled drafts follow the request temperature. Greedy drafts record one-hot
 proposals. Target filtering and grammar masks still apply before
 verification. The verifier uses clipped prefix likelihood ratios, selects the
 longest accepted prefix, and samples a prefix-scaled positive residual (or a

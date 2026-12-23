@@ -1,16 +1,18 @@
 # Rust engine CPU benchmark
 
-`engine_cpu` measures the existing ingress, logprob output and frontend transport
-paths with CPU metadata only. It runs real `EngineRequest`/`EngineOutput` codecs,
-`ingress::admit`, `OutputProcessor`, `output_batch`, `EngineTransport`,
-`EngineClient` and `RequestStream`. It uses the host's mimalloc allocator.
+`engine_cpu` measures the existing ingress, logprob output, and frontend
+transport paths using only CPU metadata. It runs the real
+`EngineRequest`/`EngineOutput` codecs, `ingress::admit`, `OutputProcessor`,
+`output_batch`, `EngineTransport`, `EngineClient`, and `RequestStream`, using
+the host's mimalloc allocator.
 
-The workload supplies valid `ForwardBatchView` and `ForwardResult` values instead
-of running a model or C++ scheduler. It does not measure GPU work, D2H copies,
-Python result extraction, tokenization, HTTP/JSON/SSE handling, Python client
-bindings, multi-rank collectives, or scheduler admission. Those boundaries need
-separate measurements; a fast channel enqueue is not a completed output send.
-Request logging, metrics, tracing and grammars are disabled in this workload.
+The workload supplies valid `ForwardBatchView` and `ForwardResult` values
+instead of running a model or C++ scheduler. It does not measure GPU work, D2H
+copies, Python result extraction, tokenization, HTTP/JSON/SSE handling, Python
+client bindings, multi-rank collectives, or scheduler admission. Measure these
+boundaries separately: a fast channel enqueue does not mean that an output send
+has completed. Request logging, metrics, tracing, and grammars are disabled in
+this workload.
 
 ## Build and run
 
@@ -39,29 +41,31 @@ cargo bench -p tokenspeed-control --bench engine_cpu --no-run
 | `REPEATS` | Complete recorded trials |
 | `PHASE_TIMERS` | `on` or `off`; `off` disables component timers for paired pipeline calibration, preserving all work and correctness checks |
 
-A new process should run one configuration. Pin stages to an otherwise idle CPU;
-for pipeline use an explicit CPU set large enough for the control thread, the
-engine's single I/O worker and the requested client workers. Record CPU topology,
-source revision, binary hash, compiler, allocator, affinity and maximum RSS.
-Do not compile or run other measurements concurrently.
+Run each configuration in a new process. Pin stage benchmarks to an otherwise
+idle CPU. For pipeline benchmarks, use an explicit CPU set large enough for the
+control thread, the engine's single I/O worker, and the requested client
+workers. Record CPU topology, source revision, binary hash, compiler, allocator,
+affinity, and maximum RSS. Do not compile or run other measurements
+concurrently.
 
-Current production ingress only allows `top_logprobs_num > 0` when
-`max_new_tokens <= 1`. Consequently streaming cases use selected-token logprobs,
-and top-5/top-20 cases use one prefill output. Do not bypass ingress to manufacture
-an unsupported streaming top-k result. Output-only requests follow the real
+Current production ingress allows `top_logprobs_num > 0` only when
+`max_new_tokens <= 1`. Streaming cases therefore use selected-token logprobs,
+and top-5/top-20 cases use one prefill output. Do not bypass ingress to create an
+unsupported streaming top-k result. Output-only requests follow the real
 protocol, including its first-position placeholder for the last prompt token.
 
 ## Timers and interpretation
 
-Each process emits JSON containing every recorded trial. Stage timers report wall
-and current-thread CPU milliseconds. Pipeline also reports total process CPU
-while requests and chunks are active. Thread-CPU clocks are read through rustix;
-all benchmark Rust code remains safe.
-Latency buffers are allocated before requests are released, and report JSON is
-constructed after timing. `all_received_ms` ends at the last chunk's receipt;
-`consumer_completed_ms` also includes final validation, disposal and task joins.
-The `PHASE_TIMERS` switch calibrates component clocks only: latency timestamps
-and constant-sized validation remain enabled in both runs.
+Each process emits JSON containing every recorded trial. Stage timers report
+wall time and current-thread CPU time in milliseconds. Pipeline also reports
+total process CPU time while requests and chunks are active. Thread-CPU clocks
+are read through rustix, and all benchmark Rust code remains safe.
+
+Latency buffers are allocated before requests are released, and the JSON report
+is constructed after timing. `all_received_ms` ends when the last chunk is
+received; `consumer_completed_ms` also includes final validation, disposal, and
+task joins. The `PHASE_TIMERS` switch calibrates component clocks only: latency
+timestamps and constant-sized validation remain enabled in both runs.
 
 `run_engine_cpu.py` runs the documented survey and selected repeat/calibration
 matrices in separate processes, retaining raw samples and nonzero exit codes:
@@ -100,13 +104,15 @@ Prompt logprobs must appear exactly once. The first large prompt-logprob payload
 can delay later decode chunks; do not call those chunks steady-state throughput
 until that backlog has drained.
 
-`max_pending_output_rows` is the observed high-water mark of produced minus consumed rows, across all transport
-and client queues combined. It is not the length of any particular internal
-queue. Both transport and request-stream channels are currently unbounded. Slow
-consumer cases quantify backlog and drain time rather than treating enqueue time
-as network latency. A consumer checks a constant-sized sample of each chunk's
-values and immediately drops it; its optional delay is explicit. The behavioral
-tests check complete small prompt/top-k values and real IPC/TCP lifecycle cleanup.
+`max_pending_output_rows` is the observed high-water mark of produced minus
+consumed rows across all transport and client queues combined. It is not the
+length of any particular internal queue. Both transport and request-stream
+channels are currently unbounded. Slow-consumer cases therefore quantify
+backlog and drain time rather than treating enqueue time as network latency.
+
+A consumer checks a constant-sized sample of each chunk's values and immediately
+drops it; its optional delay is explicit. The behavioral tests check complete
+small prompt/top-k values and real IPC/TCP lifecycle cleanup.
 
 Prefix arrays and the initial synthetic model-result arrays are built before the
 pipeline timer. No model compute time is simulated. Long request encoding,
@@ -148,16 +154,21 @@ TS_BRIDGE_OUTPUT=bridge.json taskset -c 20 ./ts-host-tests --ignored --exact \
   data_plane::tests::cpu_benchmark::benchmark_python_result_bridge
 ```
 
-All `TS_BRIDGE_*` arguments are required. Modes are `none`, `output` and `prompt`;
-positive top-k measures a single prefill result, as in the core workload.
-Array allocation and validation are outside timers. Output includes Python
-export CPU/wall time (`python_export_*`), the entire extractor call, and Rust result destruction.
-The exported NumPy arrays also support older hosts' sequence extraction; the
-second optional test checks that contract through the production exporter.
+All `TS_BRIDGE_*` arguments are required. Modes are `none`, `output`, and
+`prompt`; positive top-k measures a single prefill result, as in the core
+workload. Array allocation and validation are outside the timers. Output
+includes Python export CPU/wall time (`python_export_*`), the entire extractor
+call, and Rust result destruction. The exported NumPy arrays also support older
+hosts' sequence extraction; the second optional test checks that contract
+through the production exporter.
+
 The difference between outer CPU and Python CPU includes buffer copying,
-numeric conversion, and Python buffer cleanup; it is not a pure copy timer. IDs are outside
-Python's small-integer cache and tensors use float32 values, int32 sampled tokens/lengths and int64 top-k IDs, matching host results. Tensor operations use one CPU thread.
-The standalone measurement mirrors serving GC startup (`collect`, `freeze`,
+numeric conversion, and Python buffer cleanup; it is not a pure copy timer. IDs
+are outside Python's small-integer cache. Tensors use float32 values, int32
+sampled tokens and lengths, and int64 top-k IDs, matching host results. Tensor
+operations use one CPU thread.
+
+The standalone measurement mirrors serving GC startup (`collect`, `freeze`, and
 generation-2 threshold 10,000); run it alone in its process. No competing Python
 forward thread runs, so GIL contention is not included.
 
@@ -204,13 +215,16 @@ contains inclusive durations summed over requests; nested spans must not be adde
 | `wire_drop` | Destroy encoded frames, KV-event payload and drained KV-event objects |
 | `before_finish_plan` | For `steps>1`, the last preceding decode plan; excluded from completion cost |
 
-Sum matching samples' `scheduler_finish` and `cleanup_plan` for scheduler
-completion cost, then compute percentiles. Do not add phase percentiles.
+Sum `scheduler_finish` and `cleanup_plan` from matching samples to obtain
+scheduler completion cost, then compute percentiles. Do not add phase
+percentiles.
+
 The benchmark does not run the event loop, Python data-plane release, GPU work,
-network sends or publisher queue backpressure, overlap draining, PD, L2/L3, grammar, logging, tracing, metrics,
-or hybrid cache groups. Its stage sum is CPU work across these APIs, not
-end-to-end latency or a complete event-loop measurement. Extremely large
-prefill batches deliberately ignore a production deployment's chunk budget.
+network sends, publisher queue backpressure, overlap draining, PD, L2/L3,
+grammar, logging, tracing, metrics, or hybrid cache groups. Its stage sum
+measures CPU work across these APIs, not end-to-end latency or a complete event
+loop. Extremely large prefill batches deliberately ignore a production
+deployment's chunk budget.
 
 The ordinary test runs small immediate/decode completions, cache enabled/disabled,
 seeded prefixes and KV events. It checks final output, zero active pages, empty
@@ -280,10 +294,10 @@ the long-term RSS cost of disabling purge.
 Native profile runs record `SchedulerBridge::convertForwardEvents` and
 `destroyForwardEvents` around event conversion and destruction. Conversion
 includes backing-array growth and string/token payload allocations. Nested
-`Scheduler::Advance` measures the core. The bridge keeps its event array local to the call; the routing view reuses its
-traversal/change buffers.
-`KvEvents::encode`, `releaseBatch` and `send` identify the publisher worker's work.
-Use profiling separately from the uninstrumented distributions.
+`Scheduler::Advance` measures the core. The bridge keeps its event array local
+to the call, while the routing view reuses its traversal and change buffers.
+`KvEvents::encode`, `releaseBatch`, and `send` identify the publisher worker's
+work. Use profiling separately from the uninstrumented distributions.
 
 Interpreter initialization and fixture construction stay outside completion
 timers.

@@ -59,7 +59,7 @@ and a NaN remains a NaN. The Ascend reducer schedules 16K-key tiles from
 the current per-row lengths on the device. It writes a BF16 maximum for
 each live block into aligned rows. DeepSelect consumes these rows up to
 their exclusive block counts on each graph replay. The full-width
-cleaner and generic score-preparation helpers retain their existing contracts.
+cleaner and generic score-preparation helpers retain their contracts.
 Paged Full without prepared blocks skips that copy, as dense Full does: it
 sets invalid table pages inside [0, end) to -inf in DeepGEMM's own rows
 (`mask_invalid_table_pages`) and selects from them at the cleaned copy's
@@ -93,13 +93,20 @@ its NaN check on rows that short, so their uninitialized logits are never
 inspected. Rows, lengths, candidate blocks and slots stay bit-identical to
 the separate finish, write and slot passes.
 
-Candidate block maxima remain FP32, with the existing newest-block pinning and
-logical-position mapping. Converting BF16 scores to FP32 for this reduction
-does not recover precision lost when the producer wrote BF16. Equal BF16
-scores may select different valid boundary ties from an FP32-score Top-K.
-Correctness checks therefore compare selected score multisets against the
-same BF16 input, while model-quality checks must assess the precision change
-separately. The Hopper score producer retains FP32 output.
+Native candidate block maxima preserve the producer's score dtype (BF16 on
+Blackwell, FP32 on Hopper), with the newest-block pinning and logical-position
+mapping. Because `max` and `+inf`/`-inf` pinning over BF16 scores are exact in
+BF16, keeping BF16 halves block-score traffic and routes candidate Top-K
+through DeepSelect's BF16 kernel. Equal BF16 scores may select different valid
+boundary ties from an FP32-score Top-K. Correctness checks therefore compare
+selected score multisets against the same BF16 input, while model-quality
+checks must assess the precision change separately. The Hopper score producer
+retains FP32 output.
+
+The native DeepGEMM indexer and the DeepSelect selectors stay on SM100 and
+SM103: the pinned `tokenspeed-deepselect` wheel has no SM107 cubins, so raising
+their caps makes serving fail at startup. SM107 scores and selects with the
+portable Triton kernels until a wheel with that target is pinned.
 
 Blackwell with DeepGEMM and DeepSelect, and Ascend 950 with DeepGEMM, support
 batching MXFP4 prefill queries across requests. The dense scorer packs each
@@ -190,7 +197,7 @@ returned in full without using its scores. The fused FlashMLA prefill kernel
 can read the main Q view straight from a joint main/index projection when
 each token's heads are contiguous.
 
-## Device verification budget selector (`select_verify_budget`)
+## Device verification budget selection
 
 `dsv41.select_verify_budget` evaluates `VerifyBudgetPolicy` directly on GPU for a
 decode batch (`request_slots`, `seq_lens`, `latest_scores`) against the bucket's
@@ -230,7 +237,7 @@ before reusing its sliding-window slots. It normalizes BF16 rows, rotates
 the tail using the shared position table, and encodes each row in the page's
 KV and scale planes. Attention reads BF16 values restored from those same
 codes. When all current rows fit in a single workspace batch, the fused
-writer uses the batch's source and destination row maps to fill the existing
+writer uses the batch's source and destination row maps to fill the
 workspace directly. The other batches gather from restored rows in source
 order.
 
@@ -271,9 +278,9 @@ For mapped SWA prefill, Ascend's TileLang solution uses the four-accumulator
 FP32 RMSNorm and FP8 round trip from DeepInfer. The projection and norm
 weight are BF16 with contiguous channels. RoPE operates on the last 64
 channels. The kernel writes each mapped BF16 workspace row and copies the
-retained payload and scales to separate planes in the existing LCM page.
-The 584-byte format preserves the final 64 channels in BF16. Projections with a non-unit channel
-stride are packed before the vector transfer. Other norm-weight types use
+retained payload and scales to separate planes in the LCM page.
+The 584-byte format preserves the final 64 channels in BF16. Projections with
+non-unit channel stride are packed before the vector transfer. Other norm-weight types use
 the Triton implementation.
 
 On Ascend 950, the TileLang decode writer reads the 512 BF16 channels of a
@@ -300,3 +307,45 @@ Decode derives packed query owners, SWA read slots and compressor addresses from
 the same live row spans. Full index layers gather selection pages and lengths on
 device. The Ascend host page-table upload transfers only the live segments when
 the device reconstructs the complete graph input.
+
+For 4-byte-aligned, 64-row page-planar `global`, `index`, and `swa` caches
+(including LCM pools with strided page offsets), `cache_gather` uses tiled
+32-bit vectorized Triton kernels (`_gather_fp4_u32_kernel` and
+`_gather_swa_u32_kernel`) into contiguous BF16 outputs with exact bitwise E2M1
+decoding, falling back to the general byte-strided `_gather_kernel` for FP32,
+V4, unpack (`slots=None`), or unaligned views.
+On Blackwell, the global KV path handles four rows per CTA and converts
+E2M1 pairs to FP16 in hardware before scaling and packing the BF16 output.
+
+### Sixteen-head Blackwell decode
+
+Compressed layers with 16 local heads and two FP8 projection groups use
+CuTe DSL on SM100, SM103 and SM107 with PTX 9.2 or newer. The fast path budgets
+two waves of CTAs at ten tiles per row (128 SWA and up to 512 global
+slots). This covers 30 rows on a 152-SM GB200 and 29 on a 148-SM B300.
+The count includes graph padding and never depends on live KV lengths.
+Short contexts can lose the speedup on the third wave. The fast path
+requires the canonical V4.1 SWA and global fields, whole 64-slot selection
+tiles and a complete local softmax. SWA-only layers, the draft workspace,
+larger graphs, prefill and KV-parallel partials keep their existing attention.
+
+The paged backend selects the grouped FP8 output before the query prologue
+chooses its head count. The projection accepts either BF16 heads or the
+grouped codes and scales produced by this epilogue. Both use the canonical
+output weights and the same tensor-parallel reduction.
+
+Each CuTe CTA decodes a 64-slot SWA or global tile to BF16. Four lanes
+read each row. QK and PV share the decoded tile in shared memory. Both
+matrix products put the 16 heads on the N axis. The value product uses BF16
+probabilities and FP32 accumulation. A second CuTe kernel merges one head's 128
+output channels across tiles, includes the sink once, rounds to BF16, and
+applies inverse RoPE and the canonical per-32 FP8 quantizer. Partial sums
+and statistics live for one invocation. The split reduction can
+change token decisions relative to FlashMLA.
+
+With programmatic dependent launch enabled, the split kernel releases the
+merge during tensor-core work. The merge waits before reading the tile
+statistics and partials. It then releases the following projection so that
+the weight reads can overlap the output conversion. The projection waits
+before reading its activation and scales. Disabling PDL keeps all launches
+ordered by the stream.

@@ -34,6 +34,7 @@ import torch
 from tokenspeed.runtime.distributed.comm_manager import moe_input_row_segments
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution import forward_step, prefill_graph
+from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLayout
 from tokenspeed.runtime.execution.query_shard import scatter_count
 from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask, LayerExpertLoad
 
@@ -269,3 +270,36 @@ def test_layer_expert_load_record_gpu_honors_mask_and_window_without_recompiles(
     assert load_bank[1].tolist() == [1, 2, 2, 1, 2, 1, 2, 4]
     # Rank 1 local live prefix is rows 0..1; rows 2..3 are filler.
     assert load_bank[3].tolist() == [1, 2, 1, 0, 0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("local_rows", [False, True])
+@pytest.mark.parametrize("layout", ["equal", "all_gather", "reduce_scatter"])
+def test_packed_mask_requires_matching_moe_row_order(local_rows, layout):
+    mapping = Mapping(
+        rank=1,
+        world_size=4,
+        attn_tp_size=2 if layout != "all_gather" else 1,
+        attn_dp_size=2 if layout != "all_gather" else 4,
+        moe_ep_size={"equal": 2, "all_gather": 4, "reduce_scatter": 1}[layout],
+        moe_dp_size={"equal": 2, "all_gather": 1, "reduce_scatter": 4}[layout],
+    )
+    rows = ExpertLoadRowMask(mapping, local_rows=local_rows)
+    rows.reserve(16, "cpu")
+    live = torch.tensor([True, False, True, False])
+    runner = forward_step.ForwardStepRunner.__new__(forward_step.ForwardStepRunner)
+    runner._expert_load_rows = rows
+    packed = AdaptiveVerifyLayout(4, 4, torch.tensor([0, 2]), torch.arange(4), live)
+    if local_rows or layout == "equal":
+        rows.validate_packed()
+        runner.mark_packed_expert_rows(packed)
+        assert torch.equal(rows.rows(4), live)
+        rows.mark_packed(~live)
+        assert torch.equal(rows.rows(4), ~live)
+        rows.clear()
+        assert rows.rows(16).all()
+    else:
+        with pytest.raises(ValueError, match="packed expert-load rows require"):
+            rows.validate_packed()
+        with pytest.raises(ValueError, match="packed expert-load rows require"):
+            runner.mark_packed_expert_rows(packed)
+        assert rows.rows(16).all()

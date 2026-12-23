@@ -172,7 +172,7 @@ TEST_F(KvCacheLifecycleTestSuite, FinishedPagesReturnToThePoolWithoutPrefixCachi
     for (const bool host_cache : {false, true}) {
         SCOPED_TRACE(host_cache ? "with a Host cache" : "without a Host cache");
         config_.disable_l2_cache = !host_cache;
-        scheduler_ = std::make_unique<Scheduler>(config_);
+        scheduler_ = std::make_unique<Scheduler>(WithNoStoreHold(config_));
         const std::int32_t total = scheduler_->EmptyLcmBlocks();
         EXPECT_EQ(total, scheduler_->AvailableLcmBlocks());
         EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);

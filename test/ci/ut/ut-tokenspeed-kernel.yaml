@@ -18,10 +18,12 @@ runner:
 env:
   CI: "true"
 # Kernel tests never import the runtime, so the job installs the kernel
-# packages only, without building the engine.
+# packages only, without building the engine. The TRT-LLM MoE route tests
+# read TVM FFI arrays (apache-tvm-ffi, pinned as in requirements/cuda.txt),
+# which the ROCm kernel requirements do not install.
 install:
   - bash test/ci_system/install_kernel_deps_rocm.sh
-  - python3 -m pip install pytest-xdist==3.8.0
+  - python3 -m pip install pytest-xdist==3.8.0 apache-tvm-ffi==0.1.13.post3
 ut:
   commands:
     - python3 -m pytest tokenspeed-kernel/test/test_numerics.py -v

@@ -71,6 +71,10 @@ inline SchedulerConfig MakeHostStatsSchedulerConfig(const HostStatsConfig& workl
     config.overlap_schedule_depth = 0;
     config.disable_l2_cache = false;
     config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+    // No Host store hold: every pinned store goes out in the plan that
+    // started it.
+    config.host_store_hold_max_plans = 0;
+    config.host_store_hold_max_blocks = 0;
     config.enable_l3_storage = false;
     config.enable_kv_cache_events = false;
     config.enable_short_prefill_first = false;

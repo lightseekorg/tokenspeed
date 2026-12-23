@@ -28,10 +28,10 @@ version = "0.1.1"
 description = "TokenSpeed is a speed-of-light LLM inference engine."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE", "THIRDPARTYNOTICES"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
 ]
 dependencies = [
     # Floor at the first release line with cp312 wheels: when PyPI serves a
@@ -46,28 +46,23 @@ dependencies = [
     "einops",
     "fastapi",
     "hf_transfer",
+    "httpx",
     "huggingface_hub",
     "modelscope",
     "msgspec",
     "ninja",
     "numpy",
-    "openai>=2.24.1",
-    "openai-harmony",
     "opentelemetry-api<1.46",
-    "orjson",
     "packaging",
-    "partial-json-parser",
     "peft",
     "pillow",
     # Weighted histogram updates use internals covered by the reporter tests.
     "prometheus-client>=0.26.0,<0.27",
     "psutil",
-    "pybind11",
     "pydantic",
     "py-spy",
     "pytest>=9",
     "pytest-asyncio",
-    "python-multipart",
     "pyzmq",
     "requests",
     "setproctitle",
@@ -97,9 +92,6 @@ ts = "tokenspeed.cli:main"
 [project.optional-dependencies]
 ascend-memory-saver = ["tokenspeed-torch-memory-saver-npu==0.1.7.post20261203"]
 runai = ["runai-model-streamer>=0.16.1"]
-
-[tool.setuptools]
-license-files = ["LICENSE", "THIRDPARTYNOTICES"]
 
 [tool.setuptools.packages.find]
 include = ["tokenspeed*"]

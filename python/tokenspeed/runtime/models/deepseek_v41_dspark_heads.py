@@ -1,14 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023 DeepSeek
 # SPDX-FileCopyrightText: Copyright (c) 2026 LightSeek Foundation
 # SPDX-License-Identifier: MIT AND Apache-2.0
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 
-"""Tensor-parallel DSpark Markov head and greedy block sampler.
-
-The Markov head keeps the checkpoint's BF16 dtypes: its bigram table is
-replicated on every rank so a lookup is a plain gather, and its rank-``R``
-projection is sharded over the vocabulary exactly like the LM head, so the
-bias of a shard column lands on the rank that owns that column's base logit.
-"""
+"""DSpark Markov proposals with a sharded greedy or replicated sampled projection."""
 
 from __future__ import annotations
 
@@ -36,6 +48,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
     all_gather_single,
@@ -44,11 +57,25 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
+from tokenspeed.runtime.sampling.backends.base import (
+    SamplingBackend,
+    SpeculativeSamplingPools,
+)
+from tokenspeed.runtime.utils.env import global_server_args_dict
+
+
+def uses_sampled_dspark_proposals(backend: type[SamplingBackend]) -> bool:
+    """Whether this backend samples V4.1 proposals over the full vocabulary."""
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
+
+    return issubclass(backend, (FlashInferSamplingBackend, SonicSamplingBackend))
 
 
 class DSparkVanillaMarkov(nn.Module):
-    """Low-rank token-bigram correction over a vocab-sharded output."""
+    """Low-rank token-bigram correction for the draft logits."""
 
     def __init__(
         self, embedding: VocabParallelEmbedding, projection: ParallelLMHead
@@ -231,12 +258,19 @@ def dspark_sampled_workspace(
     device: torch.device | str,
 ) -> DsparkSampledWorkspace:
     """Allocate static scratch buffers for :func:`sample_dspark_block_sampled`."""
+    # Only the fused in-place filter guarantees that it never reads an
+    # already recorded row. Keep the original reduction for bitwise draws.
+    record_uncut = (
+        topk_topp_workspace_bytes > 0
+        and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+    )
     kernel_ws = dspark_markov_sample_workspace(
         max_rows=max_rows,
         vocab_size=vocab_size,
         rank=rank,
         embed_dtype=embed_dtype,
         device=device,
+        record_uncut_rows=record_uncut,
     )
     topk_topp_ws = (
         torch.empty((topk_topp_workspace_bytes,), dtype=torch.uint8, device=device)
@@ -252,7 +286,7 @@ def dspark_sampled_workspace(
 
 
 def sample_dspark_block_sampled(
-    local_base_logits: torch.Tensor,
+    base_logits: torch.Tensor,
     bonus_token_ids: torch.Tensor,
     markov_head: DSparkVanillaMarkov,
     slots: torch.Tensor,
@@ -266,21 +300,21 @@ def sample_dspark_block_sampled(
     """Sample a block of DSpark proposals and record normalized draft laws in ``draft_probs``.
 
     Args:
-        local_base_logits: ``[rows, block, local_vocab]`` FP32 base logits on rank.
+        base_logits: ``[rows, block, padded_vocab]`` FP32 logits for the full vocabulary.
         bonus_token_ids: ``[rows]`` anchor tokens preceding step 0.
-        markov_head: Bigram table and unsharded projection (TP1).
+        markov_head: Replicated bigram table and projection.
         slots: ``[rows]`` request pool indices reading scalars and Philox seeds.
         write_slots: ``[rows]`` destination pool rows in ``draft_probs``.
         start_pos: ``[rows]`` base token positions for Philox proposal keying.
         draft_probs: ``[pool_rows, width, vocab_size]`` verifier proposal table.
         workspace: Static sampled workspace from :func:`dspark_sampled_workspace`.
-        vocab_size: Real vocabulary width clipped from ``local_base_logits``.
+        vocab_size: Real vocabulary width clipped from ``base_logits``.
         output: ``[rows, block]`` int32 destination filled in place.
 
     Returns:
         ``output``, filled in place.
     """
-    rows, block, _ = local_base_logits.shape
+    rows, block, _ = base_logits.shape
     if rows == 0:
         return output
     embedding_weight = markov_head.embedding.weight
@@ -288,9 +322,10 @@ def sample_dspark_block_sampled(
     pools = workspace.pools
     kernel_ws = workspace.kernel_ws
     base_positions = start_pos.to(torch.int64)
+    direct = kernel_ws.draw_stats is not None
     for step in range(block):
         probs = dspark_markov_softmax(
-            local_base_logits,
+            base_logits,
             step,
             bonus_token_ids,
             embedding_weight,
@@ -303,6 +338,8 @@ def sample_dspark_block_sampled(
             kernel_ws,
             vocab_size,
             prepare_step_inputs=(step == 0),
+            write_slots=write_slots if direct else None,
+            draft_probs=draft_probs if direct else None,
         )
         filtered = workspace.renorm_probs(
             probs,
