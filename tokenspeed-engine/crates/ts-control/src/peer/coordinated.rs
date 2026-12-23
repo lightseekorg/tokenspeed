@@ -690,7 +690,7 @@ impl Control {
         // proposal timestamps and expiry, even if member process origins differ.
         let now = round.now_us;
         for (issued_at, q, a) in first.proposals.drain(..) {
-            if self.rank == 0 || !self.admission {
+            if self.rank == 0 {
                 continue;
             }
             self.offers.install(
