@@ -248,8 +248,8 @@ mod ffi {
         SnapshotStore,
         /// A retracted request's restore (`SnapshotRestoreBatch`).
         SnapshotRestore,
-        /// The commit of the deferred decode state a plan's retractions
-        /// published (`ExecutionPlan::state_commit_fence`).
+        /// The commit of deferred decode state published by retractions and/or
+        /// lone-request compaction copy destinations (`ExecutionPlan::state_commit_fence`).
         StateCommit,
     }
 
@@ -312,8 +312,8 @@ mod ffi {
         SnapshotDone,
         /// A restore finished (`cache::RestoreDone`).
         RestoreDone,
-        /// The runtime committed a plan's retracted decode state
-        /// (`cache::StateCommitDone`).
+        /// The runtime committed a plan's deferred decode state and device
+        /// copies (`cache::StateCommitDone`).
         StateCommitDone,
         /// A shared L2 pool write finished (`cache::SharedL2WriteDone`).
         SharedL2WriteDone,

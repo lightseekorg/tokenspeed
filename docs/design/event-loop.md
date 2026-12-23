@@ -2522,8 +2522,10 @@ KV arrival is measured separately.
 ## Recurrent-state materialization feedback
 
 Retained KDA and GDN histories use scheduler cache operations for retraction
-folds. The data plane records `StateCommitDone` after the fold, and peer
-exports wait on this acknowledgment for the affected State pages.
+folds, and lone-request compaction attaches its relocated Device copy
+destinations to the same plan `state_commit_fence`. The data plane records
+`StateCommitDone` on the execution stream after the folds, stores, and device
+copies, and peer exports wait on this acknowledgment for the affected pages.
 
 For single-round GDN replay, the data plane retires snapshot and abort slots
 before running the corresponding plan. Releases use the same forward queue
@@ -2539,7 +2541,7 @@ the latest issued fence.
 
 A registered TP8/KVP8 replica has a private CPU mesh for peer progress. While the
 control thread waits in forward execution, completion, or attention-DP agreement,
-it can lend the scheduler to the peer worker when device copies are clear. Each
+it can lend the scheduler to the peer worker. Each
 member reports its scheduler round, wait site and forward sequence on that mesh.
 Only a matching window on every member permits a protocol step. The ordinary
 replica round also advances the same state machine and delivers its events to
