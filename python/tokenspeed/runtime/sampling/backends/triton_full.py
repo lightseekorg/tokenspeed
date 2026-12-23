@@ -532,6 +532,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             predict,
             accept_index,
             accept_length,
+            logits_output.truncated_scores,
         )
         self.broadcast_verify_outputs()
 

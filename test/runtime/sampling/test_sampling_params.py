@@ -85,3 +85,38 @@ def test_default_top_k_validation_preserves_gpu_range(top_k):
 def test_default_top_k_validation_keeps_rejecting_gpu_overflow(top_k):
     with pytest.raises(ValueError, match="top_k must be < 128"):
         SamplingParams(temperature=1.0, top_k=top_k).verify(vocab_size=163840)
+
+
+@pytest.mark.parametrize("k", [1, 127, 128])
+def test_bounded_sampling_separates_requested_and_backend_filters(k):
+    params = SamplingParams(logprob_mode="truncated", top_k=k, top_p=0.97)
+    params.verify(vocab_size=256)
+    assert (params.top_k, params.top_p) == (k, 0.97)
+    assert params.sampler_top_k == (1 if k == 1 else SamplingParams().top_k)
+    assert params.sampler_top_p == 1
+    with pytest.raises(ValueError, match="top_k"):
+        SamplingParams(top_k=128).verify(vocab_size=256)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"logprob_mode": "unknown"},
+        {"top_k": -1},
+        {"top_k": 129},
+        {"top_p": 0},
+        {"top_p": 1.1},
+        {"temperature": 0},
+        {"temperature": 0.9},
+        {"frequency_penalty": 0.5},
+        {"repetition_penalty": 1.2},
+        {"min_p": 0.1},
+        {"regex": "x"},
+        {"logit_bias": {"7": 1.0}},
+        {"min_new_tokens": 2},
+    ],
+)
+def test_truncated_rejects_invalid_or_second_filters(changes):
+    values = {"logprob_mode": "truncated", "top_k": 127, "top_p": 0.97, **changes}
+    with pytest.raises(ValueError):
+        SamplingParams(**values).verify(vocab_size=256)

@@ -287,6 +287,9 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         sampling_info: SamplingBatchInfo,
     ) -> tuple[torch.Tensor, torch.Tensor]:
 
+        if self.truncated_only:
+            # Admission forbids penalties and bias for the life of the request.
+            return super().sample(logits_output, sampling_info)
         logits = logits_output.next_token_logits.float()
 
         # Grammar bitmask apply — captured inside the CUDA graph. Buffer is
@@ -339,6 +342,8 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
                 probs = top_k_renorm_prob(probs, top_ks)
                 probs = top_p_renorm_prob(probs, top_ps, is_deterministic=True)
 
+            if logits_output.truncated_scores is not None:
+                logits_output.truncated_scores.write_(probs, probabilities=True)
             batch_next_token_ids = min_p_sampling_from_probs(
                 probs,
                 min_ps,
@@ -387,6 +392,8 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         *,
         tree: TreeVerifyBatch | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.truncated_only:
+            return super().verify(logits_output, sampling_info, candidates, tree=tree)
         if tree is not None:
             raise NotImplementedError(
                 f"{type(self).__name__} cannot verify draft trees"
@@ -454,6 +461,8 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         )
         target_probs = self._filter_target_probs(logits, target_probs, top_ks, top_ps)
         target_probs = min_p_renorm_prob(target_probs, min_ps)
+        if logits_output.truncated_scores is not None:
+            logits_output.truncated_scores.write_(target_probs, probabilities=True)
 
         target_probs = target_probs.reshape(bs, num_tokens_per_req, -1)
 

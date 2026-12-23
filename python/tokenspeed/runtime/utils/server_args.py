@@ -937,6 +937,7 @@ class ServerArgs:
     enable_output_logprobs: bool = False
     # Fixed graph width for opt-in full-vocabulary binary output; 0 disables it.
     full_vocab_top_k: int = 0
+    enable_truncated_logprobs: bool = False
     # Optional diagnostics over the same distribution as output logprobs.
     enable_output_cumulative_probs: bool = False
     # Sizing knob for prompt (input) logprobs: prompt rows pushed through the
@@ -1465,6 +1466,23 @@ class ServerArgs:
         from tokenspeed.runtime.configs.numerics import BLOCKWISE_LOGPROB_ORDERS
         from tokenspeed.runtime.utils.env import envs
 
+        if self.enable_truncated_logprobs:
+            from tokenspeed.runtime.sampling.registry import get_sampling_backend_class
+
+            if not self.full_vocab_top_k:
+                raise ValueError(
+                    "--enable-truncated-logprobs requires --full-vocab-top-k"
+                )
+            if not get_sampling_backend_class(self).supports_truncated_logprobs:
+                raise ValueError("Sampling backend does not support truncated logprobs")
+            if (
+                self.speculative_algorithm not in (None, "DFLASH")
+                or self.speculative_rejection_sample_method != "standard"
+                or self.speculative_draft_tree
+            ):
+                raise ValueError(
+                    "Truncated logprobs support only non-speculative or fixed-width DFlash chain sampling with standard rejection"
+                )
         if self.full_vocab_top_k == 0:
             return
         if not 1 <= self.full_vocab_top_k <= 128:
@@ -6343,6 +6361,12 @@ class ServerArgs:
             dest="enable_replay_ssm",
             action="store_true",
             help="Deprecated: ReplaySSM is on by default.",
+        )
+        parser.add_argument(
+            "--enable-truncated-logprobs",
+            action="store_true",
+            default=ServerArgs.enable_truncated_logprobs,
+            help="Use a bounded top-k then top-p distribution for binary output. Requires explicit logprob_mode=truncated on binary requests.",
         )
         parser.add_argument(
             "--full-vocab-top-k",

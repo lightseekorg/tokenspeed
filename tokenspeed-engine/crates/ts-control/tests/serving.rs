@@ -2264,6 +2264,7 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
             reasoning_usage: setup.thinking_budget.then(thinking_markers),
             logprobs: LogprobServability {
                 full_vocab_top_k: 0,
+                enable_truncated_logprobs: false,
                 supports_prompt_logprobs: true,
                 logprob_order: "torch".to_owned(),
                 blockwise_logprob_order: false,

@@ -44,6 +44,7 @@ fn register(p: &mut OutputProcessor, request: TokenizedGenerateReqInput) {
         reasoning_usage: None,
         logprobs: LogprobServability {
             full_vocab_top_k: 4,
+            enable_truncated_logprobs: false,
             supports_prompt_logprobs: true,
             logprob_order: "torch".into(),
             blockwise_logprob_order: true,
