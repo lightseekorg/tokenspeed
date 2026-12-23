@@ -135,9 +135,7 @@ def _check_glm_loop_mxfp8_scales():
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
     pdl_enabled(True)
     with (
-        weights_region(
-            saver, ServerArgs(model=""), device="cuda", is_draft_worker=False
-        ),
+        weights_region(saver, ServerArgs(model=""), is_draft_worker=False),
         torch.device("cuda"),
     ):
         model = glm_loop.GlmLoopForConditionalGeneration(
@@ -545,7 +543,10 @@ def test_vision_tower_matches_glm_ocr():
         vision_config=shape | dict(projection_intermediate_size=3 * 192)
     ).vision_config
     with torch.device("cuda"):
-        tower = glm_loop.Glm53FlashVision(config, Mapping(rank=0, world_size=1))
+        # Triton accepts the FP32 inputs used for this comparison on Blackwell.
+        tower = glm_loop.Glm53FlashVision(
+            config, Mapping(rank=0, world_size=1), mm_attention_backend="triton_attn"
+        )
     tower.load_state_dict(
         {
             name.replace(".attn.qkv.", ".attn.qkv_proj."): weight
