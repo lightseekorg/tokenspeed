@@ -23,7 +23,10 @@
 from dataclasses import dataclass
 
 import torch
-from tokenspeed_kernel.ops.sampling.full_vocab import truncated_scores
+from tokenspeed_kernel.ops.sampling.full_vocab import (
+    prepare_truncated_scores,
+    truncated_scores,
+)
 
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
@@ -36,21 +39,7 @@ class TruncatedTopK:
     k: int
 
     def prepare(self, logits: torch.Tensor) -> None:
-        """Warm the same selector, scatter and pack as the captured sampler."""
-        limits = logits.new_zeros((logits.shape[0], 2), dtype=torch.float32)
-        scores = truncated_scores(logits, limits, k=self.k)
-        scores.write_(
-            torch.empty_like(
-                logits, dtype=torch.float32, memory_format=torch.contiguous_format
-            ),
-            probabilities=False,
-        )
-        # DFlash graphs verify chains. Their first-token draw otherwise
-        # compiles the sparse sampler on the first live prefill.
-        slots = limits.new_zeros(logits.shape[0], dtype=torch.int64)
-        tokens = limits.new_empty(logits.shape[0], dtype=torch.int32)
-        scores.draw(slots, slots, slots, tokens)
-        scores.pack(tokens)
+        prepare_truncated_scores(logits, k=self.k)
 
     def begin(
         self,

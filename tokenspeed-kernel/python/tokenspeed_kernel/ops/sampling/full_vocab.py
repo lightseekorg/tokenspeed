@@ -450,3 +450,22 @@ def truncated_scores(
         head, ids = values, None
     selected, logq = _helper("truncate", values)(head, ids, limits, k=k)
     return TruncatedScores(selected, logq, values.shape[1])
+
+
+def prepare_truncated_scores(logits: torch.Tensor, *, k: int) -> None:
+    """Warm all serving routes with a single row, even on prefill-only workers."""
+    scratch = logits.new_zeros((1, logits.shape[1]), dtype=torch.float32)
+    limits = scratch.new_zeros((1, 2))
+    scores = truncated_scores(scratch, limits, k=k)
+    if _helper("full_vocab_row_selection_supports", scratch)(scratch):
+        # Large batches can exceed the CUDA selector's byte limit. Compile
+        # the portable route without allocating a multi-GiB logits tensor.
+        _helper("truncate", scratch)(scratch, None, limits, k=k)
+
+    scores.write_(scratch, probabilities=False)
+    scores.write_(scratch, probabilities=True)
+    scores.probabilities()
+    slots = scratch.new_zeros(1, dtype=torch.int64)
+    tokens = scratch.new_empty(1, dtype=torch.int32)
+    scores.draw(slots, slots, slots, tokens)
+    scores.pack(tokens)
