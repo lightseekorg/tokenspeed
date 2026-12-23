@@ -263,7 +263,8 @@ def _policy_begin_round_kernel(
     decision and writes depths 0 and 1's slots and ``go_host[1]``. It copies
     the round's cost row of ``cost_f64`` (a tree: thresholds then the
     variant's ``TREE_DEPTH`` stop thresholds; a chain: ``CHAIN_F64``
-    entries per depth) into ``round_f64`` for the decisions.
+    entries per depth) into ``round_f64`` for the decisions. A tree round's
+    verify floor is bounded by state ``_VERIFY_CAP`` (0: none).
 
     A chain round whose table width ``W`` is positive instead writes every
     depth's slots (depths 1..W-2 draft) and go flags up to

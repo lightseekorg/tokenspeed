@@ -805,9 +805,11 @@ class DevicePolicy:
         """On the host before each round (its ``begin_round``) of
         ``batch_size`` requests (0: none): counts it, and in exec mode 1 reads
         the benchmark's batch size at its first round past one request, which
-        a batch cut may read. Its verify cap is the entry of ``cap_batch_size``
-        requests (None: its own) at ``context_len``'s bucket (None: the first).
-        A load or cap write is enqueued on the current stream, the rounds' stream.
+        a batch cut may read. Its verify cap (which bounds its verify floor and
+        verify_num) is the entry of ``cap_batch_size`` requests (None: its own)
+        at ``context_len``'s bucket (None: the first). A load or cap write (on
+        change) is enqueued on the current stream, which each later
+        ``begin_round`` follows.
 
         Raises:
             FileNotFoundError: Exec mode 1's benchmark config is missing then.

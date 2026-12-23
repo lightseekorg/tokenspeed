@@ -1927,7 +1927,8 @@ class ModelExecutor:
             else:
                 positions = self.input_buffers.positions_buf[rows]
         else:
-            # The override spans the packed rows: a narrower verify takes its own.
+            # An eager forward's override spans the packed rows, as the buffers
+            # do: a narrower verify forwards its leading rows.
             positions = positions[..., rows]
         input_ids = self.input_buffers.input_ids_buf[rows]
         model_kwargs = self._model_input_kwargs(ctx.input_num_tokens, ctx.bs, rows)

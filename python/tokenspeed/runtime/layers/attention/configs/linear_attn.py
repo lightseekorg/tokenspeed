@@ -48,7 +48,9 @@ from tokenspeed.runtime.utils.server_args import (
 def packed_tree_verify(server_args: ServerArgs) -> bool:
     """Whether a batch's tree verify may run packed at narrower widths (graph and
     eager alike): EAGLE-Harness trees other than ``chain_intensity``, without
-    attention DP. Later-resolved full-window cases still reserve the node states."""
+    attention DP. The executor resolves the other full-window cases later
+    (vocabulary-sharded or DP-sampled decode logits): those still reserve the
+    packed widths' node states."""
     return (
         server_args.eagle_harness
         and server_args.speculative_compute_intensity != "chain_intensity"
@@ -63,7 +65,9 @@ def tree_node_state_nodes(
     state_dtype: torch.dtype,
     q_dtype: torch.dtype,
 ) -> int:
-    """Node states per request: the widest step-by-step verify width, else 0."""
+    """Node states per request: the widest verify width that runs step by step,
+    else 0; the packed width counts only with ``packed_verify`` and where rounds
+    do not chain on the device."""
     from tokenspeed_kernel.ops.attention.gdn import gdn_tree_verify_needs_node_states
     from tokenspeed_kernel.ops.sampling.eagle_harness import (
         eagle_harness_device_chain_available,

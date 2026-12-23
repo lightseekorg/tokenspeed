@@ -358,8 +358,9 @@ class Envs:
     # Rank 0 logs EAGLE-Harness rounds per batch bucket and verify width every N rounds (0: off,
     # or every 200 rounds while TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS is on).
     TOKENSPEED_EAGLE_HARNESS_ROUND_STATS = EnvInt(0)
-    # EAGLE-Harness verify width table: inline JSON or a JSON file path ("": none).
-    # Unset: the run directory's or the target's shipped table (verify_caps.py).
+    # EAGLE-Harness verify width table: inline JSON or a JSON file path ("": none,
+    # uncapped verifies). Unset: the run directory's or the target's shipped table
+    # (verify_caps.py).
     TOKENSPEED_EAGLE_HARNESS_W_TABLE = EnvStr("")
     # Log EAGLE-Harness acceptance curves per verify width with round stats (0: off).
     # On, no verify width table applies unless TOKENSPEED_EAGLE_HARNESS_W_TABLE is set.

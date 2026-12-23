@@ -777,9 +777,9 @@ graph launch), polls a pinned flag to launch each depth. On ROCm a tree
 decode with several verify widths, whose requests a tracked round drafted
 for, also reads the round's `verify_num` from pinned memory after its settle,
 once the finalize's event (an event wait, unflagged) has passed, to forward
-the narrowest width holding every request's tree, on a decode graph
-(`BaseDrafter.prepare_decode_graph_token_layout`) or eagerly
-(`BaseDrafter.target_forward_context`).
+the narrowest width holding every request's tree, packed per request, on a
+decode graph (`BaseDrafter.prepare_decode_graph_token_layout`) or eagerly
+when none serves the batch (`BaseDrafter.target_forward_context`).
 Draft graph overlap, on by default for eligible Eagle MTP decode graphs
 (`unified_path.md`), does the same within one captured decode graph: after its
 first draft step, the commit, outputs and next target metadata refresh run

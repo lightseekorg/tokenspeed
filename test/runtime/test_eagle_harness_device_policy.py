@@ -701,7 +701,8 @@ def test_w_table_caps_per_context_bucket(tmp_path) -> None:
     for _ in range(3):
         assert step(2, 256).verify_num <= 4  # bucket 0
         assert step(2, 1536).verify_num <= 8  # bucket 1
-    # With bucket 0's widths alone in the history, the floor is capped at 4.
+    # With bucket 0's widths alone in the history, the floor (tier small's 16) is
+    # capped at 4.
     for _ in range(device_policy._PAST_VERIFY_ROUNDS + 1):
         outcome = step(2, 256)
     assert outcome.past_verify_num == 4 and max(outcome.work_sizes) <= 4

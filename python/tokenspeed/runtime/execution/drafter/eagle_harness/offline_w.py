@@ -19,7 +19,14 @@
 # SOFTWARE.
 
 """EAGLE-Harness verify width table builder: per batch size and context bucket,
-the width with the most accepted tokens per round time, AL(W) / t(W, L)."""
+the width with the most accepted tokens per round time, AL(W) / t(W, L).
+
+AL(W) is the accepted length per request at width W, from the logged acceptance
+curves; t(W, L) a settled round's logged host time at width R (W if well
+measured, else the widest well-measured width) plus measure_run's verify cost
+difference cost(W, L) - cost(R, 0). Batch sizes whose cost data verified the
+full window (without that record: those past capture size 80) score the full
+window alone and cap nothing."""
 
 from __future__ import annotations
 
@@ -95,7 +102,8 @@ def _nonmonotone_round_times(
     lines = []
     for width, times in sorted(by_width.items()):
         for i, (bs, ms) in enumerate(times[:-1]):
-            # More requests at one width take no less time, unless other work ran.
+            # More requests at one width take no less time, unless other work ran
+            # or the logs ran at a longer mean context.
             low_bs, low_ms = min(times[i + 1 :], key=lambda t: t[1])
             if ms > low_ms * (1 + MONOTONE_SLACK):
                 lines.append(
@@ -132,7 +140,8 @@ def build_w_table(
 ) -> tuple[WTable, dict[int, list[dict[int, tuple[float, float, float]]]]]:
     """Per batch size with cost data and a ``min_rounds`` curve, and per context
     bucket, the verify graph width with the most accepted tokens per round ms (a
-    ``full_window`` batch: the full window). Returns the table and the report."""
+    ``full_window`` batch scores the full window alone). Returns the table and the
+    report."""
     # Interval n - 1 of n starts at n * step (and holds longer contexts).
     max_context = max_context or max(
         len(c.intervals) * c.cache_length_step for c in cost_data.values()
@@ -151,8 +160,10 @@ def build_w_table(
         for w in sorted(curves, key=lambda w: (w in measured, w)):
             al.update(logged[w]["al"])
         base = _verify_ms(cost, 0)
-        # measure_run times a width on the narrowest verify graph holding it: a
-        # graph costs its own width's time, else the widest width run on it.
+        # measure_run times a width on the narrowest verify graph holding it (a
+        # full-window batch: the full window): a graph costs its own width's time,
+        # else the widest width run on it; a window below the widest measured
+        # width interpolates.
         full = bs in full_window
         graph = {w: verify_graph_width(bs, w, verify_num, full_only=full) for w in base}
 
@@ -168,7 +179,8 @@ def build_w_table(
         )
         if ref is None:
             continue
-        # Graph widths only: a cap between two forwards the wider one's rows.
+        # Graph widths only: a cap between two forwards the wider one's rows and
+        # accepts fewer.
         if full:
             widths = [verify_num]
         else:

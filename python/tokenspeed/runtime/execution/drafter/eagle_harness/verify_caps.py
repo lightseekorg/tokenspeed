@@ -49,7 +49,9 @@ logger = logging.getLogger(__name__)
 class WTable:
     """Verify width caps: a batch reads the row of the largest batch size not above
     it (no cap below the first), a round at mean cached length L that row's entry
-    L // step. JSON: ``{"step": S, "caps": {"BS": [W, ...]}, "window": W}``."""
+    L // step (its last for longer contexts). JSON: ``{"step": S, "caps": {"BS":
+    [W, ...]}}``, optionally ``"window"`` (the verify window it was built for) and
+    ``"meta"`` (ignored)."""
 
     step: int
     rows: tuple[tuple[int, tuple[int, ...]], ...]
@@ -149,11 +151,12 @@ def run_dir_w_table(window: int) -> str:
 
 
 # (target model_type, hidden size, layers, verify window, GPU arch) -> W table
-# (offline_w build). Batches within the capture size noted were timed on decode
-# graphs, the rest eagerly; no entry is W=0, so they read alike at any capture size.
+# (offline_w build). Batches within the --max-cudagraph-capture-size noted were
+# timed on decode graphs, the rest eagerly, as they serve.
 MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
-    # Qwen3.8-27B + EAGLE-4 H16, MI355X, capture size 256; chat c1-c256 and
-    # 8k-prefix c32/c64 runs: 16 below 12 requests, 8 from 12 at every context.
+    # Qwen3.8-27B + EAGLE-4 at window 16, MI355X, capture size 256 (every batch on
+    # decode graphs); chat c1-c256 and 8k-prefix c32/c64 curves: 16 below 12
+    # requests (8 at some contexts for 5-7), 8 from 12.
     ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
         {
             "step": 1024,
@@ -167,7 +170,7 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
             "window": 16,
         }
     ),
-    # The same with H32 at capture size 80 (256 runs out of memory capturing);
+    # The same at window 32 and capture size 80 (256 runs out of memory capturing);
     # its logs also booked unsettled rounds, so its margins are less exact.
     ("qwen3_5_text", 5120, 64, 32, "gfx950"): WTable.from_json(
         {
@@ -235,8 +238,9 @@ def resolve_verify_caps(
     run_dir: str = "",
 ) -> VerifyCaps:
     """The first that applies: TOKENSPEED_EAGLE_HARNESS_W_TABLE, none while the
-    acceptance curves are measured, the run directory's w_table_h<W>.json, the
-    shipped table, else none. A table of another window is clamped to the narrower."""
+    acceptance curves are measured, the run directory's w_table_h<W>.json (W: the
+    verify window), the shipped table, else none. A table of another window is
+    clamped to the narrower."""
     # Imported here: env -> server_args -> config imports this module.
     from tokenspeed.runtime.utils.env import envs
 

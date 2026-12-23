@@ -86,7 +86,8 @@ class AcceptStats:
         self._tree_bs = None if extends else bs
 
     def interrupt(self) -> None:
-        """Host work ran since the open (a mid-chunk prefill, a log sync): no time."""
+        """Host work ran since the open (a mid-chunk prefill, a log sync): neither
+        this round nor the next books time; its curve still does."""
         if self._last is not None:
             self._last = (self._last[0], None, self._last[2])
 

@@ -31,9 +31,11 @@ serves that many identical greedy requests on an exec-mode-2 engine (whose
 rounds record the draft and verify stage samples, see :mod:`measurement`),
 then times one attention layer of the target's verify and of the draft's
 lanes over the context range with the kernels serving runs
-(:func:`attention_samples`, at the rows the engine's verifies forwarded), and
-processes everything into ``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`). A
-batch whose averages do not converge is measured again (three retries).
+(:func:`attention_samples`, at the rows the engine's verifies forwarded per its
+full-window record), and processes everything into
+``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`), keeping the record there for
+``offline_w``. A batch whose averages do not converge is measured again (three
+retries).
 
 Serving reads the run directory as its ``--speculative-data-path``, with the
 same draft shape, TP size, attention backends, KV-cache dtype and state dtype.

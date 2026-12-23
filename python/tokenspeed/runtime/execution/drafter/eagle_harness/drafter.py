@@ -1466,8 +1466,8 @@ def pad_verify_rows(
     logits_output: LogitsProcessorOutput, rows: int, *, num_requests: int
 ) -> LogitsProcessorOutput:
     """``logits_output`` with its per-row outputs (logits, argmax ids, hidden
-    states) padded with zero rows to ``rows``, request-major per request; zero
-    logits are finite, so the NaN audit passes them.
+    states) padded with zero rows to ``rows``, each request's to ``rows /
+    num_requests``; zero logits are finite, so the NaN audit passes them.
 
     Raises:
         NotImplementedError: The outputs carry a vocabulary shard or other

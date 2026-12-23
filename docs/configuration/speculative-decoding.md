@@ -166,23 +166,26 @@ run on the draft-tree path and share its requirements, with these limits:
   rejection sampling. Mode 2 measures execution costs: `measure_run` sends
   greedy requests, which under its default `--sampling-backend triton` (or
   `--sampling-backend flashinfer`) verify by tree rejection sampling as
-  serving's do (`--sampling-backend greedy` times argmax rounds). Its engine
-  takes `--gpu-memory-utilization` 0.80 by default; lower it if the
-  attention microbenchmark runs out of memory.
+  serving's do, within the same row limit (checked before its engine starts;
+  `--sampling-backend greedy` times argmax rounds). Its engine takes
+  `--gpu-memory-utilization` 0.80 by default; lower it if the attention
+  microbenchmark runs out of memory.
 
 ### Verify width table (Verify CAP matrix)
 
 On ROCm a tree round verifies its requests at the narrowest captured verify
 width holding the round's `verify_num` nodes: 8, 16, 32, ... (from 4 for
 batches) below the full window, then the full window. Batches past
-`--max-cudagraph-capture-size` run eagerly at the same width. A narrower
-verify runs faster but accepts fewer tokens, so EAGLE-Harness caps each
-round's width with a verify width table built offline:
+`--max-cudagraph-capture-size` (80 by default; 8 on GPUs under 25 GB with
+fewer than 4 ranks) run eagerly at the same width. A narrower verify runs
+faster but accepts fewer tokens, so EAGLE-Harness caps each round's width with
+a verify width table built offline:
 `{"step": 1024, "caps": {"BS": [W_0, W_1, ...]}}`. A batch reads the row of
 the largest `BS` not above it (no cap below the first row) and the entry of
-its mean cached length `// step` (the last one for longer contexts). The host
-reads that mean without waiting for the device: a decode batch's from two
-forwards before.
+its mean cached length `// step` (the last one for longer contexts), which
+also bounds the round's verify floor. The host reads that mean without
+waiting for the device: a decode batch's from two forwards before, so the two
+decode forwards after a prefill read the mean from before it joined.
 
 Build it once per (target, draft, GPU, draft shape) into the run directory
 serving reads (`--speculative-data-path RUN`):
@@ -200,10 +203,14 @@ serving reads (`--speculative-data-path RUN`):
 
    `--num-draft-tokens` is the widest verify served (16 for
    `--speculative-num-draft-tokens 16`) and `--max-cudagraph-capture-size`
-   the capture size served (default: the server's). Batches that run out of
-   memory (on MI355X 192 and 256 requests at 16k context, 128 at window 32)
-   go into the same `RUN` in a second run, such as `--start-bs 192 --max-bs
-   256 --context-stop 8192 --gpu-memory-utilization 0.75`.
+   the capture size served (default: the server's; batches past it measure
+   eager rounds). On MI355X, 192 and 256 requests run out of memory at 16k
+   context: measure them into the same `RUN` in a second run with
+   `--start-bs 192 --max-bs 256 --context-stop 8192`, adding
+   `--gpu-memory-utilization 0.75` only at capture size 80 (at 256 it leaves
+   too few KV-cache pages for 192 requests to run together). At window 32,
+   128 requests do too: stop the first run at `--max-bs 96` and measure 128
+   with `--start-bs 128 --max-bs 128 --gpu-memory-utilization 0.75`.
 
 2. Calibrate the acceptance: serve on `RUN` with
    `TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS=1` (curves logged with the round
@@ -225,10 +232,12 @@ serving reads (`--speculative-data-path RUN`):
    Only settled rounds book time: the same batch size, no prefill and one
    verify width from the round before to the round after.
 
-3. Build `RUN/w_table_h16.json` (`h<W>`: the verify window). It scores each
-   width by accepted tokens per round millisecond, from the logged curves
-   and round times plus measure_run's verify cost differences; batch sizes
-   whose cost data verified the full window cap nothing:
+3. Build `RUN/w_table_h16.json` (`h<W>`: the verify window,
+   `--speculative-num-draft-tokens`). It scores each width by accepted tokens
+   per round millisecond, from the logged curves and round times plus
+   measure_run's verify cost differences; batch sizes whose cost data
+   verified the full window (in cost data from before that record: those
+   past 80) cap nothing:
 
    ```bash
    python -m tokenspeed.runtime.execution.drafter.eagle_harness.offline_w \
@@ -236,9 +245,11 @@ serving reads (`--speculative-data-path RUN`):
    ```
 
    It warns where a well-measured round time exceeds a larger batch size's
-   at the same width by over 10% (`"nonmonotone_round_times"` in the table's meta):
-   recalibrate those batch sizes or check their logs. `--max-context` limits
-   the table's contexts (default: as far as the cost data measured).
+   at the same width by over 10% (`"nonmonotone_round_times"` in the table's
+   meta), as other work in its rounds or a longer mean context in its logs
+   can cause: recalibrate those batch sizes (for example at a concurrency of
+   the batch size) or check their logs. `--max-context` limits the table's
+   contexts (default: as far as the cost data measured).
 
 Serving reads the first that applies:
 
@@ -248,21 +259,26 @@ Serving reads the first that applies:
 - `RUN/w_table_h<W>.json` for the server's verify window `W`;
 - the table shipped for the (target, verify window, GPU) in
   `eagle_harness/verify_caps.py` (`MEASURED_W_TABLES`: Qwen3.8-27B + EAGLE-4
-  on MI355X, windows 16 and 32);
-- none: tree rounds verify uncapped, and the server warns.
+  on MI355X, on cost data measured with `--sampling-backend greedy`; window
+  16 built at `--max-num-seqs 256 --max-cudagraph-capture-size 256`, window
+  32 at capture size 80);
+- none: tree rounds verify uncapped, and the server warns that the run
+  directory has no table.
 
 A table built for another `"window"` is clamped to the narrower one, and the
 server logs it. The table caps eager batches too, so a wider window costs
-little at high concurrency (on MI355X window 32 runs 256 requests 6% slower
-than window 16), but window 32 runs out of memory capturing decode graphs at
-capture size 256.
+little at high concurrency (on MI355X at the default capture size, window 32
+runs 256 requests 6% slower than window 16), but window 32 runs out of memory
+capturing decode graphs at capture size 256 (default
+`--gpu-memory-utilization`).
 
 The server logs the table it runs (`EAGLE-Harness verify width table`).
 Chains and platforms whose rounds chain on the device (CUDA) always verify
-the full window, and no table caps their trees. `--enforce-eager` runs the
-table as a graphed server does. Attention DP and vocabulary-sharded or
-DP-sampled logits verify the full window too, but an explicit
-`TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps their trees.
+the full window, and no table caps their trees. `--enforce-eager` (or a
+backend without decode graphs) runs the table as a graphed server does.
+Attention DP and vocabulary-sharded or DP-sampled logits verify the full
+window too, but an explicit `TOKENSPEED_EAGLE_HARNESS_W_TABLE` still caps
+their trees.
 
 ## Draft-prob rejection sampling
 

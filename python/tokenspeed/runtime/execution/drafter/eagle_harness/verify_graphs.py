@@ -50,13 +50,16 @@ FULL_WINDOW_RECORD = "verify_graph.json"
 MIN_VERIFY_WIDTH = 8
 # A batch's ladder starts at width 4: padded to 8 rows, widths 1 and 4 would cost
 # as width 8, flattening the cost ratio EAGLE-4 tiers batches by. Width 1 runs as
-# 4 rows: a one-row verify would take the attention backends' decode path.
+# 4 rows (a batch's verify is weight-bound up to about 128 rows): a one-row verify
+# would take the attention backends' decode path.
 BATCH_MIN_VERIFY_WIDTH = 4
 
 
 def verify_graph_widths(
     batch_size: int, window: int, *, full_only: bool
 ) -> tuple[int, ...]:
+    """Rows per request of a round's verify graphs, ascending; the window alone
+    when ``full_only`` (chains, and rounds chained on the device)."""
     if full_only:
         return (window,)
     widths = []
