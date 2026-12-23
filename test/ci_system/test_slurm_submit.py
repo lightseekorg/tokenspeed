@@ -1491,8 +1491,8 @@ def test_print_progress_handles_accounting_delay(capsys, tmp_path):
 
 
 @pytest.mark.parametrize("nodes", [1, 4])
-def test_each_node_compiles_into_its_own_cache(tmp_path, nodes):
-    """Nodes share the cache mount, so concurrent compiles must not share files."""
+def test_nodes_share_only_the_caches_that_publish_atomically(tmp_path, nodes):
+    """Triton and FlashInfer rewrite files in place, so nodes must not share them."""
     script = render_script(
         Task("test/ci/eval/example.yaml", "example", "eval", "gb300-4gpu", 4, nodes),
         Path("/shared/source.tar"),
@@ -1522,12 +1522,16 @@ def test_each_node_compiles_into_its_own_cache(tmp_path, nodes):
         )
         directories = result.stdout.splitlines()
         assert len(set(directories)) == 4
-        # All stay on the shared mount, so a node reuses its kernels later.
+        # All stay on the shared mount, so later jobs reuse the kernels.
         for directory in directories:
             assert Path(directory).is_relative_to("/home/runner/.cache")
-        caches.append(tuple(directories))
-    assert caches[0] == tuple(value.replace("c002", "c001") for value in caches[1])
-    assert set(caches[0]).isdisjoint(caches[1])
+        caches.append(directories)
+    first, second = caches
+    # Triton and FlashInfer: the same layout under each node's own directory.
+    assert first[:2] == [value.replace("c002", "c001") for value in second[:2]]
+    assert set(first[:2]).isdisjoint(second[:2])
+    # DeepGEMM and CuTe DSL: one directory for every node.
+    assert first[2:] == second[2:]
 
     missing = subprocess.run(command, capture_output=True, text=True, env=env)
     assert missing.returncode != 0
