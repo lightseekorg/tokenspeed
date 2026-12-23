@@ -59,7 +59,7 @@ class LogprobServability:
     disaggregated: bool
     vocab_size: int
     full_vocab_top_k: int
-    enable_truncated_logprobs: bool = False
+    enable_truncated_logprobs: bool
 
     @classmethod
     def of(
