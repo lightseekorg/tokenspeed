@@ -214,6 +214,15 @@ def _mix_reference(
     )
 
 
+def _last_mix_kernel(capture: ShapeCapture) -> str:
+    """The latest mix selection; the GEMMs inside a mix record their own."""
+    return [
+        record.kernel_name
+        for record in capture._records
+        if (record.family, record.mode) == ("residual", "hyperconnection_mix")
+    ][-1]
+
+
 def _assert_mix_close(
     actual: tuple[torch.Tensor, torch.Tensor | None],
     inputs: Sequence[torch.Tensor],
@@ -368,7 +377,7 @@ def test_general_triton_mix_prefill_projection_padding(
             projection_scale=scale,
             weights_independent=False,
         )
-    assert capture._records[-1].kernel_name == "triton_hyperconnection_mix"
+    assert _last_mix_kernel(capture) == "triton_hyperconnection_mix"
     assert actual[0].shape == (rows, HIDDEN_SIZE)
     assert actual[1].shape == (rows, HC_COUNT)
     # Check the first, middle and final rows without a full prefill CPU GEMM.
@@ -920,7 +929,7 @@ def test_general_fallback_supports_deterministic_mode() -> None:
         weights_independent=False,
     )
     torch.cuda.synchronize()
-    assert capture._records[-1].kernel_name == "triton_hyperconnection_mix"
+    assert _last_mix_kernel(capture) == "triton_hyperconnection_mix"
 
 
 @pytest.mark.parametrize("reason", ["dtype", "strides", "capacity", "unavailable"])
@@ -943,7 +952,7 @@ def test_unsupported_fused_contract_uses_general_fallback(monkeypatch, reason) -
     # GFX950 serves contiguous 16-bit decode batches with its own two-launch
     # mix; every other platform or contract takes the GEMM-plus-epilogue path.
     gfx950_mix = reason in ("capacity", "unavailable") and is_cdna4()
-    assert capture._records[-1].kernel_name == (
+    assert _last_mix_kernel(capture) == (
         "gluon_hyperconnection_mix_gfx950"
         if gfx950_mix
         else "triton_hyperconnection_mix"
@@ -1095,7 +1104,7 @@ def test_fused_cute_dispatch_requires_explicit_weight_contract(
         if weights_independent
         else "triton_hyperconnection_mix"
     )
-    assert capture._records[-1].kernel_name == expected_name
+    assert _last_mix_kernel(capture) == expected_name
     _assert_mix_close(actual, (x, w, u), 1.0, 0.04)
 
 
@@ -1117,7 +1126,7 @@ def test_fused_cute_dispatch_checks_all_tma_alignments(input_index, offset):
         if offset == 8
         else "triton_hyperconnection_mix"
     )
-    assert capture._records[-1].kernel_name == expected_name
+    assert _last_mix_kernel(capture) == expected_name
     _assert_mix_close(actual, values, 1.0, 0.04)
 
 
