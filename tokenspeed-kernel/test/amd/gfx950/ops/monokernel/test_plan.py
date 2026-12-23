@@ -318,6 +318,73 @@ def test_plan_rejects_a_fixed_region_no_later_stage_reads():
         )
 
 
+def _cleared_plan(*tail: Stage) -> Plan:
+    # Stage w writes fixed region z; r reads it and puts into row region y;
+    # ``tail`` follows.
+    return Plan(
+        grid=8,
+        stages=(
+            Stage("w", 1, 0, writes=("x", "z")),
+            Stage("r", 4, 1, reads=("z",), writes=("y",)),
+        )
+        + tail,
+        regions=(("x", 40), ("y", 8)),
+        rows=2,
+        chain=1,
+        fixed=(("z", 100),),
+        fixed_base=1024,
+    )
+
+
+def test_plan_takes_a_clear_by_a_stage_that_waits_for_the_readers():
+    """The stage that zeroes a fixed region's words after their last use
+    (Stage.clears) is their reader, or a stage after every reader. The key
+    names it; a slice that starts at it has the host fill the region."""
+    plan = _cleared_plan(Stage("late", 1, 2, reads=("y",), clears=("z",)))
+    stages = json.loads(plan.key)["stages"]
+    assert stages[2]["clears"] == ["z"]
+    assert "clears" not in stages[0] and "clears" not in stages[1]
+    assert plan.only(("late",)).external == ("y", "z")
+    own = _cleared_plan(Stage("last", 1, 2, reads=("y", "z"), clears=("z",)))
+    assert own.stage("last").clears == ("z",)
+
+
+@pytest.mark.parametrize(
+    "tail,match",
+    [
+        # Nothing makes the clear wait for r's tasks.
+        (
+            (Stage("late", 1, 2, reads=("x",), clears=("z",)),),
+            "'late' clears 'z' but does not wait for stage 'r', which reads it",
+        ),
+        # The zeros can land before a later reader's loads.
+        (
+            (
+                Stage("late", 1, 2, reads=("y",), clears=("z",)),
+                Stage("again", 1, 3, reads=("z",)),
+            ),
+            "'again' uses 'z' after stage 'late' clears it",
+        ),
+        ((Stage("late", 1, 2, reads=("y",), clears=("x",)),), "not a fixed region"),
+        ((Stage("late", 1, 2, reads=("y",), clears=("q",)),), "unknown region"),
+    ],
+    ids=["no-wait", "later-reader", "not-fixed", "unknown"],
+)
+def test_plan_rejects_a_clear_that_is_not_after_every_reader(tail, match):
+    with pytest.raises(ValueError, match=match):
+        _cleared_plan(*tail)
+
+
+def test_plan_rejects_a_clear_of_a_rearmed_region_or_before_its_writer():
+    plan = _peer_fixed_plan()
+    reader = Stage("read", 1, 3, reads=("c", "z"), clears=("z",))
+    with pytest.raises(ValueError, match="'read' clears 'z', which a stage re-arms"):
+        replace(plan, stages=plan.stages[:3] + (reader,))
+    first = Stage("first", 1, 0, writes=("a",), clears=("z",))
+    with pytest.raises(ValueError, match="'first' clears 'z' before any earlier stage"):
+        replace(plan, stages=(first,) + plan.stages[1:])
+
+
 def _peer_fixed_plan(stages=None, **change) -> Plan:
     # A fixed peer region z: "first" re-arms its words that several tasks
     # read, then puts into peer region a; "second" polls a and puts into
@@ -476,6 +543,30 @@ def test_plan_rejects_a_peer_writer_that_waits_only_through_a_rearmed_region():
             peers=("a", "b", "z", "y"),
             fixed=(("z", 100), ("y", 100)),
         )
+
+
+def test_plan_refuses_a_mixed_poll_of_a_rearmed_region():
+    """A re-armed word can hold the last launch's value until its re-arm has
+    run, and a poll's retry reloads only the words that are still 0. Polled
+    together with the pairs or words that prove the re-arm, that value would
+    stay: a re-armed region is polled on its own."""
+    plan = _peer_fixed_plan(
+        (
+            Stage("first", 1, 0, writes=("a",), rearms=("z",)),
+            Stage("store", 1, 2, reads=("a",), writes=("z", "y", "c")),
+            Stage("read", 1, 3, reads=("c", "y", "z")),
+        ),
+        peers=("a", "b", "z", "y"),
+        fixed=(("z", 100), ("y", 100)),
+    )
+    assert plan.is_rearmed("z") and not plan.is_rearmed("y")
+    assert plan.mixed_pairs(("z", "z")) == 0
+    assert plan.mixed_pairs(("c", "y")) == 1
+    for mix in (("c", "z"), ("y", "z"), ("z", "y"), ("c", "y", "z")):
+        with pytest.raises(ValueError, match=r"re-armed regions \['z'\] are polled"):
+            plan.mixed_pairs(mix)
+    with pytest.raises(ValueError, match="pair regions come first"):
+        plan.mixed_pairs(("y", "c"))
 
 
 def test_plan_without_fixed_regions_rejects_rearms():

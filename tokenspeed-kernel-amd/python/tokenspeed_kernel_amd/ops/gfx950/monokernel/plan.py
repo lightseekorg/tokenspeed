@@ -91,6 +91,11 @@ class Stage:
             Every writer of such a region comes after the stage and waits
             for it, through a peer region for a fixed peer region. Every
             reader waits for it too, through the other regions it reads.
+        clears: Fixed regions whose zero-sentinel words the stage zeroes
+            after their last use in the launch: its own words, as their one
+            reader, or words that earlier stages read. It waits for every
+            other stage that reads the region, and no later stage reads or
+            writes it.
     """
 
     name: str
@@ -99,6 +104,7 @@ class Stage:
     reads: tuple[str, ...] = ()
     writes: tuple[str, ...] = ()
     rearms: tuple[str, ...] = ()
+    clears: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -293,8 +299,9 @@ class Plan:
         # Whether a stage reads a peer region, directly or through the
         # stages it waits for.
         on_peers = {}
-        # The stages that re-arm each fixed region, before its writers.
-        rearmers = {}
+        # The stages that re-arm each fixed region, before its writers; those
+        # that read it; and those that clear it, after its readers.
+        rearmers, readers, clearers = {}, {}, {}
         # A re-armed region holds the last launch's words until the stage
         # that re-arms it runs, so a poll of it can pass at once: reading it
         # is no wait, and its reader needs one through its other reads.
@@ -309,7 +316,7 @@ class Plan:
                     f"stage {stage.name!r}: {stage.tasks} tasks at base "
                     f"{stage.base} do not fit a grid of {self.grid}"
                 )
-            for region in stage.reads + stage.writes + stage.rearms:
+            for region in stage.reads + stage.writes + stage.rearms + stage.clears:
                 if region not in self._offsets:
                     raise ValueError(f"stage {stage.name!r}: unknown region {region!r}")
             # The deadlock-freedom rule: inputs come from earlier stages.
@@ -320,6 +327,28 @@ class Plan:
                     "writes them"
                 )
             self._check_rearms(stage, fixed, written)
+            for region in stage.reads + stage.writes:
+                if region in clearers:
+                    raise ValueError(
+                        f"stage {stage.name!r} uses {region!r} after stage "
+                        f"{clearers[region][0]!r} clears it"
+                    )
+            for region in stage.clears:
+                if region not in fixed:
+                    raise ValueError(
+                        f"stage {stage.name!r} clears {region!r}, which is not a "
+                        "fixed region"
+                    )
+                if region in rearmed:
+                    raise ValueError(
+                        f"stage {stage.name!r} clears {region!r}, which a stage "
+                        "re-arms: one of the two zeroes it"
+                    )
+                if region not in written:
+                    raise ValueError(
+                        f"stage {stage.name!r} clears {region!r} before any "
+                        "earlier stage writes it"
+                    )
             # Only fixed regions need the waits, so a plan without them skips
             # tracking them.
             if fixed:
@@ -346,9 +375,19 @@ class Plan:
                                 f"not wait for stage {name!r}, which re-arms it, "
                                 "through its other reads"
                             )
+                for region in stage.clears:
+                    for name in readers.get(region, ()):
+                        if name not in mine:
+                            raise ValueError(
+                                f"stage {stage.name!r} clears {region!r} but does "
+                                f"not wait for stage {name!r}, which reads it"
+                            )
             for region in stage.rearms:
                 rearmers.setdefault(region, []).append(stage.name)
+            for region in stage.clears:
+                clearers.setdefault(region, []).append(stage.name)
             for region in stage.reads:
+                readers.setdefault(region, []).append(stage.name)
                 unread.pop(region, None)
             written.update(stage.writes)
             for region in stage.writes:
@@ -416,7 +455,7 @@ class Plan:
             raise KeyError(f"no stages {sorted(missing)}")
         written, external = set(self.external), list(self.external)
         for stage in stages:
-            external += [r for r in stage.reads if r not in written]
+            external += [r for r in stage.reads + stage.clears if r not in written]
             written.update(stage.reads + stage.writes)
         return Plan(
             grid=self.grid,
@@ -473,6 +512,31 @@ class Plan:
         """Whether ``region`` is a fixed region (``fixed``): one copy that
         does not move with the rows."""
         return region in dict(self.fixed)
+
+    def is_rearmed(self, region: str) -> bool:
+        """Whether a stage of the plan re-arms ``region`` (``Stage.rearms``)."""
+        return any(region in stage.rearms for stage in self.stages)
+
+    def mixed_pairs(self, regions: tuple[str, ...]) -> int:
+        """How many of ``regions``, the regions of one
+        ``Mailbox.poll_mixed``, are pair regions: those before the first
+        fixed region. Raises ``ValueError`` when a pair region follows a
+        fixed one, or when a re-armed region shares the poll with any other
+        kind. A re-armed word can hold the last launch's value until the
+        re-arm has run, and a retry reloads only the words that are still 0:
+        polled together with the pair or word that proves the re-arm, the
+        old value would stay. So the proof is polled first, on its own."""
+        fixed = [self.is_fixed(region) for region in regions]
+        first = fixed.index(True) if True in fixed else len(fixed)
+        if not all(fixed[first:]):
+            raise ValueError(f"poll_mixed: pair regions come first, got {regions}")
+        rearmed = [region for region in regions if self.is_rearmed(region)]
+        if rearmed and len(rearmed) < len(regions):
+            raise ValueError(
+                f"poll_mixed: re-armed regions {rearmed} are polled on their own, "
+                f"after what proves their re-arm, got {regions}"
+            )
+        return first
 
     def peer_copy(self, region: str) -> int:
         """Pairs between the two copies of peer region ``region``. A fixed
@@ -537,11 +601,13 @@ def _with_rows(plan: Plan, rows: int) -> Plan:
 
 
 def _stage_fields(stage: Stage) -> dict:
-    """``stage``'s fields in the plan key. Only a stage that re-arms names
-    ``rearms``, so every other plan keeps its key."""
+    """``stage``'s fields in the plan key. Only a stage that re-arms or
+    clears names ``rearms`` or ``clears``, so every other plan keeps its
+    key."""
     fields = asdict(stage)
-    if not stage.rearms:
-        del fields["rearms"]
+    for name in ("rearms", "clears"):
+        if not fields[name]:
+            del fields[name]
     return fields
 
 

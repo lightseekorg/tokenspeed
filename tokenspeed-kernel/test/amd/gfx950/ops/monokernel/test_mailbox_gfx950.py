@@ -952,7 +952,8 @@ if is_cdna4():
         assert "the repeated parity passed" not in result.stdout
         assert _trapped(result.stderr), result.stderr
 
-    # The branch-free puts (mailbox.put_branch_free, raise_flag_branch_free)
+    # The branch-free puts (mailbox.put_branch_free, raise_flag_branch_free,
+    # raise_flags_branch_free)
     # against the Mailbox methods they mirror.
     def _branch_free_plan():
         return Plan(
@@ -970,7 +971,7 @@ if is_cdna4():
         # a: a pair a lane, every third lane masked off. b: FP32 payloads that
         # every wave holds (one store a pair). c: a 2-D tensor whose lanes
         # repeat its columns, with a row mask broadcast over the columns.
-        # f: a flag.
+        # f: a flag, then two more, of which the mask takes one.
         mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 0), PLAN, None)
         nw: gl.constexpr = gl.num_warps()
         i = gl.arange(0, 256, mailbox.lane_layout(nw))
@@ -979,21 +980,24 @@ if is_cdna4():
         row = gl.arange(0, 8, gl.SliceLayout(1, cl))[:, None]
         col = gl.arange(0, 8, gl.SliceLayout(0, cl))[None, :]
         at = row * 8 + col
+        row0 = gl.program_id(0)
         if BRANCH_FREE:
             mailbox.put_branch_free(mb, "a", i, i * 3 + 7, (i % 3) != 1)
             mailbox.put_branch_free(mb, "b", j, j.to(gl.float32) * 0.5 - 3.0)
             mailbox.put_branch_free(mb, "c", at, at * 11 - 2, (row < 5) & (col >= 0))
             mailbox.raise_flag_branch_free(mb, "f", 1)
+            mailbox.raise_flags_branch_free(mb, "f", (2, 3), (row0 == 1, row0 == 0))
         else:
             mb.put("a", i, i * 3 + 7, (i % 3) != 1)
             mb.put("b", j, j.to(gl.float32) * 0.5 - 3.0)
             mb.put("c", at, at * 11 - 2, (row < 5) & (col >= 0))
             mb.raise_flag("f", 1)
+            mb.raise_flags("f", (2, 3), (row0 == 1, row0 == 0))
 
     def test_branch_free_puts_write_the_pairs_the_mailbox_puts_write():
-        """The branch-free puts write the pairs that Mailbox.put and
-        raise_flag write, and nothing else: masked-off lanes and lanes that
-        repeat another lane's pair store nothing."""
+        """The branch-free puts write the pairs that Mailbox.put, raise_flag
+        and raise_flags write, and nothing else: masked-off lanes and flags,
+        and lanes that repeat another lane's pair, store nothing."""
         plan = _branch_free_plan()
         step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
         sentinel = 0x5A5A5A5A5A5A5A5A
@@ -1002,7 +1006,7 @@ if is_cdna4():
             scratch = torch.full(
                 (plan.scratch_pairs,), sentinel, dtype=torch.int64, device="cuda"
             )
-            # raise_flag and raise_flag_branch_free call _extern.release_wait_vmem.
+            # The flags' helpers call _extern.release_wait_vmem.
             _branch_free_kernel[(1,)](
                 scratch,
                 step,
@@ -1028,9 +1032,73 @@ if is_cdna4():
         want[plan.offset("b") + j] = pairs(b)
         c = torch.arange(40)
         want[plan.offset("c") + c] = pairs(c * 11 - 2)
-        want[plan.offset("f") + 1] = pairs(torch.ones(1, dtype=torch.int32))
+        for flag in (1, 3):
+            want[plan.offset("f") + flag] = pairs(torch.ones(1, dtype=torch.int32))
         assert torch.equal(got[False], want)
         assert torch.equal(got[True], want)
+
+    def _does_not_compile(match, kernel, *args):
+        """``kernel`` of ``args``, the last of them a plan, fails to compile
+        with ``match`` in its errors."""
+        # warmup compiles without launching, so a lost guard fails the test
+        # instead of running the kernel.
+        with pytest.raises(Exception) as err:
+            kernel.warmup(
+                *args[:-1],
+                args[-1].key,
+                grid=(1,),
+                num_warps=4,
+                **extern_compile_options(),
+            )
+        chain, e = [], err.value
+        while e is not None:
+            chain.append(str(e))
+            e = e.__cause__ or e.__context__
+        if not any(match in m for m in chain):
+            pytest.fail(f"no {match!r} in {chain}")
+
+    @gluon.jit
+    def _rearmed_poll_kernel(
+        scratch, step_ptr, out, MIXED: gl.constexpr, PLAN: gl.constexpr
+    ):
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 0), PLAN, None)
+        i = gl.arange(0, 256, mailbox.lane_layout(gl.num_warps()))
+        if MIXED:
+            _, word = mb.poll_mixed(("d", "z"), (i, i))
+        else:
+            mb.poll("d", i)
+            (word,) = mb.poll_mixed(("z",), (i,))
+        gl.store(out + i, word)
+
+    def test_a_mixed_poll_of_a_rearmed_region_does_not_compile():
+        """Pairs that prove a re-arm and the re-armed words in one poll fail
+        to compile: a word read before its re-arm would keep the last
+        launch's value (``Plan.mixed_pairs``). One poll after the other
+        compiles."""
+        plan = Plan(
+            grid=1,
+            stages=(
+                Stage("first", 1, 0, writes=("c",), rearms=("z",)),
+                Stage("store", 1, 0, reads=("c",), writes=("d", "z")),
+                Stage("read", 1, 0, reads=("d", "z")),
+            ),
+            regions=(("c", 1), ("d", 256)),
+            rows=1,
+            chain=1,
+            world=2,
+            peers=("c", "z"),
+            fixed=(("z", 128),),
+            fixed_base=1024,
+        )
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
+        out = torch.zeros(256, dtype=torch.int32, device="cuda")
+        _does_not_compile(
+            "polled on their own", _rearmed_poll_kernel, scratch, step, out, True, plan
+        )
+        _rearmed_poll_kernel.warmup(
+            scratch, step, out, False, plan.key, grid=(1,), num_warps=4
+        )
 
     def test_a_branch_free_put_past_its_reach_does_not_compile():
         """A region whose last pair a branch-free put's descriptor does not
@@ -1041,20 +1109,6 @@ if is_cdna4():
         assert not plan.put_reach_fits("a")
         scratch = torch.zeros(64, dtype=torch.int64, device="cuda")
         step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
-        # warmup compiles without launching, so a lost guard fails the test
-        # instead of storing out of bounds.
-        with pytest.raises(Exception) as err:
-            _branch_free_kernel.warmup(
-                scratch,
-                step,
-                True,
-                plan.key,
-                grid=(1,),
-                num_warps=4,
-                **extern_compile_options(),
-            )
-        chain, e = [], err.value
-        while e is not None:
-            chain.append(str(e))
-            e = e.__cause__ or e.__context__
-        assert any("a branch-free put reaches" in m for m in chain), chain
+        _does_not_compile(
+            "a branch-free put reaches", _branch_free_kernel, scratch, step, True, plan
+        )

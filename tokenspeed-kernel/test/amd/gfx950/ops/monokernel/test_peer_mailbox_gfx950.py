@@ -33,7 +33,8 @@ a rank can start its next launch while a slower rank still reads this one: the
 two copies of the peer region (by launch parity) must keep them apart.
 
 A fixed peer region has one copy instead, of zero-sentinel words
-(``Mailbox.store_zs_peer``). Its three-stage plan:
+(``Mailbox.store_zs_peer``, or ``store_zs_words`` at a base from
+``zs_peer_words``). Its three-stage plan:
 
 * ``first``: zeroes the words that every ``sum`` task reads (``Stage.rearms``),
   waits for the zeros to land, and announces this rank's launch in every
@@ -223,7 +224,15 @@ def fixed_peer_plan(world: int) -> Plan:
 
 @gluon.jit
 def fixed_peer_kernel(
-    scratch, step, bases, x, offset, out, PLAN: gl.constexpr, RANK: gl.constexpr
+    scratch,
+    step,
+    bases,
+    x,
+    offset,
+    out,
+    PLAN: gl.constexpr,
+    RANK: gl.constexpr,
+    AT_BASE: gl.constexpr,
 ):
     W: gl.constexpr = schedule.world(PLAN)
     peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, W)
@@ -245,11 +254,18 @@ def fixed_peer_kernel(
         e = task * SLICE + i
         value = gl.load(x + e)
         for p in gl.static_range(W):
-            mb.store_zs_peer("z", p, RANK * N + e, value)
+            if AT_BASE:
+                mb.store_zs_words(mb.zs_peer_words("z", p), RANK * N + e, value)
+            else:
+                mb.store_zs_peer("z", p, RANK * N + e, value)
         if task == 0:
             add = gl.load(offset + i * 0)
             for p in gl.static_range(W):
-                mb.store_zs_peer("add", p, RANK + i * 0, add, i == 0)
+                at = RANK + i * 0
+                if AT_BASE:
+                    mb.store_zs_words(mb.zs_peer_words("add", p), at, add, i == 0)
+                else:
+                    mb.store_zs_peer("add", p, at, add, i == 0)
     task, active = schedule.stage_task(PLAN, "sum")
     if active:
         L2: gl.constexpr = gl.BlockedLayout(
@@ -276,7 +292,7 @@ def _values(rank: int, launch: int) -> tuple[torch.Tensor, int]:
     return x, offset
 
 
-def _fixed_worker(rank: int, init_method: str, world: int) -> None:
+def _fixed_worker(rank: int, init_method: str, world: int, at_base: bool) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
@@ -316,6 +332,7 @@ def _fixed_worker(rank: int, init_method: str, world: int) -> None:
                 outs[k],
                 plan.key,
                 rank,
+                at_base,
                 num_warps=1,
                 **_extern.extern_compile_options(),
             )
@@ -338,8 +355,109 @@ def _fixed_worker(rank: int, init_method: str, world: int) -> None:
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("at_base", [False, True], ids=["store", "at_base"])
 @pytest.mark.parametrize("world", [2, 8], ids=["world2", "world8"])
-def test_a_fixed_peer_region_hands_off_once_a_launch_across_launches(world: int):
+def test_a_fixed_peer_region_hands_off_once_a_launch_across_launches(
+    world: int, at_base: bool
+):
     """Back-to-back launches with new values each time: every launch's sums
     are its own, with one copy of the zero-sentinel words on each rank."""
-    _spawn(_fixed_worker, world)
+    _spawn(_fixed_worker, world, at_base)
+
+
+def flag_peer_plan(world: int, loop: bool) -> Plan:
+    # :func:`peer_plan` with plain words, published by a flag a task.
+    return Plan(
+        grid=2 * TASKS,
+        stages=(
+            Stage("push", TASKS, 0, writes=("part", "flag")),
+            Stage("sum", TASKS, TASKS, reads=("part", "flag")),
+        ),
+        regions=(("part", world * int(N) // 2), ("flag", world * TASKS)),
+        rows=1,
+        chain=1,
+        world=world,
+        peers=("part", "flag"),
+        flags=("flag",),
+        flag_poll_loop=loop,
+    )
+
+
+@gluon.jit
+def flag_peer_kernel(
+    scratch, step, bases, x, out, PLAN: gl.constexpr, RANK: gl.constexpr
+):
+    W: gl.constexpr = schedule.world(PLAN)
+    PER_RANK: gl.constexpr = N // SLICE  # flags
+    peers = mailbox.load_peers(bases, RANK, gl.load(step) & 1, W)
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
+    i = gl.arange(0, SLICE, mailbox.lane_layout(gl.num_warps()))
+    task, active = schedule.stage_task(PLAN, "push")
+    if active:
+        e = task * SLICE + i
+        value = gl.load(x + e)
+        for p in gl.static_range(W):
+            mb.store_words_peer("part", p, RANK * N + e, value)
+        mb.raise_flag_peers("flag", RANK * PER_RANK + task)
+    task, active = schedule.stage_task(PLAN, "sum")
+    if active:
+        mb.poll_flags("flag", gl.minimum(i, W - 1) * PER_RANK + task)
+        gl.barrier()
+        e = task * SLICE + i
+        total = mb.load_words("part", e).to(gl.float32, bitcast=True)
+        for p in gl.static_range(1, W):
+            total += mb.load_words("part", p * N + e).to(gl.float32, bitcast=True)
+        gl.store(out + e, total)
+
+
+def _flag_worker(rank: int, init_method: str, world: int, loop: bool) -> None:
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world,
+        timeout=timedelta(seconds=300),
+    )
+    try:
+        device = torch.device(f"cuda:{rank}")
+        ctx = get_or_create_context(heap_size=256 << 20)
+        group = IrisGroup(ctx, dist.group.WORLD, rank, device)
+        plan = flag_peer_plan(world, loop)
+        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+        xs = [_inputs(rank, k).to(device) for k in range(LAUNCHES)]
+        outs = [torch.empty(int(N), device=device) for _ in range(LAUNCHES)]
+        steps = [
+            torch.full((1,), k + 1, dtype=torch.int32, device=device)
+            for k in range(LAUNCHES)
+        ]
+        group.finish_prepare()
+        for k in range(LAUNCHES):
+            flag_peer_kernel[(plan.grid,)](
+                scratch,
+                steps[k],
+                group.bases,
+                xs[k],
+                outs[k],
+                plan.key,
+                rank,
+                num_warps=1,
+                **_extern.extern_compile_options(),
+            )
+        torch.cuda.synchronize()
+        for k in range(LAUNCHES):
+            want = _inputs(0, k)
+            for r in range(1, world):
+                want = want + _inputs(r, k)
+            assert torch.equal(outs[k].cpu(), want), f"launch {k}"
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("loop", [False, True], ids=["atomic_poll", "loop"])
+@pytest.mark.parametrize("world", [2, 8], ids=["world2", "world8"])
+def test_peer_flags_publish_every_ranks_words_across_launches(world: int, loop: bool):
+    """Plain words in a peer region, read after a wait for every rank's flag
+    with each of the two flag polls (``Plan.flag_poll_loop``): every launch
+    sums the words of its own."""
+    _spawn(_flag_worker, world, loop)
