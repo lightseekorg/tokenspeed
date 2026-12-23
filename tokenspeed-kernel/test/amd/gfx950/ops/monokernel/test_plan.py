@@ -318,6 +318,73 @@ def test_plan_rejects_a_fixed_region_no_later_stage_reads():
         )
 
 
+def _cleared_plan(*tail: Stage) -> Plan:
+    # Stage w writes fixed region z; r reads it and puts into row region y;
+    # ``tail`` follows.
+    return Plan(
+        grid=8,
+        stages=(
+            Stage("w", 1, 0, writes=("x", "z")),
+            Stage("r", 4, 1, reads=("z",), writes=("y",)),
+        )
+        + tail,
+        regions=(("x", 40), ("y", 8)),
+        rows=2,
+        chain=1,
+        fixed=(("z", 100),),
+        fixed_base=1024,
+    )
+
+
+def test_plan_takes_a_clear_by_a_stage_that_waits_for_the_readers():
+    """The stage that zeroes a fixed region's words after their last use
+    (Stage.clears) is their reader, or a stage after every reader. The key
+    names it; a slice that starts at it has the host fill the region."""
+    plan = _cleared_plan(Stage("late", 1, 2, reads=("y",), clears=("z",)))
+    stages = json.loads(plan.key)["stages"]
+    assert stages[2]["clears"] == ["z"]
+    assert "clears" not in stages[0] and "clears" not in stages[1]
+    assert plan.only(("late",)).external == ("y", "z")
+    own = _cleared_plan(Stage("last", 1, 2, reads=("y", "z"), clears=("z",)))
+    assert own.stage("last").clears == ("z",)
+
+
+@pytest.mark.parametrize(
+    "tail,match",
+    [
+        # Nothing makes the clear wait for r's tasks.
+        (
+            (Stage("late", 1, 2, reads=("x",), clears=("z",)),),
+            "'late' clears 'z' but does not wait for stage 'r', which reads it",
+        ),
+        # The zeros can land before a later reader's loads.
+        (
+            (
+                Stage("late", 1, 2, reads=("y",), clears=("z",)),
+                Stage("again", 1, 3, reads=("z",)),
+            ),
+            "'again' uses 'z' after stage 'late' clears it",
+        ),
+        ((Stage("late", 1, 2, reads=("y",), clears=("x",)),), "not a fixed region"),
+        ((Stage("late", 1, 2, reads=("y",), clears=("q",)),), "unknown region"),
+    ],
+    ids=["no-wait", "later-reader", "not-fixed", "unknown"],
+)
+def test_plan_rejects_a_clear_that_is_not_after_every_reader(tail, match):
+    with pytest.raises(ValueError, match=match):
+        _cleared_plan(*tail)
+
+
+def test_plan_rejects_a_clear_of_a_rearmed_region_or_before_its_writer():
+    plan = _peer_fixed_plan()
+    reader = Stage("read", 1, 3, reads=("c", "z"), clears=("z",))
+    with pytest.raises(ValueError, match="'read' clears 'z', which a stage re-arms"):
+        replace(plan, stages=plan.stages[:3] + (reader,))
+    first = Stage("first", 1, 0, writes=("a",), clears=("z",))
+    with pytest.raises(ValueError, match="'first' clears 'z' before any earlier stage"):
+        replace(plan, stages=(first,) + plan.stages[1:])
+
+
 def _peer_fixed_plan(stages=None, **change) -> Plan:
     # A fixed peer region z: "first" re-arms its words that several tasks
     # read, then puts into peer region a; "second" polls a and puts into
