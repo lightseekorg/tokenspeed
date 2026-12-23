@@ -550,22 +550,17 @@ taps to the destination convolution page.
 
 #### Publishing FlashInfer FP16 retained history
 
-`--gdn-verify-backend flashinfer` selects the retained Rubin verify kernel on
-a BF16 chain with 2–8 positions. The default remains Triton. The backend
-reserves private FP16 state and its history per execution slot when sizing
-the cache. The public checkpoints remain BF16.
+Both FlashInfer modes keep K/U/G history and cursors per execution slot.
+`flashinfer` indexes the FP16 base by slot. `flashinfer_paged` addresses it
+by physical page. For one State group with indices that fit in 31 bits,
+the row buffer holds the page in the low bits and the slot above it.
+Padding uses -1. Otherwise the unused row-order operand carries page IDs
+and TMA coordinates shift by `page - slot`.
 
-`prepare_fp16_history` imports only fresh slots. Each program copies 32
-contiguous rows of a head per iteration, sharing the page lookup across
-those rows. A missing read page seeds zeros. Retained and padded slots
-keep their private state.
-
-`publish_fp16_history` folds accepted K/U/G ring entries
-and writes the final BF16 checkpoint directly to the destination state page.
-It preserves FlashInfer's intermediate FP16 rounding. A row with no history
-copies its private base, and padding leaves the public pool untouched. The
-caller supplies the layer-to-cache-group mapping and owns slot and page
-lifetimes. Stopped and retracted requests publish before the slot is reused.
+`prepare_fp16_history` seeds a fresh slot from BF16 or zeros and copies
+a moving FP16 base unchanged. `publish_fp16_history` folds accepted entries
+with FlashInfer's FP16 rounding and writes BF16 directly to the destination.
+Each strip has one writer so the source and destination can be the same page.
 
 `verify_fp16_history` compiles the installed FlashInfer Rubin kernel for
 the Q/K/V token pitches of the convolution and the dynamic strides of the

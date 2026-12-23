@@ -939,16 +939,17 @@ class GdnRetainedReplay:
 
 @dataclass(frozen=True)
 class GdnFlashInferReplay:
-    """Private slot state, prepared cursors and caller-owned verify output.
+    """FP16 base, private slot history, prepared cursors and caller-owned verify output.
 
     Attributes:
-        state: One layer's private FP16 recurrent state ``[slots, HV, V, K]``,
-            indexed by execution slot. Verify folds flushed history into it.
+        state: FP16 recurrent bases [rows, HV, V, K] for one layer.
+            Rows are physical pages when state_pages or packed_page_bits
+            is set, otherwise execution slots. Verify folds history in place.
         keys: BF16 ring of normalized keys ``[slots, H, 32, K]``.
         updates: FP16 ring of corrections ``[slots, HV, 32, V]``.
         gates: FP32 ring of cumulative log decays ``[slots, HV, 32]``.
-        slots: INT32 ``[B]`` execution slot of each batch row, or -1 for a
-            row that verify skips.
+        slots: INT32 ``[B]`` execution slots, optionally packed with page IDs.
+            A negative value skips the row.
         lengths: INT32 ``[B]`` accepted history entries of each row's slot.
         bases: INT32 ``[B]`` ring index of each row's first history entry.
         output: Contiguous BF16 ``[B, T, HV, V]`` buffer that verify writes
@@ -956,6 +957,9 @@ class GdnFlashInferReplay:
             clears the rows that verify skips.
         flush_min: History length from which verify folds a row's history
             into ``state`` before appending its candidates.
+        state_pages: Separate INT32 [B] physical page IDs for unpacked rows.
+        packed_page_bits: Number of low bits of slots holding the state page
+            when execution slots and physical pages share one int32.
     """
 
     state: torch.Tensor
@@ -967,6 +971,8 @@ class GdnFlashInferReplay:
     bases: torch.Tensor
     output: torch.Tensor
     flush_min: int
+    state_pages: torch.Tensor | None = None
+    packed_page_bits: int | None = None
 
 
 def _validate_retained_replay(replay, q, k, v, a, b, state, indices) -> None:
@@ -1376,8 +1382,8 @@ def gdn_decode_mtp(
             ``GdnPendingReplay`` replays accepted prefixes from payload banks.
             ``GdnRetainedReplay`` reads accepted FP32 history records and writes
             candidate records into the same arena. It requires ``output_norm=None``.
-            ``GdnFlashInferReplay`` verifies against its private FP16 slot state
-            instead of the state pool and returns its caller-owned ``output``.
+            ``GdnFlashInferReplay`` verifies against the FP16 base in the
+            descriptor and returns its caller-owned ``output``.
             It requires ``output_norm=None``, ``use_qk_l2norm=True``, no
             ``override`` or ``solution``, and the GDN recurrence
             (``num_householder=1``, ``decay_lower_bound=None``).
@@ -1525,6 +1531,8 @@ def gdn_decode_mtp(
             output=h.output,
             scale=head_dim**-0.5 if scale is None else scale,
             flush_min=h.flush_min,
+            state_pages=h.state_pages,
+            packed_page_bits=h.packed_page_bits,
         )
     traits = {
         "head_dim": head_dim,
