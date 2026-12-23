@@ -1,7 +1,9 @@
-# Stop conditions
+# Metadata operations
+
+## Stop conditions
 
 `apply_stop_conditions` validates tensors and dispatches the in-place update
-through `metadata / apply_stop_conditions`. NVIDIA, AMD and Ascend retain the
+through `metadata.apply_stop_conditions`. NVIDIA, AMD, and Ascend retain the
 portable Triton leaf; higher-priority Ascend plugins can override it. CPU retains
 the scalar reference. Device leaves accept the public function's ten tensors
 followed by `num_extends`, `num_prefill_outputs`, `decode_width` and `padding_index`,
@@ -17,7 +19,7 @@ the short prompt-length slice and the packed output tokens. Predicated
 slot writes retain the original indices so gather substitutes never
 alias a live request's stopped state.
 
-# Accepted frontier
+## Accepted frontier
 
 The frontier advances each live slot by its extend input length or its
 accepted decode length. On Ascend, a device branch skips padding rows
@@ -25,22 +27,26 @@ before computing a cache address, so they cannot access the cache or
 alias a live row's update. The update stays on the execution stream for
 graph capture and replay.
 
-# Block-table rows
+## Block-table rows
 
 `expand_block_table_rows` rebuilds the scheduler's block-table rows on the
 device from the span each row uploads: null holes (0) before it, its entries,
 and -1 padding after. A sliding-window row at a long context is mostly holes,
-so the bridge uploads spans instead of whole rows. CUDA runs the Triton
-kernel, whose programs stride over a row's tiles; other devices (including
-Ascend) run the same fill in tensor ops. The reference is
+so the bridge can upload the spans. CUDA and Ascend 950 use Triton kernels
+to expand them. The Ascend 950 kernel bounds its reads to each row's stored
+window. Other devices expand spans with tensor operations. The reference is
 `torch_expand_block_table_rows` in `numerics/torch/metadata.py`.
 
-The scheduler bridge on Ascend writes holes, windows and padding directly
-into the shared pinned host buffer before one upload. Short batches and
-ragged windows use slices of the destination, avoiding a table-sized
-temporary even when a long sliding-window prefix is mostly holes.
+On Ascend 950, the scheduler bridge uploads compact spans when the caller
+only needs device tables and the transfer saves at least 2 MiB, including
+span metadata. One kernel expands all groups into their absolute device
+rows. For smaller savings, host mirrors and other Ascend devices, the
+bridge fills the shared pinned host buffer and uploads the absolute rows.
+Groups requested in `compact_group_ids` ride the same upload without
+expansion so decode backends can update persistent tables in place via
+`update_windowed_page_table`.
 
-# Last accepted rows
+## Last accepted rows
 
 `gather_last_accepted_rows` copies each request's last accepted row out of a
 verify batch of `rows_per_request` rows per request: row `r *
@@ -49,7 +55,7 @@ rows and the row clamped into the batch. CUDA runs one Triton launch over
 requests and column tiles; other devices run the same arithmetic as tensor
 ops. A drafter seeds its next proposals from these rows.
 
-# K-row lengths
+## K-row lengths
 
 `expand_k_row_lengths` writes a k-token verify's per-token rows from the
 request lengths in one launch: the indexer's context rows (each request's
@@ -63,7 +69,7 @@ tensor ops.
 `length + t - (k - 1)`, not clamped, so a row past a short request keeps a
 non-positive end.
 
-# Block-end lengths
+## Block-end lengths
 
 `broadcast_block_lengths` serves a block drafter's draft decode, where every
 query row of a request has the same cache length. It clamps each request's
@@ -72,24 +78,24 @@ each of the request's entries; a block-causal draft's entry `e` of `n` gets
 `n - 1 - e` fewer tokens. CUDA runs one Triton launch for both; other devices
 run a clamp and a copy or subtraction.
 
-# Decode tables and write locations
+## Decode tables and write locations
 
 `prepare_decode_tables` refreshes page tables and write locations once per batch.
-On Ascend, int32 page tables select a registered `metadata / prepare_decode_tables`
+On Ascend, int32 page tables select a registered `metadata.prepare_decode_tables`
 implementation (`npu_prepare_decode_tables` via `tokenspeed_kernel_npu` when
 `flash_ops` provides `custom::npu_prepare_decode_tables`, falling back to the
 Torch reference otherwise). Other non-CUDA devices call the Torch reference
 directly.
 The Torch implementation gathers each request's pages along its own table row,
 keeping page holes and padded requests zero. Positions and physical-slot
-arithmetic use int64; destinations retain their existing integer dtypes and
+arithmetic use int64; destinations retain their integer dtypes and
 storage addresses. Query width changes the columns gathered for each row and
 does not introduce per-request Python work.
 
-# Engram seed validation
+## Engram seed validation
 
 When Engram rebuilds a slot's accepted history, its device cache length must
-equal the snapshot position or be one token ahead. An existing accepted tail
+equal the snapshot position or be one token ahead. An accepted tail
 can be used at any position. The same Triton kernel on CUDA, ROCm and Ascend
 checks that condition while reading the three lookbacks and computes the hash
 IDs. Ascend uses unsigned integer remainder for the hash. GPUs use a
@@ -104,7 +110,7 @@ forward to the request's slot. Only completing prefill requests have a
 sampled row. Decode requests use their packed output span. Padding slots
 receive no writes, and zero accepted inputs preserve the prepared history.
 
-## Ascend prefill setup
+### Ascend prefill setup
 
 A packed extend or mixed batch uploads its request spans, stop criteria and
 prompt/shifted token IDs together. One device operation stages these inputs,

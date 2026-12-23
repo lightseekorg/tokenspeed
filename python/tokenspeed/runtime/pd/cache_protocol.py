@@ -38,6 +38,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupSpec,
+    apply_pd_transfer_policies,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.transfer import (
     CacheFieldPartition,
@@ -53,10 +54,10 @@ class CacheContractError(ValueError):
     """A cache pool or its plan violated the runtime cache contract."""
 
 
-def _dump_wire_json(value: object, *, name: str, maximum: int) -> bytes:
+def _dump_wire_json(value: dict, *, name: str, maximum: int) -> bytes:
     try:
         result = json.dumps(
-            asdict(value),  # type: ignore[arg-type]
+            value,
             separators=(",", ":"),
         ).encode()
     except (TypeError, ValueError, OverflowError) as exc:
@@ -107,11 +108,39 @@ class CacheTransferContract:
                 raise CacheContractError("field addresses must be nonzero uint64")
 
     def to_wire_bytes(self) -> bytes:
+        payload = asdict(self)
+        # Preserve the wire layout for shared-only endpoints during upgrades.
+        for group in payload["plan"]["groups"]:
+            if not group["independent"]:
+                del group["independent"]
+        for plane in payload["plan"]["planes"]:
+            if not plane["independent_size_bytes"]:
+                del plane["independent_size_bytes"]
         return _dump_wire_json(
-            self,
+            payload,
             name="cache transfer contract",
             maximum=MAX_CACHE_CONTRACT_WIRE_BYTES,
         )
+
+
+def build_peer_cache_transfer_contract(
+    plan: CacheMemoryPlan,
+    group_specs: tuple[CacheGroupSpec, ...],
+    transfer_schema: CacheTransferSchema,
+    *,
+    disaggregation_mode: str,
+) -> CacheTransferContract:
+    """Publish the page ranges a peer reader must validate for each group."""
+    if disaggregation_mode == "null":
+        # Aggregated recipes can omit PD policies. Peer readers still need to
+        # distinguish retained KV pages from a single state checkpoint.
+        group_specs = tuple(
+            default if spec.transfer_policy is None else spec
+            for spec, default in zip(
+                group_specs, apply_pd_transfer_policies(group_specs)
+            )
+        )
+    return CacheTransferContract(plan, group_specs, transfer_schema)
 
 
 def build_arena_cache_transfer_contract(
@@ -201,4 +230,5 @@ __all__ = [
     "build_cache_fields_by_producer_step",
     "build_cache_transfer_schema",
     "build_arena_cache_transfer_contract",
+    "build_peer_cache_transfer_contract",
 ]

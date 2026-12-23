@@ -31,12 +31,15 @@ from __future__ import annotations
 
 import functools
 import inspect
-import types
 import typing
 from pathlib import Path
 
 import cutlass
 import cutlass.cute as cute
+from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import (
+    _clone_function,
+    _require_audited,
+)
 
 
 def _merge_arguments(dynamic_args, constant_args, positions):
@@ -72,8 +75,7 @@ class _PdlLaunch:
 
 class _PdlKernel:
     def __init__(self, kernel):
-        original = inspect.unwrap(kernel)
-        raw = _clone_function(original, dict(original.__globals__))
+        raw = _clone_function(kernel)
         self.body = cute.jit(raw)
         self.signature = inspect.signature(raw)
         annotations = inspect.get_annotations(raw, eval_str=True)
@@ -108,23 +110,6 @@ class _PdlKernel:
         )
 
 
-def _clone_function(function, namespace):
-    raw = inspect.unwrap(function)
-    # CuTe replaces a decorated function's code during its first compilation.
-    # Rebind its saved Python code, never preprocess the transformed code twice.
-    clone = types.FunctionType(
-        getattr(raw, "_original_code", raw.__code__),
-        namespace,
-        raw.__name__,
-        raw.__defaults__,
-        raw.__closure__,
-    )
-    clone.__annotations__ = raw.__annotations__
-    clone.__kwdefaults__ = raw.__kwdefaults__
-    clone.__qualname__ = raw.__qualname__
-    return clone
-
-
 def _build_and_load_pdl_kernel(
     module_name, kernel_name, compile_fn, *, extra_key_files, original_builder
 ):
@@ -146,8 +131,10 @@ def _adapt_module(module, *, kernels, launchers, entrypoints, caches, overrides)
     """Bind explicit upstream symbols into a private PDL compilation namespace.
 
     Missing symbols intentionally fail rather than silently launching a kernel
-    without dependency synchronization after an incompatible FlashInfer update.
+    without dependency synchronization after an incompatible FlashInfer update,
+    and so does any upstream source but the audited one (``gdn_compat``).
     """
+    _require_audited(module)
     namespace = dict(vars(module))
     namespace["build_and_load_cute_dsl_kernel"] = functools.partial(
         _build_and_load_pdl_kernel,

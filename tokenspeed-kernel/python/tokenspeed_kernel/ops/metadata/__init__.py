@@ -20,10 +20,11 @@
 
 """Generic CUDA-graph replay metadata prep (the "prep tape")."""
 
+import functools
 from collections.abc import Sequence
 from typing import NamedTuple
 
-import tokenspeed_kernel.ops.metadata.ascend  # noqa: F401
+import tokenspeed_kernel.ops.metadata.admission  # noqa: F401
 import torch
 from tokenspeed_kernel.ops.metadata.accepted_frontier import advance_accepted_frontier
 from tokenspeed_kernel.ops.metadata.accepted_rows import gather_last_accepted_rows
@@ -31,6 +32,7 @@ from tokenspeed_kernel.ops.metadata.block_lengths import broadcast_block_lengths
 from tokenspeed_kernel.ops.metadata.block_table_rows import (
     BLOCK_TABLE_ROW_FIELDS,
     expand_block_table_rows,
+    uses_compact_block_table_upload,
 )
 from tokenspeed_kernel.ops.metadata.k_row_lengths import (
     expand_k_row_lengths,
@@ -42,14 +44,21 @@ from tokenspeed_kernel.ops.metadata.stop_conditions import (
     apply_stop_conditions,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import select_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import (
+    FormatSignature,
+    dense_tensor_format,
+    format_signature,
+)
 
 __all__ = [
     "BLOCK_TABLE_ROW_FIELDS",
     "reset_request_rows",
     "bind_stop_rows",
+    "fuses_admission_rows",
     "prefill_input_rows",
+    "stages_packed_prefill_inputs",
     "uses_packed_prefill_metadata",
     "PrefillAdmission",
     "PrefillTokenIds",
@@ -60,6 +69,7 @@ __all__ = [
     "apply_stop_conditions",
     "broadcast_block_lengths",
     "expand_block_table_rows",
+    "uses_compact_block_table_upload",
     "expand_k_row_lengths",
     "expand_k_row_requests",
     "gather_last_accepted_rows",
@@ -69,6 +79,44 @@ __all__ = [
 def uses_packed_prefill_metadata(device):
     """Whether the device consumes compact host descriptors for prefill setup."""
     return torch.device(device).type == "npu" and current_platform().is_ascend_950
+
+
+_RESET_SIGNATURE = format_signature(rows=dense_tensor_format(torch.int64))
+_BIND_SIGNATURE = format_signature(token_ids=dense_tensor_format(torch.int32))
+_STAGE_SIGNATURE = format_signature(positions=dense_tensor_format(torch.int64))
+
+
+@functools.cache
+def _offers(device_type: str, mode: str, signature: FormatSignature) -> bool:
+    """Whether the registry offers ``metadata / mode`` for ``device_type`` tensors."""
+    if device_type not in ("cuda", "npu"):
+        return False
+    platform = current_platform()
+    return device_type == ("npu" if platform.is_npu else "cuda") and bool(
+        KernelRegistry.get().get_for_operator(
+            "metadata",
+            mode,
+            platform=platform,
+            format_signature=signature,
+        )
+    )
+
+
+def fuses_admission_rows(device: torch.device | str) -> bool:
+    """Whether the device resets admitted slots and binds their stop rows in
+    one upload and one launch each (``reset_request_rows``, ``bind_stop_rows``)."""
+    device_type = torch.device(device).type
+    return _offers(device_type, "reset_request_rows", _RESET_SIGNATURE) and _offers(
+        device_type, "bind_stop_rows", _BIND_SIGNATURE
+    )
+
+
+def stages_packed_prefill_inputs(device: torch.device | str) -> bool:
+    """Whether the device stages an extend or mixed batch's inputs, slot resets
+    and stop rows from one packed descriptor in one launch (``prefill_input_rows``)."""
+    return fuses_admission_rows(device) and _offers(
+        torch.device(device).type, "prefill_input_rows", _STAGE_SIGNATURE
+    )
 
 
 def reset_request_rows(rows, lengths, valid, ready, stopped, tail, seed):

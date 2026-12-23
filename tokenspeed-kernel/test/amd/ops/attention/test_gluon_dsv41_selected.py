@@ -25,6 +25,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -64,8 +65,13 @@ def test_fused_gluon_is_selected_on_supported_amd(op, traits):
 
 def _make_cache(x, fmt):
     width = {"swa": 528, "global": 288}[fmt]
-    cache = torch.zeros(
-        ((x.shape[0] + 63) // 64, 64, width), dtype=torch.uint8, device=x.device
+    # 0xFF is a NaN E4M3 code and E8M0 scale: a row that is read but never
+    # written poisons the output.
+    cache = torch.full(
+        ((x.shape[0] + 63) // 64, 64, width),
+        0xFF,
+        dtype=torch.uint8,
+        device=x.device,
     )
     dsv41.cache_scatter(x, cache, torch.arange(x.shape[0], device=x.device), fmt)
     return cache
@@ -201,7 +207,7 @@ def _arena_cache(rows, fmt, page_pad):
     width = {"swa": 528, "global": 288}[fmt]
     pages = (rows.shape[0] + 63) // 64
     stride = 64 * width + page_pad
-    raw = torch.zeros(pages * stride, dtype=torch.uint8, device=rows.device)
+    raw = torch.full((pages * stride,), 0xFF, dtype=torch.uint8, device=rows.device)
     cache = raw.as_strided((pages, 64, width), (stride, width, 1))
     dsv41.cache_scatter(
         rows, cache, torch.arange(rows.shape[0], device=rows.device), fmt
@@ -342,6 +348,7 @@ def test_fused_selected_attention_decode_shapes(tokens, real_heads, heads, with_
             None,
             positions,
             cos_sin,
+            None,
         )
         torch.testing.assert_close(out[..., :-64], unrotated[..., :-64], rtol=0, atol=0)
         torch.testing.assert_close(
@@ -421,3 +428,62 @@ def test_fused_selected_attention_no_recompile_across_rows(with_rope):
         for tokens in rows:
             run(tokens)
     torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize(
+    ("tokens", "real_heads"), [(6, 16), (24, 16), (192, 16), (192, 64)]
+)
+def test_fp8_output_is_quantize_fp8_of_bf16_output(tokens, real_heads):
+    """MXFP8 output equals quantize_fp8 of the BF16 output, bit for bit.
+
+    6 and 24 rows store through the split reduce, 192 rows through the
+    single-split epilogue.
+    """
+    if not current_platform().is_cdna4:
+        pytest.skip("gfx950 MXFP8 selected-attention output")
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
+
+    device = torch.device("cuda:0")
+    segments = _decode_inputs(tokens, device, 13)
+    (swa, swa_slots, swa_lens, _), (glob, global_slots, global_lens, _) = segments
+    q, sink = _padded_query(tokens, real_heads, 64, device, 17)
+    positions = torch.arange(tokens, dtype=torch.int64, device=device)
+    angles = torch.randn((tokens, 32), dtype=torch.float32, device=device)
+    cos_sin = torch.cat((angles.cos(), -angles.sin()), dim=1)
+
+    def run(out, out_scales):
+        selected.launch_gluon_dsv41_selected_attention_gfx950(
+            q,
+            swa,
+            swa_slots,
+            swa_lens,
+            glob,
+            global_slots,
+            global_lens,
+            sink,
+            512**-0.5,
+            out,
+            256,
+            None,
+            None,
+            None,
+            rope_positions=positions,
+            rope_cos_sin=cos_sin,
+            out_scales=out_scales,
+        )
+
+    out = torch.empty_like(q)
+    run(out, None)
+    codes = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=device)
+    scales = torch.empty((tokens, 64 * 16), dtype=torch.uint8, device=device)
+    run(codes, scales)
+    want_codes, want_scales = quantize_fp8(
+        out.view(tokens, -1),
+        granularity="token_group",
+        group_size=32,
+        scale_encoding="ue8m0",
+    )
+    assert torch.equal(
+        codes.view(tokens, -1).view(torch.uint8), want_codes.view(torch.uint8)
+    )
+    assert torch.equal(scales, want_scales.view(torch.uint8))

@@ -207,6 +207,7 @@ def triton_canonical_draft_sample_and_record(
     inverse_vocab_map,
     bias,
     out,
+    next_embedding,
 ):
     # Preserve the exact softmax/Gumbel/argmax leaves and RNG stream. Only
     # parameter preparation, invalid-row detection and the pool write fuse.
@@ -233,6 +234,7 @@ def triton_canonical_draft_sample_and_record(
                 inverse_vocab_map=inverse_vocab_map,
                 bias=None if bias is None else bias[position],
                 out=out[:, position],
+                next_embedding=None,
             )
         return out
 
@@ -267,10 +269,10 @@ def triton_canonical_draft_sample_and_record(
         128,
     )
     if current_platform().is_nvidia:
-        from tokenspeed_kernel.ops.sampling.flashinfer import softmax_independent_steps
+        from tokenspeed_kernel.ops.sampling.flashinfer import softmax_batch_invariant
 
-        probabilities = softmax_independent_steps(
-            logits, scratch.temperatures[:rows, None], rows_per_step=bs
+        probabilities = softmax_batch_invariant(
+            logits, temperature=scratch.temperatures[:rows, None]
         )
     else:
         probabilities = torch.softmax(
@@ -324,4 +326,9 @@ def triton_canonical_draft_sample_and_record(
         vocab,
         128,
     )
+    if next_embedding is not None:
+        from tokenspeed_kernel.ops.sampling.triton.draft import gather_draft_embedding
+
+        table, latent = next_embedding
+        gather_draft_embedding(table, out, latent)
     return out

@@ -36,7 +36,7 @@ use std::{
 use ts_metrics::{
     DiskExecutorStats, DiskMetrics, DiskSchedulerStats, EngineLabels, EngineMetrics, Exporter,
     KvTransferMetrics, L3ExecutorSnapshot, L3Labels, L3Metrics, L3OperationSnapshot,
-    L3SchedulerStats, Metric, MetricEvent, MetricsConfig, PdPhase,
+    L3SchedulerStats, Metric, MetricEvent, MetricsConfig, PdPhase, TpotSample,
 };
 
 fn fixtures() -> PathBuf {
@@ -91,6 +91,13 @@ fn run_scenario(directory: &Path) -> Arc<Exporter> {
     engine.observe_request_time(1.5);
     engine.observe_decode_time(1.2);
     engine.observe_time_per_output_token(0.02);
+    for (interval_seconds, num_tokens) in [(f64::INFINITY, 1), (-0.02, 1), (0.02, 0), (0.02, 7)] {
+        engine.observe_tpot_sample(TpotSample {
+            interval_seconds,
+            num_tokens,
+            media: None,
+        });
+    }
     engine.observe_e2e_time_per_output_token(0.03);
     engine.record_completion_tokens(5);
     engine.observe_request_completion_tokens(0);
@@ -165,6 +172,58 @@ fn render(directory: &Path) -> Option<String> {
 }
 
 #[test]
+fn serving_publishes_live_snapshots_and_drains_concurrent_updates_on_retirement() {
+    let directory = scratch_dir("serving-snapshots");
+    let exporter = Exporter::for_serving(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let counter = Metric::counter(&exporter, "ts_requests", "Requests", &[]);
+    let gauge = Metric::gauge(&exporter, "ts_live", "Live", &[]);
+    let histogram = Metric::histogram(&exporter, "ts_elapsed", "Elapsed", &[], &[1.0, 3.0]);
+    gauge.set(&[], 12.0);
+    gauge.set(&[], 3.0);
+    histogram.observe_batched(&[], 2.0, 4);
+    counter.inc(&[], 3.0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let Some(text) = render(&directory) else {
+            return;
+        };
+        if text.contains("ts_live 3.0\n")
+            && text.contains("ts_requests_total 3.0\n")
+            && text.contains("ts_elapsed_count 4.0\n")
+            && text.contains("ts_elapsed_sum 2.0\n")
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "last scrape: {text}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    counter.inc(&[], 1.0);
+                    histogram.observe(&[], 2.0);
+                }
+            });
+        }
+    });
+    drop((exporter, counter, histogram, gauge));
+    let text = render(&directory).unwrap();
+    assert!(!text.contains("ts_live"));
+    assert!(text.contains("ts_requests_total 403.0\n"));
+    assert!(text.contains("ts_elapsed_bucket{le=\"1.0\"} 4.0\n"));
+    assert!(text.contains("ts_elapsed_bucket{le=\"3.0\"} 404.0\n"));
+    assert!(text.contains("ts_elapsed_count 404.0\n"));
+    assert!(text.contains("ts_elapsed_sum 802.0\n"));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn independent_exporters_aggregate_and_retire_without_losing_history() {
     let directory = scratch_dir("independent-exporters");
     let config = MetricsConfig {
@@ -211,6 +270,39 @@ fn independent_exporters_aggregate_and_retire_without_losing_history() {
     assert_eq!(sample(&text, "tokenspeed:test_live"), None);
     assert_eq!(sample(&text, "tokenspeed:test_count_total"), Some(23.0));
     assert_eq!(sample(&text, "tokenspeed:test_time_count"), Some(3.0));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn decode_kv_timeout_releases_count_rooms_by_protocol() {
+    let directory = scratch_dir("decode-kv-timeout-releases");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let transfer = KvTransferMetrics::new(&exporter, "m", "app");
+    transfer.record_timeout("waiting_for_input");
+    transfer.record_retirement_error("rdma", "pd_receive", 0);
+    transfer.record_decode_kv_timeout_release("rdma");
+    transfer.record_decode_kv_timeout_release("ascend_direct");
+    transfer.record_decode_kv_timeout_release("rdma");
+
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    assert!(text.contains("# TYPE tokenspeed:decode_kv_timeout_releases_total counter"));
+    let samples: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("tokenspeed:decode_kv_timeout_releases_total{"))
+        .collect();
+    assert_eq!(
+        samples,
+        [
+            r#"tokenspeed:decode_kv_timeout_releases_total{app_key="app",model_name="m",protocol="ascend_direct"} 1.0"#,
+            r#"tokenspeed:decode_kv_timeout_releases_total{app_key="app",model_name="m",protocol="rdma"} 2.0"#,
+        ]
+    );
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -930,15 +1022,25 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
         },
     );
     engine.peer.increment("landed_tokens", 8);
-    engine.peer.holder_event("read_released");
     engine.peer.decision("lookup_miss");
+    engine
+        .peer
+        .unreused_tokens("landing_ready_hold_expired", 64);
     let completed = engine.peer.queue_read("a".into(), 0, 64);
+    let completed_rank1 = engine.peer.queue_read("a".into(), 1, 32);
     let cancelled = engine.peer.queue_read("a".into(), 0, 128);
     completed.finish(
         std::time::Instant::now(),
         std::time::Duration::from_millis(200),
         16,
         8,
+        true,
+    );
+    completed_rank1.finish(
+        std::time::Instant::now(),
+        std::time::Duration::from_millis(100),
+        0,
+        0,
         true,
     );
     drop(cancelled);
@@ -952,34 +1054,35 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
     );
     engine.peer.usage(Some(10), 14, "used");
     engine.peer.usage(None, 5, "used");
-    engine.peer.usage(Some(8), 0, "lookup_miss");
+    engine.peer.usage(Some(8), 0, "missed");
     let Some(text) = render(&directory) else {
         return;
     };
-    for (metric, label) in [
-        (
-            "tokenspeed:peer_holder_events_total{",
-            r#"outcome="read_released""#,
-        ),
-        (
-            "tokenspeed:peer_decisions_total{",
-            r#"reason="lookup_miss""#,
-        ),
-    ] {
-        assert!(text.lines().any(|line| line.starts_with(metric)
-            && line.contains(label)
-            && line.ends_with(" 1.0")));
-    }
-    for (tier, expected) in [("host", 16.0), ("disk", 8.0), ("device", 40.0)] {
-        let line = text
+    assert!(text.lines().any(|line| {
+        line.starts_with("tokenspeed:peer_decisions_total{")
+            && line.contains(r#"reason="lookup_miss""#)
+            && line.ends_with(" 1.0")
+    }));
+    assert!(!text.contains("tokenspeed:peer_holder_events_total"));
+    assert!(!text.contains("tokenspeed:peer_read_bytes_total"));
+    assert!(text.lines().any(|line| {
+        line.starts_with("tokenspeed:peer_unreused_tokens_total{")
+            && line.contains(r#"reason="landing_ready_hold_expired""#)
+            && line.ends_with(" 64.0")
+    }));
+    for (tier, expected) in [("host", 16.0), ("disk", 8.0), ("device", 72.0)] {
+        let lines: Vec<_> = text
             .lines()
-            .find(|line| {
+            .filter(|line| {
                 line.starts_with("tokenspeed:peer_read_source_bytes_total{")
                     && line.contains(&format!("source_tier=\"{tier}\""))
             })
-            .unwrap();
+            .collect();
+        assert_eq!(lines.len(), 1, "source_bytes must aggregate across members");
+        assert!(!lines[0].contains("member="));
         assert_eq!(
-            line.split_whitespace()
+            lines[0]
+                .split_whitespace()
                 .nth(1)
                 .unwrap()
                 .parse::<f64>()
@@ -987,13 +1090,27 @@ fn peer_prediction_error_pairs_samples_and_omits_missing_predictions() {
             expected
         );
     }
+    let read_ok_lines: Vec<_> = text
+        .lines()
+        .filter(|line| {
+            line.starts_with("tokenspeed:peer_shard_seconds_count{")
+                && line.contains(r#"stage="read""#)
+                && line.contains(r#"outcome="ok""#)
+        })
+        .collect();
+    assert_eq!(
+        read_ok_lines.len(),
+        1,
+        "peer_shard_seconds must aggregate across members"
+    );
+    assert!(!read_ok_lines[0].contains("member="));
+    assert!(read_ok_lines[0].ends_with(" 2.0"));
     for (name, outcome, expected) in [
         ("peer_estimation_error_tokens_sum", "used", -4.0),
         ("peer_estimation_error_tokens_count", "used", 1.0),
-        ("peer_estimation_error_tokens_sum", "lookup_miss", 8.0),
+        ("peer_estimation_error_tokens_sum", "missed", 8.0),
         ("peer_consumed_tokens_sum", "", 19.0),
         ("peer_consumed_tokens_count", "", 3.0),
-        ("peer_read_bytes_total", "", 64.0),
         ("peer_outstanding_read_bytes", "", 0.0),
         ("peer_scheduler_events_total", "", 8.0),
     ] {
@@ -1250,11 +1367,15 @@ fn classified_samples_keep_video_separate_from_images_and_text() {
             assert!(text.contains(&format!("tokenspeed:classified_{metric}_count{{app_key=\"\",dp_rank=\"0\",model_name=\"m\",request_type=\"{label}\"}} 1.0")), "{text}");
         }
     }
-    for value in [0.003, 0.009] {
-        engine.observe_classified_request(RequestMetricKind::Tpot, value, RequestMedia::Text);
+    for (interval_seconds, num_tokens) in [(0.021, 7), (0.009, 1)] {
+        engine.observe_tpot_sample(TpotSample {
+            interval_seconds,
+            num_tokens,
+            media: Some(RequestMedia::Text),
+        });
     }
     let text = render(&directory).unwrap();
-    for (bound, count) in [("0.002", 0), ("0.005", 1), ("0.01", 2)] {
+    for (bound, count) in [("0.002", 0), ("0.005", 7), ("0.01", 8)] {
         assert!(text.contains(&format!(
             "tokenspeed:classified_tpot_seconds_bucket{{app_key=\"\",dp_rank=\"0\",le=\"{bound}\",model_name=\"m\",request_type=\"text\"}} {count}.0"
         )), "{text}");

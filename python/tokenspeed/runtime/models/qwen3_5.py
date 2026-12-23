@@ -90,9 +90,8 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     mamba_v2_sharded_weight_loader,
     sharded_weight_loader,
 )
-from tokenspeed.runtime.models.base import BaseCausalLM
+from tokenspeed.runtime.models.base import BaseCausalLM, BaseTransformerModel
 from tokenspeed.runtime.models.base.decoder_layer import capture_layer_input
-from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.models.qwen3_5_moe import (
     Qwen3_5MoeMLP,
     Qwen3_5MoeSparseMoeBlock,
@@ -104,21 +103,14 @@ from tokenspeed.runtime.multimodal.embedder import (
     EncoderSpec,
     VisionEmbedder,
 )
-from tokenspeed.runtime.multimodal.encoder_cudagraph import (
-    EncoderForwardStepRunner,
-    VisionEncoderCudaGraphAdapter,
-)
-from tokenspeed.runtime.multimodal.inputs import (
-    Modality,
-    MultimodalDataItem,
-)
+from tokenspeed.runtime.multimodal.inputs import Modality
 from tokenspeed.runtime.utils import (
     add_prefix,
     make_layers,
     set_weight_attrs,
 )
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
-from tokenspeed.runtime.utils.env import envs, global_server_args_dict
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 logger = logging.getLogger(__name__)
 
@@ -768,7 +760,7 @@ class Qwen3_5DecoderLayer(nn.Module):
 
     def attend(
         self,
-        positions: torch.Tensor | None,
+        positions: torch.Tensor,
         hidden_states: torch.Tensor,
         hidden_fp8: torch.Tensor | None,
         ctx: ForwardContext,
@@ -784,15 +776,14 @@ class Qwen3_5DecoderLayer(nn.Module):
         """Hook: subclasses narrow residual to match a sliced attn output."""
         return residual
 
-    def forward_layer(
+    def forward(
         self,
-        positions: torch.Tensor | None,
+        positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
         ctx: ForwardContext,
-        aux_hidden_states: list[torch.Tensor] | None,
+        residual: torch.Tensor | None,
+        aux_hidden_states: list[torch.Tensor] | None = None,
     ):
-        """The layer's forward; ``positions`` is None for a linear-attention layer."""
         num_global_tokens, max_num_tokens_per_gpu = self.comm_manager.get_num_tokens(
             ctx
         )
@@ -904,22 +895,12 @@ class Qwen3_5LinearDecoderLayer(Qwen3_5DecoderLayer):
         )
         self.comm_manager = self._build_comm_manager()
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
-        ctx: ForwardContext,
-        aux_hidden_states: list[torch.Tensor] | None = None,
-        **kwargs,
-    ):
-        return self.forward_layer(None, hidden_states, residual, ctx, aux_hidden_states)
-
     def attention_fp8_scale(self) -> torch.Tensor | None:
         return self.linear_attn.input_fp8_scale()
 
     def attend(
         self,
-        positions: torch.Tensor | None,
+        positions: torch.Tensor,
         hidden_states: torch.Tensor,
         hidden_fp8: torch.Tensor | None,
         ctx: ForwardContext,
@@ -1139,19 +1120,6 @@ class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
         output = self._project_output(attn_output, gate if fuse_output_quant else None)
         return output
 
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
-        ctx: ForwardContext,
-        aux_hidden_states: list[torch.Tensor] | None = None,
-        **kwargs,
-    ):
-        return self.forward_layer(
-            positions, hidden_states, residual, ctx, aux_hidden_states
-        )
-
     def attention_fp8_scale(self) -> torch.Tensor | None:
         return self.qkv_proj.quant_method.static_fp8_input_scale(self.qkv_proj)
 
@@ -1170,7 +1138,7 @@ class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
         )
 
 
-class Qwen3_5ForCausalLM(nn.Module):
+class Qwen3_5ForCausalLM(BaseTransformerModel):
     """Qwen3.5 Model with support for dense variant."""
 
     ATTENTION_LAYER_CLS: type = Qwen3_5AttentionDecoderLayer
@@ -1194,22 +1162,23 @@ class Qwen3_5ForCausalLM(nn.Module):
         *,
         enable_fp8_attn_proj: bool | None = None,
     ) -> None:
-        super().__init__()
-        self.config = config
-        self.mapping = mapping
-        self.hidden_size = config.hidden_size
-        if enable_fp8_attn_proj is None:
-            enable_fp8_attn_proj = global_server_args_dict["enable_fp8_attn_proj"]
-
+        # Set before the base constructor, whose resolve_layers() reads them.
+        self.enable_fp8_attn_proj = (
+            global_server_args_dict["enable_fp8_attn_proj"]
+            if enable_fp8_attn_proj is None
+            else enable_fp8_attn_proj
+        )
         # The shared expert overlaps the routed experts on this stream. In a
         # ROCm HIP graph, each cross-stream edge costs microseconds of queue
         # signaling; at decode the join alone idles the GPU for about 15 us
         # per MoE layer, longer than the shared expert takes, so it runs
         # inline there.
-        alt_stream = None if current_platform().is_amd else torch.cuda.Stream()
+        self.alt_stream = None if current_platform().is_amd else torch.cuda.Stream()
+        super().__init__(config, mapping, quant_config, prefix)
+        self.hidden_size = config.hidden_size
 
-        # Embedding layer
-        self.embed_tokens = VocabParallelEmbedding(
+    def resolve_embed(self, config: Qwen3_5TextConfig, prefix: str) -> nn.Module:
+        return VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
             org_num_embeddings=config.vocab_size,
@@ -1218,6 +1187,12 @@ class Qwen3_5ForCausalLM(nn.Module):
             tp_group=self.mapping.attn.tp_group,
         )
 
+    def resolve_layers(
+        self,
+        config: Qwen3_5TextConfig,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> nn.ModuleList:
         def get_layer(idx: int, prefix: str):
             layer_type = config.layers_block_type[idx]
             layer_class = self.decoder_layer_cls(layer_type)
@@ -1231,98 +1206,19 @@ class Qwen3_5ForCausalLM(nn.Module):
                 layer_id=idx,
                 quant_config=quant_config,
                 prefix=prefix,
-                alt_stream=alt_stream,
-                enable_fp8_attn_proj=enable_fp8_attn_proj,
+                alt_stream=self.alt_stream,
+                enable_fp8_attn_proj=self.enable_fp8_attn_proj,
             )
 
-        self.layers = make_layers(
-            config.num_hidden_layers,
-            get_layer,
-            prefix=f"{prefix}.layers",
+        return make_layers(
+            config.num_hidden_layers, get_layer, prefix=add_prefix("layers", prefix)
         )
 
-        # Final normalization
-        self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-        # For DFLASH speculative decoding: set of layer indices whose
-        # *input* hidden states are captured. Populated by
-        # set_eagle3_layers_to_capture() / set_dflash_layers_to_capture().
-        self.layers_to_capture: set = set()
-        # DFLASH: each capture layer's positional tap index.
-        self._dflash_capture_idx_map: dict[int, int] = {}
+    def resolve_norm(self, config: Qwen3_5TextConfig) -> nn.Module:
+        return GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
-
-    @torch.no_grad()
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        ctx: ForwardContext,
-        input_embeds: torch.Tensor | None = None,
-        pp_proxy_tensors=None,
-        input_deepstack_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
-        # Initialize hidden states
-        if input_embeds is None:
-            # Only skip embedding allreduce when the first layer's fused
-            # allreduce+residual+norm will handle it
-            if self.embed_tokens.tp_size > 1 and self.layers[
-                0
-            ].comm_manager.should_fuse_input(input_ids.shape[0]):
-                hidden_states = self.embed_tokens(input_ids, reduce_results=False)
-                residual = torch.zeros_like(hidden_states)
-            else:
-                hidden_states = self.embed_tokens(input_ids)
-                residual = None
-        else:
-            hidden_states = input_embeds
-            residual = None
-
-        # EAGLE3/DFLASH taps: the inputs of ``layers_to_capture``.
-        aux_hidden_states: list[torch.Tensor] = []
-
-        # Pass through decoder layers
-        for layer_idx in range(len(self.layers)):
-            layer = self.layers[layer_idx]
-            capture = layer_idx in self.layers_to_capture
-            hidden_states, residual = layer(
-                positions=positions,
-                hidden_states=hidden_states,
-                residual=residual,
-                ctx=ctx,
-                aux_hidden_states=aux_hidden_states if capture else None,
-            )
-            if capture and ctx.target_capture_sink is not None:
-                notify_target_capture(
-                    ctx.target_capture_sink,
-                    self._dflash_capture_idx_map,
-                    layer_idx,
-                    aux_hidden_states,
-                )
-
-            # Process deepstack embeddings if provided
-            if (
-                input_deepstack_embeds is not None
-                and input_deepstack_embeds.numel() > 0
-                and layer_idx < 3
-            ):
-                sep = self.hidden_size * layer_idx
-                # Add to the residual: under all-reduce fusion hidden_states is
-                # this rank's partial sum, which the next layer reduces.
-                residual = (
-                    residual + input_deepstack_embeds[:, sep : sep + self.hidden_size]
-                )
-
-        # Apply final normalization with optional allreduce fusion
-        hidden_states, _ = layer.comm_manager.final_norm(
-            hidden_states, residual, ctx, self.norm
-        )
-
-        if self.layers_to_capture:
-            return hidden_states, aux_hidden_states
-        return hidden_states, None
 
 
 class Qwen3_5MoeModel(Qwen3_5ForCausalLM):
@@ -1331,6 +1227,8 @@ class Qwen3_5MoeModel(Qwen3_5ForCausalLM):
 
 
 class Qwen3_5ForConditionalGeneration(BaseCausalLM):
+    supports_packed_verify = True
+
     model_cls = Qwen3_5ForCausalLM
     supports_aux_capture = True
 
@@ -1375,8 +1273,8 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
             # Encoder callables may be swapped to cudagraph wrappers during
             # runtime startup.
             self.vision_embedder = VisionEmbedder(encoder_mapping=mapping.vision)
-            self.image_encoder = self.get_image_feature
-            self.video_encoder = self.get_video_feature
+            self.image_encoder = self.visual.encode
+            self.video_encoder = self.visual.encode
 
     def separate_deepstack_embeds(self, embedding: torch.Tensor):
         divisor = 1 + self.num_deepstack_embeddings
@@ -1388,22 +1286,6 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
         input_embeds = embedding[:, :separate_index]
         input_deepstack_embeds = embedding[:, separate_index:]
         return input_embeds, input_deepstack_embeds
-
-    def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        """Eager image encode via the ``pre_encode`` / ``forward_blocks`` /
-        ``post_encode`` decomposition the cudagraph wrapper uses, so eager
-        and captured paths share a single source of truth."""
-        tokens, grid = self.pre_encode(items)
-        metadata = self.visual.prepare_metadata(grid)
-        encoded = self.visual.forward_blocks(tokens, metadata)
-        return self.post_encode([encoded], grid)
-
-    def get_video_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        """Eager video encode; the cudagraph path uses the same pre/post hooks."""
-        tokens, grid = self.pre_encode(items)
-        metadata = self.visual.prepare_metadata(grid)
-        encoded = self.visual.forward_blocks(tokens, metadata)
-        return self.post_encode([encoded], grid)
 
     def get_multimodal_encoder_specs(self) -> dict[Modality, EncoderSpec]:
         if self.visual is None:
@@ -1421,137 +1303,12 @@ class Qwen3_5ForConditionalGeneration(BaseCausalLM):
             ),
         }
 
-    def pre_encode(
-        self,
-        items: list[MultimodalDataItem],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Eager patch-embed before the captured region; returns ``(tokens, grid)``.
-
-        The grid field is selected per item by modality (``video_grid_thw`` for
-        video, ``image_grid_thw`` otherwise) so a single shared encoder cudagraph
-        wrapper can serve both image and video batches.
-        """
-        device = self.visual.device
-        pixel_values = torch.cat(
-            [item.feature.to(device, non_blocking=True) for item in items], dim=0
-        ).type(self.visual.dtype)
-        grid = torch.concat(
-            [
-                getattr(
-                    item,
-                    (
-                        "video_grid_thw"
-                        if item.modality == Modality.VIDEO
-                        else "image_grid_thw"
-                    ),
-                )
-                for item in items
-            ],
-            dim=0,
-        )
-        if pixel_values.dim() != 2:
-            raise ValueError(f"pixel_values must be 2D, got {pixel_values.dim()}D.")
-        if grid.dim() != 2:
-            raise ValueError(f"grid must be 2D, got {grid.dim()}D.")
-        x = self.visual.prepare_patch_embed(pixel_values, grid)
-        return x, grid
-
-    def post_encode(
-        self, encoder_outs: list[torch.Tensor], grid: torch.Tensor
-    ) -> torch.Tensor:
-        """Eager step after the captured region; returns features."""
-        return torch.cat(encoder_outs, dim=0)
-
-    def _build_encoder_cudagraph_wrapper(
-        self,
-        mapping,
-        *,
-        max_metadata_sequences_per_batch: int | None = None,
-        metadata_sequence_budget_from_encoder_output_budget: bool = False,
-    ):
-        # Captured region is ``Qwen3VLMoeVisionModel.forward_blocks`` (blocks +
-        # deepstack mergers + merger); the merger applies a
-        # ``spatial_merge_size ** 2`` token reduction, so budgets count
-        # post-merge tokens while the capture input buffer holds
-        # ``spatial_merge_size ** 2 * budget`` patches.
-        adapter = VisionEncoderCudaGraphAdapter(
-            tower=self.visual,
-            pre_encode=self.pre_encode,
-            post_encode=self.post_encode,
-            out_div=self.visual.spatial_merge_size**2,
-            merge=self.visual.spatial_merge_size,
-            input_feature_shape=(1, self.visual.hidden_size),
-            modality_name="vision",
-            capture_tp_size=mapping.vision.tp_size,
-            capture_tp_group=mapping.vision.tp_group,
-        )
-        return EncoderForwardStepRunner(
-            adapter=adapter,
-            budget_range=(64, 4096),
-            max_metadata_sequences_per_batch=max_metadata_sequences_per_batch,
-            metadata_sequence_budget_from_encoder_output_budget=(
-                metadata_sequence_budget_from_encoder_output_budget
-            ),
-        )
-
-    def make_encoder_cudagraph_wrappers(self, mapping):
-        max_video_metadata_sequences = (
-            envs.TOKENSPEED_MM_VIDEO_ENCODER_CUDA_GRAPH_MAX_SEQUENCES_PER_BATCH.get()
-        )
-        if max_video_metadata_sequences is not None:
-            max_video_metadata_sequences = max(1, max_video_metadata_sequences)
-        # Image and video encode through the identical captured region
-        # (``visual.forward_blocks`` over the same post-merge token buckets), so
-        # one wrapper serves both -- ``pre_encode`` selects the grid field per
-        # item by modality. Sharing a single set of budget graphs (rather than
-        # one set per modality) halves the captured-graph GPU memory. The video
-        # metadata-sequence policy is the superset (a video batch packs more
-        # sequences per item than an image batch at a given token budget), so it
-        # also covers image batches.
-        shared = self._build_encoder_cudagraph_wrapper(
-            mapping,
-            max_metadata_sequences_per_batch=max_video_metadata_sequences,
-            metadata_sequence_budget_from_encoder_output_budget=(
-                max_video_metadata_sequences is None
-            ),
-        )
+    def make_encoder_cudagraph_wrappers(self, mapping: Mapping) -> dict:
+        shared = self.visual.make_encoder_cudagraph_wrapper(mapping)
         return {"image_encoder": shared, "video_encoder": shared}
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
-
-    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None) -> None:
-        # The forward taps only layer inputs, so explicit id i (captured at
-        # i + 1) must leave a next layer; there is no post-loop final-norm tap.
-        if layer_ids is not None:
-            num_layers = len(self.model.layers)
-            invalid = [val for val in layer_ids if val + 1 >= num_layers]
-            if invalid:
-                raise ValueError(
-                    "Qwen3.5 taps layer i + 1's input for EAGLE3 target layer "
-                    f"i; got ids {invalid} for {num_layers} target layers."
-                )
-        super().set_eagle3_layers_to_capture(layer_ids)
-
-    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
-        self.require_aux_capture()
-        # DFLASH checkpoints name 0-indexed target layer outputs. A layer
-        # captures the residual entering it, so capture at i + 1 for layer i's output.
-        num_layers = len(self.model.layers)
-        if len(set(layer_ids)) != len(layer_ids):
-            raise ValueError("DFLASH target_layer_ids must be unique.")
-        invalid = [val for val in layer_ids if val < 0 or val + 1 >= num_layers]
-        if invalid:
-            raise ValueError(
-                "DFLASH target_layer_ids must map to capturable target layer "
-                f"outputs. Got invalid ids {invalid}; valid range is "
-                f"[0, {num_layers - 2}] for {num_layers} target layers."
-            )
-        self.model.layers_to_capture = {val + 1 for val in layer_ids}
-        sorted_capture_layers = sorted(self.model.layers_to_capture)
-        self.model._dflash_capture_idx_map = {
-            layer_idx: i for i, layer_idx in enumerate(sorted_capture_layers)
-        }
 
     @override
     def prepare_model_kwargs(

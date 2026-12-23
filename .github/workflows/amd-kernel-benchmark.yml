@@ -5,18 +5,7 @@ name: AMD Kernel Benchmark
 # waiting for model tests. Pull requests always start it, so it always reports
 # `finish`; plan.py decides whether the benchmark runs.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "python/pyproject.toml"
-      - "python/tokenspeed/**"
-      - "tokenspeed-kernel/**"
-      - "tokenspeed-kernel-amd/**"
-      - "tokenspeed-engine/**"
-      - "tokenspeed-scheduler/**"
-      - "test/**"
-      - ".github/workflows/amd-kernel-benchmark.yml"
-      - ".github/actions/run-arc/**"
+  workflow_call:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
@@ -47,7 +36,7 @@ jobs:
       kernel_benchmark_has_tasks: ${{ steps.plan.outputs.kernel_benchmark_has_tasks }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install plan dependency
         # pypi.org occasionally returns "Content-Type: Unknown" for the simple
@@ -81,7 +70,7 @@ jobs:
     continue-on-error: ${{ matrix.optional }}
     steps:
       - name: Checkout CI actions
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/actions
           persist-credentials: false

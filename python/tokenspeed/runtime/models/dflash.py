@@ -67,6 +67,7 @@ from tokenspeed.runtime.layers.paged_attention import (
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import (
     Phi3LongRoPEScaledRotaryEmbedding,
+    RopeScaling,
     RotaryEmbedding,
     deepseek_yarn_native_positions,
     get_rope,
@@ -77,7 +78,7 @@ from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
 from tokenspeed.runtime.models.utils import validate_attention_partition
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
-from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.env import dflash_batch_invariant, global_server_args_dict
 from tokenspeed.runtime.utils.server_args import spec_rope_positions
 from tokenspeed.runtime.utils.spec_block_geometry import read_checkpoint_block_size
 
@@ -112,6 +113,11 @@ def _draft_rope_cache_positions(
 
 
 class DFlashAttention(nn.Module):
+    # Optional dense K|V rows saved when qkv_proj.weight is packed (e.g. NZ).
+    # Declared on the class so subclasses that bypass DFlashAttention.__init__
+    # (such as MiniMaxM3DSparkAttention) still satisfy kv_proj_weight().
+    _nd_kv_weight: torch.Tensor | None = None
+
     def __init__(
         self,
         config,
@@ -142,6 +148,7 @@ class DFlashAttention(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
+        self._nd_kv_weight: torch.Tensor | None = None
 
         self.qkv_proj = QKVParallelLinear(
             self.hidden_size,
@@ -159,7 +166,7 @@ class DFlashAttention(nn.Module):
         # not cover: plan it at construction when the draft is batch-invariant
         # (no post-load hook, which would make the draft refuse an in-place reload).
         self.kv_proj_plan: KernelPlan | None = None
-        if global_server_args_dict["enable_draft_forward_batch_invariant"]:
+        if dflash_batch_invariant():
             self.kv_proj_plan = plan_dense_gemm(
                 mode="mm",
                 input_size=self.hidden_size,
@@ -189,14 +196,31 @@ class DFlashAttention(nn.Module):
         else:
             rope_theta = float(getattr(config, "rope_theta", 1000000))
             rope_scaling = getattr(config, "rope_scaling", None)
+        target_context = getattr(config, "dflash_target_context_len", None)
+        max_position = int(getattr(config, "max_position_embeddings", 32768))
+        verify_width = global_server_args_dict.get("speculative_num_draft_tokens")
+        if (
+            target_context is not None
+            and target_context <= max_position
+            and verify_width
+            and (
+                rope_scaling is None
+                or RopeScaling.type_from_dict(rope_scaling) == "default"
+            )
+        ):
+            # Default RoPE has fixed frequencies. Extend the table for draft
+            # queries past the last admitted position when serving to its limit.
+            max_position = max(
+                max_position, spec_rope_positions(target_context, verify_width)
+            )
         self.rotary_emb = get_rope(
             self.head_dim,
             rotary_dim=self.head_dim,
-            max_position=int(getattr(config, "max_position_embeddings", 32768)),
+            max_position=max_position,
             base=rope_theta,
             rope_scaling=rope_scaling,
             cache_position_count=_draft_rope_cache_positions(
-                rope_scaling, getattr(config, "dflash_target_context_len", None)
+                rope_scaling, target_context
             ),
         )
 
@@ -228,6 +252,12 @@ class DFlashAttention(nn.Module):
         output, _ = self.o_proj(attn_output)
         return output
 
+    def kv_proj_weight(self) -> torch.Tensor:
+        """Read the dense K|V rows saved before any QKV weight packing."""
+        if self._nd_kv_weight is not None:
+            return self._nd_kv_weight
+        return self.qkv_proj.weight[self.q_size : self.q_size + 2 * self.kv_size]
+
     def kv_proj_only(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -236,7 +266,7 @@ class DFlashAttention(nn.Module):
             getattr(qkv_proj, "quant_method", None), UnquantizedLinearMethod
         ) and hasattr(qkv_proj, "weight"):
             kv_slice = slice(self.q_size, self.q_size + 2 * self.kv_size)
-            weight = qkv_proj.weight[kv_slice]
+            weight = self.kv_proj_weight()
             bias = qkv_proj.bias[kv_slice] if qkv_proj.bias is not None else None
             if self.kv_proj_plan is not None:
                 kv = kernel_mm(hidden_states, weight, bias=bias, plan=self.kv_proj_plan)
@@ -427,10 +457,7 @@ class DFlashDecoderLayer(nn.Module):
 
 
 def _require_batch_invariant_draft(layer_cls, config, quant_config) -> None:
-    """Stop the launch when ``--enable-draft-forward-batch-invariant`` names a
-    draft it was not built and checked for: layers of the plain GQA draft layer
-    class (not DFlash2's or another family's), all with a sliding window, and
-    unquantized weights."""
+    """Check the draft geometry qualified for bitwise DFLASH before planning."""
     layer_types = get_dflash_layer_types(config)
     mla = _is_dflash_mla_config(config)
     windowed = layer_types is not None and all(
@@ -443,7 +470,7 @@ def _require_batch_invariant_draft(layer_cls, config, quant_config) -> None:
         or quant_config is not None
     ):
         raise ValueError(
-            "--enable-draft-forward-batch-invariant supports only a DFLASH GQA "
+            "Bitwise numerics support only a DFLASH GQA "
             "draft with sliding-window layers and unquantized weights; got "
             f"layer class {layer_cls.__name__}, mla={mla}, "
             f"layer_types={layer_types}, quantized={quant_config is not None}"
@@ -508,7 +535,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
     ) -> None:
         super().__init__()
         self.config = config
-        if global_server_args_dict["enable_draft_forward_batch_invariant"]:
+        if dflash_batch_invariant():
             _require_batch_invariant_draft(self.decoder_layer_cls, config, quant_config)
         # Under attention DP, a rank whose DP group holds no request skips the
         # draft, so the MLP is replicated (Mapping.replicated_for_draft) to
@@ -708,7 +735,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             attn = layer.self_attn
             width = 2 * attn.kv_size
             source = slice(attn.q_size, attn.q_size + width)
-            weight[offset : offset + width].copy_(attn.qkv_proj.weight[source])
+            weight[offset : offset + width].copy_(attn.kv_proj_weight())
             if bias is not None:
                 bias[offset : offset + width].copy_(attn.qkv_proj.bias[source])
             offset += width
@@ -756,13 +783,13 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         self.context_kv_plan = plan
         return True
 
-    def _zeroed_residual(self, template: torch.Tensor) -> torch.Tensor:
-        """The residual stream the layers accumulate into, cleared in place.
+    def _acquire_residual_buffer(self, template: torch.Tensor) -> torch.Tensor:
+        """Return an uninitialized static residual slice matching ``template``.
 
-        The layers write through it, so it may not be shared with anything
-        that outlives one forward; nothing does. Growing it during device graph
-        capture would hand a later graph memory owned by an earlier graph's
-        private pool, so capture allocates instead of resizing.
+        The layers accumulate into this workspace for a single forward only.
+        Growing it during device graph capture would hand a later graph memory
+        owned by an earlier graph's private pool, so capture allocates instead
+        of resizing.
         """
         buffer = self._residual_buffer
         rows = int(template.shape[0])
@@ -774,11 +801,19 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             or buffer.device != template.device
         ):
             if is_current_stream_capturing(template.device):
-                return torch.zeros_like(template)
+                return torch.empty_like(template)
             with persistent_workspace_region():
-                self._residual_buffer = torch.zeros_like(template)
+                self._residual_buffer = torch.empty_like(template)
             return self._residual_buffer
-        residual = buffer[:rows]
+        return buffer[:rows]
+
+    def borrow_residual_buffer(self, template: torch.Tensor) -> torch.Tensor:
+        """Borrow the static residual slice matching ``template`` for fused zeroing."""
+        return self._acquire_residual_buffer(template)
+
+    def _zeroed_residual(self, template: torch.Tensor) -> torch.Tensor:
+        """The residual stream the layers accumulate into, cleared in place."""
+        residual = self._acquire_residual_buffer(template)
         residual.zero_()
         return residual
 
@@ -790,6 +825,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         positions: torch.Tensor,
         input_lengths: torch.Tensor | None = None,
         input_embeds: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
         **kwargs,
     ) -> LogitsProcessorOutput:
         if input_embeds is None:
@@ -798,8 +834,20 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             hidden_states = self.fc.weight.new_empty((0, int(self.config.hidden_size)))
             residual = None
         else:
-            hidden_states = input_embeds
-            residual = self._zeroed_residual(input_embeds)
+            # The shared target embedding can be FP32 (Ergo) while the draft
+            # decoder and its residual stream use BF16.
+            hidden_states = input_embeds.to(self.norm.weight.dtype)
+            if residual is None:
+                residual = self._zeroed_residual(hidden_states)
+            elif (
+                residual.shape != hidden_states.shape
+                or residual.dtype != hidden_states.dtype
+                or residual.device != hidden_states.device
+            ):
+                raise ValueError(
+                    "DFlashDraftModel external residual must match the draft "
+                    "hidden states in shape, dtype, and device."
+                )
 
         hidden_states = self.run_decoder(positions, hidden_states, residual, ctx)
 

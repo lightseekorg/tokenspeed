@@ -26,11 +26,12 @@ the first rank takes the frontend's requests and relays them across the
 attention-TP group, the loop (``ts-control``'s ``encode``) batches them and
 leases each item a slot of the send ring, and the sender (``ts-pd``'s
 ``epd::sender``) writes the rows to the prefill ranks. Python owns the vision
-tower, the embedding cache and the ring's memory. Its data plane, on the
+tower, the cached tensors and the ring's memory. Its data plane, on the
 forward thread:
 
 * ``admit``: take requests, open their shared-memory pixels on every rank
-  before any rank consumes them, and look their items up in the cache;
+  before any rank consumes them;
+* ``apply_cache``: execute the host's placements and attach TP-agreed hits;
 * ``encode``: run the tower on a batch's other items, cache the results, and
   copy each item's rows into its send slot;
 
@@ -46,15 +47,13 @@ import os
 import threading
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.distributed as dist
 
-from tokenspeed.runtime.cache.embedding_cache import (
-    EmbeddingCache,
-    TieredEmbeddingCache,
-)
+from tokenspeed.runtime.cache.embedding_cache import EmbeddingStorage
+from tokenspeed.runtime.cache.l2.embedding import PAGE_BYTES
 from tokenspeed.runtime.engine import zmq_wire
 from tokenspeed.runtime.engine.gc_hooks import (
     FULL_COLLECTION_INTERVAL,
@@ -63,6 +62,7 @@ from tokenspeed.runtime.engine.gc_hooks import (
 )
 from tokenspeed.runtime.engine.io_struct import MsgpackDecoder
 from tokenspeed.runtime.epd.encode_worker import EncodeRequest
+from tokenspeed.runtime.epd.recv_pool import RVQ_HTTP_MAX_SHARD_BYTES, use_http_rvq
 from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.multimodal.embedder import _item_token_count
@@ -137,25 +137,6 @@ def embedding_cache_bytes(env_field) -> int:
     return mb * 1024 * 1024
 
 
-def make_embedding_cache(l1_bytes: int, l2_bytes: int, device: str):
-    """The embedding cache: VRAM only, or with a host-DRAM tier catching the
-    VRAM tier's evictions when ``l2_bytes > 0``.
-
-    Both capacities are per encode rank: at TP>1 every rank keeps its own.
-    """
-    if l2_bytes > 0:
-        logger.info(
-            f"EPD encode embedding cache: L1(VRAM)={l1_bytes >> 20:d} MiB, L2(host "
-            f"DRAM)={l2_bytes >> 20:d} MiB",
-        )
-        return TieredEmbeddingCache(l1_bytes, l2_bytes, device=device)
-    logger.info(
-        f"EPD encode embedding cache: L1(VRAM)={l1_bytes >> 20:d} MiB (host-DRAM L2 "
-        "disabled)",
-    )
-    return EmbeddingCache(l1_bytes)
-
-
 class SendRing:
     """The send ring: equal slots the transfer engine reads each item's rows
     (and deepstack rows) from, registered by the host's sender once.
@@ -166,11 +147,25 @@ class SendRing:
     """
 
     def __init__(
-        self, *, slots: int, slot_bytes: int, deepstack: bool, device: Any
+        self,
+        *,
+        slots: int,
+        slot_bytes: int,
+        deepstack: bool,
+        device: Any,
+        http_rvq: bool,
     ) -> None:
         self.slots = slots
         self.slot_bytes = slot_bytes
-        self.buffer = torch.empty(slots * slot_bytes, dtype=torch.uint8, device=device)
+        self.http_rvq = http_rvq
+        if http_rvq and deepstack:
+            raise ValueError("HTTP EPD requires RVQ without deepstack")
+        self.buffer = torch.empty(
+            slots * slot_bytes,
+            dtype=torch.uint8,
+            device="cpu" if http_rvq else device,
+            pin_memory=http_rvq and torch.device(device).type in ("cuda", "npu"),
+        )
         self.deepstack_buffer = (
             torch.empty(slots * slot_bytes, dtype=torch.uint8, device=device)
             if deepstack
@@ -187,12 +182,19 @@ class SendRing:
     def _copy(self, buffer: torch.Tensor, slot: int, rows: torch.Tensor) -> int:
         nbytes = rows.numel() * rows.element_size()
         if nbytes > self.slot_bytes:
+            if self.http_rvq:
+                raise ValueError(
+                    f"EPD RVQ HTTP embedding {nbytes} B exceeds the "
+                    f"{self.slot_bytes} B send slot limit"
+                )
             raise ValueError(
                 f"EPD encode embedding {nbytes} B exceeds the send slot's "
                 f"{self.slot_bytes} B; raise TOKENSPEED_EPD_ENCODE_RING_SLOT_MB"
             )
         start = slot * self.slot_bytes
-        buffer[start : start + nbytes].view(rows.dtype).copy_(rows.reshape(-1))
+        buffer[start : start + nbytes].view(rows.dtype).copy_(
+            rows.reshape(-1), non_blocking=self.http_rvq
+        )
         return nbytes
 
     def copy_into(self, slot: int, item: MultimodalDataItem) -> tuple:
@@ -200,6 +202,8 @@ class SendRing:
         current stream; ``(rows, hidden, dtype, bytes, deepstack width,
         deepstack bytes)``."""
         encoded = item.encoded
+        if self.http_rvq and encoded.dtype != torch.int32:
+            raise ValueError("HTTP EPD accepts only int32 RVQ rows")
         nbytes = self._copy(self.buffer, slot, encoded)
         deep_width = deep_nbytes = 0
         deep = item.encoded_deepstack
@@ -255,16 +259,21 @@ class EncodeSettings:
             deepstack.
         max_batch_tokens: The most vision tokens a forward embeds.
         max_batch_items: The most items a forward embeds.
+        cache_device_bytes: Device bytes available to the embedding cache.
+        cache_host_pages: Whole pages in this rank's Host buffer.
+        cache_page_bytes: Size of each Host page in bytes.
     """
 
     rank: int
     tp_ranks: tuple[int, ...]
     collective_bind_host: str
+    cpu_collective_timeout_seconds: float | None
     handshake_address: str | None
     engine_index: int
     ready_response: bytes | None
     bootstrap_port: int | None
     bootstrap_url: str
+    http_rvq: bool
     library: str
     local_ip: str
     protocol: str
@@ -277,6 +286,9 @@ class EncodeSettings:
     ring_deepstack_base: int
     max_batch_tokens: int
     max_batch_items: int
+    cache_device_bytes: int
+    cache_host_pages: int
+    cache_page_bytes: ClassVar[int] = PAGE_BYTES
     metrics_enabled: bool
     metrics_prometheus_dir: str | None
     metrics_relay_endpoint: str | None
@@ -293,15 +305,15 @@ class EncodeDataPlane:
     """An encode rank's device side, which the host's forward thread and
     control thread call.
 
-    Every rank of the attention-TP group gets the same calls in the same
-    order, so the ranks' caches answer alike and their batches match.
+    The host agrees on hits before issuing a batch. Each rank may use
+    different local pages for the same embedding.
     """
 
     def __init__(
         self,
         *,
         model,
-        cache,
+        cache: EmbeddingStorage,
         ring: SendRing,
         device: Any,
         tp_cpu_group,
@@ -355,9 +367,8 @@ class EncodeDataPlane:
                     logger.warning("encoder metric observer unavailable", exc_info=True)
         self._observe("start", [])
 
-    def admit(self, requests: list[tuple[int, list[bytes]]]) -> list[bool]:
-        """Take encode requests ``(admission, wire frames)``; say for each
-        whether the cache holds its item.
+    def admit(self, requests: list[tuple[int, list[bytes]]]) -> None:
+        """Keep pixels until the host resolves cache hits across the TP group.
 
         A request carries one item; one that does not is still taken, so its
         shared-memory pixels are consumed, and the host releases it.
@@ -377,32 +388,24 @@ class EncodeDataPlane:
             # Consuming a segment unlinks it, even on a cache hit: every rank
             # opens all of them before any rank consumes one.
             dist.barrier(group=self._tp_cpu_group)
-        cached = []
         for admission, request in decoded:
-            single = len(request.items) == 1
-            hit = False
             for item in request.items:
-                entry = (
-                    self._cache.get(item.hash)
-                    if single and item.hash is not None
-                    else None
-                )
                 if item.feature_shm is not None:
                     handle, item.feature_shm = item.feature_shm, None
-                    if entry is None:
-                        item.feature = handle.consume()
-                    else:
-                        handle.consume()
-                if entry is not None:
-                    # The (rows, deepstack rows) pair: both halves go out.
-                    item.encoded, item.encoded_deepstack = entry
-                    hit = True
-            if single:
+                    item.feature = handle.consume()
+            if len(request.items) == 1:
                 item = request.items[0]
                 self._observe("admit", [item])
                 self._items[admission] = item
-            cached.append(hit)
-        return cached
+
+    def apply_cache(self, loads, hits, fill, evictions, discard) -> None:
+        """Apply one ordered cache plan from the encode loop."""
+        for admission, value in self._cache.apply(
+            loads, hits, fill, evictions, discard
+        ):
+            item = self._items[admission]
+            item.feature = None
+            item.encoded, item.encoded_deepstack = value
 
     def release(self, admissions: list[int]) -> None:
         """Forget admitted requests that will not be encoded."""
@@ -423,51 +426,52 @@ class EncodeDataPlane:
         the cache did not hold, cache them, and copy every item's rows into
         its slot. An item that fails, or a tower failure, fails only its own
         rooms."""
-        entries = [
-            (admission, slot, self._items.pop(admission)) for admission, slot in batch
-        ]
-        misses = [item for _, _, item in entries if item.encoded is None]
-        failure = None
-        try:
-            by_modality: dict = {}
-            for item in misses:
-                by_modality.setdefault(item.modality, []).append(item)
-            with torch.inference_mode():
-                for modality, items in by_modality.items():
-                    output = self._feature_fn(modality)(items)
-                    assign_encoded_embeddings(items, output, self._model)
-        except Exception as error:  # noqa: BLE001 - fails this batch's rooms only
-            logger.exception("an EPD encode batch failed")
-            failure = f"the vision tower failed: {error}"
+        hits, misses = [], []
+        for admission, slot in batch:
+            item = self._items.pop(admission)
+            entries = misses if item.encoded is None else hits
+            entries.append((admission, slot, item))
+
+        # Let the sender see completed hits while the tower runs on misses.
+        if hits:
+            self._publish(hits, from_cache=True, failure=None)
+        if misses:
+            failure = None
+            try:
+                by_modality: dict = {}
+                for _, _, item in misses:
+                    by_modality.setdefault(item.modality, []).append(item)
+                with torch.inference_mode():
+                    for modality, items in by_modality.items():
+                        output = self._feature_fn(modality)(items)
+                        assign_encoded_embeddings(items, output, self._model)
+            except Exception as error:  # noqa: BLE001 - fails this batch's misses only
+                logger.exception("an EPD encode batch failed")
+                failure = f"the vision tower failed: {error}"
+            self._publish(misses, from_cache=False, failure=failure)
+        self._observe("encoded", [])
+        self._gc_hooks.note_round(forwarded=True)
+
+    def _publish(self, entries, *, from_cache: bool, failure: str | None) -> None:
         outcomes = []
         for admission, slot, item in entries:
             if failure is not None:
                 outcomes.append((admission, failure))
                 continue
             try:
-                outcomes.append((admission, self._ring.copy_into(slot, item)))
+                result = self._ring.copy_into(slot, item)
             except ValueError as error:
                 outcomes.append((admission, str(error)))
-        if failure is None:
-            for item in misses:
-                if item.hash is None:
-                    continue
-                # Cache the pair: a later hit ships the deepstack rows too.
-                deep = item.encoded_deepstack
-                nbytes = item.encoded.numel() * item.encoded.element_size()
-                if deep is not None:
-                    nbytes += deep.numel() * deep.element_size()
-                self._cache.put(item.hash, (item.encoded, deep), nbytes)
+                continue
+            outcomes.append((admission, result))
+            if not from_cache and item.hash is not None:
+                self._cache.stage(admission, (item.encoded, item.encoded_deepstack))
         event = None
         if self._device.type in ("cuda", "npu"):
             event = torch.get_device_module(self._device.type).Event()
             event.record()
         with self._lock:
             self._copies.append((event, outcomes))
-        # Every rank embeds the same batches, so the ranks collect in the
-        # same one.
-        self._observe("encoded", [])
-        self._gc_hooks.note_round(forwarded=True)
 
     def encoded(self) -> list[tuple]:
         """The items whose rows reached their slots since the last call:
@@ -492,6 +496,18 @@ class EncodeDataPlane:
             for admission, outcome in done
         ]
 
+    def rvq_bytes(self, slot: int, nbytes: int) -> bytes:
+        """Snapshot a pinned slot after its encode-copy event completed."""
+        ring = self._ring
+        if (
+            not ring.http_rvq
+            or not 0 <= slot < ring.slots
+            or not 0 < nbytes <= ring.slot_bytes
+        ):
+            raise ValueError("Invalid EPD HTTP RVQ send slot or byte count")
+        start = slot * ring.slot_bytes
+        return ring.buffer[start : start + nbytes].numpy().tobytes()
+
 
 class EncodeBootstrap:
     """One encode rank, built: the settings the host starts from and the
@@ -508,6 +524,15 @@ class EncodeBootstrap:
         connection: Connection,
         metrics_relay_endpoint: str | None,
     ) -> None:
+        from tokenspeed_engine import _host
+
+        # Older hosts expect hit decisions from admit even with caching disabled.
+        if not getattr(_host, "epd_embedding_cache_v1", False):
+            raise RuntimeError(
+                "EPD encode requires native embedding cache support. "
+                "Upgrade or rebuild tokenspeed-engine together with this runtime."
+            )
+
         from tokenspeed.runtime.configs.model_config import ModelConfig
         from tokenspeed.runtime.distributed.process_group_manager import (
             process_group_manager as pg_manager,
@@ -530,6 +555,7 @@ class EncodeBootstrap:
         attn_tp_rank = mapping.attn.tp_rank
         gpu_id = mapping.gpu_id
         device = torch.device(server_args.device, gpu_id)
+        http_rvq = use_http_rvq()
         faulthandler.enable()
         configure_logger(server_args, prefix=f" ATTN TP RANK {attn_tp_rank}")
         install_jit_compile_check()
@@ -568,16 +594,24 @@ class EncodeBootstrap:
         self._multimodal_encoder_dtype = model_runner.multimodal_encoder_dtype
 
         slot_mb = envs.TOKENSPEED_EPD_ENCODE_RING_SLOT_MB.get()
+        slot_bytes = slot_mb << 20 if slot_mb else _DEFAULT_RING_SLOT_BYTES
         ring = SendRing(
             slots=envs.TOKENSPEED_EPD_ENCODE_RING_SLOTS.get(),
-            slot_bytes=slot_mb << 20 if slot_mb else _DEFAULT_RING_SLOT_BYTES,
+            slot_bytes=(
+                min(slot_bytes, RVQ_HTTP_MAX_SHARD_BYTES) if http_rvq else slot_bytes
+            ),
             deepstack=getattr(model, "num_deepstack_embeddings", 0) > 0,
             device=device,
+            http_rvq=http_rvq,
         )
-        cache = make_embedding_cache(
+        cache = EmbeddingStorage(
             embedding_cache_bytes(envs.TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB),
             embedding_cache_bytes(envs.TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB),
-            device,
+            torch.device(device),
+        )
+        host_pages = cache.host.page_count if cache.host else 0
+        logger.info(
+            f"EPD embedding cache per rank: L1={cache.device_bytes >> 20} MiB, L2={host_pages} pages"
         )
         tp_ranks = tuple(mapping.attn.tp_group)
         tp_cpu_group = (
@@ -612,6 +646,7 @@ class EncodeBootstrap:
             rank=global_rank,
             tp_ranks=tp_ranks,
             collective_bind_host=self._collective_host,
+            cpu_collective_timeout_seconds=server_args.cpu_collective_timeout_seconds,
             handshake_address=(server_args.zmq_handshake_endpoint() if first else None),
             engine_index=server_args.zmq_engine_index,
             ready_response=zmq_wire.encode(ready_response) if first else None,
@@ -620,9 +655,10 @@ class EncodeBootstrap:
                 f"http://{join_host_port(bootstrap_host, server_args.disaggregation_bootstrap_port)}"
                 "/route"
             ),
-            library=mooncake_library(),
+            http_rvq=http_rvq,
+            library="" if http_rvq else mooncake_library(),
             local_ip=local_ip,
-            protocol=mooncake_protocol(),
+            protocol="" if http_rvq else mooncake_protocol(),
             ib_device=server_args.disaggregation_ib_device or "",
             bootstrap_timeout_s=float(
                 envs.TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
@@ -634,6 +670,8 @@ class EncodeBootstrap:
             ring_deepstack_base=regions[1][0] if len(regions) > 1 else 0,
             max_batch_tokens=server_args.chunked_prefill_size or 8192,
             max_batch_items=server_args.max_num_seqs,
+            cache_device_bytes=cache.device_bytes,
+            cache_host_pages=host_pages,
             metrics_enabled=server_args.enable_metrics,
             metrics_prometheus_dir=(
                 os.environ["PROMETHEUS_MULTIPROC_DIR"]
@@ -679,8 +717,7 @@ class EncodeBootstrap:
         return gathered
 
     def report_ready(self) -> None:
-        """Tell the launcher the rank is serving. An encode rank has no
-        cache, so the token fields only keep the ready message's shape."""
+        """Report readiness. An encode rank has no KV token capacity."""
         server_args = self._server_args
         context_len = self._model_config.context_len
         self._connection.send(

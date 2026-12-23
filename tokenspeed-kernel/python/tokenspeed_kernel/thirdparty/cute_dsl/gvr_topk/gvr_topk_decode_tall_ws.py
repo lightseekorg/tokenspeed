@@ -52,9 +52,10 @@ from cutlass.cute import runtime as _crt
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
-
-from . import gvr_topk_decode_self_sampling as C
-from .gvr_topk_decode_self_sampling import (
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+    gvr_topk_decode_self_sampling as C,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling import (
     _NEG_INF,
     GvrMainKernel,
     QUADC_CLUS__main,

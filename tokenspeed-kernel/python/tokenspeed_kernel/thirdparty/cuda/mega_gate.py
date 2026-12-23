@@ -23,13 +23,13 @@
 from __future__ import annotations
 
 import math
-import threading
-from collections.abc import Callable
 from functools import lru_cache
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled, prepare_cuda_toolkit_env
-from tokenspeed_kernel.workspace import persistent_workspace_region
+from tokenspeed_kernel.thirdparty.cuda._deep_gemm_workspace import (
+    DeepGemmStreamWorkspace,
+)
 
 # DeepGEMM's own limits.
 _MAX_TOKENS = 1 << 20
@@ -37,10 +37,11 @@ _MAX_EXPERTS = 512
 _MAX_TOPK = 32
 _HIDDEN_ALIGNMENT = 256
 _EXPERT_ALIGNMENT = 4
-# Small batches below MEGA_GATE_MIN_TOKENS run faster via dsv4_linear_fp32 +
-# cuda_sqrt_softplus_topk in CUDA-graph decode on SM103; larger batches up to
-# MEGA_GATE_MAX_TOKENS warm and dispatch deep_gemm.bf16_mega_gate.
-MEGA_GATE_MIN_TOKENS = 1024
+# Crossover measured on SM103 and applied across the SM100-family capability
+# gate (10.0..10.9): tiny batches below MEGA_GATE_MIN_TOKENS run faster via
+# dsv4_linear_fp32 + cuda_sqrt_softplus_topk in CUDA-graph decode, while larger
+# batches up to MEGA_GATE_MAX_TOKENS warm and dispatch deep_gemm.bf16_mega_gate.
+MEGA_GATE_MIN_TOKENS = 48
 MEGA_GATE_MAX_TOKENS = 65536
 # Constants of DeepGEMM's sm100_bf16_mega_gate configuration heuristic.
 _KERNEL_EXPERT_ALIGNMENT = 128
@@ -297,44 +298,8 @@ def is_bf16_mega_gate_available() -> bool:
     return True
 
 
-# Process-wide DeepGEMM stream-barrier registry: DeepGEMM caches one barrier per
-# (device, cuda_stream) in its C++ state, so we track initialized streams here
-# to ensure each stream's first launch runs inside persistent_workspace_region.
-_stream_lock = threading.Lock()
-_initialized_streams: set[tuple[int, int]] = set()
-
-
-def _launch_in_stream_workspace(
-    device: torch.device, launch: Callable[[], tuple[torch.Tensor, torch.Tensor]]
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run ``launch`` inside the workspace region on a stream's first call.
-
-    DeepGEMM caches one zeroed score barrier per CUDA stream at the first
-    launch on that stream. That launch runs inside the runtime's persistent
-    workspace region, so the barrier keeps its address and zeros across a
-    memory release instead of pinning an ordinary allocator segment. A capture
-    on a stream without that launch fails instead of allocating the barrier
-    from the graph's pool.
-    """
-    device_index = (
-        device.index if device.index is not None else torch.cuda.current_device()
-    )
-    stream_key = (device_index, int(torch.cuda.current_stream(device).cuda_stream))
-    if stream_key in _initialized_streams:
-        return launch()
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "bf16_mega_gate needs an uncaptured launch on this CUDA stream before "
-            "graph capture, so its per-stream barrier is allocated in the "
-            "workspace region"
-        )
-    with _stream_lock:
-        if stream_key in _initialized_streams:
-            return launch()
-        with persistent_workspace_region():
-            result = launch()
-        _initialized_streams.add(stream_key)
-        return result
+_stream_workspace = DeepGemmStreamWorkspace("bf16_mega_gate")
+_initialized_streams = _stream_workspace._initialized_streams
 
 
 def bf16_mega_gate(
@@ -481,7 +446,7 @@ def bf16_mega_gate(
             out=None if out is None else (out[1], out[0]),
         )
 
-    topk_ids, topk_weights = _launch_in_stream_workspace(device, launch)
+    topk_ids, topk_weights = _stream_workspace.launch(device, launch)
     if out is not None:
         return out
     return topk_weights, topk_ids

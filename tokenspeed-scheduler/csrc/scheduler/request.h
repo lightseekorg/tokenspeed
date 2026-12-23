@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <limits>
@@ -37,7 +38,7 @@
 #include "fsm/forward_events.h"
 #include "fsm/forward_states.h"
 #include "fsm/states.h"
-#include "scheduler/request_spec.h"
+#include "core/request_spec.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -48,6 +49,7 @@ public:
 
     // Last reason a hinted reader kept local admission available. Emitted only when it takes it.
     const char* peer_local_reason{nullptr};
+    std::chrono::steady_clock::time_point SubmittedAt() const { return submitted_at_; }
     const std::string& Id() const { return id_; }
     std::uint64_t AdmissionId() const { return admission_id_; }
     std::uint64_t NextRestoreSequence() {
@@ -174,7 +176,9 @@ public:
             generated_tokens_at_admission_ = GeneratedTokens();
         }
         state_ = std::visit(
-            [&event](auto&& state) -> fsm::State { return fsm::ToState(std::forward<Event>(event)(std::move(state))); },
+            [&event](auto&& state) -> fsm::State {
+                return fsm::ToState(std::forward<Event>(event)(std::forward<decltype(state)>(state)));
+            },
             std::move(state_));
         if constexpr (std::same_as<std::remove_cvref_t<Event>, fsm::SchedulePrefillFirstChunkEvent>) {
             forwardResources("first admission").req_pool_index.BindOwner(id_, admission_id_);
@@ -437,6 +441,7 @@ private:
         return std::int64_t{safe_steps} * (std::int64_t{retraction_count_} + 1);
     }
 
+    std::chrono::steady_clock::time_point submitted_at_{std::chrono::steady_clock::now()};
     std::string id_;
     std::uint64_t admission_id_{0};
     std::uint64_t restore_sequence_{0};

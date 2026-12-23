@@ -187,7 +187,13 @@ _EXTENDS = [40, 24, 12]
 def test_selected_pools_expand_to_the_fused_selection() -> None:
     batch = _batch(_PREFIXES, _EXTENDS, seed=3)
     rows = torch.arange(batch["q"].shape[0], device="cuda")
-    slots, lens = _expand(batch, _select_pools(batch, rows), rows)
+    pools = _select_pools(batch, rows)
+    # Scored rows return request-local pool ids even after the first request.
+    visible = batch["causal_lens"] // _POOL
+    scored = visible > _TOPK_POOLS
+    selected = pools[scored]
+    assert torch.all((selected >= 0) & (selected < visible[scored, None]))
+    slots, lens = _expand(batch, pools, rows)
     fused = kpool_prefill_topk(
         batch["q"],
         batch["cache"],

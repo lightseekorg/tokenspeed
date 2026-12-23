@@ -20,12 +20,16 @@
 
 
 import logging
+import math
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
 
 import torch
-from tokenspeed_kernel.ops.communication.peer_weights import PreparedExpertWeights
+from tokenspeed_kernel.ops.communication.peer_weights import (
+    ExpertWeightStorage,
+    PreparedExpertWeights,
+)
 from tokenspeed_kernel.ops.moe import (
     MegaMoEStagingBuffers,
 )
@@ -126,6 +130,7 @@ class MoELayer(torch.nn.Module):
         activation: str = "silu",
         activation_situ_beta: float | None = None,
         activation_situ_linear_beta: float | None = None,
+        activation_clamped_relu2_limit: float | None = None,
         activation_alpha=None,
         swiglu_limit=None,
         swiglu_beta: float | None = None,
@@ -145,6 +150,7 @@ class MoELayer(torch.nn.Module):
     ):
         super().__init__()
         self.layer_index = layer_index
+        self.weight_storage: ExpertWeightStorage | None = None
         self.peer_weights = peer_weights
         # Deployment-level override for the activation precision (e.g. a K3
         # w4a8 flag), forcing the value the quant_config would otherwise derive.
@@ -167,6 +173,7 @@ class MoELayer(torch.nn.Module):
         self.activation = activation
         self.activation_situ_beta = activation_situ_beta
         self.activation_situ_linear_beta = activation_situ_linear_beta
+        self.activation_clamped_relu2_limit = activation_clamped_relu2_limit
         if self.activation == "situ" and (
             activation_situ_beta is None
             or activation_situ_beta <= 0
@@ -176,6 +183,20 @@ class MoELayer(torch.nn.Module):
             )
         ):
             raise ValueError("SiTU beta values must be positive")
+        if self.activation == "clamped_relu2":
+            if (
+                activation_clamped_relu2_limit is None
+                or isinstance(activation_clamped_relu2_limit, bool)
+                or not math.isfinite(activation_clamped_relu2_limit)
+                or activation_clamped_relu2_limit <= 0
+            ):
+                raise ValueError(
+                    "clamped_relu2 requires a positive finite activation_clamped_relu2_limit"
+                )
+        elif activation_clamped_relu2_limit is not None:
+            raise ValueError(
+                "activation_clamped_relu2_limit applies only to clamped_relu2 activation"
+            )
         self.swiglu_arg = None
         if self.activation == "swiglu":
             self.swiglu_arg = SwigluArg(alpha=activation_alpha, limit=swiglu_limit)
@@ -576,7 +597,8 @@ class MoELayer(torch.nn.Module):
             top_k=self.top_k,
             swiglu_form=self._swiglu_form(),
             activation_clamped=(
-                self.swiglu_arg is not None and self.swiglu_arg.limit is not None
+                (self.swiglu_arg is not None and self.swiglu_arg.limit is not None)
+                or self.activation_clamped_relu2_limit is not None
             ),
             expert_id_repeats=self.zero_expert_num > 0,
             fp8_scale_block_shape=fp8_scale_block_shape,
@@ -642,7 +664,7 @@ class MoELayer(torch.nn.Module):
             if (
                 self.tp_size != 1
                 or self.ep_size != 1
-                or num_experts != partition.num_experts
+                or num_experts != peer_weights.num_logical_experts
             ):
                 raise ValueError(
                     "Peer weights require local full-expert TP1/EP1 compute"
@@ -666,11 +688,15 @@ class MoELayer(torch.nn.Module):
                 )
             self._storage_spec = replace(
                 self._spec,
+                num_experts=partition.num_experts,
                 ep_rank=partition.rank,
                 ep_size=partition.size,
                 num_local_experts=partition.count,
             )
 
+        # Declared for every layer; the bias-capable weight formats replace them.
+        self.register_parameter("w13_weight_bias", None)
+        self.register_parameter("w2_weight_bias", None)
         create_layer_weights(
             self._storage_spec,
             self,
@@ -744,6 +770,13 @@ class MoELayer(torch.nn.Module):
 
             validate_w8a16_weights(module.w13_weight, module.w13_weight_scale_inv)
             validate_w8a16_weights(module.w2_weight, module.w2_weight_scale_inv)
+        if self.peer_weights is not None and self._quant_kind == "nvfp4":
+            partition = self.peer_weights.partition
+            valid = max(0, self.peer_weights.num_logical_experts - partition.first)
+            if valid < partition.count:
+                # No checkpoint initializes the per-tensor scales of padding rows.
+                module.w13_weight_scale_2.data[valid:].fill_(1)
+                module.w2_weight_scale_2.data[valid:].fill_(1)
         prepared = kernel_moe_process_weights(
             self.plan, module, communication_initializer=initialize_communication
         )
@@ -753,6 +786,8 @@ class MoELayer(torch.nn.Module):
                     "Selected MoE kernel cannot publish processed expert weights"
                 )
             self.peer_weights.publish(self.layer_index, module, prepared)
+        if isinstance(prepared, PreparedExpertWeights):
+            self.weight_storage = prepared.storage
         self._weights_processed = True
 
     def input_buffers(
@@ -769,6 +804,25 @@ class MoELayer(torch.nn.Module):
                     self.plan, self
                 )
         return self._input_buffer_factory(num_tokens, max_tokens)
+
+    def prepare_mega_moe_inputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        max_tokens: int,
+    ) -> object | None:
+        """Stage local inputs before the shared stream joins.
+
+        Pass the result to the next forward as ``routing_prepared``. Plans
+        whose producers already prepared their inputs need no extra work.
+        """
+        prepare = self.plan["prepare_mega_moe_inputs"]
+        if prepare is None:
+            return None
+        return prepare(
+            self.plan, self, hidden_states, topk_ids, topk_weights, max_tokens
+        )
 
     def mega_moe_staging_buffers(self, num_tokens: int) -> MegaMoEStagingBuffers | None:
         """The planned MegaMoE launch's input views for ``num_tokens`` rows.
@@ -833,9 +887,20 @@ class MoELayer(torch.nn.Module):
         return self.plan["supports_out"]
 
     @property
+    def supports_out_addend(self) -> bool:
+        """Whether ``forward`` adds an ``out_addend`` onto its ``out``."""
+        return self.plan["supports_out_addend"]
+
+    @property
     def supports_defer_topk_reduce(self) -> bool:
         """Whether ``forward`` can leave the top-k slot rows to the caller."""
         return self.plan["supports_defer_topk_reduce"]
+
+    @property
+    def overlaps_shared_experts(self) -> bool:
+        """Whether a shared expert issued on an auxiliary stream before
+        ``forward`` runs hidden behind it, in every forward and graph."""
+        return self.plan["overlaps_shared_experts"]
 
     @property
     def supports_deferred_cuda_finalize(self) -> bool:
@@ -936,6 +1001,7 @@ class MoELayer(torch.nn.Module):
         valid_token_mask: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
         defer_topk_reduce: bool = False,
+        out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
         *,
         routing_staged: bool,
     ):
@@ -983,6 +1049,9 @@ class MoELayer(torch.nn.Module):
             defer_topk_reduce: Return the ``[tokens * top_k, hidden]`` top-k
                 slot rows for the caller to reduce; requires
                 ``supports_defer_topk_reduce``.
+            out_addend: Optional producer of rows added to the finalized
+                rows; requires ``out`` and ``supports_out_addend``. See
+                ``moe_apply``.
             routing_staged: Whether the top-k tensors are the staging buffers'
                 routing views filled by a fused router
                 (``mega_moe_staging_buffers``); requires ``x_quantized`` when
@@ -1044,6 +1113,7 @@ class MoELayer(torch.nn.Module):
                 valid_token_mask=valid_token_mask,
                 out=out,
                 defer_topk_reduce=defer_topk_reduce,
+                out_addend=out_addend,
                 routing_staged=routing_staged,
             )
             output_scale = topk_output.output_scale
@@ -1073,6 +1143,7 @@ class MoELayer(torch.nn.Module):
             valid_token_mask=valid_token_mask,
             out=out,
             defer_topk_reduce=defer_topk_reduce,
+            out_addend=out_addend,
             routing_staged=routing_staged,
         )
         if not do_finalize and output[1] is None:

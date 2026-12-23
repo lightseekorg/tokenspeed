@@ -83,8 +83,9 @@ struct RecoveryIndex::Impl {
         bool listed{false};
         std::uint64_t visited{0};
         Node(Impl& owner, RangeKey key, std::int32_t first, std::int32_t end)
-            : owner{owner}, key{key}, first{first}, past_end{end} {}
+            : owner{owner}, key{std::move(key)}, first{first}, past_end{end} {}
         ~Node() {
+            owner.dirty_leaves.erase(this);
             if (left) {
                 std::erase(left->parents, this);
                 if (right) std::erase(right->parents, this);
@@ -101,7 +102,8 @@ struct RecoveryIndex::Impl {
         Entry entry;
         bool counted{false};
         std::uint64_t visited{0};
-        Record(ContentHash hash, std::int32_t tokens, std::size_t groups) : hash{hash}, tokens{tokens}, roots(groups) {}
+        Record(ContentHash hash, std::int32_t tokens, std::size_t groups)
+            : hash{std::move(hash)}, tokens{tokens}, roots(groups) {}
         ~Record() {
             for (const auto& group : roots)
                 for (const auto& root : group) std::erase(root->watchers, this);
@@ -109,16 +111,21 @@ struct RecoveryIndex::Impl {
     };
 
     const CacheStore& store;
-    // Declared before records: registration roots are destroyed while both
+    // Declared before records: registration roots are destroyed while all
     // node registries still exist. Parents are non-owning; children own ranges.
     std::unordered_map<RangeKey, std::weak_ptr<Node>, RangeHash> ranges;
     std::list<Node*> leaves;
+    std::unordered_map<Node*, bool> dirty_leaves;
     std::unordered_map<ContentHash, std::unique_ptr<Record>> records;
     std::uint64_t epoch{0};
     std::uint64_t route_updates{0};
     std::uint64_t range_visits{0};
     std::uint64_t disk_route_losses{0};
-    std::size_t ready{0}, device_ready{0}, pending{0}, disk_recoverable{0}, broken{0};
+    std::size_t ready{0};
+    std::size_t device_ready{0};
+    std::size_t pending{0};
+    std::size_t disk_recoverable{0};
+    std::size_t broken{0};
     explicit Impl(const CacheStore& store) : store{store} {}
 
     CacheKey KeyAt(const Record& record, std::size_t group, std::int32_t block) const {
@@ -285,33 +292,54 @@ struct RecoveryIndex::Impl {
         record.counted = true;
     }
 
-    void Changed(Node& leaf, bool disk_loss) {
-        // One event visits each shared ancestor and affected point once, in
-        // increasing range height. No work depends on unrelated checkpoints.
+    void Changed(Node& leaf, bool disk_loss) { dirty_leaves[&leaf] |= disk_loss; }
+
+    void Flush() {
+        if (dirty_leaves.empty()) return;
+        auto batch = std::exchange(dirty_leaves, {});
         ++epoch;
         FatalCheck(epoch != 0, "recovery mutation epoch overflow");
         std::array<std::vector<Node*>, 32> levels;
-        std::vector<Record*> dirty;
-        levels[0].push_back(&leaf);
-        leaf.visited = epoch;
+        std::vector<std::pair<Record*, bool>> dirty;
+        std::unordered_map<Record*, std::size_t> dirty_pos;
+        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): Refresh reads own record; sums are commutative
+        for (const auto& [leaf, disk_loss] : batch) {
+            if (leaf->visited != epoch) {
+                leaf->visited = epoch;
+                levels[0].push_back(leaf);
+            }
+            // Track disk_loss per dirty record during propagation below via batch flag.
+            (void)disk_loss;
+        }
+        // Propagate counts bottom-up once for the whole batch.
+        std::unordered_set<Node*> disk_loss_nodes;
+        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): order-independent set insertion
+        for (const auto& [leaf, disk_loss] : batch) {
+            if (disk_loss) disk_loss_nodes.insert(leaf);
+        }
         for (auto& level : levels) {
             for (Node* node : level) {
                 if (node->left)
                     for (std::size_t i = 0; i < node->counts.size(); ++i)
                         node->counts[i] = node->left->counts[i] + node->right->counts[i];
+                const bool node_disk_loss = disk_loss_nodes.contains(node);
                 for (Record* record : node->watchers) {
-                    if (record->visited == epoch) continue;
-                    record->visited = epoch;
-                    dirty.push_back(record);
+                    if (auto it = dirty_pos.find(record); it != dirty_pos.end()) {
+                        dirty[it->second].second |= node_disk_loss;
+                        continue;
+                    }
+                    dirty_pos.emplace(record, dirty.size());
+                    dirty.emplace_back(record, node_disk_loss);
                 }
                 for (Node* parent : node->parents) {
+                    if (node_disk_loss) disk_loss_nodes.insert(parent);
                     if (parent->visited == epoch) continue;
                     parent->visited = epoch;
                     levels[parent->key.level].push_back(parent);
                 }
             }
         }
-        for (Record* record : dirty) {
+        for (const auto& [record, disk_loss] : dirty) {
             const bool available = record->entry.Available();
             Refresh(*record);
             if (disk_loss && available && !record->entry.Available()) ++disk_route_losses;
@@ -353,7 +381,10 @@ struct RecoveryIndex::View::State {
     }
 };
 
-RecoveryIndex::View::View(const RecoveryIndex& index) : state_{std::make_unique<State>(*index.impl_)} {}
+RecoveryIndex::View::View(const RecoveryIndex& index) {
+    index.impl_->Flush();
+    state_ = std::make_unique<State>(*index.impl_);
+}
 RecoveryIndex::View::~View() = default;
 RecoveryIndex::View::View(const View& other) : state_{std::make_unique<State>(*other.state_)} {}
 RecoveryIndex::View& RecoveryIndex::View::operator=(const View& other) {
@@ -385,6 +416,7 @@ void RecoveryIndex::View::Apply(std::span<const Change> changes) {
         levels[0].insert(node.get());
     }
     for (auto& level : levels) {
+        // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): commutative per-node count propagation
         for (const auto* node : level) {
             affected.insert(node->watchers.begin(), node->watchers.end());
             if (node->left) {
@@ -395,6 +427,7 @@ void RecoveryIndex::View::Apply(std::span<const Change> changes) {
             for (const auto* parent : node->parents) levels[parent->key.level].insert(parent);
         }
     }
+    // NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration): independent route recomputation per record hash
     for (const auto* record : affected) {
         state_->routes[record->hash] = state_->index->Resolve(
             *record, false,
@@ -486,12 +519,12 @@ RecoveryIndex::Residency::Residency(RecoveryIndex& index, const CacheKey& key, C
     index.Apply(RecoveryResidencyEvent{key, tier, true});
 }
 RecoveryIndex::Residency::Residency(Residency&& other) noexcept
-    : index_{std::exchange(other.index_, nullptr)}, key_{other.key_}, tier_{other.tier_} {}
+    : index_{std::exchange(other.index_, nullptr)}, key_{std::move(other.key_)}, tier_{other.tier_} {}
 RecoveryIndex::Residency& RecoveryIndex::Residency::operator=(Residency&& other) noexcept {
     if (this != &other) {
         Reset();
         index_ = std::exchange(other.index_, nullptr);
-        key_ = other.key_;
+        key_ = std::move(other.key_);
         tier_ = other.tier_;
     }
     return *this;
@@ -508,12 +541,12 @@ void RecoveryIndex::Residency::Reset() noexcept {
 RecoveryIndex::Registration::Registration(RecoveryIndex& index, const ContentHash& hash)
     : index_{&index}, hash_{hash} {}
 RecoveryIndex::Registration::Registration(Registration&& other) noexcept
-    : index_{std::exchange(other.index_, nullptr)}, hash_{other.hash_} {}
+    : index_{std::exchange(other.index_, nullptr)}, hash_{std::move(other.hash_)} {}
 RecoveryIndex::Registration& RecoveryIndex::Registration::operator=(Registration&& other) noexcept {
     if (this != &other) {
         Reset();
         index_ = std::exchange(other.index_, nullptr);
-        hash_ = other.hash_;
+        hash_ = std::move(other.hash_);
     }
     return *this;
 }
@@ -529,6 +562,7 @@ void RecoveryIndex::Registration::Reset() noexcept {
 RecoveryIndex::Registration RecoveryIndex::Register(const ContentHash& hash, std::int32_t tokens) {
     ProfileSpan profile_span{"RecoveryIndex::Register"};
     auto& impl = *impl_;
+    impl.Flush();
     auto record = std::make_unique<Impl::Record>(hash, tokens, impl.store.Groups().size());
     for (auto i : impl.store.MatchOrder()) {
         if (impl.store.GroupIsState(i)) {
@@ -548,7 +582,8 @@ RecoveryIndex::Registration RecoveryIndex::Register(const ContentHash& hash, std
                                 base + impl.store.TailBlocksFor(static_cast<std::int32_t>(i), tail)});
         }
         std::ranges::sort(required, {}, &CacheStore::BlockRange::first);
-        std::int32_t first = 0, end = 0;
+        std::int32_t first = 0;
+        std::int32_t end = 0;
         for (auto range : required) {
             if (range.first >= range.past_end) continue;
             if (range.first > end) {
@@ -581,15 +616,18 @@ void RecoveryIndex::Apply(const RecoveryPromiseEvent& event) {
     impl_->Set(event.key, kHostPending, event.reserved);
 }
 const RecoveryIndex::Entry& RecoveryIndex::At(const ContentHash& hash) const {
+    impl_->Flush();
     return impl_->records.at(hash)->entry;
 }
 std::vector<RecoveryIndex::Leaf> RecoveryIndex::Leaves() const {
+    impl_->Flush();
     std::vector<Leaf> result;
     result.reserve(impl_->leaves.size());
     for (const auto* node : impl_->leaves) result.push_back({node->key.last, node->previous});
     return result;
 }
 RecoveryIndex::Stats RecoveryIndex::GetStats() const {
+    impl_->Flush();
     return {impl_->records.size(),   impl_->ranges.size(),    impl_->leaves.size(),
             impl_->route_updates,    impl_->range_visits,     impl_->ready,
             impl_->device_ready,     impl_->pending,          impl_->broken,

@@ -188,6 +188,7 @@ class Workspace:
 
 class Lane:
     def __init__(self, failure=False):
+        self.workspace = Workspace()
         self.failure = failure
 
     def start_h2d(
@@ -277,7 +278,7 @@ def executor_factory(monkeypatch):
         ),
     )
     from tokenspeed.runtime.cache.l2 import executor as module
-    from tokenspeed.runtime.cache.l2 import layerwise_load
+    from tokenspeed.runtime.cache.l2 import layerwise_load, prefix
     from tokenspeed.runtime.cache.transfer.lanes import CompletionQueue
     from tokenspeed.runtime.cache.transfer.layout import (
         CacheField,
@@ -319,7 +320,7 @@ def executor_factory(monkeypatch):
                         )
                     )
 
-    monkeypatch.setattr(module, "transfer_cache_blocks", copy_fields)
+    monkeypatch.setattr(prefix, "transfer_cache_blocks", copy_fields)
 
     class CPUExecutor(module.HostCacheExecutor):
         def __init__(self, *, capacity, rank, copy_failure=False, import_failure=False):
@@ -387,8 +388,14 @@ def executor_factory(monkeypatch):
             self._memory_saver_adapter = MemoryRegions()
             tracker = layerwise_load.LayerwiseLoadTracker(2)
             self._load_trackers = [(tracker, 2)]
-            self._load_workspaces = tuple(Workspace() for _ in tracker.event_sets)
-            self.transfer_backend = "direct"
+            self._load_lanes = tuple(Lane() for _ in tracker.event_sets)
+            self.transfer_backend = "dma"
+            self._prefix = prefix.RawPrefix(
+                self.layout,
+                self.host_storage,
+                geometry=self._transfer_geometry,
+                backend=self.transfer_backend,
+            )
 
     return CPUExecutor, device
 
@@ -679,18 +686,18 @@ def test_multiple_restore_ops_keep_individual_tier_counts(executor_factory):
 def test_prefix_transfer_failure_never_publishes_partial_copy_as_success(
     executor_factory, monkeypatch
 ):
-    from tokenspeed.runtime.cache.l2 import executor as module
+    from tokenspeed.runtime.cache.l2 import prefix
 
     factory, device = executor_factory
     executor = factory(capacity=4, rank=0)
-    original = module.transfer_cache_blocks
+    original = prefix.transfer_cache_blocks
 
     def failing_copy(*args, **kwargs):
         if kwargs["geometry_offset"] > 0:
             raise RuntimeError("later copy layer failed")
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(module, "transfer_cache_blocks", failing_copy)
+    monkeypatch.setattr(prefix, "transfer_cache_blocks", failing_copy)
     operation = PrefixLoadOp(
         5,
         "prefix-a",

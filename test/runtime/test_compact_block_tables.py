@@ -1,6 +1,27 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import gc
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -184,9 +205,7 @@ def test_device_packing_keeps_absolute_rows_and_host_mirror(device_type):
 
 
 @pytest.mark.parametrize("host_tables", [True, False])
-def test_npu_packing_bypasses_compact_kernel_for_prefill_and_decode(
-    monkeypatch, host_tables
-):
+def test_npu_small_absolute_upload_and_host_mirror(monkeypatch, host_tables):
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("npu device unavailable")
@@ -469,3 +488,191 @@ def test_legacy_and_window_views_are_read_only_and_outlive_the_batch():
     gc.collect()
     np.testing.assert_array_equal(absolute, absolute_before)
     np.testing.assert_array_equal(window, window_before)
+
+
+def test_ascend_long_reclaimed_window_matches_absolute_table():
+    pytest.importorskip("torch_npu")
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.engine.scheduler_utils import (
+        packed_block_tables_from_forward_op,
+    )
+
+    if not current_platform().is_ascend_950:
+        pytest.skip("requires Ascend 950")
+
+    # The first row is near the context limit, the second just started.
+    # Only the stored suffixes and the row descriptors need to cross the link.
+    columns = 524305
+    window = np.array([[103, 104, 105], [8, -1, -1]], dtype=np.int32)
+    spans = np.array([[columns - 3, columns], [0, 1]], dtype=np.int32)
+    op = _window_op(window, columns, spans)
+    packed = packed_block_tables_from_forward_op(op, "npu", host_tables=False)
+    (table,) = packed.tables.values()
+    ref = torch.full((2, columns), -1, dtype=torch.int32)
+    ref[0, :-3] = 0
+    ref[0, -3:] = torch.tensor([103, 104, 105])
+    ref[1, 0] = 8
+    torch.testing.assert_close(table.cpu(), ref, atol=0, rtol=0)
+    assert packed.tables_cpu == {}
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1",
+    reason="requires an exclusively assigned NPU and the Ascend memory saver",
+)
+def test_compact_upload_drains_before_release_and_refills_after_resume():
+    pytest.importorskip("torch_npu")
+    from tokenspeed_kernel.platform import current_platform
+    from torch_npu_memory_saver import NpuMemorySaver
+
+    from tokenspeed.runtime.engine.scheduler_utils import (
+        packed_block_tables_from_forward_op,
+    )
+
+    if not current_platform().is_ascend_950:
+        pytest.skip("requires Ascend 950")
+    saver = NpuMemorySaver()
+    columns = 524305
+    with saver.region("weights", enable_cpu_backup=True):
+        device_table = torch.empty((1, columns), dtype=torch.int32, device="npu")
+    ptr = device_table.data_ptr()
+    for page in (17, 41):
+        op = _window_op(
+            np.array([[page]], dtype=np.int32),
+            columns,
+            np.array([[columns - 1, columns]], dtype=np.int32),
+        )
+        step = packed_block_tables_from_forward_op(op, "npu", host_tables=False)
+        device_table.copy_(step.tables["full"])
+        del step
+        torch.npu.synchronize()
+        gc.collect()
+        torch.npu.empty_cache()
+        try:
+            saver.pause("weights")
+            table_block = next(
+                block
+                for block in saver.stats()["blocks"]
+                if 0 <= ptr - int(block["ptr"], 16) < block["aligned_bytes"]
+            )
+            assert table_block["tag"] == "weights"
+            assert not table_block["mapped"] and not table_block["physical_live"]
+            # Graph pools from other forwards can still be resident after
+            # releasing weights. Check process-wide occupancy after full release.
+            saver.pause()
+            stats = saver.stats()
+            assert stats["physical_bytes"] == 0
+            managed = [
+                (int(block["ptr"], 16), block["aligned_bytes"])
+                for block in stats["blocks"]
+            ]
+            assert all(
+                any(0 <= seg["address"] - start < size for start, size in managed)
+                for seg in torch.npu.memory_snapshot()
+            )
+        finally:
+            saver.resume()
+        assert device_table.data_ptr() == ptr
+        expected = torch.zeros((1, columns), dtype=torch.int32)
+        expected[0, -1] = page
+        torch.testing.assert_close(device_table.cpu(), expected, rtol=0, atol=0)
+
+
+def test_compact_group_ids_preserve_unexpanded_windows_and_validate():
+    """Compact decode groups stay unexpanded in the shared upload."""
+    from tokenspeed.runtime.engine.scheduler_utils import (
+        packed_block_tables_from_forward_op,
+    )
+    from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+        CacheBatchMetadata,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
+        CacheRuntimeContract,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+        CacheGroupSpec,
+    )
+
+    op = _decode_op(stop_token=10)
+    legacy = op.block_tables_arrays()
+    result = packed_block_tables_from_forward_op(
+        op,
+        "cpu",
+        host_tables=False,
+        num_reqs=1,
+        compact_group_ids=frozenset({"swa"}),
+    )
+    assert set(result.tables) == {"full", "state"}
+    assert set(result.compact_windows) == {"swa"}
+    cw = result.compact_windows["swa"]
+    assert cw.columns == legacy["swa"].shape[1]
+    assert cw.first_cols.tolist() == [3]
+    assert cw.windows.tolist() == legacy["swa"][:, 3:].tolist()
+    # Non-compact groups remain packed in one shared storage.
+    ptrs = {t.untyped_storage().data_ptr() for t in result.tables.values() if t.numel()}
+    assert len(ptrs) == 1
+
+    # Host tables and compact_group_ids are mutually exclusive; unknown fails.
+    with pytest.raises(ValueError, match="host_tables"):
+        packed_block_tables_from_forward_op(
+            op, "cpu", host_tables=True, compact_group_ids=frozenset({"swa"})
+        )
+    with pytest.raises(ValueError, match="unknown"):
+        packed_block_tables_from_forward_op(
+            op, "cpu", host_tables=False, compact_group_ids=frozenset({"missing"})
+        )
+
+    specs = (
+        CacheGroupSpec(
+            group_id="full",
+            attn_kind="full_history",
+            rows_per_page=2,
+            entry_stride_tokens=1,
+            sliding_window_tokens=None,
+            shard_count=1,
+            replayable=False,
+        ),
+        CacheGroupSpec(
+            group_id="swa",
+            attn_kind="sliding_window",
+            rows_per_page=2,
+            entry_stride_tokens=1,
+            sliding_window_tokens=4,
+            shard_count=1,
+            replayable=True,
+        ),
+        CacheGroupSpec(
+            group_id="state",
+            attn_kind="state",
+            rows_per_page=None,
+            entry_stride_tokens=None,
+            sliding_window_tokens=None,
+            shard_count=1,
+            replayable=False,
+        ),
+    )
+    contract = CacheRuntimeContract(
+        prefix_granularity=2,
+        num_lcm_blocks=31,
+        token_capacity=62,
+        group_specs=specs,
+        group_page_counts={"full": 32, "swa": 32, "state": 32},
+        group_packing={"full": 1, "swa": 1, "state": 1},
+    )
+    metadata = CacheBatchMetadata.from_forward_op(
+        op,
+        device="cpu",
+        contract=contract,
+        num_requests=1,
+        validate_page_ids=True,
+        host_tables=False,
+        compact_group_ids=frozenset({"swa"}),
+    )
+    tables = metadata.tables(active_forward_op=op)
+    assert set(tables) == {"full", "state"}
+    assert set(tables.compact_windows) == {"swa"}
+    assert tables.compact_windows["swa"].first_cols.tolist() == [3]
+    assert (
+        tables.compact_windows["swa"].windows.tolist() == legacy["swa"][:, 3:].tolist()
+    )

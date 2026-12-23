@@ -33,6 +33,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,7 @@
 #include "cache/prefix/flat_pointer_index.h"
 #include "cache/prefix/prefix_index.h"
 #include "cache/prefix/prefix_matcher.h"
+#include "cache/tier/peer_exports.h"
 
 namespace tokenspeed::test {
 namespace {
@@ -145,6 +147,7 @@ TEST(PrefixCacheIndexInspectionTest, EvictionKeepsItsKeyAndMetadataAfterTheEntry
     ASSERT_TRUE(evictable);
     const PrefixCacheIndex::CachedBlockMetadata recorded = evictable.metadata();
     const CacheKey removed = index.Evict(std::move(evictable));
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     EXPECT_FALSE(evictable);
     EXPECT_EQ(removed, key);
     EXPECT_EQ(recorded.eviction.last_access_epoch, 17);
@@ -205,6 +208,7 @@ TEST(PrefixCacheIndexInspectionTest, AnEvictionHandleRefusesAnEntryItCanNoLonger
     PrefixCacheIndex fresh(kGroupId);
     PrefixCacheIndex::EvictableEntry once = fresh.FindEvictable(spare, Cache(fresh, spare, "once", 1));
     EXPECT_EQ(fresh.Evict(std::move(once)), KeyOf("once"));
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     EXPECT_FALSE(once);
     EXPECT_THROW(once.key(), std::runtime_error);
     ExpectEvictAborts(fresh, once, "an empty eviction handle has no entry");
@@ -305,7 +309,7 @@ TEST(PrefixCacheIndexInspectionTest, PackedLocationsAcrossSegmentsSurviveEvictio
 }
 
 TEST(SegmentedLocationIndex, SparseLargeLocationsAndEmptySegmentsCanBeReused) {
-    SegmentedLocationIndex<int*> index(/*packing=*/64, /*parents=*/10000000, /*empty=*/nullptr);
+    SegmentedLocationIndex<int*> index(/*packing=*/64, /*parents=*/10000000, /*empty=*/nullptr, /*first_parent=*/1);
     int first = 1, last = 2;
     const CacheBlockLocation low{1, 0}, high{9000000, 63};
     index.Set(low, &first);
@@ -456,9 +460,10 @@ TEST(FlatPointerIndex, CollidingKeysSurviveGrowthWrappedClustersAndChurn) {
         const int& operator()(const Entry* entry) const { return entry->key; }
     };
     struct CollisionHash {
+        struct is_avalanching {};
         std::size_t operator()(int) const { return 15; }
     };
-    std::array<Entry, 256> entries;
+    std::array<Entry, 256> entries{};
     FlatPointerIndex<const Entry*, int, KeyOfEntry, CollisionHash> index{/*empty=*/nullptr};
     std::map<int, const Entry*> expected;
     for (int i = 0; i < 256; ++i) {
@@ -507,13 +512,14 @@ TEST(FlatPointerIndex, ExtractObjectRemovesOnlyThatObjectAmongCollidingKeys) {
         const int& operator()(const Entry* entry) const { return entry->key; }
     };
     struct WrappingHash {
+        struct is_avalanching {};
         std::size_t operator()(int key) const {
             constexpr std::array<std::size_t, 4> kHomes{~std::size_t{0}, ~std::size_t{0} - 1, ~std::size_t{0}, 3};
             return kHomes[static_cast<std::size_t>(key) % kHomes.size()];
         }
     };
     using Index = FlatPointerIndex<const Entry*, int, KeyOfEntry, WrappingHash>;
-    std::array<Entry, 300> entries;
+    std::array<Entry, 300> entries{};
     Index index{/*empty=*/nullptr};
     const Entry absent{0};
     EXPECT_EQ(index.ExtractObject(absent.key, absent), nullptr);
@@ -573,6 +579,7 @@ TEST(FlatPointerIndex, ListIteratorsUseTheListEndForAbsentKeys) {
         const int& operator()(List::iterator node) const { return *node; }
     };
     struct ShortHash {
+        struct is_avalanching {};
         std::size_t operator()(int key) const { return static_cast<std::size_t>(key % 5); }
     };
     List nodes;
@@ -611,6 +618,7 @@ TEST(FlatPointerIndex, FindOrInsertCreatesOnlyAbsentKeysAndSurvivesAThrowingCrea
         const int& operator()(List::iterator node) const { return *node; }
     };
     struct ShortHash {
+        struct is_avalanching {};
         std::size_t operator()(int key) const { return static_cast<std::size_t>(key % 7); }
     };
     List nodes;
@@ -638,6 +646,74 @@ TEST(FlatPointerIndex, FindOrInsertCreatesOnlyAbsentKeysAndSurvivesAThrowingCrea
     for (auto node = nodes.begin(); node != nodes.end(); ++node) {
         EXPECT_EQ(index.Find(*node), node) << *node;
     }
+}
+
+// A non-avalanching integer hash (such as boost-style hash_combine over
+// power-of-two strided page IDs) collapses low bits when masked directly, so
+// FlatPointerIndex mixes it automatically unless the functor opts in with
+// `struct is_avalanching {};`.
+TEST(FlatPointerIndex, StridedNonAvalanchingHashSpreadsAcrossSlots) {
+    static_assert(kIsAvalanchingHash<CacheKeyHash>);
+    static_assert(kIsAvalanchingHash<std::hash<ContentHash>>);
+    static_assert(kIsAvalanchingHash<std::hash<std::string>>);
+    static_assert(kIsAvalanchingHash<std::hash<std::string_view>>);
+    static_assert(!kIsAvalanchingHash<std::hash<int>>);
+    static_assert(!kIsAvalanchingHash<std::hash<std::uint64_t>>);
+
+    struct StridedKey {
+        std::int32_t src{0};
+        std::int32_t dst{0};
+        bool operator==(const StridedKey&) const = default;
+    };
+    struct KeyOfEntry {
+        const StridedKey& operator()(const StridedKey* entry) const { return *entry; }
+    };
+    struct BoostCombineHash {
+        std::size_t operator()(const StridedKey& key) const noexcept {
+            std::size_t seed = 0;
+            seed ^= static_cast<std::size_t>(key.src) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+            seed ^= static_cast<std::size_t>(key.dst) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+            return seed;
+        }
+    };
+    struct OptInRawHash : BoostCombineHash {
+        struct is_avalanching {};
+    };
+    static_assert(!kIsAvalanchingHash<BoostCombineHash>);
+    static_assert(kIsAvalanchingHash<OptInRawHash>);
+
+    constexpr std::size_t kCapacity = 1024;
+    constexpr std::int32_t kCount = 512;
+    constexpr std::int32_t kStride = 256;
+    using MixedIndex = FlatPointerIndex<const StridedKey*, StridedKey, KeyOfEntry, BoostCombineHash>;
+    using RawIndex = FlatPointerIndex<const StridedKey*, StridedKey, KeyOfEntry, OptInRawHash>;
+
+    std::vector<StridedKey> entries;
+    entries.reserve(kCount);
+    std::array<bool, kCapacity> mixed_homes{};
+    std::array<bool, kCapacity> raw_homes{};
+    MixedIndex index{/*empty=*/nullptr};
+    for (std::int32_t i = 0; i < kCount; ++i) {
+        entries.push_back(StridedKey{.src = i * kStride, .dst = (i + 3) * kStride});
+        mixed_homes[MixedIndex::HomeSlot(entries.back(), kCapacity)] = true;
+        raw_homes[RawIndex::HomeSlot(entries.back(), kCapacity)] = true;
+    }
+    // Without mixing, stride-256 keys collapse onto at most 1/64 of the table.
+    EXPECT_LE(std::ranges::count(raw_homes, true), static_cast<std::ptrdiff_t>(kCapacity / 64));
+    // With default splitmix64 mixing, 512 keys spread across well over a third
+    // of the 1024 slots (expected ~402 distinct home slots).
+    EXPECT_GT(std::ranges::count(mixed_homes, true), 300);
+
+    for (const StridedKey& entry : entries) {
+        ASSERT_TRUE(IndexHandle(index, entry, &entry));
+    }
+    for (const StridedKey& entry : entries) {
+        EXPECT_EQ(index.Find(entry), &entry);
+    }
+    for (const StridedKey& entry : entries) {
+        EXPECT_EQ(index.ExtractObject(entry, entry), &entry);
+    }
+    EXPECT_TRUE(index.empty());
 }
 
 TEST(PrefixCacheIndexInspectionTest, CompleteDigestIdentitySurvivesCommonLeadingBytes) {
@@ -675,7 +751,7 @@ TEST(PrefixCacheIndexInspectionTest, LongDigestsKeepNamespacesAndOffsetsDistinct
         CacheBlockRef block = pool.AcquireBlock(kGroupId);
         ASSERT_TRUE(block);
         locations.push_back(block->Location());
-        index.Register(pool, block, keys.back(), static_cast<std::uint64_t>(i + 1),
+        index.Register(pool, block, keys.back(), static_cast<std::uint64_t>(i) + 1,
                        /*logical_block_index=*/i, CacheBoundaryKind::kChunk, /*newly_cached=*/nullptr,
                        /*session=*/nullptr);
     }
@@ -814,19 +890,38 @@ TEST(PrefixCacheIndexEvictionOrderTest, MovingIndexKeepsReleasedEntriesEvictable
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
 }
 
-TEST(PrefixCacheIndexEvictionOrderTest, SharedIndexesRestoreTheRemainingCacheOwner) {
+TEST(PrefixCacheIndexEvictionOrderTest, ExternalObserverReleaseRestoresTheRemainingCacheOwner) {
     BlockPool pool(1, {1});
-    auto first = std::make_unique<PrefixCacheIndex>(kGroupId);
-    PrefixCacheIndex second(kGroupId);
+    PrefixCacheIndex index(kGroupId);
     auto block = pool.AcquireBlock(kGroupId);
     const auto location = block->Location();
-    first->Register(pool, block, KeyOf("shared"), 10, 0, CacheBoundaryKind::kEndpoint, nullptr, /*session=*/nullptr);
-    second.Register(pool, block, KeyOf("shared"), 20, 0, CacheBoundaryKind::kEndpoint, nullptr, /*session=*/nullptr);
+    index.Register(pool, block, KeyOf("shared"), 10, 0, CacheBoundaryKind::kEndpoint, nullptr, /*session=*/nullptr);
+    int external_notified = 0;
+    {
+        CacheBlockUniqueObserver external_observer;
+        external_observer.Observe(block, [](void* count) noexcept { ++*static_cast<int*>(count); }, &external_notified);
+        EXPECT_TRUE(DrainEvictionOrder(index, pool).empty());
+        // Dropping the external observer and reference returns ownership to the
+        // index and restores its suspended eviction-order entry.
+    }
     block.reset();
-    EXPECT_TRUE(DrainEvictionOrder(*first, pool).empty());
-    EXPECT_TRUE(DrainEvictionOrder(second, pool).empty());
-    first.reset();
-    EXPECT_EQ(DrainEvictionOrder(second, pool), (std::vector<CacheBlockLocation>{location}));
+    EXPECT_EQ(external_notified, 0);
+    EXPECT_EQ(DrainEvictionOrder(index, pool), (std::vector<CacheBlockLocation>{location}));
+}
+
+TEST(PrefixCacheIndexEvictionOrderTest, RejectsRegisteringSameBlockInSecondIndex) {
+    BlockPool pool(1, {1});
+    PrefixCacheIndex first(kGroupId);
+    PrefixCacheIndex second(kGroupId);
+    auto block = pool.AcquireBlock(kGroupId);
+    first.Register(pool, block, KeyOf("exclusive"), 10, 0, CacheBoundaryKind::kEndpoint, nullptr, /*session=*/nullptr);
+    EXPECT_THROW(second.Register(pool, block, KeyOf("exclusive"), 20, 0, CacheBoundaryKind::kEndpoint, nullptr,
+                                 /*session=*/nullptr),
+                 std::runtime_error);
+    EXPECT_EQ(second.NumEntries(pool), 0);
+    EXPECT_EQ(first.NumPinnedEntries(pool), 1);
+    block.reset();
+    EXPECT_EQ(first.NumPinnedEntries(pool), 0);
 }
 
 TEST(PrefixCacheIndexEvictionOrderTest, RepeatedOwnershipAndEpochChangesMatchFullScan) {
@@ -965,7 +1060,7 @@ TEST(PrefixCacheIndexEvictionOrderTest, AnEpochBatchRanksAMovedEntryAtItsNewLoca
     copy.reset();
     ASSERT_FALSE(pool.IsOccupied(from));
 
-    const long session_owners = session.use_count();
+    const auto session_owners = session.use_count();
     PrefixCacheIndex::EvictionCursor cursor;
     std::vector<PrefixCacheIndex::EvictionCandidate> batch;
     ASSERT_TRUE(index.NextEvictionEpoch(pool, cursor, std::numeric_limits<std::uint64_t>::max(), batch));
@@ -984,6 +1079,163 @@ TEST(PrefixCacheIndexEvictionOrderTest, AnEpochBatchRanksAMovedEntryAtItsNewLoca
     EXPECT_EQ(session.use_count(), session_owners) << "a retained batch keeps no session alive";
     EXPECT_EQ(index.MetadataFor(pool, to)->session, session);
     EXPECT_EQ(index.Evict(pool, to), KeyOf("moved"));
+}
+
+TEST(PrefixCacheIndexCommonOrderTest, DistinguishesAnAbsentCopyFromAnUntrackedPool) {
+    BlockPool device(2, {1});
+    BlockPool host(2, {1});
+    BlockPool disk(2, {1});
+    PrefixCacheIndex index(kGroupId);
+    const auto location = Cache(index, device, "page", 1);
+    const auto entry = index.FindEvictable(device, location);
+    ASSERT_TRUE(entry);
+    EXPECT_FALSE(entry.TracksCommonEntries(host));
+    index.TrackCommonEntries(device, host);
+    index.TrackDiskCommonEntries(host, disk);
+    EXPECT_TRUE(entry.TracksCommonEntries(host));
+    EXPECT_FALSE(entry.HasCommonCopy(host));
+    const auto copy = Cache(index, host, "page", 2);
+    EXPECT_TRUE(entry.HasCommonCopy(host));
+    EXPECT_FALSE(entry.HasCommonCopy(disk));
+    EXPECT_FALSE(entry.AcquireCommonCopy(disk));
+    const auto peer = index.FindEvictable(host, copy);
+    ASSERT_TRUE(peer);
+    EXPECT_TRUE(peer.TracksCommonEntries(device));
+    EXPECT_FALSE(peer.TracksCommonEntries(disk));
+    EXPECT_EQ(index.Evict(host, copy), KeyOf("page"));
+    EXPECT_FALSE(entry.HasCommonCopy(host));
+    EXPECT_TRUE(entry.TracksCommonEntries(host));
+}
+
+TEST(PrefixCacheIndexDeviceOrderTest, RankTracksTiesRelocationAndRemoval) {
+    BlockPool device(8, {2});
+    BoundaryTree tree{BoundaryTree::Config{.prefix_granularity = 4,
+                                           .closed_blocks_per_page = 2,
+                                           .num_state_groups = 0,
+                                           .has_prefix_closed_groups = true,
+                                           .has_host_tier = false,
+                                           .has_disk_tier = false,
+                                           .queue_dead_candidates = false},
+                      nullptr};
+    tree.EnableDeviceSegmentRanking(/*reuse_device_pins=*/true);
+    PrefixCacheIndex index(kGroupId);
+    index.TrackBoundaries(tree, device, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*state=*/false, /*closed=*/true);
+    std::vector<CacheKey> keys;
+    for (const char* hash : {"a", "b", "c"}) {
+        for (int offset = 0; offset < 2; ++offset) {
+            CacheKey key = KeyOf(hash);
+            key.page_offset = offset;
+            keys.push_back(key);
+            auto block = device.AcquireBlock(kGroupId);
+            ASSERT_TRUE(block);
+            index.Register(device, block, key, /*access_epoch=*/10, offset, CacheBoundaryKind::kChunk,
+                           /*newly_cached=*/nullptr, /*session=*/nullptr);
+        }
+    }
+    const auto check = [&] {
+        for (const auto& [rank, segment] : tree.RankedDeviceSegments()) {
+            const auto members = segment.node->DeviceMembers();
+            ASSERT_FALSE(members.empty());
+            EXPECT_EQ(rank, std::ranges::min_element(members, {}, &BoundaryTree::DeviceMember::Rank)->Rank());
+        }
+    };
+    ASSERT_EQ(tree.RankedDeviceSegments().size(), 3u);
+    check();
+    const auto touch = [&](int i, std::uint64_t epoch) {
+        const auto match =
+            index.AcquireMatched(device, keys, i, GroupPrefixProbe{.hits = {1}}, epoch, /*session=*/nullptr);
+        ASSERT_EQ(match.blocks.size(), 1u);
+        EXPECT_TRUE(match.blocks.front());
+        check();
+    };
+    // Refresh the non-leading member first, tie the epochs, then move the leader back.
+    touch(0, 40);
+    touch(1, 40);
+    touch(1, 1);
+    auto block = device.AcquireBlock(kGroupId);
+    ASSERT_TRUE(block);
+    const auto from = index.LocationOf(device, keys[1]);
+    ASSERT_TRUE(from);
+    index.Relocate(device, *from, block);
+    check();
+    block.reset();
+    // Remove the last rekeyed boundary before rekeying another one.
+    for (int i : {0, 1}) {
+        const auto location = index.LocationOf(device, keys[i]);
+        ASSERT_TRUE(location);
+        EXPECT_EQ(index.Evict(device, *location), keys[i]);
+    }
+    touch(2, 45);
+    touch(3, 45);
+    touch(4, 4);
+    check();
+    EXPECT_EQ(tree.RankedDeviceSegments().size(), 2u);
+}
+
+TEST(PrefixCacheIndexDeviceOrderTest, DestroyingAnIndexDetachesOnlyItsRankedDeviceMembers) {
+    BlockPool device(2, {1});
+    BlockPool host(2, {1});
+    BoundaryTree tree{BoundaryTree::Config{.prefix_granularity = 4,
+                                           .closed_blocks_per_page = 1,
+                                           .num_state_groups = 0,
+                                           .has_prefix_closed_groups = true,
+                                           .has_host_tier = true,
+                                           .has_disk_tier = false,
+                                           .queue_dead_candidates = true},
+                      nullptr};
+    tree.EnableDeviceSegmentRanking(/*reuse_device_pins=*/true);
+    const std::vector<std::string> hashes{"shared"};
+    const auto publication = tree.LinkPublication(CompletedPages{.prefix_hashes = hashes, .first_new_prefix_page = 0});
+    const auto* node = tree.Find(ContentHash{"shared"});
+    ASSERT_NE(node, nullptr);
+    for (const std::uint64_t epoch : {5u, 17u}) {
+        CacheBlockRef held;
+        {
+            PrefixCacheIndex index(kGroupId);
+            index.TrackBoundaries(tree, device, &host, nullptr, /*state=*/false, /*closed=*/true);
+            Cache(index, host, "shared", 1);
+            EXPECT_TRUE(node->DeviceMembers().empty());
+            Cache(index, device, "shared", epoch);
+            index.Invalidate(host);
+            ASSERT_EQ(node->DeviceMembers().size(), 1u);
+            ASSERT_EQ(tree.RankedDeviceSegments().size(), 1u);
+            EXPECT_EQ(tree.RankedDeviceSegments().begin()->first.last_access_epoch, epoch);
+            held = index.Find(device, KeyOf("shared"));
+            ASSERT_TRUE(held);
+        }
+        EXPECT_TRUE(held.unique());
+        EXPECT_TRUE(node->DeviceMembers().empty());
+        EXPECT_TRUE(tree.RankedDeviceSegments().empty());
+    }
+}
+
+TEST(PrefixCacheIndexCommonOrderTest, DeviceHitRefreshesOnlyMatchedPeersWithoutPinningThem) {
+    for (const bool paired : {false, true}) {
+        SCOPED_TRACE(paired);
+        BlockPool device(5, {1});
+        BlockPool host(5, {1});
+        PrefixCacheIndex index(kGroupId);
+        if (paired) index.TrackCommonEntries(device, host);
+        const std::vector<CacheKey> keys{KeyOf("past"), KeyOf("older"), KeyOf("skip"), KeyOf("newer"), KeyOf("absent")};
+        for (const char* name : {"older", "newer", "absent"}) Cache(index, device, name, 5);
+        const auto past = Cache(index, host, "past", 1);
+        const auto older = Cache(index, host, "older", 2);
+        const auto skip = Cache(index, host, "skip", 3);
+        const auto newer = Cache(index, host, "newer", 30);
+        const GroupPrefixProbe probe{.hits = {1, 0, 1, 1}};
+        const auto acquired = index.AcquireMatchedAndTouch(device, keys, /*begin_block=*/1, probe, /*access_epoch=*/20,
+                                                           /*session=*/nullptr, &host);
+        ASSERT_EQ(acquired.blocks.size(), probe.hits.size());
+        EXPECT_FALSE(acquired.blocks[1]);
+        EXPECT_EQ(index.NumPinnedEntries(device), 3);
+        EXPECT_EQ(index.NumPinnedEntries(host), 0);
+        EXPECT_EQ(index.MetadataFor(host, past)->eviction.last_access_epoch, 1u);
+        EXPECT_EQ(index.MetadataFor(host, older)->eviction.last_access_epoch, 20u);
+        EXPECT_EQ(index.MetadataFor(host, skip)->eviction.last_access_epoch, 3u);
+        EXPECT_EQ(index.MetadataFor(host, newer)->eviction.last_access_epoch, 30u);
+        EXPECT_EQ(index.NumEntries(host), 4);
+        EXPECT_EQ(DrainEvictionOrder(index, host), (std::vector<CacheBlockLocation>{past, skip, older, newer}));
+    }
 }
 
 TEST(PrefixCacheIndexCommonOrderTest, TracksBothTiersAndUsesOnlySourceRecency) {
@@ -1330,9 +1582,10 @@ TEST(PrefixCacheIndexEvictionOrderTest, AcquiredOwnersRestoreOrderOnLastReleaseA
         auto match = index.AcquireMatched(pool, keys, 0, probe, 40, nullptr);
         retained = match.blocks.front();
         EXPECT_FALSE(index.Evict(pool, hit));
+        // NOLINTNEXTLINE(clang-analyzer-deadcode.DeadStores)
         auto older = index.AcquireMatched(pool, keys, 0, probe, 5, nullptr);
         throw 7;
-    } catch (int) {
+    } catch (int) {  // NOLINT(bugprone-empty-catch): the throw only unwinds the matches above.
     }
     EXPECT_EQ(DrainEvictionOrder(index, pool), (std::vector<CacheBlockLocation>{other}));
     retained.reset();
@@ -1718,6 +1971,42 @@ TEST(PrefixCacheIndexParentEntriesTest, MatchesAFullScanAcrossEveryEntryChange) 
     }
     pins.clear();
     private_blocks.clear();
+}
+
+TEST(PrefixCacheIndexTest, DestructionWithOutlivingRefsUnbindsPinnedCountersCleanly) {
+    BlockPool device(2, {1});
+    BlockPool host(2, {1});
+    BoundaryTree tree(BoundaryTree::Config{.prefix_granularity = 8,
+                                           .closed_blocks_per_page = 1,
+                                           .num_state_groups = 0,
+                                           .has_prefix_closed_groups = true,
+                                           .has_host_tier = true,
+                                           .has_disk_tier = false,
+                                           .queue_dead_candidates = true},
+                      /*checkpoints=*/nullptr);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"outlive"}, .page_offset = 0};
+    CacheBlockRef outliving_host;
+    CacheBlockRef outliving_device;
+    {
+        PrefixCacheIndex index(0);
+        index.TrackBoundaries(tree, device, &host, /*disk_pool=*/nullptr, /*state=*/false, /*closed=*/true);
+        outliving_device = device.AcquireBlock(0);
+        outliving_host = host.AcquireBlock(0);
+        index.Register(device, outliving_device, key, /*access_epoch=*/1, /*logical_block_index=*/0,
+                       CacheBoundaryKind::kChunk, /*newly_cached=*/nullptr, /*session=*/nullptr);
+        index.Register(host, outliving_host, key, /*access_epoch=*/1, /*logical_block_index=*/0,
+                       CacheBoundaryKind::kChunk, /*newly_cached=*/nullptr, /*session=*/nullptr);
+        ASSERT_EQ(index.NumPinnedEntries(device), 1);
+        ASSERT_EQ(index.NumPinnedEntries(host), 1);
+        const auto* node = tree.Find(key.content_hash);
+        ASSERT_NE(node, nullptr);
+        EXPECT_EQ(node->PinnedHostEntries(), 1);
+    }
+    EXPECT_EQ(tree.Find(key.content_hash), nullptr);
+    outliving_host.reset();
+    outliving_device.reset();
+    EXPECT_EQ(host.NumEmptyLcmBlocks(), 2);
+    EXPECT_EQ(device.NumEmptyLcmBlocks(), 2);
 }
 
 }  // namespace tokenspeed::test

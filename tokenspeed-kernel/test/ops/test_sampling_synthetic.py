@@ -120,6 +120,35 @@ def test_batch_sizes_and_lengths_reuse_one_kernel():
                 assert torch.equal(actual.cpu(), ref)
 
 
+def test_mixed_batch_row_offsets_reuse_one_kernel():
+    """A mixed batch's decode requests follow its extends, so their
+    candidates, targets and lengths are slices from any request on; none may
+    compile another kernel."""
+    width = 4
+    rows = 64
+    candidates, targets, lengths = _inputs(rows, width, True, seed=5)
+    candidates, targets, lengths = (t.cuda() for t in (candidates, targets, lengths))
+    outputs = _outputs(rows, width, "cuda")
+    write_synthetic_verify_outputs(candidates, targets, lengths, *outputs)
+    with assert_no_triton_compile(_write_synthetic_outputs):
+        for first in (1, 2, 3, 5):
+            decode = slice(first, rows)
+            count = rows - first
+            sliced = (
+                outputs[0][: count * width],
+                outputs[1][:count],
+                outputs[2][:count],
+            )
+            write_synthetic_verify_outputs(
+                candidates[decode], targets[decode], lengths[decode], *sliced
+            )
+            reference = _expected(
+                candidates[decode].cpu(), targets[decode].cpu(), lengths[decode].cpu()
+            )
+            for actual, ref in zip(sliced, reference):
+                assert torch.equal(actual.cpu(), ref)
+
+
 def test_misshaped_or_misplaced_inputs_are_refused():
     candidates, targets, lengths = _inputs(4, 8, True, seed=1)
     with pytest.raises(ValueError, match=r"targets must be \[4\] or \[4, 8\]"):
@@ -221,3 +250,53 @@ def test_synthetic_target_draw_uses_int64_vocab_offsets():
         torch.zeros(1, device="cuda", dtype=torch.int32),
     )
     assert actual.tolist() == [6, 6]
+
+
+def test_synthetic_target_draw_dense_contiguous_law_and_no_recompile():
+    """Contiguous dense distributions match target probabilities without JIT."""
+    rows, width, vocab = 16000, 3, 2053
+    probs = torch.full((rows, width, vocab), 1e-6, device="cuda", dtype=torch.float32)
+    lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % width + 1
+    row = torch.arange(rows, device="cuda")
+    support = torch.tensor([5, 1029, 2051], device="cuda")
+    target_w = torch.tensor([0.25, 0.35, 0.40], device="cuda")
+    probs[row[:, None], (lengths.long() - 1)[:, None], support] = target_w
+    probs = probs / probs.sum(dim=-1, keepdim=True)
+    slots = row.clone()
+    seeds = torch.arange(rows, device="cuda", dtype=torch.int64) + (1 << 41)
+    frontiers = torch.full((rows,), 1000, device="cuda", dtype=torch.int32)
+
+    sampled = sample_synthetic_targets(probs, lengths, slots, seeds, frontiers)
+    counts = torch.bincount(sampled, minlength=vocab).float() / rows
+    torch.testing.assert_close(counts[support], target_w, atol=0.015, rtol=0.0)
+
+    with assert_no_triton_compile(_synthetic_target_partials, _synthetic_target_reduce):
+        for batch in (1, 17, 168):
+            out = sample_synthetic_targets(
+                probs[:batch],
+                lengths[:batch],
+                slots[:batch],
+                seeds,
+                frontiers,
+            )
+            torch.testing.assert_close(out, sampled[:batch], rtol=0, atol=0)
+
+
+def test_synthetic_target_draw_skips_zero_tiles_and_preserves_law():
+    """All-zero 1024-column tiles write -inf sentinels and never win reduction."""
+    rows, width, vocab = 16000, 4, 3077
+    probs = torch.zeros(rows, width, vocab, device="cuda", dtype=torch.float32)
+    lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % width + 1
+    row = torch.arange(rows, device="cuda")
+    # Support sits entirely inside tile 0 ([0, 1024)), leaving tiles 1..3 all zero.
+    support = torch.tensor([17, 513, 1020], device="cuda")
+    target_w = torch.tensor([0.2, 0.3, 0.5], device="cuda")
+    probs[row[:, None], (lengths.long() - 1)[:, None], support] = target_w
+    slots = row.flip(0)
+    seeds = torch.arange(rows, device="cuda", dtype=torch.int64) + (1 << 42)
+    frontiers = torch.full((rows,), 4096, device="cuda", dtype=torch.int32)
+
+    sampled = sample_synthetic_targets(probs, lengths, slots, seeds, frontiers)
+    assert torch.isin(sampled, support).all().item()
+    counts = torch.bincount(sampled, minlength=vocab).float() / rows
+    torch.testing.assert_close(counts[support], target_w, atol=0.015, rtol=0.0)

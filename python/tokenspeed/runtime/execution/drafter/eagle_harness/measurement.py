@@ -121,6 +121,8 @@ class MeasurePolicy:
         self.draft_width = node_top_k
         self.previous_draft_width = node_top_k
         self.verify_width_now = verify_num
+        # The verify width the last written round measures (verify_ready).
+        self._verify_width_host = verify_num
         # Per depth: width, pool start, work list size, go (DevicePolicy's layout).
         self._slots = torch.zeros((4, tree_depth + 1), dtype=torch.int32, device=device)
         self.widths, self.cumu_starts, self.work_sizes, _ = self._slots.unbind(0)
@@ -156,6 +158,8 @@ class MeasurePolicy:
         start = write_round_slots(self._slots, self.node_top_k, widths, lambda d, s: 0)
         verify_count = min(self.verify_num_limit, start)
         # The tree holds only the ranked nodes; the verify forward runs every row anyway.
+        # Its forward verifies at the measured width even when fewer nodes rank.
+        self._verify_width_host = verify_num
         verify_num = min(verify_num, verify_count)
         self._counts.copy_(
             torch.tensor(
@@ -166,6 +170,12 @@ class MeasurePolicy:
 
     def go_ready(self, depth: int) -> bool:
         return depth < self.tree_depth
+
+    def verify_ready(self) -> int:
+        """The rows the current round's verify forward needs: its measured
+        verify width (the tree holds at most that many nodes), so each
+        width's sample times the verify graph that width selects."""
+        return self._verify_width_host
 
     def deltas_depth(self, depth: int) -> bool:
         return False

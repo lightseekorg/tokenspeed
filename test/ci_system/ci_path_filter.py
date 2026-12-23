@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Classify changed files for AMD and NVIDIA GPU CI."""
 
 import argparse
@@ -66,6 +86,9 @@ VENDOR_PATHS = {
         "test/ci_system/verify_rocm_stack.py",
         "tokenspeed-kernel-amd",
         "tokenspeed-kernel/benchmarks/amd",
+        # Tuned GEMM tables, read only on their AMD architecture. The loader next
+        # to them, _hipblaslt/tuning.py, is imported on every platform.
+        "tokenspeed-kernel/python/tokenspeed_kernel/ops/gemm/_hipblaslt/configs",
         "tokenspeed-kernel/python/requirements/rocm.txt",
         "tokenspeed-kernel/python/requirements/rocm-thirdparty.txt",
         "tokenspeed-kernel/test/amd",
@@ -103,18 +126,21 @@ RUNNER_GROUP_PATHS = {
         )
     },
     "test/ci/deepswe": frozenset(),
-    # The lint workflow runs this test on every pull request; no runner group
-    # needs to.
-    "test/ci_system/test_mi450_sim_report_digest.py": frozenset(),
+    # GPU jobs install the scheduler wheel, which is built without its tests.
+    "tokenspeed-scheduler/tests": frozenset(),
+    "tokenspeed-scheduler/python/tests": frozenset(),
     "test/ci_system/slurm_pack_admission.py": frozenset({"nvidia-x86"}),
     ".github/workflows/nvidia-b200-tests-pack.yml": frozenset({"nvidia-x86"}),
     ".github/actions/run-slurm-pack": frozenset({"nvidia-x86"}),
-    "test/ci/run_slurm.sh": frozenset({"nvidia-gb200-slurm", "nvidia-gb300-slurm"}),
+    # nvidia-x86 sends unit-test packs to Slurm through the same scripts.
+    "test/ci/run_slurm.sh": frozenset(
+        {"nvidia-x86", "nvidia-gb200-slurm", "nvidia-gb300-slurm"}
+    ),
     ".github/actions/run-slurm": frozenset(
         {"nvidia-gb200-slurm", "nvidia-gb300-slurm"}
     ),
     "test/ci_system/slurm_submit.py": frozenset(
-        {"nvidia-gb200-slurm", "nvidia-gb300-slurm"}
+        {"nvidia-x86", "nvidia-gb200-slurm", "nvidia-gb300-slurm"}
     ),
 }
 
@@ -310,6 +336,9 @@ def task_config(path: str, repo_root: Path) -> dict | None:
 
 def path_requires_group(path: str, runner_group: str, repo_root: Path) -> bool:
     if path.endswith(DOCUMENTATION_SUFFIXES):
+        return False
+    # Tests of the CI scripts themselves; no GPU task runs them.
+    if path.startswith("test/ci_system/test_"):
         return False
     arch_group = amd_arch_runner_group(path)
     if arch_group is not None:

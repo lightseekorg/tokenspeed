@@ -556,3 +556,111 @@ def test_copy_rows_16b_h2d_and_writeback_parity():
     offload.copy_rows(host, device, full_ids, hot_ids, writeback=True)
     torch.cuda.synchronize()
     assert torch.equal(host[full_ids.cpu()], updated.cpu())
+
+
+@pytest.mark.parametrize("mode", ["single_smem", "global", "ring_smem"])
+def test_hash_resolve_prefers_ring_over_ordinary_slot(monkeypatch, mode):
+    if mode == "ring_smem":
+        queries, topk, hot, reserved = 16, 2048, 8192, 1040
+        slots, shared, ring_slots = offload._hash_plan(
+            queries, topk, hot=hot, reserved=reserved
+        )
+        if not (shared and ring_slots > 0):
+            pytest.skip("GPU opt-in SMEM does not select ring-filtered SMEM path")
+    else:
+        queries, topk, hot, reserved = 8, 2048, 8192, 1032
+        if mode == "global":
+            monkeypatch.setattr(
+                torch.cuda,
+                "get_device_properties",
+                lambda device: SimpleNamespace(shared_memory_per_block_optin=99 * 1024),
+            )
+        slots, shared, ring_slots = offload._hash_plan(
+            queries, topk, hot=hot, reserved=reserved
+        )
+        if mode == "single_smem":
+            if not (shared and ring_slots == 0):
+                pytest.skip("GPU opt-in SMEM does not select single SMEM table")
+        else:
+            assert (shared, ring_slots) == (False, 0)
+
+    stride = hot + reserved
+    width = queries * topk
+    g_both, g_ord = 500, 600
+    host = torch.zeros((1024, 16), dtype=torch.int16).pin_memory()
+    host[g_both].fill_(111)
+    host[g_ord].fill_(222)
+    device = torch.zeros((2 * stride, 16), dtype=torch.int16, device="cuda")
+    # Put stale bytes in ordinary slot and live bytes in lowest ring slot.
+    device[stride + 2].fill_(999)
+    device[stride + hot + 3].fill_(888)
+    device[stride + hot + 1].fill_(111)
+    device[stride + 5].fill_(222)
+    device[stride + 9].fill_(777)
+
+    initial_keys = torch.full((2 * stride,), -1, dtype=torch.int64, device="cuda")
+    initial_keys[stride + 2] = g_both
+    initial_keys[stride + hot + 3] = g_both
+    initial_keys[stride + hot + 1] = g_both
+    initial_keys[stride + 5] = g_ord
+    initial_keys[stride + 9] = g_ord
+    keys = initial_keys.clone()
+
+    selected = torch.full((queries, topk), -1, dtype=torch.int32, device="cuda")
+    selected[:, 0] = g_both
+    selected[:, 1] = g_ord
+    rids = torch.ones(1, dtype=torch.int32, device="cuda")
+    current = torch.zeros(queries, dtype=torch.int64, device="cuda")
+    miss, dst, dest = [
+        torch.empty(width, dtype=torch.int64, device="cuda") for _ in range(3)
+    ]
+    output = torch.empty(width, dtype=torch.int32, device="cuda")
+    lru = torch.arange(hot, dtype=torch.int32, device="cuda").repeat(2)
+    order = torch.empty(hot, dtype=torch.int32, device="cuda")
+    free, count = torch.empty_like(rids), torch.empty_like(rids)
+    table_entries = 0 if shared else slots
+    hash_keys = torch.empty(table_entries, dtype=torch.int64, device="cuda")
+    hash_owners = torch.empty(table_entries, dtype=torch.int32, device="cuda")
+
+    def step():
+        offload.materialize(
+            selected,
+            rids,
+            keys,
+            current,
+            miss,
+            dst,
+            output,
+            host,
+            device,
+            lru,
+            order,
+            free,
+            count,
+            dest,
+            hash_keys,
+            hash_owners,
+            hot=hot,
+            stride=stride,
+            queries=queries,
+        )
+
+    step()
+    torch.cuda.synchronize()
+    out_2d = output.view(queries, topk)
+    assert count.item() == 0
+    assert out_2d[:, 0].eq(stride + hot + 1).all()
+    assert out_2d[:, 1].eq(stride + 5).all()
+    assert device[out_2d[0, 0]].eq(111).all()
+    assert device[out_2d[0, 1]].eq(222).all()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    keys.copy_(initial_keys)
+    offload.reset_lru(lru, None, hot=hot)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert count.item() == 0
+    assert out_2d[:, 0].eq(stride + hot + 1).all()
+    assert out_2d[:, 1].eq(stride + 5).all()

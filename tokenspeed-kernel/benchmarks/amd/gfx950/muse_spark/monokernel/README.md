@@ -1,10 +1,10 @@
-# Muse Spark decode monokernel launch benches
+# Muse Spark decode monokernel launch benchmarks
 
-Standalone multi-rank benches that time one persistent monokernel launch
+These standalone multi-rank benchmarks time one persistent monokernel launch
 (gfx950, TP8) from its first CTA's start to its last CTA's end. Unlike the
-JSON suites next to this directory, they do not go through the generic
-benchmark harness: a launch needs the Iris symmetric heap, the mailbox
-scratch and every rank's process.
+JSON suites in the parent directory, they don't use the generic benchmark
+harness because a launch needs the Iris symmetric heap, the mailbox scratch,
+and every rank's process.
 
 - `layer_bench.py`: one target decoder layer (sliding or full attention,
   1 to 16 rows). With `--gpus` 1, 2 or 4 it stands in for the absent ranks;

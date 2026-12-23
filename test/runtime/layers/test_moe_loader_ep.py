@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import pytest
@@ -52,6 +72,25 @@ def test_kimi_k3_ep8_checkpoint_plan_owns_contiguous_112_experts(
     assert plan[0].checkpoint_weight_name == f"experts.{first_global}.w1."
     assert plan[-1].local_expert_id == 111
     assert plan[-1].checkpoint_weight_name == f"experts.{last_global}.w2."
+
+
+def test_padded_weight_shards_cover_only_checkpoint_experts() -> None:
+    owned = []
+    for rank in range(24):
+        plan = _build_default_expert_plan(
+            _KIMI3_SCHEMA,
+            num_experts=896,
+            num_storage_slots=912,
+            ep_rank=rank,
+            ep_size=24,
+        )
+        for entry in plan:
+            assert entry.local_expert_id < 38
+            if entry.shard_id == "w1":
+                expert = 38 * rank + entry.local_expert_id
+                assert entry.checkpoint_weight_name == f"experts.{expert}.w1."
+                owned.append(expert)
+    assert owned == list(range(896))
 
 
 def test_checkpoint_plan_rejects_uneven_or_out_of_range_ep() -> None:

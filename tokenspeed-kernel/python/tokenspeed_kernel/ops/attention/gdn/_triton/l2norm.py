@@ -44,7 +44,7 @@ def l2norm_fwd_kernel1(
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    i_t = tl.program_id(0)
+    i_t = tl.program_id(0).to(tl.int64)
     x += i_t * D
     y += i_t * D
     # Compute mean and variance
@@ -53,7 +53,6 @@ def l2norm_fwd_kernel1(
     b_x = tl.load(x + cols, mask=mask, other=0.0).to(tl.float32)
     b_var = tl.sum(b_x * b_x, axis=0)
     b_rstd = 1 / tl.sqrt(b_var + eps)
-    # tl.store(Rstd + i_t, rstd)
     # Normalize and apply linear transformation
     b_y = b_x * b_rstd
     tl.store(y + cols, b_y, mask=mask)
@@ -78,12 +77,18 @@ def l2norm_fwd_kernel(
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    i_t = tl.program_id(0)
-    p_x = tl.make_block_ptr(x, (T, D), (D, 1), (i_t * BT, 0), (BT, BD), (1, 0))
+    i_t = tl.program_id(0).to(tl.int64)
+    row_start = i_t * BT
+    rem = tl.minimum(BT, T - row_start).to(tl.int32)
+    p_x = tl.make_block_ptr(
+        x + row_start * D, (rem, D), (D, 1), (0, 0), (BT, BD), (1, 0)
+    )
     b_x = tl.load(p_x, boundary_check=(0, 1)).to(tl.float32)
     b_var = tl.sum(b_x * b_x, axis=1)
     b_y = b_x / tl.sqrt(b_var + eps)[:, None]
-    p_y = tl.make_block_ptr(y, (T, D), (D, 1), (i_t * BT, 0), (BT, BD), (1, 0))
+    p_y = tl.make_block_ptr(
+        y + row_start * D, (rem, D), (D, 1), (0, 0), (BT, BD), (1, 0)
+    )
     tl.store(p_y, b_y.to(p_y.dtype.element_ty), boundary_check=(0, 1))
 
 

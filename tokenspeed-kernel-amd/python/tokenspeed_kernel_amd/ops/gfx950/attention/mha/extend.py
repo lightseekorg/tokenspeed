@@ -49,9 +49,11 @@ from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _mfma_unscaled_fp8,
     _split_columns,
     _wave_maxima_unchanged,
+    async_copy_layout,
     attention_layouts,
     fp8_lse_shift,
     fp8_probability_shift,
+    kv_shared_layout,
     max,
     maximum,
     reject_block_scales,
@@ -196,32 +198,24 @@ def _use_warp_pipeline(
     return prefix >= window_left and 1 <= rounds <= _WARP_PIPELINE_MAX_WINDOW_ROUNDS
 
 
-def _launch_options(
-    num_warps: int, *, element_size: int, window_left: int, share_cus: bool
-) -> dict:
+def _launch_options(num_warps: int, *, element_size: int, share_cus: bool) -> dict:
     """Compile options of an extend launch.
 
-    The launch has num_warps waves a work-group, K/V elements of
-    element_size bytes and window_left (-1: full attention). With share_cus
-    (_shares_cus), the 8-wave tile under full attention with FP8 K/V also
-    takes four waves a SIMD. The warm-up compiles both values of share_cus,
-    so no launch compiles.
+    The launch has num_warps waves a work-group and K/V elements of
+    element_size bytes. With share_cus (_shares_cus), the 8-wave tile with
+    FP8 K/V also takes four waves a SIMD. The warm-up compiles both values of
+    share_cus, so no launch compiles.
     """
     options = dict(num_warps=num_warps, **extern_compile_options())
-    if (
-        num_warps == _WARP_PIPELINE_NUM_WARPS
-        and element_size == 1
-        and window_left < 0
-        and share_cus
-    ):
-        # Left to the compiler, the tile's registers fit one work-group (two
-        # waves a SIMD) on a CU, and little hides its LDS reads and pipeline
-        # waits. Four waves a SIMD cap it at 128 VGPRs, so two work-groups
-        # share a CU (their K/V rings fit in LDS together). The math and its
-        # order are unchanged, so outputs stay bit-identical. The
-        # sliding-window and 16-bit K/V variants keep the compiler's
-        # occupancy: at 128 VGPRs they spill hundreds of bytes a wave.
-        # Which launches take it: see _shares_cus.
+    if num_warps == _WARP_PIPELINE_NUM_WARPS and element_size == 1 and share_cus:
+        # Left to the compiler, the tile's registers (132 VGPRs with a
+        # sliding window) fit one work-group (two waves a SIMD) on a CU, and
+        # little hides its LDS reads and pipeline waits. Four waves a SIMD cap
+        # it at 128 VGPRs, so two work-groups share a CU (their K/V rings fit
+        # in LDS together); the sliding-window variant spills one VGPR outside
+        # its loop. The math and its order are unchanged, so outputs stay
+        # bit-identical. 16-bit K/V keeps the compiler's occupancy: at 128
+        # VGPRs it spills 48 of them. Which launches take it: see _shares_cus.
         options["waves_per_eu"] = 4
     return options
 
@@ -405,6 +399,39 @@ class ExtendConfig:
                 [NUM_WARPS, 1],
                 [1, 0],
             )
+            # A wave's copy fills 256 bytes, four rows: one pass over the 64
+            # LDS banks. Padding each such group shifts the next four rows by
+            # 16 bytes for K, whose ds_read_b128 serves keys 0-3, 12-15, 20-23
+            # and 24-27 of one 16-byte column together, and by 32 bytes for V,
+            # whose ds_read_b64_tr_b8 serves 32 bytes of eight consecutive
+            # keys together, so each read touches every bank once. The
+            # built-in's paddings, sized for 128-bit copies and its own row
+            # order, leave both reads two-way conflicted under these copies.
+            assert HEAD_DIM == 64
+            copy_elems = 64 * load_vec
+            k_smem_layout = gl.PaddedSharedLayout.with_identity_for(
+                [[copy_elems, 16]], [BLOCK_N, HEAD_DIM], [1, 0]
+            )
+            v_smem_layout = gl.PaddedSharedLayout.with_identity_for(
+                [[copy_elems, 32]], [BLOCK_N, HEAD_DIM], [1, 0]
+            )
+        elif IS_FP8 and v_layout.k_width == 4:
+            # At k_width 4 a transposed V read (ds_read_b64_tr_b8) serves keys
+            # 0-3 and 8-11 together, which row-major V leaves two-way bank
+            # conflicted and the built-in's V layout four-way. K's row order,
+            # with 32 bytes of padding per wave copy for V, keeps both K and V
+            # reads free of conflicts, and one copy layout fills both tiles.
+            k_smem_layout = kv_shared_layout(
+                k_layout, BLOCK_N, HEAD_DIM, KV_DTYPE, is_key=True
+            )
+            load_vec = 128 // KV_DTYPE.primitive_bitwidth
+            v_smem_layout = gl.PaddedSharedLayout(
+                [[64 * load_vec, 32]],
+                k_smem_layout.offset_bases,
+                [],
+                [BLOCK_N, HEAD_DIM],
+            )
+            load_layout = async_copy_layout(k_smem_layout, load_vec, NUM_WARPS)
         self.load_layout = gl.constexpr(load_layout)
         self.store_layout = gl.constexpr(store_layout)
         self.k_smem_layout = gl.constexpr(k_smem_layout)
@@ -913,9 +940,14 @@ def _softmax_max(program, scores, m_run, start_n, kv_end, MASKED: gl.constexpr):
         shifted = scores * cfg.SM_SCALE - m_new[:, None]
     first_half, second_half = _split_columns(shifted)
     first, second = _split_columns(first_half)
-    p_first = _keep_in_cluster(gl.exp2(first))
-    second = _keep_in_cluster(second)
-    second_half = _keep_in_cluster(second_half)
+    p_first = gl.exp2(first)
+    if cfg.IS_FP8:
+        # Only FP8 pins the values here: unpinned, its 128-VGPR loop measured
+        # 2-6% slower. 16-bit K/V keeps them in this cluster unpinned, where
+        # the pins' tied registers would cost about 20 v_mov_b32 a page.
+        p_first = _keep_in_cluster(p_first)
+        second = _keep_in_cluster(second)
+        second_half = _keep_in_cluster(second_half)
     return m_new, p_first, second, second_half
 
 
@@ -930,13 +962,10 @@ def _softmax_sum(program, p_first, second, second_half, l_i, alpha):
         l_i = l_i + gl.sum(p, axis=1)
     # With 16-bit P (k_width 4) the PV operand matches the score layout
     # register for register, so the conversion moves no data; FP8 (k_width 8)
-    # exchanges columns with the lane-32 partner.
+    # exchanges columns with the lane-32 partner. Either way the conversion
+    # stays in this cluster unpinned.
     p = gl.convert_layout(p.to(program.q_ptr.dtype.element_ty), cfg.p_layout)
-    if cfg.IS_FP8:
-        # Pinning packs four FP8 values per asm operand; the lane exchange that
-        # forms p already keeps it in this cluster (as the MLA 8-wave prefill).
-        return p, l_i
-    return _keep_in_cluster(p), l_i
+    return p, l_i
 
 
 @gluon.jit
@@ -2115,7 +2144,6 @@ def _extend(
                     **_launch_options(
                         tile[3],
                         element_size=k_cache.element_size(),
-                        window_left=window_left,
                         share_cus=share_cus,
                     ),
                 )
@@ -2148,7 +2176,6 @@ def _extend(
     launch_options = _launch_options(
         num_warps,
         element_size=k_cache.element_size(),
-        window_left=window_left,
         share_cus=_shares_cus(batch, grid_num_q_blocks * n_kv_heads * num_kv_splits),
     )
     if num_kv_splits > 1:

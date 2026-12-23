@@ -437,6 +437,25 @@ def test_longcat_unknown_tokens_are_not_reasoning_markers():
     assert grammar.markers is None
 
 
+def test_ergo_schema_follows_the_prompt_thinking_setting():
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(
+            WordLevel({"[UNK]": 0, "<ctrl1>": 1, "<ctrl2>": 2}, unk_token="[UNK]")
+        ),
+        unk_token="[UNK]",
+    )
+    grammar = reasoning_grammar("ergo", tokenizer)
+    assert grammar.markers == (1, 2)
+
+    opened = _host_tag(grammar, [1])
+    closed = _host_tag(grammar, [1, 2])
+    assert _accepts(opened, "thought<ctrl2>" + _ANSWER)
+    assert not _accepts(opened, _ANSWER)
+    assert not _accepts(opened, "thought<ctrl2>" + _WRONG_ANSWER)
+    assert _accepts(closed, _ANSWER)
+    assert not _accepts(closed, "<ctrl1>thought<ctrl2>" + _ANSWER)
+
+
 class _BlockTokenizer:
     """A tokenizer whose only block markers are ``opener`` (id 1) and
     ``closer`` (id 2)."""
@@ -477,6 +496,7 @@ _VOCAB = [
 ]
 _OPEN, _CLOSE, _GAP, _EOS = 1, 2, 12, len(_VOCAB) - 1
 _THINKING_PARSERS = [
+    ("ergo", "<ctrl1>", "<ctrl2>"),
     ("longcat_xml", "<longcat_think>", "</longcat_think>"),
     ("deepseek_r1", "<think>", "</think>"),
     ("deepseek_v31", "<think>", "</think>"),
@@ -542,6 +562,63 @@ def test_a_thinking_budget_leaves_only_the_closer_once_it_is_spent(
     assert 2 not in allowed() and allowed() <= everything
     matcher.rollback(2)
     assert allowed() >= {2, 3}
+
+
+def test_thinking_budget_matcher_requires_native_adaptive_verify():
+    from test.runtime.test_dflash_adaptive_verify import controller_for
+
+    from tokenspeed.runtime.execution.drafter.dflash_verify import (
+        DFlashVerifyState,
+    )
+    from tokenspeed.runtime.execution.drafter.verify_calibration import (
+        VerifyCalibration,
+    )
+    from tokenspeed.runtime.grammar.capturable_grammar import GrammarStepInputs
+    from tokenspeed.runtime.sampling.packed_verify import packed_sampling_supported
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    # This routing test needs an active matcher, not the newer structural-tag
+    # compiler. A bounded EBNF also works with older xgrammar releases.
+    info = xgrammar.TokenizerInfo(_VOCAB, stop_token_ids=[_EOS])
+    compiled = xgrammar.GrammarCompiler(info).compile_grammar(
+        'root ::= ("a" | "b") "CLOSE"'
+    )
+    matcher = xgrammar.GrammarMatcher(compiled)
+    assert matcher.accept_token(3)
+    assert not matcher.accept_token(4)
+    # The request has no schema/regex/tag option; only its actual matcher vetoes.
+    sp = SamplingParams(temperature=0.0, thinking_budget=1)
+    assert packed_sampling_supported(sp, allow_filters=True)
+    state = DFlashVerifyState(width=4, max_bs=1, device="cpu", single_rank=True)
+    controller = controller_for(state)
+    controller.costs.install(
+        "default",
+        (VerifyCalibration(1, 1, 100, 4, 10.0, ((2, 0.1),), 8),),
+        policy_ms=0.0,
+    )
+    for _ in range(3):
+        controller.prepare_requests(["r"], [0], num_extends=0)
+        controller.feedback.publish(
+            controller.feedback.snapshot(), [[0.0] * 3], context_lengths=[64]
+        )
+    assert (
+        state.select(
+            controller,
+            actual_bs=1,
+            graph_bs=1,
+            native_required=GrammarStepInputs([None]).has_matchers,
+        )
+        is not None
+    )
+    assert (
+        state.select(
+            controller,
+            actual_bs=1,
+            graph_bs=1,
+            native_required=GrammarStepInputs([matcher]).has_matchers,
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize("parser,opener,closer", _THINKING_PARSERS)

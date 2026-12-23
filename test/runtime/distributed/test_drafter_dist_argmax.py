@@ -18,18 +18,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""A greedy draft head's distributed argmax, prepared at startup, on two GPUs.
-
-``prepare_communication`` gives a greedy DFlash drafter over a vocab-sharded
-head the group's distributed argmax wherever the platform builds one; its
-proposals are then the full-vocabulary argmax, the lowest id on a tie across
-shards, eagerly and from a captured graph. A sampling drafter prepares none.
-"""
+"""Greedy DFlash records full-vocabulary winners over two shards, including ties."""
 
 import sys
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -42,27 +35,8 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-2gpu", exclusive_group="process-groups")
 
-_VOCAB, _HIDDEN, _MAX_BS, _SPEC_NUM_TOKENS, _ROWS = 32768, 64, 4, 4, 6
+_VOCAB, _HIDDEN, _BS, _WIDTH = 32768, 64, 2, 4
 _GROUP = (0, 1)
-
-
-def _drafter(head, processor, draft_sampler):
-    """A DFlash drafter carrying only its greedy head's state."""
-    from tokenspeed.runtime.execution.drafter.dflash import DFlash
-
-    drafter = DFlash.__new__(DFlash)
-    drafter.lm_head = head
-    drafter.logits_processor = processor
-    drafter.draft_sampler = draft_sampler
-    drafter.input_buffers = SimpleNamespace(max_bs=_MAX_BS)
-    drafter._head_max_bs = _MAX_BS
-    drafter._shares_dp_head = False
-    drafter.spec_num_tokens = _SPEC_NUM_TOKENS
-    drafter._dist_argmax_state = None
-    drafter._greedy_gathered_max = None
-    drafter._greedy_gathered_ids = None
-    drafter._greedy_gather_cap = 0
-    return drafter
 
 
 def _reference(hidden: torch.Tensor, shard: torch.Tensor) -> torch.Tensor:
@@ -74,8 +48,11 @@ def _reference(hidden: torch.Tensor, shard: torch.Tensor) -> torch.Tensor:
 
 
 def _case(rank: int) -> None:
+    from test.runtime.block_draft_test_utils import bind_greedy_block
+
     from transformers import PretrainedConfig
 
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
     from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 
@@ -111,42 +88,46 @@ def _case(rank: int) -> None:
     shard = weights[rank * width : (rank + 1) * width]
     head.weight.copy_(shard)
 
-    sampling = _drafter(head, processor, draft_sampler=object())
-    sampling.prepare_communication()
-    assert sampling._dist_argmax_state is None
+    drafter = DFlash.__new__(DFlash)
+    drafter.hidden_size = _HIDDEN
+    drafter.lm_head, drafter.logits_processor = head, processor
+    states, slots = bind_greedy_block(drafter, _BS, _WIDTH, _VOCAB, device)
+    processor.prepare_communication(head)
+    hidden = torch.randn(
+        _BS, _WIDTH, _HIDDEN, device=device, generator=generator
+    ).bfloat16()
+    hidden[0, 1] = 1
+    anchors = torch.zeros(_BS, _WIDTH, dtype=torch.int32, device=device)
+    out = torch.empty_like(anchors)
 
-    greedy = _drafter(head, processor, draft_sampler=None)
-    greedy.prepare_communication()
-    platform_state = processor.acquire_dist_argmax_state(
-        head,
-        max_M=_MAX_BS * (_SPEC_NUM_TOKENS - 1),
-        skip_ping_pong=False,
-        dtype=torch.bfloat16,
-    )
-    assert greedy._dist_argmax_state is platform_state
+    def run():
+        drafter._sample_block(hidden, anchors, out)
 
-    hidden = torch.randn(_ROWS, _HIDDEN, device=device, generator=generator).bfloat16()
-    hidden[0] = 1
-    expected = _reference(hidden, shard)
-    assert expected[0].item() == 0
-    torch.testing.assert_close(
-        greedy._greedy_argmax_vocab_parallel(hidden), expected, rtol=0, atol=0
-    )
+    def check():
+        rows = hidden[:, 1:].reshape(-1, _HIDDEN)
+        expected = _reference(rows, shard).view(_BS, _WIDTH - 1)
+        assert torch.equal(out[:, 1:], expected)
+        assert not states.invalid_draft_rows(slots, expected).any()
+        q = torch.nn.functional.one_hot(expected.long(), _VOCAB).float()
+        assert torch.equal(states.draft_probs[slots, :-1], q)
 
-    out = torch.empty(_ROWS, dtype=torch.int32, device=device)
+    run()
+    check()
+    assert out[0, 1].item() == 0
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        greedy._greedy_argmax_vocab_parallel(hidden, out=out)
+        run()
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
-        greedy._greedy_argmax_vocab_parallel(hidden, out=out)
+        run()
     for seed in range(3):
         rows = torch.Generator(device=device).manual_seed(seed)
-        hidden.copy_(torch.randn(_ROWS, _HIDDEN, device=device, generator=rows))
+        hidden.copy_(torch.randn(hidden.shape, device=device, generator=rows))
+        states.reset_draft_probs(slots)
         graph.replay()
-        torch.testing.assert_close(out, _reference(hidden, shard), rtol=0, atol=0)
+        check()
     graph.reset()
 
 
@@ -173,7 +154,7 @@ def _worker(rank: int, rendezvous: str) -> None:
     dist.destroy_process_group()
 
 
-def test_a_greedy_draft_head_argmaxes_with_its_prepared_state(tmp_path):
+def test_greedy_block_records_sharded_winners_on_replay(tmp_path):
     if torch.version.cuda is None or torch.cuda.device_count() < 2:
         pytest.skip("requires two NVIDIA GPUs")
     mp.spawn(

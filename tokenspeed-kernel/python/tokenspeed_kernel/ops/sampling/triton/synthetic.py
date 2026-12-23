@@ -25,7 +25,7 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
-from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import gumbel_noise
+from tokenspeed_kernel.thirdparty.triton.vllm_gumbel import exp_noise
 
 
 @triton.jit(
@@ -49,31 +49,42 @@ def _synthetic_target_partials(
     step_stride,
     col_stride,
     slot_stride,
-    V: tl.constexpr,
-    TILES: tl.constexpr,
-    BLOCK: tl.constexpr,
+    vocab_size: tl.constexpr,
+    tiles: tl.constexpr,
+    block_size: tl.constexpr,
+    contiguous_cols: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
-    columns = tile * BLOCK + tl.arange(0, BLOCK)
+    columns = tile * block_size + tl.arange(0, block_size)
     length = tl.load(lengths + row).to(tl.int64)
+    base = probs + row * row_stride + (length - 1) * step_stride
+    if contiguous_cols:
+        col_offsets = columns.to(tl.int64)
+    else:
+        col_offsets = columns.to(tl.int64) * col_stride
+    p = tl.load(base + col_offsets, columns < vocab_size, other=0.0)
+    # Top-k / top-p masked distributions leave most tiles zero; skip RNG work.
+    if tl.max(p, 0) <= 0.0:
+        tl.store(partial_scores + row * tiles + tile, -float("inf"))
+        tl.store(partial_ids + row * tiles + tile, 2147483647)
+        return
     slot = tl.load(slots + row * slot_stride).to(tl.int64)
     seed = tl.load(seeds + slot)
     position = tl.load(frontiers + slot).to(tl.int64) + length
-    base = probs + row * row_stride + (length - 1) * step_stride
-    p = tl.load(
-        base + columns.to(tl.int64) * col_stride,
-        columns < V,
-        other=0.0,
-    )
-    scores = tl.log(p) + gumbel_noise(seed, position, columns)
+    # argmax_i (log(p_i) - log(E_i)) == argmax_i (p_i / E_i) for E_i ~ Exp(1).
+    scores = tl.where(p > 0.0, p / exp_noise(seed, position, columns), -1.0)
     score = tl.max(scores, 0)
     token = tl.min(
-        tl.where((columns < V) & (p > 0) & (scores == score), columns, 2147483647),
+        tl.where(
+            (columns < vocab_size) & (p > 0.0) & (scores == score),
+            columns,
+            2147483647,
+        ),
         0,
     )
-    tl.store(partial_scores + row * TILES + tile, score)
-    tl.store(partial_ids + row * TILES + tile, token)
+    tl.store(partial_scores + row * tiles + tile, score)
+    tl.store(partial_ids + row * tiles + tile, token)
 
 
 @triton.jit
@@ -124,9 +135,10 @@ def triton_synthetic_targets(probs, lengths, slots, seeds, frontiers):
             partial_ids,
             *probs.stride(),
             slots.stride(0),
-            V=vocab,
-            TILES=tiles,
-            BLOCK=block,
+            vocab_size=vocab,
+            tiles=tiles,
+            block_size=block,
+            contiguous_cols=probs.stride(2) == 1,
         )
         _synthetic_target_reduce[(rows,)](
             partial_scores,
@@ -138,7 +150,9 @@ def triton_synthetic_targets(probs, lengths, slots, seeds, frontiers):
     return out
 
 
-@triton.jit
+# A mixed batch commits its decode rows from slices at its first decode
+# request; one binary serves every offset.
+@triton.jit(do_not_specialize_on_alignment=["candidates", "targets", "lengths"])
 def _write_synthetic_outputs(
     candidates,
     targets,

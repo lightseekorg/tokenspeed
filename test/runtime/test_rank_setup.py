@@ -263,6 +263,85 @@ def test_short_prefill_aging_reaches_the_scheduler(aging, expected):
     assert cfg.short_prefill_aging == ts.SchedulerConfig.ShortPrefillAging[expected]
 
 
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--enable-short-prefill-first"],
+        [
+            "--prefill-scheduling-policy",
+            "short-prefill-first",
+            "--data-parallel-size",
+            "2",
+            "--attn-tp-size",
+            "1",
+        ],
+    ],
+)
+def test_wait_time_reaches_scheduler(flags):
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            *flags,
+            "--short-prefill-aging",
+            "wait-time",
+            "--short-prefill-wait-seconds",
+            "900",
+        ]
+    )
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+    assert cfg.short_prefill_aging == ts.SchedulerConfig.ShortPrefillAging.WaitTime
+    assert cfg.short_prefill_wait_seconds == 900
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--attn-tp-size", "2"],
+        ["--pipeline-parallel-size", "2", "--disaggregation-mode", "prefill"],
+    ],
+)
+def test_wait_time_rejects_mirrored_schedulers(flags):
+    with pytest.raises(ValueError, match="single rank per replica"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--prefill-scheduling-policy",
+                "short-prefill-first",
+                "--short-prefill-aging",
+                "wait-time",
+                "--short-prefill-wait-seconds",
+                "900",
+                *flags,
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "aging,seconds",
+    [
+        ("none", "900"),
+        ("wait-time", None),
+        ("wait-time", "0"),
+        ("wait-time", str(2**31)),
+    ],
+)
+def test_wait_time_requires_its_own_positive_limit(aging, seconds):
+    flags = [] if seconds is None else ["--short-prefill-wait-seconds", seconds]
+    with pytest.raises(ValueError, match="--short-prefill-wait-seconds"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--enable-short-prefill-first",
+                "--short-prefill-aging",
+                aging,
+                *flags,
+            ]
+        )
+
+
 @pytest.mark.parametrize("aging", ["wait-rounds", "none"])
 def test_nondefault_aging_requires_short_prefill_ordering(aging):
     with pytest.raises(
@@ -361,6 +440,8 @@ def test_make_config_requires_and_maps_the_host_write_policy():
         storage_config=None,
         num_disk_pages=0,
         disk_config=None,
+        host_store_hold_max_plans=None,
+        host_store_hold_max_blocks=None,
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
         max_consecutive_prefill_rounds=0,
@@ -1222,10 +1303,201 @@ def test_host_tail_checkpoint_eviction_starts_hybrid_scheduler(enabled):
     ts.Scheduler(cfg)
 
 
+def test_huffman_option_is_opt_in_and_requires_local_kernel_write_back():
+    base = ["--model", "x", "--kvstore-write-policy", "write_back"]
+    value = '{"packing":3,"table_path":"table.npz"}'
+    option = ["--kvstore-huffman-config", value]
+    assert prepare_server_args(base).kvstore_huffman_config is None
+    assert prepare_server_args([*base, *option]).kvstore_huffman_config == value
+    for invalid in (
+        ["--model", "x"],
+        [*base, "--kvstore-io-backend", "direct"],
+        [*base, "--attn-tp-size", "2"],
+    ):
+        with pytest.raises(ValueError, match="--kvstore-huffman-config"):
+            prepare_server_args([*invalid, *option])
+    with pytest.raises(ValueError, match="--kvstore-huffman-config"):
+        prepare_server_args([*base, "--kvstore-huffman-config", "{}"])
+
+
+@pytest.mark.parametrize("watermark, fraction", [(None, None), (0.95, 0.5), (0.8, 1.0)])
+def test_device_eviction_watermark_reaches_scheduler(watermark, fraction):
+    flags = ["--model", "x", "--disable-kvstore"]
+    if watermark is not None:
+        flags.extend(["--kv-cache-proactive-eviction-watermark", str(watermark)])
+    if fraction is not None:
+        flags.extend(["--kv-cache-proactive-eviction-fraction", str(fraction)])
+    args = prepare_server_args(flags)
+    specs = _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0)
+    specs.cache_groups = [ts.CacheGroupConfig("full", 16, 64, ts.AttnKind.Full)]
+    cfg = _config(args, specs)
+    assert cfg.kv_cache_proactive_eviction_watermark == watermark
+    assert cfg.kv_cache_proactive_eviction_fraction == fraction
+    ts.Scheduler(cfg)
+
+
+@pytest.mark.parametrize(
+    "flag, value",
+    [
+        ("--kv-cache-proactive-eviction-watermark", "0.95"),
+        ("--kv-cache-proactive-eviction-fraction", "0.5"),
+    ],
+)
+def test_device_eviction_rejects_an_incomplete_pair(flag, value):
+    with pytest.raises(ValueError, match="must be set together"):
+        prepare_server_args(["--model", "x", flag, value])
+
+
+@pytest.mark.parametrize(
+    "flags", [["--disable-prefix-caching"], ["--disaggregation-mode", "encode"]]
+)
+def test_device_eviction_requires_prefix_caching(flags):
+    with pytest.raises(ValueError, match="proactive eviction requires prefix caching"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--disable-kvstore",
+                "--kv-cache-proactive-eviction-watermark",
+                "0.95",
+                "--kv-cache-proactive-eviction-fraction",
+                "0.5",
+                *flags,
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "watermark, fraction, field",
+    [
+        (0.0, 0.5, "watermark"),
+        (1.0, 0.5, "watermark"),
+        (float("nan"), 0.5, "watermark"),
+        (0.95, 0.0, "fraction"),
+        (0.95, 1.1, "fraction"),
+        (0.95, float("inf"), "fraction"),
+    ],
+)
+def test_rejects_invalid_device_eviction_parameters(watermark, fraction, field):
+    with pytest.raises(ValueError, match=f"kv-cache-proactive-eviction-{field}"):
+        ServerArgs(
+            model="x",
+            kv_cache_proactive_eviction_watermark=watermark,
+            kv_cache_proactive_eviction_fraction=fraction,
+        )
+
+
 def test_an_unknown_host_write_policy_is_refused():
     # The command line offers the two policies; the dataclass checks the same.
     with pytest.raises(ValueError, match="--kvstore-write-policy must be one of"):
         ServerArgs(model="x", max_num_seqs=8, kvstore_write_policy="write_around")
+
+
+_HOLD = ["--kvstore-store-hold-max-plans", "32", "--kvstore-store-hold-max-blocks"]
+_HOLD_OFF = [
+    "--kvstore-store-hold-max-plans",
+    "0",
+    "--kvstore-store-hold-max-blocks",
+    "0",
+]
+
+
+@pytest.mark.parametrize(
+    "flags, caps",
+    [
+        ([], (0, 0)),
+        ([*_HOLD, "2048"], (32, 2048)),
+        (["--disaggregation-mode", "prefill"], (0, 0)),
+        (["--disaggregation-mode", "decode"], (None, None)),
+        (["--kvstore-write-policy", "write_back"], (None, None)),
+        (["--disable-kvstore"], (None, None)),
+        (["--disaggregation-mode", "decode", *_HOLD_OFF], (None, None)),
+    ],
+    ids=["default", "fused", "prefill", "decode", "write_back", "no_host", "decode_0"],
+)
+def test_the_host_store_hold_follows_its_flags(flags, caps):
+    # Write-through streaming to the local Host L2 states the hold, 0 and 0
+    # (no hold) when the flags are not given. Elsewhere the caps stay unset,
+    # even when given as 0 and 0: SchedulerConfig.Validate accepts unset or
+    # 0 and 0 there and refuses positive caps.
+    args = prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+    cfg = _config(
+        args, _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    assert (cfg.host_store_hold_max_plans, cfg.host_store_hold_max_blocks) == caps
+
+
+@pytest.mark.parametrize(
+    "flags, message",
+    [
+        (
+            ["--disaggregation-mode", "decode", *_HOLD, "2048"],
+            "apply only to --kvstore-write-policy write_through",
+        ),
+        (
+            ["--kvstore-write-policy", "write_back", *_HOLD, "2048"],
+            "apply only to --kvstore-write-policy write_through",
+        ),
+        (
+            ["--disaggregation-mode", "prefill", *_HOLD, "2048"],
+            "on a fused server",
+        ),
+        (["--disable-kvstore", *_HOLD, "2048"], "apply only to"),
+        (["--kvstore-store-hold-max-plans", "32"], "must be given together"),
+        ([*_HOLD, "0"], r"both be 0 \(no hold\) or both positive"),
+        ([*_HOLD, "-1"], "must not be negative"),
+        (
+            [
+                "--kvstore-store-hold-max-plans",
+                "-1",
+                "--kvstore-store-hold-max-blocks",
+                "0",
+            ],
+            "must not be negative",
+        ),
+        (
+            ["--disaggregation-mode", "decode", *_HOLD, "0"],
+            r"both be 0 \(no hold\) or both positive",
+        ),
+    ],
+    ids=[
+        "decode",
+        "write_back",
+        "prefill",
+        "no_host",
+        "plans_alone",
+        "one_zero",
+        "negative",
+        "negative_plans_zero_blocks",
+        "decode_one_zero",
+    ],
+)
+def test_the_host_store_hold_is_refused_where_it_cannot_apply(flags, message):
+    with pytest.raises(ValueError, match=message):
+        prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+
+
+class _ConfigWithoutHold:
+    """Stands in for an older engine wheel's SchedulerConfig, which has no
+    hold fields and, like a nanobind class, refuses new attributes."""
+
+    __slots__ = ()
+
+
+@pytest.mark.parametrize("caps", [(None, None), (0, 0)], ids=["unset", "off"])
+def test_a_binding_without_the_hold_runs_without_one(caps):
+    # A default write-through server passes 0 and 0; an older engine holds
+    # nothing, so it starts without setting fields it does not have.
+    scheduler_utils.set_store_hold_caps(
+        _ConfigWithoutHold(), *caps, binding_holds=False
+    )
+
+
+def test_a_binding_without_the_hold_refuses_positive_caps():
+    with pytest.raises(ValueError, match="has no Host store hold"):
+        scheduler_utils.set_store_hold_caps(
+            _ConfigWithoutHold(), 32, 2048, binding_holds=False
+        )
 
 
 def test_a_decode_server_takes_the_in_forward_state_checkpoint_flag_as_a_no_op():
@@ -1353,6 +1625,8 @@ def test_make_config_sets_the_prefill_chunk_yield_only_when_on():
         num_disk_pages=0,
         disk_config=None,
         host_write_policy="write_through",
+        host_store_hold_max_plans=None,
+        host_store_hold_max_blocks=None,
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
         max_consecutive_prefill_rounds=0,

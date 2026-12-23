@@ -246,7 +246,7 @@ os.execv(sys.executable, [sys.executable, *args, "--dry-run"])
         capture_output=True,
         text=True,
         env={
-            **os.environ,
+            **{key: value for key, value in os.environ.items() if key != "USER"},
             "PATH": f"{commands}:{os.environ['PATH']}",
             "TOKENSPEED_B200_RUNNER_LABEL": "b200v2",
             "SLURM_JOB_ID": "123",
@@ -273,11 +273,6 @@ slot = int(directory.name)
 print(f"task {slot}", flush=True)
 assert os.environ["RUNNER_NAME"].endswith(f"-{slot}")
 assert os.environ["TOKENSPEED_CI_CHANGED_PATHS"] == f"test-{slot}.py"
-container_env = next(a.split("=",1)[1] for a in sys.argv if a.startswith("--container-env="))
-assert "FLASHINFER_WORKSPACE_BASE" in container_env.split(",")
-assert os.environ["FLASHINFER_WORKSPACE_BASE"] == "/home/runner"
-assert "TRITON_CACHE_DIR" in container_env.split(",")
-assert os.environ["TRITON_CACHE_DIR"] == "/home/runner/.cache/triton"
 gpus = int(os.environ["PACK_GPU_COUNT"])
 assert f"--gres=gpu:{gpus}" in sys.argv
 assert f"--cpus-per-task={2 * gpus}" in sys.argv

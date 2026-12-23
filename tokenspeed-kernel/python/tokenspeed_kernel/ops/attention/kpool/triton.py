@@ -173,9 +173,9 @@ def triton_kpool_decode_append(
 
 @functools.lru_cache(maxsize=1)
 def _load_gvr_topk():
-    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from tokenspeed_kernel.ops.attention.dsa import gvr_topk
 
-    return cute_dsl
+    return gvr_topk
 
 
 def _use_gvr_topk(topk_pools: int) -> bool:
@@ -189,14 +189,16 @@ def warmup_dense_kpool_decode_fallback(topk_pools: int, device: torch.device) ->
         from tokenspeed_kernel.platform import pdl_enabled
 
         _load_gvr_topk().warmup_gvr_prefill_topk(
-            topk_pools, torch.float32, device, pdl=pdl_enabled()
+            topk_pools, torch.float32, device, pdl=pdl_enabled(), deterministic=False
         )
 
 
 @triton.jit(
     # The draft and verify forwards run 1 and K + 1 query rows a request:
-    # runtime, so both share one binary.
+    # runtime, so both share one binary. A mixed batch's decode lengths are
+    # a slice at its first decode request.
     do_not_specialize=["num_tokens", "q_len_per_req"],
+    do_not_specialize_on_alignment=["seq_lens"],
 )
 def _kpool_decode_metadata_kernel(
     seq_lens,
@@ -445,6 +447,7 @@ def _select_part_candidates_dense(
                 q_len_per_req=1,
                 max_seq_len=max_num_pools,
                 out=tile_positions,
+                deterministic=False,
             )
         else:
             tile_positions[:, :take].copy_(
@@ -563,6 +566,7 @@ def _select_pools_dense(
                 q_len_per_req=1,
                 max_seq_len=max_num_pools,
                 out=pool_indices[start:end],
+                deterministic=False,
             )
         else:
             selected = torch.topk(logits, k=topk_pools, dim=-1, sorted=False).indices

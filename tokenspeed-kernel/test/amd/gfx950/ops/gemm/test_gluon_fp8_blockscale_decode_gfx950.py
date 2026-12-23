@@ -26,7 +26,12 @@ import importlib
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import (
+    assert_no_triton_compile,
+    assert_warmup_covers,
+    is_cdna4,
+    recorded_triton_launches,
+)
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -35,7 +40,6 @@ from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.ops.quantization.triton import _fp8_token_group_quantize_kernel
 from tokenspeed_kernel.workspace import capture_session, zeroed_state
-from torch.profiler import ProfilerActivity, profile
 
 decode = importlib.import_module(
     "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_decode"
@@ -275,10 +279,8 @@ def test_mm_passes_bf16_activations_to_the_decode_kernel(m, n, k, quantizes_in_k
         )
 
     run()
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with recorded_triton_launches() as launched:
         actual = run()
-        torch.cuda.synchronize()
-    launched = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
     assert actual is out
     assert any("gluon_mm_fp8_blockscale_decode_gfx950" in name for name in launched)
     # Shapes the kernel quantizes itself launch no standalone quantizer.
@@ -318,3 +320,38 @@ def test_unaligned_rows_are_rejected():
     view.copy_(x)
     with pytest.raises(ValueError, match="16-byte aligned rows"):
         launch(view, w, None, sw)
+
+
+# Kept after the profiler-based test above, which loses its GPU records on
+# ROCm when it runs after this one. The block-scale dispatch takes these
+# weights' chunk-sized launches too.
+@pytest.mark.parametrize("n,k", SHAPES[:4])
+def test_warmup_prepares_every_row_bucket(n, k):
+    """Under warmup a chunk-sized launch compiles the decode GEMM of every
+    row bucket, in both activation forms, so smaller launches compile
+    nothing."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    x, w, sw = operands(1024, n, k)
+
+    def run(m: int) -> None:
+        kernel_mm(
+            x[:m],
+            w,
+            A_scales=None,
+            B_scales=sw,
+            out_dtype=torch.bfloat16,
+            block_size=[128, 128],
+            quant="mxfp8",
+        )
+
+    def warm() -> None:
+        with kernel_warmup(enabled=True):
+            run(1024)
+
+    assert_warmup_covers(
+        (decode.gluon_mm_fp8_blockscale_decode_gfx950,),
+        warm,
+        run,
+        (1, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64, 65, 128, 200, 256, 300, 512),
+    )

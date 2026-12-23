@@ -21,6 +21,109 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn host_prefixes_survive_kv_pause_but_not_opted_in_weight_sleep() {
+    for (enabled, snapshot) in [(false, false), (true, false), (false, true), (true, true)] {
+        let engine = start_ranks_with(
+            Layout::Tp(2),
+            1,
+            Tiers::HostL2,
+            Setup {
+                replica_memory_transitions: true,
+                release_host_cache_on_sleep: enabled,
+                release_snapshot_on_sleep: snapshot,
+                cache_ack_polls: Some(|rank| 3 * rank),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let warm = run(&engine.client, request("warm", 65, budget(2))).await;
+        assert_eq!(warm.last().unwrap().cached_tokens, 0);
+        for (rid, full_sleep) in [("pause", false), ("sleep", true)] {
+            let mut tags = vec!["kv_cache"];
+            if full_sleep {
+                tags.push("weights");
+            }
+            for &tag in &tags {
+                let replies = control(&engine, memory_request(true, Some(&[tag]), None)).await;
+                assert_eq!(replies, [("ReleaseMemoryOccupationReqOutput", true)]);
+            }
+            for &tag in tags.iter().rev() {
+                let replies = control(&engine, memory_request(false, Some(&[tag]), None)).await;
+                assert_eq!(replies, [("ResumeMemoryOccupationReqOutput", true)]);
+            }
+            let next = run(&engine.client, request(rid, 65, budget(2))).await;
+            let expected = if enabled && full_sleep { 0 } else { 64 };
+            assert_eq!(
+                next.last().unwrap().cached_tokens,
+                expected,
+                "{rid} l2={enabled} snapshot={snapshot}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_sleep_times_out_a_stalled_write_back_and_can_retry() {
+    for (l2, snapshot) in [(true, false), (false, true), (true, true)] {
+        let engine = start_ranks_with(
+            Layout::Tp(2),
+            1,
+            Tiers::HostL2,
+            Setup {
+                replica_memory_transitions: true,
+                release_host_cache_on_sleep: l2,
+                release_snapshot_on_sleep: snapshot,
+                held_cache_acks: true,
+                local_clear_drain_timeout: Some(Duration::from_millis(100)),
+                ..Setup::default()
+            },
+        )
+        .await;
+        run(&engine.client, request("warm", 65, budget(2))).await;
+        // The request has retired. Only the second rank's Host store is held.
+        engine.ranks[0].ack_gate.open();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while engine.cache_ops(CacheOpKind::WriteBack) == 0
+                || engine.ranks[0].acknowledged.lock().unwrap().is_empty()
+                || engine.released_on(1).is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the Host store did not start");
+        let replies = tokio::time::timeout(
+            Duration::from_secs(3),
+            engine
+                .client
+                .control(memory_request(true, None, Some("stalled"))),
+        )
+        .await
+        .expect("missing Host acknowledgment blocked release")
+        .unwrap();
+        assert!(
+            matches!(&replies[..], [ControlOutput::ReleaseMemoryOccupation(reply)]
+            if !reply.success && reply.message.contains("Host cache did not drain"))
+        );
+        assert!(engine.ranks[1].acknowledged.lock().unwrap().is_empty());
+        for rank in &engine.ranks {
+            assert!(rank.device_ops.lock().unwrap().is_empty());
+        }
+        engine.ranks[1].ack_gate.open();
+        let probe = run(&engine.client, request("probe", 65, budget(2))).await;
+        assert_eq!(probe.last().unwrap().cached_tokens, 64);
+        assert_eq!(
+            control(&engine, memory_request(true, None, Some("retry"))).await,
+            [("ReleaseMemoryOccupationReqOutput", true)]
+        );
+        assert_eq!(
+            control(&engine, memory_request(false, None, Some("wake"))).await,
+            [("ResumeMemoryOccupationReqOutput", true)]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_a_backed_up_arena_keeps_its_prefix_after_independent_kv_wake() {
     for backup_device_kv in [false, true] {
         let engine = start_ranks_with(
@@ -244,19 +347,106 @@ async fn the_client_releases_and_resumes_all_memory_sharing_replicas() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_only_sleep_cannot_unmap_a_live_retraction_image() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        1,
+        Tiers::HostL2WriteBackForcedRetraction,
+        Setup {
+            replica_memory_transitions: true,
+            release_snapshot_on_sleep: true,
+            held_cache_acks: true,
+            debug_force_retraction_interval: Some(5),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let stream = engine
+        .client
+        .generate(request("victim", 20, budget(40)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while engine.cache_ops(CacheOpKind::SnapshotStore) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the scheduler did not retract the request");
+
+    // A live image keeps the request drain open. Cancel the observed drain
+    // instead of waiting for a cache-clear timeout that cannot start yet.
+    let (release, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(biased;
+            control(&engine, memory_request(true, None, Some("held"))),
+            async {
+                let paused = ControlRequest::IsSchedulerPaused(IsSchedulerPausedReqInput {
+                    rid: None,
+                    http_worker_ipc: None,
+                });
+                while control(&engine, paused.clone()).await == [("IsSchedulerPausedReqOutput", false)] {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(control(&engine, resume()).await, [("ResumeSchedulerReqOutput", true)]);
+            }
+        )
+    }).await.expect("the held release did not cancel");
+    assert_eq!(release, [("ReleaseMemoryOccupationReqOutput", false)]);
+    assert_eq!(engine.cache_ops(CacheOpKind::SnapshotRestore), 0);
+    for rank in &engine.ranks {
+        assert!(rank.device_ops.lock().unwrap().is_empty());
+        rank.ack_gate.open();
+    }
+    assert_eq!(
+        tokens(&collect(stream).await),
+        (1000..1040).collect::<Vec<_>>()
+    );
+    assert!(engine.cache_ops(CacheOpKind::SnapshotRestore) > 0);
+    assert_eq!(
+        control(&engine, memory_request(true, None, Some("retry"))).await,
+        [("ReleaseMemoryOccupationReqOutput", true)]
+    );
+    assert_eq!(
+        control(&engine, memory_request(false, None, Some("wake"))).await,
+        [("ResumeMemoryOccupationReqOutput", true)]
+    );
+    for rank in &engine.ranks {
+        assert_eq!(
+            *rank.device_ops.lock().unwrap(),
+            ["release kv_cache,weights", "resume weights,kv_cache"]
+        );
+    }
+}
+
 #[test]
 fn cancelling_memory_release_preserves_prefixes_when_one_rank_cannot_clear_l1() {
+    for l2 in [false, true] {
+        for snapshot in [false, true] {
+            check_cancelled_release(l2, snapshot);
+        }
+    }
+}
+
+fn check_cancelled_release(l2: bool, snapshot: bool) {
+    let tags = if l2 || snapshot {
+        None
+    } else {
+        Some(&["kv_cache"][..])
+    };
     let ranks = run_memory_scripted(
         Layout::Tp(2),
         true,
         Setup {
             host_l2_rank: Some(1),
+            release_host_cache_on_sleep: l2,
+            release_snapshot_on_sleep: snapshot,
             ..Setup::default()
         },
         vec![vec![
             vec![
                 EngineRequest::Add(Box::new(request("seed", 33, budget(1)))),
-                memory_transition(true, Some(&["kv_cache"])),
+                memory_transition(true, tags),
             ],
             vec![
                 EngineRequest::Control(Box::new(resume())),
@@ -374,10 +564,12 @@ fn a_rank_refusing_memory_preflight_leaves_the_replica_usable() {
 }
 #[test]
 fn peer_device_failure_preserves_v2_replies_and_prevents_v3_domain_success() {
-    for (layout, coordinated, failed_rank) in [
-        (Layout::Tp(2), false, 1),
-        (Layout::Tp(2), true, 1),
-        (Layout::TpDp { tp: 2, dp: 2 }, true, 3),
+    for (layout, coordinated, failed_rank, nccl_suspendable) in [
+        (Layout::Tp(2), false, 1, false),
+        (Layout::Tp(2), true, 1, false),
+        (Layout::TpDp { tp: 2, dp: 2 }, true, 3, false),
+        (Layout::Tp(2), true, 1, true),
+        (Layout::TpDp { tp: 2, dp: 2 }, true, 3, true),
     ] {
         for failed_release in [false, true] {
             let (_, tp, engines) = layout.sizes();
@@ -404,6 +596,7 @@ fn peer_device_failure_preserves_v2_replies_and_prevents_v3_domain_success() {
                 layout,
                 coordinated,
                 Setup {
+                    nccl_suspendable,
                     memory_release_failure_rank: failed_release.then_some(failed_rank),
                     memory_resume_failure_rank: (!failed_release).then_some(failed_rank),
                     ..Setup::default()
@@ -437,7 +630,80 @@ fn peer_device_failure_preserves_v2_replies_and_prevents_v3_domain_success() {
 }
 
 #[test]
+fn coordinated_nccl_memory_cycles_support_split_and_full_wake() {
+    for layout in [Layout::Tp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        let (_, tp, engines) = layout.sizes();
+        let mut scripts = vec![vec![Vec::new(); 50]; engines];
+        for (ingress, script) in scripts.iter_mut().enumerate() {
+            // Stagger each ingress, including the final region of a split wake.
+            // The earlier ingress must wait for its memory-sharing peer.
+            let delay = ingress * 2;
+            script[delay].push(memory_transition(true, None));
+            script[6 + delay].push(memory_transition(false, Some(&["nccl", "weights"])));
+            script[12 + delay].push(memory_transition(false, Some(&["kv_cache"])));
+            script[20 + delay].push(memory_transition(true, None));
+            script[26 + delay].push(memory_transition(false, None));
+        }
+        // Submitted before KV wake, so this also exercises the forward hold.
+        scripts[0][9].push(EngineRequest::Add(Box::new(request(
+            "split-wake",
+            4,
+            budget(2),
+        ))));
+        scripts[0][32].push(EngineRequest::Add(Box::new(request(
+            "full-wake",
+            4,
+            budget(2),
+        ))));
+        let ranks = run_memory_scripted(
+            layout,
+            true,
+            Setup {
+                nccl_suspendable: true,
+                ..Setup::default()
+            },
+            scripts,
+        );
+        assert_scripted_tokens(&ranks[0], "split-wake", 2);
+        assert_scripted_tokens(&ranks[0], "full-wake", 2);
+        for (rank, observed) in ranks.into_iter().enumerate() {
+            assert_eq!(observed.outcome, Ok(()));
+            assert_eq!(
+                observed.device_ops,
+                [
+                    "release kv_cache,weights,nccl",
+                    "resume nccl,weights",
+                    "resume kv_cache",
+                    "finish memory resume",
+                    "release kv_cache,weights,nccl",
+                    "resume nccl,weights,kv_cache",
+                    "finish memory resume",
+                ]
+            );
+            if rank % tp == 0 {
+                assert_eq!(
+                    outcome(observed.replies),
+                    [
+                        ("ReleaseMemoryOccupationReqOutput", true),
+                        ("ResumeMemoryOccupationReqOutput", true),
+                        ("ResumeMemoryOccupationReqOutput", true),
+                        ("ReleaseMemoryOccupationReqOutput", true),
+                        ("ResumeMemoryOccupationReqOutput", true),
+                    ]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn dp_memory_release_and_resume_wait_for_delayed_replicas() {
+    for (l2, snapshot) in [(false, false), (true, false), (false, true), (true, true)] {
+        check_release_while_peer_decodes(l2, snapshot);
+    }
+}
+
+fn check_release_while_peer_decodes(l2: bool, snapshot: bool) {
     let mut scripts = vec![vec![Vec::new(); 65]; 2];
     let release = |rid: &str, tags| {
         EngineRequest::Control(Box::new(ControlRequest::ReleaseMemoryOccupation(
@@ -465,7 +731,11 @@ fn dp_memory_release_and_resume_wait_for_delayed_replicas() {
     let ranks = run_memory_scripted(
         Layout::TpDp { tp: 2, dp: 2 },
         true,
-        Setup::default(),
+        Setup {
+            release_host_cache_on_sleep: l2,
+            release_snapshot_on_sleep: snapshot,
+            ..Setup::default()
+        },
         scripts,
     );
     assert_scripted_tokens(&ranks[0], "awake", 2);

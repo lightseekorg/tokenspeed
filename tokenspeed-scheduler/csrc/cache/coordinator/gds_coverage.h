@@ -63,7 +63,8 @@ public:
         for (std::size_t i = 0; i < order.size(); ++i)
             order.insert(order.end(), children[order[i]].begin(), children[order[i]].end());
         FatalCheck(order.size() == n, "recovery dependencies form a forest");
-        std::vector<std::size_t> sizes(n, 1), heavy(n, n);
+        std::vector<std::size_t> sizes(n, 1);
+        std::vector<std::size_t> heavy(n, n);
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
             const auto v = *it;
             for (auto child : children[v]) {
@@ -72,12 +73,14 @@ public:
             }
         }
         std::vector<std::pair<std::size_t, std::size_t>> stack;
+        stack.reserve(roots.size());
         for (auto root : roots) stack.emplace_back(root, root);
         std::size_t position = 0;
         while (!stack.empty()) {
             auto [v, head] = stack.back();
             stack.pop_back();
-            for (; v != n; v = heavy[v]) {
+            // v advances along heavy[]; the check misses the update in the increment.
+            for (; v != n; v = heavy[v]) {  // NOLINT(bugprone-infinite-loop)
                 heads_[v] = head;
                 positions_[v] = position++;
                 for (auto child : children[v])
@@ -120,7 +123,9 @@ public:
 
 private:
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> by_key_;
-    std::vector<std::size_t> positions_, parents_, heads_;
+    std::vector<std::size_t> positions_;
+    std::vector<std::size_t> parents_;
+    std::vector<std::size_t> heads_;
     std::vector<CacheKey> keys_;
 };
 

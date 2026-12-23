@@ -48,15 +48,26 @@ runs:
         MERGE_SHA: ${{ github.event_name == 'pull_request' && github.sha || '' }}
         # Cross-repository PRs cannot receive repository secrets.
         FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-      run: |
+      run: | # zizmor: ignore[github-env] task values are checked; remaining paths are runner-owned
         set -euo pipefail
-        {
-          echo "PIP_BREAK_SYSTEM_PACKAGES=1"
-          echo "INSTALL_TOKENSPEED_MLA_FROM_SOURCE=$INSTALL_TOKENSPEED_MLA_FROM_SOURCE"
-          echo "PR_NUMBER=$PR_NUMBER"
-          echo "MERGE_SHA=$MERGE_SHA"
-          echo "TOKENSPEED_CI_FORK_PR=$FORK_PR"
-        } >> "$GITHUB_ENV"
+        python3 - <<'PY'
+        import os
+        from pathlib import Path
+
+        values = {
+            "PIP_BREAK_SYSTEM_PACKAGES": "1",
+            "INSTALL_TOKENSPEED_MLA_FROM_SOURCE": os.environ["INSTALL_TOKENSPEED_MLA_FROM_SOURCE"],
+            "PR_NUMBER": os.environ["PR_NUMBER"],
+            "MERGE_SHA": os.environ["MERGE_SHA"],
+            "TOKENSPEED_CI_FORK_PR": os.environ["FORK_PR"],
+        }
+        for name, value in values.items():
+            if "\n" in value or "\r" in value:
+                raise ValueError(f"{name} must be a single-line environment value")
+        with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as output:
+            for name, value in values.items():
+                output.write(f"{name}={value}\n")
+        PY
         [[ "$GITHUB_SERVER_URL" = https://github.com ]] || { echo 'Unsupported GitHub server' >&2; exit 1; }
         [[ "$GITHUB_REPOSITORY" = lightseekorg/tokenspeed || ( -n "$NPU_REPOSITORY" && "$GITHUB_REPOSITORY" = "$NPU_REPOSITORY" ) ]] || { echo 'Repository is not allowed on the NPU runner' >&2; exit 1; }
         [[ "$(uname -s)" = Linux ]] || { echo 'Linux is required' >&2; exit 1; }
@@ -107,7 +118,7 @@ runs:
         fi
 
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         ref: ${{ inputs.checkout-ref || github.sha }}
         fetch-depth: 1
@@ -116,26 +127,36 @@ runs:
 
     - name: Set work directory
       shell: bash
-      run: |
-        work_dir="$NPU_CI_WORK/checkout"
-        echo "WORK_DIR=$work_dir" >> "$GITHUB_ENV"
+      env:
+        TASK_TYPE: ${{ inputs.type }}
+        WORKFLOW_STAGE: ${{ inputs.workflow-stage }}
+      run: | # zizmor: ignore[github-env] every value is checked for CR/LF before writing
+        python3 - <<'PY'
+        import os
+        from pathlib import Path
+
+        work_dir = f"{os.environ['NPU_CI_WORK']}/checkout"
+        values = {"WORK_DIR": work_dir}
         # Correctness jobs must be able to compile on full shared volumes.
         # Performance jobs retain their established warm kernel cache.
-        case "${{ inputs.type }}" in
-          eval|ut) echo "TRITON_CACHE_DIR=$work_dir/.triton-cache" >> "$GITHUB_ENV" ;;
-        esac
+        if os.environ["TASK_TYPE"] in {"eval", "ut"}:
+            values["TRITON_CACHE_DIR"] = f"{work_dir}/.triton-cache"
         # Keep project dependencies job-local, but reuse EvalScope downloads
         # from the model cache when the runner provides one.
-        if [ "${{ inputs.workflow-stage }}" = "model-test" ]; then
-          evalscope_uv_cache_dir="${EVALSCOPE_UV_CACHE_DIR:-}"
-          if [ -z "$evalscope_uv_cache_dir" ] && [ -n "${HF_HOME:-}" ]; then
-            evalscope_uv_cache_dir="${HF_HOME%/}/.uv-cache/evalscope"
-          fi
-          if [ -n "$evalscope_uv_cache_dir" ]; then
-            echo "EVALSCOPE_UV_CACHE_DIR=$evalscope_uv_cache_dir" >> "$GITHUB_ENV"
-          fi
-          echo "UV_CACHE_DIR=$work_dir/.uv-cache" >> "$GITHUB_ENV"
-        fi
+        if os.environ["WORKFLOW_STAGE"] == "model-test":
+            evalscope_uv_cache_dir = os.environ.get("EVALSCOPE_UV_CACHE_DIR", "")
+            if not evalscope_uv_cache_dir and os.environ.get("HF_HOME"):
+                evalscope_uv_cache_dir = f"{os.environ['HF_HOME'].rstrip('/')}/.uv-cache/evalscope"
+            if evalscope_uv_cache_dir:
+                values["EVALSCOPE_UV_CACHE_DIR"] = evalscope_uv_cache_dir
+            values["UV_CACHE_DIR"] = f"{work_dir}/.uv-cache"
+        for name, value in values.items():
+            if "\n" in value or "\r" in value:
+                raise ValueError(f"{name} must be a single-line environment value")
+        with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as output:
+            for name, value in values.items():
+                output.write(f"{name}={value}\n")
+        PY
 
     - name: Identify NPU engine cache
       shell: bash
@@ -171,7 +192,7 @@ runs:
     - name: Restore NPU engine wheel
       id: npu-engine-cache
       if: steps.npu-engine-key.outputs.key != ''
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ env.CI_WHEEL_CACHE_DIR }}/tokenspeed-engine/${{ steps.npu-engine-key.outputs.key }}
         key: npu-engine-v1-${{ steps.npu-engine-key.outputs.key }}
@@ -179,7 +200,7 @@ runs:
     - name: Restore NPU compiler cache
       id: npu-compiler-cache
       if: steps.npu-engine-key.outputs.key != '' && steps.npu-engine-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.temp }}/npu-engine-compiler-cache
         key: npu-engine-compiler-v1-${{ steps.npu-engine-key.outputs.key }}
@@ -195,16 +216,18 @@ runs:
       shell: bash
       if: inputs.type == 'eval'
       env:
+        TASK_CONFIG: ${{ inputs.config }}
+        TASK_RUNNER: ${{ inputs.runner }}
         # Set only for tasks that select their tests from a pull request's
         # changes; one path per line.
         TOKENSPEED_CI_CHANGED_PATHS: ${{ inputs.changed-paths }}
       run: |
-        cd "${{ env.WORK_DIR }}"
+        cd "$WORK_DIR"
         mkdir -p .ci-artifacts
         python3 test/ci_system/pipeline.py execute \
-          --config "${{ inputs.config }}" \
-          --runner "${{ inputs.runner }}" \
-          --work-dir "${{ env.WORK_DIR }}" \
+          --config "$TASK_CONFIG" \
+          --runner "$TASK_RUNNER" \
+          --work-dir "$WORK_DIR" \
           --print-plan \
           --only-stage install \
           --keep-runner-state \
@@ -240,14 +263,14 @@ runs:
 
     - name: Save NPU engine wheel
       if: steps.npu-engine-publish.outputs.ready == 'true' && env.TOKENSPEED_CI_FORK_PR != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ env.CI_WHEEL_CACHE_DIR }}/tokenspeed-engine/${{ steps.npu-engine-key.outputs.key }}
         key: ${{ steps.npu-engine-cache.outputs.cache-primary-key }}
 
     - name: Save NPU compiler cache
       if: steps.npu-engine-publish.outputs.ready == 'true' && steps.npu-compiler-cache.outputs.cache-hit != 'true' && env.TOKENSPEED_CI_FORK_PR != 'true' && (env.SCCACHE_DIR == '' || steps.npu-sccache-stop.outcome == 'success')
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.temp }}/npu-engine-compiler-cache
         key: ${{ steps.npu-compiler-cache.outputs.cache-primary-key }}
@@ -271,7 +294,7 @@ runs:
     - name: Restore NPU GSM8K cache
       id: npu-gsm8k-cache
       if: steps.npu-gsm8k-key.outcome == 'success'
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.temp }}/hf-eval-cache
         key: npu-gsm8k-v1-${{ steps.npu-gsm8k-key.outputs.environment }}-${{ steps.npu-gsm8k-key.outputs.files }}
@@ -319,7 +342,7 @@ runs:
 
     - name: Save NPU GSM8K cache
       if: steps.npu-gsm8k-key.outcome == 'success' && steps.npu-gsm8k-cache.outputs.cache-hit != 'true' && env.TOKENSPEED_CI_FORK_PR != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.temp }}/hf-eval-cache
         key: ${{ steps.npu-gsm8k-cache.outputs.cache-primary-key }}
@@ -327,14 +350,16 @@ runs:
     - name: Execute CI task
       shell: bash
       env:
+        TASK_CONFIG: ${{ inputs.config }}
+        TASK_RUNNER: ${{ inputs.runner }}
         TOKENSPEED_CI_CHANGED_PATHS: ${{ inputs.changed-paths }}
       run: |
-        cd "${{ env.WORK_DIR }}"
+        cd "$WORK_DIR"
         # run_step.sh checks a clean checkout before each phase.
         python3 test/ci_system/pipeline.py execute \
-          --config "${{ inputs.config }}" \
-          --runner "${{ inputs.runner }}" \
-          --work-dir "${{ env.WORK_DIR }}" \
+          --config "$TASK_CONFIG" \
+          --runner "$TASK_RUNNER" \
+          --work-dir "$WORK_DIR" \
           --print-plan \
           --skip-stage install \
           --reuse-runner-state \
@@ -342,7 +367,7 @@ runs:
 
     - name: Checkout source reporter
       if: ${{ always() && env.NPU_CI_WORK != '' }}
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
         ref: ${{ github.workflow_sha }}
         path: ${{ env.WORK_DIR }}-source
@@ -376,7 +401,7 @@ runs:
 
     - name: Upload task result
       if: ${{ always() && env.NPU_CI_WORK != '' }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: pr-test-${{ inputs.name }}-${{ inputs.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
         path: |
@@ -387,7 +412,7 @@ runs:
 
     - name: Upload task logs on failure
       if: ${{ failure() && env.NPU_CI_WORK != '' }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: pr-test-${{ inputs.name }}-${{ inputs.runner }}-${{ github.run_id }}-${{ github.run_attempt }}-logs
         path: ${{ env.WORK_DIR }}/.ci-artifacts/

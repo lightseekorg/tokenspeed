@@ -58,6 +58,14 @@ pub enum Error {
         /// The configured send timeout.
         timeout: Duration,
     },
+    /// A control request expired before acquiring its operation turn; it was not sent.
+    #[error("control {operation} timed out in its queue after {timeout:?}")]
+    ControlQueueTimeout {
+        /// The expected control reply kind.
+        operation: &'static str,
+        /// The caller's total operation budget.
+        timeout: Duration,
+    },
     /// The engines are gone; see [`StreamError`] for why.
     #[error("engines unavailable: {0}")]
     Unavailable(StreamError),
@@ -67,6 +75,9 @@ pub enum Error {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StreamError {
+    /// An engine output could not be decoded; pending replies cannot be trusted.
+    #[error("invalid engine output: {0}")]
+    Protocol(String),
     /// This client explicitly cancelled the stream. Engine resource
     /// retirement may still be in progress.
     #[error("the request was cancelled by this client")]
@@ -79,6 +90,14 @@ pub enum StreamError {
     /// The output socket failed.
     #[error("output socket failed: {0}")]
     Transport(String),
+    /// A dispatched control operation did not finish within its total budget.
+    #[error("control {operation} timed out after {timeout:?}")]
+    ControlTimeout {
+        /// The expected control reply kind.
+        operation: &'static str,
+        /// The caller's total operation budget.
+        timeout: Duration,
+    },
     /// The client was dropped.
     #[error("the client was dropped")]
     ClientClosed,

@@ -279,6 +279,8 @@ def _config(**overrides):
         host_group_packing=(),
         max_retracted_requests=0,
         host_write_policy="write_through",
+        host_store_hold_max_plans=None,
+        host_store_hold_max_blocks=None,
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
         max_consecutive_prefill_rounds=0,
@@ -348,6 +350,8 @@ def test_make_config_requires_storage_limits_exactly_with_l3():
         disable_l2_cache=False,
         enable_l3_storage=True,
         storage_config=limits,
+        host_store_hold_max_plans=0,
+        host_store_hold_max_blocks=0,
     )
     config.cache_groups = [ts.CacheGroupConfig("full", 2, 32, ts.AttnKind.Full)]
     scheduler = ts.Scheduler(config)

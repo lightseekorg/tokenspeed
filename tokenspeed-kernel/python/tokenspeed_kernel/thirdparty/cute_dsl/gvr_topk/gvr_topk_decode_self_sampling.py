@@ -66,9 +66,12 @@ from cutlass._mlir.dialects import nvvm
 from cutlass.cute import runtime as _crt
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
-
-from . import gvr_topk_decode_self_sampling_bf16 as _bf16
-from . import gvr_topk_decode_self_sampling_fp16 as _fp16
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+    gvr_topk_decode_self_sampling_bf16 as _bf16,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+    gvr_topk_decode_self_sampling_fp16 as _fp16,
+)
 
 
 def KernelCache(name: str, path: str) -> dict:  # noqa: N802
@@ -328,7 +331,8 @@ def i32_of_f32(v):
 # Monotone over all finite floats and +-inf; min identity 0xffffffff, max 0.
 # ---------------------------------------------------------------------------
 def fkey_bits(u):
-    """fkey on raw fp32 bits already held as Uint32."""
+    """Give both FP32 zeros the same key so ties use the logical index."""
+    u = Uint32(cutlass.select_(u == Uint32(0x80000000), Uint32(0), u))
     neg = Uint32(0) - (u >> Uint32(31))
     return u ^ (neg | cutlass.Uint32(0x80000000))
 
@@ -3694,11 +3698,10 @@ class GvrMainKernel:
         # kv_len = kv_lens[r // next_n], n = (kv_len - next_n + r % next_n + 1)
         # >> cr_shift.  The sampling-ladder scalars are then re-derived from
         # this row's n by the EXACT route_dynamic() host formulas (the scalar
-        # launch args are dead in this mode).  n <= k rows have no runtime
-        # `return` in CuTe DSL: they run the body as a zero-work pass
-        # (n = 0, TGT = INT_MAX so no rung ever accepts) and the identity/pad
-        # emission happens in the epilogue at the end of the kernel.  Every
-        # value below is a pure function of `row`, so all R split CTAs of a
+        # launch args are dead in this mode).
+        # Short decode rows write the result directly. Prefill retains
+        # its zero-work pass and emits the window in the epilogue.
+        # Each value below is a pure function of `row`, so all R split CTAs of a
         # row (and all threads) compute identical scalars — grid-uniform per
         # row by construction.
         # env_first (FP16 non-SPLIT varlen): predict SMP/SS2 from the launch n (the host
@@ -3763,6 +3766,13 @@ class GvrMainKernel:
                     nv = npad
             n_row = nv
             if nv <= k:
+                if cutlass.const_expr(not self.prefill):
+                    # All parts see the same length. Exit together before
+                    # touching the split-row counters.
+                    if part == Int32(0):
+                        for i in cutlass.range(tidx, k, BLK, unroll=1):
+                            out[Int64(row), i] = i if i < nv else Int32(-1)
+                    nvvm.exit()
                 short = cutlass.Int32(1)
                 n = cutlass.Int32(0)
                 SMP = cutlass.Int32(0)
@@ -9323,7 +9333,9 @@ def run(logits, pre_idx, n: int, out, ws):
     ws: zero-initialised >=20,973,568-B CUDA buffer (reused across launches;
     the kernel restores the zeros it consumes)."""
     try:
-        from . import gvr_topk_decode_self_sampling_host as ct_dispatch
+        from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+            gvr_topk_decode_self_sampling_host as ct_dispatch,
+        )
     except ImportError:
         import gvr_topk_decode_self_sampling_host as ct_dispatch
     b, npad = logits.shape
@@ -17911,7 +17923,9 @@ def reg_topk(logits, pre_idx, n, out, rd=None):
     """
     if rd is None:
         try:
-            from .gvr_topk_decode_self_sampling_host import route
+            from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling_host import (
+                route,
+            )
         except ImportError:
             from gvr_topk_decode_self_sampling_host import route
         rd = route(logits.shape[0], int(n), logits.shape[1], pre_idx.shape[1])
@@ -17922,7 +17936,9 @@ def reg_topk(logits, pre_idx, n, out, rd=None):
     compiled = get_compiled__reg(tpl)
     smem = STATIC_BYTES + rd["smem"]
     try:
-        from .gvr_topk_decode_self_sampling_host import _dummy_kv
+        from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling_host import (
+            _dummy_kv,
+        )
     except ImportError:
         from gvr_topk_decode_self_sampling_host import _dummy_kv
     kv = _dummy_kv(logits.get_device(), logits.device)  # dead varlen ABI slot
@@ -21462,7 +21478,9 @@ def run__clus(logits, pre_idx, n: int, out):
     import torch  # debug-entry only: module stays torch-free at import
 
     try:
-        from . import gvr_topk_decode_self_sampling_host as ct_dispatch
+        from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+            gvr_topk_decode_self_sampling_host as ct_dispatch,
+        )
     except ImportError:
         import gvr_topk_decode_self_sampling_host as ct_dispatch
     b, npad = logits.shape
@@ -26509,7 +26527,9 @@ def regclus_topk(logits, pre_idx, n, out, rd=None):
     """
     if rd is None:
         try:
-            from .gvr_topk_decode_self_sampling_host import route
+            from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk.gvr_topk_decode_self_sampling_host import (
+                route,
+            )
         except ImportError:
             from gvr_topk_decode_self_sampling_host import route
         rd = route(logits.shape[0], int(n), logits.shape[1], pre_idx.shape[1])

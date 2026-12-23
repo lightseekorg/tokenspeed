@@ -36,6 +36,7 @@ from tokenspeed_kernel.registry import error_fn
 from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
     SamplingBackendConfig,
+    SpeculativeSamplingPools,
 )
 from tokenspeed.runtime.sampling.tree_verify import (
     accepted_path_rows,
@@ -69,6 +70,22 @@ def _verify_chain_greedy_torch(
 
     bs = batch_size
     n = num_draft_tokens
+    if candidates.device.type == "npu" and 1 <= n <= 1024 and bs > 0:
+        # Bypass the sampling-chain CUDA extension on NPU and avoid AICPU
+        # cumprod/argmax kernels in the PyTorch fallback.
+        from tokenspeed_kernel.ops.sampling.triton import verify_chain_greedy_triton
+
+        verify_chain_greedy_triton(
+            predicts,
+            accept_index,
+            accept_token_num,
+            candidates,
+            target_predict,
+            bs,
+            n,
+            active_mask=active_mask,
+        )
+        return
 
     # For i in 1..n-1: candidates[b, i] accepted iff it equals target_predict[b, i-1].
     # Accepted prefix length per row = longest-leading-1s of the match array.
@@ -287,6 +304,21 @@ class GreedySamplingBackend(SamplingBackend):
             (config.max_bs,), dtype=torch.int32, device=config.device
         )
 
+    def speculative_sampling_pools(self) -> SpeculativeSamplingPools:
+        """Force one-hot draft draws even when the target head emits IDs only.
+
+        The drafter owns these immutable scalars in the runtime_states region.
+        No per-admission state or random stream is needed for a point mass.
+        """
+        rows = self.config.max_req_pool_size + 1
+        device = self._predict_buf.device
+        return SpeculativeSamplingPools(
+            temperature=torch.ones(rows, dtype=torch.float32, device=device),
+            top_k=torch.ones(rows, dtype=torch.int32, device=device),
+            top_p=torch.ones(rows, dtype=torch.float32, device=device),
+            seed=torch.zeros(rows, dtype=torch.int64, device=device),
+        )
+
     def reads_only_argmax(self) -> bool:
         # Logprobs read the full distribution.
         return not self.config.enable_output_logprobs
@@ -342,6 +374,26 @@ class GreedySamplingBackend(SamplingBackend):
             raise ValueError("packed greedy verification requires plain chain sampling")
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
+        if tree is None:
+            # Both laws are point masses. Once the producer and its selected
+            # mass have been validated by the executor, RS accepts exactly
+            # the argmax matches and emits the target ID on rejection.
+            point_ids = sampling_info.point_proposal_ids
+            if point_ids is None:
+                self._validate_draft_probs(
+                    sampling_info.draft_probs, num_tokens_per_req
+                )
+            elif (
+                point_ids.shape
+                != (self.config.max_req_pool_size + 1, num_tokens_per_req - 1)
+                or point_ids.dtype != torch.int32
+                or point_ids.device != self._predict_buf.device
+                or num_tokens_per_req > self.config.max_draft_tokens_per_req
+                or sampling_info.draft_probs is not None
+            ):
+                raise RuntimeError(
+                    "Greedy point proposals require matching request slots and steps"
+                )
 
         predict = self._predict_buf[: bs * num_tokens_per_req]
         accept_index = self._accept_index_buf[: bs * num_tokens_per_req].view(

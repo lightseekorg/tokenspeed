@@ -1,4 +1,25 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import functools
+import mmap
 import os
 import sys
 from dataclasses import replace
@@ -9,9 +30,12 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from test.runtime.cache_pool_test_utils import make_qwen4_exp_recipe
+
 from ci_system.ci_register import register_cuda_ci
 from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
     GDN_TREE_VERIFY_CHUNKED_MAX_NODES,
+    gdn_tree_verify_needs_node_states,
 )
 
 import tokenspeed.runtime.layers.attention.kv_cache.mha as mha_cache
@@ -44,6 +68,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.hybrid_mha import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
 from tokenspeed.runtime.layers.attention.kv_cache.mla import MLATokenToKVPool
+from tokenspeed.runtime.layers.attention.kv_cache.offload_config import KVOffloadPolicy
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_PLE_CACHE_GROUP,
     qwen4_exp_ple_context_field,
@@ -53,6 +78,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecip
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.capacity import (
     local_cache_capacity,
 )
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import OrdinaryRecipe
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     CacheFieldSpec,
     pack,
@@ -68,6 +94,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 )
 from tokenspeed.runtime.layers.attention.registry import _prepare_fixed_workspaces
 from tokenspeed.runtime.pd.host_peer import build_host_peer  # noqa: E402
+from tokenspeed.runtime.utils.server_args import ServerArgs
 
 register_cuda_ci(
     est_time=10,
@@ -163,7 +190,7 @@ def test_verify_preparation_calls_root_with_existing_budget_gate(
     draft_backend = Mock(spec=AttentionBackend)
     draft_backend.preallocate_prefill_workspace.return_value = 0
     kwargs = dict(
-        server_args=SimpleNamespace(speculative_num_draft_tokens=3),
+        verify_width=3,
         config=SimpleNamespace(max_bs=4, qcp_size=1, kvp_size=1),
         backend=backend,
         draft_backend=draft_backend,
@@ -205,6 +232,78 @@ def _mha_config() -> AttnConfig:
         cache_layer_types=(),
     )
     return AttnConfig(components=(spec,), **_model_wide_kwargs())
+
+
+@pytest.mark.parametrize(
+    "probe_batch_rows,max_total_tokens,expected_cap",
+    [(None, 256, 4), (None, None, None), (None, 1_000_000, None), (2, 256, 2)],
+)
+def test_recipe_sizes_an_all_independent_layout(
+    monkeypatch, probe_batch_rows, max_total_tokens, expected_cap
+):
+    from tokenspeed.runtime.layers.attention.kv_cache import offload as offload_mod
+
+    host_budget = 2 * mmap.PAGESIZE
+    expected_parents = host_budget // 512 - 1 if expected_cap is None else expected_cap
+
+    class IndependentRecipe(OrdinaryRecipe):
+        @property
+        def num_target_layers(self):
+            return 1
+
+        def offload_policy(self):
+            ((group, fields),) = self.groups()
+            return KVOffloadPolicy(
+                field_ids=tuple(field.field_id for field in fields),
+                hot_tokens=64,
+                reserved_tokens=4,
+                topk=16,
+                queries=1,
+                host_budget_bytes=host_budget,
+                overlap=True,
+                cyclic_tokens=0,
+                selection_consumers=(),
+                independent_group_ids=(group.group_id,),
+            )
+
+    recipe = IndependentRecipe(
+        family="mha",
+        server_args=ServerArgs(
+            model="unused",
+            device="cpu",
+            max_total_tokens=max_total_tokens,
+            chunked_prefill_size=64,
+        ),
+        model_config=None,
+        attn_config=_mha_config(),
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=1 << 20,
+        probe_batch_rows=probe_batch_rows,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+    spec = recipe.setup().spec
+    assert spec.memory_plan.num_lcm_blocks == expected_parents
+    assert spec.memory_plan.group(FULL_ATTENTION).independent
+    assert spec.storage_plan.device_history_bytes == 0
+    assert spec.token_capacity == expected_parents * 64
+
+    # Ensure CacheArena construction on device="cpu" works even on CUDA builds
+    # and respects CacheRuntimeContract token_capacity bounds.
+    zeros = torch.zeros
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda *size, pin_memory=False, **kwargs: zeros(*size, **kwargs),
+    )
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: object())
+    monkeypatch.setattr(torch.cuda, "Event", object)
+    monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
+    arena = create_cache_arena(spec, device="cpu", enable_memory_saver=False)
+    assert arena.runtime_contract.token_capacity == expected_parents * 64
 
 
 @pytest.mark.parametrize(
@@ -419,7 +518,7 @@ def _ns_config(*, spec, **fields):
     )
 
 
-def _tiny_linear_attn():
+def _tiny_linear_attn(num_householder: int = 1):
     """Tiny GDN component whose state payloads (conv 8B, ssm 8B) keep the
     shared planes aligned with the 512-byte KV page stride."""
     from tokenspeed.runtime.layers.attention.configs.linear_attn import (
@@ -434,12 +533,36 @@ def _tiny_linear_attn():
         conv_kernel_size=2,
         layer_ids=(0,),
         tp_size=1,
+        num_householder=num_householder,
+        decay_lower_bound=None,
     )
+
+
+@pytest.mark.parametrize(
+    "num_householder, decay_lower_bound", [(3, None), (1, -20.0), (3, -20.0)]
+)
+def test_flashinfer_verify_refuses_gdp_linear_attention(
+    num_householder, decay_lower_bound
+) -> None:
+    """The FlashInfer retained verify implements the GDN recurrence only, so a
+    GDP component (Householder products or a decay floor) refuses it at
+    startup instead of at its first verify."""
+    import dataclasses
+
+    gdn = dataclasses.replace(_tiny_linear_attn(), gdn_verify_backend="flashinfer")
+    assert gdn.gdn_verify_backend == "flashinfer"
+    with pytest.raises(ValueError, match="flashinfer requires a GDN model"):
+        dataclasses.replace(
+            gdn,
+            num_householder=num_householder,
+            decay_lower_bound=decay_lower_bound,
+        )
 
 
 def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(text_config=SimpleNamespace()),
+        num_attention_layers=2,
     )
     attn_config = AttnConfig(
         components=(
@@ -456,6 +579,7 @@ def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
         **_model_wide_kwargs(),
     )
     server_args = SimpleNamespace(
+        mapping=Mapping(rank=0, world_size=1),
         kv_offload_config=None,
         max_total_tokens=None,
         speculative_num_draft_tokens=0,
@@ -509,20 +633,20 @@ def test_qwen_recipe_preserves_backend_kernel_page_size() -> None:
     # Non-replay stages conv+ssm for 8 verify rows: 8 * (8 + 8). Replay: 64
     # conv staging bytes plus the captured payload (6 rows of 7 bf16
     # channels) and the fp32 A_log/dt_bias pairs -- 64 + 84 + 16.
-    # A replayed draft tree (topk 2) adds one 8-byte ssm state per draft position: 2 * 3 * 8,
-    # except at the chunked sizes (8 to 16 nodes, or to 32 on gfx950), which keep none.
+    # A replayed draft tree (topk 2) that verifies step by step adds one 8-byte
+    # ssm state per draft position (2 * 3 * 8 at 3 nodes), added below.
     (
         (False, True, 1, 3, 128),
         (True, False, 1, 3, 128),
         (True, True, 1, 3, 164),
         (False, True, 2, 3, 128),
-        (True, True, 2, 3, 212),
-        (True, True, 2, 7, 452),
+        (True, True, 2, 3, 164),
+        (True, True, 2, 7, 340),
         (True, True, 2, 8, 384),
         (True, True, 2, 16, 736),
-        (True, True, 2, 17, 1052 if GDN_TREE_VERIFY_CHUNKED_MAX_NODES < 17 else 780),
+        (True, True, 2, 17, 780),
         *(
-            ((True, True, 2, 32, 1440), (True, True, 2, 33, 2012))
+            ((True, True, 2, 32, 1440), (True, True, 2, 33, 1484))
             if GDN_TREE_VERIFY_CHUNKED_MAX_NODES == 32
             else ()
         ),
@@ -536,12 +660,89 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
     draft_tokens: int,
     expected_workspace_bytes: int,
 ) -> None:
+    setup, attn_config = _qwen_replay_verify_setup(
+        monkeypatch, replay_enabled, replay_supported, topk, draft_tokens, "float32"
+    )
+    if (
+        topk > 1
+        and replay_enabled
+        and replay_supported
+        and gdn_tree_verify_needs_node_states(
+            draft_tokens, state_dtype=torch.float32, q_dtype=attn_config.dtype
+        )
+    ):
+        expected_workspace_bytes += 2 * draft_tokens * 8
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+    linear_attn = attn_config.component(LinearAttnConfig)
+    assert linear_attn is not None
+    assert linear_attn.replay_ssm is (replay_enabled and replay_supported)
+    assert linear_attn.draft_tree is (topk > 1)
+
+
+@pytest.mark.parametrize(
+    ("topk", "expected_replay", "expected_workspace_bytes"),
+    # GDP (n=3) conv state is 10 bf16 channels (20B), staged for 8 rows: 160.
+    # A replayed chain adds 6 payload rows of 3 keys + 6 values + 8 gates in
+    # bf16 (6 * 17 * 2) and the fp32 A_log/dt_bias pairs: 160 + 204 + 16. A
+    # draft tree has no GDP replay, so it stages conv+ssm: 8 * (20 + 8).
+    ((1, True, 380), (2, False, 224)),
+)
+def test_qwen_recipe_sizes_gdp_replay_payload(
+    monkeypatch, topk: int, expected_replay: bool, expected_workspace_bytes: int
+) -> None:
+    setup, attn_config = _qwen_replay_verify_setup(
+        monkeypatch, True, True, topk, 3, "float32", num_householder=3
+    )
+    linear_attn = attn_config.component(LinearAttnConfig)
+    assert linear_attn.replay_ssm is expected_replay
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+
+
+@pytest.mark.parametrize(
+    ("mamba_ssm_dtype", "expected_workspace_bytes"),
+    # With gfx950's bounds, a 4-node tree verifies step by step over an fp32
+    # state, adding one 8-byte state per node (208 + 2 * 4 * 8), and chunked
+    # over a bf16 state with bf16 q/k, adding none.
+    (("float32", 272), ("bfloat16", 208)),
+)
+def test_qwen_recipe_sizes_tree_node_states_by_ssm_dtype(
+    monkeypatch, mamba_ssm_dtype: str, expected_workspace_bytes: int
+) -> None:
+    import tokenspeed_kernel.ops.attention.gdn as gdn
+
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MIN_NODES", 6)
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16", 3)
+    monkeypatch.setattr(gdn, "GDN_TREE_VERIFY_CHUNKED_MAX_NODES", 32)
+    setup, _ = _qwen_replay_verify_setup(monkeypatch, True, True, 2, 4, mamba_ssm_dtype)
+    assert setup.fixed_workspace_bytes == expected_workspace_bytes
+
+
+def _qwen_replay_verify_setup(
+    monkeypatch,
+    replay_enabled: bool,
+    replay_supported: bool,
+    topk: int,
+    draft_tokens: int,
+    mamba_ssm_dtype: str,
+    num_householder: int = 1,
+):
+    """Qwen GDN cache setup of a tiny target and MTP draft for verify workspace sizing."""
+    from math import ceil
+
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    # These synthetic shapes measure legacy verify staging on either test device.
+    monkeypatch.setattr(
+        "tokenspeed_kernel.ops.attention.gdn.gdn_retained_replay_supported",
+        lambda *args, **kwargs: False,
+    )
     monkeypatch.setattr(
         "tokenspeed_kernel.ops.attention.gdn.gdn_replay_commit_supported",
-        lambda dtype: replay_supported,
+        lambda dtype, *, num_householder, decay_lower_bound: replay_supported,
     )
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(text_config=SimpleNamespace()),
+        num_attention_layers=2,
     )
     target_spec = MHAConfig(
         backend_name="fa2",
@@ -552,23 +753,29 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         cache_layer_types=(LINEAR_ATTENTION, FULL_ATTENTION),
     )
     attn_config = AttnConfig(
-        components=(target_spec, _tiny_linear_attn()),
+        components=(target_spec, _tiny_linear_attn(num_householder)),
+        speculative_num_draft_tokens=draft_tokens,
         **_model_wide_kwargs(device="cuda"),
     )
     draft_config = replace(
         attn_config,
         components=(replace(target_spec, cache_layer_types=(FULL_ATTENTION,)),),
     )
-    server_args = SimpleNamespace(
+    server_args = ServerArgs(
+        model="unused",
         kv_offload_config=None,
-        block_size=64,
         max_total_tokens=None,
         speculative_num_draft_tokens=draft_tokens,
         speculative_eagle_topk=topk,
-        speculative_draft_tree=topk > 1,
+        speculative_algorithm="MTP",
+        speculative_num_steps=(
+            draft_tokens - 1
+            if topk == 1
+            else 1 + ceil((draft_tokens - topk - 1) / (topk * topk))
+        ),
         enable_replay_ssm=replay_enabled,
         enable_deferred_gdn_state=False,
-        mamba_ssm_dtype="float32",
+        mamba_ssm_dtype=mamba_ssm_dtype,
     )
 
     setup = prepare_cache_setup(
@@ -583,12 +790,7 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
         decode_input_tokens=1,
         overlap_schedule_depth=0,
     )
-
-    assert setup.fixed_workspace_bytes == expected_workspace_bytes
-    linear_attn = attn_config.component(LinearAttnConfig)
-    assert linear_attn is not None
-    assert linear_attn.replay_ssm is (replay_enabled and replay_supported)
-    assert linear_attn.draft_tree is (topk > 1)
+    return setup, attn_config
 
 
 @pytest.mark.parametrize("speculative,width", [(False, 1), (True, 1), (True, 3)])
@@ -641,10 +843,9 @@ def test_qwen4_exp_workspace_budget_includes_preallocated_ple_commit_rows(
         disaggregation_mode=role,
         mamba_ssm_dtype="float32",
         enable_qsa_prefill_bf16_scratch=False,
-        qwen4_exp_flat_kv=False,
     )
-    setup = prepare_cache_setup(
-        family="qwen4_exp",
+    setup = make_qwen4_exp_recipe(
+        flat_kv=False,
         server_args=server_args,
         model_config=model_config,
         attn_config=attn_config,
@@ -658,7 +859,7 @@ def test_qwen4_exp_workspace_budget_includes_preallocated_ple_commit_rows(
         probe_batch_rows=None,
         decode_input_tokens=1,
         overlap_schedule_depth=0,
-    )
+    ).setup()
     if not speculative or role == "prefill":
         assert setup.fixed_workspace_bytes == 0
         return
@@ -679,7 +880,7 @@ def test_qwen4_exp_workspace_budget_includes_preallocated_ple_commit_rows(
             attn_config, AttentionBackend(attn_config, target_spec), backend, None
         )
         _prepare_fixed_workspaces(
-            server_args=server_args,
+            verify_width=width,
             config=attn_config,
             backend=root,
             draft_backend=None,
@@ -700,6 +901,7 @@ def test_qwen4_exp_workspace_budget_includes_preallocated_ple_commit_rows(
 
 def _qwen4_exp_fp8_kv_recipe(
     *,
+    flat_kv: bool,
     layer_types: tuple[str, ...],
     ple_layer_ids: list[int],
     hidden_size: int,
@@ -764,8 +966,8 @@ def _qwen4_exp_fp8_kv_recipe(
                 ),
             ),
         )
-    return cache_recipe(
-        "qwen4_exp",
+    return make_qwen4_exp_recipe(
+        flat_kv=flat_kv,
         server_args=SimpleNamespace(
             kv_offload_config=None,
             block_size=64,
@@ -778,7 +980,6 @@ def _qwen4_exp_fp8_kv_recipe(
             mamba_ssm_dtype=mamba_ssm_dtype,
             mapping=Mapping(rank=0, world_size=pp_size, pp_size=pp_size),
             enable_qsa_prefill_bf16_scratch=False,
-            qwen4_exp_flat_kv=False,
         ),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(text_config=text_config),
@@ -807,6 +1008,7 @@ def _wide_draft_ple_recipe(*, pp_size: int, device: str) -> CacheRecipe:
     context), its layers' pages sit at different strides.
     """
     return _qwen4_exp_fp8_kv_recipe(
+        flat_kv=False,
         layer_types=(LINEAR_ATTENTION, LINEAR_ATTENTION, FULL_ATTENTION),
         ple_layer_ids=[1, 2, 3],
         hidden_size=128,
@@ -818,6 +1020,8 @@ def _wide_draft_ple_recipe(*, pp_size: int, device: str) -> CacheRecipe:
             conv_kernel_size=4,
             layer_ids=(0, 1),
             tp_size=1,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         num_kv_heads=1,
         head_dim=32,
@@ -941,6 +1145,7 @@ def test_qwen4_exp_ple_shares_planes_unless_a_pipeline_stage_grows(
     # one fp32 recurrent state, or eight 64 KiB FP8 K or V pages. The PLE
     # state (16,384 x 9 bf16) sits on layer 2.
     recipe = _qwen4_exp_fp8_kv_recipe(
+        flat_kv=False,
         layer_types=(LINEAR_ATTENTION,) + (FULL_ATTENTION,) * 3,
         ple_layer_ids=[3],
         hidden_size=4096,
@@ -952,6 +1157,8 @@ def test_qwen4_exp_ple_shares_planes_unless_a_pipeline_stage_grows(
             conv_kernel_size=4,
             layer_ids=(0,),
             tp_size=1,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         num_kv_heads=2,
         head_dim=256,
@@ -1018,6 +1225,7 @@ def test_qwen4_exp_served_shape_ple_state_costs_no_parents(
 
     def setup(ple_layer_ids, pp_size):
         return _qwen4_exp_fp8_kv_recipe(
+            flat_kv=False,
             layer_types=layer_types,
             ple_layer_ids=ple_layer_ids,
             hidden_size=2560,
@@ -1033,6 +1241,8 @@ def test_qwen4_exp_served_shape_ple_state_costs_no_parents(
                     if layer_type == LINEAR_ATTENTION
                 ),
                 tp_size=1,
+                num_householder=1,
+                decay_lower_bound=None,
             ),
             num_kv_heads=2,
             head_dim=256,
@@ -1673,6 +1883,8 @@ def _qwen_gdn_setup(
                     if label == LINEAR_ATTENTION
                 ),
                 tp_size=1,
+                num_householder=1,
+                decay_lower_bound=None,
             ),
         )
     attn_config = AttnConfig(
@@ -1693,6 +1905,7 @@ def _qwen_gdn_setup(
     return prepare_cache_setup(
         family="qwen_gdn",
         server_args=SimpleNamespace(
+            mapping=Mapping(rank=0, world_size=1),
             kv_offload_config=None,
             block_size=64,
             max_total_tokens=None,
@@ -1704,6 +1917,7 @@ def _qwen_gdn_setup(
         ),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(text_config=SimpleNamespace()),
+            num_attention_layers=len(labels),
         ),
         attn_config=attn_config,
         draft_model_config=SimpleNamespace(
@@ -1750,22 +1964,16 @@ def test_qwen_recipe_plans_a_draft_layer_wider_than_a_target_attention_layer(
     assert setup.spec.token_capacity > 0
 
 
-def test_qwen_state_blocks_carry_no_attention_planes() -> None:
-    """A GDN state block holds its SSM states and conv windows only; KV pages pad by the conv windows."""
+def test_qwen_flat_kv_packs_kv_blocks_beside_a_wider_state_block() -> None:
+    """A parent fits one four-layer checkpoint or two complete K/V blocks."""
     plan = _qwen_gdn_setup(2, gdn_layers_per_block=2).spec.memory_plan
-    conv_bytes = {
-        field.payload_bytes for field in plan.fields if field.field_id.endswith(".conv")
-    }.pop()
-
-    # Two attention layers' K and V span four SSM states: all four GDN layers share one page.
-    assert _page_padding(plan) == {
-        FULL_ATTENTION: 4 * conv_bytes,
-        "linear_attention_0": 0,
-    }
+    assert plan.group(FULL_ATTENTION).cache_blocks_per_lcm_block == 2
+    assert plan.group("linear_attention_0").cache_blocks_per_lcm_block == 1
+    assert _page_padding(plan)[FULL_ATTENTION] == 0
 
 
-def test_qwen_conv_windows_fill_a_free_state_segment() -> None:
-    """When the SSM states leave a segment free, the conv windows pack into it and KV pages pad nothing."""
+def test_qwen_flat_kv_preserves_split_checkpoint_groups() -> None:
+    """Two groups of three SSM and conv states fit in the shared K/V stride."""
     plan = _qwen_gdn_setup(2).spec.memory_plan
     payload = {
         suffix: {
@@ -1776,7 +1984,6 @@ def test_qwen_conv_windows_fill_a_free_state_segment() -> None:
         for suffix in (".ssm", ".conv")
     }
 
-    # Six GDN layers over four segments: two groups of three states, one segment left for their conv windows.
     assert plan.lcm_block_bytes == 4 * payload[".ssm"]
     assert _page_padding(plan) == {
         FULL_ATTENTION: 0,
@@ -1785,8 +1992,8 @@ def test_qwen_conv_windows_fill_a_free_state_segment() -> None:
     }
 
 
-def test_qwen_mtp_draft_layer_fills_state_segments() -> None:
-    """An MTP layer of a target attention layer's bytes takes segments the state layers fill too."""
+def test_qwen_mtp_draft_layer_shares_flat_kv_plane() -> None:
+    """A draft matching the target K/V width fits the existing checkpoint grouping."""
     plan = _qwen_gdn_setup(2, draft_kv_heads=1).spec.memory_plan
     fields = {field.field_id: field for field in plan.fields}
     state_planes = {
@@ -1795,7 +2002,7 @@ def test_qwen_mtp_draft_layer_fills_state_segments() -> None:
 
     assert fields["layer.8.k"].group_id == FULL_ATTENTION
     assert {fields["layer.8.k"].plane_id, fields["layer.8.v"].plane_id} <= state_planes
-    assert _page_padding(plan)["linear_attention_0"] == 0
+    assert _page_padding(plan)[FULL_ATTENTION] == 0
 
 
 def test_ordinary_profile_reserves_null_page_inside_budget() -> None:
@@ -1838,6 +2045,7 @@ def test_kimi_kvp_resolves_target_and_draft_before_cache_allocation(
         disaggregation_mode="null",
         mapping=SimpleNamespace(world_size=8, world_group=tuple(range(8))),
         gpu_memory_utilization=0.9,
+        gpu_memory_reserve_gib=0.0,
     )
     target = SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"]),
@@ -2057,6 +2265,7 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
         enforce_eager=False,
         enable_memory_saver=False,
         gpu_memory_utilization=0.9,
+        gpu_memory_reserve_gib=0.0,
         device="cuda",
         # Budget each rank locally; collective reductions are tested separately.
         mapping=Mapping(rank=0, world_size=1),
@@ -2086,11 +2295,42 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
     assert abs(budget - ((50 << 30) - pool)) < (1 << 20)
 
 
-def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> None:
+def test_cache_profile_preserves_positional_budget_without_extra_reserve(monkeypatch):
+    from tokenspeed.runtime.layers.attention import utils
+
+    monkeypatch.setattr(utils, "get_available_gpu_memory", lambda device, gpu_id: 60.0)
+    budget = utils.profile_available_cache_memory_bytes(
+        _mha_config(), 0, 1, 0.75, 100.0, 4 << 30, None
+    )
+    assert budget == 31 << 30
+
+
+@pytest.mark.parametrize("rank, reserve", [(0, 35.0), (1, 36.0)])
+def test_extra_reserve_must_leave_room_for_cache(monkeypatch, rank, reserve):
+    from tokenspeed.runtime.layers.attention import utils
+
+    monkeypatch.setattr(utils, "get_available_gpu_memory", lambda device, gpu_id: 60.0)
+    with pytest.raises(ValueError, match="--gpu-memory-reserve-gib"):
+        utils.profile_available_cache_memory_bytes(
+            attn_config=_mha_config(),
+            gpu_id=0,
+            rank=rank,
+            tp_size=1,
+            gpu_memory_utilization=0.75,
+            gpu_memory_reserve_gib=reserve,
+            total_gpu_memory=100.0,
+            post_profile_bytes=0,
+        )
+
+
+def test_each_rank_leaves_its_own_pool_out_before_the_minimum(
+    monkeypatch, caplog
+) -> None:
     import threading
 
     from tokenspeed.runtime.utils import common
 
+    caplog.set_level("INFO", logger="tokenspeed.runtime.layers.attention.utils")
     local = threading.local()
     registry = _fake_around_the_budget(monkeypatch, lambda: local.free)
     # One rank: just over 60 GiB free and a 4 GiB pool; its peer: 58 GiB free, no pool.
@@ -2107,6 +2347,7 @@ def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> No
         attention_backend=None,
         drafter_attention_backend=None,
         gpu_memory_utilization=0.75,
+        gpu_memory_reserve_gib=3.5,
         mapping=SimpleNamespace(world_size=len(ranks), world_group=None),
     )
     budgets = [None] * len(ranks)
@@ -2118,7 +2359,7 @@ def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> No
                 args,
                 SimpleNamespace(),
                 0,
-                0,
+                index,
                 100.0,
                 graph_reserve_bytes=0,
                 post_profile_bytes=pool,
@@ -2138,8 +2379,10 @@ def test_each_rank_leaves_its_own_pool_out_before_the_minimum(monkeypatch) -> No
     for thread in threads:
         thread.join(timeout=30)
     # 100 GiB at startup at 0.75 utilization leaves 25 GiB of headroom.
-    exact = (56 << 30) + 4095 - (25 << 30)
+    # A further 3.5 GiB per GPU leaves room for a colocated process.
+    exact = (56 << 30) + 4095 - (25 << 30) - (7 << 29)
     assert budgets == [exact, exact]
+    assert sum("GPU memory budget:" in message for message in caplog.messages) == 1
 
 
 @pytest.mark.parametrize("slots, slot_mb", [(2, 1), (0, 1), (-1, 1), (2, 0), (2, -1)])

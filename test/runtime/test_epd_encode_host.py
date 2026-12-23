@@ -49,10 +49,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=20, suite="runtime-1gpu", exclusive_group="process-groups")
 
-from tokenspeed.runtime.cache.embedding_cache import (  # noqa: E402
-    EmbeddingCache,
-    TieredEmbeddingCache,
-)
+from tokenspeed.runtime.cache.embedding_cache import EmbeddingStorage  # noqa: E402
 from tokenspeed.runtime.engine.gc_hooks import (  # noqa: E402
     FULL_COLLECTION_INTERVAL,
     freeze_startup_heap,
@@ -64,7 +61,6 @@ from tokenspeed.runtime.epd.encode_host import (  # noqa: E402
     SendRing,
     assign_encoded_embeddings,
     embedding_cache_bytes,
-    make_embedding_cache,
 )
 from tokenspeed.runtime.epd.encode_worker import EncodeRequest  # noqa: E402
 from tokenspeed.runtime.multimodal.embedder import EncoderSpec  # noqa: E402
@@ -87,12 +83,14 @@ def test_native_encode_settings_report_the_group_local_metric_rank(
     settings = EncodeSettings(
         rank=rank,
         tp_ranks=tp_ranks,
+        cpu_collective_timeout_seconds=None,
         collective_bind_host="127.0.0.1",
         handshake_address=None,
         engine_index=0,
         ready_response=None,
         bootstrap_port=None,
         bootstrap_url="http://127.0.0.1:1/route",
+        http_rvq=False,
         library="unused-mooncake-library",
         local_ip="127.0.0.1",
         protocol="tcp",
@@ -105,6 +103,8 @@ def test_native_encode_settings_report_the_group_local_metric_rank(
         ring_deepstack_base=0,
         max_batch_tokens=128,
         max_batch_items=2,
+        cache_device_bytes=1024,
+        cache_host_pages=0,
         metrics_enabled=True,
         metrics_prometheus_dir=None,
         metrics_relay_endpoint=None,
@@ -161,15 +161,20 @@ def _plane(
     slots=4,
     slot_bytes=1024,
     cache_bytes=1 << 20,
+    host_bytes=0,
     deepstack=False,
     metrics_options=None,
 ):
     ring = SendRing(
-        slots=slots, slot_bytes=slot_bytes, deepstack=deepstack, device="cpu"
+        slots=slots,
+        slot_bytes=slot_bytes,
+        deepstack=deepstack,
+        device="cpu",
+        http_rvq=False,
     )
     plane = EncodeDataPlane(
         model=tower,
-        cache=EmbeddingCache(cache_bytes),
+        cache=EmbeddingStorage(cache_bytes, host_bytes, torch.device("cpu")),
         ring=ring,
         device="cpu",
         tp_cpu_group=None,
@@ -193,12 +198,7 @@ def _slot(ring: SendRing, slot: int, rows: int) -> torch.Tensor:
 def test_a_batch_runs_the_tower_once_and_lands_in_its_slots():
     tower = _Tower()
     plane, ring = _plane(tower)
-    assert plane.admit(
-        [(1, _frames(_item(7, 3), room=1)), (2, _frames(_item(8, 2), room=2))]
-    ) == [
-        False,
-        False,
-    ]
+    plane.admit([(1, _frames(_item(7, 3), room=1)), (2, _frames(_item(8, 2), room=2))])
     plane.encode([(1, 2), (2, 0)])
     assert tower.calls == [[7, 8]]
     # Copies on the host finish at once.
@@ -217,8 +217,9 @@ def test_a_cached_image_skips_the_tower_but_still_lands():
     plane.admit([(1, _frames(_item(7, 3), room=1))])
     plane.encode([(1, 0)])
     plane.encoded()
-    # The same image again: the cache answers at admission.
-    assert plane.admit([(2, _frames(_item(7, 3), room=2))]) == [True]
+    plane.apply_cache([], [], (1, 7), [], [])
+    plane.admit([(2, _frames(_item(7, 3), room=2))])
+    plane.apply_cache([], [(2, 7)], None, [], [])
     plane.encode([(2, 1)])
     assert tower.calls == [[7]]
     assert plane.encoded()[0][:3] == (2, None, 3)
@@ -237,11 +238,19 @@ def test_a_cached_image_keeps_its_deepstack_rows():
         def separate_deepstack_embeds(embedding):
             return embedding[:, :HIDDEN], embedding[:, HIDDEN:]
 
-    plane, ring = _plane(DeepTower(), deepstack=True)
+    plane, ring = _plane(
+        DeepTower(), deepstack=True, cache_bytes=64, host_bytes=2 << 20
+    )
     plane.admit([(1, _frames(_item(5, 2), room=1))])
     plane.encode([(1, 0)])
     assert plane.encoded()[0][6:] == (HIDDEN, 2 * HIDDEN * 4)
-    assert plane.admit([(2, _frames(_item(5, 2), room=2))]) == [True]
+    plane.apply_cache([], [], (1, 5), [], [])
+    plane.admit([(3, _frames(_item(6, 2)))])
+    plane.encode([(3, 0)])
+    plane.encoded()
+    plane.apply_cache([], [], (3, 6), [(5, [0])], [])
+    plane.admit([(2, _frames(_item(5, 2), room=2))])
+    plane.apply_cache([(5, [0])], [(2, 5)], None, [(6, [0])], [])
     plane.encode([(2, 1)])
     # Both halves go out on a hit.
     assert plane.encoded()[0][6:] == (HIDDEN, 2 * HIDDEN * 4)
@@ -275,7 +284,7 @@ def test_an_item_larger_than_its_slot_fails_alone():
 def test_a_request_with_two_items_is_taken_but_not_kept():
     plane, _ = _plane(_Tower())
     # The host refuses it and releases it; the cache is not consulted.
-    assert plane.admit([(1, _frames(_item(7, 1), _item(8, 1), room=1))]) == [False]
+    plane.admit([(1, _frames(_item(7, 1), _item(8, 1), room=1))])
     plane.release([1])
     with pytest.raises(KeyError):
         plane.encode([(1, 0)])
@@ -295,7 +304,7 @@ def test_a_full_collection_runs_every_interval_of_batches():
 
     gc.callbacks.append(record)
     try:
-        plane, _ = _plane(_Tower())
+        plane, _ = _plane(_Tower(), cache_bytes=0)
         for batch in range(1, 2 * FULL_COLLECTION_INTERVAL + 1):
             plane.admit([(batch, _frames(_item(7, 1), room=batch))])
             plane.encode([(batch, 0)])
@@ -311,10 +320,12 @@ def test_a_full_collection_runs_every_interval_of_batches():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_a_copy_is_reported_only_once_it_finished():
     tower = _Tower()
-    ring = SendRing(slots=1, slot_bytes=1024, deepstack=False, device="cuda")
+    ring = SendRing(
+        slots=1, slot_bytes=1024, deepstack=False, device="cuda", http_rvq=False
+    )
     plane = EncodeDataPlane(
         model=tower,
-        cache=EmbeddingCache(1 << 20),
+        cache=EmbeddingStorage(1 << 20, 0, torch.device("cuda")),
         ring=ring,
         device="cuda",
         tp_cpu_group=None,
@@ -343,13 +354,16 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
         timeout=timedelta(seconds=20),
     )
     try:
-        cache = EmbeddingCache(1 << 20)
+        cache = EmbeddingStorage(1 << 20, 0, torch.device("cpu"))
         if cached:
-            cache.put(0, (torch.zeros(3, HIDDEN), None), 48)
+            cache.stage(10, (torch.zeros(3, HIDDEN), None))
+            cache.apply([], [], (10, 0), [], [])
         plane = EncodeDataPlane(
             model=_Tower(),
             cache=cache,
-            ring=SendRing(slots=1, slot_bytes=1024, deepstack=False, device="cpu"),
+            ring=SendRing(
+                slots=1, slot_bytes=1024, deepstack=False, device="cpu", http_rvq=False
+            ),
             device="cpu",
             tp_cpu_group=dist.group.WORLD,
         )
@@ -363,8 +377,11 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
         # opened it.
         if rank == 1:
             time.sleep(0.5)
-        assert plane.admit([(1, _frames(item))]) == [cached]
-        if not cached:
+        plane.admit([(1, _frames(item))])
+        if cached:
+            plane.apply_cache([], [(1, 0)], None, [], [])
+            assert torch.equal(plane._items[1].encoded, torch.zeros(3, HIDDEN))
+        else:
             assert torch.equal(plane._items[1].feature, torch.arange(12).reshape(3, 4))
     finally:
         dist.destroy_process_group()
@@ -422,10 +439,24 @@ def test_the_cache_capacity_knobs(monkeypatch):
     monkeypatch.setenv(field.name, "-5")
     with pytest.raises(ValueError, match=field.name):
         embedding_cache_bytes(field)
-    tiered = make_embedding_cache(4 << 30, 8 << 30, "cuda:0")
-    assert type(tiered) is TieredEmbeddingCache
-    assert (tiered.l1.capacity_bytes, tiered.l2.capacity_bytes) == (4 << 30, 8 << 30)
-    assert type(make_embedding_cache(4 << 30, 0, "cuda:0")) is EmbeddingCache
+
+
+def test_mixed_batch_publishes_hits_even_if_the_tower_fails():
+    tower = _Tower()
+    plane, ring = _plane(tower)
+    plane.admit([(1, _frames(_item(7, 3)))])
+    plane.encode([(1, 0)])
+    plane.encoded()
+    plane.apply_cache([], [], (1, 7), [], [])
+    tower._fail = RuntimeError("bad grid")
+    plane.admit([(2, _frames(_item(9, 3))), (3, _frames(_item(7, 3)))])
+    plane.apply_cache([], [(3, 7)], None, [], [])
+    plane.encode([(2, 0), (3, 1)])
+    hit, miss = plane.encoded()
+    assert hit[:2] == (3, None)
+    assert miss[0] == 2 and "bad grid" in miss[1]
+    assert torch.equal(_slot(ring, 1, 3), torch.full((3, HIDDEN), 7.0))
+    assert tower.calls == [[7], [9]]
 
 
 def test_npu_encode_lands_rows_on_selected_device():
@@ -434,10 +465,12 @@ def test_npu_encode_lands_rows_on_selected_device():
         pytest.skip("needs an NPU")
     tower = _Tower()
     device = torch.device("npu", torch.npu.current_device())
-    ring = SendRing(slots=1, slot_bytes=1024, deepstack=False, device=device)
+    ring = SendRing(
+        slots=1, slot_bytes=1024, deepstack=False, device=device, http_rvq=False
+    )
     plane = EncodeDataPlane(
         model=tower,
-        cache=EmbeddingCache(1 << 20),
+        cache=EmbeddingStorage(1 << 20, 0, device),
         ring=ring,
         device=device,
         tp_cpu_group=None,
@@ -485,7 +518,10 @@ def test_metric_observer_sees_cached_admissions_and_disables_on_failure():
     plane, _ = _plane(Tower(), metrics_options={})
     plane.enter_forward_thread()
     for admission in (1, 2):
-        assert plane.admit([(admission, _frames(_item(7, 2)))]) == [admission == 2]
+        plane.admit([(admission, _frames(_item(7, 2)))])
+        if admission == 2:
+            plane.apply_cache([], [], (1, 7), [], [])
+            plane.apply_cache([], [(2, 7)], None, [], [])
         plane.encode([(admission, 0)])
         assert plane.encoded()[0][1] is None
     assert calls == [("start", 0), ("admit", 1), ("encoded", 0)]

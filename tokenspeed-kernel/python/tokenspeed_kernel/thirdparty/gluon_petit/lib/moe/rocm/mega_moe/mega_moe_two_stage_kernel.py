@@ -20,6 +20,7 @@ from lib.moe.rocm.comm.barrier import (
 from lib.moe.rocm.fused_moe import ClearMat
 from lib.moe.rocm.mega_moe.scheduler import MegaMoETwoStageScheduler, Work
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
+from lib.moe.rocm.memory_ops import MakeBufferResource
 from lib.moe.rocm.ops.mega_moe.route_output import (
     Context,
     MegaMoETwoStage2Epilogue,
@@ -119,7 +120,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         shard = sm_id & (self.kWorkShards - 1)
         leader = is_first_thread(tid)
         local_work = atomic_add(
-            workspace.br_,
+            workspace.local_,
             self.Workspace.DirectPushWorkHeadOffset(shard, set),
             0,
             1,
@@ -136,6 +137,9 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
 
     @device_method
     def WaitForPayloadBlocks(self, workspace, work, tid):
+        arrival_masks = self.Workspace.L1PayloadArrivalMasks(
+            workspace, workspace.rank_id_
+        )
         subblocks = (work.work_m + self.kSortedTokenBlock - 1) // self.kSortedTokenBlock
         for subblock in range(subblocks):
             rows = l.minimum(
@@ -147,10 +151,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             pending = l.full((), True, l.int1)
             while pending:
                 observed = BufferResource.LoadU32(
-                    workspace.br_,
-                    self.Workspace.L1PayloadArrivalMaskOffset(
-                        workspace.rank_id_, work.pool_block + subblock
-                    ),
+                    arrival_masks,
+                    (work.pool_block + subblock) * 4,
                     0,
                     BufferResource.kSC0Bit | BufferResource.kSC1Bit,
                 )
@@ -179,7 +181,10 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         self.WaitForPayloadBlocks(workspace, work, tid)
         pool_base = work.pool_row
         input_state = self.Input.Initialize(
-            workspace.br_, workspace.rank_id_, pool_base, work.work_m, self.Workspace
+            self.Workspace.L1TokenRows(
+                workspace, workspace.rank_id_, pool_base, self.Input.kGroupM
+            ),
+            work.work_m,
         )
         self.Input.PrepareScales(input_state, shm, wid, wtid, self.Stage1Op.kStage)
         weights = self.W13Weights.Initialize(
@@ -216,7 +221,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
                     quant_shm, l.minimum(route, self.Config.kGroupM - 1), quant_col
                 )
                 self.ActivationQuantizer.Store(
-                    workspace.br_,
+                    workspace.local_,
                     self.Workspace.L2TokenBufferOffset(0),
                     self.Workspace.L2ScaleBufferOffset(),
                     pool_base + route,
@@ -234,7 +239,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         for subblock in tl.range((work.work_m + 31) // 32, loop_unroll_factor=1):
             prevent_loop_unroll()
             atomic_or(
-                workspace.br_,
+                workspace.local_,
                 self.Workspace.L2ArrivalMaskOffset(work.pool_block + subblock),
                 0,
                 1 << work.tile,
@@ -250,7 +255,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
         pending = l.full((), True, l.int1)
         while pending:
             observed = BufferResource.LoadU32(
-                workspace.br_,
+                workspace.local_,
                 self.Workspace.L2ArrivalMaskOffset(pool_block),
                 0,
                 BufferResource.kSC0Bit | BufferResource.kSC1Bit,
@@ -299,7 +304,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             stage: l.constexpr
             stage = tile_k & 1
             prefetched = self.Stage2Input.LoadTile(
-                workspace.br_,
+                workspace.local_,
                 value_voffset,
                 value_soffset,
                 scale_voffset,
@@ -512,7 +517,7 @@ class MegaMoECombineKernel(DeviceTemplate):
         wid, wtid = tid // 64, tid % 64
         workspace = self.Workspace.Initialize(base, rank)
         dispatch_epoch = BufferResource.LoadU32(
-            workspace.br_,
+            workspace.control_,
             self.Workspace.DirectPushEpochGateOffset(workspace.rank_id_),
             0,
             BufferResource.kSC0Bit | BufferResource.kSC1Bit,
@@ -531,7 +536,7 @@ class MegaMoECombineKernel(DeviceTemplate):
                 system_fence_acquire()
                 system_fence_release()
                 store_words(
-                    workspace.br_,
+                    workspace.control_,
                     self.Workspace.XGpuEpochSignalOffset(tid, workspace.rank_id_),
                     0,
                     dispatch_epoch,
@@ -546,7 +551,7 @@ class MegaMoECombineKernel(DeviceTemplate):
                 0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
             ).to(l.uint32)
             wait_tensor_signal(
-                workspace,
+                workspace.control_,
                 self.Workspace.XGpuEpochSignalOffset(workspace.rank_id_, peer),
                 dispatch_epoch,
                 peer < self.Config.kNumRanks,
@@ -557,6 +562,22 @@ class MegaMoECombineKernel(DeviceTemplate):
         self.Reducer.Run(
             workspace, out, num_tokens, output_row_stride, sm_id, wid, wtid
         )
+
+
+@g.jit
+def _live_rows(num_tokens, live_rows):
+    """Rows to route: num_tokens * live // padded of the int32 pair at live_rows.
+
+    A padded graph replay writes its (live, padded) counts there, so its
+    filler rows reach no expert; (1, 1) routes every row. The product is
+    64-bit: a narrowed DP prefill-graph replay writes token counts, and
+    num_tokens * live passes 2**32 once both reach 2**16.
+    """
+    pair = MakeBufferResource(live_rows, 8)
+    live = BufferResource.LoadU32(pair, 0, 0, 0).to(l.int64)
+    padded = BufferResource.LoadU32(pair, 4, 0, 0).to(l.int64)
+    rows = (l.full((), 0, l.int64) + num_tokens).to(l.int64)
+    return (rows * live // padded).to(l.int32)
 
 
 @g.jit
@@ -610,6 +631,18 @@ def _combine(
     Kernel.Run(out, num_tokens, output_row_stride, base, rank, sm_id, tid)
 
 
+def raw_lds_attrs(Kernel):
+    """LLVM function attributes reserving a stage's LDS from address 0.
+
+    The stages address their LDS through raw byte addresses, which never
+    reference Triton's shared-memory global. The AMD backend allocates LDS
+    statically from that global, and LLVM drops the global when nothing
+    references it, so a stage would launch without LDS. Request the storage's
+    bytes as the kernel's minimum LDS size instead.
+    """
+    return (("amdgpu-lds-size", str((Kernel.kShmWords + 3) // 4 * 16)),)
+
+
 @g.jit
 def MegaMoEStage1(
     w13,
@@ -621,6 +654,7 @@ def MegaMoEStage1(
     input_tokens,
     input_topk_ids,
     input_topk_weights,
+    live_rows,
     Kernel: l.constexpr,
 ):
     """Dispatch inputs, apply W13 and activation, and publish MXFP4 intermediates.
@@ -631,6 +665,8 @@ def MegaMoEStage1(
     The caller supplies initialized symmetric workspace in base and launches
     Kernel.kNumSMs CTAs on every rank, including ranks with num_tokens == 0.
     Results remain in the workspace; stage two must follow on the same stream.
+    Only the first num_tokens * live // padded rows are dispatched, with
+    (live, padded) the int32 pair at live_rows.
     """
     tid = l.arange(
         0, Kernel.kThreads, layout=l.BlockedLayout([1], [64], [Kernel.kNumWarps], [0])
@@ -645,7 +681,7 @@ def MegaMoEStage1(
         Kernel,
         w13,
         scales_w13,
-        num_tokens,
+        _live_rows(num_tokens, live_rows),
         w13_bias,
         base,
         rank,
@@ -692,8 +728,13 @@ def MegaMoEStage2(w2, scales_w2, w2_bias, base, rank, Kernel: l.constexpr):
 
 
 @g.jit
-def MegaMoECombine(out, num_tokens, output_row_stride, base, rank, Kernel: l.constexpr):
+def MegaMoECombine(
+    out, num_tokens, output_row_stride, base, rank, live_rows, Kernel: l.constexpr
+):
     """Sum peer contributions in FP32 into num_tokens rank-local BF16 rows.
+
+    Only the rows stage one dispatched (num_tokens * live // padded, with
+    (live, padded) the int32 pair at live_rows) are written.
 
     Launch Kernel.kNumSMs CTAs after stage two on the same stream and workspace.
     All ranks join the completion handshake, including ranks with no tokens.
@@ -706,7 +747,7 @@ def MegaMoECombine(out, num_tokens, output_row_stride, base, rank, Kernel: l.con
     _combine(
         Kernel,
         out,
-        num_tokens,
+        _live_rows(num_tokens, live_rows),
         output_row_stride,
         base,
         rank,

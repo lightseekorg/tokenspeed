@@ -4,43 +4,46 @@ A decode monokernel runs one decoder layer's decode step as one persistent
 launch. This directory holds the gfx950 parts that every model's monokernel
 uses. Each model has its stages and layer kernels in its own subdirectory.
 
-Read these documents with this one:
+See also:
 
-- [`docs/design/monokernel.md`](../../../../../../docs/design/monokernel.md):
-  the invariants.
-- [`tokenspeed_kernel/ops/model/qwen4_exp/monokernel/README.md`](../../../../../../tokenspeed-kernel/python/tokenspeed_kernel/ops/model/qwen4_exp/monokernel/README.md):
-  the ops, how a model's runtime seam calls them, the steps to add a model,
-  and the tests.
+- [Monokernel design](../../../../../../docs/design/monokernel.md): the
+  invariants that apply to every implementation.
+- [Qwen4-Exp kernel-boundary guide](../../../../../../tokenspeed-kernel/python/tokenspeed_kernel/ops/model/qwen4_exp/monokernel/README.md):
+  the ops API, the runtime seam, the steps to add a model, and the tests.
 - `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/test_monokernel_example_gfx950.py`:
-  the smallest complete monokernel, of two stages. Copy its shape for a new
-  model.
+  the smallest complete monokernel, consisting of two stages. Use it as the
+  starting point for a new model.
 
 ## Files
 
 | File | Contents |
-|---|---|
-| `plan.py` | Host side: `Stage`, `Plan`, `PlanKey`, `placement`, `launch_tag`. A plan describes one launch. |
-| `schedule.py` | Device side: the plan's sizes, and the tasks of each stage that this CTA runs. |
-| `mailbox.py` | The tagged-pair protocol: `Mailbox`, `put`, the polls, `pre_poll`. |
-| `mx.py` | The MXFP4-weight, MXFP4-activation GEMV, the MXFP4 quantizer, and the puts of MXFP4 and BF16 values. |
-| `bf16.py` | The BF16-weight, BF16-activation GEMV and the BF16 row loads. |
-| `weights.py` | Host side: the weight and scale layouts that `mx.py` and `bf16.py` read. |
+| --- | --- |
+| `plan.py` | Host-side types: `Stage`, `Plan`, `PlanKey`, `placement`, and `launch_tag`. A plan describes one launch. |
+| `schedule.py` | Device-side plan dimensions and the tasks that each stage runs on the current CTA. |
+| `mailbox.py` | The tagged-pair protocol: `Mailbox`, `put`, polling, and `pre_poll`. |
+| `mx.py` | The MXFP4-weight, MXFP4-activation GEMV, the MXFP4 quantizer, and publication of MXFP4 and BF16 values. |
+| `bf16.py` | The BF16-weight, BF16-activation GEMV and BF16 row loads. |
+| `weights.py` | Host-side weight and scale layouts read by `mx.py` and `bf16.py`. |
 | `trace.py` | Timestamps for each wave and stage inside a launch. |
 | `warm.py` | A warm task: reads weights of the next launch into the memory-side cache, through LDS, with no registers. |
 | `code_warm.py` | A code task: reads the launch's own code into every XCD's L2 at its start, so later stages do not wait on instruction fetch. |
 
 | Model directory | Model |
-|---|---|
+| --- | --- |
 | [`deepseek_v41/`](deepseek_v41/README.md) | DeepSeek V4.1 Flash: the FFN half of every decoder layer, TP2 or TP4 with MXFP4 routed experts. |
+| [`glm53_flash/`](glm53_flash/README.md) | GLM-5.3-Flash: the FFN half of every MoE layer, TP2 or TP4 with MXFP4 routed and shared experts (A4W4). |
+| [`inkling2/`](inkling2/README.md) | Inkling2: TP4 decoder layers with expert EP4 and NVFP4 or MXFP8 experts. |
 | [`muse_spark/`](muse_spark/README.md) | Muse Spark Open: TP8 decoder layers with MXFP4 routed experts. |
-| [`qwen4_exp/`](qwen4_exp/README.md) | Qwen3.8-Flash-Next: Gated DeltaNet and QSA attention layers. |
+| [`qwen4_exp/`](qwen4_exp/README.md) | Qwen4-Exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B): Gated DeltaNet and QSA attention layers, their dimensions a plan parameter. |
 
 ## Adding a model's kernels
 
-These are the gfx950 steps of "Adding a model" in the kernel boundary's
-README. The [Qwen3.8-Flash-Next kernels](qwen4_exp/README.md) are the full
-example. Their README gives the stages, the placement, and the rows and verify
-design. Their module docstrings give each stage's math and task split.
+These steps extend the kernel boundary's model-addition guide with the
+gfx950-specific work. The [Qwen4-Exp kernels](qwen4_exp/README.md) provide a
+complete example, including one stage source that serves several checkpoint
+geometries through `Plan.dims`. Their README describes the stages, placement,
+row handling, and verify design; their module docstrings describe each stage's
+math and task split.
 
 1. **Write one stage module per block** in `<model>/`. A module has:
    - Its mailbox `REGIONS`, as `(name, pairs per row)`.
@@ -138,7 +141,7 @@ A `Plan` lists the stages in execution order and the mailbox regions.
 the CTA's program id.
 
 | Function | Result |
-|---|---|
+| --- | --- |
 | `stage_task(PLAN, name)` | `(task, active)` of a stage with at most `grid` tasks. |
 | `stage_rounds(PLAN, name)` | `(task, rounds)`: this CTA runs tasks `task + i * grid` for `i < rounds`. |
 | `row_task(PLAN, task, PER_ROW)` | `(row, task, tok)` of a stage with `PER_ROW` tasks per row. `tok` is the row's token index in its request. |
@@ -214,7 +217,7 @@ stage gets (`peers` for a plan of `world` > 1, `stuck` for a stuck-poll
 record buffer; both default to none):
 
 | Method | Use |
-|---|---|
+| --- | --- |
 | `put(region, index, payload, mask)` | Publishes 32-bit payloads at pairs `index` of a region. |
 | `poll(region, index)` | Waits for the pairs and returns the payloads. |
 | `poll_many(regions, indices)`, `poll_pairs(offsets)` | Polls several index tensors, four in one round trip. `pairs(region, index)` gives the offsets for `poll_pairs`, so one tensor can mix regions. |
@@ -407,8 +410,11 @@ from a measurement:
      the first task that its CTA runs (see "Issue early on shared CTAs" in
      [Writing a stage](#writing-a-stage)).
    - Give a long serial task its own CTA.
-   - For a selection over many items, poll the inputs once into LDS, then
-     run chunk tasks plus one final task. Do not poll again for each pass.
+   - For a selection over many items, poll the inputs once into LDS in
+     chunk tasks, and let the chunks exchange only the counts of each radix
+     pass. Do not poll the items again for each pass, and do not pass
+     candidates through levels of tasks: each level costs a poll, a select
+     and a compaction.
 3. Time layer kernels cold, with several copies of the weights in
    rotation. Warm replays hit the Infinity Cache and hide 2 to 4 us.
 4. Compare the old and new kernels in interleaved runs in one process, also
@@ -424,7 +430,7 @@ from a measurement:
 Tests are in `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/`:
 
 | Test | Covers |
-|---|---|
+| --- | --- |
 | `test_plan.py` | The plan checks, the region offsets of each row, `Plan.only`, `Plan.key`, and `placement`. |
 | `test_mailbox_gfx950.py` | Stage rounds, and polls that read only the current launch's pairs. |
 | `test_mx_gfx950.py` | The MXFP4 quantizer, the GEMV against a dequantized reference, rows against one-row launches, and the GEMV on TokenSpeed's MoE banks. |

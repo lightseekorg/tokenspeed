@@ -31,11 +31,12 @@
 // With Disk, Host placement first reclaims dead entries and usable Device
 // duplicates, then safe Disk-clean copies, before ordinary dirty candidates.
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -101,11 +102,7 @@ public:
         if (plan_.Fits(block_demands)) {
             return true;
         }
-        if (!copies_initialized_) {
-            if (tier_ == CacheTier::kHost) copies_ = HostCopiesBeforeDirty(store_);
-            copies_initialized_ = true;
-        }
-        if (taken_.empty() && victims_.empty() && copies_.empty()) {
+        if (taken_.empty() && victims_.empty() && !hasNextCopy()) {
             ParentFitOutcome outcome = planParentFit(block_demands);
             if (outcome.status == ParentFitStatus::kFit) {
                 used_parent_fit_ = true;
@@ -137,13 +134,9 @@ public:
         _assert(!used_parent_fit_, "incremental Fit cannot follow a parent-fit FitWhole");
         const CacheEvictionCandidates::LocationSet no_request_reclaims{&scratch_};
         return plan_.SelectUntilFits(block_demands, [&] {
-            if (!copies_initialized_) {
-                if (tier_ == CacheTier::kHost) copies_ = HostCopiesBeforeDirty(store_);
-                copies_initialized_ = true;
-            }
-            while (next_copy_ < copies_.size()) {
+            while (const auto copy = nextCopy()) {
                 VictimSet set;
-                for (const auto& [group, location] : copies_[next_copy_++].members) {
+                for (const auto& [group, location] : copy->members) {
                     if (taken_.contains(location)) continue;
                     Seed(group, location);
                     set.members.push_back({group, location});
@@ -202,8 +195,8 @@ protected:
     // Virtual so that tests can compare the parent-fit shortcut against the
     // full candidate walk on identical tier state.
     virtual ParentFitOutcome planParentFit(std::span<const BlockPlacementDemand> block_demands) const {
-        std::array<std::byte, 64> empty_buf;
-        std::pmr::monotonic_buffer_resource empty_arena{empty_buf.data(), empty_buf.size()};
+        alignas(std::max_align_t) std::byte empty_buf[64];
+        std::pmr::monotonic_buffer_resource empty_arena{empty_buf, sizeof(empty_buf)};
         const CacheEvictionCandidates::LocationSet empty_locations{&empty_arena};
         return PlanParentFitEviction(store_, pool_, block_demands, aging_, empty_locations,
                                      std::span<const CacheEvictionCandidates::Candidate>{}, empty_locations,
@@ -211,6 +204,33 @@ protected:
     }
 
 private:
+    void ensureCopyCursor() {
+        if (copies_initialized_) return;
+        copies_initialized_ = true;
+        if (tier_ == CacheTier::kHost && store_.DiskPool() != nullptr && store_.HostPool() != nullptr) {
+            copy_cursor_ = std::make_unique<HostCopyCursor>(store_);
+        }
+    }
+
+    bool hasNextCopy() {
+        ensureCopyCursor();
+        if (peeked_copy_.has_value()) return true;
+        if (!copy_cursor_) return false;
+        peeked_copy_ = copy_cursor_->Next();
+        return peeked_copy_.has_value();
+    }
+
+    std::optional<HostCopyVictim> nextCopy() {
+        ensureCopyCursor();
+        if (peeked_copy_.has_value()) {
+            auto copy = std::move(peeked_copy_);
+            peeked_copy_.reset();
+            return copy;
+        }
+        if (!copy_cursor_) return std::nullopt;
+        return copy_cursor_->Next();
+    }
+
     const CacheStore& store_;
     const std::vector<CacheGroup>& groups_;
     const BlockPool& pool_;
@@ -221,15 +241,15 @@ private:
     bool used_parent_fit_{false};
     std::size_t parent_fit_group_scans_{0};
     std::size_t parent_fit_block_candidates_{0};
-    std::vector<HostCopyVictim> copies_;
-    std::size_t next_copy_{0};
+    std::unique_ptr<HostCopyCursor> copy_cursor_;
+    std::optional<HostCopyVictim> peeked_copy_;
     CacheEvictionCandidates candidates_;
     // Holds taken_'s slots until the planner dies, first in the planner's own
     // raw buffer (left uninitialized: only the arena writes it), so a small
     // placement calls no allocator for it.
     static constexpr std::size_t kInlineScratchBytes = 4 * 1024;
-    alignas(std::max_align_t) std::array<std::byte, kInlineScratchBytes> scratch_buffer_;
-    std::pmr::monotonic_buffer_resource scratch_{scratch_buffer_.data(), scratch_buffer_.size()};
+    alignas(std::max_align_t) std::byte scratch_buffer_[kInlineScratchBytes];
+    std::pmr::monotonic_buffer_resource scratch_{scratch_buffer_, sizeof(scratch_buffer_)};
     CacheEvictionCandidates::LocationSet taken_{&scratch_};
     std::vector<VictimSet> victims_;
 };

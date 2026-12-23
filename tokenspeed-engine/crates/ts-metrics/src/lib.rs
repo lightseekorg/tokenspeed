@@ -45,6 +45,18 @@ pub enum RequestMetricKind {
     PromptTokens,
 }
 
+/// A noninitial output chunk. Keep the elapsed time and token count together
+/// so both histograms use the same numerator and denominator.
+#[derive(Debug, PartialEq)]
+pub struct TpotSample {
+    /// Time since the previous nonempty output of this request.
+    pub interval_seconds: f64,
+    /// Tokens actually emitted in this chunk.
+    pub num_tokens: i64,
+    /// Request classification, when available.
+    pub media: Option<RequestMedia>,
+}
+
 const TTFT_BUCKETS: &[f64] = &[
     0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
 ];
@@ -92,7 +104,10 @@ use std::{
 
 pub use relay::MetricEvent;
 
-use crate::{prom::PromFiles, relay::RelaySender};
+use crate::{
+    prom::{BatchWriter, PromFiles},
+    relay::RelaySender,
+};
 
 /// A failure to set an output up.
 #[derive(Debug, thiserror::Error)]
@@ -114,25 +129,44 @@ pub struct MetricsConfig {
     pub relay_endpoint: Option<String>,
 }
 
+#[derive(Debug)]
+enum Prometheus {
+    Immediate(Mutex<PromFiles>),
+    Batched(BatchWriter),
+}
+
 /// One producer's outputs, shared by its metrics.
 #[derive(Debug)]
 pub struct Exporter {
-    prom: Option<Mutex<PromFiles>>,
+    prom: Option<Prometheus>,
     relay: Option<RelaySender>,
 }
 
 impl Exporter {
-    /// The outputs `config` selects.
+    /// Publish immediately for callers that read a sample back after writing it.
     pub fn new(config: &MetricsConfig) -> Result<Arc<Self>, MetricsError> {
+        Self::open(config, |dir| {
+            Ok(Prometheus::Immediate(Mutex::new(PromFiles::new(dir))))
+        })
+    }
+
+    /// Coalesce Prometheus snapshots off the serving threads. Relay events stay per update.
+    pub fn for_serving(config: &MetricsConfig) -> Result<Arc<Self>, MetricsError> {
+        Self::open(config, |dir| {
+            BatchWriter::start(dir, Duration::from_millis(100)).map(Prometheus::Batched)
+        })
+    }
+
+    fn open(
+        config: &MetricsConfig,
+        prometheus: impl FnOnce(PathBuf) -> std::io::Result<Prometheus>,
+    ) -> Result<Arc<Self>, MetricsError> {
         let relay = match &config.relay_endpoint {
             Some(endpoint) => Some(RelaySender::connect(endpoint)?),
             None => None,
         };
         Ok(Arc::new(Self {
-            prom: config
-                .prometheus_dir
-                .clone()
-                .map(|directory| Mutex::new(PromFiles::new(directory))),
+            prom: config.prometheus_dir.clone().map(prometheus).transpose()?,
             relay,
         }))
     }
@@ -142,13 +176,22 @@ impl Exporter {
         self.relay.as_ref().map_or(0, RelaySender::dropped)
     }
 
-    fn write(&self, prefix: &'static str, key: &str, value: f64) {
-        let Some(prom) = &self.prom else {
-            return;
-        };
-        let mut files = prom.lock().expect("metrics files lock");
-        if let Err(error) = files.write(prefix, key, value) {
-            tracing::warn!(%error, prefix, "writing a Prometheus multiprocess file failed");
+    fn write<'a>(
+        &self,
+        prefix: &'static str,
+        samples: impl IntoIterator<Item = (&'a Arc<str>, f64)>,
+    ) {
+        match &self.prom {
+            None => (),
+            Some(Prometheus::Batched(writer)) => writer.record(prefix, samples.into_iter()),
+            Some(Prometheus::Immediate(prom)) => {
+                let mut files = prom.lock().expect("metrics files lock");
+                for (key, value) in samples {
+                    if let Err(error) = files.write(prefix, key, value) {
+                        tracing::warn!(%error, prefix, "writing a Prometheus multiprocess file failed");
+                    }
+                }
+            }
         }
     }
 
@@ -183,8 +226,8 @@ struct Series {
     buckets: Vec<f64>,
     sum: f64,
     /// Prometheus keys: the sample's, then each bucket's.
-    key: String,
-    bucket_keys: Vec<String>,
+    key: Arc<str>,
+    bucket_keys: Vec<Arc<str>>,
     last_gauge: Option<(f64, Instant)>,
 }
 
@@ -303,7 +346,7 @@ impl Metric {
                         let le = prom::le_label(bound);
                         let mut with_le = labels.clone();
                         with_le.push(("le", &le));
-                        prom::sample_key(self.name, &bucket, &with_le, self.help)
+                        prom::sample_key(self.name, &bucket, &with_le, self.help).into()
                     })
                     .collect()
             } else {
@@ -317,7 +360,7 @@ impl Metric {
                 value: 0.0,
                 buckets: vec![0.0; self.bounds.len()],
                 sum: 0.0,
-                key: prom::sample_key(self.name, &sample, &labels, self.help),
+                key: prom::sample_key(self.name, &sample, &labels, self.help).into(),
                 bucket_keys,
                 last_gauge: None,
             }
@@ -325,10 +368,12 @@ impl Metric {
         if created && self.kind == Kind::Histogram {
             // As `prometheus_client` does: every bucket of a new series is
             // stored, so the scrape shows the empty ones too.
-            self.exporter.write("histogram", &entry.key, 0.0);
-            for key in &entry.bucket_keys {
-                self.exporter.write("histogram", key, 0.0);
-            }
+            self.exporter.write(
+                "histogram",
+                std::iter::once(&entry.key)
+                    .chain(&entry.bucket_keys)
+                    .map(|key| (key, 0.0)),
+            );
         }
         update(entry)
     }
@@ -356,7 +401,8 @@ impl Metric {
         assert!(amount >= 0.0, "counters cannot decrease");
         self.with_series(labels, |series| {
             series.value += amount;
-            self.exporter.write("counter", &series.key, series.value);
+            self.exporter
+                .write("counter", [(&series.key, series.value)]);
             self.exporter
                 .emit(|| self.event("inc", amount, &series.labels, 1));
         });
@@ -367,7 +413,7 @@ impl Metric {
         assert_eq!(self.kind, Kind::Gauge, "{} is not a gauge", self.name);
         self.with_series(labels, |series| {
             series.value = value;
-            self.exporter.write("gauge_livemax", &series.key, value);
+            self.exporter.write("gauge_livemax", [(&series.key, value)]);
             if !self.exporter.emits() {
                 return;
             }
@@ -409,15 +455,18 @@ impl Metric {
         );
         self.with_series(labels, |series| {
             series.sum += total;
-            self.exporter.write("histogram", &series.key, series.sum);
-            if let Some(index) = self.bounds.iter().position(|&bound| value <= bound) {
-                series.buckets[index] += weight as f64;
-                self.exporter.write(
-                    "histogram",
-                    &series.bucket_keys[index],
-                    series.buckets[index],
-                );
-            }
+            let bucket = self
+                .bounds
+                .iter()
+                .position(|&bound| value <= bound)
+                .map(|index| {
+                    series.buckets[index] += weight as f64;
+                    (&series.bucket_keys[index], series.buckets[index])
+                });
+            self.exporter.write(
+                "histogram",
+                std::iter::once((&series.key, series.sum)).chain(bucket),
+            );
             self.exporter
                 .emit(|| self.event("observe", value, &series.labels, weight));
         });
@@ -658,7 +707,9 @@ pub struct EngineMetrics {
     prefill_execution_time: Metric,
     prefill_execution_time_by_new_tokens: Metric,
     prefill_new_tokens_buckets: Vec<u64>,
-    classified_request: [Metric; 3],
+    classified_ttft: Metric,
+    classified_tpot: Metric,
+    classified_prompt_tokens: Metric,
     request_time: Metric,
     decode_time: Metric,
     time_per_output_token: Metric,
@@ -1032,30 +1083,28 @@ impl EngineMetrics {
                 "Prompt tokens of finished requests served from the prefix cache.",
                 names,
             ),
-            classified_request: [
-                Metric::histogram(
-                    exporter,
-                    "tokenspeed:classified_ttft_seconds",
-                    "Role-local TTFT by request media presence.",
-                    &["model_name", "app_key", "dp_rank", "request_type"],
-                    TTFT_BUCKETS,
-                ),
-                Metric::histogram(
-                    exporter,
-                    "tokenspeed:classified_tpot_seconds",
-                    "Output chunk TPOT by request media presence.",
-                    &["model_name", "app_key", "dp_rank", "request_type"],
-                    TPOT_BUCKETS,
-                ),
-                Metric::histogram(
-                    exporter,
-                    "tokenspeed:classified_prompt_tokens",
-                    "Prompt tokens per ended request by media presence, \
-                     including aborted requests.",
-                    &["model_name", "app_key", "dp_rank", "request_type"],
-                    &[128.0, 1024.0, 8192.0, 65536.0],
-                ),
-            ],
+            classified_ttft: Metric::histogram(
+                exporter,
+                "tokenspeed:classified_ttft_seconds",
+                "Role-local TTFT by request media presence.",
+                &["model_name", "app_key", "dp_rank", "request_type"],
+                TTFT_BUCKETS,
+            ),
+            classified_tpot: Metric::histogram(
+                exporter,
+                "tokenspeed:classified_tpot_seconds",
+                "Time per output token weighted by emitted tokens, by request media presence.",
+                &["model_name", "app_key", "dp_rank", "request_type"],
+                TPOT_BUCKETS,
+            ),
+            classified_prompt_tokens: Metric::histogram(
+                exporter,
+                "tokenspeed:classified_prompt_tokens",
+                "Prompt tokens per ended request by media presence, \
+                 including aborted requests.",
+                &["model_name", "app_key", "dp_rank", "request_type"],
+                &[128.0, 1024.0, 8192.0, 65536.0],
+            ),
             time_to_first_token: Metric::histogram(
                 exporter,
                 "tokenspeed:time_to_first_token_seconds",
@@ -1115,7 +1164,7 @@ impl EngineMetrics {
             time_per_output_token: Metric::histogram(
                 exporter,
                 "tokenspeed:time_per_output_token_seconds",
-                "Time between nonempty emitted chunks divided by tokens in the later chunk.",
+                "Time per output token between nonempty chunks, weighted by tokens in the later chunk.",
                 names,
                 TPOT_BUCKETS,
             ),
@@ -1460,6 +1509,11 @@ impl EngineMetrics {
         }
     }
 
+    fn classified_labels(&self, media: RequestMedia) -> [&str; 4] {
+        let [model, app_key, rank] = self.labels();
+        [model, app_key, rank, media.label()]
+    }
+
     /// Observe one request sample with a bounded media-type label.
     pub fn observe_classified_request(
         &self,
@@ -1468,18 +1522,12 @@ impl EngineMetrics {
         media: RequestMedia,
     ) {
         if value.is_finite() && value >= 0.0 {
-            let labels = [
-                &self.labels[0][..],
-                &self.labels[1][..],
-                &self.labels[2][..],
-                media.label(),
-            ];
-            self.classified_request[match kind {
-                RequestMetricKind::Ttft => 0,
-                RequestMetricKind::Tpot => 1,
-                RequestMetricKind::PromptTokens => 2,
-            }]
-            .observe(&labels, value);
+            let metric = match kind {
+                RequestMetricKind::Ttft => &self.classified_ttft,
+                RequestMetricKind::Tpot => &self.classified_tpot,
+                RequestMetricKind::PromptTokens => &self.classified_prompt_tokens,
+            };
+            metric.observe(&self.classified_labels(media), value);
         }
     }
 
@@ -1544,10 +1592,33 @@ impl EngineMetrics {
         }
     }
 
-    /// One nonempty output chunk's interval per newly emitted token.
+    /// Observe one already normalized per-token duration in seconds.
     pub fn observe_time_per_output_token(&self, seconds: f64) {
-        if seconds >= 0.0 && seconds.is_finite() {
-            self.time_per_output_token.observe(&self.labels(), seconds);
+        self.observe_tpot_sample(TpotSample {
+            interval_seconds: seconds,
+            num_tokens: 1,
+            media: None,
+        });
+    }
+
+    /// Count each emitted token at its chunk's mean, preserving the full gap once.
+    pub fn observe_tpot_sample(&self, sample: TpotSample) {
+        let TpotSample {
+            interval_seconds,
+            num_tokens,
+            media,
+        } = sample;
+        if !interval_seconds.is_finite() || interval_seconds < 0.0 {
+            return;
+        }
+        self.time_per_output_token
+            .observe_batched(&self.labels(), interval_seconds, num_tokens);
+        if let Some(media) = media {
+            self.classified_tpot.observe_batched(
+                &self.classified_labels(media),
+                interval_seconds,
+                num_tokens,
+            );
         }
     }
 
@@ -1903,6 +1974,7 @@ pub struct KvTransferMetrics {
     timeouts: Metric,
     failures: Metric,
     retirement_errors: Metric,
+    decode_kv_timeout_releases: Metric,
 }
 
 impl KvTransferMetrics {
@@ -1971,6 +2043,12 @@ impl KvTransferMetrics {
                 "Failed deregistration attempts or periodic stalled-retirement reports, per rank.",
                 &["model_name", "app_key", "protocol", "stage", "rank"],
             ),
+            decode_kv_timeout_releases: Metric::counter(
+                exporter,
+                "tokenspeed:decode_kv_timeout_releases",
+                "Decode rooms released on timeout without a confirmed remote-write fence.",
+                &["model_name", "app_key", "protocol"],
+            ),
             failures: Metric::counter(
                 exporter,
                 "tokenspeed:kv_transfer_failures",
@@ -1993,6 +2071,12 @@ impl KvTransferMetrics {
             ],
             1.0,
         );
+    }
+
+    /// One timeout release decision, emitted by the decode replica's first member.
+    pub fn record_decode_kv_timeout_release(&self, protocol: &str) {
+        self.decode_kv_timeout_releases
+            .inc(&[&self.labels[0], &self.labels[1], protocol], 1.0);
     }
 
     /// One terminal handoff, emitted by the prefill replica's first member.

@@ -25,11 +25,13 @@ from typing import Any
 
 from tokenspeed_kernel.platform import pdl_enabled
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 global_server_args_dict: dict = {
     "model": None,
     "enable_memory_saver": ServerArgs.enable_memory_saver,
+    "distributed_timeout_seconds": ServerArgs.distributed_timeout_seconds,
     "revision": None,
     "disaggregation_mode": ServerArgs.disaggregation_mode,
     "disaggregation_layerwise_interval": ServerArgs.disaggregation_layerwise_interval,
@@ -60,7 +62,6 @@ global_server_args_dict: dict = {
     "force_deterministic_rsag": ServerArgs.force_deterministic_rsag,
     "batch_invariant_collectives": ServerArgs.batch_invariant_collectives,
     "numerics": ServerArgs.numerics,
-    "enable_draft_forward_batch_invariant": ServerArgs.enable_draft_forward_batch_invariant,
     "prefill_collective_payload": ServerArgs.prefill_collective_payload,
     "owned_attention_output": ServerArgs.owned_attention_output,
     "dense_fp8_small_m": ServerArgs.dense_fp8_small_m,
@@ -77,6 +78,7 @@ global_server_args_dict: dict = {
     "dsa_slot_order": ServerArgs.dsa_slot_order,
     "dsa_index_k_format": ServerArgs.dsa_index_k_format,
     "indexer_logits_dtype": ServerArgs.indexer_logits_dtype,
+    "enable_prefill_throwaway": ServerArgs.enable_prefill_throwaway,
     "tp_batch_invariant": ServerArgs.tp_batch_invariant,
     "head_tp_exchange_max_rows": ServerArgs.head_tp_exchange_max_rows,
     "low_latency_max_num_tokens_per_gpu": ServerArgs.low_latency_max_num_tokens_per_gpu,
@@ -116,6 +118,14 @@ global_server_args_dict: dict = {
 }
 
 
+def dflash_batch_invariant() -> bool:
+    """Limit DFLASH's bitwise forward to its algorithm. DSpark shares the model base."""
+    return (
+        global_server_args_dict["speculative_algorithm"] == "DFLASH"
+        and global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+    )
+
+
 def global_server_args_dict_update(server_args: ServerArgs):
     """Expose native server settings to process-local runtime consumers."""
     pdl_enabled(not server_args.disable_pdl)
@@ -123,6 +133,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
         {
             "model": server_args.model,
             "enable_memory_saver": server_args.enable_memory_saver,
+            "distributed_timeout_seconds": server_args.distributed_timeout_seconds,
             "revision": server_args.revision,
             "disaggregation_mode": server_args.disaggregation_mode,
             "disaggregation_layerwise_interval": server_args.disaggregation_layerwise_interval,
@@ -150,7 +161,6 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "force_deterministic_rsag": server_args.force_deterministic_rsag,
             "batch_invariant_collectives": server_args.batch_invariant_collectives,
             "numerics": server_args.numerics,
-            "enable_draft_forward_batch_invariant": server_args.enable_draft_forward_batch_invariant,
             "prefill_collective_payload": server_args.prefill_collective_payload,
             "owned_attention_output": server_args.owned_attention_output,
             "dense_fp8_small_m": server_args.dense_fp8_small_m,
@@ -167,6 +177,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "dsa_slot_order": server_args.dsa_slot_order,
             "dsa_index_k_format": server_args.dsa_index_k_format,
             "indexer_logits_dtype": server_args.indexer_logits_dtype,
+            "enable_prefill_throwaway": server_args.enable_prefill_throwaway,
             "tp_batch_invariant": server_args.tp_batch_invariant,
             "head_tp_exchange_max_rows": server_args.head_tp_exchange_max_rows,
             "low_latency_max_num_tokens_per_gpu": server_args.low_latency_max_num_tokens_per_gpu,
@@ -328,7 +339,8 @@ class Envs:
     # PLE embedding lookup
     TOKENSPEED_PLE_HOST_CACHE_SLOTS = EnvInt(524288)
 
-    # Model download
+    # Model loading
+    TOKENSPEED_PREFETCH_RUN_DIR = EnvStr(None)
     TOKENSPEED_USE_MODELSCOPE = EnvBool(False)
 
     # Test and debug
@@ -389,6 +401,7 @@ class Envs:
     MOONCAKE_DEVICE = EnvStr("")
     MOONCAKE_MASTER_METRICS_PORT = EnvInt(9003)
     MOONCAKE_CHECK_SERVER = EnvBool(False)
+    # Deprecated. Transfer failures close only the affected PD request.
     TOKENSPEED_DISAGGREGATION_FAILED_SESSION_TTL = EnvInt(30)
     TOKENSPEED_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     TOKENSPEED_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
@@ -397,6 +410,7 @@ class Envs:
     TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT = EnvInt(120)
     TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
     TOKENSPEED_EPD_ENCODE_RING_SLOTS = EnvInt(64)
+    TOKENSPEED_EPD_RVQ_TRANSPORT = EnvStr(None)
     TOKENSPEED_EPD_ENCODE_RING_SLOT_MB = EnvInt(None)
     TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB = EnvInt(4096)
     TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB = EnvInt(0)
@@ -431,17 +445,18 @@ class Envs:
     # weights spread MoE traffic like a trained router does.
     TOKENSPEED_MOE_ROUTING_SIMULATION = EnvStr("")
     TOKENSPEED_DSV41_PREFILL_RANDOM_MEGA_GATE = EnvBool(False)
+    TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE = EnvBool(False)
+    TOKENSPEED_DSV41_ASCEND_DECODE_MEGA_ATTN = EnvBool(False)
+    TOKENSPEED_DSV41_ASCEND_DECODE_FUSED_OUTPUT = EnvBool(False)
     # Tokens per request each speculative verify step keeps, on average, in
     # place of what verification accepted. A raw string so malformed input
     # fails at startup instead of silently turning the simulation off.
     TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN = EnvStr("")
     TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE = EnvBool(True)
-    TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
-    TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY = EnvBool(True)
-    TOKENSPEED_NPU_CPU_RESERVE_PERCENT = EnvInt(20)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
-    # Qwen4-Exp QSA
+    # Qwen cache
+    TOKENSPEED_QWEN_FLAT_KV = EnvBool(True)
     TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH = EnvStr("auto")
     TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB = EnvInt(256)
     TOKENSPEED_QWEN4_EXP_QSA_FP8_QUERY = EnvBool(False)

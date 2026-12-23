@@ -159,7 +159,8 @@ def exchange_query_rows_padded(
         input_split_sizes=counts,
     )
     padded = q.new_empty((rows, padded_heads, dim))
-    target = padded.view(torch.uint8).view(rows, -1)
+    # A rank may own no rows of a short group; size the byte view explicitly.
+    target = padded.view(torch.uint8).view(rows, padded_heads * dim * q.element_size())
     source = received.view(world, rows, width)
     if width % 8 == 0:
         # Copy whole 8-byte words: a strided byte copy of an FP8 query is far slower.
