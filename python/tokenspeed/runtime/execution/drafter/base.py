@@ -120,6 +120,9 @@ class VerifyObservation:
     padded: bool = False
     replay_variant: str = "native"
     proposal_kind: str = "point"
+    step_id: int | None = None
+    proposal_step_id: int | None = None
+    feedback_available_step: int | None = None
 
 
 class BaseDrafter:
@@ -376,6 +379,13 @@ class BaseDrafter:
         Args:
             ctx: The target forward's context.
         """
+
+    @property
+    def observes_verify_rounds(self) -> bool:
+        """Whether verify observation or dump capture is active."""
+        return (
+            self._raw_verify_accept_len is not None or self._verify_observer is not None
+        )
 
     def register_verify_observer(
         self, observer: Callable[[VerifyObservation], None] | None
@@ -693,6 +703,7 @@ class BaseDrafter:
         request_ends: torch.Tensor,
         graph_bs: int | None = None,
         replay_variant: str = "native",
+        step_id: int | None = None,
     ) -> None:
         """Observe live device outputs before host copies.
 

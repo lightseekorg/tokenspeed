@@ -429,6 +429,41 @@ class DFlash(BaseDrafter):
         max_bs = self.input_buffers.max_bs
         steps = self.spec_num_tokens - 1
         states = self.runtime_states
+        if capture and self._verify_observer is None and self._verify_dump_dir:
+            try:
+                from tokenspeed.runtime.execution.drafter.verify_observer import (
+                    VerifyObserver,
+                )
+            except ImportError:
+                VerifyObserver = None
+            if VerifyObserver is not None:
+                mapping = getattr(getattr(self, "target_model", None), "mapping", None)
+                if mapping is not None:
+                    rank = int(mapping.rank)
+                else:
+                    args = getattr(
+                        getattr(self, "draft_model_runner", None), "server_args", None
+                    )
+                    rank = int(
+                        getattr(args, "rank", 0) or os.environ.get("RANK", "0") or 0
+                    )
+                replica_id = int(
+                    os.environ.get("TOKENSPEED_VERIFY_REPLICA_ID", "0") or 0
+                )
+                ep_group_id = int(
+                    os.environ.get("TOKENSPEED_VERIFY_EP_GROUP_ID", str(replica_id))
+                    or replica_id
+                )
+                observer = VerifyObserver.from_env(
+                    max_bs=max_bs,
+                    device=self.device,
+                    spec_num_tokens=self.spec_num_tokens,
+                    replica_id=replica_id,
+                    ep_group_id=ep_group_id,
+                    rank=rank,
+                )
+                if observer is not None:
+                    self.register_verify_observer(observer)
         if capture:
             self._raw_verify_accept_len = torch.empty(
                 max_bs, dtype=torch.int32, device=self.device
@@ -545,6 +580,7 @@ class DFlash(BaseDrafter):
         request_ends: torch.Tensor,
         graph_bs: int | None = None,
         replay_variant: str = "native",
+        step_id: int | None = None,
     ) -> None:
         if ctx.num_extends != 0:
             return
@@ -560,42 +596,78 @@ class DFlash(BaseDrafter):
         )
         if raw is not None:
             bs = ctx.bs
-            graph_bs = bs if graph_bs is None else graph_bs
-            observed = self._observed_confidence
-            inputs = self._verify_inputs
-            states = self.runtime_states
-            observation = VerifyObservation(
-                raw_verify_accept_len=raw[:bs],
-                committed_len=output_lengths,
-                request_ends=request_ends,
-                query_lengths=qlens,
-                draft_confidence=observed[:bs] if observed is not None else None,
-                seq_lens=inputs.seq_lens[:bs],
-                frontier=inputs.frontier[:bs],
-                candidate_ids=inputs.candidate_ids[:bs],
-                request_id=self._verify_request_ids,
-                slot_id=inputs.slot_id[:bs],
-                slot_generation=inputs.slot_generation[:bs],
-                forced_single=(
-                    inputs.forced_single[:bs]
-                    if inputs.forced_single is not None
-                    else None
-                ),
-                actual_bs=bs,
-                graph_bs=graph_bs,
-                query_capacity=(
-                    layout.query_capacity
-                    if layout is not None
-                    else graph_bs * self.spec_num_tokens
-                ),
-                padded=bs != graph_bs,
-                replay_variant=replay_variant,
-                proposal_kind=(
-                    "sparse"
-                    if states.future_draft_q is not None
-                    else "dense" if states.draft_probs is not None else "point"
-                ),
+            resolved_graph_bs = max(1, bs) if graph_bs is None else graph_bs
+            query_capacity = (
+                layout.query_capacity
+                if layout is not None
+                else resolved_graph_bs * self.spec_num_tokens
             )
+            proposal_kind = (
+                "sparse"
+                if self.runtime_states.future_draft_q is not None
+                else (
+                    "dense" if self.runtime_states.draft_probs is not None else "point"
+                )
+            )
+            if bs == 0:
+                empty_i32 = output_lengths.new_empty(0)
+                observation = VerifyObservation(
+                    raw_verify_accept_len=raw[:0],
+                    committed_len=output_lengths[:0],
+                    request_ends=request_ends[:0],
+                    query_lengths=empty_i32,
+                    draft_confidence=None,
+                    seq_lens=empty_i32,
+                    frontier=empty_i32,
+                    candidate_ids=empty_i32.view(0, max(0, self.spec_num_tokens - 1)),
+                    request_id=(),
+                    slot_id=raw.new_empty(0, dtype=torch.int64),
+                    slot_generation=raw.new_empty(0, dtype=torch.int64),
+                    forced_single=None,
+                    actual_bs=0,
+                    graph_bs=resolved_graph_bs,
+                    query_capacity=query_capacity,
+                    padded=True,
+                    replay_variant=replay_variant,
+                    proposal_kind=proposal_kind,
+                    step_id=step_id,
+                )
+            else:
+                observed = self._observed_confidence
+                inputs = self._verify_inputs
+                observation = VerifyObservation(
+                    raw_verify_accept_len=raw[:bs],
+                    committed_len=(
+                        output_lengths
+                        if output_lengths.shape[0] == bs
+                        else output_lengths[:bs]
+                    ),
+                    request_ends=(
+                        request_ends
+                        if request_ends.shape[0] == bs
+                        else request_ends[:bs]
+                    ),
+                    query_lengths=qlens,
+                    draft_confidence=observed[:bs] if observed is not None else None,
+                    seq_lens=inputs.seq_lens[:bs],
+                    frontier=inputs.frontier[:bs],
+                    candidate_ids=inputs.candidate_ids[:bs],
+                    request_id=self._verify_request_ids,
+                    slot_id=inputs.slot_id[:bs],
+                    slot_generation=inputs.slot_generation[:bs],
+                    forced_single=(
+                        inputs.forced_single[:bs]
+                        if inputs.forced_single is not None
+                        else None
+                    ),
+                    actual_bs=bs,
+                    graph_bs=resolved_graph_bs,
+                    query_capacity=query_capacity,
+                    padded=bs != resolved_graph_bs,
+                    replay_variant=replay_variant,
+                    proposal_kind=proposal_kind,
+                    step_id=step_id,
+                )
             if self._verify_observer is not None:
                 self._verify_observer(observation)
             elif self._verify_dump_dir:
@@ -612,7 +684,7 @@ class DFlash(BaseDrafter):
                     },
                     directory / f"verify-{os.getpid()}-{uuid4().hex}.pt",
                 )
-        if self._adaptive_verify is None or native_bs1:
+        if ctx.bs == 0 or self._adaptive_verify is None or native_bs1:
             return
         state = (
             self._adaptive_state
