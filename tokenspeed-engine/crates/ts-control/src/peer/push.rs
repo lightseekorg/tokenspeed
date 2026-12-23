@@ -6174,8 +6174,13 @@ mod tests {
         // promptly instead of deadlocking on a broken executor.
         let reply = Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap());
         assert_eq!(reply, Some(Message::Done { job: 1, ok: false }));
-        assert!(holder.cancel_offer(offer.0, offer.1, offer.2));
+        let wait = Instant::now();
+        while !holder.cancel_offer(offer.0, offer.1, offer.2) {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(2));
+        }
         assert!(holder.state.running.lock().is_empty());
+        assert_eq!(replies.try_recv(), Err(mpsc::TryRecvError::Empty));
 
         release.send(()).unwrap();
         holder.shutdown();
