@@ -210,7 +210,7 @@ def test_rocm_workers_divide_the_allowed_cpus_near_their_gpu(
     ],
 )
 def test_rocm_workers_share_the_launcher_mask_without_a_full_plan(
-    monkeypatch, amd_launcher, mode
+    monkeypatch, amd_launcher, caplog, mode
 ):
     if mode == "off":
         monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "false")
@@ -232,13 +232,31 @@ def test_rocm_workers_share_the_launcher_mask_without_a_full_plan(
     # Two workers run on the two GPUs of node 0.
     workers = 2 if mode == "one_node" else 4
     assert _amd_worker_masks(amd_launcher, workers) == [amd_launcher] * workers
+    assert ("host node of GPUs [3] is unknown" in caplog.text) == (
+        mode == "unknown_node"
+    )
+    assert ("fair share" in caplog.text) == (
+        mode not in ("off", "unknown_node", "no_probe")
+    )
 
 
-def test_rocm_workers_divide_nodes_with_unequal_gpu_counts(monkeypatch, amd_launcher):
-    near = [[*range(4), *range(8, 12)]] * 3 + [[*range(4, 8), *range(12, 16)]]
+@pytest.mark.parametrize(
+    "near,expected",
+    [
+        (
+            [[*range(4), *range(8, 12)]] * 3 + [[*range(4, 8), *range(12, 16)]],
+            [{0, 8}, {1, 9}, {2, 10}, {*range(4, 8), *range(12, 16)}],
+        ),
+        ([[*range(4), *range(8, 12)]] * 3, [{0, 8}, {1, 9}, {2, 10}]),
+        ([[0, 1, 8, 9]], [{0, 1, 8, 9}]),
+    ],
+    ids=["three_and_one", "three_on_one_of_two_nodes", "one_on_one_of_four_nodes"],
+)
+def test_rocm_workers_divide_the_nodes_their_gpus_use(
+    monkeypatch, amd_launcher, near, expected
+):
     monkeypatch.setattr(amd_affinity, "run_device_probe", lambda *_, **__: near)
-    masks = _amd_worker_masks(amd_launcher)
-    assert masks == [{0, 8}, {1, 9}, {2, 10}, {*range(4, 8), *range(12, 16)}]
+    assert _amd_worker_masks(amd_launcher, len(near)) == expected
 
 
 @pytest.mark.parametrize(

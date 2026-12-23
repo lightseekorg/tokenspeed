@@ -86,9 +86,9 @@ def _slice_cpus(
 
     Devices with the same local CPUs divide them. Returns no slices when one
     device would get no core, when devices share only some of their CPUs (a
-    worker must not share a sliced neighbor's CPUs), or when the smallest slice
-    is less than half an even share of the allowed CPUs (the ranks wait for the
-    slowest one).
+    worker must not share a sliced neighbor's CPUs), or when one slice is less
+    than half its fair share (the ranks wait for the slowest one): an even share
+    of the allowed CPUs, or of the device's local CPUs when that is less.
     """
     groups: dict[frozenset[int], list[int]] = {}
     for device_id, cpus in sorted(local_cpus.items()):
@@ -104,8 +104,11 @@ def _slice_cpus(
         for i, device_id in enumerate(devices):
             own = cores[i * count : (i + 1) * count]
             slices[device_id] = tuple(sorted(cpu for core in own for cpu in core))
-    smallest = min(map(len, slices.values()))
-    return {} if 2 * smallest * len(slices) < len(allowed) else slices
+        local_share = len(local_cpus[devices[0]]) / len(devices)
+        fair_share = min(len(allowed) / len(local_cpus), local_share)
+        if 2 * min(len(slices[device_id]) for device_id in devices) < fair_share:
+            return {}
+    return slices
 
 
 def prepare_amd_worker_affinity(
