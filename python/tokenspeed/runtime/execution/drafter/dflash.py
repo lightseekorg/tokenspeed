@@ -242,6 +242,18 @@ class DFlash(BaseDrafter):
     publishes_verify_rows_in_graph = True
     spec_algorithm = "DFLASH"
     supports_speculative_sampling = True
+    _adaptive_verify: AdaptiveVerifyController | AscendVerifyController | None = None
+    _adaptive_npu: DFlashAdaptiveVerify | None = None
+    _adaptive_layout = None
+    _adaptive_target_backend = None
+    _adaptive_sampling_supported = True
+    _adaptive_supports_filters = False
+    _adaptive_sampler = None
+    _adaptive_state: DFlashVerifyState | None = None
+    _adaptive_query_extent: int | None = None
+    _adaptive_enabled = False
+    _native_bs1 = False
+    _adaptive_partial_feedback = False
 
     def __init__(
         self,
