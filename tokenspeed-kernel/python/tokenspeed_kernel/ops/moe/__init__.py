@@ -2279,12 +2279,12 @@ def relu2_moe_routes(
         x,
         topk_ids,
         expert_start,
-        num_experts,
         up,
         down,
         up_scale,
         down_scale,
         output_dtype,
+        num_experts=num_experts,
     )
 
 

@@ -27,6 +27,7 @@ import math
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wave_uniform_i32
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.attention._common import async_copy_layout
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.relu2_routes_plan import (
     launch_gluon_relu2_moe_routes_plan_gfx950,
 )
@@ -50,23 +51,12 @@ def _log2(n):
 
 
 @gluon.constexpr_function
-def _copy_layout(shared, vector_bits, num_warps):
-    """Return the direct-to-LDS copy layout that fills LDS layout ``shared``.
-
-    Each wave instruction writes one contiguous KiB of LDS, so the copy follows
-    the LDS offset bits: 16 bytes (``vector_bits``) a lane, then the 64 lanes,
-    then the waves; the remaining bits become further copies.
-    """
-    bases = shared.offset_bases
-    lanes_end = vector_bits + 6
-    warps_end = lanes_end + _log2(num_warps)
-    return gl.DistributedLinearLayout(
-        bases[:vector_bits] + bases[warps_end:],
-        bases[vector_bits:lanes_end],
-        bases[lanes_end:warps_end],
-        [],
-        shared.shape,
-    )
+def _lds_layout(operand, shape, dtype):
+    """Return the padded LDS layout of an MFMA operand tile whose operand reads
+    avoid bank conflicts."""
+    shared = gl.amd.cdna4.compute_efficient_padded_shared_layout(operand, shape, dtype)
+    assert shared is not None, f"no padded LDS layout for a {shape} {dtype} operand"
+    return shared
 
 
 @gluon.constexpr_function
@@ -243,16 +233,14 @@ def gluon_relu2_moe_routes_gfx950(
         dot_x: gl.constexpr = gl.DotOperandLayout(
             operand_index=1, parent=mfma, k_width=8
         )
-        # Padded LDS layouts whose operand reads avoid bank conflicts; 16-byte
-        # copies, 16 packed bytes or 8 BF16 inputs a lane, fill them.
-        w_shared: gl.constexpr = gl.amd.cdna4.compute_efficient_padded_shared_layout(
+        # 16-byte direct-to-LDS copies fill the operand tiles: 16 packed bytes
+        # or 8 BF16 inputs a lane.
+        w_shared: gl.constexpr = _lds_layout(
             dot_packed, [BLOCK_N, BLOCK_BYTES], gl.uint8
         )
-        x_shared: gl.constexpr = gl.amd.cdna4.compute_efficient_padded_shared_layout(
-            dot_x, [BLOCK_K, BLOCK_M], gl.bfloat16
-        )
-        w_load: gl.constexpr = _copy_layout(w_shared, 4, NUM_WARPS)
-        x_load: gl.constexpr = _copy_layout(x_shared, 3, NUM_WARPS)
+        x_shared: gl.constexpr = _lds_layout(dot_x, [BLOCK_K, BLOCK_M], gl.bfloat16)
+        w_load: gl.constexpr = async_copy_layout(w_shared, 16, NUM_WARPS)
+        x_load: gl.constexpr = async_copy_layout(x_shared, 8, NUM_WARPS)
         scale_layout: gl.constexpr = _scale_layout(BLOCK_N, GROUPS, INSTR_M, NUM_WARPS)
         # 4 scale bytes a lane: K % 128 == 0 keeps each scale row 4-byte aligned.
         scale_load: gl.constexpr = gl.BlockedLayout(
@@ -387,12 +375,13 @@ def launch_gluon_relu2_moe_routes_gfx950(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
     expert_start: int,
-    num_experts: int,
     up: torch.Tensor,
     down: torch.Tensor,
     up_scale: torch.Tensor,
     down_scale: torch.Tensor,
     output_dtype: torch.dtype,
+    *,
+    num_experts: int,
 ) -> torch.Tensor:
     """Compute unweighted squared-ReLU projections of MXFP4 expert routes.
 
@@ -405,13 +394,13 @@ def launch_gluon_relu2_moe_routes_gfx950(
         x: Contiguous BF16 input [tokens, H], smaller than 2 GiB.
         topk_ids: Global expert IDs [tokens, top_k], in route order.
         expert_start: Global ID of the first of the E consecutive local experts.
-        num_experts: Number of experts the router selects from, on all EP
-            ranks; the routes an expert gets on average set the row tiles.
         up: Packed MXFP4 bytes [E, I, H / 2].
         down: Packed MXFP4 bytes [E, H, I / 2].
         up_scale: E8M0 scale bytes [E, I, H / 32].
         down_scale: E8M0 scale bytes [E, H, I / 32].
         output_dtype: BF16 for complete projections or FP32 for TP partials.
+        num_experts: Number of experts the router selects from, on all EP
+            ranks; the routes an expert gets on average set the row tiles.
 
     Returns:
         Contiguous [tokens * top_k, H] projections in flattened route order.
