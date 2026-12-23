@@ -1198,8 +1198,10 @@ def test_ascend_full_output_logprobs_skips_packed_capture_and_profile(
 
 def test_output_logprobs_binds_native_even_with_packed_diagnostics(monkeypatch):
     from test.runtime.test_dflash2 import cpu_dflash
+    from unittest import TestCase
 
     from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.drafter.dflash import logger
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.sampling.backends.ascend_full import (
         AscendFullSamplingBackend,
@@ -1215,9 +1217,16 @@ def test_output_logprobs_binds_native_even_with_packed_diagnostics(monkeypatch):
     drafter.spec_num_tokens = 8
     drafter._adaptive_enabled = True
     # Native decode needs neither a packed target nor a transport group.
-    drafter.bind_target_verify_backend(
-        AttentionBackend.__new__(AttentionBackend), sampler
-    )
+    with TestCase().assertLogs(logger, level="WARNING") as logs:
+        drafter.bind_target_verify_backend(
+            AttentionBackend.__new__(AttentionBackend), sampler
+        )
+    (warning,) = logs.records
+    assert warning.levelname == "WARNING"
+    message = warning.getMessage()
+    assert "--enable-output-logprobs" in message
+    assert "--enable-adaptive-verify" in message
+    assert "full-width verification" in message
     assert not drafter.select_layout_before_metadata
     assert not drafter.requires_full_target_logits
     assert sampler.cuda_graph_capture_variants(8) == ("default",)

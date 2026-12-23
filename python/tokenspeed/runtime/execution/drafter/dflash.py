@@ -314,7 +314,11 @@ class DFlash(BaseDrafter):
             and not sampling_backend.supports_packed_verify_output_logprobs
             and sampling_backend.config.enable_output_logprobs
         ):
-            # No packed replay can run for this sampler configuration.
+            logger.warning(
+                f"{type(sampling_backend).__name__} does not support packed verification "
+                "with --enable-output-logprobs. Disabling --enable-adaptive-verify "
+                "and falling back to full-width verification."
+            )
             self._adaptive_enabled = False
         if self._adaptive_enabled:
             self._adaptive_sampler = sampling_backend
