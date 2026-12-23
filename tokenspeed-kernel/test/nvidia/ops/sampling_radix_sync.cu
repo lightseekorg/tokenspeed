@@ -42,21 +42,35 @@
 
 __device__ uintptr_t delay_range_begin;
 __device__ uintptr_t delay_range_end;
+__device__ unsigned int target_row;
 __device__ int delayed_cta0_once;
-__device__ int delayed_writes;
+__device__ int delayed_cta1_once;
+__device__ int delayed_cta0_done;
+__device__ int delayed_cta1_done;
 
 template <typename T, typename U>
 __device__ T delayed_atomic_add(T* address, U value) {
-    if (__isGlobal(address) && blockIdx.x == 0 && threadIdx.x >= 32) {
+    if (__isGlobal(address) && blockIdx.x == 0 && blockIdx.y == target_row &&
+        threadIdx.x >= 32) {
         const auto addr = reinterpret_cast<uintptr_t>(address);
         if (addr >= delay_range_begin && addr < delay_range_end &&
             atomicCAS(&delayed_cta0_once, 0, 1) == 0) {
             const auto start = clock64();
-            while (clock64() - start < 20000000ULL) {
+            while (clock64() - start < 25000000ULL) {
                 __nanosleep(1000);
             }
-            atomicAdd(&delayed_writes, 1);
+            atomicAdd(&delayed_cta0_done, 1);
         }
+    } else if (__isShared(address) && blockIdx.x == 1 && blockIdx.y == target_row &&
+               atomicCAS(&delayed_cta1_once, 0, 1) == 0) {
+        // Hold CTA 1 briefly before its pre-flush barrier so that if CTA 0 skips
+        // the CTA join and publishes early, CTA 1 reliably becomes the last CTA
+        // and reads the global histogram before CTA 0's delayed warp writes it.
+        const auto start = clock64();
+        while (clock64() - start < 5000000ULL) {
+            __nanosleep(1000);
+        }
+        atomicAdd(&delayed_cta1_done, 1);
     }
     return atomicAdd(address, static_cast<T>(value));
 }
@@ -86,15 +100,21 @@ float bits_to_float(uint32_t bits) {
     return value;
 }
 
-void reset_delay_state(uintptr_t begin, uintptr_t end, cudaStream_t stream) {
+void reset_delay_state(uintptr_t begin, uintptr_t end, unsigned int row, cudaStream_t stream) {
     const int zero = 0;
     check_cuda(cudaMemcpyToSymbolAsync(delay_range_begin, &begin, sizeof(begin), 0,
                                        cudaMemcpyHostToDevice, stream));
     check_cuda(cudaMemcpyToSymbolAsync(delay_range_end, &end, sizeof(end), 0,
                                        cudaMemcpyHostToDevice, stream));
+    check_cuda(cudaMemcpyToSymbolAsync(target_row, &row, sizeof(row), 0,
+                                       cudaMemcpyHostToDevice, stream));
     check_cuda(cudaMemcpyToSymbolAsync(delayed_cta0_once, &zero, sizeof(zero), 0,
                                        cudaMemcpyHostToDevice, stream));
-    check_cuda(cudaMemcpyToSymbolAsync(delayed_writes, &zero, sizeof(zero), 0,
+    check_cuda(cudaMemcpyToSymbolAsync(delayed_cta1_once, &zero, sizeof(zero), 0,
+                                       cudaMemcpyHostToDevice, stream));
+    check_cuda(cudaMemcpyToSymbolAsync(delayed_cta0_done, &zero, sizeof(zero), 0,
+                                       cudaMemcpyHostToDevice, stream));
+    check_cuda(cudaMemcpyToSymbolAsync(delayed_cta1_done, &zero, sizeof(zero), 0,
                                        cudaMemcpyHostToDevice, stream));
 }
 
@@ -149,10 +169,11 @@ int run_topp(bool graph_mode) {
     check_cuda(cudaMemcpy(ks.data, host_ks.data(), batch * sizeof(int), cudaMemcpyHostToDevice));
     check_cuda(cudaMemcpy(ps.data, host_ps.data(), batch * sizeof(float), cudaMemcpyHostToDevice));
 
-    const auto hist_begin =
-        reinterpret_cast<uintptr_t>(topp_histograms + size_t(batch - 1) * air_top_p::NUM_BUCKETS);
-    const auto hist_end =
-        reinterpret_cast<uintptr_t>(topp_histograms + size_t(batch) * air_top_p::NUM_BUCKETS);
+    constexpr int max_bucket = 547;
+    const auto hist_begin = reinterpret_cast<uintptr_t>(
+        topp_histograms + size_t(batch - 1) * air_top_p::NUM_BUCKETS + max_bucket);
+    const auto hist_end = reinterpret_cast<uintptr_t>(
+        topp_histograms + size_t(batch - 1) * air_top_p::NUM_BUCKETS + max_bucket + 1);
 
     cudaStream_t stream, side;
     check_cuda(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
@@ -175,7 +196,7 @@ int run_topp(bool graph_mode) {
 
     std::vector<float> result(vocab);
     for (int iter = 0; iter < 4; ++iter) {
-        reset_delay_state(hist_begin, hist_end, stream);
+        reset_delay_state(hist_begin, hist_end, batch - 1, stream);
         check_cuda(cudaMemsetAsync(output.data, 0xff, size_t(batch) * vocab * sizeof(float),
                                    stream));
         if (graph_mode) {
@@ -185,11 +206,12 @@ int run_topp(bool graph_mode) {
         }
         check_cuda(cudaStreamSynchronize(stream));
 
-        int delayed = 0;
-        check_cuda(cudaMemcpyFromSymbol(&delayed, delayed_writes, sizeof(delayed)));
-        if (delayed <= 0) {
-            std::fprintf(stderr, "topp iter=%d expected delayed CTA 0 write, got %d\n", iter,
-                         delayed);
+        int cta0_done = 0, cta1_done = 0;
+        check_cuda(cudaMemcpyFromSymbol(&cta0_done, delayed_cta0_done, sizeof(cta0_done)));
+        check_cuda(cudaMemcpyFromSymbol(&cta1_done, delayed_cta1_done, sizeof(cta1_done)));
+        if (cta0_done != 1 || cta1_done != 1) {
+            std::fprintf(stderr, "topp iter=%d expected delays (1, 1), got (%d, %d)\n", iter,
+                         cta0_done, cta1_done);
             return 1;
         }
 
@@ -234,27 +256,30 @@ int run_topk_radix(bool graph_mode) {
     DeviceBuffer<float> out_vals(size_t(batch) * k);
     DeviceBuffer<int> out_idx(size_t(batch) * k);
 
-    // 129 equal maxima split across CTA 0 (index 0) and CTA 1 (indices 2048..2175)
-    // test multi-pass histogram visibility, fused_last_filter out_buf reads, and
-    // smaller-index tie breaking.
+    // Put all 128 winning maxima (pass-0 bucket 547, warp 1) in CTA 0 and one
+    // extra tie in CTA 1. Missing CTA 0's delayed bucket-547 write leaves a
+    // count of 1 (< k), causing the last CTA to pick the background bucket.
     const float max_val = 1.0f / 256.0f;
     const float bg_val = (1.0f - 129.0f / 256.0f) / (vocab - 129);
     std::vector<float> row(vocab, bg_val);
-    row[0] = max_val;
-    std::fill(row.begin() + 2048, row.begin() + 2176, max_val);
+    std::fill(row.begin(), row.begin() + 128, max_val);
+    row[2048] = max_val;
 
     check_cuda(cudaMemset(probs.data, 0, size_t(batch) * vocab * sizeof(float)));
     check_cuda(cudaMemcpy(probs.data + size_t(batch - 1) * vocab, row.data(),
                           vocab * sizeof(float), cudaMemcpyHostToDevice));
 
     constexpr int num_buckets = nv::air_topk_stable::calc_num_buckets<11>();
+    constexpr int max_bucket = 547;
     auto parts = nv::calc_aligned_pointers(workspace.data, {
         sizeof(nv::air_topk_stable::Counter<float, int>) * batch,
         sizeof(int) * num_buckets * batch,
     });
     auto* histograms = static_cast<int*>(parts[1]);
-    const auto hist_begin = reinterpret_cast<uintptr_t>(histograms + size_t(batch - 1) * num_buckets);
-    const auto hist_end = reinterpret_cast<uintptr_t>(histograms + size_t(batch) * num_buckets);
+    const auto hist_begin =
+        reinterpret_cast<uintptr_t>(histograms + size_t(batch - 1) * num_buckets + max_bucket);
+    const auto hist_end =
+        reinterpret_cast<uintptr_t>(histograms + size_t(batch - 1) * num_buckets + max_bucket + 1);
 
     cudaStream_t stream;
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -277,7 +302,7 @@ int run_topk_radix(bool graph_mode) {
     std::vector<float> vals(k);
     std::vector<int> idx(k);
     for (int iter = 0; iter < 4; ++iter) {
-        reset_delay_state(hist_begin, hist_end, stream);
+        reset_delay_state(hist_begin, hist_end, batch - 1, stream);
         check_cuda(cudaMemsetAsync(out_idx.data, 0xff, size_t(batch) * k * sizeof(int), stream));
         if (graph_mode) {
             check_cuda(cudaGraphLaunch(executable, stream));
@@ -286,11 +311,12 @@ int run_topk_radix(bool graph_mode) {
         }
         check_cuda(cudaStreamSynchronize(stream));
 
-        int delayed = 0;
-        check_cuda(cudaMemcpyFromSymbol(&delayed, delayed_writes, sizeof(delayed)));
-        if (delayed <= 0) {
-            std::fprintf(stderr, "topk_radix iter=%d expected delayed CTA 0 write, got %d\n", iter,
-                         delayed);
+        int cta0_done = 0, cta1_done = 0;
+        check_cuda(cudaMemcpyFromSymbol(&cta0_done, delayed_cta0_done, sizeof(cta0_done)));
+        check_cuda(cudaMemcpyFromSymbol(&cta1_done, delayed_cta1_done, sizeof(cta1_done)));
+        if (cta0_done != 1 || cta1_done != 1) {
+            std::fprintf(stderr, "topk_radix iter=%d expected delays (1, 1), got (%d, %d)\n", iter,
+                         cta0_done, cta1_done);
             return 1;
         }
 
@@ -300,10 +326,9 @@ int run_topk_radix(bool graph_mode) {
                               cudaMemcpyDeviceToHost));
         std::sort(idx.begin(), idx.end());
         for (int i = 0; i < k; ++i) {
-            const int expected = i == 0 ? 0 : 2047 + i;
-            if (idx[i] != expected || vals[i] != max_val) {
+            if (idx[i] != i || vals[i] != max_val) {
                 std::fprintf(stderr, "topk_radix iter=%d mismatch at %d: idx=%d expected=%d\n",
-                             iter, i, idx[i], expected);
+                             iter, i, idx[i], i);
                 return 1;
             }
         }
