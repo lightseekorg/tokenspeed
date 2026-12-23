@@ -38,7 +38,9 @@ from tokenspeed_kernel.ops.model.glm_loop.monokernel import (
 )
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
 from tokenspeed.runtime.models.glm5 import GlmDsaIndexerOutput
 from tokenspeed.runtime.models.glm_loop import GlmLoopAttention, GlmLoopDecoderLayer
 from tokenspeed.runtime.models.monokernel import NO_KERNEL, NoMonokernel, unserved_error
@@ -205,7 +207,8 @@ def _front_weights(
             reasons.append("requires a K-major BF16 w_vc (8, 512, 256)")
     rotary("", attn.attn_mqa.rotary_emb)
     idx = attn.indexer
-    if not attn.skip_indexer_topk and (idx is None or not idx._wk_weights_proj_loaded):
+    selects = attn.is_nextn or not attn.skip_indexer_topk
+    if selects and (idx is None or not idx._wk_weights_proj_loaded):
         reasons.append("requires the loaded merged WK and head weights")
     if idx is not None:
         if global_server_args_dict["dsa_index_k_format"] not in (None, "fp8_scaled"):
@@ -232,8 +235,8 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.front_weights: dict[str, torch.Tensor] = {}
-        self.front_launches: dict[int, GlmLoopLaunch] = {}
-        self.repeat_launches: dict[int, GlmLoopLaunch] = {}
+        # The launch of each kind and row count.
+        self.front_launches: dict[str, dict[int, GlmLoopLaunch]] = {}
 
     def repeat_query(
         self, positions, hidden_states, ctx, comm_manager, layer, slots
@@ -246,19 +249,26 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
                 positions, hidden_states, ctx, comm_manager, layer, slots
             )
         cache = ctx.token_to_kv_pool.get_key_buffer(layer.layer_id)
-        weights = {
-            name: weight
-            for name, weight in self.front_weights.items()
-            if not name.startswith("index_")
-        }
         inputs = dict(
-            weights,
+            self._weights_of("S"),
             hidden=hidden_states,
             positions=positions,
             write_slots=slots,
             kv_cache=cache.view(-1, 64, 576),
         )
-        return glm_loop_attn_front_decode(self.repeat_launches[rows], inputs)["query"]
+        return glm_loop_attn_front_decode(self.front_launches["S"][rows], inputs)[
+            "query"
+        ]
+
+    def _weights_of(self, kind: str) -> dict[str, torch.Tensor]:
+        """The weights a front of ``kind`` reads. Kind S has no index."""
+        if kind != "S":
+            return self.front_weights
+        return {
+            name: weight
+            for name, weight in self.front_weights.items()
+            if not name.startswith("index_")
+        }
 
     def forward_repeat(
         self,
@@ -318,8 +328,11 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
         block_scale=None,
         hidden_fp8=None,
     ):
-        rows = hidden_states.shape[0]
-        if not (ctx.forward_mode.is_decode() and 1 <= rows <= _MAX_ROWS):
+        if not (
+            ctx.forward_mode.is_decode()
+            and hidden_states.shape[0]
+            in self.front_launches[self.front_kind(ctx.attn_backend.sparse_topk)]
+        ):
             return super().forward(
                 positions, hidden_states, ctx, comm_manager, block_scale, hidden_fp8
             )
@@ -327,18 +340,39 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
         if block_scale is not None or hidden_fp8 is not None:
             raise ValueError("The GLM Loop attention front requires BF16 input rows")
 
+        output = self.attend_decode(positions, hidden_states, ctx)
+        if ctx.draft_narrowing is not None:
+            output = output.index_select(0, ctx.gather_ids)
+        return self.o_proj(output)[0]
+
+    def front_kind(self, shared: SparseTopKShare) -> str:
+        """The front launch of a decode step. A draft step that selects its own
+        top-k takes kind I, whose index GEMVs sum in the library's order."""
+        if not self.skip_indexer_topk:
+            return "Ib"
+        if self.is_nextn and shared.decode is None:
+            return "I"
+        return "S"
+
+    @break_point
+    def attend_decode(self, positions, hidden_states, ctx) -> torch.Tensor:
+        """Run the front, the top-k and the sparse core. The draft's captured
+        steps rebind the shared top-k and the write slots on each replay, so
+        this is an eager break of a breakable graph."""
+        rows = hidden_states.shape[0]
         backend = ctx.attn_backend
+        kind = self.front_kind(backend.sparse_topk)
         pool = ctx.token_to_kv_pool
         layer = self.attn_mqa
         slots = backend.write_locations(layer, ctx.forward_mode)
         inputs = dict(
-            self.front_weights,
+            self._weights_of(kind),
             hidden=hidden_states,
             positions=positions,
             write_slots=slots,
             kv_cache=pool.get_key_buffer(layer.layer_id).view(-1, 64, 576),
         )
-        if not self.skip_indexer_topk:
+        if kind != "S":
             if pool.index_k_page_size != 64:
                 raise ValueError(
                     "The GLM Loop attention front requires 64-row index pages"
@@ -347,10 +381,12 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
                 index_write_slots=slots,
                 index_cache=pool.get_index_k_buffer(layer.layer_id).view(-1, 64 * 132),
             )
-        outputs = glm_loop_attn_front_decode(self.front_launches[rows], inputs)
+        if kind == "I":
+            inputs["index_head_weights"] = self.indexer.head_weights(hidden_states)
+        outputs = glm_loop_attn_front_decode(self.front_launches[kind][rows], inputs)
 
         shared = backend.sparse_topk
-        if not self.skip_indexer_topk:
+        if kind != "S":
             # The launch already wrote both cache planes at the backend's slots.
             index = GlmDsaIndexerOutput(
                 query=outputs["index_query"],
@@ -365,7 +401,7 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
         self.forward_absorb_attn_v_proj(
             outputs["query"], ctx, output, topk_indices=indices, topk_lens=lens
         )
-        return self.o_proj(output)[0]
+        return output
 
 
 class GlmLoopMonokernelDecoderLayer(GlmLoopDecoderLayer):
@@ -409,10 +445,6 @@ class GlmLoopMonokernelDecoderLayer(GlmLoopDecoderLayer):
 class GlmLoopMonokernelDraftDecoderLayer(GlmLoopMonokernelDecoderLayer):
     """The MTP draft's layer. Its launch takes the regular router's experts:
     the router inside the target's launch sums in another order."""
-
-    @property
-    def attention_cls(self):
-        return GlmLoopAttention
 
     def launch_ffn(self, hidden_states):
         topk, _ = self.mlp.route(hidden_states)
@@ -460,11 +492,9 @@ def pack_monokernels(layers: torch.nn.ModuleList) -> None:
     if any(attn.loop_attn for attn, _, _ in fronts):
         kinds.add("S")
     ffns, front_launches = _prepare_launches(device, kinds)
-    for attn, kind, weights in fronts:
+    for attn, _, weights in fronts:
         attn.front_weights = weights
-        attn.front_launches = front_launches[kind]
-        if attn.loop_attn:
-            attn.repeat_launches = front_launches["S"]
+        attn.front_launches = front_launches
     for layer, weights in packed:
         layer.ffn_weights = weights
         layer.ffn_launches = ffns
@@ -479,22 +509,26 @@ def pack_monokernels(layers: torch.nn.ModuleList) -> None:
 
 def pack_draft_monokernels(layer: GlmLoopMonokernelDraftDecoderLayer) -> None:
     """Check the draft layer's shard and install its launches."""
+    attn = layer.self_attn
+    device = layer.input_layernorm.weight.device
+    reasons = []
+    try:
+        attn.front_weights = _front_weights(layer, device)
+    except NoMonokernel as exc:
+        reasons.extend(exc.reasons)
     try:
         weights = _weights(layer)
     except NoMonokernel as exc:
-        raise ValueError(
-            unserved_error("GLM Loop draft MoE", {layer.layer_id: exc.reasons})
-        ) from exc
+        reasons.extend(exc.reasons)
+    if reasons:
+        raise ValueError(unserved_error("GLM Loop draft", {layer.layer_id: reasons}))
     layer.ffn_weights = {
         name: weight
         for name, weight in weights.items()
         if not name.startswith("router_")
     }
-    device = layer.input_layernorm.weight.device
-    with _workspace(device):
-        for rows in range(1, _MAX_ROWS + 1):
-            layer.ffn_launches[rows] = prepare_glm_loop_draft_moe(rows, device)
-    logger.info("GLM Loop decode monokernel: packed the draft layer's MoE launch")
+    layer.ffn_launches, attn.front_launches = _prepare_draft_launches(device)
+    logger.info("GLM Loop decode monokernel: packed the draft layer")
 
 
 def _workspace(device: torch.device):
@@ -505,12 +539,32 @@ def _workspace(device: torch.device):
     return saver.named_region("workspace")
 
 
-def _prepare_launches(device: torch.device, kinds: set[str]):
-    ffns = {}
-    fronts = {kind: {} for kind in sorted(kinds)}
+def _prepare_fronts(kind: str, min_rows: int, device: torch.device):
+    return {
+        rows: prepare_glm_loop_attn_front(kind, rows, device)
+        for rows in range(min_rows, _MAX_ROWS + 1)
+    }
+
+
+def _prepare_draft_launches(device: torch.device):
     with _workspace(device):
-        for rows in range(1, _MAX_ROWS + 1):
-            ffns[rows] = prepare_glm_loop_moe_ffn(rows, device)
-            for kind, launches in fronts.items():
-                launches[rows] = prepare_glm_loop_attn_front(kind, rows, device)
+        ffns = {
+            rows: prepare_glm_loop_draft_moe(rows, device)
+            for rows in range(1, _MAX_ROWS + 1)
+        }
+        # Kind I takes one row's WK projection from a launch of its own.
+        fronts = {
+            "I": _prepare_fronts("I", 2, device),
+            "S": _prepare_fronts("S", 1, device),
+        }
+    return ffns, fronts
+
+
+def _prepare_launches(device: torch.device, kinds: set[str]):
+    with _workspace(device):
+        ffns = {
+            rows: prepare_glm_loop_moe_ffn(rows, device)
+            for rows in range(1, _MAX_ROWS + 1)
+        }
+        fronts = {kind: _prepare_fronts(kind, 1, device) for kind in sorted(kinds)}
     return ffns, fronts

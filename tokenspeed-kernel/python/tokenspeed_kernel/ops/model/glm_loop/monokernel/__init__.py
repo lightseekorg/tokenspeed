@@ -85,8 +85,9 @@ def prepare_glm_loop_attn_front(
     """Plan the attention front for ``rows`` token rows and allocate its buffers.
 
     Args:
-        kind: ``"Ib"`` for a layer that computes its index, ``"S"`` for a
-            layer or repeat visit that does not.
+        kind: ``"Ib"`` for a layer that computes its index, ``"I"`` for one
+            whose index head weights the caller computes, ``"S"`` for a layer
+            or repeat visit without an index.
         rows: Token rows of the launch.
         device: Device of the buffers.
     """
@@ -116,9 +117,11 @@ def glm_loop_attn_front_decode(
         inputs: The layer's weights by role, with ``hidden``, ``positions``,
             ``write_slots`` and ``kv_cache``. Kind ``"Ib"`` adds the
             ``index_*`` weights, ``index_write_slots`` and ``index_cache``.
+            Kind ``"I"`` also takes the FP32 ``index_head_weights``
+            ``[rows, 32]``.
 
     Returns:
-        The ``query``. Kind ``"Ib"`` adds ``index_query`` and
+        The ``query``. Kinds ``"I"`` and ``"Ib"`` add ``index_query`` and
         ``index_head_weights``.
     """
     return launch.decode(launch.plan, launch.buffers, inputs)

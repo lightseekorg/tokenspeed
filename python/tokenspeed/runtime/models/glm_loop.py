@@ -244,10 +244,11 @@ class GlmLoopIndexer(GlmDsaIndexer):
             index,
             query=hadamard_transform(index.query, scale=scale),
             key=hadamard_transform(index.key, scale=scale),
-            weights=mm(
-                hidden_states, self.weights_proj.weight, out_dtype=torch.float32
-            ),
+            weights=self.head_weights(hidden_states),
         )
+
+    def head_weights(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return mm(hidden_states, self.weights_proj.weight, out_dtype=torch.float32)
 
     def merge_wk_weights_proj(self) -> None:
         """Fill the merged projection if the loader skipped ``load_weights``."""

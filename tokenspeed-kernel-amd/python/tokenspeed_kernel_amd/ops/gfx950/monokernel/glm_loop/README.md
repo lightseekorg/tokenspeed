@@ -252,4 +252,7 @@ Dense FFNs and all other forward shapes keep their regular code.
 
 The MTP draft layer runs the regular router and top-k, then one `draft_moe`
 launch for the routed and shared experts. The router stage of `moe_ffn` sums in
-another order than the BLAS library, so it could change the draft's bits.
+another order than the BLAS library, so it could change the draft's bits. For
+the same reason, its first pass (2 to 16 rows) runs the regular index head
+weights and front kind `I`, not `Ib`. The later passes reuse the first pass's
+top-k and run kind `S`.
