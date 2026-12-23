@@ -2034,7 +2034,7 @@ impl HolderState {
         let (send, completions) = mpsc::channel();
         let done = EventSender::new(send, self.slots.clone());
         let mut reads = HashMap::<usize, ChunkLease>::new();
-        let mut ready = VecDeque::new();
+        let mut ready = VecDeque::<(usize, ChunkLease)>::new();
         let write_depth = self.source.writer.write_depth().get();
         let mut writes = 0;
         let mut next = 0;
@@ -2045,7 +2045,7 @@ impl HolderState {
             // failed acquisition must leave a wake-up for this iteration.
             let observed = self.slots.progress();
             while next < plans.len()
-                && reads.len() + writes < self.slots.max_per_job
+                && reads.len() + ready.len() + writes < self.slots.max_per_job
                 && healthy
                 && !stopped()
                 && !self.source.executor.degraded()
@@ -2064,8 +2064,10 @@ impl HolderState {
                 reads.insert(next, lease);
                 next += 1;
             }
-            let executor_unhealthy = self.source.executor.broken()
-                || (self.source.executor.degraded() && next < plans.len());
+            let executor_broken = self.source.executor.broken();
+            let executor_unhealthy =
+                executor_broken || (self.source.executor.degraded() && next < plans.len());
+            let shutting_down = self.shutting_down.load(Ordering::Acquire);
             if stopped() || !healthy || executor_unhealthy {
                 if executor_unhealthy {
                     healthy = false;
@@ -2073,115 +2075,134 @@ impl HolderState {
                 if !healthy {
                     job.cancelled.store(true, Ordering::Release);
                 }
-                reads.clear();
+                // Discard completed reads waiting for RDMA writes, but keep
+                // in-flight Disk reads pinned in `reads` until their executor
+                // completion callbacks retire so `cancel_offer()` does not
+                // unpin source Disk blocks while `O_DIRECT` is still reading
+                // them. Abandon `reads` only when the executor broke
+                // permanently (callbacks may never arrive) or the holder is
+                // shutting down (where `shutdown_with_budget` hands slot/ring
+                // retirement to `CallbackEntryGuard`).
                 ready.clear();
+                if executor_broken || shutting_down {
+                    reads.clear();
+                }
             }
-            if reads.is_empty() && writes == 0 && (next == plans.len() || !healthy || stopped()) {
+            if reads.is_empty()
+                && ready.is_empty()
+                && writes == 0
+                && (next == plans.len() || !healthy || stopped())
+            {
                 break;
             }
-            let completion = if writes < write_depth {
-                ready.pop_front().map_or_else(|| completions.try_recv(), Ok)
+            let next_write = if writes < write_depth && healthy && !stopped() {
+                ready.pop_front()
             } else {
-                completions.try_recv()
+                None
             };
-            match completion {
-                Ok(event @ Event::Read(_, true))
-                    if writes >= write_depth && healthy && !stopped() =>
-                {
-                    ready.push_back(event);
-                }
-                Ok(Event::Read(index, read)) => {
-                    let Some(lease) = reads.remove(&index) else {
-                        continue;
-                    };
-                    healthy &= read;
-                    if !healthy || stopped() {
-                        if !healthy {
-                            job.cancelled.store(true, Ordering::Release);
-                            reads.clear();
+            let (index, lease) = if let Some(item) = next_write {
+                item
+            } else {
+                match completions.try_recv() {
+                    Ok(Event::Read(index, read)) => {
+                        let Some(lease) = reads.remove(&index) else {
+                            continue;
+                        };
+                        healthy &= read;
+                        if !healthy || stopped() {
+                            if !healthy {
+                                job.cancelled.store(true, Ordering::Release);
+                            }
                             ready.clear();
+                            continue;
                         }
+                        if writes >= write_depth {
+                            ready.push_back((index, lease));
+                            continue;
+                        }
+                        (index, lease)
+                    }
+                    Ok(Event::Write(result)) => {
+                        writes -= 1;
+                        healthy &= result == WriteResult::Complete;
+                        unknown |= result == WriteResult::Unknown;
                         continue;
                     }
-                    let batches = std::mem::take(&mut plans[index].batches)
-                        .into_iter()
-                        .map(|(_, segments)| write_spans(lease.address(), &segments))
-                        .collect::<Option<Vec<_>>>();
-                    let Some(batches) = batches else {
-                        healthy = false;
-                        job.cancelled.store(true, Ordering::Release);
-                        reads.clear();
-                        ready.clear();
+                    Err(mpsc::TryRecvError::Empty) => {
+                        let remaining = deadline.saturating_duration_since(self.slots.now());
+                        let timeout = if remaining.is_zero() {
+                            SEAL_POLL_INTERVAL
+                        } else {
+                            remaining.min(SEAL_POLL_INTERVAL)
+                        };
+                        self.slots.wait_for_progress(observed, timeout);
                         continue;
-                    };
-                    let writer = self.source.writer.clone();
-                    let session = session.clone();
-                    let cancelled = job.cancelled.clone();
-                    let done = done.clone();
-                    let counters = self.chunks.counters.clone();
-                    let pack_slots = self.pack_slots.clone();
-                    let ring = self.source.ring.clone();
-                    let slot_bytes = self.source.slot_bytes;
-                    let write_guard = self.writes.lock();
-                    let Some(write_pool) = write_guard.as_ref() else {
-                        healthy = false;
-                        continue;
-                    };
-                    writes += 1;
-                    let completion = WriteCompletion {
-                        done,
-                        result: WriteResult::Stopped,
-                    };
-                    write_pool.submit(deadline, move || {
-                        let mut completion = completion;
-                        let mut result = WriteResult::Complete;
-                        for mut spans in batches {
-                            if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
-                                result = WriteResult::Stopped;
-                                break;
-                            }
-                            let packed =
-                                gather_write_spans(&ring, &pack_slots, slot_bytes, &mut spans);
-                            if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
-                                result = WriteResult::Stopped;
-                                break;
-                            }
-                            result = push_stream::write(writer.as_ref(), &session, &spans, &lease);
-                            if result == WriteResult::Unknown {
-                                if let Some(slot) = packed {
-                                    slot.fence();
-                                }
-                            }
-                            if result != WriteResult::Complete {
-                                cancelled.store(true, Ordering::Release);
-                                break;
-                            }
-                            counters
-                                .written
-                                .fetch_add(spans.lengths.iter().sum::<u64>(), Ordering::Relaxed);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        unreachable!("worker owns the completion sender")
+                    }
+                }
+            };
+            let batches = std::mem::take(&mut plans[index].batches)
+                .into_iter()
+                .map(|(_, segments)| write_spans(lease.address(), &segments))
+                .collect::<Option<Vec<_>>>();
+            let Some(batches) = batches else {
+                healthy = false;
+                job.cancelled.store(true, Ordering::Release);
+                ready.clear();
+                continue;
+            };
+            let writer = self.source.writer.clone();
+            let session = session.clone();
+            let cancelled = job.cancelled.clone();
+            let done = done.clone();
+            let counters = self.chunks.counters.clone();
+            let pack_slots = self.pack_slots.clone();
+            let ring = self.source.ring.clone();
+            let slot_bytes = self.source.slot_bytes;
+            let write_guard = self.writes.lock();
+            let Some(write_pool) = write_guard.as_ref() else {
+                healthy = false;
+                job.cancelled.store(true, Ordering::Release);
+                ready.clear();
+                continue;
+            };
+            writes += 1;
+            let completion = WriteCompletion {
+                done,
+                result: WriteResult::Stopped,
+            };
+            write_pool.submit(deadline, move || {
+                let mut completion = completion;
+                let mut result = WriteResult::Complete;
+                for mut spans in batches {
+                    if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        result = WriteResult::Stopped;
+                        break;
+                    }
+                    let packed = gather_write_spans(&ring, &pack_slots, slot_bytes, &mut spans);
+                    if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        result = WriteResult::Stopped;
+                        break;
+                    }
+                    result = push_stream::write(writer.as_ref(), &session, &spans, &lease);
+                    if result == WriteResult::Unknown {
+                        if let Some(slot) = packed {
+                            slot.fence();
                         }
-                        drop(lease);
-                        completion.result = result;
-                    });
+                    }
+                    if result != WriteResult::Complete {
+                        cancelled.store(true, Ordering::Release);
+                        break;
+                    }
+                    counters
+                        .written
+                        .fetch_add(spans.lengths.iter().sum::<u64>(), Ordering::Relaxed);
                 }
-                Ok(Event::Write(result)) => {
-                    writes -= 1;
-                    healthy &= result == WriteResult::Complete;
-                    unknown |= result == WriteResult::Unknown;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    let remaining = deadline.saturating_duration_since(self.slots.now());
-                    let timeout = if remaining.is_zero() {
-                        SEAL_POLL_INTERVAL
-                    } else {
-                        remaining.min(SEAL_POLL_INTERVAL)
-                    };
-                    self.slots.wait_for_progress(observed, timeout);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    unreachable!("worker owns the completion sender")
-                }
-            }
+                drop(lease);
+                completion.result = result;
+            });
         }
         let landed = healthy && next == plans.len() && !stopped();
         if let Some(lane) = &lane {
@@ -5515,6 +5536,626 @@ mod tests {
         assert!(slots.has_available_slots());
         assert!(ring.upgrade().is_none());
         assert_eq!(writes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn cancel_offer_waits_for_inflight_disk_read_retirement() {
+        use std::sync::atomic::AtomicUsize;
+        use ts_disk::{Backend, DiskFile, ExecutorConfig, ALIGNMENT};
+
+        struct CountWrites(Arc<AtomicUsize>);
+        impl PageWriter for CountWrites {
+            fn write(&self, _: &str, _: &Spans) -> Result<(), String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!(
+            "ts-push-cancel-read-{}-{}.bin",
+            std::process::id(),
+            profile::now_ns()
+        ));
+        let file = DiskFile::create(&path, ALIGNMENT as u64).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let ring = Arc::new(Memory::map(ALIGNMENT).unwrap());
+        let executor = Arc::new(
+            Executor::start(
+                file,
+                &[(ring.address(), ring.size())],
+                ExecutorConfig {
+                    backend: Backend::Psync,
+                    queue_depth: 1,
+                    write_queue_depth: 1,
+                    max_io_bytes: ALIGNMENT,
+                    write_bytes_per_second: 1 << 30,
+                },
+            )
+            .unwrap(),
+        );
+        let writes = Arc::new(AtomicUsize::new(0));
+        let (registered, reading) = mpsc::channel();
+        let (entered_callback, completing) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let holder = Holder::new_with_offer_windows(
+            PushSource {
+                pack_slots: 0,
+                read_ahead: 1,
+                verifier: None,
+                executor: executor.clone(),
+                disk_layout: HostLayout {
+                    groups: vec![ts_l3::GroupLayout {
+                        packing: 1,
+                        block_bytes: ALIGNMENT,
+                        shard_count: 1,
+                    }],
+                    lcm_block_bytes: ALIGNMENT,
+                    num_lcm_blocks: 1,
+                    owner_rank: 0,
+                    tp_rank: 0,
+                },
+                ring,
+                slot_bytes: ALIGNMENT,
+                writer: Arc::new(CountWrites(writes.clone())),
+            },
+            OFFER_PUSH_ACCEPT_WINDOW,
+            OFFER_PUSH_DEADLINE,
+            Some(Arc::new(ReadCompletionGate {
+                registered,
+                entered_callback,
+                resume: Mutex::new(resume),
+            })),
+        )
+        .unwrap();
+
+        let (received, replies) = mpsc::channel();
+        let reader = Sockets::start_at("127.0.0.1", 0, received).unwrap();
+        let (unused, _requests) = mpsc::channel();
+        let sockets = Arc::new(Sockets::start_at("127.0.0.1", 0, unused).unwrap());
+        let offer = (1, 1, 1);
+        holder.activate_offer(offer.0, offer.1, offer.2, &pinned_slots());
+        holder.enqueue(
+            Arc::downgrade(&sockets),
+            JobKey {
+                reply_to: format!("127.0.0.1:{}", reader.port()),
+                job: 1,
+            },
+            offer,
+            "peer".into(),
+            Duration::from_secs(10),
+            vec![PushItem {
+                slot_gen: 1,
+                group: 0,
+                block: 1,
+                spans: vec![PushSpan {
+                    offset: 0,
+                    address: 0x10000,
+                    length: 256,
+                }],
+            }],
+        );
+
+        reading.recv_timeout(Duration::from_secs(5)).unwrap();
+        completing.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While the Disk read callback has not retired, cancel_offer must keep
+        // returning false and the job must remain registered in `running`.
+        assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
+        thread::sleep(SEAL_POLL_INTERVAL * 3);
+        assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
+        assert_eq!(holder.state.running.lock().len(), 1);
+        assert_eq!(replies.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        // Once the read callback completes, the worker drains promptly without
+        // starting an RDMA write and cancel_offer reports drained.
+        release.send(()).unwrap();
+        let reply = Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(reply, Some(Message::Done { job: 1, ok: false }));
+        assert!(holder.cancel_offer(offer.0, offer.1, offer.2));
+        assert!(holder.state.running.lock().is_empty());
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+
+        holder.shutdown();
+        executor.close(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn read_failure_drains_other_inflight_disk_reads_before_retiring_job() {
+        use std::sync::atomic::AtomicUsize;
+        use ts_disk::{Backend, DiskFile, ExecutorConfig, ALIGNMENT};
+
+        struct CountWrites(Arc<AtomicUsize>);
+        impl PageWriter for CountWrites {
+            fn write(&self, _: &str, _: &Spans) -> Result<(), String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        struct FailBlockOneHoldBlockTwo {
+            block2_entered: mpsc::Sender<()>,
+            block2_entered_rx: Mutex<mpsc::Receiver<()>>,
+            block1_failed: mpsc::Sender<()>,
+            release_block2: Mutex<mpsc::Receiver<()>>,
+        }
+        impl SubchunkVerifier for FailBlockOneHoldBlockTwo {
+            fn verify(
+                &self,
+                _shard: u32,
+                slot_id: i32,
+                _slot_gen: u64,
+                _subchunk_idx: u64,
+                _subchunk_offset: u64,
+                _data: &[u8],
+            ) -> Result<(), PushError> {
+                if slot_id == 2 {
+                    let _ = self.block2_entered.send(());
+                    self.release_block2
+                        .lock()
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("block 2 release");
+                    Ok(())
+                } else {
+                    self.block2_entered_rx
+                        .lock()
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("block 2 entered");
+                    let _ = self.block1_failed.send(());
+                    Err(PushError::Seal("injected block 1 failure".into()))
+                }
+            }
+        }
+
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!(
+            "ts-push-read-fail-drain-{}-{}.bin",
+            std::process::id(),
+            profile::now_ns()
+        ));
+        let file = DiskFile::create(&path, (2 * ALIGNMENT) as u64).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let ring = Arc::new(Memory::map(2 * ALIGNMENT).unwrap());
+        let executor = Arc::new(
+            Executor::start(
+                file,
+                &[(ring.address(), ring.size())],
+                ExecutorConfig {
+                    backend: Backend::Psync,
+                    queue_depth: 2,
+                    write_queue_depth: 1,
+                    max_io_bytes: ALIGNMENT,
+                    write_bytes_per_second: 1 << 30,
+                },
+            )
+            .unwrap(),
+        );
+        let writes = Arc::new(AtomicUsize::new(0));
+        let (block2_entered, block2_entered_rx) = mpsc::channel();
+        let (block1_failed, block1_failed_rx) = mpsc::channel();
+        let (release_block2_tx, release_block2) = mpsc::channel();
+        let holder = Holder::new(PushSource {
+            pack_slots: 0,
+            read_ahead: 2,
+            verifier: Some(Arc::new(FailBlockOneHoldBlockTwo {
+                block2_entered,
+                block2_entered_rx: Mutex::new(block2_entered_rx),
+                block1_failed,
+                release_block2: Mutex::new(release_block2),
+            })),
+            executor: executor.clone(),
+            disk_layout: HostLayout {
+                groups: vec![ts_l3::GroupLayout {
+                    packing: 1,
+                    block_bytes: ALIGNMENT,
+                    shard_count: 1,
+                }],
+                lcm_block_bytes: ALIGNMENT,
+                num_lcm_blocks: 2,
+                owner_rank: 0,
+                tp_rank: 0,
+            },
+            ring,
+            slot_bytes: ALIGNMENT,
+            writer: Arc::new(CountWrites(writes.clone())),
+        })
+        .unwrap();
+
+        let (received, replies) = mpsc::channel();
+        let reader = Sockets::start_at("127.0.0.1", 0, received).unwrap();
+        let (unused, _requests) = mpsc::channel();
+        let sockets = Arc::new(Sockets::start_at("127.0.0.1", 0, unused).unwrap());
+        let offer = (1, 1, 1);
+        let two_blocks = vec![
+            PeerPageView {
+                group_id: 0,
+                slot: 0,
+                tier: PeerTier::Disk,
+                block_id: 1,
+                slot_gen: 1,
+            },
+            PeerPageView {
+                group_id: 0,
+                slot: 1,
+                tier: PeerTier::Disk,
+                block_id: 2,
+                slot_gen: 1,
+            },
+        ];
+        holder.activate_offer(offer.0, offer.1, offer.2, &two_blocks);
+        holder.enqueue(
+            Arc::downgrade(&sockets),
+            JobKey {
+                reply_to: format!("127.0.0.1:{}", reader.port()),
+                job: 1,
+            },
+            offer,
+            "peer".into(),
+            Duration::from_secs(10),
+            vec![
+                PushItem {
+                    slot_gen: 1,
+                    group: 0,
+                    block: 1,
+                    spans: vec![PushSpan {
+                        offset: 0,
+                        address: 0x10000,
+                        length: 256,
+                    }],
+                },
+                PushItem {
+                    slot_gen: 1,
+                    group: 0,
+                    block: 2,
+                    spans: vec![PushSpan {
+                        offset: 0,
+                        address: 0x20000,
+                        length: 256,
+                    }],
+                },
+            ],
+        );
+
+        // Wait until block 1 fails while block 2's read callback is still held.
+        block1_failed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        thread::sleep(SEAL_POLL_INTERVAL * 3);
+        assert_eq!(holder.state.running.lock().len(), 1);
+        assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
+        assert_eq!(replies.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        // Releasing block 2 lets the second read retire and the job finish cleanly.
+        release_block2_tx.send(()).unwrap();
+        let reply = Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(reply, Some(Message::Done { job: 1, ok: false }));
+        assert!(holder.cancel_offer(offer.0, offer.1, offer.2));
+        assert!(holder.state.running.lock().is_empty());
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+
+        holder.shutdown();
+        executor.close(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn broken_executor_exits_push_job_without_deadlocking_on_inflight_read() {
+        use ts_disk::{Backend, Direction, DiskFile, ExecutorConfig, Io, Job, ALIGNMENT};
+
+        struct NoopWriter;
+        impl PageWriter for NoopWriter {
+            fn write(&self, _: &str, _: &Spans) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!(
+            "ts-push-broken-exec-{}-{}.bin",
+            std::process::id(),
+            profile::now_ns()
+        ));
+        let file = DiskFile::create(&path, (2 * ALIGNMENT) as u64).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let ring = Arc::new(Memory::map(ALIGNMENT).unwrap());
+        let scratch = Memory::map(ALIGNMENT).unwrap();
+        let executor = Arc::new(
+            Executor::start(
+                file,
+                &[
+                    (ring.address(), ring.size()),
+                    (scratch.address(), scratch.size()),
+                ],
+                ExecutorConfig {
+                    backend: Backend::Psync,
+                    queue_depth: 2,
+                    write_queue_depth: 1,
+                    max_io_bytes: ALIGNMENT,
+                    write_bytes_per_second: 1 << 30,
+                },
+            )
+            .unwrap(),
+        );
+        let (registered, reading) = mpsc::channel();
+        let (entered_callback, completing) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let holder = Holder::new_with_offer_windows(
+            PushSource {
+                pack_slots: 0,
+                read_ahead: 1,
+                verifier: None,
+                executor: executor.clone(),
+                disk_layout: HostLayout {
+                    groups: vec![ts_l3::GroupLayout {
+                        packing: 1,
+                        block_bytes: ALIGNMENT,
+                        shard_count: 1,
+                    }],
+                    lcm_block_bytes: ALIGNMENT,
+                    num_lcm_blocks: 1,
+                    owner_rank: 0,
+                    tp_rank: 0,
+                },
+                ring,
+                slot_bytes: ALIGNMENT,
+                writer: Arc::new(NoopWriter),
+            },
+            OFFER_PUSH_ACCEPT_WINDOW,
+            OFFER_PUSH_DEADLINE,
+            Some(Arc::new(ReadCompletionGate {
+                registered,
+                entered_callback,
+                resume: Mutex::new(resume),
+            })),
+        )
+        .unwrap();
+
+        let (received, replies) = mpsc::channel();
+        let reader = Sockets::start_at("127.0.0.1", 0, received).unwrap();
+        let (unused, _requests) = mpsc::channel();
+        let sockets = Arc::new(Sockets::start_at("127.0.0.1", 0, unused).unwrap());
+        let offer = (1, 1, 1);
+        holder.activate_offer(offer.0, offer.1, offer.2, &pinned_slots());
+        holder.enqueue(
+            Arc::downgrade(&sockets),
+            JobKey {
+                reply_to: format!("127.0.0.1:{}", reader.port()),
+                job: 1,
+            },
+            offer,
+            "peer".into(),
+            Duration::from_secs(10),
+            vec![PushItem {
+                slot_gen: 1,
+                group: 0,
+                block: 1,
+                spans: vec![PushSpan {
+                    offset: 0,
+                    address: 0x10000,
+                    length: 256,
+                }],
+            }],
+        );
+
+        reading.recv_timeout(Duration::from_secs(5)).unwrap();
+        completing.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
+
+        // Break the executor on its second worker while the push read callback
+        // remains blocked on `resume`.
+        executor
+            .submit(
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![Io {
+                        file_offset: ALIGNMENT as u64,
+                        address: scratch.address(),
+                        len: ALIGNMENT,
+                    }],
+                },
+                |_| panic!("injected disk executor breakdown"),
+            )
+            .unwrap();
+        let wait_broken = Instant::now();
+        while !executor.broken() {
+            assert!(wait_broken.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Even though the push read callback never fired, the job must exit
+        // promptly instead of deadlocking on a broken executor.
+        let reply = Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(reply, Some(Message::Done { job: 1, ok: false }));
+        assert!(holder.cancel_offer(offer.0, offer.1, offer.2));
+        assert!(holder.state.running.lock().is_empty());
+
+        release.send(()).unwrap();
+        holder.shutdown();
+        let _ = executor.close(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn cancel_with_ready_chunk_and_inflight_read_drains_without_deadlock() {
+        use std::sync::atomic::AtomicUsize;
+        use ts_disk::{Backend, DiskFile, ExecutorConfig, ALIGNMENT};
+
+        struct SingleDepthGatedWriter {
+            writes: Arc<AtomicUsize>,
+            entered: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+        impl PageWriter for SingleDepthGatedWriter {
+            fn write_depth(&self) -> NonZeroUsize {
+                NonZeroUsize::MIN
+            }
+            fn write(&self, _: &str, _: &Spans) -> Result<(), String> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                let _ = self.entered.send(());
+                self.resume
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| e.to_string())
+            }
+        }
+        struct HoldBlockThree {
+            write_entered: Mutex<mpsc::Receiver<()>>,
+            block2_done: mpsc::Sender<()>,
+            block3_entered: mpsc::Sender<()>,
+            release_block3: Mutex<mpsc::Receiver<()>>,
+        }
+        impl SubchunkVerifier for HoldBlockThree {
+            fn verify(
+                &self,
+                _shard: u32,
+                slot_id: i32,
+                _slot_gen: u64,
+                _subchunk_idx: u64,
+                _subchunk_offset: u64,
+                _data: &[u8],
+            ) -> Result<(), PushError> {
+                if slot_id == 2 {
+                    self.write_entered
+                        .lock()
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("block 1 write entered");
+                    let _ = self.block2_done.send(());
+                } else if slot_id == 3 {
+                    let _ = self.block3_entered.send(());
+                    self.release_block3
+                        .lock()
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("block 3 release");
+                }
+                Ok(())
+            }
+        }
+
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!(
+            "ts-push-ready-drain-{}-{}.bin",
+            std::process::id(),
+            profile::now_ns()
+        ));
+        let file = DiskFile::create(&path, (3 * ALIGNMENT) as u64).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let ring = Arc::new(Memory::map(3 * ALIGNMENT).unwrap());
+        let executor = Arc::new(
+            Executor::start(
+                file,
+                &[(ring.address(), ring.size())],
+                ExecutorConfig {
+                    backend: Backend::Psync,
+                    queue_depth: 3,
+                    write_queue_depth: 1,
+                    max_io_bytes: ALIGNMENT,
+                    write_bytes_per_second: 1 << 30,
+                },
+            )
+            .unwrap(),
+        );
+        let writes = Arc::new(AtomicUsize::new(0));
+        let (write_entered_tx, write_entered) = mpsc::channel();
+        let (release_write_tx, release_write) = mpsc::channel();
+        let (block2_done_tx, block2_done) = mpsc::channel();
+        let (block3_entered_tx, block3_entered) = mpsc::channel();
+        let (release_block3_tx, release_block3) = mpsc::channel();
+        let holder = Holder::new(PushSource {
+            pack_slots: 0,
+            read_ahead: 3,
+            verifier: Some(Arc::new(HoldBlockThree {
+                write_entered: Mutex::new(write_entered),
+                block2_done: block2_done_tx,
+                block3_entered: block3_entered_tx,
+                release_block3: Mutex::new(release_block3),
+            })),
+            executor: executor.clone(),
+            disk_layout: HostLayout {
+                groups: vec![ts_l3::GroupLayout {
+                    packing: 1,
+                    block_bytes: ALIGNMENT,
+                    shard_count: 1,
+                }],
+                lcm_block_bytes: ALIGNMENT,
+                num_lcm_blocks: 3,
+                owner_rank: 0,
+                tp_rank: 0,
+            },
+            ring,
+            slot_bytes: ALIGNMENT,
+            writer: Arc::new(SingleDepthGatedWriter {
+                writes: writes.clone(),
+                entered: write_entered_tx,
+                resume: Mutex::new(release_write),
+            }),
+        })
+        .unwrap();
+
+        let (received, replies) = mpsc::channel();
+        let reader = Sockets::start_at("127.0.0.1", 0, received).unwrap();
+        let (unused, _requests) = mpsc::channel();
+        let sockets = Arc::new(Sockets::start_at("127.0.0.1", 0, unused).unwrap());
+        let offer = (1, 1, 1);
+        let three_blocks: Vec<_> = (1..=3)
+            .map(|block_id| PeerPageView {
+                group_id: 0,
+                slot: block_id - 1,
+                tier: PeerTier::Disk,
+                block_id,
+                slot_gen: 1,
+            })
+            .collect();
+        holder.activate_offer(offer.0, offer.1, offer.2, &three_blocks);
+        holder.enqueue(
+            Arc::downgrade(&sockets),
+            JobKey {
+                reply_to: format!("127.0.0.1:{}", reader.port()),
+                job: 1,
+            },
+            offer,
+            "peer".into(),
+            Duration::from_secs(10),
+            (1..=3)
+                .map(|block| PushItem {
+                    slot_gen: 1,
+                    group: 0,
+                    block,
+                    spans: vec![PushSpan {
+                        offset: 0,
+                        address: 0x10000 * block as u64,
+                        length: 256,
+                    }],
+                })
+                .collect(),
+        );
+
+        // Wait until block 1 is writing (filling write_depth=1), block 2 has
+        // completed its read (queued in `ready`), and block 3 is still reading.
+        block2_done.recv_timeout(Duration::from_secs(5)).unwrap();
+        block3_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread::sleep(SEAL_POLL_INTERVAL * 2);
+
+        assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
+        release_write_tx.send(()).unwrap();
+        thread::sleep(SEAL_POLL_INTERVAL * 2);
+        // Write 1 finished and ready block 2 was dropped, but read 3 is still in flight.
+        assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
+        assert_eq!(replies.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        // Releasing read 3 drains cleanly without deadlocking on ready block 2.
+        release_block3_tx.send(()).unwrap();
+        let reply = Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(reply, Some(Message::Done { job: 1, ok: false }));
+        assert!(holder.cancel_offer(offer.0, offer.1, offer.2));
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        holder.shutdown();
+        executor.close(Duration::from_secs(5)).unwrap();
     }
 
     fn holder_with_failing_writer(slot_bytes: usize, num_slots: usize, bound: Duration) -> Holder {

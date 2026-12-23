@@ -1536,6 +1536,251 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
     }
 }
 
+#[test]
+fn a_non_remappable_reader_fences_reused_transport_addresses_and_reads_fresh_ones() {
+    use ts_control::peer::{geometry::Spans, read::PageReader};
+
+    const STRIDE: u64 = 32_768;
+    struct CachingReader {
+        arena: Arena,
+        bases: StdMutex<HashMap<String, u64>>,
+        reads: mpsc::Sender<(String, Vec<u8>)>,
+    }
+    impl PageReader for CachingReader {
+        fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
+            // Model a transfer engine that caches remote segment descriptors by
+            // transport session string for every reader.
+            let advertised = (spans.sources[0] / STRIDE) * STRIDE;
+            let base = *self
+                .bases
+                .lock()
+                .unwrap()
+                .entry(session.to_owned())
+                .or_insert(advertised);
+            let mut cached = spans.clone();
+            for source in &mut cached.sources {
+                *source = base + (*source - advertised);
+            }
+            self.arena.read(session, &cached)?;
+            let bytes = self
+                .arena
+                .read_bytes(cached.destinations[0], cached.lengths[0] as usize);
+            self.reads.send((session.to_owned(), bytes)).unwrap();
+            Ok(())
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = |initial, layouts: Option<VecDeque<Arc<Replica>>>, reader: Arc<dyn PageReader>| {
+        let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let name = format!("127.0.0.1:{}", listener.port());
+        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(&name, 1, "Fused")));
+        let probe = Arc::new(MemoryProbe::default());
+        let mut peer = Peer::start(
+            peer_settings(&name),
+            0,
+            initial,
+            Some(listener),
+            scheduler.clone(),
+            PeerTransfers {
+                reader,
+                pusher: Arc::new(NoPushes),
+            },
+            300_000,
+        )
+        .unwrap();
+        let memory = layouts.map(|layouts| {
+            peer.enable_memory_transitions(Box::new(TestRegistration {
+                probe: probe.clone(),
+                layouts,
+                fail: false,
+                wait_for: None,
+            }));
+            probe.clone()
+        });
+        peer.start_versioned_progress(None).unwrap();
+        let frontend = Arc::new(FrontendState::default());
+        let listener = Listener::bind("127.0.0.1").unwrap();
+        let address = format!("127.0.0.1:{}", listener.port().unwrap());
+        let thread = spawn_rank(
+            0,
+            listener,
+            vec![address],
+            vec![0],
+            None,
+            scheduler.clone(),
+            Some(frontend.clone()),
+            Arc::new(DeviceHooks {
+                peer_fence: Some(peer.fence()),
+                memory,
+                ..DeviceHooks::default()
+            }),
+            Some(peer),
+            None,
+            0,
+            stop.clone(),
+        );
+        (
+            MemoryRank {
+                frontend,
+                probe,
+                thread,
+                endpoint: name,
+            },
+            scheduler,
+        )
+    };
+    let arena = Arena::new(6 * STRIDE as usize);
+    for (base, byte) in [(STRIDE, 11), (2 * STRIDE, 22), (3 * STRIDE, 33)] {
+        arena.write(base, &[byte; PAGE_BYTES as usize * PAGES]);
+    }
+    let (holder_a, _) = start(
+        test_layout(STRIDE, "reused"),
+        Some(
+            [
+                test_layout(2 * STRIDE, "reused"),
+                test_layout(2 * STRIDE, "a-fresh"),
+            ]
+            .into(),
+        ),
+        Arc::new(arena.clone()),
+    );
+    let (holder_b, _) = start(
+        test_layout(4 * STRIDE, "b-old"),
+        Some(
+            [
+                test_layout(3 * STRIDE, "reused"),
+                test_layout(3 * STRIDE, "b-fresh"),
+            ]
+            .into(),
+        ),
+        Arc::new(arena.clone()),
+    );
+    let (native, reads) = mpsc::channel();
+    // Reader does NOT call `enable_memory_transitions` (`require_retirement == false`).
+    let (reader, scheduler) = start(
+        test_layout(5 * STRIDE, "reader"),
+        None,
+        Arc::new(CachingReader {
+            arena,
+            bases: StdMutex::default(),
+            reads: native,
+        }),
+    );
+
+    let prefix: Vec<_> = (1..=48 * PAGE).collect();
+    let seed = |rank: &MemoryRank, rid| {
+        rank.frontend.push(add_req(rid, prefix.clone(), 1));
+        assert_eq!(rank.frontend.wait_finished(rid), "length");
+    };
+    let cycle = |rank: &MemoryRank, previous_replies| {
+        rank.frontend.push(release_kv());
+        assert!(
+            matches!(&rank.frontend.wait_replies(previous_replies + 1)[previous_replies],
+                         ControlOutput::ReleaseMemoryOccupation(reply) if reply.success)
+        );
+        rank.frontend.push(resume_kv());
+        assert!(
+            matches!(&rank.frontend.wait_replies(previous_replies + 2)[previous_replies + 1],
+                         ControlOutput::ResumeMemoryOccupation(reply) if reply.success)
+        );
+        rank.frontend.push(resume_scheduler());
+        assert!(
+            matches!(&rank.frontend.wait_replies(previous_replies + 3)[previous_replies + 2],
+                         ControlOutput::ResumeScheduler(reply) if reply.success)
+        );
+    };
+    let mut flush_count = 0;
+    let mut read = |endpoint: &str, rid, expected_hits: usize| {
+        reader.frontend.push(EngineRequest::Control(Box::new(
+            ControlRequest::FlushCache(FlushCacheReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            }),
+        )));
+        flush_count += 1;
+        assert!(
+            matches!(&reader.frontend.wait_replies(flush_count)[flush_count - 1],
+                         ControlOutput::FlushCache(reply) if reply.success)
+        );
+        let mut tokens = prefix.clone();
+        tokens.push(900);
+        let EngineRequest::Add(mut request) = add_req(rid, tokens, 1) else {
+            unreachable!()
+        };
+        request.peer_holder = Some(endpoint.to_owned());
+        request.peer_expected_tokens = Some(prefix.len() as u64);
+        let before = scheduler.lock().peer_stats().landed_tokens;
+        reader.frontend.push(EngineRequest::Add(request));
+        assert_eq!(reader.frontend.wait_finished(rid), "length");
+        let landed = scheduler.lock().peer_stats().landed_tokens - before;
+        let outputs = reader.frontend.finished.lock().unwrap();
+        let output = &outputs[rid];
+        assert_eq!(landed, expected_hits as u64, "{rid}");
+        assert_eq!(output.cached_tokens, landed as i64, "{rid}");
+        reads.try_iter().collect::<Vec<_>>()
+    };
+    let check_bytes = |reports: Vec<(String, Vec<u8>)>, session, value| {
+        assert!(!reports.is_empty(), "no Device READ for {session}");
+        for (reported_session, bytes) in reports {
+            assert_eq!(reported_session, session);
+            assert!(!bytes.is_empty());
+            assert!(bytes.iter().all(|&byte| byte == value));
+        }
+    };
+
+    // Initial read from holder_a epoch 1 claims "reused".
+    seed(&holder_a, "seed-a-1");
+    check_bytes(
+        read(&holder_a.endpoint, "read-a-1", prefix.len()),
+        "reused",
+        11,
+    );
+
+    // holder_a remaps to epoch 2 reusing "reused": first lookup detects epoch
+    // mismatch (miss -> triggers rediscovery), second discovers epoch 2 and
+    // must reject the reused session without submitting a stale read.
+    cycle(&holder_a, 0);
+    seed(&holder_a, "seed-a-2");
+    assert!(read(&holder_a.endpoint, "a-miss-rediscover", 0).is_empty());
+    let failed = scheduler.lock().peer_stats().failed_landings;
+    assert!(read(&holder_a.endpoint, "a-reused-rejected", 0).is_empty());
+    assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
+
+    // holder_a remaps to epoch 3 with a fresh session "a-fresh": reads normally.
+    cycle(&holder_a, 3);
+    seed(&holder_a, "seed-a-3");
+    assert!(read(&holder_a.endpoint, "a-miss-fresh", 0).is_empty());
+    check_bytes(
+        read(&holder_a.endpoint, "a-fresh-read", prefix.len()),
+        "a-fresh",
+        22,
+    );
+
+    // holder_b remaps onto "reused": must be rejected cleanly without a read.
+    cycle(&holder_b, 0);
+    seed(&holder_b, "seed-b-reused");
+    let failed = scheduler.lock().peer_stats().failed_landings;
+    assert!(read(&holder_b.endpoint, "b-reused-rejected", 0).is_empty());
+    assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
+
+    // holder_b remaps onto fresh "b-fresh": reads normally.
+    cycle(&holder_b, 3);
+    seed(&holder_b, "seed-b-fresh");
+    assert!(read(&holder_b.endpoint, "b-miss-fresh", 0).is_empty());
+    check_bytes(
+        read(&holder_b.endpoint, "b-fresh-read", prefix.len()),
+        "b-fresh",
+        33,
+    );
+    assert!(reader.probe.events().is_empty());
+
+    stop.store(true, Ordering::Relaxed);
+    for rank in [reader, holder_a, holder_b] {
+        rank.thread.join().unwrap().unwrap();
+    }
+}
+
 struct InstantPrefillTransfer {
     incoming: mpsc::Receiver<Vec<PdEvent>>,
     pending: Vec<PdEvent>,

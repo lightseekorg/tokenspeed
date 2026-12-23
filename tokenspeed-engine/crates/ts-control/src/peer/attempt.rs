@@ -721,15 +721,15 @@ impl Attempt {
                     if let Some(p) = self.plan.take() {
                         let metrics = meter.map(|(m, rank)| (m, self.lookup.holder.as_str(), rank));
                         self.job = reads.and_then(|w| {
-                            // The native engine caches descriptors by address.
-                            // A new holder can reuse a port even after the old holder
-                            // drained. Fall back without submitting any reads.
-                            if self.require_retirement
-                                && !w.claim_sessions(
-                                    &self.key.as_ref().expect("granted read has a key").holder,
-                                    &p.reads,
-                                )
-                            {
+                            // The native engine caches remote segment descriptors
+                            // by transport session for every reader, remappable
+                            // or not. A new holder generation can reuse a port
+                            // even after the old holder drained; fall back
+                            // without submitting any reads.
+                            if !w.claim_sessions(
+                                &self.key.as_ref().expect("granted read has a key").holder,
+                                &p.reads,
+                            ) {
                                 return None;
                             }
                             w.submit_member_observed(
@@ -1322,5 +1322,149 @@ mod verification {
                 "pre-grant invalidate must not emit FetchFrozen"
             );
         }
+    }
+
+    #[test]
+    fn non_remappable_reader_enforces_session_claims_across_holder_generations() {
+        use std::num::NonZeroUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        use crate::peer::{
+            push::{PagePusher, PushItem},
+            read::{Arena, PageReader},
+        };
+
+        struct RecordingReader {
+            arena: Arena,
+            calls: AtomicUsize,
+            sessions: Mutex<Vec<String>>,
+        }
+        impl PageReader for RecordingReader {
+            fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.sessions.lock().unwrap().push(session.to_owned());
+                self.arena.read(session, spans)
+            }
+        }
+        struct NoPushes;
+        impl PagePusher for NoPushes {
+            fn push(
+                &self,
+                _: (u64, u64, u64),
+                _: &str,
+                _: &str,
+                _: Duration,
+                _: Vec<PushItem>,
+            ) -> Result<(), String> {
+                Err("no pushes".into())
+            }
+        }
+
+        let arena = Arena::new(128);
+        arena.write(0, &[0x11; 8]);
+        arena.write(8, &[0x22; 8]);
+        arena.write(16, &[0x33; 8]);
+        let reader = Arc::new(RecordingReader {
+            arena: arena.clone(),
+            calls: AtomicUsize::new(0),
+            sessions: Mutex::new(Vec::new()),
+        });
+        let reads = Reads::start(
+            reader.clone(),
+            Arc::new(NoPushes),
+            NonZeroUsize::MIN,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+
+        let make_spans = |src: u64, dst: u64| Spans {
+            sources: vec![src],
+            destinations: vec![dst],
+            lengths: vec![8],
+            host_bytes: 0,
+        };
+        let run_attempt = |holder: Generation, plan_reads: Vec<(String, Spans)>| -> Vote {
+            let (mut attempt, mut key, offer) = granted_candidate();
+            assert!(!attempt.require_retirement);
+            key.holder = holder;
+            attempt.key = Some(key);
+            attempt.votes = vec![None];
+            attempt.fenced = true;
+            attempt.plan = Some(MemberPlan {
+                reads: plan_reads,
+                pushes: Vec::new(),
+            });
+            attempt.offer = Some(offer);
+            let mut round = PeerRound::default();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let (vote, _) = attempt.tick(
+                    100,
+                    Some(&reads),
+                    None,
+                    Duration::from_secs(1),
+                    10,
+                    &mut round,
+                );
+                assert!(!attempt.frozen, "session conflict must not freeze targets");
+                if let Some(vote) = vote {
+                    assert_eq!(vote.stage, DONE);
+                    return vote;
+                }
+                assert!(Instant::now() < deadline, "attempt did not finish");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let gen1 = Generation {
+            name: "holder-a".into(),
+            incarnation: 1,
+            epoch: 1,
+        };
+        let gen2 = Generation {
+            name: "holder-a".into(),
+            incarnation: 1,
+            epoch: 2,
+        };
+        let gen3 = Generation {
+            name: "holder-b".into(),
+            incarnation: 2,
+            epoch: 1,
+        };
+
+        // 1. Initial read claims "sess-reused" for gen1 and copies bytes.
+        let v1 = run_attempt(gen1, vec![("sess-reused".into(), make_spans(0, 64))]);
+        assert_eq!(v1.value, 1);
+        assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(arena.read_bytes(64, 8), vec![0x11; 8]);
+
+        // 2. A newer holder generation reusing "sess-reused" on a non-remappable
+        //    reader is rejected cleanly without submitting any read, and a
+        //    fresh session in the same multi-batch plan is not partially claimed.
+        let v2 = run_attempt(
+            gen2.clone(),
+            vec![
+                ("sess-atomic".into(), make_spans(8, 72)),
+                ("sess-reused".into(), make_spans(8, 80)),
+            ],
+        );
+        assert_eq!(v2.value, 0);
+        assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(arena.read_bytes(72, 16), vec![0; 16]);
+
+        // 3. A fresh session succeeds for gen2, and "sess-atomic" remains
+        //    unclaimed so gen3 can read from it normally.
+        let v3 = run_attempt(gen2, vec![("sess-fresh".into(), make_spans(8, 72))]);
+        assert_eq!(v3.value, 1);
+        assert_eq!(arena.read_bytes(72, 8), vec![0x22; 8]);
+
+        let v4 = run_attempt(gen3, vec![("sess-atomic".into(), make_spans(16, 80))]);
+        assert_eq!(v4.value, 1);
+        assert_eq!(arena.read_bytes(80, 8), vec![0x33; 8]);
+        assert_eq!(
+            *reader.sessions.lock().unwrap(),
+            vec!["sess-reused", "sess-fresh", "sess-atomic"]
+        );
     }
 }
