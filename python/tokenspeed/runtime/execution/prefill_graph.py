@@ -116,6 +116,7 @@ from tokenspeed.runtime.utils.common import (
     get_available_gpu_memory,
     maybe_inference_mode,
 )
+from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = get_colorful_logger(__name__)
@@ -762,6 +763,16 @@ class PrefillGraph:
             if self._narrowing is not None:
                 self._capture_decoders(decode_wrapper, entries, observer)
 
+    def _bucket_warmup_count(self, *, entries: int | None) -> int:
+        """Only full, non-narrowing captures can opt out of repeated warmups."""
+        if (
+            entries is None
+            and self._narrowing is None
+            and envs.TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP.get()
+        ):
+            return min(1, self.num_warmup)
+        return self.num_warmup
+
     def _capture_all_buckets(
         self,
         decode_wrapper: ForwardStepRunner | None,
@@ -782,6 +793,7 @@ class PrefillGraph:
                 buckets.append(bucket)
             else:
                 inline_counts.setdefault(bucket, []).append(bs)
+        num_warmup = self._bucket_warmup_count(entries=entries)
         capture_range = tqdm.tqdm(buckets) if rank == 0 else buckets
         for bucket in capture_range:
             if rank == 0:
@@ -808,7 +820,10 @@ class PrefillGraph:
                         )
                     else:
                         self._captures[bucket, None] = self._capture_bucket(
-                            bucket, decode_wrapper, observer.measure("prefill")
+                            bucket,
+                            decode_wrapper,
+                            observer.measure("prefill"),
+                            num_warmup=num_warmup,
                         )
                 for bs in inline_counts.get(bucket, ()):
                     self._ctx = self.make_dummy_batch(bucket, bs)
@@ -821,7 +836,10 @@ class PrefillGraph:
                                 f"({bucket}, {bs}) and then refused to prepare it"
                             )
                         self._captures[bucket, bs] = self._capture_bucket(
-                            bucket, decode_wrapper, observer.measure("prefill")
+                            bucket,
+                            decode_wrapper,
+                            observer.measure("prefill"),
+                            num_warmup=num_warmup,
                         )
             finally:
                 self._ctx = None
@@ -856,7 +874,7 @@ class PrefillGraph:
                 f"prefill breakable graph: captured buckets {sorted(ordinary)!s} "
                 f"(segments={(sample[0].num_segments if sample is not None else 0):d}, "
                 f"{waiting:d} behind per-layer Host-load waits, "
-                "eager attention breaks)",
+                f"eager attention breaks, warmups per variant={num_warmup:d})",
             )
             variants = {
                 key: value
@@ -1043,6 +1061,8 @@ class PrefillGraph:
         bucket: int,
         decode_wrapper: ForwardStepRunner | None,
         observer: AbstractContextManager[None],
+        *,
+        num_warmup: int,
     ) -> tuple[BreakableCapture, CapturedForward]:
         """Warm up and capture the breakable graph for ``bucket`` from the buffers.
 
@@ -1059,7 +1079,7 @@ class PrefillGraph:
         cap.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(cap.stream):
             spec = None
-            for _ in range(self.num_warmup):
+            for _ in range(num_warmup):
                 spec = _output_spec(CapturedForward(*self._run_inner(bucket)))
             self._reserve_outputs(spec)
         torch.cuda.synchronize()
@@ -2090,8 +2110,8 @@ def check_rank_uniform_prefill_plan(
     Captured segments and the eager breaks between them run collectives (a DSA
     break's KVP exchanges among them), so a rank running eager where its peers
     replay hangs them. The ranks compare, over the world's gloo group, whether
-    prefill graphs are on, the capture plan's size and a digest of the plan and
-    of ``--deepseek-v4-indexer-prefill-max-logits-mb``, which sets how many KVP
+    prefill graphs are on, the capture plan's size and a digest of the plan,
+    warmup count and ``--deepseek-v4-indexer-prefill-max-logits-mb``, which sets how many KVP
     index exchanges a forward makes. It also refuses
     ``NCCL_GRAPH_MIXING_SUPPORT=0`` with prefill graphs on: the eager breaks
     issue NCCL collectives on communicators the captured segments also use.
@@ -2106,7 +2126,9 @@ def check_rank_uniform_prefill_plan(
     enabled = not prefill_graph.disable
     plan = prefill_graph.capture_plan
     max_logits_mb = server_args.deepseek_v4_indexer_prefill_max_logits_mb
-    key = repr((sorted(plan.items()), max_logits_mb)).encode()
+    # Eager warmups issue collectives too. A different count can hang capture.
+    num_warmup = prefill_graph._bucket_warmup_count(entries=None) if enabled else 0
+    key = repr((sorted(plan.items()), max_logits_mb, num_warmup)).encode()
     digest = zlib.crc32(key) & 0x7FFFFFFF
     mixing_off = os.environ.get("NCCL_GRAPH_MIXING_SUPPORT", "1") == "0"
     entries = sum(len(graphs) for graphs in plan.values())
@@ -2115,7 +2137,8 @@ def check_rank_uniform_prefill_plan(
     )
     logger.info(
         f"prefill graph plan: enabled={enabled!s} entries={entries:d} "
-        f"digest={digest:08x} indexer_prefill_max_logits_mb={max_logits_mb:d}"
+        f"digest={digest:08x} indexer_prefill_max_logits_mb={max_logits_mb:d} "
+        f"warmups_per_variant={num_warmup:d}"
     )
     if server_args.mapping.world_size > 1:
         group = pg_manager.get_process_group("gloo", server_args.mapping.world_group)

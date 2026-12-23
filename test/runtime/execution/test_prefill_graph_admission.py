@@ -106,7 +106,11 @@ def _graph(
     )
     graph._captures = {}
     graph._encoders = {}
-    graph._capture_bucket = lambda bucket, _wrapper, _observer: ("graph", bucket)
+    graph.num_warmup = 3
+    graph._capture_bucket = lambda bucket, _wrapper, _observer, *, num_warmup: (
+        "graph",
+        bucket,
+    )
     graph._capture_encoder = lambda bucket, _wrapper, _observer: ("encoder", bucket)
     return graph
 

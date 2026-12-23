@@ -272,7 +272,10 @@ class TestPrefillCaptureStreamTest:
             with subtests.test(explicit_stream=wrapper is not None):
                 owner = StreamProbe()
                 capture, output = owner._capture_bucket(
-                    8, wrapper, NULL_MEMORY_DELTA_OBSERVER.measure("prefill")
+                    8,
+                    wrapper,
+                    NULL_MEMORY_DELTA_OBSERVER.measure("prefill"),
+                    num_warmup=owner.num_warmup,
                 )
                 assert (owner.warmed_streams) == ({int(capture.stream.cuda_stream)})
                 torch.testing.assert_close(output.hidden_states, owner.values * 2)
@@ -1995,6 +1998,21 @@ class TestPrefillRoleGraphsTest:
                     peer=lambda local, other=other: other.clone(),
                 )
 
+    def test_prefill_plan_rejects_different_warmup_counts(self, monkeypatch):
+        monkeypatch.delenv("NCCL_GRAPH_MIXING_SUPPORT", raising=False)
+        option = "TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP"
+        monkeypatch.delenv(option, raising=False)
+        owner = self._planning_owner(enforce_eager=False)
+        other = self._agreed_tuple(monkeypatch, owner, max_logits_mb=512)
+        monkeypatch.setenv(option, "1")
+        with pytest.raises(RuntimeError, match="differs across ranks"):
+            self._check_plan(
+                monkeypatch,
+                self._planning_owner(enforce_eager=False),
+                world_size=2,
+                peer=lambda _: other.clone(),
+            )
+
     def test_prefill_graphs_refuse_nccl_graph_mixing_off(self, monkeypatch):
         monkeypatch.setenv("NCCL_GRAPH_MIXING_SUPPORT", "0")
         with pytest.raises(RuntimeError, match="NCCL_GRAPH_MIXING_SUPPORT"):
@@ -2064,7 +2082,9 @@ def test_all_capture_stages_warm_the_execution_stream():
 
             if stage == "bucket":
                 owner._run_inner = lambda bucket: (forward(), None)
-                cap, result = owner._capture_bucket(17, wrapper, observer())
+                cap, result = owner._capture_bucket(
+                    17, wrapper, observer(), num_warmup=owner.num_warmup
+                )
                 output = result.hidden_states
             elif stage == "encoder":
                 owner._run_encoder = lambda bucket: forward()
