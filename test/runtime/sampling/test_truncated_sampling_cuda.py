@@ -203,6 +203,29 @@ def test_chain_rejection_and_bonus(backend):
         _check_emitted(result, i, [token])
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_mixed_batch_preserves_small_gumbel_winner(backend):
+    # exp(-17) is positive but adding it to 1 rounds back to 1 in FP32.
+    def draw(mixed):
+        slots = [2, 3] if mixed else [2]
+        executor = _executor(backend, slots)
+        sp = _sp(2, 1)
+        sp.seed = 31103077
+        params = [sp, _sp(1, 1, mode="full_vocab")] if mixed else [sp]
+        n = len(slots)
+        executor.sampling_backend.prepare_step(list(range(1, n + 1)), slots, params)
+        info, ctx = _inputs(executor, ForwardOutputLayout(0, 0, n, 1))
+        info.valid_cache_lengths.fill_(10)
+        logits = torch.full((n, VOCAB), -1000.0, device="cuda")
+        logits[:, 0], logits[:, 1] = 0, -17
+        candidates = torch.zeros((n, 1), dtype=torch.int32, device="cuda")
+        return _run(executor, logits, info, ctx, candidates)[2][0].clone()
+
+    alone = draw(False)
+    assert alone[0].item() == 1
+    assert torch.equal(alone, draw(True))
+
+
 @pytest.mark.parametrize(
     "backend", [FlashInferSamplingBackend, FlashInferFullSamplingBackend]
 )

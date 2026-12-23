@@ -562,6 +562,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             self._prepare_sampling_offsets(sampling_info),
             self._per_request_out[:bs],
             min_p_pool=min_p_pool,
+            truncation_pool=self.truncation_pool,
         )
         return token_ids, self._top_k_pool.index_select(0, pool_indices)
 

@@ -453,7 +453,16 @@ def truncated_scores(
 
 
 def prepare_truncated_scores(logits: torch.Tensor, *, k: int) -> None:
-    """Warm all serving routes with a single row, even on prefill-only workers."""
+    """Warm all truncated routes on one scratch row, including prefill-only workers.
+
+    Args:
+        logits: Only its device and vocabulary width are used. The scratch
+            row is FP32 regardless of the input dtype.
+        k: Static candidate capacity used by the serving kernels.
+
+    Returns:
+        None. The input remains untouched.
+    """
     scratch = logits.new_zeros((1, logits.shape[1]), dtype=torch.float32)
     limits = scratch.new_zeros((1, 2))
     scores = truncated_scores(scratch, limits, k=k)
