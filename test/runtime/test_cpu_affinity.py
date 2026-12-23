@@ -196,6 +196,14 @@ def test_rocm_workers_divide_the_allowed_cpus_near_their_gpu(
     assert _amd_worker_masks(amd_launcher) == expected
 
 
+def test_rocm_fair_share_ignores_whole_core_rounding(monkeypatch, amd_launcher):
+    # One thread per core: three workers divide the four cores of node 0.
+    amd_launcher.intersection_update(range(8))
+    near = [[*range(4), *range(8, 12)]] * 3
+    monkeypatch.setattr(amd_affinity, "run_device_probe", lambda *_, **__: near)
+    assert _amd_worker_masks(amd_launcher, 3) == [{0}, {1}, {2}]
+
+
 @pytest.mark.parametrize(
     "mode",
     [
