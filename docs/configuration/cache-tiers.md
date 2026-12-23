@@ -231,6 +231,11 @@ they usually do on pipeline stages, which store different layers, so with
 `--pipeline-parallel-size > 1` size Host L2 with `--kvstore-ratio` rather
 than `--kvstore-size`.
 
+An external Host L2 allocator caps both `--kvstore-ratio` and `--kvstore-size`
+to the smallest requested or available whole-LCM block count across scheduler
+ranks, with the capped size logged. An unreadable external pool or a rank
+without capacity for one block still stops startup.
+
 ### Lossless Host KV compression
 
 Use `--kvstore-huffman-config` to pack more full-history KV blocks into each

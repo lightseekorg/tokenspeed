@@ -358,6 +358,30 @@ Ratio sizing also caps L2 to each rank's Host memory share. An explicit
 size that exceeds the Host memory budget is rejected. Ranks agree on the
 resulting block count before allocation.
 
+Device plugins may register a local L2 allocator through
+`register_host_l2_allocator(device, factory)`. The factory receives the
+launch arguments and returns `None` for built-in allocation or a
+`HostL2Allocator` backed by a separate pool. Select the same allocator type
+on every rank from launch arguments alone. The NPU startup handshake rejects
+mixed selections. If a local pool is absent or unreadable, raise `OSError`
+from `available_bytes` so all ranks finish the capacity check. The allocator
+reports the payload capacity per rank sharing the external pool, including
+any page rounding. Both `--kvstore-ratio` and `--kvstore-size` cap L2 to the
+smallest requested or available whole-LCM block count across ranks and log
+the reduced size. Once capacities are agreed, an unreadable pool or capacity
+for no block on any rank stops startup before further checks or allocation.
+All ranks agree on the resulting block count before allocation.
+Snapshots and slot-state rows still count against ordinary Host memory.
+An external L2 with neither reservation needs no ordinary Host memory budget,
+even when the available share falls below the per-rank headroom.
+
+The allocator returns a pinned CPU byte vector of exactly the requested
+length, aligned to 4 KiB when required. Its storage owns the registration
+through the last view and any peer references. The tensor and its views
+must report the registration through `is_pinned()`, keyed to the actual
+registered storage. Copies into pageable storage must report `False`, even
+when they inherit the tensor subclass.
+
 On NVIDIA, a positive registration chunk size applies to both Host L2 and
 the retraction snapshot page pool. Each pool has a separate contiguous,
 OS-page-aligned mapping. The pinned budget rounds each payload up to whole

@@ -212,7 +212,10 @@ logger = get_colorful_logger(__name__)
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.cache.host_allocation import HostCacheSleep
-    from tokenspeed.runtime.cache.host_storage import HostCacheResources
+    from tokenspeed.runtime.cache.host_storage import (
+        HostCacheResources,
+        HostL2Allocator,
+    )
     from tokenspeed.runtime.cache.peer import PeerGeometry
     from tokenspeed.runtime.cache.shared_l2.client import SharedL2ClientConfig
     from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -2193,6 +2196,7 @@ def build_device_side(
     kv_transfer_builder,
     peer_outbox,
     shared_l2_handle,
+    host_l2_allocator: HostL2Allocator | None,
 ) -> DeviceBuild:
     """Construct the whole device side and return the three views of it.
 
@@ -2235,6 +2239,7 @@ def build_device_side(
             pool's owner and hands over its loads (see
             ``cache/shared_l2/rank.py``); a rank without a pool leaves it
             unused.
+        host_l2_allocator: Local pool selected at startup, or None for built-in allocation.
 
     Returns:
         A ``DeviceBuild``. No device object escapes except inside the
@@ -2782,6 +2787,7 @@ def build_device_side(
                 server_args.kvstore_host_register_chunk_size * 1024**3
             ),
             host_register_serialize=server_args.kvstore_host_register_serialize,
+            host_l2_allocator=host_l2_allocator,
             release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
             release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
             host_headroom_bytes=server_args.kvstore_host_headroom_gib * 1024**3,

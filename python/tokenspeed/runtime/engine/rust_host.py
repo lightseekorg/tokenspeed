@@ -184,6 +184,7 @@ from tokenspeed.runtime.pd.host_peer import (
 from tokenspeed.runtime.pd.kv_events import KVEventsConfig
 from tokenspeed.runtime.plugins.registry import (
     TraceProvider,
+    create_host_l2_allocator,
     get_trace_provider,
 )
 from tokenspeed.runtime.sampling.registry import get_sampling_backend_class
@@ -1781,6 +1782,11 @@ class HostBootstrap:
                     "Engram input history requires PP=1 and in-flight depth <= 1"
                 )
 
+            host_l2_allocator = (
+                create_host_l2_allocator(server_args)
+                if server_args.enable_kvstore and server_args.shared_l2_config is None
+                else None
+            )
             before_memory_profile = None
             if server_args.device == "npu":
 
@@ -1789,6 +1795,7 @@ class HostBootstrap:
                     memory_protocol.check_memory_protocol(
                         pg_manager.get_process_group("gloo", mapping.world_group),
                         replica_memory_transitions=replica_memory_transitions,
+                        host_l2_allocator=host_l2_allocator,
                     )
                     if replica_memory_transitions:
                         from tokenspeed.runtime.utils.ascend_memory_saver_adapter import (
@@ -1853,6 +1860,7 @@ class HostBootstrap:
                     peer_outbox if server_args.peer_prefix_port is not None else None
                 ),
                 shared_l2_handle=shared_l2_handle,
+                host_l2_allocator=host_l2_allocator,
             )
             validate_kv_events_cache_groups(
                 server_args.kv_events_config, device.specs.cache_groups

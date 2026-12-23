@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
     from transformers import PretrainedConfig
 
+    from tokenspeed.runtime.cache.host_storage import HostL2Allocator
     from tokenspeed.runtime.configs.model_config import AttentionArch, ModelConfig
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
@@ -99,6 +100,8 @@ __all__ = [
     "PostModelInitHook",
     "register_post_model_init_hook",
     "get_post_model_init_hooks",
+    "register_host_l2_allocator",
+    "create_host_l2_allocator",
     "PostProfileReserveHook",
     "register_post_profile_reserve_hook",
     "get_post_profile_reserve_hooks",
@@ -299,6 +302,33 @@ def get_post_model_init_hooks() -> tuple[PostModelInitHook, ...]:
     return tuple(
         _POST_MODEL_INIT_HOOKS[name] for name in sorted(_POST_MODEL_INIT_HOOKS)
     )
+
+
+HostL2AllocatorFactory = Callable[["ServerArgs"], "HostL2Allocator | None"]
+_HOST_L2_ALLOCATORS: dict[str, HostL2AllocatorFactory] = {}
+
+
+def register_host_l2_allocator(
+    device: str, factory: HostL2AllocatorFactory, *, override: bool = False
+) -> None:
+    """Register a local Host L2 factory that runs before device initialization.
+
+    Select the same allocator type or None on every rank from launch arguments
+    alone. Report a missing local pool from available_bytes via OSError.
+    """
+    _put(
+        _HOST_L2_ALLOCATORS,
+        device,
+        factory,
+        kind="Host L2 allocator",
+        override=override,
+    )
+
+
+def create_host_l2_allocator(server_args: ServerArgs) -> HostL2Allocator | None:
+    """A missing factory or a factory returning None selects the built-in allocator."""
+    factory = _HOST_L2_ALLOCATORS.get(server_args.device)
+    return factory(server_args) if factory is not None else None
 
 
 PostProfileReserveHook = Callable[["ServerArgs", int], int]

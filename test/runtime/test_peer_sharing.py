@@ -160,6 +160,7 @@ def _setup():
         num_host_lcm_blocks=NUM_LCM_BLOCKS,
         block_alignment=1,
         align_host_buffer=False,
+        host_l2_allocator=None,
     )
     field_addresses = {
         field.field_id: device.data_ptr() + field.device_block_zero_offset_bytes

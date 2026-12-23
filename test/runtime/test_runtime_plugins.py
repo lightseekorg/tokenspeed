@@ -483,6 +483,81 @@ def test_qwen35_mha_plugin_keeps_plane_layout(tmp_path, monkeypatch, isolated):
     assert FLAT_KV_PLANE not in planes
 
 
+def test_external_host_l2_storage_and_views(isolated, monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.cache.host_storage import HostCacheStorage
+    from tokenspeed.runtime.cache.transfer.layout import (
+        CacheField,
+        CacheGroupLayout,
+        CacheTransferLayout,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+    registered_storage = {}
+
+    class PinnedTensor(torch.Tensor):
+        def is_pinned(self):
+            storage = self.untyped_storage()
+            return (
+                registered_storage.get(storage.data_ptr()) == storage.nbytes()
+                or super().is_pinned()
+            )
+
+    class Allocator:
+        def allocate(self, nbytes):
+            buffer = torch.arange(nbytes, dtype=torch.uint8, device="cpu")
+            storage = buffer.untyped_storage()
+            registered_storage[storage.data_ptr()] = storage.nbytes()
+            return buffer.as_subclass(PinnedTensor)
+
+    monkeypatch.setattr(registry, "_HOST_L2_ALLOCATORS", {})
+    args = SimpleNamespace(device="fixture")
+    assert registry.create_host_l2_allocator(args) is None
+    registry.register_host_l2_allocator("fixture", lambda args: Allocator())
+    allocator = registry.create_host_l2_allocator(args)
+    field = CacheField("k", 0, 0, 32, 32)
+    layout = CacheTransferLayout(
+        2, (CacheGroupLayout("kv", 1, (field,)),), (object(),), (("k",),)
+    )
+    options = dict(
+        group_specs=(
+            CacheGroupSpec(
+                "kv",
+                "full_history",
+                rows_per_page=1,
+                entry_stride_tokens=1,
+                replayable=False,
+            ),
+        ),
+        num_host_lcm_blocks=2,
+        block_alignment=1,
+        align_host_buffer=False,
+        register_chunk_bytes=0,
+        register_serialize=False,
+        numa_node=None,
+        host_l2_allocator=allocator,
+    )
+    for conflict in (
+        {"register_chunk_bytes": 4096},
+        {"register_serialize": True},
+        {"numa_node": 0},
+        {"sleep_buffers": object()},
+    ):
+        with pytest.raises(ValueError, match="external Host L2 allocator"):
+            HostCacheStorage(layout, **(options | conflict))
+    storage = HostCacheStorage(layout, **options)
+    tail = storage.host_buffer[32:]
+    assert storage.host_buffer.is_pinned()
+    assert tail.detach().is_pinned()
+    for copy in (tail.clone(), tail.to(device="cpu", copy=True)):
+        assert copy.tolist() == tail.tolist()
+        assert not copy.is_pinned()
+    del storage, allocator
+    assert tail.tolist() == list(range(32, 64))
+    assert tail.is_pinned()
+
+
 def test_cache_recipe_and_pool_registration(isolated) -> None:
     registry.register_cache_recipe("fixture_family", _FixtureRecipe)
     assert recipe_setup._RECIPES["fixture_family"] is _FixtureRecipe
