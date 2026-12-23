@@ -972,11 +972,6 @@ INLINE_ASM = {
         "a slot's expert by a ballot, s_ff1 and v_readlane (8 rows)",
         "a Gluon ballot (wave vote) op and a lane read at a scalar lane",
     ),
-    "_wave_count": (
-        _MONO + "muse_spark.moe_experts:_wave_count",
-        "a wave-uniform count as a scalar, so a branch on it saves no EXEC mask",
-        "a Gluon op that returns a wave-uniform value as a scalar",
-    ),
     # The Kimi-K3 MoE tail's two empty type bridges (no instruction).
     "wave_pending": (
         _AMD + "kimi_k3.moe_tail._stages.common:wave_pending",

@@ -120,6 +120,7 @@ from tokenspeed_kernel_amd._extern import (
     wave_ballot_i64,
     wave_mbcnt,
     wave_popcount_i64,
+    wave_uniform_i32,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_common import (
@@ -1972,16 +1973,7 @@ def _past64_on(count):
 def _wave_count(count):
     """``count`` (one value in every thread) read once into an SGPR, so a
     branch on it is a scalar branch, with no EXEC mask to save."""
-    # asm: Gluon has no readfirstlane. The backend adds no wait states inside
-    # the block, so the s_nop covers gfx950's VALU-write-to-readfirstlane
-    # hazard.
-    return gl.inline_asm(
-        "s_nop 4\n\tv_readfirstlane_b32 $0, $1",
-        ("=s", "v"),
-        [count],
-        gl.int32,
-        is_pure=True,
-    )
+    return wave_uniform_i32(count)
 
 
 @gluon.jit
