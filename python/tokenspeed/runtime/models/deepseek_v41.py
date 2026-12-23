@@ -112,7 +112,6 @@ from tokenspeed_kernel.ops.gemm import (
 from tokenspeed_kernel.ops.moe import (
     MEGA_GATE_MIN_TOKENS,
     MegaMoEStagingBuffers,
-    deep_gemm,
     mega_gate_warmup_token_counts,
     moe_topk,
 )
@@ -197,7 +196,7 @@ from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.loader import build_moe_checkpoint_loader
 from tokenspeed.runtime.layers.moe.schema import ExpertCheckpointSchema
 from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
-from tokenspeed.runtime.layers.moe.utils import get_moe_backend
+from tokenspeed.runtime.layers.moe.utils import get_moe_backend, moe_live_requests
 from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.layers.parameter import ModelWeightParameter
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -6135,10 +6134,11 @@ class DeepseekV41Model(nn.Module):
         return int(ctx.attn_backend.decoder_view().metadata.positions.numel())
 
     def dp_prefill_graph_live_counts(self) -> torch.Tensor | None:
-        """Borrow MegaMoE's live-row counts for full-world EP with local attention.
+        """Borrow the MegaMoE live-row counts for full-world EP with local attention.
 
         For this layout the model constructor already requires dense TP1,
         full-world EP implies MoE TP1, and attention TP1 implies replicated KV.
+        DeepGEMM's and Gluon Petit's MegaMoE both read such a pair.
         """
         if (
             self.mapping.attn.tp_size != 1
@@ -6146,16 +6146,16 @@ class DeepseekV41Model(nn.Module):
             or self.mapping.moe.ep_size != self.mapping.world_size
         ):
             return None
-        if any(
+        live = moe_live_requests(get_moe_backend(), self.embed_tokens.weight.device)
+        if live is None or any(
             not layer.ffn.owns_ep_communication
-            or layer.ffn.experts.plan["apply_kernel_name"]
-            != "deep_gemm_mxfp4_mega_moe_apply"
+            or layer.ffn.experts.plan["apply_kernel_name"] != live.apply_kernel_name
             for layer in self.layers
         ):
             return None
-        # Each stage writes its live token rows into the selected provider's
-        # persistent count pair, also used by ForwardStepRunner for decode.
-        return deep_gemm.mega_moe_live_requests(self.embed_tokens.weight.device)
+        # Each stage writes its live token rows into the backend's persistent
+        # count pair, also used by ForwardStepRunner for decode.
+        return live.pair
 
     def allocate_decoder_state(self, rows: int) -> V41RowState:
         """A zero ``rows``-row state laid out like ``narrowing_forward``'s output.

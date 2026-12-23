@@ -100,6 +100,7 @@ from tokenspeed.runtime.layers.attention.utils import (
     reserve_cache_budget,
 )
 from tokenspeed.runtime.pd.host_peer import cache_arena_pool
+from tokenspeed.runtime.utils.server_args import FLASHINFER_GDN_VERIFY_BACKENDS
 
 logger = logging.getLogger(__name__)
 
@@ -794,12 +795,12 @@ def _create_attn_config(
         if history_capacity is not None:
             assert linear_attn is not None
             if (
-                server_args.gdn_verify_backend == "flashinfer"
+                server_args.gdn_verify_backend in FLASHINFER_GDN_VERIFY_BACKENDS
                 and config.dtype != torch.bfloat16
             ):
                 raise ValueError(
-                    "--gdn-verify-backend flashinfer requires BF16 activations "
-                    f"(got {config.dtype}). Set --dtype bfloat16."
+                    f"--gdn-verify-backend {server_args.gdn_verify_backend} requires "
+                    f"BF16 activations (got {config.dtype}). Set --dtype bfloat16."
                 )
             linear_attn = dataclasses.replace(
                 linear_attn,

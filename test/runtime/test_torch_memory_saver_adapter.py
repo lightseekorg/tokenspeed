@@ -1081,14 +1081,14 @@ def _check_retained_gdn_on_cuda(backend="triton"):
         tensors = (
             *(
                 (
-                    history.state,
+                    history.state if history.state is not None else retained.state[5:7],
                     history.keys,
                     history.updates,
                     history.gates,
                     history.output,
                     history.bases,
                 )
-                if backend == "flashinfer"
+                if backend.startswith("flashinfer")
                 else (history.records[:, 1:3, :2],)
             ),
             history.ring[:, 1:3],
@@ -1134,6 +1134,16 @@ def test_flashinfer_retained_gdn_survives_weights_release():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("requires NVIDIA SM107")
     _run_with_cuda_memory_saver(_check_fi_gdn_on_cuda, timeout=300)
+
+
+def _check_paged_gdn_on_cuda():
+    _check_retained_gdn_on_cuda("flashinfer_paged")
+
+
+def test_flashinfer_paged_retained_gdn_survives_weights_release():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("requires NVIDIA SM107")
+    _run_with_cuda_memory_saver(_check_paged_gdn_on_cuda, timeout=300)
 
 
 def _check_qwen_flat_kv_on_cuda():

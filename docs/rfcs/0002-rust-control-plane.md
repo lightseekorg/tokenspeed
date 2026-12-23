@@ -527,7 +527,7 @@ transport, the Python PD transfer executors, the EPD prefill hooks, and the
 Python encode loop are deleted, and the
 [event loop design principles](../design/event-loop.md) describe the Rust loop.
 `AsyncLLM` and the gRPC servicer path are deleted as well: SMG and Dynamo
-reach the ranks over the wire only. Five deviations from the preceding plan:
+reach the ranks over the wire only. Six deviations from the preceding plan:
 
 * The Python `Engine` API is deleted with `AsyncLLM` rather than wrapped
   over `ts-py`, so Python has no serving frontend. `ts-py`
@@ -563,6 +563,11 @@ reach the ranks over the wire only. Five deviations from the preceding plan:
   startup (`cache/l3/factory.py`) and keeps the Host pool the executor
   reads and writes by address. The store client keeps its own transfer
   engine, apart from PD's.
+* The EPD encode loop in `ts-control` owns the embedding cache index,
+  eviction policy and Host page allocation. A hit changes which items run
+  through the TP-sharded vision tower, so ranks agree on hits when forming
+  each batch. The Python data plane owns the tensors, pinned Host buffer
+  and device copies.
 * A rank is a CPython process rather than a Rust binary embedding CPython.
   `ts-host` stays the launch contract but execs the launcher's interpreter
   into `tokenspeed_engine.host`, which imports the host extension (`_host`)

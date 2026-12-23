@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -132,7 +133,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
         # An unknown backend name fails here instead of selecting Triton.
         self._history_type = {
             "triton": GdnRetainedHistory,
-            "flashinfer": GdnFlashInferHistory,
+            "flashinfer": partial(GdnFlashInferHistory, paged=False),
+            "flashinfer_paged": partial(GdnFlashInferHistory, paged=True),
         }[linear_attn.gdn_verify_backend]
         self._retained_history: GdnRetainedHistory | GdnFlashInferHistory | None = None
         self._request_stopped: torch.Tensor | None = None
@@ -633,6 +635,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
                 conv_states,
                 live_indices,
                 slots,
+                source_pages=source_indices,
             )
             # All layers share these counts. Clear them when their last gather
             # has consumed the history and its accepted convolution taps.
@@ -661,6 +664,11 @@ class GdnAttnBackend(CapacityPrefillBackend):
         if history is None:
             return None
         layer = self._state_layer_ids().index(layer_id)
+        if layer == 0:
+            history.begin_verify(
+                self.state_in_tables[batch_size - 1],
+                self.state_out_tables[batch_size - 1],
+            )
         return gdn_retained_conv_update(
             mixed_qkv,
             conv_weights,
@@ -734,7 +742,9 @@ class GdnAttnBackend(CapacityPrefillBackend):
     ) -> GdnPendingReplay | GdnRetainedReplay | GdnFlashInferReplay | None:
         if self._retained_history is not None:
             index = self._state_layer_ids().index(layer_id)
-            return self._retained_history.descriptor(index, batch)
+            return self._retained_history.descriptor(
+                index, batch, self.state_out_tables[batch - 1]
+            )
         pending = self._pending_state
         if pending is not None and pending.enabled:
             # Banked chain convolution waits for the snapshot and old state
