@@ -146,9 +146,12 @@ launches; the CTA that draws the last ticket resets it.
 tag encodes the step and the layer. The kernel stores and loads each pair as
 one single-copy-atomic 64-bit access that no non-coherent cache serves. The
 step counter is a device tensor that changes once per forward, inside the
-CUDA graph, after the forward's last fused layer. So no write from an earlier
-layer or step can satisfy a poll. All layers share the scratch buffer, and
-nothing clears it.
+CUDA graph, after the forward's last fused layer. So a pair from an earlier
+layer or step does not satisfy a poll. This needs two things from the launches
+that share the buffer: they all use one region layout, and each region holds
+pairs in all of them or plain words in all of them, since two plain words can
+have the bits of a pair. All layers share the scratch buffer, and nothing
+clears it but the stages that zero zero-sentinel words (below).
 
 **A tensor-parallel group runs one plan.** In a plan of several ranks, every
 rank runs the same stages, and a stage can put into another rank's copy of a
@@ -172,6 +175,22 @@ caches. The tag still guards reuse: a word is read only after this launch's
 flag. The choice is a stage's: plain words halve the bytes a consumer
 reads, and the producer waits for its stores to land before the flag.
 
+**A word can be its own flag.** A zero-sentinel word holds its 32-bit
+value complemented, so a stored word is never 0 (all ones, a NaN, is
+stored as another NaN). So it carries floating-point data, or integers
+other than -1, which would read back as that NaN. The producer stores
+the words past the caches and moves on: no wait for its stores and no
+flag. The consumer polls the words themselves, in the same spin as its
+tagged pairs, until none is 0, so the data comes back with the poll
+instead of one round trip after a flag. Tags cannot guard these words,
+so zeros do: one stage, which the plan names, zeroes each word between two
+uses. It does so after the last reader in the same launch or, for words
+that peers write and several tasks read, before the writers of the next
+launch. The words live in a fixed region, at the same offset for every row
+count. The rules for the stages that write, read and zero them are in one
+place, "Zero-sentinel words" in the monokernel package's `README.md`, with
+what the plan checks and what a stage's author must make sure of.
+
 **A step starts and ends in the model.** One step is one forward. The model
 calls `start_step()` on its monokernel state before its layers and
 `finish_step()` after them. The values that cross layers within a step live in
@@ -191,9 +210,11 @@ poll sees its last pairs one round trip after they land.
 Flag polls wait in one atomic poll instruction, with the same time bound and
 fail-stop. They wait for the whole pair, `(tag << 32) | 1`, not the tag alone,
 so the plan names its peer flag regions, and a host that stands in for absent
-ranks (in a single-GPU bench) writes those pairs as raised flags. A stage that
-waits for a flag together with data pairs keeps one tagged poll for both: two
-polls in a row cost a round trip on its critical path.
+ranks (in a single-GPU bench) writes those pairs as raised flags. Such a host
+also writes the absent ranks' words of a fixed peer region, and the plan names
+those ranks, so that a stage that re-arms the region leaves their words. A
+stage that waits for a flag together with data pairs keeps one tagged poll for
+both: two polls in a row cost a round trip on its critical path.
 
 **A stuck poll stops the process.** A poll stops the kernel with an error
 after a bounded wait, which is far longer than a launch. A deadlock or a
