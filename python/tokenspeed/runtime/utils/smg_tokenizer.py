@@ -51,25 +51,37 @@ class SmgTokenizer:
     the token the gateway sends. A token the vocabulary lacks is ``None``,
     not the unknown token's id.
 
+    Args:
+        path: The directory of the tokenizer's files.
+        eos_token: The end-of-sequence token to use instead of the
+            checkpoint's; it must be in the vocabulary.
+
     Attributes:
         path: The directory of the tokenizer's files.
-        eos_token_id: The end-of-sequence token's id; None unless the
-            checkpoint declares the token, where SMG falls back to
+        eos_token_id: The end-of-sequence token's id; None unless the caller
+            or the checkpoint declares the token, where SMG falls back to
             ``<|endoftext|>``.
         additional_stop_token_ids: The ids of the turn-final markers in the
             vocabulary; None when it has none.
     """
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, eos_token: str | None = None):
         from smg.tokenizer import Tokenizer
 
         self.path = path
         self._tokenizer = Tokenizer(path)
         # Engram reads single-token text through the fast-tokenizer backend.
         self.backend_tokenizer = self
-        self.eos_token_id = (
-            self._tokenizer.eos_token_id if self._declares_eos_token() else None
-        )
+        if eos_token is not None:
+            self.eos_token_id = self._tokenizer.token_to_id(str(eos_token))
+            if self.eos_token_id is None:
+                raise ValueError(
+                    f"eos_token {str(eos_token)!r} is not in the vocabulary of {path}"
+                )
+        else:
+            self.eos_token_id = (
+                self._tokenizer.eos_token_id if self._declares_eos_token() else None
+            )
         stop_ids = {
             self._tokenizer.token_to_id(token) for token in _TURN_FINAL_STOP_TOKEN_TEXTS
         } - {None}

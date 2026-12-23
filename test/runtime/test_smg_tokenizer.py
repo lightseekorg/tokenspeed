@@ -24,6 +24,7 @@ tokenizer as through the Hugging Face one."""
 import os
 import sys
 
+import pytest
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 from xgrammar import TokenizerInfo
@@ -84,3 +85,16 @@ def test_a_tiktoken_vocabulary_reaches_the_grammar_compiler_as_its_bytes(tmp_pat
 
     assert vocabulary.decoded_vocab == [b" a", b"\xc3\xa9", b"\xc3", b"<eos>"]
     assert vocabulary.stop_token_ids == [smg.eos_token_id] == [3]
+
+
+def test_a_declared_eos_token_replaces_the_checkpoints(tmp_path):
+    (tmp_path / "tiktoken.model").write_text("IGE= 0\n")
+    (tmp_path / "tokenizer_config.json").write_text(
+        '{"added_tokens_decoder": {"1": {"content": "<eos>", "special": true},'
+        ' "2": {"content": "<end>", "special": true}}, "eos_token": "<eos>"}'
+    )
+
+    assert SmgTokenizer(str(tmp_path)).eos_token_id == 1
+    assert SmgTokenizer(str(tmp_path), eos_token="<end>").eos_token_id == 2
+    with pytest.raises(ValueError, match="'<missing>' is not in the vocabulary"):
+        SmgTokenizer(str(tmp_path), eos_token="<missing>")

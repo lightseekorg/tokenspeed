@@ -1755,6 +1755,13 @@ class HostBootstrap:
                 )
             else:
                 draft_model_config = None
+            tokenizer_kwargs = model_config.tokenizer_kwargs
+            ignored_kwargs = sorted(set(tokenizer_kwargs) - {"eos_token"})
+            if ignored_kwargs:
+                logger.warning(
+                    "The engine reads the gateway's tokenizer, which ignores these "
+                    f"ModelProfile.tokenizer_kwargs: {', '.join(ignored_kwargs)}"
+                )
             # Read source-directory metadata before post-model-init hooks run.
             # The gateway's tokenizer: the ids the engine resolves here are
             # matched against the prompts it sends.
@@ -1763,7 +1770,8 @@ class HostBootstrap:
                     server_args.tokenizer,
                     revision=server_args.revision,
                     download_dir=server_args.download_dir,
-                )
+                ),
+                eos_token=tokenizer_kwargs.get("eos_token"),
             )
             resolve_chunked_prefill_size(server_args, model_config, draft_model_config)
             ngram_context_len = engram_context_len(model_config.hf_text_config)
