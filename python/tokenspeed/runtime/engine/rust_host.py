@@ -211,7 +211,7 @@ from tokenspeed.runtime.utils.network import (
 )
 from tokenspeed.runtime.utils.process import set_parent_death_signal
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
-from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer
+from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer, grammar_vocabulary
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -599,12 +599,12 @@ class GrammarSettings:
     json_framing: JsonFraming | None
 
 
-def grammar_tokenizer_info(tokenizer, vocab_size: int, eos_token_ids) -> str:
+def grammar_tokenizer_info(
+    tokenizer, vocab_size: int, eos_token_ids, smg_tokenizer: SmgTokenizer | None = None
+) -> str:
     """The vocabulary the grammar compiler works over, serialized: as
     xgrammar's Hugging Face integration builds it, ending a grammar on the model's
     EOS ids and the tokenizer's own and extra stop ids."""
-    from xgrammar import TokenizerInfo
-
     stop_token_ids = None
     if eos_token_ids:
         stop_token_ids = set(eos_token_ids)
@@ -615,8 +615,8 @@ def grammar_tokenizer_info(tokenizer, vocab_size: int, eos_token_ids) -> str:
             getattr(tokenizer, "additional_stop_token_ids", None) or ()
         )
         stop_token_ids = sorted(stop_token_ids)
-    return TokenizerInfo.from_huggingface(
-        tokenizer, vocab_size=vocab_size, stop_token_ids=stop_token_ids
+    return grammar_vocabulary(
+        tokenizer, smg_tokenizer, vocab_size, stop_token_ids
     ).serialize_json()
 
 
@@ -2033,17 +2033,20 @@ class HostBootstrap:
             )
             # The gateway's tokenizer: these marker ids are matched against
             # the prompts it sends.
-            reasoning = (
-                reasoning_grammar(
-                    server_args.reasoning_parser,
-                    SmgTokenizer(
-                        get_tokenizer_dir(
-                            server_args.tokenizer,
-                            revision=server_args.revision,
-                            download_dir=server_args.download_dir,
-                        )
-                    ),
+            smg_tokenizer = (
+                SmgTokenizer(
+                    get_tokenizer_dir(
+                        server_args.tokenizer,
+                        revision=server_args.revision,
+                        download_dir=server_args.download_dir,
+                    )
                 )
+                if server_args.reasoning_parser
+                or server_args.grammar_backend == "xgrammar"
+                else None
+            )
+            reasoning = (
+                reasoning_grammar(server_args.reasoning_parser, smg_tokenizer)
                 if server_args.reasoning_parser
                 else None
             )
@@ -2172,6 +2175,7 @@ class HostBootstrap:
                             tokenizer,
                             model_config.vocab_size,
                             model_config.hf_eos_token_id,
+                            smg_tokenizer,
                         ),
                         any_whitespace=not server_args.disable_any_whitespace,
                         compile_timeout_s=float(
@@ -2183,6 +2187,7 @@ class HostBootstrap:
                             server_args.reasoning_parser,
                             tokenizer,
                             model_config.vocab_size,
+                            smg_tokenizer,
                         ),
                     )
                     if server_args.grammar_backend == "xgrammar"

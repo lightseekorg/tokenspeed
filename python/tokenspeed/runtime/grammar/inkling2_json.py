@@ -28,8 +28,12 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING, Any
 
+from tokenspeed.runtime.utils.smg_tokenizer import grammar_vocabulary
+
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
+
+    from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer
 
 _INKLING_CONTROL_TOKENS = (
     "<|endoftext|>",
@@ -191,15 +195,16 @@ def json_framing(
 
 
 def inkling2_json_framing(
-    reasoning_parser: str | None, tokenizer: PreTrainedTokenizerBase, vocab_size: int
+    reasoning_parser: str | None,
+    tokenizer: PreTrainedTokenizerBase,
+    vocab_size: int,
+    smg_tokenizer: SmgTokenizer | None = None,
 ) -> JsonFraming | None:
     """``json_framing`` over the grammar compiler's vocabulary of ``vocab_size``
     tokens for ``--reasoning-parser inkling2``; None for any other parser."""
     if reasoning_parser != "inkling2":
         return None
-    from xgrammar import TokenizerInfo
-
-    vocabulary = TokenizerInfo.from_huggingface(tokenizer, vocab_size=vocab_size)
+    vocabulary = grammar_vocabulary(tokenizer, smg_tokenizer, vocab_size)
     return json_framing(tokenizer, vocabulary.decoded_vocab)
 
 

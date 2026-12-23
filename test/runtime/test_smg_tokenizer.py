@@ -26,10 +26,11 @@ import sys
 
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
+from xgrammar import TokenizerInfo
 
 from tokenspeed.runtime.grammar.reasoning_structural_tag import reasoning_grammar
 from tokenspeed.runtime.models.deepseek_v41_engram import build_compressed_token_map
-from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer
+from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer, grammar_vocabulary
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -60,3 +61,11 @@ def test_smg_tokenizer_matches_the_hugging_face_tokenizer(tmp_path):
         assert reasoning_grammar(parser, smg) == reasoning_grammar(parser, hf)
     assert reasoning_grammar("qwen3", smg).markers == (len(_VOCAB), len(_VOCAB) + 1)
     assert build_compressed_token_map(smg) == build_compressed_token_map(hf)
+    # A grammar's vocabulary read with SMG is the one read from Hugging Face.
+    eos = [hf.convert_tokens_to_ids("<eos>")]
+    assert (
+        grammar_vocabulary(hf, smg, len(hf), eos).serialize_json()
+        == TokenizerInfo.from_huggingface(
+            hf, vocab_size=len(hf), stop_token_ids=eos
+        ).serialize_json()
+    )

@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import os
+
 
 class SmgTokenizer:
     """A checkpoint's tokenizer as SMG loads it, behind the methods the
@@ -32,12 +34,13 @@ class SmgTokenizer:
     not the unknown token's id. A tiktoken vocabulary spells only its
     special tokens, so its other ids have no token text here and the
     grammar compiler's vocabulary still comes from the Hugging Face
-    tokenizer.
+    tokenizer (``grammar_vocabulary``).
     """
 
     def __init__(self, path: str):
         from smg.tokenizer import Tokenizer
 
+        self.path = path
         self._tokenizer = Tokenizer(path)
         # Engram reads single-token text through the fast-tokenizer backend.
         self.backend_tokenizer = self
@@ -61,3 +64,44 @@ class SmgTokenizer:
 
     def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
         return self._tokenizer.decode(ids, skip_special_tokens=skip_special_tokens)
+
+
+def grammar_vocabulary(
+    tokenizer,
+    smg_tokenizer: SmgTokenizer | None,
+    vocab_size: int | None,
+    stop_token_ids: list[int] | None = None,
+):
+    """The grammar compiler's vocabulary (xgrammar's ``TokenizerInfo``) of
+    ``vocab_size`` tokens.
+
+    A ``tokenizer.json`` checkpoint's comes from ``smg_tokenizer``, with the
+    vocabulary type that file declares, as xgrammar's Hugging Face integration
+    reads both from the fast ``tokenizer``. Any other vocabulary, and one whose
+    token spellings disagree with the declared type (which that integration
+    settles by encoding), comes from the Hugging Face ``tokenizer``.
+    """
+    from xgrammar import TokenizerInfo
+
+    path = os.path.join(smg_tokenizer.path, "tokenizer.json") if smg_tokenizer else ""
+    if getattr(tokenizer, "is_fast", False) and os.path.isfile(path):
+        size = vocab_size or len(smg_tokenizer)
+        encoded_vocab = [smg_tokenizer.id_to_token(i) or "" for i in range(size)]
+        with open(path, encoding="utf-8") as file:
+            metadata = TokenizerInfo._detect_metadata_from_hf(file.read())
+        spelled = TokenizerInfo._detect_vocab_type_from_vocab(
+            {token: i for i, token in enumerate(encoded_vocab) if token}
+        )
+        if spelled in (None, metadata["vocab_type"]):
+            if stop_token_ids is None and tokenizer.eos_token_id is not None:
+                stop_token_ids = [tokenizer.eos_token_id]
+            return TokenizerInfo(
+                encoded_vocab,
+                vocab_type=metadata["vocab_type"],
+                vocab_size=size,
+                stop_token_ids=stop_token_ids,
+                add_prefix_space=metadata["add_prefix_space"],
+            )
+    return TokenizerInfo.from_huggingface(
+        tokenizer, vocab_size=vocab_size, stop_token_ids=stop_token_ids
+    )
