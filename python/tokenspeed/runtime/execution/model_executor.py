@@ -2938,7 +2938,6 @@ class ModelExecutor:
                     ctx,
                     output_lengths=empty,
                     request_ends=empty,
-                    graph_bs=1,
                     replay_variant="native",
                     step_id=self._verify_step_id,
                 )
@@ -3211,8 +3210,10 @@ class ModelExecutor:
     ) -> ModelExecutionResult:
         """Execute one scheduled forward operation."""
         if OBSERVER is not None:
-            if self.config.output_length != 1:
-                raise ValueError("Full-logit evidence requires non-speculative W1")
+            if not (
+                self.config.output_length == 1 or self.config.spec_algo == "DFLASH"
+            ):
+                raise ValueError("Full-logit evidence requires width one or DFlash")
             if self.model_runner.mapping.attn.tp_size != OBSERVER.tp_size:
                 raise ValueError("Logit evidence TP differs from the execution mapping")
             OBSERVER.active = bool(forward_op.request_ids)
@@ -3442,6 +3443,18 @@ class ModelExecutor:
                     forward_op.request_pool_indices,
                     num_extends,
                 )
+                if self.drafter.observes_verify_rounds:
+                    self.drafter.prepare_verify_request_metadata(
+                        admission_ids=admission_ids,
+                        request_pool_indices=forward_op.request_pool_indices,
+                        request_ids=forward_op.request_ids,
+                        input_ids=getattr(forward_op, "input_ids", ()),
+                        input_lengths=forward_op.input_lengths,
+                        extend_prefix_lens=getattr(
+                            forward_op, "extend_prefix_lens", ()
+                        ),
+                        prefill_lengths=getattr(forward_op, "prefill_lengths", ()),
+                    )
                 self.drafter.prepare_verify_context_bounds(stop_criteria)
             if timing_enabled:
                 input_fill_done = time.perf_counter()
@@ -3665,13 +3678,28 @@ class ModelExecutor:
                         ) * 1000.0
 
                 if OBSERVER is not None and self._pp_is_last_stage:
+                    graph_bs = self.forward_step.last_graph_bs
+                    verify_layout = ctx.adaptive_verify_layout
+                    if graph_bs is not None:
+                        # Graph replay runs the captured copy. Select its buffer
+                        # here because the Python call to sample() ran at capture.
+                        OBSERVER.last_rows = (
+                            verify_layout.query_capacity
+                            if verify_layout is not None
+                            else graph_bs * self.config.output_length
+                        )
                     OBSERVER.finish(
                         forward_op,
                         self.input_buffers.positions_buf[:total_tokens],
                         output_tokens,
                         output_lengths,
-                        self.forward_step.last_graph_bs,
+                        graph_bs,
                         output_layout=output_layout,
+                        query_start_loc=(
+                            verify_layout.query_start_loc
+                            if verify_layout is not None
+                            else None
+                        ),
                     )
 
                 # Update runtime state on execution_stream (NOT in the CUDA graph).

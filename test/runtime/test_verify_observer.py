@@ -20,9 +20,11 @@
 
 """Behavioral tests for stream-ordered Track A trace capture."""
 
+import hashlib
 import json
 import os
 import runpy
+from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 from threading import Event
@@ -415,6 +417,62 @@ def test_track_a_ep8_jsonl_passes_validator(tmp_path, validate_trace):
         (step, slot) for step in range(3) for slot in range(2)
     }
     assert all(row["routed_expert_stats"] == [_expert_stats()] for row in sidecar)
+
+
+def test_linkage_metadata_is_sparse_and_replay_covers_every_row(tmp_path):
+    digest = hashlib.sha256(b"[8,9]").hexdigest()
+    path = "/models/mora"
+    with VerifyObserver(
+        tmp_path, max_bs=3, emit_padded_rows=True, async_writer=False
+    ) as observer:
+        assert observer.observe_device_round(
+            _round(
+                requests=("seeded", "unseeded"),
+                slots=(1, 0),
+                graph_bs=3,
+                graph_replay=True,
+                checkpoint_path=path,
+                temperature=(0.6, None),
+                seed=(0, None),
+                prompt_sha256=digest,
+            ),
+            **_tensors(2),
+        )
+        assert observer.observe_device_round(
+            _round(1, requests=(), slots=(), graph_bs=3, graph_replay=True)
+        )
+        assert observer(
+            SimpleNamespace(
+                **_tensors(),
+                request_id=("eager",),
+                slot_id=(4,),
+                step_id=2,
+                graph_replay=False,
+                temperature=0.0,
+                seed=0,
+            )
+        )
+    seeded, unseeded, padded, idle, eager = _read_rows(observer.trace_path)
+
+    assert all(row["graph_replay"] is True for row in (seeded, unseeded, padded, idle))
+    assert all(row["checkpoint_path"] == path for row in (seeded, unseeded, padded))
+    assert (seeded["request_id"], seeded["temperature"], seeded["seed"]) == (
+        "seeded",
+        0.6,
+        0,
+    )
+    assert seeded["prompt_sha256"] == unseeded["prompt_sha256"] == digest
+    assert "temperature" not in unseeded and "seed" not in unseeded
+    for row in (padded, idle):
+        assert row["padded"] is True
+        assert {"temperature", "seed", "prompt_sha256"}.isdisjoint(row)
+    assert "checkpoint_path" not in idle
+    assert eager["graph_replay"] is False
+    assert (eager["request_id"], eager["temperature"], eager["seed"]) == (
+        "eager",
+        0.0,
+        0,
+    )
 
 
 @pytest.mark.parametrize("confidence", [[0.3, 0.4, 0.7], [0.5, 0.4, float("inf")]])
@@ -987,3 +1045,156 @@ def test_dflash_direct_observation_end_to_end_passes_validator(
     assert all(r["replay_variant"] == "native" for r in rows)
     report = validate_trace(tmp_path, replicas=1, ep_size=1)
     assert report["status"] == "PASS", report["errors"]
+
+
+def test_dflash_verify_links_chunked_prompts_and_replay(tmp_path, monkeypatch):
+    if not (_HAS_NPU or torch.cuda.is_available()):
+        from tokenspeed_kernel._triton import triton
+
+        if getattr(triton.runtime.driver, "_active", None) is None:
+            monkeypatch.setattr(
+                triton.runtime.driver,
+                "_active",
+                SimpleNamespace(
+                    get_current_target=lambda: SimpleNamespace(backend="cuda")
+                ),
+            )
+
+    from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLayout
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    path = "/models/mora"
+    monkeypatch.setitem(global_server_args_dict, "model_path", path)
+    device = "npu" if _HAS_NPU else ("cuda" if torch.cuda.is_available() else "cpu")
+    buffers = InputBuffers(3, 24, device=device, state_write_padding_pool_index=3)
+    states = RuntimeStates(3, 16, 16, 8, device=device)
+    states.init_draft_confidence(8)
+    states.draft_confidence.fill_(0.5)
+    drafter = DFlash.__new__(DFlash)
+    BaseDrafter.__init__(drafter, 8, input_buffers=buffers, runtime_states=states)
+    drafter.device = torch.device(device)
+    drafter._verify_dump_dir = None
+    drafter._verify_slot_owners = {}
+
+    def prepare(
+        admissions, slots, requests, lengths, *, ids=(), prefixes=(), prompts=()
+    ):
+        drafter.prepare_request_state(admissions, slots, len(prefixes))
+        drafter.prepare_verify_request_metadata(
+            admission_ids=admissions,
+            request_pool_indices=slots,
+            request_ids=requests,
+            input_ids=ids,
+            input_lengths=lengths,
+            extend_prefix_lens=prefixes,
+            prefill_lengths=prompts,
+        )
+
+    with VerifyObserver(
+        tmp_path, max_bs=3, device=device, emit_padded_rows=True, async_writer=False
+    ) as observer:
+        drafter.register_verify_observer(observer)
+        drafter.initialize_verify_capture()
+        prepare(
+            (501, 502),
+            (1, 0),
+            ("cmpl-case", "cmpl-cached"),
+            (2, 1),
+            ids=(8, 9, 99),
+            prefixes=(0, 2),
+            prompts=(4, 3),
+        )
+        prepare(
+            (501,),
+            (1,),
+            ("cmpl-case",),
+            (3,),
+            ids=(9, 10, 11),
+            prefixes=(1,),
+            prompts=(4,),
+        )
+
+        prepare((502, 501), (0, 1), ("cmpl-cached", "cmpl-case"), (8, 8))
+        drafter.prepare_round_sampling(
+            [SamplingParams(temperature=0.8), SamplingParams(temperature=0.6, seed=17)]
+        )
+        buffers.req_pool_indices_buf[:2].copy_(torch.tensor([0, 1], device=device))
+        buffers.seq_lens_buf[:2].fill_(64)
+        ctx = ForwardContext(
+            attn_backend=None,
+            token_to_kv_pool=None,
+            bs=2,
+            num_extends=0,
+            output_layout=ForwardOutputLayout(0, 0, 2, 8),
+            input_num_tokens=16,
+            forward_mode=ForwardMode.DECODE,
+        )
+        accepted = torch.tensor([2, 3], dtype=torch.int32, device=device)
+        ends = torch.zeros(2, dtype=torch.bool, device=device)
+        with drafter.target_forward_context(ctx):
+            drafter.capture_raw_verify_accept_len(ctx, accepted)
+        layout = AdaptiveVerifyLayout(
+            6,
+            8,
+            torch.tensor([0, 2, 5, 5], device=device),
+            torch.tensor([0, 1, 8, 9, 10, 0], device=device),
+        )
+        drafter.observe_round_outcomes(
+            replace(ctx, adaptive_verify_layout=layout),
+            output_lengths=accepted,
+            request_ends=ends,
+            graph_bs=3,
+            replay_variant="packed:query6",
+        )
+        drafter.observe_round_outcomes(
+            replace(ctx, bs=0, adaptive_verify_layout=layout),
+            output_lengths=accepted[:0],
+            request_ends=ends[:0],
+            graph_bs=3,
+            replay_variant="packed:query6",
+        )
+
+        # Reusing slot 1 must not attach the previous admission's digest.
+        monkeypatch.delitem(global_server_args_dict, "model_path")
+        monkeypatch.setitem(global_server_args_dict, "model", path)
+        prepare((503,), (1,), ("cmpl-reused",), (8,))
+        drafter.prepare_round_sampling([SamplingParams(temperature=0.7)])
+        buffers.req_pool_indices_buf[0] = 1
+        ctx = replace(
+            ctx, bs=1, input_num_tokens=8, output_layout=ForwardOutputLayout(0, 0, 1, 8)
+        )
+        with drafter.target_forward_context(ctx):
+            drafter.capture_raw_verify_accept_len(ctx, accepted[:1])
+        drafter.observe_round_outcomes(
+            ctx, output_lengths=accepted[:1], request_ends=ends[:1]
+        )
+
+    cached, seeded, padded, idle, reused = _read_rows(observer.trace_path)
+    assert all(row["graph_replay"] is True for row in (cached, seeded, padded, idle))
+    assert all(
+        row["checkpoint_path"] == path for row in (cached, seeded, padded, idle, reused)
+    )
+    assert (seeded["request_id"], seeded["seed"], seeded["temperature"]) == (
+        "case",
+        17,
+        0.6,
+    )
+    assert seeded["prompt_sha256"] == hashlib.sha256(b"[8,9,10,11]").hexdigest()
+    assert (
+        seeded["valid_flag"] and seeded["qlen"] == seeded["raw_verify_accept_len"] == 3
+    )
+    assert cached["request_id"] == "cached" and cached["temperature"] == 0.8
+    assert "seed" not in cached and "prompt_sha256" not in cached
+    for row in (padded, idle):
+        assert row["padded"] is True
+        assert {"temperature", "seed", "prompt_sha256"}.isdisjoint(row)
+    assert reused["request_id"] == "reused" and reused["slot_generation"] == 1
+    assert reused["graph_replay"] is False and "prompt_sha256" not in reused

@@ -233,10 +233,11 @@ handling mutates the sampler output. Before target packing, the drafter
 captures the candidate IDs, cache frontier, sequence lengths, request slots,
 forced-single mask and available draft confidence into stable device buffers.
 The callback receives those device views alongside raw and committed lengths,
-request end flags, query lengths, admission IDs, slot generations and replay
-geometry. Each slot starts at generation zero and increments when a different
-admission takes ownership. The callback enqueues any copies on the execution
-stream before returning, so subsequent graph replays can reuse the buffers. Confidence
+request end flags, query lengths, external request IDs when available, slot
+generations and replay geometry. Each slot starts at generation zero and
+increments when a different admission takes ownership. The callback enqueues
+any copies on the execution stream before returning, so subsequent graph
+replays can reuse the buffers. Confidence
 columns contain the peak probability, probability of the selected proposal and
 mass outside one peak. Sampled drafts use their recorded proposal law. Point
 drafts can report softmax confidence from the draft head. With a dump directory
@@ -245,3 +246,9 @@ per observed round.
 Fixed-width and forced-native rounds also emit observations. Confidence that
 would normally be skipped on the native BS1 path stays out of the policy's
 feedback when observation is enabled.
+
+Verify JSONL includes the graph replay flag on active, padded, and idle rows,
+and the target checkpoint path when available. Active rows can include
+sampling temperature, seed, and the SHA-256 of the compact JSON prompt token
+array. The drafter assembles the prompt across extend chunks for each slot
+owner. It omits the digest if a cached prefix left part of the prompt unavailable.

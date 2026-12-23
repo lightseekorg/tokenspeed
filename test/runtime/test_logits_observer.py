@@ -64,9 +64,9 @@ def test_logits_observer_capture_round_trip(mode, tmp_path, monkeypatch):
         layout = ForwardOutputLayout(0, 0, 1, 1)
         logits = torch.arange(6, dtype=torch.float32).reshape(2, 3)
         expected = {"decode": ("decode", [6], 2, logits[:1].clone())}
+        observer.sample(torch.zeros(1, 3))
         observer.sample(logits)
         logits.zero_()
-        observer.sample(torch.zeros(1, 3))  # Last eager size differs from replay.
         positions = torch.tensor([6])
         tokens = torch.tensor([2])
         lengths = torch.tensor([1])
@@ -105,14 +105,63 @@ def test_logits_observer_capture_round_trip(mode, tmp_path, monkeypatch):
             "positions": row_positions,
             "input_length": len(row_positions),
             "sampled_token_id": token,
+            "sampled_token_ids": [token],
             "accepted_tokens": 1,
             "graph_bs": graph_bs,
             "dtype": "torch.float32",
+            "native_dtype": "torch.float32",
+            "raw_fp32_source": True,
             "shape": list(tensor.shape),
             "file": name,
             "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
         }
         torch.testing.assert_close(load_file(artifact)["logits"], tensor)
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["native", "packed"])
+def test_dflash_rollout_captures_accepted_prefixes(tmp_path, packed):
+    observer = LogitsObserver(tmp_path, "rollout", 1)
+    batch = ForwardBatch(("first", "second"), (8, 8), 0)
+    layout = ForwardOutputLayout(0, 0, 2, 8)
+    query_start_loc = torch.tensor([0, 3, 5]) if packed else None
+    rows = 6 if packed else 16
+    dtype = torch.float32 if packed else torch.bfloat16
+    logits = torch.arange(rows * 4, dtype=dtype).reshape(rows, 4)
+    observer.sample(torch.zeros(2, 4))
+    observer.sample(logits)
+    output_tokens = torch.arange(16) + 100
+    observer.finish(
+        batch,
+        torch.cat((torch.arange(8) + 11, torch.arange(8) + 29)),
+        output_tokens,
+        torch.tensor([3, 2]),
+        graph_bs=2,
+        output_layout=layout,
+        query_start_loc=query_start_loc,
+    )
+
+    for rid, position, count, token_start, logit_start in (
+        ("first", 11, 3, 0, 0),
+        ("second", 29, 2, 8, 3 if packed else 8),
+    ):
+        rank_dir = tmp_path / rid / "rank-0"
+        record = json.loads((rank_dir / "rows.jsonl").read_text())
+        tokens = output_tokens[token_start : token_start + count].tolist()
+        # This is the per-request contract of extract_rollout_tokens.
+        assert record["positions"] == list(range(position, position + count))
+        assert record["shape"][0] == len(record["positions"])
+        assert record["sampled_token_ids"] == tokens
+        assert record["sampled_token_id"] == tokens[0]
+        assert record["accepted_tokens"] == count
+        assert record["graph_bs"] == 2
+        assert record["native_dtype"] == record["dtype"] == str(dtype)
+        assert record["raw_fp32_source"] is packed
+        torch.testing.assert_close(
+            load_file(rank_dir / record["file"])["logits"],
+            logits[logit_start : logit_start + count],
+            rtol=0,
+            atol=0,
+        )
 
 
 def _check_logits_capture_release_resume(tmp_path):

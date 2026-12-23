@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -96,7 +98,11 @@ from tokenspeed.runtime.sampling.packed_verify import packed_sampling_supported
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.common import maybe_inference_mode
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
-from tokenspeed.runtime.utils.env import dflash_batch_invariant, envs
+from tokenspeed.runtime.utils.env import (
+    dflash_batch_invariant,
+    envs,
+    global_server_args_dict,
+)
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 from tokenspeed.runtime.utils.spec_block_geometry import (
     read_checkpoint_block_size,
@@ -254,6 +260,13 @@ class DFlash(BaseDrafter):
     _adaptive_enabled = False
     _native_bs1 = False
     _adaptive_partial_feedback = False
+    _raw_verify_accept_len: torch.Tensor | None = None
+    _verify_checkpoint_path: str | None = None
+    _verify_external_request_ids: tuple[str, ...] = ()
+    _verify_temperatures: tuple[float | None, ...] = ()
+    _verify_seeds: tuple[int | None, ...] = ()
+    _verify_prompt_sha256: tuple[str | None, ...] = ()
+    _verify_prompts: dict[tuple[int, int], list[int] | str] | None = None
 
     def __init__(
         self,
@@ -353,6 +366,12 @@ class DFlash(BaseDrafter):
         self._verify_inputs: _VerifyInputCapture | None = None
         self._verify_request_ids: tuple[int, ...] = ()
         self._verify_slot_owners: dict[int, tuple[int, int]] = {}
+        self._verify_checkpoint_path = None
+        self._verify_external_request_ids = ()
+        self._verify_temperatures = ()
+        self._verify_seeds = ()
+        self._verify_prompt_sha256 = ()
+        self._verify_prompts = None
         self._verify_dump_dir = envs.TOKENSPEED_VERIFY_DUMP_DIR.get()
         self._init_fused_kv_helper()
         self._init_context_taps()
@@ -618,6 +637,15 @@ class DFlash(BaseDrafter):
         step_id: int | None = None,
     ) -> None:
         raw = self._raw_verify_accept_len
+        if raw is not None:
+            graph_replay = bool(
+                graph_bs is not None
+                and str(replay_variant).lower() not in ("eager", "none", "disabled")
+            )
+            checkpoint = global_server_args_dict.get(
+                "model_path"
+            ) or global_server_args_dict.get("model")
+            self._verify_checkpoint_path = str(checkpoint) if checkpoint else None
         feedback_available_step = step_id + 2 if step_id is not None else None
         if ctx.num_extends != 0:
             has_global_decode = bool(
@@ -657,6 +685,8 @@ class DFlash(BaseDrafter):
                 step_id=step_id,
                 proposal_step_id=step_id,
                 feedback_available_step=feedback_available_step,
+                graph_replay=graph_replay,
+                checkpoint_path=self._verify_checkpoint_path,
             )
             self._emit_verify_observation(observation)
             return
@@ -709,6 +739,8 @@ class DFlash(BaseDrafter):
                     step_id=step_id,
                     proposal_step_id=step_id,
                     feedback_available_step=feedback_available_step,
+                    graph_replay=graph_replay,
+                    checkpoint_path=self._verify_checkpoint_path,
                 )
             else:
                 observed = self._observed_confidence
@@ -730,7 +762,8 @@ class DFlash(BaseDrafter):
                     seq_lens=inputs.seq_lens[:bs],
                     frontier=inputs.frontier[:bs],
                     candidate_ids=inputs.candidate_ids[:bs],
-                    request_id=self._verify_request_ids,
+                    request_id=self._verify_external_request_ids
+                    or self._verify_request_ids,
                     slot_id=inputs.slot_id[:bs],
                     slot_generation=inputs.slot_generation[:bs],
                     forced_single=(
@@ -747,6 +780,11 @@ class DFlash(BaseDrafter):
                     step_id=step_id,
                     proposal_step_id=step_id,
                     feedback_available_step=feedback_available_step,
+                    graph_replay=graph_replay,
+                    checkpoint_path=self._verify_checkpoint_path,
+                    temperature=self._verify_temperatures or None,
+                    seed=self._verify_seeds or None,
+                    prompt_sha256=self._verify_prompt_sha256 or None,
                 )
             self._emit_verify_observation(observation)
         if ctx.bs == 0 or self._adaptive_verify is None or native_bs1 or native_only:
@@ -811,6 +849,8 @@ class DFlash(BaseDrafter):
             for request_id, slot in zip(request_ids, request_pool_indices, strict=True):
                 owner, generation = owners.get(slot, (None, -1))
                 if owner != request_id:
+                    if owner is not None and self._verify_prompts is not None:
+                        self._verify_prompts.pop((slot, owner), None)
                     generation += 1
                     owners[slot] = (request_id, generation)
                 generations.append(generation)
@@ -834,6 +874,53 @@ class DFlash(BaseDrafter):
             self._adaptive_verify.prepare_requests(
                 admission_ids, request_pool_indices, num_extends=num_extends
             )
+
+    @override
+    def prepare_verify_request_metadata(
+        self,
+        *,
+        admission_ids: Sequence[int],
+        request_pool_indices: Sequence[int],
+        request_ids: Sequence[str],
+        input_ids: Sequence[int],
+        input_lengths: Sequence[int],
+        extend_prefix_lens: Sequence[int],
+        prefill_lengths: Sequence[int],
+    ) -> None:
+        self._verify_external_request_ids = tuple(
+            str(rid).removeprefix("cmpl-") for rid in request_ids
+        )
+        owners = tuple(zip(request_pool_indices, admission_ids, strict=True))
+        if self._verify_prompts is None:
+            self._verify_prompts = {}
+        prompts = self._verify_prompts
+        offset = 0
+        for row, prefix_len in enumerate(extend_prefix_lens):
+            owner = owners[row]
+            length = input_lengths[row]
+            prompt_len = prefill_lengths[row]
+            prompt = prompts.get(owner, [])
+            # Replay can overlap tokens already seen. A prefix cache hit can
+            # leave a gap, so only hash a complete prompt observed from token zero.
+            if isinstance(prompt, list) and prefix_len <= len(prompt):
+                seen = len(prompt) - prefix_len
+                end = min(length, prompt_len - prefix_len)
+                if seen < end:
+                    prompt.extend(
+                        int(token) for token in input_ids[offset + seen : offset + end]
+                    )
+                prompts[owner] = (
+                    hashlib.sha256(
+                        json.dumps(prompt, separators=(",", ":")).encode("utf-8")
+                    ).hexdigest()
+                    if len(prompt) == prompt_len
+                    else prompt
+                )
+            offset += length
+        self._verify_prompt_sha256 = tuple(
+            digest if isinstance(digest, str) else None
+            for digest in (prompts.get(owner) for owner in owners)
+        )
 
     def import_slot_state(self, slot, src, stream, *, admission_id: int) -> None:
         super().import_slot_state(slot, src, stream, admission_id=admission_id)
@@ -906,6 +993,19 @@ class DFlash(BaseDrafter):
         )
 
     def prepare_round_sampling(self, sampling_params_list):
+        if self._raw_verify_accept_len is not None:
+            self._verify_temperatures = tuple(
+                (
+                    float(temp)
+                    if (temp := getattr(sp, "temperature", None)) is not None
+                    else None
+                )
+                for sp in sampling_params_list
+            )
+            self._verify_seeds = tuple(
+                int(seed) if (seed := getattr(sp, "seed", None)) is not None else None
+                for sp in sampling_params_list
+            )
         if not self._adaptive_enabled:
             return
         if self._adaptive_npu is not None and is_ascend_verify_native_only():

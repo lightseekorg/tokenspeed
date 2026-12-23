@@ -30,9 +30,8 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
-from functools import partial
 from pathlib import Path
 from threading import Condition, Lock, Thread
 from typing import TYPE_CHECKING, Any, Protocol
@@ -47,6 +46,8 @@ if TYPE_CHECKING:
 _TRACE_DRAFT_WIDTH = 7
 _DUMP_DIR_ENV = "TOKENSPEED_VERIFY_DUMP_DIR"
 _PROB_FIELDS = ("q_max", "q_selected", "excluded_mass")
+_ROUND_LINKAGE_FIELDS = ("graph_replay", "checkpoint_path")
+_REQUEST_LINKAGE_FIELDS = ("temperature", "seed", "prompt_sha256")
 _EXPERT_FIELDS = {
     "layer_id",
     "active_expert_count",
@@ -108,6 +109,11 @@ class VerifyRound:
     forced_single: bool = False
     replay_variant: str = "default"
     routed_expert_stats: dict | list[dict] | None = None
+    graph_replay: bool | None = None
+    checkpoint_path: str | None = None
+    temperature: float | Sequence[float | None] | None = None
+    seed: int | Sequence[int | None] | None = None
+    prompt_sha256: str | Sequence[str | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -252,7 +258,7 @@ class VerifyObserver:
         self._last_step_id = -1
         self._generations: dict[int, tuple[str | int, int]] = {}
         self._dropped_generations: dict[int, _DroppedGeneration] = {}
-        self._callback: Callable[..., bool] | None = None
+        self._callback: Callable[[VerifyObservation], bool] | None = None
 
         directory = Path(dump_dir)
         directory.mkdir(parents=True, exist_ok=True)
@@ -314,6 +320,21 @@ class VerifyObserver:
         valid_flag: torch.Tensor | None = None,
     ) -> None:
         """Supply the scheduling fields for the next execution-thread callback."""
+
+        def observe(observation: VerifyObservation) -> bool:
+            return self.observe_device_round(
+                replace(round_info, **_observation_linkage(observation)),
+                seq_lens=seq_lens,
+                frontier=frontier,
+                candidate_ids=candidate_ids,
+                valid_flag=valid_flag,
+                raw_verify_accept_len=observation.raw_verify_accept_len,
+                committed_len=observation.committed_len,
+                request_ends=observation.request_ends,
+                query_lengths=observation.query_lengths,
+                draft_confidence=observation.draft_confidence,
+            )
+
         with self._condition:
             if self._closed:
                 raise RuntimeError("Verify observer is closed")
@@ -321,14 +342,7 @@ class VerifyObserver:
                 raise RuntimeError(
                     "Previous VerifyObservation callback is still pending"
                 )
-            self._callback = partial(
-                self.observe_device_round,
-                round_info,
-                seq_lens=seq_lens,
-                frontier=frontier,
-                candidate_ids=candidate_ids,
-                valid_flag=valid_flag,
-            )
+            self._callback = observe
 
     def __call__(self, observation: VerifyObservation) -> bool:
         """Accept a prepared snapshot or a self-contained observation."""
@@ -336,13 +350,7 @@ class VerifyObserver:
             callback = self._callback
             self._callback = None
         if callback is not None:
-            return callback(
-                raw_verify_accept_len=observation.raw_verify_accept_len,
-                committed_len=observation.committed_len,
-                request_ends=observation.request_ends,
-                query_lengths=observation.query_lengths,
-                draft_confidence=observation.draft_confidence,
-            )
+            return callback(observation)
 
         seq_lens = getattr(observation, "seq_lens", None)
         if seq_lens is None:
@@ -381,6 +389,7 @@ class VerifyObserver:
                 proposal_kind=getattr(observation, "proposal_kind", "dflash"),
                 replay_variant=getattr(observation, "replay_variant", "default"),
                 routed_expert_stats=getattr(observation, "routed_expert_stats", None),
+                **_observation_linkage(observation),
             ),
             actual_bs=actual_bs,
             slot_ids=getattr(observation, "slot_id", None),
@@ -428,7 +437,7 @@ class VerifyObserver:
         unfilled positions.
         Overrides use active row order. actual_bs selects the active prefix
         when metadata includes graph padding. A scalar forced_single applies
-        to every active row.
+        to every active row, as do scalar request linkage fields.
         """
         slots = round_info.slot_ids if slot_ids is None else slot_ids
         requests = round_info.request_ids
@@ -466,6 +475,16 @@ class VerifyObserver:
                 if len(values) < actual_bs:
                     raise ValueError(f"Supply {name} for every active request")
                 host_rows[name] = tuple(values[:actual_bs])
+        for name in _REQUEST_LINKAGE_FIELDS:
+            values = getattr(round_info, name)
+            if values is None:
+                continue
+            if isinstance(values, Sequence) and not isinstance(values, str):
+                if len(values) < actual_bs:
+                    raise ValueError(f"Supply {name} for every active request")
+                host_rows[name] = tuple(values[:actual_bs])
+            else:
+                host_rows[name] = (values,) * actual_bs
         if "slot_id" in host_rows:
             self._validate_slots(host_rows["slot_id"])
         if any(
@@ -567,6 +586,11 @@ class VerifyObserver:
                     proposal_kind=round_info.proposal_kind,
                     forced_single=forced if isinstance(forced, bool) else False,
                     replay_variant=round_info.replay_variant,
+                    **{
+                        name: value
+                        for name in _ROUND_LINKAGE_FIELDS
+                        if (value := getattr(round_info, name)) is not None
+                    },
                 ),
                 host_rows=host_rows,
                 copied={name: source.shape[0] for name, source in sources.items()},
@@ -821,6 +845,11 @@ class VerifyObserver:
             ended=ended,
             padded=False,
             routed_expert_stats=batch.expert_stats,
+            **{
+                name: data[name][i]
+                for name in _REQUEST_LINKAGE_FIELDS
+                if name in data and data[name][i] is not None
+            },
         )
 
     def _raise_writer_error(self) -> None:
@@ -886,3 +915,11 @@ class VerifyObserver:
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         self.close()
+
+
+def _observation_linkage(observation: VerifyObservation) -> dict:
+    return {
+        name: value
+        for name in (*_ROUND_LINKAGE_FIELDS, *_REQUEST_LINKAGE_FIELDS)
+        if (value := getattr(observation, name, None)) is not None
+    }

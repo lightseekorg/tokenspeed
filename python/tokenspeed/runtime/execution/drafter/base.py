@@ -110,7 +110,7 @@ class VerifyObservation:
     seq_lens: torch.Tensor | None = None
     frontier: torch.Tensor | None = None
     candidate_ids: torch.Tensor | None = None  # [bs, width - 1]
-    request_id: torch.Tensor | tuple[int, ...] | None = None
+    request_id: torch.Tensor | Sequence[str | int] | None = None
     slot_id: torch.Tensor | None = None
     slot_generation: torch.Tensor | None = None
     forced_single: torch.Tensor | None = None
@@ -123,6 +123,11 @@ class VerifyObservation:
     step_id: int | None = None
     proposal_step_id: int | None = None
     feedback_available_step: int | None = None
+    graph_replay: bool | None = None
+    checkpoint_path: str | None = None
+    temperature: float | Sequence[float | None] | None = None
+    seed: int | Sequence[int | None] | None = None
+    prompt_sha256: str | Sequence[str | None] | None = None
 
 
 class BaseDrafter:
@@ -427,6 +432,19 @@ class BaseDrafter:
         num_extends: int,
     ) -> None:
         """Prepare slot-owned draft state for this round's request admissions."""
+
+    def prepare_verify_request_metadata(
+        self,
+        *,
+        admission_ids: Sequence[int],
+        request_pool_indices: Sequence[int],
+        request_ids: Sequence[str],
+        input_ids: Sequence[int],
+        input_lengths: Sequence[int],
+        extend_prefix_lens: Sequence[int],
+        prefill_lengths: Sequence[int],
+    ) -> None:
+        """Collect host request metadata when verify observation is enabled."""
 
     def profile_startup(self, executor: ModelExecutor) -> None:
         """Calibrate final decode graphs before live requests are admitted."""

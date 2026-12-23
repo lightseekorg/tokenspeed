@@ -692,6 +692,7 @@ def test_native_only_dflash_skips_adaptation(
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     monkeypatch.setenv("TOKENSPEED_VERIFY_NATIVE_ONLY", "1")
     monkeypatch.delenv("TOKENSPEED_VERIFY_DUMP_DIR", raising=False)
@@ -782,7 +783,7 @@ def test_native_only_dflash_skips_adaptation(
         drafter.prepare_request_state(request_ids, list(range(bs)), num_extends=0)
 
         drafter._adaptive_layout = object()
-        drafter.prepare_round_sampling([object()] * bs)
+        drafter.prepare_round_sampling([SamplingParams(temperature=0.5, seed=19)] * bs)
         assert drafter._adaptive_layout is None
         with drafter.overlap_decode_graph_token_layout(
             ctx, actual_bs=bs, padded_bs=bs
@@ -808,6 +809,7 @@ def test_native_only_dflash_skips_adaptation(
         assert [row["request_id"] for row in rows] == request_ids
         assert [row["raw_verify_accept_len"] for row in rows] == raw_lengths
         assert [row["committed_len"] for row in rows] == committed_lengths
+        assert all(row["temperature"] == 0.5 and row["seed"] == 19 for row in rows)
         assert all(row["qlen"] == width and row["valid_flag"] for row in rows)
         assert all(row["q_selected"] == [0.5] * (width - 1) for row in rows)
     else:
@@ -2047,6 +2049,7 @@ def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
     from tokenspeed.runtime.execution.types import StopCriteria
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     class CpuEvent:
         def record(self):
@@ -2259,10 +2262,11 @@ def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
         def __init__(self, extends, lengths):
             self._extends = extends
             self.input_lengths = lengths
-            self.request_ids = [f"r{i}" for i in range(len(lengths))]
+            self.request_ids = [f"cmpl-r{i}" for i in range(len(lengths))]
             self.request_pool_indices = list(range(len(lengths)))
             self.extend_prefix_lens = [0] * extends
             self.prefill_lengths = lengths[:extends]
+            self.input_ids = list(range(sum(self.prefill_lengths)))
 
         def num_extends(self):
             return self._extends
@@ -2301,7 +2305,7 @@ def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
     # Step 1: pure prefill across all ranks -> zero observations, step_id=1
     active.execute_forward_op(
         ForwardOp(1, [8]),
-        [SimpleNamespace()],
+        [SamplingParams(seed=17)],
         dp_metadata=dp_prefill,
         ngram_inputs=None,
         request_history_seeds=None,
@@ -2312,7 +2316,7 @@ def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
     )
     extend_rank.execute_forward_op(
         ForwardOp(1, [8]),
-        [SimpleNamespace()],
+        [SamplingParams(seed=17)],
         dp_metadata=dp_prefill,
         ngram_inputs=None,
         request_history_seeds=None,
@@ -2336,7 +2340,7 @@ def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
     # Step 2: mixed prefill + decode across 3 DP ranks (DECODE, EXTEND, IDLE)
     active.execute_forward_op(
         ForwardOp(0, [8]),
-        [SimpleNamespace()],
+        [SamplingParams(seed=17)],
         dp_metadata=dp_mixed,
         ngram_inputs=None,
         request_history_seeds=None,
@@ -2347,7 +2351,7 @@ def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
     )
     extend_rank.execute_forward_op(
         ForwardOp(1, [8]),
-        [SimpleNamespace()],
+        [SamplingParams(seed=17)],
         dp_metadata=dp_mixed,
         ngram_inputs=None,
         request_history_seeds=None,
@@ -2368,7 +2372,7 @@ def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
     for rank, adm in ((active, 10), (extend_rank, 12)):
         rank.execute_forward_op(
             ForwardOp(0, [8]),
-            [SimpleNamespace()],
+            [SamplingParams(seed=17)],
             dp_metadata=dp_decode,
             ngram_inputs=None,
             request_history_seeds=None,
@@ -2390,5 +2394,6 @@ def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
         assert [obs.proposal_step_id for obs in obs_list] == [2, 3]
         assert [obs.feedback_available_step for obs in obs_list] == [4, 5]
     assert [obs.actual_bs for obs in active_obs] == [1, 1]
+    assert all(obs.request_id == ("r0",) and obs.seed == (17,) for obs in active_obs)
     assert [obs.actual_bs for obs in extend_obs] == [0, 1]
     assert [obs.actual_bs for obs in idle_obs] == [0, 0]

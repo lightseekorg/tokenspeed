@@ -53,7 +53,7 @@ class LogitsObserver:
         self.tp_size = tp_size
         self.buffers: dict[int, torch.Tensor] = {}
         self.prefill: torch.Tensor | None = None
-        self.last_eager_rows = 0
+        self.last_rows = 0
         self.sequence = 0
         self.active = False
 
@@ -78,7 +78,7 @@ class LogitsObserver:
         if target.shape != logits.shape or target.dtype != logits.dtype:
             raise RuntimeError("Observed vocabulary geometry changed")
         target.copy_(logits)
-        self.last_eager_rows = rows
+        self.last_rows = rows
 
     def full_prefill(self, logits: torch.Tensor) -> None:
         self.prefill = logits.clone()
@@ -92,6 +92,7 @@ class LogitsObserver:
         graph_bs,
         *,
         output_layout: ForwardOutputLayout | None = None,
+        query_start_loc: torch.Tensor | None = None,
     ):
         rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
         prefill = self.prefill
@@ -107,14 +108,18 @@ class LogitsObserver:
         lengths = list(forward_op.input_lengths)
         positions = positions.detach().cpu().tolist()
         tokens = output_tokens.detach().cpu().reshape(-1).tolist()
-        rows = graph_bs if graph_bs is not None else self.last_eager_rows
+        query_starts = (
+            query_start_loc.detach().cpu().tolist()
+            if query_start_loc is not None
+            else None
+        )
         full_prefill = self.mode == "prefill" and extends > 0
         if full_prefill:
             if prefill is None:
                 raise RuntimeError("Full prefill logits were not captured")
             logits = prefill.detach().cpu()
         else:
-            logits = self.buffers[rows].detach().cpu()
+            logits = self.buffers[self.last_rows].detach().cpu()
         # CPU copies above wait on the execution stream; the next replay may
         # now reuse every captured device buffer without changing these rows.
         offset = 0
@@ -133,16 +138,25 @@ class LogitsObserver:
             target = self.directory / request_id / f"rank-{rank}"
             target.mkdir(parents=True, exist_ok=True)
             phase = "prefill" if row < extends else "decode"
-            tensor = (
-                logits[offset : offset + length]
-                if full_prefill
-                else logits[output_row : output_row + 1]
-            )
-            row_positions = (
-                positions[offset : offset + length]
-                if full_prefill
-                else [positions[offset + length - 1]]
-            )
+            count = int(accepted[row])
+            emitted_tokens = [int(t) for t in tokens[output_row : output_row + count]]
+            if full_prefill:
+                tensor = logits[offset : offset + length]
+                row_positions = positions[offset : offset + length]
+            else:
+                logit_start = (
+                    int(query_starts[row - extends])
+                    if query_starts is not None and row >= extends
+                    else output_row
+                )
+                tensor = logits[logit_start : logit_start + count]
+                if row >= extends and (
+                    (output_layout is not None and output_layout.decode_width > 1)
+                    or length > 1
+                ):
+                    row_positions = positions[offset : offset + count]
+                else:
+                    row_positions = [positions[offset + length - 1]]
             name = f"{self.sequence:06d}-{phase}.safetensors"
             path = target / name
             if path.exists():
@@ -155,10 +169,13 @@ class LogitsObserver:
                 "phase": phase,
                 "positions": row_positions,
                 "input_length": length,
-                "sampled_token_id": tokens[output_row],
-                "accepted_tokens": accepted[row],
+                "sampled_token_id": emitted_tokens[0],
+                "sampled_token_ids": emitted_tokens,
+                "accepted_tokens": count,
                 "graph_bs": graph_bs,
                 "dtype": str(tensor.dtype),
+                "native_dtype": str(tensor.dtype),
+                "raw_fp32_source": tensor.dtype == torch.float32,
                 "shape": list(tensor.shape),
                 "file": name,
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
