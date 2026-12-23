@@ -433,18 +433,18 @@ keeps a row's result independent of the batch, and its PDL order.
 
 `solution="deepgemm"` selects the appropriate block-FP8 kernel for the GPU.
 Explicit overrides are `deepgemm_mm_fp8_blockscale` on SM90 and
-`deepgemm_mm_fp8_blockscale_packed` on SM100/SM103. Serving can opt in with
+`deepgemm_mm_fp8_blockscale_packed` on SM100/SM103/SM107. Serving can opt in with
 `--dense-gemm-backend deepgemm` for standard block-FP8 dense linears. The
 default `auto` route remains unchanged; routed experts use their own backend.
 
-This optional DeepGEMM integration supports SM90, SM100 and SM103, contiguous
+This optional DeepGEMM integration supports SM90, SM100, SM103 and SM107, contiguous
 E4M3 operands A[M,K]/B[N,K], BF16 output, N divisible by 64, and K divisible
 by 128. On Hopper it converts canonical FP32 1x128 activation and 128x128
 weight scales to the required layout without UE8M0 rounding. Conversion is part of each call,
 including graph capture; no persistent weight cache is created. Unsupported
 forced calls fail explicitly. It does not claim batch-invariant numerics.
 
-On SM100/SM103, dense FP8 layers configured for DeepGEMM call
+On SM100/SM103/SM107, dense FP8 layers configured for DeepGEMM call
 `prepare_deepgemm_fp8_weight` after loading. It requantizes weights onto
 power-of-two scales and packs them once. The layer pins DeepGEMM for forward.
 Activations use the registered `packed_ue8m0` quantizer,
@@ -462,7 +462,7 @@ canonical `[groups * N, K / 32]` weight scales out once for the serving kernel
 and returns None where no kernel serves the weights, so callers keep their
 dequantized BF16 path. `has_grouped_fp8_projection` answers the same question
 from the device and shape alone, before any weight is loaded. The DeepGEMM
-kernel (SM100/SM103) takes activation scales packed four per int32, MN-major
+kernel (SM100/SM103/SM107) takes activation scales packed four per int32, MN-major
 and TMA-aligned, which is what `dsv41.rope_quantize_fp8_grouped` writes.
 `grouped_fp8_projection_quantize_fp8` instead writes E4M3 codes of the
 BF16-rounded result with packed scales in that same layout, which
@@ -493,7 +493,7 @@ rows and refreshes a separate MN-major scale buffer at its original address.
 A reload that changes a prepared joint projection's scale format requires a
 new model instance.
 
-On SM100/SM103, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
+On SM100/SM103/SM107, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
 and JIT-compiles each on first use. `warmup_fp8_projections` launches every
 configuration up to a token bound at startup so serving never compiles.
 

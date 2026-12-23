@@ -58,6 +58,7 @@ from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
 from tokenspeed_kernel.workspace import retain_for_capture
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
+from tokenspeed.runtime.engine.scheduler_utils import CompactWindowTable
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     break_point,
@@ -66,6 +67,9 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
+)
 from tokenspeed.runtime.layers.attention.backends.support import CudaGraphSupport
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.deepseek_v41 import DeepseekV41Config
@@ -569,6 +573,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._max_decode_bs = 0
         self._block_table_dirty_cols: dict[str, int] = {}
         self._block_table_dirty_rows: dict[str, int] = {}
+        self._windowed_dirty_spans: dict[str, torch.Tensor] = {}
+        self._windowed_dirty: dict[str, bool] = {}
         self._swa_plans: dict[tuple[ForwardMode, int], V41SWAQueryPlan] = {}
         self._sharded_swa_plans: dict[tuple[int, int], tuple] = {}
         self._prefill_spans: tuple[V41PrefillSpan, ...] = ()
@@ -680,6 +686,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._max_decode_bs = 0
         self._block_table_dirty_cols.clear()
         self._block_table_dirty_rows.clear()
+        self._windowed_dirty_spans.clear()
+        self._windowed_dirty.clear()
         self._swa_plans.clear()
         self._sharded_swa_plans.clear()
         self._prefill_layouts.clear()
@@ -756,6 +764,32 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._block_table_dirty_rows = {
             gid: 0 for gid in self._decode_buffers.block_tables
         }
+        self._windowed_dirty_spans = {
+            gid: torch.zeros((max_bs, 2), dtype=torch.int32, device=self.device)
+            for gid in self._decode_buffers.block_tables
+        }
+        self._windowed_dirty = {gid: False for gid in self._decode_buffers.block_tables}
+
+    def compact_decode_block_table_groups(self) -> frozenset[str]:
+        """Return replayable groups updated directly from compact windows."""
+        return frozenset({V41_SWA_GROUP_ID, V41_COMPRESSOR_TAIL_GROUP_ID})
+
+    def warmup_decode_kernels(self) -> None:
+        """Precompile decode kernels only live requests invoke."""
+        from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+            update_windowed_page_table,
+        )
+
+        # Graph capture uses dense placeholder tables; compile the windowed
+        # updater on tiny scratch tensors so the first live step never JITs.
+        scratch_win = torch.zeros((1, 1), dtype=torch.int32, device=self.device)
+        scratch_first = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        scratch_out = torch.zeros((1, 1), dtype=torch.int32, device=self.device)
+        scratch_spans = torch.zeros((1, 2), dtype=torch.int32, device=self.device)
+        update_windowed_page_table(
+            scratch_win, scratch_first, scratch_out, scratch_spans, 1
+        )
+        super().warmup_decode_kernels()
 
     def _decode_view(self, bs: int, num_tokens: int | None = None) -> V41Metadata:
         if self._decode_buffers is None or not 0 <= bs <= self._max_decode_bs:
@@ -785,6 +819,36 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
     def _check_tables(self, block_tables: Mapping[str, torch.Tensor], bs: int) -> None:
         for gid in V41_GROUP_GEOMETRY:
+            if gid not in block_tables:
+                raise ValueError(f"V4.1 missing cache block table: {gid}")
+            t = block_tables[gid]
+            if t.ndim != 2 or t.shape[0] < bs or t.dtype != torch.int32:
+                raise ValueError(f"V4.1 {gid} requires int32 [>= batch, columns] table")
+
+    def _check_decode_tables(
+        self,
+        block_tables: Mapping[str, torch.Tensor],
+        compact_windows: Mapping[str, CompactWindowTable],
+        bs: int,
+    ) -> None:
+        for gid in V41_GROUP_GEOMETRY:
+            if gid in compact_windows:
+                if gid in block_tables:
+                    raise ValueError(f"V4.1 {gid} cannot be both dense and compact")
+                cw = compact_windows[gid]
+                if (
+                    cw.windows.ndim != 2
+                    or cw.windows.shape[0] < bs
+                    or cw.windows.dtype != torch.int32
+                    or cw.first_cols.ndim != 1
+                    or cw.first_cols.shape[0] < bs
+                    or cw.first_cols.dtype != torch.int32
+                    or cw.columns < cw.windows.shape[1]
+                ):
+                    raise ValueError(
+                        f"V4.1 {gid} requires int32 [>= batch, width] compact window"
+                    )
+                continue
             if gid not in block_tables:
                 raise ValueError(f"V4.1 missing cache block table: {gid}")
             t = block_tables[gid]
@@ -834,7 +898,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             raise ValueError("V4.1 refresh requires decode or idle mode")
         if not 0 <= num_extends <= actual_bs <= bs:
             raise ValueError("V4.1 invalid live/decode batch sizes")
-        self._check_tables(block_tables, actual_bs)
+        compact_windows: Mapping[str, CompactWindowTable] = (
+            block_tables.compact_windows
+            if isinstance(block_tables, BatchBlockTables)
+            else {}
+        )
+        self._check_decode_tables(block_tables, compact_windows, actual_bs)
         if num_extends:
             for key in [k for k in self._swa_plans if k[0] is ForwardMode.DECODE]:
                 del self._swa_plans[key]
@@ -846,15 +915,66 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         meta = self._decode_view(bs, num_tokens)
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
             copy_page_table,
+            update_windowed_page_table,
         )
 
         for gid, dest in meta.block_tables.items():
+            if gid in compact_windows:
+                cw = compact_windows[gid]
+                if cw.columns > dest.shape[1]:
+                    raise ValueError(
+                        f"V4.1 {gid} table exceeds initialized context capacity"
+                    )
+                prev_cols = self._block_table_dirty_cols.get(gid, dest.shape[1])
+                prev_rows = self._block_table_dirty_rows.get(gid, self._max_decode_bs)
+                if prev_cols > 0 and prev_rows > 0:
+                    self._decode_buffers.block_tables[gid][
+                        :prev_rows, :prev_cols
+                    ].zero_()
+                    self._block_table_dirty_cols[gid] = 0
+                    self._block_table_dirty_rows[gid] = 0
+                    self._windowed_dirty_spans[gid].zero_()
+                update_windowed_page_table(
+                    cw.windows,
+                    cw.first_cols,
+                    dest,
+                    self._windowed_dirty_spans[gid][:bs],
+                    actual_bs,
+                )
+                self._windowed_dirty[gid] = True
+                continue
+
             src = block_tables[gid]
             src_cols = src.shape[1]
             if src_cols > dest.shape[1]:
                 raise ValueError(
                     f"V4.1 {gid} table exceeds initialized context capacity"
                 )
+            # Packed-target refresh passes the persistent table itself; skip
+            # self-copy so windowed-dirty entries stay intact. Reject partial
+            # aliases that would mutate ``src`` before copying.
+            src_storage = src.untyped_storage().data_ptr()
+            dest_storage = dest.untyped_storage().data_ptr()
+            if src_storage == dest_storage:
+                if (
+                    src.data_ptr() == dest.data_ptr()
+                    and src.shape == dest.shape
+                    and src.stride() == dest.stride()
+                    and actual_bs == bs
+                ):
+                    continue
+                raise ValueError(
+                    f"V4.1 {gid} table aliases persistent decode storage with "
+                    f"mismatched shape/bounds ({tuple(src.shape)}, actual_bs={actual_bs}) "
+                    f"vs ({tuple(dest.shape)}, bs={bs})"
+                )
+            if self._windowed_dirty.get(gid, False):
+                full_dest = self._decode_buffers.block_tables[gid]
+                spans = self._windowed_dirty_spans[gid]
+                update_windowed_page_table(
+                    full_dest[:0, :0], spans[:0, 0], full_dest, spans, 0
+                )
+                self._windowed_dirty[gid] = False
             prev_cols = self._block_table_dirty_cols.get(gid, dest.shape[1])
             prev_rows = self._block_table_dirty_rows.get(gid, self._max_decode_bs)
             copy_cols = min(dest.shape[1], max(prev_cols, src_cols))

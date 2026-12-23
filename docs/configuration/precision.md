@@ -47,7 +47,7 @@ projections follow the checkpoint.
 
 Group128 quantizes floating weights once after loading with 128×128 block
 scales and dynamically quantizes activation rows in groups of 128 channels.
-The GEMM returns the model's floating activation dtype. On SM100/SM103,
+The GEMM returns the model's floating activation dtype. On SM100/SM103/SM107,
 `--dense-gemm-backend deepgemm` prepares UE8M0 weight scales and writes
 activation scales directly into the packed layout. The `auto` backend uses
 FP32 scales for this online block FP8 path.

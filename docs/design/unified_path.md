@@ -613,6 +613,14 @@ int64 before multiplying a page by its size. Eager, captured and draft
 windows all publish int64 slots, including after ownership translation.
 Cache binding checks the translated page and slot ranges before allocation.
 
+Replayable sliding-window groups declared via
+`compact_decode_block_table_groups()` (DeepSeek V4.1's SWA and compressor-tail
+groups) skip full-width expansion during pure decode: the scheduler bridge
+carries their compact `(windows, first_cols)` views inside the same single H2D
+upload, and `refresh_decode_metadata` updates the persistent decode tables in
+place with `update_windowed_page_table`, tracking each row's active column span
+in `attention_state` so stale spans clear without touching reclaimed columns.
+
 Helpers that memoize tensors created inside capture must not return those
 tensors to eager callers. Keeping a Python reference preserves the allocation,
 but an earlier graph sharing the same private pool can overwrite its contents
@@ -1107,7 +1115,7 @@ the same stage gathers the Engram layer's rows on the HC stream beside the
 preceding layer's own FFN and joins the fork before returning complete rows.
 The fork opens after the attention break, so this overlap relies on the FFN
 holding no graph break; a decode monokernel launch skips Engram prefetch.
-On SM100/SM103, target and DSpark decode use packed CuTe mHC for up to 16
+On SM100/SM103/SM107, target and DSpark decode use packed CuTe mHC for up to 16
 local attention rows or 336 local FFN rows after padding and row selection.
 Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.
 Eligible shifted MegaMHC joins run inside the prefill graph segments. Warmup

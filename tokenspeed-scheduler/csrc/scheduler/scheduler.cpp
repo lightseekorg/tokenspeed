@@ -120,7 +120,7 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
       disk_transfers_{config_.HasDiskCache() ? std::make_unique<DiskTransferManager>(coordinator_, *config_.disk_config)
                                              : nullptr},
       shared_l2_proxy_{config_.shared_l2_config ? std::make_unique<SharedL2Proxy>(coordinator_) : nullptr},
-      peer_exports_{config_.peer_config ? std::make_unique<PeerExports>(*config_.peer_config) : nullptr},
+      peer_offer_tickets_{config_.peer_config ? std::make_unique<PeerExports>(*config_.peer_config) : nullptr},
       peer_host_landings_{config_.peer_config && config_.role != Role::kD
                               ? std::make_unique<PeerHostLandings>(coordinator_, *config_.peer_config)
                               : nullptr} {
@@ -175,9 +175,7 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     if (checkpoints_.retention.demote_superseded && has_state_group) {
         checkpoint_lineage_.emplace();
     }
-    // A peer's complete read demotes the holder's copy (PeerExports::Release)
-    // through the same marks.
-    coordinator_.SetCheckpointDemotion(checkpoint_lineage_.has_value() || peer_exports_ != nullptr);
+    coordinator_.SetCheckpointDemotion(checkpoint_lineage_.has_value());
     if (config_.peer_config) {
         next_peer_lease_ = config_.peer_config->incarnation << 32;
     }
@@ -1394,7 +1392,7 @@ void Scheduler::preparePrefetchStage(bool planning_forward) {
         ProfileSpan profile_span{"Scheduler::prepareDisk"};
         for (const auto& request : requests_) prepareDisk(*request);
     }
-    if (peer_exports_) {
+    if (config_.peer_config) {
         ProfileSpan profile_span{"Scheduler::preparePeer"};
         for (const auto& request : requests_) preparePeer(*request, planning_forward);
     }
@@ -1452,7 +1450,7 @@ bool Scheduler::collectPrefetchOperations(ExecutionPlan& plan, bool include_back
 ExecutionPlan Scheduler::PreparePrefetch() {
     ProfileSpan profile_span{"Scheduler::PreparePrefetch"};
     ExecutionPlan plan;
-    if (!storage_transfers_ && !disk_transfers_ && !peer_exports_) {
+    if (!storage_transfers_ && !disk_transfers_ && !config_.peer_config) {
         return plan;
     }
     const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();

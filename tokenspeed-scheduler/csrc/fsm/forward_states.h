@@ -144,8 +144,7 @@ struct StorageReadyHold {
 
 // Resources shared by pre-admission states. Moving a state carries the hold
 // with it, including when a PD bootstrap completes after the L3 read.
-// A holder's answer to a waiting prompt's lookup: the boundary it soft-pinned
-// under the lease (docs/rfcs/0004-peer-prefix-sharing.md).
+// A holder's offered boundary. PIN revalidates the pages before the read.
 struct PeerHit {
     PeerLeaseId lease;
     std::int32_t num_tokens{0};

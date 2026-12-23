@@ -191,7 +191,15 @@ Greedy requests on a mixed sampling backend retain that backend's q storage.
 | `flashinfer` and `flashinfer_full` | Pool-indexed FP32 chains. Full also applies penalties, bias and min-p. FlashInfer supports recursive trees. |
 | `triton` and `triton_full` | Dense chain rejection sampling, including top-p-only and mixed batches. Full applies the supported logit processors. Triton also supports sparse selector chains and recursive trees. |
 | `sonic` | Chain rejection against the full target softmax for unfiltered requests. Filtered draws use the top 128 candidates. Recursive tree rejection is unsupported. |
-| `ascend_full` | Single-step sampling. Its current chain operator cannot consume `q`. |
+| `ascend_full` | Single-step sampling and standard chain rejection sampling for stepwise and block proposals with full-vocabulary FP32 proposal rows and matching sampled IDs for PD handoff. The target-only fused operator runs only for single-step sampling. |
+
+On Ascend, disaggregated Decode uses a separate CPU random stream so its
+first acceptance test cannot reuse Prefill's first token draw. Before its
+first verification, Decode counts the token emitted by Prefill once for
+frequency, presence and repetition penalties. A retraction preserves that
+accounting and the random stream.
+Only sampled draft writers draw proposal noise. Deterministic point proposals
+leave the target stream unchanged.
 
 Sonic captures a separate decode graph for batches containing unfiltered
 stochastic requests. It computes full target probabilities for the batch
@@ -417,7 +425,10 @@ CUDA graphs. Adaptive DSpark uses token-wise verification. This drafter
 does not support `triton` or `triton_full`.
 
 Compare throughput at the same filter settings. Unfiltered block verification
-on both FlashInfer and Triton normalizes full target rows.
+on both FlashInfer and Triton normalizes full target rows. For dense
+FlashInfer verification with at least 65,536 tokens in the vocabulary and
+fused filtering, unfiltered requests can use the softmax output directly.
+Other requests in the batch still apply their own Top-K and Top-P limits.
 
 Sampled drafts follow the request temperature. Greedy drafts record one-hot
 proposals. Target filtering and grammar masks still apply before

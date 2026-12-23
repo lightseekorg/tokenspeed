@@ -243,6 +243,7 @@ class GdnWYKernel:
         normalize: Whether to L2-normalize q and k rows in FP32.
         tree: Whether per-token ancestor bitmasks replace the causal mask.
         replay: Whether to fill the raw replay payload while reading operands.
+        packed: Whether the input/output token rows use CSR boundaries.
         enable_pdl: Whether to launch with programmatic dependent launch.
         accumulators: MMA accumulator fragments per output tile (1 or 2).
         value_tile: Value columns handled per CTA tile (64 or 128).
@@ -278,7 +279,9 @@ class GdnWYKernel:
         gram_rows: int,
         key_chunk: int,
         pipeline_stages: int,
+        packed: bool,
     ):
+        self.packed = packed
         self.heads = heads
         self.vheads = vheads
         self.value_dim = value_dim
@@ -294,7 +297,7 @@ class GdnWYKernel:
         self.use_tma_qkv = use_tma_qkv
         self.use_tma_state = use_tma_state
         self.reuse_tma_value = (
-            num_householder == 1 and token_bound == 16 and use_tma_qkv
+            num_householder == 1 and token_bound == 16 and use_tma_qkv and not packed
         )
         self.tma_value_columns = value_tile + (8 if self.reuse_tma_value else 0)
         self.gram_rows = gram_rows
@@ -527,6 +530,7 @@ class GdnWYKernel:
         atoms: tuple,
         sources: tuple,
         batch: Int32,
+        token_start: Int32,
         head: Int32,
         hv: Int32,
         tile: Int32,
@@ -554,6 +558,7 @@ class GdnWYKernel:
                 ``(tokens, 128, heads, batch)``; the head dimension is H for Q/K
                 and HV for V.
             batch: Request index in the source tensors.
+            token_start: CSR start in the shared token dimension, or zero.
             head: Query/key head index.
             hv: Value head index.
             tile: Value tile index; columns start at ``tile * value_tile``.
@@ -586,7 +591,8 @@ class GdnWYKernel:
                     source_column = tile * self.value_tile
                     source_tile = 0
                 source = cute.domain_offset(
-                    (stage * self.token_chunk, source_column, 0, 0), sources[i]
+                    (token_start + stage * self.token_chunk, source_column, 0, 0),
+                    sources[i],
                 )
                 tile_qk = cute.local_tile(
                     source,
@@ -619,7 +625,7 @@ class GdnWYKernel:
         """Compute the output-only WY verification, one value tile per CTA.
 
         The grid maps one CTA of 128 threads (four warps) to each (request,
-        value head, value tile) triple. ``operands`` packs twelve raw gmem
+        value head, value tile) triple. ``operands`` packs thirteen raw gmem
         pointers in this order:
 
         - ``q``, ``k``: BF16/FP16 ``[B, T, H, 128]``.
@@ -635,12 +641,13 @@ class GdnWYKernel:
           ``[B*T, H*128 + HV*128 + 2*HV]``, or a placeholder when
           ``self.replay`` is off.
         - ``out``: ``q``-dtype output ``[B, T, HV, 128]``.
+        - ``indptr``: optional CSR offsets for compact input and output rows.
 
         ``strides`` packs the element strides of ``q``, ``k``, ``v``, ``a``
         and ``b``, followed by the pool row stride.
 
         Args:
-            operands: The twelve raw pointers described above.
+            operands: The thirteen raw pointers described above.
             strides: Per-operand element strides ``(qs, ks, vs, as_, bs, ps)``.
             tokens: Runtime token count per request, at most ``token_bound``.
             scale: Query scale multiplied into the normalized queries.
@@ -654,17 +661,26 @@ class GdnWYKernel:
         warp, lane = tid // 32, tid % 32
         nh, tile, _ = cute.arch.block_idx()
         batch, hv = nh // self.vheads, nh % self.vheads
-        output_start = Int64(batch) * tokens
         head = hv // (self.vheads // self.heads)
         col_base = tile * self.value_tile
         tensors = tuple(
             cute.make_tensor(p, cute.make_layout(9223372036854775807)) for p in operands
         )
-        q, k, v, a, b, A_log, dt_bias, pool, indices, tree, replay, out = tensors
+        q, k, v, a, b, A_log, dt_bias, pool, indices, tree, replay, out, indptr = (
+            tensors
+        )
         qs, ks, vs, as_, bs, ps = strides
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
+        input_batch = Int64(batch)
+        input_start = Int64(0)
+        output_start = Int64(batch) * tokens
+        if cutlass.const_expr(self.packed):
+            input_batch = Int64(0)
+            input_start = Int64(indptr[batch])
+            output_start = input_start
+            tokens = Int32(Int64(indptr[batch + 1]) - input_start)
         smem = cutlass.utils.SmemAllocator()
         # Short-window MMA reads eight padded token rows, never sixteen.
         workspace_rows = 8 if self.token_bound <= 8 else 16
@@ -761,7 +777,8 @@ class GdnWYKernel:
                 qkv_barrier,
                 atoms,
                 sources,
-                batch,
+                Int32(input_batch),
+                Int32(input_start),
                 head,
                 hv,
                 tile,
@@ -783,8 +800,12 @@ class GdnWYKernel:
             prefetched_log = A_log.element_type(0)
             prefetched_bias = dt_bias.element_type(0)
             if tid < tokens:
-                prefetched_a = a[Int64(batch) * as_[0] + tid * as_[1] + hv * as_[2]]
-                prefetched_b = b[Int64(batch) * bs[0] + tid * bs[1] + hv * bs[2]]
+                prefetched_a = a[
+                    input_batch * as_[0] + (input_start + tid) * as_[1] + hv * as_[2]
+                ]
+                prefetched_b = b[
+                    input_batch * bs[0] + (input_start + tid) * bs[1] + hv * bs[2]
+                ]
                 prefetched_log = A_log[hv]
                 prefetched_bias = dt_bias[hv]
         if cutlass.const_expr(self.num_householder == 1 and self.token_bound == 4):
@@ -826,7 +847,8 @@ class GdnWYKernel:
                 qkv_barrier,
                 atoms,
                 sources,
-                batch,
+                Int32(input_batch),
+                Int32(input_start),
                 head,
                 hv,
                 tile,
@@ -883,8 +905,16 @@ class GdnWYKernel:
                                     ]
                                 )
                         else:
-                            q_offset = Int64(batch) * qs[0] + row * qs[1] + head * qs[2]
-                            k_offset = Int64(batch) * ks[0] + row * ks[1] + head * ks[2]
+                            q_offset = (
+                                input_batch * qs[0]
+                                + (input_start + row) * qs[1]
+                                + head * qs[2]
+                            )
+                            k_offset = (
+                                input_batch * ks[0]
+                                + (input_start + row) * ks[1]
+                                + head * ks[2]
+                            )
                             q_address = q.iterator.toint() + q_offset * 2
                             k_address = k.iterator.toint() + k_offset * 2
                             if (
@@ -955,9 +985,19 @@ class GdnWYKernel:
                         )
                     else:
                         av = Float32(
-                            a[Int64(batch) * as_[0] + tid * as_[1] + hv * as_[2]]
+                            a[
+                                input_batch * as_[0]
+                                + (input_start + tid) * as_[1]
+                                + hv * as_[2]
+                            ]
                         )
-                        bv = Float32(b[Int64(batch) * bs[0] + tid * bs[1] + hv * bs[2]])
+                        bv = Float32(
+                            b[
+                                input_batch * bs[0]
+                                + (input_start + tid) * bs[1]
+                                + hv * bs[2]
+                            ]
+                        )
                         gate_log, gate_bias = Float32(A_log[hv]), Float32(dt_bias[hv])
                     x = av + gate_bias
                     sp = x
@@ -1010,8 +1050,8 @@ class GdnWYKernel:
                                 )
                         else:
                             vector_base = (
-                                Int64(batch) * vs[0]
-                                + vector_row * vs[1]
+                                input_batch * vs[0]
+                                + (input_start + vector_row) * vs[1]
                                 + hv * vs[2]
                                 + (col_base + vector_col) * vs[4]
                             )
@@ -1759,6 +1799,8 @@ def launch_gdn_wy(
     use_qk_l2norm: bool,
     tree_ancestors: torch.Tensor | None,
     replay_payload: torch.Tensor | None,
+    query_start_loc: torch.Tensor | None,
+    verify_width: int,
 ) -> torch.Tensor:
     """Launch GDN / GDP WY verification with cached CuTe specializations.
 
@@ -1781,7 +1823,17 @@ def launch_gdn_wy(
     v5 = v.unsqueeze(3) if v.ndim == 4 else v
     b4 = b.unsqueeze(3) if b.ndim == 3 else b
     HV, V = v5.shape[2], v5.shape[4]
-    out = q.new_empty((B, T, HV, V))
+    packed = query_start_loc is not None
+    if packed and (
+        num_householder != 1
+        or decay_lower_bound is not None
+        or tree_ancestors is not None
+        or replay_payload is not None
+    ):
+        raise ValueError("packed WY requires output-only GDN chain verification")
+    out = q.new_zeros((B, T, HV, V)) if packed else q.new_empty((B, T, HV, V))
+    if packed:
+        B, T = query_start_loc.numel() - 1, verify_width
     if B == 0:
         return out
     tensors = (
@@ -1797,6 +1849,7 @@ def launch_gdn_wy(
         tree_ancestors if tree_ancestors is not None else initial_state_indices,
         replay_payload if replay_payload is not None else out,
         out,
+        query_start_loc if packed else initial_state_indices,
     )
     dtypes = {
         torch.bfloat16: cutlass.BFloat16,
@@ -1820,7 +1873,11 @@ def launch_gdn_wy(
     pdl = pdl_enabled()
     k4 = k.squeeze(3) if k.ndim == 5 else k
     v4 = v.squeeze(3) if v.ndim == 5 else v
-    use_tma_qkv = num_householder == 1 and all(
+    # TMA uses signed 32-bit coordinates, including the final padded tile.
+    qkv_tma_supported = num_householder == 1 and (
+        not packed or (T <= 8 and q.shape[1] <= 2**31 - 1 - 8)
+    )
+    use_tma_qkv = qkv_tma_supported and all(
         x.data_ptr() % 16 == 0
         and x.stride(3) == 1
         and all(s * x.element_size() % 16 == 0 for s in x.stride()[:3])
@@ -1878,6 +1935,7 @@ def launch_gdn_wy(
         replay_payload is not None,
         pdl,
         token_bound,
+        packed,
     )
     key = (*signature, use_tma_qkv, use_tma_state, *config)
     with torch.cuda.device(q.device):
@@ -1896,7 +1954,7 @@ def launch_gdn_wy(
         warming_up = is_warming_up()
         if warming_up or key not in _COMPILED:
             # Different graph captures can require different alignment and launch tiers.
-            qkv_variants = (False, True) if num_householder == 1 else (False,)
+            qkv_variants = (False, True) if qkv_tma_supported else (False,)
             for qkv_variant in qkv_variants:
                 for state_variant in (False, True):
                     if warming_up:
@@ -1995,6 +2053,7 @@ def launch_gdn_wy(
                                 gram_rows,
                                 key_chunk,
                                 stages,
+                                packed,
                             ),
                             *variant_args,
                         )

@@ -699,6 +699,7 @@ def _dflash2(states: RuntimeStates) -> DFlash2:
     """A DFlash2 with the fields bind_sampling_backend reads, as its
     constructor leaves them (no draft model here)."""
     drafter = DFlash2.__new__(DFlash2)
+    drafter._adaptive_enabled = False
     drafter.runtime_states = states
     drafter.spec_num_tokens = N
     drafter.selector_top_k = K
@@ -780,6 +781,7 @@ def _executor_config(spec_algo: str | None) -> ModelExecutorConfig:
         prefill_graph_capture_batch_sizes=None,
         full_vocab_top_k=0,
         input_logprob_chunk_tokens=N,
+        enable_adaptive_verify=False,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,
@@ -864,6 +866,7 @@ def test_dspark_keeps_the_dense_q_and_the_shared_sampler():
     executor.drafter = None
 
     drafter = DSpark.__new__(DSpark)
+    drafter._adaptive_enabled = False
     drafter._shares_dp_head = False
     BaseDrafter.__init__(
         drafter,

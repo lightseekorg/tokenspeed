@@ -442,6 +442,16 @@ class CachePoolBinding:
             *(child.deferred_decode_state_groups() for child in self.child_backends())
         )
 
+    def compact_decode_block_table_groups(self) -> frozenset[str]:
+        """Return cache groups refreshed directly from compact decode windows.
+
+        Groups listed here skip full-width expansion during pure decode; every
+        pure-decode consumer must read the persistent decode table populated by
+        ``refresh_decode_metadata`` rather than indexing ``block_tables[gid]``.
+        Default: none.
+        """
+        return frozenset()
+
     def slot_state_exporters(self) -> tuple[CachePoolBinding, ...]:
         """This node and every node below it, each imaging its own rows.
 
@@ -570,6 +580,8 @@ class AttentionBackend(CachePoolBinding, ABC):
     # cannot attend a shard refuses one (``reject_query_shard``). A subclass that
     # skips ``__init__`` sets it from its config or the child it wraps.
     query_sharded: bool = False
+
+    supports_packed_verify = False
 
     @property
     def stores_in_forward_state_checkpoints(self) -> bool:

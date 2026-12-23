@@ -47,10 +47,6 @@ PrefillDone DestinationReadyEvent::operator()(PrefillAwaitingDestination&& state
     return PrefillDone{std::move(state.resources), state.window, state.ReserveNumTokensInNextScheduleEvent()};
 }
 
-Finished SucceededEvent::operator()(Decoding&& /*state*/) {
-    return Finished{};
-}
-
 PrefillDone RemotePrefillDoneEvent::operator()(RemotePrefilling&& state) {
     PrefillDone prefill_done{std::move(state.resources), state.window, state.ReserveNumTokensInNextScheduleEvent()};
     prefill_done.ExtendResultTokens({bootstrap_token});

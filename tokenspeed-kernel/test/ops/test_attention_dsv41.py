@@ -247,6 +247,58 @@ def test_cache_gather_output_rows_past_int32(device):
     torch.testing.assert_close(sentinel, torch.full_like(sentinel, -7.0))
 
 
+@pytest.mark.parametrize("fmt", ["index", "global", "swa"])
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+def test_cache_gather_vectorized_matches_strided_fallback(device, fmt, slot_dtype):
+    """Vectorized u32 gather matches fallback bit-for-bit across LCM strides."""
+    from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41_triton
+
+    row_bytes = _LAYOUTS[fmt][3]
+    pages = 6
+    # Strided LCM-style pool (page stride > 64 * row_bytes, multiple of 4)
+    # alongside a shifted non-4-byte-aligned view that exercises _gather_kernel.
+    lcm_page_stride = 64 * row_bytes + 512
+    raw = torch.randint(
+        0, 256, (pages * lcm_page_stride + 3,), dtype=torch.uint8, device=device
+    )
+    # Cover all 16 E2M1 nibbles (including -0.0 code 8) and edge scale bytes.
+    raw[:256] = torch.arange(256, dtype=torch.uint8, device=device)
+    vec_cache = raw[:-3].as_strided(
+        (pages, 64, row_bytes), (lcm_page_stride, row_bytes, 1)
+    )
+    ref_backing = torch.empty(
+        (pages, 64, row_bytes + 1), dtype=torch.uint8, device=device
+    )
+    ref_backing[:, :, 1:] = vec_cache
+    ref_cache = ref_backing[:, :, 1:]
+
+    # Non-multiple-of-8 row count with valid, negative, and out-of-range slots.
+    slots = torch.tensor(
+        [-1, 0, 1, 63, 64, 65, 127, 191, 255, 383, pages * 64, 17, 130],
+        dtype=slot_dtype,
+        device=device,
+    )
+    assert dsv41_triton._can_use_vectorized_gather(
+        vec_cache,
+        slots,
+        fmt,
+        torch.empty(
+            (slots.numel(), _LAYOUTS[fmt][0]), dtype=torch.bfloat16, device=device
+        ),
+    )
+    assert not dsv41_triton._can_use_vectorized_gather(
+        ref_cache,
+        slots,
+        fmt,
+        torch.empty(
+            (slots.numel(), _LAYOUTS[fmt][0]), dtype=torch.bfloat16, device=device
+        ),
+    )
+    got = dsv41.cache_gather(vec_cache, slots, fmt, None)
+    want = dsv41.cache_gather(ref_cache, slots, fmt, None)
+    assert torch.equal(got.view(torch.uint16), want.view(torch.uint16))
+
+
 def test_cache_scatter_input_rows_past_int32(device):
     """Scatter reads input rows whose offsets pass 2**31 elements.
 
