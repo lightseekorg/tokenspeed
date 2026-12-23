@@ -24,8 +24,6 @@ one slot moved off the lane of xq's CTAs (host-only)."""
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
 # The CPU-side helpers come from the AMD kernel package, which other vendors
@@ -33,6 +31,7 @@ import pytest
 pytest.importorskip("tokenspeed_kernel_amd")
 
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+    attention,
     layer,
     moe_experts,
 )
@@ -146,11 +145,11 @@ def test_ls1_moves_one_slot_off_the_xq_lane():
     assert moved == 38 - LONE_MIN + 1
 
 
-# The plan names XQ_SLOT, which turns XQ_GIVES on (moe_experts._xq_slot_rows), in
-# a sliding launch of 8 rows only. A full launch of 8 rows keeps the deal,
-# and the plans of every other launch keep their keys.
-def test_only_sliding_launches_of_8_rows_name_the_xq_slot():
-    named = 0
+# The attn stage tells a sliding launch from a full one, for every row count
+# and chain, and XQ_GIVES is on in a sliding launch of 8 rows only: a full
+# launch of 8 rows keeps the deal.
+def test_only_sliding_launches_of_8_rows_give_the_xq_slot():
+    given = 0
     for full in (False, True):
         for rows in range(1, layer.MAX_ROWS + 1):
             for chain in (c for c in range(1, rows + 1) if rows % c == 0):
@@ -166,8 +165,8 @@ def test_only_sliding_launches_of_8_rows_name_the_xq_slot():
                     )
                 except ValueError:
                     continue
+                assert attention.is_sliding(plan.key) == (not full)
                 on = rows == 8 and not full
-                assert plan.options == ((moe_experts.XQ_SLOT,) if on else ())
-                assert ("options" in json.loads(plan.key)) == on
-                named += on
-    assert named == 4  # the sliding plans of chains 1, 2, 4 and 8
+                assert moe_experts._xq_slot_rows(plan.key) == on
+                given += on
+    assert given == 4  # the sliding plans of chains 1, 2, 4 and 8

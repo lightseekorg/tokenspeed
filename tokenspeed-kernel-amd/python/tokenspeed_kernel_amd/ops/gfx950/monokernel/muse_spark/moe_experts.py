@@ -134,7 +134,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
     scaled_downcast_layout,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, mx, schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import puts
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import attention, puts
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     POOLED,
     PRE_EPS,
@@ -239,11 +239,10 @@ LONE_MIN = gl.constexpr(33)
 LONE_MAX = gl.constexpr(44)
 # From 5 to 8 rows the xq tasks run on the CTAs of ex2 lane XQ_LANE
 # (layer.ROWS5_8). At 8 rows with LONE_MIN to 38 slots that lane's ex2
-# would end last, so in a launch whose plan names XQ_SLOT (Plan.options: the
-# sliding launches, layer.layer_plan) it gives its last slot to another lane
-# (_lane_slot's XQ_GIVES).
+# would end last, so in a sliding launch (attention.is_sliding) it gives its
+# last slot to another lane (_lane_slot's XQ_GIVES); a full launch keeps the
+# deal.
 XQ_LANE = gl.constexpr(6)
-XQ_SLOT = "xq_slot"
 OWNED_OUT = gl.constexpr(POOLED // WORLD)  # output columns a rank reduces
 
 # Group ``g`` of 32 expert CTAs serves lane ``g``: slot i runs on lane
@@ -853,9 +852,9 @@ def _two_slot_rows(plan):
 @gluon.constexpr_function
 def _xq_slot_rows(plan):
     """Whether ex2 lane XQ_LANE gives its last slot away (:func:`_lane_slot`'s
-    ``XQ_GIVES``): the :func:`_two_slot_rows` launches whose plan names XQ_SLOT,
-    the sliding ones (``layer.layer_plan``)."""
-    return _two_slot_rows(plan) and XQ_SLOT in plan.plan.options
+    ``XQ_GIVES``): the :func:`_two_slot_rows` launches of a sliding layer
+    (``attention.is_sliding``)."""
+    return _two_slot_rows(plan) and attention.is_sliding(plan)
 
 
 @gluon.jit

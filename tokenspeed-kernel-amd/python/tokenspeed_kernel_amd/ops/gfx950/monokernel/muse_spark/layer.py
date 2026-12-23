@@ -73,7 +73,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     Stage,
 )
 
-SLIDING_SPLITS = 16
+SLIDING_SPLITS = attention.SLIDING_SPLITS
 # A full layer's attention splits: one request's tasks (2 KV heads x splits)
 # fill the grid, so at long context each walks half the keys that 64 splits
 # leave it. Several requests' tasks run in rounds: the splits, and so each
@@ -543,10 +543,6 @@ def layer_plan(
         # rows they stay in gl.atomic_poll: the loop is no faster there.
         flag_poll_loop=rows > 8,
         standins=standins,
-        # At 8 rows a sliding launch's ex2 lane XQ_LANE gives its last slot
-        # away (moe_experts.XQ_SLOT); a full launch keeps the deal. The
-        # window is a kernel argument, not in the plan, so the plan names it.
-        options=(moe_experts.XQ_SLOT,) if rows == 8 and not full else (),
     )
 
 

@@ -115,6 +115,10 @@ NBUF = gl.constexpr(3)
 # more than they save.
 LONG_KEYS = gl.constexpr(32768)
 WINDOW = 2048  # a sliding layer attends the last 2048 positions, its own included
+# A sliding layer's attention splits: one a task. A full layer has at least
+# twice as many tasks a request (layer.attn_splits), so the attn stage tells
+# the two apart (is_sliding).
+SLIDING_SPLITS = 16
 EPS = gl.constexpr(1e-5)
 Q_GAIN = gl.constexpr(5.473006248474121)  # qk_scale_factor as an FP32 norm gain
 # exp2 softmax of (q . k) / sqrt(64).
@@ -238,6 +242,18 @@ def has_paired_splits(plan, splits):
     each, one a key group (:func:`stages`' ``paired``)."""
     p = plan.plan
     return 2 * p.stage("attn").tasks == p.rows // p.chain * int(KV_HEADS) * splits
+
+
+@gluon.constexpr_function
+def is_sliding(plan):
+    """Whether ``plan`` is a sliding layer's launch: its attn stage has
+    SLIDING_SPLITS tasks a request and KV head. False for a slice of a plan
+    without that stage."""
+    p = plan.plan
+    if not p.has_stage("attn"):
+        return False
+    tasks = p.rows // p.chain * int(KV_HEADS) * SLIDING_SPLITS
+    return p.stage("attn").tasks == tasks
 
 
 @gluon.constexpr_function
