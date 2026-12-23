@@ -2729,6 +2729,19 @@ mod tests {
         );
     }
 
+    fn prefill_work_field(
+        snapshot: &ts_wire::Dict<ts_wire::Value, ts_wire::Value>,
+        name: &str,
+    ) -> ts_wire::Value {
+        snapshot
+            .0
+            .iter()
+            .find(|(key, _)| key == &ts_wire::Value::from(name))
+            .unwrap()
+            .1
+            .clone()
+    }
+
     #[test]
     fn prefill_work_tracks_real_chunks_without_metrics() {
         use ts_wire::Value;
@@ -2740,15 +2753,7 @@ mod tests {
         let check =
             |p: &OutputProcessor, batches: &[&ForwardBatchView], remaining: i64, waiting: bool| {
                 let snapshot = p.prefill_work(batches.iter().copied());
-                let field = |name: &str| {
-                    snapshot
-                        .0
-                        .iter()
-                        .find(|(k, _)| k == &Value::from(name))
-                        .unwrap()
-                        .1
-                        .clone()
-                };
+                let field = |name| prefill_work_field(&snapshot, name);
                 assert_eq!(field("remaining"), Value::from(remaining));
                 assert_eq!(
                     field("waiting"),
@@ -2776,11 +2781,15 @@ mod tests {
         let last = batch(&[("r", 4, 20, 24)], 1);
         check(&p, &[&last], 4, false);
         p.commit(&last, None, &result(&[7], &[1])).unwrap();
-        assert_eq!(p.prefill_work(std::iter::empty()).0[1].1, Value::from(0i64));
+        assert_eq!(
+            prefill_work_field(&p.prefill_work(std::iter::empty()), "remaining"),
+            Value::from(0i64)
+        );
     }
 
     #[test]
     fn prefill_work_abort_keeps_only_unfenced_chunks() {
+        use ts_wire::Value;
         let mut p = processor(None);
         p.role = Role::Prefill;
         register(&mut p, "r", 24, 1, &[]);
@@ -2791,12 +2800,21 @@ mod tests {
                 p.states.remove("r");
             }
             let snapshot = p.prefill_work(std::iter::once(&a));
-            assert_eq!(snapshot.0[1].1, ts_wire::Value::from(4i64));
-            assert_eq!(snapshot.0[2].1, ts_wire::Value::Map(vec![]));
+            assert_eq!(
+                prefill_work_field(&snapshot, "remaining"),
+                Value::from(4i64)
+            );
+            assert_eq!(prefill_work_field(&snapshot, "waiting"), Value::Map(vec![]));
+            assert_eq!(
+                prefill_work_field(&snapshot, "covered"),
+                Value::Array(vec!["r".into()])
+            );
         }
+        let drained = p.prefill_work(std::iter::empty());
+        assert_eq!(prefill_work_field(&drained, "remaining"), Value::from(0i64));
         assert_eq!(
-            p.prefill_work(std::iter::empty()).0[1].1,
-            ts_wire::Value::from(0i64)
+            prefill_work_field(&drained, "covered"),
+            Value::Array(vec![])
         );
     }
 

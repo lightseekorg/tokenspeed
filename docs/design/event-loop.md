@@ -2716,3 +2716,7 @@ Completion removes the row after the device fence. Aborting discards the
 unscheduled tail while preserving outstanding device work. A completed prompt
 waiting for KV transfer contributes zero. Sampling requires no metrics and adds
 no per-forward publication when unused.
+
+The snapshot reply is sent when sampled, including while the loop services
+inputs during a forward completion wait. It preserves the order of ready
+control replies without waiting for the forward to finish.

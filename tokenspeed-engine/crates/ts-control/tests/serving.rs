@@ -6809,23 +6809,44 @@ async fn prefill_work_snapshot_crosses_control_wire_and_excludes_decode() {
     }
     // P cannot dispatch until its peer arrives. Add and the observation
     // share one ordered connection, so waiting is deterministic here.
+    *p.ranks[0].forward_gate.open.lock().unwrap() = false;
     let request = disaggregated("waiting", 91, 40, 4);
     let stream = p.client.generate(request.clone()).await.unwrap();
-    let observe = || async {
-        let replies = p.client.control(sample(true)).await.unwrap();
-        let [ControlOutput::GetInternalState(reply)] = replies.as_slice() else {
-            panic!("missing prefill snapshot")
-        };
-        reply.internal_state.0.clone()
+    let observe = |stage: &'static str| {
+        let p = &p;
+        async move {
+            let replies =
+                tokio::time::timeout(Duration::from_secs(5), p.client.control(sample(true)))
+                    .await
+                    .unwrap_or_else(|_| panic!("prefill snapshot timed out during {stage}"))
+                    .unwrap();
+            let [ControlOutput::GetInternalState(reply)] = replies.as_slice() else {
+                panic!("missing prefill snapshot")
+            };
+            reply.internal_state.0.clone()
+        }
     };
-    assert!(observe().await.contains(&(
+    assert!(observe("waiting").await.contains(&(
         "waiting".into(),
         Value::Map(vec![("waiting".into(), 40i64.into())]),
     )));
-    let (prefilled, decoded) = tokio::join!(collect(stream), run(&d.client, request));
+    let decode = d.client.generate(request).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_until(|| !p.ranks[0].plans.lock().unwrap().is_empty()),
+    )
+    .await
+    .expect("prefill forward was never dispatched");
+    assert_eq!(*p.ranks[0].commits.lock().unwrap(), 0);
+    let in_flight = observe("in flight").await;
+    assert!(in_flight.contains(&("remaining".into(), 40i64.into())));
+    assert!(in_flight.contains(&("waiting".into(), Value::Map(vec![]))));
+    assert!(in_flight.contains(&("covered".into(), Value::Array(vec!["waiting".into()]),)));
+    p.ranks[0].forward_gate.open();
+    let (prefilled, decoded) = tokio::join!(collect(stream), collect(decode));
     assert_eq!(tokens(&prefilled), [1000]);
     assert_eq!(tokens(&decoded), [1000, 1001, 1002, 1003]);
-    let drained = observe().await;
+    let drained = observe("drained").await;
     assert!(drained.contains(&("remaining".into(), 0i64.into())));
     assert!(drained.contains(&("waiting".into(), Value::Map(vec![]))));
     assert!(drained.contains(&("covered".into(), Value::Array(vec![]))));

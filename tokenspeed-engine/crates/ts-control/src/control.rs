@@ -351,6 +351,12 @@ pub struct Controls {
     internal_ops: VecDeque<crate::eplb::InternalOp>,
 }
 
+/// The versioned read-only query that can sample outstanding forwards.
+pub(crate) fn is_prefill_work_query(request: &ControlRequest) -> bool {
+    matches!(request, ControlRequest::GetInternalState(query)
+        if matches!(&query.rid, Some(ts_wire::StrOrList::One(name)) if name == "prefill_work_v1"))
+}
+
 /// What a control operation needs of the data plane right away.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -763,6 +769,9 @@ impl Controls {
     /// Take one operation as it arrives. `release_refusal` says why a
     /// release cannot drain (buffered PD requests), if it cannot.
     pub fn handle(&mut self, request: ControlRequest, release_refusal: Option<String>) -> Effect {
+        if is_prefill_work_query(&request) {
+            return Effect::PrefillWork;
+        }
         match request {
             ControlRequest::DemoteSessions(request) => {
                 return Effect::DemoteSessions(request.session_ids, request.ended);
@@ -823,10 +832,6 @@ impl Controls {
                     http_worker_ipc: None,
                     is_sleeping,
                 }));
-            }
-            ControlRequest::GetInternalState(q) if matches!(&q.rid, Some(ts_wire::StrOrList::One(name)) if name == "prefill_work_v1") =>
-            {
-                return Effect::PrefillWork;
             }
             ControlRequest::GetInternalState(_) => {
                 self.reply(ControlOutput::GetInternalState(
