@@ -481,6 +481,26 @@ def test_gluon_qsa_block_topk_select_matches_reference(cols, topk) -> None:
     )
 
 
+@pytest.mark.parametrize("topk", [32, 512, 2048])
+def test_gluon_qsa_block_topk_select_compacts_short_rows(topk) -> None:
+    # Mix short rows with a row that needs ranking. Vary which columns
+    # survive, including holes at both ends and a positive infinity.
+    lengths = torch.tensor([0, topk - 1, topk, topk + 1], device="cuda")
+    logits = torch.zeros((4, topk + 4), device="cuda")
+    logits[:3, ::3] = -torch.inf
+    logits[:3, 1::7] = torch.nan
+    logits[1, topk - 2] = torch.inf
+    logits[2, topk - 1] = torch.finfo(torch.float32).min
+    logits[:, topk:] = torch.inf
+    storage = torch.full((4, topk + 1), -2, dtype=torch.int32, device="cuda")
+    out = storage[:, :topk]
+    launch_gluon_qsa_block_topk_select_gfx950(logits, topk, lengths=lengths, out=out)
+    torch.testing.assert_close(
+        out, _reference_topk(logits, topk, lengths), rtol=0, atol=0
+    )
+    assert (storage[:, topk] == -2).all()
+
+
 @pytest.mark.parametrize("batch", [300, 1100])
 def test_gluon_qsa_block_topk_select_matches_reference_in_large_batches(
     batch,
@@ -647,6 +667,7 @@ def test_gluon_qsa_block_topk_select_chunks_replay_in_a_captured_graph() -> None
         [cols] * rows,
         [2000, 40000, 262000, 600, 33000, 32768, 32769, 131072],
         [0, 1, 511, 512, 513, 100000, 5, 70000],
+        [511, 512, 513, 4032, 4033, 4095, 4096, 4097],
     ):
         lengths.copy_(torch.tensor(live, dtype=torch.int32))
         graph.replay()
