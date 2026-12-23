@@ -690,6 +690,9 @@ impl HostConfig {
                             .getattr("blockwise_logprob_order")?
                             .extract()?,
                         full_vocab_top_k: servability.getattr("full_vocab_top_k")?.extract()?,
+                        enable_truncated_logprobs: servability
+                            .getattr("enable_truncated_logprobs")?
+                            .extract()?,
                         pipeline_parallel: servability.getattr("pipeline_parallel")?.extract()?,
                         disaggregated: servability.getattr("disaggregated")?.extract()?,
                         // The PD decode role's prefill node returns them.

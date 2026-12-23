@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -57,6 +58,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.tree_verify import (
 )
 from tokenspeed.runtime.execution.slot_state import aligned_slot_state_bytes
 from tokenspeed.runtime.sampling.backends.base import (
+    CUDA_GRAPH_VARIANT_DEFAULT,
     SPECULATIVE_ACCEPT_THRESHOLD_ACC,
     SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
     SamplingBackend,
@@ -165,6 +167,9 @@ def canonical_greedy_verify(
     )
 
 
+_TRUNCATED_GRAPH = "truncated"
+
+
 class FlashInferSamplingBackend(SamplingBackend):
     """Fast backend: fused softmax(temperature) + top_k_top_p_sampling_from_probs
     for stochastic single-step sampling; cuda chain kernels (greedy +
@@ -190,6 +195,8 @@ class FlashInferSamplingBackend(SamplingBackend):
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
     # Only over sampled drafts (speculative sampling); checked in __init__.
     _SUPPORTS_SYNTHETIC_ACCEPTANCE = True
+
+    supports_truncated_logprobs = True
 
     def __init__(self, config: SamplingBackendConfig) -> None:
         self._dspark_sampling = bool(
@@ -362,8 +369,8 @@ class FlashInferSamplingBackend(SamplingBackend):
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         self._temperature_pool[pool_idx].fill_(float(sp.temperature))
-        self._top_k_pool[pool_idx].fill_(int(sp.top_k))
-        self._top_p_pool[pool_idx].fill_(float(sp.top_p))
+        self._top_k_pool[pool_idx].fill_(int(sp.sampler_top_k))
+        self._top_p_pool[pool_idx].fill_(float(sp.sampler_top_p))
         self._seed_pool[pool_idx].fill_(int(sp.seed))
 
         if self._uses_legacy_coins:
@@ -377,6 +384,7 @@ class FlashInferSamplingBackend(SamplingBackend):
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
         return [
+            *super().slot_state_rows(slot),
             self._temperature_pool[slot],
             self._top_k_pool[slot],
             self._top_p_pool[slot],
@@ -557,6 +565,56 @@ class FlashInferSamplingBackend(SamplingBackend):
         )
         return token_ids, self._top_k_pool.index_select(0, pool_indices)
 
+    def _use_truncated_graph(self) -> bool:
+        # The diagnostic copies original logits and reads scalar scores before
+        # packing. Keep its regular path. Batch draws at width one use a
+        # different RNG protocol from per-request Gumbel-max.
+        return (
+            self.truncation_pool is not None
+            and not self.config.enable_output_cumulative_probs
+            and self.config.sampling_stream == "per-request"
+        )
+
+    def prepare_step(
+        self,
+        admission_ids: Sequence[int],
+        request_pool_indices: list[int],
+        sampling_params_list: list[SamplingParams],
+        num_tokens_per_req: int = 1,
+    ) -> None:
+        super().prepare_step(
+            admission_ids,
+            request_pool_indices,
+            sampling_params_list,
+            num_tokens_per_req,
+        )
+        self.truncated_only = (
+            self._use_truncated_graph()
+            and bool(sampling_params_list)
+            and all(sp.logprob_mode == "truncated" for sp in sampling_params_list)
+        )
+
+    def prepare_capture(self, bs: int, num_tokens_per_req: int = 1) -> None:
+        self.truncated_only = False
+        super().prepare_capture(bs, num_tokens_per_req)
+
+    def cuda_graph_capture_variants(self, num_tokens_per_req: int) -> tuple[str, ...]:
+        if self._use_truncated_graph():
+            return (CUDA_GRAPH_VARIANT_DEFAULT, _TRUNCATED_GRAPH)
+        return (CUDA_GRAPH_VARIANT_DEFAULT,)
+
+    def prepare_capture_variant(
+        self, bs: int, num_tokens_per_req: int, variant: str
+    ) -> None:
+        if variant == _TRUNCATED_GRAPH and self._use_truncated_graph():
+            self.prepare_capture(bs, num_tokens_per_req)
+            self.truncated_only = True
+            return
+        super().prepare_capture_variant(bs, num_tokens_per_req, variant)
+
+    def cuda_graph_replay_variant(self, num_tokens_per_req: int) -> str:
+        return _TRUNCATED_GRAPH if self.truncated_only else CUDA_GRAPH_VARIANT_DEFAULT
+
     def _prepare_step_hook(
         self,
         num_tokens_per_req: int,
@@ -648,6 +706,18 @@ class FlashInferSamplingBackend(SamplingBackend):
 
         logits = logits_output.next_token_logits
 
+        if self.truncated_only:
+            bs = logits.shape[0]
+            sampled = self._predict_buf[:bs]
+            logits_output.truncated_scores.draw(
+                sampling_info.req_pool_indices,
+                self._seed_pool,
+                self._prepare_sampling_offsets(sampling_info),
+                sampled,
+            )
+            self.maybe_broadcast(sampled)
+            return sampled, self._accept_length_buf[:bs].fill_(1)
+
         if self._dspark_sampling:
             from tokenspeed_kernel.ops.sampling.packed_verify import (
                 RNG_TAG_BONUS,
@@ -710,6 +780,8 @@ class FlashInferSamplingBackend(SamplingBackend):
                 logits,
                 temperature=temperatures.view(-1, 1),
             )
+            if logits_output.truncated_scores is not None:
+                logits_output.truncated_scores.write_(probs, probabilities=True)
             batch_next_token_ids = top_k_top_p_sampling_from_probs(
                 probs,
                 top_ks,
@@ -773,6 +845,14 @@ class FlashInferSamplingBackend(SamplingBackend):
 
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
+        if self.truncated_only and num_tokens_per_req == 1:
+            tokens, _ = self.sample(logits_output, sampling_info)
+            return self._pack_single_verify_result(
+                tokens,
+                predict=self._predict_buf[:bs],
+                accept_index=self._accept_index_buf[:bs].view(bs, 1),
+                accept_length=self._accept_length_buf[:bs],
+            )
         vocab_mask = sampling_info.vocab_mask
         logits_layout_plan = getattr(logits_output, "logits_layout_plan", None)
         dp_sampling = logits_layout_plan is not None
@@ -910,40 +990,49 @@ class FlashInferSamplingBackend(SamplingBackend):
                 width=n,
                 row_offset=coin_row_offset,
             )
-            temperatures, top_ks, top_ps, _, _, _ = gather_and_expand_scalars(
-                pool_indices,
-                temperature=self._temperature_pool,
-                top_k=self._top_k_pool,
-                top_p=self._top_p_pool,
-                n=n,
-            )
-
-            target_probs = self._verify_softmax(
-                logits,
-                temperature=temperatures,
-            )
-            if _FUSED_TOPK_TOPP_AVAILABLE:
-                # Fused replacement for the back-to-back top_k_renorm_prob +
-                # top_p_renorm_prob(is_deterministic=True) pair. Sentinel
-                # K = 1<<30 in top_ks routes per-row through the radix top-p
-                # only path. Availability decided once in
-                # tokenspeed_kernel.ops.sampling.cuda.
-                target_probs = fused_topk_topp_renorm(
-                    target_probs,
-                    top_ks,
-                    top_ps,
-                    in_place_skip=False,
-                )
+            if self.truncated_only:
+                scores = logits_output.truncated_scores
+                target_probs = scores.probabilities().view(bs, n, -1)
+                predict.copy_(scores.ids[:, 0].clamp_min(0))
             else:
-                target_probs = top_k_renorm_prob(target_probs, top_ks)
-                target_probs = top_p_renorm_prob(
-                    target_probs, top_ps, is_deterministic=True
+                temperatures, top_ks, top_ps, _, _, _ = gather_and_expand_scalars(
+                    pool_indices,
+                    temperature=self._temperature_pool,
+                    top_k=self._top_k_pool,
+                    top_p=self._top_p_pool,
+                    n=n,
                 )
-            target_probs = target_probs.reshape(bs, n, -1)
 
-            if self.config.enable_output_logprobs and n > 1:
-                # The verifier writes the prefix and bonus; seed the unscored tail.
-                predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
+                target_probs = self._verify_softmax(
+                    logits,
+                    temperature=temperatures,
+                )
+                if _FUSED_TOPK_TOPP_AVAILABLE:
+                    # Fused replacement for the back-to-back top_k_renorm_prob +
+                    # top_p_renorm_prob(is_deterministic=True) pair. Sentinel
+                    # K = 1<<30 in top_ks routes per-row through the radix top-p
+                    # only path. Availability decided once in
+                    # tokenspeed_kernel.ops.sampling.cuda.
+                    target_probs = fused_topk_topp_renorm(
+                        target_probs,
+                        top_ks,
+                        top_ps,
+                        in_place_skip=False,
+                    )
+                else:
+                    target_probs = top_k_renorm_prob(target_probs, top_ks)
+                    target_probs = top_p_renorm_prob(
+                        target_probs, top_ps, is_deterministic=True
+                    )
+                target_probs = target_probs.reshape(bs, n, -1)
+                if logits_output.truncated_scores is not None:
+                    logits_output.truncated_scores.write_(
+                        target_probs.flatten(0, 1), probabilities=True
+                    )
+
+                if self.config.enable_output_logprobs and n > 1:
+                    # The verifier writes the prefix and bonus; seed the unscored tail.
+                    predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
             # Both chain and block verification read the RuntimeStates proposal
             # pool directly via pool_indices.
             raw_draft_probs = sampling_info.draft_probs
@@ -995,7 +1084,10 @@ class FlashInferSamplingBackend(SamplingBackend):
                     ),
                     reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
                 )
-            if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
+            if (
+                not self.truncated_only
+                and global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+            ):
                 canonical_greedy_verify(
                     logits=logits,
                     top_ks=top_ks,
@@ -1070,7 +1162,11 @@ class FlashInferSamplingBackend(SamplingBackend):
         elif needs_tp_sync:
             self.broadcast_verify_outputs()
 
-        if self.config.enable_output_logprobs and not dp_sampling:
+        if (
+            self.config.enable_output_logprobs
+            and not dp_sampling
+            and not self.truncated_only
+        ):
             logits_output.next_token_logprobs = gather_token_logprobs(
                 logits,
                 predict,

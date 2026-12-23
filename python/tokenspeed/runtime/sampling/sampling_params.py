@@ -97,10 +97,17 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     stop_strs: str | list[str] | None = None  # from ``stop``
     stop_str_max_len: int = 0  # set by normalize()
     is_normalized: bool = False  # set by normalize()
+    # Appended for positional compatibility. Only binary output may opt into
+    # the target law normalized over a bounded nucleus.
+    logprob_mode: str = "full_vocab"
 
     def __post_init__(self) -> None:
         # Runs after msgpack decode too; once normalize() resolved the
         # derived fields on the sender, do not re-derive them here.
+        if self.logprob_mode not in ("full_vocab", "truncated"):
+            raise ValueError(f"Unknown logprob_mode: {self.logprob_mode!r}")
+        if self.logprob_mode == "truncated" and self.temperature != 1.0:
+            raise ValueError("truncated logprobs require temperature=1")
         if self.is_normalized:
             return
 
@@ -126,6 +133,18 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         if self.top_k == -1:
             self.top_k = _TOP_K_DISABLED
 
+    @property
+    def sampler_top_k(self) -> int:
+        """Pre-filtered rows skip the backend filter. Preserve greedy draft proposals."""
+        if self.logprob_mode == "truncated" and self.top_k != 1:
+            return _TOP_K_DISABLED
+        return self.top_k
+
+    @property
+    def sampler_top_p(self) -> float:
+        """Do not truncate a second time in a sampling backend."""
+        return 1.0 if self.logprob_mode == "truncated" else self.top_p
+
     def verify(self, vocab_size: int) -> None:
         if self.temperature < 0.0:
             raise ValueError(
@@ -139,7 +158,22 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             raise ValueError(
                 f"top_k must be -1 (disable), or at least 1, " f"got {self.top_k}."
             )
-        if self.top_k != _TOP_K_DISABLED and self.top_k >= _TOP_K_FUSED_MAX:
+        if self.logprob_mode == "truncated":
+            if not 1 <= self.top_k <= min(vocab_size, 128):
+                raise ValueError(
+                    "truncated logprobs require top_k in 1..min(vocab_size, 128)"
+                )
+            if (
+                self.requested_features() - {"top_k", "top_p"}
+                or self.has_grammar
+                or self.min_new_tokens != 0
+                or self.thinking_budget is not None
+                or self.custom_params
+            ):
+                raise ValueError(
+                    "truncated logprobs do not allow other processors or constraints"
+                )
+        elif self.top_k != _TOP_K_DISABLED and self.top_k >= _TOP_K_FUSED_MAX:
             raise ValueError(
                 f"top_k must be < {_TOP_K_FUSED_MAX} (fused kernel limit) "
                 f"or -1 (disable), got {self.top_k}."

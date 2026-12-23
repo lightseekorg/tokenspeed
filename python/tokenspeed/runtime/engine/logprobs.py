@@ -46,6 +46,9 @@ class LogprobServability:
         pipeline_parallel: The engine runs pipeline stages.
         disaggregated: The engine is one role of a disaggregated deployment.
         vocab_size: The model's vocabulary size.
+        full_vocab_top_k: Fixed binary capacity, zero if disabled.
+        enable_truncated_logprobs: Whether binary requests must explicitly
+            select the bounded target distribution.
     """
 
     enable_output_logprobs: bool
@@ -56,6 +59,7 @@ class LogprobServability:
     disaggregated: bool
     vocab_size: int
     full_vocab_top_k: int
+    enable_truncated_logprobs: bool = False
 
     @classmethod
     def of(
@@ -74,4 +78,5 @@ class LogprobServability:
             disaggregated=server_args.disaggregation_mode != "null",
             vocab_size=vocab_size,
             full_vocab_top_k=server_args.full_vocab_top_k,
+            enable_truncated_logprobs=server_args.enable_truncated_logprobs,
         )

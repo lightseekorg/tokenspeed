@@ -1256,12 +1256,13 @@ impl OutputProcessor {
                 bootstrap_topk_row
                     .zip(bootstrap_logprob)
                     .and_then(|(mut row, logprob)| {
-                        ts_wire::topk::validate_row(
+                        ts_wire::topk::validate_binary_row(
                             &mut row,
                             bootstrap_token,
                             logprob,
                             state.full_vocab_top_k,
                             state.full_vocab_topk_vocab_size,
+                            state.truncated_top_k,
                         )
                         .is_ok()
                         .then_some(row)
@@ -1967,12 +1968,13 @@ impl OutputProcessor {
                         Some((logprob, packed)) => {
                             let start = state.output_full_vocab_topk.len();
                             state.output_full_vocab_topk.extend_from_slice(packed);
-                            if let Err(error) = ts_wire::topk::validate_row(
+                            if let Err(error) = ts_wire::topk::validate_binary_row(
                                 &mut state.output_full_vocab_topk[start..],
                                 token,
                                 logprob,
                                 state.full_vocab_top_k,
                                 state.full_vocab_topk_vocab_size,
+                                state.truncated_top_k,
                             ) {
                                 state.output_full_vocab_topk.truncate(start);
                                 state
@@ -2690,6 +2692,97 @@ mod tests {
         state.output_ids.push(3);
         state.finished_reason = Some(FinishReason::Length(1));
         p.stream(&["binary"], &mut Vec::new());
+    }
+
+    fn truncated_row(token: i32) -> Vec<u8> {
+        let masked = f32::NEG_INFINITY.to_bits() as i32;
+        [token, masked, token, -1, 0, masked]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn truncated_remote_prefill_requires_the_admitted_mode_and_exact_score() {
+        for (limit, score, valid) in [
+            (Some(1), 0.0, true),
+            (Some(1), -0.0, false),
+            (None, 0.0, false),
+        ] {
+            let mut p = OutputProcessor::new(
+                None,
+                1,
+                None,
+                Role::Decode,
+                false,
+                NO_REQUEST_LOG,
+                false,
+                None,
+            );
+            register_full_vocab(&mut p, 1, &[]);
+            p.states.get_mut("binary").unwrap().truncated_top_k = limit;
+            p.remote_prefill_done(
+                "binary",
+                3,
+                0,
+                Some(score),
+                Some(truncated_row(3)),
+                (SystemTime::now(), Instant::now()),
+            );
+            let done = p.finish_remote_prefill_only("binary");
+            let output = &done.outputs[0];
+            if valid {
+                assert_eq!(output.finish_reason, Some("length"));
+                assert_eq!(output.output_ids, [3]);
+                assert_eq!(output.output_logprobs, [0.0]);
+                assert_eq!(output.output_full_vocab_topk, truncated_row(3));
+            } else {
+                assert_eq!(output.finish_reason, Some("abort"));
+                assert!(output.output_ids.is_empty());
+                assert!(output.output_full_vocab_topk.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_commit_trims_after_stop_and_rolls_back_invalid_rows() {
+        for corrupt in [false, true] {
+            let mut p = processor(Some(3));
+            register_full_vocab(&mut p, 10, &[5]);
+            p.states.get_mut("binary").unwrap().truncated_top_k = Some(1);
+            let mut step = full_vocab_result(&[4, 5, 6], &[3]);
+            let scores = step.full_vocab_topk.as_mut().unwrap();
+            scores.logprobs.fill(0.0);
+            // Row three is always corrupt and must be ignored after the stop.
+            scores.rows = [
+                truncated_row(4),
+                if corrupt {
+                    full_vocab_row(5)
+                } else {
+                    truncated_row(5)
+                },
+                full_vocab_row(6),
+            ]
+            .concat();
+            let done = p
+                .commit(&batch(&[("binary", 3, 0, 2)], 0), None, &step)
+                .unwrap();
+            let output = &done.outputs[0];
+            assert_eq!(
+                output.finish_reason,
+                Some(if corrupt { "abort" } else { "stop" })
+            );
+            let expected = if corrupt { &[4][..] } else { &[4, 5][..] };
+            assert_eq!(output.output_ids, expected);
+            assert_eq!(output.output_logprobs, vec![0.0; expected.len()]);
+            assert_eq!(
+                output.output_full_vocab_topk,
+                expected
+                    .iter()
+                    .flat_map(|&t| truncated_row(t))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

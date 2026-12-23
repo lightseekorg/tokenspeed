@@ -243,13 +243,20 @@ def _dsa(pool, *, is_draft: bool) -> DSABackend:
 
 
 def _sampling_backend(cls) -> SamplingBackend:
+    return _cpu_sampling_backend(cls, sampling_stream="batch")
+
+
+def _cpu_sampling_backend(
+    cls, *, sampling_stream: str, truncated: bool = False
+) -> SamplingBackend:
     """A sampling backend over the test pool geometry, on the CPU."""
     sonic = cls is SonicSamplingBackend
     draft_probs = cls is not GreedySamplingBackend
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
         enable_speculative_sampling=draft_probs,
-        sampling_stream="batch",
+        sampling_stream=sampling_stream,
+        enable_truncated_logprobs=truncated,
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=SPEC_TOKENS,
@@ -827,6 +834,19 @@ def test_kda_recycled_and_restored_slots_start_without_accepted_records():
     for slot in range(counts.shape[0]):
         expected = 0 if slot in (1, 3) else 5
         assert retained_slot_state[slot].tolist() == [expected, expected], slot
+
+
+@pytest.mark.parametrize(
+    "cls", [cls for cls in SAMPLING_BACKENDS if cls.supports_truncated_logprobs]
+)
+def test_truncated_sampling_slot_image(cls):
+    backend = _cpu_sampling_backend(cls, sampling_stream="per-request", truncated=True)
+    _assert_slot_state_complete(backend, exporter=backend, slot_domains={POOL_ROWS})
+    sp = SamplingParams(logprob_mode="truncated", top_k=128, top_p=0.97, seed=17)
+    backend.prepare_step([1], [2], [sp])
+    assert backend.truncation_pool[2].tolist() == pytest.approx([128, 0.97])
+    backend.prepare_step([2], [2], [SamplingParams(seed=19)])
+    assert backend.truncation_pool[2].tolist() == [0, 0]
 
 
 @pytest.mark.parametrize("cls", SAMPLING_BACKENDS, ids=lambda cls: cls.__name__)

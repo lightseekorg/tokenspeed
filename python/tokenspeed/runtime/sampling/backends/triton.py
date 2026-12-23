@@ -200,6 +200,8 @@ class TritonSamplingBackend(SamplingBackend):
     supports_tree_verify = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
 
+    supports_truncated_logprobs = True
+
     def __init__(self, config: SamplingBackendConfig) -> None:
         super().__init__(config)
         # The rejection method is a server-wide choice read from the server
@@ -696,8 +698,8 @@ class TritonSamplingBackend(SamplingBackend):
         if len(sampling_params_list) == 0:
             return _SAMPLE_ROUTE_GUMBEL_GENERIC
 
-        top_ks = [int(sp.top_k) for sp in sampling_params_list]
-        top_ps = [float(sp.top_p) for sp in sampling_params_list]
+        top_ks = [int(sp.sampler_top_k) for sp in sampling_params_list]
+        top_ps = [float(sp.sampler_top_p) for sp in sampling_params_list]
         all_top_p_one = all(abs(p - 1.0) <= _SAMPLING_EPS for p in top_ps)
         all_top_k_disabled = all(k == _TOP_K_DISABLED for k in top_ks)
         all_top_k_finite = all(k != _TOP_K_DISABLED for k in top_ks)
@@ -714,14 +716,15 @@ class TritonSamplingBackend(SamplingBackend):
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         self._temperature_pool[pool_idx].fill_(float(sp.temperature))
-        self._top_k_pool[pool_idx].fill_(int(sp.top_k))
-        self._top_p_pool[pool_idx].fill_(float(sp.top_p))
+        self._top_k_pool[pool_idx].fill_(int(sp.sampler_top_k))
+        self._top_p_pool[pool_idx].fill_(float(sp.sampler_top_p))
         self._seed_pool[pool_idx].fill_(int(sp.seed))
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
         # The Gumbel-max streams are keyed by (seed, cache length) on the
         # Device, so the scalars are the whole per-slot state here.
         return [
+            *super().slot_state_rows(slot),
             self._temperature_pool[slot],
             self._top_k_pool[slot],
             self._top_p_pool[slot],
@@ -755,9 +758,9 @@ class TritonSamplingBackend(SamplingBackend):
     @staticmethod
     def _select_top_k_top_p_pad(sampling_params_list: list[SamplingParams]) -> int:
         finite_top_ks = [
-            int(sp.top_k)
+            int(sp.sampler_top_k)
             for sp in sampling_params_list
-            if int(sp.top_k) != _TOP_K_DISABLED
+            if int(sp.sampler_top_k) != _TOP_K_DISABLED
         ]
         if finite_top_ks and max(finite_top_ks) <= _TOP_K_TOP_P_SMALL_PAD:
             return _TOP_K_TOP_P_SMALL_PAD
