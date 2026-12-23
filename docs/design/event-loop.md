@@ -691,7 +691,10 @@ on different ranks. One local miss makes every rank charge the item
 against the tower budget. Only items with leased send slots acquire
 cached tensors. Queued items keep their pixels and are checked again
 because residency can change between batches. The forward thread
-copies hits into their send slots before launching the tower on misses.
+copies hits into their send slots before pinning pixels for misses.
+For batches with shared-memory misses, TP ranks check over the CPU group
+that every rank pinned its inputs before entering the tower collectives.
+If any rank fails, all ranks fail the misses and keep the hits.
 The control thread polls completion events and gives ready rows to
 `ts-pd`'s sender. A completed tower output can enter the cache independently
 of its transfer to prefill.

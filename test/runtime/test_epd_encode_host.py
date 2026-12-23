@@ -165,6 +165,7 @@ def _plane(
     host_bytes=0,
     deepstack=False,
     metrics_options=None,
+    tp_cpu_group=None,
 ):
     ring = SendRing(
         slots=slots,
@@ -178,7 +179,7 @@ def _plane(
         cache=EmbeddingStorage(cache_bytes, host_bytes, torch.device("cpu")),
         ring=ring,
         device="cpu",
-        tp_cpu_group=None,
+        tp_cpu_group=tp_cpu_group,
         metrics_options=metrics_options,
     )
     return plane, ring
@@ -354,6 +355,18 @@ def test_a_copy_is_reported_only_once_it_finished():
 # --- shared-memory pixels across the TP ranks ---
 
 
+@pytest.mark.parametrize("name", ["", "/", ".", "..", "a/b", "/a/b"])
+def test_admission_rejects_invalid_pixel_segment_names(name):
+    plane, _ = _plane(_Tower())
+    item = _item(7, 3)
+    item.feature_shm = ShmTensorHandle(
+        name, tuple(item.feature.shape), item.feature.dtype
+    )
+    item.feature = None
+    with pytest.raises(ValueError, match="Invalid pixel SHM name"):
+        plane.admit([(1, _frames(item))])
+
+
 def test_queued_pixels_keep_only_the_mapping_until_hit_miss_or_release():
     class PinnedTower(_Tower):
         def image_encoder(self, items):
@@ -407,19 +420,10 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
         timeout=timedelta(seconds=20),
     )
     try:
-        cache = EmbeddingStorage(1 << 20, 0, torch.device("cpu"))
+        plane, ring = _plane(_Tower(), slots=1, tp_cpu_group=dist.group.WORLD)
         if cached:
-            cache.stage(10, (torch.zeros(3, HIDDEN), None))
-            cache.apply([], [], (10, 0), [], [])
-        plane = EncodeDataPlane(
-            model=_Tower(),
-            cache=cache,
-            ring=SendRing(
-                slots=1, slot_bytes=1024, deepstack=False, device="cpu", http_rvq=False
-            ),
-            device="cpu",
-            tp_cpu_group=dist.group.WORLD,
-        )
+            plane._cache.stage(10, (torch.zeros(3, HIDDEN), None))
+            plane.apply_cache([], [], (10, 0), [], [])
         item = MultimodalDataItem(
             modality=Modality.IMAGE,
             hash=0,
@@ -450,7 +454,7 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
             if cached
             else torch.arange(12, dtype=torch.float32).reshape(3, HIDDEN)
         )
-        assert torch.equal(_slot(plane._ring, 0, 3), expected)
+        assert torch.equal(_slot(ring, 0, 3), expected)
     finally:
         dist.destroy_process_group()
 
@@ -475,6 +479,67 @@ def test_ranks_keep_original_pixels_when_the_producer_reuses_a_name(tmp_path, ca
             assert bytes(replacement.buf) == b"new"
         finally:
             replacement.close()
+    finally:
+        handle.release()
+
+
+def _pin_failure_on_rank(rank, rendezvous, metadata):
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        tower = _Tower()
+        plane, ring = _plane(tower, tp_cpu_group=dist.group.WORLD)
+        plane._cache.stage(0, (torch.full((3, HIDDEN), 7.0), None))
+        plane.apply_cache([], [], (0, 7), [], [])
+        miss = _item(8, 3)
+        miss.feature, miss.feature_shm = None, ShmTensorHandle(*metadata)
+        plane.admit([(1, _frames(miss)), (2, _frames(_item(7, 3), room=2))])
+        plane.apply_cache([], [(2, 7)], None, [], [])
+
+        # Simulate one rank running out of pinned memory. The sender must
+        # already be able to collect the hit when pinning starts.
+        ready = []
+
+        def out_of_memory(tensor):
+            ready.extend(plane.encoded())
+            raise RuntimeError("pinned memory exhausted")
+
+        with pytest.MonkeyPatch.context() as patch:
+            if rank == 1:
+                patch.setattr(torch.Tensor, "pin_memory", out_of_memory)
+            plane.encode([(1, 0), (2, 1)])
+        if rank == 1:
+            assert [result[0] for result in ready] == [2]
+        hit, failed = ready + plane.encoded()
+        assert hit[:2] == (2, None)
+        assert torch.equal(_slot(ring, 1, 3), torch.full((3, HIDDEN), 7.0))
+        assert failed[0] == 1 and "pin" in failed[1]
+        assert tower.calls == []
+
+        plane.admit([(3, _frames(_item(9, 3), room=3))])
+        plane.encode([(3, 0)])
+        assert plane.encoded()[0][:2] == (3, None)
+        assert tower.calls == [[9]]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_a_pin_failure_on_one_rank_preserves_hits_and_skips_the_tower(tmp_path):
+    handle = ShmTensorHandle.publish(torch.full((3, HIDDEN), 8.0))
+    try:
+        mp.spawn(
+            _pin_failure_on_rank,
+            args=(
+                f"file://{tmp_path / 'rendezvous'}",
+                (handle.shm_name, handle.shape, handle.dtype),
+            ),
+            nprocs=2,
+        )
     finally:
         handle.release()
 

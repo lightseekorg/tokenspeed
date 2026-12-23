@@ -193,6 +193,12 @@ configuration as in the PD example.
    gateway, which sends each image as an encode request. The embeddings then
    travel to the prefill engine over Mooncake.
 
+   If the gateway sends pixels through shared memory, size `/dev/shm` for
+   the maximum queued input bytes plus inputs being published. Queued
+   pixels occupy space until dispatch or cancellation, even after the
+   encoder unlinks the segment names. A full mount can cause `SIGBUS` in
+   the process writing the next input.
+
 3. On the prefill and decode hosts, start the engines from steps 2 and 3 in
    [Deploy prefill/decode disaggregation](#prefilldecode).
 

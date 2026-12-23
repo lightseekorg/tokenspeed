@@ -447,40 +447,66 @@ class EncodeDataPlane:
             raise ValueError(f"unsupported modality for encode: {modality}")
         return spec.fn
 
+    def _pin_pixels(self, items: list[MultimodalDataItem]) -> str | None:
+        failure = None
+        try:
+            for item in items:
+                item.feature = item.feature.pin_memory()
+        except Exception as error:
+            logger.exception("failed to pin EPD inputs")
+            failure = f"failed to pin encoder inputs: {error}"
+
+        # A local allocation failure must not leave peers in tower collectives.
+        if self._tp_cpu_group is not None:
+            ready = torch.tensor(
+                [int(failure is None)], dtype=torch.int32, device="cpu"
+            )
+            dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=self._tp_cpu_group)
+            if not ready.item() and failure is None:
+                return "another TP rank failed to pin encoder inputs"
+        return failure
+
     def encode(self, batch: list[tuple[int, int]]) -> None:
-        """Embed a batch ``(admission, slot)``: run the tower on the items
-        the cache did not hold, cache them, and copy every item's rows into
-        its slot. An item that fails, or a tower failure, fails only its own
-        rooms."""
-        hits, misses = [], []
+        """Publish cached rows first, then encode the misses in this batch.
+
+        A pinning or tower failure affects only the batch's misses. A failed
+        copy into a send slot affects only that item.
+        """
+        hits, misses, mapped_misses = [], [], []
         for admission, slot in batch:
             item, mapped = self._items.pop(admission)
             if item.encoded is not None:
                 hits.append((admission, slot, item))
             else:
-                if mapped:
-                    item.feature = item.feature.pin_memory()
                 misses.append((admission, slot, item))
+                if mapped:
+                    mapped_misses.append(item)
 
-        # Let the sender see completed hits while the tower runs on misses.
         if hits:
             self._publish(hits, from_cache=True, failure=None)
         if misses:
-            failure = None
-            try:
-                by_modality: dict = {}
-                for _, _, item in misses:
-                    by_modality.setdefault(item.modality, []).append(item)
-                with torch.inference_mode():
-                    for modality, items in by_modality.items():
-                        output = self._feature_fn(modality)(items)
-                        assign_encoded_embeddings(items, output, self._model)
-            except Exception as error:  # noqa: BLE001 - fails this batch's misses only
-                logger.exception("an EPD encode batch failed")
-                failure = f"the vision tower failed: {error}"
+            failure = self._pin_pixels(mapped_misses) if mapped_misses else None
+            if failure is None:
+                failure = self._run_tower(misses)
             self._publish(misses, from_cache=False, failure=failure)
         self._observe("encoded", [])
         self._gc_hooks.note_round(forwarded=True)
+
+    def _run_tower(
+        self, misses: list[tuple[int, int, MultimodalDataItem]]
+    ) -> str | None:
+        try:
+            by_modality: dict = {}
+            for _, _, item in misses:
+                by_modality.setdefault(item.modality, []).append(item)
+            with torch.inference_mode():
+                for modality, items in by_modality.items():
+                    output = self._feature_fn(modality)(items)
+                    assign_encoded_embeddings(items, output, self._model)
+        except Exception as error:
+            logger.exception("an EPD encode batch failed")
+            return f"the vision tower failed: {error}"
+        return None
 
     def _publish(self, entries, *, from_cache: bool, failure: str | None) -> None:
         outcomes = []
