@@ -1034,7 +1034,7 @@ enum RunOutcome {
 
 enum CancelAck {
     Pending(Option<String>),
-    Finished { unknown: bool },
+    WritesRetired { unknown: bool },
 }
 
 /// A push the holder runs, and whether the reader cancelled it.
@@ -1042,7 +1042,8 @@ struct Running {
     offer: Option<(u64, u64, u64)>,
     revoked_at: std::sync::OnceLock<Instant>,
     cancelled: Arc<AtomicBool>,
-    /// State machine preventing lost `Cancelled`/`Unknown` ACKs when Cancel races finish.
+    /// State machine preventing lost `Cancelled`/`Unknown` ACKs when Cancel races
+    /// write retirement.
     ack: Mutex<CancelAck>,
 }
 
@@ -1056,8 +1057,9 @@ impl Running {
         }
     }
 
-    /// Marks the job cancelled; returns `Some((reply_to, unknown))` if the job
-    /// already finished so the caller must answer immediately.
+    /// Marks the job cancelled; returns `Some((reply_to, unknown))` if all RDMA
+    /// writes have already retired (including while Disk reads are still
+    /// draining) so the caller must answer immediately.
     fn cancel(&self, reply_to: String) -> Option<(String, bool)> {
         self.cancelled.store(true, Ordering::Release);
         let mut ack = self.ack.lock();
@@ -1066,16 +1068,18 @@ impl Running {
                 *slot = Some(reply_to);
                 None
             }
-            CancelAck::Finished { unknown } => Some((reply_to, *unknown)),
+            CancelAck::WritesRetired { unknown } => Some((reply_to, *unknown)),
         }
     }
 
-    /// Transitions to `Finished` and returns any pending cancellation target.
-    fn finish(&self, unknown: bool) -> Option<String> {
+    /// Transitions to `WritesRetired` and returns any pending cancellation
+    /// target. The job may still stay registered in `HolderState.running` until
+    /// in-flight Disk reads drain.
+    fn retire_writes(&self, unknown: bool) -> Option<String> {
         let mut ack = self.ack.lock();
-        match std::mem::replace(&mut *ack, CancelAck::Finished { unknown }) {
+        match std::mem::replace(&mut *ack, CancelAck::WritesRetired { unknown }) {
             CancelAck::Pending(reply_to) => reply_to,
-            CancelAck::Finished { .. } => None,
+            CancelAck::WritesRetired { .. } => None,
         }
     }
 }
@@ -1087,23 +1091,44 @@ struct QueuedPush {
     items: Vec<PushItem>,
 }
 
-/// Owns a push job's registration in `HolderState.running`; dropping it always
-/// fences the job and sends `Done`/`Unknown` (and `Cancelled`/`Unknown` if requested).
+/// Owns a push job's registration in `HolderState.running`. Dropping it removes
+/// the job from `running`, fences the key, and sends `Done`/`Unknown` (plus any
+/// pending `Cancelled`/`Unknown`) if `retire_writes()` has not already sent
+/// them before in-flight Disk reads finished draining.
 struct JobGuard {
     state: Arc<HolderState>,
     sockets: Weak<Sockets>,
     key: JobKey,
     running: Arc<Running>,
     outcome: RunOutcome,
+    replied: AtomicBool,
 }
 
 impl JobGuard {
-    /// Acknowledge pending and future `Cancel` requests as soon as all RDMA
-    /// writes have retired, while keeping this guard in `HolderState.running`
-    /// until in-flight Disk reads drain so `cancel_offer()` still protects
-    /// source Disk pins.
-    fn ack_writes_retired(&self, unknown: bool) {
-        if let Some(acknowledge) = self.running.finish(unknown) {
+    /// Send the terminal push reply (`Done { ok: false }` or `Unknown`) and
+    /// acknowledge pending/future `Cancel` requests as soon as a stopped job's
+    /// RDMA writes have retired, while keeping this guard in
+    /// `HolderState.running` until in-flight Disk reads drain so
+    /// `cancel_offer()` still protects source Disk pins.
+    fn retire_writes(&self, unknown: bool) {
+        if !self.replied.swap(true, Ordering::AcqRel) {
+            if let Some(sockets) = self.sockets.upgrade() {
+                let reply = if unknown {
+                    Message::Unknown { job: self.key.job }
+                } else {
+                    Message::Done {
+                        job: self.key.job,
+                        ok: false,
+                    }
+                };
+                send(&sockets, &self.key.reply_to, &reply);
+            }
+        }
+        self.ack_cancel(unknown);
+    }
+
+    fn ack_cancel(&self, unknown: bool) {
+        if let Some(acknowledge) = self.running.retire_writes(unknown) {
             if let Some(sockets) = self.sockets.upgrade() {
                 let cancel_reply = if unknown {
                     Message::Unknown { job: self.key.job }
@@ -1124,21 +1149,23 @@ impl Drop for JobGuard {
             running_map.remove(&self.key);
             self.state.fenced.lock().insert(self.key.clone(), unknown);
         }
-        if let Some(sockets) = self.sockets.upgrade() {
-            let reply = match self.outcome {
-                RunOutcome::Landed => Message::Done {
-                    job: self.key.job,
-                    ok: true,
-                },
-                RunOutcome::RetiredFailed => Message::Done {
-                    job: self.key.job,
-                    ok: false,
-                },
-                RunOutcome::UnknownRetirement => Message::Unknown { job: self.key.job },
-            };
-            send(&sockets, &self.key.reply_to, &reply);
+        if !self.replied.swap(true, Ordering::AcqRel) {
+            if let Some(sockets) = self.sockets.upgrade() {
+                let reply = match self.outcome {
+                    RunOutcome::Landed => Message::Done {
+                        job: self.key.job,
+                        ok: true,
+                    },
+                    RunOutcome::RetiredFailed => Message::Done {
+                        job: self.key.job,
+                        ok: false,
+                    },
+                    RunOutcome::UnknownRetirement => Message::Unknown { job: self.key.job },
+                };
+                send(&sockets, &self.key.reply_to, &reply);
+            }
         }
-        self.ack_writes_retired(unknown);
+        self.ack_cancel(unknown);
     }
 }
 
@@ -1610,6 +1637,7 @@ impl Holder {
             key,
             running,
             outcome: RunOutcome::RetiredFailed,
+            replied: AtomicBool::new(false),
         };
         let mut deadline = arrived + budget.min(MAX_PUSH_BUDGET);
         if let Some(cap) = offer_deadline {
@@ -2099,13 +2127,13 @@ impl HolderState {
                 if executor_broken || shutting_down {
                     reads.clear();
                 }
-                // Once stopped and all RDMA writes have retired, acknowledge
-                // pending/future reader CANCELs immediately without waiting for
-                // slow Disk reads to finish draining.
+                // Once stopped and all RDMA writes have retired, send the
+                // terminal push reply and acknowledge pending/future CANCELs
+                // immediately without waiting for slow Disk reads to drain.
                 if !writes_retired_acked && writes == 0 {
                     writes_retired_acked = true;
                     if let Some(guard) = guard {
-                        guard.ack_writes_retired(unknown);
+                        guard.retire_writes(unknown);
                     }
                 }
             }
@@ -3499,12 +3527,12 @@ mod tests {
 
         let r1 = Running::new(None);
         assert_eq!(r1.cancel("r1".into()), None);
-        assert_eq!(r1.finish(false), Some("r1".into()));
+        assert_eq!(r1.retire_writes(false), Some("r1".into()));
         let r2 = Running::new(None);
-        assert_eq!(r2.finish(false), None);
+        assert_eq!(r2.retire_writes(false), None);
         assert_eq!(r2.cancel("r2".into()), Some(("r2".into(), false)));
         let r3 = Running::new(None);
-        assert_eq!(r3.finish(true), None);
+        assert_eq!(r3.retire_writes(true), None);
         assert_eq!(r3.cancel("r3".into()), Some(("r3".into(), true)));
     }
 
@@ -5663,20 +5691,25 @@ mod tests {
         completing.recv_timeout(Duration::from_secs(5)).unwrap();
 
         // While the Disk read callback has not retired, cancel_offer must keep
-        // returning false and the job must remain registered in `running`.
+        // returning false and the job must remain registered in `running`,
+        // while the terminal Done reply goes out immediately once writes == 0.
         assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
-        thread::sleep(SEAL_POLL_INTERVAL * 3);
+        let reply = Message::decode(&replies.recv_timeout(Duration::from_millis(500)).unwrap());
+        assert_eq!(reply, Some(Message::Done { job: 1, ok: false }));
         assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
         assert_eq!(holder.state.running.lock().len(), 1);
-        assert_eq!(replies.try_recv(), Err(mpsc::TryRecvError::Empty));
 
         // Once the read callback completes, the worker drains promptly without
-        // starting an RDMA write and cancel_offer reports drained.
+        // starting an RDMA write or sending a duplicate reply, and cancel_offer
+        // reports drained.
         release.send(()).unwrap();
-        let reply = Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap());
-        assert_eq!(reply, Some(Message::Done { job: 1, ok: false }));
-        assert!(holder.cancel_offer(offer.0, offer.1, offer.2));
+        let wait = Instant::now();
+        while !holder.cancel_offer(offer.0, offer.1, offer.2) {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(2));
+        }
         assert!(holder.state.running.lock().is_empty());
+        assert_eq!(replies.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(writes.load(Ordering::Relaxed), 0);
 
         holder.shutdown();
@@ -5788,10 +5821,14 @@ mod tests {
         completing.recv_timeout(Duration::from_secs(5)).unwrap();
 
         // Reader CANCEL arrives while the Disk read is still held and no RDMA
-        // writes are in flight: CANCEL must be acknowledged immediately without
-        // waiting for the slow Disk read, while the job stays in `running` so
-        // `cancel_offer()` continues protecting the source Disk pin.
+        // writes are in flight: both the terminal Done reply and Cancelled ACK
+        // must arrive immediately without waiting for the slow Disk read, while
+        // the job stays in `running` so `cancel_offer()` continues protecting
+        // the source Disk pin.
         holder.cancel(&sockets, key.clone());
+        let done_reply =
+            Message::decode(&replies.recv_timeout(Duration::from_millis(500)).unwrap());
+        assert_eq!(done_reply, Some(Message::Done { job: 1, ok: false }));
         let cancel_reply =
             Message::decode(&replies.recv_timeout(Duration::from_millis(500)).unwrap());
         assert_eq!(cancel_reply, Some(Message::Cancelled { job: 1 }));
@@ -5806,13 +5843,16 @@ mod tests {
         assert_eq!(retry_reply, Some(Message::Cancelled { job: 1 }));
         assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
 
-        // Once the in-flight Disk read retires, `JobGuard` drops, emits `Done`,
-        // and `cancel_offer()` reports drained.
+        // Once the in-flight Disk read retires, `JobGuard` drops without
+        // repeating `Done`, and `cancel_offer()` reports drained.
         release.send(()).unwrap();
-        let done_reply = Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap());
-        assert_eq!(done_reply, Some(Message::Done { job: 1, ok: false }));
-        assert!(holder.cancel_offer(offer.0, offer.1, offer.2));
+        let wait = Instant::now();
+        while !holder.cancel_offer(offer.0, offer.1, offer.2) {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(2));
+        }
         assert!(holder.state.running.lock().is_empty());
+        assert_eq!(replies.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(writes.load(Ordering::Relaxed), 0);
 
         holder.shutdown();
@@ -5976,21 +6016,28 @@ mod tests {
             ],
         );
 
-        // Wait until block 1 fails while block 2's read callback is still held.
+        // Wait until block 1 fails while block 2's read callback is still held:
+        // the terminal Done{ok: false} reply must arrive immediately without
+        // waiting for block 2, while `running` and `cancel_offer()` stay active
+        // until block 2's Disk read drains.
         block1_failed_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
-        thread::sleep(SEAL_POLL_INTERVAL * 3);
+        let reply = Message::decode(&replies.recv_timeout(Duration::from_millis(500)).unwrap());
+        assert_eq!(reply, Some(Message::Done { job: 1, ok: false }));
         assert_eq!(holder.state.running.lock().len(), 1);
         assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
-        assert_eq!(replies.try_recv(), Err(mpsc::TryRecvError::Empty));
 
-        // Releasing block 2 lets the second read retire and the job finish cleanly.
+        // Releasing block 2 lets the second read retire and the job finish
+        // cleanly without sending a duplicate reply.
         release_block2_tx.send(()).unwrap();
-        let reply = Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap());
-        assert_eq!(reply, Some(Message::Done { job: 1, ok: false }));
-        assert!(holder.cancel_offer(offer.0, offer.1, offer.2));
+        let wait = Instant::now();
+        while !holder.cancel_offer(offer.0, offer.1, offer.2) {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(2));
+        }
         assert!(holder.state.running.lock().is_empty());
+        assert_eq!(replies.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(writes.load(Ordering::Relaxed), 0);
 
         holder.shutdown();
@@ -6298,17 +6345,23 @@ mod tests {
         thread::sleep(SEAL_POLL_INTERVAL * 2);
 
         assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
-        release_write_tx.send(()).unwrap();
-        thread::sleep(SEAL_POLL_INTERVAL * 2);
-        // Write 1 finished and ready block 2 was dropped, but read 3 is still in flight.
-        assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
         assert_eq!(replies.try_recv(), Err(mpsc::TryRecvError::Empty));
-
-        // Releasing read 3 drains cleanly without deadlocking on ready block 2.
-        release_block3_tx.send(()).unwrap();
-        let reply = Message::decode(&replies.recv_timeout(Duration::from_secs(5)).unwrap());
+        release_write_tx.send(()).unwrap();
+        // Write 1 finished and ready block 2 was dropped: the terminal reply
+        // arrives immediately, while read 3 keeps `cancel_offer()` active.
+        let reply = Message::decode(&replies.recv_timeout(Duration::from_millis(500)).unwrap());
         assert_eq!(reply, Some(Message::Done { job: 1, ok: false }));
-        assert!(holder.cancel_offer(offer.0, offer.1, offer.2));
+        assert!(!holder.cancel_offer(offer.0, offer.1, offer.2));
+
+        // Releasing read 3 drains cleanly without deadlocking on ready block 2
+        // or duplicating the terminal reply.
+        release_block3_tx.send(()).unwrap();
+        let wait = Instant::now();
+        while !holder.cancel_offer(offer.0, offer.1, offer.2) {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(replies.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(writes.load(Ordering::SeqCst), 1);
 
         holder.shutdown();
