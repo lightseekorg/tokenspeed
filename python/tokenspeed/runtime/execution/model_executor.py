@@ -710,18 +710,19 @@ class ModelExecutor:
         from tokenspeed.runtime.configs.numerics import BLOCKWISE_LOGPROB_ORDERS
 
         self.full_vocab_topk: FullVocabTopK | TruncatedTopK | None = None
-        if sampling_backend.truncation_pool is not None:
-            self.full_vocab_topk = TruncatedTopK(config.full_vocab_top_k)
-        elif config.full_vocab_top_k:
-            vocab_block, form = BLOCKWISE_LOGPROB_ORDERS[
-                sampling_backend.config.logprob_order
-            ]
-            self.full_vocab_topk = FullVocabTopK(
-                k=config.full_vocab_top_k,
-                vocab_block=vocab_block,
-                form=form,
-                solution=None,
-            )
+        if config.full_vocab_top_k:
+            if sampling_backend.truncation_pool is not None:
+                self.full_vocab_topk = TruncatedTopK(config.full_vocab_top_k)
+            else:
+                vocab_block, form = BLOCKWISE_LOGPROB_ORDERS[
+                    sampling_backend.config.logprob_order
+                ]
+                self.full_vocab_topk = FullVocabTopK(
+                    k=config.full_vocab_top_k,
+                    vocab_block=vocab_block,
+                    form=form,
+                    solution=None,
+                )
         self.attn_backend = attn_backend
         self.token_to_kv_pool = token_to_kv_pool
         # Every pool runs on the shared cache arena and publishes a runtime

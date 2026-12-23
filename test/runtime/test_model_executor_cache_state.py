@@ -399,6 +399,7 @@ def test_input_allocation_covers_decode(
         max_req_pool_size=161,
         spec_algo="EAGLE" if width > 1 else None,
         spec_num_tokens=width,
+        full_vocab_top_k=0,
         state_checkpoint_in_forward=False,
     )
     with pytest.raises(AllocationChecked):
