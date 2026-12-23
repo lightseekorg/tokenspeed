@@ -20,7 +20,8 @@
 
 """A long DSA sparse prefill attends every head on a row shard.
 
-The NVIDIA test uses two GPUs. The gfx950 test uses eight.
+The NVIDIA test uses two GPUs. The gfx950 tests use eight, with replicated KV
+and with KV pages that the prefill gathers from their KVP owners.
 
 On NVIDIA each rank holds the same K3.1 latent rows and half of 96 query heads. Past
 the row threshold the backend hands each rank half of the rows with every
@@ -33,6 +34,7 @@ when it is built.
 import sys
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -56,7 +58,14 @@ _HEADS = 96
 _ROWS = 300
 
 
-def _leaf(rank: int, *, heads: int, group: tuple[int, ...], dtype: torch.dtype):
+def _leaf(
+    rank: int,
+    *,
+    heads: int,
+    group: tuple[int, ...],
+    dtype: torch.dtype,
+    kvp: bool = False,
+):
     from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
@@ -92,6 +101,7 @@ def _leaf(rank: int, *, heads: int, group: tuple[int, ...], dtype: torch.dtype):
         attn_tp_rank=rank,
         attn_tp_group=group,
         components=(spec,),
+        **(dict(kvp_size=len(group), kvp_rank=rank, kvp_group=group) if kvp else {}),
     )
     return DSABackend(
         config,
@@ -197,8 +207,12 @@ def test_row_shard_prefill_matches_the_plain_prefill(tmp_path):
     mp.spawn(_worker, args=(rendezvous,), nprocs=2, join=True)
 
 
-def _gfx950_worker(rank, rendezvous):
+def _gfx950_worker(rank, rendezvous, kvp):
     torch.cuda.set_device(rank)
+    from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
+        virtual_slots_to_local,
+    )
+
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
     from tokenspeed.runtime.distributed.process_group_manager import (
@@ -223,9 +237,27 @@ def _gfx950_worker(rank, rendezvous):
         torch.manual_seed(17)
         cache = torch.randn(2, 4096, 576, device="cuda", dtype=torch.bfloat16)
 
+        # Under KVP this rank's pool holds the history pages it owns; virtual
+        # block 0 is reserved. The window's layer stays replicated.
+        blocks = 1537 if kvp else 32
+        planes = list(cache)
+        if kvp:
+            virtual = torch.randn(
+                blocks * 128, 576, device="cuda", dtype=torch.bfloat16
+            )
+            local, owned = virtual_slots_to_local(
+                torch.arange(blocks * 128, device="cuda"),
+                rows_per_page=128,
+                virtual_block_count=blocks,
+                degree=8,
+                rank=rank,
+            )
+            planes[0] = virtual.new_zeros((193 * 128, 576))
+            planes[0][local[owned]] = virtual[owned]
+
         class Pool:
             def get_key_buffer(self, layer_id):
-                return cache[layer_id]
+                return planes[layer_id]
 
         layer = PagedAttention(
             8, 576, 192**-0.5, 1, 0, v_head_dim=512, rotary_emb=None, qk_norm=None
@@ -256,7 +288,7 @@ def _gfx950_worker(rank, rendezvous):
 
         dsa.dsa_prefill = check_states
 
-        def check(rows, order):
+        def check(rows, order, keys):
             exchanged.clear()
             torch.manual_seed(101 + rank)
             q = torch.randn(rows, 8, 576, device="cuda", dtype=torch.bfloat16)
@@ -266,11 +298,36 @@ def _gfx950_worker(rank, rendezvous):
             lengths = torch.arange(
                 1, rows + 1, device="cuda", dtype=torch.int32
             ).clamp_max(2048)
-            slots = (lengths[:, None] - 1 - offsets).remainder(4096)
-            slots = pages[slots // 64] * 64 + slots % 64
+            leaf.configure_runtime(
+                block_granularity=128,
+                virtual_block_count=blocks,
+                shard_count=len(leaf.kvp_group),
+            )
+            assert leaf._row_shard_prefill and not leaf._history_rows_sharded
+            slots = lengths[:, None] - 1 - offsets
+            if kvp:
+                # Spread each row's selection over the whole history.
+                slots = (slots * 97).remainder(keys)
+                leaf.preallocate_history_gather_workspace(196608)
+                table = 2 * (1 + torch.randperm(1536)[: keys // 128])
+                table = table[:, None] + torch.arange(2)
+                leaf.history_prefill = leaf._plan_history_prefill(
+                    leaf._history_page_owners(
+                        num_extends=1,
+                        page_table_cpu=table.view(1, -1).int(),
+                        extend_seq_lens_cpu=torch.tensor([rows]),
+                        extend_prefix_lens_cpu=torch.tensor([keys - rows]),
+                    )
+                )
+                slots = leaf.history_prefill.slots[slots].int()
+            else:
+                slots = slots.remainder(keys)
+                slots = pages[slots // 64] * 64 + slots % 64
             if order == "sorted":
                 slots = (
-                    slots.masked_fill(offsets >= lengths[:, None], 4096).sort(1).values
+                    slots.masked_fill(offsets >= lengths[:, None], 1 << 20)
+                    .sort(1)
+                    .values
                 )
             slots.masked_fill_(offsets >= lengths[:, None], -1)
             inputs = dict(
@@ -280,13 +337,12 @@ def _gfx950_worker(rank, rendezvous):
                 kv_seq_lens=lengths,
                 topk_slots=slots,
                 topk_lens=lengths,
-                max_seq_len=4096,
+                max_seq_len=keys,
             )
+            leaf._row_shard_prefill = False
             local = leaf.forward_sparse_prefill(**inputs)
-            leaf.configure_runtime(
-                block_granularity=128, virtual_block_count=32, shard_count=1
-            )
-            assert leaf._row_shard_prefill
+            assert exchanged == []
+            leaf._row_shard_prefill = True
             sharded = leaf.forward_sparse_prefill(**inputs)
             assert exchanged == [rows]
             assert torch.equal(local.view(torch.uint8), sharded.view(torch.uint8))
@@ -301,10 +357,19 @@ def _gfx950_worker(rank, rendezvous):
 
             window = slots[:, :512].contiguous().masked_fill(offsets[:512] >= 128, -1)
             sources = ((0, slots, lengths, 64), (1, window, lengths.clamp_max(128), 64))
+            sourced = planes.copy()
+            if kvp:
+                # The window layer has 4096 slots of its own.
+                window.copy_(torch.where(window < 0, window, window % 4096))
+                sourced[0] = leaf.gather_history_kv_pages(
+                    SimpleNamespace(layer_id=0),
+                    Pool(),
+                    leaf.history_prefill.groups[0],
+                )
             states = [
                 dsa.dsa_prefill(
                     q=q,
-                    kv_cache=cache[i],
+                    kv_cache=sourced[i],
                     sparse_kv_cache=None,
                     topk_slots=ids,
                     topk_lens=lens,
@@ -331,24 +396,130 @@ def _gfx950_worker(rank, rendezvous):
             assert exchanged == [rows, rows]
             assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
+        def check_requests(order, histories, extends, groups):
+            # Two requests in one chunk. In one gather the chunk splits as a
+            # whole. In two, each long group splits on its own and a repeat
+            # visit keeps this rank's heads.
+            exchanged.clear()
+            rows = sum(extends)
+            leaf.configure_runtime(
+                block_granularity=128, virtual_block_count=blocks, shard_count=8
+            )
+            leaf.preallocate_history_gather_workspace(65536)
+            torch.manual_seed(23)
+            table = 2 * (1 + torch.randperm(1536)[:768])[:, None] + torch.arange(2)
+            held, new = torch.tensor(histories), torch.tensor(extends)
+            leaf.history_prefill = plan = leaf._plan_history_prefill(
+                leaf._history_page_owners(
+                    num_extends=2,
+                    page_table_cpu=table.view(2, -1).int(),
+                    extend_seq_lens_cpu=new,
+                    extend_prefix_lens_cpu=held - new,
+                )
+            )
+            assert len(plan.groups) == groups
+            torch.manual_seed(301 + rank)
+            q = torch.randn(rows, 8, 576, device="cuda", dtype=torch.bfloat16)
+            row = torch.arange(rows, device="cuda")[:, None]
+            offsets = torch.arange(2048, device="cuda")
+            second = row >= extends[0]
+            keys = torch.where(second, histories[1], histories[0])
+            logical = (row + offsets * 97).remainder(keys) + histories[0] * second
+            lengths = keys[:, 0].clamp_max(2048).int()
+            slots = plan.slots[logical].int()
+            slots.masked_fill_(offsets >= lengths[:, None], 1 << 20)
+            if order == "sorted":
+                slots = slots.sort(1).values
+            slots.masked_fill_(offsets >= lengths[:, None], -1)
+            window = (row + offsets[:512]).remainder(4096).int()
+            window.masked_fill_(offsets[:512] >= 128, -1)
+            window_lens = torch.full_like(lengths, 128)
+            inputs = dict(
+                q=q,
+                layer=layer,
+                token_to_kv_pool=Pool(),
+                kv_seq_lens=keys[:, 0].int(),
+                topk_slots=slots,
+                topk_lens=lengths,
+                max_seq_len=max(histories),
+            )
+            partial = prefill(
+                q=q,
+                kv_cache=cache[1],
+                sparse_kv_cache=None,
+                topk_slots=window,
+                topk_lens=window_lens,
+                max_seqlen_k=512,
+                qk_nope_head_dim=leaf.qk_nope_head_dim,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                softmax_scale=layer.scaling,
+                page_size=64,
+                return_lse=True,
+                slot_order=order,
+            )
+            pair = leaf.forward_row_shard_prefill_pair(
+                q=q,
+                token_to_kv_pool=Pool(),
+                history=(0, slots, lengths, 64),
+                window=(1, window, window_lens, 64),
+                softmax_scale=layer.scaling,
+                slot_order=order,
+            )
+            assert (pair is None) is (groups > 1)
+            assert exchanged == ([] if pair is None else [rows])
+            exchanged.clear()
+            results = []
+            for split in (False, True):
+                leaf._row_shard_prefill = split
+                results.append(
+                    (
+                        leaf.forward_sparse_prefill(**inputs),
+                        leaf.forward_sparse_prefill(**inputs, local_partial=partial),
+                    )
+                )
+                long = [rows] if groups == 1 else [n for n in extends if n >= 4096]
+                assert exchanged == (long if split else [])
+            if pair is not None:
+                repeat = results[0][1].view(torch.uint8).flatten()
+                assert torch.equal(pair.view(torch.uint8).flatten(), repeat)
+            for local, split in zip(*results, strict=True):
+                assert torch.equal(local.view(torch.uint8), split.view(torch.uint8))
+
         for order in ("selection", "sorted"):
             global_server_args_dict["dsa_slot_order"] = order
-            leaf = _leaf(rank, heads=64, group=group, dtype=torch.bfloat16)
-            check(8193, order)
-            leaf = _leaf(rank, heads=64, group=group, dtype=torch.bfloat16)
-            check(8192, order)
+            if kvp:
+                # Histories too long for one gather, then a request much
+                # shorter than its neighbor; 8191 rows do not divide by 8.
+                for case in (
+                    ((49152, 49152), (5000, 3192), 2),
+                    ((49152, 80), (8115, 76), 1),
+                ):
+                    leaf = _leaf(
+                        rank, heads=64, group=group, dtype=torch.bfloat16, kvp=kvp
+                    )
+                    check_requests(order, *case)
+            for rows in (8193, 8192):
+                # Both sides of DSA_KVP_HISTORY_TOKENS, which must not limit
+                # the gather here.
+                for keys in (65536, 196608) if kvp else (4096,):
+                    leaf = _leaf(
+                        rank, heads=64, group=group, dtype=torch.bfloat16, kvp=kvp
+                    )
+                    check(rows, order, keys)
     finally:
         dist.destroy_process_group()
 
 
-def test_gfx950_row_shard_prefill_bit_identity(tmp_path):
+@pytest.mark.parametrize("kvp", [False, True], ids=["replicated", "kvp"])
+def test_gfx950_row_shard_prefill_bit_identity(tmp_path, kvp):
     from tokenspeed_kernel.platform import current_platform
 
     if torch.cuda.device_count() < 8 or not current_platform().is_cdna4:
         pytest.skip("needs 8 gfx950 GPUs")
     mp.spawn(
         _gfx950_worker,
-        args=(f"file://{tmp_path / 'rendezvous'}",),
+        args=(f"file://{tmp_path / 'rendezvous'}", kvp),
         nprocs=8,
         join=True,
     )
