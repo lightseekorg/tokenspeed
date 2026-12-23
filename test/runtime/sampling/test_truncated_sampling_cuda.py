@@ -203,6 +203,28 @@ def test_chain_rejection_and_bonus(backend):
         _check_emitted(result, i, [token])
 
 
+@pytest.mark.parametrize(
+    "backend", [FlashInferSamplingBackend, FlashInferFullSamplingBackend]
+)
+def test_sparse_chain_high_coin_stays_on_support(backend):
+    executor = _executor(backend, [2], 2)
+    sp = _sp()
+    sp.seed = 37055648  # At position 10 the final coin is 1 - 2**-24.
+    executor.sampling_backend.prepare_step([1], [2], [sp], 2)
+    q = torch.zeros(POOL + 1, 2, VOCAB, device="cuda")
+    q[:, 0, -1] = 1
+    info, ctx = _inputs(executor, ForwardOutputLayout(0, 0, 1, 2), draft_probs=q)
+    info.valid_cache_lengths.fill_(10)
+    generator = torch.Generator(device="cuda").manual_seed(425)
+    logits = torch.randn((512, VOCAB), device="cuda", generator=generator)[:2]
+    logits[:, -1] = -1000
+    candidates = torch.tensor([[0, VOCAB - 1]], device="cuda", dtype=torch.int32)
+    result = _run(executor, logits, info, ctx, candidates)
+    assert result[1].item() == 1
+    head = result[2][0, 2 : 2 + K]
+    _check_emitted(result, 0, head[head >= 0].tolist())
+
+
 def test_mixed_open_prefill_and_decode_layout():
     slots = [5, 2, 3]
     executor = _executor(FlashInferSamplingBackend, slots, 3)
