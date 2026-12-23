@@ -79,7 +79,10 @@ class ModelProfile:
             Omitting it (None) preserves the complete history. Zero means the
             model reads no committed tokens behind the frontier.
         is_multimodal: Whether this checkpoint has an active-capable media encoder.
-        tokenizer_kwargs: Extra keyword arguments for the model's tokenizer.
+        tokenizer_kwargs: Overrides for the tokenizer the engine reads at
+            startup. ``eos_token`` names the end-of-sequence token, which must
+            be in the vocabulary. Other keys are ignored with a warning: the
+            gateway tokenizes prompts and takes none of them.
         attention_instances_per_layer: Attention modules per decoder layer:
             1 for the ordinary stack, 2 for paired layouts (two attention
             branches sharing one layer's MLP block, e.g. LongCat's ScMoE) so

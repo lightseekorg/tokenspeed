@@ -25,14 +25,13 @@ and V of the verify rows into the draft cache."""
 from __future__ import annotations
 
 import contextlib
-import socket
 from datetime import timedelta
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -81,7 +80,7 @@ def _reference(taps, fc, norm_w, qkv, k_norm, cos_sin, positions):
     return out
 
 
-def _worker(me: int, port: int, seed: int, present) -> None:
+def _worker(me: int, init_method: str, seed: int, present) -> None:
     """``present``: None for the whole TP8 group, one process a rank; or the
     two rank programs that run (process ``me`` runs ``present[me]``). The
     launches checked against the reference run a zero-shard model (the
@@ -92,7 +91,7 @@ def _worker(me: int, port: int, seed: int, present) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=WORLD if present is None else len(present),
         timeout=timedelta(seconds=300),
@@ -261,10 +260,8 @@ def _worker(me: int, port: int, seed: int, present) -> None:
 def test_draft_context_write_in_one_launch_matches_fc_norm_and_kv(seed: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, seed, None), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, seed, None), nprocs=WORLD, join=True)
 
 
 @pytest.mark.parametrize("present", standins.PAIRS, ids=standins.PAIR_IDS)
@@ -281,10 +278,8 @@ def test_draft_context_write_in_one_launch_matches_fc_norm_and_kv_on_two_gpus(
     of the eight-rank sum of squares (see muse_spark_standins)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, seed, present), nprocs=2, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, seed, present), nprocs=2, join=True)
 
 
 def test_one_binary_serves_every_step_position_and_slot():

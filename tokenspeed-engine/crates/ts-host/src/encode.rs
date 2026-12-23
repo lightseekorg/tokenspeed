@@ -30,6 +30,7 @@
 //! thread.
 
 use std::{
+    num::NonZeroU64,
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex, MutexGuard},
     thread,
     time::Duration,
@@ -42,7 +43,7 @@ use pyo3::{
 };
 use ts_collective::{Group, Listener, Mesh};
 use ts_control::{
-    encode::{EncodeConfig, EncodeDataPlane, EncodeLoop, EncodedRows, Intake, Ring},
+    encode::{CachePlan, EncodeConfig, EncodeDataPlane, EncodeLoop, EncodedRows, Intake, Ring},
     event_loop::DataPlaneError,
     transport::EncodeIntake,
 };
@@ -79,6 +80,7 @@ struct Settings {
     http_rvq: bool,
     sender: SenderConfig,
     config: EncodeConfig,
+    cache: Option<(u64, usize, NonZeroU64)>,
     metrics_enabled: bool,
     outputs: MetricsConfig,
     labels: EngineLabels,
@@ -146,6 +148,16 @@ impl Settings {
                 bootstrap_timeout: Duration::from_secs_f64(get("bootstrap_timeout_s")?.extract()?),
                 transfer_workers: get("transfer_workers")?.extract()?,
             },
+            cache: settings
+                .getattr_opt("cache_device_bytes")?
+                .map(|capacity| -> PyResult<_> {
+                    Ok((
+                        capacity.extract()?,
+                        get("cache_host_pages")?.extract()?,
+                        get("cache_page_bytes")?.extract()?,
+                    ))
+                })
+                .transpose()?,
             config: EncodeConfig {
                 max_batch_tokens: get("max_batch_tokens")?.extract()?,
                 max_batch_items: get("max_batch_items")?.extract()?,
@@ -160,6 +172,31 @@ impl Settings {
             tp_ranks,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_admission_returns_the_python_exception() {
+    Python::initialize();
+    let plane = Python::attach(|py| {
+        let source = c"
+def enter_forward_thread():
+    pass
+
+def admit(requests):
+    raise ValueError('invalid pixel segment')
+";
+        PyModule::from_code(py, source, c"legacy_plane.py", c"legacy_plane")
+            .unwrap()
+            .into_any()
+            .unbind()
+    });
+    let mut device = PythonEncodePlane::start(plane, true).unwrap();
+    let error = device.admit(&[(1, vec![])]).unwrap_err();
+    assert!(
+        error.0.contains("ValueError: invalid pixel segment"),
+        "{error}"
+    );
 }
 
 #[cfg(test)]
@@ -288,7 +325,8 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
                 .map_err(|error| python_error(py, error))
         })?;
     }
-    let data_plane = PythonEncodePlane::start(data_plane).map_err(HostError::DataPlane)?;
+    let data_plane = PythonEncodePlane::start(data_plane, settings.cache.is_none())
+        .map_err(HostError::DataPlane)?;
     tracing::info!(
         rank = settings.rank,
         tp_ranks = ?settings.tp_ranks,
@@ -297,6 +335,9 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
     );
     let mut encode = EncodeLoop::new(settings.config, data_plane, sender, intake, mesh, group)
         .with_metrics(logical_metrics);
+    if let Some((device_bytes, host_pages, page_bytes)) = settings.cache {
+        encode = encode.with_embedding_cache(device_bytes, host_pages, page_bytes);
+    }
     let served = encode.run(stop);
     // Stops the forward thread and the sender's threads.
     drop(encode);
@@ -308,8 +349,9 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
 enum Op {
     Admit {
         requests: Vec<(u64, Vec<Bytes>)>,
-        reply: mpsc::SyncSender<Result<Vec<bool>, String>>,
+        legacy_reply: Option<mpsc::SyncSender<Result<Vec<bool>, String>>>,
     },
+    Cache(CachePlan),
     Encode(Vec<(u64, usize)>),
     Release(Vec<u64>),
 }
@@ -333,6 +375,7 @@ impl Failure {
 /// The encode data plane: the forward thread and the control thread's
 /// completion query, over a Python `EncodeDataPlane`.
 struct PythonEncodePlane {
+    legacy_admit: bool,
     plane: Py<PyAny>,
     ops: Option<mpsc::Sender<Op>>,
     failure: Arc<Failure>,
@@ -340,7 +383,7 @@ struct PythonEncodePlane {
 }
 
 impl PythonEncodePlane {
-    fn start(plane: Py<PyAny>) -> Result<Self, String> {
+    fn start(plane: Py<PyAny>, legacy_admit: bool) -> Result<Self, String> {
         let (ops, queue) = mpsc::channel::<Op>();
         let failure = Arc::new(Failure::default());
         let forward_plane = Python::attach(|py| plane.clone_ref(py));
@@ -355,6 +398,7 @@ impl PythonEncodePlane {
                 .map_err(|error| format!("starting the forward thread: {error}"))?
         };
         Ok(Self {
+            legacy_admit,
             plane,
             ops: Some(ops),
             failure,
@@ -408,14 +452,14 @@ fn forward_loop(
         let Ok(op) = op else {
             return;
         };
-        if let Some(failed) = failure.get().clone() {
-            if let Op::Admit { reply, .. } = op {
-                let _ = reply.send(Err(failed));
-            }
-            continue;
+        if failure.get().is_some() {
+            break;
         }
         let ran: PyResult<()> = (|| match op {
-            Op::Admit { requests, reply } => {
+            Op::Admit {
+                requests,
+                legacy_reply,
+            } => {
                 let requests = requests
                     .iter()
                     .map(|(admission, frames)| {
@@ -427,17 +471,27 @@ fn forward_loop(
                         )
                     })
                     .collect::<PyResult<Vec<_>>>()?;
-                let answer = plane
-                    .call_method1("admit", (requests,))
-                    .and_then(|cached| cached.extract::<Vec<bool>>());
-                let _ = reply.send(
-                    answer
-                        .as_ref()
-                        .map(Clone::clone)
-                        .map_err(|error| describe(py, error)),
-                );
-                answer.map(drop)
+                let result = plane.call_method1("admit", (requests,));
+                if let Some(reply) = legacy_reply {
+                    let _ = reply.send(match &result {
+                        Ok(cached) => cached.extract().map_err(|error| describe(py, &error)),
+                        Err(error) => Err(describe(py, error)),
+                    });
+                }
+                result.map(drop)
             }
+            Op::Cache(plan) => plane
+                .call_method1(
+                    "apply_cache",
+                    (
+                        plan.loads,
+                        plan.hits,
+                        plan.fill,
+                        plan.evictions,
+                        plan.discard,
+                    ),
+                )
+                .map(drop),
             Op::Encode(batch) => plane.call_method1("encode", (batch,)).map(drop),
             Op::Release(admissions) => plane.call_method1("release", (admissions,)).map(drop),
         })();
@@ -454,18 +508,32 @@ type EncodedRow = (u64, Option<String>, i64, i64, String, u64, i64, u64);
 
 impl EncodeDataPlane for PythonEncodePlane {
     fn admit(&mut self, requests: &[(u64, Vec<Bytes>)]) -> Result<Vec<bool>, DataPlaneError> {
-        let (reply, answer) = mpsc::sync_channel(1);
+        // During a runtime rollback the Python plane owns the cache and
+        // consumes the pixels on hit. Only that interface needs a reply.
+        if self.legacy_admit {
+            let (reply, answer) = mpsc::sync_channel(1);
+            self.queue(Op::Admit {
+                requests: requests.to_vec(),
+                legacy_reply: Some(reply),
+            })?;
+            return match answer.recv() {
+                Ok(result) => result.map_err(DataPlaneError),
+                Err(_) => {
+                    self.failed()?;
+                    Err(DataPlaneError("encode admission failed".into()))
+                }
+            };
+        }
         self.queue(Op::Admit {
             requests: requests.to_vec(),
-            reply,
+            legacy_reply: None,
         })?;
-        match answer.recv() {
-            Ok(answer) => answer.map_err(DataPlaneError),
-            Err(_) => {
-                self.failed()?;
-                Err(DataPlaneError("the forward thread exited".to_owned()))
-            }
-        }
+        // The native cache resolves hits after all ranks have voted.
+        Ok(vec![false; requests.len()])
+    }
+
+    fn apply_cache(&mut self, plan: CachePlan) -> Result<(), DataPlaneError> {
+        self.queue(Op::Cache(plan))
     }
 
     fn encode(&mut self, batch: &[(u64, usize)]) -> Result<(), DataPlaneError> {

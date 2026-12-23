@@ -771,6 +771,20 @@ def test_numa_memory_guard_rejects_over_budget_before_prefault(
     assert not memset_called
 
 
+def test_embedding_l2_requires_binding_to_the_reported_node(
+    cuda_registration, monkeypatch
+):
+    from tokenspeed_kernel import host_memory
+
+    from tokenspeed.runtime.cache import host_allocation
+    from tokenspeed.runtime.cache.l2.embedding import HostEmbeddingStorage
+
+    monkeypatch.setattr(host_memory, "host_numa_node", lambda device_index: 0)
+    monkeypatch.setattr(host_allocation, "_load_libnuma", lambda: None)
+    with pytest.raises(OSError, match="NUMA node 0"):
+        HostEmbeddingStorage(2 << 20, torch.device("cuda:0"))
+
+
 def test_host_cache_wake_rechecks_cgroup_without_numa(cuda_registration, monkeypatch):
     from tokenspeed.runtime.cache import host_allocation
 

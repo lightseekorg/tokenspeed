@@ -134,7 +134,6 @@ CacheEvictor::PendingHostStore::PendingHostStore(CacheEvictor& evictor, Boundary
     node_ = evictor.store_.Boundaries().HoldPendingStore(node, checkpoint);
     key_ = &*key_it;
     if (reserved && ++evictor.store_.reserved_host_keys_[key] == 1) {
-        evictor.store_.recovery_index_.Apply(RecoveryPromiseEvent{key, true});
         if (auto* ranker = evictor.store_.GdsRanker()) {
             ranker->PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kHostPromise, .flag = true, .key = key});
         }
@@ -145,7 +144,6 @@ void CacheEvictor::releasePendingKey(const CacheKey& key, bool reserved) noexcep
     if (reserved) {
         const auto it = store_.reserved_host_keys_.find(key);
         if (--it->second == 0) {
-            store_.recovery_index_.Apply(RecoveryPromiseEvent{key, false});
             if (auto* ranker = store_.GdsRanker()) {
                 ranker->PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kHostPromise, .flag = false, .key = key});
             }

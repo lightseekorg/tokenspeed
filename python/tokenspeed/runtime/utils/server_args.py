@@ -423,6 +423,7 @@ ALLREDUCE_QUANTIZATIONS = ("none", "int8", "fp8")
 
 
 DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY = 16
+FLASHINFER_GDN_VERIFY_BACKENDS = ("flashinfer", "flashinfer_paged")
 
 
 def validate_linear_attn_history_capacity(capacity: int, *, verify_width: int) -> int:
@@ -1391,7 +1392,7 @@ class ServerArgs:
                 raise ValueError(
                     "adaptive DFlash requires chain sampling without DP sampling"
                 )
-            if self.sampling_backend not in ("flashinfer", "triton"):
+            if self.sampling_backend not in ("flashinfer", "triton", "ascend_full"):
                 raise ValueError("adaptive DFlash requires a packed-capable sampler")
         if (
             type(self.dsv41_dspark_min_batch_size) is not int
@@ -1533,6 +1534,12 @@ class ServerArgs:
             self.kv_cache_dtype = "fp8_e4m3"
 
         self.resolve_config_aliases()
+
+        if self.tokenizer_mode == "slow":
+            logger.warning(
+                "--tokenizer-mode slow is ignored: the engine always reads the "
+                "gateway's tokenizer."
+            )
 
         # Set missing default values
         if self.tokenizer is None:
@@ -4126,7 +4133,7 @@ class ServerArgs:
     def resolve_linear_attn_history_capacity(self, backend: str | None) -> int | None:
         """Resolve the target's explicit history capacity after model selection."""
         capacity = self.linear_attn_history_capacity
-        if self.gdn_verify_backend == "flashinfer":
+        if self.gdn_verify_backend in FLASHINFER_GDN_VERIFY_BACKENDS:
             if backend != "gdn" or self.disaggregation_mode == "prefill":
                 raise ValueError(
                     "FlashInfer retained verify requires a GDN decode target"
@@ -4193,12 +4200,12 @@ class ServerArgs:
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
         if (
-            self.gdn_verify_backend == "flashinfer"
+            self.gdn_verify_backend in FLASHINFER_GDN_VERIFY_BACKENDS
             and self.mamba_ssm_dtype != "bfloat16"
         ):
             raise ValueError(
-                "--gdn-verify-backend flashinfer requires --mamba-ssm-dtype bfloat16 "
-                f"(got {self.mamba_ssm_dtype})"
+                f"--gdn-verify-backend {self.gdn_verify_backend} requires "
+                f"--mamba-ssm-dtype bfloat16 (got {self.mamba_ssm_dtype})"
             )
         if self.acl_graph_memory_policy not in ("discard", "cpu_backup"):
             raise ValueError("--acl-graph-memory-policy must be discard or cpu_backup")
@@ -4491,9 +4498,8 @@ class ServerArgs:
             type=str,
             default=ServerArgs.tokenizer_mode,
             choices=["auto", "slow"],
-            help="Tokenizer mode. 'auto' will use the fast "
-            "tokenizer and model-specific tokenizer hooks if available, "
-            "'slow' will always use the slow tokenizer.",
+            help="Accepted for compatibility and ignored: the engine always "
+            "reads the gateway's tokenizer.",
         )
         parser.add_argument(
             "--language-model-only",
@@ -4975,8 +4981,9 @@ class ServerArgs:
             type=int,
             default=ServerArgs.kvstore_size,
             help="The size of the KVStore host memory pool in gigabytes, which will override kvstore_ratio if set. "
-            "Refused at startup if it does not fit in this rank's share of the Host memory its node has available, "
-            "or if the ranks resolve it to different page counts, as pipeline stages may (use --kvstore-ratio there).",
+            "An external Host L2 allocator caps it to the smallest requested or available block count across ranks. "
+            "With the built-in allocator, refused at startup if it does not fit in this rank's share of Host memory, "
+            "or if ranks resolve different page counts, as pipeline stages may (use --kvstore-ratio there).",
         )
         parser.add_argument(
             "--kvstore-io-backend",
@@ -6315,10 +6322,11 @@ class ServerArgs:
         )
         parser.add_argument(
             "--gdn-verify-backend",
-            choices=("triton", "flashinfer"),
+            choices=("triton", *FLASHINFER_GDN_VERIFY_BACKENDS),
             default=ServerArgs.gdn_verify_backend,
             help="Retained GDN chain verify implementation. FlashInfer on Rubin "
-            "requires BF16 activations and --mamba-ssm-dtype bfloat16.",
+            "requires BF16 activations and --mamba-ssm-dtype bfloat16. "
+            "Experimental flashinfer_paged stores the FP16 base in the live State page.",
         )
         parser.add_argument(
             "--enable-deferred-gdn-state",

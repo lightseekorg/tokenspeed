@@ -1083,14 +1083,14 @@ def _check_retained_gdn_on_cuda(backend="triton"):
         tensors = (
             *(
                 (
-                    history.state,
+                    history.state if history.state is not None else retained.state[5:7],
                     history.keys,
                     history.updates,
                     history.gates,
                     history.output,
                     history.bases,
                 )
-                if backend == "flashinfer"
+                if backend.startswith("flashinfer")
                 else (history.records[:, 1:3, :2],)
             ),
             history.ring[:, 1:3],
@@ -1136,6 +1136,100 @@ def test_flashinfer_retained_gdn_survives_weights_release():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("requires NVIDIA SM107")
     _run_with_cuda_memory_saver(_check_fi_gdn_on_cuda, timeout=300)
+
+
+def _check_compact_qsa_pages_on_cuda():
+    """Restore a target and draft page from the same compact FlatKV arena."""
+    from test.runtime.test_flat_kv_cache import _qwen4_exp_recipe
+
+    from tokenspeed.runtime.layers.attention.kv_cache.factory import create_cache_arena
+    from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+        qsa_compressed_field,
+    )
+
+    os.environ["TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX"] = "1"
+    recipe = _qwen4_exp_recipe(
+        flat=True,
+        device="cuda",
+        kv_dtype=torch.bfloat16,
+        state_layers=7,
+        draft_num_kv_heads=1,
+    )
+    arena = create_cache_arena(
+        recipe.setup().spec,
+        device="cuda",
+        enable_memory_saver=True,
+        backup_device_kv=True,
+    )
+    pages = [arena.field(qsa_compressed_field(layer))[0] for layer in (7, 9)]
+    assert all(page.dtype == torch.float8_e4m3fn for page in pages)
+    addresses = [page.data_ptr() for page in pages]
+    saver = arena.memory_saver_adapter
+
+    def check_selection(page):
+        from tokenspeed_kernel.ops.attention.qsa import qwen4_exp_qsa_block_topk
+        from tokenspeed_kernel.platform import current_platform
+
+        if not current_platform().is_blackwell:
+            return
+        # Exercise lazy CuTe compilation and the temporary FP8 Q storage.
+        ids = qwen4_exp_qsa_block_topk(
+            torch.ones((8, 4, 128), device="cuda", dtype=torch.bfloat16),
+            page.view(64, 1, 128),
+            torch.zeros((1, 12), device="cuda", dtype=torch.int32),
+            torch.zeros(8, device="cuda", dtype=torch.int32),
+            torch.full((8,), 641, device="cuda", dtype=torch.int32),
+            page_size=64,
+            block_topk=512,
+            queries_per_request=8,
+            enable_pdl=False,
+            solution="cute_dsl",
+            override=None,
+            path="stream",
+            max_partial_bytes=0,
+            max_logits_bytes=0,
+        )
+        assert ((ids >= 0) & (ids < 641)).all()
+        assert (ids.sort(dim=1).values.diff(dim=1) > 0).all()
+
+    for value in (1.25, -2.5, 3.0):
+        pages[0].copy_(torch.full(pages[0].shape, value))
+        pages[1].copy_(torch.full(pages[1].shape, -value))
+        check_selection(pages[0])
+        expected = [page.view(torch.uint8).cpu() for page in pages]
+        torch.cuda.synchronize()
+        saver.pause(tag="kv_cache")
+        saver.pause(tag="weights")
+        try:
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+        finally:
+            saver.resume(tag="weights")
+            saver.resume(tag="kv_cache")
+        assert [page.data_ptr() for page in pages] == addresses
+        check_selection(pages[1])
+        for page, data in zip(pages, expected, strict=True):
+            torch.testing.assert_close(page.view(torch.uint8).cpu(), data)
+    torch.cuda.synchronize()
+    os._exit(0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_compact_qsa_pages_survive_repeated_release():
+    _run_with_cuda_memory_saver(_check_compact_qsa_pages_on_cuda)
+
+
+def _check_paged_gdn_on_cuda():
+    _check_retained_gdn_on_cuda("flashinfer_paged")
+
+
+def test_flashinfer_paged_retained_gdn_survives_weights_release():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("requires NVIDIA SM107")
+    _run_with_cuda_memory_saver(_check_paged_gdn_on_cuda, timeout=300)
 
 
 def _check_qwen_flat_kv_on_cuda():

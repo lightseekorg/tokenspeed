@@ -676,17 +676,34 @@ receive slots wait for the data plane's local copy. These rules apply per rank
 under TP and row sharding, with replica-wide agreement on request admission.
 The lease-aware E/P wire requires matching versions.
 
-An EPD encode rank's loop is its own, with the same split. Each round the
-attention-TP group's first rank relays the frontend's requests to the
-others, in one exchange that also agrees on the send-ring slots free on
-every rank, so every rank forms the same vision-tower batches (the tower is
-TP-sharded); a room's send concludes on each rank at its own time and only
-frees its slot. The data plane admits requests on the forward thread: the
-ranks open every pixel-SHM segment of the round behind a CPU-group barrier
-before any consumes one, since consuming unlinks it on cache hits and misses
-alike. It embeds each batch and copies every item's rows into its send slot;
-a completion query on the control thread reports the finished copies, whose
-rows the sender (`ts-pd`'s `epd::sender`) then writes to the prefill ranks.
+An EPD encode rank runs its own loop with the same split. The first
+attention-TP rank relays requests to the others. The rank's forward thread
+opens every pixel-SHM segment behind a CPU-group barrier before any rank
+unlinks it. Each rank retains the pixels until the group decides which
+items need the TP-sharded vision tower.
+
+The Rust `EncodeLoop` owns the embedding index, byte budgets, LRU order and
+Host page allocation. Each readiness exchange intersects cache hits for
+items with registered destinations. A hit may reside on different tiers
+on different ranks. One local miss makes every rank charge the item
+against the tower budget. Only items with leased send slots acquire
+cached tensors. Queued items keep their pixels and are checked again
+because residency can change between batches. The forward thread
+copies hits into their send slots before launching the tower on misses.
+The control thread polls completion events and gives ready rows to
+`ts-pd`'s sender. A completed tower output can enter the cache independently
+of its transfer to prefill.
+
+Python owns the device tensors and pinned Host arena. Before recording the
+send-slot event, the forward thread copies cached slices that would otherwise
+keep a larger tower batch alive. Each entry retains only its own bytes.
+A cache plan loads Host hits, retains the requested tensors, then demotes
+device victims.
+All Host reads and writes run in plan order on one copy stream, so a page
+can be reassigned after its last read is queued. The forward stream waits
+on the copy stream before consuming a restored tensor. The send-slot event
+fences a tower output before Rust schedules its first store. No cache copy
+requires a host wait.
 
 The symmetric rule holds on the data plane: **the forward thread never
 synchronizes with the device on the per-round path.** Every host

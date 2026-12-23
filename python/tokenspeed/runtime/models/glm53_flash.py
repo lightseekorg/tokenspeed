@@ -73,8 +73,12 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
     HybridLinearAttnBackend,
 )
+from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
 from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import DSA_SPARSE_PAGE_SIZE
+from tokenspeed.runtime.layers.attention.kv_cache.hybrid_glm53_flash import (
+    HybridGlm53FlashTokenToKVPool,
+)
 from tokenspeed.runtime.layers.attention.mm_encoder_attention import VisionAttention
 from tokenspeed.runtime.layers.dense.fp8 import (
     GroupFp8Rows,
@@ -945,6 +949,16 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         self._decode_topk_lens_buffer: torch.Tensor | None = None
         self._retired_decode_workspaces: list[torch.Tensor] = []
         self._absorbed_kv_b_version = -1
+
+    def warmup_prefill_index_topk(
+        self,
+        pool: HybridGlm53FlashTokenToKVPool,
+        *,
+        activation_dtype: torch.dtype,
+        placement: CachePlacement | None,
+    ) -> None:
+        """Nothing to warm: prefill rows select through the index KPool, not the
+        DSA index-K scorers the mixin's warmup compiles."""
 
     def _prepare_absorbed_mla_weights(self) -> None:
         absorb_mla_kv_b_proj(self)

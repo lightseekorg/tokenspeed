@@ -195,17 +195,23 @@ def test_retained_history_folds_only_when_the_next_window_no_longer_fits():
     )
 
 
-@pytest.mark.parametrize("backend", ["triton", "flashinfer"])
+@pytest.mark.parametrize("backend", ["triton", "flashinfer", "flashinfer_paged"])
 def test_retained_history_folds_before_another_request_reuses_the_execution_slot(
     backend,
 ):
-    if backend == "flashinfer" and torch.cuda.get_device_capability() != (10, 7):
+    if backend != "triton" and torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("FlashInfer retained verify requires Rubin")
     reference, retained = case(False), case(True, 16, gdn_verify_backend=backend)
     frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
     stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
     accepted = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
-    initial_state = retained.state[5:7].clone()
+    live = retained.state[5:7]
+    if backend == "flashinfer_paged":
+        # The live pages hold FP16 bases until their owners publish.
+        initial_state = live.half()
+        live = live.view(torch.float16)
+    else:
+        initial_state = live.clone()
 
     def step(request_slots, execution_slots):
         slots = torch.tensor(request_slots, device="cuda", dtype=torch.int32)
@@ -220,7 +226,7 @@ def test_retained_history_folds_before_another_request_reuses_the_execution_slot
     # even when its batch row changes.
     step([8, 1], [1, 2])
     step([1, 8], [2, 1])
-    torch.testing.assert_close(retained.state[5:7], initial_state, atol=0, rtol=0)
+    assert torch.equal(live, initial_state)
 
     # Retraction publishes the old owner's checkpoint before its slot is reused.
     fold(retained, (6, 1))
@@ -230,8 +236,11 @@ def test_retained_history_folds_before_another_request_reuses_the_execution_slot
     torch.testing.assert_close(
         retained.state[6], reference.state[6], atol=1e-3, rtol=2e-2
     )
-    torch.testing.assert_close(retained.state[5], initial_state[0], atol=0, rtol=0)
-    frontier[7] = frontier[8]
+    assert torch.equal(live[0], initial_state[0])
+    # Give a different request the same slot and page with a new checkpoint.
+    for value in (reference, retained):
+        value.state[6].copy_(value.state[7])
+        conv(value)[6].copy_(conv(value)[7])
     step([7, 1], [1, 2])
     fold(retained, (6, 1), (5, 2))
     torch.testing.assert_close(
@@ -376,9 +385,9 @@ def test_ordinary_decode_retains_history_until_the_slot_is_folded():
     torch.testing.assert_close(conv(retained)[5:7], conv(regular)[5:7], atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("backend", ["triton", "flashinfer"])
+@pytest.mark.parametrize("backend", ["triton", "flashinfer", "flashinfer_paged"])
 def test_prefill_restores_recurrent_history_into_the_gathered_input(backend):
-    if backend == "flashinfer" and torch.cuda.get_device_capability() != (10, 7):
+    if backend != "triton" and torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("FlashInfer retained verify requires Rubin")
     regular, retained = case(False), case(False, 16, gdn_verify_backend=backend)
     reqs = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
@@ -469,10 +478,10 @@ def test_mixed_prefill_restores_only_the_continuation():
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize(
     ("history_capacity", "backend"),
-    [(None, "triton"), (9, "triton"), (9, "flashinfer")],
+    [(None, "triton"), (9, "triton"), (9, "flashinfer"), (9, "flashinfer_paged")],
 )
 def test_repeated_steps_reorder_dropout_and_stop(graph, history_capacity, backend):
-    if backend == "flashinfer" and torch.cuda.get_device_capability() != (10, 7):
+    if backend != "triton" and torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("FlashInfer retained verify requires Rubin")
     regular, deferred = (
         case(False),
@@ -680,6 +689,7 @@ def test_retracted_replay_metadata_round_trips_to_a_new_slot():
         (False, None, 4, True, "triton"),
         (False, 9, 4, True, "triton"),
         (False, 9, 4, True, "flashinfer"),
+        (False, 9, 4, True, "flashinfer_paged"),
         (True, 9, 4, True, "triton"),
         (False, None, 1, True, "triton"),
         (False, 9, 1, True, "triton"),
@@ -711,7 +721,7 @@ def test_deferred_workspace_budget_matches_owned_storage(
         and width > 1
         else configured_capacity
     )
-    if backend == "flashinfer" and torch.cuda.get_device_capability() != (10, 7):
+    if backend != "triton" and torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("FlashInfer retained verify requires Rubin")
     deferred = case(
         single_round, history_capacity, tokens=width, gdn_verify_backend=backend
@@ -1094,10 +1104,11 @@ def test_discarded_replay_cannot_write_to_the_next_owner_of_the_same_slot_and_pa
     torch.testing.assert_close(actual[:, :4], expected[:, :4], rtol=2e-2, atol=8e-4)
 
 
-def test_flashinfer_retirement_then_padded_replay():
+@pytest.mark.parametrize("backend", ["flashinfer", "flashinfer_paged"])
+def test_flashinfer_retirement_then_padded_replay(backend):
     if torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("FlashInfer retained verify requires Rubin")
-    ref, fi = case(False), case(False, 16, gdn_verify_backend="flashinfer")
+    ref, fi = case(False), case(False, 16, gdn_verify_backend=backend)
     requests = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
     stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
     frontier = torch.zeros_like(stopped, dtype=torch.int32)
@@ -1129,9 +1140,9 @@ def test_flashinfer_retirement_then_padded_replay():
         frontier.index_add_(0, requests[:count].long(), keep)
 
 
-@pytest.mark.parametrize("backend", ["triton", "flashinfer"])
+@pytest.mark.parametrize("backend", ["triton", "flashinfer", "flashinfer_paged"])
 def test_idle_replay_leaves_retained_history_untouched(backend):
-    if backend == "flashinfer" and torch.cuda.get_device_capability() != (10, 7):
+    if backend != "triton" and torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("FlashInfer retained verify requires Rubin")
     value = case(False, 16, gdn_verify_backend=backend)
     slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
@@ -1143,11 +1154,14 @@ def test_idle_replay_leaves_retained_history_untouched(backend):
     history = value.backend._retained_history
     private = (
         (history.state, history.keys, history.updates, history.gates)
-        if backend == "flashinfer"
+        if backend != "triton"
         else (history.records,)
     )
     # Unused lanes may hold arbitrary floating-point bits, so compare bytes.
-    tensors = [x[:, 1:3].view(torch.uint8) for x in (*private, history.ring)]
+    tensors = [
+        x[:, 1:3].view(torch.uint8) for x in (*private, history.ring) if x is not None
+    ]
+    tensors.append(value.state[5:7].view(torch.uint8))
     tensors.append(history.slot_state[1:3].view(torch.uint8))
     before = [x.clone() for x in tensors]
     # No row is live, so the verifier must skip the slots of the earlier round.
@@ -1241,3 +1255,40 @@ def test_retained_history_selects_cute_dsl_and_does_not_recompile(
     torch.testing.assert_close(
         retained.state[5:7], reference.state[5:7], atol=1e-3, rtol=2e-2
     )
+
+
+def test_flashinfer_paged_shared_prefix_move_and_stop():
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("requires SM107")
+    dense = case(False, 16, "flashinfer")
+    paged = case(False, 16, "flashinfer_paged")
+    # An abandoned refresh, even with the same read and write page, must
+    # leave both the checkpoint and a subsequent refresh intact.
+    initial = paged.state[5:7].clone()
+    refresh(paged, [1, 2])
+    assert torch.equal(paged.state[5:7], initial)
+    prefix = paged.state[4].clone()
+    prefix_conv = conv(paged)[4].clone()
+    frontier = torch.zeros(10, device="cuda", dtype=torch.int32)
+    stopped = torch.zeros(10, device="cuda", dtype=torch.bool)
+    slots = torch.tensor([8, 1], device="cuda", dtype=torch.int32)
+    reads = [4, 4]
+    for step in range(12):
+        # Move one owner after a flush. Both started from the same prefix.
+        live = [5 if step < 8 else 7, 6]
+        accepted = torch.tensor(
+            [step % 4 + 1, 4 - step % 4], device="cuda", dtype=torch.int32
+        )
+        stopped[8] = step == 11
+        for value in (dense, paged):
+            refresh(value, [8, 1], pages=reads, live_pages=live, execution_slots=[1, 2])
+        expected = run(dense, slots, frontier, stopped, accepted)
+        assert torch.equal(run(paged, slots, frontier, stopped, accepted), expected)
+        assert torch.equal(paged.state[4], prefix)
+        assert torch.equal(conv(paged)[4], prefix_conv)
+        frontier.index_add_(0, slots.long(), accepted)
+        reads = live
+    for value in (dense, paged):
+        fold(value, (6, 2))
+    assert torch.equal(paged.state[6:8], dense.state[6:8])
+    assert torch.equal(conv(paged)[6:8], conv(dense)[6:8])

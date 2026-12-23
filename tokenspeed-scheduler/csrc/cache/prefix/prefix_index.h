@@ -397,8 +397,15 @@ public:
         host.disk_peer = &disk;
         host.disk_source = true;
         disk.disk_peer = &host;
-        host.disk_common_by_parent.assign(static_cast<std::size_t>(host_pool.NumLcmBlocks()) + 1, 0);
+        const auto parent_slots = static_cast<std::size_t>(host_pool.NumLcmBlocks()) + 1;
+        host.disk_common_by_parent.assign(parent_slots, 0);
+        host.disk_common_parent_pos.assign(parent_slots, CacheEntries::kNoParentPos);
+        host.disk_common_parents.clear();
+        host.pinned_by_parent.assign(parent_slots, 0);
         for (auto it = host.entries.begin(); it != host.entries.end(); ++it) {
+            const auto lcm_id = static_cast<std::size_t>(it->block_ref->Location().lcm_block_id);
+            it->pin_binding.Bind(it->block_ref, &host.pinned_entries, it->boundary.HostPinnedCounter(),
+                                 &host.pinned_by_parent[lcm_id]);
             linkDiskCommonEntry(host, it);
         }
     }
@@ -515,12 +522,14 @@ public:
         }
         linkCommonEntry(cache_index, entry_it);
         linkDiskCommonEntry(cache_index, entry_it);
-        entry.pin_binding.Bind(entry.block_ref, &cache_index.pinned_entries, entry.boundary.HostPinnedCounter());
+        std::int32_t* parent_pinned_counter = nullptr;
+        if (!cache_index.pinned_by_parent.empty()) {
+            const auto lcm_id = static_cast<std::size_t>(entry.block_ref->Location().lcm_block_id);
+            parent_pinned_counter = &cache_index.pinned_by_parent[lcm_id];
+        }
+        entry.pin_binding.Bind(entry.block_ref, &cache_index.pinned_entries, entry.boundary.HostPinnedCounter(),
+                               parent_pinned_counter);
         if (cache_index.boundary_tree) {
-            if (auto* checkpoints = cache_index.boundary_tree->GdsCheckpoints()) {
-                entry.recovery_residency = RecoveryIndex::Residency{*checkpoints->RecoveryDependencies(), key,
-                                                                    cache_index.boundary_entry_kind.tier};
-            }
             if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
                 const bool is_dem = entry.demoted || (entry.session && entry.session->demoted);
                 ranker->PushEvent(GdsMutationEvent{
@@ -841,6 +850,22 @@ public:
     std::span<const std::int32_t> DiskCommonByParent(const BlockPool& host_pool) const {
         const CacheEntries* cache_index = findCacheEntries(host_pool);
         return cache_index == nullptr ? std::span<const std::int32_t>{} : cache_index->disk_common_by_parent;
+    }
+
+    // Compact list of Host LCM parent ids currently holding >= 1 Disk-backed entry.
+    std::span<const std::int32_t> DiskCommonParents(const BlockPool& host_pool) const {
+        const CacheEntries* cache_index = findCacheEntries(host_pool);
+        return cache_index == nullptr ? std::span<const std::int32_t>{} : cache_index->disk_common_parents;
+    }
+
+    // O(1) pinned entry count within a specific Host LCM parent (tracked when TrackDiskCommonEntries is active).
+    std::int32_t PinnedInParent(const BlockPool& host_pool, std::int32_t lcm_id) const {
+        const CacheEntries* cache_index = findCacheEntries(host_pool);
+        if (cache_index == nullptr || lcm_id < 0 ||
+            static_cast<std::size_t>(lcm_id) >= cache_index->pinned_by_parent.size()) {
+            return 0;
+        }
+        return cache_index->pinned_by_parent[static_cast<std::size_t>(lcm_id)];
     }
 
     std::optional<std::uint64_t> PeekDiskCommonEpoch(const BlockPool& host_pool, DiskCommonCursor& cursor) const {
@@ -1306,15 +1331,17 @@ public:
         entry_it->pin_binding.Reset();
         cache_index->by_location.Erase(from);
         if (entry_it->disk_common_order.Registered() && to->Location().lcm_block_id != from.lcm_block_id) {
-            const auto old_lcm = static_cast<std::size_t>(from.lcm_block_id);
-            const auto new_lcm = static_cast<std::size_t>(to->Location().lcm_block_id);
-            FatalCheck(cache_index->disk_common_by_parent[old_lcm] > 0, "disk-common parent count underflowed");
-            --cache_index->disk_common_by_parent[old_lcm];
-            ++cache_index->disk_common_by_parent[new_lcm];
+            decDiskCommonParent(*cache_index, from.lcm_block_id);
+            incDiskCommonParent(*cache_index, to->Location().lcm_block_id);
         }
         entry_it->block_ref = to;
+        std::int32_t* parent_pinned_counter = nullptr;
+        if (!cache_index->pinned_by_parent.empty()) {
+            parent_pinned_counter =
+                &cache_index->pinned_by_parent[static_cast<std::size_t>(to->Location().lcm_block_id)];
+        }
         entry_it->pin_binding.Bind(entry_it->block_ref, &cache_index->pinned_entries,
-                                   entry_it->boundary.HostPinnedCounter());
+                                   entry_it->boundary.HostPinnedCounter(), parent_pinned_counter);
         if (entry_it->checkpoints) {
             entry_it->use_observer.Observe(entry_it->block_ref, recordCheckpointRelease, &*entry_it);
         }
@@ -1500,7 +1527,6 @@ private:
         // Declared after `block_ref` and `boundary` so destruction unbinds
         // pinned counters before either the block or boundary node is released.
         CacheBlockPinnedCounterBinding pin_binding;
-        RecoveryIndex::Residency recovery_residency;
         std::shared_ptr<const CleaningRegistration> cleaning_registration;
     };
 
@@ -1523,8 +1549,9 @@ private:
         CacheEntries(CacheEntries&&) = delete;
         CacheEntries& operator=(CacheEntries&&) = delete;
         // Declared before `entries` so ~CacheEntries() unbinds every entry's
-        // pinned_counter_ while `pinned_entries` is still alive.
+        // pinned_counter_ while `pinned_entries` and `pinned_by_parent` are still alive.
         std::int32_t pinned_entries{0};
+        std::vector<std::int32_t> pinned_by_parent;
         // Owns each CacheEntry once. The maps are non-owning secondary indices
         // into stable list nodes. available_order keeps eviction candidates
         // sorted by age; common_order keeps shared keys in source age order.
@@ -1553,8 +1580,11 @@ private:
         bool common_source{false};
         CacheEntries* disk_peer{nullptr};
         bool disk_source{false};
-        // Per-LCM-parent count of Host entries also present on Disk (Host only).
+        // Per-LCM-parent count and compact active list of Host entries also present on Disk (Host only).
+        static constexpr std::uint32_t kNoParentPos = std::numeric_limits<std::uint32_t>::max();
         std::vector<std::int32_t> disk_common_by_parent;
+        std::vector<std::int32_t> disk_common_parents;
+        std::vector<std::uint32_t> disk_common_parent_pos;
         // TrackBoundaries: the tree each entry holds a node of, and what an
         // entry of this tier stands for there.
         BoundaryTree* boundary_tree{nullptr};
@@ -1589,6 +1619,29 @@ private:
         source_entry->boundary.SetPaired(true);
     }
 
+    static void incDiskCommonParent(CacheEntries& host, std::int32_t lcm_id) {
+        const auto idx = static_cast<std::size_t>(lcm_id);
+        if (host.disk_common_by_parent[idx]++ == 0) {
+            host.disk_common_parent_pos[idx] = static_cast<std::uint32_t>(host.disk_common_parents.size());
+            host.disk_common_parents.push_back(lcm_id);
+        }
+    }
+
+    static void decDiskCommonParent(CacheEntries& host, std::int32_t lcm_id) {
+        const auto idx = static_cast<std::size_t>(lcm_id);
+        FatalCheck(host.disk_common_by_parent[idx] > 0, "disk-common parent count underflowed");
+        if (--host.disk_common_by_parent[idx] == 0) {
+            const std::uint32_t pos = host.disk_common_parent_pos[idx];
+            if (pos != CacheEntries::kNoParentPos) {
+                const std::int32_t last_lcm = host.disk_common_parents.back();
+                host.disk_common_parents[pos] = last_lcm;
+                host.disk_common_parent_pos[static_cast<std::size_t>(last_lcm)] = pos;
+                host.disk_common_parents.pop_back();
+                host.disk_common_parent_pos[idx] = CacheEntries::kNoParentPos;
+            }
+        }
+    }
+
     void linkDiskCommonEntry(CacheEntries& cache_index, CacheEntryIterator entry) {
         if (cache_index.disk_peer == nullptr) {
             return;
@@ -1604,8 +1657,7 @@ private:
         const auto host_entry = cache_index.disk_source ? entry : other;
         host_entry->disk_common_order.Insert(host.disk_common_order, evictionOrder(*host_entry), host_entry);
         host_entry->boundary.SetDiskPaired(true);
-        const auto lcm_id = static_cast<std::size_t>(host_entry->block_ref->Location().lcm_block_id);
-        ++host.disk_common_by_parent[lcm_id];
+        incDiskCommonParent(host, host_entry->block_ref->Location().lcm_block_id);
     }
 
     static std::int32_t countPinnedEntriesExact(const CacheEntries& cache_index) noexcept {
@@ -1834,9 +1886,7 @@ private:
             CacheEntry& host_entry = cache_index.disk_source ? *entry_it : *peer;
             host_entry.disk_common_order.Reset();
             host_entry.boundary.SetDiskPaired(false);
-            const auto lcm_id = static_cast<std::size_t>(host_entry.block_ref->Location().lcm_block_id);
-            FatalCheck(host.disk_common_by_parent[lcm_id] > 0, "disk-common parent count underflowed");
-            --host.disk_common_by_parent[lcm_id];
+            decDiskCommonParent(host, host_entry.block_ref->Location().lcm_block_id);
             peer->disk_peer = nullptr;
             entry_it->disk_peer = nullptr;
         }

@@ -132,6 +132,14 @@ lifecycle. The reporter needs no argument hook when it defines no extra options.
 Starting a bundled frontend versus using an external frontend changes process
 orchestration, not plugin registration or the engine execution path.
 
+Plugins that allocate dedicated device workspaces after startup profiling may
+register a synchronous `register_post_profile_reserve_hook(name, hook)` callback
+returning nonnegative bytes to hold back before `kv.build`. Like post-model-init
+hooks, names are unique (duplicate names raise `ValueError`), hooks run in name
+order, and failed plugin activation rolls them back. Because the hook is an
+additive API v4 capability, plugins that require it on older hosts should check
+its presence explicitly before calling it.
+
 ## Transactions and errors
 
 Runtime entry-point registration uses its existing recording transaction. Kernel
