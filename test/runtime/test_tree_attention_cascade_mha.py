@@ -441,7 +441,8 @@ def test_a_narrower_tree_verify_matches_the_padded_window(rows, bs):
     (the EAGLE-Harness verify width buckets) attend as those rows of the
     full-window verify do: each node sees only itself and earlier nodes, so
     the window keys past ``rows``, unwritten in a narrower round (here NaN),
-    are masked out. Several requests read the packed mask words."""
+    are masked out. Several requests read their leading mask words, gathered
+    request-major to the front."""
     gen = torch.Generator().manual_seed(rows + bs)
     nodes, dim = 32, 128
     seq_lens = [300 + 17 * i + nodes for i in range(bs)]
@@ -472,10 +473,10 @@ def test_a_narrower_tree_verify_matches_the_padded_window(rows, bs):
         for pos in range(seq_len - nodes + rows, seq_len):
             values[int(table[b, pos // PAGE]) * PAGE + pos % PAGE] = float("nan")
     backend.refresh_decode_metadata(bs, bs, lens, table)
-    inputs.pack(bs, rows)
+    # As EagleHarness._narrow_verify gathers them.
+    mask[: bs * rows] = mask[: bs * nodes].view(bs, nodes)[:, :rows].flatten()
     narrow_q = q.view(bs, nodes, HQ, dim)[:, :rows].reshape(bs * rows, HQ, dim)
     narrow = backend.forward_decode(narrow_q, None, None, _layer(dim), None, pool, bs)
-    inputs.unpack()
     # The Triton cascade tiles its prefix decode by the row count and rounds that
     # partial to bf16 before the window merge, so a narrower verify accumulates
     # in another order and an output may land two bf16 rounding steps (at most

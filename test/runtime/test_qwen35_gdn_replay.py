@@ -774,8 +774,14 @@ def _verify_requests(backend, pool, inputs, width, nodes):
     def leading(t):
         return t.view(bs, nodes, *t.shape[1:])[:, :width].reshape(-1, *t.shape[1:])
 
+    saved = []
     if width != nodes:
-        backend.tree_verify.pack(bs, width)
+        # As EagleHarness._narrow_verify gathers them.
+        tree = backend.tree_verify
+        for buf in (tree.mask, tree.parent.view(-1)):
+            window = buf[: bs * nodes]
+            saved.append((window, window.clone()))
+            buf[: bs * width] = window.clone().view(bs, nodes)[:, :width].flatten()
         backend.set_verify_query_width(width)
     try:
         return backend.forward_decode(
@@ -803,7 +809,8 @@ def _verify_requests(backend, pool, inputs, width, nodes):
             seq_len=bs * width,
         )
     finally:
-        backend.tree_verify.unpack()
+        for window, copy in saved:
+            window.copy_(copy)
 
 
 @pytest.mark.parametrize(

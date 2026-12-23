@@ -877,16 +877,19 @@ class MambaAttnBackend(AttentionBackend):
         self.tree_verify = inputs
 
     def _tree_parents(self, bs: int, nodes: int) -> torch.Tensor | None:
-        """Each request's parents of its ``nodes`` leading (verified) nodes."""
+        """Each request's parents of its ``nodes`` leading (verified) nodes,
+        request-major at the buffer's front (a narrower verify gathers them
+        there: ``EagleHarness._narrow_verify``)."""
         if self.tree_verify is None:
             return None
-        return self.tree_verify.row_parent(bs, nodes)
+        return self.tree_verify.parent.view(-1)[: bs * nodes].view(bs, nodes)
 
     def _verify_ancestors(self, bs: int, nodes: int) -> torch.Tensor | None:
-        """The draft tree's ancestor masks of the ``nodes`` leading nodes; a
-        chain needs no runtime tree metadata."""
+        """The draft tree's ancestor masks of the ``nodes`` leading nodes, as
+        ``_tree_parents`` lays them out; a chain needs no runtime tree
+        metadata."""
         if self.tree_verify is not None:
-            return self.tree_verify.row_ancestors(bs, nodes)
+            return self.tree_verify.mask[: bs * nodes].view(bs, nodes)
         return None
 
     def set_verify_query_width(self, rows_per_request: int | None) -> None:

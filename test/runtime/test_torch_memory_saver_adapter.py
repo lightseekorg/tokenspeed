@@ -3281,14 +3281,11 @@ def test_shared_draft_scratch_survives_sleep_with_zero_ordinary_bytes(runtime_ki
 def _check_draft_tree_state_on_cuda():
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.execution.tree_spec import TreeSpec, TreeSpecConfig
-    from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
-        TreeVerifyInputs,
-    )
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     # As ModelExecutor._init_tree_spec builds its tree state, in the runtime
-    # states region: the tree state, the slots' next-round trees, the verify
-    # inputs (not the drafter's state, which bind_tree allocates there too).
+    # states region: the tree state and the slots' next-round trees (not the
+    # drafter's state, which bind_tree allocates there too).
     with saver.named_region("runtime_states"):
         states = RuntimeStates(8, 32, 32, 3, "cuda")
         tree = TreeSpec(
@@ -3297,7 +3294,6 @@ def _check_draft_tree_state_on_cuda():
             device=torch.device("cuda"),
         )
         states.init_draft_trees(8)
-        verify = TreeVerifyInputs(tree.mask_buf, 8, parent=tree.parent_buf)
     tensors = (
         tree.chain_parent,
         tree.chain_depth,
@@ -3307,12 +3303,9 @@ def _check_draft_tree_state_on_cuda():
         tree.depth_buf,
         tree.mask_buf,
         states.future_parent_map,
-        verify.narrow_mask,
-        verify.narrow_parent,
     )
     for cycle in range(3):
         tree.depth_buf.fill_(cycle)
-        verify.narrow_parent.fill_(cycle + 1)
         _check_weights_release_and_resume(
             saver, [(tensor, tensor.data_ptr(), tensor.cpu()) for tensor in tensors]
         )

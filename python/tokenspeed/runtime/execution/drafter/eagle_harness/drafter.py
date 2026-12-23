@@ -1123,9 +1123,9 @@ class EagleHarness(Eagle4):
     def _narrow_verify(self, ctx: ForwardContext, rows: int) -> Iterator[None]:
         """Forward each request's leading ``rows / bs`` window rows. One
         request's are the window's first rows; several requests' are gathered
-        request-major to the front of the input buffers (and their tree
-        metadata packed), and the buffers restored afterwards, as the sampler
-        and the commit read the full window. Graph-capturable."""
+        request-major to the front of the input buffers and the tree
+        metadata, and the buffers restored afterwards, as the sampler and the
+        commit read the full window. Graph-capturable."""
         full, global_num_tokens = ctx.input_num_tokens, ctx.global_num_tokens
         bs = ctx.bs
         width = rows // bs
@@ -1135,11 +1135,8 @@ class EagleHarness(Eagle4):
                 f"{full}-row window"
             )
         snapshots = []
-        verify_inputs = None
         if bs > 1:
             snapshots = self._gather_leading_rows(bs, width)
-            verify_inputs = self.tree_spec.verify_inputs
-            verify_inputs.pack(bs, width)
         ctx.input_num_tokens = rows
         if global_num_tokens is not None:
             ctx.global_num_tokens = [rows] * len(global_num_tokens)
@@ -1148,8 +1145,6 @@ class EagleHarness(Eagle4):
         finally:
             ctx.input_num_tokens = full
             ctx.global_num_tokens = global_num_tokens
-            if verify_inputs is not None:
-                verify_inputs.unpack()
             for view, saved in snapshots:
                 view.copy_(saved)
 
@@ -1157,8 +1152,10 @@ class EagleHarness(Eagle4):
         self, bs: int, width: int
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Move each request's leading ``width`` rows of the per-token input
-        buffers (ids, positions, M-RoPE positions, n-gram inputs) to the
-        front, request-major; returns each window view with its saved copy."""
+        buffers (ids, positions, M-RoPE positions, n-gram inputs) and of the
+        tree's mask words and parents to the front, request-major (a mask
+        word's ancestor bits index the leading rows as they index the
+        window's); returns each window view with its saved copy."""
         window = self.spec_num_tokens
         full = bs * window
         buffers = self.input_buffers
@@ -1166,6 +1163,8 @@ class EagleHarness(Eagle4):
             buffers.input_ids_buf[:full],
             buffers.positions_buf[:full],
             *buffers.ngram_model_kwargs(full).values(),
+            self.tree_spec.mask_buf[:full],
+            self.tree_spec.parent_buf.view(-1)[:full],
         ]
         snapshots = []
         for view in views:

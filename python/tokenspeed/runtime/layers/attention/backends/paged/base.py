@@ -215,8 +215,8 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         A narrower verify (``q_len`` below the window,
         ``EagleHarness.decode_graph_query_capacities``) forwards each request's
         first ``q_len`` nodes, which see no later node; the window keys past
-        them, never written this round, are masked out. Several requests read
-        the packed mask words (``TreeVerifyInputs.pack``).
+        them, never written this round, are masked out. Several requests' rows
+        lead the mask words request-major (``EagleHarness._narrow_verify``).
         """
         if self.tree_verify is None or q_len <= 1:
             return None
@@ -225,7 +225,7 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
             page_table=page_table,
             seq_lens=seq_lens,
             prefix_lens=self.tree_prefix_lens_buf[:bs],
-            mask=self.tree_verify.row_mask(bs, q_len),
+            mask=self.tree_verify.mask[: bs * q_len],
             rows=q_len,
             window=nodes,
         )
