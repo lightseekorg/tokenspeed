@@ -1148,10 +1148,8 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         });
         plan.With(ForwardBatch{std::move(built.forward)});
     }
-    if (config_.peer_config) {
-        for (const auto& page : lone_requests_.TakeCompactedCopyDestinations()) {
-            uncommitted_state_pages_.insert(page);
-        }
+    for (const auto& page : lone_requests_.CompactedCopyDestinations()) {
+        uncommitted_state_pages_.insert(page);
     }
     for (auto& [request, grant] : local_candidates) {
         if (request->Is<fsm::Submitted>()) {

@@ -199,7 +199,7 @@ state the runtime commits only at that retraction
 (`CacheGroupConfig::deferred_decode_state`, KDA), or a Device destination of a
 lone-request compaction copy (`pages_to_copy`): the plan carries a
 `state_commit_fence`, the data plane acknowledges it on the execution stream
-behind the folds, stores, and device copies, and the pin waits for its
+behind the folds and device copies, and the pin waits for its
 `StateCommitDone`. Local
 forwards can use these indexed pages through their layerwise H2D fences and
 device order; remote reads have no such ordering. A pin refused during a load
@@ -627,7 +627,7 @@ device order — deferred-decode-state folds published by a retraction and Devic
 destinations of lone-request compaction copies (`pages_to_copy`) — are withheld
 per page in `Scheduler::peerPagesReady` behind `ExecutionPlan::state_commit_fence`
 until every replica member acknowledges `cache::StateCommitDone` on the
-execution stream behind the folds, stores, and copies. Unrelated settled Device
+execution stream behind the folds and device copies. Unrelated settled Device
 pages and Host/Disk pages remain pinnable while a fence is open;
 request-private copies (such as prompt-end copy-in and partial-tail hits) open
 no fence and block no pin, and copies-only plans that queue no forward retire

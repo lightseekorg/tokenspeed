@@ -820,9 +820,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// Held for the whole round. A peer holder's endpoint answers from the
     /// scheduler between rounds, so the loop lets go of it only where it
     /// waits on something else: a forward's result, an idle frontend, a
-    /// paused round's sleep (when no device copies were just queued), or an
-    /// attention-DP collective / idle forward when no forward or device copy
-    /// batch is still queued on the device.
+    /// paused round's sleep, or an attention-DP collective / idle forward when
+    /// no forward is still queued on the device.
     scheduler: ArcMutexGuard<RawMutex, Scheduler>,
     data_plane: D,
     frontend: F,

@@ -775,7 +775,7 @@ ring, so its first verify reads the restored block. A remote peer
 does not observe stream order: with peers, a plan whose retractions publish
 such an endpoint (or whose lone-request compaction relocates Device pages via
 `pages_to_copy`) carries a `state_commit_fence`; the data plane acknowledges
-it on the execution stream behind the folds, stores, and device copies, and
+it on the execution stream behind the folds and device copies, and
 the scheduler refuses peer pins of those blocks until the ACK (RFC 0004,
 "Pin").
 

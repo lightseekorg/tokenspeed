@@ -1506,7 +1506,7 @@ does not: with peers, the slot-1 blocks this publication put into the index
 for a decoded victim (alongside any lone-request compaction copy destinations,
 §1.4) join the plan's `state_commit_fence`, and
 `PinPeerOffer` refuses them until `cache::StateCommitDone` acknowledges the
-execution stream behind the folds, stores, and copies.
+execution stream behind the folds and device copies.
 
 The split plans the L2 leg before anything is acquired or evicted for it. The
 slots to copy are grouped by boundary (a content hash, with every group's slot

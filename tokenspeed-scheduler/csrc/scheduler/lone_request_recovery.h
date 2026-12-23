@@ -87,10 +87,10 @@ public:
     // abort's. At most one compaction runs per plan.
     bool ActedInPlan() const { return acted_in_plan_; }
     // (group_id, block_id) destinations of this plan's compaction copies,
-    // collected when peer sharing is configured so peers wait for the device
-    // copy behind the plan's commit fence.
-    std::vector<std::pair<std::uint32_t, std::int32_t>> TakeCompactedCopyDestinations() {
-        return std::exchange(compacted_copy_destinations_, {});
+    // populated when peer sharing is configured so peers wait behind the plan's
+    // commit fence.
+    std::span<const std::pair<std::uint32_t, std::int32_t>> CompactedCopyDestinations() const {
+        return compacted_copy_destinations_;
     }
     // Whether no Device-pinning transfer or compaction is in flight against a
     // lone first chunk's pages: a failed admission then cannot become
