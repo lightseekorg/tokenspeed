@@ -23,11 +23,10 @@
 import json
 import logging
 import os
-import sys
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from statistics import median
 from time import perf_counter_ns
 from typing import NamedTuple
@@ -60,28 +59,29 @@ from tokenspeed.runtime.execution.drafter.verify_online import (
 
 logger = logging.getLogger(__name__)
 
+# These row sets mirror the Ascend plugin's LM head and MegaDecode capabilities.
+_PACKED_LM_HEAD_ROWS = (8, 16, 24, 32, 48, 64)
+_MEGA_DECODE_ROWS = (8, 16, 24, 32, 48, 64, 96, 128)
+
+
+def is_ascend_verify_native_only() -> bool:
+    """Return whether Ascend verify is restricted to the native window and variant."""
+    return (
+        os.environ.get("TOKENSPEED_VERIFY_NATIVE_ONLY") == "1"
+        or os.environ.get("TOKENSPEED_ADAPTIVE_VERIFY_MODE") == "adaptive-native"
+    )
+
 
 def ascend_verify_query_capacities(
     batch_size: int, *, width: int = 8
 ) -> tuple[int, ...]:
     """Return configured Ascend tiers, always including the native window.
 
-    An explicit B:T matrix lists the packed tiers to capture. Native-only
-    mode takes priority over the matrix and the diagnostic flags.
+    Validate the entire explicit B:T matrix before selecting tiers for this
+    batch. Native-only mode excludes all packed and diagnostic tiers.
     """
     full = batch_size * width
-    if (
-        os.environ.get("TOKENSPEED_VERIFY_NATIVE_ONLY") == "1"
-        or os.environ.get("TOKENSPEED_ADAPTIVE_VERIFY_MODE") == "adaptive-native"
-    ):
-        return (full,)
-    # The server publishes its resolved args before graph capture. Inspect
-    # those args when present without initializing the server for host tooling.
-    env = sys.modules.get("tokenspeed.runtime.utils.env")
-    server_args = getattr(env, "global_server_args_dict", {})
-    if server_args.get("adaptive_verify_mode") == "adaptive-native":
-        return (full,)
-
+    native_only = is_ascend_verify_native_only()
     buckets = os.environ.get("TOKENSPEED_VERIFY_BUCKETS")
     if buckets is not None:
         capacities = {full}
@@ -92,6 +92,7 @@ def ascend_verify_query_capacities(
                 raise ValueError(
                     f"TOKENSPEED_VERIFY_BUCKETS expects B:T pairs, got {pair!r}"
                 ) from exc
+            _validate_ascend_verify_tier(bs, capacity, width, allow_dense=False)
             if bs < 1 or not bs <= capacity <= bs * width:
                 raise ValueError(
                     f"TOKENSPEED_VERIFY_BUCKETS entry {pair!r} must satisfy "
@@ -99,7 +100,10 @@ def ascend_verify_query_capacities(
                 )
             if bs == batch_size:
                 capacities.add(capacity)
-        return tuple(sorted(capacities))
+        return (full,) if native_only else tuple(sorted(capacities))
+
+    if native_only:
+        return (full,)
 
     if width == 8:
         if batch_size == 1:
@@ -121,6 +125,20 @@ def ascend_verify_query_capacities(
     return tuple(batch_size * w for w in sorted(widths))
 
 
+def _validate_ascend_verify_tier(
+    graph_bs: int, query_capacity: int, candidate_width: int, *, allow_dense: bool
+) -> None:
+    if query_capacity == 18:
+        raise ValueError("T=18 is banned on Ascend verify")
+    if candidate_width == 8:
+        if graph_bs == 3 and query_capacity != 24:
+            raise ValueError("BS3 verify capture only supports native T=24")
+        if graph_bs == 8 and query_capacity == 24 and not allow_dense:
+            raise ValueError(
+                "BS8/T24 is dropped from Ascend verify capture; use T=32/48/64"
+            )
+
+
 @dataclass(frozen=True)
 class AscendVerifyCapturePlan:
     graph_bs: int
@@ -133,6 +151,20 @@ class AscendVerifyCapturePlan:
     dsa_layout: str
     sampling_layout: str
     moe_physical_rows: int
+    lm_head_layout: str = field(init=False)
+    moe_layout: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        lm_head_layout = (
+            "packed" if self.target_projection_rows == self.query_capacity else "bridge"
+        )
+        moe_layout = (
+            "mega_decode"
+            if self.candidate_width == 8 and self.query_capacity in _MEGA_DECODE_ROWS
+            else "hccl"
+        )
+        object.__setattr__(self, "lm_head_layout", lm_head_layout)
+        object.__setattr__(self, "moe_layout", moe_layout)
 
 
 def build_ascend_verify_capture_plan(
@@ -143,6 +175,12 @@ def build_ascend_verify_capture_plan(
     replay_variant: str = "default",
 ) -> AscendVerifyCapturePlan:
     """Describe the row extents and layouts for one Ascend verify capture."""
+    _validate_ascend_verify_tier(
+        graph_bs,
+        query_capacity,
+        candidate_width,
+        allow_dense=os.environ.get("TOKENSPEED_VERIFY_DENSE_BUCKETS") == "1",
+    )
     full = graph_bs * candidate_width
     return AscendVerifyCapturePlan(
         graph_bs=graph_bs,
@@ -151,7 +189,7 @@ def build_ascend_verify_capture_plan(
         replay_variant=replay_variant,
         target_projection_rows=(
             query_capacity
-            if candidate_width == 8 and query_capacity in (8, 16, 24, 32, 48, 64)
+            if candidate_width == 8 and query_capacity in _PACKED_LM_HEAD_ROWS
             else full
         ),
         draft_projection_rows=graph_bs * max(1, candidate_width - 1),
@@ -162,6 +200,16 @@ def build_ascend_verify_capture_plan(
     )
 
 
+def capture_plan_for_layout(layout: AdaptiveVerifyLayout) -> AscendVerifyCapturePlan:
+    """Describe the capture using the layout's CSR shape and replay variant."""
+    return build_ascend_verify_capture_plan(
+        layout.query_start_loc.numel() - 1,
+        layout.query_capacity,
+        candidate_width=layout.candidate_width,
+        replay_variant=layout.replay_variant,
+    )
+
+
 def ascend_verify_capture_plans(
     batch_sizes: Iterable[int],
     *,
@@ -169,6 +217,8 @@ def ascend_verify_capture_plans(
     replay_variants: tuple[str, ...] = ("default",),
 ) -> tuple[AscendVerifyCapturePlan, ...]:
     """Describe configured tiers, including full-width diagnostic captures."""
+    if is_ascend_verify_native_only():
+        replay_variants = ("default",)
     return tuple(
         build_ascend_verify_capture_plan(
             bs, capacity, candidate_width=candidate_width, replay_variant=variant
@@ -309,7 +359,11 @@ class DefaultDFlashVerifyProvider:
         self.supports_packed_verify = (
             single_rank or host_group is not None
         ) and self.device.type in ("cuda", "npu")
-        self.variants = tuple(dict.fromkeys(("default", *variants)))
+        self.variants = (
+            ("default",)
+            if is_ascend_verify_native_only()
+            else tuple(dict.fromkeys(("default", *variants)))
+        )
         self.variant_ids = {v: i for i, v in enumerate(self.variants)}
         self.host_group = host_group
         self.veto_header = torch.empty(5, dtype=torch.int64, device="cpu")
@@ -978,7 +1032,11 @@ class DefaultDFlashVerifyProvider:
                 self.reset_force_mask()
             return
         self.reset_force_mask()
-        variants = runner.sampling_backend.packed_profile_variants(self.width)
+        variants = (
+            ("default",)
+            if is_ascend_verify_native_only()
+            else runner.sampling_backend.packed_profile_variants(self.width)
+        )
         for variant in variants:
             self._profile_variant(drafter, executor, variant)
         from tokenspeed.runtime.execution.drafter.verify_sync import (
