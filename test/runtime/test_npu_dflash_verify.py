@@ -779,6 +779,116 @@ def test_hybrid_verify_metadata_preserves_the_attention_window(restore):
         assert leaf.offsets is (None if restore else layout.query_start_loc)
 
 
+def test_hybrid_linear_verify_layout_preserved_without_polluting_full_attn(monkeypatch):
+    if not _HAS_ACCELERATOR:
+        from tokenspeed_kernel._triton import triton
+
+        if getattr(triton.runtime.driver, "_active", None) is None:
+            monkeypatch.setattr(
+                triton.runtime.driver,
+                "_active",
+                SimpleNamespace(
+                    get_current_target=lambda: SimpleNamespace(backend="cuda")
+                ),
+            )
+
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.forward_step import (
+        ForwardStepRunner,
+        prepare_capture_metadata,
+        target_verify_metadata,
+    )
+    from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
+    from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
+        HybridLinearAttnBackend,
+    )
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    class Metadata(CachePoolBinding):
+        device = "cpu"
+
+        def __init__(self, requires_full_verify_window=False):
+            self.requires_full_verify_window = requires_full_verify_window
+            self.calls = []
+
+        def init_forward_metadata_capture_cuda_graph(self, bs, *args, **kwargs):
+            self.calls.append((bs, dict(kwargs)))
+
+        refresh_decode_metadata = init_forward_metadata_capture_cuda_graph
+
+    full, linear = Metadata(False), Metadata(True)
+    backend = HybridLinearAttnBackend(full, linear, [0])
+    layout = AdaptiveVerifyLayout(
+        query_capacity=24,
+        candidate_width=8,
+        query_start_loc=torch.tensor([0, 6, 12, 18, 24]),
+        source_rows=torch.arange(24),
+        replay_variant="packed_full",
+    )
+
+    metadata = target_verify_metadata(backend, 4, 32, layout)
+    assert metadata == {"num_tokens": 32, "linear_verify_layout": layout}
+    assert "verify_layout" not in metadata
+    assert "decode_query_indptr" not in metadata
+
+    slots = torch.tensor([0, 1, 2, 3])
+    lengths = torch.tensor([32, 40, 48, 56])
+    prepare_capture_metadata(
+        backend,
+        None,
+        memory_saver_adapter=TorchMemorySaverAdapter.create(enable=False, device="cpu"),
+        batch_size=4,
+        req_pool_indices=slots,
+        seq_lens=lengths,
+        block_tables={},
+        num_tokens=24,
+        cuda_graph_variant="packed_full",
+        verify_layout=layout,
+    )
+
+    runner = ForwardStepRunner.__new__(ForwardStepRunner)
+    runner.attn_backend = backend
+    runner.draft_attn_backend = None
+    runner.max_tokens_per_req = 8
+    runner._prepare_decode_metadata(
+        4,
+        4,
+        slots,
+        lengths,
+        forward_mode=ForwardMode.DECODE,
+        use_graph=True,
+        settle=lambda: None,
+        block_tables={},
+        verify_layout=layout,
+    )
+
+    assert len(full.calls) == 2
+    assert len(linear.calls) == 2
+    for (full_bs, full_kwargs), (linear_bs, linear_kwargs) in zip(
+        full.calls, linear.calls, strict=True
+    ):
+        assert full_bs == 4
+        assert full_kwargs["num_tokens"] == 32
+        assert "linear_verify_layout" not in full_kwargs
+        assert "verify_layout" not in full_kwargs
+        assert "decode_query_indptr" not in full_kwargs
+
+        assert linear_bs == 4
+        assert linear_kwargs["num_tokens"] == 32
+        assert "linear_verify_layout" not in linear_kwargs
+        assert "decode_query_indptr" not in linear_kwargs
+        got = linear_kwargs["verify_layout"]
+        assert got is layout
+        plan = capture_plan_for_layout(got)
+        assert (plan.graph_bs, plan.query_capacity, plan.replay_variant) == (
+            4,
+            24,
+            "packed_full",
+        )
+
+
 @pytest.mark.skipif(not _HAS_ACCELERATOR, reason="runtime requires an accelerator")
 def test_weight_only_update_preserves_ascend_graph_costs(provider):
     from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (

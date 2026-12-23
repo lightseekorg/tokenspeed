@@ -310,15 +310,27 @@ class HybridLinearAttnBackend(AttentionBackend):
             and self.linear_attn_backend.supports_packed_verify
         )
 
+    def _split_verify_kwargs(self, kwargs: dict[str, object]) -> tuple[dict, dict]:
+        full_kwargs = dict(kwargs)
+        linear_layout = full_kwargs.pop("linear_verify_layout", None)
+        linear_kwargs = dict(full_kwargs)
+        if linear_layout is not None and "verify_layout" not in linear_kwargs:
+            linear_kwargs["verify_layout"] = linear_layout
+        return full_kwargs, linear_kwargs
+
     def init_forward_metadata_capture_cuda_graph(self, *args, **kwargs):
-        self.full_attn_backend.init_forward_metadata_capture_cuda_graph(*args, **kwargs)
+        full_kwargs, linear_kwargs = self._split_verify_kwargs(kwargs)
+        self.full_attn_backend.init_forward_metadata_capture_cuda_graph(
+            *args, **full_kwargs
+        )
         self.linear_attn_backend.init_forward_metadata_capture_cuda_graph(
-            *args, **kwargs
+            *args, **linear_kwargs
         )
 
     def refresh_decode_metadata(self, *args, **kwargs) -> None:
-        self.full_attn_backend.refresh_decode_metadata(*args, **kwargs)
-        self.linear_attn_backend.refresh_decode_metadata(*args, **kwargs)
+        full_kwargs, linear_kwargs = self._split_verify_kwargs(kwargs)
+        self.full_attn_backend.refresh_decode_metadata(*args, **full_kwargs)
+        self.linear_attn_backend.refresh_decode_metadata(*args, **linear_kwargs)
 
     def supports_narrowed_draft_decode(self, forward_mode: ForwardMode) -> bool:
         return self.full_attn_backend.supports_narrowed_draft_decode(forward_mode)

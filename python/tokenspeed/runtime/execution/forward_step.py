@@ -200,7 +200,10 @@ def target_verify_metadata(backend, bs, num_tokens, layout):
     if layout is None:
         return {"num_tokens": num_tokens}
     if backend.keeps_full_verify_window():
-        return {"num_tokens": bs * layout.candidate_width}
+        return {
+            "num_tokens": bs * layout.candidate_width,
+            "linear_verify_layout": layout,
+        }
     return {
         "num_tokens": layout.query_capacity,
         "verify_layout": layout,
