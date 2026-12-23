@@ -36,17 +36,12 @@ class NpuVerifyFeedback:
                 )
             self._lengths_full_width = True
             self.graphs = {}
-            # Keep every Tensor, including optional telemetry counters. Capture
-            # runs the same method, so restore its exact live state afterwards.
-            saved = [
-                (value, value.clone())
-                for value in vars(online).values()
-                if isinstance(value, torch.Tensor)
-            ]
+            # Warmup and capture can cross a refit boundary.
+            saved = [(value, value.clone()) for value in online.observation_state()]
             try:
                 for bs in range(max_bs + 1):
 
-                    def action():
+                    def action(bs=bs):
                         online.observe_step(
                             self.accepted[:bs], self.ended[:bs], self.lengths[:bs]
                         )

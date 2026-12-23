@@ -40,6 +40,7 @@ from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (
     ascend_prefix_lengths,
 )
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+from tokenspeed.runtime.execution.drafter.dflash_verify import DFlashAdaptiveVerify
 from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
@@ -361,12 +362,12 @@ def test_native_short_circuit_batches_respects_min_gain_and_early_native(monkeyp
 
     # 9.9 * (1 + 0.02) = 10.098 >= 10.0 -> must short-circuit B2.
     # 9.5 * (1 + 0.02) = 9.690 < 10.0  -> must NOT short-circuit B4.
-    p_b2 = SimpleNamespace(
-        batch_size=2, native_step_ms=10.0, adaptive_step_ms=((8, 9.9),)
+    from tokenspeed.runtime.execution.drafter.verify_calibration import (
+        VerifyCalibration,
     )
-    p_b4 = SimpleNamespace(
-        batch_size=4, native_step_ms=10.0, adaptive_step_ms=((16, 9.5),)
-    )
+
+    p_b2 = VerifyCalibration(2, 1, 128, 8, 10.0, ((8, 9.9),), 8)
+    p_b4 = VerifyCalibration(4, 1, 128, 8, 10.0, ((16, 9.5),), 8)
     controller = SimpleNamespace(policy=policy, costs=_Costs({"default": (p_b2, p_b4)}))
     short = native_short_circuit_batches(controller, ("default",))
     assert short == frozenset({2})
@@ -402,10 +403,11 @@ def test_dflash_observe_round_outcomes_mirrors_target_forward_gate():
 
     calls = []
     regions = []
-    provider = SimpleNamespace(
-        is_native_full_batch=lambda bs: bs in (1, 2),
-        finish_round=lambda *args, **kwargs: calls.append(kwargs),
+    provider = DefaultDFlashVerifyProvider(
+        width=8, max_bs=8, device="cpu", single_rank=True
     )
+    provider._early_native_batches = frozenset({1, 2})
+    provider.finish_round = lambda *args, **kwargs: calls.append(kwargs)
     controller = SimpleNamespace(feedback=SimpleNamespace(active=[0]))
 
     @contextmanager
@@ -415,9 +417,7 @@ def test_dflash_observe_round_outcomes_mirrors_target_forward_gate():
 
     drafter = DFlash.__new__(DFlash)
     drafter.spec_num_tokens = 8
-    drafter._native_bs1 = True
-    drafter._adaptive_verify = controller
-    drafter._adaptive_npu = SimpleNamespace(provider=provider, controller=controller)
+    drafter._adaptive_verify = DFlashAdaptiveVerify(controller, provider)
     drafter._full_verify_qlens = None
     drafter.memory_saver_adapter = SimpleNamespace(named_region=named_region)
     drafter.runtime_states = SimpleNamespace()
@@ -511,9 +511,7 @@ def test_dflash_observe_round_outcomes_skips_full_qlens_when_feedback_graph_acti
     )
     drafter = DFlash.__new__(DFlash)
     drafter.spec_num_tokens = 8
-    drafter._native_bs1 = True
-    drafter._adaptive_verify = controller
-    drafter._adaptive_npu = SimpleNamespace(provider=provider, controller=controller)
+    drafter._adaptive_verify = DFlashAdaptiveVerify(controller, provider)
     drafter._full_verify_qlens = None
     drafter._adaptive_graph_bs = 4
     drafter.memory_saver_adapter = SimpleNamespace(named_region=named_region)
@@ -747,11 +745,11 @@ def test_npu_reset_verify_step_inputs_and_eager_target_forward_gate():
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
 
     prepared_layouts = []
-    provider = SimpleNamespace(
-        is_native_full_batch=lambda _bs: False,
-        prepare_step=lambda _rs, _ib, _pools, *, bs, layout: prepared_layouts.append(
-            (bs, layout)
-        ),
+    provider = DefaultDFlashVerifyProvider(
+        width=8, max_bs=8, device="cpu", single_rank=True
+    )
+    provider.prepare_step = (
+        lambda _rs, _ib, _pools, *, bs, layout: prepared_layouts.append((bs, layout))
     )
     stale_layout = AdaptiveVerifyLayout(
         query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
@@ -780,10 +778,7 @@ def test_npu_reset_verify_step_inputs_and_eager_target_forward_gate():
     )
     d = DFlash.__new__(DFlash)
     d.spec_num_tokens = 8
-    d._native_bs1 = False
-    d._adaptive_npu = SimpleNamespace(provider=provider)
-    d._adaptive_verify = object()
-    d._adaptive_state = None
+    d._adaptive_verify = DFlashAdaptiveVerify(None, provider)
     d._adaptive_sampler = SimpleNamespace(speculative_sampling_pools=lambda: None)
     d.runtime_states = SimpleNamespace()
     d.input_buffers = ib

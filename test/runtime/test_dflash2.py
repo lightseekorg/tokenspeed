@@ -41,6 +41,7 @@ from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
+from tokenspeed.runtime.execution.drafter.dflash_verify import DFlashAdaptiveVerify
 from tokenspeed.runtime.execution.drafter.dspark import DSpark
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import prepare_draft_extend_metadata
@@ -1372,8 +1373,7 @@ def test_a_weight_refresh_restacks_the_context_write_weights_in_place(
             (VerifyCalibration(2, 1, 256, 4, 10.0, ((4, 0.1),), 8),),
             policy_ms=0.0,
         )
-        drafter._adaptive_verify = controller
-        drafter._adaptive_state = state
+        drafter._adaptive_verify = DFlashAdaptiveVerify(controller, state)
     drafter._fused_kv_enabled = True
     drafter._fused_kv_is_mla = mla
     drafter._fused_kv_layer_out_dim = width
@@ -1454,8 +1454,7 @@ def test_eager_round_does_not_reuse_prior_packed_layout():
     state = DFlashVerifyState(width=4, max_bs=2, device="cpu", single_rank=True)
     from test.runtime.test_dflash_adaptive_verify import controller_for
 
-    drafter._adaptive_verify = controller_for(state)
-    drafter._adaptive_state = state
+    drafter._adaptive_verify = DFlashAdaptiveVerify(controller_for(state), state)
     drafter._adaptive_layout = state.capture_layout(batch_size=2, query_capacity=4)
     # Native eager round has no graph extent; stale layout must not reach prepare_step.
     drafter._adaptive_query_extent = None
@@ -1516,8 +1515,7 @@ def test_idle_graph_round_clears_previous_active_request_mask():
 
     drafter = cpu_dflash()
     state = DFlashVerifyState(width=4, max_bs=2, device="cpu", single_rank=True)
-    drafter._adaptive_verify = controller_for(state)
-    drafter._adaptive_state = state
+    drafter._adaptive_verify = DFlashAdaptiveVerify(controller_for(state), state)
     drafter._adaptive_sampler = mock.Mock()
     drafter._adaptive_sampler.cuda_graph_replay_variant.return_value = "default"
     state.prepare_requests(2)

@@ -30,11 +30,12 @@ import socket
 import struct
 import sys
 import time
+from dataclasses import asdict
 from functools import partial
 
-from tokenspeed.runtime.execution.drafter.dflash_controller import (
-    GlooVerifyBudgetTransport,
+from tokenspeed.runtime.execution.drafter.adaptive_verify import (
     LocalVerifyBudgetTransport,
+    TimedGlooVerifyBudgetTransport,
     VerifyBudgetTransport,
 )
 
@@ -223,7 +224,7 @@ def select_verify_transport(mapping):
         return LocalVerifyBudgetTransport
     mode = os.environ.get("TOKENSPEED_VERIFY_TRANSPORT", "gloo")
     if mode == "gloo":
-        return GlooVerifyBudgetTransport
+        return TimedGlooVerifyBudgetTransport
     if mode != "hierarchical":
         raise ValueError("TOKENSPEED_VERIFY_TRANSPORT must be gloo or hierarchical")
     if mapping.nnodes != 2 or mapping.world_size % 2 or mapping.attn.tp_size != 1:
@@ -308,7 +309,7 @@ def configure_early_native(provider, controller, runner):
         (
             v,
             controller.costs.policy_ms(v),
-            [vars(p) for p in controller.costs.profiles(v)],
+            [asdict(p) for p in controller.costs.profiles(v)],
         )
         for v in provider.variants
     ]

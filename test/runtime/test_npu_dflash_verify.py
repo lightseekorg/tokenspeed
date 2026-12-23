@@ -33,14 +33,14 @@ from tokenspeed.runtime.execution.adaptive_verify_layout import (
     AdaptiveVerifyLayout,
     accepted_verify_rows,
 )
-from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (
-    DefaultDFlashVerifyProvider,
-    DFlashAdaptiveVerify,
-    ascend_prefix_lengths,
-)
-from tokenspeed.runtime.execution.drafter.dflash_controller import (
+from tokenspeed.runtime.execution.drafter.adaptive_verify import (
     AdaptiveVerifyController,
 )
+from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (
+    DefaultDFlashVerifyProvider,
+    ascend_prefix_lengths,
+)
+from tokenspeed.runtime.execution.drafter.dflash_verify import DFlashAdaptiveVerify
 from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
 from tokenspeed.runtime.execution.drafter.verify_calibration import VerifyCostTable
 from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
@@ -56,7 +56,7 @@ from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.sampling.ascend_packed_verify import packed_acceptance
 from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 
-register_cuda_ci(est_time=10, suite="runtime-1gpu")
+register_cuda_ci(est_time=20, suite="runtime-1gpu", exclusive_group="process-groups")
 
 _HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 
@@ -95,7 +95,6 @@ def test_layout_positional_construction_preserves_replay_variant():
         "custom_variant",
     )
     assert layout.replay_variant == "custom_variant"
-    assert layout.widths == ()
     assert layout.scatter_rows is None
 
 
@@ -357,15 +356,16 @@ def test_bind_target_verify_backend_rejects_unpacked_target_attention():
 
     drafter = DFlash.__new__(DFlash)
     drafter._adaptive_enabled = True
-    drafter._adaptive_target_backend = AttentionBackend.__new__(AttentionBackend)
-    assert drafter._adaptive_target_backend.supports_packed_verify is False
+    backend = AttentionBackend.__new__(AttentionBackend)
+    assert backend.supports_packed_verify is False
 
     sampler = AscendFullSamplingBackend.__new__(AscendFullSamplingBackend)
+    sampler.config = SimpleNamespace(enable_output_logprobs=False)
     assert sampler.supports_packed_verify is True
     with pytest.raises(
         ValueError, match="target attention does not support packed verification"
     ):
-        drafter.bind_target_verify_backend(drafter._adaptive_target_backend, sampler)
+        drafter.bind_target_verify_backend(backend, sampler)
 
 
 @pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend NPU")
@@ -715,7 +715,6 @@ def test_ascend_feedback_uses_only_valid_proposal_prefixes(provider):
         policy=VerifyBudgetPolicy(True, 1, 8, 0.02, reserve_padding_anchors=False),
         feedback=VerifyFeedback(draft_width=7),
         costs=VerifyCostTable(),
-        provider=provider,
     )
     controller.prepare_requests(["valid", "isolated"], [3, 1], num_extends=0)
     provider.prepare_step(states, buffers, pools, bs=2, layout=None)
@@ -746,13 +745,11 @@ def _adaptive_drafter(provider):
         policy=VerifyBudgetPolicy(True, 1, 8, 0.02, reserve_padding_anchors=False),
         feedback=VerifyFeedback(draft_width=7),
         costs=VerifyCostTable(),
-        provider=provider,
     )
     drafter = cpu_dflash()
-    drafter._adaptive_npu = DFlashAdaptiveVerify(
+    drafter._adaptive_verify = DFlashAdaptiveVerify(
         controller=controller, provider=provider
     )
-    drafter._adaptive_verify = controller
     return drafter
 
 
@@ -765,7 +762,7 @@ def test_weight_update_keeps_graph_costs_and_discards_old_samples(provider, cach
     drafter = _adaptive_drafter(provider)
     drafter.draft_model_runner.model.lm_head = torch.nn.Identity()
     drafter._fused_kv_enabled = False
-    controller = drafter._adaptive_verify
+    controller = drafter._adaptive_verify.controller
     controller.costs.install(
         "default",
         (VerifyCalibration(4, 1, 128, 8, 10.0, ((16, 6.3),), 8),),
@@ -810,14 +807,14 @@ def test_weight_update_keeps_graph_costs_and_discards_old_samples(provider, cach
 
 
 def test_slot_restore_preserves_shared_policy_cost(provider):
-    from tokenspeed.runtime.execution.drafter.dflash_controller import VerifyBudgetBatch
+    from tokenspeed.runtime.execution.drafter.adaptive_verify import VerifyBudgetBatch
     from tokenspeed.runtime.execution.drafter.verify_calibration import (
         VerifyCalibration,
     )
 
     drafter = _adaptive_drafter(provider)
-    restored = drafter._adaptive_verify
-    peer = _adaptive_drafter(provider)._adaptive_verify
+    restored = drafter._adaptive_verify.controller
+    peer = _adaptive_drafter(provider)._adaptive_verify.controller
     packets = VerifyBudgetBatch(
         sizes=np.array([4, 4]),
         bounds=np.array([[64, 64], [64, 64]]),
@@ -989,8 +986,8 @@ def test_profile_replays_current_npu_lengths(provider, monkeypatch, updates, cal
 
     monkeypatch.setattr(verify_startup, "plan_profile_cache", lambda *a, **kw: ())
     monkeypatch.setattr(verify_startup, "measure_startup_graph", measure)
-    provider._profile_variant(drafter, executor, "default")
-    assert drafter._adaptive_verify.costs.profiles("default")
+    provider._profile_variant(drafter._adaptive_verify.controller, executor, "default")
+    assert drafter._adaptive_verify.controller.costs.profiles("default")
     assert not runner.input_buffers.active_request_mask_buf.any()
 
 
@@ -1007,7 +1004,7 @@ def test_recapture_refreshes_full_width_feedback_before_reprofiling(
     provider.world_size = 2  # Simulate DP without a process group.
     drafter = _adaptive_drafter(provider)
     drafter.spec_num_tokens = 8
-    controller = drafter._adaptive_verify
+    controller = drafter._adaptive_verify.controller
     runner = SimpleNamespace(
         disable=False,
         dp_local_graph=False,
@@ -1197,3 +1194,145 @@ def test_ascend_full_output_logprobs_skips_packed_capture_and_profile(
     )
     drafter.profile_startup(SimpleNamespace(forward_step=runner))
     assert profiled == []
+
+
+def test_output_logprobs_binds_native_even_with_packed_diagnostics(monkeypatch):
+    from test.runtime.test_dflash2 import cpu_dflash
+
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setitem(global_server_args_dict, "enable_adaptive_verify", True)
+    monkeypatch.setenv("TOKENSPEED_VERIFY_DIAG_PACKED_FULL", "1")
+    monkeypatch.setenv("TOKENSPEED_VERIFY_PARTIAL_FEEDBACK", "1")
+    sampler = AscendFullSamplingBackend.__new__(AscendFullSamplingBackend)
+    sampler.config = SimpleNamespace(enable_output_logprobs=True)
+    drafter = cpu_dflash()
+    drafter.spec_num_tokens = 8
+    drafter._adaptive_enabled = True
+    # Native decode needs neither a packed target nor a transport group.
+    drafter.bind_target_verify_backend(
+        AttentionBackend.__new__(AttentionBackend), sampler
+    )
+    assert not drafter.select_layout_before_metadata
+    assert not drafter.requires_full_target_logits
+    assert sampler.cuda_graph_capture_variants(8) == ("default",)
+    assert drafter.decode_graph_query_capacities(4) == (32,)
+    ctx = ForwardContext(None, None, 4, 0, 32, ForwardMode.DECODE, None)
+    with drafter.overlap_decode_graph_token_layout(
+        ctx, actual_bs=4, padded_bs=4
+    ) as finish:
+        assert finish is None
+    assert (
+        drafter.prepare_decode_graph_token_layout(ctx, actual_bs=4, padded_bs=4) == 32
+    )
+    with drafter.target_forward_context(ctx):
+        assert ctx.adaptive_verify_layout is None
+
+
+def _partial_budget_worker(rank, path):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from tokenspeed.runtime.execution.drafter.adaptive_verify import (
+        LocalVerifyBudgetTransport,
+    )
+    from tokenspeed.runtime.execution.drafter.dflash_verify import DFlashVerifyState
+    from tokenspeed.runtime.execution.drafter.verify_calibration import (
+        VerifyCalibration,
+    )
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{path}",
+        world_size=2,
+        rank=rank,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        common = {
+            "width": 8,
+            "max_bs": 4,
+            "device": "cpu",
+            "single_rank": False,
+            "host_group": dist.group.WORLD,
+            "rank": rank,
+        }
+        # The same process environment must not change the regular Gloo contract.
+        for state, expected in (
+            (DFlashVerifyState(**common), None),
+            (DefaultDFlashVerifyProvider(**common), 16),
+            (
+                DefaultDFlashVerifyProvider(
+                    **common, transport_type=LocalVerifyBudgetTransport
+                ),
+                16,
+            ),
+        ):
+            controller = AdaptiveVerifyController(
+                policy=VerifyBudgetPolicy(
+                    True, 1, 8, 0.02, reserve_padding_anchors=False
+                ),
+                feedback=VerifyFeedback(draft_width=7),
+                costs=VerifyCostTable(),
+            )
+            controller.costs.install(
+                "default",
+                (VerifyCalibration(4, 1, 256, 8, 100.0, ((16, 1.0),), 8),),
+                policy_ms=0.0,
+            )
+            for _ in range(3):
+                controller.prepare_requests(range(4), range(4), num_extends=0)
+                controller.feedback.publish(
+                    controller.feedback.snapshot(),
+                    [[1.0] * 7] * 3 + [[float("nan") if rank else 1.0] * 7],
+                    context_lengths=[64] * 4,
+                )
+            if state.partial_feedback:
+                controller.safe_context_uppers = (128,) * 4
+            if state.can_overlap:
+                with state.overlap_selection(
+                    controller,
+                    actual_bs=4,
+                    graph_bs=4,
+                    native_required=False,
+                    replay_variant="default",
+                ) as finish:
+                    layout = finish()
+                state.selection_executor.shutdown()
+                state.transport.close()
+            else:
+                layout = state.select(
+                    controller, actual_bs=4, graph_bs=4, native_required=False
+                )
+            if expected is None:
+                assert layout is None
+                assert state.query_capacities(2) == (8, 12, 16)
+            else:
+                assert layout.query_capacity == expected
+                assert state.force_full_width.tolist() == [
+                    False,
+                    False,
+                    False,
+                    bool(rank),
+                ]
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_gloo_available(), reason="Gloo unavailable"
+)
+def test_partial_feedback_reserves_unknown_rows_only_on_opted_in_transports(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TOKENSPEED_VERIFY_PARTIAL_FEEDBACK", "1")
+    monkeypatch.setenv("TOKENSPEED_VERIFY_OVERLAP", "1")
+    torch.multiprocessing.spawn(
+        _partial_budget_worker, args=(str(tmp_path / "partial"),), nprocs=2, join=True
+    )

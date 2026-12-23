@@ -39,7 +39,6 @@ class AdaptiveVerifyLayout:
     source_rows: "Tensor"
     live_rows: "Tensor | None" = None
     replay_variant: str = "default"
-    widths: tuple[int, ...] = ()
     scatter_rows: "Tensor | None" = None
     owns_recurrent_state_commit: bool = False
 

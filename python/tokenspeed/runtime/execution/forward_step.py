@@ -1364,7 +1364,7 @@ class ForwardStepRunner:
 
     def update_npu_graph_lengths(self, graph: object, seq_lens: torch.Tensor) -> None:
         """Publish this bucket's KV lengths for serving and timed profile replays."""
-        if getattr(self.attn_backend, "requires_npu_graph_update", True):
+        if self.attn_backend.requires_npu_graph_update:
             _update_npu_graph_lengths(graph, seq_lens)
 
     def decode_graph_for_profile(

@@ -593,6 +593,8 @@ class AttentionBackend(CachePoolBinding, ABC):
     query_sharded: bool = False
 
     supports_packed_verify = False
+    # ACLGraph backends with device-resident lengths can opt out.
+    requires_npu_graph_update = True
 
     @property
     def stores_in_forward_state_checkpoints(self) -> bool:

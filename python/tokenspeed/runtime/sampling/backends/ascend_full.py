@@ -79,6 +79,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
 
         if (
             global_server_args_dict["enable_adaptive_verify"]
+            and not self.config.enable_output_logprobs
             and os.environ.get("TOKENSPEED_VERIFY_DIAG_PACKED_FULL") == "1"
         ):
             return ("default", "packed_full")
@@ -88,6 +89,9 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         return super().prepare_capture_variant(
             bs, num_tokens_per_req, "default" if variant == "packed_full" else variant
         )
+
+    def create_dflash_verify(self, drafter):
+        return drafter._create_ascend_adaptive_verify()
 
     def packed_verify_kinds(self):
         return frozenset(("dense",))

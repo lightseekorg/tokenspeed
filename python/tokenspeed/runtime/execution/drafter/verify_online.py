@@ -108,6 +108,17 @@ class OnlineVerifyCalibration:
         self.logits = torch.zeros_like(self.features)
         self.has_q = torch.zeros(max_bs, dtype=torch.bool, device=device)
 
+    def observation_state(self):
+        """Tensors mutated by observe_step, including a possible refit."""
+        return (
+            self.params,
+            self.info,
+            self.grad,
+            self.counts,
+            self.surprise_counts,
+            self.steps_since_refit,
+        )
+
     def discard_observations(self):
         """Start a fresh fitting window without replacing captured buffers."""
         self.has_q.zero_()

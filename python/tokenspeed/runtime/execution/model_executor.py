@@ -3507,12 +3507,7 @@ class ModelExecutor:
                     output_layout=output_layout,
                     query_shard=query_shard,
                     adaptive_verify_native_required=(
-                        (grammar_inputs is not None and grammar_inputs.has_matchers)
-                        or (
-                            self.config.enable_adaptive_verify
-                            and self.sampling_backend.config.enable_output_logprobs
-                            and not self.sampling_backend.supports_packed_verify_output_logprobs
-                        )
+                        grammar_inputs is not None and grammar_inputs.has_matchers
                     ),
                 )
                 ctx.apply_dp_metadata(

@@ -6,7 +6,13 @@ the eight-token candidate window, the target may execute fewer physical
 rows. The draft, accepted outputs and recurrent state keep their original
 coordinates. Every DP participant must use the same graph ladder.
 
-Enabling `--enable-adaptive-verify` on Ascend also requires a target model
+With `--enable-output-logprobs`, the sampler requires native verification.
+DFlash disables adaptive verification at binding, before checking packed
+capabilities or constructing a provider or transport. Only native graphs
+are captured, even with packed diagnostics enabled. No budget exchange,
+online feedback or packed startup profiling runs in this configuration.
+
+Packed verification on Ascend requires a target model
 and target attention backend (in-tree or registered through
 `tokenspeed.runtime.plugins`) that declare `supports_packed_verify = True`.
 Current in-tree Ascend attention backends keep `supports_packed_verify = False`
@@ -40,11 +46,15 @@ BS1 bypasses agreement only after the global graph shape has been proven.
 `TOKENSPEED_VERIFY_EARLY_NATIVE=1` (default `0`) extends the global-graph native short-circuit beyond BS1 to any batch size whose profiled packed tiers cannot beat native verification by `min_gain` across all contexts and variants; startup verifies this setting and the profiled cost signature across all ranks and rejects mismatches.
 Set these before capture, identically across ranks.
 On attention TP1, `TOKENSPEED_VERIFY_OVERLAP` (default `1`) overlaps host budget agreement on a background CPU worker thread with decode metadata preparation; single-node local transport uses it by default, while two-node `hierarchical` transport leaves background overlap off unless `TOKENSPEED_VERIFY_HIERARCHICAL_OVERLAP=1` (default `0`) is also set.
-`AdaptiveVerifyLayout.scatter_rows`
-publishes the inverse packed-to-fixed-width row map once inside the graph so
-downstream Ascend operators can share it without recomputation. Tail entries may
-alias row zero in the input map; cache writers must always mask those entries
-before committing.
+
+The graph publishes `AdaptiveVerifyLayout.scatter_rows` alongside the CSR
+offsets. For a live column `c` of request `r`, the entry at `r * W + c`
+is the packed row `query_start_loc[r] + c`. Plugin attention, recurrent
+layers and vocabulary heads use this inverse of `source_rows` to restore
+fixed-width inputs. Entries outside the prefix can alias other rows.
+Use the CSR interval to mask unused columns and `live_rows` to exclude
+packed padding before committing. The ordinary layout needs no separate
+widths field. Device prefix lengths are `query_start_loc.diff()`.
 
 The NPU policy uses completed feedback, reserves eight positions for each
 unknown request and selects a common capacity with measured replay costs.
@@ -77,7 +87,13 @@ belong to `runtime_states` and the feedback graphs follow the `acl_graph`
 policy. Graph release also clears the native-only batch decisions and graph
 scope so recapture records proposal preparation before the next profile.
 
-The existing DSpark controller and native sampling graph remain separate.
+DFlash uses the same host controller, graph profiler and replay selection
+on both platforms. The sampler binds a provider once. Ascend supplies the
+capacity ladder, pairwise tie breaking, input masks and graph hooks. Its
+timed exchanges use a numeric batch at TP1 and a rolling median of up to
+32 policy samples. CUDA DFlash retains stable sorting, its original ladder
+and startup timing. CUDA DFlash and DSpark use compact Gloo packets without
+arrival timestamps or reservations. Each drafter owns its own controller.
 
 ## Two-node transport
 
@@ -102,9 +118,7 @@ exchange closes the transport without switching to Gloo.
 ## Host extension hooks
 
 Runtime plugins can integrate specialized decode-graph execution without adding
-model-specific logic to the host through five generic extension points. When no
-plugin registers or overrides them, every hook is a no-op and preserves the
-in-tree path verbatim.
+model-specific logic to the host through the following extension points.
 
 - `register_post_profile_reserve_hook(name, hook)` (`tokenspeed.runtime.plugins.registry`):
   synchronous callback `hook(server_args, max_batch_size) -> int` invoked once
@@ -131,7 +145,16 @@ in-tree path verbatim.
   recurrent-state commits so drafter/head paths do not duplicate commits or
   scatter steps. Default `AdaptiveVerifyLayout` returns `None` and sets
   `owns_recurrent_state_commit = False`.
-- `DFlash._create_ascend_adaptive_verify()` and `protect_first_draft`:
+- `LogitsMetadata.adaptive_verify_layout` carries the current context's layout
+  to a plugin vocabulary head. It is `None` for native rows. A head restoring
+  fixed-width rows clears the layout on its local metadata copy to avoid
+  applying the inverse mapping twice.
+- `SamplingBackend.create_dflash_verify(drafter)` returns a
+  `DFlashAdaptiveVerify` pair with a host `controller` and a device `provider`.
+  A plugin that already observed outcomes in a captured graph can call
+  `provider.publish_feedback(controller, buffers, actual_bs)` to enqueue the
+  copy without observing twice. The Ascend sampler delegates construction to
+  `DFlash._create_ascend_adaptive_verify()`.
   `DefaultDFlashVerifyProvider.create(drafter, *, protect_first_draft)` and
   `ascend_prefix_lengths(..., *, protect_first_draft)` require the first-draft
   protection policy (`q >= 2` when budget permits) to be passed explicitly.

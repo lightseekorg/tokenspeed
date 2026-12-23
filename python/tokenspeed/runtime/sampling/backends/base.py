@@ -611,6 +611,18 @@ class SamplingBackend(ABC):
             "vocab-shard sampling to warm"
         )
 
+    def create_dflash_verify(self, drafter):
+        """Bind a provider for the sampler's recorded proposal law."""
+        from tokenspeed.runtime.execution.drafter.dflash_verify import DFlashVerifyState
+
+        return DFlashVerifyState.create(
+            width=drafter.spec_num_tokens,
+            max_bs=drafter.input_buffers.max_bs,
+            device=drafter.device,
+            mapping=drafter.target_model.mapping,
+            variants=self.cuda_graph_capture_variants(drafter.spec_num_tokens),
+        )
+
     def packed_profile_variants(self, verify_width: int) -> tuple[str, ...]:
         """Replay variants reachable by packed verification."""
         return tuple(

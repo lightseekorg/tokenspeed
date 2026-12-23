@@ -20,8 +20,13 @@
 
 """DFlash policy integration; device storage and topology stay drafter-owned."""
 
-from dataclasses import dataclass
-from time import perf_counter
+import json
+import logging
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from statistics import median
+from time import perf_counter, perf_counter_ns
+from typing import NamedTuple
 
 import torch
 
@@ -31,6 +36,7 @@ from tokenspeed.runtime.execution.adaptive_verify_layout import (
 from tokenspeed.runtime.execution.drafter.adaptive_verify import (
     AdaptiveVerifyController,
     GlooVerifyBudgetTransport,
+    VerifyBudgetBatch,
     VerifyBudgetPacket,
 )
 from tokenspeed.runtime.execution.drafter.verify_online import (
@@ -39,6 +45,8 @@ from tokenspeed.runtime.execution.drafter.verify_online import (
     proposal_features,
     write_prefix_layout,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def seed_profile_sparse_proposals(sparse, slots, *, width):
@@ -112,7 +120,7 @@ def proposal_statistics(states, slots, tokens, *, width):
 class _FeedbackCopy:
     scores: torch.Tensor
     lengths: torch.Tensor
-    event: torch.cuda.Event
+    event: object
 
     def is_ready(self):
         return self.event.query()
@@ -170,12 +178,34 @@ def measure_dflash_profile(
             grammar.reset_state()
 
 
+class _PreparedSelection(NamedTuple):
+    start_ns: int
+    trace: dict | None
+    native_required: bool
+    packet: VerifyBudgetPacket | None
+    variant_id: int | None
+    early_native: bool = False
+
+
+class DFlashAdaptiveVerify(NamedTuple):
+    """Drafter-owned pair. The host controller retains no device state."""
+
+    controller: AdaptiveVerifyController
+    provider: "DFlashVerifyState"
+
+
 class DFlashVerifyState:
     """Calibrated DFlash chain verification with common graph capacities.
 
     CPU capacity selection sees completed N-2 feedback. GPU prefix selection
     uses current causal proposal features before target verification.
     """
+
+    supported_devices = ("cuda",)
+    transport_type = GlooVerifyBudgetTransport
+    uses_input_mask = False
+    timed_policy = False
+    supports_packed_full = False
 
     def __init__(
         self,
@@ -190,10 +220,24 @@ class DFlashVerifyState:
         variants=("default",),
     ):
         self.width = width
+        self.protect_first_draft = False
+        self.partial_feedback = False
+        self.cache_force_mask = False
+        self.force_full_width = None
+        self._last_force_mask = None
+        self._last_force_buffer = None
+        self._feedback_graph = None
+        self._early_native_batches = frozenset()
+        self._global_graph_scope = None
+        self.selection_executor = None
+        self.local_arrival_clock = False
+        self.stats = None
+        self.trace_every = 0
+        self.trace_step = 0
         self.device = torch.device(device)
         self.supports_packed_verify = (
             single_rank or host_group is not None
-        ) and self.device.type == "cuda"
+        ) and self.device.type in self.supported_devices
         self.variants = tuple(dict.fromkeys(("default", *variants)))
         self.variant_ids = {v: i for i, v in enumerate(self.variants)}
         self.host_group = host_group
@@ -204,14 +248,22 @@ class DFlashVerifyState:
         self.world_size = (
             1 if host_group is None else torch.distributed.get_world_size(host_group)
         )
+        self.reward_indices = tuple(range(0, self.world_size, self.tp_size))
+        self.leader_indices = tuple(
+            i // self.tp_size * self.tp_size for i in range(self.world_size)
+        )
         self.transport = (
-            GlooVerifyBudgetTransport(
-                group=host_group, max_bs=max_bs, draft_width=width - 1
-            )
+            self.transport_type(group=host_group, max_bs=max_bs, draft_width=width - 1)
             if self.world_size > tp_size
             else None
         )
-        self.active = torch.zeros(max_bs, dtype=torch.bool, device=device)
+
+        self.active = (
+            None
+            if self.uses_input_mask
+            else torch.zeros(max_bs, dtype=torch.bool, device=device)
+        )
+        self.scatter_rows = None
         self.starts = torch.empty(max_bs + 1, dtype=torch.int64, device=device)
         self.rows = torch.empty(max_bs * width, dtype=torch.int64, device=device)
         self.live = torch.empty(max_bs * width, dtype=torch.bool, device=device)
@@ -231,7 +283,7 @@ class DFlashVerifyState:
                     torch.empty(
                         max_bs, dtype=torch.int32, device="cpu", pin_memory=True
                     ),
-                    torch.cuda.Event(),
+                    torch.get_device_module(self.device).Event(),
                 )
                 for _ in range(3)
             ]
@@ -239,6 +291,27 @@ class DFlashVerifyState:
 
     @classmethod
     def create(cls, *, width, max_bs, device, mapping, variants):
+        if mapping.lm_head.tp_size > mapping.attn.tp_size:
+            raise ValueError("adaptive DFlash requires a rank-local vocabulary head")
+        return cls._create(
+            width=width,
+            max_bs=max_bs,
+            device=device,
+            mapping=mapping,
+            variants=variants,
+            provider_factory=cls,
+        )
+
+    @staticmethod
+    def _create(
+        *,
+        width,
+        max_bs,
+        device,
+        mapping,
+        variants,
+        provider_factory,
+    ):
         from tokenspeed.runtime.execution.drafter.verify_budget import (
             VerifyBudgetPolicy,
         )
@@ -255,8 +328,6 @@ class DFlashVerifyState:
             raise ValueError(
                 "adaptive DFlash requires PP1 without query or KV context sharding"
             )
-        if mapping.lm_head.tp_size > mapping.attn.tp_size:
-            raise ValueError("adaptive DFlash requires a rank-local vocabulary head")
         group = None
         if mapping.world_size > 1:
             from tokenspeed.runtime.distributed.process_group_manager import (
@@ -270,7 +341,7 @@ class DFlashVerifyState:
             group = process_group_manager.get_process_group(
                 "gloo", ranks, name="dflash_verify"
             )
-        state = cls(
+        state = provider_factory(
             width=width,
             max_bs=max_bs,
             device=device,
@@ -292,12 +363,17 @@ class DFlashVerifyState:
             state.broadcast(state.starts)
         controller = AdaptiveVerifyController(
             policy=VerifyBudgetPolicy(
-                True, 1, width, 0.02, reserve_padding_anchors=False
+                True,
+                1,
+                width,
+                0.02,
+                reserve_padding_anchors=False,
+                protect_first_draft=state.protect_first_draft,
             ),
             feedback=VerifyFeedback(draft_width=width - 1),
             costs=VerifyCostTable(),
         )
-        return controller, state
+        return DFlashAdaptiveVerify(controller, state)
 
     def validate(self, *, sampler_kinds, proposal_kind, participants):
         if not all(participants):
@@ -310,6 +386,8 @@ class DFlashVerifyState:
             )
 
     def prepare_requests(self, actual_bs):
+        if self.active is None:
+            return
         torch.lt(
             torch.arange(self.active.numel(), device=self.device),
             actual_bs,
@@ -322,21 +400,39 @@ class DFlashVerifyState:
             widths.add(self.width // 4)
         return tuple(batch_size * w for w in sorted(widths))
 
+    def reset_step_inputs(self, buffers):
+        if self.uses_input_mask:
+            buffers.force_single_token_verify_buf.zero_()
+
+    def is_native_full_batch(self, batch_size):
+        return False
+
+    def global_graph_batch(self, ctx, graph_bs):
+        return False
+
+    def full_width_lengths(self, output_lengths, cached_lengths):
+        return torch.full_like(output_lengths, self.width)
+
     def _fill(self, bs, query_capacity, *, replay_variant="default"):
         # Only shape and graph identity are selected on the host. Device CSR
         # contents are published at target_forward_context on every replay.
         return AdaptiveVerifyLayout(
-            query_capacity,
-            self.width,
-            self.starts[: bs + 1],
-            self.rows[:query_capacity],
-            self.live[:query_capacity],
-            replay_variant,
+            query_capacity=query_capacity,
+            candidate_width=self.width,
+            query_start_loc=self.starts[: bs + 1],
+            source_rows=self.rows[:query_capacity],
+            live_rows=self.live[:query_capacity],
+            replay_variant=replay_variant,
+            scatter_rows=(
+                None
+                if self.scatter_rows is None
+                else self.scatter_rows[: bs * self.width]
+            ),
         )
 
-    def capture_layout(self, *, batch_size, query_capacity):
+    def capture_layout(self, *, batch_size, query_capacity, replay_variant="default"):
         self.prepare_requests(batch_size)
-        layout = self._fill(batch_size, query_capacity)
+        layout = self._fill(batch_size, query_capacity, replay_variant=replay_variant)
         width, extra = divmod(query_capacity, batch_size)
         qlens = torch.full((batch_size,), width, device=self.device, dtype=torch.int64)
         qlens.add_(torch.arange(batch_size, device=self.device) < extra)
@@ -357,17 +453,44 @@ class DFlashVerifyState:
         maxima, selected, excluded, valid = proposal_statistics(
             states, slots, tokens, width=self.width
         )
-        pos_valid = ~greedy[:, None] & valid.to(torch.int32).cumprod(1).bool()
-        feature, surprise = proposal_features(maxima, selected, excluded, pos_valid)
+        if self.uses_input_mask:
+            active = buffers.active_request_mask_buf[:bs]
+            eligible = ~greedy & active & ~buffers.force_single_token_verify_buf[:bs]
+        else:
+            active = self.active[:bs]
+            eligible = ~greedy
+        can_observe = eligible[:, None] & valid.int().cumprod(1).bool()
+        feature, surprise = proposal_features(maxima, selected, excluded, can_observe)
         # Replicated TP observations and features must fit the same model.
         self.broadcast(feature)
         self.broadcast(surprise)
-        self.broadcast(pos_valid)
-        pred = self.online.predict(feature, surprise, pos_valid)
+        self.broadcast(can_observe)
+        pred = self.online.predict(feature, surprise, can_observe)
         if layout is not None:
-            qlens = prefix_lengths(pred, self.active[:bs], layout.query_capacity)
+            qlens = self.prefix_lengths(pred, active, layout.query_capacity)
             self.broadcast(qlens)
             write_prefix_layout(qlens, layout)
+
+    def prefix_lengths(self, pred, active, capacity):
+        return prefix_lengths(pred, active, capacity)
+
+    @property
+    def can_overlap(self):
+        return self.selection_executor is not None
+
+    def _exchange(self, packet, *, native_required, variant_id, graph_bs, trace):
+        exchange = (
+            self.transport.exchange_admitted_batch
+            if self.timed_policy and self.tp_size == 1
+            else self.transport.exchange_admitted
+        )
+        return exchange(
+            packet,
+            native_required=native_required,
+            variant_id=variant_id,
+            graph_bs=graph_bs,
+            trace=trace,
+        )
 
     def select(
         self,
@@ -377,9 +500,125 @@ class DFlashVerifyState:
         graph_bs,
         native_required,
         replay_variant="default",
+        graph_bs_is_global=False,
     ):
-        dist = torch.distributed
-        full = graph_bs * self.width
+        prepared = self._prepare_selection(
+            controller,
+            actual_bs=actual_bs,
+            graph_bs=graph_bs,
+            native_required=native_required,
+            replay_variant=replay_variant,
+            graph_bs_is_global=graph_bs_is_global,
+        )
+        plan = self._select(
+            controller,
+            actual_bs=actual_bs,
+            graph_bs=graph_bs,
+            replay_variant=replay_variant,
+            prepared=prepared,
+        )
+        return self._finish_selection(controller, actual_bs, graph_bs, prepared, plan)
+
+    @contextmanager
+    def overlap_selection(
+        self,
+        controller,
+        *,
+        actual_bs,
+        graph_bs,
+        native_required,
+        replay_variant,
+        graph_bs_is_global=False,
+    ):
+        """Start CPU-only agreement while the forward thread stages inputs.
+
+        The worker selects physical capacity T from completed feedback only.
+        Drain the task on exceptions; CSR publication stays in the graph.
+        """
+        if self.selection_executor is None:
+            yield None
+            return
+        prepared = self._prepare_selection(
+            controller,
+            actual_bs=actual_bs,
+            graph_bs=graph_bs,
+            native_required=native_required,
+            replay_variant=replay_variant,
+            graph_bs_is_global=graph_bs_is_global,
+        )
+        if prepared.early_native:
+            self._record_stats(graph_bs, graph_bs * self.width, "early_native")
+            yield lambda: None
+            return
+        round_id = controller.round_id
+        future = self.selection_executor.submit(
+            self._select,
+            controller,
+            actual_bs=actual_bs,
+            graph_bs=graph_bs,
+            replay_variant=replay_variant,
+            prepared=prepared,
+        )
+        submitted = perf_counter_ns()
+
+        def finish():
+            trace = prepared.trace
+            join_start = perf_counter_ns()
+            plan = future.result()
+            join_end = perf_counter_ns()
+            if controller.round_id != round_id and self.local_arrival_clock:
+                # Additional main-thread preparation plus the unhidden part
+                # of the join. Exclude both overlap and any remaining wait
+                # before the final peer arrived. Layout is in graph costs.
+                last_arrival = (
+                    int(self.transport.arrival_view[0])
+                    + self.transport.wait_before_last_ns
+                )
+                exposed_skew = max(0, min(join_end, last_arrival) - join_start)
+                controller.online_policy_ms = (
+                    submitted - prepared.start_ns + join_end - join_start - exposed_skew
+                ) / 1e6
+            if trace is not None:
+                trace["submit_end_ns"] = submitted
+                trace["join_start_ns"] = join_start
+                trace["join_end_ns"] = join_end
+                trace["exposed_policy_ms"] = controller.online_policy_ms
+            return self._finish_selection(
+                controller, actual_bs, graph_bs, prepared, plan
+            )
+
+        try:
+            yield finish
+        finally:
+            future.result()
+
+    def _prepare_selection(
+        self,
+        controller,
+        *,
+        actual_bs,
+        graph_bs,
+        native_required,
+        replay_variant,
+        graph_bs_is_global=False,
+    ):
+        if self.timed_policy:
+            controller.poll()
+        start = perf_counter_ns() if self.timed_policy else 0
+        # Agreed once at startup; no local occupancy/variant participates here.
+        if graph_bs_is_global and graph_bs in self._early_native_batches:
+            return _PreparedSelection(start, None, True, None, None, True)
+        trace = None
+        if self.trace_every:
+            self.trace_step += 1
+            if self.trace_step % self.trace_every == 0:
+                trace = {
+                    "rank": self.rank,
+                    "step": self.trace_step,
+                    "start_ns": start,
+                    "actual_bs": actual_bs,
+                    "graph_bs": graph_bs,
+                }
         # Only a bound over *all* measured contexts is safe before exchange.
         # Idle ranks have no local sampling variant, so consider every variant.
         # Put this veto in the existing collective rather than skipping it
@@ -388,8 +627,86 @@ class DFlashVerifyState:
         native_required = native_required or not any(
             controller.can_pack(graph_bs=graph_bs, replay_variant=v) for v in variants
         )
+        packet, variant_id = None, None
+        if self.transport is not None:
+            variant_id = self.variant_ids.get(replay_variant, -1) if actual_bs else -1
+            native_required = native_required or (actual_bs > 0 and variant_id < 0)
+            packet = (
+                VerifyBudgetPacket(controller.round_id, actual_bs, None, None)
+                if native_required
+                else controller.local_packet(actual_bs)
+            )
+            if trace is not None:
+                trace["scores"] = packet.scores
+                trace["slots"] = (
+                    [
+                        (s.slot, s.epoch, s.generation)
+                        for s in controller.feedback.snapshot()
+                    ]
+                    if actual_bs
+                    else []
+                )
+                trace["context_bounds"] = packet.context_bounds
+                trace["online_policy_ms"] = packet.policy_ms
+        return _PreparedSelection(start, trace, native_required, packet, variant_id)
+
+    def reset_force_mask(self):
+        self._last_force_buffer = None
+        self._last_force_mask = None
+        if self.force_full_width is not None:
+            self.force_full_width.zero_()
+
+    def _publish_force_mask(self, mask, actual_bs):
+        buffer = self.force_full_width
+        if mask is None:
+            mask = (False,) * actual_bs
+        padded = (*mask, *((False,) * (buffer.numel() - len(mask))))
+        if (
+            self.cache_force_mask
+            and buffer is self._last_force_buffer
+            and padded == self._last_force_mask
+        ):
+            return
+        # Torch owns the lifetime of each pending pinned source on async H2D.
+        host = torch.tensor(
+            padded, dtype=torch.bool, pin_memory=self.device.type != "cpu"
+        )
+        buffer.copy_(host, non_blocking=True)
+        if self.cache_force_mask:
+            self._last_force_buffer = buffer
+            self._last_force_mask = padded
+
+    def _finish_selection(self, controller, actual_bs, graph_bs, prepared, plan):
+        trace = prepared.trace
+        layout = None
+        if trace is not None:
+            trace["layout_start_ns"] = perf_counter_ns()
+        if plan is not None and self.partial_feedback:
+            self._publish_force_mask(prepared.packet.force_full_width, actual_bs)
+        if plan is not None:
+            selected, replay_variant = plan
+            layout = self.allocate(
+                graph_bs=graph_bs,
+                query_capacity=selected,
+                replay_variant=replay_variant,
+            )
+        if trace is not None:
+            trace["end_ns"] = perf_counter_ns()
+            trace["query_capacity"] = (
+                graph_bs * self.width if layout is None else layout.query_capacity
+            )
+            logger.info(f"verify_trace {json.dumps(trace)}")
+        return layout
+
+    def _select(self, controller, *, actual_bs, graph_bs, replay_variant, prepared):
+        if prepared.early_native:
+            self._record_stats(graph_bs, graph_bs * self.width, "early_native")
+            return None
+        start, trace, native_required, packet, variant_id = prepared[:5]
+        full = graph_bs * self.width
         # Every peer enters the same veto collective, including idle ranks.
         if self.host_group is not None and self.transport is None:
+            dist = torch.distributed
             # Joint graph capacity is independent of local request occupancy.
             variant_id = self.variant_ids.get(replay_variant, -1)
             native_required = native_required or (actual_bs > 0 and variant_id < 0)
@@ -414,45 +731,56 @@ class DFlashVerifyState:
                 replay_variant = self.variants[variant]
 
         if self.transport is not None:
-            variant_id = self.variant_ids.get(replay_variant, -1) if actual_bs else -1
-            native_required = native_required or (actual_bs > 0 and variant_id < 0)
-            packet = (
-                VerifyBudgetPacket(controller.round_id, actual_bs, None, None)
-                if native_required
-                else controller.local_packet(actual_bs)
-            )
-            agreed = self.transport.exchange_admitted(
+            if trace is not None:
+                trace["arrival_ns"] = perf_counter_ns()
+            agreed = self._exchange(
                 packet,
                 native_required=native_required,
                 variant_id=variant_id,
                 graph_bs=graph_bs,
+                trace=trace,
             )
+            if trace is not None:
+                trace["exchange_end_ns"] = perf_counter_ns()
             if agreed is None:
+                self._record_stats(graph_bs, full, "admission_native")
                 return None
             packets, variant_id = agreed
             replay_variant = self.variants[variant_id]
             controller.round_id += 1
-            leaders = tuple(range(0, self.world_size, self.tp_size))
             # All TP copies consume their leader's feedback; an idle leader
             # contributes no reward, and a late nonleader cannot veto it.
-            rank_sizes = tuple(p.actual_bs for p in packets)
-            if any(
-                rank_sizes[i] != rank_sizes[i // self.tp_size * self.tp_size]
-                for i in range(self.world_size)
-            ):
-                raise ValueError("adaptive DFlash TP request counts disagree")
-            packets = tuple(
-                packets[i // self.tp_size * self.tp_size]
-                for i in range(self.world_size)
+            rank_sizes = (
+                packets.sizes
+                if isinstance(packets, VerifyBudgetBatch)
+                else tuple(p.actual_bs for p in packets)
             )
+            if self.tp_size > 1:
+                if any(
+                    rank_sizes[i] != rank_sizes[leader]
+                    for i, leader in enumerate(self.leader_indices)
+                ):
+                    raise ValueError("adaptive DFlash TP request counts disagree")
+                # Preserve each participant's measured wait, even when its
+                # confidence comes from the TP leader.
+                packets = tuple(
+                    (
+                        replace(packets[leader], policy_ms=packets[i].policy_ms)
+                        if self.timed_policy
+                        else packets[leader]
+                    )
+                    for i, leader in enumerate(self.leader_indices)
+                )
             decision = controller.select(
                 packets,
                 graph_bs=graph_bs,
                 rank_sizes=rank_sizes,
-                reward_indices=leaders,
+                reward_indices=self.reward_indices,
                 replay_variant=replay_variant,
             )
             selected = decision.query_capacity
+            self._record_stats(graph_bs, selected, decision.reason, packets)
+
         else:
             if native_required:
                 return None
@@ -474,19 +802,78 @@ class DFlashVerifyState:
                 payload = torch.tensor([selected], dtype=torch.int64, device="cpu")
                 dist.broadcast(payload, src=0, group=self.host_group)
                 selected = int(payload[0])
-        if selected == full:
-            return None
-        return self.allocate(
-            graph_bs=graph_bs,
-            query_capacity=selected,
-            replay_variant=replay_variant,
-        )
+        # Layout construction is already timed in the calibrated graph step.
+        # Do not charge it again as online policy cost.
+        if self.timed_policy:
+            self._record_policy_time(controller, start, trace, replay_variant)
+        return None if selected == full else (selected, replay_variant)
 
-    def finish_round(self, controller, states, buffers, *, actual_bs, outcomes, qlens):
+    def _record_policy_time(self, controller, start, trace, replay_variant):
+        end = perf_counter_ns()
+        if self.local_arrival_clock:
+            controller.online_policy_ms = (
+                max(0, end - start - self.transport.wait_before_last_ns) / 1e6
+            )
+        elif self.host_group is None:
+            controller.online_policy_ms = (end - start) / 1e6
+        else:
+            # Unsynchronized remote clocks cannot identify arrival skew.
+            # Fall back to measured startup overhead, not a barrier wall time.
+            controller.online_policy_ms = 0.0
+        if trace is not None:
+            trace["policy_end_ns"] = end
+            trace["variant"] = replay_variant
+
+    def _record_stats(self, graph_bs, selected, reason, packets=None):
+        if self.stats is None:
+            return
+        key = f"B{graph_bs}/T{selected}/{reason}"
+        self.stats[key] = self.stats.get(key, 0) + 1
+        if (
+            isinstance(packets, VerifyBudgetBatch)
+            and packets.force_full_width is not None
+        ):
+            n = int(packets.force_full_width.sum())
+            self.stats["unknown_requests"] = self.stats.get("unknown_requests", 0) + n
+
+    def _print_final_stats(self):
+        # Once at NORMAL Python exit only; no per-step writes or device reads.
+        logger.info(f"verify_window_stats {json.dumps(self.snapshot_stats())}")
+
+    def snapshot_stats(self, *, reset=False):
+        """Call at a quiescent dataset boundary; no file I/O, tensors or sync."""
+        result = dict(self.stats or {})
+        if reset and self.stats is not None:
+            self.stats.clear()
+        return result
+
+    def finish_round(
+        self,
+        controller,
+        states,
+        buffers,
+        *,
+        actual_bs,
+        outcomes,
+        qlens,
+        full_width: bool = False,
+    ):
         accepted, ended = (t[:actual_bs] for t in outcomes)
         self.broadcast(accepted)
         self.broadcast(ended)
-        self.online.observe_step(accepted, ended, qlens[:actual_bs])
+        if actual_bs > 0 or not self.uses_input_mask:
+            if self._feedback_graph is None:
+                self.online.observe_step(accepted, ended, qlens[:actual_bs])
+            else:
+                self._feedback_graph.observe(
+                    accepted,
+                    ended,
+                    None if full_width else qlens[:actual_bs],
+                )
+        self.publish_feedback(controller, buffers, actual_bs)
+
+    def publish_feedback(self, controller, buffers, actual_bs):
+        """Enqueue completed logits once, including after in-graph observation."""
         controller.poll()
         if self.rank % self.tp_size:
             return
@@ -506,15 +893,29 @@ class DFlashVerifyState:
         )
         self.feedback_cursor = (self.feedback_cursor + 1) % len(self.feedback_ring)
 
+    def release_feedback_graphs(self) -> None:
+        """Drop feedback graphs and decisions tied to the old graph profile."""
+        self._feedback_graph = None
+        # Recapture must record proposal preparation before the next profile.
+        self._early_native_batches = frozenset()
+        self._global_graph_scope = None
+
     @torch.inference_mode()
     def profile_startup(self, controller, executor):
         """Measure captured decode tiers against disjoint synthetic cache pages."""
         runner = executor.forward_step
+        self.reset_force_mask()
         if runner.disable:
             return
-        variants = runner.sampling_backend.packed_profile_variants(self.width)
-        for variant in variants:
+        for variant in runner.sampling_backend.packed_profile_variants(self.width):
             self._profile_variant(controller, executor, variant)
+        self.finish_profile(controller, runner)
+
+    def finish_profile(self, controller, runner):
+        """Install optional policies derived from the completed profile."""
+
+    def prepare_profile_replay(self, runner, graph, lengths):
+        """Publish any dynamic graph inputs after staging the metadata."""
 
     def _profile_variant(self, controller, executor, variant):
         import numpy as np
@@ -557,7 +958,7 @@ class DFlashVerifyState:
             ):
                 continue
 
-            def cache_plan(context_length):
+            def cache_plan(context_length, bs=bs):
                 return plan_profile_cache(
                     arena.cache_group_specs,
                     virtual_packing=arena.runtime_contract.virtual_packing,
@@ -583,6 +984,9 @@ class DFlashVerifyState:
                     max_positions=maximum,
                     verify_width=self.width,
                     draft_width=self.width,
+                )
+                measured_context = runner.attn_backend.adjust_profile_context(
+                    measured_context, verify_width=self.width
                 )
                 plan = cache_plan(measured_context)
                 if not agree_startup_profile(
@@ -614,11 +1018,12 @@ class DFlashVerifyState:
                     ib.state_write_req_pool_indices_buf[:bs],
                     ib.invalid_drafts_buf[:bs],
                     ib.force_single_token_verify_buf[:bs],
+                    ib.active_request_mask_buf,
                     ib.seq_lens_buf[:bs],
                     ib.input_start_offsets_buf[: bs + 1],
-                    ib.active_request_mask_buf,
-                    self.active,
                 ]
+                if self.active is not None:
+                    tensors.append(self.active)
                 for owner in executor.slot_state_exporters():
                     for slot in range(bs):
                         tensors.extend(owner.slot_state_rows(slot))
@@ -637,7 +1042,15 @@ class DFlashVerifyState:
                         ib.state_write_req_pool_indices_buf[:bs].copy_(slots)
                         for capacity, graph in graphs.items():
 
-                            def prepare():
+                            def prepare(
+                                bs=bs,
+                                blocks=blocks,
+                                measured_context=measured_context,
+                                slots=slots,
+                            ):
+                                runner.attn_backend.prepare_profile_blocks(
+                                    blocks, prefix_len=measured_context - self.width
+                                )
                                 ib.input_ids_buf[: bs * self.width].copy_(
                                     (
                                         torch.arange(
@@ -685,7 +1098,10 @@ class DFlashVerifyState:
                                 # Synthetic candidates are unrelated to the q
                                 # emitted by the previous replay. Never reuse it.
                                 states.reset_draft_probs(slots)
-                                self.prepare_requests(bs)
+                                if self.uses_input_mask:
+                                    ib.active_request_mask_buf[:bs].fill_(True)
+                                else:
+                                    self.prepare_requests(bs)
                                 if states.draft_probs is not None:
                                     states.draft_probs[slots, :-1] = (
                                         1.0 / states.draft_probs.shape[-1]
@@ -716,9 +1132,12 @@ class DFlashVerifyState:
                                     torch.iinfo(torch.int32).max
                                 )
 
-                            def replay():
+                            def replay(bs=bs, capacity=capacity, graph=graph):
                                 # Measure layout publication and the actual replay, not an aliased page-0 graph.
                                 prepare_metadata(capacity)
+                                self.prepare_profile_replay(
+                                    runner, graph, ib.seq_lens_buf[:bs]
+                                )
                                 graph.replay()
 
                             measurements[capacity], valid = measure_dflash_profile(
@@ -742,7 +1161,7 @@ class DFlashVerifyState:
                             ):
                                 raise RuntimeError("non-finite DFlash startup profile")
                 finally:
-                    torch.cuda.synchronize(self.device)
+                    torch.get_device_module(self.device).synchronize(self.device)
                     arena.zero_blocks(blocks)
                     executor.nan_guard.reset(0)
                 profiles.append(
@@ -773,16 +1192,20 @@ class DFlashVerifyState:
                 ((0.0,) * (self.width - 1),) * profile.batch_size,
                 (profile.min_context, profile.max_context),
             )
+            samples = []
             start = perf_counter()
             for _ in range(8):
+                if self.timed_policy:
+                    sample_start = perf_counter_ns()
                 if self.host_group is not None and self.transport is None:
                     header = torch.zeros(5, dtype=torch.int64, device="cpu")
                     torch.distributed.all_reduce(
                         header, op=torch.distributed.ReduceOp.MAX, group=self.host_group
                     )
                 if self.transport is not None:
-                    agreed = self.transport.exchange_admitted(
+                    agreed = self._exchange(
                         packet,
+                        trace=None,
                         native_required=False,
                         variant_id=self.variant_ids[variant],
                         graph_bs=profile.batch_size,
@@ -811,7 +1234,17 @@ class DFlashVerifyState:
                         torch.distributed.broadcast(
                             payload, src=0, group=self.host_group
                         )
-            policy_ms = max(policy_ms, (perf_counter() - start) * 1000 / 8)
+                if self.timed_policy:
+                    elapsed = perf_counter_ns() - sample_start
+                    if self.local_arrival_clock:
+                        elapsed -= self.transport.wait_before_last_ns
+                    samples.append(max(0, elapsed) / 1e6)
+            measured_ms = (
+                median(samples)
+                if self.timed_policy
+                else (perf_counter() - start) * 1000 / 8
+            )
+            policy_ms = max(policy_ms, measured_ms)
         if self.host_group is not None:
             cost = torch.tensor(policy_ms, dtype=torch.float64, device="cpu")
             torch.distributed.all_reduce(
