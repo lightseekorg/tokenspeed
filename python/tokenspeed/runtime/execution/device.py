@@ -153,6 +153,7 @@ import contextlib
 import enum
 import json
 import os
+import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -245,6 +246,22 @@ def _any_rank(flag: bool) -> bool:
     value = torch.tensor(int(flag), device="cpu")
     torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MAX, group=group)
     return bool(value.item())
+
+
+@contextlib.contextmanager
+def memory_resume_stage(stage: str) -> Iterator[None]:
+    """Host timings only. Never add a synchronization to diagnose a stall."""
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    label = f"memory resume rank={rank} pid={os.getpid()} stage={stage}"
+    logger.info(f"{label} start")
+    start = time.monotonic()
+    success = False
+    try:
+        yield
+        success = True
+    finally:
+        elapsed_ms = (time.monotonic() - start) * 1000
+        logger.info(f"{label} end success={success} elapsed_ms={elapsed_ms:.1f}")
 
 
 def _collect_lifecycle_error(
@@ -1375,15 +1392,22 @@ class DeviceHandle:
 
         with allow_host_sync("restore DP projection workspaces and CUDA graphs"):
             owner_errors: list[Exception] = []
-            for owner in self._released_comm_owners:
-                _collect_lifecycle_error(owner.restore, owner_errors)
-            _raise_lifecycle_errors(
-                "restore", owner_errors, _any_rank(bool(owner_errors))
-            )
+            for index, owner in enumerate(self._released_comm_owners):
+                try:
+                    with memory_resume_stage(f"owner[{index}].{type(owner).__name__}"):
+                        owner.restore()
+                except Exception as exc:  # All ranks must reach the error vote.
+                    owner_errors.append(exc)
+            with memory_resume_stage("owner_agreement"):
+                _raise_lifecycle_errors(
+                    "restore", owner_errors, _any_rank(bool(owner_errors))
+                )
             # Coordinated retry ends here: projection setup and capture cannot retry rank-locally.
-            for runner, capacity in self._released_dp_projections:
-                runner.prepare_dp_linear_communication(capacity)
+            for index, (runner, capacity) in enumerate(self._released_dp_projections):
+                with memory_resume_stage(f"dp_projection[{index}]"):
+                    runner.prepare_dp_linear_communication(capacity)
             with (
+                memory_resume_stage("graph_capture"),
                 torch.random.fork_rng(devices=[self._forward_device.index]),
                 self._suspend_layerwise_publication(),
             ):

@@ -59,7 +59,7 @@ use pyo3::{
 };
 use ts_control::eplb::{ExpertLoad, SlotMoves};
 use ts_control::{
-    event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound, SpeculativeLanding},
+    event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound, ResumeWatch, SpeculativeLanding},
     ingress::Admission,
     output::{ForwardResult, HistorySeeds, LogprobPlan, NgramWindows},
 };
@@ -76,6 +76,7 @@ use crate::{
 };
 
 mod result_buffers;
+mod resume_watch;
 
 /// A forward the forward thread launched, by launch order.
 pub type ForwardId = u64;
@@ -822,6 +823,10 @@ impl DataPlane for PythonDataPlane {
     fn release_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError> {
         let tags = tags.to_vec();
         self.ask(|reply| Op::ReleaseMemory { tags, reply })
+    }
+
+    fn watch_memory_resume(&self, rank: usize) -> Option<ResumeWatch> {
+        resume_watch::start(rank)
     }
 
     fn resume_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError> {

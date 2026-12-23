@@ -313,6 +313,10 @@ pub struct DataPlaneError(pub String);
 /// Slot, candidate IDs, and optional FP32 proposal rows.
 pub type SpeculativeLanding = (i32, Vec<i32>, Option<bytes::Bytes>);
 
+/// The rank's progress notifications for a single memory resume. Dropping
+/// the last sender disarms the observer, including on early return.
+pub type ResumeWatch = std::sync::mpsc::Sender<&'static str>;
+
 /// The device side: what the loop asks of it.
 pub trait DataPlane {
     /// A submitted forward, resolved by [`DataPlane::complete`].
@@ -423,6 +427,11 @@ pub trait DataPlane {
 
     /// Development: reload edited forward code and recapture the graphs on a drained, flushed engine; returns success and a report.
     fn reload_forward(&mut self, op: &ControlRequest) -> Result<(bool, String), DataPlaneError>;
+
+    /// Start optional, rank-local diagnostics for one wake request.
+    fn watch_memory_resume(&self, _rank: usize) -> Option<ResumeWatch> {
+        None
+    }
 
     /// Restore these memory regions, in order.
     fn resume_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError>;
@@ -905,6 +914,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     last_forward_allowed: bool,
     /// A collective NCCL release may have discarded projection workspaces and graphs.
     collective_resume_pending: bool,
+    /// Only the final region's watch crosses the all-rank gate.
+    resume_watch: Option<ResumeWatch>,
     /// Last load report on the output wire, including idle heartbeats.
     last_load_report: Option<Instant>,
     /// Last load sent to the frontend, including rounds with no token output.
@@ -1055,6 +1066,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             dp_idle: true,
             last_forward_allowed: true,
             collective_resume_pending: false,
+            resume_watch: None,
             last_load_report: None,
             reported_load: None,
             active_pages: ActivePages::default(),
@@ -1362,6 +1374,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.apply_pause_transitions(&mut outputs, &mut released)?;
         }
         if memory_resident && self.collective_resume_pending {
+            let watch = self.resume_watch.take();
+            if let Some(tx) = &watch {
+                let _ = tx.send("finish_memory_resume");
+            }
             self.data_plane.finish_memory_resume()?;
             self.collective_resume_pending = false;
         }
@@ -3273,6 +3289,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .memory_calls
             .pop_front()
             .expect("every participant queued a call");
+        let watch = if call.release {
+            None
+        } else {
+            self.data_plane.watch_memory_resume(self.ranks.mesh.rank())
+        };
         let prepared = if call.release {
             self.controls.release_tags(call.tags.as_deref(), None)
         } else {
@@ -3329,8 +3350,19 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if peer_kv {
             self.restore_peer_registration()?;
         }
-        self.controls.finish_resume(&tags);
+        self.finish_resume(&tags, watch);
         Ok(false)
+    }
+
+    fn finish_resume(&mut self, tags: &[String], watch: Option<ResumeWatch>) {
+        self.controls.finish_resume(tags);
+        // Partial wakes can be separated by a lengthy, intentional weight update.
+        if !tags.is_empty() && self.collective_resume_pending && !self.controls.memory_released() {
+            if let Some(tx) = &watch {
+                let _ = tx.send("all_rank_gate");
+            }
+            self.resume_watch = watch;
+        }
     }
 
     fn cancel_memory_drain(&mut self, reason: &str) {
@@ -3592,9 +3624,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .tags
                 .as_deref()
                 .expect("queued resume has normalized tags");
-            self.data_plane.resume_memory(tags)?;
-            tracing::info!(?tags, "memory resumed");
-            self.controls.finish_resume(tags);
+            self.resume_regions(tags)?;
             return Ok(());
         }
         let flush_refused = control::wants_flush(&op) && !flushed;
@@ -4143,6 +4173,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             Drain::Pause => self.controls.finish_pause_drain(),
             Drain::Release(tags) => {
                 self.host_release_deadline = None;
+                self.resume_watch = None;
                 self.apply_memory_transition(&tags, true)?;
                 self.collective_resume_pending |= tags.iter().any(|tag| tag == "nccl");
                 tracing::info!(?tags, "memory released");
@@ -4179,6 +4210,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             reason
         }))
+    }
+
+    fn resume_regions(&mut self, tags: &[String]) -> Result<(), LoopError> {
+        let watch = self.data_plane.watch_memory_resume(self.ranks.mesh.rank());
+        self.data_plane.resume_memory(tags)?;
+        tracing::info!(?tags, "memory resumed");
+        self.finish_resume(tags, watch);
+        Ok(())
     }
 
     fn apply_memory_transition(&mut self, tags: &[String], release: bool) -> Result<(), LoopError> {
@@ -4405,11 +4444,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         message,
                     }));
             }
-            Effect::ResumeMemory(tags) => {
-                self.data_plane.resume_memory(&tags)?;
-                tracing::info!(?tags, "memory resumed");
-                self.controls.finish_resume(&tags);
-            }
+            Effect::ResumeMemory(tags) => self.resume_regions(&tags)?,
         }
         Ok(())
     }
