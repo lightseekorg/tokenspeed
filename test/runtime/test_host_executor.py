@@ -189,9 +189,17 @@ def test_external_l2_ranks_agree_before_refusing_capacity(tmp_path):
 @pytest.mark.parametrize("external", [False, True])
 @pytest.mark.parametrize("snapshot", [False, True])
 @pytest.mark.parametrize("free_gib", [8, 64])
-def test_external_l2_ordinary_memory_budget(monkeypatch, external, snapshot, free_gib):
+def test_external_l2_ordinary_memory_budget(
+    monkeypatch, request, external, snapshot, free_gib
+):
     import torch
 
+    from tokenspeed.runtime.utils import is_pin_memory_available
+
+    if not is_pin_memory_available():
+        pytest.skip("needs an accelerator with pinned memory")
+
+    from tokenspeed.runtime.cache.host_allocation import allocate_host_buffer
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
     from tokenspeed.runtime.cache.transfer import lanes
     from tokenspeed.runtime.cache.transfer.layout import (
@@ -210,7 +218,13 @@ def test_external_l2_ordinary_memory_budget(monkeypatch, external, snapshot, fre
             return 4096 // ranks
 
         def allocate(self, nbytes):
-            return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+            return allocate_host_buffer(
+                nbytes,
+                align=True,
+                register_chunk_bytes=0,
+                serialize=False,
+                numa_node=None,
+            )
 
     field = CacheField("k", 0, 0, 32, 32)
     layout = CacheTransferLayout(
@@ -255,6 +269,7 @@ def test_external_l2_ordinary_memory_budget(monkeypatch, external, snapshot, fre
             nprocs_per_node=1,
             world_cpu_group=None,
         )
+        request.addfinalizer(executor.shutdown)
     if not refused:
         assert executor.num_host_pages == 11
         buffer = executor.host_storage.host_buffer
