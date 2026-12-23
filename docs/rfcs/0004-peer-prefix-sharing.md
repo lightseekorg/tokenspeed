@@ -617,12 +617,17 @@ namespace, prefix length, and full source-page mapping against the lookup
 and its writable grant before issuing DMA. Eviction or a changed mapping
 falls back to local prefill without a second lookup. While the holder has
 unretired replay work, both ordinary and checkpoint PINs reject any mapping
-containing Device pages. Host-only mappings remain eligible. In coordinated
-mode, the control loop's idle/DP-round/`gate()` lock-release windows also wait
-until pending device `pages_to_copy` batches have retired behind a completed
-forward before handing `scheduler.lock()` to `ts-peer-servicer`; the
-pre-existing round-head `bump` and `complete()` lock windows remain unchanged
-and can still hand the scheduler over while an in-flight copy batch is pending.
+containing Device pages. Host-only mappings remain eligible. Pages whose Device
+bytes are written asynchronously by a plan before remote reads can observe
+device order — deferred-decode-state folds published by a retraction and Device
+destinations of lone-request compaction copies (`pages_to_copy`) — are withheld
+per page in `Scheduler::peerPagesReady` behind `ExecutionPlan::state_commit_fence`
+until every replica member acknowledges `cache::StateCommitDone` on the
+execution stream behind the fold and copy. Unrelated settled Device pages,
+request-private copies (such as prompt-end copy-in and partial-tail hits), and
+Host/Disk pages remain pinnable while a fence is open, and copies-only plans
+that queue no forward retire their fence through `StateCommitDone` without
+waiting for later traffic.
 
 Coordinated replicas keep their existing namespace. Independent Host and Device
 replicas use `async-host-v2:` and `async-device-v3:` respectively. During a

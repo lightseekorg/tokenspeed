@@ -668,9 +668,7 @@ class DeviceHandle:
         that IS the correctness argument for same-round page reuse: the
         retraction victims' state completed in their live pages first
         (``state_folds``: the pages a retraction publishes and, unless its
-        image is refused, images; with peers, ``state_commit_fence`` is
-        acknowledged behind the folds, so a peer pins those pages only then),
-        then the Host-bound stores
+        image is refused, images), then the Host-bound stores
         (``WriteBackOp`` and ``SnapshotOp``: the
         stream-ordered ones -- a retraction image's two legs (the L2
         write-back of the victim's hash-complete pages, the snapshot store of
@@ -687,7 +685,10 @@ class DeviceHandle:
         block a lone request's compaction moves; the source may be re-granted
         by this very plan, so the copy precedes the zeroing; the execution
         stream waits for the copies, so a later plan's stores, which order
-        behind it, read what they wrote even when no forward ran between),
+        behind it, read what they wrote even when no forward ran between; with
+        peers, ``state_commit_fence`` is recorded on the execution stream right
+        behind both ``state_folds`` and ``pages_to_copy``, so a peer pins those
+        pages only once the fold or copy has landed on-device),
         then page zeroing (the new owner's sanitization), then the
         Device-bound copies (``LoadBackOp`` and ``RestoreOp``, ordered behind
         the zeroing and the forwards in flight, which may still write a
@@ -790,27 +791,6 @@ class DeviceHandle:
             executor.attn_backend.fold_deferred_state(
                 folds, stream=executor.execution_stream
             )
-        if fence is not None:
-            # A peer reads from outside the streams: the scheduler lets it pin
-            # the endpoints these retractions published once every replica
-            # member acknowledges the commit enqueued above.
-            if self._signal_emitter is not None and self._signal_emitter.cache_lanes:
-                from tokenspeed.runtime.engine.host_signal_emitter import (
-                    LANE_STATE_COMMIT,
-                )
-
-                self._signal_emitter.emit_cache_op(
-                    LANE_STATE_COMMIT,
-                    "StateCommitDoneEvent",
-                    [int(fence)],
-                    stream=executor.execution_stream,
-                )
-            else:
-                committed = executor.device_module.Event()
-                committed.record(executor.execution_stream)
-                done = Cache.StateCommitDoneEvent()
-                done.op_id = fence
-                self._state_commits.push(committed, done)
         if l2 is not None and cache_ops:
             # Ahead of the zeroing: a stream-ordered store's sources may be
             # this very plan's pages_to_zero, and its fence lands on the
@@ -828,6 +808,29 @@ class DeviceHandle:
         # stream, behind the execution stream, is the whole argument.
         if copies:
             executor.copy_cache_pages(copies)
+        if fence is not None:
+            # A peer reads from outside the streams: the scheduler lets it pin
+            # the pages this plan's folds or compaction copies made visible
+            # once every replica member acknowledges the fence recorded behind
+            # both on the execution stream (copy_cache_pages orders the
+            # execution stream behind the copies).
+            if self._signal_emitter is not None and self._signal_emitter.cache_lanes:
+                from tokenspeed.runtime.engine.host_signal_emitter import (
+                    LANE_STATE_COMMIT,
+                )
+
+                self._signal_emitter.emit_cache_op(
+                    LANE_STATE_COMMIT,
+                    "StateCommitDoneEvent",
+                    [int(fence)],
+                    stream=executor.execution_stream,
+                )
+            else:
+                committed = executor.device_module.Event()
+                committed.record(executor.execution_stream)
+                done = Cache.StateCommitDoneEvent()
+                done.op_id = fence
+                self._state_commits.push(committed, done)
         if pages:
             executor.zero_cache_pages(pages)
         if l2 is not None:
