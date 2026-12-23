@@ -503,7 +503,7 @@ def test_direct_observation_async_ring(tmp_path, monkeypatch, validate_trace, de
         query_capacity=16,
         request_id=None,
         proposal_kind="point",
-        replay_variant="native",
+        replay_variant="packed",
         proposal_step_id=0,
         feedback_available_step=2,
         routed_expert_stats=_expert_stats(),
@@ -561,7 +561,7 @@ def test_direct_observation_async_ring(tmp_path, monkeypatch, validate_trace, de
                 row["proposal_kind"],
                 row["replay_variant"],
             )
-            == (2, 3, 16, 0, 2, "point", "native")
+            == (2, 3, 16, 0, 2, "point", "packed")
             for row in (first, second)
         )
     report = validate_trace(tmp_path, replicas=1, ep_size=1, require_expert_stats=True)
