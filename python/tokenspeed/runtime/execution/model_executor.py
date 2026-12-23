@@ -59,9 +59,7 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.workspace import (
     register_workspace_region as register_kernel_workspace_region,
 )
-from tokenspeed_kernel.workspace import (
-    set_zeroed_state_region,
-)
+from tokenspeed_kernel.workspace import set_zeroed_state_region
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.configs.utils import get_rope_parameters
@@ -94,6 +92,7 @@ from tokenspeed.runtime.execution.forward_batch_info import (
 )
 from tokenspeed.runtime.execution.forward_step import ForwardStepRunner, freeze_gc
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
+from tokenspeed.runtime.execution.logits_observer import OBSERVER
 from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
 from tokenspeed.runtime.execution.model_runner import ModelRunner
 from tokenspeed.runtime.execution.multimodal_runtime import MultimodalRuntime
@@ -860,6 +859,7 @@ class ModelExecutor:
             self.drafter = None
         if (
             self._pp_is_last_stage
+            and OBSERVER is None
             and self.full_vocab_topk is None
             and self.sampling_backend.reads_only_argmax()
             and config.grammar_backend == "none"
@@ -870,6 +870,7 @@ class ModelExecutor:
         shard_top_k = self.sampling_backend.vocab_shard_top_k()
         self._samples_from_vocab_shard: bool = (
             self._pp_is_last_stage
+            and OBSERVER is None
             and self.full_vocab_topk is None
             and shard_top_k is not None
             and (self.drafter is None or not self.drafter.requires_full_target_logits)
@@ -2092,6 +2093,11 @@ class ModelExecutor:
         ends it: an accepted width is cut at the request's stop token or
         token limit before anything reads it (the state commit, the accepted
         frontier, the drafter, the reported tokens)."""
+        if OBSERVER is not None:
+            logits = logits_output.next_token_logits
+            if logits is None or logits.ndim != 2:
+                raise ValueError("Full-logit evidence requires gathered logits")
+            OBSERVER.sample(logits, memory_saver=self.memory_saver_adapter)
         drafter = self.drafter
         full_scores = None
         if self.full_vocab_topk is not None:
@@ -2740,6 +2746,8 @@ class ModelExecutor:
         ranks do. The MoE all-to-all is a collective that requires ALL
         ranks to participate.
         """
+        if OBSERVER is not None:
+            OBSERVER.active = False
         self.execution_stream.wait_stream(self.default_stream)
         self._verify_step_id += 1
         with self.device_module.stream(self.execution_stream):
@@ -3202,6 +3210,12 @@ class ModelExecutor:
         admission_ids: Sequence[int],
     ) -> ModelExecutionResult:
         """Execute one scheduled forward operation."""
+        if OBSERVER is not None:
+            if self.config.output_length != 1:
+                raise ValueError("Full-logit evidence requires non-speculative W1")
+            if self.model_runner.mapping.attn.tp_size != OBSERVER.tp_size:
+                raise ValueError("Logit evidence TP differs from the execution mapping")
+            OBSERVER.active = bool(forward_op.request_ids)
         if self.forward_step.draft_overlap is not None:
             self.forward_step.draft_overlap.prepare_batch(
                 tuple(zip(admission_ids, forward_op.request_pool_indices, strict=True)),
@@ -3649,6 +3663,16 @@ class ModelExecutor:
                         forward_step_ms = (
                             time.perf_counter() - forward_step_start
                         ) * 1000.0
+
+                if OBSERVER is not None and self._pp_is_last_stage:
+                    OBSERVER.finish(
+                        forward_op,
+                        self.input_buffers.positions_buf[:total_tokens],
+                        output_tokens,
+                        output_lengths,
+                        self.forward_step.last_graph_bs,
+                        output_layout=output_layout,
+                    )
 
                 # Update runtime state on execution_stream (NOT in the CUDA graph).
                 self._update_runtime_state(

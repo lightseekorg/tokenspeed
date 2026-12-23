@@ -218,6 +218,14 @@ the dense ladder at BS4 and BS8. `TOKENSPEED_VERIFY_PARTIAL_FEEDBACK=1`
 reserves the full window for live requests without feedback on DP32/TP1.
 `TOKENSPEED_VERIFY_FEEDBACK_GRAPH=1` captures the online feedback update.
 
+`TOKENSPEED_VERIFY_NATIVE_ONLY=1` and
+`TOKENSPEED_ADAPTIVE_VERIFY_MODE=adaptive-native` select the native window
+and graph variant for every batch. Live native-only rounds bypass capacity
+agreement and online calibration. They record draft confidence only when
+verify observation or dumps are enabled. Startup still checks agreement
+across ranks. For graphs with a state writer, each synthetic replay prepares
+the writer after refreshing metadata for the reserved profiling pages.
+
 Set `TOKENSPEED_VERIFY_DUMP_DIR` before startup or register a callback with
 `register_verify_observer` before graph capture. During live decode, the
 sampling step copies raw acceptance lengths into a fixed buffer before stop

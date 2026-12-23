@@ -1089,17 +1089,22 @@ class DefaultDFlashVerifyProvider:
         arena = runner.token_to_kv_pool.arena
         ib = runner.input_buffers
         maximum = int(executor.config.context_len)
+        profile_runner = getattr(runner, "decode_profile_runner", None)
+        if profile_runner is None:
+
+            def profile_runner(**kwargs):
+                graph = runner.decode_graph_for_profile(**kwargs)
+                return None if graph is None else graph.replay
+
         profiles = []
         for bs in sorted({bs for _, bs in runner.graphs}):
             capacities = self.query_capacities(bs)
-            graphs = {
-                q: runner.decode_graph_for_profile(
-                    bs=bs, query_tokens=q, variant=variant
-                )
+            replays = {
+                q: profile_runner(bs=bs, query_tokens=q, variant=variant)
                 for q in capacities
             }
             if not agree_startup_profile(
-                available=all(graph is not None for graph in graphs.values()),
+                available=all(run is not None for run in replays.values()),
                 batch_size=bs,
                 context_length=maximum,
                 capacities=capacities,
@@ -1167,6 +1172,7 @@ class DefaultDFlashVerifyProvider:
                     ib.state_write_req_pool_indices_buf[:bs],
                     ib.seq_lens_buf[:bs],
                     ib.input_start_offsets_buf[: bs + 1],
+                    ib.active_request_mask_buf[:bs],
                 ]
                 for owner in executor.slot_state_exporters():
                     for slot in range(bs):
@@ -1182,7 +1188,8 @@ class DefaultDFlashVerifyProvider:
                         )
                         ib.req_pool_indices_buf[:bs].copy_(slots)
                         ib.state_write_req_pool_indices_buf[:bs].copy_(slots)
-                        for capacity, graph in graphs.items():
+                        for capacity, run in replays.items():
+                            assert run is not None
 
                             def prepare():
                                 runner.attn_backend.prepare_profile_blocks(
@@ -1276,7 +1283,7 @@ class DefaultDFlashVerifyProvider:
                                     )
                                 )
                                 prepare_metadata(capacity)
-                                graph.replay()
+                                run()
 
                             measurements[capacity], valid = measure_dflash_profile(
                                 replay,

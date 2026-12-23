@@ -57,6 +57,7 @@ from tokenspeed.runtime.execution.drafter.adaptive_verify import (
 from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (
     DefaultDFlashVerifyProvider,
     DFlashAdaptiveVerify,
+    is_ascend_verify_native_only,
 )
 from tokenspeed.runtime.execution.drafter.base import (
     EXTEND_DECODE_MAX_REQUESTS,
@@ -489,6 +490,12 @@ class DFlash(BaseDrafter):
             )
         self._verify_capture_initialized = True
         if (
+            not capture
+            and self._adaptive_npu is not None
+            and is_ascend_verify_native_only()
+        ):
+            return
+        if (
             self.device.type == "npu"
             and steps > 0
             and (self._adaptive_enabled or capture)
@@ -644,7 +651,8 @@ class DFlash(BaseDrafter):
             self._emit_verify_observation(observation)
             return
         native_bs1 = self._native_bs1 and ctx.bs == 1
-        if raw is None and (self._adaptive_verify is None or native_bs1):
+        native_only = self._adaptive_npu is not None and is_ascend_verify_native_only()
+        if raw is None and (self._adaptive_verify is None or native_bs1 or native_only):
             return
         layout = ctx.adaptive_verify_layout
         qlens = (
@@ -731,7 +739,7 @@ class DFlash(BaseDrafter):
                     feedback_available_step=feedback_available_step,
                 )
             self._emit_verify_observation(observation)
-        if ctx.bs == 0 or self._adaptive_verify is None or native_bs1:
+        if ctx.bs == 0 or self._adaptive_verify is None or native_bs1 or native_only:
             return
         state = (
             self._adaptive_state
@@ -808,7 +816,9 @@ class DFlash(BaseDrafter):
                 self._verify_inputs.slot_generation[: len(generations)].copy_(
                     staging, non_blocking=True
                 )
-        if self._adaptive_verify is not None:
+        if self._adaptive_verify is not None and not (
+            self._adaptive_npu is not None and is_ascend_verify_native_only()
+        ):
             if self._adaptive_state is not None:
                 self._adaptive_state.prepare_requests(len(request_pool_indices))
             self._adaptive_verify.prepare_requests(
@@ -888,6 +898,9 @@ class DFlash(BaseDrafter):
     def prepare_round_sampling(self, sampling_params_list):
         if not self._adaptive_enabled:
             return
+        if self._adaptive_npu is not None and is_ascend_verify_native_only():
+            self._adaptive_layout = None
+            return
         self._adaptive_sampling_supported = all(
             packed_sampling_supported(sp, allow_filters=self._adaptive_supports_filters)
             for sp in sampling_params_list
@@ -896,6 +909,10 @@ class DFlash(BaseDrafter):
     @contextmanager
     def overlap_decode_graph_token_layout(self, ctx, *, actual_bs, padded_bs):
         adaptive = self._adaptive_npu
+        if adaptive is not None and is_ascend_verify_native_only():
+            self._adaptive_layout = None
+            yield lambda: padded_bs * self.spec_num_tokens
+            return
         if (
             adaptive is None
             or ctx.num_extends
@@ -943,6 +960,8 @@ class DFlash(BaseDrafter):
     def prepare_decode_graph_token_layout(self, ctx, *, actual_bs, padded_bs):
         self._adaptive_layout = None
         if self._adaptive_verify is None or ctx.num_extends:
+            return padded_bs * self.spec_num_tokens
+        if self._adaptive_npu is not None and is_ascend_verify_native_only():
             return padded_bs * self.spec_num_tokens
         replay_variant = self._adaptive_sampler.cuda_graph_replay_variant(
             self.spec_num_tokens
@@ -994,7 +1013,9 @@ class DFlash(BaseDrafter):
         ctx.adaptive_verify_layout = None
         if self._raw_verify_accept_len is not None and ctx.num_extends == 0:
             self._capture_verify_inputs(ctx.bs)
-        if self._adaptive_npu is not None and ctx.bs == 1 and self._native_bs1:
+        if self._adaptive_npu is not None and (
+            is_ascend_verify_native_only() or (ctx.bs == 1 and self._native_bs1)
+        ):
             yield
             return
         extent = self._adaptive_query_extent

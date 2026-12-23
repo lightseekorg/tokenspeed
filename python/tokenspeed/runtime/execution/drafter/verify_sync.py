@@ -264,28 +264,33 @@ def native_short_circuit_batches(controller, variants):
 def configure_early_native(provider, controller, runner):
     import torch.distributed as dist
 
+    from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (
+        is_ascend_verify_native_only,
+    )
+
     enabled = os.environ.get("TOKENSPEED_VERIFY_EARLY_NATIVE", "0") == "1"
+    native_only = is_ascend_verify_native_only()
     scope_ok = (
         not runner.disable
         and not runner.dp_local_graph
         and runner.dp_size == provider.world_size
         and provider.world_size > 1
     )
-    batches = (
-        native_short_circuit_batches(controller, provider.variants)
-        if scope_ok
-        else frozenset()
-    )
-    if not enabled:
-        batches = batches & {1}
     capture = tuple(runner.capture_bs)
-    if scope_ok and 1 in capture and runner.max_tokens_per_req == 8:
-        # The global BS1 shortcut is safe without profiles only when the
-        # configured ladder has no packed tier to replay.
-        if provider.query_capacities(1) == (runner.max_tokens_per_req,):
-            batches = batches | {1}
+    batches = frozenset()
+    if scope_ok:
+        if native_only:
+            batches = frozenset(capture)
         else:
-            batches = batches - {1}
+            batches = native_short_circuit_batches(controller, provider.variants)
+            if not enabled:
+                batches = batches & {1}
+            if 1 in capture and runner.max_tokens_per_req == 8:
+                # BS1 is safe without profiles when no packed tier is captured.
+                if provider.query_capacities(1) == (runner.max_tokens_per_req,):
+                    batches = batches | {1}
+                else:
+                    batches = batches - {1}
     # Profiles are rank-MAX reduced, but verify the branch contract explicitly
     # once at startup so no per-step scalar agreement is introduced.
     identity = [
@@ -298,6 +303,7 @@ def configure_early_native(provider, controller, runner):
     ]
     signature = (
         enabled,
+        native_only,
         scope_ok,
         getattr(provider, "partial_feedback", False),
         tuple(sorted(batches)),

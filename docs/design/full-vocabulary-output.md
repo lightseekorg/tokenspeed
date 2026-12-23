@@ -222,3 +222,16 @@ workers.
 
 Selecting a batch-invariant provider does not prove trainer alignment or
 cross-topology invariance; those require separate numerical acceptance checks.
+
+## Full-logit diagnostics
+
+Set `TOKENSPEED_LOGITS_CAPTURE_DIR` before startup to capture full logits for
+a width-one forward. Set `TOKENSPEED_LOGITS_CAPTURE_TP` to the attention TP
+size and `TOKENSPEED_LOGITS_CAPTURE_MODE` to `rollout` for sampled rows or
+`prefill` for all input rows on extend steps. Full prefill capture requires
+unpruned, whole input rows.
+
+The TP leader writes each request's logits to a safetensors file and appends
+its positions, sampled token, and file checksum to `rows.jsonl`. Decode graphs
+capture the copy before sampling. The executor waits for the logits at the
+end of the live forward before serializing them, so capture affects latency.

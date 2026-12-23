@@ -22,12 +22,16 @@
 
 import json
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from importlib.util import find_spec
 from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+
+if find_spec("torch_npu") is not None:
+    import torch_npu  # noqa: F401
 
 from tokenspeed.runtime.execution.adaptive_verify_layout import (
     AdaptiveVerifyLayout,
@@ -37,14 +41,19 @@ from tokenspeed.runtime.execution.adaptive_verify_layout import (
 from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (
     AscendVerifyCapturePlan,
     DefaultDFlashVerifyProvider,
+    DFlashAdaptiveVerify,
     ascend_prefix_lengths,
     ascend_verify_capture_plans,
     ascend_verify_query_capacities,
     build_ascend_verify_capture_plan,
     capture_plan_for_layout,
 )
+from tokenspeed.runtime.execution.drafter.dflash_controller import (
+    AdaptiveVerifyController,
+)
 from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
 from tokenspeed.runtime.execution.drafter.verify_calibration import VerifyCostTable
+from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
 from tokenspeed.runtime.execution.drafter.verify_online import (
     prefix_lengths,
     write_prefix_layout,
@@ -54,9 +63,6 @@ from tokenspeed.runtime.execution.drafter.verify_sync import (
     global_graph_batch,
 )
 from tokenspeed.runtime.sampling.ascend_packed_verify import packed_acceptance
-
-if find_spec("torch_npu") is not None:
-    import torch_npu  # noqa: F401
 
 _HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 _HAS_ACCELERATOR = _HAS_NPU or torch.cuda.is_available()
@@ -156,6 +162,184 @@ def test_startup_profiles_native_only_variant(provider, monkeypatch, native_only
     provider.profile_startup(drafter, executor)
     assert costs.policy_ms("default") == 0.0
     assert costs.policy_ms("packed_full") == (None if native_only else 0.0)
+
+
+@pytest.mark.parametrize("replay_kind", ["legacy", "graph", "commit"])
+def test_startup_profiles_captured_graph_replays(provider, monkeypatch, replay_kind):
+    if replay_kind != "legacy" and not _HAS_ACCELERATOR:
+        from tokenspeed_kernel._triton import triton
+
+        if getattr(triton.runtime.driver, "_active", None) is None:
+            monkeypatch.setattr(
+                triton.runtime.driver,
+                "_active",
+                SimpleNamespace(
+                    get_current_target=lambda: SimpleNamespace(backend="cuda")
+                ),
+            )
+    from tokenspeed.runtime.execution.drafter import verify_startup
+    from tokenspeed.runtime.execution.nan_guard import NanGuard
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+    bs, width, vocab = 2, 8, 64
+    monkeypatch.setenv("TOKENSPEED_VERIFY_NATIVE_ONLY", "1")
+    controller = _ascend_controller(provider)
+    drafter = SimpleNamespace(
+        _adaptive_npu=DFlashAdaptiveVerify(controller=controller, provider=provider),
+        _adaptive_layout=None,
+    )
+    states = RuntimeStates(bs, vocab, vocab, width, device="cpu")
+    states.valid_cache_lengths.fill_(42)
+    inputs = SimpleNamespace(
+        input_ids_buf=torch.ones(bs * width, dtype=torch.int32),
+        positions_buf=torch.zeros(bs * width, dtype=torch.int64),
+        mrope_positions_buf=torch.zeros(3, bs * width, dtype=torch.int64),
+        input_lengths_buf=torch.ones(bs, dtype=torch.int32),
+        req_pool_indices_buf=torch.full((bs,), bs, dtype=torch.int64),
+        state_write_req_pool_indices_buf=torch.full((bs,), bs, dtype=torch.int64),
+        seq_lens_buf=torch.ones(bs, dtype=torch.int32),
+        input_start_offsets_buf=torch.zeros(bs + 1, dtype=torch.int32),
+        active_request_mask_buf=torch.zeros(bs, dtype=torch.bool),
+    )
+    original_inputs = {name: tensor.clone() for name, tensor in vars(inputs).items()}
+
+    # Model a state group with a separate seed, read, and write per request.
+    pages = torch.zeros(16)
+    pages[0] = 99
+    blocks_in_use = None
+    events = []
+
+    def zero_blocks(blocks):
+        pages[blocks["state"].tolist()] = 0
+
+    def prepare_profile_blocks(blocks, *, prefix_len):
+        pages[blocks["state"].tolist()] = prefix_len
+        events.append("blocks")
+
+    @contextmanager
+    def decode_profile_metadata(*, bs, variant, block_tables):
+        nonlocal blocks_in_use
+        blocks_in_use = block_tables["state"].long()
+        assert len(set(blocks_in_use.flatten().tolist())) == blocks_in_use.numel()
+        assert blocks_in_use.min() > 0
+
+        def prepare_metadata(capacity):
+            assert capacity == bs * width
+            events.append("metadata")
+
+        yield prepare_metadata
+
+    class MockCommit:
+        def prepare_replay(self):
+            assert events[-1] == "metadata"
+            assert pages[blocks_in_use].eq(48).all()
+            events.append("commit")
+
+    class Graph:
+        def replay(self):
+            assert events[-1] == ("commit" if replay_kind == "commit" else "metadata")
+            assert pages[blocks_in_use].eq(48).all()
+            pages[blocks_in_use] = -1
+            states.valid_cache_lengths[:bs] += 1
+            events.append("replay")
+
+    graph = Graph()
+    if replay_kind == "legacy":
+        runner = SimpleNamespace(
+            graphs={("default", bs): graph}, decode_graph_for_profile=lambda **kw: graph
+        )
+    else:
+        from tokenspeed.runtime.execution.forward_step import (
+            CapturedDecodeGraph,
+            ForwardStepRunner,
+        )
+
+        runner = ForwardStepRunner.__new__(ForwardStepRunner)
+        runner.max_tokens_per_req = width
+        runner.graphs = {
+            ("default", bs): CapturedDecodeGraph(
+                graph, (), MockCommit() if replay_kind == "commit" else None
+            )
+        }
+        assert runner.decode_graph_for_profile(
+            bs=bs, query_tokens=bs * width, variant="default"
+        ) is (None if replay_kind == "commit" else graph)
+        assert (
+            runner.decode_profile_runner(
+                bs=bs, query_tokens=bs * width, variant="uncaptured"
+            )
+            is None
+        )
+
+    arena = SimpleNamespace(
+        cache_group_specs=(CacheGroupSpec("state", "state", replayable=False),),
+        runtime_contract=SimpleNamespace(virtual_packing={"state": 1}),
+        cache_group_page_counts={"state": pages.numel()},
+        zero_blocks=zero_blocks,
+    )
+    pools = SimpleNamespace(
+        temperature=torch.zeros(bs), top_k=torch.zeros(bs), top_p=torch.zeros(bs)
+    )
+    runner.disable = runner.dp_local_graph = False
+    runner.dp_size = 1
+    runner.capture_bs = (bs,)
+    runner.max_tokens_per_req = width
+    runner.overlap_schedule_depth = int(replay_kind == "commit")
+    runner.token_to_kv_pool = SimpleNamespace(arena=arena)
+    runner.input_buffers = inputs
+    runner.decode_profile_metadata = decode_profile_metadata
+    runner.vocab_size = vocab
+    runner.capturable_grammar = None
+    runner.attn_backend = SimpleNamespace(
+        adjust_profile_context=lambda context, **kw: context,
+        prepare_profile_blocks=prepare_profile_blocks,
+    )
+    runner.sampling_backend = SimpleNamespace(
+        speculative_sampling_pools=lambda: pools,
+        packed_profile_sampling_parameters=lambda variant: (1, 1.0),
+    )
+
+    # Substitute the accelerator timer while exercising the real preparation
+    # and calibration lifecycle, including every warmup and timed replay.
+    def measure(replay, prepare, *, warmup, samples, **kw):
+        for _ in range(warmup + samples):
+            prepare()
+            replay()
+        return (1.0,) * samples
+
+    monkeypatch.setattr(verify_startup, "measure_startup_graph", measure)
+    executor = SimpleNamespace(
+        forward_step=runner,
+        config=SimpleNamespace(context_len=64),
+        runtime_states=states,
+        nan_guard=NanGuard.create(False, bs, "cpu"),
+        slot_state_exporters=lambda: (states,),
+    )
+    provider.profile_startup(drafter, executor)
+    (profile,) = controller.costs.profiles("default")
+    assert profile.batch_size == bs
+    assert profile.native_step_ms == 1.0
+    expected = ["blocks", "metadata"]
+    if replay_kind == "commit":
+        expected.append("commit")
+    expected.append("replay")
+    assert events == expected * 10
+    assert pages.tolist() == [99] + [0] * (pages.numel() - 1)
+    assert states.valid_cache_lengths.tolist() == [42] * (bs + 1)
+    for name, tensor in vars(inputs).items():
+        torch.testing.assert_close(tensor, original_inputs[name])
+
+
+def _ascend_controller(provider):
+    return AdaptiveVerifyController(
+        policy=VerifyBudgetPolicy(
+            True, 1, provider.width, 0.02, reserve_padding_anchors=False
+        ),
+        feedback=VerifyFeedback(draft_width=provider.width - 1),
+        costs=VerifyCostTable(),
+        provider=provider,
+    )
 
 
 @pytest.mark.parametrize(
@@ -377,6 +561,152 @@ def test_bs1_shortcuts_respect_configured_ladder(
     monkeypatch.setattr(adaptive.provider, "world_size", 2)
     configure_early_native(adaptive.provider, adaptive.controller, GlobalGraphRunner())
     assert adaptive.global_graph_batch(HostBatch([8, 0]), 1) is expected
+
+
+def test_native_only_bypasses_agreement_for_every_captured_batch(provider, monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_VERIFY_NATIVE_ONLY", "1")
+    monkeypatch.delenv("TOKENSPEED_VERIFY_EARLY_NATIVE", raising=False)
+    monkeypatch.setattr(provider, "world_size", 8)
+
+    class GlobalGraphRunner:
+        disable = False
+        dp_local_graph = False
+        dp_size = 8
+        capture_bs = (1, 2, 4, 8)
+        max_tokens_per_req = 8
+
+    controller = _ascend_controller(provider)
+    configure_early_native(provider, controller, GlobalGraphRunner())
+    assert provider._early_native_batches == frozenset({1, 2, 4, 8})
+    adaptive = DFlashAdaptiveVerify(controller=controller, provider=provider)
+    assert adaptive.global_graph_batch(HostBatch([32] * 8), 4)
+
+
+@pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend draft confidence buffers")
+@pytest.mark.parametrize("observe", [False, True])
+def test_native_only_dflash_skips_adaptation(provider, monkeypatch, tmp_path, observe):
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.drafter import dflash
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.verify_observer import VerifyObserver
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    monkeypatch.setenv("TOKENSPEED_VERIFY_NATIVE_ONLY", "1")
+    monkeypatch.delenv("TOKENSPEED_VERIFY_DUMP_DIR", raising=False)
+    bs, width, vocab = 2, 8, 64
+    device = torch.device("npu")
+    capacity = bs * width
+    states = RuntimeStates(bs, vocab, vocab, width, device=device)
+    states.init_point_proposals(width)
+    inputs = InputBuffers(bs, capacity, bs, device=device)
+    slots = torch.arange(bs, device=device)
+    inputs.req_pool_indices_buf[:bs].copy_(slots)
+    inputs.input_ids_buf.copy_(torch.arange(capacity, device=device))
+    inputs.seq_lens_buf.fill_(24)
+    states.valid_cache_lengths[:bs].fill_(16)
+    drafter = dflash.DFlash.__new__(dflash.DFlash)
+    BaseDrafter.__init__(drafter, width, runtime_states=states, input_buffers=inputs)
+    drafter.device = device
+    drafter._adaptive_enabled = True
+    drafter._adaptive_verify = _ascend_controller(provider)
+    adaptive = DFlashAdaptiveVerify(
+        controller=drafter._adaptive_verify, provider=provider
+    )
+    drafter._adaptive_npu = adaptive
+    drafter._adaptive_state = None
+    drafter._adaptive_query_extent = capacity
+    drafter._native_bs1 = True
+    drafter._adaptive_supports_filters = True
+    drafter._verify_dump_dir = None
+    drafter._confidence_recorder = None
+    drafter._next_draft_confidence = None
+    drafter._point_confidence_scratch = None
+    drafter._observed_confidence = None
+    drafter._verify_slot_owners = {}
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("native-only DFlash entered adaptive verification")
+
+    class Sampler:
+        def cuda_graph_replay_variant(self, width):
+            return "default"
+
+        def speculative_sampling_pools(self):
+            return None
+
+    drafter._adaptive_sampler = Sampler()
+    # Both the synchronous and overlapped selection paths can otherwise agree
+    # with peers. The native path must reach neither entry.
+    monkeypatch.setattr(provider, "selection_executor", object())
+    monkeypatch.setattr(adaptive.controller, "poll", unexpected)
+    monkeypatch.setattr(adaptive, "select_layout", unexpected)
+    monkeypatch.setattr(dflash, "packed_sampling_supported", unexpected)
+    monkeypatch.setattr(provider, "prepare_step", unexpected)
+    monkeypatch.setattr(provider, "finish_round", unexpected)
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=bs,
+        num_extends=0,
+        output_layout=ForwardOutputLayout(0, 0, bs, width),
+        input_num_tokens=capacity,
+        forward_mode=ForwardMode.DECODE,
+    )
+    raw = torch.tensor([4, 5], dtype=torch.int32, device=device)
+    committed = torch.tensor([2, 5], dtype=torch.int32, device=device)
+    ends = torch.tensor([1, 0], dtype=torch.int32, device=device)
+    observer = (
+        VerifyObserver(tmp_path, max_bs=bs, device=device, async_writer=False)
+        if observe
+        else None
+    )
+    try:
+        if observer is not None:
+            drafter.register_verify_observer(observer)
+        drafter.initialize_verify_capture()
+        assert (states.draft_confidence is not None) is observe
+        assert (drafter._next_draft_confidence is not None) is observe
+        assert (drafter._confidence_recorder is not None) is observe
+        assert (drafter._point_confidence_scratch is not None) is observe
+        if observe:
+            drafter._next_draft_confidence.fill_(0.5)
+            drafter.publish_draft_confidence(slots, slice(None))
+        drafter.prepare_request_state([17, 18], [0, 1], num_extends=0)
+
+        drafter._adaptive_layout = object()
+        drafter.prepare_round_sampling([object()] * bs)
+        assert drafter._adaptive_layout is None
+        with drafter.overlap_decode_graph_token_layout(
+            ctx, actual_bs=bs, padded_bs=bs
+        ) as select:
+            assert select() == capacity
+        assert (
+            drafter.prepare_decode_graph_token_layout(ctx, actual_bs=bs, padded_bs=bs)
+            == capacity
+        )
+        with drafter.target_forward_context(ctx):
+            assert ctx.adaptive_verify_layout is None
+            drafter.capture_raw_verify_accept_len(ctx, raw)
+        drafter.observe_round_outcomes(
+            ctx, output_lengths=committed, request_ends=ends, graph_bs=bs, step_id=3
+        )
+    finally:
+        if observer is not None:
+            observer.close()
+
+    if observe:
+        (artifact,) = tmp_path.glob("verify-*.jsonl")
+        rows = [json.loads(line) for line in artifact.read_text().splitlines()]
+        assert [row["request_id"] for row in rows] == [17, 18]
+        assert [row["raw_verify_accept_len"] for row in rows] == [4, 5]
+        assert [row["committed_len"] for row in rows] == [2, 5]
+        assert all(row["qlen"] == width and row["valid_flag"] for row in rows)
+        assert all(row["q_selected"] == [0.5] * (width - 1) for row in rows)
+    else:
+        assert not list(tmp_path.glob("verify-*.jsonl"))
 
 
 @pytest.mark.parametrize(

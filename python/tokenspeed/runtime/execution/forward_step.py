@@ -1365,6 +1365,21 @@ class ForwardStepRunner:
             return None
         return captured.graph
 
+    def decode_profile_runner(
+        self, *, bs: int, query_tokens: int, variant: str
+    ) -> Callable[[], None] | None:
+        """Lend a replay callback to callers that refresh metadata before replay."""
+        captured = self.graphs.get((self._query_variant(variant, query_tokens, bs), bs))
+        if captured is None:
+            return None
+
+        def run() -> None:
+            if captured.state_commit is not None:
+                captured.state_commit.prepare_replay()
+            captured.graph.replay()
+
+        return run
+
     @contextmanager
     def decode_profile_metadata(
         self, *, bs: int, variant: str, block_tables: dict[str, torch.Tensor]

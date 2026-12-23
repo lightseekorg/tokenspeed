@@ -79,6 +79,7 @@ from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
 )
+from tokenspeed.runtime.execution.logits_observer import OBSERVER
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
 from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
@@ -984,6 +985,21 @@ class LogitsProcessor(nn.Module):
         model has them), whole on every rank.
         """
         shard = self._query_shard(logits_metadata)
+        if (
+            OBSERVER is not None
+            and OBSERVER.mode == "prefill"
+            and OBSERVER.active
+            and logits_metadata.forward_mode.is_extend_or_mixed()
+        ):
+            if logits_metadata.logits_rows_selected or shard is not None:
+                raise ValueError(
+                    "Full-logit evidence requires unpruned whole input rows"
+                )
+            OBSERVER.full_prefill(
+                self._get_logits(
+                    hidden_states, lm_head, logits_metadata, require_full_vocab=True
+                )
+            )
         empty_selection = (
             logits_metadata.logits_rows_selected and hidden_states.shape[0] == 0
         )

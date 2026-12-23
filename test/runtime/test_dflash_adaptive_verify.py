@@ -21,15 +21,18 @@
 """Exact probability and CPU host contracts; no accelerator impersonation."""
 
 from dataclasses import dataclass
+from importlib.util import find_spec
 from test.ci_system.ci_register import register_cuda_ci
 
 import pytest
 import torch
 
+if find_spec("torch_npu") is not None:
+    import torch_npu  # noqa: F401
+
 from tokenspeed.runtime.execution.adaptive_verify_layout import (
     AdaptiveVerifyLayout,
     accepted_verify_rows,
-    verify_layout_indices,
 )
 from tokenspeed.runtime.execution.drafter.adaptive_verify import (
     AdaptiveVerifyController,
@@ -70,18 +73,25 @@ def layout(counts, capacity=None):
     [([1, 7], 8), ([3, 8], 12), ([8, 1, 0], 12), ([1, 1], 4), ([0, 0], 2)],
 )
 def test_committed_input_rows(counts, capacity):
-    l = layout(counts, capacity)
-    owner, column, live = packed_row_coordinates(l.query_start_loc, capacity)
-    assert l.source_rows[live].tolist() == (owner[live] * 8 + column[live]).tolist()
+    verify_layout = layout(counts, capacity)
+    owner, column, live = packed_row_coordinates(
+        verify_layout.query_start_loc, capacity
+    )
+    assert (
+        verify_layout.source_rows[live].tolist()
+        == (owner[live] * 8 + column[live]).tolist()
+    )
     for cut in range(9):
         lengths = torch.tensor([min(cut, n) for n in counts])
-        committed = accepted_verify_rows(l, lengths)
+        committed = accepted_verify_rows(verify_layout, lengths)
         assert committed.counts.tolist() == lengths.tolist()
         for i, n in enumerate(lengths.tolist()):
             start = sum(counts[:i])
             assert committed.last_rows[i].item() == (start + n - 1 if n else -1)
     assert (
-        accepted_verify_rows(l, torch.full((len(counts),), 99)).counts.tolist()
+        accepted_verify_rows(
+            verify_layout, torch.full((len(counts),), 99)
+        ).counts.tolist()
         == counts
     )
 
@@ -154,25 +164,9 @@ def controller_for(state):
 
 
 @pytest.mark.parametrize("width", [8, 16])
-@pytest.mark.parametrize("sparse", [False, True])
-def test_default_state_uses_completed_feedback_and_measured_buckets(width, sparse):
+def test_default_state_uses_completed_feedback_and_measured_buckets(width):
     state = DFlashVerifyState(width=width, max_bs=2, device="cpu", single_rank=True)
     controller = controller_for(state)
-    slots = torch.tensor([2, 0])
-    q = torch.full((3, width, 2), 0.5)
-    q[2, :-1, 0] = 0.99
-    q[2, :-1, 1] = 0.01
-    q[:, -1] = 0
-    if sparse:
-        states = States(
-            future_draft_q=SparseQ(
-                q[:, :-1],
-                torch.zeros(3, width - 1, 2, dtype=torch.int32),
-                torch.arange(width).repeat(3, 1) - 1,
-            )
-        )
-    else:
-        states = States(draft_probs=q)
     scores = torch.zeros(2, width - 1)
     capacities = state.query_capacities(2)
     assert capacities == ((8, 12, 16) if width == 8 else (8, 16, 24, 32))
@@ -251,6 +245,9 @@ def test_admission_fails_closed():
 
 def _distributed_state_worker(rank, path, tp_size):
     from datetime import timedelta
+
+    if find_spec("torch_npu") is not None:
+        import torch_npu  # noqa: F401
 
     import torch.distributed as dist
 
@@ -392,6 +389,9 @@ def test_default_state_real_gloo_agreement(tmp_path, tp_size):
 
 def _dp8_budget_worker(rank, path):
     from datetime import timedelta
+
+    if find_spec("torch_npu") is not None:
+        import torch_npu  # noqa: F401
 
     import torch.distributed as dist
 
