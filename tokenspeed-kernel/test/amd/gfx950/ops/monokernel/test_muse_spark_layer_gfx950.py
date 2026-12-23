@@ -2359,8 +2359,8 @@ def test_out_tasks_read_the_sums_after_p_words_of_fixed_peer_regions(full: bool)
     every layer plan: the test lists each out task with a lane that holds
     none (moe_tail.out_pairs and out_spin_index: lane j holds pair
     t out_pairs + j mod out_pairs). With stand-ins the host writes the
-    absent ranks' p words, so out also polls cmb, which stand-ins keep at 8
-    rows too (moe_tail.zs_cmb): the plan reads it."""
+    absent ranks' p words, so out also polls its own rank's comb1 pairs
+    (ss3), at every row count: the plan reads them."""
     n, ah = int(attn_tail.FFZ_ROW_WORDS), int(attn_tail.FFZ_AH_AT)
     lanes = torch.arange(64 * layer.WAVES)
     without = []
@@ -2410,17 +2410,30 @@ def test_out_tasks_read_the_sums_after_p_words_of_fixed_peer_regions(full: bool)
                 if not torch.all((p_at >= row * n) & (p_at < row * n + ah)):
                     without.append((rows, chain, warm_next, own_qkvg, next_qkvg, task))
     assert not without, without
-    absent = layer.layer_plan(
-        full=full,
-        rows=8,
-        chain=8,
-        warm_next=False,
-        own_qkvg=True,
-        next_qkvg=False,
-        check_parity=False,
-        standins=(2, 3, 4, 5, 6, 7),
-    )
-    assert absent.stage("out").reads == moe_tail.FIXED_PEERS + ("cmb",)
+    for rows in (1, 8, 16):
+        flags = dict(
+            full=full,
+            rows=rows,
+            chain=rows,
+            warm_next=False,
+            own_qkvg=True,
+            next_qkvg=False,
+            check_parity=False,
+        )
+        every = layer.layer_plan(**flags)
+        absent = layer.layer_plan(**flags, standins=(2, 3, 4, 5, 6, 7))
+        assert absent.stage("out").reads == moe_tail.FIXED_PEERS + ("ss3",)
+        # Nothing else differs: the tests on fewer GPUs run the served stages.
+        served = every.stage("out")
+        assert absent.stages == tuple(
+            (
+                dataclasses.replace(s, reads=absent.stage("out").reads)
+                if s == served
+                else s
+            )
+            for s in every.stages
+        )
+        assert _layout(absent) == _layout(every)
 
 
 @pytest.mark.parametrize("next_qkvg", [False, True])
@@ -2771,8 +2784,8 @@ def test_the_bench_stands_in_for_the_absent_ranks_flags_as_raised(
     exactly ``(tag << 32) | 1``, as ``raise_flag_peers`` writes it, from
     the first launch on: ``Mailbox.poll_flags`` waits for that value, so a
     ghost flag of payload 0 stops the launch. A word of a fixed peer region
-    that the launch reads (ffz, ffzs, and rz from 2 to 8 rows: zero-sentinel
-    words, one copy) must read all ones, a word of value 0, whatever the
+    that the launch reads (ffz, ffzs, rz from 2 to 8 rows and cmbz at 8 rows:
+    zero-sentinel words, one copy) must read all ones, a word of value 0, whatever the
     payloads and the tag: a zero word there would read as not yet written,
     and its readers would wait for it."""
     plan = layer.layer_plan(
@@ -2813,9 +2826,10 @@ def test_the_bench_stands_in_for_the_absent_ranks_flags_as_raised(
                             ), (name, row, rank)
             words = scratch.view(torch.int32)
             read = {r for stage in plan.stages for r in stage.reads}
-            for name in moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS:
+            fixed = moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS + moe_tail.CMBZ_PEERS
+            for name in fixed:
                 if name not in read:
-                    continue  # rz at one row and past 8 rows
+                    continue  # rz at one row and past 8 rows, cmbz except at 8
                 n = moe_tail.fixed_row_words(name)
                 for row in range(rows):
                     base = 2 * plan.offset(name) + row * n

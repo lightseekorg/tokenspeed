@@ -30,8 +30,9 @@ logical ranks ``--gpus`` to 7 are absent:
   every peer region with the tag of this launch, as if that rank had already
   put. All peer regions are rank-major with equal segments. The payloads are
   the segment of rank 0, so sums, norms and routing see realistic values,
-  except in the MoE tail's fixed peer regions (ffz, ffzs): there the absent
-  ranks put zeros, so their share of the layer's residual update is zero.
+  except in the MoE tail's fixed peer regions (ffz, ffzs, rz from 2 to 8
+  rows, cmbz at 8 rows): there the absent ranks put zeros, so their share of
+  the layer's residual update is zero.
   The plan names the absent ranks (``Plan.standins``).
 * The present ranks still wait for the real puts of each other, over the
   links when ``--gpus`` is more than 1.

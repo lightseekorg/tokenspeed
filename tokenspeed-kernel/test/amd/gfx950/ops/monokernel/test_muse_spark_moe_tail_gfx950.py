@@ -105,6 +105,10 @@ def moe_tail_kernel(
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None, peers)
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
+        # About 30 us late: an out task that does not wait for comb1 reads the
+        # sums that an earlier launch left (_leave_old_sums).
+        for _ in range(8):
+            gl.inline_asm("s_sleep 127")
         moe_tail.comb_stages(mb, task, pen_gain, RANK)
     task, active = schedule.stage_task(PLAN, "unpool")
     if active:
@@ -333,6 +337,16 @@ def _fill_alpha_h(scratch, plan, values, row: int) -> None:
     fill_zs(scratch, plan, "ffz", values.contiguous(), at)
 
 
+def _leave_old_sums(scratch, plan) -> None:
+    """Fill the launch's rows of ``ffzs`` with NaN sums, in the place of those
+    that an earlier launch leaves: an out task that reads its row's sums
+    before this launch's comb1 zeroed them takes these and gives NaN. (Its
+    columns can be an absent rank's zeros, which any finite sums leave
+    zero.)"""
+    n = plan.rows * moe_tail.fixed_row_words("ffzs")
+    fill_zs(scratch, plan, "ffzs", torch.full((n,), float("nan")), 0)
+
+
 def _check_fixed_regions(scratch, plan) -> None:
     """After a launch: its out tasks zeroed every ``ffz`` word of its rows (p
     and ``alpha h'``, each word's one reader) and every ``cmbz`` word (comb2's
@@ -370,8 +384,10 @@ def _worker(
     ranks' puts (exactly zero) the host writes before each launch. With
     ``crafted`` the rows take the crafted routes of :func:`_crafted_inputs`
     instead, in as many launches as cover every case, and only their combined
-    rows are checked. At 8 rows with every rank the combined rows come from
-    a launch of their own (``cmbz``)."""
+    rows are checked. At 8 rows the combined rows come from a launch of
+    their own, without the out tasks, which zero them (``cmbz``). Every
+    launch starts on an earlier launch's sums (:func:`_leave_old_sums`), and
+    its comb tasks start late."""
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
@@ -410,6 +426,7 @@ def _worker(
             def run(out_runs: bool):
                 """Fill the rows' inputs and launch (``out_runs``: with the out
                 tasks); returns when every rank's launch has ended."""
+                _leave_old_sums(scratch, plan)
                 for row in range(rows):
                     route = torch.cat(
                         [

@@ -34,17 +34,19 @@ region of each present rank's mailbox, what that rank would have put:
   model, in which every weight shard of the absent ranks, and every column
   they own, is zero.
 
-The fixed peer regions (``Plan.fixed``: moe_tail's ``ffz``, ``ffzs`` and
-``rz``) hold zero-sentinel words in one copy, which the host writes in that
+The fixed peer regions (``Plan.fixed``: moe_tail's ``ffz``, ``ffzs``,
+``rz`` and ``cmbz``) hold zero-sentinel words in one copy, which the host writes in that
 form. ``rz`` carries ``rr``'s words from 2 to 8 rows
 (moe_experts.zs_partials), so its stand-ins are ``rr``'s: a request's rows
-read the same values in launches of every width. A launch that reads no
-word of a fixed peer region (``rz`` at one row and past 8 rows) gets no
+read the same values in launches of every width; so are ``cmbz``'s, which
+carries ``cmb``'s words at 8 rows (moe_tail.zs_cmb), ``cmb``'s. A launch that
+reads no word of a fixed peer region (``rz`` at one row and past 8 rows,
+``cmbz`` at other widths than 8) gets no
 stand-ins there: an absent rank would put none, and no reader would zero
 them, so they would outlast the launch.
 Their plan names the absent ranks (``Plan.standins``), so that comb1 leaves
 their sums as the host wrote them, and every out task waits for its rank's
-``cmb`` before it reads the sums (moe_tail).
+comb1 tasks (``ss3``) before it reads the sums (moe_tail).
 
 What two GPUs cannot check: the rank order of a sum over all eight ranks
 (two non-zero terms add the same way in either order), and the values the
@@ -78,8 +80,9 @@ def absent_columns(n: int, width: int, present) -> torch.Tensor:
 # flag, rather than tagged pairs.
 WORD_REGIONS = ("xin",)
 # Regions whose stand-ins are another region's: rz holds rr's words from 2
-# to 8 rows (moe_experts.zs_partials).
-KEY_REGIONS = {"rz": "rr"}
+# to 8 rows (moe_experts.zs_partials), and cmbz cmb's at 8 rows
+# (moe_tail.zs_cmb).
+KEY_REGIONS = {"rz": "rr", "cmbz": "cmb"}
 
 
 def _segments(plan, region: str):
@@ -140,7 +143,7 @@ def standin_fill(
     """
     assert len(rows) == plan.rows
     if any(plan.is_fixed(r) for r in plan.peers):
-        # comb1 leaves the absent ranks' sums, and out waits for cmb.
+        # comb1 leaves the absent ranks' sums, and out waits for ss3.
         assert plan.standins == absent_ranks(present), (plan.standins, present)
     tag = launch_tag(step, layer)
     idx, val = [], []

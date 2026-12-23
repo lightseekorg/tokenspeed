@@ -99,9 +99,9 @@ of comb2 and out, ``Stage.rearms`` of comb1):
 
   With ``Plan.standins`` (a test or bench on fewer GPUs) comb1 leaves the
   absent ranks' blocks as the host wrote them. The host also wrote the
-  ``p`` words of their columns, so every out task then polls ``R``'s own
-  ``cmb`` before the sums: ``R``'s comb2 puts it after every comb1 task's
-  ``ss3``.
+  ``p`` words of their columns, which prove nothing, so every out task then
+  polls the ``ss3`` pairs of ``R``'s own comb1 tasks of the row before the
+  sums: each puts them after its zeros landed.
 
 ``rz`` (ex2's route partials from 2 to ``moe_experts.RZ_ROWS`` rows,
 moe_experts.zs_partials) is a fixed peer region of the same kind,
@@ -124,9 +124,10 @@ zeroes its share of the words only after its poll of all the row's sums
 (_ffn_norms) and a barrier of its CTA. A writer, a comb2 task of the next
 launch, stores into rank ``R``'s copy only after its poll of every rank's
 comb1 ``ss3`` of that launch, which rank ``R`` puts only after its
-previous launch, and so its zeroing, ended. Out zeroes ``cmbz`` only when
-every rank runs (TP8), where this chain of sums proves that every reader
-has loaded the words: a plan with ``Plan.standins`` keeps ``cmb``.
+previous launch, and so its zeroing, ended. With ``Plan.standins`` this
+holds too: the readers of a rank's copy are its own unpool tasks, whose sums
+the out tasks wait for, and the host writes the absent ranks' words before
+each launch, as for ``ffz``.
 """
 
 from __future__ import annotations
@@ -190,11 +191,10 @@ CMBZ_PEERS = ("cmbz",)
 
 
 @gluon.constexpr_function
-def zs_cmb(rows, standins) -> bool:
+def zs_cmb(rows) -> bool:
     """Whether comb2 -> unpool uses zero-sentinel words in fixed peer region
-    ``cmbz`` instead of tagged pairs in ``cmb``: at 8 rows only. With ``standins`` (``Plan.standins`` set) every
-    row count keeps ``cmb`` (see the module docstring)."""
-    return int(rows) == 8 and not standins
+    ``cmbz`` instead of tagged pairs in ``cmb``: at 8 rows only."""
+    return int(rows) == 8
 
 
 def fixed() -> tuple[tuple[str, int], ...]:
@@ -252,13 +252,13 @@ def stages(
     ``bases``, with ``out_per_row`` out tasks a row (a divisor of 16 and a
     multiple of 8: a rank's owned columns are whole tasks). With ``publish``
     out also publishes the next attention input for qnext (``anx``). With
-    ``standins`` (``Plan.standins`` set) out also reads ``cmb`` (see the
+    ``standins`` (``Plan.standins`` set) out also reads ``ss3`` (see the
     module docstring)."""
     if out_per_row not in (8, 16):
         raise ValueError(f"out tasks a row: 8 or 16, got {out_per_row}")
     comb, unpool, out = placement(bases, ("comb", "unpool", "out"))
     c, u = int(COMB_TASKS) * rows, int(UNPOOL_TASKS) * unpool_halves(rows)
-    cmb = "cmbz" if zs_cmb(rows, standins) else "cmb"
+    cmb = "cmbz" if zs_cmb(rows) else "cmb"
     return (
         Stage(
             "comb1",
@@ -281,7 +281,7 @@ def stages(
             "out",
             out_per_row * rows,
             out,
-            reads=FIXED_PEERS + ((cmb,) if standins else ()),
+            reads=FIXED_PEERS + (("ss3",) if standins else ()),
             writes=("anx", "anxf") if publish else (),
             clears=("ffz",) + (("cmbz",) if cmb == "cmbz" else ()),
         ),
@@ -472,9 +472,7 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
         out_lo = gl.sum(lo * scale[:, None], axis=0)
         out_hi = gl.sum(hi * scale[:, None], axis=0)
         word = _bf16_word(out_lo, out_hi)
-    CMB_ZS: gl.constexpr = zs_cmb(
-        schedule.rows(mb.plan), schedule.standin_mask(mb.plan)
-    )
+    CMB_ZS: gl.constexpr = zs_cmb(schedule.rows(mb.plan))
     if CMB_ZS:
         at_cmbz = row * CMBZ_ROW_WORDS + (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj
         for p in gl.static_range(WORLD):
@@ -604,9 +602,7 @@ def unpool_stages(
     b_hi = gl.load(beta + RANK * OWNED + c + 1)
     a_lo = gl.load(alpha + c)
     a_hi = gl.load(alpha + c + 1)
-    CMB_ZS: gl.constexpr = zs_cmb(
-        schedule.rows(mb.plan), schedule.standin_mask(mb.plan)
-    )
+    CMB_ZS: gl.constexpr = zs_cmb(schedule.rows(mb.plan))
     if not CMB_ZS and R > 1:
         # Past one row every wave of many CTAs polls several whole rows:
         # one wave spins on hints first (unthrottled, the flood of polls
@@ -760,18 +756,13 @@ def out_stage(
     pw, ah_lo, ah_hi = launch_mb.poll_mixed(
         ("ffz", "ffz", "ffz"), (p_at, ah_at, ah_at + 1)
     )
-    CMB_ZS: gl.constexpr = zs_cmb(
-        schedule.rows(mb.plan), schedule.standin_mask(mb.plan)
-    )
+    CMB_ZS: gl.constexpr = zs_cmb(schedule.rows(mb.plan))
     if schedule.standin_mask(mb.plan):
-        # The host wrote the absent ranks' p words before the launch: this
-        # rank's own cmb pair of the row (comb2 task 0's) carries the order.
-        if CMB_ZS:
-            launch_mb.poll_mixed(
-                ("cmbz",), (row * CMBZ_ROW_WORDS + RANK * (OWNED_OUT // 2) + i * 0,)
-            )
-        else:
-            mb.poll_many(("cmb",), (RANK * (OWNED_OUT // 2) + i * 0,))
+        # The host wrote the absent ranks' p words before the launch, so they
+        # do not show that comb1 zeroed the sums: a pair of each of this
+        # rank's comb1 tasks of the row, put after its zeros landed, does.
+        comb1 = RANK * COMB_TASKS + i % COMB_TASKS
+        mb.poll_many(("ss3",), (comb1 * TOP_K,))
     inv, inv2 = _ffn_norms(launch_mb, row)
     mb.stamp(STAGE, trace.READY)
     # y as unpool computed it: the BF16 projection times the gain.
@@ -816,12 +807,7 @@ def out_stage(
         CMBZ_PER_OUT: gl.constexpr = int(CMBZ_ROW_WORDS) // int(PER_ROW)
         wl = gl.arange(0, 64 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
         col_w = task * CMBZ_PER_OUT + (wl % CMBZ_PER_OUT)
-        live_c = wl < CMBZ_PER_OUT
-        ABSENT: gl.constexpr = schedule.standin_mask(launch_mb.plan)
-        if ABSENT:
-            col_rank = col_w // (int(OWNED_OUT) // 2)
-            live_c = live_c & ((((wl * 0 + ABSENT) >> col_rank) & 1) == 0)
-        launch_mb.rearm_zs("cmbz", row * CMBZ_ROW_WORDS + col_w, mask=live_c)
+        launch_mb.rearm_zs("cmbz", row * CMBZ_ROW_WORDS + col_w, mask=wl < CMBZ_PER_OUT)
     mb.stamp(STAGE, trace.END)
 
 

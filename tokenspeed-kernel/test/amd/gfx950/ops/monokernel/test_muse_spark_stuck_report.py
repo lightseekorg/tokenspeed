@@ -41,17 +41,15 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E4
 FLAGS = {"warm_next": False, "own_qkvg": True, "next_qkvg": False}
 
 
-@pytest.mark.parametrize("region", ["cmb", "cmbz"])
-def test_the_report_knows_the_ranks_that_did_not_run(tmp_path, monkeypatch, region):
-    """At 8 rows the unpool stage polls the tagged combined rows (cmb) when
-    some ranks do not run, and the zero-sentinel ones (cmbz) when all do. The
-    rebuilt plan reads the region that the launch polled, also from a record
-    without ``standins``."""
-    standins = (4, 5, 6, 7) if region == "cmb" else ()
+@pytest.mark.parametrize("standins", [(4, 5, 6, 7), ()])
+def test_the_report_knows_the_ranks_that_did_not_run(tmp_path, monkeypatch, standins):
+    """The out stage also polls this rank's comb1 pairs (ss3) when some ranks
+    do not run. The rebuilt plan reads the regions that the launch polled,
+    also from a record without ``standins``."""
     ran = layer.layer_plan(
         full=False, rows=8, chain=8, check_parity=True, standins=standins, **FLAGS
     )
-    assert any(region in s.reads for s in ran.stages)
+    assert ("ss3" in ran.stage("out").reads) == bool(standins)
     side = {
         "layers": {"1": {"full": False}},
         "launches": [[8, 8]],
