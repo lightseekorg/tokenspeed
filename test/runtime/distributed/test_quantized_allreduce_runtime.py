@@ -108,16 +108,18 @@ def _check_deferred_moe_combine(manager, norm, process_group, rank, rows) -> Non
         fp8_out=None,
         fp8_scales_out=None,
     )
-    got = manager.input_reduce_norm(deferred, residual.clone())
+    got = manager.input_reduce_norm(deferred, residual.clone(), ctx=None)
     for a, b in zip(got, want, strict=True):
         assert torch.equal(a, b), rows
     normed, residual_out, (codes, scales) = manager.input_reduce_norm_group_fp8(
-        deferred, residual.clone()
+        deferred, residual.clone(), ctx=None
     )
     assert torch.equal(normed, want[0]) and torch.equal(residual_out, want[1])
     assert codes.shape == (rows, HIDDEN) and scales.shape == (rows, HIDDEN // 128)
     # One launch: no separate finalize kernel.
-    names = _kernel_names(lambda: manager.input_reduce_norm(deferred, residual))
+    names = _kernel_names(
+        lambda: manager.input_reduce_norm(deferred, residual, ctx=None)
+    )
     assert names == ["iris_quantized_residual_rmsnorm"], names
 
 
@@ -211,7 +213,7 @@ def _main(rank: int, rendezvous: str) -> None:
         # The input norm of a layer whose projection takes FP8 rows gets
         # them from the same launch.
         normed, residual_out, (codes, scales) = manager.input_reduce_norm_group_fp8(
-            partials[rank].clone(), residual.clone()
+            partials[rank].clone(), residual.clone(), ctx=None
         )
         assert torch.equal(normed, want[0]) and torch.equal(residual_out, want[1])
         assert codes.shape == (rows, HIDDEN) and scales.shape == (rows, HIDDEN // 128)

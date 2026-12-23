@@ -81,7 +81,12 @@ def _mm_input(
 
 def _runtime(mrope=True, capacity=64):
     ib = _FakeInputBuffers(capacity)
-    return MultimodalRuntime(model_is_mrope=mrope, input_buffers=ib, device="cpu"), ib
+    return (
+        MultimodalRuntime(
+            model_is_mrope=mrope, input_buffers=ib, device="cpu", draft_uses_mrope=False
+        ),
+        ib,
+    )
 
 
 def test_non_mrope_model_returns_none():
@@ -168,7 +173,9 @@ def test_prefill_overrides_do_not_synchronize_with_the_device():
     # the driver stage it through pageable memory and wait.
     chunk = 1 << 17
     ib = _FakeInputBuffers(chunk + 8, device="cuda")
-    rt = MultimodalRuntime(model_is_mrope=True, input_buffers=ib, device="cuda")
+    rt = MultimodalRuntime(
+        model_is_mrope=True, input_buffers=ib, device="cuda", draft_uses_mrope=False
+    )
     table = torch.arange(chunk + 2, dtype=torch.int64).reshape(1, -1).repeat(3, 1)
     mms = [
         _mm_input(positions=table),

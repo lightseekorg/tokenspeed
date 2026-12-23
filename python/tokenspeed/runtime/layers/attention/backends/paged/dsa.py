@@ -28,6 +28,7 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.attention import attn_merge_state
 from tokenspeed_kernel.ops.attention.dsa import (
     MXFP4_INDEX_QUERY_FORMAT,
     PREFILL_THROWAWAY_MAX_KEYS,
@@ -52,6 +53,7 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     trtllm_sparse_mla_query_heads,
 )
 from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry, priority_band_name
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError, select_kernel
@@ -139,7 +141,8 @@ _LOGGED_SPARSE_LEAVES: set[tuple] = set()
 _OWNED_INDEX_COLUMN_ALIGN = 16
 
 # Sparse prefills of at least this many rows attend every head on a row shard;
-# on GB300 at TP8 the exchanges cost less than the core saves above ~3k rows.
+# at TP8 the exchanges cost less than the core saves above ~3k rows on GB300
+# and above ~3.3k rows of a fresh prompt on gfx950.
 _ROW_SHARD_MIN_ROWS = 4096
 # Measured crossover (short-extend A/B on K3.1): 128-512 rows on 32k-64k keep the sharded arm, 2000 on 64k does not.
 _ROW_SHARD_HISTORY_TOKENS_PER_ROW = 48
@@ -464,17 +467,28 @@ class DSABackend(PagedAttentionBackend):
             self.batch_invariant
             and os.environ.get("TS_DSA_ALLOW_NON_BITWISE_DECODE") == "1"
         )
-        # With replicated KV a long sparse prefill hands each attention-TP rank
-        # a row shard with every head, so the trtllm-gen core reads each
-        # selected KV row once for all heads instead of once per rank.
-        self._row_shard_prefill: bool = (
-            platform.is_nvidia
-            and not self.batch_invariant
+        # With replicated KV a long sparse prefill can split rows across
+        # attention TP when each rank reads fewer copies of the selected KV.
+        row_shard = (
+            not self.batch_invariant
             and spec.attn_tp_size > 1
             and len(self.attn_tp_group) == spec.attn_tp_size
             and len(self.kvp_group) == 1
             and len(self.qcp_group) == 1
             and self.num_attention_heads <= 128
+        )
+        self._row_shard_prefill = row_shard and platform.is_nvidia
+        # The gfx950 core reads the selection once per tile of 16 heads.
+        self._gfx950_row_shard = (
+            row_shard
+            and platform.is_cdna4
+            and not config.kv_cache_mxfp8
+            and self.q_data_type == self.data_type == torch.bfloat16
+            and config.kv_cache_quant_method != "per_token_head"
+            and (self.kv_lora_rank, self.qk_rope_head_dim) == (512, 64)
+            and self.num_local_heads * spec.attn_tp_size == self.num_attention_heads
+            and math.ceil(self.num_attention_heads / 16)
+            < spec.attn_tp_size * math.ceil(self.num_local_heads / 16)
         )
         if self._row_shard_prefill:
             # NCCL connects the exchange's peers on its first all-to-all.
@@ -620,6 +634,7 @@ class DSABackend(PagedAttentionBackend):
                 index_k_layout="packed",
                 batch_invariant=self.batch_invariant and not mxfp4,
                 topk_layout="global_slots",
+                required_features=spec.indexer_topk_features,
             )
             if self.indexer_config.batch_invariant:
                 self.indexer_kernel_plan = plan_dsa_topk(
@@ -783,6 +798,12 @@ class DSABackend(PagedAttentionBackend):
         if not self._uses_builtin_attention:
             return
         # Probed here: a router's solution pin lands after construction.
+        if self._gfx950_row_shard:
+            _, _, signature, traits, solution, plan = self._sparse_leaf_probes()[0]
+            selected = self._selects_gfx950_prefill(signature, traits, solution, plan)
+            if selected and not self._row_shard_prefill:
+                connect_row_exchange(self.attn_tp_group, self.device)
+            self._row_shard_prefill = selected
         self._dcp_records_core = self._probe_dcp_records_core()
         self._dcp_padded_query = self._probe_dcp_padded_query("dsa_prefill")
         self._dcp_padded_decode_query = self._probe_dcp_padded_query("dsa_decode")
@@ -947,6 +968,20 @@ class DSABackend(PagedAttentionBackend):
                 return False
         return bool(decodes)
 
+    def _selects_gfx950_prefill(self, signature, traits, solution, plan) -> bool:
+        try:
+            name, _ = self._resolve_sparse_leaf(
+                "dsa_prefill", signature, traits, solution, plan
+            )
+        except NoKernelFoundError:
+            # The original facade reports a missing leaf if this call runs.
+            return False
+        return name == "gluon_dsa_prefill_gfx950"
+
+    def _sparse_topk(self) -> int:
+        kpool = self.kpool_runtime
+        return self.index_topk + (0 if kpool is None else kpool.pool_size - 1)
+
     def _sparse_leaf_probes(self) -> list[tuple]:
         """The sparse selections this leaf's forward makes, as ``(label, mode,
         signature, traits, solution, plan)``.
@@ -970,13 +1005,12 @@ class DSABackend(PagedAttentionBackend):
             else self.q_data_type
         )
         signature = format_signature(q=dense_tensor_format(q_dtype))
-        kpool = self.kpool_runtime
         traits = {
             "qk_nope_head_dim": self.qk_nope_head_dim,
             "kv_lora_rank": self.kv_lora_rank,
             "qk_rope_head_dim": self.qk_rope_head_dim,
             "page_size": self.kernel_page_size,
-            "topk": self.index_topk + (0 if kpool is None else kpool.pool_size - 1),
+            "topk": self._sparse_topk(),
             "has_kv_cache": True,
             "has_sparse_kv_cache": False,
             "logit_cap": False,
@@ -1233,11 +1267,37 @@ class DSABackend(PagedAttentionBackend):
         rounding as a projection of its latent output would. Host sizes
         only."""
         return (
-            len(self.kvp_group) == 1
-            and self.decode_kernel_plan is None
-            and self.kernel_page_size == DSA_SPARSE_PAGE_SIZE
-            and dsa_decode_projected_value_supported(
+            self._projected_decode_rows(
                 tokens=tokens,
+                topk=topk,
+                q_len_per_req=q_len_per_req,
+                value_head_dim=value_head_dim,
+                gated=gated,
+            )
+            > 0
+        )
+
+    def _projected_decode_rows(
+        self,
+        *,
+        tokens: int,
+        topk: int,
+        q_len_per_req: int,
+        value_head_dim: int,
+        gated: bool,
+    ) -> int:
+        if (
+            len(self.kvp_group) != 1
+            or self.decode_kernel_plan is not None
+            or self.kernel_page_size != DSA_SPARSE_PAGE_SIZE
+        ):
+            return 0
+        # Startup supplies the projection for the largest eligible prefix.
+        # It can warm the fused kernels even when the full batch projects separately.
+        stop = 0 if is_warming_up() else tokens - 1
+        for rows in range(tokens, stop, -1):
+            if dsa_decode_projected_value_supported(
+                tokens=rows,
                 heads=self.num_local_heads,
                 topk=topk,
                 q_dtype=(
@@ -1252,8 +1312,9 @@ class DSABackend(PagedAttentionBackend):
                 q_len_per_req=q_len_per_req,
                 gated=gated,
                 solution=self.kernel_solution,
-            )
-        )
+            ):
+                return rows
+        return 0
 
     def dcp_decode_query_rider(self, layer, q: torch.Tensor) -> torch.Tensor | None:
         """This rank's decode query heads as the bytes an owned top-k's
@@ -2421,12 +2482,18 @@ class DSABackend(PagedAttentionBackend):
         if (
             self._row_shard_prefill
             and heads == self.num_local_heads
-            and q.shape[0] >= _ROW_SHARD_MIN_ROWS
+            and self._can_shard_prefill(q, layer, topk_slots, token_to_kv_pool)
         ):
             if topk_slots.dim() != 2 or topk_slots.shape[1] <= 0:
                 raise RuntimeError(
                     "DSA sparse prefill top-k shape mismatch: "
                     f"indices={tuple(topk_slots.shape)}"
+                )
+            if self._gfx950_row_shard and (
+                topk_slots.dtype != torch.int32 or topk_lens.ndim != 1
+            ):
+                raise RuntimeError(
+                    "gfx950 sparse prefill requires int32 slots and one length per row"
                 )
             out = self._forward_row_shard_sparse_prefill(
                 q_view=q.view(q.shape[0], heads, layer.head_dim),
@@ -2772,6 +2839,121 @@ class DSABackend(PagedAttentionBackend):
             slot_order=self.slot_order,
         )
 
+    def _can_shard_gfx950_query(self, q: torch.Tensor) -> bool:
+        return (
+            self._gfx950_row_shard
+            and self._row_shard_prefill
+            and q.shape[0] >= _ROW_SHARD_MIN_ROWS
+            and q.dtype == torch.bfloat16
+        )
+
+    def _can_shard_prefill(
+        self, q: torch.Tensor, layer, topk_slots: torch.Tensor, token_to_kv_pool
+    ) -> bool:
+        if not self._gfx950_row_shard:
+            return q.shape[0] >= _ROW_SHARD_MIN_ROWS
+        # Match the LSE-free selection resolved at startup.
+        return (
+            self._can_shard_gfx950_query(q)
+            and layer.head_dim == self.kv_lora_rank + self.qk_rope_head_dim
+            and layer.logit_cap == 0
+            and topk_slots.shape[-1] == self._sparse_topk()
+            and token_to_kv_pool.get_key_buffer(layer.layer_id).dtype == torch.bfloat16
+        )
+
+    def _exchange_prefill_rows(
+        self, q_view: torch.Tensor
+    ) -> tuple[torch.Tensor, slice, list[int]]:
+        group = self.attn_tp_group
+        counts = scatter_count(q_view.shape[0], len(group))
+        start = sum(counts[: self.attn_tp_rank])
+        rows = slice(start, start + counts[self.attn_tp_rank])
+        core_heads = (
+            self.num_attention_heads
+            if self._gfx950_row_shard
+            else trtllm_sparse_mla_query_heads(self.num_attention_heads)
+        )
+        shard = exchange_query_rows_padded(
+            q_view, group, self.attn_tp_rank, counts, core_heads
+        )
+        return shard, rows, counts
+
+    def forward_row_shard_prefill_pair(
+        self,
+        *,
+        q: torch.Tensor,
+        token_to_kv_pool: CachePool,
+        history: tuple[int, torch.Tensor, torch.Tensor, int],
+        window: tuple[int, torch.Tensor, torch.Tensor, int],
+        softmax_scale: float,
+        slot_order: str,
+    ) -> torch.Tensor | None:
+        """Merge two replicated sources on the row owner, or return None before exchange.
+
+        Each source supplies its layer ID, global slots, lengths and page size.
+        Only the prefill rows of Q and the merged latent cross ranks.
+        """
+        if not self._can_shard_gfx950_query(q) or q.shape[1:] != (
+            self.num_local_heads,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+        ):
+            return None
+        _, _, signature, traits, _, _ = self._sparse_leaf_probes()[0]
+        # The direct LSE calls have no solution pin. Check both before any collective.
+        sources = []
+        for layer_id, slots, lens, page_size in (history, window):
+            if (
+                slots.ndim != 2
+                or slots.shape[0] != q.shape[0]
+                or slots.shape[1] == 0
+                or lens.shape != (q.shape[0],)
+                or slots.dtype != torch.int32
+                or lens.dtype != torch.int32
+            ):
+                raise RuntimeError(
+                    f"DSA prefill pair metadata mismatch for {q.shape[0]} rows, "
+                    f"slots={tuple(slots.shape)} {slots.dtype}, "
+                    f"lengths={tuple(lens.shape)} {lens.dtype}"
+                )
+            kv = token_to_kv_pool.get_key_buffer(layer_id)
+            if kv.dtype != torch.bfloat16:
+                return None
+            traits.update(
+                topk=slots.shape[1],
+                page_size=page_size,
+                slot_order=slot_order,
+                return_lse=True,
+            )
+            if not self._selects_gfx950_prefill(signature, traits, None, None):
+                return None
+            sources.append((kv, slots, lens, page_size))
+
+        shard, rows, counts = self._exchange_prefill_rows(q)
+        states = [
+            dsa_prefill(
+                q=shard,
+                kv_cache=kv,
+                sparse_kv_cache=None,
+                topk_slots=slots[rows],
+                topk_lens=lens[rows],
+                max_seqlen_k=slots.shape[1],
+                qk_nope_head_dim=self.qk_nope_head_dim,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                softmax_scale=softmax_scale,
+                page_size=page_size,
+                return_lse=True,
+                slot_order=slot_order,
+            )
+            for kv, slots, lens, page_size in sources
+        ]
+        del shard
+        merged, _ = attn_merge_state(*states[0], *states[1])
+        del states
+        return return_head_rows(
+            merged, self.num_local_heads, self.attn_tp_group, counts
+        )
+
     def _forward_row_shard_sparse_prefill(
         self,
         *,
@@ -2804,15 +2986,9 @@ class DSABackend(PagedAttentionBackend):
         """
         if self.data_type == torch.float8_e4m3fn and q_view.dtype != self.data_type:
             q_view = q_view.to(self.data_type)
-        group = self.attn_tp_group
-        counts = scatter_count(q_view.shape[0], len(group))
-        start = sum(counts[: self.attn_tp_rank])
-        rows = slice(start, start + counts[self.attn_tp_rank])
-        core_heads = trtllm_sparse_mla_query_heads(self.num_attention_heads)
+        shard, rows, counts = self._exchange_prefill_rows(q_view)
         out = dsa_prefill(
-            q=exchange_query_rows_padded(
-                q_view, group, self.attn_tp_rank, counts, core_heads
-            ),
+            q=shard,
             kv_cache=token_to_kv_pool.get_key_buffer(layer.layer_id),
             sparse_kv_cache=None,
             topk_slots=topk_slots[rows],
@@ -2839,10 +3015,12 @@ class DSABackend(PagedAttentionBackend):
             kernel_plan=self.prefill_kernel_plan,
             slot_order=self.slot_order,
         )
+        core_heads = shard.shape[1]
+        del shard
         return return_head_rows(
             out.view(-1, core_heads, self.kv_lora_rank),
             self.num_local_heads,
-            group,
+            self.attn_tp_group,
             counts,
         )
 
@@ -3095,38 +3273,68 @@ class DSABackend(PagedAttentionBackend):
         # Gathered heads the core's padded query holds; None for an unpadded query.
         live_heads = None
         topk_slots = topk_indices.view(num_tokens, -1)
-        if (
-            value_projection is not None
-            and not use_dcp
-            and self.projects_decode_values(
-                layer,
+        if value_projection is not None and not use_dcp:
+            projected_rows = self._projected_decode_rows(
                 tokens=num_tokens,
                 topk=topk_slots.shape[1],
                 q_len_per_req=q_len_per_req,
                 value_head_dim=value_projection.weight.shape[2],
                 gated=value_projection.gate is not None,
             )
-        ):
-            return dsa_decode_projected_value(
-                q_view,
-                kv_cache,
-                topk_slots,
-                topk_lens,
-                max_seqlen_k,
-                self.qk_nope_head_dim,
-                self.kv_lora_rank,
-                self.qk_rope_head_dim,
-                layer.scaling,
-                self.kernel_page_size,
-                value_projection.weight,
-                gate=value_projection.gate,
-                out=value_projection.out,
-                fp8_out=value_projection.fp8_out,
-                fp8_scales_out=value_projection.fp8_scales_out,
-                q_len_per_req=q_len_per_req,
-                solution=self.kernel_solution,
-                slot_order=self.slot_order,
-            )
+            if projected_rows:
+                if topk_lens is None:
+                    raise ValueError("projected DSA decode requires topk_lens")
+                projection = value_projection
+                projected_q, projected_slots, projected_lens = (
+                    q_view,
+                    topk_slots,
+                    topk_lens,
+                )
+                if projected_rows < num_tokens:
+                    projected_q = q_view[:projected_rows]
+                    projected_slots = topk_slots[:projected_rows]
+                    projected_lens = topk_lens[:projected_rows]
+                    projection = dataclasses.replace(
+                        projection,
+                        out=projection.out[:projected_rows],
+                        gate=(
+                            None
+                            if projection.gate is None
+                            else projection.gate[:projected_rows]
+                        ),
+                        fp8_out=(
+                            None
+                            if projection.fp8_out is None
+                            else projection.fp8_out[:projected_rows]
+                        ),
+                        fp8_scales_out=(
+                            None
+                            if projection.fp8_scales_out is None
+                            else projection.fp8_scales_out[:projected_rows]
+                        ),
+                    )
+                projected = dsa_decode_projected_value(
+                    projected_q,
+                    kv_cache,
+                    projected_slots,
+                    projected_lens,
+                    max_seqlen_k,
+                    self.qk_nope_head_dim,
+                    self.kv_lora_rank,
+                    self.qk_rope_head_dim,
+                    layer.scaling,
+                    self.kernel_page_size,
+                    projection.weight,
+                    gate=projection.gate,
+                    out=projection.out,
+                    fp8_out=projection.fp8_out,
+                    fp8_scales_out=projection.fp8_scales_out,
+                    q_len_per_req=q_len_per_req,
+                    solution=self.kernel_solution,
+                    slot_order=self.slot_order,
+                )
+                if projected_rows == num_tokens:
+                    return projected
         if use_dcp:
             # Owned slots first, counted as length (full width without topk_lens).
             # An owned top-k already is.

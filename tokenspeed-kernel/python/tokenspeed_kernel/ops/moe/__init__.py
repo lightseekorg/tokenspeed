@@ -2805,6 +2805,15 @@ def moe_plan(
         with_bias=with_bias,
         combine_order=combine_order,
     )
+    if (
+        weight_dtype == "fp8"
+        and traits.get("fp8_scale_block_shape") == (1, 32)
+        and current_platform().is_cdna4
+    ):
+        from tokenspeed_kernel.ops.moe.block_scaled import _validate_mxfp8_widths
+
+        _validate_mxfp8_widths(("mxfp8", "mxfp8"), hidden, ispp)
+
     traits["persistent_workspace"] = persistent_max_num_tokens_per_gpu is not None
     traits["locality_domain_weights"] = solution == "flashinfer_dual_domain"
 
@@ -3375,6 +3384,9 @@ import tokenspeed_kernel.ops.moe.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.marlin  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.native  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.triton  # noqa: E402,F401
+
+if current_platform().is_nvidia:
+    import tokenspeed_kernel.ops.moe.block_scaled  # noqa: E402,F401
 from tokenspeed_kernel.ops.moe.native import (
     torch_softmax_topk,
     torch_softmax_bias_topk,

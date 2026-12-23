@@ -125,6 +125,9 @@ class BaseDrafter:
     # forwarding without it.
     supports_request_token_history = False
 
+    # Whether the draft model reads three-axis MRoPE positions.
+    draft_uses_mrope = False
+
     # A completed prompt normally produces a candidate window beside the anchor.
     proposes_on_prefill = True
     # Sampled proposals must record the distribution used for each draw.

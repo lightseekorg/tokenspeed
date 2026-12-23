@@ -220,7 +220,8 @@ def _w8a8_block_fp8_matmul(
     offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
-    a_ptrs = A + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    a_rows = A + offs_am.to(tl.int64) * stride_am
+    a_ptrs = a_rows[:, None] + offs_k[None, :] * stride_ak
     b_ptrs = B + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
     As_ptrs = As + offs_am * stride_As_m
@@ -254,7 +255,8 @@ def _w8a8_block_fp8_matmul(
 
     offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+    c_rows = C + offs_cm.to(tl.int64) * stride_cm
+    c_ptrs = c_rows[:, None] + offs_cn[None, :] * stride_cn
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
     tl.store(c_ptrs, c, mask=c_mask)
 
@@ -309,7 +311,8 @@ def _w8a8_block_fp8_matmul_unrolledx4(
     offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
-    a_ptrs = A + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    a_rows = A + offs_am.to(tl.int64) * stride_am
+    a_ptrs = a_rows[:, None] + offs_k[None, :] * stride_ak
     b_ptrs = B + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
     As_ptrs = As + offs_am * stride_As_m
@@ -413,7 +416,8 @@ def _w8a8_block_fp8_matmul_unrolledx4(
 
     offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+    c_rows = C + offs_cm.to(tl.int64) * stride_cm
+    c_ptrs = c_rows[:, None] + offs_cn[None, :] * stride_cn
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
     tl.store(c_ptrs, c, mask=c_mask)
 
@@ -801,15 +805,13 @@ def _w8a8_block_fp8_bmm(
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
+    a_rows = A + batch * stride_ab + offs_m.to(tl.int64) * stride_am
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
     for k_start in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
         k_offsets = k_start * BLOCK_SIZE_K + offs_k
         a = tl.load(
-            A
-            + batch * stride_ab
-            + offs_m[:, None] * stride_am
-            + k_offsets[None, :] * stride_ak,
+            a_rows[:, None] + k_offsets[None, :] * stride_ak,
             mask=(offs_m[:, None] < M) & (k_offsets[None, :] < K),
             other=0.0,
         )
@@ -841,11 +843,9 @@ def _w8a8_block_fp8_bmm(
             b_scale = tl.exp2(b_scale.to(tl.float32) - 127.0)
         acc += tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]
 
+    c_rows = C + batch * stride_cb + offs_m.to(tl.int64) * stride_cm
     tl.store(
-        C
-        + batch * stride_cb
-        + offs_m[:, None] * stride_cm
-        + offs_n[None, :] * stride_cn,
+        c_rows[:, None] + offs_n[None, :] * stride_cn,
         acc,
         mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
     )

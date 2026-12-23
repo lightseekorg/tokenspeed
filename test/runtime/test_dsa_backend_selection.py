@@ -23,6 +23,7 @@
 import logging
 import os
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -169,10 +170,10 @@ if __name__ == "__main__":
 def test_ascend_bf16_kv_keeps_native_row_layout(monkeypatch):
     config, spec = _config(monkeypatch, "npu", "dsa")
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
-        _mla_layer_fields,
+        mla_layer_fields,
     )
 
-    fields = _mla_layer_fields(config, 128, 0, 0)
+    fields = mla_layer_fields(config, 128, 0, 0)
     assert fields[0].shape == (128, 1, 576)
     assert fields[0].dtype == "bfloat16"
     assert fields[0].payload_bytes == 128 * 576 * 2
@@ -230,6 +231,7 @@ _K31_SPARSE_LEAF = dict(
     _dcp_padded_decode_query=False,
     _dcp_decode_records_core=False,
     _row_shard_prefill=False,
+    _gfx950_row_shard=False,
 )
 
 
@@ -973,3 +975,321 @@ def test_dcp_decode_records_core_on_the_real_k31_selection(monkeypatch, solution
         block_granularity=128, virtual_block_count=17, shard_count=8
     )
     assert backend._dcp_decode_records_core is (solution != "triton")
+
+
+def _row_shard_leaf(monkeypatch, platform, **settings):
+    config, spec = _config(
+        monkeypatch,
+        "cpu",
+        "dsa",
+        kvp_size=1,
+        kvp_group=(0,),
+        attn_tp_group=tuple(range(8)),
+    )
+    spec = replace(
+        spec,
+        num_attention_heads=settings.pop("heads", 64),
+        attn_tp_size=settings.pop("tp", 8),
+    )
+    config = replace(config, components=(spec,), **settings)
+    monkeypatch.setattr(dsa, "current_platform", lambda: platform)
+    monkeypatch.setattr(
+        dsa.DSABackend,
+        "_make_dense_leaf",
+        staticmethod(
+            lambda config, spec, platform, page: dsa.MLAAttnBackend(
+                config, replace(spec, backend_name=None), kernel_page_size=page
+            )
+        ),
+    )
+    monkeypatch.setattr(dsa, "select_dsa_prefill_topk_for_rows", lambda **kwargs: None)
+    monkeypatch.setitem(dsa.global_server_args_dict, "dsa_slot_order", "selection")
+    connected = []
+    monkeypatch.setattr(
+        dsa, "connect_row_exchange", lambda group, device: connected.append(group)
+    )
+    leaf = dsa.DSABackend(config, spec, kernel_page_size=64)
+    return leaf, connected
+
+
+@pytest.mark.parametrize("vendor", ["amd", "nvidia"])
+@pytest.mark.parametrize(
+    "settings,amd,nvidia",
+    [
+        ({}, True, True),
+        ({"heads": 96}, True, True),
+        ({"heads": 128}, False, True),
+        ({"heads": 136}, False, False),
+        ({"heads": 64, "tp": 4, "attn_tp_group": tuple(range(4))}, False, True),
+        ({"tp": 1, "attn_tp_group": (0,)}, False, False),
+        ({"attn_tp_group": (0, 1)}, False, False),
+        ({"kvp_group": (0, 1)}, False, False),
+        ({"qcp_group": (0, 1)}, False, False),
+        ({"dtype": torch.float16}, False, True),
+        ({"kv_cache_dtype": torch.float8_e4m3fn}, False, True),
+        ({"numerics": "rl-bitwise"}, False, False),
+        ({"solution": "triton"}, False, True),
+        ({"solution": "missing"}, False, True),
+        ({"arch": ArchVersion(12, 5)}, False, True),
+    ],
+)
+def test_row_shard_prefill_admission(monkeypatch, vendor, settings, amd, nvidia):
+    settings = settings.copy()
+    arch = settings.pop("arch", ArchVersion(9, 5))
+    platform = replace(current_platform(), vendor=vendor, arch_version=arch)
+    monkeypatch.setitem(
+        dsa.global_server_args_dict, "numerics", settings.pop("numerics", "auto")
+    )
+    solution = settings.pop("solution", None)
+    plan = _plan("planned", [])
+    plan.spec = SimpleNamespace(name="planned", features=frozenset())
+    monkeypatch.setattr(dsa.KernelPlan, "select", lambda *args, **kwargs: plan)
+
+    def select(family, mode, signature, *, traits, solution):
+        if solution == "missing":
+            raise NoKernelFoundError("missing solution")
+        name = "triton" if solution == "triton" else "gluon"
+        return SimpleNamespace(name=f"{name}_{mode}_gfx950")
+
+    monkeypatch.setattr(dsa, "select_kernel", select)
+    leaf, connected = _row_shard_leaf(monkeypatch, platform, **settings)
+    assert connected == ([leaf.attn_tp_group] if platform.is_nvidia and nvidia else [])
+    leaf.kernel_solution = solution
+    for _ in range(2):
+        leaf.configure_runtime(
+            block_granularity=128,
+            virtual_block_count=17,
+            shard_count=len(leaf.kvp_group),
+        )
+    expected = nvidia if platform.is_nvidia else amd
+    assert leaf._row_shard_prefill is expected
+    assert connected == ([leaf.attn_tp_group] if expected else [])
+
+
+@pytest.mark.parametrize(
+    "vendor,minimum,core_heads", [("amd", 4096, 96), ("nvidia", 4096, 128)]
+)
+def test_row_shard_prefill_cutoff_and_heads(monkeypatch, vendor, minimum, core_heads):
+    from tokenspeed.runtime.layers.paged_attention import PagedAttention
+
+    platform = replace(
+        current_platform(), vendor=vendor, arch_version=ArchVersion(9, 5)
+    )
+    monkeypatch.setitem(dsa.global_server_args_dict, "numerics", "auto")
+    leaf, _ = _row_shard_leaf(monkeypatch, platform, heads=96, attn_tp_rank=3)
+    monkeypatch.setattr(
+        dsa,
+        "select_kernel",
+        lambda *a, **kw: SimpleNamespace(name="gluon_dsa_prefill_gfx950"),
+    )
+    leaf.configure_runtime(block_granularity=128, virtual_block_count=17, shard_count=1)
+    layer = PagedAttention(
+        12, 576, 0.125, 1, 0, v_head_dim=512, rotary_emb=None, qk_norm=None
+    )
+    cache = torch.empty(64, 576, dtype=torch.bfloat16)
+    pool = SimpleNamespace(get_key_buffer=lambda _: cache)
+    lens = torch.arange(minimum + 1, dtype=torch.int32)
+    slots = lens[:, None].expand(-1, 2048)
+
+    def exchange(q, group, rank, counts, padded_heads):
+        return q.new_empty((counts[rank], padded_heads, 576), device="meta")
+
+    monkeypatch.setattr(dsa, "exchange_query_rows_padded", exchange)
+
+    def core(*, q, topk_slots, topk_lens, kv_seq_lens, **kwargs):
+        assert torch.equal(topk_lens, topk_slots[:, 0])
+        assert torch.equal(kv_seq_lens, topk_lens + 1)
+        raise _SelectionProbe(q.shape[:2], int(topk_lens[0]))
+
+    monkeypatch.setattr(dsa, "dsa_prefill", core)
+
+    def run(rows, heads, dtype, **overrides):
+        inputs = dict(
+            topk_slots=slots[:rows], topk_lens=lens[:rows], kv_seq_lens=lens[:rows] + 1
+        )
+        leaf.forward_sparse_prefill(
+            q=torch.empty(1, heads, 576, dtype=dtype).expand(rows, -1, -1),
+            layer=layer,
+            token_to_kv_pool=pool,
+            max_seq_len=minimum + 1,
+            **(inputs | overrides),
+        )
+
+    for rows in (minimum - 1, minimum, minimum + 1):
+        with pytest.raises(_SelectionProbe) as exc:
+            run(rows, 12, torch.bfloat16)
+        expected = (
+            ((rows, 12), 0)
+            if rows < minimum
+            else ((minimum // 8, core_heads), 3 * (minimum // 8) + rows - minimum)
+        )
+        assert exc.value.args == expected
+    with pytest.raises(_SelectionProbe) as exc:
+        run(minimum, 96, torch.bfloat16)
+    assert exc.value.args == ((minimum, 96), 0)
+    if platform.is_amd:
+        with pytest.raises(_SelectionProbe) as exc:
+            run(minimum, 12, torch.float16)
+        assert exc.value.args == ((minimum, 12), 0)
+        with pytest.raises(RuntimeError, match="one length per row"):
+            run(minimum, 12, torch.bfloat16, topk_lens=lens[:minimum, None])
+    else:
+        rows = dsa._ROW_SHARD_MIN_ROWS
+        source = (0, slots[:1].expand(rows, -1), lens[:1].expand(rows), 64)
+        assert (
+            leaf.forward_row_shard_prefill_pair(
+                q=cache[:12].expand(rows, -1, -1),
+                token_to_kv_pool=pool,
+                history=source,
+                window=source,
+                softmax_scale=layer.scaling,
+                slot_order="selection",
+            )
+            is None
+        )
+    for key in ("topk_slots", "topk_lens", "kv_seq_lens"):
+        with pytest.raises(RuntimeError, match="mismatch"):
+            run(minimum, 12, torch.bfloat16, **{key: lens})
+
+
+def test_gfx950_prefill_pair_matches_local_heads(monkeypatch):
+    import math
+    from functools import partial
+
+    from tokenspeed_kernel.numerics.torch.attention.dsa import (
+        torch_dsa_sparse_attention,
+    )
+    from tokenspeed_kernel.numerics.torch.attention.mha import (
+        torch_merge_attention_states,
+    )
+
+    from tokenspeed.runtime.layers.attention import prefill_head_exchange as exchange
+
+    rows, world, heads = 9, 8, 2
+    monkeypatch.setattr(dsa, "_ROW_SHARD_MIN_ROWS", rows)
+    monkeypatch.setitem(dsa.global_server_args_dict, "numerics", "auto")
+    platform = replace(current_platform(), vendor="amd", arch_version=ArchVersion(9, 5))
+    gen = torch.Generator().manual_seed(19)
+
+    def data(*shape):
+        return torch.randint(-2, 3, shape, generator=gen).bfloat16()
+
+    cache = [data(256, 576), data(256, 576)]
+    pool = SimpleNamespace(get_key_buffer=cache.__getitem__)
+    query = data(rows + 1, world * heads, 576)
+    query[-1].fill_(99)
+    scale = 1 / 32
+
+    def source(layer_id, width, counts):
+        lens = torch.tensor(counts, dtype=torch.int32)
+        logical = (torch.arange(width) + 17 * torch.arange(rows)[:, None]) % 256
+        pages = torch.tensor([3, 1, 0, 2])
+        slots = (pages[logical // 64] * 64 + logical % 64).int()
+        slots[torch.arange(width) >= lens[:, None]] = -1
+        return layer_id, slots, lens, 64
+
+    history = source(0, 1024, [0, 1, 33, 4, 65, 3, 7, 9, 23])
+    window = source(1, 512, [128, 5, 3, 1, 32, 100, 81, 4, 8])
+    original = [t.clone() for source_ in (history, window) for t in source_[1:3]]
+
+    def reference(q, kv, slots, lens):
+        value = torch_dsa_sparse_attention(
+            q, kv[:, :512], kv[:, 512:], slots, lens, scale
+        )
+        # The Torch reference returns only values. Compute natural-log LSE on live slots.
+        lse = torch.stack(
+            [
+                (row.float() @ kv[ids[ids >= 0].long()].float().T * scale).logsumexp(-1)
+                for row, ids in zip(q, slots)
+            ]
+        )
+        return value, lse
+
+    merge = partial(torch_merge_attention_states, lse_scale_log2=math.log2(math.e))
+    monkeypatch.setattr(dsa, "attn_merge_state", merge)
+
+    def core(*, q, kv_cache, topk_slots, topk_lens, **kw):
+        assert kw["return_lse"] and kw["slot_order"] == "selection"
+        assert kw["softmax_scale"] == scale and kw["page_size"] == 64
+        assert kw["max_seqlen_k"] == topk_slots.shape[1]
+        assert q.shape[1] == world * heads
+        return reference(q, kv_cache, topk_slots, topk_lens)
+
+    monkeypatch.setattr(dsa, "dsa_prefill", core)
+
+    def select(family, mode, signature, *, traits, solution):
+        if traits["return_lse"]:
+            assert solution is None
+            if traits["page_size"] != 64 or traits["topk"] not in (512, 1024):
+                return SimpleNamespace(name="triton_dsa_prefill")
+        return SimpleNamespace(name="gluon_dsa_prefill_gfx950")
+
+    monkeypatch.setattr(dsa, "select_kernel", select)
+    blocks = query[:-1].chunk(world, 1)
+    counts = [2, 1, 1, 1, 1, 1, 1, 1]
+    sent, received, results = [], [], []
+    queries = []
+    for rank, block in enumerate(blocks):
+        leaf, _ = _row_shard_leaf(
+            monkeypatch, platform, heads=world * heads, attn_tp_rank=rank
+        )
+        leaf.kernel_solution = "gluon"
+        leaf.configure_runtime(
+            block_granularity=128, virtual_block_count=2, shard_count=1
+        )
+
+        def transfer(output, value, group, *, input_split_sizes, output_split_sizes):
+            assert group == tuple(range(world))
+            if value.dtype == torch.uint8:
+                queries.append(rank)
+                assert input_split_sizes == counts
+                assert output_split_sizes == [counts[rank]] * world
+                assert torch.equal(value.view(torch.bfloat16).view_as(block), block)
+                peers = torch.cat([b.split(counts)[rank] for b in blocks])
+                output.copy_(peers.view(torch.uint8).flatten(1))
+            else:
+                assert input_split_sizes == [counts[rank]] * world
+                assert output_split_sizes == counts
+                sent.append(value.chunk(world))
+                received.append(output)
+
+        monkeypatch.setattr(exchange, "all_to_all_single", transfer)
+        inputs = dict(
+            q=block,
+            token_to_kv_pool=pool,
+            history=history,
+            window=window,
+            softmax_scale=scale,
+            slot_order="selection",
+        )
+        if rank == 0:
+            for change in (
+                dict(q=block[:-1]),
+                dict(q=query[:-1]),
+                dict(q=block.float()),
+                dict(window=(*window[:3], 32)),
+                dict(history=(0, history[1][:, :513], history[2], 64)),
+            ):
+                assert leaf.forward_row_shard_prefill_pair(**(inputs | change)) is None
+            cache[1] = cache[1].float()
+            assert leaf.forward_row_shard_prefill_pair(**inputs) is None
+            cache[1] = cache[1].bfloat16()
+            with pytest.raises(RuntimeError, match="metadata mismatch"):
+                leaf.forward_row_shard_prefill_pair(
+                    **(inputs | dict(window=(1, window[1], window[2][:-1], 64)))
+                )
+        result = leaf.forward_row_shard_prefill_pair(**inputs)
+        assert result.shape == (rows, heads, 512)
+        results.append(result)
+
+    # Complete the inverse all-to-all after all eight owners produced their rows.
+    assert queries == list(range(world)) and len(sent) == world
+    for rank, block in enumerate(blocks):
+        received[rank].copy_(torch.cat([owner[rank] for owner in sent]))
+        expected, _ = merge(
+            *reference(block, cache[0], *history[1:3]),
+            *reference(block, cache[1], *window[1:3]),
+        )
+        assert torch.equal(results[rank], expected)
+    for before, after in zip(original, (*history[1:3], *window[1:3])):
+        assert torch.equal(before, after)

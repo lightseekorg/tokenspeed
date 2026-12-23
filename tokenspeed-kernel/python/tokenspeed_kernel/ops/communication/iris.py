@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris import IrisGroup
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         ProducerLamportTwoShot,
+        StagedPullTwoShot,
     )
     from tokenspeed_kernel.ops.communication._iris.quantized_residual_rmsnorm import (
         QuantizedResidualRMSNorm,
@@ -440,7 +441,7 @@ class IrisAllReduce:
         elif self.staged_two_shot is not None and self.staged_two_shot.can_run(
             tensor.numel()
         ):
-            self.staged_two_shot.run(tensor, tensor)
+            self.staged_two_shot.run(tensor, tensor, rank_ordered=False)
         else:
             assert self.staged is not None
             self.staged.run(tensor, tensor)
@@ -1046,6 +1047,7 @@ class IrisAllReduceResidualRMSNorm(object):
 
         self._ctx = get_or_create_context(heap_size=heap_size)
         self._row_owned: "LamportResidualRMSNorm | None" = self._prepare_row_owned()
+        self._prefill_all_reduce: "StagedPullTwoShot | None" = None
         self._input_buf: torch.Tensor | None = None
         self._lamport = None
         if self._row_owned is None:
@@ -1153,6 +1155,23 @@ class IrisAllReduceResidualRMSNorm(object):
     def supports_moe_combine(self) -> bool:
         """Whether ``fused_moe_combine`` serves this group and width."""
         return self._row_owned is not None
+
+    def prepare_prefill_all_reduce(self, max_rows: int) -> "StagedPullTwoShot":
+        """Carve staging and scratch from this group's existing Iris heap."""
+        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+            StagedPullTwoShot,
+        )
+
+        if self._row_owned is None or max_rows <= 0:
+            raise ValueError("Prefill two-shot requires a prepared row-owned group")
+        peers = self._row_owned.peers
+        numel = max_rows * self.hidden_dim
+        if self._prefill_all_reduce is None:
+            self._prefill_all_reduce = StagedPullTwoShot(peers, numel, self.dtype)
+            peers.finish_prepare()
+        elif not self._prefill_all_reduce.can_run(numel):
+            raise ValueError("The prepared prefill two-shot capacity is too small")
+        return self._prefill_all_reduce
 
     def fused_moe_combine(
         self,

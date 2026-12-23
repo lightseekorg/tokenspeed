@@ -133,8 +133,10 @@ same with and without the switch.
 
 **Deadlock freedom comes from the plan.** Each stage reads only regions that
 an earlier stage writes, and the plan checks this when it is constructed.
-Every CTA runs its tasks in plan order, and all CTAs are resident (at most one
-per compute unit). So a poll waits only on work that some CTA reaches without
+Every CTA runs its tasks in plan order, and all CTAs are resident at once. One
+CTA per compute unit always is. More than one is allowed only if the waves, LDS
+and registers of the compiled kernel let them share the unit, and a test checks
+this for every plan that is served. So a poll waits only on work that some CTA reaches without
 waiting on the poller. A task may issue loads for its own weights before it
 polls, but it never blocks on a later stage. Consecutive stages may instead
 hand out their tasks as tickets in plan order from a counter (a CTA draws the
@@ -152,6 +154,12 @@ that share the buffer: they all use one region layout, and each region holds
 pairs in all of them or plain words in all of them, since two plain words can
 have the bits of a pair. All layers share the scratch buffer, and nothing
 clears it but the stages that zero zero-sentinel words (below).
+
+The GLM-5.4 launches use a second scheme, which needs no host counter. Each
+scratch buffer has one step counter per CTA. A CTA reads its counter at the
+start of a launch and adds one to it in the same launch, and the tag always
+uses layer slot 0. Every launch on the buffer runs the full grid, so all
+counters agree, and each launch gets a new tag.
 
 **A tensor-parallel group runs one plan.** In a plan of several ranks, every
 rank runs the same stages, and a stage can put into another rank's copy of a

@@ -131,6 +131,17 @@ can never see a silently-defaulted one. This is deliberate — a `= False`
 default once hid `extend_with_prefix` being swallowed by a composite's
 `**kwargs`, and FlashMLA planned a ragged prefill for a prefix-cached batch.
 
+With replicated KV, a long sparse prefill can exchange Q across attention TP.
+Each rank attends its own rows with all heads and returns the local heads
+of every row. Only Q and the result move. The selection and KV stay local.
+On gfx950 this requires the BF16 Gluon core and fewer 16-head tiles across
+the group. Each platform has its own minimum row count.
+
+A GLM Loop repeat on this gfx950 path exchanges the prefill queries once.
+The row owner attends the saved history and the causal window separately.
+It merges the two states before it returns the heads. Decode rows stay
+local. The model joins the results before one value projection.
+
 Where the leaf prefills over gathered histories (`dsa_kvp_history_prefill`:
 on AMD, and on NVIDIA where the registry's sparse prefill core declares
 `row_shard`), it plans a pure KVP extend from the same host mirror instead:
@@ -3017,7 +3028,10 @@ ordinary TP and TP1 attention DP. It reserves no Prefill graph buckets and never
 captures an extend-shaped graph, even if a Prefill graph limit was supplied.
 Remote admission and snapshot restore do not execute local Prefill. Prefill
 workers and aggregated engines retain their extend warmup; disabling autotune
-disables tactic profiling, not the role's warmup traversal.
+disables tactic profiling, not the role's warmup traversal. An aggregated
+engine without a drafter also warms eager decode at its maximum decode batch,
+so that eager decode compiles no kernel variant while serving. That step
+profiles no tactic, because an attention TP peer can receive no rows.
 
 Eager only: the history gather runs in the attention break, so the GPU DSA
 backend declares `CudaGraphSupport(prefill_graph=False)` under a query shard

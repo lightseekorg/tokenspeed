@@ -57,8 +57,10 @@ class MultimodalRuntime:
         model_is_mrope: bool,
         input_buffers: InputBuffers,
         device: torch.device | str,
+        draft_uses_mrope: bool,
     ):
         self.model_is_mrope = model_is_mrope
+        self.draft_uses_mrope = draft_uses_mrope
         self.input_buffers = input_buffers
         self.device = device
 
@@ -179,16 +181,37 @@ class MultimodalRuntime:
         Writes into ``input_buffers.mrope_positions_buf`` (the graph-stable
         buffer captured forwards read positions from) and returns a view of it.
         """
-        if not self.model_is_mrope or total_tokens == 0:
+        if not self.model_is_mrope:
+            return None
+        if total_tokens == 0:
+            if self.draft_uses_mrope:
+                self.input_buffers.mrope_position_deltas_buf.zero_()
             return None
 
-        is_prefill = forward_op.num_extends() > 0
+        num_extends = forward_op.num_extends()
+        is_prefill = num_extends > 0
         base_positions = self.input_buffers.positions_buf[:total_tokens]
         mm_inputs = (
             multimodal_context.mm_inputs
             if multimodal_context is not None and multimodal_context.has_inputs()
             else []
         )
+        if self.draft_uses_mrope:
+            draft_deltas = self.input_buffers.mrope_position_deltas_buf
+            if mm_inputs:
+                deltas = [self._mrope_delta_scalar(item) for item in mm_inputs]
+                # Mid-chunk drafts are discarded. Their logical frontier can be
+                # smaller than the final prompt's MRoPE compression delta.
+                for i in range(num_extends):
+                    if (
+                        forward_op.extend_prefix_lens[i] + forward_op.input_lengths[i]
+                        < forward_op.prefill_lengths[i]
+                    ):
+                        deltas[i] = 0
+                draft_deltas[: len(mm_inputs)].copy_(
+                    host_to_device(deltas, dtype=torch.int64, device=self.device)
+                )
+            draft_deltas[len(mm_inputs) :].zero_()
         if not mm_inputs:
             mrope_positions = self.input_buffers.mrope_positions_buf[:, :total_tokens]
             mrope_positions.copy_(

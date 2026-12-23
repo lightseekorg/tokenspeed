@@ -1607,6 +1607,74 @@ export const recipes: Recipe[] = [
     ]
   },
   {
+    id: "glm-5-4",
+    family: "GLM",
+    name: "GLM-5.4",
+    page: "glm-5-4",
+    variants: [
+      {
+        id: "b300",
+        platforms: ["gb300"],
+        topology: "4 GPUs",
+        weights: "MXFP8",
+        bin: "ts serve",
+        model: "zai-org/GLM-5.4",
+        args: [
+          "--world-size 4",
+          "--nprocs-per-node 4",
+          "--attn-tp-size 1",
+          "--data-parallel-size 4",
+          "--dense-tp-size 1",
+          "--moe-tp-size 1",
+          "--ep-size 4",
+          "--dist-init-addr 127.0.0.1:29500",
+          "--moe-backend flashinfer_trtllm",
+          "--kv-cache-dtype bfloat16",
+          "--enable-prefix-caching",
+          "--disable-kvstore",
+          "--retraction-snapshot-ratio 0",
+          "--speculative-algorithm MTP",
+          "--speculative-eagle-topk 1",
+          "--speculative-num-steps 3",
+          "--speculative-num-draft-tokens 4",
+          "--max-model-len 8192",
+          "--chunked-prefill-size 1024",
+          "--max-num-seqs 8"
+        ],
+        verify: readiness
+      },
+      {
+        id: "amd",
+        platforms: ["mi355x"],
+        topology: "8 GPUs",
+        weights: "MXFP8",
+        bin: "ts serve",
+        env: ["HSA_NO_SCRATCH_RECLAIM=1"],
+        model: "zai-org/GLM-5.4",
+        args: [
+          "--trust-remote-code",
+          "--tensor-parallel-size 8",
+          "--ep-size 1",
+          "--decode-monokernel",
+          "--max-model-len 65536",
+          "--max-num-seqs 32",
+          "--chunked-prefill-size 8192",
+          "--max-prefill-tokens 8192",
+          "--gpu-memory-utilization 0.92",
+          "--disable-prefix-caching",
+          "--disable-kvstore",
+          "--enable-startup-requests",
+          "--sampling-backend triton",
+          "--speculative-algorithm MTP",
+          "--speculative-eagle-topk 1",
+          "--speculative-num-steps 3",
+          "--speculative-num-draft-tokens 4"
+        ],
+        verify: readiness
+      }
+    ]
+  },
+  {
     id: "kimi-k2",
     family: "Kimi",
     name: "Kimi K2.5 / K2.6 / K2.7 Code",

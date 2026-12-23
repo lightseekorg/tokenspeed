@@ -1048,6 +1048,123 @@ def test_native_tp_shared_tail_survives_repeated_memory_release():
     _run_with_cuda_memory_saver(_check_native_tp_shared_tail_on_cuda, timeout=180)
 
 
+@torch.inference_mode()
+def _check_mxfp8_routed_experts(weights_region, released_weights):
+    from test.runtime.layers.test_moe_mxfp8_experts_amd import (
+        EXPERTS,
+        HIDDEN,
+        TOP_K,
+        _checkpoint,
+        _layer,
+        _load_experts,
+    )
+
+    from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+
+    tensors, _ = _checkpoint(torch.Generator().manual_seed(56))
+    with (
+        weights_region,
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        layer = _layer(tp_rank=0, tp_size=1, ep_rank=0, ep_size=1)
+        _load_experts(layer, tensors, ep_rank=0, ep_size=1)
+    assert layer.plan["apply_kernel_name"] == "gluon_mxfp8_precomputed_moe_apply"
+
+    pointers = [tensor.data_ptr() for tensor in layer.parameters()]
+    generator = torch.Generator().manual_seed(57)
+    x = torch.randn((1025, HIDDEN), generator=generator).bfloat16()
+    ids = torch.rand((1025, EXPERTS), generator=generator).topk(TOP_K, dim=1).indices
+    weights = torch.rand((1025, TOP_K), generator=generator)
+
+    def run(rows):
+        return (
+            layer(
+                hidden_states=x[:rows].cuda(),
+                topk_output=StandardTopKOutput(
+                    weights[:rows].cuda(),
+                    ids[:rows].to(device="cuda", dtype=torch.int32),
+                    None,
+                ),
+                num_global_tokens=rows,
+                max_num_tokens_per_gpu=rows,
+                routing_staged=False,
+            )
+            .view(torch.int16)
+            .cpu()
+        )
+
+    expected = {}
+    for rows in (1023, 1024, 1025):
+        expected[rows] = run(rows)
+        torch.cuda.synchronize()
+        with released_weights():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            ordinary_bytes = _ordinary_cuda_bytes()
+            assert ordinary_bytes == 0, ordinary_bytes
+        assert [tensor.data_ptr() for tensor in layer.parameters()] == pointers
+        for active_rows, partial in expected.items():
+            assert run(active_rows).equal(partial)
+
+
+def _check_mxfp8_routed_experts_on_gfx950():
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+
+    @contextmanager
+    def released_weights():
+        saver.pause(tag="weights")
+        try:
+            yield
+        finally:
+            saver.resume(tag="weights")
+
+    _check_mxfp8_routed_experts(
+        saver.region(tag="weights", enable_cpu_backup=True), released_weights
+    )
+
+
+def test_mxfp8_routed_experts_release_and_resume_on_gfx950():
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_cdna4:
+        pytest.skip("The MXFP8 apply requires gfx950")
+    try:
+        _run_with_cuda_memory_saver(_check_mxfp8_routed_experts_on_gfx950, timeout=300)
+    except RuntimeError as error:
+        if "torch_memory_saver: could not detect CUDA runtime" not in str(error):
+            raise
+        # Known limitation: the torch_memory_saver preload hooks detect only the
+        # CUDA runtime. The private-pool test below checks placement on gfx950.
+        pytest.skip("requires ROCm torch_memory_saver hooks; the preload requires CUDA")
+
+
+def _check_mxfp8_routed_experts_placement_on_gfx950():
+    pool = torch.cuda.MemPool()
+    _check_mxfp8_routed_experts(torch.cuda.use_mem_pool(pool), nullcontext)
+
+
+def test_mxfp8_routed_experts_leave_no_ordinary_segments_on_gfx950():
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_cdna4:
+        pytest.skip("The MXFP8 apply requires gfx950")
+    # Private pools test allocation placement without the native unmap hooks.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from test.runtime.test_torch_memory_saver_adapter import "
+            "_check_mxfp8_routed_experts_placement_on_gfx950; "
+            "_check_mxfp8_routed_experts_placement_on_gfx950()",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+        timeout=300,
+    )
+
+
 def _check_retained_gdn_on_cuda(backend="triton"):
     from test.runtime.test_gdn_deferred_state import case, conv, fold, refresh, run
 

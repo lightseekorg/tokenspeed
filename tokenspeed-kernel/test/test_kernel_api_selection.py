@@ -7544,6 +7544,7 @@ _CASES = [
     # kernel through 256 rows (ahead of the skinny kernel's 64-row range), or
     # 512 for shapes with a 512-row config, the large-tile kernel beyond, and
     # from 64 rows on for 2**26-element weights.
+    # K 256 stays on the gfx950 decode kernel even above 256 rows.
     *[
         _case(
             _is_cdna4,
@@ -7566,6 +7567,14 @@ _CASES = [
             (257, 2048, 2048, "gluon_mm_mxfp8_gfx950"),
             (65, 25600, 6144, "gluon_mm_mxfp8_gfx950"),
             (256, 25600, 6144, "gluon_mm_mxfp8_gfx950"),
+            (257, 6144, 256, "gluon_mm_mxfp8_decode_gfx950"),
+            (2048, 6144, 256, "gluon_mm_mxfp8_decode_gfx950"),
+            (174763, 6144, 256, "gluon_mm_mxfp8_decode_gfx950"),
+            (2048, 1024, 32, "triton_mm_fp8_blockscale"),
+            (2048, 1024, 64, "triton_mm_fp8_blockscale"),
+            (2048, 1024, 96, "triton_mm_fp8_blockscale"),
+            (2048, 8, 128, "triton_mm_fp8_blockscale"),
+            (2048, 6144, 2048, "gluon_mm_mxfp8_gfx950"),
         )
     ],
     _case(

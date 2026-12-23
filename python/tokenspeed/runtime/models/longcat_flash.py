@@ -825,6 +825,7 @@ class _RuntimeLongcatDecoderLayer(nn.Module):
         hidden_states, residual = self.branch_comm[0].input_reduce_norm(
             hidden_states,
             residual,
+            ctx=None,
         )
         _capture_layer_input(self.branch_comm[0], residual, ctx, aux_hidden_states)
         hidden_states = self.self_attn[0](
