@@ -219,26 +219,28 @@ Memory rules on gfx950 (coarse-grained VRAM):
 - A zero-sentinel word is its own flag (`store_zs`, `poll_mixed`,
   `rearm_zs`). The producer stores the 32-bit value complemented
   write-through, never 0 (all ones, an FP32 NaN, becomes the NaN
-  `SENT_NAN`), and neither waits for its stores nor raises a flag. The
-  consumer polls the word past the caches until it is not 0, in the same
-  spin as its tagged pairs, so the data comes back with the poll. Tags
-  do not guard these words: zeros do. The words live in a fixed region.
-  A word with one reader in a launch is stored 0 by that reader after
-  its last use. A word that several tasks read is stored 0 by a stage
-  that re-arms the region (`Stage.rearms`) in the next launch, before
-  its writers store it. Such words have a region of their own: their
-  readers first wait for this launch's re-arm through another region, so
-  they never take the last launch's value (`Plan` refuses other
-  readers). Launches on one rank run in stream order. A peer's next
-  launch may start before this one ends, so a writer stores into a
-  rank's copy of a fixed peer region (`store_zs_peer`) only after it
-  waited, through a peer region, for that rank's part of the launch. A
-  stage that re-arms a fixed region (local or peer) waits for its zeros
-  to land (`vmcnt(0)`) before the puts that the writers wait for: a zero
-  that lands after a writer's value leaves the reader spinning until its
-  poll traps. The re-arm stores, the zero-sentinel stores and the polls
-  all bypass the caches (`sc0 sc1`), so no cache holds a zero that a
-  peer's later store lands behind.
+  `SENT_NAN`). So these words carry FP data, or integers that are never
+  -1: an int32 -1 reads back as `SENT_NAN`. The producer neither waits
+  for its stores nor raises a flag. The consumer polls the word past the
+  caches until it is not 0, in the same spin as its tagged pairs, so the
+  data comes back with the poll. Tags do not guard these words: zeros
+  do. The words live in a fixed region. A word with one reader in a
+  launch is stored 0 by that reader after its last use. A word that
+  several tasks read is stored 0 by a stage that re-arms the region
+  (`Stage.rearms`) in the next launch, before its writers store it. Such
+  words have a region of their own: their readers first wait for this
+  launch's re-arm through another region, so they never take the last
+  launch's value (`Plan` refuses other readers). Launches on one rank
+  run in stream order. A peer's next launch may start before this one
+  ends, so a writer stores into a rank's copy of a fixed peer region
+  (`store_zs_peer`) only after it waited, through a peer region, for
+  that rank's part of the launch. A stage that re-arms a fixed region
+  (local or peer) waits for its zeros to land (`vmcnt(0)`) before the
+  puts that the writers wait for: a zero that lands after a writer's
+  value leaves the reader spinning until its poll traps. The re-arm
+  stores, the zero-sentinel stores and the polls all bypass the caches
+  (`sc0 sc1`), so no cache holds a zero that a peer's later store lands
+  behind.
 - Data that a later launch reads from another GPU follows the same rule
   without a flag: the writer stores write-through (`.wt`) and the reader
   loads past the caches (`.cv`), since a peer's store does not update the
