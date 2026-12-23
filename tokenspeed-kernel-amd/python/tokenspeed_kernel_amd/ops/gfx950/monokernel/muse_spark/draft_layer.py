@@ -159,10 +159,11 @@ BASES = {
     "oproj": 64,
     "afin": 0,
     "sum": 128,
-    # Off sum's CTAs. 16 CTAs past acoef, so no CTA runs the same task in
-    # both stages: the compiler would otherwise keep acoef's weight-tile
-    # offsets and poll indices live across the attention half for coef,
-    # which spills registers.
+    # Off sum's CTAs at 8 rows (at 16 rows sum takes all of 128 .. 255). 16
+    # CTAs past acoef, so no CTA runs the same task in both stages: the
+    # compiler would otherwise keep acoef's weight-tile offsets and poll
+    # indices live across the attention half for coef, which spills
+    # registers.
     "coef": 208,
     "conv0": 128,
     "gu": 0,
@@ -372,7 +373,8 @@ def gluon_muse_spark_draft_layer_gfx950(
         )
     task, active = schedule.stage_task(PLAN, "acoef")
     if active:
-        draft_mlp.coef_task(mb, task, a_coef, "ahin", "acpart", RANK, "acoef")
+        tiles = draft_mlp.coef_issue(task, a_coef)
+        draft_mlp.coef_task(mb, task, tiles, "ahin", "acpart", RANK, "acoef")
     task, active = schedule.stage_task(PLAN, "aconv0")
     if active:
         draft_mlp.conv0_stage(mb, task, a_base, "ahin", "acpart", "ahc", "aconv0")
@@ -426,8 +428,32 @@ def gluon_muse_spark_draft_layer_gfx950(
             draft_attn.OPROJ_KS,
             "oproj",
         )
+    # Where no CTA hosts both a coef and a sum task (8 rows), coef's CTAs
+    # issue its weight loads before afin, so they stream while afin waits and
+    # the ranks exchange the sum and norm. Otherwise coef follows the sum: its
+    # poll of the norm would block the CTA's own sum task (norm has sum1's
+    # tasks and CTAs). Every CTA hosts an afin task. The call of fin_to_owners
+    # is in both branches: the tiles of coef_issue must stay in one block with
+    # their coef_task.
+    COEF_FIRST: gl.constexpr = not schedule.share_ctas(PLAN, "coef", "sum1")
+    coef, has_coef = schedule.stage_task(PLAN, "coef")
     task, active = schedule.stage_task(PLAN, "afin")
-    if active:
+    if COEF_FIRST and has_coef:
+        tiles = draft_mlp.coef_issue(coef, m_coef)
+        draft_mlp.fin_to_owners(
+            mb,
+            task,
+            a_base,
+            "opart",
+            draft_attn.OPROJ_KPARTS,
+            "acpart",
+            draft_attn.AFIN_COLS,
+            RANK,
+            "red",
+            "afin",
+        )
+        draft_mlp.coef_task(mb, coef, tiles, "hin", "cpart", RANK, "coef")
+    elif active:
         draft_mlp.fin_to_owners(
             mb,
             task,
@@ -457,9 +483,10 @@ def gluon_muse_spark_draft_layer_gfx950(
             "norm",
             True,
         )
-    task, active = schedule.stage_task(PLAN, "coef")
-    if active:
-        draft_mlp.coef_task(mb, task, m_coef, "hin", "cpart", RANK, "coef")
+    if not COEF_FIRST:
+        if has_coef:
+            tiles = draft_mlp.coef_issue(coef, m_coef)
+            draft_mlp.coef_task(mb, coef, tiles, "hin", "cpart", RANK, "coef")
     # The CTAs that host no conv0 task start their first gate/up task (its
     # weight loads) right after coef. vmcnt counts loads in order, so on the
     # CTAs that do host one, conv0's polls run first, with no weight loads in

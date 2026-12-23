@@ -396,7 +396,8 @@ def attn_half_kernel(
         )
     task, active = schedule.stage_task(PLAN, "acoef")
     if active:
-        draft_mlp.coef_task(mb, task, coef_w, "ahin", "acpart", RANK, "acoef")
+        tiles = draft_mlp.coef_issue(task, coef_w)
+        draft_mlp.coef_task(mb, task, tiles, "ahin", "acpart", RANK, "acoef")
     task, active = schedule.stage_task(PLAN, "aconv0")
     if active:
         draft_mlp.conv0_stage(mb, task, base, "ahin", "acpart", "ahc", "aconv0")

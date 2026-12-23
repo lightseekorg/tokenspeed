@@ -123,7 +123,8 @@ def draft_mlp_kernel(
         )
     task, active = schedule.stage_task(PLAN, "coef")
     if active:
-        draft_mlp.coef_task(mb, task, coef_w, "hin", "cpart", RANK, "coef")
+        tiles = draft_mlp.coef_issue(task, coef_w)
+        draft_mlp.coef_task(mb, task, tiles, "hin", "cpart", RANK, "coef")
     # The CTAs that host no conv0 task start their first gate/up task (its
     # weight loads) right after coef. vmcnt counts loads in order, so on the
     # CTAs that do host one, conv0's polls run first, with no weight loads in

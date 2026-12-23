@@ -475,10 +475,22 @@ def proj_task(
 
 
 @gluon.jit
+def coef_issue(task, w):
+    """Issue the weight loads of coefficient task ``task`` (as
+    :func:`proj_issue`).
+
+    Args:
+        w: BF16 ``[OWNED_COEFS, 8192]`` in ``weights.bf16_tiles`` order: rows
+            ``OWNED_COEFS RANK ..`` of the projection.
+    """
+    return proj_issue(task, w, HIDDEN, COEF_ROWS, COEF_KS)
+
+
+@gluon.jit
 def coef_task(
     mb,
     task,
-    w,
+    tiles,
     SRC: gl.constexpr,
     DST: gl.constexpr,
     RANK: gl.constexpr,
@@ -486,14 +498,9 @@ def coef_task(
 ):
     """A coefficient task: as :func:`proj_task`, for the rank's
     ``OWNED_COEFS`` rows of a coefficient projection, its partials put into
-    every rank's ``DST [K part][COEFS]``.
-
-    Args:
-        w: BF16 ``[OWNED_COEFS, 8192]`` in ``weights.bf16_tiles`` order: rows
-            ``OWNED_COEFS RANK ..`` of the projection.
-    """
+    every rank's ``DST [K part][COEFS]``. ``tiles``: from
+    :func:`coef_issue`."""
     R: gl.constexpr = schedule.rows(mb.plan)
-    tiles = proj_issue(task, w, HIDDEN, COEF_ROWS, COEF_KS)
     x_smem = proj_poll(mb, task, SRC, HIDDEN, COEF_KS, STAGE)
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, COEF_ROWS]
     gl.static_assert(out.shape[0] == R)  # 8 or 16 rows: no padding row to put

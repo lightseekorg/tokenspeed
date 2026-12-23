@@ -32,6 +32,7 @@ import torch
 # do not install.
 pytest.importorskip("tokenspeed_kernel_amd")
 
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
     draft_context,
     draft_head,
@@ -220,3 +221,19 @@ def test_draft_layer_reports_its_rows_and_the_weight_bytes_it_reads(rows, last):
         "name": f"gluon_muse_spark_draft_layer_gfx950 (rows={rows})",
         "bytes": ((256 + 1280 + 256 + 7168) * 8192 + 8192 * (1024 + 3584)) * BF16,
     }
+
+
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize("rows,shared", [(8, False), (16, True)])
+def test_draft_layer_runs_coef_first_only_off_the_sum_tasks(rows, shared, last):
+    """coef polls the norm, which sum's CTAs write: on a CTA that hosts both,
+    coef ahead of sum would wait for ever. One request's block (8 rows) leaves
+    coef's CTAs free of sum tasks, two requests' (16) does not. These are all
+    the row counts the draft launches."""
+    plan = draft_layer.layer_plan(rows, last)
+    hosts = [
+        {(plan.stage(name).base + i) % plan.grid for i in range(plan.stage(name).tasks)}
+        for name in ("coef", "sum1")
+    ]
+    assert bool(hosts[0] & hosts[1]) == shared
+    assert schedule.share_ctas(plan.key, "coef", "sum1") == shared
