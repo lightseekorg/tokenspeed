@@ -144,6 +144,7 @@ def head_plan(rows: int) -> Plan:
         chain=rows,
         world=int(WORLD),
         peers=PEERS,
+        words=(),
     )
 
 

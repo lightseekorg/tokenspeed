@@ -150,7 +150,9 @@ CUDA graph, after the forward's last fused layer. So a pair from an earlier
 layer or step does not satisfy a poll. This needs two things from the launches
 that share the buffer: they all use one region layout, and each region holds
 pairs in all of them or plain words in all of them, since two plain words can
-have the bits of a pair. All layers share the scratch buffer, and nothing
+have the bits of a pair. A plan can declare which regions hold plain words
+(`Plan.words`); a kernel that uses a region in the other format then does not
+compile. All layers share the scratch buffer, and nothing
 clears it but the stages that zero zero-sentinel words (below).
 
 **A tensor-parallel group runs one plan.** In a plan of several ranks, every

@@ -326,6 +326,7 @@ def _plan(rows: int, present) -> Plan:
         fixed=tuple(region for region in served.fixed if region[0] in tail),
         fixed_base=_FIXED_BASE,
         standins=absent,
+        words=moe_tail.WORDS,
     )
 
 

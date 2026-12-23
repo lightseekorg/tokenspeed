@@ -381,6 +381,8 @@ PEERS = (
     + moe_tail.PEERS
 )
 FLAGS = attn_tail.FLAGS
+# The regions of a row that hold plain words, in every launch (Plan.words).
+WORDS = attention.WORDS + attn_tail.WORDS + moe_experts.WORDS + moe_tail.WORDS
 
 
 # The fixed regions (Plan.fixed) of every layer plan, at the same pairs for
@@ -537,6 +539,7 @@ def layer_plan(
         # rows they stay in gl.atomic_poll: the loop is no faster there.
         flag_poll_loop=rows > 8,
         standins=standins,
+        words=WORDS,
     )
 
 

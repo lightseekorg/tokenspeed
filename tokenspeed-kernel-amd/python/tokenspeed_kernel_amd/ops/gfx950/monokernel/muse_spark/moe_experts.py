@@ -304,6 +304,10 @@ def xq_rows(rows):
     return max(1, rp // int(XQ_GROUPS))
 
 
+# The regions that hold plain words (Plan.words).
+WORDS = ("slt", "xq")
+
+
 def regions() -> tuple[tuple[str, int], ...]:
     k, nb1, ks, bn = int(TOP_K), int(NB1), int(KSPLIT), int(BLOCK_N)
     return (

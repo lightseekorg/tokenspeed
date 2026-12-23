@@ -2254,15 +2254,116 @@ def test_every_layer_plan_places_the_regions_alike(check_parity: bool):
     assert first < end <= after
 
 
+def _draft_plans() -> dict[str, list]:
+    """The draft's launches by scratch buffer: its layer, context and head
+    launches keep one each."""
+    return {
+        "layer": [
+            draft_layer.layer_plan(r, last) for r in (8, 16) for last in (False, True)
+        ],
+        "context": [
+            draft_context.context_plan(r) for r in range(1, layer.MAX_ROWS + 1)
+        ],
+        "head": [draft_head.head_plan(r) for r in (8, 16)],
+    }
+
+
 def test_every_draft_plan_of_a_scratch_places_the_regions_alike():
-    """The draft's layer, context and head launches keep a scratch buffer
-    each: one layout for all row counts of each."""
-    for plans in (
-        [draft_layer.layer_plan(r, last) for r in (8, 16) for last in (False, True)],
-        [draft_context.context_plan(r) for r in range(1, layer.MAX_ROWS + 1)],
-        [draft_head.head_plan(r) for r in (8, 16)],
-    ):
+    """One layout for all row counts of the launches that share a scratch."""
+    for plans in _draft_plans().values():
         assert len({_layout(plan) for plan in plans}) == 1
+
+
+def _every_layer_plan(check_parity: bool):
+    """The plans of every launch shape of a layer: 1 to MAX_ROWS rows of
+    equal chains, sliding and full, each qkvg and warm variant, with and
+    without stand-ins."""
+    for rows in range(1, layer.MAX_ROWS + 1):
+        chains = [c for c in range(1, rows + 1) if rows % c == 0]
+        for chain, full, warm, own, nxt, absent in itertools.product(
+            chains, *[(False, True)] * 4, [(), (2, 3, 4, 5, 6, 7)]
+        ):
+            if nxt and (rows == 1 or warm):
+                continue
+            yield layer.layer_plan(
+                full=full,
+                rows=rows,
+                chain=chain,
+                warm_next=warm,
+                own_qkvg=own,
+                next_qkvg=nxt,
+                check_parity=check_parity,
+                standins=absent,
+            )
+
+
+_FORMATS = ("pairs", "words", "zero-sentinel")
+
+
+def _mixed_formats(plans) -> set[str]:
+    """The regions of ``plans`` with a scratch pair that another region, or
+    the same region in another plan, declares in another format
+    (Plan.word_format). A plan that does not declare its formats fails."""
+    plans = {
+        (p.rows, p.row_pairs, p.regions, p.peers, p.fixed, p.fixed_base, p.words): p
+        for p in plans
+    }.values()
+    held = torch.zeros(max(p.scratch_pairs for p in plans), dtype=torch.uint8)
+    mixed = set()
+    for plan in plans:
+        spans = [(name, plan.offset(name), n) for name, n in plan.fixed]
+        for name, n in plan.regions:
+            # A peer region has a copy for each launch parity.
+            copies = (0, plan.peer_copy(name)) if plan.is_peer(name) else (0,)
+            spans += [
+                (name, plan.offset(name) + copy + row * plan.row_pairs, n)
+                for copy in copies
+                for row in range(plan.rows)
+            ]
+        for name, at, n in spans:
+            mark = 1 + _FORMATS.index(plan.word_format(name))
+            span = held[at : at + n]
+            if torch.any((span != 0) & (span != mark)):
+                mixed.add(name)
+            span.fill_(mark)
+    return mixed
+
+
+@pytest.mark.parametrize(
+    "plans",
+    [
+        lambda: _every_layer_plan(False),
+        # The parity check of tests and benches: a layout and a scratch of
+        # their own.
+        lambda: _every_layer_plan(True),
+        lambda: _draft_plans()["layer"],
+        lambda: _draft_plans()["context"],
+        lambda: _draft_plans()["head"],
+    ],
+    ids=["layer", "layer-parity", "draft-layer", "draft-context", "draft-head"],
+)
+def test_launches_that_share_a_scratch_give_each_pair_one_format(plans):
+    """Every scratch pair holds tagged pairs, plain words or zero-sentinel
+    words in all launches that share the buffer: a plain word can have the
+    bits of a later launch's tag. The kernels keep to the formats that the
+    plans declare, or they do not compile (Plan.words)."""
+    assert _mixed_formats(plans()) == set()
+
+
+def test_a_region_in_two_formats_is_found():
+    """The attention once put its LSE into one region as tagged pairs in the
+    launches of 3 to 8 rows of a sliding layer, and as plain words in the
+    others. Plans that declare that have a pair in two formats."""
+
+    def shared_lse(plan):
+        if "part_zs" not in plan.stage("attn").writes:
+            return plan
+        return dataclasses.replace(
+            plan, words=tuple(w for w in plan.words if w != "lse")
+        )
+
+    plans = [shared_lse(plan) for plan in _every_layer_plan(False)]
+    assert _mixed_formats(plans) == {"lse"}
 
 
 @pytest.mark.parametrize(

@@ -148,6 +148,11 @@ def regions(splits: int, zs_splits: int) -> tuple[tuple[str, int], ...]:
     )
 
 
+# The regions that hold plain words (Plan.words), in every launch. lse_zs
+# holds tagged pairs.
+WORDS = ("part", "lse")
+
+
 def fixed(splits: int) -> tuple[tuple[str, int], ...]:
     """The fixed regions (``Plan.fixed``) of launches of up to ``splits``
     splits: ``part_zs``, the attn tasks' ``acc / l`` of up to ``ZS_ROWS``

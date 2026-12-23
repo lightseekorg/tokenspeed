@@ -70,7 +70,7 @@ def peer_ptrs(mb, region: gl.constexpr, peers, index):
         "a fixed peer region has one copy: use store_zs_peer",
     )
     mb._check_world()
-    return mb.peers.translate_lanes(mb.scratch + mb._base(region) + index, peers)
+    return mb.peers.translate_lanes(mb.scratch + mb._pair_base(region) + index, peers)
 
 
 @gluon.jit

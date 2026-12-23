@@ -175,6 +175,8 @@ AH_AT = FFZ_AH_AT  # where ``alpha h'`` starts in a row of ``ffz`` (tail2 puts i
 SUMS_WORDS = gl.constexpr(int(WORLD) * int(UNPOOL_TASKS) * int(SUMS))
 
 PEERS = ("ss3", "cmb")
+# The region that holds plain words (Plan.words).
+WORDS = ("anx",)
 # The fixed peer regions (Plan.fixed) of zero-sentinel words that unpool and
 # tail2 hand to the out tasks, FFZ_ROWS rows each (see the module
 # docstring): ffz, p and alpha h' (attn_tail.FFZ_ROW_WORDS a row), and

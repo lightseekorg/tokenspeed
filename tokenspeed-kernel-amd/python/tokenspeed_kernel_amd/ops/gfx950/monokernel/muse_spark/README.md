@@ -51,7 +51,9 @@ registers them as `prepare_muse_spark_layer` and `muse_spark_layer_decode`.
   regions (`layer.FIXED`: the attention's zero-sentinel words, `part_zs`,
   4 MiB, and the MoE tail's fixed peer regions `ffz`, `ffzs`, `rz` and
   `cmbz`) at `layer.FIXED_BASE`, past the rows of every plan, so every row
-  count finds them at the same pairs.
+  count finds them at the same pairs. `layer.WORDS` names the regions
+  that hold plain words in every launch, so a stage that puts tagged pairs
+  into one does not compile (`Plan.words`).
 - The launcher's docstring lists every operand.
 
 ### Serving

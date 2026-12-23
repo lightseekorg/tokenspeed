@@ -81,6 +81,8 @@ SUMS = gl.constexpr(4)  # partial sums a tail task puts (see tail_stages)
 PEERS = ("red", "ss1", "xin", "xflag")
 # The peer regions that hold flags (Plan.flags).
 FLAGS = ("xflag",)
+# The region that holds plain words (Plan.words).
+WORDS = ("xin",)
 # ffz (moe_tail), the zero-sentinel words that the out tasks read: a fixed
 # peer region of FFZ_ROWS rows (the most a launch serves, layer.MAX_ROWS) of
 # FFZ_ROW_WORDS words, at the same words for every row count. A row holds the
