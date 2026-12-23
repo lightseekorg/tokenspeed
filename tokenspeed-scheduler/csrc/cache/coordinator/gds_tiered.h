@@ -60,8 +60,11 @@ struct HostCleaningCandidate {
     ContentHash hash;
     double score;
     std::uint64_t sequence;
+    // Dirty Host keys already ordered by (boundary_tokens asc, is_state asc, group_id asc, page_offset asc).
     std::vector<CacheKey> keys;
+    std::vector<std::int32_t> key_boundary_tokens;
     std::vector<CacheKey> disk_dependencies;
+    std::vector<std::int32_t> disk_dependency_boundary_tokens;
 };
 // Stop at the write budget without expanding the remaining candidate paths.
 void VisitGdsHostCleaningCandidates(const CacheStore& store, const std::function<bool(HostCleaningCandidate)>& visit);
