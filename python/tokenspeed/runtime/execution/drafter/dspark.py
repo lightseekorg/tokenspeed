@@ -19,6 +19,8 @@
 
 Static Markov head and fixed verify window. Each Markov step uses the shared
 sampler, on this rank's vocabulary shard when the sampled rows stay sharded.
+Greedy point proposals take each step's argmax instead and record no q, over
+this rank's shard when the shards tile the vocabulary.
 No confidence head / SPS-STS / ragged verify.
 """
 
@@ -26,20 +28,34 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
+from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.sampling.draft import prepare_draft_anchor
+from tokenspeed_kernel.ops.sampling.draft import (
+    DraftGreedyWorkspace,
+    draft_greedy_pick,
+    draft_greedy_shard_keys,
+    draft_greedy_step,
+    draft_greedy_workspace,
+    prepare_draft_anchor,
+)
 
 # Bypasses the registry: tokenspeed-kernel has no family-level Markov logits op.
 from tokenspeed_kernel.ops.sampling.triton import dspark_markov_shard_logits
 from typing_extensions import override
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+from tokenspeed.runtime.distributed.comm_ops import all_gather_single
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.models.dspark import VanillaMarkov
+from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 
 
 class DSpark(DFlash):
@@ -59,6 +75,78 @@ class DSpark(DFlash):
             )
         # Set by keep_draft_logits_vocab_sharded: sampled steps stay on this rank's shard.
         self._samples_vocab_shard = False
+        # Set by bind_sampling_backend for point proposals: the walk takes greedy steps.
+        self._greedy_workspace: DraftGreedyWorkspace | None = None
+        # Each step's shard keys and every rank's, when the greedy walk stays on this rank's shard.
+        self._greedy_keys: torch.Tensor | None = None
+        self._greedy_gathered_keys: torch.Tensor | None = None
+
+    @override
+    def supports_point_proposals(self) -> bool:
+        """Whether a greedy walk may propose bare token IDs.
+
+        The walk takes the tiled sampler's greedy draw over the gathered head,
+        so a DP-shared head and the bitwise envelopes' canonical draw keep q.
+        """
+        return (
+            not self._shares_dp_head
+            and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+        )
+
+    @override
+    def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
+        super().bind_sampling_backend(sampling_backend)
+        if self.runtime_states is None or not self.runtime_states.point_proposals:
+            return
+        max_bs = self.input_buffers.max_bs
+        device = self.runtime_states.device
+        self._greedy_workspace = draft_greedy_workspace(max_bs, device)
+        if self._greedy_shards_tile_vocab():
+            width = max_bs + max_bs % 2
+            tp_size = self.logits_processor.tp_size
+            self._greedy_keys = torch.zeros(width, dtype=torch.int64, device=device)
+            self._greedy_gathered_keys = torch.zeros(
+                tp_size * width, dtype=torch.int64, device=device
+            )
+
+    def _markov_shard_fits(self) -> bool:
+        """Whether a Markov step can run on this rank's raw head shard (see ``keep_draft_logits_vocab_sharded``)."""
+        if self._shares_dp_head:
+            return False
+        head = self.lm_head
+        processor = self.logits_processor
+        markov = self.markov_head
+        return (
+            isinstance(head, VocabParallelEmbedding)
+            and processor.logit_scale is None
+            and not processor.final_logit_softcapping
+            and isinstance(markov, VanillaMarkov)
+            and int(head.shard_indices.org_vocab_start_index)
+            + int(head.shard_indices.num_org_elements)
+            <= int(markov.markov_w2.weight.shape[0])
+            and head.weight.dtype == torch.bfloat16
+            and markov.markov_w1.weight.dtype == torch.bfloat16
+            and markov.markov_w2.weight.dtype == torch.bfloat16
+        )
+
+    def _greedy_shards_tile_vocab(self) -> bool:
+        """Whether the greedy walk takes each step over this rank's shard.
+
+        Equal unpadded shards without added tokens and a Markov head over the
+        whole vocabulary: the shards' columns are the gathered row's, every
+        rank decides alike, and the shard GEMMs are the gathered row's.
+        """
+        if not self._markov_shard_fits():
+            return False
+        head = self.lm_head
+        tp_size = self.logits_processor.tp_size
+        vocab = int(head.org_vocab_size)
+        return (
+            tp_size > 1
+            and int(head.num_embeddings) == vocab
+            and int(head.num_embeddings_per_partition) * tp_size == vocab
+            and vocab <= int(self.markov_head.markov_w2.weight.shape[0])
+        )
 
     @override
     def keep_draft_logits_vocab_sharded(
@@ -79,23 +167,12 @@ class DSpark(DFlash):
         Returns:
             Whether the sampled steps stay on this rank's shard.
         """
-        if self._shares_dp_head:
-            return False
-        head = self.lm_head
-        processor = self.logits_processor
-        markov = self.markov_head
         if (
-            not isinstance(head, VocabParallelEmbedding)
-            or int(head.shard_indices.org_vocab_start_index) != vocab_start
-            or processor.logit_scale is not None
-            or processor.final_logit_softcapping
-            or not isinstance(markov, VanillaMarkov)
-            or vocab_start + int(head.shard_indices.num_org_elements)
-            > int(markov.markov_w2.weight.shape[0])
-            or head.weight.dtype != torch.bfloat16
-            or markov.markov_w1.weight.dtype != torch.bfloat16
-            or markov.markov_w2.weight.dtype != torch.bfloat16
-            or not processor.keep_sampled_logits_vocab_sharded(head, supports)
+            not self._markov_shard_fits()
+            or int(self.lm_head.shard_indices.org_vocab_start_index) != vocab_start
+            or not self.logits_processor.keep_sampled_logits_vocab_sharded(
+                self.lm_head, supports
+            )
         ):
             return False
         self._samples_vocab_shard = True
@@ -111,14 +188,19 @@ class DSpark(DFlash):
         block_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Semi-autoregressive proposal using the configured shared draft sampler."""
-        self._require_draft_sampler()
+        if self._greedy_workspace is None:
+            self._require_draft_sampler()
+        greedy_shard = self._greedy_keys is not None
         if block_logits is None:
             block_logits = self._block_base_logits(
-                draft_hidden, full_vocab=not self._samples_vocab_shard
+                draft_hidden,
+                full_vocab=not (self._samples_vocab_shard or greedy_shard),
             )
         if self._samples_vocab_shard:
             next_tokens[:, 0] = block_ids[:, 0]
             self._sampled_shard_walk(block_logits, next_tokens)
+        elif greedy_shard:
+            self._greedy_shard_walk(block_logits, block_ids[:, 0], next_tokens)
         else:
             self._sampled_walk(block_logits, block_ids[:, 0], next_tokens)
         return next_tokens
@@ -135,10 +217,55 @@ class DSpark(DFlash):
         for k in range(1, self.spec_num_tokens):
             logits = block_logits[k - 1]
             last = k == self.spec_num_tokens - 1
+            bias = self._project_step_bias(latent, 0, logits.shape[-1])
+            next_embedding = None if last else (table, latent)
+            if self._greedy_workspace is not None:
+                draft_greedy_step(
+                    logits,
+                    self._greedy_workspace,
+                    bias=bias,
+                    out=next_tokens[:, k],
+                    next_embedding=next_embedding,
+                )
+                continue
             self.draft_sampler.propose(
                 logits,
                 step=k - 1,
-                bias=self._project_step_bias(latent, 0, logits.shape[-1]),
+                bias=bias,
+                out=next_tokens[:, k],
+                next_embedding=next_embedding,
+            )
+
+    def _greedy_shard_walk(
+        self,
+        block_logits: torch.Tensor,
+        anchors: torch.Tensor,
+        next_tokens: torch.Tensor,
+    ) -> None:
+        """Greedy steps over this rank's shard: one key per row, then every rank's best."""
+        start = int(self.lm_head.shard_indices.org_vocab_start_index)
+        columns = int(block_logits.shape[-1])
+        rows = int(next_tokens.shape[0])
+        # The one-hop exchange moves 16-byte units: odd row counts send a spare key.
+        width = rows + rows % 2
+        processor = self.logits_processor
+        keys = self._greedy_keys[:width]
+        gathered = self._greedy_gathered_keys[: processor.tp_size * width]
+        table = self.markov_head.markov_w1.weight
+        latent = prepare_draft_anchor(table, anchors, next_tokens[:, 0])
+        for k in range(1, self.spec_num_tokens):
+            bias = self._project_step_bias(latent, start, columns)
+            draft_greedy_shard_keys(
+                block_logits[k - 1],
+                self._greedy_workspace,
+                bias=bias,
+                vocab_start=start,
+                out=keys[:rows],
+            )
+            all_gather_single(gathered, keys, processor.tp_group)
+            last = k == self.spec_num_tokens - 1
+            draft_greedy_pick(
+                gathered.view(processor.tp_size, width)[:, :rows],
                 out=next_tokens[:, k],
                 next_embedding=None if last else (table, latent),
             )

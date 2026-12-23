@@ -322,7 +322,11 @@ position. The batch stream keeps its pre-round offset.
 Base DFlash, static Markov DSpark, Inkling2 and DFlash2 Domino use the
 shared proposal sampler for both greedy and stochastic requests. A greedy
 draw records unit mass at the selected token. Each drafter requires a bound
-sampler before it can write a candidate block. The sparse DFlash2 selector
+sampler before it can write a candidate block. On the `greedy` backend, static
+Markov DSpark proposes point IDs instead, the tiled sampler's greedy draw
+outside the bitwise envelopes. When equal, unpadded tensor-parallel shards
+tile the vocabulary, each Markov step runs on the rank's own shard and
+exchanges one best key per row, not the logits. The sparse DFlash2 selector
 records its own conditional probabilities and token IDs.
 
 `DFLASH` and `DSPARK` are block drafters: one draft forward proposes a whole
