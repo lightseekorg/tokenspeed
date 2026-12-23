@@ -92,12 +92,12 @@ _SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none")
 SPECULATIVE_SAMPLING_BACKENDS = frozenset(
     {"flashinfer", "flashinfer_full", "sonic", "triton"}
 )
-# The one backend whose verify reads the DFlash2 candidate selector's sparse
-# draft q (RuntimeStates.future_draft_q): a DFlash2 draft needs it. A base DFLASH
-# draft or a v2 Domino corrector records the dense q and takes
-# SPECULATIVE_SAMPLING_BACKENDS; under block verification every DFLASH draft
-# records the dense q, on either. DFlash.bind_sampling_backend checks the
-# pairing once the draft is loaded.
+# The one backend whose standard token-wise verify reads the DFlash2 candidate
+# selector's sparse draft q (RuntimeStates.future_draft_q). With dense
+# verifiers (flashinfer, flashinfer_full, sonic) or under block verification,
+# DFlash2 records dense whole-vocabulary rows through the shared proposal
+# sampler instead. A base DFLASH draft or a v2 Domino corrector always records
+# dense rows (refused under token-wise triton by DFlash.bind_sampling_backend).
 DFLASH_SPECULATIVE_SAMPLING_BACKEND = "triton"
 
 # Usable range of --spec-reject-draft-prob-threshold. The sentinel rows are
@@ -6111,13 +6111,18 @@ class ServerArgs:
             "coin * q(x) < p(x) instead of the target-only rule (vLLM's "
             "draft_sample_method=probabilistic). Needs EAGLE3, MTP, DSPARK or "
             "DFLASH with a base draft, with --speculative-eagle-topk 1 and the "
-            "flashinfer or flashinfer_full sampling backend, EAGLE4 on "
+            "flashinfer, flashinfer_full, or sonic sampling backend, EAGLE4 on "
             "EAGLE-Harness (--speculative-exec-mode 0 or 1, trees or chains) "
-            "and the flashinfer backend, or DFLASH with a DFlash2 (candidate "
-            "selector) draft and the triton backend; refused on the prefill "
-            "role of a disaggregated deployment. Every drafter but a DFlash2 "
-            "draft costs a per-request fp32 draft distribution buffer; see "
-            "docs/configuration/server.md.",
+            "and the flashinfer or triton backend, or DFLASH with a DFlash2 "
+            "(candidate selector) draft on triton (sparse q under standard "
+            "verification, dense q under block verification) or flashinfer, "
+            "flashinfer_full, or sonic (dense q, where top-p-only requests also "
+            "sample proposals); refused on the prefill role of a disaggregated "
+            "deployment. Every dense path — including DFlash2 on flashinfer, "
+            "flashinfer_full, sonic, or block verification — allocates a "
+            "per-request full-vocabulary fp32 draft distribution buffer; only "
+            "DFlash2 under token-wise triton uses the compact sparse table. See "
+            "docs/configuration/speculative-decoding.md.",
         )
         parser.add_argument(
             "--enable-draft-forward-batch-invariant",

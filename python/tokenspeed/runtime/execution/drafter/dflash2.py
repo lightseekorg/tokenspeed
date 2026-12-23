@@ -25,15 +25,16 @@ against each of the previous step's ``K`` candidates; the walk then picks one
 candidate per step. Greedy requests take the best edge (lowest index on ties).
 Under ``--enable-speculative-sampling`` a sampling request instead draws each
 step's candidate from ``q = softmax(scores / T)`` over the ``K`` edges out of
-the previously drawn one, and the walk records ``q`` per step in
-``RuntimeStates.future_draft_q`` (a sparse q: ``K`` entries per step, not the
-vocabulary) so the next round's verify can run rejection sampling against it.
-Under block verification the verifier reads a dense q instead: each step's
-draw goes through the shared proposal sampler, over a vocabulary row holding
-the edges' scores at their candidates and -inf elsewhere, which records q as
-a whole-vocabulary row, zero off the candidates. Block verification checks it
-against the exact top-k / top-p target law, so requests served by top-p alone
-sample too, where the sparse verify falls back to exact match.
+the previously drawn one. When the verifier reads sparse tables (token-wise
+``triton``), the walk records ``q`` per step in ``RuntimeStates.future_draft_q``
+(a sparse q: ``K`` entries per step, not the vocabulary). When paired with a
+dense verifier (``flashinfer``, ``flashinfer_full``, ``sonic``) or under block
+verification, each step's draw goes through the shared proposal sampler over a
+vocabulary row holding the edges' scores at their candidates and ``-inf``
+elsewhere, recording ``q`` as a whole-vocabulary row (zero off the candidates)
+in ``RuntimeStates.draft_probs``; because those verifiers evaluate the exact
+filtered target law, requests served by top-p alone also sample proposals on
+the dense path, where the sparse verify falls back to exact match.
 """
 
 from __future__ import annotations
