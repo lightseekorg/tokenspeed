@@ -847,9 +847,9 @@ class HostConfig:
     # rounds and single_round; None plans prefill every round. See
     # ``ServerArgs.prefill_delay``.
     prefill_delay: tuple[int, int, bool] | None
+    prefill_delay_min_tokens: int
+    prefill_delay_release_window: int
     prefill_execution_time_new_tokens_buckets: tuple[int, ...] = ()
-    prefill_delay_min_tokens: int = 0
-    prefill_delay_release_window: int = 0
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -2034,7 +2034,6 @@ class HostBootstrap:
                 if server_args.reasoning_parser
                 else None
             )
-            # Keep the native bootstrap fields stable across launcher versions.
             self.config = HostConfig(
                 handshake_address=server_args.zmq_handshake_endpoint(),
                 engine_index=server_args.zmq_engine_index + dp_rank,

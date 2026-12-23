@@ -804,17 +804,10 @@ impl HostConfig {
                     })
                 }
             },
-            // Earlier bootstraps have only the ordinary gate tuple.
-            prefill_delay_min_tokens: config
-                .getattr_opt("prefill_delay_min_tokens")?
-                .map(|v| v.extract())
-                .transpose()?
-                .unwrap_or_default(),
+            prefill_delay_min_tokens: config.getattr("prefill_delay_min_tokens")?.extract()?,
             prefill_delay_release_window: config
-                .getattr_opt("prefill_delay_release_window")?
-                .map(|v| v.extract())
-                .transpose()?
-                .unwrap_or_default(),
+                .getattr("prefill_delay_release_window")?
+                .extract()?,
             batch_log: BatchLogConfig {
                 enabled: config.getattr("batch_log")?.extract()?,
                 decode_log_interval: config.getattr("decode_log_interval")?.extract()?,

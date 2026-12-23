@@ -5308,7 +5308,7 @@ class ServerArgs:
             type=int,
             default=ServerArgs.prefill_delay_min_tokens,
             help="A single idle replica may request early admission when the "
-            "uncached prompt suffix is strictly shorter than this threshold. "
+            "uncached prompt suffix is strictly shorter than this threshold, excluding replayed cache tokens. "
             "Requires attention DP and both gate intervals. Set to at least 2 or zero to disable it.",
         )
         delay.add_argument(

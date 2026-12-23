@@ -186,7 +186,10 @@ precedence. Only a single submitted prompt below the watermark qualifies.
   bypass a missing or expired lease by claiming a local hit.
 
 The estimate only nominates a candidate. Admission checks the bound on
-the actual work after matching the live prefix. A displaced tail or a
+the uncached suffix after matching the live prefix. The threshold counts
+new prompt tokens. It excludes replay of cached tokens needed to rebuild
+model state. For example, a 128-token replay window can add up to 128
+tokens to the first forward. The ordinary chunk budget still covers replay. A displaced tail or a
 cold fallback that would exceed the limit must wait for a regular window.
 
 In the existing demand word, 0 means no demand, 1 means regular demand
