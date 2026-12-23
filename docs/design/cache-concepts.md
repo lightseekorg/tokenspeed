@@ -417,11 +417,19 @@ and a parent of a cached group empties only once the walk reaches its newest
 entry: when placement has mixed access epochs inside parents, that is most of
 the cache, and `Minimize` hands nearly all of it back. Each non-State cached
 group's Device and Host indexes therefore keep, per LCM parent, its entry count
-and newest access epoch (`PrefixCacheIndex::ParentEntries`), and both Device
+and newest access epoch (`PrefixCacheIndex::ParentEntries`) — and, for packed
+groups (`packing > 1`), an ordered parent index keyed by `(newest_access_epoch,
+lcm_block_id)` with lazy suspension of pinned or partially-unpublished parents
+(restored allocation-free via `CacheBlockUniqueObserver` on pin release or via
+`BlockPool::ParentReleaseHook` on non-empty parent release, and on publication
+completing the parent); `packing == 1` groups read directly from
+`available_order`. Both Device
 (`DeviceEvictionPlanner::candidatesThroughParentFit`) and single-shot Host placement
 (`TierEvictionPlanner::FitWhole`) build the walk's selection through the
 demand's first fit via `PlanParentFitEviction`: merging non-State
-`EmptiableParents`, a State-only checkpoint-aging traversal (preserving
+`EmptiableParents` (which consumes these maintained orders without scanning
+the pool or repeatedly popping suspended pinned parents), a State-only
+checkpoint-aging traversal (preserving
 `StaysAged` and Host boundary sibling expansion) with request reclaims, and
 lazy per-group hole cursors only for non-State groups that still need holes,
 leaving out non-emptying entries of groups whose holes already suffice. This is

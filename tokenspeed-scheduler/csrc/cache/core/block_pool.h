@@ -174,9 +174,44 @@ public:
         }
     }
 
+    // RAII hook invoked when Release() decrements a shared LCM parent's
+    // occupied_count while the parent still holds at least one occupant.
+    // Confined to the scheduler control thread; at most one hook per group.
+    class ParentReleaseHook {
+    public:
+        using Callback = void (*)(void*, std::int32_t, std::int32_t) noexcept;
+
+        ParentReleaseHook() noexcept = default;
+        ParentReleaseHook(const ParentReleaseHook&) = delete;
+        ParentReleaseHook& operator=(const ParentReleaseHook&) = delete;
+        ~ParentReleaseHook() noexcept { Reset(); }
+
+        void Bind(BlockPool& pool, std::uint32_t group_id, Callback callback, void* context) noexcept;
+        void Reset() noexcept;
+
+    private:
+        friend class BlockPool;
+
+        void notify(std::int32_t lcm_block_id, std::int32_t remaining_occupied) const noexcept {
+            callback_(context_, lcm_block_id, remaining_occupied);
+        }
+
+        BlockPool* pool_{nullptr};
+        std::uint32_t group_id_{0};
+        Callback callback_{nullptr};
+        void* context_{nullptr};
+    };
+
     BlockPool(const BlockPool&) = delete;
     BlockPool& operator=(const BlockPool&) = delete;
-    ~BlockPool() noexcept { FatalCheck(NumOccupiedSlots() == 0, "BlockPool destroyed with live block references"); }
+    ~BlockPool() noexcept {
+        for (GroupAvailability& group : group_availability_) {
+            if (group.parent_release_hook != nullptr) {
+                group.parent_release_hook->Reset();
+            }
+        }
+        FatalCheck(NumOccupiedSlots() == 0, "BlockPool destroyed with live block references");
+    }
 
     const std::shared_ptr<HostTailPool>& HostTails() const { return tails_; }
 
@@ -537,6 +572,9 @@ public:
             auto& first = parent.first_free_slots[slot % buckets];
             first = std::min(first, location.slot_index);
             addAvailability(group, parent, location.lcm_block_id);
+            if (group.parent_release_hook != nullptr) {
+                group.parent_release_hook->notify(location.lcm_block_id, parent.occupied_count);
+            }
         }
     }
 
@@ -574,6 +612,7 @@ private:
         std::vector<std::int64_t> free_slots_by_bucket;
         std::vector<std::set<ParentOrder>> parents_by_bucket;
         std::unique_ptr<L1MappedHostSlots> l1_mapped_host;
+        ParentReleaseHook* parent_release_hook{nullptr};
 
         std::size_t FreeSlots() const noexcept {
             std::int64_t total = 0;
@@ -1055,5 +1094,31 @@ private:
     // Words of a wide parent's occupancy bits; 0 when every packing fits inline.
     std::size_t wide_occupancy_words_{0};
 };
+
+inline void BlockPool::ParentReleaseHook::Bind(BlockPool& pool, std::uint32_t group_id, Callback callback,
+                                               void* context) noexcept {
+    Reset();
+    FatalCheck(callback != nullptr, "a parent release hook requires a callback");
+    GroupAvailability& group = pool.placement(group_id);
+    FatalCheck(group.parent_release_hook == nullptr, "a group binds at most one parent release hook");
+    pool_ = &pool;
+    group_id_ = group_id;
+    callback_ = callback;
+    context_ = context;
+    group.parent_release_hook = this;
+}
+
+inline void BlockPool::ParentReleaseHook::Reset() noexcept {
+    if (pool_ == nullptr) {
+        return;
+    }
+    GroupAvailability& group = pool_->placement(group_id_);
+    FatalCheck(group.parent_release_hook == this, "parent release hook registration mismatch");
+    group.parent_release_hook = nullptr;
+    pool_ = nullptr;
+    group_id_ = 0;
+    callback_ = nullptr;
+    context_ = nullptr;
+}
 
 }  // namespace tokenspeed

@@ -1968,9 +1968,244 @@ TEST(PrefixCacheIndexParentEntriesTest, MatchesAFullScanAcrossEveryEntryChange) 
                 ASSERT_EQ(tracked[id].count_at_newest, expected[id].count_at_newest) << iteration << " parent " << id;
             }
         }
+        // Periodically drain NextParentEpoch (exercising lazy pin and
+        // unpublished-occupant suspension + resumption) and verify exact
+        // parity with a brute-force scan over all fully-cached unpinned parents.
+        if (iteration % 7 == 0) {
+            std::vector<std::pair<std::uint64_t, std::int32_t>> expected_emptiable;
+            for (std::int32_t id = 1; id <= kParents; ++id) {
+                const std::int32_t occupied = pool.OccupiedCount(id);
+                if (occupied <= 0 || expected[static_cast<std::size_t>(id)].count != occupied) {
+                    continue;
+                }
+                if (index.ParentIsFullyEvictable(pool, id, kPacking)) {
+                    expected_emptiable.emplace_back(expected[static_cast<std::size_t>(id)].newest_access_epoch, id);
+                }
+            }
+            std::ranges::sort(expected_emptiable);
+
+            std::vector<std::pair<std::uint64_t, std::int32_t>> observed_emptiable;
+            PrefixCacheIndex::ParentEvictionCursor cursor = index.MakeParentEvictionCursor(pool);
+            std::vector<PrefixCacheIndex::EvictionCandidate> candidates;
+            std::vector<PrefixCacheIndex::ParentCandidateSlice> slices;
+            std::vector<std::pair<std::uint32_t, CacheBlockLocation>> discovered_pins;
+            while (const auto epoch = index.NextParentEpoch(pool, cursor, std::numeric_limits<std::uint64_t>::max(),
+                                                            candidates, slices, discovered_pins)) {
+                for (const auto& slice : slices) {
+                    ASSERT_GT(slice.count, 0u);
+                    observed_emptiable.emplace_back(*epoch, candidates[slice.first].location.lcm_block_id);
+                }
+                candidates.clear();
+                slices.clear();
+            }
+            std::ranges::sort(observed_emptiable);
+            ASSERT_EQ(observed_emptiable, expected_emptiable) << "iteration " << iteration;
+        }
     }
     pins.clear();
     private_blocks.clear();
+}
+
+TEST(PrefixCacheIndexParentEntriesTest, PackedParentSuspensionHandlesPinRelocateInvalidateAndPrivateRelease) {
+    constexpr std::uint32_t kGroupId = 0;
+    constexpr std::int32_t kPacking = 4;
+    BlockPool pool(/*num_lcm_blocks=*/3, {kPacking});
+    PrefixCacheIndex index(kGroupId);
+    index.TrackParentEntries(pool);
+
+    const auto collect_parents = [&] {
+        std::vector<std::pair<std::uint64_t, std::int32_t>> out;
+        PrefixCacheIndex::ParentEvictionCursor cursor = index.MakeParentEvictionCursor(pool);
+        std::vector<PrefixCacheIndex::EvictionCandidate> candidates;
+        std::vector<PrefixCacheIndex::ParentCandidateSlice> slices;
+        std::vector<std::pair<std::uint32_t, CacheBlockLocation>> pins;
+        while (const auto epoch = index.NextParentEpoch(pool, cursor, std::numeric_limits<std::uint64_t>::max(),
+                                                        candidates, slices, pins)) {
+            for (const auto& slice : slices) {
+                out.emplace_back(*epoch, candidates[slice.first].location.lcm_block_id);
+            }
+            candidates.clear();
+            slices.clear();
+        }
+        return out;
+    };
+
+    // 1) Parent 1 holds a pinned entry at slot 0 and unpinned entry at slot 1.
+    CacheBlockRef b0 = pool.AcquireBlock(kGroupId);
+    CacheBlockRef b1 = pool.AcquireBlock(kGroupId);
+    ASSERT_EQ(b0->Location().lcm_block_id, 1);
+    ASSERT_EQ(b1->Location().lcm_block_id, 1);
+    const CacheKey k0{.group_id = kGroupId, .content_hash = ContentHash{"k0"}};
+    const CacheKey k1{.group_id = kGroupId, .content_hash = ContentHash{"k1"}};
+    index.Register(pool, b0, k0, /*access_epoch=*/10, 0, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    index.Register(pool, b1, k1, /*access_epoch=*/20, 1, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    b1.reset();  // slot 1 unpinned; slot 0 stays pinned via b0.
+
+    // First scan discovers pin on slot 0 and suspends parent 1.
+    EXPECT_TRUE(collect_parents().empty());
+    // While suspended, parent 1 is absent from parent_eviction_order so PeekParentEpoch is nullopt.
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+
+    // Touch slot 0 to a newer epoch while parent 1 is suspended; epoch update must carry over on resume.
+    index.Register(pool, b0, k0, /*access_epoch=*/50, 0, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+
+    // Relocate watched slot 0 to slot 2 inside the SAME parent 1 -> must resume parent 1 without dangling observer.
+    CacheBlockRef b2 = pool.AcquireBlock(kGroupId);
+    ASSERT_EQ(b2->Location(), (CacheBlockLocation{1, 2}));
+    index.Relocate(pool, {1, 0}, b2);
+    b0.reset();  // Releases old slot 0 without touching parent 1's resumed state.
+    // Still pinned by b2, so scan suspends parent 1 on pinned_slot == 2.
+    EXPECT_TRUE(collect_parents().empty());
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+
+    // Drop b2 -> CacheBlockUniqueObserver restores parent 1 at updated epoch 50.
+    b2.reset();
+    EXPECT_EQ(collect_parents(), (std::vector<std::pair<std::uint64_t, std::int32_t>>{{50, 1}}));
+
+    // 2) Add an unpublished private block into parent 1 -> scan suspends parent 1 waiting for release/register.
+    CacheBlockRef priv = pool.AcquireBlock(kGroupId);
+    ASSERT_EQ(priv->Location().lcm_block_id, 1);
+    EXPECT_TRUE(collect_parents().empty());
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+
+    // Publishing `priv` as a fresh entry at epoch 60 completes parent 1 -> resumes parent 1!
+    const CacheKey k2{.group_id = kGroupId, .content_hash = ContentHash{"k2"}};
+    index.Register(pool, priv, k2, /*access_epoch=*/60, 2, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    priv.reset();
+    EXPECT_EQ(collect_parents(), (std::vector<std::pair<std::uint64_t, std::int32_t>>{{60, 1}}));
+
+    // 3) Evict one cached entry so parent 1 has 2 free slots, acquire two unpublished private
+    //    blocks, suspend parent 1, and verify only releasing the last private block resumes it.
+    ASSERT_TRUE(index.Evict(pool, {1, 1}).has_value());
+    CacheBlockRef priv2 = pool.AcquireBlock(kGroupId);
+    CacheBlockRef priv3 = pool.AcquireBlock(kGroupId);
+    ASSERT_EQ(priv2->Location().lcm_block_id, 1);
+    ASSERT_EQ(priv3->Location().lcm_block_id, 1);
+    EXPECT_TRUE(collect_parents().empty());
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+    priv2.reset();  // One private occupant still remains -> stays suspended without spurious wake.
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+    priv3.reset();  // Last private occupant leaves (remaining_occupied == parent.count) -> resumes!
+    EXPECT_EQ(collect_parents(), (std::vector<std::pair<std::uint64_t, std::int32_t>>{{60, 1}}));
+
+    // 4) Suspend parent 1 on a pin, then Invalidate() the tier -> must leave parent_eviction_order empty with no
+    // dangling refs.
+    CacheBlockRef pin = index.Find(pool, k2);
+    ASSERT_TRUE(pin);
+    EXPECT_TRUE(collect_parents().empty());
+    index.Invalidate(pool);
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+    pin.reset();
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 3);
+}
+
+TEST(PrefixCacheIndexParentEntriesTest, PackedParentInvalidatingWatchedSlotResumesAndClearsObserver) {
+    constexpr std::uint32_t kGroupId = 0;
+    constexpr std::int32_t kPacking = 4;
+    BlockPool pool(/*num_lcm_blocks=*/2, {kPacking});
+    PrefixCacheIndex index(kGroupId);
+    index.TrackParentEntries(pool);
+
+    const auto collect_parents = [&] {
+        std::vector<std::pair<std::uint64_t, std::int32_t>> out;
+        PrefixCacheIndex::ParentEvictionCursor cursor = index.MakeParentEvictionCursor(pool);
+        std::vector<PrefixCacheIndex::EvictionCandidate> candidates;
+        std::vector<PrefixCacheIndex::ParentCandidateSlice> slices;
+        std::vector<std::pair<std::uint32_t, CacheBlockLocation>> pins;
+        while (const auto epoch = index.NextParentEpoch(pool, cursor, std::numeric_limits<std::uint64_t>::max(),
+                                                        candidates, slices, pins)) {
+            for (const auto& slice : slices) {
+                out.emplace_back(*epoch, candidates[slice.first].location.lcm_block_id);
+            }
+            candidates.clear();
+            slices.clear();
+        }
+        return out;
+    };
+
+    // Case 1: Extra copy keeps b0's refcount above 1 across Invalidate(k0) so
+    // finishRelease does not fire pin_observer and resuming parent 1 depends on
+    // uncountInParent calling ParentEvictionOrder::OnSlotRemoved.
+    CacheBlockRef b0 = pool.AcquireBlock(kGroupId);
+    CacheBlockRef b0_extra = b0;
+    CacheBlockRef b1 = pool.AcquireBlock(kGroupId);
+    CacheBlockRef b2 = pool.AcquireBlock(kGroupId);
+    ASSERT_EQ(b0->Location(), (CacheBlockLocation{1, 0}));
+    ASSERT_EQ(b1->Location(), (CacheBlockLocation{1, 1}));
+    ASSERT_EQ(b2->Location(), (CacheBlockLocation{1, 2}));
+    const CacheKey k0{.group_id = kGroupId, .content_hash = ContentHash{"watched-k0"}};
+    const CacheKey k1{.group_id = kGroupId, .content_hash = ContentHash{"sibling-k1"}};
+    const CacheKey k2{.group_id = kGroupId, .content_hash = ContentHash{"sibling-k2"}};
+    index.Register(pool, b0, k0, /*access_epoch=*/30, 0, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    index.Register(pool, b1, k1, /*access_epoch=*/20, 1, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    index.Register(pool, b2, k2, /*access_epoch=*/10, 2, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    b1.reset();
+    b2.reset();
+
+    EXPECT_TRUE(collect_parents().empty());
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+
+    ASSERT_TRUE(index.Invalidate(pool, k1));
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+
+    ASSERT_TRUE(index.Invalidate(pool, k0));
+    EXPECT_EQ(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)), std::optional<std::uint64_t>{10});
+
+    // Re-suspend on unpublished occupant; dropping b0_extra (refcount 2 -> 1)
+    // must keep parent 1 suspended until b0 is also released.
+    EXPECT_TRUE(collect_parents().empty());
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+    b0_extra.reset();
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+    EXPECT_TRUE(collect_parents().empty());
+    b0.reset();
+    EXPECT_EQ(collect_parents(), (std::vector<std::pair<std::uint64_t, std::int32_t>>{{10, 1}}));
+
+    ASSERT_TRUE(index.Evict(pool, {1, 2}).has_value());
+    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 2);
+
+    // Case 2: Same refcount > 1 check without an intermediate scan.
+    CacheBlockRef c0 = pool.AcquireBlock(kGroupId);
+    CacheBlockRef c0_extra = c0;
+    CacheBlockRef c1 = pool.AcquireBlock(kGroupId);
+    const std::int32_t parent_id = c0->Location().lcm_block_id;
+    ASSERT_EQ(c1->Location().lcm_block_id, parent_id);
+    const CacheKey m0{.group_id = kGroupId, .content_hash = ContentHash{"watched-m0"}};
+    const CacheKey m1{.group_id = kGroupId, .content_hash = ContentHash{"sibling-m1"}};
+    index.Register(pool, c0, m0, /*access_epoch=*/40, 0, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    index.Register(pool, c1, m1, /*access_epoch=*/15, 1, CacheBoundaryKind::kChunk, nullptr, nullptr);
+    c1.reset();
+
+    EXPECT_TRUE(collect_parents().empty());
+    EXPECT_FALSE(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)).has_value());
+
+    ASSERT_TRUE(index.Invalidate(pool, m0));
+    EXPECT_EQ(index.PeekParentEpoch(index.MakeParentEvictionCursor(pool)), std::optional<std::uint64_t>{15});
+    c0_extra.reset();
+    c0.reset();
+    EXPECT_EQ(collect_parents(), (std::vector<std::pair<std::uint64_t, std::int32_t>>{{15, parent_id}}));
+}
+
+TEST(PrefixCacheIndexParentEntriesTest, PackedIndexDestructionWithSuspendedPinnedParentIsClean) {
+    BlockPool pool(/*num_lcm_blocks=*/2, {4});
+    CacheBlockRef outliving_pin;
+    {
+        PrefixCacheIndex index(0);
+        index.TrackParentEntries(pool);
+        outliving_pin = pool.AcquireBlock(0);
+        index.Register(pool, outliving_pin, CacheKey{.group_id = 0, .content_hash = ContentHash{"stay"}}, 1, 0,
+                       CacheBoundaryKind::kChunk, nullptr, nullptr);
+        PrefixCacheIndex::ParentEvictionCursor cursor = index.MakeParentEvictionCursor(pool);
+        std::vector<PrefixCacheIndex::EvictionCandidate> candidates;
+        std::vector<PrefixCacheIndex::ParentCandidateSlice> slices;
+        std::vector<std::pair<std::uint32_t, CacheBlockLocation>> pins;
+        EXPECT_FALSE(index.NextParentEpoch(pool, cursor, 100, candidates, slices, pins).has_value());
+        EXPECT_EQ(pins.size(), 1u);
+    }
+    // Destroying outliving_pin after index death must not touch freed observer or pool hook.
+    outliving_pin.reset();
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
 }
 
 TEST(PrefixCacheIndexTest, DestructionWithOutlivingRefsUnbindsPinnedCountersCleanly) {

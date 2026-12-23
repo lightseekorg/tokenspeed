@@ -343,8 +343,9 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   whole step plus an inclusive check on `CacheCoordinator::Admit`. It further
   covers GDS eviction planning (`PlanGdsEviction` on single-chain recovery,
   `RunGdsIntervalsStep` / `PlanTieredDeviceEviction` on 12-group tiered
-  write-back and write-through caches, and `RunHybridPolicyStep` /
-  `PlanGdsEviction` on hybrid caches with partial Host mirroring), compact
+  write-back and write-through caches, and `RunHybridPolicyStep` (GDS with
+  `PlanGdsEviction` under partial Host mirroring, and LRU parent-fit planning)
+  on hybrid caches), compact
   `ForwardBatch` construction (`BuildForwardBatchStep`), fragmented `BlockPool`
   allocation and release (`RunBlockPoolAcquireStep` and
   `RunBlockPoolReleaseStep`), and sparse `GroupAllocator` steady-state appends
