@@ -1588,6 +1588,16 @@ def test_staging_buffer_reuses_and_grows_through_custom_allocator(
     assert grown.numel() == 100
     assert alloc_calls == [(64, torch.device("cpu")), (100, torch.device("cpu"))]
 
+    with pytest.raises(ValueError, match="at least 2"):
+        host_transfer_contract.StagingBuffer.with_stream_ring(
+            default_bytes=64, ring_size=1
+        )
+    ring_staging = host_transfer_contract.StagingBuffer.with_stream_ring(
+        default_bytes=64, ring_size=2
+    )
+    with pytest.raises(ValueError, match="only supported on npu"):
+        ring_staging.acquire_ring(torch.device("cpu"))
+
 
 def test_staged_dma_round_trip_chunks_multi_group_and_preserves_gaps(monkeypatch):
     module = _load_host_transfer_contract_module()
@@ -1849,7 +1859,13 @@ def test_staged_dma_coalesces_contiguous_extents_and_drains_per_chunk(monkeypatc
     ).bind(torch.device("cpu"), non_blocking=False)
     workspace = module.HostTransferWorkspace()
     staging = torch.empty(64, dtype=torch.uint8)
-    workspace.bind_staging_buffer(SimpleNamespace(acquire=lambda size, device: staging))
+    workspace.bind_staging_buffer(
+        SimpleNamespace(
+            acquire=lambda size, device: staging,
+            acquire_ring=lambda device: (),
+            ensure_healthy=lambda: None,
+        )
+    )
     # Blocks 1->host 2 (offset 32..64) and 2->host 3 (offset 64..96) share chunk 1
     # and are contiguous in both staging and host; block 3->host 5 (offset 128..160)
     # runs in chunk 2.
@@ -1952,3 +1968,791 @@ def test_staged_dma_coalesces_contiguous_extents_and_drains_per_chunk(monkeypatc
         ("d2h", (32, 32), 3, 71),
         ("h2d", (32, 32), 3, 71),
     ]
+
+
+def test_staged_layer_chunks_progressive_monotonic_partition():
+    module = _load_host_transfer_contract_module()
+    assert module.staged_layer_chunks(()) == ()
+    assert module.staged_layer_chunks(((0, 2),)) == ((0, 1, 0, 2),)
+    assert module.staged_layer_chunks(((0, 1), (1, 1))) == ((0, 2, 0, 2),)
+    assert module.staged_layer_chunks(((0, 1), (1, 2), (3, 1))) == (
+        (0, 2, 0, 3),
+        (2, 3, 3, 1),
+    )
+
+    # 54 layers (e.g., 48 target + 6 draft), including an empty layer at index 2.
+    slices = []
+    off = 0
+    for i in range(54):
+        rows = 0 if i == 2 else 2
+        slices.append((off, rows))
+        off += rows
+    chunks = module.staged_layer_chunks(tuple(slices))
+    assert chunks == (
+        (0, 2, 0, 4),
+        (2, 54, 4, off - 4),
+    )
+    assert sum(count for _, _, _, count in chunks) == off
+    assert [start for start, _, _, _ in chunks] == [0, 2]
+    assert [end for _, end, _, _ in chunks] == [2, 54]
+
+    # Deeper models stay at 2 stages (leading 2 layers + coalesced tail).
+    deep_chunks = module.staged_layer_chunks(tuple((i, 1) for i in range(100)))
+    assert deep_chunks == ((0, 2, 0, 2), (2, 100, 2, 98))
+
+    with pytest.raises(ValueError, match="offset"):
+        module.staged_layer_chunks(((1, 1),))
+    with pytest.raises(ValueError, match="non-negative"):
+        module.staged_layer_chunks(((0, -1),))
+
+
+def test_staged_dma_packing_aligned_chunking_and_coalescing(monkeypatch):
+    module = _load_host_transfer_contract_module()
+    geometry = module.build_host_transfer_geometry(
+        rows=(
+            (0, 0, 0, 32, 32, 0, 2, 32),
+            (1, 1, 0, 32, 32, 0, 1, 32),
+        ),
+        layer_slices=((0, 1), (1, 1)),
+        group_packing=(2, 1),
+        host_group_packing=(2, 1),
+        host_lcm_block_bytes=64,
+        num_host_lcm_blocks=4,
+        num_device_lcm_blocks=4,
+        num_device_buffers=2,
+    ).bind(torch.device("cpu"), non_blocking=False)
+    workspace = module.HostTransferWorkspace()
+    # 96 B fits 3 group-0 blocks (32 B each); packing=2 rounds chunk capacity
+    # down to 2 blocks (64 B = 1 full LCM block) rather than splitting it.
+    workspace.bind_staging_buffer(module.StagingBuffer(default_bytes=96))
+    count, _ = workspace.load_block_transfers(
+        ((0, 1, 1), (0, 2, 2), (0, 3, 3), (0, 4, 4)),
+        geometry=geometry,
+    )
+    block_rows, _ = workspace.commit_block_transfers(
+        count, torch.device("cpu"), non_blocking=False
+    )
+
+    dev0 = torch.zeros(160, dtype=torch.uint8)
+    dev1 = torch.full((160,), 0x77, dtype=torch.uint8)
+    host = torch.arange(256, dtype=torch.uint8)
+    staged_chunks = []
+    copy_chunks = []
+
+    def stage(addresses, rows, pairs, staging, direction, **chunk):
+        staged_chunks.append((chunk["target_group"], chunk["chunk_blocks"]))
+        start = chunk["chunk_start"]
+        for i, (block, _) in enumerate(pairs[start : start + chunk["chunk_blocks"]]):
+            staged = staging[i * 32 : (i + 1) * 32]
+            dev0[int(block) * 32 : (int(block) + 1) * 32].copy_(staged)
+
+    orig_copy = module._copy_staging_host
+
+    def record_copy(
+        direction,
+        staging,
+        host_buf,
+        staging_offsets,
+        host_offsets,
+        sizes,
+        *,
+        device,
+        stream,
+    ):
+        copy_chunks.append(tuple(sizes))
+        return orig_copy(
+            direction,
+            staging,
+            host_buf,
+            staging_offsets,
+            host_offsets,
+            sizes,
+            device=device,
+            stream=stream,
+        )
+
+    monkeypatch.setattr(module, "_stage_cache_blocks_triton", stage)
+    monkeypatch.setattr(module, "_copy_staging_host", record_copy)
+    workspace._address_table = torch.tensor(
+        [dev0.data_ptr(), dev1.data_ptr()], dtype=torch.uint64
+    )
+
+    module._transfer_staged_dma(
+        "h2d",
+        (dev0, dev1),
+        host,
+        geometry,
+        workspace,
+        block_rows,
+        None,
+        num_blocks=count,
+        geometry_offset=0,
+        num_geometry_rows=1,
+        grid_cap=4,
+    )
+
+    assert staged_chunks == [(0, 2), (0, 2)]
+    assert copy_chunks == [(64,), (64,)]
+    assert torch.equal(dev0[32:160], host[0:128])
+    assert torch.all(dev1 == 0x77)
+
+
+def test_staged_dma_npu_ring_chains_wraps_and_recovers_on_errors(monkeypatch):
+    from contextlib import contextmanager
+
+    module = _load_host_transfer_contract_module()
+    geometry = module.build_host_transfer_geometry(
+        rows=(
+            (0, 0, 0, 32, 32, 0, 1, 32),
+            (1, 1, 0, 32, 32, 0, 1, 32),
+        ),
+        layer_slices=((0, 1), (1, 1)),
+        group_packing=(1, 1),
+        host_group_packing=(1, 1),
+        host_lcm_block_bytes=32,
+        num_host_lcm_blocks=6,
+        num_device_lcm_blocks=6,
+        num_device_buffers=2,
+    ).bind(torch.device("cpu"), non_blocking=False)
+
+    class _FakeEvent:
+        fail_record = False
+
+        def __init__(self, idx):
+            self.idx = idx
+            self.recorded_on = []
+
+        def record(self, stream):
+            if _FakeEvent.fail_record:
+                raise RuntimeError("event record failed")
+            self.recorded_on.append(stream)
+
+    npu_device = SimpleNamespace(type="npu", index=0)
+
+    class _FakeStream:
+        def __init__(self, name, device=npu_device):
+            self.name = name
+            self.device = device
+            self.waited = []
+            self.sync_calls = 0
+
+        def wait_event(self, ev):
+            self.waited.append(ev)
+
+        def synchronize(self):
+            self.sync_calls += 1
+
+    ring_streams = []
+    events = []
+    active_stream = [None]
+
+    def make_ring_stream():
+        s = _FakeStream(f"ring-{len(ring_streams)}")
+        ring_streams.append(s)
+        return s
+
+    def make_event():
+        e = _FakeEvent(len(events))
+        events.append(e)
+        return e
+
+    @contextmanager
+    def stream_ctx(s):
+        prev = active_stream[0]
+        active_stream[0] = s
+        try:
+            yield
+        finally:
+            active_stream[0] = prev
+
+    @contextmanager
+    def _noop_device_ctx(_dev):
+        yield
+
+    default_current_stream = _FakeStream("current")
+    fake_dev_mod = SimpleNamespace(
+        Event=make_event,
+        stream=stream_ctx,
+        device=_noop_device_ctx,
+        current_stream=lambda _dev=None: default_current_stream,
+    )
+
+    dev0 = torch.zeros(224, dtype=torch.uint8)
+    dev1 = torch.zeros(224, dtype=torch.uint8)
+    host = torch.arange(192, dtype=torch.uint8)
+
+    class _FakeNpuTensor:
+        def __init__(self, backing):
+            self._backing = backing
+            self.device = npu_device
+            self.dtype = torch.uint8
+
+        def is_contiguous(self):
+            return True
+
+        def numel(self):
+            return self._backing.numel()
+
+        def data_ptr(self):
+            return self._backing.data_ptr()
+
+    staging_backing = torch.empty(32, dtype=torch.uint8)
+    staging_buf = module.StagingBuffer.with_stream_ring(
+        allocator=lambda n, _: _FakeNpuTensor(staging_backing[:n]),
+        default_bytes=32,
+        stream_factory=make_ring_stream,
+        ring_size=3,
+    )
+    workspace = module.HostTransferWorkspace()
+    workspace.bind_staging_buffer(staging_buf)
+    count, _ = workspace.load_block_transfers(
+        ((0, 1, 1), (0, 2, 2), (0, 3, 3), (1, 1, 4)),
+        geometry=geometry,
+    )
+    block_rows, _ = workspace.commit_block_transfers(
+        count, torch.device("cpu"), non_blocking=False
+    )
+    workspace._address_table = torch.tensor(
+        [dev0.data_ptr(), dev1.data_ptr()], dtype=torch.uint64
+    )
+
+    copy_streams = []
+    stage_streams = []
+    fail_on_call = [None]
+
+    def fake_copy(
+        direction,
+        staging,
+        host_buf,
+        staging_offsets,
+        host_offsets,
+        sizes,
+        *,
+        device,
+        stream,
+    ):
+        assert active_stream[0] is stream
+        copy_streams.append(stream.name)
+        if fail_on_call[0] == len(copy_streams):
+            raise RuntimeError("sdma failure mid-ring")
+        for s_off, h_off, size in zip(
+            staging_offsets, host_offsets, sizes, strict=True
+        ):
+            staging._backing[s_off : s_off + size].copy_(host_buf[h_off : h_off + size])
+
+    def fake_stage(addresses, rows, pairs, staging, direction, **chunk):
+        stage_streams.append(active_stream[0].name)
+        buf = dev0 if chunk["target_group"] == 0 else dev1
+        start = chunk["chunk_start"]
+        for i, (block, _) in enumerate(pairs[start : start + chunk["chunk_blocks"]]):
+            buf[int(block) * 32 : (int(block) + 1) * 32].copy_(
+                staging._backing[i * 32 : (i + 1) * 32]
+            )
+
+    monkeypatch.setattr(module, "_copy_staging_host", fake_copy)
+    monkeypatch.setattr(module, "_stage_cache_blocks_triton", fake_stage)
+    monkeypatch.setattr(torch, "get_device_module", lambda d: fake_dev_mod)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+
+    caller_stream = _FakeStream("load")
+    buffers = (_FakeNpuTensor(dev0), _FakeNpuTensor(dev1))
+
+    # 1. Normal 4-chunk load wraps a 3-stream ring and restores exact bytes.
+    module._transfer_staged_dma(
+        "h2d",
+        buffers,
+        host,
+        geometry,
+        workspace,
+        block_rows,
+        caller_stream,
+        num_blocks=count,
+        geometry_offset=0,
+        num_geometry_rows=2,
+        grid_cap=4,
+    )
+    assert len(ring_streams) == 3
+    assert copy_streams == ["ring-0", "ring-1", "ring-2", "ring-0"]
+    assert stage_streams == copy_streams
+    commit_ev, tail0, tail1, tail2, tail3 = events
+    assert commit_ev.recorded_on == [caller_stream]
+    assert ring_streams[0].waited == [commit_ev, tail2]
+    assert ring_streams[1].waited == [tail0]
+    assert ring_streams[2].waited == [tail1]
+    assert caller_stream.waited == [tail3]
+    assert torch.equal(dev0[32:128], host[0:96])
+    assert torch.equal(dev1[32:64], host[96:128])
+
+    # 2. Failure mid-ring still fences tail back onto caller_stream and next call waits on it.
+    copy_streams.clear()
+    stage_streams.clear()
+    caller_stream.waited.clear()
+    for s in ring_streams:
+        s.waited.clear()
+    fail_on_call[0] = 2
+    with pytest.raises(RuntimeError, match="sdma failure mid-ring"):
+        module._transfer_staged_dma(
+            "h2d",
+            buffers,
+            host,
+            geometry,
+            workspace,
+            block_rows,
+            caller_stream,
+            num_blocks=count,
+            geometry_offset=0,
+            num_geometry_rows=2,
+            grid_cap=4,
+        )
+    # Cursor continued from ring-1, failed on ring-2, recorded tail on ring-2, fenced caller_stream.
+    assert copy_streams == ["ring-1", "ring-2"]
+    failed_tail = staging_buf.ring_tail_event
+    assert failed_tail is not None
+    assert failed_tail.recorded_on == [ring_streams[2]]
+    assert caller_stream.waited == [failed_tail]
+
+    # Next call starts on ring-0 and waits on both new commit_ev and failed_tail.
+    fail_on_call[0] = None
+    for s in ring_streams:
+        s.waited.clear()
+    module._transfer_staged_dma(
+        "h2d",
+        buffers,
+        host,
+        geometry,
+        workspace,
+        block_rows,
+        caller_stream,
+        num_blocks=count,
+        geometry_offset=0,
+        num_geometry_rows=1,
+        grid_cap=4,
+    )
+    assert failed_tail in ring_streams[0].waited
+
+    # 3. If Event.record itself fails after enqueuing work, cur_stream synchronizes.
+    orig_syncs = [s.sync_calls for s in ring_streams]
+    orig_events_len = len(events)
+
+    class _FailOnTailEvent(_FakeEvent):
+        def record(self, stream):
+            if stream is not caller_stream:
+                raise RuntimeError("record tail failed")
+            super().record(stream)
+
+    monkeypatch.setattr(
+        fake_dev_mod,
+        "Event",
+        lambda: _FailOnTailEvent(len(events)),
+    )
+    with pytest.raises(RuntimeError, match="record tail failed"):
+        module._transfer_staged_dma(
+            "h2d",
+            buffers,
+            host,
+            geometry,
+            workspace,
+            block_rows,
+            caller_stream,
+            num_blocks=count,
+            geometry_offset=0,
+            num_geometry_rows=1,
+            grid_cap=4,
+        )
+    assert sum(s.sync_calls for s in ring_streams) == sum(orig_syncs) + 1
+    assert staging_buf.ring_tail_event is None
+    assert not staging_buf.ring_unhealthy
+    assert len(events) == orig_events_len
+
+    # 4. If stream B fails wait_event(tail_A) and caller_stream also fails
+    #    wait_event(tail_A), recovery synchronizes producer stream A (not B).
+    monkeypatch.setattr(fake_dev_mod, "Event", make_event)
+    err_buf = module.StagingBuffer.with_stream_ring(
+        allocator=lambda n, _: _FakeNpuTensor(staging_backing[:n]),
+        default_bytes=32,
+        stream_factory=lambda: _FakeStream("err-ring"),
+        ring_size=2,
+    )
+    err_streams = err_buf.acquire_ring(npu_device)
+    stream_a, stream_b = err_streams[0], err_streams[1]
+    workspace.bind_staging_buffer(err_buf)
+    orig_b_wait = stream_b.wait_event
+    orig_caller_wait = caller_stream.wait_event
+
+    def _fail_stream_b_wait(ev):
+        raise RuntimeError("stream B wait_event failed")
+
+    def _fail_caller_wait(ev):
+        raise RuntimeError("caller wait_event failed")
+
+    stream_b.wait_event = _fail_stream_b_wait
+    caller_stream.wait_event = _fail_caller_wait
+    try:
+        with pytest.raises(RuntimeError, match="caller wait_event failed"):
+            module._transfer_staged_dma(
+                "h2d",
+                buffers,
+                host,
+                geometry,
+                workspace,
+                block_rows,
+                caller_stream,
+                num_blocks=count,
+                geometry_offset=0,
+                num_geometry_rows=2,
+                grid_cap=4,
+            )
+    finally:
+        stream_b.wait_event = orig_b_wait
+        caller_stream.wait_event = orig_caller_wait
+
+    assert stream_a.sync_calls == 1
+    assert stream_b.sync_calls == 0
+    assert err_buf.ring_tail_event is None
+    assert not err_buf.ring_unhealthy
+
+    # 5. If caller wait_event fails AND producer.synchronize() also raises,
+    #    the shared StagingBuffer is marked unhealthy and rejects subsequent
+    #    load/commit before overwriting device block-ID tables.
+    sibling_ws = module.HostTransferWorkspace()
+    sibling_ws.bind_staging_buffer(err_buf)
+    sibling_count, _ = sibling_ws.load_block_transfers(((0, 1, 1),), geometry=geometry)
+    orig_a_sync = stream_a.synchronize
+
+    def _fail_a_sync():
+        raise RuntimeError("producer sync failed")
+
+    stream_b.wait_event = _fail_stream_b_wait
+    caller_stream.wait_event = _fail_caller_wait
+    stream_a.synchronize = _fail_a_sync
+    try:
+        with pytest.raises(RuntimeError, match="producer sync failed"):
+            module._transfer_staged_dma(
+                "h2d",
+                buffers,
+                host,
+                geometry,
+                workspace,
+                block_rows,
+                caller_stream,
+                num_blocks=count,
+                geometry_offset=0,
+                num_geometry_rows=2,
+                grid_cap=4,
+            )
+    finally:
+        stream_b.wait_event = orig_b_wait
+        caller_stream.wait_event = orig_caller_wait
+        stream_a.synchronize = orig_a_sync
+
+    assert err_buf.ring_unhealthy
+    with pytest.raises(RuntimeError, match="unusable"):
+        sibling_ws.commit_block_transfers(
+            sibling_count, torch.device("cpu"), non_blocking=False
+        )
+    assert sibling_ws._block_device is None
+    with pytest.raises(RuntimeError, match="unusable"):
+        workspace.load_block_transfers(((0, 1, 1),), geometry=geometry)
+
+    # 6. If Event.record fails AND cur_stream.synchronize() also raises, the
+    #    buffer is marked unhealthy and clears stale tail without masking error.
+    poison_buf = module.StagingBuffer.with_stream_ring(
+        allocator=lambda n, _: _FakeNpuTensor(staging_backing[:n]),
+        default_bytes=32,
+        stream_factory=lambda: _FakeStream("poison-ring"),
+        ring_size=2,
+    )
+    poison_ws = module.HostTransferWorkspace()
+    poison_ws.bind_staging_buffer(poison_buf)
+    p_count, _ = poison_ws.load_block_transfers(((0, 1, 1),), geometry=geometry)
+    p_rows, _ = poison_ws.commit_block_transfers(
+        p_count, torch.device("cpu"), non_blocking=False
+    )
+    poison_ws._address_table = torch.tensor(
+        [dev0.data_ptr(), dev1.data_ptr()], dtype=torch.uint64
+    )
+    p_ring = poison_buf.acquire_ring(npu_device)
+    p_ring[0].synchronize = _fail_a_sync
+    monkeypatch.setattr(fake_dev_mod, "Event", lambda: _FailOnTailEvent(len(events)))
+    with pytest.raises(RuntimeError, match="producer sync failed"):
+        module._transfer_staged_dma(
+            "h2d",
+            buffers,
+            host,
+            geometry,
+            poison_ws,
+            p_rows,
+            caller_stream,
+            num_blocks=p_count,
+            geometry_offset=0,
+            num_geometry_rows=1,
+            grid_cap=4,
+        )
+    assert poison_buf.ring_unhealthy
+    assert poison_buf.ring_tail_event is None
+    with pytest.raises(RuntimeError, match="unusable"):
+        poison_ws.load_block_transfers(((0, 1, 1),), geometry=geometry)
+
+    # 7. stream=None with a ring buffer still uses the ring via current_stream,
+    #    waits on the prior tail from another caller stream, and fences current_stream.
+    monkeypatch.setattr(fake_dev_mod, "Event", make_event)
+    none_streams = []
+    grow_backing = torch.empty(64, dtype=torch.uint8)
+    none_buf = module.StagingBuffer.with_stream_ring(
+        allocator=lambda n, _: _FakeNpuTensor(grow_backing[:n]),
+        default_bytes=32,
+        stream_factory=lambda: (
+            none_streams.append(_FakeStream(f"none-ring-{len(none_streams)}"))
+            or none_streams[-1]
+        ),
+        ring_size=2,
+    )
+    none_ws = module.HostTransferWorkspace()
+    none_ws.bind_staging_buffer(none_buf)
+    n_count, _ = none_ws.load_block_transfers(((0, 1, 1),), geometry=geometry)
+    n_rows, _ = none_ws.commit_block_transfers(
+        n_count, torch.device("cpu"), non_blocking=False
+    )
+    none_ws._address_table = torch.tensor(
+        [dev0.data_ptr(), dev1.data_ptr()], dtype=torch.uint64
+    )
+    other_caller = _FakeStream("other")
+    module._transfer_staged_dma(
+        "h2d",
+        buffers,
+        host,
+        geometry,
+        none_ws,
+        n_rows,
+        other_caller,
+        num_blocks=n_count,
+        geometry_offset=0,
+        num_geometry_rows=1,
+        grid_cap=4,
+    )
+    prior_tail = none_buf.ring_tail_event
+    assert prior_tail is not None
+    copy_streams.clear()
+    default_current_stream.waited.clear()
+    module._transfer_staged_dma(
+        "h2d",
+        buffers,
+        host,
+        geometry,
+        none_ws,
+        n_rows,
+        None,
+        num_blocks=n_count,
+        geometry_offset=0,
+        num_geometry_rows=1,
+        grid_cap=4,
+    )
+    assert copy_streams == ["none-ring-1"]
+    assert prior_tail in none_streams[1].waited
+    assert default_current_stream.waited == [none_buf.ring_tail_event]
+
+    # 8. Growing a ring-backed StagingBuffer drains the active ring producer
+    #    stream before replacing the underlying tensor; same-size reuse does not.
+    pre_syncs = none_streams[1].sync_calls
+    none_buf.acquire(32, npu_device)
+    assert none_streams[1].sync_calls == pre_syncs
+    none_buf.acquire(64, npu_device)
+    assert none_streams[1].sync_calls == pre_syncs + 1
+    assert none_buf.ring_tail_event is None
+
+    # 9. acquire_ring enters device_module.device(target) and rejects streams
+    #    created on a different device.
+    entered_devices = []
+
+    @contextmanager
+    def _device_ctx(dev):
+        entered_devices.append(dev)
+        yield
+
+    other_npu = SimpleNamespace(type="npu", index=1)
+    bad_stream = _FakeStream("wrong-dev")
+    bad_stream.device = other_npu
+    dev_checked_mod = SimpleNamespace(
+        Event=make_event,
+        stream=stream_ctx,
+        device=_device_ctx,
+        Stream=lambda: bad_stream,
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda d: dev_checked_mod)
+    bad_buf = module.StagingBuffer.with_stream_ring(default_bytes=32, ring_size=2)
+    with pytest.raises(ValueError, match="does not match target device"):
+        bad_buf.acquire_ring(npu_device)
+    assert entered_devices == [npu_device]
+
+
+def test_staged_dma_npu_ring_budgets_descriptors_across_disjoint_spans(monkeypatch):
+    from contextlib import contextmanager
+
+    module = _load_host_transfer_contract_module()
+    # Two disjoint 8-byte spans separated by an 8-byte gap inside a 32-byte
+    # cache block (packing=4 -> 128-byte LCM block).
+    geometry = module.build_host_transfer_geometry(
+        rows=(
+            (0, 0, 0, 32, 32, 0, 4, 8),
+            (0, 0, 16, 32, 32, 16, 4, 8),
+        ),
+        layer_slices=((0, 2),),
+        group_packing=(4,),
+        host_group_packing=(4,),
+        host_lcm_block_bytes=128,
+        num_host_lcm_blocks=4,
+        num_device_lcm_blocks=4,
+        num_device_buffers=1,
+    ).bind(torch.device("cpu"), non_blocking=False)
+    assert len(geometry.staged_group_slices(0, 2)[0].spans) == 2
+
+    class _FakeEvent:
+        def record(self, stream):
+            pass
+
+    npu_device = SimpleNamespace(type="npu", index=0)
+
+    class _FakeStream:
+        device = npu_device
+
+        def wait_event(self, ev):
+            pass
+
+        def synchronize(self):
+            pass
+
+    @contextmanager
+    def _stream_ctx(_stream):
+        yield
+
+    @contextmanager
+    def _device_ctx(_dev):
+        yield
+
+    fake_dev_mod = SimpleNamespace(
+        Event=_FakeEvent, stream=_stream_ctx, device=_device_ctx
+    )
+
+    class _FakeNpuTensor:
+        def __init__(self, backing):
+            self._backing = backing
+            self.device = npu_device
+            self.dtype = torch.uint8
+
+        def is_contiguous(self):
+            return True
+
+        def numel(self):
+            return self._backing.numel()
+
+        def data_ptr(self):
+            return self._backing.data_ptr()
+
+    dev = torch.zeros(17 * 32, dtype=torch.uint8)
+    host = torch.arange(16 * 32, dtype=torch.uint8) % 251
+    staging_backing = torch.empty(4096, dtype=torch.uint8)
+    staging_buf = module.StagingBuffer.with_stream_ring(
+        allocator=lambda n, _: _FakeNpuTensor(staging_backing[:n]),
+        default_bytes=4096,
+        stream_factory=_FakeStream,
+        ring_size=2,
+    )
+    workspace = module.HostTransferWorkspace()
+    workspace.bind_staging_buffer(staging_buf)
+    # 7 non-contiguous one-based host blocks so every block emits 2 disjoint spans.
+    transfers = tuple((0, i + 1, i * 2 + 1) for i in range(7))
+    count, _ = workspace.load_block_transfers(transfers, geometry=geometry)
+    block_rows, _ = workspace.commit_block_transfers(
+        count, torch.device("cpu"), non_blocking=False
+    )
+    workspace._address_table = torch.tensor([dev.data_ptr()], dtype=torch.uint64)
+
+    chunk_descriptors = []
+    chunk_blocks_seen = []
+
+    def fake_copy(
+        direction,
+        staging,
+        host_buf,
+        staging_offsets,
+        host_offsets,
+        sizes,
+        *,
+        device,
+        stream,
+    ):
+        chunk_descriptors.append(len(sizes))
+
+    def fake_stage(addresses, rows, pairs, staging, direction, **chunk):
+        chunk_blocks_seen.append(chunk["chunk_blocks"])
+
+    monkeypatch.setattr(module, "_copy_staging_host", fake_copy)
+    monkeypatch.setattr(module, "_stage_cache_blocks_triton", fake_stage)
+    monkeypatch.setattr(torch, "get_device_module", lambda d: fake_dev_mod)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+
+    # Budget=6 with 2 spans -> sq_cap=3 (< packing=4): must NOT bump up to packing.
+    monkeypatch.setattr(module, "_STAGED_MAX_CHUNK_DESCRIPTORS", 6)
+    module._transfer_staged_dma(
+        "h2d",
+        (_FakeNpuTensor(dev),),
+        host,
+        geometry,
+        workspace,
+        block_rows,
+        _FakeStream(),
+        num_blocks=count,
+        geometry_offset=0,
+        num_geometry_rows=2,
+        grid_cap=4,
+    )
+    assert chunk_blocks_seen == [3, 3, 1]
+    assert chunk_descriptors == [6, 6, 2]
+    assert max(chunk_descriptors) <= 6
+
+    # Budget=10 with 2 spans -> sq_cap=5 (>= packing=4): rounds down to packing=4.
+    chunk_descriptors.clear()
+    chunk_blocks_seen.clear()
+    monkeypatch.setattr(module, "_STAGED_MAX_CHUNK_DESCRIPTORS", 10)
+    module._transfer_staged_dma(
+        "h2d",
+        (_FakeNpuTensor(dev),),
+        host,
+        geometry,
+        workspace,
+        block_rows,
+        _FakeStream(),
+        num_blocks=count,
+        geometry_offset=0,
+        num_geometry_rows=2,
+        grid_cap=4,
+    )
+    assert chunk_blocks_seen == [4, 3]
+    assert chunk_descriptors == [8, 6]
+    assert max(chunk_descriptors) <= 10
+
+    # Single-stream staging (ring_size=1) obeys the same descriptor budget.
+    chunk_descriptors.clear()
+    chunk_blocks_seen.clear()
+    single_buf = module.StagingBuffer(
+        allocator=lambda n, _: _FakeNpuTensor(staging_backing[:n]),
+        default_bytes=4096,
+    )
+    workspace.bind_staging_buffer(single_buf)
+    monkeypatch.setattr(module, "_STAGED_MAX_CHUNK_DESCRIPTORS", 6)
+    module._transfer_staged_dma(
+        "d2h",
+        (_FakeNpuTensor(dev),),
+        host,
+        geometry,
+        workspace,
+        block_rows,
+        _FakeStream(),
+        num_blocks=count,
+        geometry_offset=0,
+        num_geometry_rows=2,
+        grid_cap=4,
+    )
+    assert chunk_blocks_seen == [3, 3, 1]
+    assert chunk_descriptors == [6, 6, 2]
+    assert max(chunk_descriptors) <= 6

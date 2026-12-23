@@ -64,6 +64,9 @@ import torch
 from tokenspeed_engine.scheduler import Cache
 from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.ops.kvcache.host_transfer import (
+    DEFAULT_NPU_LOAD_STAGING_BYTES,
+    DEFAULT_NPU_STAGING_BYTES,
+    DEFAULT_NPU_STAGING_RING_SIZE,
     BlockTransferBatch,
     StagingBuffer,
     transfer_cache_blocks,
@@ -323,6 +326,7 @@ class HostCacheExecutor:
     """Execute group-aware D2H/H2D operations against the two compact Host tiers."""
 
     _signal_emitter: Any = None
+    _load_staging: StagingBuffer | None = None
 
     def __init__(
         self,
@@ -831,8 +835,16 @@ class HostCacheExecutor:
                 ):
                     return torch.empty(nbytes, dtype=torch.uint8, device=target_device)
 
-            self._write_staging = StagingBuffer(allocator=_allocate_npu_staging)
-            self._load_staging = StagingBuffer(allocator=_allocate_npu_staging)
+            self._write_staging = StagingBuffer(
+                allocator=_allocate_npu_staging,
+                default_bytes=DEFAULT_NPU_STAGING_BYTES,
+            )
+            self._load_staging = StagingBuffer.with_stream_ring(
+                ring_size=DEFAULT_NPU_STAGING_RING_SIZE,
+                allocator=_allocate_npu_staging,
+                default_bytes=DEFAULT_NPU_LOAD_STAGING_BYTES,
+                stream_factory=lambda: new_cache_stream(load_stream_priority()),
+            )
         write_lane_kwargs = (
             {"staging_buffer": self._write_staging}
             if self._write_staging is not None
@@ -959,6 +971,7 @@ class HostCacheExecutor:
             )
             self._write_staging.acquire(min_staging_bytes, device)
             self._load_staging.acquire(min_staging_bytes, device)
+            self._load_staging.acquire_ring(device)
 
         if (
             l2_tier or snapshot_lcm_blocks or device.type == "npu"
@@ -1167,6 +1180,27 @@ class HostCacheExecutor:
         ):
             self._unretired_write_event = pinned_finish
 
+    def _load_ring_unhealthy(self) -> bool:
+        return self._load_staging is not None and self._load_staging.ring_unhealthy
+
+    def _raise_if_load_poisoned(self) -> None:
+        if self._load_poisoned or self._load_ring_unhealthy():
+            self._load_poisoned = True
+            self._unretired_load_event = None
+            raise RuntimeError(
+                "L2 cache executor is poisoned after failed Host-load retirement"
+            )
+
+    def _poison_load_executor(self, original_error, note: str) -> None:
+        self._load_poisoned = True
+        self._unretired_load_event = None
+        add_note = getattr(original_error, "add_note", None)
+        if add_note is not None:
+            try:
+                add_note(note)
+            except BaseException:
+                pass
+
     def fence_pending_transfers(self, fence_stream) -> None:
         """Order ``fence_stream`` behind any unfenced kernel-IO write or load.
 
@@ -1181,6 +1215,7 @@ class HostCacheExecutor:
                 and load completion events before launching a cooperative
                 all-SM forward.
         """
+        self._raise_if_load_poisoned()
         if self._unretired_write_event is not None:
             fence_stream.wait_event(self._unretired_write_event)
             self._unretired_write_event = None
@@ -1734,6 +1769,7 @@ class HostCacheExecutor:
         validated at collection; an op with no rows restores its slot state
         alone.
         """
+        self._raise_if_load_poisoned()
         if get_is_capture_mode():
             raise RuntimeError("a snapshot restore must run outside graph capture")
         l2_rows = rows_by_tier[HostTier.L2]
@@ -1778,7 +1814,15 @@ class HostCacheExecutor:
                 )
             finish = device_module.Event()
             finish.record(self.load_stream)
-        except BaseException:
+        except BaseException as original_error:
+            if self._load_ring_unhealthy():
+                self._poison_load_executor(
+                    original_error,
+                    "Snapshot-restore retirement failed; executor poisoned: "
+                    "load staging stream ring is unhealthy after failed "
+                    "producer stream synchronization",
+                )
+                raise
             if may_launch_kernel:
                 tail = device_module.Event()
                 tail.record(self.load_stream)
@@ -1864,10 +1908,7 @@ class HostCacheExecutor:
         prerequisite_stream,
         observations: ObservationBatch = ObservationBatch(),
     ) -> int | None:
-        if self._load_poisoned:
-            raise RuntimeError(
-                "L2 cache executor is poisoned after failed Host-load retirement"
-            )
+        self._raise_if_load_poisoned()
         if not op_ids:
             return None
         if get_is_capture_mode():
@@ -2049,6 +2090,14 @@ class HostCacheExecutor:
             fence_load_stream: Whether ``load_stream`` may have enqueued GPU
                 kernels that must fence before the next cooperative forward.
         """
+        if self._load_ring_unhealthy():
+            self._poison_load_executor(
+                original_error,
+                "Host-load retirement failed; executor poisoned: "
+                "load staging stream ring is unhealthy after failed "
+                "producer stream synchronization",
+            )
+            return
         if not active_trackers:
             return
         try:
@@ -2068,17 +2117,12 @@ class HostCacheExecutor:
                 self.load_stream.synchronize()
                 self._unretired_load_event = None
             except BaseException as sync_error:
-                self._load_poisoned = True
-                add_note = getattr(original_error, "add_note", None)
-                if add_note is not None:
-                    try:
-                        add_note(
-                            "Host-load retirement failed; executor poisoned: "
-                            f"retirement error={retirement_error!r}; "
-                            f"synchronize error={sync_error!r}"
-                        )
-                    except BaseException:
-                        pass
+                self._poison_load_executor(
+                    original_error,
+                    "Host-load retirement failed; executor poisoned: "
+                    f"retirement error={retirement_error!r}; "
+                    f"synchronize error={sync_error!r}",
+                )
 
     def set_signal_emitter(self, emitter) -> None:
         self._signal_emitter = emitter
