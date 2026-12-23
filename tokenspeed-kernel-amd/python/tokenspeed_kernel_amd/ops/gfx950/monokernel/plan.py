@@ -85,12 +85,13 @@ class Stage:
         base: CTA that runs task 0.
         reads: Mailbox regions the stage polls.
         writes: Mailbox regions the stage fills.
-        rearms: Fixed regions whose zero-sentinel words the stage zeroes
+        rearms: Fixed peer regions whose zero-sentinel words the stage zeroes
             before this launch's writers store them: words that more than
             one task reads, so no reader can zero them (``Plan.fixed``).
             Every writer of such a region comes after the stage and waits
-            for it, through a peer region for a fixed peer region. Every
-            reader waits for it too, through the other regions it reads.
+            for it through a peer region. Every reader waits for it too,
+            through the other regions it reads. A local region has no
+            re-arm: a stage after its readers clears it (``clears``).
         clears: Fixed regions whose zero-sentinel words the stage zeroes
             after their last use in the launch: its own words, as their one
             reader, or words that earlier stages read. It waits for every
@@ -417,13 +418,14 @@ class Plan:
             )
 
     def _check_rearms(self, stage: Stage, fixed: dict, written: set) -> None:
-        """``stage`` re-arms only fixed regions, and before any stage (or the
-        host) writes them in the launch."""
+        """``stage`` re-arms only fixed peer regions, and before any stage
+        (or the host) writes them in the launch."""
         for region in stage.rearms:
-            if region not in fixed:
+            if region not in fixed or region not in self.peers:
                 raise ValueError(
                     f"stage {stage.name!r} re-arms {region!r}, which is not a "
-                    "fixed region"
+                    "fixed peer region (a stage after its readers clears a "
+                    "local one: Stage.clears)"
                 )
             if region in written or region in stage.writes:
                 raise ValueError(
@@ -441,23 +443,20 @@ class Plan:
     ) -> None:
         """``stage``, a writer of fixed region ``region``, waits for what its
         one copy needs. A fixed peer region's writer reads a peer region
-        (``on_peers``), so that it can wait for every rank it stores into.
-        Every writer waits (``waits``: the stages ``stage`` waits for) for
-        each stage that re-arms the region, through a peer region when the
-        region is a peer region: the re-arm of every rank's copy comes
-        first."""
-        peer = region in self.peers
-        if peer and not on_peers:
+        (``on_peers``), so that it can wait for every rank it stores into,
+        and waits (``waits``: the stages ``stage`` waits for) through a peer
+        region for each stage that re-arms the region: the re-arm of every
+        rank's copy comes first."""
+        if region in self.peers and not on_peers:
             raise ValueError(
                 f"stage {stage.name!r} stores into fixed peer region {region!r} "
                 "but reads no peer region"
             )
         for name in rearmers.get(region, ()):
-            if name not in waits or (peer and not waits[name]):
-                through = " through a peer region" if peer else ""
+            if not waits.get(name, False):
                 raise ValueError(
-                    f"stage {stage.name!r} writes {region!r} but does not wait"
-                    f"{through} for stage {name!r}, which re-arms it"
+                    f"stage {stage.name!r} writes {region!r} but does not wait "
+                    f"through a peer region for stage {name!r}, which re-arms it"
                 )
 
     def only(self, names: tuple[str, ...]) -> Plan:
