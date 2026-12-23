@@ -36,7 +36,7 @@ use parking_lot::Mutex;
 use pyo3::{prelude::*, types::PyDict};
 use std::{ffi::CString, thread, time::Duration};
 use ts_collective::{Group, Listener, Mesh};
-use ts_scheduler::{PeerPageView, PeerTier, RequestSpec};
+use ts_scheduler::{ForwardEvent, ForwardEventKind, PeerPageView, PeerTier, RequestSpec};
 
 struct NoPush;
 impl PagePusher for NoPush {
@@ -53,6 +53,16 @@ impl PagePusher for NoPush {
 }
 
 fn scheduler(name: &str, budget: Duration) -> Arc<Mutex<Scheduler>> {
+    Arc::new(Mutex::new(configured_scheduler(name, budget, "P", 8, 64)))
+}
+
+fn configured_scheduler(
+    name: &str,
+    budget: Duration,
+    role: &str,
+    shards: usize,
+    device_pages: i32,
+) -> Scheduler {
     crate::init_test_scheduler();
     Python::attach(|py| {
         let globals = PyDict::new(py);
@@ -63,40 +73,40 @@ fn scheduler(name: &str, budget: Duration) -> Arc<Mutex<Scheduler>> {
         globals
             .set_item("timeout_us", budget.as_micros() as u64)
             .unwrap();
-        let code = r#"
+        let code = format!(
+            r#"
 cfg = ts.SchedulerConfig()
-cfg.role = ts.SchedulerConfig.Role.P
+cfg.role = ts.SchedulerConfig.Role.{role}
 cfg.prefix_granularity = 4
 cfg.max_scheduled_tokens = 256
 cfg.max_batch_size = 8
 cfg.max_resident_requests = 8
-cfg.num_device_pages = 64
+cfg.num_device_pages = {device_pages}
 cfg.num_snapshot_pages = 1
 cfg.disable_l2_cache = False
 cfg.num_host_pages = 64
-cfg.host_group_packing = [8]
+cfg.host_group_packing = [{shards}]
 cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
-cfg.cache_groups = [ts.CacheGroupConfig(group_id="full", block_granularity=4, total_pages=64, cache_blocks_per_lcm_block=8,
-    attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix, shard_count=8)]
+cfg.cache_groups = [ts.CacheGroupConfig(group_id="full", block_granularity=4, total_pages={device_pages}, cache_blocks_per_lcm_block={shards},
+    attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix, shard_count={shards})]
 cfg.peer_config = ts.PeerConfig(name=name, incarnation=1, max_leases=8,
     lookup_timeout_us=timeout_us, min_fetch_tokens=4,
-    landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes=128, host_block_bytes=[1], host_rank_count=8, host_ready_timeout_us=1000000,
+    landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes=128, host_block_bytes=[1], host_rank_count={shards}, host_ready_timeout_us=1000000,
     versioned_shards=True)
 result = ts.Scheduler(cfg)
-"#;
+"#
+        );
         py.run(&CString::new(code).unwrap(), Some(&globals), None)
             .unwrap();
-        Arc::new(Mutex::new(
-            Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap(),
-        ))
+        Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap()
     })
 }
 
 fn layout() -> Arc<Replica> {
-    layout_at(4096, false)
+    layout_at(4096, false, 8)
 }
 
-fn layout_at(base: u64, disk: bool) -> Arc<Replica> {
+fn layout_at(base: u64, disk: bool, shards: usize) -> Arc<Replica> {
     let wire = serde_json::json!({
         "plan":{"prefix_granularity":4,"lcm_block_bytes":64,"num_lcm_blocks":63,
           "groups":[{"group_id":"full","cache_blocks_per_lcm_block":1,"page_count":64}],
@@ -104,9 +114,9 @@ fn layout_at(base: u64, disk: bool) -> Arc<Replica> {
           "fields":[{"group_id":"full","field_id":"kv","plane_id":"kv","shape":[4,16],"dtype":"uint8","field_offset_bytes":0,"page_stride_bytes":64}],
           "resident_block_bytes":null},
         "group_specs":[{"group_id":"full","attn_kind":"full_history","rows_per_page":4,"entry_stride_tokens":1,
-            "sliding_window_tokens":null,"replayable":false,"transfer_policy":"full_suffix","shard_count":8}],
+            "sliding_window_tokens":null,"replayable":false,"transfer_policy":"full_suffix","shard_count":shards}],
         "transfer_schema":{"fields":[]},"field_addresses":null});
-    let members = (0..8)
+    let members = (0..shards)
         .map(|rank| {
             let address = base + rank as u64 * 4096;
             let geometry = RankGeometry {
@@ -383,6 +393,150 @@ fn eight_schedulers_keep_timely_sharded_answers_across_a_long_forward() {
     }
 }
 
+fn generation(name: &str) -> Generation {
+    Generation {
+        name: name.into(),
+        incarnation: 1,
+        epoch: 1,
+    }
+}
+
+fn request(id: &str, peer: &str, tokens: Vec<i32>, max_new_tokens: i32) -> RequestSpec {
+    RequestSpec {
+        admission_id: 0,
+        request_id: id.into(),
+        session_id: String::new(),
+        cache_group_id: String::new(),
+        shared_prefix_tokens: vec![],
+        peer_holder: peer.into(),
+        tokens,
+        max_new_tokens,
+        max_cached_prefix_tokens: i32::MAX,
+    }
+}
+
+fn event(kind: ForwardEventKind, id: &str, tokens: Vec<i32>) -> ForwardEvent {
+    ForwardEvent {
+        kind,
+        request_id: id.into(),
+        tokens,
+        spec_candidate_ids: vec![],
+        reserve_num_tokens: 0,
+        bootstrap_token: -1,
+    }
+}
+
+#[test]
+fn fused_members_wait_for_collective_close_when_one_refuses_a_device_pin() {
+    use super::super::servicer::DevicePinGate;
+
+    let layout = layout_at(4096, false, 2);
+    let reader = generation("reader:1");
+    let holder = generation("holder:1");
+    let fused = |name: &str| configured_scheduler(name, Duration::from_secs(1), "Fused", 2, 4);
+    let mut reader_cache = fused(&reader.name);
+    reader_cache
+        .submit_requests(&[request("lookup", &holder.name, (1..=9).collect(), 1)])
+        .unwrap();
+    reader_cache.next_execution_plan(true, false);
+    let mut attempt = Attempt::new(reader_cache.take_peer_lookups().pop().unwrap());
+    let lookup = attempt
+        .query(&reader, &layout, &holder, layout.clone())
+        .unwrap();
+
+    // Three parents with two shards. The nine-token prefix leaves a tail
+    // whose private copy and prompt-end copy-in cannot both fit in one
+    // bucket, so even the member without a ticket is capacity blocked.
+    let mut members = [0, 1].map(|rank| {
+        let mut s = fused(&holder.name);
+        s.submit_requests(&[request("seed", "", (1..=9).collect(), 1)])
+            .unwrap();
+        assert!(s.next_execution_plan(true, false).needs_device());
+        s.advance(&[
+            event(ForwardEventKind::ExtendResult, "seed", vec![7]),
+            event(ForwardEventKind::Finish, "seed", vec![]),
+        ])
+        .unwrap();
+        s.next_execution_plan(true, false);
+        s.submit_requests(&[request("blocked", "", (1..=15).collect(), 1)])
+            .unwrap();
+        let gate = Arc::new(DevicePinGate::default());
+        gate.block(rank == 1);
+        let (control, _) = Control::new(
+            Instant::now(),
+            layout.clone(),
+            rank,
+            holder.clone(),
+            None,
+            gate,
+            Arc::new(NoPush),
+            0,
+            0,
+            Duration::from_secs(1),
+        );
+        (control, s)
+    });
+
+    fn advance(members: &mut [(Control, Scheduler)], now_us: i64, message: Option<Message>) {
+        let reports = members
+            .iter_mut()
+            .map(|(c, _)| c.report())
+            .collect::<Vec<_>>();
+        for (control, s) in members {
+            let mut reports = Control::unpack(&reports).unwrap();
+            if let Some(m) = &message {
+                reports[0].messages.push((now_us, m.clone()));
+            }
+            let mut round = PeerRound {
+                now_us,
+                ..Default::default()
+            };
+            control.advance(reports, s, None, &mut round).unwrap();
+            s.advance_peer(now_us, &round.events).unwrap();
+        }
+    }
+
+    fn expect_stall(members: &mut [(Control, Scheduler)]) {
+        for (control, s) in members {
+            let plan = s.next_execution_plan(true, false);
+            assert!(
+                plan.aborts().is_empty(),
+                "rank {} aborted early",
+                control.rank
+            );
+            assert_eq!(s.sizes().waiting, 1);
+        }
+    }
+
+    advance(&mut members, 1, Some(lookup));
+    let (leader, _) = &members[0];
+    let [(_, _, Message::Offered(key, Some((offer, ..))))] = leader.proposals.as_slice() else {
+        panic!("expected a Device offer")
+    };
+    let pin = Message::Pin(key.clone(), offer.clone());
+    for _ in 1..4096 {
+        expect_stall(&mut members);
+    }
+
+    // PIN arrives just as the two schedulers reach the no-progress limit.
+    advance(&mut members, 2, Some(pin));
+    assert!(members[0].1.peer_stats().pinned_blocks > 0);
+    assert_eq!(members[1].1.peer_stats().pinned_blocks, 0);
+    expect_stall(&mut members);
+    advance(&mut members, 3, None); // PINNED votes disagree, starting close.
+    expect_stall(&mut members);
+    advance(&mut members, 4, None); // All members voted CLOSED.
+    for (_, s) in &mut members {
+        assert_eq!(s.peer_stats().pinned_blocks, 0);
+        let aborts = s.next_execution_plan(true, false).aborts();
+        assert_eq!(aborts.len(), 1);
+        assert_eq!(aborts[0].request_id, "blocked");
+        assert!(aborts[0]
+            .detail
+            .contains("no progress for 4098 consecutive plans"));
+    }
+}
+
 #[test]
 fn four_seconds_after_lookup_repin_requires_every_original_shard() {
     delayed_checkpoint_reads(|| 4_000_001);
@@ -390,34 +544,10 @@ fn four_seconds_after_lookup_repin_requires_every_original_shard() {
 
 fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
     use super::super::{offers::Offers, v1::Disposition, wire::Prompt};
-    use ts_scheduler::{ForwardEvent, ForwardEventKind};
     let layout = layout();
-    let generation = |name: &str| Generation {
-        name: name.into(),
-        incarnation: 1,
-        epoch: 1,
-    };
     let reader = generation("reader:1");
     let holder = generation("holder:1");
-    let spec = |id: &str, peer: &str| RequestSpec {
-        admission_id: 0,
-        request_id: id.into(),
-        session_id: String::new(),
-        cache_group_id: String::new(),
-        shared_prefix_tokens: vec![],
-        peer_holder: peer.into(),
-        tokens: (1..=133).collect(),
-        max_new_tokens: 4,
-        max_cached_prefix_tokens: i32::MAX,
-    };
-    let event = |kind, id: &str, tokens| ForwardEvent {
-        kind,
-        request_id: id.into(),
-        tokens,
-        spec_candidate_ids: vec![],
-        reserve_num_tokens: 0,
-        bootstrap_token: -1,
-    };
+    let spec = |id: &str, peer: &str| request(id, peer, (1..=133).collect(), 4);
     for evict in [None, Some(7)] {
         let caches: Vec<_> = (0..8)
             .map(|_| {
@@ -490,7 +620,7 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             .peer_fetches()
             .pop()
             .unwrap();
-        let dest = layout_at(65536, false);
+        let dest = layout_at(65536, false, 8);
         let mut readers = (0..8)
             .map(|_| Attempt::restore(&f, &reader, &(holder.clone(), layout.clone())).unwrap())
             .collect::<Vec<_>>();
@@ -956,7 +1086,7 @@ fn a_reserved_suffix_publishes_once_after_closure_or_freeze() {
 
 #[test]
 fn restoring_a_queued_disk_offer_requires_a_disk_capable_holder_descriptor() {
-    let disk = layout_at(4096, true);
+    let disk = layout_at(4096, true, 8);
     let (mut a, k, offer, _, reply) = tiered_offer(&disk, [PeerTier::Device, PeerTier::Disk], 4);
     let mut round = PeerRound::default();
     a.answer(&reply, 1000, &mut round);

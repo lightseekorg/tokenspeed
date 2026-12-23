@@ -158,19 +158,24 @@ tests. For more information, see the [scheduler parameter reference](scheduler-m
 ### Lone request no-progress aborts
 
 On the fused role, the scheduler's no-progress abort fails a request like the
-image-fit abort described earlier (524), with the detail "no progress for 4096
-consecutive plans ...". The engine counts the abort in
-`tokenspeed:num_capacity_aborted_requests` too.
+image-fit abort described earlier (524), with the detail "no progress for N
+consecutive plans ...", where N is the actual stalled-plan count. The engine
+counts the abort in `tokenspeed:num_capacity_aborted_requests` too.
 
-The scheduler aborts a lone request after 4096 consecutive scheduler plans
-without progress, instead of waiting indefinitely, when either of the following
-conditions applies:
+The scheduler can abort a lone request after at least 4096 consecutive
+plans without progress if either condition holds.
 
 - No other request holds KV pages beside it, and its admission needs Device
   pages that neither eviction nor lone-request compaction can free.
 - Its restore does not fit even when it claims no cached page. For more
   information, see
   [What bounds a single request](../design/scheduler.md#14-what-bounds-a-single-request).
+
+A pending peer offer that includes Device pages can delay the abort. The
+scheduler keeps trying each round for up to two seconds on the replica's
+shared peer clock, starting when the lone request first blocks on capacity.
+New offers cannot extend this deadline. Host-only and Disk-only offers add
+no wait. The timeout never releases peer tickets.
 
 The scheduler warns about such a stall from its 1024th plan on. On the prefill
 and decode roles of a disaggregated deployment, such a request waits behind the

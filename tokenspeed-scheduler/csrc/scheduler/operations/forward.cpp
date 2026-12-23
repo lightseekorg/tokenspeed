@@ -2723,8 +2723,8 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
     // docs/design/scheduler.md §1.4, §2): the request that failed for
     // capacity, else the landed image the restore phase tried first (in a
     // stall its restore failed, as did every other the round tried), when no
-    // other request holds pages -- there is no release left that could fund
-    // it.
+    // other request holds pages. NextExecutionPlan checks whether a peer
+    // can still release Device pages before aborting the request.
     const auto blocked =
         std::ranges::find_if(feedback.capacity_blocked, [](const AdmissionFeedback::BlockedRequest& entry) {
             return entry.request->IsAnyOf<fsm::Submitted, fsm::Prefilling, fsm::PrefillDone, fsm::Decoding>();
