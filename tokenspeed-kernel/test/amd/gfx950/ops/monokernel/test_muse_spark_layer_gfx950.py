@@ -667,16 +667,15 @@ def test_layer_matches_the_regular_path_math(full, rows):
         )
 
 
-# 3000 keys give an attn task of a full launch of two requests of 8 rows
-# one chunk of keys; 8191 give two (and request 1, at 8291, three).
+# 3000 and 8191 keys give an attn task of a full launch of two requests of 8
+# rows one chunk of keys (and request 1, at 8291, two).
 @pytest.mark.parametrize("length", [3000, 8191])
 def test_two_requests_of_8_rows_in_a_full_launch_match_the_regular_path_math(
     length,
 ):
-    """Such a launch splits each request's keys in layer.PAIRED_SPLITS, not in
-    the FULL_SPLITS of the request's own launch, so its rows are not those
-    of the own launches bit for bit. Each request's rows are checked against
-    the regular path's math, as one request's are."""
+    """Such a launch runs two splits an attn task, one task a CTA. Each
+    request's rows are checked against the regular path's math, as one
+    request's are."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     with file_rendezvous() as init_method:
@@ -1223,19 +1222,6 @@ def _two_requests_worker(
         # attention.
         assert torch.equal(together[0], apart[0])
         assert torch.equal(together[1], apart[1])
-        if layer.attn_splits(full, 2 * rows, rows) != layer.attn_splits(
-            full, rows, rows
-        ):
-            # A full launch of two requests of 8 rows splits each request's
-            # keys in PAIRED_SPLITS, its own launch in FULL_SPLITS: the
-            # attention sums, and so h and a, differ in their last bits.
-            # test_two_requests_of_8_rows_in_a_full_launch_match_the_regular_
-            # path_math checks such a launch's rows (these two requests, on
-            # 8 GPUs) against the regular path's math, and
-            # test_two_splits_an_attn_task_give_each_request_the_z_of_its_own_
-            # launch each request's z against its own launch at PAIRED_SPLITS,
-            # bit for bit.
-            return
         # Every row's arithmetic is its own: the same values as each
         # request in a launch of its own. A row's FP32 sums reduce across
         # lanes in a tree that the launch's row count shapes, so the FP32
@@ -1258,8 +1244,7 @@ def _two_requests_worker(
 def test_two_requests_in_one_launch_match_their_own_launches(full, rows):
     """The verify rows of two requests (their own lengths and page tables)
     in one launch give what each request's own launch gives: the same
-    caches, and the same h and a except in a full launch of two requests of
-    8 rows (layer.PAIRED_SPLITS)."""
+    caches, and the same h and a."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     with file_rendezvous() as init_method:
@@ -2678,8 +2663,8 @@ def test_past_8_rows_a_sliding_launchs_route_stays_off_oproj_and_tail_ctas(
     """Past 8 rows a sliding launch's attention tail runs behind oproj and the
     router, topk, pool, slt and xq tasks on the other CTAs: no router task
     wraps behind oproj, no pool task follows a wrapped router task. So does a
-    full launch of two requests of 8 rows (PAIRED_SPLITS: its attn tasks run in
-    one round). Other full launches keep WIDE."""
+    full launch of two requests of 8 rows (_paired_splits: its attn tasks run
+    in one round). Other full launches keep WIDE."""
 
     def plan(full: bool):
         return layer.layer_plan(
@@ -2706,7 +2691,7 @@ def test_past_8_rows_a_sliding_launchs_route_stays_off_oproj_and_tail_ctas(
 
     check_route(plan(False))
     f = plan(True)
-    if layer.attn_splits(True, rows, chain) == layer.PAIRED_SPLITS:
+    if layer._paired_splits(True, rows, chain):
         check_route(f)
         return
     wide = {**layer.CHAINED_BASES, **layer.WIDE}
@@ -2749,8 +2734,8 @@ def test_past_8_rows_a_handed_on_full_launch_reads_its_code_off_the_gate_ctas(
     handed-on projection runs them on CTAs that run no gate task (unless gate
     splits over every CTA: one request on a full layer) and no head task;
     every XCD still reads the whole code (tasks a multiple of 8). Other
-    launches, and a full launch of requests of 8 rows (its attn tasks take
-    the CTAs past gate's), keep CODE_TASKS tasks from CTA 0."""
+    launches, and a full launch of requests of 8 rows (its attn tasks also
+    take the CTAs past gate's), keep CODE_TASKS tasks from CTA 0."""
     for own_qkvg in (True, False):
         plan = _placement_plan(rows, full, next_qkvg, own_qkvg=own_qkvg)
         code = plan.stage("code")
@@ -2772,23 +2757,23 @@ def test_past_8_rows_a_handed_on_full_launch_reads_its_code_off_the_gate_ctas(
 def test_a_full_launch_of_requests_of_8_rows_runs_its_attn_in_one_round(
     requests: int, next_qkvg: bool, own_qkvg: bool
 ):
-    """A full layer's launch of requests of 8 rows runs two splits an attn
-    task (FULL_SPLITS at one request, PAIRED_SPLITS each at two): its 128 attn
-    tasks take one round on CTAs 128 .. 255, which run no gate task. Gate
-    keeps a task a block. Its code tasks (CTAs 0 .. 63) and head tasks (16
-    a request from CTA 64, after gate) stay off them, and the merge keeps
-    them, past oproj's CTAs."""
+    """A full layer's launch of requests of 8 rows runs two of a request's
+    FULL_SPLITS splits an attn task, in one round on the grid's last CTAs: at
+    one request 128 tasks on CTAs 128 .. 255, off the gate, code (CTAs 0 ..
+    63) and head (16 a request from CTA 64, after gate) tasks; at two one
+    task on every CTA. Gate keeps a task a block, and the merge keeps CTAs
+    128 .. 255, past oproj's."""
     rows = 8 * requests
     plan = _placement_plan(rows, True, next_qkvg, own_qkvg)
     attn = plan.stage("attn")
-    splits = layer.attn_splits(True, rows, 8)
 
-    assert splits == (layer.FULL_SPLITS if requests == 1 else layer.PAIRED_SPLITS)
-    # 1 request x 2 KV heads x 128 splits, or 2 x 2 x 64, two a task.
-    assert attn.tasks == requests * int(attention.KV_HEADS) * splits // 2 == 128
+    # A request x 2 KV heads x 128 splits, two a task.
+    splits = layer.attn_splits(True)
+    assert attn.tasks == requests * int(attention.KV_HEADS) * splits // 2
     assert attn.writes == ("part", "lse", "pflag")
-    assert _ctas(plan, attn) == set(range(128, 256))
-    assert not _ctas(plan, attn) & _ctas(plan, plan.stage("gate"))
+    assert _ctas(plan, attn) == set(range(256 - 128 * requests, 256))
+    if requests == 1:
+        assert not _ctas(plan, attn) & _ctas(plan, plan.stage("gate"))
     assert layer._gate_halves(True, rows, 8) == 1
     assert _ctas(plan, plan.stage("code")) == set(range(64))
     assert _ctas(plan, plan.stage("head")) == set(range(64, 64 + 16 * requests))
@@ -2821,7 +2806,7 @@ def test_other_launches_keep_one_attn_task_a_split(full: bool, rows: int, chain:
         next_qkvg=False,
         check_parity=False,
     )
-    splits = layer.attn_splits(full, rows, chain)
+    splits = layer.attn_splits(full)
     assert splits == (layer.FULL_SPLITS if full else layer.SLIDING_SPLITS)
     assert plan.stage("attn").tasks == rows // chain * int(attention.KV_HEADS) * splits
     assert layer._gate_halves(full, rows, chain) == (2 if full and rows == chain else 1)

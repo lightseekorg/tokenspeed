@@ -76,20 +76,18 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
 SLIDING_SPLITS = attention.SLIDING_SPLITS
 # A full layer's attention splits: one request's tasks (2 KV heads x splits)
 # fill the grid, so at long context each walks half the keys that 64 splits
-# leave it. Several requests' tasks run in rounds: the splits, and so each
-# request's sums, do not depend on how many requests share the launch, except
-# in a launch of requests of 8 rows (_paired_splits).
+# leave it. The splits, and so each request's sums, do not depend on how many
+# requests share the launch: several requests' tasks run in rounds.
 FULL_SPLITS = 128
-# A full layer's launch of requests of 8 rows (_paired_splits) takes two
-# splits an attn task, one a key group (attention.stages' paired): 128 attn
-# tasks in one round on CTAs that run no gate task (PAIRED_HEAD_BASE). One
-# request keeps its FULL_SPLITS splits (64 tasks a KV head); two take
-# PAIRED_SPLITS each. Over every CTA (one task a CTA at one request, two
-# rounds at two) the gate's CTAs would start their attention tasks only after
-# their gate task, and at two requests each request's merge would wait for its
-# round. A request's sums there are not those of a launch without key groups:
-# their order differs, and at two requests so do the splits.
-PAIRED_SPLITS = 64
+# A full layer's launch of requests of 8 rows (_paired_splits) takes two of
+# these splits an attn task, one a key group (attention.stages' paired), so
+# its attn tasks take one round: 128 at one request, on CTAs that run no gate
+# task (PAIRED_HEAD_BASE), and 256 at two, one a CTA. With one split a task
+# the gate's CTAs would start an attention task only after their gate task
+# also at one request, and at two requests each request's merge would wait
+# for its round. A request's sums there run in another order than those of a
+# launch without key groups. At two requests 64 splits each (128 tasks) are
+# faster still, but they change a request's h and a against its own launch.
 WINDOW = attention.WINDOW
 
 
@@ -99,12 +97,9 @@ def _paired_splits(full: bool, rows: int, chain: int) -> bool:
     return full and chain == 8 and rows in (8, 16)
 
 
-def attn_splits(full: bool, rows: int, chain: int) -> int:
-    """The attention splits of a full (``full``) or sliding layer's launch of
-    ``rows`` token rows (requests of ``chain`` tokens): the plan's and the
-    kernel's ``SPLITS``."""
-    if _paired_splits(full, rows, chain) and rows > chain:
-        return PAIRED_SPLITS
+def attn_splits(full: bool) -> int:
+    """The attention splits of each request in a full (``full``) or sliding
+    layer's launch: the plan's and the kernel's ``SPLITS``."""
     return FULL_SPLITS if full else SLIDING_SPLITS
 
 
@@ -203,8 +198,7 @@ WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "comb": 192}
 # follows router tasks on CTAs 128 .. 143 and the pool on 192 .. 255; xq
 # keeps 160 .. 191 and slt CTA 152. Each base moves by a multiple of 8.
 # So does a full launch of two requests of 8 rows (_paired_splits): its
-# attention runs in one round on CTAs 128 .. 255, and both requests' merges
-# end together.
+# attention runs in one round, and both requests' merges end together.
 # Other full launches past 8 rows keep WIDE: their attention runs in rounds
 # over every CTA, request 0's merges on CTAs 128 .. 191 end earlier, and a
 # router task there would poll b (64 KiB a retry) through the last merges.
@@ -232,10 +226,11 @@ assert ROWS5_8["xq"] == int(moe_experts.XQ_LANE) * int(moe_experts.NB2)
 # launches slower.
 HANDED_ON_HEAD_BASE = 128
 
-# A full launch of requests of 8 rows (_paired_splits) runs its 128 attn
-# tasks in one round on CTAs 128 .. 255 (the grid's last), which run no gate
-# task. Its head tasks (16 a request) run after their gate task from CTA 64: off the
-# attn tasks' CTAs and off the code tasks' CTAs 0 .. 63. The code tasks keep
+# A full launch of requests of 8 rows (_paired_splits) runs its attn tasks in
+# one round on the grid's last CTAs: one request's 128 on CTAs 128 .. 255,
+# which run no gate task, two requests' 256 on every CTA. Its head tasks (16 a
+# request) run after their gate task from CTA 64: off one request's attn
+# tasks' CTAs and off the code tasks' CTAs 0 .. 63. The code tasks keep
 # CTAs 0 .. 63 also when the launch reads a handed-on projection: there
 # HANDED_ON_FULL_CODE's CTAs run attn tasks.
 PAIRED_HEAD_BASE = 64
@@ -287,8 +282,8 @@ def _gate_halves(full: bool, rows: int, chain: int) -> int:
     Otherwise gate keeps a task a block: a sliding layer's attention (at
     most 64 tasks) stays off gate's CTAs, a full layer of two requests of
     up to 7 rows runs its attention in rounds over every CTA, gate's
-    included, and requests of 8 rows run it in one round off gate's CTAs
-    (_paired_splits)."""
+    included, and requests of 8 rows run it in one round (_paired_splits):
+    one request's off gate's CTAs, two requests' on every CTA."""
     one_task_a_cta = (
         full
         and not _paired_splits(full, rows, chain)
@@ -336,7 +331,7 @@ CODE_TASKS = 64
 # keep each task's share of the code, and the tasks stay a multiple of 8
 # (code_warm.code_warm_stage). A sliding launch keeps CODE_TASKS tasks from
 # CTA 0: the move makes it slower. So does a full launch of
-# requests of 8 rows: its attn tasks take CTAs 128 .. 255 (PAIRED_HEAD_BASE).
+# requests of 8 rows: its attn tasks take CTAs 192 .. 255 too (PAIRED_HEAD_BASE).
 HANDED_ON_FULL_CODE = (64, 192)
 
 
@@ -446,7 +441,7 @@ def layer_plan(
         )
     if next_qkvg and (rows == 1 or warm_next):
         raise ValueError("qnext: past one row, and in place of the warm stage")
-    splits = attn_splits(full, rows, chain)
+    splits = attn_splits(full)
     paired = _paired_splits(full, rows, chain)
     # Past 8 rows only a full launch whose attention runs in rounds keeps WIDE
     # without WIDE_SLIDING.
@@ -1089,7 +1084,7 @@ def _launch_layer(
             stuck_rec,
             plan.key,
             rank,
-            attn_splits(full, rows, chain),
+            attn_splits(full),
             0 if full else WINDOW,
             not full,
             tap is not None,

@@ -283,13 +283,12 @@ def test_long_context_attention_matches_the_regular_path_math(
 
 
 # Two splits an attn task (attention.stages' paired) on a full layer: two
-# requests of 8 chained tokens at 64 splits, so 32 tasks a request and KV
-# head, a split a key group. Below LONG_KEYS the key groups take BF16 q and
-# per-key copies; from it the long path's products and copies (an FP8
-# cache's FP8 scores, a BF16 cache's whole-page splits). The second request
-# is 37 keys longer (_case). At 6 keys most tasks have none, at 8191 a task
-# walks 2 chunks, at 9000 3.
-PAIRED_SPLITS = 64
+# requests of 8 chained tokens, so 64 tasks a request and KV head, a split a
+# key group. Below LONG_KEYS the key groups take BF16 q and per-key copies;
+# from it the long path's products and copies (an FP8 cache's FP8 scores, a
+# BF16 cache's whole-page splits). The second request is 37 keys longer
+# (_case). At 6 keys most tasks have none, at 8191 a task walks 1 chunk (the
+# second request's 2), at 9000 2.
 _PAIRED_CASES = [
     (length, kv_dtype)
     for length in (6, 3000, 8191, 9000)
@@ -306,7 +305,7 @@ def test_two_splits_an_attn_task_match_the_regular_path_math(length, kv_dtype):
     _check_attention(
         length,
         0,
-        PAIRED_SPLITS,
+        FULL_SPLITS,
         8,
         2,
         kv_dtype,
@@ -316,10 +315,9 @@ def test_two_splits_an_attn_task_match_the_regular_path_math(length, kv_dtype):
     )
 
 
-# One request of 8 chained tokens keeps FULL_SPLITS splits, two a task: 64
-# tasks a KV head. At 3000 keys a task's keys fit in key group 0 (group 1
-# holds only the last task's launch tokens), at 8191 a task walks 1 chunk,
-# at 9000 2.
+# One request of 8 chained tokens, two of its splits a task as above. At 3000
+# keys a task's keys fit in key group 0 (group 1 holds only the last task's
+# launch tokens).
 @pytest.mark.parametrize("length,kv_dtype", _PAIRED_CASES)
 def test_two_splits_an_attn_task_of_one_request_match_the_regular_path_math(
     length, kv_dtype
@@ -344,18 +342,18 @@ def test_two_splits_an_attn_task_give_each_request_the_z_of_its_own_launch(
 ):
     """Two requests of 8 chained tokens in one launch with two splits an
     attn task publish, bit for bit, the z of each request's launch of its
-    own (64 splits, two a task): a request's tasks, keys and sums do not
-    depend on the other request."""
+    own (FULL_SPLITS splits, two a task): a request's tasks, keys and sums do
+    not depend on the other request."""
     case = _case(length, 0, 8, 2, kv_dtype, 0, 0)
     cs_dev = _placed_at(case.cs, 0)
-    plan = _plan(PAIRED_SPLITS, 16, 8, 2, paired=True)
+    plan = _plan(FULL_SPLITS, 16, 8, 2, paired=True)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
-    both, _, _ = _launch(case, plan, scratch, cs_dev, PAIRED_SPLITS, 5)
-    plan = _plan(PAIRED_SPLITS, 8, 8, 1, paired=True)
+    both, _, _ = _launch(case, plan, scratch, cs_dev, FULL_SPLITS, 5)
+    plan = _plan(FULL_SPLITS, 8, 8, 1, paired=True)
     for b in range(2):
         scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
         one = _one_request(case, b)
-        alone, _, _ = _launch(one, plan, scratch, cs_dev, PAIRED_SPLITS, 5)
+        alone, _, _ = _launch(one, plan, scratch, cs_dev, FULL_SPLITS, 5)
         for t in range(8):
             assert torch.equal(both[8 * b + t], alone[t]), (b, t)
 
@@ -630,7 +628,7 @@ def _shared_runs(launches) -> list:
     runs = []
     for full, rows, requests in launches:
         R = rows * requests
-        splits = attn_splits(full, R, rows)
+        splits = attn_splits(full)
         plan = _plan(
             splits,
             R,

@@ -270,12 +270,12 @@ alone does (tests compare them bit for bit):
 
 One launch shape is an exception. In a launch of requests of 8 rows, Muse
 Spark's full layer gives each attention task two of a request's key splits,
-one a key group, so its attention runs in one round of the grid: one request
-keeps its 128 splits, and two requests take 64 each, not the 128 of a
-request's own launch. Each request's attention sums there differ in order
-from those of a launch of fewer rows, and with two requests from its own
-launch. Its tests check those rows against the regular path's math, and the
-cache writes bit for bit (the model's gfx950 README).
+one a key group, so its attention runs in one round of the grid. Each
+request's attention sums there differ in order from those of a launch of
+fewer rows. They do not depend on the other request: a request keeps its 128
+splits when two share the launch. Its tests check those rows against the
+regular path's math, and against the request's own launch (the model's gfx950
+README).
 
 **A speculative verify is a chain of rows, not a mode.** The plan's chain
 length is the number of consecutive rows that are one request's tokens (1 in

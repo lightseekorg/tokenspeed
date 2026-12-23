@@ -53,13 +53,12 @@ token at position ``L0 + t``, where ``L0`` is the request's own.
   pages, copied a page at a time. The last split then also takes the
   launch's tokens, as one more chunk. With two splits a task
   (:func:`stages`' ``paired``: a full layer's launch of requests of 8 rows,
-  in one round: 128 splits at one request, 64 at two) a task takes the keys
-  of two,
-  ``ceil(n / (SPLITS / 2))``, in the key groups at every length (below
-  ``LONG_KEYS`` with BF16 q and per-key copies): each group's half of every
-  chunk is a split. Group 1 of the request's last task takes the launch's
-  tokens, and the task publishes both splits as below, with one wait and
-  one barrier for their two flags. A task publishes FP32 ``acc / l`` and
+  in one round) a task takes the keys of two, ``ceil(n / (SPLITS / 2))``, in
+  the key groups at every length (below ``LONG_KEYS`` with BF16 q and per-key
+  copies): each group's half of every chunk is a split. Group 1 of the
+  request's last task takes the launch's tokens, and the task publishes both
+  splits as below, with one wait and one barrier for their two flags. A task
+  publishes FP32 ``acc / l`` and
   the LSE of the 8 q heads of its KV head of each row (an empty split
   publishes ``-inf``) as plain
   words, then one flag (``Mailbox.store_words`` / ``raise_flag``): at 8 rows
