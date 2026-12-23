@@ -253,6 +253,64 @@ if is_cdna4():
         assert bad[:consumers].tolist() == [0] * consumers
         assert (int(scratch[0].item()) >> 32) & 0xFFFFFFFF == launch_tag(value, 3)
 
+    def _late_flags_plan(loop):
+        # CTA 0 reads, CTAs 1-4 store.
+        return Plan(
+            grid=5,
+            stages=(
+                Stage("go", 1, 0, writes=("go",)),
+                Stage("store", 4, 1, reads=("go",), writes=("w", "flag")),
+                Stage("read", 1, 0, reads=("w", "flag")),
+            ),
+            regions=(("go", 1), ("w", 128), ("flag", 4)),
+            rows=1,
+            chain=1,
+            # A retry that never finds a late flag traps after about 0.1 s.
+            poll_timeout_shift=20,
+            flag_poll_loop=loop,
+        )
+
+    @gluon.jit
+    def _late_flags_kernel(scratch, step_ptr, out, PLAN: gl.constexpr):
+        # The reader announces itself, then polls all four flags. Producer p
+        # waits for it and then sleeps about p * 15 us before it stores its
+        # words and raises its flag, so flags arrive one after another, long
+        # after the poll's first loads.
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 3), PLAN, None)
+        i = gl.arange(0, 64, mailbox.lane_layout(1))
+        pid = gl.program_id(0)
+        if pid == 0:
+            mb.put("go", i * 0, i * 0 + 1, i == 0)
+            mb.poll_flags("flag", i % 4)
+            gl.barrier()
+            for p in gl.static_range(4):
+                gl.store(out + p * 64 + i, mb.load_words("w", p * 64 + i))
+        else:
+            p = pid - 1
+            mb.poll("go", i * 0)
+            for _ in range(4 * p):
+                gl.inline_asm("s_sleep 127")
+            mb.store_words("w", p * 64 + i, (p * 64 + i) * 3 + mb.tag)
+            mb.raise_flag("flag", p)
+
+    @pytest.mark.parametrize("loop", [True, False], ids=["loop", "atomic_poll"])
+    def test_a_flag_poll_waits_for_flags_that_arrive_late(loop):
+        """Flags raised long after the poll's first loads end the wait, in
+        the tagged polls' loop (Plan.flag_poll_loop) and in gl.atomic_poll:
+        a retry reads them again. The second launch finds the first one's
+        flags, whose tag is old."""
+        plan = _late_flags_plan(loop)
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        for launch in (5, 6):
+            step = torch.full((1,), launch, dtype=torch.int32, device="cuda")
+            out = torch.zeros(256, dtype=torch.int32, device="cuda")
+            _late_flags_kernel[(plan.grid,)](
+                scratch, step, out, plan.key, num_warps=1, **extern_compile_options()
+            )
+            torch.cuda.synchronize()
+            want = torch.arange(256) * 3 + launch_tag(launch, 3)
+            assert out.tolist() == want.tolist()
+
     @gluon.jit
     def _waves_kernel(scratch, step_ptr, out, SPIN: gl.constexpr, PLAN: gl.constexpr):
         # CTA 1 publishes pairs 0 .. 1023. CTA 0's waves below SPIN poll two
