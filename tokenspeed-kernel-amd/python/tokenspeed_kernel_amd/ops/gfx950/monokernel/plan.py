@@ -89,7 +89,8 @@ class Stage:
             before this launch's writers store them: words that more than
             one task reads, so no reader can zero them (``Plan.fixed``).
             Every writer of such a region comes after the stage and waits
-            for it, through a peer region for a fixed peer region.
+            for it, through a peer region for a fixed peer region. Every
+            reader waits for it too, through the other regions it reads.
     """
 
     name: str
@@ -145,10 +146,6 @@ class Plan:
             every peer region, as they would have put it. A stage that
             re-arms a fixed peer region leaves their part as the host wrote
             it. Empty in serving; the key holds it only when set.
-        options: Names of compile-time choices that the stages and regions
-            do not show, sorted and distinct: a model's compile-time helpers
-            read them (for example, a deal of work that only some launches
-            of a row count take). The key holds them only when set.
         dims: The model's dimensions that the stages read at compile time
             (``schedule.dims``), a frozen dataclass that is part of the plan
             key; None for a model whose stages hold them as constants.
@@ -173,7 +170,11 @@ class Plan:
             for, and that every writer waits for each stage that re-arms the
             region through a peer region; that the wait covers every rank is
             the writer's code. A read of a re-armed region counts as no wait
-            here: until its re-arm, it holds the last launch's words.
+            here: until its re-arm, it holds the last launch's words. So
+            every reader of one also waits for each stage that re-arms it,
+            through regions that are not re-armed, and its code polls those
+            first. Words that their reader zeroes need no such wait: keep
+            them in another region.
         fixed_base: Pair offset of the first fixed region: past
             ``rows * row_pairs`` of every plan that shares the buffer.
     """
@@ -192,7 +193,6 @@ class Plan:
     dims: Any = None
     flag_poll_loop: bool = False
     standins: tuple[int, ...] = ()
-    options: tuple[str, ...] = ()
     fixed: tuple[tuple[str, int], ...] = ()
     fixed_base: int = 0
     # __post_init__ derives these fields: the pairs of one row of every
@@ -248,8 +248,6 @@ class Plan:
                 f"standins {self.standins}: sorted distinct ranks of the "
                 f"{self.world}, not all of them"
             )
-        if list(self.options) != sorted(set(self.options)):
-            raise ValueError(f"options {self.options}: sorted distinct names")
         not_peers = [r for r in self.flags if r not in self.peers]
         if not_peers:
             raise ValueError(f"flag regions {not_peers} are not peer regions")
@@ -299,7 +297,8 @@ class Plan:
         rearmers = {}
         # A re-armed region holds the last launch's words until the stage
         # that re-arms it runs, so a poll of it can pass at once: reading it
-        # is no wait. Re-arms precede every writer, so every reader too.
+        # is no wait, and its reader needs one through its other reads.
+        # Re-arms precede every writer, so every reader too.
         rearmed = {r for stage in self.stages for r in stage.rearms}
         for stage in self.stages:
             if stage.name in names:
@@ -321,8 +320,8 @@ class Plan:
                     "writes them"
                 )
             self._check_rearms(stage, fixed, written)
-            # Only a fixed region's writers need the waits, so a plan without
-            # fixed regions skips tracking them.
+            # Only fixed regions need the waits, so a plan without them skips
+            # tracking them.
             if fixed:
                 mine, peer = {}, False
                 for region in stage.reads:
@@ -339,6 +338,14 @@ class Plan:
                 for region in stage.writes:
                     if region in fixed:
                         self._check_fixed_writer(stage, region, rearmers, mine, peer)
+                for region in stage.reads:
+                    for name in rearmers.get(region, ()):
+                        if name not in mine:
+                            raise ValueError(
+                                f"stage {stage.name!r} reads {region!r} but does "
+                                f"not wait for stage {name!r}, which re-arms it, "
+                                "through its other reads"
+                            )
             for region in stage.rearms:
                 rearmers.setdefault(region, []).append(stage.name)
             for region in stage.reads:
@@ -428,7 +435,6 @@ class Plan:
             dims=self.dims,
             flag_poll_loop=self.flag_poll_loop,
             standins=self.standins,
-            options=self.options,
         )
 
     def with_rows(self, rows: int) -> Plan:
@@ -522,8 +528,6 @@ class Plan:
             fields["flag_poll_loop"] = True
         if self.standins:
             fields["standins"] = self.standins
-        if self.options:
-            fields["options"] = self.options
         return PlanKey(json.dumps(fields, separators=(",", ":")), self)
 
 
