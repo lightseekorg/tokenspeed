@@ -950,6 +950,7 @@ class TritonSamplingBackend(SamplingBackend):
                 self._seed_pool,
                 offsets_pool,
                 self._gumbel_out[:bs],
+                truncation_pool=self.truncation_pool,
             )
 
         sampled = batch_next_token_ids.to(torch.int32)

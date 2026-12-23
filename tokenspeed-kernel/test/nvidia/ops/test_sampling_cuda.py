@@ -510,3 +510,27 @@ def test_sparse_chain_final_coin_never_selects_zero_mass(bonus):
     tokens = pred[:, int(bonus)]
     assert ((tokens >= 0) & (tokens < 128)).all()
     assert (target[torch.arange(n, device="cuda"), int(bonus), tokens] > 0).all()
+
+
+@pytest.mark.parametrize("k", [117, 127, 128])
+def test_truncated_logq_matches_fixed_fp32_tree(k):
+    from tokenspeed_kernel.ops.sampling.triton.truncated import triton_truncate
+
+    # Use the emitted mask, as a trainer would. No dependency on the
+    # production selector, the sumexp kernel or its Triton layout.
+    generator = torch.Generator().manual_seed(123)
+    logits = torch.randn(64, k, generator=generator).cuda()
+    ids = torch.arange(k, device="cuda", dtype=torch.int32).repeat(64, 1)
+    limits = logits.new_tensor([[k, 1.0], [k, 0.97], [k, 1e-5], [k, 0.5]]).repeat(16, 1)
+    head, actual = triton_truncate(logits, ids, limits, k=k)
+    selected = logits.gather(1, head.clamp_min(0).long()).masked_fill(
+        head < 0, -torch.inf
+    )
+    shifted = selected - selected.amax(1, keepdim=True)
+    weights = torch.nn.functional.pad(shifted.exp(), (0, 128 - k))
+    a, b, c, d = weights.view(-1, 32, 4).unbind(-1)
+    partial = (a + b) + (c + d)
+    for delta in (16, 8, 4, 2, 1):
+        partial = partial[:, :delta] + partial[:, delta:]
+    expected = shifted - partial.log()
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))

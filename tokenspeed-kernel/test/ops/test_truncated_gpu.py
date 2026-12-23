@@ -202,6 +202,13 @@ def test_serving_shapes_do_not_recompile():
         scores.write_(x, probabilities=True)
         scores.probabilities()
         scores.pack(draws)
+        if rows > 1:
+            # Decode follows one prefill row. Odd K also offsets ids and logq.
+            decode = scores.rows(slice(1, None))
+            decode.draw(slots[1:], slots, slots, draws[1:])
+            decode.write_(x[1:], probabilities=True)
+            decode.probabilities()
+            decode.pack(draws[1:])
 
     prepare_truncated_scores(torch.empty((1, 32768), device="cuda"), k=117)
     with assert_no_triton_compile(

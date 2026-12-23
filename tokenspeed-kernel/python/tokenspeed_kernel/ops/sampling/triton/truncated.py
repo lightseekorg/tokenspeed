@@ -21,7 +21,7 @@
 """Bounded nucleus normalization, sampler materialization and binary packing."""
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import libdevice, tl, triton
 from tokenspeed_kernel.ops.sampling.triton.vocab_topk import _ordered_key32
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
@@ -62,10 +62,19 @@ def _select(values, k):
 
 
 @triton.jit
+def _truncated_sum(weights):
+    # Keep adjacent groups of four in the same FP32 sum tree. Reducing
+    # all 128 at once lets the input stride change the lane grouping.
+    even, odd = tl.split(tl.reshape(weights, (64, 2)))
+    left, right = tl.split(tl.reshape(even + odd, (32, 2)))
+    return tl.sum(left + right, 0)
+
+
+@triton.jit
 def _truncated_normalize(values, valid):
     shifted = tl.where(valid, values - tl.max(values, 0), -float("inf"))
-    weights = tl.exp(shifted)
-    return shifted, weights, tl.sum(weights, 0)
+    weights = libdevice.exp(shifted)
+    return shifted, weights, _truncated_sum(weights)
 
 
 @triton.jit
@@ -100,13 +109,13 @@ def _truncated_normalize_prefix(
     # must never discard finite scores, even if their exp underflows.
     last = tl.min(tl.where(inclusive >= p, rank, 128), 0)
     keep = valid & ((p == 1.0) | (rank <= last))
-    mass = tl.sum(tl.where(keep, weights, 0.0), 0)
+    mass = _truncated_sum(tl.where(keep, weights, 0.0))
     logq = shifted - tl.log(tl.where(k > 0, mass, 1.0))
     tl.store(OutIds + offset, tl.where(keep, token, -1), rank < K)
     tl.store(Logq + offset, tl.where(keep, logq, -float("inf")), rank < K)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["Ids", "Target"])
 def _truncated_clear_support(
     Target,
     Ids,
@@ -125,7 +134,7 @@ def _truncated_clear_support(
             tl.store(Target + row * V + cols, -float("inf"), cols < V)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["Ids", "Logq", "Target"])
 def _truncated_scatter_support(
     Target,
     Ids,
@@ -141,7 +150,7 @@ def _truncated_scatter_support(
     token = tl.load(Ids + offset, rank < K, other=-1)
     x = tl.load(Logq + offset, rank < K, other=-float("inf"))
     if PROBS:
-        x = tl.exp(x)
+        x = libdevice.exp(x)
     if PAD_EMPTY:
         # In a pure batch any empty row is graph padding. Give it a legal
         # point mass so the verifier always has an in-range prediction.
@@ -151,7 +160,7 @@ def _truncated_scatter_support(
     tl.store(Target + row * V + token, x, token >= 0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["Ids", "Logq", "Slots", "Out"])
 def _truncated_draw(Ids, Logq, Slots, Seeds, Offsets, Out, K: tl.constexpr):
     # The same token-keyed Gumbels as the dense, unfiltered pool path.
     row = tl.program_id(0).to(tl.int64)
@@ -170,7 +179,7 @@ def _truncated_draw(Ids, Logq, Slots, Seeds, Offsets, Out, K: tl.constexpr):
     tl.store(Out + row, tl.maximum(winner, 0))
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["Ids", "Logq", "Tokens"])
 def _truncated_pack(Ids, Logq, Tokens, Out, K: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     rank = tl.arange(0, 128)

@@ -450,3 +450,16 @@ runtime-state memory region.
 The canonical softmax groups rows only within its original dispatch recipe:
 steps whose serial batch uses the split-vocabulary reduction never become a
 single-CTA reduction merely because several steps are sampled together.
+
+## Truncated log probabilities on CUDA
+
+Each row uses 128 FP32 lanes, with zero weight outside the retained prefix.
+Equal logits sort by increasing token ID. The first inclusive prefix reaching
+top-p closes the mask. At p = 1 all finite top-k candidates survive.
+
+For replay, gather logits in emitted ID order and mask padding with negative
+infinity. Subtract the row maximum and use CUDA expf. Sum adjacent groups of
+four as (a + b) + (c + d), then combine the 32 partials at distances 16, 8,
+4, 2 and 1. Subtract the FP32 log of this sum from each shifted logit.
+There is no fold across vocabulary shards. Both normalizations use this same
+tree. The emitted scalar copies the selected log probability bit for bit.
