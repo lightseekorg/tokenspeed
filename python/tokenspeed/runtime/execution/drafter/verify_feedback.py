@@ -130,6 +130,40 @@ class VerifyFeedback:
             result.append(scores)
         return tuple(result) if result else None
 
+    def partial_rows(self, safe_context_uppers):
+        """Exact N-2 rows, or explicit unknown with a current admission's safe bound.
+
+        Bounds for unknown rows come from immutable StopCriteria.token_limit+W,
+        not a device readback or an old lifetime. Missing/invalid bounds retain
+        the old full-step rejection. Unknown reward is NOT filled with a score.
+        """
+        if len(safe_context_uppers) != len(self.active):
+            return None
+        scores, force, lower, upper = [], [], [], []
+        for slot, safe_upper in zip(self.active, safe_context_uppers, strict=True):
+            current = self.slots[slot]
+            row = current.completed.get(current.generation - 2)
+            length = current.contexts.get(current.generation - 2)
+            if row is not None and (
+                len(row) != self.draft_width or not all(math.isfinite(v) for v in row)
+            ):
+                return None
+            if row is not None and length is not None:
+                if type(length) is not int or length <= 0:
+                    return None
+                scores.append(row)
+                force.append(False)
+                lower.append(length)
+                upper.append(length + 2 * (self.draft_width + 1))
+            else:
+                if type(safe_upper) is not int or not 0 < safe_upper < (1 << 24):
+                    return None
+                scores.append(None)
+                force.append(True)
+                lower.append(1)
+                upper.append(safe_upper)
+        return tuple(scores), tuple(force), (min(lower), max(upper))
+
     def context_bounds(self) -> tuple[int, int] | None:
         """Bound current contexts from N-2 lengths without a device readback.
 
