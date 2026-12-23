@@ -18,7 +18,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | `--enable-speculative-sampling` | Draft-prob rejection sampling for the chain drafters, EAGLE-Harness trees and chains, and `DFLASH` with a [base draft](#dflash-with-a-base-draft) or [DFlash2 draft](#dflash-with-a-dflash2-draft). Off by default. |
 | `--enable-draft-forward-batch-invariant` | Make a `DFLASH` draft's rows independent of the batch they run in: its decode attention folds a row's keys in index order and its context K\|V write uses a batch-invariant GEMM plan and takes the per-layer path in every round (the stacked fused write is off). Needs `--numerics rl-bitwise` (refused under `auto`, where the draft's other GEMMs are not batch-invariant) and a batch-invariant `gemm.mm` leaf with BF16 output, which the kernel tree does not provide (its gfx950 leaf writes FP32), so a provider from outside the tree is required on every platform; without one the launch stops when the draft is built. Supported and verified only for a DFLASH GQA draft whose layers all use a sliding window, unquantized, with a drafter attention backend of `mha` or `triton` (the only decode kernel declaring batch invariance is Triton's, so a pin to `fa3`, `fa4`, or `flashinfer` fails); any other draft or backend (for example `trtllm`) fails at startup. Off by default, also under `--numerics rl-bitwise`. See [Draft forward batch invariance](../design/numerics.md#draft-forward-batch-invariance---enable-draft-forward-batch-invariant). |
 | `--speculative-rejection-sample-method` | Verify rule, named as vLLM's `rejection_sample_method`: `standard` (default, token-wise), `block` (block verification; see [Block verification](#block-verification-experimental)), or `synthetic` (set by `--synthetic-acceptance-length`). |
-| `--spec-reject-draft-prob-threshold` | With `--enable-speculative-sampling`, recorded draft probabilities above this value mark a request with no proposal yet and always reject. Defaults to `2.0`; must lie within `[1.0, 2**20]`. No effect on `DFLASH` with a DFlash2 draft under token-wise verification, where it records a sparse `q`. |
+| `--spec-reject-draft-prob-threshold` | With `--enable-speculative-sampling`, recorded draft probabilities above this value mark a request with no proposal yet and always reject. Defaults to `2.0`; must lie within `[1.0, 2**20]`. Applies whenever dense proposal rows are allocated (including `DFLASH` with a DFlash2 draft under dense verifiers or block verification); no effect on `DFLASH` with a DFlash2 draft under token-wise `triton`, where it records a sparse `q`. |
 | `--eagle3-layers-to-capture` | Target layers whose hidden states feed an `EAGLE3` or `EAGLE4` draft. A target whose forward returns no layer taps (for example Qwen3, Qwen3-MoE, or DeepSeek V4.1) refuses these drafts and `DFLASH` at startup. |
 | `--speculative-exec-mode` | `EAGLE4` drafting (see [EAGLE-4](#eagle-4)): `-1` (default) static chains and trees, `0` EAGLE-Harness dynamic chains and trees, `1` the same for evaluation runs, `2` measures the EAGLE-Harness cost data. |
 | `--speculative-data-path` | EAGLE-Harness run directory: the cost data exec modes 0 and 1 read, which exec mode 2 writes. |
@@ -197,10 +197,9 @@ sentinel is written as
 would read as the sentinel, and the cap keeps the `+ 1.0` representable.
 Under PD disaggregation the prefill node's candidates land the same way, so
 the decode node's first verify of a landed request accepts nothing.
-TokenSpeed refuses the flag on the prefill role (`--disaggregation-mode
-prefill`): that role never verifies a chain and its candidates ship without
-`q`, so it would only allocate the distribution buffer. Pass it to the decode
-role only.
+The prefill role (`--disaggregation-mode prefill`) accepts the flag so PD roles
+can share launch arguments, and automatically disables unused verification
+state and proposal distribution buffers there.
 
 Requirements: `--speculative-algorithm EAGLE3`, `MTP`, `DSPARK` (each
 DSpark Markov step samples its token), or `DFLASH` (described in the following
@@ -281,8 +280,8 @@ greedily is a measurement, not a given.
   when the flag goes on.
 - No proposal: a fresh admission and a PD landing hold the sentinel, so their
   first verify rejects every draft and samples from the full target, as for the
-  step drafters. `--spec-reject-draft-prob-threshold` applies. Pass the flag to
-  the decode role only.
+  step drafters. `--spec-reject-draft-prob-threshold` applies. The prefill role
+  accepts the flag and disables unused verification state there.
 - The draft head: sampling needs the whole row, so the head's logits are
   gathered to full vocabulary rather than reduced to an argmax. Under
   `--lm-head-tp-size` with attention DP the draft already holds a rank-local
@@ -291,26 +290,32 @@ greedily is a measurement, not a given.
 ### DFLASH with a DFlash2 draft
 
 `DFLASH` takes the flag with a DFlash2 draft (a checkpoint with candidate
-selector weights) and `--sampling-backend triton` only; a DFlash2 draft with
-any other backend is refused when the server loads it, except under [block
-verification](#block-verification-experimental). The DFlash2 walk picks
-one of the selector's `K` candidates per draft step. Under the flag a sampling request draws that
-candidate from `q = softmax(scores / T)` over the `K` edges out of the
-previous pick, with noise keyed by the request's seed, the round, and the drawn
-token id, so every TP rank draws the same token. Greedy requests keep the best
-edge. Requests with top-k disabled and `top_p < 1` also keep it (see the Routes
-entry in the following list), as does a step whose scores are not finite. None
-of these three records a proposal. The walk records `q` and the candidate ids per step,
-which is `K` entries instead of a vocabulary row. Verify accepts draft `x` with
-probability `min(1, p'(x) / q(x))` and on rejection samples from
-`norm(max(p' - q, 0))`, where `p'` is the target distribution after the
-request's temperature, top-k, and top-p, the one the Triton backend serves.
+selector weights) on both sparse (`triton` under standard token-wise
+verification) and dense (`flashinfer`, `flashinfer_full`, `sonic`, or `triton`
+under [block verification](#block-verification-experimental)) verifiers. The
+DFlash2 walk picks one of the selector's `K` candidates per draft step, and
+storage follows what the configured verifier reads:
+
+#### Sparse path (token-wise `triton`)
+
+Under `--sampling-backend triton` with standard token-wise verification, a
+sampling request draws each step's candidate from `q = softmax(scores / T)`
+over the `K` edges out of the previous pick, with noise keyed by the request's
+seed, the round, and the drawn token id, so every TP rank draws the same token.
+Greedy requests keep the best edge. Requests with top-k disabled and
+`top_p < 1` also keep it (see the Routes entry in the following list), as does
+a step whose scores are not finite. None of these three records a proposal. The
+walk records `q` and the candidate ids per step, which is `K` entries instead
+of a vocabulary row. Verify accepts draft `x` with probability
+`min(1, p'(x) / q(x))` and on rejection samples from `norm(max(p' - q, 0))`,
+where `p'` is the target distribution after the request's temperature, top-k,
+and top-p, the one the Triton backend serves.
 
 - Memory: `q` reuses the draft-tree q tables (`RuntimeStates.future_draft_q`),
-  (C + 2) x (num_draft_tokens - 1) x K x 8 bytes, where C is the rank-local
-  resident capacity, plus two int32 rows of num_draft_tokens per slot. That is under 1 MB at 512 slots, 8
-  draft tokens and `K = 16`. No dense per-vocab rows, no gather buffer, and
-  the draft head keeps its shard-local top-K.
+  `(C + 2) x (num_draft_tokens - 1) x K x 8` bytes, where `C` is the rank-local
+  resident capacity, plus two int32 rows of `num_draft_tokens` per slot. That
+  is under 1 MB at 512 slots, 8 draft tokens and `K = 16`. No dense per-vocab
+  rows, no gather buffer, and the draft head keeps its shard-local top-K.
 - No proposal: a fresh admission, a PD landing, and a forced single-token
   verify record no `q`. Their drafts are checked by the target-only rule,
   which keeps a draft exactly when it equals the target's own draw at that
@@ -328,16 +333,30 @@ request's temperature, top-k, and top-p, the one the Triton backend serves.
   draft's `p(argmax q)`. Keep sampling parameters uniform across a batch for
   the best acceptance.
 
-Under `--speculative-rejection-sample-method block` the walk records a dense
-`q` instead: each step draws through the shared proposal sampler over a
-vocabulary row holding the `K` edges' scores, so `q` is a whole-vocabulary
-row, zero off the candidates, and `flashinfer` verifies it as well as
-`triton`. [Block verification](#block-verification-experimental) checks it
-against the exact filtered target, so requests with top-p only sample too, and
-`--spec-reject-draft-prob-threshold` applies. Memory is then the dense `q`
-rows, `(max_num_seqs + 2) x num_draft_tokens x vocab_size x 4` bytes, plus one
-fp32 vocabulary row per batch row for the draws; the draft head still keeps
-its shard-local top-K.
+#### Dense path (`flashinfer`, `flashinfer_full`, `sonic`, or block verification)
+
+With `--sampling-backend flashinfer` (the NVIDIA default), `flashinfer_full`,
+or `sonic` under standard verification, or with
+`--speculative-rejection-sample-method block` on `flashinfer` or `triton`, the
+walk records a dense `q` instead: each step draws through the shared proposal
+sampler over a whole-vocabulary logit row holding the `K` edges' scores at
+their candidates and `-inf` elsewhere, recording `q` as a whole-vocabulary row
+(zero off the candidates) in `RuntimeStates.draft_probs`. Requests with top-p
+only (top-k disabled, `top_p < 1`) also sample proposals on this path rather
+than falling back to the greedy best edge, and
+`--spec-reject-draft-prob-threshold` applies (fresh admissions and PD landings
+hold the sentinel and reject on their first verify). `flashinfer`,
+`flashinfer_full`, and block verification evaluate the exact filtered target
+distribution over the full vocabulary; `sonic` applies the draft-probability
+rule over its top-128 target candidates (with `top_p` taken over those
+candidates' mass).
+
+- Memory: the same persistent full-vocabulary proposal table as the step
+  drafters, `(C + 2) x num_draft_tokens x vocab_size x 4` bytes per rank (about
+  2 GiB per rank at `C = 512`, `num_draft_tokens = 8`, and `vocab_size =
+  131072`), plus a `[max_bs, vocab_size]` fp32 scratch buffer (`_pick_logits`)
+  for the draws and any verifier gather buffer. The draft head still keeps its
+  shard-local top-K.
 
 ## Block drafters
 

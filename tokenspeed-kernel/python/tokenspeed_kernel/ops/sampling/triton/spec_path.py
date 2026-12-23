@@ -46,7 +46,7 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
 __all__ = ["dflash2_sample_path"]
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["start_step", "anchor_stride"])
 def _dflash2_sample_path_kernel(
     candidate_ids_ptr,
     scores_ptr,
@@ -63,9 +63,12 @@ def _dflash2_sample_path_kernel(
     q_ids_ptr,
     pos_ptr,
     slot_ptr,
+    anchor_stride,
     tokens_row_stride,
     offset_scale,
     max_token_id,
+    start_step,
+    SINGLE_STEP: tl.constexpr,
     NUM_STEPS: tl.constexpr,
     TOP_K: tl.constexpr,
     K_PAD: tl.constexpr,
@@ -96,17 +99,30 @@ def _dflash2_sample_path_kernel(
     proposal = sampled
 
     tokens_base = req * tokens_row_stride
-    anchor = tl.load(anchor_ptr + req).to(tl.int32)
-    tl.store(tokens_ptr + tokens_base, tl.minimum(tl.maximum(anchor, 0), max_token_id))
+    node_base = table_row * (NUM_STEPS + 1)
+    if SINGLE_STEP:
+        # Carry a non-finite prefix across launches. Later draws still use
+        # their own scores, but the whole chain must be invalidated together.
+        if start_step > 0:
+            proposal = proposal & (tl.load(slot_ptr + node_base + start_step) >= 0)
+    if (not SINGLE_STEP) or start_step == 0:
+        anchor = tl.load(anchor_ptr + req * anchor_stride).to(tl.int32)
+        tl.store(
+            tokens_ptr + tokens_base, tl.minimum(tl.maximum(anchor, 0), max_token_id)
+        )
+        tl.store(pos_ptr + node_base, 0)
+        tl.store(slot_ptr + node_base, -1)
 
     lanes = tl.arange(0, K_PAD)
     lane_ok = lanes < TOP_K
     previous = 0
-    for step in tl.static_range(NUM_STEPS):
+    for index in tl.static_range(1 if SINGLE_STEP else NUM_STEPS):
+        step = start_step if SINGLE_STEP else index
         step_base = (req * NUM_STEPS + step) * TOP_K
         table_base = (table_row * NUM_STEPS + step) * TOP_K
+        score_base = req * TOP_K if SINGLE_STEP else (step_base + previous) * TOP_K
         row = tl.load(
-            scores_ptr + (step_base + previous) * TOP_K + lanes,
+            scores_ptr + score_base + lanes,
             mask=lane_ok,
             other=float("-inf"),
         ).to(tl.float32)
@@ -156,13 +172,16 @@ def _dflash2_sample_path_kernel(
         )
         previous = lane
 
-    # The anchor (node 0) has no q and no lane. Node l + 1 reads q row l when
-    # the request proposes; otherwise every node is -1 (the target-only rule).
-    node_base = table_row * (NUM_STEPS + 1)
-    tl.store(pos_ptr + node_base, 0)
-    tl.store(slot_ptr + node_base, -1)
-    for step in tl.static_range(NUM_STEPS):
-        tl.store(slot_ptr + node_base + step + 1, tl.where(proposal, step, -1))
+    if SINGLE_STEP:
+        tl.store(
+            slot_ptr + node_base + start_step + 1, tl.where(proposal, start_step, -1)
+        )
+        if (start_step == NUM_STEPS - 1) & ~proposal:
+            for prior in tl.static_range(NUM_STEPS - 1):
+                tl.store(slot_ptr + node_base + prior + 1, -1)
+    else:
+        for node in tl.static_range(NUM_STEPS):
+            tl.store(slot_ptr + node_base + node + 1, tl.where(proposal, node, -1))
 
 
 def dflash2_sample_path(
@@ -183,6 +202,8 @@ def dflash2_sample_path(
     q_ids: torch.Tensor,
     pos: torch.Tensor,
     slot: torch.Tensor,
+    *,
+    step: int | None = None,
 ) -> torch.Tensor:
     """Walk the lattice, sampling each step's lane or taking the best one.
 
@@ -204,7 +225,8 @@ def dflash2_sample_path(
 
     Args:
         candidate_ids: ``[bs, L, K]`` int32/int64 candidate token ids.
-        scores: ``[bs, L, K, K]`` predecessor-conditioned edge weights.
+        scores: ``[bs, L, K, K]`` predecessor-conditioned edge weights, or
+            ``[bs, K]`` scores conditioned on the realized prefix at ``step``.
         anchor_token_ids: ``[bs]`` token each request's walk starts from.
         req_pool_indices: ``[bs]`` int64 pool slot each request reads its
             sampling parameters and cache length at.
@@ -225,6 +247,9 @@ def dflash2_sample_path(
         q_ids: ``[rows, L, K]`` int32 table; each step's candidate ids.
         pos: ``[rows, L + 1]`` int32 table; each node's lane (0 for node 0).
         slot: ``[rows, L + 1]`` int32 table; each node's q row, or -1.
+        step: Omit to walk the whole lattice. For prefix-dependent scores,
+            call in order from 0 to L - 1 with the same output and tables.
+            Only the completed chain can be verified.
 
     Returns:
         ``tokens``, filled in place.
@@ -236,11 +261,15 @@ def dflash2_sample_path(
     if candidate_ids.ndim != 3:
         raise ValueError(f"candidate_ids must be 3D, got {candidate_ids.ndim}D")
     batch_size, num_steps, top_k = candidate_ids.shape
-    if scores.shape != (batch_size, num_steps, top_k, top_k):
-        raise ValueError(
-            f"scores shape {tuple(scores.shape)} must be "
-            f"{(batch_size, num_steps, top_k, top_k)}"
-        )
+    if top_k < 1:
+        raise ValueError("DFlash2 needs at least one candidate per step")
+    if step is not None and (type(step) is not int or not 0 <= step < num_steps):
+        raise ValueError(f"step must be in [0, {num_steps}), got {step!r}")
+    expected = (
+        (batch_size, num_steps, top_k, top_k) if step is None else (batch_size, top_k)
+    )
+    if scores.shape != expected:
+        raise ValueError(f"scores shape {tuple(scores.shape)} must be {expected}")
     for name, tensor, shape in (
         ("anchor_token_ids", anchor_token_ids, (batch_size,)),
         ("req_pool_indices", req_pool_indices, (batch_size,)),
@@ -330,9 +359,12 @@ def dflash2_sample_path(
         q_ids,
         pos,
         slot,
+        anchor_token_ids.stride(0),
         tokens.stride(0),
         offset_scale,
         vocab_size - 1,
+        0 if step is None else step,
+        SINGLE_STEP=step is not None,
         NUM_STEPS=num_steps,
         TOP_K=top_k,
         K_PAD=triton.next_power_of_2(top_k),

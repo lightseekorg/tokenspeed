@@ -2562,17 +2562,19 @@ def test_forward_cache_tables_use_restorable_pool_when_retained_between_rounds(
             )
 
 
-def _check_sampled_drafting_on_cuda(sparse: bool):
+def _check_sampled_drafting_on_cuda(sparse: bool, *, dflash2: bool | None = None):
     """Check the recorded draft q and the sampler's scratch survive a weights release.
 
     The drafter is the real one and binds through its own
     ``bind_sampling_backend``: base DFLASH allocating the dense ``draft_probs``
-    rows plus the shared sampler's scratch, or DFlash2 allocating its sparse
-    ``future_draft_q``. Only the verifier is stood in, since constructing one
-    needs the sampling kernels' GPU libraries.
+    rows plus the shared sampler's scratch, DFlash2 allocating its sparse
+    ``future_draft_q``, or DFlash2 with a dense verifier allocating both
+    ``draft_probs`` and ``_pick_logits``. Only the verifier is stood in, since
+    constructing one needs the sampling kernels' GPU libraries.
 
     Args:
-        sparse: Bind DFlash2 (sparse q) instead of base DFLASH (dense rows).
+        sparse: Bind a sparse verifier (``reads_sparse_draft_q() == True``).
+        dflash2: Whether to bind ``DFlash2`` (defaults to ``sparse``).
     """
     from tokenspeed_kernel.ops.sampling import sample_synthetic_targets
 
@@ -2585,6 +2587,8 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
     from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 
+    if dflash2 is None:
+        dflash2 = sparse
     vocab, pool, width, max_bs, top_k = 64, 6, 4, 4, 3
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     executor = ModelExecutor.__new__(ModelExecutor)
@@ -2611,7 +2615,7 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
             seed=torch.zeros(pool + 1, dtype=torch.int64, device="cuda"),
         )
 
-    drafter_cls = DFlash2 if sparse else DFlash
+    drafter_cls = DFlash2 if dflash2 else DFlash
     drafter = drafter_cls.__new__(drafter_cls)
     drafter._shares_dp_head = False
     drafter._head_max_bs = max_bs
@@ -2629,8 +2633,11 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
         dp_lm_head_tp=False,
         attn_tp_size=1,
     )
-    if sparse:
+    if dflash2:
         drafter.selector_top_k = top_k
+        drafter.draft_vocab_size = vocab
+        drafter.device = "cuda"
+        drafter._pick_logits = None
     executor.drafter = drafter
     # Constructing a real verifier needs the sampling kernels' GPU libraries;
     # the bind path reads only these three members of it.
@@ -2670,6 +2677,10 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     else:
         assert states.draft_probs is not None and sampler is not None
         retained = [states.draft_probs, sampler._gumbel_out]
+        if dflash2:
+            assert drafter._pick_logits is not None
+            drafter._pick_logits.fill_(-1.25)
+            retained.append(drafter._pick_logits)
         with saver.named_region("runtime_states"):
             logits = torch.randn((max_bs, vocab), device="cuda")
             slots = torch.arange(1, max_bs + 1, device="cuda")
@@ -2738,8 +2749,14 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-@pytest.mark.parametrize("sparse", [False, True], ids=["dense-q", "dflash2-sparse-q"])
-def test_sampled_drafting_state_survives_sleep_with_zero_ordinary_bytes(sparse):
+@pytest.mark.parametrize(
+    ("sparse", "dflash2"),
+    [(False, False), (True, True), (False, True)],
+    ids=["dense-q", "dflash2-sparse-q", "dflash2-dense-q"],
+)
+def test_sampled_drafting_state_survives_sleep_with_zero_ordinary_bytes(
+    sparse, dflash2
+):
     memory_saver = pytest.importorskip("torch_memory_saver")
     # Preload hooks must be installed before CUDA initializes in the child.
     with memory_saver.configure_subprocess():
@@ -2749,7 +2766,7 @@ def test_sampled_drafting_state_survives_sleep_with_zero_ordinary_bytes(sparse):
                 "-c",
                 "from test.runtime.test_torch_memory_saver_adapter import "
                 "_check_sampled_drafting_on_cuda; "
-                f"_check_sampled_drafting_on_cuda({sparse})",
+                f"_check_sampled_drafting_on_cuda({sparse}, dflash2={dflash2})",
             ],
             cwd=Path(__file__).resolve().parents[2],
             check=True,

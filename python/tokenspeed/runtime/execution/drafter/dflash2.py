@@ -25,15 +25,18 @@ against each of the previous step's ``K`` candidates; the walk then picks one
 candidate per step. Greedy requests take the best edge (lowest index on ties).
 Under ``--enable-speculative-sampling`` a sampling request instead draws each
 step's candidate from ``q = softmax(scores / T)`` over the ``K`` edges out of
-the previously drawn one, and the walk records ``q`` per step in
-``RuntimeStates.future_draft_q`` (a sparse q: ``K`` entries per step, not the
-vocabulary) so the next round's verify can run rejection sampling against it.
-Under block verification the verifier reads a dense q instead: each step's
-draw goes through the shared proposal sampler, over a vocabulary row holding
-the edges' scores at their candidates and -inf elsewhere, which records q as
-a whole-vocabulary row, zero off the candidates. Block verification checks it
-against the exact top-k / top-p target law, so requests served by top-p alone
-sample too, where the sparse verify falls back to exact match.
+the previously drawn one. When the verifier reads sparse tables (token-wise
+``triton``), the walk records ``q`` per step in ``RuntimeStates.future_draft_q``
+(a sparse q: ``K`` entries per step, not the vocabulary). When paired with a
+dense verifier (``flashinfer``, ``flashinfer_full``, ``sonic``) or under block
+verification, each step's draw goes through the shared proposal sampler over a
+vocabulary row holding the edges' scores at their candidates and ``-inf``
+elsewhere, recording ``q`` as a whole-vocabulary row (zero off the candidates)
+in ``RuntimeStates.draft_probs``. Requests served by top-p alone also sample
+proposals on the dense path, where the sparse verify falls back to exact match.
+``flashinfer``, ``flashinfer_full``, and block verification check ``q`` against
+the exact filtered target law; ``sonic`` applies the draft-probability rule
+over its top-128 target candidates (with ``top_p`` over those candidates' mass).
 """
 
 from __future__ import annotations
@@ -117,8 +120,8 @@ class DFlash2(DFlash):
             max_bs, num_steps, top_k, num_steps + 1, device
         )
         # Each dense draw's logits over the whole vocabulary, -inf off the
-        # step's candidates; allocated by bind_sampling_backend under block
-        # verification.
+        # step's candidates; allocated by bind_sampling_backend for dense
+        # verifiers.
         self._pick_logits: torch.Tensor | None = None
 
     @override
@@ -127,25 +130,25 @@ class DFlash2(DFlash):
 
         The walk reads the verifier's per-request temperature / top-k / top-p
         / seed and records each step's q over the selector's candidates in
-        ``RuntimeStates.future_draft_q`` (allocated here). No dense per-vocab
-        ``draft_probs``: the selector only reads its top-K head, so the draft
-        head keeps its shard-local top-K and needs no full-vocab logits.
-        Under block verification the executor allocated ``draft_probs``
-        instead, and the steps draw through the shared proposal sampler.
+        ``RuntimeStates.future_draft_q`` (allocated here) when the verifier
+        reads sparse tables. When the executor allocates dense ``draft_probs``
+        (block verification or a dense verifier such as FlashInfer), each step
+        draws through the shared proposal sampler instead.
 
         Args:
             sampling_backend: The executor's verifier, owner of the
                 pool-indexed sampling scalars.
 
         Raises:
-            ValueError: The dense q would hold this rank's vocabulary columns
-                instead of whole rows, or rows too narrow for the draft's
-                candidates.
+            ValueError: The verifier reads dense rows but no dense table was
+                allocated, or the dense q would hold this rank's vocabulary
+                columns instead of whole rows, or rows too narrow for the
+                draft's candidates.
         """
         super().bind_sampling_backend(sampling_backend)
         if not sampling_backend.config.enable_speculative_sampling:
             return
-        if not self.records_sparse_draft_q:
+        if self.runtime_states.draft_probs is not None:
             width = self.runtime_states.draft_probs.shape[2]
             if width != self.runtime_states.vocab_size or width < self.draft_vocab_size:
                 raise ValueError(
@@ -158,6 +161,10 @@ class DFlash2(DFlash):
                 device=self.device,
             )
             return
+        if not sampling_backend.reads_sparse_draft_q():
+            raise ValueError(
+                "DFlash2 requires a dense proposal table for this verifier"
+            )
         self._walk_pools = sampling_backend.speculative_sampling_pools()
         self.runtime_states.init_draft_tree_q(
             num_nodes=self.spec_num_tokens,
@@ -273,6 +280,18 @@ class DFlash2(DFlash):
         # FP32 even when the vocabulary-parallel head emits BF16 logits.
         return candidate_ids, unary_logits.float()
 
+    def _block_candidates(
+        self, hidden_states: torch.Tensor, block_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the candidate IDs, unary scores and anchor for each block."""
+        batch_size, num_steps, _ = hidden_states.shape
+        anchors = block_ids[:, 0].to(torch.int64).clamp(0, self.draft_vocab_size - 1)
+        ids, unary = self._compute_candidates(
+            hidden_states.reshape(-1, self.hidden_size)
+        )
+        ids = ids.view(batch_size, num_steps, self.selector_top_k)
+        return ids, unary.view_as(ids), anchors
+
     @nvtx_range("dflash2_sample_block", color="purple")
     def _sample_block(
         self,
@@ -296,14 +315,9 @@ class DFlash2(DFlash):
             candidate_ids = candidate_ids.view(batch_size, num_steps, top_k)
             scores = scores.view(batch_size, num_steps, top_k, top_k)
         else:
-            anchor_token_ids = (
-                block_ids[:, 0].to(torch.int64).clamp(0, self.draft_vocab_size - 1)
+            candidate_ids, unary_logits, anchor_token_ids = self._block_candidates(
+                hidden_states, block_ids
             )
-            candidate_ids, unary_logits = self._compute_candidates(
-                hidden_states.reshape(-1, self.hidden_size)
-            )
-            candidate_ids = candidate_ids.view(batch_size, num_steps, top_k)
-            unary_logits = unary_logits.view_as(candidate_ids)
             scores = self.candidate_selector(
                 candidate_ids,
                 unary_logits,
@@ -333,15 +347,38 @@ class DFlash2(DFlash):
         rows = torch.arange(bs, device=candidate_ids.device)
         lanes = torch.zeros(bs, dtype=torch.int64, device=candidate_ids.device)
         ids = candidate_ids.to(torch.int64)
-        logits = self._pick_logits[:bs]
-        out[:, 0].copy_(anchor_token_ids)
         for step in range(num_steps):
-            logits.fill_(float("-inf"))
-            logits.scatter_(1, ids[:, step], scores[rows, step, lanes].float())
-            tokens = self.draft_sampler.propose(logits, step=step)
-            out[:, step + 1].copy_(tokens)
+            tokens = self._sample_candidate_step(
+                ids, scores[rows, step, lanes], anchor_token_ids, out, step=step
+            )
             # Candidate ids are distinct within a step, so the token's lane is.
             lanes = (ids[:, step] == tokens.view(-1, 1)).to(torch.int32).argmax(dim=1)
+
+    def _sample_candidate_step(
+        self,
+        candidate_ids: torch.Tensor,
+        scores: torch.Tensor,
+        anchor_token_ids: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        step: int,
+    ) -> torch.Tensor:
+        """Draw and record one [batch, K] row conditioned on the actual prefix.
+
+        Pass the same [batch, steps, K] ID table and output for successive
+        steps. Only the completed block can be consumed by verification.
+        """
+        if self.draft_sampler is None:
+            self._walk(candidate_ids, scores, anchor_token_ids, out, step=step)
+        else:
+            if step == 0:
+                out[:, 0].copy_(anchor_token_ids)
+            logits = self._pick_logits[: candidate_ids.shape[0]]
+            logits.fill_(float("-inf"))
+            logits.scatter_(1, candidate_ids[:, step].long(), scores.float())
+            tokens = self.draft_sampler.propose(logits, step=step)
+            out[:, step + 1].copy_(tokens)
+        return out[:, step + 1]
 
     def _walk(
         self,
@@ -349,6 +386,8 @@ class DFlash2(DFlash):
         scores: torch.Tensor,
         anchor_token_ids: torch.Tensor,
         out: torch.Tensor,
+        *,
+        step: int | None = None,
     ) -> None:
         """Walk the lattice into ``out`` (clamped to the vocabulary) and,
         when sampling, record its q for the next round's verify.
@@ -399,4 +438,5 @@ class DFlash2(DFlash):
             tables.q_ids,
             tables.pos,
             tables.slot,
+            step=step,
         )
