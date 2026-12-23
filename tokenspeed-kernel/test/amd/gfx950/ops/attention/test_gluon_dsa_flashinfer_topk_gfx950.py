@@ -60,6 +60,7 @@ from tokenspeed_kernel.traits import FLASHINFER_TIE_ORDER_FEATURE  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
     flashinfer_topk,
     sparse_mla,
+    standard_cache_logits,
 )
 
 _DEVICE = "cuda"
@@ -734,6 +735,45 @@ def test_dsa_decode_topk_warmup_covers_runtime_keys(q_len: int) -> None:
         warm=warm,
         run=run,
         sweep=sweep,
+    )
+
+
+def test_dsa_prefill_topk_warmup_covers_long_histories() -> None:
+    """One narrow startup chunk prepares the selection kernels of long
+    histories, and the scorer takes history slots at any int64 offset, without
+    a compile while serving."""
+    heads = 32
+    cache = torch.zeros((1600, _PAGE * 132), device=_DEVICE, dtype=torch.uint8)
+    slots = torch.arange(1600 * _PAGE + 1, device=_DEVICE) % (1600 * _PAGE)
+
+    def run(shape: tuple[int, int, int], warm_variants: bool = False) -> None:
+        rows, keys, offset = shape
+        flashinfer_topk.launch_gluon_dsa_prefill_topk_flashinfer_gfx950(
+            torch.ones((rows, heads, 128), device=_DEVICE, dtype=torch.bfloat16),
+            torch.ones((rows, heads), device=_DEVICE),
+            slots[offset : offset + keys],
+            torch.zeros((rows,), device=_DEVICE, dtype=torch.int32),
+            torch.full((rows,), keys, device=_DEVICE, dtype=torch.int32),
+            topk=_TOPK,
+            softmax_scale=0.1,
+            index_k_cache=cache,
+            page_size=_PAGE,
+            warm_variants=warm_variants,
+            slot_order="selection",
+        )
+
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    assert_warmup_covers(
+        (
+            standard_cache_logits.gluon_dsa_prefill_topk_standard_gfx950,
+            sparse_mla._dsa_sampled_topk_kernel,
+            sparse_mla._dsa_persistent_radix_topk_kernel,
+            sparse_mla._dsa_oneblock_manual_radix_topk_kernel,
+            sparse_mla._dsa_sort_topk_kernel,
+        ),
+        lambda: run((16, 4096, 0), warm_variants=True),
+        run,
+        ((40, 98304, 1), (cus + 8, 65536, 0), (4, 102400, 0), (37, 60011, 1)),
     )
 
 

@@ -35,15 +35,30 @@ serve without MTP.
 
 ## Serve on AMD GPUs
 
-The command uses all eight GPUs of one host, with attention and MoE tensor
-parallelism over them. `--decode-monokernel` runs the attention front and the
+The standard command uses all eight GPUs of one host, with attention and MoE
+tensor parallelism over them. `--decode-monokernel` runs the attention front and the
 MoE FFN of small decode steps as fused launches. It needs BF16 KV, attention
 and MoE tensor parallelism over eight GPUs, and no expert parallelism. A launch
 serves up to 16 token rows. With three draft tokens, that is four requests that
 decode at the same time. Larger decode steps use the regular kernels.
 
-Do not set `--kv-parallel-size`. The server refuses to start with sharded KV,
-because the second visit reads the whole history.
+The recipe has two KV cache options. Use the standard option for fewer than 16
+simultaneous requests. For 16 or more requests with long shared histories,
+select the sharded KV option. It splits the history over the GPUs
+(`--kv-parallel-size 8 --decode-context-parallel-size 8`), so that more history
+fits in memory, and it keeps shared prefixes in the KV cache. Each GPU keeps the
+whole window of the repeat visit. This option runs on AMD GPUs only. It does
+not use `--decode-monokernel`. The server refuses to start with both, because
+the fused launches read the whole history on each GPU. With sharded KV, greedy
+answers can differ between runs, because the split of the history changes the
+rounding.
+
+The sharded option runs at most 16 requests at the same time
+(`--max-num-seqs 16`). More requests wait in the queue. The two
+`--prefill-decode` flags keep decode steps between the prefill chunks, so that
+a long prompt does not stop the running answers. To run more requests at the
+same time, increase `--max-num-seqs` and add the new batch sizes to
+`--cudagraph-capture-sizes`. Each answer is then slower.
 
 Keep `--sampling-backend triton`. Without it, AMD uses greedy sampling and
 ignores `temperature` and `top_p`. The first start compiles the kernels and

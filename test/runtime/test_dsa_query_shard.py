@@ -1185,8 +1185,11 @@ def test_the_dcp_combine_form_follows_the_querys_heads(
         assert heads == (layer_heads if keep_all_heads else layer_heads * 4)
         return torch.full((1, heads, 128), 7.0), torch.zeros(1, heads)
 
-    def combine(out, lse, *, group, rank, sink, keep_all_heads=None):
+    def combine(
+        out, lse, *, group, rank, sink, keep_all_heads=None, local_partial=None
+    ):
         assert keep_all_heads is keep_all_heads_expected and sink is None
+        assert local_partial is None
         assert group == backend.kvp_group and rank == 1
         return out if keep_all_heads else out[:, :layer_heads]
 

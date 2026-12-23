@@ -161,6 +161,17 @@ def _projected(
     return project_values(latent.view(latent.shape[0], heads, -1), projection)
 
 
+def _with_local_partial(
+    state: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    local_partial: tuple[torch.Tensor, torch.Tensor] | None,
+) -> torch.Tensor:
+    """A core's output, merged with ``local_partial`` when given: the core then
+    returned its LSE too."""
+    if local_partial is None:
+        return state
+    return attn_merge_state(*state, *local_partial)[0]
+
+
 def _priority_band(name: str) -> str:
     """The registered priority band of kernel ``name``, spelled as
     ``describe_kernel`` does (``PORTABLE``, ``SPECIALIZED+1``), so a portable
@@ -2389,6 +2400,7 @@ class DSABackend(PagedAttentionBackend):
         topk_lens: torch.Tensor,
         max_seq_len: int,
         value_projection: ValueProjection | None = None,
+        local_partial: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Attend to preselected KV slots and merge DCP partials.
 
@@ -2419,7 +2431,14 @@ class DSABackend(PagedAttentionBackend):
         With ``value_projection`` it returns ``value_projection.out``, the
         output projected through it; a head-sharded KVP combine applies it as
         it merges (``combine_project_attention_partials``).
+
+        ``local_partial`` is the query's output and LSE over keys of another
+        cache, for this rank's heads. It merges with the selection's attention
+        once, after any KVP combine; the caller projects the result. A layer
+        that only reads this cache passes it, so no cache write is published.
         """
+        if local_partial is not None and value_projection is not None:
+            raise ValueError("a local partial merges before the value projection")
         heads = self._query_heads(q, layer)
         if layer.logit_cap and layer.logit_cap > 0:
             self._validate_logit_cap(layer.logit_cap)
@@ -2480,7 +2499,8 @@ class DSABackend(PagedAttentionBackend):
                 f"lens={tuple(kv_seq_lens.shape)}, q_tokens={q.shape[0]}"
             )
         if (
-            self._row_shard_prefill
+            local_partial is None
+            and self._row_shard_prefill
             and heads == self.num_local_heads
             and self._can_shard_prefill(q, layer, topk_slots, token_to_kv_pool)
         ):
@@ -2573,8 +2593,9 @@ class DSABackend(PagedAttentionBackend):
                 topk_slots=topk_slots,
                 topk_lens=topk_lens,
                 max_seq_len=max_seq_len,
+                local_partial=local_partial,
             )
-            if self.step_counter is not None:
+            if self.step_counter is not None and local_partial is None:
                 self.step_counter.record_cache()
             return _projected(
                 out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
@@ -2605,8 +2626,9 @@ class DSABackend(PagedAttentionBackend):
                     kv_cache=kv_cache,
                     topk_slots=topk_slots,
                     topk_lens=topk_lens,
+                    local_partial=local_partial,
                 )
-                if self.step_counter is not None:
+                if self.step_counter is not None and local_partial is None:
                     self.step_counter.record_cache()
                 return _projected(
                     out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
@@ -2642,7 +2664,7 @@ class DSABackend(PagedAttentionBackend):
             page_size=self.kernel_page_size,
             logit_cap=layer.logit_cap,
             k_scale=1.0,
-            return_lse=use_dcp,
+            return_lse=use_dcp or local_partial is not None,
             solution=self.kernel_solution,
             kernel_plan=self.prefill_kernel_plan,
             slot_order=self.slot_order,
@@ -2670,13 +2692,16 @@ class DSABackend(PagedAttentionBackend):
                 rank=self.kvp_rank,
                 sink=None,
                 keep_all_heads=keep_all_heads,
+                local_partial=local_partial,
             )
+        else:
+            out = _with_local_partial(out, local_partial)
         # GLM's sparse-prefill path writes both the latent KV and index_k before
         # entering this method, but bypasses the backend's forward and its
         # normal PD readiness hook. Publish the layer only after the dependent
         # sparse-attention launch has been enqueued, so layerwise transfer cannot
         # observe either cache field before it is ready.
-        if self.step_counter is not None:
+        if self.step_counter is not None and local_partial is None:
             self.step_counter.record_cache()
         return _projected(
             out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
@@ -2693,14 +2718,23 @@ class DSABackend(PagedAttentionBackend):
         topk_slots: torch.Tensor,
         topk_lens: torch.Tensor,
         max_seq_len: int,
+        local_partial: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> torch.Tensor:
         """Per request group, gather the latent history pages and attend the
-        group's rows against them with the query's heads."""
+        group's rows against them with the query's heads, merged with
+        ``local_partial`` when given."""
         kv_seq_lens = self._int32_lens(kv_seq_lens, q_view.device)
         if len(groups) == 1 and groups[0].query == slice(0, q_view.shape[0]):
             kv = self.gather_history_kv_pages(layer, token_to_kv_pool, groups[0])
             return self._prefill_rows(
-                layer, q_view, kv, topk_slots, topk_lens, kv_seq_lens, max_seq_len
+                layer,
+                q_view,
+                kv,
+                topk_slots,
+                topk_lens,
+                kv_seq_lens,
+                max_seq_len,
+                local_partial=local_partial,
             )
         out = self._prefill_output(q_view, layer)
         for group in groups:
@@ -2714,6 +2748,11 @@ class DSABackend(PagedAttentionBackend):
                 topk_lens[rows],
                 None if kv_seq_lens is None else kv_seq_lens[rows],
                 max_seq_len,
+                local_partial=(
+                    None
+                    if local_partial is None
+                    else (local_partial[0][rows], local_partial[1][rows])
+                ),
             )
         return out
 
@@ -2813,12 +2852,14 @@ class DSABackend(PagedAttentionBackend):
         topk_lens: torch.Tensor,
         kv_seq_lens: torch.Tensor | None,
         max_seq_len: int,
+        local_partial: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """``dsa_prefill`` of rows against a gathered buffer ``kv``."""
+        """``dsa_prefill`` of rows against a gathered buffer ``kv``, merged with
+        ``local_partial`` when given."""
         # This call mirrors the unsharded arm's: every kernel facade option
         # the unsharded call passes (the slot-order selection included) must
         # be passed here too.
-        return dsa_prefill(
+        state = dsa_prefill(
             q=q,
             kv_cache=kv,
             sparse_kv_cache=None,
@@ -2833,11 +2874,12 @@ class DSABackend(PagedAttentionBackend):
             page_size=self.kernel_page_size,
             logit_cap=layer.logit_cap,
             k_scale=1.0,
-            return_lse=False,
+            return_lse=local_partial is not None,
             solution=self.kernel_solution,
             kernel_plan=self.prefill_kernel_plan,
             slot_order=self.slot_order,
         )
+        return _with_local_partial(state, local_partial)
 
     def _can_shard_gfx950_query(self, q: torch.Tensor) -> bool:
         return (
@@ -3032,6 +3074,7 @@ class DSABackend(PagedAttentionBackend):
         kv_cache: torch.Tensor,
         topk_slots: torch.Tensor,
         topk_lens: torch.Tensor,
+        local_partial: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> torch.Tensor:
         """The head-sharded KVP arm with the qlayout lever: the same core and
         exchange as ``dsa_prefill`` plus ``combine_attention_partials``, bit
@@ -3062,6 +3105,7 @@ class DSABackend(PagedAttentionBackend):
             partial_dtype=torch.bfloat16,
             output_dtype=torch.bfloat16,
             sink=None,
+            local_partial=local_partial,
         )
 
     def _forward_sharded_sparse_prefill(
@@ -3144,6 +3188,7 @@ class DSABackend(PagedAttentionBackend):
         topk_owned: bool = False,
         gathered_query: torch.Tensor | None = None,
         value_projection: ValueProjection | None = None,
+        local_partial: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Sparse decode over ``topk_indices``: the whole selection as
         scheduler slots, or with ``topk_owned`` (a sharded cache only) this
@@ -3160,7 +3205,11 @@ class DSABackend(PagedAttentionBackend):
         ``gathered_query`` is every rank's ``q`` as the owned top-k's score
         gather landed it, uint8 ``[ranks, rows, bytes]``: the rider
         :meth:`dcp_decode_query_rider` gave for ``q``.
+
+        ``local_partial``: as for :meth:`forward_sparse_prefill`.
         """
+        if local_partial is not None and value_projection is not None:
+            raise ValueError("a local partial merges before the value projection")
         if topk_owned and (len(self.kvp_group) == 1 or topk_lens is None):
             raise ValueError(
                 "an owned decode top-k is one rank's share of a sharded "
@@ -3366,6 +3415,7 @@ class DSABackend(PagedAttentionBackend):
                     q_len_per_req=q_len_per_req,
                     gathered_query=gathered_query,
                     value_projection=value_projection,
+                    local_partial=local_partial,
                 )
                 if value_projection is not None:
                     return out
@@ -3403,7 +3453,7 @@ class DSABackend(PagedAttentionBackend):
             kv_seq_lens=kv_seq_lens,
             logit_cap=layer.logit_cap,
             k_scale=1.0,
-            return_lse=use_dcp,
+            return_lse=use_dcp or local_partial is not None,
             solution=self.kernel_solution,
             kernel_plan=self.decode_kernel_plan,
             slot_order=self.slot_order,
@@ -3429,9 +3479,12 @@ class DSABackend(PagedAttentionBackend):
                 rank=self.kvp_rank,
                 sink=None,
                 keep_all_heads=keep_all_heads,
+                local_partial=local_partial,
             ).to(
                 torch.bfloat16 if q_view.dtype == torch.float8_e4m3fn else q_view.dtype
             )
+        else:
+            out = _with_local_partial(out, local_partial)
         return _projected(
             out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
         )
@@ -3447,6 +3500,7 @@ class DSABackend(PagedAttentionBackend):
         q_len_per_req: int,
         gathered_query: torch.Tensor | None,
         value_projection: ValueProjection | None,
+        local_partial: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> torch.Tensor:
         """The head-sharded KVP decode as :meth:`_forward_dcp_records_prefill`
         runs the prefill, bit for bit as ``dsa_decode`` plus
@@ -3504,4 +3558,5 @@ class DSABackend(PagedAttentionBackend):
             partial_dtype=torch.bfloat16,
             output_dtype=torch.bfloat16,
             sink=None,
+            local_partial=local_partial,
         )

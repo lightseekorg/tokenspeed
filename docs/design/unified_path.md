@@ -142,6 +142,14 @@ The row owner attends the saved history and the causal window separately.
 It merges the two states before it returns the heads. Decode rows stay
 local. The model joins the results before one value projection.
 
+Under KVP a GLM Loop repeat reads the first visit's history as that visit
+does: extend rows from the gathered pages, decode rows from each owner's
+share. Every rank keeps the whole causal window (`GlmLoopRecipe.groups`) and
+attends it with its own heads. The window's output and LSE enter the merge
+as the `local_partial` of `forward_sparse_prefill` and
+`forward_sparse_decode`. The head owner adds them once, beside the owners'
+partials, so no window token counts twice.
+
 Where the leaf prefills over gathered histories (`dsa_kvp_history_prefill`:
 on AMD, and on NVIDIA where the registry's sparse prefill core declares
 `row_shard`), it plans a pure KVP extend from the same host mirror instead:
