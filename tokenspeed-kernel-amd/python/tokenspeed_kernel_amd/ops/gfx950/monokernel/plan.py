@@ -86,17 +86,10 @@ class Stage:
         reads: Mailbox regions the stage polls.
         writes: Mailbox regions the stage fills.
         rearms: Fixed peer regions whose zero-sentinel words the stage zeroes
-            before this launch's writers store them: words that more than
-            one task reads, so no reader can zero them (``Plan.fixed``).
-            Every writer of such a region comes after the stage and waits
-            for it through a peer region. Every reader waits for it too,
-            through the other regions it reads. A local region has no
-            re-arm: a stage after its readers clears it (``clears``).
+            before this launch's writers store them.
         clears: Fixed regions whose zero-sentinel words the stage zeroes
-            after their last use in the launch: its own words, as their one
-            reader, or words that earlier stages read. It waits for every
-            other stage that reads the region, and no later stage reads or
-            writes it.
+            after their last use in the launch. ``README.md``,
+            "Zero-sentinel words", has the rules of both.
     """
 
     name: str
@@ -160,30 +153,12 @@ class Plan:
             key; None for a model whose stages hold them as constants.
         fixed: ``(name, pairs)`` of the regions that do not move with the
             rows: one copy each, from ``fixed_base`` on, at the same address
-            for every row count. Zero-sentinel words (``Mailbox.store_zs``)
-            need one: a word that a launch of another row count left set
-            would read as ready. A stage that writes a fixed region must have
-            a later stage that reads it. A word with one reader is zeroed by
-            that reader after its last use, so the launch leaves it as it
-            found it. A word that several tasks read is zeroed by an earlier
-            stage of the next launch that names the region in
-            ``Stage.rearms``, before that launch's writers store it.
-            A fixed region in ``peers`` (a fixed peer region) also has one
-            copy, which every rank's writers store into
-            (``Mailbox.store_zs_peer``), so a writer must not store into a
-            rank's copy before that rank's last launch is done with it:
-            each of its writers waits, through a peer region, for every rank
-            it stores into in the same launch, which starts after that
-            rank's last launch ended. The plan checks that every writer
-            reads a peer region, directly or through the stages it waits
-            for, and that every writer waits for each stage that re-arms the
-            region through a peer region; that the wait covers every rank is
-            the writer's code. A read of a re-armed region counts as no wait
-            here: until its re-arm, it holds the last launch's words. So
-            every reader of one also waits for each stage that re-arms it,
-            through regions that are not re-armed, and its code polls those
-            first. Words that their reader zeroes need no such wait: keep
-            them in another region.
+            for every row count. They hold zero-sentinel words
+            (``Mailbox.store_zs``). A fixed region in ``peers`` (a fixed peer
+            region) has one copy on each rank, which every rank's writers
+            store into (``Mailbox.store_zs_peer``). ``README.md``,
+            "Zero-sentinel words", has the rules, and which of them the plan
+            checks.
         fixed_base: Pair offset of the first fixed region: past
             ``rows * row_pairs`` of every plan that shares the buffer.
     """

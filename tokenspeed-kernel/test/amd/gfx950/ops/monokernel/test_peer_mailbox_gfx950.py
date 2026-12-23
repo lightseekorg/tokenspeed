@@ -36,13 +36,15 @@ A fixed peer region has one copy instead, of zero-sentinel words
 (``Mailbox.store_zs_peer``, or ``store_zs_words`` at a base from
 ``zs_peer_words``). Its three-stage plan:
 
-* ``first``: zeroes the words that every ``sum`` task reads (``Stage.rearms``),
-  waits for the zeros to land, and announces this rank's launch in every
-  rank's ``go``.
+* ``first``: zeroes ``add``, which every ``sum`` task reads
+  (``Stage.rearms``), waits for the zeros to land, and announces this rank's
+  launch in every rank's ``go``.
 * ``store``: once every rank's ``go`` is in, stores its slice of this rank's
-  values, and task 0 this rank's offset, into every rank's copy of ``z``.
-* ``sum``: polls its slice of every rank's values, zeroes them (their one
-  reader), then polls every rank's offset, and adds them all.
+  values into every rank's copy of ``z``, and task 0 this rank's offset into
+  every rank's copy of ``add``.
+* ``sum``: polls its slice of every rank's values in ``z`` and zeroes them
+  (``Stage.clears``: their one reader), then polls every rank's offset in
+  ``add``, and adds them all.
 
 A rank's stores into another rank's copy thus follow that rank's last launch
 and its re-arm of this launch, and a ``sum`` polls the offsets only after

@@ -24,7 +24,9 @@ Each 32-bit value that one CTA gives another is an aligned 8-byte pair
 ``(tag << 32) | payload``. One 64-bit store writes the pair. The tag is unique
 per launch (:func:`launch_tag`), so a pair is its own ready flag: the consumer
 re-loads it until the tag matches. The protocol needs no flag, fence or
-clearing. A stale pair from an earlier launch never matches.
+clearing, as long as all launches that share the buffer use one region layout
+and each region holds pairs in all of them or plain words in all of them
+("Mailboxes" in ``README.md``).
 
 Memory rules on gfx950 (coarse-grained VRAM):
 
@@ -57,23 +59,9 @@ caches, since an XCD's L2 does not see another XCD's stores.
 Zero-sentinel words (:meth:`Mailbox.store_zs`, :meth:`Mailbox.store_zs_peer`,
 :meth:`Mailbox.poll_mixed`, :meth:`Mailbox.rearm_zs`): a 32-bit word that is
 its own ready flag, at half a tagged pair's bytes. The producer stores the
-value complemented (:func:`zs_enc`: never 0) write-through, and neither
-waits for its stores nor raises a flag. A word that reads 0 has not arrived.
-The words sit in a fixed region (``Plan.fixed``): the same address for every
-row count, zero when the buffer is made. A word with one reader in a launch
-is polled past the caches and, after its last use, stored 0 again by that
-reader. A word that several tasks read is stored 0 in the next launch by a
-stage that re-arms the region (``Stage.rearms``), before that launch's
-writers store it; its readers poll it only after words that this launch's
-writers stored, so they never take the last launch's value for this one's.
-A launch's stores land after the last launch's zeros: launches on one rank
-run in stream order. Another rank's next launch may start before this
-rank's ends. So a fixed peer region (one copy on each rank, which every
-rank's writers store into with :meth:`Mailbox.store_zs_peer`) needs two more
-rules. A writer stores into a rank's copy only after it waited, through a
-peer region, for that rank's part of the same launch, which starts after
-that rank's last launch ended. A stage that re-arms the region waits for its
-zeros to land before the puts that the writers wait for.
+value complemented (:func:`zs_enc`: never 0), and a word that reads 0 has not
+arrived. "Zero-sentinel words" in ``README.md`` has all of their rules: who
+zeroes them and when, and what writers and readers must wait for.
 
 Fail-stop: a poll gives up after about a minute of waiting (the realtime
 clock, read every ``Plan.poll_check`` retries only) and executes
@@ -1557,8 +1545,8 @@ class Mailbox:
         ``region`` as zero-sentinel words (:func:`zs_enc`), write-through
         (``sc0 sc1``). Each word is its own ready flag: the producer neither
         waits for its stores nor raises a flag. Word indices count from the
-        region's start, for every row. The word's one reader polls it
-        (:meth:`poll_mixed`) and zeroes it (:meth:`rearm_zs`)."""
+        region's start, for every row. ``README.md``, "Zero-sentinel words",
+        has the rules."""
         gl.static_assert(
             schedule.is_fixed(self.plan, region),
             "zero-sentinel words need a fixed region",
@@ -1580,11 +1568,9 @@ class Mailbox:
         """:meth:`store_zs` into rank ``peer``'s copy of fixed peer region
         ``region`` (``peer`` may be this rank): zero-sentinel words that
         cross the links write-through (``sc0 sc1``), with no wait and no
-        flag. The region has one copy on each rank, so call it only after
-        this launch's wait for a peer region that every rank ``peer`` writes
-        after its last launch ended and after the stages that re-arm the
-        region (``Plan.fixed``, ``Stage.rearms``). The owner's readers poll
-        the words (:meth:`poll_mixed`) and zero them (:meth:`rearm_zs`)."""
+        flag. Call it only after this launch waited, through a peer region,
+        for rank ``peer``'s part of it (``README.md``, "Zero-sentinel
+        words", rule 4)."""
         gl.static_assert(
             schedule.is_fixed(self.plan, region),
             "zero-sentinel words need a fixed region",
@@ -1647,7 +1633,9 @@ class Mailbox:
         pairs and words in, after every load has returned; the values are
         the registers that check read. Add the row offset to the pairs'
         indices (:meth:`row_offset`): the poll does not compile on a
-        :meth:`row` view."""
+        :meth:`row` view. A re-armed region (``Stage.rearms``) is polled on
+        its own, after what proves the re-arm (``README.md``, "Zero-sentinel
+        words", rule 6)."""
         PAIRS: gl.constexpr = _leading_pairs(self.plan, regions)
         self._check_fixed()
         pairs = ()
@@ -1672,11 +1660,10 @@ class Mailbox:
     def rearm_zs(self, region: gl.constexpr, index, mask=None):
         """Store 0 at words ``index`` of this rank's copy of fixed region
         ``region`` (write-through), so that the next writer's store is the
-        next value its reader finds. A word's one reader calls it after its
-        last use of the word. A word that several tasks read is zeroed
-        instead by a stage that names the region in ``Stage.rearms``, before
-        the launch's writers store it: that stage waits for these stores to
-        land before the puts its writers wait for."""
+        next value its reader finds. Only a stage that names the region in
+        ``Stage.clears`` or ``Stage.rearms`` calls it; one that re-arms waits
+        for these stores to land before its first put (``README.md``,
+        "Zero-sentinel words", rules 3 and 5)."""
         gl.static_assert(
             schedule.is_fixed(self.plan, region),
             "zero-sentinel words need a fixed region",
