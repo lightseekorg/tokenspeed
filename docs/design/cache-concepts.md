@@ -394,6 +394,14 @@ it to the pool. Anything that needs "held only by the cache" asks `PrefixCacheIn
 (`ParentIsFullyEvictable`), which is a scan and is therefore reserved for
 eviction policy and leak checks, not for per-step accounting.
 
+The `CacheBlockRef` count is non-atomic. All handles to one block share
+the cache owner's exclusive access requirement, including count reads,
+copies and destruction. The control loop and peer worker hand off access
+under the same scheduler lock. Shared L2 keeps its pins in the pool owner's
+serial request loop. Transfer workers receive page IDs and report completion
+to the owner, which releases the references. During teardown the owners
+drop their references before the corresponding block pools are destroyed.
+
 Admission first checks the indexed free-slot and empty-parent counts. If the
 request fits, it does not enumerate eviction candidates. Under memory pressure,
 it enumerates candidates and keeps shadow occupancy only for the parents whose

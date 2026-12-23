@@ -21,13 +21,13 @@
 #include <array>
 #include <gtest/gtest.h>
 
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "cache/core/block_pool.h"
 #include "cache/core/cache_block_ref.h"
-#include "cache/tier/peer_exports.h"
 
 namespace tokenspeed::test {
 namespace {
@@ -323,6 +323,33 @@ TEST(CacheBlockRefTest, UniqueObserverFiresOnceAfterAllOtherOwnersRelease) {
     second = owner;
     second.reset();
     EXPECT_EQ(notifications, 1);
+}
+
+TEST(CacheBlockRefTest, SerializedHandoffReleasesThePinBeforeNotifyingTheOwner) {
+    BlockPool pool(1, {1});
+    auto owner = pool.AcquireBlock(0);
+    struct Counts {
+        std::int32_t pinned{0};
+        std::int32_t at_notification{-1};
+    } counts;
+    CacheBlockPinnedCounterBinding binding;
+    binding.Bind(owner, &counts.pinned, nullptr);
+    auto pin = owner;
+    ASSERT_EQ(counts.pinned, 1);
+
+    CacheBlockUniqueObserver observer;
+    observer.Observe(
+        owner,
+        [](void* data) noexcept {
+            auto& state = *static_cast<Counts*>(data);
+            state.at_notification = state.pinned;
+        },
+        &counts);
+    // The owner stays idle until the worker has dropped its copy.
+    std::thread worker([pin = std::move(pin)]() mutable { pin.reset(); });
+    worker.join();
+    EXPECT_TRUE(owner.unique());
+    EXPECT_EQ(counts.at_notification, 0);
 }
 
 TEST(CacheBlockRefTest, UniqueObserverCanCancelAnotherPendingObserverAndDestroyBlock) {
