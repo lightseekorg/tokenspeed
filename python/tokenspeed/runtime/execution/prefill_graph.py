@@ -2139,12 +2139,14 @@ def check_rank_uniform_prefill_plan(
 
     Captured segments and the eager breaks between them run collectives (a DSA
     break's KVP exchanges among them), so a rank running eager where its peers
-    replay hangs them. The ranks compare, over the world's gloo group, whether
-    prefill graphs are on, the capture plan's size and a digest of the plan,
-    warmup count and ``--deepseek-v4-indexer-prefill-max-logits-mb``, which sets how many KVP
-    index exchanges a forward makes. It also refuses
-    ``NCCL_GRAPH_MIXING_SUPPORT=0`` with prefill graphs on: the eager breaks
-    issue NCCL collectives on communicators the captured segments also use.
+    replay hangs them. Over the world Gloo group, ranks compare whether
+    prefill graphs are enabled, the plan size, the full-capture warmup count
+    per variant and the NCCL graph mixing setting. They also compare a digest
+    of the plan and ``--deepseek-v4-indexer-prefill-max-logits-mb``, which
+    determines how many KVP index exchanges a forward makes.
+
+    With prefill graphs enabled, ``NCCL_GRAPH_MIXING_SUPPORT=0`` is rejected
+    because eager breaks and captured segments share NCCL communicators.
 
     Args:
         prefill_graph: This rank's prefill graph owner, before capture.
