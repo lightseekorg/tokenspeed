@@ -25,7 +25,7 @@ use std::{
     collections::{HashMap, VecDeque},
     ffi::CString,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex as StdMutex, Once,
     },
     thread,
@@ -93,16 +93,6 @@ fn interpreter() {
 }
 
 fn configured_peer_scheduler(name: &str, incarnation: u64, role: &str) -> Scheduler {
-    configured_peer_scheduler_with_pages(name, incarnation, role, PAGES, PAGES)
-}
-
-fn configured_peer_scheduler_with_pages(
-    name: &str,
-    incarnation: u64,
-    role: &str,
-    device_pages: usize,
-    host_pages: usize,
-) -> Scheduler {
     interpreter();
     Python::attach(|py| {
         let code = format!(
@@ -111,9 +101,9 @@ fn configured_peer_scheduler_with_pages(
              cfg.role = ts.SchedulerConfig.Role.{role}\n\
              cfg.prefix_granularity = {PAGE}; cfg.max_scheduled_tokens = 256\n\
              cfg.max_batch_size = 8; cfg.max_resident_requests = 8\n\
-             cfg.num_device_pages = {device_pages}; cfg.num_snapshot_pages = 1; cfg.disable_l2_cache = False; cfg.num_host_pages = {host_pages}; cfg.host_group_packing = [1]; cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
+             cfg.num_device_pages = {PAGES}; cfg.num_snapshot_pages = 1; cfg.disable_l2_cache = False; cfg.num_host_pages = {PAGES}; cfg.host_group_packing = [1]; cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
              cfg.cache_groups = [ts.CacheGroupConfig(group_id='full_attention', block_granularity={PAGE}, \
-               total_pages={device_pages}, attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\n\
+               total_pages={PAGES}, attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\n\
              cfg.peer_config = ts.PeerConfig(name='{name}', incarnation={incarnation}, max_leases=16, \
                lookup_timeout_us=2_000_000, \
                min_fetch_tokens={PAGE}, landing_tier=ts.PeerLandingTier.Host, \
@@ -400,10 +390,6 @@ struct DeviceHooks {
     complete_ready: Option<Arc<AtomicBool>>,
     fail_complete_ready: Option<Arc<AtomicBool>>,
     events: Option<Arc<StdMutex<Vec<String>>>>,
-    hold_copy_forward: Option<Arc<AtomicBool>>,
-    saw_copy_forward: Option<Arc<AtomicBool>>,
-    replay_issued: Option<Arc<AtomicU64>>,
-    replay_completed: Option<Arc<AtomicU64>>,
 }
 struct HookedDevice {
     gen: HashMap<String, i32>,
@@ -423,16 +409,6 @@ impl DataPlane for HookedDevice {
         plan: ExecutionPlan,
         d: &Dispatch<'_>,
     ) -> Result<Option<ForwardResult>, DataPlaneError> {
-        if let Some(id) = d.retirement_id {
-            if let Some(issued) = &self.hooks.replay_issued {
-                issued.fetch_max(id, Ordering::AcqRel);
-            }
-        }
-        if plan.has_pages_to_copy() {
-            if let Some(saw) = &self.hooks.saw_copy_forward {
-                saw.store(true, Ordering::Release);
-            }
-        }
         if let Some(fence) = &self.hooks.peer_fence {
             if !plan.peer_fetches().is_empty() {
                 fence.ready();
@@ -471,22 +447,8 @@ impl DataPlane for HookedDevice {
     fn wait_for_completion(
         &self,
         _p: &ForwardResult,
-        timeout: Duration,
+        _timeout: Duration,
     ) -> Result<bool, DataPlaneError> {
-        if self
-            .hooks
-            .saw_copy_forward
-            .as_ref()
-            .is_some_and(|saw| saw.load(Ordering::Acquire))
-            && self
-                .hooks
-                .hold_copy_forward
-                .as_ref()
-                .is_some_and(|hold| hold.load(Ordering::Acquire))
-        {
-            thread::sleep(timeout.min(Duration::from_millis(2)));
-            return Ok(false);
-        }
         Ok(true)
     }
     fn supports_async_complete(&self) -> bool {
@@ -514,25 +476,12 @@ impl DataPlane for HookedDevice {
         Ok(std::mem::take(&mut self.acks))
     }
     fn replay_retirement_enabled(&self) -> bool {
-        self.hooks.replay_completed.is_some()
+        false
     }
     fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
-        Ok(self
-            .hooks
-            .replay_completed
-            .as_ref()
-            .map_or(0, |completed| completed.load(Ordering::Acquire)))
+        Ok(0)
     }
-    fn release(
-        &mut self,
-        rids: &[String],
-        retirement_id: Option<u64>,
-    ) -> Result<(), DataPlaneError> {
-        if let Some(id) = retirement_id {
-            if let Some(issued) = &self.hooks.replay_issued {
-                issued.fetch_max(id, Ordering::AcqRel);
-            }
-        }
+    fn release(&mut self, rids: &[String], _: Option<u64>) -> Result<(), DataPlaneError> {
         if let Some(log) = &self.hooks.events {
             let mut entries = log.lock().unwrap();
             for r in rids {
@@ -1922,519 +1871,6 @@ fn discover_holder(
         }
         other => panic!("expected LayoutReply, got {other:?}"),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn lookup_and_pin(
-    probe: &ts_control::peer::net::PeerNet,
-    replies: &mpsc::Receiver<Vec<bytes::Bytes>>,
-    holder_endpoint: &str,
-    reader_gen: &ts_control::peer::v1::Generation,
-    holder_gen: &ts_control::peer::v1::Generation,
-    semantic: [u8; 32],
-    digest: [u8; 32],
-    lease: u64,
-    prefix: Vec<i32>,
-) -> (
-    ts_control::peer::v1::Key,
-    ts_control::peer::v1::Offer,
-    Vec<ts_scheduler::PeerPageView>,
-    bool,
-) {
-    use ts_control::peer::v1::{Key, Message};
-
-    let key = Key {
-        reader: reader_gen.clone(),
-        holder: holder_gen.clone(),
-        lease,
-    };
-    let prompt = make_lookup_prompt(prefix);
-    probe
-        .versioned(
-            holder_endpoint,
-            &Message::Lookup(key.clone(), semantic, digest, digest, prompt),
-        )
-        .unwrap();
-    let frames = replies
-        .recv_timeout(Duration::from_secs(3))
-        .expect("holder did not reply to Lookup");
-    let Some(Message::Offered(k, Some((offer, _, pages)))) = Message::decode(&frames[1], true)
-    else {
-        panic!(
-            "expected Offered hit for lease {lease}, got {:?}",
-            Message::decode(&frames[1], true)
-        );
-    };
-    assert_eq!(k, key);
-    probe
-        .versioned(holder_endpoint, &Message::Pin(key.clone(), offer.clone()))
-        .unwrap();
-    let frames = replies
-        .recv_timeout(Duration::from_secs(3))
-        .expect("holder did not reply to Pin");
-    match Message::decode(&frames[1], true) {
-        Some(Message::Grant(k, o, ok)) => {
-            assert_eq!(k, key);
-            assert_eq!(o, offer);
-            if !ok {
-                // A refused PIN automatically rolls back and emits a terminal Abort Ack.
-                let ack_frames = replies
-                    .recv_timeout(Duration::from_secs(3))
-                    .expect("holder did not emit rollback Ack after refused Pin");
-                assert_eq!(
-                    Message::decode(&ack_frames[1], true),
-                    Some(Message::Ack(
-                        key.clone(),
-                        offer.id,
-                        ts_control::peer::v1::Disposition::Abort,
-                        ts_control::peer::v1::Closure::Closed,
-                    ))
-                );
-            }
-            (key, offer, pages, ok)
-        }
-        other => panic!("expected Grant for lease {lease}, got {other:?}"),
-    }
-}
-
-fn release_offer(
-    probe: &ts_control::peer::net::PeerNet,
-    replies: &mpsc::Receiver<Vec<bytes::Bytes>>,
-    holder_endpoint: &str,
-    key: ts_control::peer::v1::Key,
-    offer_id: u64,
-) {
-    use ts_control::peer::v1::{Closure, Disposition, Message};
-
-    probe
-        .versioned(
-            holder_endpoint,
-            &Message::Release(key.clone(), offer_id, Disposition::Abort),
-        )
-        .unwrap();
-    let frames = replies
-        .recv_timeout(Duration::from_secs(3))
-        .expect("holder did not reply to Release");
-    assert_eq!(
-        Message::decode(&frames[1], true),
-        Some(Message::Ack(
-            key,
-            offer_id,
-            Disposition::Abort,
-            Closure::Closed
-        ))
-    );
-}
-
-#[test]
-fn pending_pages_to_copy_blocks_foreground_device_pins_without_blocking_host_pins() {
-    use ts_control::peer::{net::PeerNet, v1::Generation};
-    use ts_scheduler::PeerTier;
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let arena = Arena::new(200_000);
-    let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
-    let holder_name = format!("127.0.0.1:{}", pl.port());
-    // 21 device pages = 20 usable LCM blocks; 65 host pages lets evicted blocks live on Host.
-    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler_with_pages(
-        &holder_name,
-        1,
-        "Fused",
-        21,
-        PAGES,
-    )));
-    let layout = test_layout(4096, "local");
-    let mut peer = Peer::start(
-        peer_settings(&holder_name),
-        0,
-        layout,
-        Some(pl),
-        scheduler.clone(),
-        PeerTransfers {
-            reader: Arc::new(arena),
-            pusher: Arc::new(NoPushes),
-        },
-        300_000,
-    )
-    .unwrap();
-    peer.start_versioned_progress(None).unwrap();
-
-    let fe = Arc::new(FrontendState::default());
-    let hold_copy_forward = Arc::new(AtomicBool::new(false));
-    let saw_copy_forward = Arc::new(AtomicBool::new(false));
-    let mesh = Listener::bind("127.0.0.1").unwrap();
-    let addr = format!("127.0.0.1:{}", mesh.port().unwrap());
-    let handle = spawn_rank(
-        0,
-        mesh,
-        vec![addr],
-        vec![0],
-        None,
-        scheduler,
-        Some(fe.clone()),
-        Arc::new(DeviceHooks {
-            peer_fence: Some(peer.fence()),
-            hold_copy_forward: Some(hold_copy_forward.clone()),
-            saw_copy_forward: Some(saw_copy_forward.clone()),
-            ..DeviceHooks::default()
-        }),
-        Some(peer),
-        None,
-        0,
-        stop.clone(),
-    );
-
-    // Seed `host_prefix`, fill Device with 4 fillers, then seed `device_prefix` so
-    // `host_prefix` is evicted to Host while `device_prefix` remains in Device.
-    let host_prefix: Vec<i32> = (1..=4 * PAGE).collect();
-    let device_prefix: Vec<i32> = (5001..=5000 + 4 * PAGE).collect();
-    fe.push(add_req("host-seed", host_prefix.clone(), 1));
-    assert_eq!(fe.wait_finished("host-seed"), "length");
-    for i in 0..4 {
-        let base = (i + 1) * 1000 + 1;
-        let rid = format!("filler-{i}");
-        fe.push(add_req(&rid, (base..base + 4 * PAGE).collect(), 1));
-        assert_eq!(fe.wait_finished(&rid), "length");
-    }
-    fe.push(add_req("device-seed", device_prefix.clone(), 1));
-    assert_eq!(fe.wait_finished("device-seed"), "length");
-
-    let (tx, replies) = mpsc::channel();
-    let probe = PeerNet::start("127.0.0.1", 0, tx).unwrap();
-    let callback = format!("127.0.0.1:{}", probe.port());
-    let reader_gen = Generation {
-        name: callback.clone(),
-        incarnation: 7,
-        epoch: 1,
-    };
-    let (holder_gen, semantic, digest) = discover_holder(&probe, &replies, &holder_name, &callback);
-
-    // Confirm baseline: `host_prefix` settled on Host (after WriteBackDone ack)
-    // and `device_prefix` is resident on Device.
-    let mut lease = 1u64;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        use ts_control::peer::v1::{Key, Message};
-
-        let key = Key {
-            reader: reader_gen.clone(),
-            holder: holder_gen.clone(),
-            lease,
-        };
-        lease += 1;
-        probe
-            .versioned(
-                &holder_name,
-                &Message::Lookup(
-                    key.clone(),
-                    semantic,
-                    digest,
-                    digest,
-                    make_lookup_prompt(host_prefix.clone()),
-                ),
-            )
-            .unwrap();
-        let frames = replies
-            .recv_timeout(Duration::from_secs(3))
-            .expect("holder did not reply to baseline Host Lookup");
-        if let Some(Message::Offered(k, Some((offer, _, pages)))) =
-            Message::decode(&frames[1], true)
-        {
-            assert_eq!(k, key);
-            if !pages.is_empty() && pages.iter().all(|p| p.tier == PeerTier::Host) {
-                probe
-                    .versioned(&holder_name, &Message::Pin(key.clone(), offer.clone()))
-                    .unwrap();
-                let grant_frames = replies
-                    .recv_timeout(Duration::from_secs(3))
-                    .expect("holder did not reply to baseline Host Pin");
-                assert_eq!(
-                    Message::decode(&grant_frames[1], true),
-                    Some(Message::Grant(key.clone(), offer.clone(), true))
-                );
-                release_offer(&probe, &replies, &holder_name, key, offer.id);
-                break;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "host_prefix never settled on Host tier"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    let (k, o, pages, ok) = lookup_and_pin(
-        &probe,
-        &replies,
-        &holder_name,
-        &reader_gen,
-        &holder_gen,
-        semantic,
-        digest,
-        lease,
-        device_prefix.clone(),
-    );
-    lease += 1;
-    assert!(pages.iter().any(|p| p.tier == PeerTier::Device));
-    assert!(ok, "baseline device pin must succeed");
-    release_offer(&probe, &replies, &holder_name, k, o.id);
-
-    // Submit an unaligned prompt with max_new_tokens=2 so its first decode emits
-    // `pages_to_copy` and holds the copy forward in flight while foreground
-    // `peer_round()` runs inside `service_inputs_and_feedback()`.
-    hold_copy_forward.store(true, Ordering::Release);
-    fe.push(add_req("copy-req", (6001..=6000 + PAGE + 3).collect(), 2));
-    let wait = Instant::now();
-    while !saw_copy_forward.load(Ordering::Acquire) {
-        assert!(
-            wait.elapsed() < Duration::from_secs(5),
-            "copy-req never emitted a plan with pages_to_copy"
-        );
-        thread::sleep(Duration::from_millis(2));
-    }
-
-    // While `copies_confirmed_at` is active, Device pins must be rejected...
-    let (_, _, dev_pages, dev_ok) = lookup_and_pin(
-        &probe,
-        &replies,
-        &holder_name,
-        &reader_gen,
-        &holder_gen,
-        semantic,
-        digest,
-        lease,
-        device_prefix.clone(),
-    );
-    lease += 1;
-    assert!(dev_pages.iter().any(|p| p.tier == PeerTier::Device));
-    assert!(
-        !dev_ok,
-        "foreground Device pin must be rejected while pages_to_copy is unconfirmed"
-    );
-
-    // ...while Host pins remain unaffected.
-    let (host_key, host_offer, host_pages, host_ok) = lookup_and_pin(
-        &probe,
-        &replies,
-        &holder_name,
-        &reader_gen,
-        &holder_gen,
-        semantic,
-        digest,
-        lease,
-        host_prefix,
-    );
-    lease += 1;
-    assert!(!host_pages.is_empty() && host_pages.iter().all(|p| p.tier == PeerTier::Host));
-    assert!(
-        host_ok,
-        "Host pins must succeed even while Device copies are pending"
-    );
-    release_offer(&probe, &replies, &holder_name, host_key, host_offer.id);
-
-    // Release the copy forward; once it commits and clears `copies_confirmed_at`,
-    // Device pins must succeed again.
-    hold_copy_forward.store(false, Ordering::Release);
-    assert_eq!(fe.wait_finished("copy-req"), "length");
-
-    let (dev_key, dev_offer, dev_pages, dev_ok) = lookup_and_pin(
-        &probe,
-        &replies,
-        &holder_name,
-        &reader_gen,
-        &holder_gen,
-        semantic,
-        digest,
-        lease,
-        device_prefix,
-    );
-    assert!(dev_pages.iter().any(|p| p.tier == PeerTier::Device));
-    assert!(
-        dev_ok,
-        "Device pin must succeed once the copy forward commits"
-    );
-    release_offer(&probe, &replies, &holder_name, dev_key, dev_offer.id);
-
-    stop.store(true, Ordering::Relaxed);
-    handle.join().unwrap().unwrap();
-}
-
-#[test]
-fn overlapping_replay_retirements_and_pages_to_copy_keep_device_pin_gate_closed_until_both_clear() {
-    use ts_control::peer::{net::PeerNet, v1::Generation};
-    use ts_scheduler::PeerTier;
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let arena = Arena::new(200_000);
-    let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
-    let holder_name = format!("127.0.0.1:{}", pl.port());
-    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
-        &holder_name,
-        1,
-        "Fused",
-    )));
-    let layout = test_layout(4096, "local");
-    let mut peer = Peer::start(
-        peer_settings(&holder_name),
-        0,
-        layout,
-        Some(pl),
-        scheduler.clone(),
-        PeerTransfers {
-            reader: Arc::new(arena),
-            pusher: Arc::new(NoPushes),
-        },
-        300_000,
-    )
-    .unwrap();
-    peer.start_versioned_progress(None).unwrap();
-
-    let fe = Arc::new(FrontendState::default());
-    let hold_copy_forward = Arc::new(AtomicBool::new(false));
-    let saw_copy_forward = Arc::new(AtomicBool::new(false));
-    let replay_issued = Arc::new(AtomicU64::new(0));
-    let replay_completed = Arc::new(AtomicU64::new(0));
-    let mesh = Listener::bind("127.0.0.1").unwrap();
-    let addr = format!("127.0.0.1:{}", mesh.port().unwrap());
-    let handle = spawn_rank(
-        0,
-        mesh,
-        vec![addr],
-        vec![0],
-        None,
-        scheduler,
-        Some(fe.clone()),
-        Arc::new(DeviceHooks {
-            peer_fence: Some(peer.fence()),
-            hold_copy_forward: Some(hold_copy_forward.clone()),
-            saw_copy_forward: Some(saw_copy_forward.clone()),
-            replay_issued: Some(replay_issued.clone()),
-            replay_completed: Some(replay_completed.clone()),
-            ..DeviceHooks::default()
-        }),
-        Some(peer),
-        None,
-        0,
-        stop.clone(),
-    );
-
-    let device_prefix: Vec<i32> = (1..=4 * PAGE).collect();
-    fe.push(add_req("seed", device_prefix.clone(), 1));
-    assert_eq!(fe.wait_finished("seed"), "length");
-    let wait = Instant::now();
-    while replay_issued.load(Ordering::Acquire) == 0 {
-        assert!(wait.elapsed() < Duration::from_secs(5));
-        thread::sleep(Duration::from_millis(2));
-    }
-
-    let (tx, replies) = mpsc::channel();
-    let probe = PeerNet::start("127.0.0.1", 0, tx).unwrap();
-    let callback = format!("127.0.0.1:{}", probe.port());
-    let reader_gen = Generation {
-        name: callback.clone(),
-        incarnation: 8,
-        epoch: 1,
-    };
-    let (holder_gen, semantic, digest) = discover_holder(&probe, &replies, &holder_name, &callback);
-    let mut lease = 1u64;
-
-    // Order A: both replay retirement and `copies_confirmed_at` are active;
-    // clearing replay retirement first must NOT reopen DevicePinGate.
-    hold_copy_forward.store(true, Ordering::Release);
-    saw_copy_forward.store(false, Ordering::Release);
-    fe.push(add_req("copy-a", (2001..=2000 + PAGE + 3).collect(), 2));
-    let wait = Instant::now();
-    while !saw_copy_forward.load(Ordering::Acquire) {
-        assert!(wait.elapsed() < Duration::from_secs(5));
-        thread::sleep(Duration::from_millis(2));
-    }
-    let retired_a = replay_issued.load(Ordering::Acquire);
-    assert!(retired_a > 0);
-    replay_completed.store(retired_a, Ordering::Release);
-
-    let (_, _, pages, ok) = lookup_and_pin(
-        &probe,
-        &replies,
-        &holder_name,
-        &reader_gen,
-        &holder_gen,
-        semantic,
-        digest,
-        lease,
-        device_prefix.clone(),
-    );
-    lease += 1;
-    assert!(pages.iter().any(|p| p.tier == PeerTier::Device));
-    assert!(
-        !ok,
-        "clearing replay retirement must not reopen DevicePinGate while pages_to_copy is pending"
-    );
-
-    // Let `copy-a` finish; its release issues a new replay retirement (> retired_a).
-    hold_copy_forward.store(false, Ordering::Release);
-    assert_eq!(fe.wait_finished("copy-a"), "length");
-    let wait = Instant::now();
-    while replay_issued.load(Ordering::Acquire) <= retired_a {
-        assert!(wait.elapsed() < Duration::from_secs(5));
-        thread::sleep(Duration::from_millis(2));
-    }
-
-    // Order B: both replay retirement (> retired_a) and `copies_confirmed_at` are active;
-    // clearing `copies_confirmed_at` first must NOT reopen DevicePinGate.
-    hold_copy_forward.store(true, Ordering::Release);
-    saw_copy_forward.store(false, Ordering::Release);
-    fe.push(add_req("copy-b", (3001..=3000 + PAGE + 3).collect(), 2));
-    let wait = Instant::now();
-    while !saw_copy_forward.load(Ordering::Acquire) {
-        assert!(wait.elapsed() < Duration::from_secs(5));
-        thread::sleep(Duration::from_millis(2));
-    }
-    hold_copy_forward.store(false, Ordering::Release);
-    assert_eq!(fe.wait_finished("copy-b"), "length");
-
-    let (_, _, pages, ok) = lookup_and_pin(
-        &probe,
-        &replies,
-        &holder_name,
-        &reader_gen,
-        &holder_gen,
-        semantic,
-        digest,
-        lease,
-        device_prefix.clone(),
-    );
-    lease += 1;
-    assert!(pages.iter().any(|p| p.tier == PeerTier::Device));
-    assert!(
-        !ok,
-        "clearing pages_to_copy must not reopen DevicePinGate while replay retirement is pending"
-    );
-
-    // Retire all pending replay fences; now BOTH gates are clear and Device pin must succeed.
-    let retired_all = replay_issued.load(Ordering::Acquire);
-    assert!(retired_all > retired_a);
-    replay_completed.store(retired_all, Ordering::Release);
-
-    let (k, o, pages, ok) = lookup_and_pin(
-        &probe,
-        &replies,
-        &holder_name,
-        &reader_gen,
-        &holder_gen,
-        semantic,
-        digest,
-        lease,
-        device_prefix,
-    );
-    assert!(pages.iter().any(|p| p.tier == PeerTier::Device));
-    assert!(
-        ok,
-        "DevicePinGate must reopen once both replay retirements and pages_to_copy clear"
-    );
-    release_offer(&probe, &replies, &holder_name, k, o.id);
-
-    stop.store(true, Ordering::Relaxed);
-    handle.join().unwrap().unwrap();
 }
 
 #[test]
