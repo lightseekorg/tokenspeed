@@ -136,6 +136,8 @@ class SampledVocabShard:
         ids_out: torch.Tensor,
         values_out: torch.Tensor,
         logprob_values: torch.Tensor | None,
+        *,
+        skip_nan: bool,
     ) -> None:
         """Each row's ``k`` best logits over the whole vocabulary.
 
@@ -157,6 +159,9 @@ class SampledVocabShard:
                 dtype for :meth:`token_logprobs`, or None: it receives the
                 final logits of this shard's columns and of the next
                 shard's first ``halo``.
+            skip_nan: Whether NaNs are no candidates, as in the ``argmax``
+                kernels (a slot without a candidate gets id -1), instead of
+                ranking largest, as in ``torch.topk``.
         """
         width = 2 * k
         halo = None
@@ -173,10 +178,13 @@ class SampledVocabShard:
             vocab_mask=vocab_mask,
             values_out=logprob_values,
             halo_out=halo,
+            skip_nan=skip_nan,
         )
         gathered = gather_topk_pairs(staged, landing, self.tp_size, self.tp_group)
         # The values were capped before the selection; the merge only sorts.
-        vocab_topk_merge(gathered[:, :, :width], k, None, ids_out, values_out)
+        vocab_topk_merge(
+            gathered[:, :, :width], k, None, ids_out, values_out, skip_nan=skip_nan
+        )
         if logprob_values is not None:
             # The next shard's leading columns that this shard's last
             # denominator block reads.

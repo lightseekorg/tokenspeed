@@ -176,6 +176,93 @@ def _check_capture_and_replay(rank, world_size, device, group, **_):
     torch.testing.assert_close(captured_logits, got, atol=1e-4, rtol=0)
 
 
+def _check_greedy_tokens(rank, world_size, device, group, **_):
+    """The greedy sampler's tokens on this rank, eager and replayed, are the
+    lowest ids of each whole row's best allowed logit."""
+    from tokenspeed.runtime.grammar.base_grammar_backend import (
+        get_apply_vocab_mask_func,
+    )
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+
+    rows, shard = 8, 4096
+    vocab = world_size * shard
+    generator = torch.Generator().manual_seed(SEED)
+
+    def draw(offset):
+        """Rows full of ties, then rows whose winner is in a shard of its own,
+        with a NaN beside it."""
+        logits = torch.randint(-3, 4, (rows, vocab), generator=generator).float()
+        for row in range(rows // 2, rows):
+            winner = (row + offset) % world_size * shard + row
+            logits[row, winner] = 9.0
+            logits[row, winner + 1] = float("nan")
+        return logits.to(device, torch.bfloat16)
+
+    allowed = torch.rand(rows, vocab, generator=generator) < 0.5
+    allowed[rows // 2 :] = True
+    bits = allowed.view(rows, -1, 32).long() << torch.arange(32)
+    bits = bits.sum(-1)
+    mask = torch.where(bits >= 2**31, bits - 2**32, bits).int().to(device)
+
+    def expected(logits):
+        x = logits.cpu().float().masked_fill(~allowed, float("-inf"))
+        x = x.nan_to_num(nan=float("-inf"), neginf=float("-inf"))
+        return (x == x.max(-1, keepdim=True).values).int().argmax(-1).int()
+
+    logits = draw(0)
+    backend = GreedySamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="batch",
+            logprob_order="torch",
+            enable_packed_verify=False,
+            max_bs=rows,
+            max_draft_tokens_per_req=1,
+            max_req_pool_size=rows,
+            vocab_size=vocab,
+            device=str(device),
+            tp_group=group,
+            # Rank 0's tokens would hide another rank's wrong ones.
+            enable_tp_sync=False,
+        )
+    )
+    output = LogitsProcessorOutput(
+        next_token_logits=None,
+        vocab_shard=SampledVocabShard(
+            logits=logits[:, rank * shard : (rank + 1) * shard],
+            columns=shard,
+            vocab_start=rank * shard,
+            logit_scale=None,
+            softcap=None,
+            softcap_form=None,
+            tp_size=world_size,
+            tp_group=group,
+            gather_full=None,
+        ),
+    )
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.arange(rows, device=device),
+        vocab_mask=mask,
+        apply_vocab_mask=get_apply_vocab_mask_func("xgrammar"),
+        vocab_size=vocab,
+        device=str(device),
+    )
+    tokens, _ = backend.sample(output, info)
+    assert torch.equal(tokens.cpu(), expected(logits))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        tokens, _ = backend.sample(output, info)
+    logits.copy_(draw(1))
+    tokens.fill_(-2)
+    graph.replay()
+    assert torch.equal(tokens.cpu(), expected(logits))
+
+
 def _setup(rank, world_size, rendezvous):
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
@@ -222,6 +309,13 @@ def test_a_quantized_head_survives_the_real_collective(ranks):
 
 def test_two_ranks_keep_their_candidates_through_a_cuda_graph(ranks):
     ranks.run(2, _check, _check_capture_and_replay)
+
+
+@pytest.mark.parametrize("world_size", [2, 8])
+def test_greedy_tokens_of_shards_are_those_of_whole_rows(ranks, world_size):
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"need {world_size} GPUs")
+    ranks.run(world_size, _check, _check_greedy_tokens)
 
 
 def _check_gvr_candidates(rank, world_size, device, group, *, dtype):
