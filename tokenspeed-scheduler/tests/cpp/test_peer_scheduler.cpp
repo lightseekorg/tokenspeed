@@ -2397,6 +2397,7 @@ TEST(AsyncWarmLanding, SharesPublishedDestinationsWithAReadyReader) {
         reader.SubmitRequests({RequestSpec{.request_id = "second", .peer_holder = "holder", .tokens = prompt}});
         const auto held = reader.NextExecutionPlan({.allow_prefill = false, .apply_prefill_watermark = false});
         ASSERT_TRUE(PrefillRows(held).empty());
+        ASSERT_EQ(reader.GetPeerStats().landing_requests, 1u);
         const auto lookups = reader.TakePeerLookups();
         ASSERT_EQ(lookups.size(), 1u);
         const auto fetch = reader.ReservePeerHost(lookups.front().lease, 13 * kP, retry);
@@ -2405,6 +2406,7 @@ TEST(AsyncWarmLanding, SharesPublishedDestinationsWithAReadyReader) {
         EXPECT_FALSE(retry);
         if (fetch) {
             EXPECT_EQ(fetch->destinations.size(), 3u);
+            EXPECT_EQ(reader.GetPeerStats().landing_requests, 2u);
         }
     }
 }
