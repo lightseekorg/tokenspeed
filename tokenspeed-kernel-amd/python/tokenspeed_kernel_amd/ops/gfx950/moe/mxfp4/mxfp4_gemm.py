@@ -3551,8 +3551,9 @@ def _run_decode_stage1(
     """The decode stage 1 over grouped routes."""
     num_tokens, hidden = shape.num_tokens, shape.hidden
     device = routing.xq.device
+    num_cus = _num_cus(device)
     cfg = _decode_config(
-        shape.num_routes, shape.num_experts, hidden, shape.inter, _num_cus(device)
+        shape.num_routes, shape.num_experts, hidden, shape.inter, num_cus
     )
     # Rows of both stages: the shared expert's, then the grouped ones.
     tile = _DECODE_TILE.value
@@ -3566,6 +3567,11 @@ def _run_decode_stage1(
             if shape.has_shared
             else 0
         )
+        # Spread the gate/up loads over more compute units when even
+        # the 32-column grid fits one workgroup per compute unit.
+        narrow = _DECODE_WIDE_RESIDENT_CONFIG
+        if num_groups * (shape.inter // narrow.s1_block_n) <= num_cus:
+            cfg = narrow
         gluon_mxfp4_a4w4_moe_apply_decode_stage1_gfx950[
             (num_groups * (shape.inter // cfg.s1_block_n),)
         ](

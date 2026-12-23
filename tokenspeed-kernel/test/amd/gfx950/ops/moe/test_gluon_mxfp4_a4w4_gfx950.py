@@ -416,6 +416,29 @@ def test_decode_stages_at_qwen38_widths(m: int, monkeypatch) -> None:
     )
 
 
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_small_resident_groups_match_full_batch(with_shared: bool) -> None:
+    """Changing the gate/up tile width preserves shared and routed rows."""
+    w = _weights(inter=SHARED_INTER)
+    moe_process_weights(_plan(None, inter=SHARED_INTER), w)
+    shared = _shared_expert(seed=3)[0] if with_shared else None
+    x, weights, ids = _skewed_routes(18, 3, seed=7)
+    ids[0, -1] = -1
+    ids[1, -1] = EXPERTS
+
+    def run(m: int) -> torch.Tensor:
+        return _launch(w, x[:m], weights[:m], ids[:m], shared=shared, swiglu_limit=1.0)
+
+    # Popular experts cross a 16-row panel in the full batch.
+    expected = run(18)
+    torch.testing.assert_close(run(1), expected[:1], atol=0, rtol=0)
+    with assert_no_triton_compile(
+        mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_decode_stage1_gfx950
+    ):
+        for m in (2, 3, 4, 8):
+            torch.testing.assert_close(run(m), expected[:m], atol=0, rtol=0)
+
+
 # GLM-5.3-Flash's widths: H = 4096 (a resident stage-1 wave holds 256 VGPRs
 # of W13 fragments) at TP4 (I 512) and TP8 (I 256). Both decode stage-1
 # schedules match the block stages bit for bit, from one route an expert to
@@ -883,12 +906,12 @@ def test_batch_sizes_do_not_recompile(
         x, topk_weights, topk_ids = _routes(m, seed=m)
         _launch(w, x, topk_weights, topk_ids, shared=shared, swiglu_limit=swiglu_limit)
 
-    # The decode stages take every route count as a runtime argument; only
-    # the prep launch's grouping specializes, on the route count rounded up
+    # The decode stages take every route count as a runtime argument.
+    # The prep launch's grouping specializes on the route count rounded up
     # to a power of two (512 to 8192 routes: one compilation per bucket and
     # block height, each warmed here so the test does not depend on the
-    # tests before it), and the streamed stage 1 on up to 256 routes
-    # (half-width tiles) or more. The block stage 1 specializes on its block
+    # tests before it). One and 50 rows warm both tile widths of the
+    # resident and streamed stage 1. The block stage 1 specializes on its block
     # height and on whether its experts average at most half a block
     # (streamed weights): 100, 200 and 400 rows warm the three variants of
     # these widths; within each every row count shares one compilation.
