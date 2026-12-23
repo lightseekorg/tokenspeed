@@ -26,7 +26,10 @@ from test.truncated_reference import distribution, pack
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.sampling.full_vocab import truncated_scores
+from tokenspeed_kernel.ops.sampling.full_vocab import (
+    prepare_truncated_scores,
+    truncated_scores,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 
@@ -189,9 +192,9 @@ def test_serving_shapes_do_not_recompile():
     from tokenspeed_kernel.ops.sampling.triton import truncated
 
     def run(rows, k, p):
-        x = torch.zeros((rows, 4096), device="cuda")
+        x = torch.zeros((rows, 32768), device="cuda")
         limits = x.new_tensor([k, p]).repeat(rows, 1)
-        scores = truncated_scores(x, limits, k=128)
+        scores = truncated_scores(x, limits, k=117)
         slots = torch.arange(rows, device="cuda")
         draws = torch.empty_like(slots, dtype=torch.int32)
         scores.draw(slots, slots, slots, draws)
@@ -200,15 +203,19 @@ def test_serving_shapes_do_not_recompile():
         scores.probabilities()
         scores.pack(draws)
 
-    run(2, 128, 1)
+    prepare_truncated_scores(torch.empty((1, 32768), device="cuda"), k=117)
     with assert_no_triton_compile(
-        truncated._select_keys,
-        truncated._truncate,
-        truncated._draw,
-        truncated._clear_support,
-        truncated._scatter_support,
-        truncated._pack_truncated,
+        truncated._truncated_select_keys,
+        truncated._truncated_normalize_prefix,
+        truncated._truncated_draw,
+        truncated._truncated_clear_support,
+        truncated._truncated_scatter_support,
+        truncated._truncated_pack,
     ):
+        # Exercise the large-batch fallback independently of CUDA eligibility.
+        x = torch.zeros((3, 32768), device="cuda")
+        limits = x.new_tensor([117, 1]).repeat(3, 1)
+        truncated.triton_truncate(x, None, limits, k=117)
         run(1, 1, 0.01)
-        run(3, 127, 0.97)
+        run(3, 116, 0.97)
         run(16, 4, 0.5)

@@ -29,7 +29,7 @@ from tokenspeed_kernel.signature import format_signatures
 
 
 @triton.jit
-def _select_keys(
+def _truncated_select_keys(
     Values, Out, WIDTH: tl.constexpr, BLOCK: tl.constexpr, KEEP: tl.constexpr
 ):
     # Merge the winning keys from each tile until one tile remains per row.
@@ -53,21 +53,25 @@ def _select(values, k):
         block = min(2048, triton.next_power_of_2(width))
         tiles = triton.cdiv(width, block)
         keys = values.new_empty((rows, tiles * keep), dtype=torch.int64)
-        _select_keys[(rows, tiles)](values, keys, WIDTH=width, BLOCK=block, KEEP=keep)
+        _truncated_select_keys[(rows, tiles)](
+            values, keys, WIDTH=width, BLOCK=block, KEEP=keep
+        )
         if tiles == 1:
             return keys
         values, width = keys, tiles * keep
 
 
 @triton.jit
-def _normalize(values, valid):
+def _truncated_normalize(values, valid):
     shifted = tl.where(valid, values - tl.max(values, 0), -float("inf"))
     weights = tl.exp(shifted)
     return shifted, weights, tl.sum(weights, 0)
 
 
 @triton.jit
-def _truncate(Vals, Ids, Limits, OutIds, Logq, K: tl.constexpr, STRIDE: tl.constexpr):
+def _truncated_normalize_prefix(
+    Vals, Ids, Limits, OutIds, Logq, K: tl.constexpr, STRIDE: tl.constexpr
+):
     # One warp with a fixed reduction tree, independent of batch and live K.
     row = tl.program_id(0).to(tl.int64)
     rank = tl.arange(0, 128)
@@ -90,7 +94,7 @@ def _truncate(Vals, Ids, Limits, OutIds, Logq, K: tl.constexpr, STRIDE: tl.const
         rank < K, bits.to(tl.uint32).to(tl.float32, bitcast=True), -float("inf")
     )
     valid = (rank < k) & (x != -float("inf"))
-    shifted, weights, total = _normalize(x, valid)
+    shifted, weights, total = _truncated_normalize(x, valid)
     inclusive = tl.cumsum(tl.div_rn(weights, tl.where(k > 0, total, 1.0)), 0)
     # First crossing, including exact equality. At p=1 a rounded prefix
     # must never discard finite scores, even if their exp underflows.
@@ -103,7 +107,7 @@ def _truncate(Vals, Ids, Limits, OutIds, Logq, K: tl.constexpr, STRIDE: tl.const
 
 
 @triton.jit
-def _clear_support(
+def _truncated_clear_support(
     Target,
     Ids,
     K: tl.constexpr,
@@ -122,7 +126,7 @@ def _clear_support(
 
 
 @triton.jit
-def _scatter_support(
+def _truncated_scatter_support(
     Target,
     Ids,
     Logq,
@@ -148,7 +152,7 @@ def _scatter_support(
 
 
 @triton.jit
-def _draw(Ids, Logq, Slots, Seeds, Offsets, Out, K: tl.constexpr):
+def _truncated_draw(Ids, Logq, Slots, Seeds, Offsets, Out, K: tl.constexpr):
     # The same token-keyed Gumbels as the dense, unfiltered pool path.
     row = tl.program_id(0).to(tl.int64)
     slot = tl.load(Slots + row)
@@ -161,13 +165,13 @@ def _draw(Ids, Logq, Slots, Seeds, Offsets, Out, K: tl.constexpr):
     uniform = tl.maximum(
         tl.rand(tl.randint(seed, position), tl.maximum(ids, 0)), 1.0e-7
     )
-    scores = x - tl.log(-tl.log(uniform))
+    scores = tl.where(ids >= 0, x - tl.log(-tl.log(uniform)), -float("inf"))
     winner = tl.min(tl.where(scores == tl.max(scores, 0), ids, 2147483647), 0)
     tl.store(Out + row, tl.maximum(winner, 0))
 
 
 @triton.jit
-def _pack_truncated(Ids, Logq, Tokens, Out, K: tl.constexpr):
+def _truncated_pack(Ids, Logq, Tokens, Out, K: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     rank = tl.arange(0, 128)
     offset = row * K + rank
@@ -203,7 +207,7 @@ def triton_truncate(values, ids, limits, *, k):
     if rows:
         if ids is None:
             values = _select(values, k)
-        _truncate[(rows,)](
+        _truncated_normalize_prefix[(rows,)](
             values,
             ids,
             limits,
@@ -232,10 +236,10 @@ def triton_write_truncated(target, ids, logq, *, probabilities, zeroed=False):
     k = ids.shape[1]
     if rows:
         if not zeroed:
-            _clear_support[(rows * triton.cdiv(vocab, 1024),)](
+            _truncated_clear_support[(rows * triton.cdiv(vocab, 1024),)](
                 target, ids, K=k, V=vocab, PROBS=probabilities, BLOCK=1024
             )
-        _scatter_support[(rows,)](
+        _truncated_scatter_support[(rows,)](
             target,
             ids,
             logq,
@@ -262,7 +266,7 @@ def triton_pack_truncated(ids, logq, tokens):
     rows, k = ids.shape
     out = torch.empty((rows, 3 + 2 * k), device=ids.device, dtype=torch.int32)
     if rows:
-        _pack_truncated[(rows,)](ids, logq, tokens, out, K=k, num_warps=1)
+        _truncated_pack[(rows,)](ids, logq, tokens, out, K=k, num_warps=1)
     return out
 
 
@@ -279,4 +283,6 @@ def triton_draw_truncated(ids, logq, slots, seeds, offsets, out):
     """Draw from a bounded nucleus with the per-request token stream."""
     rows, k = ids.shape
     if rows:
-        _draw[(rows,)](ids, logq, slots, seeds, offsets, out, K=k, num_warps=1)
+        _truncated_draw[(rows,)](
+            ids, logq, slots, seeds, offsets, out, K=k, num_warps=1
+        )
