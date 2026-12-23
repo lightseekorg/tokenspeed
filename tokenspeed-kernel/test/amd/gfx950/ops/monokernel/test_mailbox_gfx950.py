@@ -1041,9 +1041,17 @@ if is_cdna4():
         assert not plan.put_reach_fits("a")
         scratch = torch.zeros(64, dtype=torch.int64, device="cuda")
         step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
+        # warmup compiles without launching, so a lost guard fails the test
+        # instead of storing out of bounds.
         with pytest.raises(Exception) as err:
-            _branch_free_kernel[(1,)](
-                scratch, step, True, plan.key, num_warps=4, **extern_compile_options()
+            _branch_free_kernel.warmup(
+                scratch,
+                step,
+                True,
+                plan.key,
+                grid=(1,),
+                num_warps=4,
+                **extern_compile_options(),
             )
         chain, e = [], err.value
         while e is not None:
