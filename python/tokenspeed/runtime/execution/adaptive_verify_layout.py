@@ -39,6 +39,8 @@ class AdaptiveVerifyLayout:
     source_rows: "Tensor"
     live_rows: "Tensor | None" = None
     replay_variant: str = "default"
+    widths: tuple[int, ...] = ()
+    scatter_rows: "Tensor | None" = None
 
 
 def mark_verify_live_rows(
@@ -51,12 +53,16 @@ def mark_verify_live_rows(
 
 
 def verify_layout_indices(
-    counts: tuple[int, ...], *, candidate_width: int, query_capacity: int
+    counts: tuple[int, ...],
+    *,
+    candidate_width: int,
+    query_capacity: int,
+    allow_idle: bool = False,
 ) -> tuple[list[int], list[int]]:
     if (
         not counts
         or candidate_width < 1
-        or any(not 1 <= n <= candidate_width for n in counts)
+        or any(not (0 if allow_idle else 1) <= n <= candidate_width for n in counts)
     ):
         raise ValueError("counts must be nonnegative and fit the draft")
     if not sum(counts) <= query_capacity <= len(counts) * candidate_width:

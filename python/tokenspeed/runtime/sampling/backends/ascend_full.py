@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -60,6 +62,9 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
 
 
+logger = logging.getLogger(__name__)
+
+
 class AscendFullSamplingBackend(FullSamplingBackendBase):
     """Ascend sampler with full parameter and Batch-DP verify support.
 
@@ -68,6 +73,39 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
     probabilities; compact finite-top-k kernels can replace `_sampling_probs`
     without changing backend state or DP communication.
     """
+
+    supports_packed_verify = True
+    supports_packed_verify_filters = True
+    supports_packed_verify_output_logprobs = False
+
+    def cuda_graph_capture_variants(self, num_tokens_per_req):
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        if (
+            global_server_args_dict.get("enable_adaptive_verify", False)
+            and os.environ.get("TOKENSPEED_VERIFY_DIAG_PACKED_FULL") == "1"
+        ):
+            return ("default", "packed_full")
+        return ("default",)
+
+    def prepare_capture_variant(self, bs, num_tokens_per_req, variant):
+        return super().prepare_capture_variant(
+            bs, num_tokens_per_req, "default" if variant == "packed_full" else variant
+        )
+
+    def packed_verify_kinds(self) -> frozenset[str]:
+        return frozenset(("dense",))
+
+    def packed_profile_variants(self, verify_width):
+        # packed_full is only a numerical reference, never a policy tier.
+        return ("default",)
+
+    def speculative_sampling_pools(self):
+        from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
+
+        return SpeculativeSamplingPools(
+            self._temperature_pool, self._top_k_pool, self._top_p_pool, self._seed_pool
+        )
 
     _SUPPORTS_DP_VERIFY = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
@@ -524,7 +562,16 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         candidates: torch.Tensor,
         *,
         tree: TreeVerifyBatch | None,
+        query_start_loc: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if query_start_loc is not None:
+            return self._verify_packed(
+                logits_output,
+                sampling_info,
+                candidates,
+                tree=tree,
+                query_start_loc=query_start_loc,
+            )
         if tree is not None:
             raise NotImplementedError("Ascend sampling supports chain verify only")
         if sampling_info.draft_q is not None and sampling_info.draft_probs is not None:
@@ -613,14 +660,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             if candidates_local.dtype == torch.int32
             else candidates_local.to(torch.int32)
         )
-        if self._pending_remote_anchor is not None:
-            # Column zero came from Prefill on first use. Later anchors are
-            # already in the emitted prefix. Keep all TP replicas in sync.
-            slots = sampling_info.req_pool_indices.long()
-            pending = self._pending_remote_anchor.index_select(0, slots)
-            anchors = candidates[:, 0].long().clamp(0, self.config.vocab_size - 1)
-            self._accumulate_counts(slots, anchors, pending)
-            self._pending_remote_anchor.index_fill_(0, slots, 0)
+        self._accumulate_remote_anchor(sampling_info.req_pool_indices, candidates)
 
         # The fused operator has no input for the proposal distribution.
         can_mega_verify = (
@@ -800,12 +840,82 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         )
         return predict, accept_length
 
+    def _accumulate_remote_anchor(self, slots, candidates):
+        if self._pending_remote_anchor is not None:
+            # Column zero came from Prefill on first use. Later anchors are
+            # already in the emitted prefix. Keep all TP replicas in sync.
+            slots = slots.long()
+            pending = self._pending_remote_anchor.index_select(0, slots)
+            anchors = candidates[:, 0].long().clamp(0, self.config.vocab_size - 1)
+            self._accumulate_counts(slots, anchors, pending)
+            self._pending_remote_anchor.index_fill_(0, slots, 0)
+
+    def _verify_packed(
+        self, logits_output, sampling_info, candidates, *, tree, query_start_loc
+    ):
+        from tokenspeed.runtime.sampling.ascend_packed_verify import verify_packed_chain
+
+        if tree is not None:
+            raise ValueError("Packed Ascend verify requires a chain")
+        if logits_output.logits_layout_plan is not None:
+            raise NotImplementedError(
+                "Packed Ascend logits DP exchange is not yet implemented"
+            )
+        batch, width = candidates.shape
+        if sampling_info.draft_q is not None:
+            raise ValueError("Packed Ascend verify requires dense proposal rows")
+        table = self._validate_draft_probs(sampling_info.draft_probs, width)
+        slots = sampling_info.req_pool_indices.long()
+        self._accumulate_remote_anchor(slots, candidates)
+        pending = NanGuard.consume_deferred_logits_audit(logits_output)
+        logits = self._prepare_fallback_logits(
+            logits_output, sampling_info, pending, sampling_info.vocab_mask
+        )
+        rows = torch.arange(logits.shape[0], device=candidates.device)
+        owners = torch.searchsorted(query_start_loc[1:], rows, right=True).clamp_max(
+            batch - 1
+        )
+        # Admission vetoes prefix penalties and logit bias for packed graphs.
+        temperatures, top_ks, top_ps, min_ps = self._gather_sampling_scalars(slots)
+        probs = self._sampling_probs(
+            logits, temperatures[owners], top_ks[owners], top_ps[owners], min_ps[owners]
+        )
+        coins, final_coins = self._verification_coins(sampling_info, batch, width)
+        predict, lengths = verify_packed_chain(
+            probs,
+            candidates,
+            query_start_loc,
+            coins,
+            final_coins,
+            self._sampling_workspace,
+            recorded=table,
+            recorded_slots=slots,
+            threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
+            threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
+        )
+        predict_out = self._predict_buf[: batch * width]
+        lengths_out = self._accept_length_buf[:batch]
+        predict_out.copy_(predict)
+        lengths_out.copy_(lengths)
+        columns = torch.arange(width, device=candidates.device)
+        self._accept_index_buf[: batch * width].view(batch, width).copy_(
+            torch.where(
+                columns < lengths[:, None],
+                query_start_loc[:-1, None] + columns,
+                -1,
+            )
+        )
+        self.broadcast_verify_outputs()
+        self._accumulate_accepted_prefix(slots, predict_out, lengths_out, width)
+        return predict_out, lengths_out
+
 
 class AscendDraftProposalSampler:
     """Sample a chain step or block in draft space and record q in target space."""
 
     def __init__(self, backend, runtime_states, input_buffers, vocab_map):
         self._draft_op = resolve_draft_writer()
+        self._logged_draft_writer = False
         self._backend = backend
         self._states = runtime_states
         self._draft_probs = runtime_states.draft_probs
@@ -866,12 +976,33 @@ class AscendDraftProposalSampler:
         forced = torch.where(greedy[None, :], scores.argmax(-1).int(), -1)
         coins = self._backend._draft_coins[:bs, step : step + steps]
         # The direct writer copies q without remapping and writes adjacent int32 IDs.
-        if (
-            self._draft_op is None
-            or self._vocab_map is not None
-            or columns.dtype != torch.int32
-            or columns.stride(1) != 1
-        ):
+        use_draft_op = (
+            self._draft_op is not None
+            and self._vocab_map is None
+            and columns.dtype == torch.int32
+            and columns.stride(1) == 1
+        )
+        if not self._logged_draft_writer:
+            self._logged_draft_writer = True
+            packet = getattr(torch.ops.custom, "npu_post_topk_sample", None)
+            draft_op = getattr(packet, "draft", None)
+            has_privateuse1 = (
+                draft_op is not None
+                and torch._C._dispatch_has_kernel_for_dispatch_key(
+                    draft_op.name(), "PrivateUse1"
+                )
+            )
+            selected = (
+                "npu_post_topk_sample.draft" if use_draft_op else "_sample_unfused"
+            )
+            logger.info(
+                f"Ascend draft writer={selected} "
+                f"custom::npu_post_topk_sample.draft PrivateUse1={has_privateuse1} "
+                f"draft_op_bound={self._draft_op is not None} "
+                f"vocab_map_bound={self._vocab_map is not None} "
+                f"columns.dtype={columns.dtype} columns.stride(1)={columns.stride(1)}"
+            )
+        if not use_draft_op:
             self._sample_unfused(q, coins, forced, write, columns, step)
         else:
             self._draft_op(

@@ -98,6 +98,17 @@ class DrafterExtendCapture:
     prepare_batch: Callable[[int, int], None]
 
 
+@dataclass(frozen=True)
+class VerifyObservation:
+    """Stream-ordered snapshots for live requests in a decode round."""
+
+    raw_verify_accept_len: torch.Tensor
+    committed_len: torch.Tensor
+    request_ends: torch.Tensor
+    query_lengths: torch.Tensor
+    draft_confidence: torch.Tensor | None
+
+
 class BaseDrafter:
     #: Slot-sized tensors a retraction image leaves out (``SlotStateExporter``):
     #: none by default; a drafter that keeps some names them.
@@ -172,6 +183,9 @@ class BaseDrafter:
         self.vocab_size = vocab_size
         # Dense chains bind the sampler before the first forward.
         self.draft_sampler: DraftProposalSampler | None = None
+        self._verify_observer: Callable[[VerifyObservation], None] | None = None
+        self._raw_verify_accept_len: torch.Tensor | None = None
+        self._verify_capture_initialized = False
         self.decode_overlap: DecodeGraphOverlap | None = None
         self.memory_saver_adapter: TorchMemorySaverAdapter = (
             TorchMemorySaverAdapter.create(enable=False, device="cpu")
@@ -350,6 +364,38 @@ class BaseDrafter:
             ctx: The target forward's context.
         """
 
+    def register_verify_observer(
+        self, observer: Callable[[VerifyObservation], None] | None
+    ) -> None:
+        """Register a read-only observer before graph capture, or when dump capture is active.
+
+        The callback runs on the execution thread outside the graph and
+        receives owned CPU snapshots that it can retain.
+        """
+        if (
+            observer is not None
+            and self._verify_capture_initialized
+            and self._raw_verify_accept_len is None
+        ):
+            raise RuntimeError("Register a verify observer before graph capture")
+        self._verify_observer = observer
+
+    def initialize_verify_capture(self) -> None:
+        """Allocate optional observation buffers before decode graph capture."""
+
+    def capture_raw_verify_accept_len(
+        self, ctx: ForwardContext, accept_lengths: torch.Tensor
+    ) -> None:
+        raw = self._raw_verify_accept_len
+        if raw is not None:
+            raw[: ctx.bs].copy_(accept_lengths[: ctx.bs])
+
+    def publish_draft_confidence(self, indices: torch.Tensor, requests: slice) -> None:
+        """Publish optional head statistics beside this round's saved token slots."""
+
+    def prepare_verify_context_bounds(self, stop_criteria) -> None:
+        """Record safe host context bounds when partial-feedback verify is enabled."""
+
     def prepare_request_state(
         self,
         admission_ids: Sequence[int],
@@ -396,6 +442,12 @@ class BaseDrafter:
     def decode_graph_query_variant_supported(self, variant: str) -> bool:
         """Whether reduced query capacities support this sampler replay variant."""
         return True
+
+    def overlap_decode_graph_token_layout(
+        self, ctx: ForwardContext, *, actual_bs: int, padded_bs: int
+    ) -> AbstractContextManager:
+        """Optionally overlap CPU capacity selection with input staging."""
+        return nullcontext(None)
 
     def prepare_decode_graph_token_layout(
         self, ctx: ForwardContext, *, actual_bs: int, padded_bs: int

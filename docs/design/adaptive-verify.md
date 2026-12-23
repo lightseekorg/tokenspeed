@@ -193,3 +193,38 @@ pressure, and dispatch latency on native hot paths when
 stream drift, and uniform-layout equivalence against the native kernels is
 enforced by parity tests in
 `tokenspeed-kernel/test/ops/test_packed_triton_parity.py`.
+
+
+## Ascend adaptive verification and observation
+
+Ascend DFlash uses ACLGraph, owner-local sampling and a model and attention
+backend that declare packed verification support. DFlash keeps the native
+candidate window for draft and output. An attention backend with
+`requires_full_verify_window` receives fixed-width metadata at capture and
+replay when the model restores the candidate rows before attention. The sampler
+still receives the packed CSR layout.
+
+For W8, the default NPU graph capacities are 8 at BS1, 8 and 16 at BS2, 16, 24
+and 32 at BS4, and 24, 32 and 64 at BS8. The policy uses completed feedback and
+measured replay times to agree on a capacity. All ranks must configure the same
+ladder. `TOKENSPEED_VERIFY_DIAG_T4=1` adds BS1/T4,
+`TOKENSPEED_VERIFY_DIAG_T12_T20=1` adds diagnostic capacities at BS4 and BS8,
+and `TOKENSPEED_VERIFY_DIAG_PACKED_FULL=1` captures a full-width packed
+reference for BS greater than one. `TOKENSPEED_VERIFY_DENSE_BUCKETS=1` uses
+the dense ladder at BS4 and BS8. `TOKENSPEED_VERIFY_PARTIAL_FEEDBACK=1`
+reserves the full window for live requests without feedback on DP32/TP1.
+`TOKENSPEED_VERIFY_FEEDBACK_GRAPH=1` captures the online feedback update.
+
+Set `TOKENSPEED_VERIFY_DUMP_DIR` before startup or register a callback with
+`register_verify_observer` before graph capture. During live decode, the
+sampling step copies raw acceptance lengths into a fixed buffer before stop
+handling mutates the sampler output. The execution thread delivers a CPU
+snapshot containing those lengths, the committed lengths after stop handling,
+request end flags, query lengths and available draft confidence. Confidence
+columns contain the peak probability, probability of the selected proposal and
+mass outside one peak. Sampled drafts use their recorded proposal law. Point
+drafts can report softmax confidence from the draft head. With a dump directory
+and no callback, the executor saves one tensor dictionary per observed round.
+Fixed-width and forced-native rounds also emit observations. Confidence that
+would normally be skipped on the native BS1 path stays out of the policy's
+feedback when observation is enabled.

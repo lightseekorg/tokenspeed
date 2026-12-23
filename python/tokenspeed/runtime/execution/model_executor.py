@@ -2137,6 +2137,8 @@ class ModelExecutor:
             ),
         )
         ib = self.input_buffers
+        if drafter is not None and ctx.num_extends == 0:
+            drafter.capture_raw_verify_accept_len(ctx, accept_lengths)
         self.runtime_states.apply_stop_conditions(
             ib.state_write_req_pool_indices_buf[: ctx.bs],
             output_tokens,
@@ -2524,12 +2526,15 @@ class ModelExecutor:
             ):
                 if requests.start == requests.stop:
                     continue
-                self.runtime_states.publish_draft_window(
-                    indices[requests],
-                    next_round_input_ids[requests],
-                    proposed=requests.start >= ctx.num_extends
-                    or self.drafter.proposes_on_prefill,
+                proposed = (
+                    requests.start >= ctx.num_extends
+                    or self.drafter.proposes_on_prefill
                 )
+                self.runtime_states.publish_draft_window(
+                    indices[requests], next_round_input_ids[requests], proposed=proposed
+                )
+                if proposed:
+                    self.drafter.publish_draft_confidence(indices[requests], requests)
                 if self.tree_spec is not None:
                     self.runtime_states.future_parent_map[indices[requests]] = (
                         self.tree_spec.draft_parent_buf[requests]
@@ -2633,6 +2638,7 @@ class ModelExecutor:
                     self.drafter.bind_target_verify_backend(
                         self.attn_backend, self.sampling_backend
                     )
+                self.drafter.initialize_verify_capture()
 
     def _init_draft_probs(
         self, config: ModelExecutorConfig, spec_num_tokens: int
@@ -3380,6 +3386,7 @@ class ModelExecutor:
                     forward_op.request_pool_indices,
                     num_extends,
                 )
+                self.drafter.prepare_verify_context_bounds(stop_criteria)
             if timing_enabled:
                 input_fill_done = time.perf_counter()
                 input_fill_ms = (input_fill_done - timing_start) * 1000.0
@@ -3494,7 +3501,11 @@ class ModelExecutor:
                     output_layout=output_layout,
                     query_shard=query_shard,
                     adaptive_verify_native_required=(
-                        grammar_inputs is not None and grammar_inputs.has_matchers
+                        (grammar_inputs is not None and grammar_inputs.has_matchers)
+                        or (
+                            self.sampling_backend.config.enable_output_logprobs
+                            and not self.sampling_backend.supports_packed_verify_output_logprobs
+                        )
                     ),
                 )
                 ctx.apply_dp_metadata(

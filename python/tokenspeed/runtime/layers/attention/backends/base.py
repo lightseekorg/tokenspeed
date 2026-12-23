@@ -187,6 +187,8 @@ class SparseTopKShare:
 class CachePoolBinding:
     """A node's bound cache pool."""
 
+    requires_full_verify_window: bool = False
+
     def warmup_prefill_kernels(self) -> None:
         """Compile prefill kernels the startup's dummy extends never reach.
 
@@ -451,6 +453,23 @@ class CachePoolBinding:
         Default: none.
         """
         return frozenset()
+
+    def keeps_full_verify_window(self) -> bool:
+        """Whether a packed model restores fixed-width rows before attention."""
+        return self.requires_full_verify_window or any(
+            backend.keeps_full_verify_window() for backend in self.child_backends()
+        )
+
+    def adjust_profile_context(self, context: int, *, verify_width: int) -> int:
+        """Choose a representative context compatible with every cache owner."""
+        for backend in self.child_backends():
+            context = backend.adjust_profile_context(context, verify_width=verify_width)
+        return context
+
+    def prepare_profile_blocks(self, blocks, *, prefix_len: int) -> None:
+        """Seed recurrent headers outside each synthetic replay's timer."""
+        for backend in self.child_backends():
+            backend.prepare_profile_blocks(blocks, prefix_len=prefix_len)
 
     def slot_state_exporters(self) -> tuple[CachePoolBinding, ...]:
         """This node and every node below it, each imaging its own rows.

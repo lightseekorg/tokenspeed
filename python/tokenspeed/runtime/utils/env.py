@@ -139,6 +139,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "disaggregation_layerwise_interval": server_args.disaggregation_layerwise_interval,
             "attention_backend": server_args.attention_backend,
             "sampling_backend": server_args.sampling_backend,
+            "enable_adaptive_verify": server_args.enable_adaptive_verify,
             "enable_dsv41_adaptive_dspark": server_args.enable_dsv41_adaptive_dspark,
             "enable_dp_local_cuda_graph": server_args.enable_dp_local_cuda_graph,
             "dsv41_dspark_min_batch_size": server_args.dsv41_dspark_min_batch_size,
@@ -452,6 +453,7 @@ class Envs:
     # place of what verification accepted. A raw string so malformed input
     # fails at startup instead of silently turning the simulation off.
     TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN = EnvStr("")
+    TOKENSPEED_VERIFY_DUMP_DIR = EnvStr(None)
     TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE = EnvBool(True)
     TOKENSPEED_REQUEST_CONVERSION_WORKERS = EnvInt(8)
 
