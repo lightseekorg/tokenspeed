@@ -1167,9 +1167,20 @@ def _decode_rings(
 
 @gluon.jit
 def _decode_block(acc, a, ring, BN: gl.constexpr, BK: gl.constexpr):
-    """``acc`` plus ``a`` times the weights of one of ``_decode_rings``."""
-    words, scale = _ring_load_weights(ring, 0, BN, BK, False)
-    return _ring_mfma(acc, a, words, scale, BN, BK, False)
+    """``acc`` plus ``a`` times the weights of one of ``_decode_rings``.
+
+    The BF16 weights equal ``_upcast_mxfp8_tile``'s. The hardware conversion
+    takes packed codes that share a scale, so it saves the FP32 product and
+    the instructions for exponents 0 and 255."""
+    grouped: gl.constexpr = _mxfp8_weight_layouts(BN, BK, gl.num_warps())[1]
+    dot_b: gl.constexpr = gl.DotOperandLayout(1, acc.type.layout, 8)
+    codes, exponents = _ring_load_weights(ring, 0, BN, BK, False)
+    exponents = gl.convert_layout(exponents, gl.SliceLayout(2, grouped))
+    codes = gl.convert_layout(gl.reshape(codes, [BN, BK // 32, 32]), grouped)
+    codes, exponents = gl.broadcast(codes, exponents[:, :, None])
+    w = gl.amd.cdna4.scaled_upcast(codes, exponents, gl.bfloat16)
+    w = gl.permute(gl.reshape(w, [BN, BK]), (1, 0))
+    return gl.amd.cdna4.mfma(a, gl.convert_layout(w, dot_b), acc)
 
 
 @gluon.jit
@@ -1226,38 +1237,52 @@ def _decode_strip_step(
 
 
 @gluon.jit
-def _decode_pair_step(
-    acc0,
-    acc1,
+def _decode_k_step(
+    accs,
     i,
-    w0_at,
-    s0_at,
-    w1_at,
-    s1_at,
+    w_at,
+    s_at,
     x_at,
     x_mask,
     rings,
-    SLOT: gl.constexpr,
+    STEP: gl.constexpr,
+    LAST: gl.constexpr,
+    K: gl.constexpr,
     BN: gl.constexpr,
     BK: gl.constexpr,
     W_TILED: gl.constexpr,
 ):
-    """K block ``i`` of two output tiles with the same activations. The first
-    tile's weights are in slot ``SLOT``, the second's in the next one. Both
-    tiles' block ``i + 1`` starts to copy as soon as a slot is free."""
-    first, second, spare = rings[SLOT], rings[(SLOT + 1) % 3], rings[(SLOT + 2) % 3]
-    dot_a: gl.constexpr = gl.DotOperandLayout(0, acc0.type.layout, 8)
-    ring_issue_weights(spare, 0, i + 1, w0_at, s0_at, BK, False, W_TILED)
-    ring_issue_activations(first, 1 - i % 2, i + 1, x_at, x_mask, BK, "")
-    gl.amd.cdna4.async_copy.commit_group()
-    a = first[2].index(i % 2).load(dot_a)
-    acc0 = _decode_block(acc0, a, first, BN, BK)
-    _wait_for_copies(1)
-    ring_issue_weights(first, 0, i + 1, w1_at, s1_at, BK, False, W_TILED)
-    gl.amd.cdna4.async_copy.commit_group()
-    acc1 = _decode_block(acc1, a, second, BN, BK)
-    _wait_for_copies(1)
-    return acc0, acc1
+    """K block ``i`` of a strip of output tiles with the same activations.
+    Before each dot, the free slot takes the weights two tiles ahead, which
+    for the last two tiles are the first two of block ``i + 1``. That block's
+    activations copy with its first weights. ``STEP``: ``i`` within a turn of
+    the three slots."""
+    STRIP: gl.constexpr = len(accs)
+    dot_a: gl.constexpr = gl.DotOperandLayout(0, accs[0].type.layout, 8)
+    a = rings[0][2].index(i % 2).load(dot_a)
+    updated = ()
+    for j in gl.static_range(STRIP):
+        if not LAST or j < STRIP - 2:
+            ring_issue_weights(
+                rings[(STEP * STRIP + j + 2) % 3],
+                0,
+                i + (j + 2) // STRIP,
+                w_at + (j + 2) % STRIP * (BN * K),
+                s_at + (j + 2) % STRIP * (BN * K // 32),
+                BK,
+                False,
+                W_TILED,
+            )
+            if j == STRIP - 2:
+                ring_issue_activations(rings[0], 1 - i % 2, i + 1, x_at, x_mask, BK, "")
+            gl.amd.cdna4.async_copy.commit_group()
+        updated += (_decode_block(accs[j], a, rings[(STEP * STRIP + j) % 3], BN, BK),)
+        if not LAST or j < STRIP - 2:
+            gl.amd.cdna4.async_copy.wait_group(1)
+        elif j == STRIP - 2:
+            gl.amd.cdna4.async_copy.wait_group(0)
+        gl.barrier()
+    return updated
 
 
 @gluon.jit(
@@ -1294,12 +1319,12 @@ def gluon_mxfp8_moe_routes_decode_mm_gfx950(
     bits of its LDS ring.
 
     One activation tile serves several output tiles: a strip of an eighth of
-    ``N`` (at least two) when ``K`` is one block, else two. Weights stream
+    ``N`` (at least two) when ``K`` is one block, else four. Weights stream
     through three LDS slots: one in use, one ready or in flight, one refilling.
     """
     gl.static_assert(not NVFP4 and BF16_X)
     BLOCKS: gl.constexpr = K // BK
-    STRIP: gl.constexpr = max(2, N // (8 * BN)) if BLOCKS == 1 else 2
+    STRIP: gl.constexpr = max(2, N // (8 * BN)) if BLOCKS == 1 else 4
     gl.static_assert(K % BK == 0 and N % (STRIP * BN) == 0)
     gl.static_assert(not W_TILED or BN % 64 == 0)
     mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
@@ -1398,49 +1423,43 @@ def gluon_mxfp8_moe_routes_decode_mm_gfx950(
                 gl.barrier()
                 _store_routes(Y, route, live, n0 + j * BN, acc, N, BN)
         else:
-            acc0, acc1 = zero, zero
+            accs = ()
+            for j in gl.static_range(STRIP):
+                accs += (zero,)
             TURNS: gl.constexpr = (BLOCKS - 1) // 3 * 3
             for base in range(0, TURNS, 3):
                 for step in gl.static_range(3):
-                    acc0, acc1 = _decode_pair_step(
-                        acc0,
-                        acc1,
+                    accs = _decode_k_step(
+                        accs,
                         base + step,
                         w0_at,
                         s0_at,
-                        w1_at,
-                        s1_at,
                         x_at,
                         x_mask,
                         rings,
-                        2 * step % 3,
+                        step,
+                        False,
+                        K,
                         BN,
                         BK,
                         W_TILED,
                     )
-            for i in gl.static_range(TURNS, BLOCKS - 1):
-                acc0, acc1 = _decode_pair_step(
-                    acc0,
-                    acc1,
+            for i in gl.static_range(TURNS, BLOCKS):
+                accs = _decode_k_step(
+                    accs,
                     i,
                     w0_at,
                     s0_at,
-                    w1_at,
-                    s1_at,
                     x_at,
                     x_mask,
                     rings,
-                    2 * (i - TURNS) % 3,
+                    i - TURNS,
+                    i == BLOCKS - 1,
+                    K,
                     BN,
                     BK,
                     W_TILED,
                 )
-            LAST: gl.constexpr = 2 * (BLOCKS - 1) % 3
-            a = x_ring.index((BLOCKS - 1) % 2).load(dot_a)
-            acc0 = _decode_block(acc0, a, rings[LAST], BN, BK)
-            _wait_for_copies(0)
-            acc1 = _decode_block(acc1, a, rings[(LAST + 1) % 3], BN, BK)
-            _store_routes(Y, route, live, n0, acc0, N, BN)
-            _store_routes(Y, route, live, n0 + BN, acc1, N, BN)
-            gl.barrier()
+            for j in gl.static_range(STRIP):
+                _store_routes(Y, route, live, n0 + j * BN, accs[j], N, BN)
         strip += num_programs

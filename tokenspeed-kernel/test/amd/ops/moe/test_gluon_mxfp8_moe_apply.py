@@ -464,9 +464,7 @@ def _served_matmuls(rows, mm, matmul_type):
 
 @gfx950
 @pytest.mark.parametrize("routing", ["uniform", "one-expert"])
-def test_gfx950_timed_bank_kernels_keep_the_bits_around_each_switch(
-    monkeypatch, routing
-):
+def test_gfx950_timed_bank_kernels_keep_the_bits(monkeypatch, routing):
     from tokenspeed_kernel.ops.moe import gluon
     from tokenspeed_kernel_amd.ops.gfx950.moe import block_scaled as mm
 
@@ -474,8 +472,10 @@ def test_gfx950_timed_bank_kernels_keep_the_bits_around_each_switch(
     _, rank, plan = _gpu_rank(256, 256, 6144, 256, 0, generator)
     select = gluon._block_scaled_route_matmuls
     kernels = set()
-    # Both sides of every switch, row blocks with a partial tail, and a chunk.
-    for rows in (31, 32, 33, 127, 128, 129, 2047, 2048, 2049, 4095, 4096, 4097, 8192):
+    # Every decode row count and one on each side, both sides of the prefill
+    # switches, and chunks with and without a partial tail.
+    chunks = (2047, 2048, 2049, 2560, 4095, 4096, 4097, 5376, 7192, 8192)
+    for rows in (*range(31, 130), *chunks):
         x = torch.randn((rows, 6144), generator=generator, device="cuda").bfloat16()
         weights, ids = _routing(rows, 256, 8, "cuda", generator)
         if routing == "one-expert":
@@ -522,7 +522,22 @@ def test_gfx950_startup_compiles_every_gemm_of_the_timed_bank():
         mm.gluon_mxfp8_moe_routes_decode_mm_gfx950,
         mm.gluon_mxfp8_moe_routes_prefill_mm_gfx950,
     ):
-        for rows in (1, 31, 32, 64, 128, 129, 511, 512, 1023, 1024, 2048, 4096, 8192):
+        for rows in (
+            1,
+            31,
+            32,
+            63,
+            64,
+            128,
+            129,
+            511,
+            512,
+            1023,
+            1024,
+            2048,
+            4096,
+            8192,
+        ):
             _apply(plan, rank, x[:rows], weights[:rows], ids[:rows])
 
 
