@@ -620,6 +620,7 @@ def _check_managed_metadata_on_cuda():
             num_requests=count,
             validate_page_ids=True,
             host_tables=host_tables,
+            compact_group_ids=frozenset(),
         )
         packed = dict(metadata.tables(active_forward_op=forward_op))
         with saver.named_region("executor_inputs"):
@@ -648,6 +649,59 @@ def _check_managed_metadata_on_cuda():
             )
         )
         _check_weights_release_and_resume(saver, retained)
+
+    # Compact decode block-table updates keep persistent tables and dirty spans
+    # in attention_state with zero ordinary CUDA allocator occupancy on sleep.
+    from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+        update_windowed_page_table,
+    )
+
+    with saver.named_region("attention_state"):
+        windowed_dest = torch.zeros((4, 64), dtype=torch.int32, device="cuda")
+        windowed_spans = torch.zeros((4, 2), dtype=torch.int32, device="cuda")
+    dest_ptr = windowed_dest.data_ptr()
+    spans_ptr = windowed_spans.data_ptr()
+    for step_idx, (count, first_col) in enumerate(((2, 10), (4, 40), (2, 0))):
+        page_id = (step_idx % 2) + 1
+        win_np = np.full((count, 2), page_id, dtype=np.int32)
+        spans_np = np.tile(
+            np.array([first_col, first_col + 2], dtype=np.int32), (count, 1)
+        )
+        compact_op = SimpleNamespace(
+            block_table_windows=lambda w=win_np, c=first_col + 2: {
+                group.group_id: (w, c)
+            },
+            block_table_spans=lambda s=spans_np: {group.group_id: s},
+        )
+        compact_meta = build_managed_cache_metadata(
+            compact_op,
+            memory_saver_adapter=saver,
+            device="cuda",
+            contract=arena.runtime_contract,
+            num_requests=count,
+            validate_page_ids=True,
+            host_tables=False,
+            compact_group_ids=frozenset({group.group_id}),
+        )
+        cw = compact_meta.tables(active_forward_op=compact_op).compact_windows[
+            group.group_id
+        ]
+        update_windowed_page_table(
+            cw.windows,
+            cw.first_cols,
+            windowed_dest[:count],
+            windowed_spans[:count],
+            count,
+        )
+        torch.cuda.synchronize()
+        step_retained = list(retained) + [
+            (windowed_dest, dest_ptr, windowed_dest.cpu()),
+            (windowed_spans, spans_ptr, windowed_spans.cpu()),
+        ]
+        _check_weights_release_and_resume(saver, step_retained)
+    assert (windowed_dest[:2, 10:12] == 0).all()
+    assert (windowed_dest[:2, 40:42] == 0).all()
+    assert (windowed_dest[:2, :2] == 1).all()
 
     from tokenspeed_kernel.ops.attention.kda import (
         build_kda_prefill_plan,
@@ -1027,14 +1081,14 @@ def _check_retained_gdn_on_cuda(backend="triton"):
         tensors = (
             *(
                 (
-                    history.state,
+                    history.state if history.state is not None else retained.state[5:7],
                     history.keys,
                     history.updates,
                     history.gates,
                     history.output,
                     history.bases,
                 )
-                if backend == "flashinfer"
+                if backend.startswith("flashinfer")
                 else (history.records[:, 1:3, :2],)
             ),
             history.ring[:, 1:3],
@@ -1080,6 +1134,100 @@ def test_flashinfer_retained_gdn_survives_weights_release():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("requires NVIDIA SM107")
     _run_with_cuda_memory_saver(_check_fi_gdn_on_cuda, timeout=300)
+
+
+def _check_compact_qsa_pages_on_cuda():
+    """Restore a target and draft page from the same compact FlatKV arena."""
+    from test.runtime.test_flat_kv_cache import _qwen4_exp_recipe
+
+    from tokenspeed.runtime.layers.attention.kv_cache.factory import create_cache_arena
+    from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+        qsa_compressed_field,
+    )
+
+    os.environ["TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX"] = "1"
+    recipe = _qwen4_exp_recipe(
+        flat=True,
+        device="cuda",
+        kv_dtype=torch.bfloat16,
+        state_layers=7,
+        draft_num_kv_heads=1,
+    )
+    arena = create_cache_arena(
+        recipe.setup().spec,
+        device="cuda",
+        enable_memory_saver=True,
+        backup_device_kv=True,
+    )
+    pages = [arena.field(qsa_compressed_field(layer))[0] for layer in (7, 9)]
+    assert all(page.dtype == torch.float8_e4m3fn for page in pages)
+    addresses = [page.data_ptr() for page in pages]
+    saver = arena.memory_saver_adapter
+
+    def check_selection(page):
+        from tokenspeed_kernel.ops.attention.qsa import qwen4_exp_qsa_block_topk
+        from tokenspeed_kernel.platform import current_platform
+
+        if not current_platform().is_blackwell:
+            return
+        # Exercise lazy CuTe compilation and the temporary FP8 Q storage.
+        ids = qwen4_exp_qsa_block_topk(
+            torch.ones((8, 4, 128), device="cuda", dtype=torch.bfloat16),
+            page.view(64, 1, 128),
+            torch.zeros((1, 12), device="cuda", dtype=torch.int32),
+            torch.zeros(8, device="cuda", dtype=torch.int32),
+            torch.full((8,), 641, device="cuda", dtype=torch.int32),
+            page_size=64,
+            block_topk=512,
+            queries_per_request=8,
+            enable_pdl=False,
+            solution="cute_dsl",
+            override=None,
+            path="stream",
+            max_partial_bytes=0,
+            max_logits_bytes=0,
+        )
+        assert ((ids >= 0) & (ids < 641)).all()
+        assert (ids.sort(dim=1).values.diff(dim=1) > 0).all()
+
+    for value in (1.25, -2.5, 3.0):
+        pages[0].copy_(torch.full(pages[0].shape, value))
+        pages[1].copy_(torch.full(pages[1].shape, -value))
+        check_selection(pages[0])
+        expected = [page.view(torch.uint8).cpu() for page in pages]
+        torch.cuda.synchronize()
+        saver.pause(tag="kv_cache")
+        saver.pause(tag="weights")
+        try:
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+        finally:
+            saver.resume(tag="weights")
+            saver.resume(tag="kv_cache")
+        assert [page.data_ptr() for page in pages] == addresses
+        check_selection(pages[1])
+        for page, data in zip(pages, expected, strict=True):
+            torch.testing.assert_close(page.view(torch.uint8).cpu(), data)
+    torch.cuda.synchronize()
+    os._exit(0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_compact_qsa_pages_survive_repeated_release():
+    _run_with_cuda_memory_saver(_check_compact_qsa_pages_on_cuda)
+
+
+def _check_paged_gdn_on_cuda():
+    _check_retained_gdn_on_cuda("flashinfer_paged")
+
+
+def test_flashinfer_paged_retained_gdn_survives_weights_release():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("requires NVIDIA SM107")
+    _run_with_cuda_memory_saver(_check_paged_gdn_on_cuda, timeout=300)
 
 
 def _check_qwen_flat_kv_on_cuda():
@@ -2653,6 +2801,7 @@ def test_forward_cache_tables_use_restorable_pool_when_retained_between_rounds(
                 else {}
             ),
             spans={"full": np.array([[0, 1]] * len(op.request_ids), dtype=np.int32)},
+            compact_windows={},
         )
 
     monkeypatch.setattr(cache_metadata, "packed_block_tables_from_forward_op", pack)
@@ -2683,6 +2832,7 @@ def test_forward_cache_tables_use_restorable_pool_when_retained_between_rounds(
             num_requests=count,
             validate_page_ids=True,
             host_tables=host_tables,
+            compact_group_ids=frozenset(),
         )
         table = metadata.tables(active_forward_op=op)["full"]
         tensor = tensors[-1]
@@ -3254,6 +3404,8 @@ def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
     states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
     sampler._proposal_top_k[2] = 64
     ws.kernel_ws.probs[0, :vocab].fill_(0.25)
+    for tensor in ws.kernel_ws.draw_stats or ():
+        tensor.fill_(5)
     _assert_weights_release_keeps(
         saver,
         [
@@ -3263,6 +3415,7 @@ def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
             ws.kernel_ws.markov_embed,
             ws.kernel_ws.probs,
             ws.kernel_ws.partial_max,
+            *(ws.kernel_ws.draw_stats or ()),
             ws.kernel_ws.top_ks,
             ws.topk_topp_ws,
         ],
@@ -3289,6 +3442,8 @@ def _check_flashinfer_block_dspark_sampled_drafting_on_cuda(*, prefill_only: boo
     states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
     pools.top_k[2] = 64
     ws.kernel_ws.probs[0, :vocab].fill_(0.25)
+    for tensor in ws.kernel_ws.draw_stats or ():
+        tensor.fill_(5)
     _assert_weights_release_keeps(
         saver,
         [
@@ -3300,6 +3455,7 @@ def _check_flashinfer_block_dspark_sampled_drafting_on_cuda(*, prefill_only: boo
             ws.kernel_ws.markov_embed,
             ws.kernel_ws.probs,
             ws.kernel_ws.partial_max,
+            *(ws.kernel_ws.draw_stats or ()),
             ws.kernel_ws.top_ks,
             ws.topk_topp_ws,
         ],

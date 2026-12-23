@@ -300,7 +300,8 @@ parameters come from the model.
 The SiTU kernel (`flashinfer_trtllm_mxfp4_situ_moe_apply`) serves SM100
 through SM107: on SM107 FlashInfer builds `fused_moe_trtllm_sm107`, whose
 MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
-SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply`) stay on SM100 and SM103.
+SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply` and its FP16 variant) also
+serve SM100 through SM107, from the same SM107 build.
 
 With precomputed routes, the SiTU kernel plans the routes in the launch that
 quantizes its input to MXFP8 (`triton_mxfp8_quantize_routing`), and FlashInfer
@@ -1277,6 +1278,26 @@ TP x EP size, the layouts that give whole batches (the padding contract in
 `docs/design/unified_path.md`). Under other layouts, such as Qwen3.5's
 DP4/TP2/EP8, it stays (1, 1). The kernel reads the counts at launch, so new
 values do not recompile it.
+
+## Gluon Petit MegaMoE filler rows (`gluon.py`)
+
+Every Petit launch reads its device's int32 `(live, padded)` pair from
+`gluon_petit_live_requests`, a pointer argument of Stage 1 and the combine.
+Stage 1 counts and sends, and the combine writes, only the first
+`num_tokens * live // padded` rows (a 64-bit product), so a row past that
+share reaches no expert on any rank. The combine leaves those output rows
+unwritten; a captured Petit call zeroes them in the graph
+(`zero_padded_rows`, one program a row that reads the pair when it runs), so
+a filler row's routed output is zero, as with DeepGEMM. The workspace build
+creates the pair eagerly; a first request inside a CUDA graph capture
+raises, since the pair's (1, 1) fill would only run on replay. Eager calls
+run at (1, 1), which routes every row.
+
+The runtime takes either backend's pair from `moe_live_requests`
+(`tokenspeed.runtime.layers.moe.utils`) and writes it in two places, each
+before its replay and (1, 1) after: the decode runner around a padded decode
+replay, under the whole-batch layouts above, and the prefill graph around
+each stage of a narrowed attention-DP prefill replay, as token counts.
 
 ## DeepSeek V4 MegaMoE direct staging (`deep_gemm.py`)
 

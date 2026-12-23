@@ -43,13 +43,12 @@ def _e2m1_encode(x):
 
 @triton.jit
 def _e2m1_decode(code):
-    a = code & 7
-    value = tl.where(
-        a < 4,
-        a.to(tl.float32) * 0.5,
-        tl.where(a == 4, 2.0, tl.where(a == 5, 3.0, tl.where(a == 6, 4.0, 6.0))),
-    )
-    return tl.where((code & 8) != 0, -value, value)
+    c = code.to(tl.uint32)
+    a = c & 7
+    # Exact IEEE-754 bit construction for all 16 E2M1 codes including -0.0:
+    # a=0 -> 0.0, a=1 -> 0.5 (0x3F000000), a=2..7 -> (a + 252) << 22.
+    mag = tl.where(a == 0, 0, (a + tl.where(a == 1, 251, 252)) << 22)
+    return (mag | ((c & 8) << 28)).to(tl.float32, bitcast=True)
 
 
 @triton.jit

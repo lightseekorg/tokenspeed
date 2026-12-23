@@ -2381,7 +2381,8 @@ def all_gather(
 INNER_AG_NUMEL_PER_THREAD = 8
 
 
-@triton.jit
+# The token count follows the batch: one binary for every count.
+@triton.jit(do_not_specialize=["total_tokens"])
 def nvidia_rsag_all_gather_kernel_inner(
     input_ptr,
     multicast_ptr,

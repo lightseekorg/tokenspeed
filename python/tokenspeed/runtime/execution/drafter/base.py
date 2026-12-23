@@ -350,6 +350,12 @@ class BaseDrafter:
             ctx: The target forward's context.
         """
 
+    def reset_verify_step_inputs(self, input_buffers) -> None:
+        """Clear optional per-step verification flags before loading round inputs."""
+
+    def prepare_verify_context_bounds(self, stop_criteria) -> None:
+        """Record safe host context bounds when partial-feedback verify is enabled."""
+
     def prepare_request_state(
         self,
         admission_ids: Sequence[int],
@@ -360,6 +366,10 @@ class BaseDrafter:
 
     def profile_startup(self, executor: ModelExecutor) -> None:
         """Calibrate final decode graphs before live requests are admitted."""
+
+    def decode_step_runner_type(self, base_cls: type) -> type:
+        """Return the decode graph runner class for this drafter; base_cls by default."""
+        return base_cls
 
     def configure_decode_graph_scope(self, *, local: bool) -> None:
         """Select local DP graph shapes only for a drafter declaring support."""
@@ -396,6 +406,12 @@ class BaseDrafter:
     def decode_graph_query_variant_supported(self, variant: str) -> bool:
         """Whether reduced query capacities support this sampler replay variant."""
         return True
+
+    def overlap_decode_graph_token_layout(
+        self, ctx: ForwardContext, *, actual_bs: int, padded_bs: int
+    ) -> AbstractContextManager:
+        """Optionally overlap CPU capacity selection with input staging."""
+        return nullcontext(None)
 
     def prepare_decode_graph_token_layout(
         self, ctx: ForwardContext, *, actual_bs: int, padded_bs: int

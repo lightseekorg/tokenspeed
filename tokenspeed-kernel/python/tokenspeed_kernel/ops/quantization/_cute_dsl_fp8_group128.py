@@ -14,7 +14,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""CuTe DSL BF16/group128 -> E4M3 + packed UE8M0 on SM100/SM103.
+"""CuTe DSL BF16/group128 -> E4M3 + packed UE8M0 on SM100/SM103/SM107.
 
 Scheduling follows SGLang's per_token_group_quant flat kernel (cf04168b).
 This is an independent DSL implementation; it does not import SGLang.

@@ -31,6 +31,9 @@ from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 _LARGE_VOCAB_TRITON_THRESHOLD = 24576
+# At 32K the in-place verify path regresses filtered rows. Keep the usual
+# softmax and out-of-place filter below the first larger measured vocabulary.
+_IN_PLACE_VERIFY_MIN_VOCAB = 65536
 _SUPPORTED_SOFTMAX_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _LARGE_VOCAB_SOFTMAX_SIGNATURES = {
     dtype: format_signature(logits=dense_tensor_format(dtype))
@@ -166,6 +169,40 @@ if current_platform().is_nvidia:
             return softmax(logits, temperature=temperature, enable_pdl=enable_pdl)
 
 
+def try_verify_softmax(
+    logits: torch.Tensor, temperatures: torch.Tensor, top_ks: torch.Tensor
+) -> torch.Tensor | None:
+    """Return large-vocabulary target probabilities with one-hot greedy rows.
+
+    Args:
+        logits: Contiguous CUDA verify logits of shape ``[rows, vocab]``.
+        temperatures: Per-row FP32 temperatures.
+        top_ks: Per-row int32 limits. A limit of one selects the first argmax.
+
+    Returns:
+        FP32 probabilities, or None when the regular softmax is required.
+    """
+    if (
+        logits.shape[1] < _IN_PLACE_VERIFY_MIN_VOCAB
+        or logits.dtype not in _SUPPORTED_SOFTMAX_DTYPES
+    ):
+        return None
+    kernel = select_kernel(
+        "sampling",
+        "large_vocab_softmax",
+        _LARGE_VOCAB_SOFTMAX_SIGNATURES[logits.dtype],
+    )
+    return kernel(
+        logits,
+        torch.empty_like(logits, dtype=torch.float32),
+        temp_arr=temperatures,
+        temp_val=0.0,
+        skip_greedy_top_ks=None,
+        verify_top_ks=top_ks,
+        enable_pdl=pdl_enabled(),
+    )
+
+
 __all__ = [
     "min_p_sampling_from_probs",
     "softmax",
@@ -175,4 +212,5 @@ __all__ = [
     "top_k_top_p_sampling_from_probs",
     "top_p_renorm_prob",
     "top_p_renorm_probs",
+    "try_verify_softmax",
 ]

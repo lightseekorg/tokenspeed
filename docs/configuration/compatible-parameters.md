@@ -15,7 +15,7 @@ operational meaning.
 | positional `model` | Model path or Hugging Face repo ID. |
 | `--model` | Equivalent to positional `model`. |
 | `--tokenizer` | Tokenizer path. |
-| `--tokenizer-mode` | Tokenizer implementation mode. |
+| `--tokenizer-mode` | Accepted and ignored: the engine always reads the gateway's tokenizer. |
 | `--load-format` | Weight loading format. |
 | `--trust-remote-code` | Allow custom model code from the model repository. |
 | `--dtype` | Weight and activation dtype. |
