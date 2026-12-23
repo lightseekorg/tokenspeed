@@ -1101,6 +1101,10 @@ class _GatedProjectionReduce:
         return self.result[1]
 
 
+# Below this, the replicated AttnRes mix costs too little to shard by rows.
+_K3_SHARDED_RESIDUAL_MIN_TOKENS = 1024
+
+
 class _ShardedResidualStream:
     """Per-forward state of a TP8 residual stream kept row-sharded across layers.
 
@@ -4897,7 +4901,7 @@ class KimiLinearDecoderLayer(nn.Module):
             and self.block_sparse_moe.native_latent_moe is None
             and moe_takes_owned_rows(self.mapping)
         )
-        # The MoE's input mix takes the projection's row windows as they land; the owned-row junction takes it whole.
+        # The MoE's input mix takes the projection's row windows as they land.
         if mixes_for_moe and not K3AttnComm.owns_rows(h.shape[0]):
             windows = self.k3_comm.row_windows(
                 projection_out,
@@ -5704,7 +5708,11 @@ class KimiLinearModel(nn.Module):
         """Let MoE tails keep the residual row-sharded between layers, in
         prefill and, where the owned-row junctions serve, captured decode."""
         rows = hidden_states.shape[0]
-        if not K3AttnComm.keeps_rows_sharded(rows, capturing=get_is_capture_mode()):
+        if not K3AttnComm.owns_rows(rows) and (
+            rows < _K3_SHARDED_RESIDUAL_MIN_TOKENS
+            or get_is_capture_mode()
+            or not K3AttnComm.keeps_rows_sharded(rows)
+        ):
             return None
         mapping = self.mapping
         if (

@@ -88,8 +88,6 @@ logger = logging.getLogger(__name__)
 _MULTIMEM_AR_MIN_TOKENS = 1024
 # Fewest rows whose AttnRes junctions keep each rank's residual rows (NVIDIA): a K3.1 step nets -293 us at 384, +37 at 512.
 _OWNED_JUNCTION_MIN_TOKENS = 512
-# Below this, gfx950's replicated AttnRes mix costs too little to shard by rows.
-_IRIS_SHARDED_RESIDUAL_MIN_TOKENS = 1024
 
 _IRIS_MAX_TOKENS = 16384
 _IRIS_ATTN_PRODUCER_DIRECT_MIN_TOKENS = 16
@@ -484,32 +482,21 @@ class K3AttnComm:
         )
 
     @classmethod
-    def keeps_rows_sharded(cls, rows: int, *, capturing: bool) -> bool:
+    def keeps_rows_sharded(cls, rows: int) -> bool:
         """Whether every ``mix_for_moe`` of ``rows`` rows can leave each rank its own rows.
 
         Args:
             rows: Token rows of the forward.
-            capturing: Whether the forward is being captured into a CUDA graph.
 
         Returns:
-            Whether the Iris sharded mix (gfx950, eager from
-            ``_IRIS_SHARDED_RESIDUAL_MIN_TOKENS`` rows), the owned-row
-            junctions (``owns_rows``) or else the row junction (eager, past
-            ``_MULTIMEM_AR_MIN_TOKENS`` rows) serves this width.
+            Whether the Iris sharded mix (gfx950) or the row junction serves
+            this width.
         """
         if current_platform().is_cdna4:
-            return (
-                not capturing
-                and _IRIS_SHARDED_RESIDUAL_MIN_TOKENS <= rows <= _IRIS_MAX_TOKENS
-                and rows % 8 == 0
-            )
-        if cls.owns_rows(rows):
-            return True
+            return rows <= _IRIS_MAX_TOKENS and rows % 8 == 0
         junction = cls.row_junction
         return (
-            not capturing
-            and junction is not None
-            and _MULTIMEM_AR_MIN_TOKENS < rows <= junction.max_rows
+            junction is not None and _MULTIMEM_AR_MIN_TOKENS < rows <= junction.max_rows
         )
 
     @classmethod
