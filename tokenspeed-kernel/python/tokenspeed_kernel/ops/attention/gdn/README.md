@@ -525,6 +525,13 @@ trigger no recompilation. Other head dimensions, capacities above 32, and
 non-dense/unaligned layouts fall back to the portable Triton chain kernel
 (`triton_gdn_decode_mtp_retained`).
 
+gfx950 runs that portable kernel for every retained window, while its
+single-round verify has a dedicated Gluon kernel for up to eight tokens and is
+faster there. At nine tokens both verifies are portable and serving speed is
+about even; wider windows favor the retained one. So
+`GDN_RETAINED_REPLAY_DEFAULT_MIN_TOKENS`, the window from which the runtime
+retains history by default, is 9 on gfx950 and 2 elsewhere.
+
 Power-of-two scales fold exponent scaling into packed BF16 query and key rows
 while keeping the remaining gains and the direct causal WY solve in FP32. Both
 CuTe DSL kernels project retained keys per 16-record tile with separate high

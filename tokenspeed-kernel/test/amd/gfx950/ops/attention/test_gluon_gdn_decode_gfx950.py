@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.attention._signature import (  # noqa: E402
     attention_format_signature,
 )
 from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
+    GDN_RETAINED_REPLAY_DEFAULT_MIN_TOKENS,
     gdn_decode_mtp,
     gdn_decode_step,
     gdn_verify_fuses_output_norm,
@@ -43,6 +44,7 @@ from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
 from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm  # noqa: E402
 from tokenspeed_kernel.selection import select_kernel  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.decode_mtp import (  # noqa: E402
+    GDN_DECODE_MTP_MAX_TOKENS,
     gluon_gdn_decode_mtp_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.decode_step import (  # noqa: E402
@@ -130,6 +132,12 @@ def test_value_heads_the_launcher_rejects_select_triton(op, value_head_dim, expe
         traits=traits,
     )
     assert kernel.name == expected
+
+
+def test_retained_history_default_starts_past_the_dedicated_verify():
+    """Retained history has no gfx950 kernel, so a chain that the dedicated
+    single-round verify takes does not retain history by default."""
+    assert GDN_RETAINED_REPLAY_DEFAULT_MIN_TOKENS == GDN_DECODE_MTP_MAX_TOKENS + 1
 
 
 def test_decode_step_bf16_pool_far_rows():

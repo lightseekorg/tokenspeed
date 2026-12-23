@@ -1017,6 +1017,14 @@ def _validate_retained_replay(replay, q, k, v, a, b, state, indices) -> None:
             )
 
 
+# Chain verify windows of at least this many tokens retain history by default. A one-token
+# window never replays rejected candidates. gfx950 has a dedicated single-round verify for
+# windows of up to 8 tokens and only portable retained kernels. Qwen3.8-27B serves faster with
+# single-round replay at 4 and 8 tokens and about equally fast at 9, where the single-round
+# verify is portable too; past that it falls further behind the retained verify.
+GDN_RETAINED_REPLAY_DEFAULT_MIN_TOKENS = 9 if current_platform().is_cdna4 else 2
+
+
 def gdn_retained_replay_supported(
     dtype: torch.dtype,
     *,
@@ -2594,6 +2602,7 @@ import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 # isort: on
 
 __all__ = [
+    "GDN_RETAINED_REPLAY_DEFAULT_MIN_TOKENS",
     "GDN_CHAIN_VERIFY_MAX_TOKENS",
     "GDN_TREE_VERIFY_CHUNKED_MIN_NODES",
     "GDN_TREE_VERIFY_CHUNKED_MIN_NODES_BF16",
