@@ -271,6 +271,14 @@ class Plan:
                 f"fixed regions end at pair {self._fixed_end}: their words "
                 "pass an int32 offset"
             )
+        # The zero-sentinel stores write a fixed region through a buffer
+        # descriptor from its base, which drops a store past its record.
+        unreachable = [r for r in fixed if not self.put_reach_fits(r)]
+        if unreachable:
+            raise ValueError(
+                f"fixed regions {unreachable} pass the 2 GB a buffer store "
+                "reaches from the region base"
+            )
         fixed_flags = [r for r in self.flags if r in fixed]
         if fixed_flags:
             raise ValueError(

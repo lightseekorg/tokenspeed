@@ -452,9 +452,10 @@ def test_plan_put_reach_fits_up_to_the_descriptor_bound():
 
 def test_plan_keeps_fixed_region_words_within_an_int32_offset():
     """poll_mixed reaches a fixed region's words by int32 word offsets from
-    the buffer start: the fixed regions must end by word 2**31."""
+    the buffer start: the fixed regions must end by word 2**31. The stores
+    that write a fixed region reach 2**28 - 1 pairs from its base."""
 
-    def plan(pairs):
+    def plan(pairs, base):
         return Plan(
             grid=2,
             stages=(Stage("w", 1, 0, writes=("z",)), Stage("r", 1, 1, reads=("z",))),
@@ -462,12 +463,15 @@ def test_plan_keeps_fixed_region_words_within_an_int32_offset():
             rows=1,
             chain=1,
             fixed=(("z", pairs),),
-            fixed_base=2**30 - 64,
+            fixed_base=base,
         )
 
-    assert 2 * plan(64).scratch_pairs == 2**31
+    assert 2 * plan(64, 2**30 - 64).scratch_pairs == 2**31
     with pytest.raises(ValueError, match="pass an int32 offset"):
-        plan(65)
+        plan(65, 2**30 - 64)
+    assert plan(2**28 - 1, 64).put_reach_fits("z")
+    with pytest.raises(ValueError, match="a buffer store reaches"):
+        plan(2**28, 64)
 
 
 def test_plan_put_reach_counts_from_the_region_base():
