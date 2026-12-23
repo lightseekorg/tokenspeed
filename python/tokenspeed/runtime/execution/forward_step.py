@@ -1368,7 +1368,7 @@ class ForwardStepRunner:
     def decode_profile_runner(
         self, *, bs: int, query_tokens: int, variant: str
     ) -> Callable[[], None] | None:
-        """Lend a replay callback to callers that refresh metadata before replay."""
+        """Lend a replay and state commit callback for synthetic decode inputs."""
         captured = self.graphs.get((self._query_variant(variant, query_tokens, bs), bs))
         if captured is None:
             return None
@@ -1377,6 +1377,37 @@ class ForwardStepRunner:
             if captured.state_commit is not None:
                 captured.state_commit.prepare_replay()
             captured.graph.replay()
+            attn_backend = getattr(self, "attn_backend", None)
+            if captured.state_commit is not None or not hasattr(
+                attn_backend, "commit_state_after_acceptance"
+            ):
+                return
+
+            runtime_states = getattr(self, "runtime_states", None)
+            config = getattr(self, "config", None)
+            spec_num_tokens = getattr(config, "spec_num_tokens", None)
+            if runtime_states is not None and hasattr(
+                attn_backend, "prepare_recurrent_state_acceptance"
+            ):
+                attn_backend.prepare_recurrent_state_acceptance(
+                    runtime_states.stopped,
+                    runtime_states.valid_cache_lengths,
+                    allow_defer=self.max_tokens_per_req == spec_num_tokens,
+                )
+            accepted_lengths = (
+                live_graph_outputs(captured.outputs, bs, self.max_tokens_per_req)[1]
+                if len(captured.outputs) >= 2
+                else torch.ones(bs, dtype=torch.int32, device=self.device)
+            )
+            attn_backend.commit_state_after_acceptance(
+                accepted_lengths,
+                num_extends=0,
+                accepted_path=(
+                    self.sampling_backend.accepted_path(bs, spec_num_tokens)
+                    if getattr(config, "spec_draft_tree", False)
+                    else None
+                ),
+            )
 
         return run
 

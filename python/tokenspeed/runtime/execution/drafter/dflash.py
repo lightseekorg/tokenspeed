@@ -58,6 +58,7 @@ from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (
     DefaultDFlashVerifyProvider,
     DFlashAdaptiveVerify,
     is_ascend_verify_native_only,
+    should_collect_ascend_draft_confidence,
 )
 from tokenspeed.runtime.execution.drafter.base import (
     EXTEND_DECODE_MAX_REQUESTS,
@@ -490,15 +491,12 @@ class DFlash(BaseDrafter):
             )
         self._verify_capture_initialized = True
         if (
-            not capture
-            and self._adaptive_npu is not None
-            and is_ascend_verify_native_only()
-        ):
-            return
-        if (
-            self.device.type == "npu"
+            should_collect_ascend_draft_confidence(
+                adaptive_enabled=self._adaptive_enabled,
+                observing=capture,
+                device_type=self.device.type,
+            )
             and steps > 0
-            and (self._adaptive_enabled or capture)
             and states.future_draft_q is None
         ):
             if states.draft_confidence is None:

@@ -72,6 +72,15 @@ def is_ascend_verify_native_only() -> bool:
     )
 
 
+def should_collect_ascend_draft_confidence(
+    *, adaptive_enabled: bool, observing: bool, device_type: str = "npu"
+) -> bool:
+    """Decide whether to collect confidence before the verify provider is bound."""
+    if device_type != "npu":
+        return False
+    return observing or (adaptive_enabled and not is_ascend_verify_native_only())
+
+
 def ascend_verify_query_capacities(
     batch_size: int, *, width: int = 8
 ) -> tuple[int, ...]:
@@ -141,6 +150,13 @@ def _validate_ascend_verify_tier(
 
 @dataclass(frozen=True)
 class AscendVerifyCapturePlan:
+    """Describe capture geometry without selecting backend implementations.
+
+    The KDA, DSA, and sampling layout fields record the bridge convention.
+    The attention and sampling backends choose their implementations from
+    the verify layout and replay variant.
+    """
+
     graph_bs: int
     candidate_width: int
     query_capacity: int
@@ -1283,6 +1299,8 @@ class DefaultDFlashVerifyProvider:
                                     )
                                 )
                                 prepare_metadata(capacity)
+                                # Include the state commit while metadata still
+                                # points to the synthetic slots and blocks.
                                 run()
 
                             measurements[capacity], valid = measure_dflash_profile(

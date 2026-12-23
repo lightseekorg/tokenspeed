@@ -47,6 +47,7 @@ from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (
     ascend_verify_query_capacities,
     build_ascend_verify_capture_plan,
     capture_plan_for_layout,
+    should_collect_ascend_draft_confidence,
 )
 from tokenspeed.runtime.execution.drafter.dflash_controller import (
     AdaptiveVerifyController,
@@ -164,7 +165,10 @@ def test_startup_profiles_native_only_variant(provider, monkeypatch, native_only
     assert costs.policy_ms("packed_full") == (None if native_only else 0.0)
 
 
-@pytest.mark.parametrize("replay_kind", ["legacy", "graph", "commit"])
+@pytest.mark.parametrize(
+    "replay_kind",
+    ["legacy", "graph", "commit", "serial", "serial_fallback", "serial_tree"],
+)
 def test_startup_profiles_captured_graph_replays(provider, monkeypatch, replay_kind):
     if replay_kind != "legacy" and not _HAS_ACCELERATOR:
         from tokenspeed_kernel._triton import triton
@@ -191,6 +195,10 @@ def test_startup_profiles_captured_graph_replays(provider, monkeypatch, replay_k
     )
     states = RuntimeStates(bs, vocab, vocab, width, device="cpu")
     states.valid_cache_lengths.fill_(42)
+    states.stopped.fill_(True)
+    states.token_limits.fill_(5)
+    state_rows = [row for slot in range(bs + 1) for row in states.slot_state_rows(slot)]
+    original_state_rows = [row.clone() for row in state_rows]
     inputs = SimpleNamespace(
         input_ids_buf=torch.ones(bs * width, dtype=torch.int32),
         positions_buf=torch.zeros(bs * width, dtype=torch.int64),
@@ -207,15 +215,48 @@ def test_startup_profiles_captured_graph_replays(provider, monkeypatch, replay_k
     # Model a state group with a separate seed, read, and write per request.
     pages = torch.zeros(16)
     pages[0] = 99
+    pages[-1] = 77
+    original_pages = pages.clone()
+    output_lengths = torch.zeros(bs + 1, dtype=torch.int32)
+    tree_path = torch.zeros((bs, width), dtype=torch.int32)
     blocks_in_use = None
     events = []
 
     def zero_blocks(blocks):
         pages[blocks["state"].tolist()] = 0
 
-    def prepare_profile_blocks(blocks, *, prefix_len):
-        pages[blocks["state"].tolist()] = prefix_len
-        events.append("blocks")
+    class ProfileBackend:
+        def adjust_profile_context(self, context, *, verify_width):
+            return context
+
+        def prepare_profile_blocks(self, blocks, *, prefix_len):
+            pages[blocks["state"].tolist()] = prefix_len
+            output_lengths.zero_()
+            events.append("blocks")
+
+    class RecurrentBackend(ProfileBackend):
+        def prepare_recurrent_state_acceptance(self, stopped, frontier, *, allow_defer):
+            assert stopped is states.stopped
+            assert frontier is states.valid_cache_lengths
+            assert stopped.tolist() == [False] * bs + [True]
+            assert frontier.tolist() == [49] * bs + [42]
+            assert allow_defer is (replay_kind != "serial_fallback")
+            events.append("acceptance")
+
+        def commit_state_after_acceptance(
+            self, accepted_lengths, *, num_extends, accepted_path
+        ):
+            assert num_extends == 0
+            assert accepted_path is (
+                tree_path if replay_kind == "serial_tree" else None
+            )
+            assert accepted_lengths.tolist() == (
+                [1, 1] if replay_kind == "serial_fallback" else [2, 4]
+            )
+            assert pages[blocks_in_use].eq(-1).all()
+            pages[blocks_in_use[:, -1]] = accepted_lengths.to(pages.dtype)
+            states.valid_cache_lengths[:bs] += accepted_lengths
+            events.append("serial_commit")
 
     @contextmanager
     def decode_profile_metadata(*, bs, variant, block_tables):
@@ -226,6 +267,8 @@ def test_startup_profiles_captured_graph_replays(provider, monkeypatch, replay_k
 
         def prepare_metadata(capacity):
             assert capacity == bs * width
+            assert inputs.req_pool_indices_buf.tolist() == list(range(bs))
+            assert inputs.state_write_req_pool_indices_buf.tolist() == list(range(bs))
             events.append("metadata")
 
         yield prepare_metadata
@@ -242,6 +285,7 @@ def test_startup_profiles_captured_graph_replays(provider, monkeypatch, replay_k
             assert pages[blocks_in_use].eq(48).all()
             pages[blocks_in_use] = -1
             states.valid_cache_lengths[:bs] += 1
+            output_lengths.copy_(torch.tensor([2, 4, 7], dtype=torch.int32))
             events.append("replay")
 
     graph = Graph()
@@ -257,9 +301,14 @@ def test_startup_profiles_captured_graph_replays(provider, monkeypatch, replay_k
 
         runner = ForwardStepRunner.__new__(ForwardStepRunner)
         runner.max_tokens_per_req = width
+        outputs = (
+            (torch.zeros((bs + 1) * width), output_lengths, None, None, None)
+            if replay_kind in ("serial", "serial_tree")
+            else ()
+        )
         runner.graphs = {
             ("default", bs): CapturedDecodeGraph(
-                graph, (), MockCommit() if replay_kind == "commit" else None
+                graph, outputs, MockCommit() if replay_kind == "commit" else None
             )
         }
         assert runner.decode_graph_for_profile(
@@ -291,13 +340,26 @@ def test_startup_profiles_captured_graph_replays(provider, monkeypatch, replay_k
     runner.decode_profile_metadata = decode_profile_metadata
     runner.vocab_size = vocab
     runner.capturable_grammar = None
-    runner.attn_backend = SimpleNamespace(
-        adjust_profile_context=lambda context, **kw: context,
-        prepare_profile_blocks=prepare_profile_blocks,
+    serial = replay_kind in ("serial", "serial_fallback", "serial_tree")
+    runner.attn_backend = (
+        RecurrentBackend() if serial or replay_kind == "commit" else ProfileBackend()
     )
+    runner.device = "cpu"
+    if serial or replay_kind == "commit":
+        runner.runtime_states = states
+    if replay_kind in ("serial", "serial_tree", "commit"):
+        runner.config = SimpleNamespace(
+            spec_num_tokens=width, spec_draft_tree=replay_kind == "serial_tree"
+        )
+
+    def accepted_path(actual_bs, spec_num_tokens):
+        assert (actual_bs, spec_num_tokens) == (bs, width)
+        return tree_path
+
     runner.sampling_backend = SimpleNamespace(
         speculative_sampling_pools=lambda: pools,
         packed_profile_sampling_parameters=lambda variant: (1, 1.0),
+        accepted_path=accepted_path,
     )
 
     # Substitute the accelerator timer while exercising the real preparation
@@ -324,9 +386,12 @@ def test_startup_profiles_captured_graph_replays(provider, monkeypatch, replay_k
     if replay_kind == "commit":
         expected.append("commit")
     expected.append("replay")
+    if serial:
+        expected.extend(("acceptance", "serial_commit"))
     assert events == expected * 10
-    assert pages.tolist() == [99] + [0] * (pages.numel() - 1)
-    assert states.valid_cache_lengths.tolist() == [42] * (bs + 1)
+    torch.testing.assert_close(pages, original_pages)
+    for row, original in zip(state_rows, original_state_rows, strict=True):
+        torch.testing.assert_close(row, original)
     for name, tensor in vars(inputs).items():
         torch.testing.assert_close(tensor, original_inputs[name])
 
@@ -582,9 +647,43 @@ def test_native_only_bypasses_agreement_for_every_captured_batch(provider, monke
     assert adaptive.global_graph_batch(HostBatch([32] * 8), 4)
 
 
+@pytest.mark.parametrize(
+    "device_type,native_only,adaptive_enabled,observing,expected",
+    [
+        ("npu", True, True, False, False),
+        ("npu", True, True, True, True),
+        ("npu", True, False, True, True),
+        ("npu", False, True, False, True),
+        ("npu", False, False, False, False),
+        ("cuda", False, True, True, False),
+    ],
+)
+def test_should_collect_ascend_draft_confidence(
+    provider,
+    monkeypatch,
+    device_type,
+    native_only,
+    adaptive_enabled,
+    observing,
+    expected,
+):
+    monkeypatch.setenv("TOKENSPEED_VERIFY_NATIVE_ONLY", str(int(native_only)))
+    assert (
+        should_collect_ascend_draft_confidence(
+            adaptive_enabled=adaptive_enabled,
+            observing=observing,
+            device_type=device_type,
+        )
+        is expected
+    )
+
+
 @pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend draft confidence buffers")
+@pytest.mark.parametrize("bs", [1, 2, 3, 4, 8])
 @pytest.mark.parametrize("observe", [False, True])
-def test_native_only_dflash_skips_adaptation(provider, monkeypatch, tmp_path, observe):
+def test_native_only_dflash_skips_adaptation(
+    provider, monkeypatch, tmp_path, bs, observe
+):
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.drafter import dflash
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
@@ -596,7 +695,7 @@ def test_native_only_dflash_skips_adaptation(provider, monkeypatch, tmp_path, ob
 
     monkeypatch.setenv("TOKENSPEED_VERIFY_NATIVE_ONLY", "1")
     monkeypatch.delenv("TOKENSPEED_VERIFY_DUMP_DIR", raising=False)
-    bs, width, vocab = 2, 8, 64
+    width, vocab = 8, 64
     device = torch.device("npu")
     capacity = bs * width
     states = RuntimeStates(bs, vocab, vocab, width, device=device)
@@ -615,7 +714,7 @@ def test_native_only_dflash_skips_adaptation(provider, monkeypatch, tmp_path, ob
     adaptive = DFlashAdaptiveVerify(
         controller=drafter._adaptive_verify, provider=provider
     )
-    drafter._adaptive_npu = adaptive
+    drafter._adaptive_npu = None
     drafter._adaptive_state = None
     drafter._adaptive_query_extent = capacity
     drafter._native_bs1 = True
@@ -655,9 +754,12 @@ def test_native_only_dflash_skips_adaptation(provider, monkeypatch, tmp_path, ob
         input_num_tokens=capacity,
         forward_mode=ForwardMode.DECODE,
     )
-    raw = torch.tensor([4, 5], dtype=torch.int32, device=device)
-    committed = torch.tensor([2, 5], dtype=torch.int32, device=device)
-    ends = torch.tensor([1, 0], dtype=torch.int32, device=device)
+    request_ids = list(range(17, 17 + bs))
+    raw_lengths = [4] + [5] * (bs - 1)
+    committed_lengths = [2] + raw_lengths[1:]
+    raw = torch.tensor(raw_lengths, dtype=torch.int32, device=device)
+    committed = torch.tensor(committed_lengths, dtype=torch.int32, device=device)
+    ends = torch.tensor([1] + [0] * (bs - 1), dtype=torch.int32, device=device)
     observer = (
         VerifyObserver(tmp_path, max_bs=bs, device=device, async_writer=False)
         if observe
@@ -667,14 +769,17 @@ def test_native_only_dflash_skips_adaptation(provider, monkeypatch, tmp_path, ob
         if observer is not None:
             drafter.register_verify_observer(observer)
         drafter.initialize_verify_capture()
+        assert drafter._adaptive_npu is None
         assert (states.draft_confidence is not None) is observe
         assert (drafter._next_draft_confidence is not None) is observe
         assert (drafter._confidence_recorder is not None) is observe
         assert (drafter._point_confidence_scratch is not None) is observe
+        assert (drafter._observed_confidence is not None) is observe
+        drafter._adaptive_npu = adaptive
         if observe:
             drafter._next_draft_confidence.fill_(0.5)
             drafter.publish_draft_confidence(slots, slice(None))
-        drafter.prepare_request_state([17, 18], [0, 1], num_extends=0)
+        drafter.prepare_request_state(request_ids, list(range(bs)), num_extends=0)
 
         drafter._adaptive_layout = object()
         drafter.prepare_round_sampling([object()] * bs)
@@ -700,9 +805,9 @@ def test_native_only_dflash_skips_adaptation(provider, monkeypatch, tmp_path, ob
     if observe:
         (artifact,) = tmp_path.glob("verify-*.jsonl")
         rows = [json.loads(line) for line in artifact.read_text().splitlines()]
-        assert [row["request_id"] for row in rows] == [17, 18]
-        assert [row["raw_verify_accept_len"] for row in rows] == [4, 5]
-        assert [row["committed_len"] for row in rows] == [2, 5]
+        assert [row["request_id"] for row in rows] == request_ids
+        assert [row["raw_verify_accept_len"] for row in rows] == raw_lengths
+        assert [row["committed_len"] for row in rows] == committed_lengths
         assert all(row["qlen"] == width and row["valid_flag"] for row in rows)
         assert all(row["q_selected"] == [0.5] * (width - 1) for row in rows)
     else:
