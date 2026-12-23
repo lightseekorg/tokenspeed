@@ -86,8 +86,9 @@ def _slice_cpus(
 
     Devices with the same local CPUs divide them. Returns no slices when one
     device would get no core, when devices share only some of their CPUs (a
-    worker must not share a sliced neighbor's CPUs), or when one slice has less
-    than half the CPUs of another (the ranks wait for the slowest one).
+    worker must not share a sliced neighbor's CPUs), or when the smallest slice
+    is less than half an even share of the allowed CPUs (the ranks wait for the
+    slowest one).
     """
     groups: dict[frozenset[int], list[int]] = {}
     for device_id, cpus in sorted(local_cpus.items()):
@@ -103,8 +104,8 @@ def _slice_cpus(
         for i, device_id in enumerate(devices):
             own = cores[i * count : (i + 1) * count]
             slices[device_id] = tuple(sorted(cpu for core in own for cpu in core))
-    sizes = [len(cpus) for cpus in slices.values()]
-    return {} if 2 * min(sizes) < max(sizes) else slices
+    smallest = min(map(len, slices.values()))
+    return {} if 2 * smallest * len(slices) < len(allowed) else slices
 
 
 def prepare_amd_worker_affinity(
@@ -123,6 +124,13 @@ def prepare_amd_worker_affinity(
     if probed is None:
         return None
     local_cpus = {i: set(cpus) for i, cpus in zip(device_ids, probed, strict=True)}
+    unknown = [i for i, cpus in local_cpus.items() if not cpus]
+    if unknown:
+        logger.warning(
+            f"The host node of GPUs {unknown} is unknown: "
+            "the workers share the launcher's CPUs"
+        )
+        return None
     try:
         slices = _slice_cpus(local_cpus, os.sched_getaffinity(0))
     except OSError as exc:

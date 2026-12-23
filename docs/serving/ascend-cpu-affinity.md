@@ -138,8 +138,8 @@ allowed CPUs that are local to their GPUs, also inside a taskset or container
 cpuset: workers whose GPUs share a NUMA node get equal numbers of that node's
 allowed physical cores, so core counts can differ between nodes. All ROCm
 workers inherit the launcher's mask when a worker would get no local core or
-less than half the CPUs of another worker, or when a GPU's local CPUs are
-unknown.
+less than half an even share of the allowed CPUs, or when a GPU's local CPUs
+are unknown.
 
 When upgrading, replace `TOKENSPEED_NPU_NUMA_AWARE_WORKER_AFFINITY` with
 `TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY` in Ascend launch scripts. Ascend

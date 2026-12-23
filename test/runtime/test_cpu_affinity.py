@@ -198,7 +198,16 @@ def test_rocm_workers_divide_the_allowed_cpus_near_their_gpu(
 
 @pytest.mark.parametrize(
     "mode",
-    ["off", "one_core_for_two", "unequal", "remote_only", "overlap", "no_probe"],
+    [
+        "off",
+        "one_core_for_two",
+        "unequal",
+        "one_node",
+        "remote_only",
+        "overlap",
+        "unknown_node",
+        "no_probe",
+    ],
 )
 def test_rocm_workers_share_the_launcher_mask_without_a_full_plan(
     monkeypatch, amd_launcher, mode
@@ -207,17 +216,29 @@ def test_rocm_workers_share_the_launcher_mask_without_a_full_plan(
         monkeypatch.setenv("TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY", "false")
     if mode == "one_core_for_two":
         amd_launcher.difference_update({1, 2, 3, 9, 10, 11})
-    if mode == "unequal":
-        # One thread for each worker of node 0, four for each worker of node 1.
+    if mode in ("unequal", "one_node"):
+        # One thread for each GPU of node 0, all eight of node 1.
         amd_launcher.difference_update({2, 3, *range(8, 12)})
     if mode == "overlap":
-        near = [list(range(16)), *[[0, 1, 2, 3, 8, 9, 10, 11]] * 3]
+        near = [[*range(16)]] * 2 + [[*range(4), *range(8, 12)]] * 2
+        monkeypatch.setattr(amd_affinity, "run_device_probe", lambda *_, **__: near)
+    if mode == "unknown_node":
+        near = [[*range(16)]] * 3 + [[]]
         monkeypatch.setattr(amd_affinity, "run_device_probe", lambda *_, **__: near)
     if mode == "remote_only":
         amd_launcher.difference_update({*range(4), *range(8, 12)})
     if mode == "no_probe":
         monkeypatch.setattr(amd_affinity, "run_device_probe", lambda *_, **__: None)
-    assert _amd_worker_masks(amd_launcher) == [amd_launcher] * 4
+    # Two workers run on the two GPUs of node 0.
+    workers = 2 if mode == "one_node" else 4
+    assert _amd_worker_masks(amd_launcher, workers) == [amd_launcher] * workers
+
+
+def test_rocm_workers_divide_nodes_with_unequal_gpu_counts(monkeypatch, amd_launcher):
+    near = [[*range(4), *range(8, 12)]] * 3 + [[*range(4, 8), *range(12, 16)]]
+    monkeypatch.setattr(amd_affinity, "run_device_probe", lambda *_, **__: near)
+    masks = _amd_worker_masks(amd_launcher)
+    assert masks == [{0, 8}, {1, 9}, {2, 10}, {*range(4, 8), *range(12, 16)}]
 
 
 @pytest.mark.parametrize(
