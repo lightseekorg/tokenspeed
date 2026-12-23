@@ -127,6 +127,16 @@ class _BlockGraph:
     ctx: ForwardContext
 
 
+@dataclass(frozen=True)
+class _VerifyInputCapture:
+    candidate_ids: torch.Tensor
+    frontier: torch.Tensor
+    seq_lens: torch.Tensor
+    slot_id: torch.Tensor
+    slot_generation: torch.Tensor
+    forced_single: torch.Tensor | None
+
+
 def _resolve_block_geometry(
     cfg, spec_num_tokens: int, spec_algorithm: str
 ) -> tuple[int, int]:
@@ -323,8 +333,12 @@ class DFlash(BaseDrafter):
         self._shares_dp_head = False
         self._confidence_recorder = None
         self._next_draft_confidence: torch.Tensor | None = None
+        self._pending_confidence_out: torch.Tensor | None = None
         self._point_confidence_scratch: torch.Tensor | None = None
         self._observed_confidence: torch.Tensor | None = None
+        self._verify_inputs: _VerifyInputCapture | None = None
+        self._verify_request_ids: tuple[int, ...] = ()
+        self._verify_slot_owners: dict[int, tuple[int, int]] = {}
         self._verify_dump_dir = envs.TOKENSPEED_VERIFY_DUMP_DIR.get()
         self._init_fused_kv_helper()
         self._init_context_taps()
@@ -414,47 +428,67 @@ class DFlash(BaseDrafter):
         capture = self._verify_observer is not None or bool(self._verify_dump_dir)
         max_bs = self.input_buffers.max_bs
         steps = self.spec_num_tokens - 1
+        states = self.runtime_states
         if capture:
             self._raw_verify_accept_len = torch.empty(
                 max_bs, dtype=torch.int32, device=self.device
             )
+            self._verify_inputs = _VerifyInputCapture(
+                candidate_ids=torch.empty(
+                    (max_bs, steps), dtype=torch.int32, device=self.device
+                ),
+                frontier=torch.empty(max_bs, dtype=torch.int32, device=self.device),
+                seq_lens=torch.empty(max_bs, dtype=torch.int32, device=self.device),
+                slot_id=torch.empty(max_bs, dtype=torch.int64, device=self.device),
+                slot_generation=torch.empty(
+                    max_bs, dtype=torch.int64, device=self.device
+                ),
+                forced_single=(
+                    torch.empty(max_bs, dtype=torch.bool, device=self.device)
+                    if getattr(
+                        self.input_buffers, "force_single_token_verify_buf", None
+                    )
+                    is not None
+                    else None
+                ),
+            )
         self._verify_capture_initialized = True
         if (
-            self.device.type != "npu"
-            or steps < 1
-            or not (self._adaptive_enabled or capture)
-            or self.runtime_states.future_draft_q is not None
+            self.device.type == "npu"
+            and steps > 0
+            and (self._adaptive_enabled or capture)
+            and states.future_draft_q is None
         ):
-            return
-        states = self.runtime_states
-        if states.draft_confidence is None:
-            states.init_draft_confidence(self.spec_num_tokens)
-        if capture:
+            if states.draft_confidence is None:
+                states.init_draft_confidence(self.spec_num_tokens)
+            if self._native_bs1:
+                states.init_draft_confidence_observer_mask()
+            if self._next_draft_confidence is None and (
+                states.point_proposals or states.draft_probs is not None
+            ):
+                self._next_draft_confidence = torch.empty(
+                    (max_bs, steps, 3), device=self.device, dtype=torch.float32
+                )
+            if states.point_proposals:
+                from tokenspeed.runtime.execution.drafter._npu_draft_confidence import (
+                    NpuDraftConfidence,
+                )
+
+                if self._confidence_recorder is None:
+                    self._confidence_recorder = NpuDraftConfidence(
+                        max_bs * steps, states.vocab_size, self.device
+                    )
+                self._point_confidence_scratch = torch.empty(
+                    (max_bs * steps, 3), device=self.device, dtype=torch.float32
+                )
+        if capture and states is not None and states.draft_confidence is not None:
             self._observed_confidence = torch.empty(
                 (max_bs, steps, 3), device=self.device, dtype=torch.float32
             )
-        if self._native_bs1:
-            states.init_draft_confidence_observer_mask()
-        if self._next_draft_confidence is None and (
-            states.point_proposals or states.draft_probs is not None
-        ):
-            self._next_draft_confidence = torch.empty(
-                (max_bs, steps, 3), device=self.device, dtype=torch.float32
-            )
-        if states.point_proposals:
-            from tokenspeed.runtime.execution.drafter._npu_draft_confidence import (
-                NpuDraftConfidence,
-            )
 
-            if self._confidence_recorder is None:
-                self._confidence_recorder = NpuDraftConfidence(
-                    max_bs * steps, states.vocab_size, self.device
-                )
-            self._point_confidence_scratch = torch.empty(
-                (max_bs * steps, 3), device=self.device, dtype=torch.float32
-            )
-
-    def _capture_point_draft_logits(self, logits: torch.Tensor) -> None:
+    def _capture_point_draft_logits(
+        self, logits: torch.Tensor, *, confidence_out: torch.Tensor
+    ) -> None:
         steps = self.spec_num_tokens - 1
         if not logits.shape[0]:
             return
@@ -464,9 +498,7 @@ class DFlash(BaseDrafter):
         confidence = self._point_confidence_scratch[: logits.shape[0]]
         self._confidence_recorder.normalize(mass, confidence)
         bs = logits.shape[0] // steps
-        self._next_draft_confidence[:bs].copy_(
-            confidence.view(steps, bs, 3).transpose(0, 1)
-        )
+        confidence_out.copy_(confidence.view(steps, bs, 3).transpose(0, 1))
 
     def _skips_native_bs1_confidence(self, bs: int) -> bool:
         return (
@@ -505,7 +537,15 @@ class DFlash(BaseDrafter):
             )
 
     @override
-    def observe_round_outcomes(self, ctx, *, output_lengths, request_ends):
+    def observe_round_outcomes(
+        self,
+        ctx: ForwardContext,
+        *,
+        output_lengths: torch.Tensor,
+        request_ends: torch.Tensor,
+        graph_bs: int | None = None,
+        replay_variant: str = "native",
+    ) -> None:
         if ctx.num_extends != 0:
             return
         raw = self._raw_verify_accept_len
@@ -519,16 +559,41 @@ class DFlash(BaseDrafter):
             else torch.full_like(output_lengths, self.spec_num_tokens)
         )
         if raw is not None:
+            bs = ctx.bs
+            graph_bs = bs if graph_bs is None else graph_bs
             observed = self._observed_confidence
+            inputs = self._verify_inputs
+            states = self.runtime_states
             observation = VerifyObservation(
-                raw_verify_accept_len=raw[: ctx.bs].detach().to("cpu", copy=True),
-                committed_len=output_lengths[: ctx.bs].detach().to("cpu", copy=True),
-                request_ends=request_ends[: ctx.bs].detach().to("cpu", copy=True),
-                query_lengths=qlens.detach().to("cpu", copy=True),
-                draft_confidence=(
-                    observed[: ctx.bs].detach().to("cpu", copy=True)
-                    if observed is not None
+                raw_verify_accept_len=raw[:bs],
+                committed_len=output_lengths,
+                request_ends=request_ends,
+                query_lengths=qlens,
+                draft_confidence=observed[:bs] if observed is not None else None,
+                seq_lens=inputs.seq_lens[:bs],
+                frontier=inputs.frontier[:bs],
+                candidate_ids=inputs.candidate_ids[:bs],
+                request_id=self._verify_request_ids,
+                slot_id=inputs.slot_id[:bs],
+                slot_generation=inputs.slot_generation[:bs],
+                forced_single=(
+                    inputs.forced_single[:bs]
+                    if inputs.forced_single is not None
                     else None
+                ),
+                actual_bs=bs,
+                graph_bs=graph_bs,
+                query_capacity=(
+                    layout.query_capacity
+                    if layout is not None
+                    else graph_bs * self.spec_num_tokens
+                ),
+                padded=bs != graph_bs,
+                replay_variant=replay_variant,
+                proposal_kind=(
+                    "sparse"
+                    if states.future_draft_q is not None
+                    else "dense" if states.draft_probs is not None else "point"
                 ),
             )
             if self._verify_observer is not None:
@@ -537,7 +602,14 @@ class DFlash(BaseDrafter):
                 directory = Path(self._verify_dump_dir)
                 directory.mkdir(parents=True, exist_ok=True)
                 torch.save(
-                    vars(observation),
+                    {
+                        name: (
+                            value.detach().to("cpu", copy=True)
+                            if isinstance(value, torch.Tensor)
+                            else value
+                        )
+                        for name, value in vars(observation).items()
+                    },
                     directory / f"verify-{os.getpid()}-{uuid4().hex}.pt",
                 )
         if self._adaptive_verify is None or native_bs1:
@@ -588,7 +660,35 @@ class DFlash(BaseDrafter):
     def select_layout_before_metadata(self):
         return self._adaptive_verify is not None
 
-    def prepare_request_state(self, admission_ids, request_pool_indices, num_extends):
+    @override
+    def prepare_request_state(
+        self,
+        admission_ids: Sequence[int],
+        request_pool_indices: Sequence[int],
+        num_extends: int,
+    ) -> None:
+        if self._raw_verify_accept_len is not None:
+            request_ids = tuple(admission_ids)
+            owners = self._verify_slot_owners
+            generations = []
+            for request_id, slot in zip(request_ids, request_pool_indices, strict=True):
+                owner, generation = owners.get(slot, (None, -1))
+                if owner != request_id:
+                    generation += 1
+                    owners[slot] = (request_id, generation)
+                generations.append(generation)
+            self._verify_request_ids = request_ids
+            if num_extends == 0 and generations:
+                # Fresh pinned staging stays valid while the H2D copy is in flight.
+                staging = torch.tensor(
+                    generations,
+                    dtype=torch.int64,
+                    device="cpu",
+                    pin_memory=self.device.type != "cpu",
+                )
+                self._verify_inputs.slot_generation[: len(generations)].copy_(
+                    staging, non_blocking=True
+                )
         if self._adaptive_verify is not None:
             if self._adaptive_state is not None:
                 self._adaptive_state.prepare_requests(len(request_pool_indices))
@@ -773,11 +873,8 @@ class DFlash(BaseDrafter):
     @contextmanager
     def target_forward_context(self, ctx):
         ctx.adaptive_verify_layout = None
-        if self._observed_confidence is not None and ctx.num_extends == 0:
-            slots = self.input_buffers.req_pool_indices_buf[: ctx.bs]
-            self._observed_confidence[: ctx.bs].copy_(
-                self.runtime_states.draft_confidence.index_select(0, slots)
-            )
+        if self._raw_verify_accept_len is not None and ctx.num_extends == 0:
+            self._capture_verify_inputs(ctx.bs)
         if self._adaptive_npu is not None and ctx.bs == 1 and self._native_bs1:
             yield
             return
@@ -849,6 +946,25 @@ class DFlash(BaseDrafter):
             ctx.global_num_tokens = original_global_tokens
             for view, saved in snapshots:
                 view.copy_(saved)
+
+    def _capture_verify_inputs(self, bs: int) -> None:
+        inputs = self._verify_inputs
+        ib = self.input_buffers
+        states = self.runtime_states
+        width = self.spec_num_tokens
+        slots = ib.req_pool_indices_buf[:bs]
+        inputs.candidate_ids[:bs].copy_(
+            ib.input_ids_buf[: bs * width].view(bs, width)[:, 1:]
+        )
+        inputs.frontier[:bs].copy_(states.valid_cache_lengths.index_select(0, slots))
+        inputs.seq_lens[:bs].copy_(ib.seq_lens_buf[:bs])
+        inputs.slot_id[:bs].copy_(slots)
+        if inputs.forced_single is not None:
+            inputs.forced_single[:bs].copy_(ib.force_single_token_verify_buf[:bs])
+        if self._observed_confidence is not None:
+            self._observed_confidence[:bs].copy_(
+                states.draft_confidence.index_select(0, slots)
+            )
 
     @override
     def require_full_draft_logits(self) -> None:
@@ -2077,10 +2193,9 @@ class DFlash(BaseDrafter):
         *,
         base_ctx: ForwardContext | None,
     ) -> torch.Tensor:
-        capture_confidence = self._next_draft_confidence is not None and not (
-            self._native_bs1
-            and self._adaptive_query_extent == self.spec_num_tokens
-            and draft_hidden.shape[0] == 1
+        capture_confidence = self._next_draft_confidence is not None and (
+            self._raw_verify_accept_len is not None
+            or not self._skips_native_bs1_confidence(draft_hidden.shape[0])
         )
         if not self._shares_dp_head:
             if not capture_confidence:
@@ -2125,11 +2240,20 @@ class DFlash(BaseDrafter):
         )
         if rows == 0:
             return next_tokens
+        block_logits = logits.view(proposal_positions, rows, -1)
+        if capture_confidence:
+            return self._sample_block_with_confidence(
+                draft_hidden,
+                block_ids,
+                next_tokens,
+                block_logits=block_logits,
+                confidence_out=self._next_draft_confidence[:rows],
+            )
         return self._sample_block(
             draft_hidden,
             block_ids,
             next_tokens,
-            block_logits=logits.view(proposal_positions, rows, -1),
+            block_logits=block_logits,
         )
 
     @override
@@ -2174,6 +2298,17 @@ class DFlash(BaseDrafter):
             )
         return self.draft_sampler
 
+    def _sample_block_with_confidence(
+        self, *args, confidence_out: torch.Tensor, **kwargs
+    ) -> torch.Tensor:
+        # Keep the virtual sampler signature used by the derived drafters.
+        previous = self._pending_confidence_out
+        self._pending_confidence_out = confidence_out
+        try:
+            return self._sample_block(*args, **kwargs)
+        finally:
+            self._pending_confidence_out = previous
+
     def _sample_block(
         self,
         draft_hidden: torch.Tensor,
@@ -2200,11 +2335,13 @@ class DFlash(BaseDrafter):
                 : draft_hidden.shape[0]
             ]
             self.runtime_states.record_draft_samples(slots, candidates, step=0)
-            if self._confidence_recorder is not None and (
-                self._raw_verify_accept_len is not None
-                or not self._skips_native_bs1_confidence(draft_hidden.shape[0])
+            if (
+                self._pending_confidence_out is not None
+                and self._confidence_recorder is not None
             ):
-                self._capture_point_draft_logits(logits.flatten(0, 1))
+                self._capture_point_draft_logits(
+                    logits.flatten(0, 1), confidence_out=self._pending_confidence_out
+                )
         else:
             self._sample_block_from_q(
                 draft_hidden,

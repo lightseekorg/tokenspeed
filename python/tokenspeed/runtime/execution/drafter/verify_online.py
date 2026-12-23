@@ -77,12 +77,17 @@ def write_prefix_layout(qlens, layout):
             layout.live_rows, owner * layout.candidate_width + rows - starts[owner], 0
         )
     )
-    if layout.scatter_rows is not None:
+    if layout.scatter_rows is not None or layout.scatter_valid is not None:
         columns = torch.arange(layout.candidate_width, device=starts.device)
-        inverse = starts[:-1, None] + columns[None, :]
-        layout.scatter_rows.copy_(
-            inverse.flatten().clamp_max(layout.query_capacity - 1)
-        )
+        if layout.scatter_rows is not None:
+            inverse = starts[:-1, None] + columns[None, :]
+            layout.scatter_rows.copy_(
+                inverse.flatten().clamp_max(layout.query_capacity - 1)
+            )
+        if layout.scatter_valid is not None:
+            layout.scatter_valid.copy_(
+                (columns[None, :] < (starts[1:] - starts[:-1])[:, None]).flatten()
+            )
 
 
 class OnlineVerifyCalibration:

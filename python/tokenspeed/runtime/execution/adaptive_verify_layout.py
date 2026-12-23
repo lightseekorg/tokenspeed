@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 class AdaptiveVerifyLayout:
     """source_rows is a 1D [T] input map, not a 2D [B,W] accepted-output map.
     live_rows excludes graph padding and requests outside the actual batch.
+    scatter_valid marks the fixed-width lanes whose scatter_rows are live.
     """
 
     query_capacity: int
@@ -41,6 +42,17 @@ class AdaptiveVerifyLayout:
     replay_variant: str = "default"
     widths: tuple[int, ...] = ()
     scatter_rows: "Tensor | None" = None
+    scatter_valid: "Tensor | None" = None
+
+
+def scatter_valid_mask(layout: AdaptiveVerifyLayout) -> "Tensor":
+    """Mask fixed-width suffix lanes before reading their packed scatter rows."""
+    import torch
+
+    if layout.scatter_valid is not None:
+        return layout.scatter_valid
+    columns = torch.arange(layout.candidate_width, device=layout.query_start_loc.device)
+    return (columns[None, :] < layout.query_start_loc.diff()[:, None]).flatten()
 
 
 def mark_verify_live_rows(

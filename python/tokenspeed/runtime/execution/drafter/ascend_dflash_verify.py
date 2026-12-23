@@ -220,6 +220,9 @@ class DefaultDFlashVerifyProvider:
         self.scatter_rows = torch.empty(
             max_bs * width, dtype=torch.int64, device=device
         )
+        self.scatter_valid = torch.empty(
+            max_bs * width, dtype=torch.bool, device=device
+        )
         self.online = OnlineVerifyCalibration(max_bs, width, device)
         self.cache_force_mask = (
             os.environ.get("TOKENSPEED_VERIFY_CACHE_FORCE_MASK") == "1"
@@ -400,6 +403,7 @@ class DefaultDFlashVerifyProvider:
             replay_variant=replay_variant,
             widths=(),
             scatter_rows=self.scatter_rows[: bs * self.width],
+            scatter_valid=self.scatter_valid[: bs * self.width],
         )
 
     def capture_layout(self, *, batch_size, query_capacity, replay_variant="default"):

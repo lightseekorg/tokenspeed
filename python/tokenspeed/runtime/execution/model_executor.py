@@ -3624,6 +3624,8 @@ class ModelExecutor:
                     ctx,
                     output_lengths=output_lengths,
                     request_ends=self.request_ends[:bs],
+                    graph_bs=self.forward_step.last_graph_bs,
+                    replay_variant=self.forward_step.last_graph_variant,
                 )
             with nvtx_range("output_d2h", color="green"):
                 output_d2h_start = time.perf_counter() if timing_enabled else 0.0

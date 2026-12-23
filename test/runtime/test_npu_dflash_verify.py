@@ -20,7 +20,7 @@
 
 """Host contracts and Ascend sampling checks for adaptive DFlash verification."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.util import find_spec
 
 import pytest
@@ -29,6 +29,7 @@ import torch
 from tokenspeed.runtime.execution.adaptive_verify_layout import (
     AdaptiveVerifyLayout,
     accepted_verify_rows,
+    scatter_valid_mask,
 )
 from tokenspeed.runtime.execution.drafter.ascend_dflash_verify import (
     DefaultDFlashVerifyProvider,
@@ -120,6 +121,31 @@ def test_layout_scatter_rows_and_accepted_verify_rows(provider, bs, capacity):
     commits = accepted_verify_rows(layout, torch.full((bs,), 8))
     assert torch.equal(commits.counts, lengths)
     assert commits.last_rows.tolist() == [4, 7, 8] + [-1] * (bs - 3)
+
+
+def test_scatter_valid_isolates_uncomputed_suffixes(provider):
+    layout = provider.capture_layout(batch_size=4, query_capacity=16)
+    qlens = torch.tensor([2, 6, 0, 8])
+    write_prefix_layout(qlens, layout)
+    expected = torch.tensor(
+        [[True] * n + [False] * (8 - n) for n in qlens.tolist()]
+    ).flatten()
+    mask = scatter_valid_mask(layout)
+    assert mask is layout.scatter_valid
+    assert torch.equal(mask, expected)
+    assert torch.equal(
+        scatter_valid_mask(replace(layout, scatter_valid=None)), expected
+    )
+    assert torch.equal(layout.scatter_rows[mask], torch.arange(16))
+    # Clamping gives these lanes in-bounds indices into other requests.
+    assert layout.scatter_rows[2] == 2
+    assert layout.scatter_rows[16] == 8
+    assert not mask[2] and not mask[16]
+
+    write_prefix_layout(torch.tensor([2, 6, 0, 5]), layout)
+    assert not layout.live_rows[13:].any()
+    assert not mask.view(4, 8)[3, 5:].any()
+    assert torch.equal(layout.scatter_rows[mask], torch.arange(13))
 
 
 def test_choose_24_and_reserve_unknown():
@@ -506,6 +532,65 @@ def test_csr_chain_rejection_uses_residual_at_reject_and_target_at_boundary():
 
 
 @pytest.mark.skipif(not _HAS_ACCELERATOR, reason="runtime requires an accelerator")
+@pytest.mark.parametrize("observe", [False, True])
+def test_sample_native_block_records_point_confidence_at_bs1(observe):
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    width, vocab = 8, 4
+    states = RuntimeStates(1, vocab, vocab, width, device="cpu")
+    states.init_point_proposals(width)
+
+    @dataclass
+    class Buffers:
+        state_write_req_pool_indices_buf = torch.tensor([0])
+
+    class CpuConfidence:
+        # The production recorder launches Ascend kernels. Use its math on CPU.
+        def local_excluded(self, logits, peaks, ids, vocab_start):
+            return (logits - peaks[:, None]).exp().sum(1) - 1
+
+        def normalize(self, excluded, out):
+            peak = 1 / (1 + excluded)
+            out.copy_(torch.stack((peak, peak, excluded * peak), dim=1))
+
+    class Drafter(DFlash):
+        def __init__(self):
+            BaseDrafter.__init__(
+                self, width, runtime_states=states, input_buffers=Buffers()
+            )
+            self._shares_dp_head = False
+            self._native_bs1 = True
+            self._adaptive_query_extent = width
+            self._raw_verify_accept_len = torch.empty(1) if observe else None
+            self._confidence_recorder = CpuConfidence()
+            self._next_draft_confidence = torch.full((1, width - 1, 3), -1.0)
+            self._point_confidence_scratch = torch.empty(width - 1, 3)
+            self._pending_confidence_out = None
+
+        def _draft_block_logits(self, draft_hidden):
+            return draft_hidden[:, 1:].transpose(0, 1)
+
+    drafter = Drafter()
+    hidden = torch.eye(vocab).repeat(2, 1).unsqueeze(0)
+    block_ids = torch.full((1, width), 3, dtype=torch.int32)
+    tokens = drafter._sample_native_block(
+        hidden, block_ids, torch.empty_like(block_ids), base_ctx=None
+    )
+    assert tokens.tolist() == [[3, 1, 2, 3, 0, 1, 2, 3]]
+    assert torch.equal(states.draft_sample_ids[:1], tokens[:, 1:])
+    if observe:
+        peak = hidden[:, 1:].softmax(-1).amax(-1)
+        torch.testing.assert_close(
+            drafter._next_draft_confidence, torch.stack((peak, peak, 1 - peak), -1)
+        )
+    else:
+        assert (drafter._next_draft_confidence == -1).all()
+    assert drafter._pending_confidence_out is None
+
+
+@pytest.mark.skipif(not _HAS_ACCELERATOR, reason="runtime requires an accelerator")
 @pytest.mark.parametrize("native_bs1", [False, True])
 @pytest.mark.parametrize("dump", [False, True])
 def test_observer_sees_raw_and_committed_lengths(
@@ -537,6 +622,9 @@ def test_observer_sees_raw_and_committed_lengths(
         req_pool_indices_buf = slots
         state_write_req_pool_indices_buf = slots
         state_write_padding_pool_index = 1
+        input_ids_buf = torch.arange(width, dtype=torch.int32, device=device)
+        seq_lens_buf = torch.tensor([24], dtype=torch.int32, device=device)
+        force_single_token_verify_buf = torch.zeros(1, dtype=torch.bool, device=device)
         input_lengths_buf = torch.full((1,), width, dtype=torch.int32, device=device)
         extend_prompt_lens_buf = input_lengths_buf[:0]
 
@@ -550,16 +638,19 @@ def test_observer_sees_raw_and_committed_lengths(
     drafter.device = torch.device(device)
     drafter._adaptive_enabled = native_bs1
     drafter._native_bs1 = native_bs1
-    drafter._adaptive_verify = object() if native_bs1 else None
+    drafter._adaptive_verify = None
+    drafter._adaptive_layout = None
     drafter._adaptive_npu = object() if native_bs1 else None
     drafter._adaptive_query_extent = width if native_bs1 else None
     drafter._verify_dump_dir = envs.TOKENSPEED_VERIFY_DUMP_DIR.get()
     drafter._confidence_recorder = None
     drafter._next_draft_confidence = None
     drafter._observed_confidence = None
+    drafter._verify_slot_owners = {}
     if not dump:
         drafter.register_verify_observer(snapshots.append)
     drafter.initialize_verify_capture()
+    drafter.prepare_request_state([1], [0], 0)
     if _HAS_NPU:
         states.draft_confidence[0].fill_(0.5)
 
@@ -617,9 +708,28 @@ def test_observer_sees_raw_and_committed_lengths(
         executor.raw_input.fill_(6)
         graph.replay()
 
-    drafter.observe_round_outcomes(
-        ctx, output_lengths=lengths, request_ends=executor.request_ends
-    )
+    with monkeypatch.context() as patch:
+        if not dump:
+            original_to = torch.Tensor.to
+
+            def check_to(tensor, *args, **kwargs):
+                dest = kwargs.get("device", args[0] if args else None)
+                if (
+                    isinstance(dest, (str, torch.device))
+                    and torch.device(dest).type == "cpu"
+                ):
+                    pytest.fail("observer path copied a tensor to CPU")
+                return original_to(tensor, *args, **kwargs)
+
+            patch.setattr(torch.Tensor, "to", check_to)
+            patch.setattr(
+                torch.Tensor,
+                "cpu",
+                lambda *args, **kwargs: pytest.fail("observer called cpu()"),
+            )
+        drafter.observe_round_outcomes(
+            ctx, output_lengths=lengths, request_ends=executor.request_ends
+        )
     assert ctx.adaptive_verify_layout is None
     if dump:
         (artifact,) = tmp_path.glob("verify-*.pt")
@@ -627,19 +737,138 @@ def test_observer_sees_raw_and_committed_lengths(
     else:
         (snapshot,) = snapshots
         data = vars(snapshot)
-        lengths.zero_()
+        assert snapshot.committed_len is lengths
+        assert snapshot.request_ends is executor.request_ends
+        assert (
+            snapshot.raw_verify_accept_len.data_ptr()
+            == drafter._raw_verify_accept_len.data_ptr()
+        )
+        assert snapshot.candidate_ids.device == lengths.device
     assert data["raw_verify_accept_len"].tolist() == ([6] if _HAS_NPU else [8])
     assert data["committed_len"].tolist() == [2]
     assert data["request_ends"].bool().tolist() == [True]
     assert data["query_lengths"].tolist() == [8]
+    assert data["candidate_ids"].tolist() == [list(range(1, width))]
+    assert data["seq_lens"].tolist() == [24]
+    assert data["frontier"].tolist() == [16]
+    assert data["slot_id"].tolist() == [0]
+    assert data["slot_generation"].tolist() == [0]
+    assert data["forced_single"].tolist() == [False]
+    assert data["request_id"] == (1,)
+    assert data["actual_bs"] == data["graph_bs"] == 1
+    assert data["padded"] is False
+    assert data["query_capacity"] == width
+    assert data["replay_variant"] == "native"
+    assert data["proposal_kind"] == "point"
     if _HAS_NPU:
         torch.testing.assert_close(
             data["draft_confidence"], torch.full((1, width - 1, 3), 0.5)
         )
 
 
+@pytest.mark.skipif(not _HAS_ACCELERATOR, reason="runtime requires an accelerator")
+def test_observer_sees_packed_inputs_and_slot_reuse(provider):
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    width, graph_bs, capacity = 8, 4, 16
+    states = RuntimeStates(3, 64, 64, width, device="cpu")
+    states.init_draft_probs(spec_num_tokens=width, reject_threshold=1.0)
+    states.init_draft_confidence(width)
+    states.valid_cache_lengths[:2] = torch.tensor([17, 30])
+    states.draft_confidence[0].fill_(0.2)
+    states.draft_confidence[1].fill_(0.4)
+
+    class Buffers:
+        max_bs = graph_bs
+        req_pool_indices_buf = torch.tensor([1, 0, 0, 0])
+        seq_lens_buf = torch.tensor([38, 25, 1, 1], dtype=torch.int32)
+        input_ids_buf = torch.arange(graph_bs * width, dtype=torch.int32)
+        positions_buf = torch.arange(graph_bs * width)
+        mrope_positions_buf = positions_buf.expand(3, -1).clone()
+        input_start_offsets_buf = torch.arange(0, (graph_bs + 1) * width, width)
+        force_single_token_verify_buf = torch.tensor([False, True, False, False])
+
+        def ngram_model_kwargs(self, num_tokens):
+            return {}
+
+    buffers = Buffers()
+    drafter = DFlash.__new__(DFlash)
+    BaseDrafter.__init__(drafter, width, runtime_states=states, input_buffers=buffers)
+    drafter.device = torch.device("cpu")
+    drafter._adaptive_verify = drafter._adaptive_npu = None
+    drafter._native_bs1 = False
+    drafter._verify_slot_owners = {}
+    drafter._verify_dump_dir = None
+    drafter._adaptive_query_extent = capacity
+    layout = provider.capture_layout(batch_size=graph_bs, query_capacity=capacity)
+    write_prefix_layout(torch.tensor([6, 2, 0, 0]), layout)
+    drafter._adaptive_layout = layout
+    observations = []
+    drafter.register_verify_observer(observations.append)
+    drafter.initialize_verify_capture()
+
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=graph_bs,
+        num_extends=0,
+        output_layout=ForwardOutputLayout(0, 0, graph_bs, width),
+        input_num_tokens=width * graph_bs,
+        forward_mode=ForwardMode.DECODE,
+    )
+    # Slot 0 is reused; slot 1 keeps its owner through the batch reorder.
+    drafter.prepare_request_state([101, 201], [0, 1], 0)
+    drafter.prepare_request_state([102], [0], 1)
+    drafter.prepare_request_state([201, 102], [1, 0], 0)
+    with drafter.target_forward_context(ctx):
+        assert buffers.input_ids_buf[:8].tolist() == [0, 1, 2, 3, 4, 5, 8, 9]
+    drafter.capture_raw_verify_accept_len(ctx, torch.tensor([4, 2, 0, 0]))
+    ctx.bs = 2
+
+    # The observer must report the verify inputs even after the runtime advances
+    # the frontier and reuses input storage.
+    states.valid_cache_lengths.add_(2)
+    states.draft_confidence.zero_()
+    buffers.input_ids_buf.zero_()
+    buffers.seq_lens_buf.zero_()
+    buffers.req_pool_indices_buf.zero_()
+    buffers.force_single_token_verify_buf.zero_()
+    drafter.observe_round_outcomes(
+        ctx,
+        output_lengths=torch.tensor([3, 1]),
+        request_ends=torch.tensor([True, False]),
+        graph_bs=graph_bs,
+        replay_variant="default:query16",
+    )
+    (snapshot,) = observations
+    assert snapshot.request_id == (201, 102)
+    assert snapshot.slot_id.tolist() == [1, 0]
+    assert snapshot.slot_generation.tolist() == [0, 1]
+    assert snapshot.candidate_ids.tolist() == [list(range(1, 8)), list(range(9, 16))]
+    assert snapshot.frontier.tolist() == [30, 17]
+    assert snapshot.seq_lens.tolist() == [38, 25]
+    assert snapshot.forced_single.tolist() == [False, True]
+    assert snapshot.raw_verify_accept_len.tolist() == [4, 2]
+    assert snapshot.committed_len.tolist() == [3, 1]
+    assert snapshot.request_ends.tolist() == [True, False]
+    assert snapshot.query_lengths.tolist() == [6, 2]
+    expected_confidence = torch.tensor([0.4, 0.2]).view(2, 1, 1).expand(-1, 7, 3)
+    torch.testing.assert_close(snapshot.draft_confidence, expected_confidence)
+    assert snapshot.actual_bs == 2
+    assert snapshot.graph_bs == graph_bs
+    assert snapshot.query_capacity == capacity
+    assert snapshot.padded
+    assert snapshot.replay_variant == "default:query16"
+    assert snapshot.proposal_kind == "dense"
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_observer_raw_length_storage_survives_repeated_weights_release():
+def test_verify_storage_survives_repeated_weights_release():
     pytest.importorskip("torch_memory_saver")
 
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -647,19 +876,30 @@ def test_observer_raw_length_storage_survives_repeated_weights_release():
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
 
-    @dataclass
     class Buffers:
         max_bs = 2
 
+        def __init__(self):
+            self.req_pool_indices_buf = torch.tensor([0, 1], device="cuda")
+            self.input_ids_buf = torch.arange(16, dtype=torch.int32, device="cuda")
+            self.seq_lens_buf = torch.tensor([16, 24], dtype=torch.int32, device="cuda")
+            self.force_single_token_verify_buf = torch.zeros(
+                2, dtype=torch.bool, device="cuda"
+            )
+
     drafter = DFlash.__new__(DFlash)
-    BaseDrafter.__init__(drafter, 8, input_buffers=Buffers())
     drafter.device = torch.device("cuda")
     drafter._verify_dump_dir = None
-    drafter.register_verify_observer(lambda observation: None)
+    drafter._verify_slot_owners = {}
+    drafter._adaptive_verify = drafter._adaptive_npu = None
+    drafter._adaptive_layout = None
+    drafter._adaptive_query_extent = None
+    drafter._native_bs1 = False
     ctx = ForwardContext(
         attn_backend=None,
         token_to_kv_pool=None,
@@ -670,13 +910,39 @@ def test_observer_raw_length_storage_survives_repeated_weights_release():
         forward_mode=ForwardMode.DECODE,
     )
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    snapshots = []
     with saver.named_region("runtime_states"):
+        layout_provider = DefaultDFlashVerifyProvider(
+            width=8, max_bs=2, device="cuda", single_rank=True
+        )
+        states = RuntimeStates(2, 16, 16, 8, device="cuda")
+        states.init_draft_confidence(8)
+        BaseDrafter.__init__(drafter, 8, input_buffers=Buffers(), runtime_states=states)
+        drafter.register_verify_observer(snapshots.append)
         drafter.initialize_verify_capture()
         lengths = torch.full((2,), 8, dtype=torch.int32, device="cuda")
-    ptr = drafter._raw_verify_accept_len.data_ptr()
+        ends = torch.zeros_like(lengths)
+    drafter.prepare_request_state([1, 2], [0, 1], 0)
+
+    def observed_addresses(snapshot):
+        return tuple(
+            tensor.data_ptr()
+            for name, tensor in vars(snapshot).items()
+            if name != "query_lengths" and isinstance(tensor, torch.Tensor)
+        )
+
     for i in (8, 6):
+        layout = layout_provider.capture_layout(batch_size=2, query_capacity=i)
+        mask = scatter_valid_mask(layout)
+        mask_address = mask.data_ptr()
         lengths.fill_(i)
+        states.valid_cache_lengths[:2].fill_(i)
+        states.draft_confidence.fill_(0.5)
+        with drafter.target_forward_context(ctx):
+            pass
         drafter.capture_raw_verify_accept_len(ctx, lengths)
+        drafter.observe_round_outcomes(ctx, output_lengths=lengths, request_ends=ends)
+        addresses = observed_addresses(snapshots.pop())
         torch.cuda.synchronize()
         saver.pause(tag="weights")
         try:
@@ -688,8 +954,24 @@ def test_observer_raw_length_storage_survives_repeated_weights_release():
             )
         finally:
             saver.resume(tag="weights")
-        assert drafter._raw_verify_accept_len.data_ptr() == ptr
-        assert drafter._raw_verify_accept_len.tolist() == [i, i]
+        # Observe the restored buffers before capturing the next round.
+        drafter.observe_round_outcomes(ctx, output_lengths=lengths, request_ends=ends)
+        snapshot = snapshots.pop()
+        assert observed_addresses(snapshot) == addresses
+        assert mask.data_ptr() == mask_address
+        assert mask.view(2, 8).sum(1).tolist() == [i // 2, i // 2]
+        assert snapshot.raw_verify_accept_len.tolist() == [i, i]
+        assert snapshot.frontier.tolist() == [i, i]
+        assert snapshot.slot_generation.tolist() == [0, 0]
+        assert snapshot.candidate_ids.tolist() == [
+            list(range(1, 8)),
+            list(range(9, 16)),
+        ]
+        assert snapshot.seq_lens.tolist() == [16, 24]
+        assert snapshot.slot_id.tolist() == [0, 1]
+        assert snapshot.forced_single.tolist() == [False, False]
+        assert (snapshot.draft_confidence == 0.5).all()
+        del snapshot
 
 
 def test_ascend_draft_proposal_sampler_logs_branch_once(monkeypatch):

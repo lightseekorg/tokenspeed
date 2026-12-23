@@ -615,6 +615,7 @@ class ForwardStepRunner:
         self.graphs: dict[tuple[str, int], CapturedDecodeGraph] = {}
         # The padded batch the last call replayed a decode graph at (None: eager).
         self.last_graph_bs: int | None = None
+        self.last_graph_variant: str = "native"
         self._reported_query_graphs: set[tuple[str, int, int | None]] = set()
         self._decode_query_tokens: int | None = None
         # TOKENSPEED_GRAPH_DEBUG=1: capture-time tensor-identity snapshots,
@@ -1913,4 +1914,5 @@ class ForwardStepRunner:
             )
 
         self.last_graph_bs = padded_bs if use_graph else None
+        self.last_graph_variant = graph_key[0] if use_graph else "native"
         return result

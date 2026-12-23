@@ -203,6 +203,9 @@ candidate window for draft and output. An attention backend with
 `requires_full_verify_window` receives fixed-width metadata at capture and
 replay when the model restores the candidate rows before attention. The sampler
 still receives the packed CSR layout.
+The inverse row map has a validity mask in fixed-width candidate order.
+Only columns below each request's CSR length may read packed results through
+that map. An empty request has no valid lanes.
 
 For W8, the default NPU graph capacities are 8 at BS1, 8 and 16 at BS2, 16, 24
 and 32 at BS4, and 24, 32 and 64 at BS8. The policy uses completed feedback and
@@ -218,13 +221,19 @@ reserves the full window for live requests without feedback on DP32/TP1.
 Set `TOKENSPEED_VERIFY_DUMP_DIR` before startup or register a callback with
 `register_verify_observer` before graph capture. During live decode, the
 sampling step copies raw acceptance lengths into a fixed buffer before stop
-handling mutates the sampler output. The execution thread delivers a CPU
-snapshot containing those lengths, the committed lengths after stop handling,
-request end flags, query lengths and available draft confidence. Confidence
+handling mutates the sampler output. Before target packing, the drafter
+captures the candidate IDs, cache frontier, sequence lengths, request slots,
+forced-single mask and available draft confidence into stable device buffers.
+The callback receives those device views alongside raw and committed lengths,
+request end flags, query lengths, admission IDs, slot generations and replay
+geometry. Each slot starts at generation zero and increments when a different
+admission takes ownership. The callback enqueues any copies on the execution
+stream before returning, so subsequent graph replays can reuse the buffers. Confidence
 columns contain the peak probability, probability of the selected proposal and
 mass outside one peak. Sampled drafts use their recorded proposal law. Point
 drafts can report softmax confidence from the draft head. With a dump directory
-and no callback, the executor saves one tensor dictionary per observed round.
+and no callback, the executor copies the fields to CPU and saves one dictionary
+per observed round.
 Fixed-width and forced-native rounds also emit observations. Confidence that
 would normally be skipped on the native BS1 path stays out of the policy's
 feedback when observation is enabled.

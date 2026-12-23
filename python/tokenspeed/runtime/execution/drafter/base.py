@@ -100,13 +100,26 @@ class DrafterExtendCapture:
 
 @dataclass(frozen=True)
 class VerifyObservation:
-    """Stream-ordered snapshots for live requests in a decode round."""
+    """Live decode rows borrowed on the execution stream for one callback."""
 
     raw_verify_accept_len: torch.Tensor
     committed_len: torch.Tensor
     request_ends: torch.Tensor
     query_lengths: torch.Tensor
-    draft_confidence: torch.Tensor | None
+    draft_confidence: torch.Tensor | None  # [bs, width - 1, 3]: q_max, q_sel, excl_mass
+    seq_lens: torch.Tensor | None = None
+    frontier: torch.Tensor | None = None
+    candidate_ids: torch.Tensor | None = None  # [bs, width - 1]
+    request_id: torch.Tensor | tuple[int, ...] | None = None
+    slot_id: torch.Tensor | None = None
+    slot_generation: torch.Tensor | None = None
+    forced_single: torch.Tensor | None = None
+    actual_bs: int = 0
+    graph_bs: int = 0
+    query_capacity: int = 0
+    padded: bool = False
+    replay_variant: str = "native"
+    proposal_kind: str = "point"
 
 
 class BaseDrafter:
@@ -369,8 +382,9 @@ class BaseDrafter:
     ) -> None:
         """Register a read-only observer before graph capture, or when dump capture is active.
 
-        The callback runs on the execution thread outside the graph and
-        receives owned CPU snapshots that it can retain.
+        The callback runs on the execution thread outside the graph. It must
+        enqueue any copies it needs on the execution stream before returning,
+        since subsequent rounds can overwrite the borrowed device tensors.
         """
         if (
             observer is not None
@@ -677,8 +691,13 @@ class BaseDrafter:
         *,
         output_lengths: torch.Tensor,
         request_ends: torch.Tensor,
+        graph_bs: int | None = None,
+        replay_variant: str = "native",
     ) -> None:
-        """Observe final device outputs on the execution stream before host copies."""
+        """Observe live device outputs before host copies.
+
+        Graph replays supply their request capacity and selected variant.
+        """
 
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
         """Draft after the forward at its decode graph's padded batch (None: eager)."""
