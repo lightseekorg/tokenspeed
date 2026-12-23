@@ -261,6 +261,14 @@ class DFlash(BaseDrafter):
     _native_bs1 = False
     _adaptive_partial_feedback = False
     _raw_verify_accept_len: torch.Tensor | None = None
+    _confidence_recorder = None
+    _next_draft_confidence: torch.Tensor | None = None
+    _pending_confidence_out: torch.Tensor | None = None
+    _point_confidence_scratch: torch.Tensor | None = None
+    _observed_confidence: torch.Tensor | None = None
+    _verify_inputs: _VerifyInputCapture | None = None
+    _verify_request_ids: tuple[int, ...] = ()
+    _verify_dump_dir: str | None = None
     _verify_checkpoint_path: str | None = None
     _verify_external_request_ids: tuple[str, ...] = ()
     _verify_temperatures: tuple[float | None, ...] = ()

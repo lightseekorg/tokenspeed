@@ -1198,3 +1198,41 @@ def test_dflash_verify_links_chunked_prompts_and_replay(tmp_path, monkeypatch):
         assert {"temperature", "seed", "prompt_sha256"}.isdisjoint(row)
     assert reused["request_id"] == "reused" and reused["slot_generation"] == 1
     assert reused["graph_replay"] is False and "prompt_sha256" not in reused
+
+
+def test_dflash_new_initialize_verify_capture_has_npu_confidence_defaults(
+    tmp_path, monkeypatch
+):
+    if not (_HAS_NPU or torch.cuda.is_available()):
+        from tokenspeed_kernel._triton import triton
+
+        if getattr(triton.runtime.driver, "_active", None) is None:
+            monkeypatch.setattr(
+                triton.runtime.driver,
+                "_active",
+                SimpleNamespace(
+                    get_current_target=lambda: SimpleNamespace(backend="cuda")
+                ),
+            )
+
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    class CpuBackedNpu(str):
+        type = "npu"
+
+    monkeypatch.delenv("TOKENSPEED_VERIFY_DUMP_DIR", raising=False)
+    buffers = InputBuffers(2, 16, device="cpu", state_write_padding_pool_index=2)
+    states = RuntimeStates(2, 16, 16, 8, device="cpu")
+    drafter = DFlash.__new__(DFlash)
+    BaseDrafter.__init__(drafter, 8, input_buffers=buffers, runtime_states=states)
+    drafter.device = CpuBackedNpu("cpu")
+    with VerifyObserver(tmp_path, max_bs=2, device="cpu", async_writer=False) as obs:
+        drafter.register_verify_observer(obs)
+        drafter.initialize_verify_capture()
+        assert states.draft_confidence is not None
+        assert drafter._observed_confidence is not None
+        assert drafter._next_draft_confidence is None
+        assert drafter._confidence_recorder is None
