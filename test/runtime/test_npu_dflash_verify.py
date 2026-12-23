@@ -1602,3 +1602,358 @@ def test_observer_receives_step_id_and_idle_rounds():
     assert snap.proposal_kind == "point"
     assert snap.raw_verify_accept_len.numel() == 0
     assert snap.seq_lens.numel() == 0
+
+
+def test_executor_step_id_lockstep_between_active_and_idle_ranks(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.execution import model_executor as me
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.types import StopCriteria
+
+    class CpuEvent:
+        def record(self):
+            pass
+
+    class CpuStream:
+        def wait_stream(self, other):
+            pass
+
+    class CpuDeviceModule:
+        def default_stream(self, device):
+            return CpuStream()
+
+        def Stream(self):
+            return CpuStream()
+
+        def stream(self, stream):
+            return nullcontext()
+
+        def Event(self):
+            return CpuEvent()
+
+    orig_tensor = torch.tensor
+    monkeypatch.setattr(
+        me.torch,
+        "tensor",
+        lambda *args, **kwargs: orig_tensor(
+            *args, **{k: (False if k == "pin_memory" else v) for k, v in kwargs.items()}
+        ),
+    )
+    monkeypatch.setattr(me, "stages_packed_prefill_inputs", lambda device: False)
+    monkeypatch.setattr(
+        me,
+        "build_managed_cache_metadata",
+        lambda *args, **kwargs: SimpleNamespace(
+            tables=lambda **kw: {}, tables_cpu=lambda **kw: {}
+        ),
+    )
+
+    def make_rank():
+        max_bs, width = 2, 8
+
+        @dataclass
+        class States:
+            future_draft_q = None
+            draft_probs = None
+            point_proposals = True
+            vocab_size = 16
+            draft_confidence = None
+            valid_cache_lengths = torch.full((max_bs + 1,), 16, dtype=torch.int32)
+
+            def bind_stop_criteria(self, *args):
+                pass
+
+            def reset_states(self, rows, values):
+                pass
+
+        @dataclass
+        class Buffers:
+            req_pool_indices_buf = torch.tensor([0, 1], dtype=torch.int64)
+            state_write_req_pool_indices_buf = torch.tensor([0, 1], dtype=torch.int64)
+            input_ids_buf = torch.arange(max_bs * width, dtype=torch.int32)
+            seq_lens_buf = torch.full((max_bs,), 24, dtype=torch.int32)
+            input_lengths_buf = torch.full((max_bs,), width, dtype=torch.int32)
+            extend_prefix_lens_buf = torch.zeros(max_bs, dtype=torch.int32)
+            extend_prefix_lens_cpu = [0]
+            extend_seq_lens_buf = torch.zeros(max_bs, dtype=torch.int32)
+            extend_seq_lens_cpu = [0]
+            extend_replay_lens_cpu = [0]
+            extend_prompt_lens_cpu = [0]
+            extend_state_checkpoint_lens_cpu = [0]
+            force_single_token_verify_buf = torch.zeros(max_bs, dtype=torch.bool)
+
+            def load_round_inputs(self, *args, **kwargs):
+                return None
+
+            def fill_input_buffers(self, *args, **kwargs):
+                return None
+
+            def fresh_execution_slots(self):
+                return torch.empty(0, dtype=torch.int64)
+
+            def fill_dummy_decode_buffers(self, **kwargs):
+                pass
+
+        observed = []
+        states = States()
+        buffers = Buffers()
+        buffers.max_bs = max_bs
+        drafter = DFlash.__new__(DFlash)
+        BaseDrafter.__init__(
+            drafter, width, runtime_states=states, input_buffers=buffers
+        )
+        drafter.device = torch.device("cpu")
+        drafter._adaptive_enabled = False
+        drafter._native_bs1 = False
+        drafter._adaptive_verify = None
+        drafter._adaptive_npu = None
+        drafter._adaptive_query_extent = None
+        drafter._adaptive_layout = None
+        drafter._verify_dump_dir = None
+        drafter._observed_confidence = None
+        drafter._verify_slot_owners = {}
+        drafter._verify_request_ids = ()
+        drafter._adaptive_partial_feedback = False
+        drafter.draft_model_runner = None
+        drafter.on_slots_reset = lambda *args: None
+        drafter.finish_round = lambda *args: None
+        drafter.register_verify_observer(observed.append)
+        drafter.initialize_verify_capture()
+
+        executor = me.ModelExecutor.__new__(me.ModelExecutor)
+        executor.device = "cpu"
+        executor.device_module = CpuDeviceModule()
+        executor.default_stream = CpuStream()
+        executor.execution_stream = CpuStream()
+        executor.log_step = 0
+        executor._verify_step_id = 0
+        executor._prev_decode_bs = 0
+        executor.drafter = drafter
+        executor.runtime_states = states
+        executor.input_buffers = buffers
+        executor.request_ends = torch.zeros(max_bs, dtype=torch.int32)
+        executor.tree_spec = None
+        executor.grammar_runtime = None
+        executor.memory_saver_adapter = None
+        executor._cache_runtime_contract = SimpleNamespace(group_specs=())
+        executor._validate_page_ids = False
+        executor.config = SimpleNamespace(
+            spec_algo="DFLASH",
+            spec_num_tokens=width,
+            output_length=width,
+            query_shard_size=1,
+            grammar_backend=None,
+            model_is_mrope=False,
+            overlap_schedule_depth=0,
+            prefill_only=False,
+        )
+        executor.attn_backend = SimpleNamespace(
+            skips_incomplete_prefill_outputs=False,
+            needs_remote_cache_admissions=False,
+            invalidate_cache_residency=lambda *args, **kwargs: None,
+            prepare_remote_cache_slots=lambda *args, **kwargs: None,
+            reset_request_workspace=lambda *args, **kwargs: None,
+        )
+        executor.token_to_kv_pool = None
+        executor.dspark_context_producer = None
+        executor.mm_runtime = SimpleNamespace(
+            build_positions_override=lambda **kwargs: None
+        )
+        executor.nan_guard = SimpleNamespace(
+            reset=lambda bs: None,
+            flags_cpu=torch.zeros(max_bs, dtype=torch.bool),
+        )
+        executor.model_runner = SimpleNamespace(
+            mapping=SimpleNamespace(requires_forward_coordination=False)
+        )
+        executor.sampling_backend = SimpleNamespace(
+            config=SimpleNamespace(
+                enable_output_logprobs=False, synthetic_acceptance_length=None
+            ),
+            supports_packed_verify_output_logprobs=True,
+            set_prefill_chunks=lambda *args, **kwargs: None,
+            prepare_step=lambda **kwargs: None,
+            get_packed_output_d2h=lambda tokens, lengths: None,
+        )
+        executor.complete_pending_drafting = lambda: None
+        executor._reset_valid_cache_length = lambda *args: None
+        executor._compact_decode_group_ids = lambda: frozenset()
+        executor._input_logprob_rows = lambda *args: None
+        executor._build_sampling_info = lambda bs, num_extends: SimpleNamespace()
+        executor._log_dp_sampling_route = lambda bs, ctx: None
+        executor._update_runtime_state = lambda **kwargs: None
+        executor.execute_draft_generation = lambda **kwargs: None
+
+        def run_forward_step(*, bs, ctx, **kwargs):
+            if bs > 0 and ctx.num_extends == 0:
+                drafter.capture_raw_verify_accept_len(
+                    ctx, torch.full((bs,), width, dtype=torch.int32)
+                )
+                with drafter.target_forward_context(ctx):
+                    pass
+            return (
+                torch.zeros(bs * width, dtype=torch.int32),
+                torch.full((bs,), 4, dtype=torch.int32),
+                None,
+                None,
+                None,
+            )
+
+        executor.__dict__["forward_step"] = type(
+            "Step",
+            (),
+            {
+                "draft_overlap": None,
+                "last_graph_bs": 1,
+                "last_graph_variant": "native",
+                "can_run": staticmethod(lambda bs, ctx: True),
+                "padded_bs": staticmethod(lambda bs, ctx: max(1, bs)),
+                "__call__": staticmethod(run_forward_step),
+            },
+        )()
+        return executor, observed
+
+    active, active_obs = make_rank()
+    extend_rank, extend_obs = make_rank()
+    idle, idle_obs = make_rank()
+
+    class ForwardOp:
+        def __init__(self, extends, lengths):
+            self._extends = extends
+            self.input_lengths = lengths
+            self.request_ids = [f"r{i}" for i in range(len(lengths))]
+            self.request_pool_indices = list(range(len(lengths)))
+            self.extend_prefix_lens = [0] * extends
+            self.prefill_lengths = lengths[:extends]
+
+        def num_extends(self):
+            return self._extends
+
+    # Simulate auxiliary execution_stream helpers on the active rank before steps;
+    # these must NEVER increment _verify_step_id.
+    active._write_valid_cache_lengths([0], [16])
+    active.prepare_remote_cache_slots([0], remote_prefill=None)
+    assert active._verify_step_id == 0
+
+    dp_prefill = SimpleNamespace(
+        global_num_tokens=[8, 8, 0],
+        global_batch_size=[1, 1, 0],
+        global_num_decodes=[0, 0, 0],
+        prompt_logprob_ranks=(),
+        all_decode_or_idle=False,
+        all_extend=True,
+    )
+    dp_mixed = SimpleNamespace(
+        global_num_tokens=[8, 8, 0],
+        global_batch_size=[1, 1, 0],
+        global_num_decodes=[1, 0, 0],
+        prompt_logprob_ranks=(),
+        all_decode_or_idle=False,
+        all_extend=False,
+    )
+    dp_decode = SimpleNamespace(
+        global_num_tokens=[8, 8, 0],
+        global_batch_size=[1, 1, 0],
+        global_num_decodes=[1, 1, 0],
+        prompt_logprob_ranks=(),
+        all_decode_or_idle=True,
+        all_extend=False,
+    )
+
+    # Step 1: pure prefill across all ranks -> zero observations, step_id=1
+    active.execute_forward_op(
+        ForwardOp(1, [8]),
+        [SimpleNamespace()],
+        dp_metadata=dp_prefill,
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=[StopCriteria((), 64)],
+        admission_ids=[10],
+    )
+    extend_rank.execute_forward_op(
+        ForwardOp(1, [8]),
+        [SimpleNamespace()],
+        dp_metadata=dp_prefill,
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=[StopCriteria((), 64)],
+        admission_ids=[11],
+    )
+    idle.execute_idle_forward(dp_prefill)
+    assert (
+        active._verify_step_id
+        == extend_rank._verify_step_id
+        == idle._verify_step_id
+        == 1
+    )
+    assert active_obs == [] and extend_obs == [] and idle_obs == []
+
+    # Interleave another cache length write before Step 2
+    active._write_valid_cache_lengths([0], [17])
+
+    # Step 2: mixed prefill + decode across 3 DP ranks (DECODE, EXTEND, IDLE)
+    active.execute_forward_op(
+        ForwardOp(0, [8]),
+        [SimpleNamespace()],
+        dp_metadata=dp_mixed,
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=[StopCriteria((), 64)],
+        admission_ids=[10],
+    )
+    extend_rank.execute_forward_op(
+        ForwardOp(1, [8]),
+        [SimpleNamespace()],
+        dp_metadata=dp_mixed,
+        ngram_inputs=None,
+        request_history_seeds=None,
+        input_logprob_plan=None,
+        sampled_top_k=0,
+        stop_criteria=[StopCriteria((), 64)],
+        admission_ids=[12],
+    )
+    idle.execute_idle_forward(dp_mixed)
+    assert (
+        active._verify_step_id
+        == extend_rank._verify_step_id
+        == idle._verify_step_id
+        == 2
+    )
+
+    # Step 3: active decode + active decode + idle peer
+    for rank, adm in ((active, 10), (extend_rank, 12)):
+        rank.execute_forward_op(
+            ForwardOp(0, [8]),
+            [SimpleNamespace()],
+            dp_metadata=dp_decode,
+            ngram_inputs=None,
+            request_history_seeds=None,
+            input_logprob_plan=None,
+            sampled_top_k=0,
+            stop_criteria=[StopCriteria((), 64)],
+            admission_ids=[adm],
+        )
+    idle.execute_idle_forward(dp_decode)
+    assert (
+        active._verify_step_id
+        == extend_rank._verify_step_id
+        == idle._verify_step_id
+        == 3
+    )
+
+    for obs_list in (active_obs, extend_obs, idle_obs):
+        assert [obs.step_id for obs in obs_list] == [2, 3]
+        assert [obs.proposal_step_id for obs in obs_list] == [2, 3]
+        assert [obs.feedback_available_step for obs in obs_list] == [4, 5]
+    assert [obs.actual_bs for obs in active_obs] == [1, 1]
+    assert [obs.actual_bs for obs in extend_obs] == [0, 1]
+    assert [obs.actual_bs for obs in idle_obs] == [0, 0]

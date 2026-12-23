@@ -2807,7 +2807,13 @@ class ModelExecutor:
                 if (
                     self.drafter is not None
                     and self.drafter.observes_verify_rounds
-                    and dp_metadata.all_decode_or_idle
+                    and (
+                        dp_metadata.all_decode_or_idle
+                        or (
+                            bool(dp_metadata.global_num_decodes)
+                            and any(dp_metadata.global_num_decodes)
+                        )
+                    )
                 ):
                     empty = torch.empty(0, dtype=torch.int32, device=self.device)
                     self.drafter.observe_round_outcomes(
@@ -2912,7 +2918,13 @@ class ModelExecutor:
             if (
                 self.drafter is not None
                 and self.drafter.observes_verify_rounds
-                and dp_metadata.all_decode_or_idle
+                and (
+                    dp_metadata.all_decode_or_idle
+                    or (
+                        bool(dp_metadata.global_num_decodes)
+                        and any(dp_metadata.global_num_decodes)
+                    )
+                )
             ):
                 self.drafter.observe_round_outcomes(
                     ctx,
@@ -3137,7 +3149,6 @@ class ModelExecutor:
             The rows' request slots, an int64 device tensor.
         """
         self.execution_stream.wait_stream(self.default_stream)
-        self._verify_step_id += 1
         with self.device_module.stream(self.execution_stream):
             if fuses_admission_rows(self.device):
                 # The reset and any downstream workspace invalidation share
@@ -3229,7 +3240,6 @@ class ModelExecutor:
             # the multimodal features. The runtime-state reads below need no
             # cross-stream wait -- their writers ran on execution_stream too.
             self.execution_stream.wait_stream(self.default_stream)
-        self._verify_step_id += 1
         with self.device_module.stream(self.execution_stream):
             bs = len(forward_op.request_ids)
             # Outside the graph: in-graph sites only OR into the flag buffer.
@@ -3958,7 +3968,6 @@ class ModelExecutor:
         """
         slots = [int(slot) for slot in req_pool_indices]
         self.execution_stream.wait_stream(self.default_stream)
-        self._verify_step_id += 1
         with self.device_module.stream(self.execution_stream):
             if self.attn_backend.needs_remote_cache_admissions:
                 admissions = RemoteCacheAdmission.from_prefill(remote_prefill, slots)
