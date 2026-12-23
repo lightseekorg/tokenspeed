@@ -128,8 +128,8 @@ def test_cdna_detection_is_preserved(detect_amd, arch, version, generation, cdna
 def test_rdna_generation_kernels_stay_separate(
     detect_amd, arch, own_version, other_version
 ):
-    # Kernels pinned to one RDNA generation, such as the gfx120x Gluon GEMMs,
-    # must not be selected on the other one.
+    # A kernel pinned to one RDNA generation is not selected on the other; the
+    # gfx120x Gluon kernels instead declare the gfx1100-gfx1201 range.
     platform = detect_amd(arch)
     amd = frozenset({"amd"})
     assert CapabilityRequirement(

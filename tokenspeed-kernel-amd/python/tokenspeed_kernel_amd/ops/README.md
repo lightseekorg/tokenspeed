@@ -4388,28 +4388,35 @@ not by MFMA throughput.
 
 `gluon_mxfp4_precomputed_moe_apply_gfx120x` runs the experts of
 dynamic-MXFP4 checkpoints (`internal_activation_dtype="mxfp4"`, for example
-Quark MXFP4) on gfx1100 and gfx1201 with precomputed top-k and unclamped
-SiLU. One to four tokens run the decode MoE below; larger batches run the
-portable Triton MXFP4 MoE.
+Quark MXFP4) on gfx1100 and gfx1201 with precomputed top-k. Up to 512 tokens
+(`MAX_TOKENS`) of finalized, unclamped SiLU on an unsharded expert bank run the
+decode MoE below. Larger batches, deferred finalize, other activations and
+expert-parallel shards run the portable Triton MXFP4 MoE, whose tiles serve
+every expert: with Qwen4-35B-A3B shapes on a Radeon PRO W7900D, the decode MoE
+is 15x faster at 4 tokens, 1.24x at 512 and 0.63x at 1024. The combined kernel
+takes the portable path's checks and sizes (`H % 128 == 0`, `I % 64 == 0`).
 
 #### Contract
 
-- BF16 input `[T, H]`, `1 <= T <= 4`, with `H % 32 == 0` and
+- BF16 input `[T, H]`, `1 <= T <= 512`, with `H % 32 == 0` and
   `I % 32 == 0`; checkpoint-order weights `w13 [E, 2I, H/2]` (gate rows over
   up rows) and `w2 [E, H, I/2]` with UE8M0 scales.
 - Numerics follow the Triton path up to FP32 accumulation order: activations
   and the intermediate are quantized as `mxfp4_quantize`; gate, up, SiLU and
   their product are rounded to BF16; per-route BF16 outputs are summed in FP32
-  in slot order. Expert ids outside `[0, E)` contribute zero.
-- The launch returns the combined `[T, H]` output; the kernel does not serve
-  deferred finalize.
+  in slot order. Expert ids outside `[0, E)` contribute zero, even when the
+  expert they stand in for has NaN scales.
+- The launch returns the combined `[T, H]` output.
 
 #### Algorithm
 
 Four launches: quantize the tokens, the gate/up GEMM with SiLU-and-mul, quantize
 the intermediate, and the down GEMM with the combine. Each GEMM program reads
-four weight rows of one route's expert, so a step streams each selected
-expert's rows once and never touches the others. The GEMMs use the RDNA MXFP4
+four weight rows of one route's expert, so weight loads scale with routes,
+not experts: unrouted experts are never read, and a route shared by several
+tokens is loaded once per route, served from cache when they run together. A
+dropped route loads expert 0 and its contribution is selected away. The GEMMs
+use the RDNA MXFP4
 decode GEMM's arithmetic: E2M1 expanded exactly to int8 by two `v_perm_b32`
 lookups, 32-value groups reduced with `v_dot4_i32_iu8`, both E8M0 exponents
 applied with `v_ldexp_f32`, so each group sum is exact. The down GEMM walks a

@@ -40,6 +40,7 @@ from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import (  # noqa: E402
     gluon_mm_mxfp4_decode_quantize_gfx120x,
 )
 from tokenspeed_kernel_amd.ops.gfx120x.moe.mxfp4_decode import (  # noqa: E402
+    MAX_TOKENS,
     gluon_mxfp4_precomputed_moe_apply_down_gfx120x,
     gluon_mxfp4_precomputed_moe_apply_gate_up_gfx120x,
 )
@@ -145,7 +146,7 @@ def _reference(weights, x, topk_ids, topk_weights) -> torch.Tensor:
     return out.to(torch.bfloat16)
 
 
-@pytest.mark.parametrize("tokens", [1, 2, 3, 4])
+@pytest.mark.parametrize("tokens", [1, 2, 3, 4, 12, 16])
 @pytest.mark.parametrize("hidden,intermediate", [(2048, 512), (256, 192)])
 def test_decode_moe_matches_reference(
     tokens: int, hidden: int, intermediate: int
@@ -168,12 +169,12 @@ def test_decode_moe_matches_reference(
 
 
 def test_larger_batches_run_the_portable_moe() -> None:
-    plan, weights, x, topk_ids, topk_weights = _setup(5, 16, 256, 192, 8)
+    plan, weights, x, topk_ids, topk_weights = _setup(MAX_TOKENS + 1, 16, 256, 192, 8)
     actual = moe_apply(
         plan,
         x,
         weights,
-        torch.empty((5, 16), device="cuda"),
+        torch.empty((MAX_TOKENS + 1, 16), device="cuda"),
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         routing_staged=False,
@@ -199,6 +200,44 @@ def test_dropped_routes_contribute_zero() -> None:
     torch.testing.assert_close(actual.float(), expected.float(), rtol=0.02, atol=0.02)
 
 
+def test_dropped_routes_ignore_the_stand_in_expert() -> None:
+    plan, weights, x, _, topk_weights = _setup(2, 16, 256, 192, 8)
+    # A dropped route reads expert 0 in place of its own; NaN scales there
+    # must not reach the output.
+    weights.w13_weight_scale[0] = 255
+    weights.w2_weight_scale[0] = 255
+    topk_ids = torch.arange(1, 9, device="cuda", dtype=torch.int32).repeat(2, 1)
+    topk_ids[:, -1] = -1
+    actual = moe_apply(
+        plan,
+        x,
+        weights,
+        torch.empty((2, 16), device="cuda"),
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        routing_staged=False,
+    )
+    expected = _reference(weights, x, topk_ids, topk_weights)
+    torch.testing.assert_close(actual.float(), expected.float(), rtol=0.02, atol=0.02)
+
+
+def test_deferred_finalize_runs_the_portable_moe() -> None:
+    plan, weights, x, topk_ids, topk_weights = _setup(2, 16, 256, 192, 8)
+    actual = moe_apply(
+        plan,
+        x,
+        weights,
+        torch.empty((2, 16), device="cuda"),
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        routing_staged=False,
+        do_finalize=False,
+    )
+    expected = triton_mxfp4_moe(plan, x, weights, topk_weights, topk_ids, False)
+    torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
+    torch.testing.assert_close(actual[2], expected[2], rtol=0, atol=0)
+
+
 def test_decode_token_counts_share_one_compilation() -> None:
     def run(tokens: int) -> None:
         plan, weights, x, topk_ids, topk_weights = _setup(tokens, 16, 256, 192, 8)
@@ -218,5 +257,5 @@ def test_decode_token_counts_share_one_compilation() -> None:
         gluon_mxfp4_precomputed_moe_apply_gate_up_gfx120x,
         gluon_mxfp4_precomputed_moe_apply_down_gfx120x,
     ):
-        for tokens in (2, 3, 4, 1):
+        for tokens in (2, 3, 16, 1):
             run(tokens)

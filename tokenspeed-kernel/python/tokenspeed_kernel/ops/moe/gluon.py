@@ -4381,6 +4381,9 @@ if platform.is_amd:
 
 if platform.is_amd:
     from tokenspeed_kernel.ops.moe._triton.mxfp4 import _moe as _triton_mxfp4_moe
+    from tokenspeed_kernel.ops.moe._triton.mxfp4 import (
+        _validate as _validate_triton_mxfp4_moe,
+    )
     from tokenspeed_kernel.ops.moe.triton import triton_mxfp4_moe_weights
     from tokenspeed_kernel_amd.ops.gfx120x.moe import (
         launch_gluon_mxfp4_precomputed_moe_apply_gfx120x,
@@ -4403,13 +4406,14 @@ if platform.is_amd:
         signatures=format_signatures("x", "dense", {torch.bfloat16}),
         traits={
             "weight_dtype": frozenset({"mxfp4"}),
-            "activation": frozenset({"silu"}),
+            "activation": frozenset({"silu", "situ", "swiglu"}),
             "activation_clamped": frozenset({False}),
             "routing_mode": frozenset({"precomputed_topk"}),
-            "supports_deferred_finalize": frozenset({False}),
-            "supports_ep": frozenset({False}),
+            "supports_deferred_finalize": frozenset({False, True}),
+            "supports_ep": frozenset({False, True}),
             "supports_all_to_all_ep": frozenset({False}),
-            "ispp_alignment": frozenset({32, 128}),
+            "ispp_alignment": frozenset({64}),
+            "hidden_alignment": frozenset({128}),
             "internal_activation_dtype": frozenset({"mxfp4"}),
             "supports_bias": frozenset({False}),
         },
@@ -4426,17 +4430,28 @@ if platform.is_amd:
         max_num_tokens_per_gpu: int | None = None,
         do_finalize: bool = True,
         enable_pdl: bool = False,
-    ) -> torch.Tensor:
-        """Dynamic-MXFP4 SiLU experts; 1-4 tokens run the RDNA decode MoE.
+    ) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
+        """Dynamic-MXFP4 experts; up to 512 SiLU tokens run the RDNA decode MoE.
 
-        The decode MoE streams only the routed experts' rows. Larger batches
-        run the portable Triton MXFP4 MoE, whose tiles serve every expert.
-        Both quantize the activations and the intermediate as
-        ``mxfp4_quantize`` and round gate, up, the activation and each route's
-        output to BF16; only FP32 summation order differs.
+        The decode MoE streams only the routed experts' rows and covers
+        finalized, unclamped SiLU on an unsharded expert bank. Larger batches
+        and the other cases run the portable Triton MXFP4 MoE, whose tiles
+        serve every expert. Both quantize the activations and the intermediate
+        as ``mxfp4_quantize`` and round gate, up, the activation and each
+        route's output to BF16; only FP32 summation order differs.
         """
         del router_logits, num_tokens_global, max_num_tokens_per_gpu, enable_pdl
-        if 1 <= x.shape[0] <= _MXFP4_DECODE_MAX_TOKENS:
+        topk_weights, topk_ids, activation, expert_start = _validate_triton_mxfp4_moe(
+            plan, x, w, topk_weights, topk_ids, do_finalize, False
+        )
+        num_local_experts = w.w13_weight.shape[0]
+        if (
+            do_finalize
+            and activation == "silu"
+            and expert_start == 0
+            and int(getattr(w, "num_experts", num_local_experts)) == num_local_experts
+            and 1 <= x.shape[0] <= _MXFP4_DECODE_MAX_TOKENS
+        ):
             return launch_gluon_mxfp4_precomputed_moe_apply_gfx120x(
                 x,
                 w.w13_weight,

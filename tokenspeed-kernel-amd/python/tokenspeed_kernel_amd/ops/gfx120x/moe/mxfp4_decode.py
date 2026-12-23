@@ -35,7 +35,11 @@ from tokenspeed_kernel_amd.ops.gfx120x.gemm.mxfp4_decode import (
     gluon_mm_mxfp4_decode_quantize_gfx120x,
 )
 
-MAX_TOKENS = 4
+# Each route streams its own expert's rows, so a token count's traffic grows
+# with the routes, while the portable MoE reads every expert once. On a
+# Radeon PRO W7900D with Qwen4-35B-A3B shapes the route-streaming kernels are
+# 15x faster at 4 tokens, 1.24x at 512 and 0.63x at 1024.
+MAX_TOKENS = 512
 _ROWS = 4
 _WORDS = 128
 
@@ -193,7 +197,7 @@ def gluon_mxfp4_precomputed_moe_apply_down_gfx120x(
         route = token * TOP_K + slot
         expert = gl.load(IDS + route)
         valid = (expert >= 0) & (expert < E)
-        weight = gl.where(valid, gl.load(TW + route).to(gl.float32), 0.0)
+        weight = gl.load(TW + route).to(gl.float32)
         expert = gl.where(valid, expert, 0).to(gl.int64)
         value = _rows_dot(
             A + route * AM,
@@ -207,7 +211,9 @@ def gluon_mxfp4_precomputed_moe_apply_down_gfx120x(
             WORDS,
             layout,
         )
-        out += value.to(gl.bfloat16).to(gl.float32) * weight
+        # Select, not multiply: a dropped route's stand-in expert may hold a
+        # NaN scale, and NaN * 0 is NaN.
+        out += gl.where(valid, value.to(gl.bfloat16).to(gl.float32) * weight, 0.0)
     gl.store(Out + token * OM + rows, out.to(gl.bfloat16))
 
 
@@ -239,10 +245,10 @@ def launch_gluon_mxfp4_precomputed_moe_apply_gfx120x(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
 ) -> torch.Tensor:
-    """SiLU MoE with dynamic MXFP4 activations for 1-4 BF16 tokens.
+    """SiLU MoE with dynamic MXFP4 activations for 1 to ``MAX_TOKENS`` BF16 tokens.
 
     Args:
-        x: BF16 hidden states ``[T, H]``, contiguous, ``1 <= T <= 4``.
+        x: BF16 hidden states ``[T, H]``, contiguous, ``1 <= T <= MAX_TOKENS``.
         w13: Packed E2M1 ``[E, 2I, H/2]`` uint8, gate rows over up rows.
         w13_scale: UE8M0 ``[E, 2I, H/32]`` uint8.
         w2: Packed E2M1 ``[E, H, I/2]`` uint8.
@@ -258,7 +264,9 @@ def launch_gluon_mxfp4_precomputed_moe_apply_gfx120x(
     i = w13.shape[1] // 2
     top_k = topk_ids.shape[1]
     if not 1 <= t <= MAX_TOKENS or h % 32 or i % 32:
-        raise ValueError("MXFP4 decode MoE takes 1-4 tokens and 32-aligned sizes")
+        raise ValueError(
+            f"MXFP4 decode MoE takes 1-{MAX_TOKENS} tokens and 32-aligned sizes"
+        )
     ids = topk_ids.to(torch.int32).contiguous()
     weights = topk_weights.to(torch.float32).contiguous()
     x_words, x_scales = _quantize_rows(x)
