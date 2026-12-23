@@ -4933,8 +4933,9 @@ class ServerArgs:
             type=int,
             default=ServerArgs.kvstore_size,
             help="The size of the KVStore host memory pool in gigabytes, which will override kvstore_ratio if set. "
-            "Refused at startup if it does not fit in this rank's share of the Host memory its node has available, "
-            "or if the ranks resolve it to different page counts, as pipeline stages may (use --kvstore-ratio there).",
+            "An external Host L2 allocator caps it to the smallest requested or available block count across ranks. "
+            "With the built-in allocator, refused at startup if it does not fit in this rank's share of Host memory, "
+            "or if ranks resolve different page counts, as pipeline stages may (use --kvstore-ratio there).",
         )
         parser.add_argument(
             "--kvstore-io-backend",

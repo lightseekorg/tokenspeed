@@ -114,6 +114,7 @@ def _external_l2_rank(rank, rendezvous):
     import torch
     import torch.distributed as dist
 
+    from tokenspeed.runtime.cache.host_allocation import allocate_host_buffer
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
     from tokenspeed.runtime.cache.transfer.layout import (
         CacheField,
@@ -135,7 +136,39 @@ def _external_l2_rank(rank, rendezvous):
             assert ranks == 2
             if unavailable and rank == 1:
                 raise OSError("pool unavailable")
-            return 384
+            return capacity
+
+        def allocate(self, nbytes):
+            assert nbytes <= capacity
+            return allocate_host_buffer(
+                nbytes,
+                align=False,
+                register_chunk_bytes=0,
+                serialize=False,
+                numa_node=None,
+            )
+
+    def build(pool_layout, host_size_gb):
+        return HostCacheExecutor(
+            _SyntheticPool(pool_layout),
+            l2_tier=True,
+            host_ratio=2,
+            host_size_gb=host_size_gb,
+            host_l2_allocator=Pool(),
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
+            snapshot_pool=NO_POOL,
+            slot_state_exporters=None,
+            io_backend="direct",
+            huffman_config=None,
+            block_alignment=1,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=2,
+            world_cpu_group=dist.group.WORLD,
+        )
 
     dist.init_process_group(
         "gloo",
@@ -145,40 +178,58 @@ def _external_l2_rank(rank, rendezvous):
         timeout=timedelta(seconds=30),
     )
     try:
-        # 320 bytes requests 10 and 5 blocks respectively, while the tighter
-        # rank fits 6. Neither rank may exit before agreeing on the counts.
-        for gb, unavailable, error, message in (
-            (320 / 1e9, False, ValueError, "5 to 10 Host L2 LCM blocks"),
-            (0, False, MemoryError, "need 10 blocks per rank, tightest rank fits 6"),
-            (0, True, MemoryError, "capacity unavailable on at least one rank"),
+        uniform_layout = CacheTransferLayout(
+            5,
+            (CacheGroupLayout("kv", 1, (CacheField("k", 0, 0, 32, 32),)),),
+            (torch.empty(6 * 32, dtype=torch.uint8),),
+            (("k",),),
+        )
+        # A missing or exhausted pool on one rank must fail on both ranks.
+        for gb in (0, 320 / 1e9):
+            capacity = 256
+            unavailable = True
+            with pytest.raises(
+                MemoryError, match="capacity unavailable on at least one rank"
+            ):
+                build(uniform_layout, gb)
+            unavailable = False
+            capacity = 0 if rank == 1 else 256
+            with pytest.raises(
+                MemoryError, match="need .* blocks per rank, tightest rank fits 0"
+            ):
+                build(uniform_layout, gb)
+
+        # Different block sizes fit 8 and 4 parents at 256 bytes. Either size
+        # mode caps to 4. An explicit size may itself resolve different counts,
+        # so no rank may be expanded beyond the smaller request.
+        for pool_layout, capacity, gb, expected in (
+            (layout, 256, 0, 4),
+            (layout, 640, 0, 10),
+            (layout, 256, 320 / 1e9, 4),
+            (layout, 640, 320 / 1e9, 5),
+            (uniform_layout, 192, 320 / 1e9, 6),
+            (uniform_layout, 640, 320 / 1e9, 10),
+            (uniform_layout, 640, 256 / 1e9, 8),
+            (layout, 64, 320 / 1e9, 1),
         ):
-            with pytest.raises(error, match=message):
-                HostCacheExecutor(
-                    _SyntheticPool(layout),
-                    l2_tier=True,
-                    host_ratio=2,
-                    host_size_gb=gb,
-                    host_l2_allocator=Pool(),
-                    host_register_chunk_bytes=0,
-                    host_register_serialize=False,
-                    release_host_cache_on_sleep=False,
-                    release_snapshot_on_sleep=False,
-                    snapshot_pool=NO_POOL,
-                    slot_state_exporters=None,
-                    io_backend="direct",
-                    huffman_config=None,
-                    block_alignment=1,
-                    attn_tp_rank=0,
-                    kvp_rank=0,
-                    nprocs_per_node=2,
-                    world_cpu_group=dist.group.WORLD,
-                )
+            executor = build(pool_layout, gb)
+            try:
+                assert executor.num_host_pages == expected + 1
+                storage = executor.host_storage
+                assert storage.num_host_lcm_blocks == expected
+                buffer = storage.host_buffer
+                assert buffer.numel() == expected * storage.host_lcm_block_bytes
+                assert buffer.is_pinned()
+                buffer.fill_(rank + 23)
+                assert buffer.tolist() == [rank + 23] * buffer.numel()
+            finally:
+                executor.shutdown()
         dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
-def test_external_l2_ranks_agree_before_refusing_capacity(tmp_path):
+def test_external_l2_ranks_agree_on_capacity(tmp_path):
     import torch
 
     torch.multiprocessing.spawn(

@@ -366,6 +366,7 @@ class HostCacheExecutor:
             host_size_gb: L2 size in decimal gigabytes; overrides the ratio
                 when positive. Alignment may reduce whole blocks to avoid a
                 larger pinned bucket; one that exceeds Host memory is refused.
+                An external allocator caps either size mode to its available capacity.
             host_register_chunk_bytes: L2 and snapshot registration chunk bytes.
                 Zero uses PyTorch.
             host_l2_allocator: External L2 pool, or None for built-in allocation.
@@ -594,35 +595,49 @@ class HostCacheExecutor:
                 )
                 // host_lcm_block_bytes
             )
-        if host_size_gb <= 0:
-            # PP stages can cross different buckets; agree on the ratio's count.
+        if host_size_gb <= 0 or host_l2_allocator is not None:
+            # Keep the agreed capacity within every rank's requested block count.
             fitting_l2_blocks = min(fitting_l2_blocks, aligned_l2_blocks)
         fitting_l2_blocks = _min_over_ranks(fitting_l2_blocks, world_cpu_group)
         if (
-            host_l2_allocator is None
-            and l2_tier
-            and host_size_gb <= 0
+            l2_tier
+            and (host_size_gb <= 0 or host_l2_allocator is not None)
             and 0 < fitting_l2_blocks < host_lcm_blocks
         ):
-            # Only the ratio's size shrinks, to one size on every rank: the
-            # mirrored schedulers share one Host page count. An explicit
-            # --kvstore-size that does not fit is refused below instead,
-            # after accounting for alignment within its original reservation.
-            logger.warning(
-                "Capped the compact Host L2 from "
-                f"{host_lcm_blocks * host_lcm_block_bytes / 1e9:.2f} GB to "
-                f"{fitting_l2_blocks * host_lcm_block_bytes / 1e9:.2f} GB per "
-                "rank, fitting alignment padding within the requested pinned "
-                "reservation and every rank's Host memory share: "
-                f"--kvstore-ratio {host_ratio} asks for more. The "
-                f"{nprocs_per_node} ranks of a node pin Host memory together, "
-                "under the pinned allocator settings; this rank's share "
-                f"is {share_bytes / 1e9:.2f} GB after headroom (from {share_source})"
-            )
+            # The mirrored schedulers share one Host page count. External
+            # pools cap either size mode. The built-in pool caps only ratios
+            # here, after accounting for alignment in its original reservation.
+            if host_l2_allocator is None:
+                logger.warning(
+                    "Capped the compact Host L2 from "
+                    f"{host_lcm_blocks * host_lcm_block_bytes / 1e9:.2f} GB to "
+                    f"{fitting_l2_blocks * host_lcm_block_bytes / 1e9:.2f} GB per "
+                    "rank, fitting alignment padding within the requested pinned "
+                    "reservation and every rank's Host memory share: "
+                    f"--kvstore-ratio {host_ratio} asks for more. The "
+                    f"{nprocs_per_node} ranks of a node pin Host memory together, "
+                    "under the pinned allocator settings; this rank's share "
+                    f"is {share_bytes / 1e9:.2f} GB after headroom (from {share_source})"
+                )
+            else:
+                requested_option = (
+                    f"--kvstore-size {host_size_gb}"
+                    if host_size_gb > 0
+                    else f"--kvstore-ratio {host_ratio}"
+                )
+                logger.warning(
+                    "Capped the compact Host L2 from "
+                    f"{host_lcm_blocks * host_lcm_block_bytes / 1e9:.2f} GB to "
+                    f"{fitting_l2_blocks * host_lcm_block_bytes / 1e9:.2f} GB per "
+                    "rank to fit every rank's external pool capacity and requested "
+                    f"block count. {requested_option} resolves to {host_lcm_blocks} "
+                    f"blocks on this rank, capped to {fitting_l2_blocks} blocks. "
+                    f"Each node's {nprocs_per_node} ranks share its external Host L2 pool."
+                )
             host_lcm_blocks = fitting_l2_blocks
         # The ranks' mirrored schedulers share one page count per Host tier,
-        # so every rank must resolve the same counts. A size in gigabytes
-        # resolves to different counts where the ranks' Host LCM blocks differ
+        # so every rank must resolve the same counts. Built-in sizes in gigabytes
+        # resolve to different counts where the ranks' Host LCM blocks differ
         # in bytes, as they can on pipeline stages, which store different
         # layers. The comparison is a collective, so it runs before
         # check_host_memory, whose rank-local refusal would otherwise leave
