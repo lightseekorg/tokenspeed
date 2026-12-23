@@ -106,6 +106,8 @@ struct Record {
     checkpoint: PeerEventView,
     prefix: Digest,
     phase: Phase,
+    // All members see the same PIN and manifest. Their local votes can differ.
+    device_pin_requested: bool,
     held: bool,
     unpin_retry_us: i64,
     votes: Vec<Option<u8>>,
@@ -175,7 +177,7 @@ impl Offers {
         retirement_bound_ms: u32,
         s: &mut Scheduler,
         pusher: &dyn PagePusher,
-    ) -> Vec<Vote> {
+    ) -> (Vec<Vote>, bool) {
         self.expire_with(now, retirement_bound_ms, pusher, |lease, t| {
             s.close_peer_offer(lease, t).map_err(|e| e.to_string())
         })
@@ -187,7 +189,7 @@ impl Offers {
         retirement_bound_ms: u32,
         pusher: &dyn PagePusher,
         mut close_pin: impl FnMut(&PeerLeaseView, i64) -> Result<bool, String>,
-    ) -> Vec<Vote> {
+    ) -> (Vec<Vote>, bool) {
         for r in self.records.values_mut() {
             if matches!(r.phase, Phase::Closed(_))
                 && r.held
@@ -212,10 +214,14 @@ impl Offers {
             let (_, vote) = self.close(&key, id, d, pusher, now);
             votes.extend(vote);
         }
+        // Publish after the round's PIN, vote and expiry transitions. Include
+        // Preparing and Closing until the collective has agreed to release.
+        let mut device_pending = false;
         self.records.retain(|_, r| {
+            device_pending |= r.device_pin_requested && !matches!(r.phase, Phase::Closed(_));
             !matches!(r.phase, Phase::Soft | Phase::Closed(_)) || r.held || r.until > now
         });
-        votes
+        (votes, device_pending)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -414,10 +420,11 @@ impl Offers {
                 checkpoint: event,
                 prefix: identity,
                 phase: Phase::Soft,
+                device_pin_requested: false,
                 held: false,
                 unpin_retry_us: 0,
                 votes: vec![None; layout.members.len()],
-                until: now.saturating_add(2_000_000),
+                until: ts_scheduler::peer_control_deadline(now),
             },
         );
         Message::Offered(key.clone(), Some((offer, identity, pages)))
@@ -466,10 +473,11 @@ impl Offers {
                 checkpoint,
                 prefix: *digest,
                 phase: Phase::Soft,
+                device_pin_requested: false,
                 held: false,
                 unpin_retry_us: 0,
                 votes: vec![None; width],
-                until: now.saturating_add(2_000_000),
+                until: ts_scheduler::peer_control_deadline(now),
             },
         );
     }
@@ -507,7 +515,12 @@ impl Offers {
             Phase::Soft if r.until <= now => expired(),
             Phase::Soft => {
                 r.phase = Phase::Preparing;
-                r.until = now.saturating_add(2_000_000);
+                r.device_pin_requested = r
+                    .checkpoint
+                    .pages
+                    .iter()
+                    .any(|p| p.tier == PeerTier::Device);
+                r.until = ts_scheduler::peer_control_deadline(now);
                 let disk_ok = !r.checkpoint.pages.iter().any(|p| p.tier == PeerTier::Disk)
                     || replica_can_serve_disk;
                 r.held = disk_ok
@@ -697,6 +710,12 @@ mod verification {
     }
 
     #[test]
+    fn control_deadline_saturates_on_the_replica_clock() {
+        assert_eq!(ts_scheduler::peer_control_deadline(17), 2_000_017);
+        assert_eq!(ts_scheduler::peer_control_deadline(i64::MAX - 1), i64::MAX);
+    }
+
+    #[test]
     fn orphan_close_respects_the_backend_bound_and_preserves_failed_close_votes() {
         let cutoff = 30_000_000;
         let votes = [Some(1), None];
@@ -747,6 +766,7 @@ mod verification {
                 checkpoint: empty_event(),
                 prefix: [0; 32],
                 phase: Phase::Closing(Disposition::Complete),
+                device_pin_requested: false,
                 held: true,
                 unpin_retry_us: 0,
                 votes: vec![None],
@@ -774,7 +794,7 @@ mod verification {
         let pusher = DummyPusher;
         let mut calls = 0usize;
         // Before retry deadline (`1_500_000 < 2_000_000`), do not retry yet.
-        let votes = offers.expire_with(1_500_000, 0, &pusher, |_, _| {
+        let (votes, _) = offers.expire_with(1_500_000, 0, &pusher, |_, _| {
             calls += 1;
             Ok(true)
         });
@@ -784,7 +804,7 @@ mod verification {
 
         // Even past `until` (`61_000_000`), if retry returns `Ok(false)` the
         // record stays retained and active instead of silently leaking pins.
-        let votes = offers.expire_with(65_000_000, 0, &pusher, |_, _| {
+        let (votes, _) = offers.expire_with(65_000_000, 0, &pusher, |_, _| {
             calls += 1;
             Ok(false)
         });
@@ -794,7 +814,7 @@ mod verification {
         assert_eq!(offers.active_count(), 1);
 
         // Next retry after 1s succeeds -> clears `held` and prunes expired record.
-        let votes = offers.expire_with(66_000_000, 0, &pusher, |_, _| {
+        let (votes, _) = offers.expire_with(66_000_000, 0, &pusher, |_, _| {
             calls += 1;
             Ok(true)
         });
@@ -839,6 +859,7 @@ mod verification {
                 checkpoint,
                 prefix: [0; 32],
                 phase: Phase::Preparing,
+                device_pin_requested: false,
                 held: true,
                 unpin_retry_us: 0,
                 votes: vec![Some(1), None],
@@ -885,6 +906,7 @@ mod verification {
                 checkpoint: host_checkpoint,
                 prefix: [0; 32],
                 phase: Phase::Preparing,
+                device_pin_requested: false,
                 held: true,
                 unpin_retry_us: 0,
                 votes: vec![None],

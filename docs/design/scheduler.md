@@ -1283,10 +1283,10 @@ the request's own pages in use, so neither eviction pass takes them, and
 compaction does not merge a copy with its cached block: a step short of
 exactly those parents is never funded (randomized runs reached this only
 under forced retraction, §2). On the fused role such a request is
-not left waiting for good: after `Scheduler::kNoProgressAbortPlans` (4096)
-consecutive plans that ran nothing with nothing in flight, in a plan where
-compaction had nothing left to move or publish first, it is aborted with
-`AbortReason::kNoProgress` (§2, "Stall diagnostic"). On the P and D roles
+aborted with `AbortReason::kNoProgress` after at least
+`Scheduler::kNoProgressAbortPlans` (4096) empty plans, once compaction has
+nothing left to move or publish and any bounded wait for peer Device pins
+has ended (§2, "Stall diagnostic"). On the P and D roles
 the abort does not run and such a request waits behind the stall warning as
 before: there a stuck `Submitted` request's PD transfer is already registered
 (under early allocation the decode peer holds pages for a P request), and a
@@ -1739,22 +1739,27 @@ carries nothing — no forward, remote stream, cache op or abort — while
 requests are live and nothing is out (no forward result, PD transfer or tier
 transfer) that could change the next plan, and warns at
 `Scheduler::kStalledRoundsBeforeWarning` (1024) such rounds and every
-doubling after. The warning never changes a plan. On the fused role the
-**no-progress abort** does, decided on the same count: at the
-`kNoProgressAbortPlans`-th such round (4096, two doublings after the first
-warning, so the warning precedes the abort in every log), unless lone-request
-compaction ran or published pages first in that plan (§1.4), the request the
-build left blocked for capacity — the first whose admission failed for it,
-else the landed image the restore phase tried first, the head of the
-readmission order (`rankedReadmissions`, below), whose restore failed even
-claiming no cached page — is
-aborted when no other request holds pages (`fsm::AbortEvent`, recorded in
-`ExecutionPlan::aborts` as `AbortReason::kNoProgress` with the pool's
-occupancy as the detail, so the runtime fails it toward its client like
-the image-fit abort above). It is the one abort of a request that is no
-retraction victim: alone, with nothing left to evict, move or unclaim,
-waiting would last for good. Its plan ends the streak, like any plan
-carrying an abort, so the next request stuck alone gets a window of its own.
+doubling after. The warning never changes a plan.
+
+**No-progress abort.** On the fused role, after `kNoProgressAbortPlans`
+(4096) consecutive stalled rounds, the scheduler can abort the first
+request blocked for capacity, or the first landed image in readmission
+order if its restore failed even claiming no cached page. No other request
+may hold pages, and compaction must have moved or published nothing in
+this plan (§1.4).
+
+A peer holder can still regain Device capacity when a reader finishes.
+Starting with the first such capacity block in a stall, allow one peer
+control timeout (2 seconds) on the replica's agreed `PeerTick` clock.
+Keep trying admission every round. Defer the abort only while a Device
+offer is pending and that deadline has not passed. A new offer cannot
+extend the deadline. Host-only and Disk-only offers give no extra wait.
+Standalone schedulers that never supply peer ticks keep the plan limit.
+Callers that supply ticks must keep advancing the clock while stalled.
+
+The abort applies `fsm::AbortEvent` and records `AbortReason::kNoProgress`
+and pool occupancy in `ExecutionPlan::aborts` for the runtime to report.
+It ends the stall streak without expiring any peer ticket.
 The P and D roles keep only the warning (§1.4): a scheduler abort does not
 conclude a PD transfer the stuck request has registered.
 

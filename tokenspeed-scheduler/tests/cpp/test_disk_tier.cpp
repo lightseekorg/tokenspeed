@@ -631,6 +631,7 @@ TEST(DiskTierTest, APeerListingNamesEachPageFromTheFastestTierHoldingIt) {
     EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
     EXPECT_EQ(cache.coordinator.Disk().NumPinnedDiskCachedBlocks(), 0);
     ASSERT_TRUE(exports.Pin(cache.coordinator, lookup, answer));
+    EXPECT_FALSE(exports.HasDevicePins()) << "a Host and Disk offer cannot restore Device capacity";
     EXPECT_EQ(cache.coordinator.Disk().NumPinnedDiskCachedBlocks(), 2);
     EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 2);
     exports.Release(lookup.lease);
@@ -1805,10 +1806,12 @@ TEST(DiskTierTest, HybridPeerListAndPinKeepsDeviceStateWhenKvIsOnDisk) {
     PeerExports exports{peer_cfg};
     ASSERT_TRUE(exports.Pin(cache.coordinator, lookup, answer));
     EXPECT_EQ(exports.NumPinnedBlocks(), 3u);
+    EXPECT_TRUE(exports.HasDevicePins()) << "the Device State page counts even with KV on Disk";
     EXPECT_FALSE(cache.coordinator.ClearCache()) << "Disk + Device pins hold blocks";
 
     exports.Release(answer.lease);
     EXPECT_EQ(exports.NumPinnedBlocks(), 0u);
+    EXPECT_FALSE(exports.HasDevicePins());
     EXPECT_EQ(exports.NumLeases(), 0u);
     EXPECT_TRUE(cache.coordinator.ClearCache());
 }

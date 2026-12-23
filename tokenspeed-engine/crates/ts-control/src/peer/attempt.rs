@@ -232,7 +232,7 @@ impl Attempt {
                 self.offer = Some(offer.clone());
                 self.pages = pages.clone();
                 self.phase = Phase::Offered;
-                self.deadline = round.now_us.saturating_add(2_000_000);
+                self.deadline = ts_scheduler::peer_control_deadline(round.now_us);
             }
         }
         round.decisions.push((
@@ -316,7 +316,7 @@ impl Attempt {
         let source = self.source.as_ref()?;
         self.renewed = true;
         self.phase = Phase::Renewing;
-        self.deadline = now.saturating_add(2_000_000);
+        self.deadline = ts_scheduler::peer_control_deadline(now);
         Some(Message::Lookup(
             k.clone(),
             local.semantic,
@@ -350,7 +350,7 @@ impl Attempt {
             {
                 self.offer = Some(o.clone());
                 self.phase = Phase::Pin;
-                self.deadline = now.saturating_add(2_000_000);
+                self.deadline = ts_scheduler::peer_control_deadline(now);
                 return Some(Message::Pin(k.clone(), o.clone()));
             }
         }
@@ -453,7 +453,7 @@ impl Attempt {
         self.phase = Phase::Planning;
         self.fetch = Some(f);
         self.plan = plan;
-        self.deadline = now.saturating_add(2_000_000);
+        self.deadline = ts_scheduler::peer_control_deadline(now);
         Some(Vote {
             key: k.clone(),
             offer: o.id,
@@ -542,7 +542,7 @@ impl Attempt {
     fn close(&mut self, d: Disposition, now: i64) -> Message {
         self.phase = Phase::Closing(d);
         self.retry = now.saturating_add(50_000);
-        self.deadline = now.saturating_add(2_000_000);
+        self.deadline = ts_scheduler::peer_control_deadline(now);
         Message::Release(
             self.key.clone().unwrap(),
             self.offer.as_ref().unwrap().id,
@@ -599,7 +599,7 @@ impl Attempt {
             }
             self.phase = Phase::Pin;
             self.votes.fill(None);
-            self.deadline = now.saturating_add(2_000_000);
+            self.deadline = ts_scheduler::peer_control_deadline(now);
             return Some(Message::Pin(v.key.clone(), self.offer.clone()?));
         }
         if self.votes.contains(&Some(2)) {

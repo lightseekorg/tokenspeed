@@ -42,8 +42,14 @@ holds no source pages. Under the scheduler lock, `PinPeerOffer` rechecks
 Device readiness and the entire page mapping before storing one ticket per
 lease. A failed or duplicate PIN leaves existing tickets intact. After the
 members agree on closure, `ClosePeerOffer` drops the ticket's block references
-once, with no change to the source's eviction priority. A reader clock tick
+once, with no change to the source's eviction priority. The agreed peer clock
 can expire a wait or a Host ready hold, but cannot release a holder ticket.
+
+For the fused scheduler's no-progress check, every replica member reports
+the same pending Device offers. A PIN for a manifest containing Device
+pages counts from preparation through close voting, even if a member
+refused its local pin. Only collective closure ends that offer's wait.
+The scheduler's own wait budget never authorizes page reuse.
 
 The registered protocol reports current lease and pinned block counts.
 The legacy hard-pin timing samples were never populated by registered offers.

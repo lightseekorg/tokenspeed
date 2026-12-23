@@ -43,6 +43,12 @@ inline std::int64_t PeerDeadline(std::int64_t now_us, std::int64_t lifetime_us) 
     return deadline_us;
 }
 
+// Shared by the Rust offer protocol and the scheduler's bounded wait for
+// a Device pin. A control deadline never authorizes releasing a ticket.
+inline std::int64_t PeerControlDeadline(std::int64_t now_us) noexcept {
+    return PeerDeadline(now_us, 2'000'000);
+}
+
 // Canonicalize DP0's non-canonical "<host>:<port>/0", "/00", "/+0", etc.
 // aliases to "<host>:<port>", matching Rust `u32::parse() == Ok(0)`.
 inline std::string_view CanonicalPeerEndpoint(std::string_view endpoint) {
@@ -174,7 +180,8 @@ struct PeerFetchOperation {
 
 namespace cache {
 
-// The replica's agreed clock advances reader waits and Host ready holds.
+// The replica's agreed clock advances reader waits, Host ready holds and
+// the holder's bounded wait for Device capacity. It never expires a pin.
 struct PeerTick {
     std::int64_t now_us{0};
 };

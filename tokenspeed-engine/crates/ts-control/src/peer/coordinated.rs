@@ -773,7 +773,7 @@ impl Control {
         for m in outgoing {
             self.send(m);
         }
-        let expired = self.offers.expire(
+        let (expired, device_pending) = self.offers.expire(
             now,
             if self.require_retirement {
                 0
@@ -783,6 +783,7 @@ impl Control {
             s,
             self.pusher.as_ref(),
         );
+        s.set_peer_device_release_pending(device_pending);
         self.votes.extend(expired);
         round.events.append(&mut self.missing);
         Ok(())

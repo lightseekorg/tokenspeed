@@ -127,7 +127,7 @@ public:
     // The stall diagnostic (docs/design/scheduler.md §2): consecutive plans
     // built empty with nothing in flight before the first warning, which
     // repeats at every doubling of the streak (so a stall that never ends
-    // still logs only a few dozen lines), and the plan at which a lone
+    // still logs only a few dozen lines), and the earliest plan at which a lone
     // request behind such a stall is aborted on the fused role (§1.4): two
     // doublings after the first warning, so the warning precedes the abort
     // in every log.
@@ -309,6 +309,9 @@ public:
     std::optional<PeerFetchOperation> ReservePeerHost(const PeerLeaseId& lease, std::int32_t num_tokens, bool& retry);
     bool PinPeerOffer(const cache::PeerLookup& checkpoint, const PeerAnswer& answer, std::int64_t now_us);
     bool ClosePeerOffer(const PeerLeaseId& lease, std::int64_t now_us);
+    // The protocol publishes a replica-wide decision even when only some
+    // members could pin. Standalone schedulers use their own tickets.
+    void SetPeerDeviceReleasePending(bool pending) { peer_device_release_pending_ = pending; }
     void RetirePeerTarget(const PeerLeaseId& lease) {
         peer_target_holds_.erase(lease);
         peer_frozen_targets_.erase(lease);
@@ -512,8 +515,7 @@ private:
         // The request this build left blocked for capacity -- the first
         // whose admission failed for it, else the landed image the restore
         // phase tried first (rankedReadmissions) -- while no other request
-        // holds pages, so no release can fund it: the one the no-progress
-        // abort takes (NextExecutionPlan).
+        // holds pages. A peer offer can still release Device capacity.
         Request* blocked_alone{nullptr};
         // Whether an admission or a restore waited for capacity in this
         // build: the plan then emits every pinned Host store the scheduler
@@ -1011,7 +1013,8 @@ private:
 
     // The stall diagnostic (docs/design/scheduler.md §2), called once per
     // NextExecutionPlan. It never changes a plan.
-    void trackStalledRounds(std::size_t num_live_requests, bool plan_is_empty);
+    void trackStalledRounds(std::size_t num_live_requests, bool plan_is_empty, bool blocked_alone);
+    bool waitingForPeerDeviceRelease() const;
     std::string l1MappedHostPoolSummary() const;
 
     // One plan-building grammar per engine role: the roles share the
@@ -1095,6 +1098,8 @@ private:
     std::vector<PeerFetchOperation> peer_host_fetches_;
     std::unordered_map<PeerLeaseId, std::weak_ptr<fsm::PeerHostGrant>, PeerLeaseIdHash> peer_host_grants_;
     std::int64_t peer_now_us_{0};
+    bool peer_clock_started_{false};
+    std::optional<bool> peer_device_release_pending_;
     std::uint64_t next_peer_lease_{0};
     std::vector<PeerLookupRequest> peer_lookups_;
     std::uint64_t peer_landed_tokens_{0};
@@ -1158,6 +1163,8 @@ private:
     // that schedules work, leaves work in flight or aborts a request (the
     // no-progress abort resets it itself, its plan judged stalled before).
     std::int64_t stalled_rounds_{0};
+    // One budget per capacity stall, independent of offer arrivals and renewals.
+    std::optional<std::int64_t> peer_stall_deadline_us_;
 
     // Submission order -- the FIFO every scheduling phase walks, identical
     // on every rank because the mirrored schedulers receive identical

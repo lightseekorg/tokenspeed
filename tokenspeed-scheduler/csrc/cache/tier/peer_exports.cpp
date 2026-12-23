@@ -147,17 +147,24 @@ bool PeerExports::Pin(CacheCoordinator& coordinator, const cache::PeerLookup& ch
     if (exported.num_tokens != answer.num_tokens || !std::ranges::equal(exported.blocks, answer.pages, {}, page)) {
         return false;
     }
-    std::vector<CacheBlockRef> blocks;
-    blocks.reserve(exported.blocks.size());
-    for (auto& block : exported.blocks) blocks.push_back(std::move(block.block));
-    tickets_.emplace(answer.lease, std::move(blocks));
+    Ticket ticket;
+    ticket.blocks.reserve(exported.blocks.size());
+    for (auto& block : exported.blocks) {
+        ticket.holds_device |= block.tier == CacheTier::kDevice;
+        ticket.blocks.push_back(std::move(block.block));
+    }
+    tickets_.emplace(answer.lease, std::move(ticket));
     return true;
 }
 
 std::size_t PeerExports::NumPinnedBlocks() const {
     std::size_t pinned = 0;
-    for (const auto& [id, blocks] : tickets_) pinned += blocks.size();
+    for (const auto& [id, ticket] : tickets_) pinned += ticket.blocks.size();
     return pinned;
+}
+
+bool PeerExports::HasDevicePins() const {
+    return std::ranges::any_of(tickets_, [](const auto& entry) { return entry.second.holds_device; });
 }
 
 }  // namespace tokenspeed

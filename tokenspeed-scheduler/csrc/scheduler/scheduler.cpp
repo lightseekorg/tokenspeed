@@ -1282,22 +1282,21 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     trackStalledRounds(num_live_requests,
                        /*plan_is_empty=*/!builds_work && !has_tier_transfers && built.snapshot_stores.empty() &&
                            !has_storage_work && built.snapshot_restores.empty() && plan.aborts.empty() &&
-                           !has_shared_l2_work);
+                           !has_shared_l2_work,
+                       built.blocked_alone != nullptr);
     // The no-progress abort (docs/design/scheduler.md §1.4, §2), decided on
-    // the diagnostic's own count: at the kNoProgressAbortPlans-th consecutive
+    // the diagnostic's own count: from the kNoProgressAbortPlans-th consecutive
     // stalled plan, unless lone-request compaction moved or published
     // something in it, the request the build left blocked for capacity with
-    // no other request holding pages is aborted with a reason -- neither
-    // eviction nor compaction can ever fund its admission, nor eviction a
-    // landed image's restore that claims no cached page, so waiting would
-    // last for good. Fused role only: on the P and D roles a Submitted
+    // no other request holding pages is aborted once its bounded wait for
+    // peer Device pins ends. Fused role only: on the P and D roles a Submitted
     // request stuck so has its PD transfer registered, which a scheduler
     // abort does not conclude, so a request stuck there waits behind the
     // warning as before. The abort ends the streak, like any plan carrying
     // an abort: the next request stuck alone is judged on a streak of its
     // own.
     if (config_.role == Role::kFused && stalled_rounds_ >= kNoProgressAbortPlans && !lone_requests_.ActedInPlan() &&
-        built.blocked_alone != nullptr) {
+        built.blocked_alone != nullptr && !waitingForPeerDeviceRelease()) {
         Request& stuck = *built.blocked_alone;
         const bool restore = stuck.Is<fsm::Retracted>();
         const std::string detail = fmt::format(
@@ -1316,6 +1315,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         });
         stuck.Apply(fsm::AbortEvent{&coordinator_});
         stalled_rounds_ = 0;
+        peer_stall_deadline_us_.reset();
     }
     return plan;
 }
@@ -1412,7 +1412,15 @@ ExecutionPlan Scheduler::PreparePrefetch() {
     return plan;
 }
 
-void Scheduler::trackStalledRounds(std::size_t num_live_requests, bool plan_is_empty) {
+bool Scheduler::waitingForPeerDeviceRelease() const {
+    // Only a Device ticket can restore admission capacity. Check live tickets
+    // at the abort boundary, after this plan has tried admission and recovery.
+    if (!peer_stall_deadline_us_ || peer_now_us_ >= *peer_stall_deadline_us_) return false;
+    if (peer_device_release_pending_) return *peer_device_release_pending_;
+    return peer_offer_tickets_->HasDevicePins();
+}
+
+void Scheduler::trackStalledRounds(std::size_t num_live_requests, bool plan_is_empty, bool blocked_alone) {
     // Retained and terminal-unknown storage only protect their own addresses;
     // waiting for them cannot make a blocked request progress.
     const bool stalled = forward_allowed_ && !StorageProgressPending() && num_live_requests > 0 && plan_is_empty &&
@@ -1425,16 +1433,21 @@ void Scheduler::trackStalledRounds(std::size_t num_live_requests, bool plan_is_e
             spdlog::info("[Scheduler] scheduling resumed after {} stalled rounds", stalled_rounds_);
         }
         stalled_rounds_ = 0;
+        peer_stall_deadline_us_.reset();
         return;
     }
     ++stalled_rounds_;
+    // A standalone caller that never drives PeerTick retains the plan limit.
+    if (blocked_alone && peer_clock_started_ && config_.role == Role::kFused && !peer_stall_deadline_us_) {
+        peer_stall_deadline_us_ = PeerControlDeadline(peer_now_us_);
+    }
     if (stalled_rounds_ >= kStalledRoundsBeforeWarning &&
         std::has_single_bit(static_cast<std::uint64_t>(stalled_rounds_))) {
         spdlog::warn(
             "[Scheduler] no work scheduled for {} consecutive rounds with {} live requests and nothing in flight "
             "(waiting={}, prefilling={}, decoding={}; device LCM blocks active={}, empty={}, total={}{}); "
-            "they cannot progress until a request is aborted (on the fused role a lone request is aborted after {} "
-            "such plans)",
+            "on the fused role a lone request may be aborted after {} such plans once any wait for peer Device "
+            "pins ends",
             stalled_rounds_, num_live_requests, WaitingSize(), PrefillSize(), DecodingSize(), ActiveLcmBlocks(),
             EmptyLcmBlocks(), coordinator_.TotalLcmBlocks(), l1MappedHostPoolSummary(), kNoProgressAbortPlans);
     }

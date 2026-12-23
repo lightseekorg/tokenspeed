@@ -479,7 +479,8 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         a.tick(100, None, None, Duration::from_secs(1), now, &mut round);
         assert!(a.finished());
         for (h, c) in offers.iter_mut().zip(&caches) {
-            h.expire(now, 0, &mut c.lock(), &NoPush);
+            let (_, pending) = h.expire(now, 0, &mut c.lock(), &NoPush);
+            assert!(!pending, "a lookup alone holds no Device pages");
         }
         if let Some(rank) = evict {
             assert!(caches[rank].lock().clear_cache());
@@ -565,6 +566,11 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
             );
             let v = v.unwrap();
             assert_eq!(v.value != 0, evict != Some(rank));
+            let (_, pending) = h.expire(now, 0, &mut c.lock(), &NoPush);
+            assert!(
+                pending,
+                "even the member that refused PIN waits for the vote"
+            );
             votes.push(v);
         }
         let ok = evict.is_none();
@@ -628,6 +634,8 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
         let mut closed = Vec::new();
         for (h, c) in offers.iter_mut().zip(&caches) {
             let (_, v) = h.close(key, new.id, disposition, &NoPush, now + 1);
+            let (_, pending) = h.expire(now + 1, 0, &mut c.lock(), &NoPush);
+            assert!(pending, "Device pins can remain until all members drain");
             closed.push(v.unwrap());
             assert_eq!(
                 h.pin(
@@ -652,6 +660,8 @@ fn delayed_checkpoint_reads(wait: impl Fn() -> i64) {
                     .or(ack);
             }
             assert_eq!(caches[rank].lock().peer_stats().pinned_blocks, 0);
+            let (_, pending) = h.expire(now + 1, 0, &mut caches[rank].lock(), &NoPush);
+            assert!(!pending, "CLOSED ends the wait on every member");
             let Some(Message::Ack(k, id, d, c)) = ack else {
                 panic!("no closure")
             };

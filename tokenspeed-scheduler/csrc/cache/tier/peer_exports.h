@@ -43,10 +43,15 @@ public:
 
     std::size_t NumLeases() const { return tickets_.size(); }
     std::size_t NumPinnedBlocks() const;
+    bool HasDevicePins() const;
 
 private:
+    struct Ticket {
+        std::vector<CacheBlockRef> blocks;
+        bool holds_device{false};
+    };
     std::int32_t max_leases_;
-    std::unordered_map<PeerLeaseId, std::vector<CacheBlockRef>, PeerLeaseIdHash> tickets_;
+    std::unordered_map<PeerLeaseId, Ticket, PeerLeaseIdHash> tickets_;
 };
 
 }  // namespace tokenspeed

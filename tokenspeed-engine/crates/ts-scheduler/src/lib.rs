@@ -1006,6 +1006,11 @@ mod ffi {
 
         fn cache_event_protocol_version() -> u32;
 
+        /// Saturating deadline for a peer control exchange on the replica clock.
+        #[namespace = "tokenspeed"]
+        #[cxx_name = "PeerControlDeadline"]
+        fn peer_control_deadline(now_us: i64) -> i64;
+
         fn install_cache_event_observer(
             scheduler: Pin<&mut Scheduler>,
             observer: Box<CacheEventObserver>,
@@ -1052,6 +1057,8 @@ mod ffi {
             lease: &PeerLeaseView,
             now_us: i64,
         ) -> Result<bool>;
+        #[cxx_name = "SetPeerDeviceReleasePending"]
+        fn set_peer_device_release_pending(self: Pin<&mut Scheduler>, pending: bool);
         fn take_peer_lookups(scheduler: Pin<&mut Scheduler>) -> Vec<PeerLookupView>;
         fn answer_peer_lookup(
             scheduler: &Scheduler,
@@ -1200,6 +1207,7 @@ mod ffi {
     }
 }
 
+pub use ffi::peer_control_deadline;
 pub use ffi::{
     BlockTableView, CacheEvent, CacheEventKind, CacheGroupPages, CacheObservation,
     CacheObservationKind, CacheOpKind, CacheOpView, CacheReleaseView, DiskDoneView, DiskOpKind,
@@ -1457,6 +1465,11 @@ impl Scheduler {
     ) -> Result<(), cxx::Exception> {
         let _span = profile::span("Scheduler::advance_peer");
         ffi::advance_peer(self.pinned(), now_us, events)
+    }
+
+    /// Publish the replica's outstanding Device offers after applying peer votes.
+    pub fn set_peer_device_release_pending(&mut self, pending: bool) {
+        self.pinned().set_peer_device_release_pending(pending);
     }
 
     /// Enable independent reservations into the Host landing tier.

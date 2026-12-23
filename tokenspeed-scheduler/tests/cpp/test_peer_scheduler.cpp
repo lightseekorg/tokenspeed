@@ -2100,6 +2100,156 @@ TEST(PeerSchedulerLeaseSafetyTest, PinnedOffersBlockClearUntilCloseAndStaleOffer
     EXPECT_EQ(holder.GetPeerStats().leases, 0u);
 }
 
+void ExpectCapacityStall(Scheduler& holder, std::int64_t rounds) {
+    for (std::int64_t i = 0; i < rounds; ++i) {
+        const auto plan = Plan(holder);
+        ASSERT_TRUE(plan.aborts.empty()) << i;
+        ASSERT_TRUE(PrefillRows(plan).empty()) << i;
+    }
+}
+
+class PeerNoProgressTest : public ::testing::Test {
+protected:
+    static constexpr std::int64_t kStartUs = 1'000'000;
+    static constexpr std::int64_t kDeadlineUs = kStartUs + 2'000'000;
+
+    static SchedulerConfig Config() {
+        auto cfg = PeerConfigFor("holder");
+        cfg.device_allocator.total_pages = cfg.cache_groups.front().total_pages = 9;
+        cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+        return cfg;
+    }
+
+    void SetUp() override {
+        auto warm = MakeAlignedTokens(4, kP, 100);
+        warm.push_back(900);
+        WarmOnHolder(holder, warm);
+        offer = MakeOffer(holder, {.lease = {.reader = "reader", .id = 1},
+                                   .prefix_hashes = holder.PrefixHashesForTokens(warm),
+                                   .tokens = warm,
+                                   .max_tokens = 4 * kP});
+        ASSERT_EQ(offer.answer.num_tokens, 4 * kP);
+        ASSERT_TRUE(holder.PinPeerOffer(offer.checkpoint, offer.answer, kStartUs));
+
+        // Three unpinned pages are protected by this request's prefix hit.
+        // Only one page remains for its two new pages and decode reserve.
+        auto prompt = MakeAlignedTokens(3, kP, 5000);
+        auto local = prompt;
+        local.push_back(9001);
+        auto& cache = SchedulerTestAccess::Coordinator(holder);
+        std::vector<BlockTable> tables(1);
+        ASSERT_TRUE(AdmitForTest(cache, tables, 3 * kP));
+        CacheFullBlocksForTest(cache, tables, holder.PrefixHashesForTokens(local));
+        cache.Free(tables);
+        const auto suffix = MakeAlignedTokens(2, kP, 8000);
+        prompt.insert(prompt.end(), suffix.begin(), suffix.end());
+        blocked = {.request_id = "blocked", .tokens = std::move(prompt), .max_new_tokens = 1};
+        holder.SubmitRequests({blocked});
+    }
+
+    Scheduler holder{Config()};
+    RequestSpec blocked;
+    Offer offer;
+};
+
+TEST_F(PeerNoProgressTest, DeviceOfferCanCloseAfterThePlanLimit) {
+    Send(holder, cache::PeerTick{.now_us = kStartUs});
+    ASSERT_NO_FATAL_FAILURE(ExpectCapacityStall(holder, 1));
+    Send(holder, cache::PeerTick{.now_us = kStartUs + 100'000});
+    ASSERT_NO_FATAL_FAILURE(ExpectCapacityStall(holder, Scheduler::kNoProgressAbortPlans));
+    ASSERT_TRUE(holder.ClosePeerOffer(offer.answer.lease, kStartUs + 100'000));
+    EXPECT_EQ(PrefillRows(Plan(holder)), (std::vector<std::pair<std::string, std::int32_t>>{{"blocked", 3 * kP}}));
+}
+
+TEST_F(PeerNoProgressTest, OverlappingPinsDoNotRenewTheWaitOrExpireWithTheRequest) {
+    Send(holder, cache::PeerTick{.now_us = kStartUs});
+    ASSERT_NO_FATAL_FAILURE(ExpectCapacityStall(holder, Scheduler::kNoProgressAbortPlans));
+    Send(holder, cache::PeerTick{.now_us = kDeadlineUs - 1});
+    auto second = offer;
+    ++second.answer.lease.id;
+    second.checkpoint.lease = second.answer.lease;
+    ASSERT_TRUE(holder.PinPeerOffer(second.checkpoint, second.answer, kDeadlineUs - 1));
+    ASSERT_TRUE(Plan(holder).aborts.empty());
+    Send(holder, cache::PeerTick{.now_us = kDeadlineUs});
+    const auto plan = Plan(holder);
+    ASSERT_EQ(plan.aborts.size(), 1u);
+    EXPECT_EQ(plan.aborts.front().reason, AbortReason::kNoProgress);
+    EXPECT_EQ(holder.GetPeerStats().leases, 2u);
+
+    // A scheduler abort ends the streak, so a new blocker gets its own budget.
+    blocked.request_id = "next";
+    holder.SubmitRequests({blocked});
+    ASSERT_NO_FATAL_FAILURE(ExpectCapacityStall(holder, Scheduler::kNoProgressAbortPlans));
+    ASSERT_TRUE(holder.ClosePeerOffer(offer.answer.lease, kDeadlineUs));
+    ASSERT_TRUE(holder.ClosePeerOffer(second.answer.lease, kDeadlineUs));
+    EXPECT_EQ(PrefillRows(Plan(holder)), (std::vector<std::pair<std::string, std::int32_t>>{{"next", 3 * kP}}));
+}
+
+TEST_F(PeerNoProgressTest, ExpiredWaitStillRequiresThePlanLimit) {
+    Send(holder, cache::PeerTick{.now_us = kStartUs});
+    ASSERT_NO_FATAL_FAILURE(ExpectCapacityStall(holder, 1));
+    Send(holder, cache::PeerTick{.now_us = kDeadlineUs});
+    ASSERT_NO_FATAL_FAILURE(ExpectCapacityStall(holder, Scheduler::kNoProgressAbortPlans - 2));
+    const auto plan = Plan(holder);
+    ASSERT_EQ(plan.aborts.size(), 1u);
+    EXPECT_EQ(plan.aborts.front().reason, AbortReason::kNoProgress);
+}
+
+TEST_F(PeerNoProgressTest, StandaloneWithoutPeerTicksKeepsThePlanLimit) {
+    ASSERT_NO_FATAL_FAILURE(ExpectCapacityStall(holder, Scheduler::kNoProgressAbortPlans - 1));
+    const auto plan = Plan(holder);
+    ASSERT_EQ(plan.aborts.size(), 1u);
+    EXPECT_EQ(plan.aborts.front().reason, AbortReason::kNoProgress);
+}
+
+TEST_F(PeerNoProgressTest, ReplicaDecisionOverridesALocalTicket) {
+    Send(holder, cache::PeerTick{.now_us = kStartUs});
+    holder.SetPeerDeviceReleasePending(true);
+    ASSERT_NO_FATAL_FAILURE(ExpectCapacityStall(holder, Scheduler::kNoProgressAbortPlans));
+    holder.SetPeerDeviceReleasePending(false);
+    const auto plan = Plan(holder);
+    ASSERT_EQ(plan.aborts.size(), 1u);
+    EXPECT_EQ(plan.aborts.front().reason, AbortReason::kNoProgress);
+    EXPECT_EQ(holder.GetPeerStats().leases, 1u);
+}
+
+TEST(PeerSchedulerLeaseSafetyTest, HostOnlyOfferDoesNotDeferNoProgress) {
+    Scheduler holder{PeerConfigFor("holder")};
+    auto warm = MakeAlignedTokens(4, kP);
+    warm.push_back(999);
+    WarmOnHolder(holder, warm);
+    ASSERT_TRUE(holder.ClearL1Cache());
+    const auto offer = MakeOffer(holder, {.lease = {.reader = "reader", .id = 1},
+                                          .prefix_hashes = holder.PrefixHashesForTokens(warm),
+                                          .tokens = warm,
+                                          .max_tokens = 4 * kP});
+    ASSERT_TRUE(holder.PinPeerOffer(offer.checkpoint, offer.answer, 1));
+    ASSERT_TRUE(
+        std::ranges::all_of(offer.answer.pages, [](const auto& page) { return page.tier == CacheTier::kHost; }));
+    auto& pool = SchedulerTestAccess::Pool(holder);
+    const auto held = pool.AcquireBlocks(0, pool.NumLcmBlocks());
+    holder.SubmitRequests({{.request_id = "blocked", .tokens = MakeAlignedTokens(2, kP, 100)}});
+    Send(holder, cache::PeerTick{.now_us = 1});
+    ASSERT_NO_FATAL_FAILURE(ExpectCapacityStall(holder, Scheduler::kNoProgressAbortPlans - 1));
+    const auto plan = Plan(holder);
+    ASSERT_EQ(plan.aborts.size(), 1u);
+    EXPECT_EQ(plan.aborts.front().reason, AbortReason::kNoProgress);
+}
+
+TEST(PeerSchedulerLeaseSafetyTest, MemberWithoutALocalTicketWaitsForTheReplica) {
+    Scheduler holder{PeerConfigFor("holder")};
+    auto& pool = SchedulerTestAccess::Pool(holder);
+    const auto held = pool.AcquireBlocks(0, pool.NumLcmBlocks());
+    holder.SubmitRequests({{.request_id = "blocked", .tokens = MakeAlignedTokens(2, kP)}});
+    Send(holder, cache::PeerTick{.now_us = 0});
+    holder.SetPeerDeviceReleasePending(true);
+    ASSERT_NO_FATAL_FAILURE(ExpectCapacityStall(holder, Scheduler::kNoProgressAbortPlans));
+    holder.SetPeerDeviceReleasePending(false);
+    const auto plan = Plan(holder);
+    ASSERT_EQ(plan.aborts.size(), 1u);
+    EXPECT_EQ(plan.aborts.front().reason, AbortReason::kNoProgress);
+}
+
 TEST(PeerSchedulerLeaseSafetyTest, FusedAbortKeepsHostTargetsUntilFetchCompletion) {
     Scheduler holder{PeerConfigFor("holder")};
     const auto prefix = MakeAlignedTokens(4, kP, 100);
