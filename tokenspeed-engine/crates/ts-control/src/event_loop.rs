@@ -4361,6 +4361,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         },
                     ));
             }
+            Effect::PrefillWork => {
+                let internal_state = self
+                    .outputs
+                    .prefill_work(self.in_flight.iter().map(|flight| &flight.batch));
+                self.controls.reply(ControlOutput::GetInternalState(
+                    ts_wire::control::GetInternalStateReqOutput {
+                        rid: None,
+                        http_worker_ipc: None,
+                        internal_state,
+                    },
+                ));
+            }
             Effect::AdmissionSnapshot => {
                 // Version 1 rounds demand up to 1024-token buckets. Bump the
                 // contract version if the curve's bucketing semantics change;

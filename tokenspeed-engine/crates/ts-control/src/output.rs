@@ -1028,6 +1028,61 @@ impl OutputProcessor {
         self.role
     }
 
+    /// Read a full snapshot only on demand. Count every unfenced chunk, even
+    /// after abort. Add just the unscheduled tail of each live request. The
+    /// first forward starts at extend_prefix_len, so replay costs real work.
+    pub(crate) fn prefill_work<'a>(
+        &self,
+        in_flight: impl Iterator<Item = &'a ForwardBatchView>,
+    ) -> ts_wire::Dict<ts_wire::Value, ts_wire::Value> {
+        use ts_wire::Value;
+        if self.role != Role::Prefill {
+            return ts_wire::Dict(Vec::new());
+        }
+        let mut scheduled = HashMap::new();
+        let mut remaining = 0i64;
+        for batch in in_flight {
+            for i in 0..batch.num_extends {
+                let len = i64::from(batch.input_lengths[i]);
+                remaining += len;
+                scheduled.insert(
+                    batch.request_ids[i].as_str(),
+                    i64::from(batch.extend_prefix_lens[i]) + len,
+                );
+            }
+        }
+        let mut waiting = Vec::new();
+        let mut admitted = Vec::new();
+        for (rid, state) in &self.states {
+            if state.to_abort || state.prefill_finished() {
+                // A terminal row may still own a transfer or an in-flight chunk.
+                admitted.push(Value::Str(rid.clone()));
+                continue;
+            }
+            let end = scheduled
+                .get(rid.as_str())
+                .copied()
+                .unwrap_or(state.computed_length);
+            if end == 0 {
+                waiting.push((Value::Str(rid.clone()), state.prompt_len.into()));
+            } else {
+                remaining += (state.prompt_len - end).max(0);
+                admitted.push(Value::Str(rid.clone()));
+            }
+        }
+        for rid in scheduled.keys() {
+            if !self.states.contains_key(*rid) {
+                admitted.push(Value::from(*rid));
+            }
+        }
+        ts_wire::Dict(vec![
+            ("prefill_work_version".into(), 1i64.into()),
+            ("remaining".into(), remaining.into()),
+            ("waiting".into(), Value::Map(waiting)),
+            ("covered".into(), Value::Array(admitted)),
+        ])
+    }
+
     /// The verify width with speculation.
     pub fn spec_num_tokens(&self) -> Option<usize> {
         self.spec_num_tokens
@@ -2671,6 +2726,77 @@ mod tests {
             p,
             rid.to_owned(),
             RequestState::new(vec![0; prompt as usize], max_new, stops, true, None, false),
+        );
+    }
+
+    #[test]
+    fn prefill_work_tracks_real_chunks_without_metrics() {
+        use ts_wire::Value;
+        let mut p = processor(None);
+        assert!(p.prefill_work(std::iter::empty()).0.is_empty());
+        p.role = Role::Prefill;
+        p.metrics_enabled = false;
+        register(&mut p, "r", 24, 1, &[]);
+        let check =
+            |p: &OutputProcessor, batches: &[&ForwardBatchView], remaining: i64, waiting: bool| {
+                let snapshot = p.prefill_work(batches.iter().copied());
+                let field = |name: &str| {
+                    snapshot
+                        .0
+                        .iter()
+                        .find(|(k, _)| k == &Value::from(name))
+                        .unwrap()
+                        .1
+                        .clone()
+                };
+                assert_eq!(field("remaining"), Value::from(remaining));
+                assert_eq!(
+                    field("waiting"),
+                    Value::Map(if waiting {
+                        vec![("r".into(), 24i64.into())]
+                    } else {
+                        vec![]
+                    })
+                );
+                assert_eq!(
+                    field("covered"),
+                    Value::Array(if waiting { vec![] } else { vec!["r".into()] })
+                );
+            };
+        check(&p, &[], 0, true);
+        let mut a = batch(&[("r", 4, 8, 24)], 1);
+        a.extend_replay_lens[0] = 2;
+        let b = batch(&[("r", 8, 12, 24)], 1);
+        check(&p, &[&a], 16, false);
+        check(&p, &[&a, &b], 16, false);
+        p.commit(&a, None, &result(&[], &[0])).unwrap();
+        check(&p, &[&b], 12, false);
+        p.commit(&b, None, &result(&[], &[0])).unwrap();
+        check(&p, &[], 4, false);
+        let last = batch(&[("r", 4, 20, 24)], 1);
+        check(&p, &[&last], 4, false);
+        p.commit(&last, None, &result(&[7], &[1])).unwrap();
+        assert_eq!(p.prefill_work(std::iter::empty()).0[1].1, Value::from(0i64));
+    }
+
+    #[test]
+    fn prefill_work_abort_keeps_only_unfenced_chunks() {
+        let mut p = processor(None);
+        p.role = Role::Prefill;
+        register(&mut p, "r", 24, 1, &[]);
+        let a = batch(&[("r", 4, 8, 24)], 1);
+        p.mark_abort("r", false);
+        for active in [true, false] {
+            if !active {
+                p.states.remove("r");
+            }
+            let snapshot = p.prefill_work(std::iter::once(&a));
+            assert_eq!(snapshot.0[1].1, ts_wire::Value::from(4i64));
+            assert_eq!(snapshot.0[2].1, ts_wire::Value::Map(vec![]));
+        }
+        assert_eq!(
+            p.prefill_work(std::iter::empty()).0[1].1,
+            ts_wire::Value::from(0i64)
         );
     }
 

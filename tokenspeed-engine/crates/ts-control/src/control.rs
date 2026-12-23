@@ -356,6 +356,8 @@ pub struct Controls {
 pub enum Effect {
     /// Poll native slot and cache capacity on the control thread.
     AdmissionSnapshot,
+    /// Snapshot live prefill work on the same thread as dispatch and commit.
+    PrefillWork,
     /// Read-only query of successful shared-store object confirmations.
     SharedPrefixPublication(String, Vec<i32>, i32),
     /// Cache metadata changes, executed by the control thread on every replica rank.
@@ -821,6 +823,10 @@ impl Controls {
                     http_worker_ipc: None,
                     is_sleeping,
                 }));
+            }
+            ControlRequest::GetInternalState(q) if matches!(&q.rid, Some(ts_wire::StrOrList::One(name)) if name == "prefill_work_v1") =>
+            {
+                return Effect::PrefillWork;
             }
             ControlRequest::GetInternalState(_) => {
                 self.reply(ControlOutput::GetInternalState(

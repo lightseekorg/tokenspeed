@@ -6782,6 +6782,56 @@ async fn pending_decode_embeddings_leave_text_capacity_and_do_not_register_a_rec
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn prefill_work_snapshot_crosses_control_wire_and_excludes_decode() {
+    use ts_wire::{control::GetInternalStateReq, StrOrList, Value};
+    let (p, d, _wire) = start_pd_pair(1, Layout::Single, Tiers::DeviceOnly, Setup::default()).await;
+    let sample = |enabled: bool| {
+        ControlRequest::GetInternalState(GetInternalStateReq {
+            rid: enabled.then(|| StrOrList::One("prefill_work_v1".to_owned())),
+            http_worker_ipc: None,
+        })
+    };
+    for (engine, enabled, supported) in [(&p, false, false), (&d, true, false), (&p, true, true)] {
+        let replies = engine.client.control(sample(enabled)).await.unwrap();
+        let [ControlOutput::GetInternalState(reply)] = replies.as_slice() else {
+            panic!("missing rank")
+        };
+        let fields = &reply.internal_state.0;
+        if supported {
+            assert!(fields.contains(&("prefill_work_version".into(), 1i64.into())));
+            assert!(fields.contains(&("dp_rank".into(), 0i64.into())));
+            assert!(fields.contains(&("remaining".into(), 0i64.into())));
+            assert!(fields.contains(&("waiting".into(), Value::Map(vec![]))));
+            assert!(fields.contains(&("covered".into(), Value::Array(vec![]))));
+        } else {
+            assert!(fields.is_empty());
+        }
+    }
+    // P cannot dispatch until its peer arrives. Add and the observation
+    // share one ordered connection, so waiting is deterministic here.
+    let request = disaggregated("waiting", 91, 40, 4);
+    let stream = p.client.generate(request.clone()).await.unwrap();
+    let observe = || async {
+        let replies = p.client.control(sample(true)).await.unwrap();
+        let [ControlOutput::GetInternalState(reply)] = replies.as_slice() else {
+            panic!("missing prefill snapshot")
+        };
+        reply.internal_state.0.clone()
+    };
+    assert!(observe().await.contains(&(
+        "waiting".into(),
+        Value::Map(vec![("waiting".into(), 40i64.into())]),
+    )));
+    let (prefilled, decoded) = tokio::join!(collect(stream), run(&d.client, request));
+    assert_eq!(tokens(&prefilled), [1000]);
+    assert_eq!(tokens(&decoded), [1000, 1001, 1002, 1003]);
+    let drained = observe().await;
+    assert!(drained.contains(&("remaining".into(), 0i64.into())));
+    assert!(drained.contains(&("waiting".into(), Value::Map(vec![]))));
+    assert!(drained.contains(&("covered".into(), Value::Array(vec![]))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_prefill_under_deferred_allocation_computes_before_its_destination_and_sends_once_granted(
 ) {
     for depth in [0, 1] {
