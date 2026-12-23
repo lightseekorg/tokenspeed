@@ -204,6 +204,19 @@ def test_rocm_fair_share_ignores_whole_core_rounding(monkeypatch, amd_launcher):
     assert _amd_worker_masks(amd_launcher, 3) == [{0}, {1}, {2}]
 
 
+def test_rocm_fair_share_accepts_exactly_half(monkeypatch, amd_launcher):
+    # Two nodes with 16 two-thread cores, one allowed thread per core: five
+    # workers divide the 16 allowed CPUs of node 0, half of its 32.
+    amd_launcher.update(range(32))
+    near = [[*range(16), *range(32, 48)]] * 5
+    monkeypatch.setattr(amd_affinity, "run_device_probe", lambda *_, **__: near)
+    monkeypatch.setattr(
+        amd_affinity, "_physical_cores", lambda cpus: [(cpu,) for cpu in sorted(cpus)]
+    )
+    expected = [{*range(cpu, cpu + 3)} for cpu in range(0, 15, 3)]
+    assert _amd_worker_masks(amd_launcher, 5) == expected
+
+
 @pytest.mark.parametrize(
     "mode",
     [

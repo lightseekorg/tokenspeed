@@ -28,6 +28,7 @@ import os
 import sys
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
+from fractions import Fraction
 from pathlib import Path
 
 from tokenspeed_kernel.worker_affinity import (
@@ -105,8 +106,9 @@ def _slice_cpus(
         for i, device_id in enumerate(devices):
             own = cores[i * count : (i + 1) * count]
             slices[device_id] = tuple(sorted(cpu for core in own for cpu in core))
-        local_share = len(local_cpus[devices[0]]) / len(devices)
-        fair_share = min(len(allowed) / len(local_cpus), local_share)
+        # Exact: rounding must not reject a slice of exactly half the fair share.
+        local_share = Fraction(len(local_cpus[devices[0]]), len(devices))
+        fair_share = min(Fraction(len(allowed), len(local_cpus)), local_share)
         # The smallest slice's CPUs per core, times the cores before rounding.
         smallest = min(len(slices[device_id]) for device_id in devices)
         if 2 * smallest * len(cores) < fair_share * count * len(devices):
