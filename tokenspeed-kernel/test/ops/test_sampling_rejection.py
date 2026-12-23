@@ -401,6 +401,15 @@ def test_dflash2_incremental_walk_matches_full_path(steps, width, device):
     actual = _walk(ids, scores, anchors, pools, incremental=True)
     for result, reference in zip(actual, expected, strict=True):
         assert torch.equal(result, reference)
+    # Non-contiguous column view (e.g. block_ids[:, 0]) must preserve every row's anchor.
+    block = torch.zeros((6, steps + 1), dtype=anchors.dtype, device=device)
+    block[:, 0] = anchors
+    strided_anchors = block[:, 0]
+    assert not strided_anchors.is_contiguous()
+    for incremental in (False, True):
+        strided = _walk(ids, scores, strided_anchors, pools, incremental=incremental)
+        for result, reference in zip(strided, expected, strict=True):
+            assert torch.equal(result, reference)
 
 
 def test_dflash2_sample_path_validates_step_and_score_shape(device: str) -> None:
