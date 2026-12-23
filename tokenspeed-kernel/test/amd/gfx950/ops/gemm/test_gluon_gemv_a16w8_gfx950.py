@@ -226,6 +226,31 @@ def test_mv_fp8_weight_supported_fails_under_an_override_and_off_the_gpu():
     assert not mv_fp8_weight_supported(x.cpu(), weight.cpu())
 
 
+def test_mv_fp8_weight_supported_stops_at_the_buffer_range():
+    """The GEMV addresses its weight with 32-bit byte offsets: a 2 GiB weight
+    keeps the 16-bit projection, and the largest one below that still reads
+    its last rows."""
+    k = 8192
+    n = 2**31 // k - 1
+    x = torch.randn(7, k, device="cuda", dtype=torch.bfloat16)
+    row = torch.zeros((1, k), dtype=torch.float8_e4m3fn, device="cuda")
+    assert mv_fp8_weight_supported(x, row.expand(n, k))
+    assert not mv_fp8_weight_supported(x, row.expand(n + 1, k))
+
+    tail, tail_scale = _quantize(torch.randn(2, k, device="cuda") / k**0.5)
+    weight = torch.zeros((n, k), dtype=torch.float8_e4m3fn, device="cuda")
+    weight[-2:] = tail
+    scale = torch.ones(n, device="cuda")
+    scale[-2:] = tail_scale
+    out = mv_fp8_weight(x, weight, scale)
+    torch.testing.assert_close(
+        out[:, -2:],
+        _reference(x, tail, tail_scale),
+        rtol=_RTOL[torch.bfloat16],
+        atol=_ATOL,
+    )
+
+
 @pytest.mark.parametrize("m", [1, 3, 4, 8, 13, 16, 24, 32])
 @pytest.mark.parametrize("n,k", _MEASURED_SHAPES)
 def test_measured_tiles_match_reference(m, n, k):

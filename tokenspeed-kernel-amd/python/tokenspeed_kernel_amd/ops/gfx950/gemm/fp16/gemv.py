@@ -1101,9 +1101,12 @@ def prefers_gluon_gemv_a16w8_gfx950(m: int, n: int, k: int) -> bool:
 
 
 def supports_gluon_gemv_a16w8_gfx950(m: int, n: int, k: int) -> bool:
-    """Shapes the FP8-weight GEMV handles: ``1 <= M <= 128`` and K a multiple
-    of 16 (whole 16-byte weight loads)."""
-    return 1 <= m <= A16W8_MAX_M and n >= 1 and k % 16 == 0 and k >= 64
+    """Shapes the FP8-weight GEMV handles: ``1 <= M <= 128``, K a multiple of
+    16 (whole 16-byte weight loads) and a weight below 2 GiB, which its 32-bit
+    buffer offsets can address."""
+    return (
+        1 <= m <= A16W8_MAX_M and n >= 1 and k % 16 == 0 and k >= 64 and n * k < 2**31
+    )
 
 
 def supports_gluon_gemv_a16w16_gfx950(m: int, n: int, k: int) -> bool:
