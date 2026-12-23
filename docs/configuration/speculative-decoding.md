@@ -262,6 +262,19 @@ verifier reads the recorded dense distribution for every position.
   vocabulary logits to the request owners. Idle ranks participate in the
   exchange whenever another rank in the group has rows.
 
+### DeepSeek V4.1 DSpark with a sharded LM head
+
+For small decode batches on GB200 or GB300, try `--lm-head-tp-size 4` with
+attention DP and TP1 for attention and dense layers. The size sets how many
+consecutive ranks share one LM head. Decode can overlap projection with
+communication within a host or across hosts with NVLink fabric memory
+available on every rank in the group. The default replicated head can be
+faster at high concurrency because it avoids exchanging logits.
+
+Sharding a BF16 head across DP ranks changes draft base logits from FP32
+to BF16, which can affect acceptance length. Markov correction and recorded
+proposal probabilities remain FP32.
+
 ### Dense proposals across PD
 
 Match the model, draft, output vocabulary, numerical mode, sampling parameters
