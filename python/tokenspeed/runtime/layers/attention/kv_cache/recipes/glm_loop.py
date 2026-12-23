@@ -18,8 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+from dataclasses import replace
 from functools import cached_property
 
+from typing_extensions import override
+
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import (
+    CacheGroupDeclaration,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
     OrdinaryRecipe,
     mla_layer_fields,
@@ -44,6 +50,22 @@ class GlmLoopRecipe(OrdinaryRecipe):
                 layer_types=self.layer_types,
                 sliding_window_tokens=self.sliding_window_tokens,
             )
+        )
+
+    @override
+    def groups(self) -> tuple[CacheGroupDeclaration, ...]:
+        # KVP shards the history. A window stays whole on every rank, so the
+        # merge with the shards' partials counts its keys once.
+        return tuple(
+            (
+                (
+                    replace(spec, shard_count=self.attn_config.kvp_size)
+                    if spec.group_id == FULL_ATTENTION
+                    else spec
+                ),
+                fields,
+            )
+            for spec, fields in super().groups()
         )
 
     def fields_for_layer(self, layer_id: int, group_id: str, occurrence: int):

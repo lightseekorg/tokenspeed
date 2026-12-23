@@ -5722,6 +5722,7 @@ def _warm_prefill_topk(
     page_size: int,
     q_len_per_req: int,
     emit_positions: bool,
+    flashinfer_ties: bool,
 ) -> None:
     """Compile, without launching, the selection kernels other prefill
     batches pick around these arguments: every one-block plan and the
@@ -5738,7 +5739,7 @@ def _warm_prefill_topk(
             out=out,
             lens_out=lens_out,
             emit_positions=emit_positions,
-            flashinfer_ties=False,
+            flashinfer_ties=flashinfer_ties,
             compile_only=True,
             waves_per_eu=waves_per_eu,
         )
@@ -5755,7 +5756,7 @@ def _warm_prefill_topk(
                 q_len_per_req=q_len_per_req,
                 is_decode=False,
                 emit_positions=emit_positions,
-                flashinfer_ties=False,
+                flashinfer_ties=flashinfer_ties,
                 plan=plan,
                 out=out,
                 lens_out=lens_out,
@@ -5775,7 +5776,7 @@ def _warm_prefill_topk(
         page_size=page_size,
         q_len_per_req=q_len_per_req,
         emit_positions=emit_positions,
-        flashinfer_ties=False,
+        flashinfer_ties=flashinfer_ties,
         compile_only=True,
     )
 
@@ -5956,6 +5957,7 @@ def _dsa_topk_indices(
             page_size=page_size,
             q_len_per_req=q_len_per_req,
             emit_positions=emit_positions,
+            flashinfer_ties=False,
         )
 
     rows, cols = logits.shape

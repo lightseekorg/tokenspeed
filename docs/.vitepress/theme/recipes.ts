@@ -1662,6 +1662,31 @@ export const recipes: Recipe[] = [
           "--speculative-num-steps 3",
           "--speculative-num-draft-tokens 4"
         ],
+        options: [
+          {
+            id: "kv",
+            label: "KV cache",
+            default: "standard",
+            choices: [
+              { id: "standard", label: "Standard" },
+              {
+                id: "sharded",
+                label: "Sharded: 16 or more requests with long shared histories",
+                remove: ["--decode-monokernel", "--disable-prefix-caching"],
+                set: [
+                  "--kv-parallel-size 8",
+                  "--decode-context-parallel-size 8",
+                  "--max-model-len 1048576",
+                  "--enable-prefix-caching",
+                  "--max-num-seqs 16",
+                  "--cudagraph-capture-sizes 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16",
+                  "--prefill-decode-interval 80",
+                  "--prefill-decode-min-interval 8"
+                ]
+              }
+            ]
+          }
+        ],
         verify: readiness
       }
     ]

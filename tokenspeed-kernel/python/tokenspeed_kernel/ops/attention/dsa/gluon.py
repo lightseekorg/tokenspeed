@@ -282,7 +282,9 @@ if current_platform().is_amd:
     def gluon_dsa_prefill_topk_flashinfer_gfx950(
         *args, logits_dtype: torch.dtype, **kwargs
     ):
-        return _dsa_prefill_topk_flashinfer_impl(*args, **kwargs)
+        return _dsa_prefill_topk_flashinfer_impl(
+            *args, warm_variants=is_warming_up(), **kwargs
+        )
 
     # E4M3 queries share each gathered key tile across rows; BF16 stays standard.
     @register_kernel(
@@ -1131,6 +1133,70 @@ if current_platform().is_amd:
         DSAIndexCandidatePages,
     )
 
+    def _compact_candidate_pages(
+        pages: DSAIndexCandidatePages | None,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        causal_lens: torch.Tensor,
+        page_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The planned compact pages, positions and ``[rows]`` lengths, or
+        this call's own."""
+        from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
+            compact_index_pages,
+        )
+
+        if pages is not None:
+            return pages.pages, pages.positions, pages.lengths.reshape(-1)
+        physical, positions, lengths = compact_index_pages(
+            local_page_table,
+            query_requests,
+            causal_lens,
+            page_size,
+            query_group_size=1,
+        )
+        return physical, positions, lengths.reshape(-1)
+
+    def _select_compact_candidates(
+        scores: torch.Tensor,
+        positions: torch.Tensor,
+        lengths: torch.Tensor,
+        page_size: int,
+        topk: int,
+        scores_out: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each row's exact top-k over its first ``lengths`` compact scores,
+        as logical offsets and scores."""
+        from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
+            gather_index_candidates,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
+            gluon_dsa_row_bounded_logical_topk_gfx950,
+        )
+
+        if not 0 < topk <= 2048:
+            raise ValueError("gfx950 owned-page top-k supports at most 2048 candidates")
+        select_width = next(width for width in (512, 1024, 2048) if width >= topk)
+        # Owned rows are a fraction of the table-wide scores buffer.
+        offsets, _ = gluon_dsa_row_bounded_logical_topk_gfx950(
+            scores, None, lengths, topk=select_width
+        )
+        if select_width != topk:
+            # Small generic/test top-k counts refine only this bounded
+            # candidate pool, never the unwritten capacity tail.
+            selected = scores.gather(1, offsets.clamp_min(0).long())
+            selected = torch.where(offsets >= 0, selected, -float("inf"))
+            order = torch.topk(selected, topk, dim=1).indices
+            offsets = offsets.gather(1, order)
+        return gather_index_candidates(
+            offsets,
+            scores,
+            positions,
+            page_size,
+            lengths=lengths,
+            scores_out=scores_out,
+        )
+
     @register_kernel(
         "attention",
         "dsa_index_candidates",
@@ -1180,32 +1246,17 @@ if current_platform().is_amd:
         index_k_format: str = "fp8_scaled",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
-            compact_index_pages,
-            gather_index_candidates,
             mask_index_scores,
         )
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.index_candidates import (
             launch_gluon_dsa_index_candidates_gfx950,
         )
-        from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
-            gluon_dsa_row_bounded_logical_topk_gfx950,
-        )
 
-        if not 0 < topk <= 2048:
-            raise ValueError("gfx950 owned-page top-k supports at most 2048 candidates")
         if q_scales is None:
             raise ValueError("gfx950 owned-page scorer requires query scales")
-        if pages is None:
-            physical, positions, lengths = compact_index_pages(
-                local_page_table,
-                query_requests,
-                causal_lens,
-                page_size,
-                query_group_size=1,
-            )
-        else:
-            physical, positions, lengths = pages.pages, pages.positions, pages.lengths
-        lengths = lengths.reshape(-1)
+        physical, positions, lengths = _compact_candidate_pages(
+            pages, local_page_table, query_requests, causal_lens, page_size
+        )
         scores = launch_gluon_dsa_index_candidates_gfx950(
             q.contiguous(),
             q_scales.contiguous(),
@@ -1236,25 +1287,84 @@ if current_platform().is_amd:
                 local_tokens,
                 mask_tail=False,
             )
-        select_width = next(width for width in (512, 1024, 2048) if width >= topk)
-        # Owned rows are a fraction of the table-wide scores buffer.
-        offsets, _ = gluon_dsa_row_bounded_logical_topk_gfx950(
-            scores, None, lengths, topk=select_width
+        return _select_compact_candidates(
+            scores, positions, lengths, page_size, topk, scores_out
         )
-        if select_width != topk:
-            # Small generic/test top-k counts refine only this bounded
-            # candidate pool, never the unwritten capacity tail.
-            selected = scores.gather(1, offsets.clamp_min(0).long())
-            selected = torch.where(offsets >= 0, selected, -float("inf"))
-            order = torch.topk(selected, topk, dim=1).indices
-            offsets = offsets.gather(1, order)
-        return gather_index_candidates(
-            offsets,
-            scores,
+
+    @register_kernel(
+        "attention",
+        "dsa_index_candidates",
+        name="gluon_dsa_index_candidates_bf16_gfx950",
+        solution="gluon",
+        features={INDEX_CANDIDATE_PAGES_FEATURE, INDEX_CANDIDATE_SCORES_OUT_FEATURE},
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=frozenset(
+            format_signature(
+                q=dense_tensor_format(torch.bfloat16),
+                weights=dense_tensor_format(dtype),
+            )
+            for dtype in (torch.bfloat16, torch.float32)
+        ),
+        traits={
+            "logits_dtype": frozenset({torch.float32}),
+            "index_heads": frozenset({32, 64}),
+            "head_dim": frozenset({128}),
+            "page_size": frozenset({64}),
+            "index_k_format": frozenset({"fp8_scaled"}),
+            "index_k_layout": frozenset({"packed", "page_planar"}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_dsa_index_candidates_bf16_gfx950(
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        causal_lens: torch.Tensor,
+        *,
+        logits_dtype: torch.dtype,
+        page_size: int,
+        topk: int,
+        softmax_scale: float,
+        initial_tokens: int,
+        local_tokens: int,
+        pages: DSAIndexCandidatePages | None = None,
+        q_scales: torch.Tensor | None = None,
+        query_group_size: int = 1,
+        scores_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """BF16 queries with the portable leaf's score bits: its arithmetic
+        over the compact owned pages, then the row-bounded top-k, so the cost
+        follows the owned keys instead of the page table's width."""
+        from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+            compact_page_logits,
+        )
+
+        if q_scales is not None:
+            raise ValueError("BF16 index queries take no query scales")
+        physical, positions, lengths = _compact_candidate_pages(
+            pages, local_page_table, query_requests, causal_lens, page_size
+        )
+        scores = compact_page_logits(
+            q,
+            weights,
+            index_k_cache,
+            physical,
             positions,
-            page_size,
-            lengths=lengths,
-            scores_out=scores_out,
+            lengths,
+            causal_lens,
+            page_size=page_size,
+            softmax_scale=softmax_scale,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+        )
+        return _select_compact_candidates(
+            scores, positions, lengths, page_size, topk, scores_out
         )
 
     # mxfp4 queries over mxfp4 pages take the same owned-page scorer.

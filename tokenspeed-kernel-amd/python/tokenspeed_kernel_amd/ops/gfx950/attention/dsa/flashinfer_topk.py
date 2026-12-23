@@ -51,6 +51,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
     _standard_decode_logits,
     _standard_prefill_logits,
     _TopKLaunchPlan,
+    _warm_prefill_topk,
     _whole_page_rows,
 )
 
@@ -194,6 +195,7 @@ def _dsa_topk_indices(
     page_size: int = 1,
     q_len_per_req: int = 1,
     warm_bounds: tuple[int, int] | None = None,
+    warm_variants: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select each row's global slots (decode) or request-relative positions
     (prefill, without a ``block_table``), in ascending position order."""
@@ -201,6 +203,31 @@ def _dsa_topk_indices(
         is_decode = False
         block_table = row_starts
         block_table_cols = 0
+        if warm_variants:
+            _warm_prefill_topk(
+                logits,
+                row_starts,
+                row_ends,
+                topk=topk,
+                out=out,
+                lens_out=lens_out,
+                page_size=page_size,
+                q_len_per_req=q_len_per_req,
+                emit_positions=True,
+                flashinfer_ties=True,
+            )
+            _sort_topk_rows(
+                out,
+                block_table,
+                row_starts,
+                row_ends,
+                block_table_cols=block_table_cols,
+                page_size=page_size,
+                topk=topk,
+                q_len_per_req=q_len_per_req,
+                is_decode=False,
+                compile_only=True,
+            )
     else:
         is_decode = True
         block_table_cols = block_table.shape[1]
@@ -351,12 +378,15 @@ def launch_gluon_dsa_prefill_topk_flashinfer_gfx950(
     max_logits_bytes: int | None = None,
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
+    warm_variants: bool = False,
     slot_order: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score workspace slots and return request-relative top-k positions.
 
     ``slot_order`` is ``"selection"`` or ``"sorted"``. Both give each row's
-    ids in ascending order.
+    ids in ascending order. ``warm_variants`` also compiles, without
+    launching, the selection kernels other prefill batches pick (startup
+    warmup).
     """
     del index_k_fp8, index_k_scale
     _check_slot_order(slot_order)
@@ -409,5 +439,6 @@ def launch_gluon_dsa_prefill_topk_flashinfer_gfx950(
             topk=topk,
             out=out[start:end],
             lens_out=lens_out[start:end],
+            warm_variants=warm_variants,
         )
     return out, lens_out

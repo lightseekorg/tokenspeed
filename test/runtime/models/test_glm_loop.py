@@ -32,6 +32,8 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 from tokenspeed_kernel.numerics.torch.attention.mha import torch_merge_attention_states
+from tokenspeed_kernel.ops.attention import attn_merge_state
+from tokenspeed_kernel.ops.attention.dsa import dsa_decode
 from tokenspeed_kernel.ops.attention.prologue import LatentKVCache, MLAPrologueOutput
 from tokenspeed_kernel.ops.gemm.flashinfer import (
     has_flashinfer_mxfp8,
@@ -417,7 +419,31 @@ def test_repeat_attention_reads_history_for_each_row(
                     return_lse=True,
                 )
 
-            return glm_loop.attn_merge_state(*state(*history), *state(*window))[0]
+            return merge(*state(*history), *state(*window))[0]
+
+        def forward_sparse_prefill(
+            self, *, q, layer, token_to_kv_pool, kv_seq_lens, max_seq_len, **selected
+        ):
+            assert max_seq_len == 2 and torch.equal(kv_seq_lens, lengths[:num_prefill])
+            local_partial = selected.pop("local_partial")
+            kv = token_to_kv_pool.get_key_buffer(layer.layer_id)
+            state = read_slots(q=q, kv_cache=kv, return_lse=True, **selected)
+            return merge(*state, *local_partial)[0].flatten(1)
+
+        def forward_sparse_decode(
+            self, *, q, layer, token_to_kv_pool, bs, topk_indices, **selected
+        ):
+            assert bs == 1 and not selected.pop("topk_owned")
+            assert torch.equal(q[:, 0], hidden[num_prefill:])
+            local_partial = selected.pop("local_partial")
+            value, lse = read_slots(
+                q=q,
+                kv_cache=token_to_kv_pool.get_key_buffer(layer.layer_id),
+                topk_slots=topk_indices,
+                return_lse=True,
+                **selected,
+            )
+            return merge(value + decode_width, lse, *local_partial)[0].flatten(1)
 
         def write_locations(self, layer, mode):
             return (
@@ -435,20 +461,10 @@ def test_repeat_attention_reads_history_for_each_row(
         value = q + kv_cache[topk_slots[:, 0], None] + topk_lens[:, None, None]
         return (value, topk_lens[:, None].float().log()) if return_lse else value
 
-    def decode_slots(*, q_len_per_req, **kwargs):
-        assert q_len_per_req == decode_width
-        assert torch.equal(kwargs["q"][:, 0], hidden[num_prefill:])
-        value, lse = read_slots(**kwargs)
-        return value + q_len_per_req, lse
+    merge = partial(torch_merge_attention_states, lse_scale_log2=math.log2(math.e))
 
     # Replace GPU operations and checkpoint weights with CPU inputs.
     monkeypatch.setattr(glm_loop, "dsa_prefill", read_slots)
-    monkeypatch.setattr(glm_loop, "dsa_decode", decode_slots)
-    monkeypatch.setattr(
-        glm_loop,
-        "attn_merge_state",
-        partial(torch_merge_attention_states, lse_scale_log2=math.log2(math.e)),
-    )
     monkeypatch.setattr(
         PagedAttention,
         "latent_prologue",
@@ -706,9 +722,10 @@ def test_loop_boundaries_reduce_pending_layer_outputs(monkeypatch, fused):
     torch.testing.assert_close(hidden, expected.expand(3, -1))
 
 
-def test_sharded_kv_is_rejected():
+def test_monokernel_rejects_sharded_kv():
     mapping = Mapping(rank=0, world_size=2, attn_tp_size=2, attn_kvp_size=2)
     config = GlmLoopConfig(text_config=_text_config()).text_config
+    config.decode_monokernel = True
     with pytest.raises(ValueError, match="requires --kv-parallel-size 1"):
         glm_loop.GlmLoopModel(config, mapping)
 
@@ -1250,6 +1267,27 @@ def test_repeat_front_matches_regular_caches(target, monkeypatch, rows):
 
             def group_view(self, group_id, bs):
                 return PagedGroupView(tables[layer_ids[0]][None], 64)
+
+            def forward_sparse_decode(
+                self, *, q, layer, bs, topk_indices, topk_lens, local_partial, **_
+            ):
+                state = dsa_decode(
+                    q=q,
+                    kv_cache=kv[layer.layer_id],
+                    sparse_kv_cache=None,
+                    topk_slots=topk_indices,
+                    topk_lens=topk_lens,
+                    max_seqlen_k=topk_indices.shape[-1],
+                    qk_nope_head_dim=192,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    softmax_scale=layer.scaling,
+                    page_size=64,
+                    q_len_per_req=len(q) // bs,
+                    return_lse=True,
+                    slot_order=global_server_args_dict["dsa_slot_order"],
+                )
+                return attn_merge_state(*state, *local_partial)[0]
 
         ctx = ForwardContext(
             attn_backend=Backend(),

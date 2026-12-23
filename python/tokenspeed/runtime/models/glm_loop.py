@@ -26,9 +26,7 @@ from functools import cache
 
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel.ops.attention import attn_merge_state
 from tokenspeed_kernel.ops.attention.dsa import (
-    dsa_decode,
     dsa_prefill,
     dsa_topk_tie_order_features,
 )
@@ -352,25 +350,9 @@ class GlmLoopAttention(GlmMoeDsaAttention):
             positions, hidden_states, ctx, comm_manager, layer, slots
         )
 
-        def attend(attention, source, q, slots, lens, **kwargs):
-            return attention(
-                q=q,
-                kv_cache=ctx.token_to_kv_pool.get_key_buffer(source.layer_id),
-                sparse_kv_cache=None,
-                topk_slots=slots,
-                topk_lens=lens,
-                max_seqlen_k=slots.shape[-1],
-                qk_nope_head_dim=self.qk_nope_head_dim,
-                kv_lora_rank=self.kv_lora_rank,
-                qk_rope_head_dim=self.qk_rope_head_dim,
-                softmax_scale=layer.scaling,
-                page_size=backend.group_view(source.group_id, ctx.bs).kernel_page_size,
-                return_lse=True,
-                slot_order=global_server_args_dict["dsa_slot_order"],
-                **kwargs,
-            )
-
-        sharded = None
+        slot_order = global_server_args_dict["dsa_slot_order"]
+        window_page_size = backend.group_view(layer.group_id, ctx.bs).kernel_page_size
+        outputs = []
         if num_prefill:
             sharded = backend.forward_row_shard_prefill_pair(
                 q=query[:num_prefill],
@@ -385,56 +367,72 @@ class GlmLoopAttention(GlmMoeDsaAttention):
                     layer.layer_id,
                     window[0][:num_prefill],
                     window[1][:num_prefill],
-                    backend.group_view(layer.group_id, ctx.bs).kernel_page_size,
+                    window_page_size,
                 ),
                 softmax_scale=layer.scaling,
-                slot_order=global_server_args_dict["dsa_slot_order"],
+                slot_order=slot_order,
             )
+            if sharded is not None:
+                outputs.append(sharded)
 
-        history = []
-        if num_prefill and sharded is None:
-            history.append(
-                attend(
-                    dsa_prefill,
-                    self.attn_mqa,
-                    query[:num_prefill],
-                    prefill.topk_slots,
-                    prefill.topk_lens,
+        # Rows the pair above has not attended.
+        start = num_prefill if outputs else 0
+        if start < query.shape[0]:
+            current, current_lse = dsa_prefill(
+                q=query[start:],
+                kv_cache=ctx.token_to_kv_pool.get_key_buffer(layer.layer_id),
+                sparse_kv_cache=None,
+                topk_slots=window[0][start:],
+                topk_lens=window[1][start:],
+                max_seqlen_k=window[0].shape[-1],
+                qk_nope_head_dim=self.qk_nope_head_dim,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                softmax_scale=layer.scaling,
+                page_size=window_page_size,
+                return_lse=True,
+                slot_order=slot_order,
+            )
+        if start < num_prefill:
+            outputs.append(
+                backend.forward_sparse_prefill(
+                    q=query[:num_prefill],
+                    layer=self.attn_mqa,
+                    token_to_kv_pool=ctx.token_to_kv_pool,
+                    kv_seq_lens=prefill.kv_seq_lens,
+                    topk_slots=prefill.topk_slots,
+                    topk_lens=prefill.topk_lens,
+                    max_seq_len=prefill.max_seq_len,
+                    local_partial=(current[:num_prefill], current_lse[:num_prefill]),
                 )
             )
         if has_decode:
-            history.append(
-                attend(
-                    dsa_decode,
-                    self.attn_mqa,
-                    query[num_prefill:],
-                    decode.topk_indices[num_prefill:],
-                    decode.topk_lens[num_prefill:],
-                    q_len_per_req=self._resolve_decode_q_len(
-                        ctx, query.shape[0] - num_prefill, ctx.bs - ctx.num_extends
-                    ),
+            owned = decode.owned_placement is not None
+            topk_indices, topk_lens = self._slice_decode_topk(
+                decode,
+                num_prefill,
+                query.shape[0],
+                owned_placement=(
+                    backend.cache_placement(self.attn_mqa) if owned else None
+                ),
+            )
+            first = num_prefill - start
+            outputs.append(
+                backend.forward_sparse_decode(
+                    q=query[num_prefill:],
+                    layer=self.attn_mqa,
+                    token_to_kv_pool=ctx.token_to_kv_pool,
+                    bs=ctx.bs - ctx.num_extends,
+                    topk_indices=topk_indices,
+                    topk_lens=topk_lens,
+                    topk_owned=owned,
+                    local_partial=(current[first:], current_lse[first:]),
                 )
             )
-        if sharded is None:
-            prefix, prefix_lse = history[0]
-            if len(history) == 2:
-                decode_prefix, decode_lse = history[1]
-                prefix = torch.cat((prefix, decode_prefix))
-                prefix_lse = torch.cat((prefix_lse, decode_lse))
-            current, current_lse = attend(dsa_prefill, layer, query, *window)
-            merged, _ = attn_merge_state(prefix, prefix_lse, current, current_lse)
-        elif has_decode:
-            current = attend(
-                dsa_prefill,
-                layer,
-                query[num_prefill:],
-                window[0][num_prefill:],
-                window[1][num_prefill:],
-            )
-            suffix, _ = attn_merge_state(*history[0], *current)
-            merged = torch.cat((sharded, suffix))
-        else:
-            merged = sharded
+        parts = [
+            part.view(-1, self.num_local_heads, self.kv_lora_rank) for part in outputs
+        ]
+        merged = parts[0] if len(parts) == 1 else torch.cat(parts)
         output = merged.new_empty(
             (query.shape[0], self.num_local_heads * self.v_head_dim)
         )
@@ -528,11 +526,12 @@ class GlmLoopModel(GlmMoeDsaModel):
     layer_cls = GlmLoopDecoderLayer
 
     def __init__(self, config, mapping, quant_config=None, prefix="") -> None:
-        if mapping.attn.has_kvp:
-            # A repeat visit merges its history only with its own window, not
-            # over the ranks that hold the other KV pages.
-            raise ValueError("GLM-5.4 requires --kv-parallel-size 1")
         if config.decode_monokernel:
+            if mapping.attn.has_kvp:
+                # The fused launches read the whole history on each rank.
+                raise ValueError(
+                    "GLM-5.4 --decode-monokernel requires --kv-parallel-size 1"
+                )
             from tokenspeed.runtime.models.glm_loop_monokernel import (
                 GlmLoopMonokernelDecoderLayer,
             )
