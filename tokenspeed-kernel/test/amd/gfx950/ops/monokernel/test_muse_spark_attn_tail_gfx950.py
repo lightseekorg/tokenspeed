@@ -112,7 +112,7 @@ def _plan(rows: int, present) -> Plan:
     return Plan(
         grid=256,
         stages=attn_tail.stages({"oproj": 0, "tail": 128}, rows)
-        + (Stage("out", 1, 0, reads=("ffz",)),),
+        + (Stage("out", 1, 0, reads=("ffz",), clears=("ffz",)),),
         regions=_REGIONS,
         rows=rows,
         chain=rows,

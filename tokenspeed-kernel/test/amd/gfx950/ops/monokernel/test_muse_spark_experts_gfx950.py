@@ -258,7 +258,7 @@ def _plan(
             split_k,
             exr_parts,
         )
-        + ((Stage("comb1", 1, 0, reads=("rz",)),) if zs else ()),
+        + ((Stage("comb1", 1, 0, reads=("rz",), clears=("rz",)),) if zs else ()),
         regions=_REGIONS,
         rows=rows,
         chain=rows,

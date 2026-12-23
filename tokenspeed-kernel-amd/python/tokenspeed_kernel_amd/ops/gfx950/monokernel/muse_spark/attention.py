@@ -76,7 +76,7 @@ token at position ``L0 + t``, where ``L0`` is the request's own.
   eps) sigmoid(gate))``, published in ``z`` for the output projection.
   With zero-sentinel words a task waits once, for its gate pairs, its
   splits' LSE pairs and their words together (``Mailbox.poll_mixed``), and
-  after its ``z`` put stores 0 to the words it read (``Mailbox.rearm_zs``),
+  after its ``z`` put stores 0 to the words it read (``Stage.clears``),
   so every launch leaves ``part_zs`` zero.
 """
 
@@ -224,6 +224,7 @@ def stages(
             merge,
             reads=out + ("gate",),
             writes=("z",),
+            clears=("part_zs",) if zs else (),
         ),
     )
 

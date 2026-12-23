@@ -2324,6 +2324,11 @@ def test_out_tasks_read_the_sums_after_p_words_of_fixed_peer_regions(full: bool)
             assert order == sorted(order) and order[-1] < names.index("out")
             assert [x for x in names if plan.stage(x).rearms] == ["comb1"]
             assert plan.stage("comb1").rearms == ("ffzs",)
+            clears = {x: plan.stage(x).clears for x in names if plan.stage(x).clears}
+            assert clears.pop("merge", ("part_zs",)) == ("part_zs",)
+            comb2 = {"comb2": ("rz",)} if moe_experts.zs_partials(rows) else {}
+            cleared = ("ffz", "cmbz") if rows == 8 else ("ffz",)
+            assert clears == comb2 | {"out": cleared}
             # At 8 rows comb2 hands the sums to unpool in zero-sentinel words
             # of the fixed peer region cmbz (moe_tail.zs_cmb).
             cmb = "cmbz" if rows == 8 else "cmb"

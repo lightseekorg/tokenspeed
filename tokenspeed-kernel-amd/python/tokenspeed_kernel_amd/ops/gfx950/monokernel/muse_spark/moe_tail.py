@@ -70,9 +70,10 @@ columns ``1024 r ..`` of the residual.
 
 ``ffz`` and ``ffzs`` are fixed peer regions (``Plan.fixed``): one copy on
 each rank, of ``FFZ_ROWS`` rows at the same words for every row count, of
-zero-sentinel words that a zero marks as not yet written. A word must be 0
-before its writer stores it, and its reader must not take an earlier
-launch's value:
+zero-sentinel words that a zero marks as not yet written. The monokernel
+package's ``README.md`` ("Zero-sentinel words") has their rules; this is how
+the stages keep them (:func:`stages` names who zeroes what: ``Stage.clears``
+of comb2 and out, ``Stage.rearms`` of comb1):
 
 * ``ffz`` (p and ``alpha h'``): one reader a word, an out task, which zeroes
   its words after its publish and a barrier. A writer stores into rank
@@ -267,7 +268,14 @@ def stages(
             writes=("ss3",),
             rearms=("ffzs",),
         ),
-        Stage("comb2", c, comb, reads=("ss3",), writes=(cmb,)),
+        Stage(
+            "comb2",
+            c,
+            comb,
+            reads=("ss3",),
+            writes=(cmb,),
+            clears=("rz",) if zs_partials(rows) else (),
+        ),
         Stage("unpool", u, unpool, reads=(cmb, "hp"), writes=FIXED_PEERS),
         Stage(
             "out",
@@ -275,6 +283,7 @@ def stages(
             out,
             reads=FIXED_PEERS + ((cmb,) if standins else ()),
             writes=("anx", "anxf") if publish else (),
+            clears=("ffz",) + (("cmbz",) if cmb == "cmbz" else ()),
         ),
     )
 
