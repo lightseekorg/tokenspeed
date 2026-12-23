@@ -4120,7 +4120,8 @@ program histograms all route ids, so programs need no communication.
 Each projection launches a static grid bound of row tiles times output column
 blocks, tile-major, so active tiles dispatch first and the trailing programs
 exit after reading the tile ends. A program owns `BLOCK_M` routes of one
-expert (16 rows up to 3072 routes, 32 up to 4096, else 64) and `BLOCK_N`
+expert (16 rows while experts average at most 12 routes, `routes / num_experts`,
+32 up to 16, else 64) and `BLOCK_N`
 output columns, and streams K in `BLOCK_K` blocks: the packed weights, their
 E8M0 scales and the gathered input rows go straight to LDS (`buffer_load ...
 lds`, `STAGES` blocks in flight), into the padded operand layouts of

@@ -127,6 +127,7 @@ def triton_relu2_moe_routes(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
     expert_start: int,
+    num_experts: int,
     up: torch.Tensor,
     down: torch.Tensor,
     up_scale: torch.Tensor | None,
@@ -142,6 +143,8 @@ def triton_relu2_moe_routes(
         x: Contiguous BF16 input of shape [tokens, H].
         topk_ids: Global expert IDs of shape [tokens, top_k], in route order.
         expert_start: Global ID of the first of the E consecutive local experts.
+        num_experts: Number of experts the router selects from, on all EP
+            ranks. This kernel's row tiles do not depend on it.
         up: BF16 weights [E, H, I] or packed MXFP4 bytes [E, I, H / 2].
         down: BF16 weights [E, I, H] or packed MXFP4 bytes [E, H, I / 2].
         up_scale: E8M0 scale bytes [E, I, H / 32] for MXFP4, or None for BF16.

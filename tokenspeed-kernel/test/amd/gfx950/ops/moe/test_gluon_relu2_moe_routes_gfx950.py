@@ -122,10 +122,18 @@ def test_ergo_rank_matches_triton_bitwise(ergo_weights, tokens, routing):
     x = torch.randn(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
     for output_dtype in (torch.bfloat16, torch.float32):
         actual = relu2_moe_routes(
-            x, ids, START, up, down, up_scale, down_scale, output_dtype=output_dtype
+            x,
+            ids,
+            START,
+            up,
+            down,
+            up_scale,
+            down_scale,
+            num_experts=GLOBAL_EXPERTS,
+            output_dtype=output_dtype,
         )
         expected = triton_relu2_moe_routes(
-            x, ids, START, up, down, up_scale, down_scale, output_dtype
+            x, ids, START, GLOBAL_EXPERTS, up, down, up_scale, down_scale, output_dtype
         )
         assert actual.dtype == output_dtype
         assert torch.equal(actual, expected)
@@ -139,7 +147,15 @@ def test_ergo_rank_matches_torch(ergo_weights, tokens):
     ids = _ids(tokens, GLOBAL_EXPERTS, TOP_K, START, LOCAL_EXPERTS, 7, "uniform")
     x = torch.randn(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
     actual = relu2_moe_routes(
-        x, ids, START, up, down, up_scale, down_scale, output_dtype=torch.bfloat16
+        x,
+        ids,
+        START,
+        up,
+        down,
+        up_scale,
+        down_scale,
+        num_experts=GLOBAL_EXPERTS,
+        output_dtype=torch.bfloat16,
     )
     reference = torch.zeros(tokens, TOP_K, HIDDEN, device="cuda", dtype=torch.bfloat16)
     for expert in (ids - START).unique().tolist():
@@ -159,18 +175,30 @@ def test_ergo_rank_matches_torch(ergo_weights, tokens):
     )
 
 
-@pytest.mark.parametrize("tokens", [384, 385, 512, 513])
-def test_row_tile_heights_match_triton_bitwise(ergo_weights, tokens):
-    # 16-row tiles up to 3072 routes, 32-row tiles up to 4096, then 64-row
-    # tiles.
+@pytest.mark.parametrize(
+    "global_experts, tokens",
+    [(256, 384), (256, 385), (256, 512), (256, 513)]
+    + [(128, 192), (128, 193), (128, 256), (128, 257)],
+)
+def test_row_tile_heights_match_triton_bitwise(ergo_weights, global_experts, tokens):
+    # 16-row tiles while experts average at most 12 routes, 32-row tiles up to
+    # 16, then 64-row tiles: each pair straddles a change.
     up, down, up_scale, down_scale = ergo_weights
-    ids = _ids(tokens, GLOBAL_EXPERTS, TOP_K, START, LOCAL_EXPERTS, 5, "clustered")
+    ids = _ids(tokens, global_experts, TOP_K, START, LOCAL_EXPERTS, 5, "clustered")
     x = torch.randn(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
     actual = relu2_moe_routes(
-        x, ids, START, up, down, up_scale, down_scale, output_dtype=torch.bfloat16
+        x,
+        ids,
+        START,
+        up,
+        down,
+        up_scale,
+        down_scale,
+        num_experts=global_experts,
+        output_dtype=torch.bfloat16,
     )
     expected = triton_relu2_moe_routes(
-        x, ids, START, up, down, up_scale, down_scale, torch.bfloat16
+        x, ids, START, global_experts, up, down, up_scale, down_scale, torch.bfloat16
     )
     assert torch.equal(actual, expected)
 
@@ -182,10 +210,18 @@ def test_prefill_row_tiles_match_triton_bitwise(ergo_weights, routing):
     ids = _ids(600, GLOBAL_EXPERTS, TOP_K, START, LOCAL_EXPERTS, 3, routing)
     x = torch.randn(600, HIDDEN, device="cuda", dtype=torch.bfloat16)
     actual = relu2_moe_routes(
-        x, ids, START, up, down, up_scale, down_scale, output_dtype=torch.float32
+        x,
+        ids,
+        START,
+        up,
+        down,
+        up_scale,
+        down_scale,
+        num_experts=GLOBAL_EXPERTS,
+        output_dtype=torch.float32,
     )
     expected = triton_relu2_moe_routes(
-        x, ids, START, up, down, up_scale, down_scale, torch.float32
+        x, ids, START, GLOBAL_EXPERTS, up, down, up_scale, down_scale, torch.float32
     )
     assert torch.equal(actual, expected)
 
@@ -197,19 +233,28 @@ def test_small_shapes_match_triton_bitwise(tokens, ids_dtype, hidden, intermedia
     # Partial last K blocks (one block, or a full block and a 128-wide tail),
     # and 64-row tiles at 1400 tokens of top-3 (4200 routes).
     experts, top_k, start = 3, 3, 2
+    num_experts = experts + start + 1
     up, up_scale = _mxfp4(experts, intermediate, hidden, 3)
     down, down_scale = _mxfp4(experts, hidden, intermediate, 4)
     gen = torch.Generator(device="cuda").manual_seed(tokens)
     x = torch.randn(tokens, hidden, device="cuda", generator=gen).bfloat16()
-    ids = torch.randint(
-        experts + start + 1, (tokens, top_k), device="cuda", generator=gen
-    ).to(ids_dtype)
+    ids = torch.randint(num_experts, (tokens, top_k), device="cuda", generator=gen).to(
+        ids_dtype
+    )
     for output_dtype in (torch.bfloat16, torch.float32):
         actual = relu2_moe_routes(
-            x, ids, start, up, down, up_scale, down_scale, output_dtype=output_dtype
+            x,
+            ids,
+            start,
+            up,
+            down,
+            up_scale,
+            down_scale,
+            num_experts=num_experts,
+            output_dtype=output_dtype,
         )
         expected = triton_relu2_moe_routes(
-            x, ids, start, up, down, up_scale, down_scale, output_dtype
+            x, ids, start, num_experts, up, down, up_scale, down_scale, output_dtype
         )
         assert actual.shape == (tokens * top_k, hidden)
         assert torch.equal(actual, expected)
@@ -236,7 +281,15 @@ def test_expert_weight_offsets_above_int32():
     x = torch.randn(3, HIDDEN, device="cuda", dtype=torch.bfloat16)
     ids = torch.full((3, 2), experts - 1, device="cuda", dtype=torch.int32)
     actual = relu2_moe_routes(
-        x, ids, 0, up, down, up_scale, down_scale, output_dtype=torch.float32
+        x,
+        ids,
+        0,
+        up,
+        down,
+        up_scale,
+        down_scale,
+        num_experts=experts,
+        output_dtype=torch.float32,
     )
     activated = F.linear(x, _dequantize(up[-1], up_scale[-1])).relu().square()
     reference = F.linear(activated, _dequantize(down[-1], down_scale[-1])).float()
@@ -261,10 +314,18 @@ def test_intermediate_past_2gib_matches_triton_bitwise():
     ids = scores.topk(TOP_K, dim=1).indices.to(torch.int32).contiguous()
     x = torch.randn(tokens, hidden, device="cuda", generator=gen).bfloat16()
     actual = relu2_moe_routes(
-        x, ids, 0, up, down, up_scale, down_scale, output_dtype=torch.bfloat16
+        x,
+        ids,
+        0,
+        up,
+        down,
+        up_scale,
+        down_scale,
+        num_experts=experts,
+        output_dtype=torch.bfloat16,
     )
     expected = triton_relu2_moe_routes(
-        x, ids, 0, up, down, up_scale, down_scale, torch.bfloat16
+        x, ids, 0, experts, up, down, up_scale, down_scale, torch.bfloat16
     )
     assert torch.equal(actual, expected)
 
@@ -282,10 +343,10 @@ def test_output_past_2gib_matches_triton_bitwise():
     ids = torch.ones(tokens, TOP_K, device="cuda", dtype=torch.int32)
     ids[-1, -1] = 0
     actual = launch_gluon_relu2_moe_routes_gfx950(
-        x, ids, 0, up, down, up_scale, down_scale, torch.bfloat16
+        x, ids, 0, 2, up, down, up_scale, down_scale, torch.bfloat16
     )
     expected = triton_relu2_moe_routes(
-        x[-1:], ids[-1:], 0, up, down, up_scale, down_scale, torch.bfloat16
+        x[-1:], ids[-1:], 0, 2, up, down, up_scale, down_scale, torch.bfloat16
     )
     assert torch.equal(actual[-TOP_K:], expected)
     assert not actual[:-TOP_K].any()
@@ -303,7 +364,15 @@ def test_input_of_2gib_routes_through_the_op():
     ids = torch.ones(x.size(0), 1, device="cuda", dtype=torch.int32)
     ids[-1] = 0
     actual = relu2_moe_routes(
-        x, ids, 0, up, down, up_scale, down_scale, output_dtype=torch.bfloat16
+        x,
+        ids,
+        0,
+        up,
+        down,
+        up_scale,
+        down_scale,
+        num_experts=2,
+        output_dtype=torch.bfloat16,
     )
     activated = F.linear(x[-1:], _dequantize(up[0], up_scale[0])).relu().square()
     reference = F.linear(activated, _dequantize(down[0], down_scale[0]))
@@ -313,7 +382,7 @@ def test_input_of_2gib_routes_through_the_op():
     assert not actual[:-1].any()
     with pytest.raises(ValueError, match="smaller than 2 GiB"):
         launch_gluon_relu2_moe_routes_gfx950(
-            x, ids, 0, up, down, up_scale, down_scale, torch.bfloat16
+            x, ids, 0, 2, up, down, up_scale, down_scale, torch.bfloat16
         )
 
 
@@ -324,11 +393,19 @@ def test_no_recompile_across_row_counts(ergo_weights):
         ids = _ids(tokens, GLOBAL_EXPERTS, TOP_K, START, LOCAL_EXPERTS, 9, "uniform")
         x = torch.randn(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
         relu2_moe_routes(
-            x, ids, START, up, down, up_scale, down_scale, output_dtype=x.dtype
+            x,
+            ids,
+            START,
+            up,
+            down,
+            up_scale,
+            down_scale,
+            num_experts=GLOBAL_EXPERTS,
+            output_dtype=x.dtype,
         )
 
-    # The projections specialize on the row-tile height only (16 rows up to
-    # 3072 routes, 32 up to 4096), not on the route count.
+    # The projections specialize on the row-tile height only (16 rows up to 12
+    # routes an expert on average, 32 up to 16), not on the route count.
     run(1)
     run(2)
     run(447)

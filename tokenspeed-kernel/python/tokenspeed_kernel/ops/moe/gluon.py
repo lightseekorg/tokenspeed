@@ -4410,6 +4410,7 @@ if platform.is_amd:
         x: torch.Tensor,
         topk_ids: torch.Tensor,
         expert_start: int,
+        num_experts: int,
         up: torch.Tensor,
         down: torch.Tensor,
         up_scale: torch.Tensor,
@@ -4418,7 +4419,15 @@ if platform.is_amd:
     ) -> torch.Tensor:
         """Project MXFP4 expert routes with scaled upcasts into BF16 MFMAs."""
         return launch_gluon_relu2_moe_routes_gfx950(
-            x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
+            x,
+            topk_ids,
+            expert_start,
+            num_experts,
+            up,
+            down,
+            up_scale,
+            down_scale,
+            output_dtype,
         )
 
 

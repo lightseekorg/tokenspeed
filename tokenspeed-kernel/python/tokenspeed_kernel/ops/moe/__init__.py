@@ -2191,6 +2191,7 @@ def relu2_moe_routes(
     up_scale: torch.Tensor | None,
     down_scale: torch.Tensor | None,
     *,
+    num_experts: int,
     output_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Return the unweighted squared-ReLU MLP result for every route.
@@ -2207,6 +2208,8 @@ def relu2_moe_routes(
             weights [expert, output, input / 2] with two elements per byte.
         up_scale, down_scale: E8M0 bytes for each 32 input elements of MXFP4
             weights. Both are absent for BF16.
+        num_experts: Number of experts the router selects from, on all EP ranks.
+            Kernels size their row tiles by the routes an expert gets on average.
         output_dtype: BF16 for complete projections or FP32 for a TP reduction.
 
     Returns:
@@ -2221,6 +2224,8 @@ def relu2_moe_routes(
     hidden = x.size(1)
     if experts < 1 or intermediate < 1 or hidden < 1 or topk_ids.size(1) < 1:
         raise ValueError("Expert, model, and top-k dimensions must be positive")
+    if expert_start < 0 or expert_start + experts > num_experts:
+        raise ValueError("Local experts must lie within the router's num_experts")
     if (up_scale is None) != (down_scale is None):
         raise ValueError("Both MXFP4 projections require scales")
     if up_scale is None:
@@ -2271,7 +2276,15 @@ def relu2_moe_routes(
         },
     )
     return kernel(
-        x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
+        x,
+        topk_ids,
+        expert_start,
+        num_experts,
+        up,
+        down,
+        up_scale,
+        down_scale,
+        output_dtype,
     )
 
 

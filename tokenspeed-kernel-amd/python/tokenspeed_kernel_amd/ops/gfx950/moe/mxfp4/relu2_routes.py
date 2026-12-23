@@ -387,6 +387,7 @@ def launch_gluon_relu2_moe_routes_gfx950(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
     expert_start: int,
+    num_experts: int,
     up: torch.Tensor,
     down: torch.Tensor,
     up_scale: torch.Tensor,
@@ -404,6 +405,8 @@ def launch_gluon_relu2_moe_routes_gfx950(
         x: Contiguous BF16 input [tokens, H], smaller than 2 GiB.
         topk_ids: Global expert IDs [tokens, top_k], in route order.
         expert_start: Global ID of the first of the E consecutive local experts.
+        num_experts: Number of experts the router selects from, on all EP
+            ranks; the routes an expert gets on average set the row tiles.
         up: Packed MXFP4 bytes [E, I, H / 2].
         down: Packed MXFP4 bytes [E, H, I / 2].
         up_scale: E8M0 scale bytes [E, I, H / 32].
@@ -429,8 +432,10 @@ def launch_gluon_relu2_moe_routes_gfx950(
     if routes == 0:
         return torch.empty((0, hidden), dtype=output_dtype, device=x.device)
     # Taller row tiles once an expert's routes span several 16-row tiles, each
-    # streaming its weights: past 3072 routes over 256 experts.
-    block_rows = 16 if routes <= 3072 else 32 if routes <= 4096 else 64
+    # streaming its weights: past 12 routes an expert on average.
+    block_rows = (
+        16 if routes <= 12 * num_experts else 32 if routes <= 16 * num_experts else 64
+    )
     outputs, sorted_routes, starts, tile_ends = (
         launch_gluon_relu2_moe_routes_plan_gfx950(
             topk_ids, expert_start, local_experts, block_rows, hidden, output_dtype
