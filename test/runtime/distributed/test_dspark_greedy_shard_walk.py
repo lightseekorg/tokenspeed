@@ -18,7 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Greedy DSpark point walks over two vocabulary shards draw the gathered walk's tokens."""
+"""Greedy DSpark point walks over two vocabulary shards draw the gathered walk's tokens,
+from supplied block logits and through the head's own projection (BF16 or FP32 logits).
+"""
 
 import sys
 from datetime import timedelta
@@ -35,11 +37,13 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, suite="runtime-2gpu", exclusive_group="process-groups")
 
-_VOCAB, _RANK, _ROWS, _WIDTH = 8192, 16, 9, 8
+_VOCAB, _RANK, _ROWS, _WIDTH, _HIDDEN = 8192, 16, 9, 8, 64
 _GROUP = (0, 1)
 
 
-def _drafter(rank: int, device: torch.device, *, point_proposals: bool):
+def _drafter(
+    rank: int, device: torch.device, *, point_proposals: bool, fp32_logits: bool
+):
     from test.runtime.block_draft_test_utils import bind_greedy_block
 
     from transformers import PretrainedConfig
@@ -48,18 +52,24 @@ def _drafter(rank: int, device: torch.device, *, point_proposals: bool):
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
     from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
     from tokenspeed.runtime.models.dspark import VanillaMarkov
+    from tokenspeed.runtime.models.ergo import ErgoLogitsProcessor
 
     tp = {"tp_rank": rank, "tp_size": len(_GROUP), "tp_group": _GROUP}
     drafter = DSpark.__new__(DSpark)
-    drafter.logits_processor = LogitsProcessor(
+    drafter.logits_processor = (
+        ErgoLogitsProcessor if fp32_logits else LogitsProcessor
+    )(
         PretrainedConfig(vocab_size=_VOCAB),
         dp_lm_head_tp=False,
         attn_tp_size=len(_GROUP),
         **tp,
     )
-    # Only the head's shard geometry is read: the block logits are supplied.
-    drafter.lm_head = ParallelLMHead(
-        _VOCAB, 8, params_dtype=torch.bfloat16, padding_size=1, **tp
+    drafter.lm_head = (
+        ParallelLMHead(
+            _VOCAB, _HIDDEN, params_dtype=torch.bfloat16, padding_size=1, **tp
+        )
+        .to(device)
+        .requires_grad_(False)
     )
     drafter.draft_sampler = None
     drafter._samples_vocab_shard = False
@@ -95,8 +105,10 @@ def _block_logits(device: torch.device, seed: int) -> torch.Tensor:
 def _case(rank: int) -> None:
     device = torch.device("cuda", rank)
     torch.manual_seed(11)
-    dense, dense_states, slots = _drafter(rank, device, point_proposals=False)
-    shard, _, _ = _drafter(rank, device, point_proposals=True)
+    dense, dense_states, slots = _drafter(
+        rank, device, point_proposals=False, fp32_logits=False
+    )
+    shard, _, _ = _drafter(rank, device, point_proposals=True, fp32_logits=False)
     assert dense._greedy_keys is None and shard._greedy_keys is not None
     weight = dense.markov_head.markov_w2.weight
     weight[_VOCAB // 2 + 5].copy_(weight[5])
@@ -158,6 +170,33 @@ def _case(rank: int) -> None:
     assert not shard._greedy_workspace.arrivals.any()
 
 
+def _projection_case(rank: int, *, fp32_logits: bool) -> None:
+    """Both walks project the block through the head: the shard walk with the processor's own projection."""
+    device = torch.device("cuda", rank)
+    torch.manual_seed(13)
+    dense, dense_states, slots = _drafter(
+        rank, device, point_proposals=False, fp32_logits=fp32_logits
+    )
+    shard, _, _ = _drafter(rank, device, point_proposals=True, fp32_logits=fp32_logits)
+    assert shard._greedy_keys is not None
+    shard.markov_head.load_state_dict(dense.markov_head.state_dict())
+    generator = torch.Generator(device="cpu").manual_seed(17)
+    weight = torch.randn(_VOCAB, _HIDDEN, generator=generator).bfloat16()
+    width = _VOCAB // len(_GROUP)
+    for drafter in (dense, shard):
+        drafter.lm_head.weight.copy_(weight[rank * width : (rank + 1) * width])
+    hidden = torch.randn(_ROWS, _WIDTH - 1, _HIDDEN, generator=generator)
+    hidden = hidden.bfloat16().to(device)
+    anchors = torch.arange(_ROWS, dtype=torch.int32, device=device) * 577
+    expected = anchors.new_empty(_ROWS, _WIDTH)
+    actual = anchors.new_empty(_ROWS, _WIDTH)
+    for count in (_ROWS, 1, 2):
+        dense_states.reset_draft_probs(slots)
+        dense._sample_block(hidden[:count], anchors[:count, None], expected[:count])
+        shard._sample_block(hidden[:count], anchors[:count, None], actual[:count])
+        assert torch.equal(actual[:count], expected[:count])
+
+
 def _worker(rank: int, rendezvous: str) -> None:
     torch.cuda.set_device(rank)
     from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
@@ -178,6 +217,8 @@ def _worker(rank: int, rendezvous: str) -> None:
     set_global_backend(NcclBackend())
     with torch.inference_mode():
         _case(rank)
+        for fp32_logits in (False, True):
+            _projection_case(rank, fp32_logits=fp32_logits)
     # Clean runs only: a failed run's pending collective would hang teardown.
     dist.destroy_process_group()
 

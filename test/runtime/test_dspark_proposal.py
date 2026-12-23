@@ -723,14 +723,23 @@ def _sharded_point_drafter(
     head_dtype: torch.dtype = torch.bfloat16,
     logit_scale: float | None = None,
     softcap: float | None = None,
+    processor: str = "base",
 ) -> DSpark:
-    """Rank 0 of a vocab-parallel head, bound for greedy point proposals."""
+    """Rank 0 of a vocab-parallel head, bound for greedy point proposals.
+
+    ``processor`` builds the base processor or a model's own: ``ergo`` projects
+    FP32 logits, ``beam`` and ``inkling2`` cap the gathered logits by ``softcap``.
+    """
     from test.runtime.block_draft_test_utils import bind_greedy_block
 
     from transformers import PretrainedConfig
 
+    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
     from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+    from tokenspeed.runtime.models.beam import BeamLogitsProcessor
+    from tokenspeed.runtime.models.ergo import ErgoLogitsProcessor
+    from tokenspeed.runtime.models.inkling2 import Inkling2LogitsProcessor
 
     tp = {"tp_rank": 0, "tp_size": tp_size, "tp_group": tuple(range(tp_size))}
     drafter = _drafter(vocab=markov_rows)
@@ -743,13 +752,22 @@ def _sharded_point_drafter(
         padding_size=padding,
         **tp,
     )
-    drafter.logits_processor = LogitsProcessor(
-        PretrainedConfig(vocab_size=vocab, final_logit_softcapping=softcap),
-        logit_scale=logit_scale,
-        dp_lm_head_tp=False,
-        attn_tp_size=tp_size,
-        **tp,
-    )
+    config = PretrainedConfig(vocab_size=vocab, final_logit_softcapping=softcap)
+    mapping = Mapping(rank=0, world_size=tp_size, attn_tp_size=tp_size)
+    drafter.logits_processor = {
+        "base": lambda: LogitsProcessor(
+            config,
+            logit_scale=logit_scale,
+            dp_lm_head_tp=False,
+            attn_tp_size=tp_size,
+            **tp,
+        ),
+        "ergo": lambda: ErgoLogitsProcessor(
+            config, dp_lm_head_tp=False, attn_tp_size=tp_size, **tp
+        ),
+        "beam": lambda: BeamLogitsProcessor(config, mapping),
+        "inkling2": lambda: Inkling2LogitsProcessor(config, mapping),
+    }[processor]()
     bind_greedy_block(drafter, rows, width, vocab, device, point_proposals=True)
     return drafter
 
@@ -764,12 +782,18 @@ def _sharded_point_drafter(
         {"added": 4},
         {"markov_rows": 60},
         {"head_dtype": torch.float16},
+        {"processor": "beam", "softcap": 30.0},
+        {"processor": "inkling2", "softcap": 30.0},
     ],
 )
 def test_point_walk_keeps_gathered_rows_unless_the_shards_tile_the_vocab(variant):
-    """Shards that tile the vocabulary keep the walk on this rank's shard. A
-    single rank, a scaled or softcapped head, padded or added rows, a Markov
-    head short of the vocabulary and other weights keep the gathered walk."""
+    """Shards that tile the vocabulary keep the walk on this rank's shard, an
+    FP32 projection and uncapped model processors included. A single rank, a
+    scaled or capped head (the cap after the gather too), padded or added
+    rows, a Markov head short of the vocabulary and other weights keep the
+    gathered walk."""
+    for processor in ("ergo", "beam", "inkling2"):
+        assert _sharded_point_drafter(processor=processor)._greedy_keys is not None
     sharded = _sharded_point_drafter()
     assert sharded._greedy_workspace is not None
     # Odd rows send a spare key: the one-hop exchange moves 16-byte units.

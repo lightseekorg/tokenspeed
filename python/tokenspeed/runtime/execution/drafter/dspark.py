@@ -132,20 +132,15 @@ class DSpark(DFlash):
     def _greedy_shards_tile_vocab(self) -> bool:
         """Whether the greedy walk takes each step over this rank's shard.
 
-        Equal unpadded shards without added tokens and a Markov head over the
-        whole vocabulary: the shards' columns are the gathered row's, every
-        rank decides alike, and the shard GEMMs are the gathered row's.
+        The gathered logits must be the ranks' projections side by side and
+        the Markov head must cover the whole vocabulary: then every rank
+        decides alike and each shard holds the gathered row's columns.
         """
-        if not self._markov_shard_fits():
-            return False
-        head = self.lm_head
-        tp_size = self.logits_processor.tp_size
-        vocab = int(head.org_vocab_size)
         return (
-            tp_size > 1
-            and int(head.num_embeddings) == vocab
-            and int(head.num_embeddings_per_partition) * tp_size == vocab
-            and vocab <= int(self.markov_head.markov_w2.weight.shape[0])
+            self._markov_shard_fits()
+            and self.logits_processor.gathers_shard_projections(self.lm_head)
+            and int(self.lm_head.org_vocab_size)
+            <= int(self.markov_head.markov_w2.weight.shape[0])
         )
 
     @override
@@ -323,8 +318,12 @@ class DSpark(DFlash):
             )
             return logits.view(rows, positions, logits.shape[-1]).transpose(0, 1)
         num_org = int(head.shard_indices.num_org_elements)
-        weight = head.weight
-        logits = torch.matmul(flat.to(weight.dtype), weight[:num_org].T)
+        if self._greedy_keys is not None:
+            # The gathered walk's projection, so the shard has its dtype and columns.
+            logits = self.logits_processor._project_logits(flat, head, None)
+        else:
+            weight = head.weight
+            logits = torch.matmul(flat.to(weight.dtype), weight[:num_org].T)
         return logits.view(rows, positions, num_org).transpose(0, 1).contiguous()
 
     def _make_step_bias_fn(self, prev_tokens: torch.Tensor):
