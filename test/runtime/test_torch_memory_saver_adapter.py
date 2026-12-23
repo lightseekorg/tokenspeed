@@ -620,6 +620,7 @@ def _check_managed_metadata_on_cuda():
             num_requests=count,
             validate_page_ids=True,
             host_tables=host_tables,
+            compact_group_ids=frozenset(),
         )
         packed = dict(metadata.tables(active_forward_op=forward_op))
         with saver.named_region("executor_inputs"):
@@ -648,6 +649,59 @@ def _check_managed_metadata_on_cuda():
             )
         )
         _check_weights_release_and_resume(saver, retained)
+
+    # Compact decode block-table updates keep persistent tables and dirty spans
+    # in attention_state with zero ordinary CUDA allocator occupancy on sleep.
+    from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+        update_windowed_page_table,
+    )
+
+    with saver.named_region("attention_state"):
+        windowed_dest = torch.zeros((4, 64), dtype=torch.int32, device="cuda")
+        windowed_spans = torch.zeros((4, 2), dtype=torch.int32, device="cuda")
+    dest_ptr = windowed_dest.data_ptr()
+    spans_ptr = windowed_spans.data_ptr()
+    for step_idx, (count, first_col) in enumerate(((2, 10), (4, 40), (2, 0))):
+        page_id = (step_idx % 2) + 1
+        win_np = np.full((count, 2), page_id, dtype=np.int32)
+        spans_np = np.tile(
+            np.array([first_col, first_col + 2], dtype=np.int32), (count, 1)
+        )
+        compact_op = SimpleNamespace(
+            block_table_windows=lambda w=win_np, c=first_col + 2: {
+                group.group_id: (w, c)
+            },
+            block_table_spans=lambda s=spans_np: {group.group_id: s},
+        )
+        compact_meta = build_managed_cache_metadata(
+            compact_op,
+            memory_saver_adapter=saver,
+            device="cuda",
+            contract=arena.runtime_contract,
+            num_requests=count,
+            validate_page_ids=True,
+            host_tables=False,
+            compact_group_ids=frozenset({group.group_id}),
+        )
+        cw = compact_meta.tables(active_forward_op=compact_op).compact_windows[
+            group.group_id
+        ]
+        update_windowed_page_table(
+            cw.windows,
+            cw.first_cols,
+            windowed_dest[:count],
+            windowed_spans[:count],
+            count,
+        )
+        torch.cuda.synchronize()
+        step_retained = list(retained) + [
+            (windowed_dest, dest_ptr, windowed_dest.cpu()),
+            (windowed_spans, spans_ptr, windowed_spans.cpu()),
+        ]
+        _check_weights_release_and_resume(saver, step_retained)
+    assert (windowed_dest[:2, 10:12] == 0).all()
+    assert (windowed_dest[:2, 40:42] == 0).all()
+    assert (windowed_dest[:2, :2] == 1).all()
 
     from tokenspeed_kernel.ops.attention.kda import (
         build_kda_prefill_plan,
@@ -1027,14 +1081,14 @@ def _check_retained_gdn_on_cuda(backend="triton"):
         tensors = (
             *(
                 (
-                    history.state,
+                    history.state if history.state is not None else retained.state[5:7],
                     history.keys,
                     history.updates,
                     history.gates,
                     history.output,
                     history.bases,
                 )
-                if backend == "flashinfer"
+                if backend.startswith("flashinfer")
                 else (history.records[:, 1:3, :2],)
             ),
             history.ring[:, 1:3],
@@ -1080,6 +1134,16 @@ def test_flashinfer_retained_gdn_survives_weights_release():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("requires NVIDIA SM107")
     _run_with_cuda_memory_saver(_check_fi_gdn_on_cuda, timeout=300)
+
+
+def _check_paged_gdn_on_cuda():
+    _check_retained_gdn_on_cuda("flashinfer_paged")
+
+
+def test_flashinfer_paged_retained_gdn_survives_weights_release():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("requires NVIDIA SM107")
+    _run_with_cuda_memory_saver(_check_paged_gdn_on_cuda, timeout=300)
 
 
 def _check_qwen_flat_kv_on_cuda():
@@ -2653,6 +2717,7 @@ def test_forward_cache_tables_use_restorable_pool_when_retained_between_rounds(
                 else {}
             ),
             spans={"full": np.array([[0, 1]] * len(op.request_ids), dtype=np.int32)},
+            compact_windows={},
         )
 
     monkeypatch.setattr(cache_metadata, "packed_block_tables_from_forward_op", pack)
@@ -2683,6 +2748,7 @@ def test_forward_cache_tables_use_restorable_pool_when_retained_between_rounds(
             num_requests=count,
             validate_page_ids=True,
             host_tables=host_tables,
+            compact_group_ids=frozenset(),
         )
         table = metadata.tables(active_forward_op=op)["full"]
         tensor = tensors[-1]
@@ -2709,12 +2775,14 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     The drafter is the real one and binds through its own
     ``bind_sampling_backend``: base DFLASH allocating the dense ``draft_probs``
     rows plus the shared sampler's scratch, or DFlash2 allocating its sparse
-    ``future_draft_q``. Only the verifier is stood in, since constructing one
-    needs the sampling kernels' GPU libraries.
+    ``future_draft_q``. Use the greedy sampler's one-hot pools for both
+    layouts so binding requires no external sampling libraries.
 
     Args:
         sparse: Bind DFlash2 (sparse q) instead of base DFLASH (dense rows).
     """
+    from test.runtime.test_mha_query_dtype import _backend as make_target_backend
+
     from tokenspeed_kernel.ops.sampling import sample_synthetic_targets
 
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
@@ -2724,12 +2792,19 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
-    from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+
+    class TestVerifier(GreedySamplingBackend):
+        def reads_sparse_draft_q(self) -> bool:
+            return sparse
 
     vocab, pool, width, max_bs, top_k = 64, 6, 4, 4, 3
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.memory_saver_adapter = saver
+    # The target backend is bound before sampled drafting during real init.
+    executor.attn_backend = make_target_backend(torch.bfloat16)
 
     with saver.named_region("runtime_states"):
         executor.runtime_states = RuntimeStates(
@@ -2745,11 +2820,18 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
             state_write_padding_pool_index=pool,
             device="cuda",
         )
-        pools = SpeculativeSamplingPools(
-            temperature=torch.ones(pool + 1, device="cuda"),
-            top_k=torch.ones(pool + 1, dtype=torch.int32, device="cuda"),
-            top_p=torch.ones(pool + 1, device="cuda"),
-            seed=torch.zeros(pool + 1, dtype=torch.int64, device="cuda"),
+        executor.sampling_backend = TestVerifier(
+            SamplingBackendConfig(
+                synthetic_acceptance_length=None,
+                sampling_stream="batch",
+                logprob_order="torch",
+                enable_packed_verify=False,
+                max_bs=max_bs,
+                max_req_pool_size=pool,
+                max_draft_tokens_per_req=width,
+                vocab_size=vocab,
+                device="cuda",
+            )
         )
 
     drafter_cls = DFlash2 if sparse else DFlash
@@ -2761,6 +2843,7 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
         runtime_states=executor.runtime_states,
         input_buffers=buffers,
     )
+    drafter._adaptive_enabled = False
     # wire_target binds the target's head and processor; DFLASH has no head
     # of its own, and the pairing check only reads the verifier.
     drafter.logits_processor = LogitsProcessor(
@@ -2772,16 +2855,10 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     if sparse:
         drafter.selector_top_k = top_k
     executor.drafter = drafter
-    # Constructing a real verifier needs the sampling kernels' GPU libraries;
-    # the bind path reads only these three members of it.
-    executor.sampling_backend = SimpleNamespace(
-        config=SimpleNamespace(sampling_stream="batch"),
-        reads_sparse_draft_q=lambda: sparse,
-        speculative_sampling_pools=lambda: pools,
-    )
     executor._samples_from_vocab_shard = False
     executor._init_sampled_drafting(
         SimpleNamespace(
+            enable_adaptive_verify=False,
             spec_draft_tree=False,
             prefill_only=False,
             spec_algo="DFLASH",
@@ -2820,7 +2897,11 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
                 pool + 1, device="cuda", dtype=torch.int32
             )
         synthetic_tokens = sample_synthetic_targets(
-            synthetic_probs, synthetic_lengths, slots, pools.seed, synthetic_frontiers
+            synthetic_probs,
+            synthetic_lengths,
+            slots,
+            sampler._pools.seed,
+            synthetic_frontiers,
         ).cpu()
         sampled = sampler.propose(logits, step=0).cpu()
         workspace = sampler._sample_workspace
@@ -2862,7 +2943,7 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
                         synthetic_probs[:rows],
                         synthetic_lengths[:rows],
                         slots[:rows],
-                        pools.seed,
+                        sampler._pools.seed,
                         synthetic_frontiers,
                     ).cpu(),
                     synthetic_tokens[:rows],
@@ -2895,6 +2976,79 @@ def test_sampled_drafting_state_survives_sleep_with_zero_ordinary_bytes(sparse):
 
 
 @torch.inference_mode()
+def _check_packed_mha_lengths_on_cuda():
+    from tokenspeed.runtime.execution.adaptive_verify_layout import (
+        AdaptiveVerifyLayout,
+        packed_cache_lengths,
+    )
+    from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
+    from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+    from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    spec = MHAConfig(
+        backend_name="mha",
+        num_attention_heads=8,
+        num_kv_heads=2,
+        head_dim=64,
+        attn_tp_size=1,
+    )
+    config = AttnConfig(
+        device="cuda",
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_quant_method="none",
+        context_len=256,
+        max_bs=4,
+        max_resident_requests=4,
+        speculative_num_draft_tokens=8,
+        components=(spec,),
+    )
+    backend = MHAAttnBackend(config, spec, kernel_page_size=16)
+    with saver.named_region("attention_state"):
+        backend.init_cuda_graph_state(4)
+        seq_lens = torch.tensor([65, 129], device="cuda", dtype=torch.int32)
+        indptr = torch.tensor([0, 2, 5], device="cuda", dtype=torch.int64)
+        table = torch.zeros(
+            (2, backend.max_num_pages), dtype=torch.int32, device="cuda"
+        )
+        layout = AdaptiveVerifyLayout(8, 8, indptr, torch.arange(8, device="cuda"))
+        backend.init_forward_metadata_capture_cuda_graph(2, seq_lens, table)
+        assert backend._packed_seq_lens_buf is None
+        backend.init_forward_metadata_capture_cuda_graph(
+            2, seq_lens, table, verify_layout=layout
+        )
+        scratch = backend._packed_seq_lens_buf
+        assert scratch.shape == (4,)
+        backend.init_forward_metadata_capture_cuda_graph(
+            2, seq_lens, table, verify_layout=layout
+        )
+        assert backend._packed_seq_lens_buf is scratch
+    lengths = scratch[:2]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        packed_cache_lengths(seq_lens, indptr, 8, out=lengths)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+        packed_cache_lengths(seq_lens, indptr, 8, out=lengths)
+    addresses = (seq_lens.data_ptr(), indptr.data_ptr(), lengths.data_ptr())
+    for expected, next_starts in [([59, 124], [0, 3, 5]), ([60, 123], [0, 2, 5])]:
+        graph.replay()
+        assert lengths.tolist() == expected
+        torch.cuda.synchronize()
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        assert _ordinary_cuda_bytes() == 0
+        saver.resume(tag="weights")
+        assert (seq_lens.data_ptr(), indptr.data_ptr(), lengths.data_ptr()) == addresses
+        graph.replay()
+        assert lengths.tolist() == expected
+        # Copy from CPU rather than retain an ordinary allocator tensor.
+        indptr.copy_(torch.tensor(next_starts, dtype=torch.int64))
+
+
 def _check_shared_draft_workspace_on_cuda(runtime_kind):
     from test.runtime.block_draft_test_utils import make_greedy_block
 
@@ -3014,6 +3168,14 @@ def _check_shared_draft_workspace_on_cuda(runtime_kind):
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
+def test_packed_mha_graph_lengths_survive_repeated_release():
+    _run_with_cuda_memory_saver(_check_packed_mha_lengths_on_cuda)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
 @pytest.mark.parametrize("runtime_kind", ["dflash", "dspark", "inkling2"])
 def test_shared_draft_scratch_survives_sleep_with_zero_ordinary_bytes(runtime_kind):
     memory_saver = pytest.importorskip("torch_memory_saver")
@@ -3110,7 +3272,12 @@ def _bind_sampled_dspark_drafter(
     executor.memory_saver_adapter = saver
     executor._samples_from_vocab_shard = False
     executor._init_sampled_drafting(
-        SimpleNamespace(prefill_only=prefill_only, spec_draft_tree=False), width
+        SimpleNamespace(
+            prefill_only=prefill_only,
+            spec_draft_tree=False,
+            enable_adaptive_verify=False,
+        ),
+        width,
     )
     assert drafter._sampled_workspace is not None
     return states, sampler, drafter._sampled_workspace
@@ -3153,6 +3320,8 @@ def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
     states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
     sampler._proposal_top_k[2] = 64
     ws.kernel_ws.probs[0, :vocab].fill_(0.25)
+    for tensor in ws.kernel_ws.draw_stats or ():
+        tensor.fill_(5)
     _assert_weights_release_keeps(
         saver,
         [
@@ -3162,6 +3331,7 @@ def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
             ws.kernel_ws.markov_embed,
             ws.kernel_ws.probs,
             ws.kernel_ws.partial_max,
+            *(ws.kernel_ws.draw_stats or ()),
             ws.kernel_ws.top_ks,
             ws.topk_topp_ws,
         ],
@@ -3188,6 +3358,8 @@ def _check_flashinfer_block_dspark_sampled_drafting_on_cuda(*, prefill_only: boo
     states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
     pools.top_k[2] = 64
     ws.kernel_ws.probs[0, :vocab].fill_(0.25)
+    for tensor in ws.kernel_ws.draw_stats or ():
+        tensor.fill_(5)
     _assert_weights_release_keeps(
         saver,
         [
@@ -3199,6 +3371,7 @@ def _check_flashinfer_block_dspark_sampled_drafting_on_cuda(*, prefill_only: boo
             ws.kernel_ws.markov_embed,
             ws.kernel_ws.probs,
             ws.kernel_ws.partial_max,
+            *(ws.kernel_ws.draw_stats or ()),
             ws.kernel_ws.top_ks,
             ws.topk_topp_ws,
         ],

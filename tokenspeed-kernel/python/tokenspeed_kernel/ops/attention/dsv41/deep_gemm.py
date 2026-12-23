@@ -190,7 +190,7 @@ def _warmup_fp8_fp4_mqa_logits(
 ) -> None:
     """Pre-compile the ragged prefill sparse-indexer kernel."""
     head_dim_bytes = index_head_dim // 2
-    for num_tokens in (1, 256):
+    for num_tokens, scheduled in ((1, False), (256, True)):
         q_vals = torch.zeros(
             num_tokens, num_heads, head_dim_bytes, dtype=torch.uint8, device=device
         ).view(torch.int8)
@@ -203,6 +203,11 @@ def _warmup_fp8_fp4_mqa_logits(
         cu_start = torch.zeros(num_tokens, dtype=torch.int32, device=device)
         cu_end = torch.full((num_tokens,), max_kv_len, dtype=torch.int32, device=device)
 
+        schedule = (
+            deep_gemm.get_mqa_logits_metadata(cu_start, cu_end, max_kv_len, num_heads)
+            if scheduled
+            else None
+        )
         deep_gemm.fp8_fp4_mqa_logits(
             q=(q_vals, q_scales),
             kv=(k_vals, k_scales),
@@ -211,6 +216,7 @@ def _warmup_fp8_fp4_mqa_logits(
             cu_seq_len_k_end=cu_end,
             max_seqlen_k=max_kv_len,
             logits_dtype=logits_dtype,
+            schedule_meta=schedule,
         )
 
 
@@ -573,10 +579,57 @@ def _pack_index_keys(cache, page_table, history_rows, index_metadata=None):
                     output_size=page_table.shape[0],
                 )
         if index_metadata is not None:
-            index_metadata.dense[columns] = (pages, starts)
+            index_metadata.dense[columns] = IndexGeometry((pages, starts))
     else:
-        pages, starts = entry
+        pages, starts = entry.acquire()
     return gather_index_pages(cache, pages, page_size), pages, starts
+
+
+def _dense_schedule(api, starts, ends, packed_rows, capacity, heads):
+    """Use a range schedule when the KV work can repay the scan overhead."""
+    # Packed histories vary more in length and benefit at shorter widths.
+    min_columns = 131_072 if packed_rows == capacity else 16_384
+    if capacity < min_columns:
+        return None
+
+    # DeepGEMM scans two int32 prefixes per 128-head block and eight warp sums.
+    block_q = 128 // heads
+    blocks = (starts.numel() + block_q - 1) // block_q
+    shared_bytes = (2 * blocks + 8) * 4
+    if (
+        shared_bytes
+        > torch.cuda.get_device_properties(starts.device).shared_memory_per_block_optin
+    ):
+        return None
+    # The uint32 cost prefix charges three units per block and two per 384-key split.
+    if blocks * (3 + 2 * ((packed_rows + 383) // 384)) >= 2**32:
+        return None
+    return api.get_mqa_logits_metadata(starts, ends, packed_rows, heads)
+
+
+def _dense_geometry(
+    api, lengths, capacity, offsets, packed_rows, heads, metadata, tile_begin
+):
+    """Share a Full tile's visible ranges and SM schedule across layers."""
+    key = (
+        "ranges",
+        tile_begin,
+        lengths.numel(),
+        packed_rows,
+        capacity,
+        heads,
+        api.get_num_sms(),
+    )
+    entry = metadata.dense.get(key) if metadata is not None else None
+    if entry is not None:
+        return entry.acquire()
+    visible = lengths.clamp(0, capacity).to(torch.int32)
+    starts, ends = dense_ranges(visible, capacity, offsets)
+    schedule = _dense_schedule(api, starts, ends, packed_rows, capacity, heads)
+    geometry = (visible, starts, ends, schedule)
+    if metadata is not None:
+        metadata.dense[key] = IndexGeometry(geometry)
+    return geometry
 
 
 def _dense_scores(
@@ -588,9 +641,20 @@ def _dense_scores(
     capacity,
     offsets,
     history_pages,
+    index_metadata,
+    tile_begin,
 ):
     api = _api(queries)
-    starts, packed_ends = dense_ranges(lengths, capacity, offsets)
+    visible, starts, packed_ends, schedule = _dense_geometry(
+        api,
+        lengths,
+        capacity,
+        offsets,
+        keys[0].shape[0],
+        queries[0].shape[1],
+        index_metadata,
+        tile_begin,
+    )
     logits = api.fp8_fp4_mqa_logits(
         q=(queries[0].contiguous().view(torch.int8), queries[1].contiguous()),
         kv=(keys[0].view(torch.int8), keys[1]),
@@ -599,10 +663,11 @@ def _dense_scores(
         cu_seq_len_k_end=packed_ends,
         max_seqlen_k=capacity,
         logits_dtype=torch.bfloat16,
+        schedule_meta=schedule,
     )
-    visible = lengths.clamp(0, capacity).to(torch.int32)
     # DeepSelect reads only [0, end); mask holes there without copying logits.
-    return mask_invalid_pages(logits, visible, history_pages, offsets, pages, 64)
+    masked = mask_invalid_pages(logits, visible, history_pages, offsets, pages, 64)
+    return masked, visible
 
 
 @register_kernel(
@@ -686,8 +751,8 @@ def index_topk(
     # Dense selects block candidates from the MQA logits in place, keeping one
     # score matrix inside the index_logit_rows budget; paged prepares a copy.
     prepare_blocks = candidate_topk > 0 and capacity <= 65536 and not dense
-    # The runtime splits dense prefill windows within index_logit_rows using
-    # this table width; scoring only checks the budget and never re-splits.
+    # One packed history can serve multiple query tiles. The runtime bounds
+    # each tile using the page-rounded width, including any padding.
     tile = max(1, query_chunk_size)
     if dense and min(n, tile) > index_logit_rows(capacity):
         raise ValueError(
@@ -718,6 +783,9 @@ def index_topk(
     history_pages = None
     key_offsets = None
     if dense:
+        # Capture must record the producers even if warmup populated the cache.
+        if torch.cuda.is_current_stream_capturing():
+            index_metadata = None
         keys, history_pages, key_offsets = _pack_index_keys(
             cache, page_table, history_rows, index_metadata
         )
@@ -753,8 +821,7 @@ def index_topk(
             )
             continue
         if dense:
-            visible = visible.clamp(0, capacity).to(torch.int32)
-            logits = _dense_scores(
+            logits, visible = _dense_scores(
                 packed,
                 keys,
                 weights[begin:end],
@@ -763,6 +830,8 @@ def index_topk(
                 capacity,
                 key_offsets[begin:end],
                 history_pages,
+                index_metadata,
+                begin,
             )
             prepared_blocks = None
         else:
@@ -789,6 +858,8 @@ def index_topk(
             tuple(tensor[begin:end] for tensor in out),
             tile_slots,
         )
+        # Drop the old matrix before allocating the next full-budget tile.
+        del logits
     return out
 
 
@@ -874,8 +945,11 @@ def prepare_index_topk(
     For each query tile, paged Full scoring's sanitized table, lengths and
     schedule, or native sparse scoring's normalized candidates and schedule,
     keyed in index_metadata exactly as index_topk looks them up, from the
-    same kernels on the same inputs. Dense (history_rows) scoring keeps no
-    such geometry, and pages index_topk refuses get none.
+    same kernels on the same inputs. Unsupported page layouts are skipped.
+
+    Dense Full (history_rows) skips this preparation. Within index_topk,
+    each tile's geometry is built on demand and cached in index_metadata.dense
+    outside CUDA graph capture.
     """
     n = page_table.shape[0]
     capacity = page_table.shape[1] * 64

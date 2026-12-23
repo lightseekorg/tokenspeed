@@ -939,16 +939,17 @@ class GdnRetainedReplay:
 
 @dataclass(frozen=True)
 class GdnFlashInferReplay:
-    """Private slot state, prepared cursors and caller-owned verify output.
+    """FP16 base, private slot history, prepared cursors and caller-owned verify output.
 
     Attributes:
-        state: One layer's private FP16 recurrent state ``[slots, HV, V, K]``,
-            indexed by execution slot. Verify folds flushed history into it.
+        state: FP16 recurrent bases [rows, HV, V, K] for one layer.
+            Rows are physical pages when state_pages or packed_page_bits
+            is set, otherwise execution slots. Verify folds history in place.
         keys: BF16 ring of normalized keys ``[slots, H, 32, K]``.
         updates: FP16 ring of corrections ``[slots, HV, 32, V]``.
         gates: FP32 ring of cumulative log decays ``[slots, HV, 32]``.
-        slots: INT32 ``[B]`` execution slot of each batch row, or -1 for a
-            row that verify skips.
+        slots: INT32 ``[B]`` execution slots, optionally packed with page IDs.
+            A negative value skips the row.
         lengths: INT32 ``[B]`` accepted history entries of each row's slot.
         bases: INT32 ``[B]`` ring index of each row's first history entry.
         output: Contiguous BF16 ``[B, T, HV, V]`` buffer that verify writes
@@ -956,6 +957,9 @@ class GdnFlashInferReplay:
             clears the rows that verify skips.
         flush_min: History length from which verify folds a row's history
             into ``state`` before appending its candidates.
+        state_pages: Separate INT32 [B] physical page IDs for unpacked rows.
+        packed_page_bits: Number of low bits of slots holding the state page
+            when execution slots and physical pages share one int32.
     """
 
     state: torch.Tensor
@@ -967,6 +971,8 @@ class GdnFlashInferReplay:
     bases: torch.Tensor
     output: torch.Tensor
     flush_min: int
+    state_pages: torch.Tensor | None = None
+    packed_page_bits: int | None = None
 
 
 def _validate_retained_replay(replay, q, k, v, a, b, state, indices) -> None:
@@ -1159,6 +1165,123 @@ def gdn_pending_replay_supported(
     )
 
 
+def gdn_decode_packed(
+    q,
+    k,
+    v,
+    *,
+    A_log,
+    a,
+    dt_bias,
+    b,
+    initial_state,
+    initial_state_indices,
+    output_state,
+    output_state_indices,
+    query_start_loc,
+    verify_width,
+    scale=None,
+    use_qk_l2norm=True,
+):
+    """Scan packed [1, T, heads, dim] rows by device CSR bounds.
+
+    initial_state_indices is [B]. Optional output_state_indices [B,W] stage
+    each live endpoint in private scratch; None leaves committed state intact
+    for ReplaySSM. Returned capacity-shaped output has zero inactive tail.
+    """
+    bs = query_start_loc.numel() - 1
+    if (
+        query_start_loc.dtype not in (torch.int32, torch.int64)
+        or not query_start_loc.is_contiguous()
+        or verify_width < 1
+    ):
+        raise ValueError(
+            "packed GDN requires contiguous integer CSR and positive width"
+        )
+    if (
+        q.ndim != 4
+        or q.shape[0] != 1
+        or k.shape != q.shape
+        or v.ndim != 4
+        or v.shape[:2] != q.shape[:2]
+        or a.shape != v.shape[:3]
+        or b.shape != v.shape[:3]
+        or query_start_loc.ndim != 1
+        or initial_state_indices.shape != (bs,)
+        or (
+            output_state_indices is not None
+            and output_state_indices.shape != (bs, verify_width)
+        )
+    ):
+        raise ValueError("invalid packed GDN geometry")
+    for indices in (initial_state_indices, output_state_indices):
+        if indices is not None and (
+            indices.dtype not in (torch.int32, torch.int64)
+            or not indices.is_contiguous()
+        ):
+            raise ValueError("packed GDN requires contiguous integer state indices")
+    kernel = select_kernel(
+        "attention",
+        "gdn_decode_packed",
+        attention_format_signature(q=q, k=k, v=v),
+        traits={
+            "head_dim": q.shape[-1],
+            "value_head_dim": v.shape[-1],
+            "verify_tokens": verify_width,
+            "output_only": output_state is None and output_state_indices is None,
+            "wy_compatible": (
+                q.dtype == k.dtype == v.dtype
+                and q.shape[2] > 0
+                and v.shape[2] > 0
+                and v.shape[2] % q.shape[2] == 0
+                and initial_state.shape[1:] == (v.shape[2], 128, 128)
+                and initial_state.stride()[1:] == (16384, 128, 1)
+                and initial_state.stride(0) >= v.shape[2] * 16384
+                and A_log.shape == dt_bias.shape == (v.shape[2],)
+                and all(
+                    t.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                    for t in (a, b, A_log, dt_bias, initial_state)
+                )
+                and A_log.is_contiguous()
+                and dt_bias.is_contiguous()
+                and initial_state_indices.is_contiguous()
+                and initial_state_indices.dtype in (torch.int32, torch.int64)
+            ),
+        },
+    )
+    ShapeCapture.get().record(
+        "attention",
+        "gdn_decode_packed",
+        kernel.name,
+        q.dtype,
+        {
+            "batch_size": bs,
+            "query_capacity": q.shape[1],
+            "verify_width": verify_width,
+            "num_v_heads": v.shape[-2],
+            "head_dim": q.shape[-1],
+            "head_v_dim": v.shape[-1],
+        },
+    )
+    return kernel(
+        q=q,
+        k=k,
+        v=v,
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        b=b,
+        initial_state=initial_state,
+        initial_state_indices=initial_state_indices,
+        output_state=output_state,
+        output_state_indices=output_state_indices,
+        query_start_loc=query_start_loc,
+        verify_width=verify_width,
+        scale=scale,
+        use_qk_l2norm=use_qk_l2norm,
+    )
+
+
 def gdn_decode_mtp(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1259,8 +1382,8 @@ def gdn_decode_mtp(
             ``GdnPendingReplay`` replays accepted prefixes from payload banks.
             ``GdnRetainedReplay`` reads accepted FP32 history records and writes
             candidate records into the same arena. It requires ``output_norm=None``.
-            ``GdnFlashInferReplay`` verifies against its private FP16 slot state
-            instead of the state pool and returns its caller-owned ``output``.
+            ``GdnFlashInferReplay`` verifies against the FP16 base in the
+            descriptor and returns its caller-owned ``output``.
             It requires ``output_norm=None``, ``use_qk_l2norm=True``, no
             ``override`` or ``solution``, and the GDN recurrence
             (``num_householder=1``, ``decay_lower_bound=None``).
@@ -1408,6 +1531,8 @@ def gdn_decode_mtp(
             output=h.output,
             scale=head_dim**-0.5 if scale is None else scale,
             flush_min=h.flush_min,
+            state_pages=h.state_pages,
+            packed_page_bits=h.packed_page_bits,
         )
     traits = {
         "head_dim": head_dim,
@@ -2462,6 +2587,7 @@ def gdn_replay_commit_supported(
 # isort: off
 import tokenspeed_kernel.ops.attention.gdn.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.gluon  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.gdn.packed_triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 

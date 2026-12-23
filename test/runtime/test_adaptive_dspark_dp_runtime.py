@@ -68,7 +68,7 @@ def _make_drafter(mapping):
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 4
     drafter.adaptive_verify = drafter._new_adaptive_verify(
-        VerifyBudgetPolicy(True, 4, 6, 0.02)
+        VerifyBudgetPolicy(True, 4, 6, 0.02, reserve_padding_anchors=True)
     )
     drafter.confidence_scores = torch.full((4, 5), float("inf"), device="cuda")
     drafter.input_buffers = InputBuffers(4, 24, 0, device="cuda")
@@ -521,7 +521,9 @@ def test_local_graph_budgets_allow_independent_fallback_and_padding():
     # Loaded-model admission is exercised by the model and service tests.
     drafter.dp_local_graph = True
     drafter.adaptive_min_batch_size = 1
-    drafter.adaptive_verify.policy = VerifyBudgetPolicy(True, 1, 6, 0.02)
+    drafter.adaptive_verify.policy = VerifyBudgetPolicy(
+        True, 1, 6, 0.02, reserve_padding_anchors=True
+    )
     stream = torch.cuda.Stream()
     pool = torch.cuda.graph_pool_handle()
     for size in (1, 2, 4):
@@ -635,7 +637,7 @@ def test_local_graph_device_budget_runs_independently_per_rank():
     drafter.dp_local_graph = True
     drafter.adaptive_min_batch_size = 1
     drafter.adaptive_verify = drafter._new_adaptive_verify(
-        VerifyBudgetPolicy(True, 1, 6, 0.02)
+        VerifyBudgetPolicy(True, 1, 6, 0.02, reserve_padding_anchors=True)
     )
     drafter.input_buffers = InputBuffers(4, 24, 0, device="cuda")
     drafter.input_buffers.req_pool_indices_buf[:4].copy_(

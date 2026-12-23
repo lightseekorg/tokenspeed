@@ -192,6 +192,12 @@ def test_canonical_draft_is_byte_exact(
         assert torch.equal(out[0], out[1])
         assert torch.equal(q[0].view(torch.int32), q[1].view(torch.int32))
         assert torch.equal(scratch[0], workspace.canonical.offsets)
+        if rows >= 8:
+            # Fully masked sampled rows must record the invalid sentinel.
+            mapped_cols = slice(None) if inverse is None else (inverse >= 0)
+            assert (q[1][writes[2], :, mapped_cols] == 3.0).all()
+            if not mixed:
+                assert (q[1][writes[3], :, mapped_cols] == 3.0).all()
 
     run(0)
     run(1)

@@ -102,6 +102,9 @@ __all__ = [
     "get_post_model_init_hooks",
     "register_host_l2_allocator",
     "create_host_l2_allocator",
+    "PostProfileReserveHook",
+    "register_post_profile_reserve_hook",
+    "get_post_profile_reserve_hooks",
     "PeerHostRegionPlanner",
     "register_peer_host_region_planner",
     "get_peer_host_region_planner",
@@ -326,6 +329,42 @@ def create_host_l2_allocator(server_args: ServerArgs) -> HostL2Allocator | None:
     """A missing factory or a factory returning None selects the built-in allocator."""
     factory = _HOST_L2_ALLOCATORS.get(server_args.device)
     return factory(server_args) if factory is not None else None
+
+
+PostProfileReserveHook = Callable[["ServerArgs", int], int]
+_POST_PROFILE_RESERVE_HOOKS: dict[str, PostProfileReserveHook] = {}
+
+
+def register_post_profile_reserve_hook(name: str, hook: PostProfileReserveHook) -> None:
+    """Register a synchronous callback returning extra post-profile bytes to reserve."""
+    if not name or name != name.strip():
+        raise ValueError(
+            "Post-profile reserve hook name must be nonempty without surrounding whitespace"
+        )
+    if not callable(hook):
+        raise TypeError("Post-profile reserve hook must be callable")
+    for target in (hook, hook.__call__):
+        if (
+            inspect.iscoroutinefunction(target)
+            or inspect.isasyncgenfunction(target)
+            or inspect.isgeneratorfunction(target)
+        ):
+            raise TypeError("Post-profile reserve hook must be synchronous")
+    _put(
+        _POST_PROFILE_RESERVE_HOOKS,
+        name,
+        hook,
+        kind="post_profile_reserve",
+        override=False,
+    )
+
+
+def get_post_profile_reserve_hooks() -> tuple[tuple[str, PostProfileReserveHook], ...]:
+    """Return an immutable snapshot of (name, hook) pairs in deterministic name order."""
+    return tuple(
+        (name, _POST_PROFILE_RESERVE_HOOKS[name])
+        for name in sorted(_POST_PROFILE_RESERVE_HOOKS)
+    )
 
 
 # A planner maps the pool length and compact parent stride to consecutive region

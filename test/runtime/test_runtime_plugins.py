@@ -244,6 +244,37 @@ def test_model_numerics_use_the_registered_profile(
             registry.registered_model("FixtureForCausalLM").cls
 
 
+def test_server_args_loads_ascend_override_for_adaptive_verify(monkeypatch, isolated):
+    from tokenspeed.runtime.sampling import registry as sampling
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    class DenseChainBackend(AscendFullSamplingBackend):
+        pass
+
+    def register():
+        registry.register_sampling_backend(
+            "ascend_full", DenseChainBackend, override=True
+        )
+
+    monkeypatch.setattr(
+        sampling, "_BACKEND_REGISTRY", sampling._BACKEND_REGISTRY.copy()
+    )
+    _install(monkeypatch, _EntryPoint("dense_chain", register))
+    args = ServerArgs(
+        model="x",
+        speculative_algorithm="DFLASH",
+        speculative_draft_model_path="draft",
+        speculative_num_draft_tokens=8,
+        sampling_backend="ascend_full",
+        enable_adaptive_verify=True,
+        disable_prefill_graph=True,
+    )
+    assert sampling.get_sampling_backend_class(args) is DenseChainBackend
+
+
 def test_loader_registers_once_and_reports(monkeypatch, isolated) -> None:
     calls = []
 

@@ -50,11 +50,11 @@ pytestmark = pytest.mark.skipif(
 # Keep the Triton RoPE checks on every major-10 device, but match the
 # DeepGEMM projection registration's narrower hardware contract.
 projection_supported = (
-    ArchVersion(10, 0) <= current_platform().arch_version <= ArchVersion(10, 3)
+    ArchVersion(10, 0) <= current_platform().arch_version <= ArchVersion(10, 7)
 )
 requires_fp8_projection = pytest.mark.skipif(
     not projection_supported,
-    reason="DeepGEMM FP8 projections require SM100/SM103.",
+    reason="DeepGEMM FP8 projections require SM100/SM103/SM107.",
 )
 
 GROUPS, HEADS_PER_GROUP, OUTPUT_DIM = 8, 8, 1024

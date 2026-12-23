@@ -25,8 +25,8 @@ import os
 import torch
 from tokenspeed_kernel.platform import current_platform
 
-# One prefill index_topk call's [query rows, history columns] BF16 logits stay
-# within this many bytes; lowering it trades reserved memory for more calls.
+# One prefill [query rows, history columns] BF16 logits tile stays within
+# this many bytes. Lowering it trades reserved memory for more tiles.
 # Every logits producer and consumer addresses rows in 64 bits, so rows *
 # columns may exceed 2**31.
 INDEX_LOGIT_BYTES = (

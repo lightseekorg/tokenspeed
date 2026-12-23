@@ -516,7 +516,9 @@ FP32 tile:
   five CTAs/SM (`B * HV <= 5 * sm_count`) uses `heads_per_cta = 1` with the
   two-stage 16 KiB `K = 32` (`K_SW128`) ring at five resident CTAs/SM; larger
   batches use `heads_per_cta = HV // H` on the same 16 KiB `K = 32` TF32×2
-  ring (vs three CTAs/SM for a 64 KiB full-head tile).
+  ring (vs three CTAs/SM for a 64 KiB full-head tile). On SM107 every FP32
+  batch uses the `K = 64` tier: the FP32 `K = 32` ring returns wrong products
+  there for the first two slabs of a head.
 Startup warmup compiles every reachable launch tier for the active `(max_tokens, max_hist)`
 bucket so serving batch or runtime token/history changes within the bucket
 trigger no recompilation. Other head dimensions, capacities above 32, and
@@ -550,22 +552,17 @@ taps to the destination convolution page.
 
 #### Publishing FlashInfer FP16 retained history
 
-`--gdn-verify-backend flashinfer` selects the retained Rubin verify kernel on
-a BF16 chain with 2–8 positions. The default remains Triton. The backend
-reserves private FP16 state and its history per execution slot when sizing
-the cache. The public checkpoints remain BF16.
+Both FlashInfer modes keep K/U/G history and cursors per execution slot.
+`flashinfer` indexes the FP16 base by slot. `flashinfer_paged` addresses it
+by physical page. For one State group with indices that fit in 31 bits,
+the row buffer holds the page in the low bits and the slot above it.
+Padding uses -1. Otherwise the unused row-order operand carries page IDs
+and TMA coordinates shift by `page - slot`.
 
-`prepare_fp16_history` imports only fresh slots. Each program copies 32
-contiguous rows of a head per iteration, sharing the page lookup across
-those rows. A missing read page seeds zeros. Retained and padded slots
-keep their private state.
-
-`publish_fp16_history` folds accepted K/U/G ring entries
-and writes the final BF16 checkpoint directly to the destination state page.
-It preserves FlashInfer's intermediate FP16 rounding. A row with no history
-copies its private base, and padding leaves the public pool untouched. The
-caller supplies the layer-to-cache-group mapping and owns slot and page
-lifetimes. Stopped and retracted requests publish before the slot is reused.
+`prepare_fp16_history` seeds a fresh slot from BF16 or zeros and copies
+a moving FP16 base unchanged. `publish_fp16_history` folds accepted entries
+with FlashInfer's FP16 rounding and writes BF16 directly to the destination.
+Each strip has one writer so the source and destination can be the same page.
 
 `verify_fp16_history` compiles the installed FlashInfer Rubin kernel for
 the Q/K/V token pitches of the convolution and the dynamic strides of the
