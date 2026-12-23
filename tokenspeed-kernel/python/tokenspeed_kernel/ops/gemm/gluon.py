@@ -1729,7 +1729,9 @@ if platform.is_amd:
         weight_scale: torch.Tensor,
         out: torch.Tensor | None,
     ) -> torch.Tensor:
-        if x.shape[0] <= 3 and x.stride(-1) == 1:
+        # The decode GEMM reads unit-stride activation rows and scale groups;
+        # the tiled GEMM takes any strides.
+        if x.shape[0] <= 3 and x.stride(-1) == 1 and weight_scale.stride(-1) == 1:
             return _mm_mxfp4_decode_gfx120x_impl(x, weight, weight_scale, out=out)
         x_fp4, x_scale = mxfp4_quantize(x)
         return triton_mm_mxfp4(x_fp4, weight, x_scale, weight_scale, x.dtype, out=out)
