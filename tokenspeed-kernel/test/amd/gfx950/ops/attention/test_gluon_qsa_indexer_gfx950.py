@@ -22,13 +22,17 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 import torch
 from qsa_sparse_helpers import capture
 from tokenspeed_kernel.numerics.torch.attention.qsa import (
     torch_qsa_paged_block_scores,
 )
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, is_cdna4, recorded_triton_launches
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -48,6 +52,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.qsa.indexer import (  # noqa: E4
     gluon_qsa_block_topk_select_compact_gfx950,
     gluon_qsa_block_topk_select_gfx950,
     gluon_qsa_block_topk_select_histogram_gfx950,
+    gluon_qsa_block_topk_stream_gfx950,
     launch_gluon_qsa_block_scores_gfx950,
     launch_gluon_qsa_block_topk_select_gfx950,
     launch_gluon_qsa_block_topk_stream_gfx950,
@@ -545,6 +550,158 @@ def test_gluon_qsa_block_topk_stream_rejects_a_budget_below_one_row() -> None:
             block_topk=512,
             max_partial_bytes=num_blocks * 4 - 1,
         )
+
+
+def _check_streamed_score_replay() -> None:
+    rows, cols, topk = 517, 16384, 512
+    # On ROCm a private pool stands in for the persistent input region.
+    pool = torch.cuda.MemPool()
+    with torch.cuda.use_mem_pool(pool):
+        inputs = _inputs([256, rows - 256], [4 * cols, 4 * cols])
+        cycle = torch.tensor([cols, 513, 4033, 0, 511, 4031, 8191], device="cuda")
+    query, cache, table, owners, complete = inputs
+    table[:, 1] = -1
+    table[:, 3] = 0
+    owners[-1] = -1
+    complete[-1] = 0
+
+    def run(budget_rows):
+        return launch_gluon_qsa_block_topk_stream_gfx950(
+            *inputs,
+            page_size=_PAGE_SIZE,
+            block_topk=topk,
+            max_partial_bytes=budget_rows * table.shape[1] * _PAGE_SIZE * 4,
+        )
+
+    graph, selected = capture(lambda: run(32))
+    retained = (*inputs, selected)
+    addresses = [t.data_ptr() for t in retained]
+    for turn, case in enumerate(["random", "zero", "wide", "narrow", "special"]):
+        complete.copy_(cycle.repeat(triton.cdiv(rows, len(cycle)))[:rows].roll(turn))
+        complete[-1] = 0
+        table[1].copy_(table[1].roll(1))
+        if case == "zero":
+            query.zero_()
+        elif case == "wide":
+            # One prefix covers the entire row. Its low bits decide top-k
+            # membership even when the shared candidate list overflows.
+            query[:, 0, 0] = 1
+            query[:, 0, 1] = 2**-23
+            cache.zero_()
+            cache[:, 0, 0] = 1
+            cache[:, 0, 1] = torch.arange(len(cache), device="cuda") % 127
+        elif case == "narrow":
+            # Sparse winners fit the list. Some straddle the prefix boundary.
+            cache[::16, 0, 0] = 2
+            cache[::16, 0, 1] -= 64
+        elif case == "special":
+            cache[1::7].fill_(float("nan"))
+            cache[2::11, 0, 0].fill_(float("inf"))
+        scores = launch_gluon_qsa_block_scores_gfx950(
+            *inputs, page_size=_PAGE_SIZE, queries_per_request=None
+        )
+        expected = launch_gluon_qsa_block_topk_select_gfx950(
+            scores, topk, lengths=complete
+        ).cpu()
+        del scores
+        torch.testing.assert_close(run(32 + turn).cpu(), expected, rtol=0, atol=0)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        assert not any(
+            s["device"] == torch.cuda.current_device()
+            and tuple(s["segment_pool_id"]) == (0, 0)
+            for s in torch.cuda.memory_snapshot()
+        )
+        assert [t.data_ptr() for t in retained] == addresses
+        selected.fill_(-2)
+        graph.replay()
+        torch.testing.assert_close(selected.cpu(), expected, rtol=0, atol=0)
+
+
+def test_streamed_score_refinement_releases_scratch_across_replays() -> None:
+    # Isolate ordinary allocations from other GPU tests.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.path.insert(0, 'amd/gfx950/ops/attention'); "
+            "from test_gluon_qsa_indexer_gfx950 import _check_streamed_score_replay; "
+            "_check_streamed_score_replay()",
+        ],
+        cwd=Path(__file__).resolve().parents[4],
+        check=True,
+        timeout=600,
+    )
+
+
+def test_streamed_score_refinement_keeps_wide_column_and_cache_offsets() -> None:
+    # Put near-tied candidates above 2**16 columns and 2**31 elements into
+    # the compressed pool. Only the last two physical pages need initialising.
+    rows, cols, page_size, dim, topk = 512, 66304, 32, 40, 64
+    first = triton.cdiv(2**31, page_size * dim)
+    cache = torch.empty(
+        ((first + 2) * page_size, 1, dim), device="cuda", dtype=torch.bfloat16
+    )
+    cache[-2 * page_size :].zero_()
+    cache[-page_size:, 0, 0] = 1
+    cache[-page_size:, 0, 1] = torch.arange(page_size, device="cuda")
+    # Borrow the unused prefix of the same storage. A 256-row query
+    # chunk fits the scorer's byte-offset range, but a doubled chunk won't.
+    query = cache.as_strided((rows, 3, dim), (1 << 22, dim, 1))
+    query.zero_()
+    query[:, -1, 0] = 1
+    query[:, -1, 1] = 2**-23
+    table = torch.full((1, cols // page_size), first, device="cuda", dtype=torch.int64)
+    table[:, -4:] += 1
+    owners = torch.zeros(rows, device="cuda", dtype=torch.int64)
+    complete = torch.full_like(owners, cols)
+    selected = launch_gluon_qsa_block_topk_stream_gfx950(
+        query,
+        cache,
+        table,
+        owners,
+        complete,
+        page_size=page_size,
+        block_topk=topk,
+        max_partial_bytes=256 * cols * 4,
+    )
+    # Each winning page contributes its final sixteen columns.
+    ids = torch.arange(cols - 4 * page_size, cols, device="cuda", dtype=torch.int32)
+    expected = ids.reshape(4, page_size)[:, -16:].reshape(1, topk)
+    torch.testing.assert_close(selected, expected.expand(rows, -1), rtol=0, atol=0)
+
+
+def test_streamed_score_prefixes_reuse_compiled_kernels() -> None:
+    q, k, tables, requests, lengths = _inputs([530], [4 * 17000])
+    lengths.clamp_max_(256 * _PAGE_SIZE)
+
+    def run(offset, pages):
+        return qwen4_exp_qsa_block_topk(
+            q[offset:],
+            k,
+            tables[:, :pages],
+            requests[offset:],
+            lengths[offset:],
+            page_size=_PAGE_SIZE,
+            block_topk=512,
+            queries_per_request=None,
+            max_partial_bytes=32 << 20,
+            max_logits_bytes=32 << 20,
+            path="auto",
+            enable_pdl=False,
+            solution=None,
+            override=None,
+        )
+
+    # Two FP32 chunks fit into one when only prefixes are stored.
+    with recorded_triton_launches() as launches:
+        run(0, 256)
+    assert launches.count("gluon_qsa_block_topk_stream_gfx950") == 1
+    with assert_no_triton_compile(
+        gluon_qsa_block_scores_gfx950, gluon_qsa_block_topk_stream_gfx950
+    ):
+        run(1, 259)
+        run(3, 265)
 
 
 def test_qsa_stream_and_logits_paths_select_alike_on_gfx950() -> None:
