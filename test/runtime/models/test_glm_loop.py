@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.gemm.flashinfer import (
     has_flashinfer_mxfp8,
     swizzle_mxfp8_scale,
 )
+from tokenspeed_kernel.ops.metadata import causal_window_slots
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.traits import FLASHINFER_TIE_ORDER_FEATURE
 
@@ -451,21 +452,35 @@ def test_eager_prefill_after_full_chunk_startup(tmp_path, monkeypatch):
     )
 
 
-def test_loop_window_reads_only_causal_slots():
-    page_table = torch.tensor([[0, 0, 2, 5, 1], [4, 3, 0, 0, 0]], dtype=torch.int32)
-    slots, lengths = glm_loop.window_slots(
-        page_table, torch.tensor([1, 0]), torch.tensor([1, 258]), 64, 128
+def test_loop_window_reads_each_rows_request():
+    """Two prefill rows of request 0, then a two-token verify of request 1."""
+    group = SimpleNamespace(
+        page_table=torch.tensor([[4, 3, 0, 0, 0], [0, 0, 2, 5, 1]], dtype=torch.int32),
+        kernel_page_size=64,
+    )
+    decode = SimpleNamespace(seq_lens_k=torch.tensor([2, 259], dtype=torch.int32))
+    ctx = SimpleNamespace(
+        bs=2,
+        num_extends=1,
+        attn_backend=SimpleNamespace(
+            group_view=lambda group_id, bs: group, forward_decode_metadata=decode
+        ),
+    )
+    prefill = SimpleNamespace(
+        topk_slots=torch.empty(2, 1),
+        kv_seq_lens=torch.tensor([1, 2], dtype=torch.int32),
+        row_requests=torch.zeros(2, dtype=torch.int32),
+    )
+    slots, counts = glm_loop._loop_window(
+        ctx, 4, prefill, SimpleNamespace(group_id="window"), 128
     )
 
-    expected = torch.cat(
-        (torch.arange(131, 192), torch.arange(320, 384), torch.arange(64, 67))
-    )
-    torch.testing.assert_close(lengths, torch.tensor([2, 128], dtype=torch.int32))
-    torch.testing.assert_close(
-        slots[0, :2], torch.tensor([256, 257], dtype=torch.int32)
-    )
-    torch.testing.assert_close(slots[1, :128], expected.to(torch.int32))
-    assert (slots[0, 2:] == -1).all() and (slots[1, 128:] == -1).all()
+    # Tokens 130 to 258 of request 1, over its pages 2, 5 and 1.
+    tokens = [*range(130, 192), *range(320, 384), *range(64, 67)]
+    assert slots.shape == (4, 512) and counts.tolist() == [1, 2, 128, 128]
+    want = [[256], [256, 257], tokens[:128], tokens[1:]]
+    assert [row[:n].tolist() for row, n in zip(slots, counts, strict=True)] == want
+    assert all((row[n:] == -1).all() for row, n in zip(slots, counts, strict=True))
 
 
 @pytest.mark.parametrize(
@@ -1506,12 +1521,14 @@ def test_repeat_front_matches_regular_caches(target, monkeypatch, rows):
             lens = torch.full((rows,), prompt, dtype=torch.int32, device=device)
             first = slots_of(layer_ids[0], recent).int()
             for repeat, visit in enumerate(attn.loop_attn):
-                own = glm_loop.window_slots(
+                own = causal_window_slots(
                     tables[visit.layer_id][None].int(),
-                    torch.zeros_like(positions),
-                    positions,
-                    64,
-                    window,
+                    positions + 1,
+                    k=1,
+                    row_requests=torch.zeros_like(positions, dtype=torch.int32),
+                    page_size=64,
+                    window=window,
+                    width=512,
                 )
                 out = attn.forward_repeat(
                     positions.repeat(3, 1),

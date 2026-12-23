@@ -78,6 +78,14 @@ each of the request's entries; a block-causal draft's entry `e` of `n` gets
 `n - 1 - e` fewer tokens. CUDA runs one Triton launch for both; other devices
 run a clamp and a copy or subtraction.
 
+## Causal window slots
+
+`causal_window_slots` maps each query row's last `window` tokens to cache slots
+through its request's page table, for a sliding-window read that takes explicit
+slots. A `k`-token verify passes request lengths; prefill rows pass their own
+lengths and page-table rows. AMD GPUs run one Triton launch with one program per
+row; other devices run the same integer arithmetic as tensor ops.
+
 ## Decode tables and write locations
 
 `prepare_decode_tables` refreshes page tables and write locations once per batch.

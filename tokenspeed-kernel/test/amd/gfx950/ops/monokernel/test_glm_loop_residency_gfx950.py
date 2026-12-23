@@ -21,7 +21,9 @@
 """The served GLM-5.4 grids fit two CTAs of four waves on each compute unit.
 
 A monokernel hangs when one of its CTAs is not resident, so every row count
-of every served launch kind is compiled here.
+of every served launch kind is compiled here. The launch of the loop
+window runs one CTA a row and waits for no other CTA, so it is compiled for
+spills alone.
 """
 
 import re
@@ -34,6 +36,8 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from test_glm_loop_attn_front_gfx950 import _index_inputs, _inputs  # noqa: E402
+from tokenspeed_kernel.ops.metadata import window_slots  # noqa: E402
+from tokenspeed_kernel.ops.residual import gated_blend  # noqa: E402
 from tokenspeed_kernel_amd._triton import gluon, triton  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (  # noqa: E402
     attn_layer,
@@ -131,18 +135,7 @@ def _compile(monkeypatch, module, name, launch):
     return grid, triton.compile(source, target=target, options=options)
 
 
-@pytest.mark.parametrize("rows", range(1, 17))
-@pytest.mark.parametrize("kind", ["S", "I", "Ib", "moe_ffn"])
-def test_every_cta_is_resident(monkeypatch, kind, rows):
-    if kind == "moe_ffn":
-        module, name = moe_ffn, "gluon_glm_loop_moe_ffn_gfx950"
-        plan, launch = _moe_ffn(rows)
-    else:
-        module, name = attn_layer, "gluon_glm_loop_attn_front_gfx950"
-        plan, launch = _attn_front(rows, kind)
-    grid, compiled = _compile(monkeypatch, module, name, launch)
-    assert grid == (plan.grid,)
-    ctas_per_cu = -(-plan.grid // _COMPUTE_UNITS)
+def _check_resident(compiled, ctas_per_cu):
     asm = compiled.asm["amdgcn"]
 
     def resource(pattern):
@@ -156,3 +149,39 @@ def test_every_cta_is_resident(monkeypatch, kind, rows):
     assert resource("amdhsa_private_segment_fixed_size") == 0
     assert resource("vgpr_spill_count:") == 0
     assert resource("sgpr_spill_count:") == 0
+
+
+@pytest.mark.parametrize("rows", range(1, 17))
+@pytest.mark.parametrize("kind", ["S", "I", "Ib", "moe_ffn"])
+def test_every_cta_is_resident(monkeypatch, kind, rows):
+    if kind == "moe_ffn":
+        module, name = moe_ffn, "gluon_glm_loop_moe_ffn_gfx950"
+        plan, launch = _moe_ffn(rows)
+    else:
+        module, name = attn_layer, "gluon_glm_loop_attn_front_gfx950"
+        plan, launch = _attn_front(rows, kind)
+    grid, compiled = _compile(monkeypatch, module, name, launch)
+    assert grid == (plan.grid,)
+    _check_resident(compiled, -(-plan.grid // _COMPUTE_UNITS))
+
+
+@pytest.mark.parametrize("explicit_requests", [False, True])
+def test_window_slots_launch_does_not_spill(explicit_requests):
+    signature = dict(
+        table_ptr="*i32", lengths_ptr="*i32", slots_ptr="*i32", counts_ptr="*i32"
+    )
+    signature.update(k="i32", table_stride="i32")
+    constants = dict(PAGE=64, WINDOW=128, WIDTH=512)
+    if explicit_requests:
+        signature["row_requests_ptr"] = "*i32"
+    else:
+        constants["row_requests_ptr"] = None
+    _check_row_launch(window_slots._causal_window_slots_kernel, signature, constants)
+
+
+def _check_row_launch(kernel, signature, constants):
+    """Compile a launch of one CTA a row. No CTA shares a unit up to 16 rows."""
+    source = triton.compiler.ASTSource(kernel, signature, constexprs=constants)
+    target = triton.backends.compiler.GPUTarget("hip", "gfx950", 64)
+    compiled = triton.compile(source, target=target, options={"num_warps": _WAVES})
+    _check_resident(compiled, 1)

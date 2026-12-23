@@ -22,7 +22,7 @@
 
 from collections.abc import Iterable
 from dataclasses import replace
-from functools import cache
+from functools import cache, partial
 
 import torch
 import torch.nn.functional as F
@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.attention.prologue import RopeStyle, Rotary
 from tokenspeed_kernel.ops.communication import prepare_iris_prefill_all_reduce
 from tokenspeed_kernel.ops.embedding import apply_rope
 from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed_kernel.ops.metadata import causal_window_slots
 from tokenspeed_kernel.ops.transform import hadamard_transform
 from tokenspeed_kernel.ops.tuning import extra_warmup_forward_rows
 from torch import nn
@@ -128,26 +129,6 @@ def _prepare_prefill_all_reduce(
     return True
 
 
-def window_slots(
-    page_table: torch.Tensor,
-    request_rows: torch.Tensor,
-    positions: torch.Tensor,
-    page_size: int,
-    window: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Map each query's causal window to cache slots, valid entries first."""
-    # The sparse MLA kernel's smallest registered width is 512.
-    width = max(window, 512)
-    offsets = torch.arange(width, device=positions.device)
-    starts = (positions + 1 - window).clamp_min(0)
-    lengths = (positions + 1).clamp_max(window).to(torch.int32)
-    valid = offsets < lengths[:, None]
-    columns = torch.where(valid, starts[:, None] + offsets, 0)
-    pages = page_table[request_rows[:, None], columns // page_size]
-    slots = pages * page_size + columns % page_size
-    return slots.masked_fill(~valid, -1).to(torch.int32), lengths
-
-
 def _loop_window(
     ctx: ForwardContext,
     num_tokens: int,
@@ -155,35 +136,37 @@ def _loop_window(
     repeat_layer: PagedAttention,
     window: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """The slots of each query row's window in the repeat layer's cache, and
+    their counts. A window counts logical tokens, never MRoPE coordinates."""
     group = ctx.attn_backend.group_view(repeat_layer.group_id, ctx.bs)
+    # The sparse MLA kernel's smallest registered width is 512.
+    slots = partial(
+        causal_window_slots,
+        page_size=group.kernel_page_size,
+        window=window,
+        width=max(window, 512),
+    )
     num_prefill = 0 if prefill is None else prefill.topk_slots.shape[0]
     banks = []
     if prefill is not None:
         banks.append(
-            window_slots(
+            slots(
                 group.page_table,
-                prefill.row_requests,
-                prefill.kv_seq_lens - 1,
-                group.kernel_page_size,
-                window,
+                prefill.kv_seq_lens,
+                k=1,
+                row_requests=prefill.row_requests,
             )
         )
     num_decode = num_tokens - num_prefill
     if num_decode:
-        lens = ctx.attn_backend.forward_decode_metadata.seq_lens_k[
-            ctx.num_extends : ctx.bs
-        ]
-        width = num_decode // lens.numel()
-        rows = torch.arange(ctx.num_extends, ctx.bs, device=lens.device)
-        # A window is addressed by logical token offsets, never MRoPE coordinates.
-        positions = lens[:, None] - width + torch.arange(width, device=lens.device)
+        decode = slice(ctx.num_extends, ctx.bs)
+        lengths = ctx.attn_backend.forward_decode_metadata.seq_lens_k[decode]
         banks.append(
-            window_slots(
-                group.page_table,
-                rows.repeat_interleave(width, output_size=num_decode),
-                positions.flatten().clamp_min(0),
-                group.kernel_page_size,
-                window,
+            slots(
+                group.page_table[decode],
+                lengths,
+                k=num_decode // lengths.numel(),
+                row_requests=None,
             )
         )
     if len(banks) == 1:
