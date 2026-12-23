@@ -1,8 +1,5 @@
 """Native three-launch MegaMoE: dispatch/stage one, stage two, and combine."""
 
-from functools import cache
-from typing import NamedTuple
-
 from lib.gemm.rocm.intrinsics import (
     BufferResource,
     _native_call,
@@ -622,41 +619,29 @@ def _combine(
     Kernel.Run(out, num_tokens, output_row_stride, base, rank, sm_id, tid)
 
 
-class MegaMoEKernelSpec(NamedTuple):
-    """Primitive constexpr values for Triton's JSON specialization records.
-
-    The solution ID encodes the geometry, capacity and producer count.
-    The source digest invalidates compiled code when a device helper changes.
-    Only Combine has a reduction mode.
-    """
-
-    solution_id: int
-    sources: str
-    m64: bool
-    w8: bool
-    external: bool
-    reduce_routes: bool | None
-
-    @cache
-    def build(self):
-        config = MegaMoEConfigSelector(FusedMoESolutionId.FromRepr(self.solution_id))
-        if self.reduce_routes is not None:
-            return MegaMoECombineKernel(config, self.reduce_routes)
-        if self.w8:
-            config = MegaMoEStage1M64W8Config(config)
-        elif self.m64:
-            config = MegaMoEStage1M64W4Config(config)
-        return MegaMoETwoStageCommComputeKernel(config, self.external)
-
-    def __getattr__(self, name):
-        # Keep the existing descriptor API for direct warmup callers.
-        return getattr(self.build(), name)
+@g.constexpr_function
+def _config(solution_id):
+    return MegaMoEConfigSelector(FusedMoESolutionId.FromRepr(solution_id))
 
 
 @g.constexpr_function
-def _kernel(spec):
-    # Triton preloads serialized tuples without their field names.
-    return MegaMoEKernelSpec(*spec).build()
+def stage1_kernel(solution_id, external, m64, w8):
+    config = _config(solution_id)
+    if w8:
+        config = MegaMoEStage1M64W8Config(config)
+    elif m64:
+        config = MegaMoEStage1M64W4Config(config)
+    return MegaMoETwoStageCommComputeKernel(config, external)
+
+
+@g.constexpr_function
+def stage2_kernel(solution_id, external):
+    return MegaMoETwoStageCommComputeKernel(_config(solution_id), external)
+
+
+@g.constexpr_function
+def combine_kernel(solution_id, reduce_routes):
+    return MegaMoECombineKernel(_config(solution_id), reduce_routes)
 
 
 def raw_lds_attrs(Kernel):
@@ -682,18 +667,22 @@ def MegaMoEStage1(
     input_tokens,
     input_topk_ids,
     input_topk_weights,
-    Kernel: l.constexpr,
+    SOLUTION_ID: l.constexpr,
+    SOURCES: l.constexpr,
+    EXTERNAL: l.constexpr,
+    M64: l.constexpr,
+    W8: l.constexpr,
 ):
     """Dispatch inputs, apply W13 and activation, and publish MXFP4 intermediates.
 
-    Weights, scales and optional bias must match Kernel's packed expert layout.
+    Weights, scales and optional bias must match the solution's expert layout.
     The three input pointers supply packed local tokens, expert IDs and routing
     weights when external inputs are enabled; otherwise inputs reside in base.
     The caller supplies initialized symmetric workspace in base and launches
-    Kernel.kNumSMs CTAs on every rank, including ranks with num_tokens == 0.
+    stage.kNumSMs CTAs on every rank, including ranks with num_tokens == 0.
     Results remain in the workspace; stage two must follow on the same stream.
     """
-    stage: l.constexpr = _kernel(Kernel)
+    stage: l.constexpr = stage1_kernel(SOLUTION_ID, EXTERNAL, M64, W8)
     tid = l.arange(
         0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
     ).to(l.uint32)
@@ -722,15 +711,24 @@ def MegaMoEStage1(
 
 
 @g.jit
-def MegaMoEStage2(w2, scales_w2, w2_bias, base, rank, Kernel: l.constexpr):
+def MegaMoEStage2(
+    w2,
+    scales_w2,
+    w2_bias,
+    base,
+    rank,
+    SOLUTION_ID: l.constexpr,
+    SOURCES: l.constexpr,
+    EXTERNAL: l.constexpr,
+):
     """Project stage-one intermediates through W2 and return weighted routes.
 
-    Weights, scales and optional bias must match Kernel's packed expert layout.
-    Launch Kernel.kStage2GridBlocks CTAs after stage one on the same stream,
+    Weights, scales and optional bias must match the solution's expert layout.
+    Launch stage.kStage2GridBlocks CTAs after stage one on the same stream,
     with the same symmetric workspace and rank. Every rank participates,
     including empty ranks. Results go to source-rank workspace slots for combine.
     """
-    stage: l.constexpr = _kernel(Kernel)
+    stage: l.constexpr = stage2_kernel(SOLUTION_ID, EXTERNAL)
     tid = l.arange(
         0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
     ).to(l.uint32)
@@ -755,15 +753,24 @@ def MegaMoEStage2(w2, scales_w2, w2_bias, base, rank, Kernel: l.constexpr):
 
 
 @g.jit
-def MegaMoECombine(out, num_tokens, output_row_stride, base, rank, Kernel: l.constexpr):
+def MegaMoECombine(
+    out,
+    num_tokens,
+    output_row_stride,
+    base,
+    rank,
+    SOLUTION_ID: l.constexpr,
+    SOURCES: l.constexpr,
+    REDUCE_ROUTES: l.constexpr,
+):
     """Sum peer contributions in FP32 into num_tokens rank-local BF16 rows.
 
-    Launch Kernel.kNumSMs CTAs after stage two on the same stream and workspace.
+    Launch stage.kNumSMs CTAs after stage two on the same stream and workspace.
     All ranks join the completion handshake, including ranks with no tokens.
     Writes out in place with output_row_stride measured in BF16 elements.
     Empty ranks write no output. There is no returned value.
     """
-    stage: l.constexpr = _kernel(Kernel)
+    stage: l.constexpr = combine_kernel(SOLUTION_ID, REDUCE_ROUTES)
     tid = l.arange(
         0, stage.kThreads, layout=l.BlockedLayout([1], [64], [stage.kNumWarps], [0])
     ).to(l.uint32)

@@ -96,12 +96,13 @@ backend. It doesn't export `Moe2StageConfig` or `fmoe_matmul_2stage_*`.
 
 ## JIT specializations
 
-Triton's compile hooks serialize each launch specialization as JSON. Petit
-passes a tuple of primitive values that identifies the solution, tile, input
-and reduction modes, and vendored source revision. Gluon resolves it to the
-configured device helpers at compile time. This keeps the server's JIT monitor
-enabled during warmup. Changing the Stage 1 tile leaves the Stage 2 and
-Combine specializations unchanged for the same solution.
+Triton's compile hooks serialize each launch specialization as JSON. Each
+kernel takes the solution ID and a digest of the vendored device helpers as
+named compile-time arguments. Both projection stages take the external input
+flag. Only Stage 1 takes the tile flags, and only Combine takes the route
+reduction flag. The launcher and Gluon compiler use the same builders to
+construct the device helpers from these values. Changing the Stage 1 tile
+leaves Stage 2 and Combine specializations unchanged for the same solution.
 
 ## Tensor execution
 

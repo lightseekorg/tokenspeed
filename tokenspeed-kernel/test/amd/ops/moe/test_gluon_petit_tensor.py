@@ -41,6 +41,7 @@ from lib.gemm.rocm.intrinsics import (
     lds_store_masked,
 )
 from lib.moe.rocm.memory_ops import MakeBufferResource
+from lib.tal.device import source_key
 from lib.tal.tensor_ops import (
     atomic_add,
     atomic_or,
@@ -411,7 +412,8 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
         has_bias=True,
         max_tokens_per_rank=_gpt_oss_capacity(),
     )
-    adapter = mega_moe._MegaMoESolution(config._solution_id_for_tokens(1))
+    solution_id = config._solution_id_for_tokens(1)
+    adapter = mega_moe._MegaMoESolution(solution_id)
     stage1, _, combine = adapter.Kernels(True, False, False, reduce_routes)
     device = torch.device("cuda", 0)
     uint8 = torch.empty(1, dtype=torch.uint8, device=device)
@@ -431,7 +433,11 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             uint8,
             int32,
             float32,
-            stage1,
+            SOLUTION_ID=solution_id,
+            SOURCES=source_key(),
+            EXTERNAL=True,
+            M64=False,
+            W8=False,
             grid=(stage1.kNumSMs,),
             num_warps=stage1.kNumWarps,
             enable_fp_fusion=False,
@@ -444,7 +450,9 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             config.compute_model_dim if reduce_routes else config.model_dim,
             uint8,
             0,
-            combine,
+            SOLUTION_ID=solution_id,
+            SOURCES=source_key(),
+            REDUCE_ROUTES=reduce_routes,
             grid=(combine.kNumSMs,),
             num_warps=combine.kNumWarps,
             enable_fp_fusion=False,

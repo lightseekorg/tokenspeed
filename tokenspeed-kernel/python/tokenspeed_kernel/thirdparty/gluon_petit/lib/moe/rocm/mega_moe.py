@@ -14,10 +14,12 @@ from lib.moe.rocm.fused_moe import (
 )
 from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoECombine,
-    MegaMoEKernelSpec,
     MegaMoEStage1,
     MegaMoEStage2,
+    combine_kernel,
     raw_lds_attrs,
+    stage1_kernel,
+    stage2_kernel,
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.mega_moe_config_selector import (
@@ -146,36 +148,17 @@ def _MegaMoESolutions():
 
 class MegaMoESolutionAdapter:
     def __init__(self, solution):
+        self.solution_id = solution.Repr()
         self.Config = MegaMoEConfigSelector(solution)
         self.Workspace = MegaMoEWorkspace(self.Config)
 
     @cache
     def Kernels(self, external, m64, w8, reduce_routes):
-        solution = self.Config.kSolution.Repr()
-        sources = source_key()
-        # Stage two is independent of the stage-one tile. Only Combine
-        # specializes on whether the output is reduced.
-        compute = MegaMoEKernelSpec(
-            solution,
-            sources,
-            m64=False,
-            w8=False,
-            external=external,
-            reduce_routes=None,
+        return (
+            stage1_kernel(self.solution_id, external, m64, w8),
+            stage2_kernel(self.solution_id, external),
+            combine_kernel(self.solution_id, reduce_routes),
         )
-        combine = MegaMoEKernelSpec(
-            solution,
-            sources,
-            m64=False,
-            w8=False,
-            external=False,
-            reduce_routes=reduce_routes,
-        )
-        specs = compute._replace(m64=m64, w8=w8), compute, combine
-        # Validate all configurations when selecting the solution, as before.
-        for spec in specs:
-            spec.build()
-        return specs
 
     def GetWorkspaceInfo(self, rank):
         W, C = self.Workspace, self.Config
@@ -228,10 +211,11 @@ class MegaMoESolutionAdapter:
             or external_input_count not in (0, 3)
         ):
             return kFusedMoEErrorInvalidArgument
-        spec1, spec2, combine_spec = self.Kernels(
-            external_input_count == 3, *self.Stage1Tile(p.num_tokens), p.reduce_routes
-        )
-        stage1, stage2, combine = spec1.build(), spec2.build(), combine_spec.build()
+        external = external_input_count == 3
+        m64, w8 = self.Stage1Tile(p.num_tokens)
+        stage1, stage2, combine = self.Kernels(external, m64, w8, p.reduce_routes)
+        # Include the plain Python device helpers that Triton's JIT does not hash.
+        sources = source_key()
         import torch
         from lib.streams import native_stream
 
@@ -253,7 +237,11 @@ class MegaMoESolutionAdapter:
                 p.input_tokens,
                 p.input_topk_ids,
                 p.input_topk_weights,
-                spec1,
+                SOLUTION_ID=self.solution_id,
+                SOURCES=sources,
+                EXTERNAL=external,
+                M64=m64,
+                W8=w8,
                 num_warps=stage1.kNumWarps,
                 enable_fp_fusion=False,
                 llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -265,7 +253,9 @@ class MegaMoESolutionAdapter:
                 p.w2_bias,
                 p.workspace,
                 p.rank,
-                spec2,
+                SOLUTION_ID=self.solution_id,
+                SOURCES=sources,
+                EXTERNAL=external,
                 num_warps=stage2.kNumWarps,
                 enable_fp_fusion=False,
                 llvm_fn_attrs=raw_lds_attrs(stage2),
@@ -277,7 +267,9 @@ class MegaMoESolutionAdapter:
                 p.output_row_stride,
                 p.workspace,
                 p.rank,
-                combine_spec,
+                SOLUTION_ID=self.solution_id,
+                SOURCES=sources,
+                REDUCE_ROUTES=p.reduce_routes,
                 num_warps=combine.kNumWarps,
                 enable_fp_fusion=False,
                 **Grid((combine.kNumSMs,)),
