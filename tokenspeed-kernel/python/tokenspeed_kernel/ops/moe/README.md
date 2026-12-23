@@ -1,6 +1,7 @@
 # MoE ops
 
-Per-op notes for `ops/moe/`.
+This reference covers mixture-of-experts (MoE) operations and their
+backend-specific contracts.
 
 ## Squared-ReLU expert routes
 
@@ -140,7 +141,7 @@ The mask and the one-replica counts are shared across the layers of each stage.
 
 For a native random decode benchmark, set
 `TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE=1` and leave
-`TOKENSPEED_MOE_ROUTING_SIMULATION` unset. The existing `uniform` simulated
+`TOKENSPEED_MOE_ROUTING_SIMULATION` unset. The `uniform` simulated
 logits and native random routing generate different routes. With static
 replicas the native random gate emits logical IDs; a device kernel maps
 them in place before MegaMoE reads the buffer. With V4.1 DSpark the decode
@@ -214,11 +215,6 @@ reads each expert's first replica and replica count before its PDL wait and
 loads only a later replica after selection. The table width stays a runtime
 argument.
 
-Follow-up: the same fusion for the other routers (one launch instead of four
-tensor ops per MoE layer per forward). Their arguments must follow the
-compile-time parameter rule: token count, top-k, and table width are runtime
-arguments or bucketed, never `constexpr`.
-
 ## Mixed MoE TP and EP
 
 Without an all-to-all every rank of the MoE TP x EP group holds every token.
@@ -241,7 +237,7 @@ kernels (DeepEP, Gluon Petit) and MegaMoE own the EP exchange, and the gfx950
 Gluon EP kernels are tuned for fixed EP sizes at MoE TP 1, so none of them
 declares it.
 
-## FlashInfer adapters (`flashinfer.py`)
+## FlashInfer adapters
 
 ### Opt-in SM107 CuTe FC1 with native FC2
 
@@ -304,7 +300,8 @@ parameters come from the model.
 The SiTU kernel (`flashinfer_trtllm_mxfp4_situ_moe_apply`) serves SM100
 through SM107: on SM107 FlashInfer builds `fused_moe_trtllm_sm107`, whose
 MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
-SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply`) stay on SM100 and SM103.
+SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply` and its FP16 variant) also
+serve SM100 through SM107, from the same SM107 build.
 
 With precomputed routes, the SiTU kernel plans the routes in the launch that
 quantizes its input to MXFP8 (`triton_mxfp8_quantize_routing`), and FlashInfer
@@ -335,7 +332,7 @@ capture. Choose `default` for upstream FlashInfer, `expected_m` for the per-call
 hint backport, or `optimized` to also enable expert-tile prefix sums and direct
 tile-to-expert lookup. Both private modes accept independent pipeline stage
 caps for FC1 and FC2.
-Existing `moe_plan` selection stays unchanged.
+`moe_plan` selection stays unchanged.
 
 ```python
 from tokenspeed_kernel.ops.moe import prepare_sm90_fp8_moe
@@ -349,7 +346,7 @@ expert_apply = prepare_sm90_fp8_moe(
 ```
 
 Private modes apply `sm90_moe.patch` to a cached source copy of FlashInfer
-0.7.7 and compile isolated modules, operators, and tuning caches. They require
+0.7.8 and compile isolated modules, operators, and tuning caches. They require
 matching upstream sources, JIT enabled, and both CUDA toolkit and runtime
 12.8 or newer. Initialization reports unsupported sources or build settings.
 Private cold JIT compilations bind their include path to that versioned source
@@ -400,11 +397,11 @@ The private `optimized` mode fuses eligible block-FP8 SwiGLU calls with
 hidden size 512, intermediate size 1024, at most 256 input rows, and an
 `expected_m` value that is positive and less than 32. Bias, LoRA, AWQ,
 min-latency mode, and a separate FC2 FP8 quantization scale retain their
-existing paths. The supported paired tile has 128 output channels per half and
-at most 32 token rows; other shapes retain the existing execution path.
+paths. The supported paired tile has 128 output channels per half and
+at most 32 token rows; other shapes retain the execution path.
 
 A paired tile computes matching gate/up blocks and applies SwiGLU and 1x128
-FP8 quantization before writing its output. Both existing BF16 rounding points
+FP8 quantization before writing its output. Both BF16 rounding points
 are preserved: after FC1 accumulation and after SwiGLU. FC2 consumes the dense
 FP8 buffer and padded scales directly. Its BF16 output uses separate workspace,
 and the input descriptor is bounded by the current invocation's capacity.
@@ -454,7 +451,7 @@ and dtypes. Eager calls and CUDA graphs own their device buffers.
 
 ### NVFP4 routing-map padding
 
-The pinned FlashInfer version (0.7.7) initializes unused rows inside active
+The pinned FlashInfer version (0.7.8) initializes unused rows inside active
 expert tiles of `permuted_idx_to_token_idx` to `-1` in its routing producers.
 This prevents unnecessary activation loads in the first GEMM without a separate
 fill-kernel launch. Routing refreshes live mappings and tile padding on every
@@ -500,8 +497,7 @@ process at import, without compiling, so kernel selection and layer padding
 agree. Only sizes that are not multiples of 128 run on the private launcher;
 the first such layer JIT-compiles the whole private TRT-LLM MoE module during
 warmup. Other sizes keep FlashInfer's stock module. These layers keep
-FlashInfer's BF16 routing behavior. Once the minimum supported FlashInfer
-accepts these sizes, remove the adapter.
+FlashInfer's BF16 routing behavior.
 
 ### FP32 correction bias for in-kernel DeepSeekV3 routing
 
@@ -519,13 +515,12 @@ plans precomputed top-k. Only the BF16 SiLU/SwiGLU TRT-LLM kernel that routes
 from logits has the hook; the BF16 ReLU2 kernels do not. That hook builds,
 when the plan is made, a copy of FlashInfer's TRT-LLM MoE module whose routing
 source carries the edit of flashinfer-ai/flashinfer#5557 (FP32 bias,
-`1 / (1 + exp(-x))` sigmoid), together with the 64-aligned launcher above when
-that applies, under private operator names. Each edit must be found exactly
+`1 / (1 + exp(-x))` sigmoid), together with the 64-aligned launcher described
+earlier when that applies, under private operator names. Each edit must be
+found exactly
 once in its stock form or in #5557's form; any other source, or a failed
 build, logs a warning and the layer plans precomputed top-k. A FlashInfer
-whose routing already has both edits is used as is, so this module is no
-longer built once the minimum supported FlashInfer includes #5557; remove the
-adapter then.
+build whose routing already has both edits is used as is.
 
 ### Qwen3.8 decode tactic
 
@@ -551,9 +546,6 @@ only the private runner's keys. Other runners, cache persistence, and
 measurement remain unchanged. Different token profiles continue to store
 independent winners.
 
-This is a temporary workaround for FlashInfer 0.7's MoE tactic selection.
-When upstream tuning handles the full decode graph, remove it.
-
 The policy targets CUDA-graph latency across routing, shared experts, and MoE
 GEMMs. On the measured BS1 MTP3 graph, FlashInfer 0.7's isolated-kernel tuner
 selected tile 8, leaving an idle interval before routing. This policy keeps
@@ -571,8 +563,8 @@ few experts take most of the rows. On SM107 with FlashInfer 0.7.5 and those
 routes (routing, FC1 and FC2 in a CUDA graph with PDL), the tuner's pick vs
 the tile-32 pick it makes under this policy, us per MoE call:
 
-| rows | tuner today | tile 32 |
-|---|---|---|
+| Rows | Default tuner | Tile 32 |
+| --- | --- | --- |
 | 128 | 60.16 | 54.26 |
 | 256 | 67.55 | 63.68 |
 | 512 | 84.80 | 75.71 |
@@ -710,7 +702,7 @@ Choose the value before warmup and CUDA graph capture; changing it after
 capture does not update recorded kernels. This controls
 one reduction, rather than the complete deployment's determinism contract.
 
-### FP8 per-channel experts
+### FP8 per-channel TRT-LLM experts
 
 The FP8 per-channel TRT-LLM section of `flashinfer.py` runs `fp8_channel`
 experts (compressed-tensors FP8 dynamic W8A8: one FP32 scale per weight row,
@@ -735,7 +727,7 @@ expert ids. With FP32 route weights the routed kernel stops before its
 finalize and `moe_finalize_fuse_shared` combines the per-route outputs with the
 FP32 weights, accumulating in FP32 and rounding once to BF16.
 
-## FlashInfer CuTe DSL NVFP4 SiTU (`flashinfer_cutedsl.py`)
+## FlashInfer CuTe DSL NVFP4 SiTU
 
 `flashinfer_cutedsl_nvfp4_situ_routed_moe_apply` runs Kimi-K3 NVFP4 SiTU
 experts on FlashInfer's CuTe DSL fused MoE (`--moe-backend
@@ -754,11 +746,15 @@ expert shard; the caller owns dispatch and combines the ranks' partial outputs.
 EP1 execution also supports DWDP's full-expert views over sharded weight storage.
 
 The apply uses one fixed tactic (256-row routing tiles, 2-CTA clusters) and
-the fused, atomic finalize; it always finalizes. On GB300 at K3 prefill shapes
+always finalizes. `plan["cutlass_fused_finalize"]` (on by default, off under
+`--no-moe-cutlass-fused-finalize` and `--numerics rl-bitwise`) picks FlashInfer's
+fused finalize, which adds routes into BF16 rows with atomics in arrival order,
+so repeated calls differ in the last bits, or the separate finalize, which sums
+each row's routes in FP32 in slot order and repeats bit for bit. On GB300 at K3 prefill shapes
 (896 experts, top-16, uniform routing) the routed MoE layer is 5-6% faster than
 TRT-LLM-Gen at 16K rows and 11% faster at 24K rows beside a peer weight copy.
 
-## CuTe DSL MXFP4 SiTU (`flashinfer_cutedsl.py`)
+## CuTe DSL MXFP4 SiTU
 
 With MXFP4 expert weights, `--moe-backend flashinfer_cutedsl` selects the
 in-repo TensorRT-LLM grouped-GEMM port (`thirdparty/cute_dsl/mxfp4_grouped_moe.py`,
@@ -858,7 +854,7 @@ distributions need separate measurements.
 | GB300 | 256 (TP8 shard) | 24576 | 1.6385 | 1.7339 | 5.50% |
 | GB300 | 2048 | 24576 | 7.1892 | 7.9832 | 9.95% |
 
-## FlashInfer Cake MXFP4 SiTU (`flashinfer_cake.py`)
+## FlashInfer Cake MXFP4 SiTU
 
 `flashinfer_cake_mxfp4_situ_routed_moe_apply` runs Kimi-K3 MXFP4 SiTU experts on
 FlashInfer's Cake dense grouped-GEMM kernels (`--moe-backend flashinfer_cake`);
@@ -900,7 +896,7 @@ run slower than 64-row tiles would.
 
 The unquantized Triton MoE normally keeps GEMM1 accumulators in FP32 through
 SiLU and combines route outputs with FP32 weights without intermediate rounding.
-Existing callers retain that behavior.
+Callers retain that behavior.
 
 An execution plan with `precision_policy="bf16_route_accum_fp32"` and an explicit
 positive finite `output_scale` requests these distinct boundaries:
@@ -919,7 +915,7 @@ sum, or scaling routing weights before the per-route rounding, is not equivalent
 Routing must independently implement the caller's selection and normalization
 contract. The expert kernel does not renormalize or rescale route weights.
 
-The runtime's existing `MoELayer` accepts this policy through `routing_config`
+The runtime's `MoELayer` accepts this policy through `routing_config`
 keys `precision_policy` and `output_scale`. It requires unquantized BF16 SiLU,
 precomputed FP32 top-k weights, unit `routed_scaling_factor`, no expert bias, and
 no expert-parallel/all-to-all mode. Automatic backend selection chooses the
@@ -928,10 +924,10 @@ fails closed; CUTLASS is not declared equivalent to these rounding boundaries.
 No new scheduling or model execution path is introduced.
 
 This correctness-first policy sorts the small selected-expert list before the
-existing dispatch. It is not a performance claim; check its numerics and graph
+dispatch. It is not a performance claim; check its numerics and graph
 replay before using its results as an optimization baseline.
 
-## Vendor policy `bf16_vendor_fp32_route`
+## Vendor precision policy
 
 `precision_policy="bf16_vendor_fp32_route"` runs FlashInfer's TRT-LLM BF16
 experts (`--moe-backend flashinfer_trtllm`) with the DeepSeekV3 correction bias
@@ -1021,7 +1017,12 @@ top-k slot-order sum, one FMA per route, rounded to BF16 once, so the fold is
 bit-identical to the kernel's finalize followed by the gate add. The TRT-LLM
 NVFP4 kernels and the gfx950 A4W4 kernel declare it; the A4W4 kernel defers
 with token-order rows (zero for experts outside `[0, E)`) and no row map,
-which `moe_finalize_gate_add` takes as `None`.
+which `moe_finalize_gate_add` takes as `None`. A caller can hold the fold's
+operands as one `DeferredMoEOutput` (`ops/activation/deferred_moe.py`).
+Without post-MoE communication, a model whose next operation is a
+hyper-connection combine-norm passes it on unfinalized, and
+`residual.gated_residual_finalize_combine_norm` runs the same finalize inside
+that launch (see `ops/residual/README.md`).
 
 ## Kimi-K3 router
 
@@ -1029,7 +1030,7 @@ On NVIDIA SM90 and newer, batches from 2,560 tokens use a vendored CUDA top-16 r
 over 896 experts. It consumes contiguous FP32 logits and bias and writes
 normalized FP32 weights (scale 1) and INT32 IDs into caller-owned buffers.
 The routing-only kernel has no expert-plan workspace or 8,192-token limit.
-Other contracts retain their existing routers.
+Other contracts retain their routers.
 
 On gfx950, `kimi3_sigmoid_bias_topk_sorted` (`_triton/kimi3_sigmoid_topk.py`)
 also sorts the routes by expert for the A8W4 SiTU decode, in one launch for
@@ -1071,15 +1072,24 @@ for 2048 BF16 rows or more (no upper bound: the plan scales with the row
 count), Kimi-K3's replicated router/latent weights, full shared-expert weights,
 and SiTU clamps 4 and 25. Attention-DP uses it only
 without shared-expert TP; EP routing/quantization and the shared down projection
-keep their existing owners. Smaller shapes and shared-expert TP retain their
-existing paths.
+keep their owners. Smaller shapes and shared-expert TP retain their
+paths.
 
 The programs are JIT-built through FlashInfer's toolchain like the Kimi-K3
 router and do not depend on the FlashInfer package shipping its experimental
 kernel sources (release wheels omit them). Prepare/warm up before graph capture;
 no persistent activation tensors are cached per layer by this adapter.
 
-## Kimi-K3 MXFP4 MegaMoE (`flashinfer_cutedsl.py`)
+## Kimi-K3 shared-expert reduction
+
+With attention DP and TP, decode graphs start the shared-expert reduce-scatter
+after EP combine and overlap it with routed normalization and up projection.
+Startup warmup prepares both the standalone projection and the fused projection
+with residual addition used by eager forwards. Graphs whose stream-fork
+branches stay on the capturing stream (HIP) cannot overlap the reduction, so
+they keep the fused projection.
+
+## Kimi-K3 MXFP4 MegaMoE
 
 `flashinfer_mxfp4_situ_mega_moe_apply` (`solution="mega_moe"`) runs FlashInfer's
 Kimi K3 MegaMoE: the expert kernel dispatches routed rows to their owners and
@@ -1095,8 +1105,12 @@ share one set of workspaces (`thirdparty/flashinfer/kimi_mega_moe.py`).
 A workspace's token capacity is a compile-time parameter; the live row count
 is not. Both MegaMoE runners use the runtime's startup tuning capacity.
 `MoELayer.input_buffers` prepares shared storage in the CPU-backed workspace
-region during warmup. MXFP4 compiles power-of-two capacities from 128 to that
+region during warmup. MXFP4 compiles power-of-two capacities from 64 to that
 bound over shared storage, with fixed region and counter offsets across variants.
+The 64- and 128-token buckets signal each input as soon as it is ready.
+They use 64-row expert tiles when the average number of routes per expert
+at capacity (`capacity * top_k * ep_size / num_experts`) is at most 32.
+Larger buckets keep FlashInfer's default tactics.
 Each variant is warmed before capture. The router writes IDs and scores directly
 into the selected capacity's buffers, and the quantizer writes MXFP8 values
 and scales there. Only unused route rows need masking; there is no routing-copy
@@ -1106,8 +1120,9 @@ The kernel is sized for every SM of the device. Above 128 rows per rank its
 router spans several CTAs and deadlocks across ranks when another kernel holds
 SMs during the launch, so the caller must not overlap it with work on another
 stream. Both MXFP4 and NVFP4 MegaMoE join shared-expert work immediately before
-launch. Routing and latent projection may overlap shared computation beforehand;
-shared-expert TP reduction may overlap routed normalization and projection
+launch. Kimi stages MXFP8 or NVFP4 activations and clears unused expert
+IDs before the join, overlapping this work with the shared expert. The
+shared-expert TP reduction can overlap routed normalization and projection
 afterward.
 
 The kernel takes BF16 rows, int32 expert ids and FP32 route weights, and
@@ -1116,19 +1131,19 @@ returns a view of the workspace that is valid until its next launch.
 ## NVFP4 MegaMoE for Qwen3.5
 
 The `mega_moe` NVFP4 adapter supports gated SiLU (`silu(gate) * up`) and
-Kimi K3 SiTU. Gated SiLU selects the existing kernel epilogue with both SiTU
+Kimi K3 SiTU. Gated SiLU selects the kernel epilogue with both SiTU
 parameters set to `None`. BF16 inputs are quantized and staged with routing
 directly into the symmetric workspace in one kernel, including masking unused
 capacity rows. BF16 staging rejects routing tensors whose row counts differ
 from the live activation count before launching the staging kernel.
 Prequantized packed E2M1 inputs with linear E4M3 block scales
-remain supported for existing callers. `get_runner` requires an explicit
+remain supported for callers. `get_runner` requires an explicit
 `prequantized=True` for packed NVFP4 inputs (including direct workspace writes),
 or `prequantized=False` for fused BF16 quantization and staging.
 Input format is part of the runner's
 tuning key, and calibrated input scales stay runtime tensors across graph replay;
 weights are converted once to interleaved gate/up rows and blocked scales.
-Gate/up global weight scales must match. The adapter currently targets
+Gate/up global weight scales must match. The adapter targets
 SM100/SM103 and requires MoE TP=1.
 
 Qwen3.5 uses precomputed Qwen top-k and a separate, fully replicated shared
@@ -1146,9 +1161,9 @@ checks MoE TP=1. Weight dtype, activation and
 hardware compatibility are checked by the common MoE kernel planner.
 
 All ranks, including empty token owners, must enter the expert call with the
-same capacity. Existing runner warmup and autotuning reserve the workspace
+same capacity. Runner warmup and autotuning reserve the workspace
 before graph capture; returned outputs alias that workspace. Shared experts
-run independently on the existing auxiliary stream during CUDA graph capture
+run independently on the auxiliary stream during CUDA graph capture
 and replay, overlapping routed experts; the streams join before applying the
 shared sigmoid gate and gathering rows. Warmup retains serialized execution
 so kernel tuning and compilation finish before capture.
@@ -1185,7 +1200,7 @@ whether tactic autotuning is enabled or disabled. With tuning disabled,
 FC2 write-back tactics. Token capacity and persistent addresses do not change,
 and launches with an unreserved tactic or capacity are rejected.
 
-The temporary full-capacity workspace experiment reserves the configured maximum
+The full-capacity workspace configuration reserves the configured maximum
 per-rank token capacity before capture, including the prefill ceiling (8192 in
 the capacity test) and the MTP verification batch (64 requests times 4 tokens).
 This follows the serving-capacity allocation policy of vLLM's MegaMoE buffer;
@@ -1264,6 +1279,26 @@ TP x EP size, the layouts that give whole batches (the padding contract in
 DP4/TP2/EP8, it stays (1, 1). The kernel reads the counts at launch, so new
 values do not recompile it.
 
+## Gluon Petit MegaMoE filler rows (`gluon.py`)
+
+Every Petit launch reads its device's int32 `(live, padded)` pair from
+`gluon_petit_live_requests`, a pointer argument of Stage 1 and the combine.
+Stage 1 counts and sends, and the combine writes, only the first
+`num_tokens * live // padded` rows (a 64-bit product), so a row past that
+share reaches no expert on any rank. The combine leaves those output rows
+unwritten; a captured Petit call zeroes them in the graph
+(`zero_padded_rows`, one program a row that reads the pair when it runs), so
+a filler row's routed output is zero, as with DeepGEMM. The workspace build
+creates the pair eagerly; a first request inside a CUDA graph capture
+raises, since the pair's (1, 1) fill would only run on replay. Eager calls
+run at (1, 1), which routes every row.
+
+The runtime takes either backend's pair from `moe_live_requests`
+(`tokenspeed.runtime.layers.moe.utils`) and writes it in two places, each
+before its replay and (1, 1) after: the decode runner around a padded decode
+replay, under the whole-batch layouts above, and the prefill graph around
+each stage of a narrowed attention-DP prefill replay, as token counts.
+
 ## DeepSeek V4 MegaMoE direct staging (`deep_gemm.py`)
 
 With a fused shared expert, `moe_prepare_mega_moe_staging_buffers` returns the
@@ -1306,9 +1341,9 @@ without an uncaptured launch first raises. Token counts are passed unpadded:
 DeepGEMM specializes only on the configuration its heuristic picks for a count,
 so warmup compiles one representative count per configuration
 (`mega_gate_warmup_token_counts`) across `[MEGA_GATE_MIN_TOKENS,
-MEGA_GATE_MAX_TOKENS]` (`1024..65536`). Batches outside that span take the
+MEGA_GATE_MAX_TOKENS]` (`48..65536`). Batches outside that span take the
 unfused router (`tokens_min` and `tokens_max` traits), avoiding a decode CG
-regression on small token counts.
+regression on tiny token counts.
 
 ## Masked expert load recording (`record_expert_load`)
 
@@ -1432,12 +1467,10 @@ input, and an output gate on MLA; `attention_supports()` in
    (`split_tactic`): 64-row weight tiles, one token tile, the deepest K split
    in {4, 2, 1} whose grid fits the SMs (2 for every K3 shard on 212 SMs,
    about 200 CTAs for KDA) and the deepest pipeline.
-   A Kimi-K3.1 DSA layer's projection also carries its indexer's `wk` and
-   `weights_proj` rows, which read the same attention input:
-   `[q_a | kv_a | gate | wk | weights_proj]`, 3808 rows per rank. The model
-   packs that weight once when it binds the chain (`pack_decode_projection`);
-   the parameters become views of its rows, so no weight is duplicated and
-   every other path reads the same values.
+   Kimi-K3.1 DSA layers reuse the BF16 input projection shared by prefill
+   and decode. At TP8, `pack_input_projection` returns 3,808 rows per rank
+   in `[q_a | kv_a | gate | wk | weights_proj]` order. The parameters are
+   views of the packed weight, so in-place reloads update it directly.
 3. Run the attention core as usual, through the attention's `o_proj_input`
    (Kimi-K3.1's DSA layers select their indexer's top-k there, as in their
    `forward`, with the index keys and head weights read from the packed
@@ -1456,8 +1489,8 @@ AttnRes) has added its feed-forward row, so drafter captures are taken there.
 ## Qwen4 MXFP4 MegaMoE
 
 Qwen4 MXFP4 checkpoints can use `--moe-backend mega_moe` (or its
-`deep_gemm_mega_moe` alias) with the existing `tokenspeed-deepgemm` package.
-No SGLang fork is needed: this is the existing FP8-activation / MXFP4-weight
+`deep_gemm_mega_moe` alias) with the `tokenspeed-deepgemm` package.
+No SGLang fork is needed: this is the FP8-activation / MXFP4-weight
 kernel, not W4A4. Standard SiLU and standard SwiGLU select the same fused
 expert arithmetic. The checkpoint loader preserves packed E2M1 bytes and
 per-32 UE8M0 scales and shards routed experts across EP ranks.
@@ -1511,3 +1544,70 @@ rounds logits once to BF16. Compile/cache keys contain model dimensions only;
 row count stays runtime, with M1 and capacity-8 kernels built together before
 capture. The native tile is a temporary CUDA implementation preserving the
 validated arithmetic; no AOT files or task-specific loader are needed.
+
+## Small-batch SwiGLU routing on NVIDIA
+
+For small SwiGLU MXFP4 calls with precomputed routes and deferred finalization,
+the MXFP8 quantizer generates the routing metadata for eligible inputs.
+It accepts up to 32 contiguous unpadded BF16 rows with group-32 channels.
+FlashInfer still selects the tile with its own autotuner. BF16-only activations,
+calls that need padding and autotuning retain the existing producer.
+After tactic selection, startup looks up the serving tile for each small
+row count and warms the routing kernel even when the startup batch exceeds
+32 rows. This step runs no expert GEMMs and retains no GPU buffers.
+
+## AMD NVFP4 checkpoint experts
+
+The in-tree `gluon` provider on gfx950 reads canonical concatenated NVFP4
+checkpoint weights and converts them to row-major MXFP8 group32 weights once
+at load time, preserving independent gate/up decode scales and BF16 rounding.
+It accepts BF16 activations, precomputed FP32 route weights, EP1, and
+generalized clamped SwiGLU with finite alpha/beta and a positive finite limit.
+Hidden and TP-local intermediate dimensions must be divisible by 32.
+
+Gluon sorts routes on-device and performs gate/up and down projections with
+native scaled MFMAs. The gate/up stage fuses activation and rounds to BF16
+before MXFP8 activation quantization. Down projections and route-slot-order
+combination accumulate in FP32; only the final result rounds to BF16.
+Invalid expert IDs contribute zero; repeated IDs keep separate route slots.
+TokenSpeed owns TP reduction. Deferred finalization, PDL and expert-parallel
+execution are rejected. The aligner requires fewer than 2^24 tokens, at most
+256 route slots per token, and a padded route count below 2^31.
+
+Prepare weights inside the caller's CPU-backed weights region. The provider
+retains no auxiliary device bank and requires no external expert library.
+
+## FlashInfer CuTe DSL and Triton MXFP4 ClampedRelu2 (`flashinfer_cutedsl.py`, `_triton/relu2.py`)
+
+NemoChonk Flash and Nano routed experts are non-gated packed MXFP4 (`w1`, `w2`)
+with tanh-clamped squared ReLU (`relu(L * tanh(x / L)) ** 2`, `L = 16.0`) and
+precomputed FP32 top-k routing (in `"logit"` bias space for Flash and `"score"`
+bias space for Nano).
+
+- On SM100/SM103, `flashinfer_cutedsl_mxfp4_clamped_relu2_routed_moe_apply`
+  (`solution="flashinfer_cutedsl"`, `Priority.SPECIALIZED`) quantizes BF16 latent
+  inputs to MXFP8 (`mxfp8_quantize`, linear E8M0 scales) and runs FlashInfer's
+  `cute_dsl_fused_moe` with `quant_mode="w4a8"`, `ActivationType.ClampedRelu2`,
+  `swap_ab=True`, and `local_expert_offset` for EP. Its weight preprocessor
+  swizzles linear E8M0 scales into expert-major 128x4 MMA tile storage read via
+  `convert_sf_to_mma_layout(..., sf_vec_size=32)`, and stores all persistent
+  tensors (`cutedsl_w*_alpha`, `cutedsl_clamped_relu2_limit`) as parameters so
+  they live in the memory-saver `weights` region. Tactics are bucketed by mean
+  routes per expert (`tile_size` 16/32/64/128). The atomic fused finalize
+  is not run-to-run reproducible; `plan["cutlass_fused_finalize"] = False`
+  always takes the deterministic non-fused finalize, and SM103 takes it above
+  1024 tokens regardless. `_tokenspeed_warmup` compiles every reachable `(tactic,
+  use_fused_finalize)` combination up to `max_num_tokens`.
+- On SM90, AMD, and as a GPU reference (`solution="triton"`,
+  `Priority.PORTABLE`), `triton_mxfp4_clamped_relu2_moe_apply` extends
+  `_triton/relu2.py` with the tanh clamp (rounding the clamped activation to
+  BF16 before `relu` and square, as the checkpoint's MoE does) and a slot-order FP32 route combine.
+
+## Biased sigmoid top-k bias space
+
+`moe_topk(..., score_function="sigmoid", bias_space=...)`,
+`_moe_sigmoid_bias_topk`, and `minimax_biased_grouped_topk` accept an explicit
+`bias_space` (`"score"` for `sigmoid(logits) + bias`, or `"logit"` for
+`logits + bias`). Weights are always the unbiased `sigmoid(logits)` at the
+selected ids. Kernels supporting `"logit"` declare the `logit_bias_space`
+feature so kernels that implement only `"score"` are excluded automatically.

@@ -314,7 +314,7 @@ def _check_weight(w: torch.Tensor, w_mx_scale: torch.Tensor, k: int) -> int:
 
 
 def _ragged_args(ragged_metadata: RaggedTensorMetadata, block_m: int):
-    slice_sizes, slice_offs, block_offs, block_schedule, _, divisibility = (
+    slice_sizes, slice_offs, block_offs, block_schedule, divisibility = (
         ragged_metadata_fields(ragged_metadata, block_m)
     )
     return (slice_sizes, slice_offs, block_offs, block_schedule), divisibility

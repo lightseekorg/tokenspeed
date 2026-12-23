@@ -93,6 +93,8 @@ def run(args):
         tp_size=1,
         replay_ssm=True,
         draft_tree=False,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     attn_config = AttnConfig(
         device="cuda",
@@ -303,6 +305,8 @@ def run(args):
                         pending_replay=pending.descriptor(
                             layer, batch, after_convolution=False
                         ),
+                        num_householder=1,
+                        decay_lower_bound=None,
                     )
                 conv_commit()
                 pending.prepare_acceptance(stopped, frontier)
@@ -377,6 +381,8 @@ def run(args):
                     pending_replay=pending.descriptor(
                         0, batch, after_convolution=False
                     ),
+                    num_householder=1,
+                    decay_lower_bound=None,
                 )
 
             single = timed(

@@ -347,6 +347,40 @@ def test_compact_owned_slots_graph_replay():
                 )
                 assert torch.equal(local.cpu(), expected)
                 assert torch.equal(counts.cpu(), expected_counts)
+        # The cache's block count is resized after startup, so it is runtime too.
+        for virtual_count in (96, 4099):
+            resized = dict(geometry, virtual_block_count=virtual_count)
+            slots = _owned_selection(
+                8, 512, rows_per_page=128, virtual_count=virtual_count, seed=5
+            ).cuda()
+            local, counts = compact_owned_slots(slots, None, **resized)
+            expected, expected_counts = _compacted_reference(
+                slots.cpu(), None, **resized
+            )
+            assert torch.equal(local.cpu(), expected)
+            assert torch.equal(counts.cpu(), expected_counts)
+
+
+@requires_cuda
+def test_compact_owned_slots_bounds_slots_past_int32():
+    # virtual_block_count * rows_per_page exceeds 2**31; only the last blocks are touched.
+    geometry = dict(rows_per_page=64, virtual_block_count=(1 << 31) // 64 + 9, degree=8)
+    last = geometry["virtual_block_count"] - 1
+    slots = torch.tensor(
+        [
+            [(last - b) * 64 + 5 for b in range(16)]
+            + [(last + 1) * 64, (last + 2) * 64 + 3]
+        ],
+        dtype=torch.int64,
+    )
+    for rank in range(8):
+        local, counts = compact_owned_slots(slots.cuda(), None, rank=rank, **geometry)
+        expected, expected_counts = _compacted_reference(
+            slots, None, rank=rank, **geometry
+        )
+        assert torch.equal(local.cpu(), expected)
+        assert torch.equal(counts.cpu(), expected_counts)
+        assert int(counts[0]) == 2
 
 
 def test_compact_owned_slots_rejects_invalid_inputs():
@@ -527,8 +561,11 @@ def _threshold_merge_reference(
 @pytest.mark.parametrize("degree", [1, 3, 8])
 @pytest.mark.parametrize("width,topk", [(16, 8), (2053, 2049)])
 @pytest.mark.parametrize("tied", [False, True])
+@pytest.mark.parametrize("score_dtype", [torch.float32, torch.bfloat16])
 @requires_cuda
-def test_rank_major_merge_preserves_order_and_bits(rows, degree, width, topk, tied):
+def test_rank_major_merge_preserves_order_and_bits(
+    rows, degree, width, topk, tied, score_dtype
+):
     generator = torch.Generator(device="cuda").manual_seed(rows + degree + width)
     ids = torch.arange(degree * rows * width, device="cuda", dtype=torch.int32)
     ids = ids.reshape(degree, rows, width) + 2**24 + 1
@@ -546,7 +583,10 @@ def test_rank_major_merge_preserves_order_and_bits(rows, degree, width, topk, ti
             [torch.inf, -torch.inf, torch.nan, -0.0], device="cuda"
         )
         scores[:, -1, 4:] = -torch.inf
-    records = torch.stack((ids, scores.view(torch.int32)), dim=-1)
+    scores = scores.to(score_dtype)
+    records = torch.stack(
+        [exchange.pack_index_candidates(ids[r], scores[r]) for r in range(degree)]
+    )
     actual, counts = exchange.merge_packed_index_candidates(records, topk=topk)
     row_ids = ids.permute(1, 0, 2).reshape(rows, degree * width)
     row_scores = scores.permute(1, 0, 2).reshape(rows, degree * width)

@@ -1107,7 +1107,7 @@ def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> N
             compress_ratio=4,
             reset_draft_tags=None,
         )
-        return indexer._select(
+        selected_slots = indexer._select(
             query,
             layout.logical_positions,
             layout.request_indices,
@@ -1124,6 +1124,7 @@ def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> N
             backend=backend,
             fp8_keys=None,
         ).selected_slots
+        return (selected_slots,)
 
     config = ModelExecutorConfig(
         max_req_pool_size=96,
@@ -1150,7 +1151,7 @@ def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> N
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
-        enable_speculative_sampling=False,
+        enable_adaptive_verify=False,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,
@@ -1165,7 +1166,6 @@ def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> N
         sampler = TritonSamplingBackend(
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
-                enable_speculative_sampling=False,
                 sampling_stream="batch",
                 logprob_order="torch",
                 max_bs=96,
@@ -1201,9 +1201,9 @@ def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> N
         for attention_suffix in ("", ":qsa_logits")
     ]
     for plan in runner._cuda_graph_capture_plans(96):
-        graph, output = runner._capture_one(plan, observer=nullcontext())
-        runner.graphs[plan.graph_key] = graph
-        runner.output_buffers[plan.graph_key] = output
+        runner.graphs[plan.graph_key] = runner._capture_one(
+            plan, observer=nullcontext()
+        )
 
     sampler.prepare_step(
         admission_ids=list(range(1, 97)),
@@ -1335,9 +1335,10 @@ def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> N
             )
             graph_key = runner._cuda_graph_key(96)
             assert graph_key == (variant, 96)
-            output = runner.output_buffers[graph_key][: 4 * actual_bs]
+            captured = runner.graphs[graph_key]
+            output = captured.outputs[0][: 4 * actual_bs]
             output.fill_(-2)
-            runner.graphs[graph_key].replay()
+            captured.graph.replay()
             with saver.named_region("runtime_states"):
                 check_output(output, actual_bs)
         if enable_memory_saver:

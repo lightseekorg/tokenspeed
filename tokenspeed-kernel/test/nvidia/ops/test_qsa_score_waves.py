@@ -25,10 +25,17 @@ import math
 import pytest
 import torch
 from tokenspeed_kernel._triton import triton
-from tokenspeed_kernel.ops.attention.qsa import qsa_block_scores
+from tokenspeed_kernel.ops.attention.qsa import (
+    qsa_block_scores,
+    qwen4_exp_qsa_block_topk,
+)
 from tokenspeed_kernel.ops.attention.qsa import triton as qsa
 from tokenspeed_kernel.platform import current_platform, max_active_ctas
-from utils import assert_no_triton_compile
+from utils import (
+    assert_no_cute_compile,
+    assert_no_triton_compile,
+    recorded_triton_launches,
+)
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_nvidia, reason="CUDA score occupancy requires NVIDIA"
@@ -256,3 +263,109 @@ def test_fp8_score_reads_published_keys_after_graph_page_change():
     before = storage.view(torch.uint8).clone()
     graph.replay()
     check(scores, before)
+
+
+@pytest.mark.skipif(not current_platform().is_hopper_plus, reason="FP8 tensor cores")
+@pytest.mark.parametrize(
+    ("path", "width"),
+    [("logits", 4), ("stream", 4), ("auto", None), ("auto", 4), ("auto", 8)],
+)
+def test_compact_fp8_index(path, width):
+    """Check exact scores and top-k across page tails, owners and graph replays."""
+    gen = torch.Generator(device="cuda").manual_seed(291)
+    rows = 24
+    pages = 12 if width == 4 else 81
+    q = torch.randn(rows, 5, 128, device="cuda", dtype=torch.bfloat16, generator=gen)[
+        :, :4
+    ]
+    # Use only the far end of a pool beyond 2 GiB, keeping the reference small.
+    offset = 2**31 // (64 * 128) if width is None else 1
+    k = torch.empty(
+        ((offset + 2 * pages) * 64, 1, 128), device="cuda", dtype=torch.float8_e4m3fn
+    )
+    values = torch.randint(-7, 8, (2 * pages, 64, 128), device="cuda", generator=gen)
+    k[offset * 64 :, 0].copy_(values.reshape(-1, 128).float())
+    order = torch.randperm(2 * pages, generator=gen, device="cuda").view(2, pages)
+    table = torch.empty(2, pages + 3, device="cuda", dtype=torch.int32)[:, :pages]
+    table.copy_(order + offset)
+    request = (torch.arange(rows, device="cuda", dtype=torch.int32) // (width or 5)) % 2
+    counts = torch.tensor(
+        [0, 1, 63, 511, 512, 513, 701, pages * 64 - 1] * 3,
+        device="cuda",
+        dtype=torch.int32,
+    )
+    # A zero logits budget forces auto to stream. Exercise portable streaming
+    # explicitly even when the device also supports CuTe.
+    options = {
+        "page_size": 64,
+        "queries_per_request": width,
+        "enable_pdl": path == "auto",
+        "solution": "triton" if path == "stream" else None,
+        "override": None,
+    }
+
+    def select(n):
+        return qwen4_exp_qsa_block_topk(
+            q[:n],
+            k,
+            table,
+            request[:n],
+            counts[:n],
+            **options,
+            path=path,
+            fp8_keys=None,
+            block_topk=512,
+            max_partial_bytes=0,
+            max_logits_bytes=0,
+        )
+
+    # Integral K and small E4M3 Q make these sums exactly representable.
+    keys = values[order].reshape(2, -1, 128).float()
+
+    def reference():
+        query = q.to(k.dtype).float()
+        return torch.bmm(query, keys[request.long()].transpose(1, 2)).relu().sum(1)
+
+    def check(ids, scores):
+        for row, indices, end in zip(scores, ids, counts.tolist(), strict=True):
+            live = indices[indices != -1].long()
+            assert live.unique().numel() == live.numel() == min(512, end)
+            assert ((live >= 0) & (live < end)).all()
+            torch.testing.assert_close(
+                row[live].sort(descending=True).values,
+                row[:end].topk(live.numel()).values,
+                atol=0,
+                rtol=0,
+            )
+
+    scores = reference()
+    if path == "logits":
+        actual = qsa_block_scores(q, k, table, request, counts, **options)
+        valid = torch.arange(pages * 64, device="cuda") < counts[:, None]
+        torch.testing.assert_close(actual[valid], scores[valid], atol=0, rtol=0)
+
+    with recorded_triton_launches() as launches:
+        selected = select(rows)
+    check(selected, scores)
+    if path == "auto" and current_platform().is_blackwell:
+        assert not launches, f"Expected CuTe streaming, got {launches}"
+        no_compile = assert_no_cute_compile()
+    else:
+        kernel = (
+            qsa._qwen4_exp_qsa_score_blocks_kernel
+            if path == "logits"
+            else qsa._qwen4_exp_qsa_stream_block_topk_kernel
+        )
+        assert kernel.fn.__name__ in launches
+        no_compile = assert_no_triton_compile(kernel)
+
+    with no_compile:
+        select(16)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            ids = select(rows)
+        q.neg_()
+        counts.fill_(pages * 64 - 3)
+        request.bitwise_xor_(1)
+        graph.replay()
+    check(ids, reference())

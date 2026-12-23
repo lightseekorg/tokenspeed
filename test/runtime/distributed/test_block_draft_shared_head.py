@@ -134,17 +134,8 @@ def _worker(rank, rendezvous, runtime_kind):
     drafter.hidden_size = hidden
     drafter.draft_query_width = width - int(drafter.sample_from_anchor)
     drafter._shares_dp_head = False
-    drafter._head_max_bs = max_bs
-    drafter._dist_argmax_state = None
     if runtime_kind == "dspark":
         drafter._samples_vocab_shard = False
-        drafter._markov_argmax_resolved = False
-        drafter._markov_argmax_workspace = None
-        drafter._walk_words = None
-        drafter._walk_gathered = None
-    drafter._greedy_gathered_max = None
-    drafter._greedy_gathered_ids = None
-    drafter._greedy_gather_cap = 0
     drafter.block_ids_buf = torch.zeros(
         (max_bs, drafter.draft_query_width), device=device, dtype=torch.int32
     )
@@ -175,7 +166,8 @@ def _worker(rank, rendezvous, runtime_kind):
         device=device,
     )
     for sampled in (False, True):
-        drafter.draft_sampler = sampler if sampled else None
+        drafter.draft_sampler = sampler
+        pools.top_k.fill_(vocab if sampled else 1)
         for counts in ([2, 1], [2, 0], [0, 2], [0, 0], [2, 2]):
             rows = counts[rank]
             queries = drafter.draft_query_width
@@ -214,6 +206,15 @@ def _worker(rank, rendezvous, runtime_kind):
             if rows:
 
                 def check_proposals():
+                    # Check the live records before the reference draw can overwrite them.
+                    candidates = actual[:, 1:]
+                    slots = indices[:rows]
+                    assert not states.invalid_draft_rows(slots, candidates).any()
+                    if not sampled:
+                        q = torch.nn.functional.one_hot(
+                            candidates.long(), vocab
+                        ).float()
+                        assert torch.equal(states.draft_probs[slots, :-1], q)
                     expected = torch.empty_like(actual)
                     first_query = 0 if runtime_kind == "dspark" else 1
                     proposal_hidden = hidden_rows[:, first_query:]

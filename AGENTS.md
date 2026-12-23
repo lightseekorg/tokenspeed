@@ -23,6 +23,13 @@ people and average people is more than tenfold.
 
 ## Code changes
 
+* Avoid breaking changes. Public APIs, command-line options, configuration
+  schemas, kernel signatures, and runtime contracts must remain backward
+  compatible. Do not remove or rename parameters, remove accepted values,
+  change defaults, or narrow supported inputs in a way that breaks startup or
+  existing workloads. Reject such changes unless a concrete, documented need
+  makes the break unavoidable and the PR explicitly justifies it and includes
+  a migration plan.
 * Add tests for the changed code. A unit test must fail only when the code
   under test is wrong: test behavior through real classes, not structure
   (symbol existence, hierarchies, signatures, source text), mock call
@@ -140,6 +147,8 @@ change.
   what triggers retraction in each engine role, and the recovery protocol.
 * `docs/design/prefill-delay.md` — the fused prefill gate: attention-DP
   agreement, ALL/ANY windows, live admission watermarks, and resident progress.
+* `docs/design/adaptive-verify.md` — adaptive target query geometry, policy
+  feedback, and accepted-prefix semantics.
 * `docs/design/unified_path.md` — the unified decode path: one
   refresh-in-place metadata contract for eager and CUDA-graph decode, the
   padding contract, buffer sizing, and what stays graph-only.
@@ -173,6 +182,13 @@ change.
   same-repository branches receive repository secrets such as `HF_TOKEN`
   (higher Hugging Face rate limits), get the automated Claude code review, and
   run CI jobs that skip fork pull requests.
+* Open pull requests as drafts (`gh pr create --draft`) unless the change is
+  ready to merge: complete, self-reviewed, and passing the relevant tests you
+  can run locally. Per-commit GPU tests skip drafts, but every push to a ready
+  pull request starts them again.
+* Mark a draft ready (`gh pr ready`) only when no more changes are planned. If
+  it then needs more than a small fix, convert it back to a draft
+  (`gh pr ready --undo`) before pushing further iterations.
 
 ## Dependency boundaries
 
@@ -217,22 +233,21 @@ Inside the root `tokenspeed-scheduler/` directory:
   request itself. Avoid paired acquire/release calls, hand-kept counters and
   erase-on-teardown code spread across call sites. `CacheBlockRef`,
   `ReqPoolIndex` and `StorageLease` are the models to follow.
-* Check integer overflow in the C++ scheduler. Token counts and positions,
-  page, block and slot indices and LCM block ids are 32-bit, and they grow
-  with request length and pool size (a million-token request, a Host pool of
-  10^8 pages). Widen a factor to `std::int64_t` before multiplying, e.g.
-  pages times page size, parents times packing, tokens times bytes per
-  token, or requests times blocks per request; casting the product is too
-  late. Write rounded-up divisions and bound checks so they cannot overflow
-  themselves (`n / d + (n % d != 0)` rather than `(n + d - 1) / d` near the
-  limit). Check the range before narrowing a `std::size_t` or `std::int64_t`
-  to `std::int32_t`, including values handed to Python or the Rust engine.
-  Validate integer config fields and request limits against ranges that
-  leave room for the rounding and offsets applied later (a token limit just
-  under `INT32_MAX` overflows once rounded up to a block). Watch unsigned
-  subtraction, mixed signed/unsigned comparisons, and `std::abs` or negation
-  of a value that can be `INT32_MIN`. Reviews should check every new or
-  changed computation on such counts; when a value can reach 2^31 in a
+* Check integer overflow in the C++ scheduler. Token counts, positions,
+  page/block/slot indices and LCM block ids are 32-bit and grow with request
+  length and pool size (million-token requests, 10^8-page Host pools).
+  Compiler warnings (`-Wsign-compare` under `-Wall -Wextra -Werror`) and the
+  `tokenspeed-*` clang-tidy checks (`tokenspeed-scheduler/tests/cpp/README.md`)
+  cover the mechanical cases; reviews still need to catch what they do not.
+  Widen a factor to `std::int64_t` whenever a 32-bit product can exceed
+  `INT32_MAX`, even when the expression stays in `std::int32_t`. Write bound
+  checks so they cannot overflow themselves. Validate range before explicit
+  narrowing casts (or use `CheckedInt32` for `std::int64_t`-representable
+  values; range-check arbitrary `std::uint64_t`/`std::size_t` inputs
+  explicitly), including values handed to Python or Rust — do not bypass
+  `tokenspeed-implicit-narrowing` with an unchecked `static_cast`. Validate config and request limits with headroom
+  for later rounding and offsets. Watch unsigned subtraction underflow and
+  `std::abs` or negation of `INT32_MIN`. When a value can reach 2^31 in a
   supported configuration, add a test at that bound.
 
 ## tokenspeed-scheduler releases

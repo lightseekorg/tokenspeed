@@ -43,6 +43,10 @@
 
 namespace tokenspeed::fsm {
 
+// Release a request's block tables if present; a request that never reached
+// admission or already released its tables on a failure path carries none.
+void FreeBlockTables(CacheCoordinator& coordinator, std::vector<BlockTable>& tables);
+
 struct SchedulePrefillFirstChunkEvent : InvalidTransitionHandler<SchedulePrefillFirstChunkEvent> {
     using InvalidTransitionHandler<SchedulePrefillFirstChunkEvent>::operator();
 
@@ -181,7 +185,7 @@ struct AbortEvent : InvalidTransitionHandler<AbortEvent> {
     Finished operator()(Bootstrapping&&);
     Finished operator()(Submitted&&);
     Finished operator()(Prefetching&&);
-    // A lookup's soft pin expires at the holder.
+    // A lookup alone holds no source pages at the holder.
     Finished operator()(PeerLooking&&) { return Finished{}; }
     // The op in flight keeps the Host blocks until its ACK; only the
     // request's own pins drop here.

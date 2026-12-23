@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 
+import tokenspeed_kernel.ops.moe._gluon.mxfp8  # noqa: F401
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.communication.mailbox import MailboxTarget
@@ -179,6 +180,7 @@ def gluon_fp8_channel_bf16_precomputed_moe_apply(
 if platform.is_amd:
     from tokenspeed_kernel.ops.moe._triton.block_scaled import _block_scaled_moe_routes
     from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (
+        GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
         gluon_block_scaled_moe_routes_mm_gfx950,
     )
 
@@ -256,6 +258,7 @@ if platform.is_amd:
             # for every output tile, and streams
             # whole tiles of either format through its LDS ring.
             bf16_activations=True,
+            matmul_options=GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
         )
 
 
@@ -369,7 +372,6 @@ if platform.is_amd:
             for dtype in (torch.float16, torch.bfloat16, torch.float32)
         ),
         traits={
-            "tokens": frozenset({1, 2, 3, 4, 5, 6}),
             "experts": frozenset({256, 384}),
             "top_k": frozenset({6}),
             "renormalize": frozenset({False, True}),
@@ -1628,6 +1630,7 @@ def _use_gfx1250_moe_decode(num_routed_rows: int, num_experts: int) -> bool:
 
 
 if platform.is_amd:
+    from tokenspeed_kernel_amd._scratch import set_scratch_region
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp4 import (
         preshuffle_mxfp4_weight as _preshuffle_dense_mxfp4_weight,
     )
@@ -1682,6 +1685,8 @@ if platform.is_amd:
     )
 
     add_state_region_setter(set_sorted_ready_region)
+    # The SiTU intermediate scale and the latent-input projections' counters.
+    add_state_region_setter(set_scratch_region)
 
     def gluon_mxfp4_gfx950_moe_weights(plan: dict, w: torch.nn.Module):
         return preprocess_gluon_mxfp4_gfx950_moe_weights(plan, w, preshuffle=True)
@@ -3012,6 +3017,7 @@ if platform.is_amd:
             "internal_activation_dtype": frozenset({"input"}),
             "supports_bias": frozenset({True}),
             "supports_out": frozenset({True}),
+            "supports_out_addend": frozenset({True}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -3027,6 +3033,7 @@ if platform.is_amd:
         do_finalize: bool = True,
         enable_pdl: bool = False,
         out: torch.Tensor | None = None,
+        out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
     ):
         del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
         del do_finalize, enable_pdl
@@ -3065,6 +3072,7 @@ if platform.is_amd:
             swiglu_limit=swiglu_limit,
             swiglu_beta=swiglu_beta,
             out=out,
+            out_addend=out_addend,
         )
 
     def gluon_mxfp4_a4w4_moe_weights_gfx950(plan: dict, w: torch.nn.Module) -> None:
@@ -3391,6 +3399,28 @@ def _import_petit_kernel() -> Any:
     from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
 
     return load_petit_kernel()
+
+
+def gluon_petit_live_requests(device: torch.device | str) -> torch.Tensor:
+    """Return the int32 (live, padded) device pair every Petit launch reads.
+
+    Created as (1, 1) on first use and shared by every Petit MegaMoE launch on
+    the device, so it keeps its address for captured graphs. A launch of
+    ``num_tokens`` rows dispatches and combines only its first
+    ``num_tokens * live // padded`` rows, so a padded graph replay that writes
+    its live and padded counts before the replay and (1, 1) after it sends no
+    filler row to an expert. As with DeepGEMM MegaMoE's pair
+    (``deep_gemm.mega_moe_live_requests``), the ratio is right only when the
+    padding rows come last.
+
+    Args:
+        device: The device the pair is created on by the first call; later
+            calls return the existing pair.
+
+    Returns:
+        The shared ``[2]`` int32 tensor ``(live, padded)``.
+    """
+    return _import_petit_kernel().ops.mega_moe_live_rows(device)
 
 
 @dataclass(frozen=True)
@@ -3791,6 +3821,11 @@ def _build_workspace(
     config = _megamoe_config(profile, world_size, max_tokens_per_rank)
     heap = _import_petit_kernel().create_vmm_symmetric_heap(world_size)
     inputs = config.input_views(heap, max_tokens_per_rank)
+    # Every launch reads the device's (live, padded) pair. Create it here,
+    # eagerly: created by a first launch inside a CUDA graph capture, its
+    # (1, 1) fill would run only on replay and eager launches would read
+    # uninitialized counts.
+    gluon_petit_live_requests(torch.device("cuda", key[0]))
     _workspace_cache[key] = _Workspace(config=config, heap=heap, inputs=inputs)
 
 
@@ -3947,6 +3982,7 @@ def gluon_petit_mxfp4_megamoe_weights(plan: dict, w: torch.nn.Module) -> None:
         "a2a_backend": frozenset({"gluon_petit"}),
         "ep_size": GLUON_PETIT_WORLD_SIZES,
         "persistent_workspace": frozenset({True}),
+        "overlaps_shared_experts": frozenset({True}),
         "ispp_alignment": frozenset({1}),
         "internal_activation_dtype": frozenset({"mxfp4"}),
         "supports_bias": frozenset({True}),
@@ -4012,6 +4048,12 @@ def gluon_petit_mxfp4_megamoe_apply(
     if is_warming_up() and not torch.cuda.is_current_stream_capturing():
         _compile_variants(state, workspace)
     inputs = _slice_inputs(workspace.inputs, num_tokens)
+    output = None
+    if do_finalize:
+        output = x.new_empty((num_tokens, profile.model_dim))
+        # Before the launches: a trace then books the zeroing to the routed
+        # experts, ahead of Petit's quantize, and Combine writes the live rows.
+        _zero_filler_rows(output, num_tokens)
     if num_tokens:
         workspace.config.quantize(x.contiguous(), out=inputs)
         inputs.expert_ids.copy_(topk_ids.to(torch.int32))
@@ -4035,8 +4077,8 @@ def gluon_petit_mxfp4_megamoe_apply(
             w2_bias=state.w2_bias,
             inputs=inputs,
         )
+        _zero_filler_rows(routes, num_tokens)
         return routes, topk_weights, None
-    output = x.new_empty((num_tokens, profile.model_dim))
     return workspace.config.run(
         workspace.heap,
         state.w13_weight,
@@ -4049,6 +4091,36 @@ def gluon_petit_mxfp4_megamoe_apply(
         out=output,
         inputs=inputs,
     )
+
+
+def _zero_filler_rows(out: torch.Tensor, num_tokens: int) -> None:
+    """Zero a captured Petit call's filler rows, which its Combine leaves unwritten.
+
+    The finalized output is zeroed before Petit's launches (Combine then
+    writes only the live rows); deferred-finalize routes, which Petit
+    allocates, after them. Muse Spark's attention-DP MoE takes the deferred
+    routes.
+
+    A padded graph replay that writes its (live, padded) pair
+    (``gluon_petit_live_requests``) has Petit dispatch and combine only the
+    first ``num_tokens * live // padded`` rows. The rows after them would
+    otherwise keep whatever the graph pool held, and the filler rows carry
+    them through every later layer, where a non-finite row becomes an
+    out-of-range index (the gfx950 top-k writes ``n_routed_experts`` as every
+    id of such a row). Zeroed, a filler row's routed output is no expert's,
+    as DeepGEMM MegaMoE's is. Eager calls always run at (1, 1), so only a
+    captured call zeroes, in the graph; an eager startup-warmup call launches
+    it too (zeroing nothing at (1, 1)) so the kernel is compiled before any
+    capture.
+    """
+    if num_tokens and (torch.cuda.is_current_stream_capturing() or is_warming_up()):
+        from tokenspeed_kernel.ops.moe._triton.row_mask import zero_padded_rows
+
+        zero_padded_rows(
+            out.view(num_tokens, -1),
+            num_tokens,
+            gluon_petit_live_requests(out.device),
+        )
 
 
 # ===-----------------------------------------------------------------------===#

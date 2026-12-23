@@ -40,7 +40,7 @@ jobs:
     outputs:
       commit: ${{ steps.source.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'pull_request' && github.sha || inputs.ref || 'main' }}
           persist-credentials: false
@@ -62,7 +62,7 @@ jobs:
     env:
       TOKENSPEED_KERNEL_TEST_PART: ${{ matrix.part }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve-ref.outputs.commit }}
           persist-credentials: false
@@ -73,7 +73,7 @@ jobs:
           unset SBATCH_GPUS_PER_NODE SLURM_GPUS_PER_NODE
           export TS_CI_ARTIFACT_ROOT="$HOME/tokenspeed-native-library-slurm"
           export TS_CI_CACHE_DIR="$HOME/tokenspeed-native-library-cache"
-          export TS_CI_CONTAINER_IMAGE=ghcr.io/lightseekorg/tokenspeed-runner:cu134-torch-2.14.0-flashinfer-0.7.7@sha256:1ad919e49d22980525b69f21c1c02fde97da576b2b2897778be30d8931cb9e8f
+          export TS_CI_CONTAINER_IMAGE=ghcr.io/lightseekorg/tokenspeed-runner:cu134-torch-2.14.0-flashinfer-0.7.8@sha256:ad8d12e2723de0ab12038a94c7cdc9f7be5092cc9df9e8ca46d9a36369964af1
           bash test/ci/run_slurm.sh \
             --config test/ci/ut/ut-tokenspeed-kernel-nvidia-arm.yaml \
             --runner slurm-nvidia-arm-4gpu --type ut --trigger slurm \
@@ -87,7 +87,7 @@ jobs:
             cat "$RUNNER_TEMP/native-library-report/summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ${{ matrix.part == 'all' && 'nvidia-kernel-library-tests' || format('nvidia-kernel-library-tests-{0}', matrix.part) }}

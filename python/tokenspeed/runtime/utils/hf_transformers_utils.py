@@ -64,18 +64,14 @@ from tokenspeed.runtime.configs import (
     Qwen3_5Config,
     Qwen3_5MoeConfig,
     Qwen3_5MoeTextConfig,
-    Qwen3ASRConfig,
     Qwen3Config,
-    Qwen3MoeConfig,
     Qwen4ExpConfig,
     Qwen4ExpTextConfig,
 )
 from tokenspeed.runtime.configs.beam_config import BeamConfig
-from tokenspeed.runtime.configs.dots3_note_config import Dots3NoteConfig
 from tokenspeed.runtime.configs.ergo_config import ErgoConfig
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashConfig
 from tokenspeed.runtime.configs.nemotron_h_config import NemotronHConfig
-from tokenspeed.runtime.configs.nemotron_omni_config import NemotronHOmniConfig
 from tokenspeed.runtime.configs.qwen4_exp_config import (
     QWEN4_ARCHITECTURES,
     QWEN4_MOE_ARCHITECTURE_CONFIGS,
@@ -91,11 +87,8 @@ logger = logging.getLogger(__name__)
 
 _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
     BeamConfig.model_type: BeamConfig,
-    Dots3NoteConfig.model_type: Dots3NoteConfig,
     ErgoConfig.model_type: ErgoConfig,
     Qwen3Config.model_type: Qwen3Config,
-    Qwen3MoeConfig.model_type: Qwen3MoeConfig,
-    Qwen3ASRConfig.model_type: Qwen3ASRConfig,
     DeepseekV41Config.model_type: DeepseekV41Config,
     DeepseekV41TextConfig.model_type: DeepseekV41TextConfig,
     Qwen3_5Config.model_type: Qwen3_5Config,
@@ -118,9 +111,7 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
     Inkling2VisionConfig.model_type: Inkling2VisionConfig,
     Glm53FlashConfig.model_type: Glm53FlashConfig,
     NemotronHConfig.model_type: NemotronHConfig,
-    NemotronHOmniConfig.model_type: NemotronHOmniConfig,
     MuseSparkConfig.model_type: MuseSparkConfig,
-    "nemotron_h_omni": NemotronHOmniConfig,
     "glm5_next": Glm53FlashConfig,
 }
 
@@ -143,13 +134,13 @@ def _resolve_registered_config(
         return _CONFIG_REGISTRY[model_type]
     architectures = raw_config.get("architectures") or ()
     architecture = architectures[0] if architectures else ""
-    # Allow exports identified by architecture when Transformers has no parser.
-    if model_type not in CONFIG_MAPPING and not (
-        trust_remote_code and "AutoConfig" in (raw_config.get("auto_map") or {})
-    ):
-        config_class = QWEN4_MOE_CONFIGS.get(model_type) or (
-            QWEN4_MOE_ARCHITECTURE_CONFIGS.get(architecture)
-        )
+    if not (trust_remote_code and "AutoConfig" in (raw_config.get("auto_map") or {})):
+        # Newer Transformers releases parse these types too, but default
+        # indexer_n_heads, which enables QSA for checkpoints without an indexer.
+        config_class = QWEN4_MOE_CONFIGS.get(model_type)
+        # Allow exports identified by architecture when Transformers has no parser.
+        if config_class is None and model_type not in CONFIG_MAPPING:
+            config_class = QWEN4_MOE_ARCHITECTURE_CONFIGS.get(architecture)
         if config_class is not None:
             return config_class
     return _ARCHITECTURE_CONFIG_REGISTRY.get(architecture)
@@ -230,14 +221,6 @@ def get_hf_text_config(config: PretrainedConfig):
         text_config = config.text_config
     if hasattr(config, "language_config"):
         text_config = config.language_config
-    if hasattr(config, "thinker_config"):
-        # Qwen Omni wrappers keep the language model below thinker_config.
-        thinker_config = config.thinker_config
-        if hasattr(thinker_config, "text_config"):
-            thinker_config.text_config.dtype = thinker_config.dtype
-            text_config = thinker_config.text_config
-        else:
-            text_config = thinker_config
 
     if text_config is None:
         return config
@@ -700,9 +683,6 @@ def get_config(
         else:
             config.architectures[0] += "NextN"
 
-    if text_config.architectures == ["Dots3NoteForCausalLMNextN"]:
-        config = text_config = text_config.for_mtp()
-
     if text_config.architectures == ["LlamaForCausalLMNextN"]:
         text_config.num_hidden_layers = 1
 
@@ -738,15 +718,7 @@ def get_config(
         "Inkling2LoopForConditionalGeneration",
         "Inkling2MMConfig",
         "Inkling2LoopMMConfig",
-        "Qwen3OmniMoeForConditionalGeneration",
-        "Qwen3OmniMoeConfig",
-        "Qwen3ASRForConditionalGeneration",
-        "Qwen3ASRConfig",
         "MiniMaxM3SparseForConditionalGeneration",
-        "NemotronH_Nano_Omni_Reasoning_V3",
-        "NemotronH_Omni_Reasoning_V3",
-        "NemotronH_Omni_Reasoning_V3NextN",
-        "NemotronHOmniConfig",
     ]:
         if config is text_config:
             return config

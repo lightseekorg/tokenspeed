@@ -742,6 +742,144 @@ assert actual == expected, (actual, expected)",
     assert_eq!(losses.take(), 0);
 }
 
+/// Write-through to a local Host L2 with the Host store hold: a pinned Host
+/// store may wait up to four plans for one that carries other cache work.
+const HOLDING_SCHEDULER: &str = r#"
+import tokenspeed_scheduler as ts
+cfg = ts.SchedulerConfig()
+cfg.role = ts.SchedulerConfig.Role.Fused
+cfg.prefix_granularity = 16
+cfg.max_scheduled_tokens = 512
+cfg.max_batch_size = 8
+cfg.max_resident_requests = 8
+cfg.num_device_pages = 64
+cfg.num_host_pages = 65
+cfg.host_group_packing = [1]
+cfg.disable_l2_cache = False
+cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+cfg.host_store_hold_max_plans = 4
+cfg.host_store_hold_max_blocks = 64
+cfg.num_snapshot_pages = 1
+cfg.cache_groups = [ts.CacheGroupConfig("full_attention", 16, 64, ts.AttnKind.Full)]
+result = ts.Scheduler(cfg)
+"#;
+
+fn write_back_ids(plan: &ts_scheduler::ExecutionPlan) -> Vec<u32> {
+    plan.cache_ops()
+        .iter()
+        .filter(|op| op.kind == CacheOpKind::WriteBack)
+        .map(|op| op.op_id)
+        .collect()
+}
+
+/// A held store is cache work no plan names yet: the event loop reads
+/// `has_unplanned_write_backs` to keep planning (a plan without a forward
+/// emits it) and to keep a drain from passing it, and the cache cannot be
+/// cleared under it.
+#[test]
+fn a_held_host_store_is_unplanned_work_until_a_plan_emits_it() {
+    interpreter();
+    let mut scheduler =
+        Python::attach(|py| Scheduler::from_python(&run(py, HOLDING_SCHEDULER)).unwrap());
+    scheduler
+        .submit_requests(&[spec("r1", (1..=40).collect())])
+        .unwrap();
+    let prefill = scheduler.next_execution_plan(true, false);
+    assert_eq!(prefill.forward_batches()[0].num_extends, 1);
+    assert!(!scheduler.has_unplanned_write_backs());
+    scheduler
+        .advance(&[event(ForwardEventKind::ExtendResult, "r1", vec![42])])
+        .unwrap();
+
+    // The first decode publishes the prompt's two pages; their pinned store
+    // starts, and the decode-only plan holds it.
+    let decode = scheduler.next_execution_plan(true, false);
+    assert_eq!(decode.forward_batches()[0].request_ids, ["r1"]);
+    assert_eq!(decode.forward_batches()[0].num_extends, 0);
+    assert!(write_back_ids(&decode).is_empty());
+    assert!(scheduler.has_unplanned_write_backs());
+    assert!(!scheduler.storage_non_storage_clearable());
+    assert!(!scheduler.can_clear_cache());
+
+    scheduler
+        .advance(&[
+            event(ForwardEventKind::ExtendResult, "r1", vec![43]),
+            event(ForwardEventKind::Finish, "r1", Vec::new()),
+        ])
+        .unwrap();
+    assert!(scheduler.has_unplanned_write_backs());
+    // Nothing to forward: the plan emits every held store.
+    let idle = scheduler.next_execution_plan(true, false);
+    assert!(idle
+        .forward_batches()
+        .iter()
+        .all(|batch| batch.request_ids.is_empty()));
+    let stores = write_back_ids(&idle);
+    assert!(!stores.is_empty());
+    assert!(!scheduler.has_unplanned_write_backs());
+    assert!(
+        !scheduler.can_clear_cache(),
+        "the emitted stores are in flight"
+    );
+    let acks: Vec<CacheEvent> = stores
+        .iter()
+        .map(|&op_id| CacheEvent {
+            kind: CacheEventKind::WriteBackDone,
+            op_id,
+        })
+        .collect();
+    scheduler
+        .advance_head(&StorageRound::default(), &acks)
+        .unwrap();
+    assert!(scheduler.can_clear_cache());
+}
+
+#[test]
+fn advance_peer_rejects_a_holder_lookup_without_applying_the_round() {
+    use ts_scheduler::{PeerEventKind, PeerEventView};
+
+    interpreter();
+    let code = HOLDING_SCHEDULER.replace(
+        "result = ts.Scheduler(cfg)",
+        r#"cfg.peer_config = ts.PeerConfig(
+    name="reader", incarnation=1, max_leases=8,
+    lookup_timeout_us=100, min_fetch_tokens=16, landing_tier=ts.PeerLandingTier.Host,
+    max_host_landing_bytes=64, host_ready_timeout_us=1000, versioned_shards=True,
+    host_block_bytes=[1], host_rank_count=1)
+result = ts.Scheduler(cfg)"#,
+    );
+    let mut reader = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    let mut request = spec("r", (1..=33).collect());
+    request.peer_holder = "holder".into();
+    reader.submit_requests(&[request]).unwrap();
+    reader.prepare_prefetch();
+    let lookup = reader.take_peer_lookups().pop().unwrap();
+    let miss = PeerEventView {
+        kind: PeerEventKind::LookupAnswered,
+        lease: lookup.lease,
+        prefix_hashes: Vec::new(),
+        tokens: Vec::new(),
+        max_tokens: 0,
+        pages: Vec::new(),
+        num_tokens: 0,
+        checkpoint: Vec::new(),
+        request_id: String::new(),
+    };
+    let query = PeerEventView {
+        kind: PeerEventKind::Lookup,
+        prefix_hashes: lookup.prefix_hashes,
+        tokens: lookup.tokens,
+        max_tokens: lookup.max_tokens,
+        ..miss.clone()
+    };
+    assert!(reader.advance_peer(2, &[miss.clone(), query]).is_err());
+    assert_eq!(reader.peer_stats().looking_requests, 1);
+
+    // Retry the same answer at an earlier time to check that the clock stayed put.
+    reader.advance_peer(1, &[miss]).unwrap();
+    assert_eq!(reader.peer_stats().looking_requests, 0);
+}
+
 /// A small scheduler with the L3 tier and its storage credits.
 const STORAGE_SCHEDULER: &str = r#"
 import tokenspeed_scheduler as ts
@@ -752,6 +890,8 @@ cfg.num_device_pages = 32
 cfg.num_host_pages = 8
 cfg.host_group_packing = [1]
 cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+cfg.host_store_hold_max_plans = 0
+cfg.host_store_hold_max_blocks = 0
 cfg.num_snapshot_pages = 1
 cfg.max_scheduled_tokens = 8
 cfg.max_batch_size = 4
@@ -1893,6 +2033,89 @@ fn pool_answer(lookup: &SharedL2LookupView, ticket: u64, pages: usize) -> Shared
         buckets: vec![0; pages],
         pool_pages: (11..11 + pages as i32).collect(),
     }
+}
+
+#[test]
+fn early_pool_writes_are_taken_once_and_hold_their_sources_until_ack() {
+    interpreter();
+    let mut scheduler =
+        Python::attach(|py| Scheduler::from_python(&run(py, POOL_SCHEDULER)).unwrap());
+    let mut writer = spec("writer", (1..=7).collect());
+    writer.max_new_tokens = 1;
+    scheduler.submit_requests(&[writer]).unwrap();
+    let lookup = scheduler.start_shared_l2_lookups().remove(0);
+    scheduler
+        .apply_shared_l2_answers(&[pool_answer(&lookup, 0, 0)])
+        .unwrap();
+    scheduler.next_execution_plan(true, false);
+    scheduler
+        .advance(&[event(ForwardEventKind::Finish, "writer", vec![])])
+        .unwrap();
+    assert!(scheduler.take_early_shared_l2_writes().is_empty());
+    scheduler
+        .advance(&[event(ForwardEventKind::ExtendResult, "writer", vec![9])])
+        .unwrap();
+    let writes = scheduler.take_early_shared_l2_writes();
+    let [write] = &writes[..] else {
+        panic!("expected one early write: {writes:?}");
+    };
+    assert_eq!(write.kind, SharedL2OpKind::Write);
+    assert_eq!(write.device_blocks.len(), 4);
+    assert_eq!(write.keys.len(), 4);
+    assert_eq!(write.buckets, [0; 4]);
+    assert!(scheduler.take_early_shared_l2_writes().is_empty());
+    assert!(scheduler
+        .next_execution_plan(true, false)
+        .shared_l2_ops()
+        .is_empty());
+    assert!(!scheduler.can_clear_cache());
+    scheduler
+        .advance_head(
+            &StorageRound::default(),
+            &[CacheEvent {
+                kind: CacheEventKind::SharedL2WriteDone,
+                op_id: write.op_id,
+            }],
+        )
+        .unwrap();
+    assert!(scheduler.can_clear_cache());
+}
+
+#[test]
+fn a_provisional_pool_hit_updates_waiting_work_but_does_not_admit_the_prompt() {
+    interpreter();
+    let mut scheduler =
+        Python::attach(|py| Scheduler::from_python(&run(py, POOL_SCHEDULER)).unwrap());
+    scheduler
+        .submit_requests(&[spec("waiting", (1..=7).collect())])
+        .unwrap();
+    assert_eq!(scheduler.sizes().pending_prefill_tokens, 7);
+
+    let provisional = scheduler.start_provisional_shared_l2_lookups().remove(0);
+    assert!(!scheduler.next_execution_plan(true, false).needs_device());
+    scheduler
+        .apply_shared_l2_answers(&[pool_answer(&provisional, 7, 1)])
+        .unwrap();
+    assert_eq!(scheduler.sizes().pending_prefill_tokens, 5);
+    let plan = scheduler.next_execution_plan(true, false);
+    assert!(!plan.needs_device());
+    assert!(
+        !plan
+            .shared_l2_ops()
+            .iter()
+            .any(|op| op.kind == SharedL2OpKind::Release),
+        "the provisional hit must stay pinned"
+    );
+
+    // A second page became available while the prompt waited for admission.
+    let admission = scheduler.start_shared_l2_lookups().remove(0);
+    assert!(!scheduler.next_execution_plan(true, false).needs_device());
+    scheduler
+        .apply_shared_l2_answers(&[pool_answer(&admission, 8, 2)])
+        .unwrap();
+    assert_eq!(scheduler.sizes().pending_prefill_tokens, 3);
+    let plan = scheduler.next_execution_plan(true, false);
+    assert_eq!(plan.forward_batches()[0].extend_prefix_lens, [4]);
 }
 
 #[test]

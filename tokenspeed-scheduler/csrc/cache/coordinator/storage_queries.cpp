@@ -30,7 +30,6 @@
 #include <utility>
 #include <vector>
 
-#include "cache/tier/peer.h"
 #include "utils.h"
 
 namespace tokenspeed {

@@ -259,6 +259,8 @@ def test_block_topk_respects_backend_selection(monkeypatch, device, control) -> 
     [
         ("logits", "cute_dsl_qwen4_exp_qsa_block_topk"),
         ("stream", "triton_qsa_block_scores"),
+        ("logits", "triton_qsa_block_topk_stream_fp8"),
+        ("stream", "triton_qsa_block_scores_fp8"),
     ],
 )
 def test_block_topk_override_cannot_change_path(device, path, override) -> None:

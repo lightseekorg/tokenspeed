@@ -1,4 +1,4 @@
-# RFC 0004: Sharing cached prefixes between engines
+# RFC 0004: Cached prefix sharing between engines
 
 Historical proposal. The original same-layout wire protocol and its independent
 Host and Device drivers have been retired. Current deployments use registered
@@ -12,6 +12,8 @@ Peer readers now use Host landing and enter ordinary Device admission after
 publication. Device landing and its adaptive admission have been retired.
 The Device landing sections in this RFC describe the original proposal. Current
 admission and overlap rules are in the [scheduler design](../design/scheduler.md).
+Registered offers also supersede the holder-side soft pins, queued holder
+events, off-thread releases and handoff demotion described in the proposal.
 
 ## Summary
 
@@ -522,12 +524,12 @@ failure/miss causes live in `tokenspeed:peer_decisions_total` and
 contributes consumption.
 
 `tokenspeed:peer_stage_seconds_count` counts visits by stage and outcome.
-Active stages are `lookup_to_ready` (lookup start through ready or fallback),
-`admission` (positive lookup reply through fetch dispatch), and `hard_pin`
-(holder-side hard-pin duration from PIN application until actual release or
-expiry); `lookup`, `landing`, and `ready_hold` are reserved for finer per-hop
-breakdown. `tokenspeed:peer_hard_pin_remaining_seconds` measures
-deadline minus that time. `tokenspeed:peer_shard_seconds` measures read queue
+Active stages include `lookup_to_ready` (lookup start through ready or fallback)
+and `admission` (positive lookup reply through fetch dispatch). The proposed
+`hard_pin` duration and `tokenspeed:peer_hard_pin_remaining_seconds` series
+have no samples from registered offers. `lookup`, `landing`, and `ready_hold`
+are reserved for finer per-hop breakdown.
+`tokenspeed:peer_shard_seconds` measures read queue
 delay and transport service time per holder, aggregated across reader members.
 Sum `tokenspeed:peer_outstanding_read_bytes` over reader ranks for bytes queued
 or executing against a holder; count distinct reader replicas with a positive

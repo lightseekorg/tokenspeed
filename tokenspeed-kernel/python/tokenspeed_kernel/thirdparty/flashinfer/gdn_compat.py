@@ -29,11 +29,12 @@ import functools
 import hashlib
 import importlib
 import inspect
+import sys
 from pathlib import Path
-from types import ModuleType
+from types import FunctionType, ModuleType
 from typing import Literal
 
-_VERSION = "0.7.7"
+_VERSION = "0.7.8"
 # SHA256 of the official PyPI wheel sources. Update with ABI review and GPU
 # validation; a version string alone does not identify locally patched code.
 _SOURCES = {
@@ -48,15 +49,16 @@ _SOURCES = {
         "gdn_kernels.gdn_decode_bf16_state_rubin": "4c9a841b1ed82afca447b649f9b3120de57c70ebd50479e54aeb87d56e0b481c",
     },
 }
-# The other modules whose code gdn_pdl copies.
-_PDL_SOURCES = {
-    "gdn_decode": "bc479cb63214c574d6b22fe8897f0da19a8fc0117db1587f2b6f50f7b3f36d6d",
+# Additional device functions cloned by the PDL and paged history adapters.
+_CLONED_SOURCES = {
+    "gdn_kernels.gdn_replay_mtp_umma_rubin": "74714a28d3d3a7f273d818e9ae98dad16592b029bb916145520f498fbfa779ca",
+    "gdn_decode": "04a9f0c831ac61e6aa3d2d91c8208688e4e1fec5312ef4508442822a063b88c5",
     "gdn_kernels.gdn_decode_mtp": "a4961632a76eb36917f81b352becef8b5fd441c8f61ee9bf54b3acb1b7699139",
     "gdn_kernels.gdn_decode_bf16_state": "81b2ce5e19433ccb697a648ab216a488ed70b541e2d4851600417e8e7d08c3df",
     "gdn_kernels.gdn_decode_pretranspose": "3c6fd4497b649302172414eb8eb36db32b76b2a851f5c76438f8bdd6208933b6",
 }
 _AUDITED = {}
-for _sources in (*_SOURCES.values(), _PDL_SOURCES):
+for _sources in (*_SOURCES.values(), _CLONED_SOURCES):
     for _name, _digest in _sources.items():
         if f"flashinfer.{_name}" in _AUDITED:
             raise RuntimeError(f"flashinfer.{_name} is pinned twice")
@@ -78,6 +80,31 @@ def source_error(module: ModuleType) -> str | None:
     if hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest() != expected:
         return f"unsupported upstream source {module.__name__}"
     return None
+
+
+def _require_audited(module: ModuleType) -> None:
+    reason = source_error(module)
+    if reason is not None:
+        raise RuntimeError(f"FlashInfer GDN: {reason}")
+
+
+def _clone_function(function, namespace=None):
+    """Use a private copy of the globals unless adapting a whole module."""
+    raw = inspect.unwrap(function)
+    _require_audited(sys.modules[raw.__module__])
+    # CuTe replaces a decorated function's code during its first compilation.
+    # Rebind its saved Python code, never preprocess the transformed code twice.
+    clone = FunctionType(
+        getattr(raw, "_original_code", raw.__code__),
+        raw.__globals__.copy() if namespace is None else namespace,
+        raw.__name__,
+        raw.__defaults__,
+        raw.__closure__,
+    )
+    clone.__annotations__ = raw.__annotations__
+    clone.__kwdefaults__ = raw.__kwdefaults__
+    clone.__qualname__ = raw.__qualname__
+    return clone
 
 
 @functools.cache

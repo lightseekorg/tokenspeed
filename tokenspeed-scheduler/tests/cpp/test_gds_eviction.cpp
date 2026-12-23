@@ -284,6 +284,21 @@ TEST_F(GdsEviction, AdmissionCommitsGdsMetadataWithoutPhysicalVictims) {
     cache.Free(tables);
 }
 
+TEST_F(GdsEviction, EvictionWatermarkUsesCheckpointPolicyWithoutARequest) {
+    Point r4{16}, r8{32};
+    Publish(r4);
+    Publish(r8);
+    Use(r4);
+    Use(r8);
+    Fill();
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 2>{1, 1}, 0.98, 1.0);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(cache.GdsStats().committed_plans, 1u);
+    EXPECT_GE(device.NumEmptyLcmBlocks(), 2);
+    EXPECT_GT(cache.DeviceEvictions().watermark.blocks, 0u);
+    EXPECT_EQ(cache.DeviceEvictions().admission.blocks, 0u);
+}
+
 TEST_F(GdsEviction, SharedPrefixChangesTheSizeWithoutRefreshingTheStamp) {
     Point r4{16}, r8{32};
     Publish(r4);
@@ -450,20 +465,33 @@ TEST_F(GdsEviction, PublicationPreviewHandlesExactTailsWithoutClaimingIncomplete
     auto& store = CacheCoordinatorTestAccess::Store(cache);
     std::vector<BlockTable> tables(2);
     ASSERT_TRUE(AdmitForTest(cache, tables, 21));
-    const CheckpointPublication publication{
-        .tokens = middle.tokens, .prefix_hashes = middle.hashes, .tail = middle.tail, .publish_state = true};
+    const CheckpointPublication publication{.tokens = middle.tokens,
+                                            .prefix_hashes = middle.hashes,
+                                            .first_new_prefix_page = 1,
+                                            .tail = middle.tail,
+                                            .publish_state = true};
     std::array<GroupDemand, 2> demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{0}},
                                        GroupDemand{.table = &tables[1], .extent = StateStep{StateStep::Kind::kKeep}}};
     const PublicationPreview preview{store, demands, publication};
-    const auto points = preview.Points(store);
-    const auto existing = std::ranges::find(points, longer.Hash(), &CheckpointTree::RecoveryPoint::hash);
-    ASSERT_NE(existing, points.end());
-    EXPECT_EQ(existing->parent, middle.Hash());
+    EXPECT_TRUE(preview.Holds(middle.Hash()));
+    EXPECT_FALSE(preview.Holds(longer.Hash()));
+    // The first page is an existing route dependency outside the new publication.
+    const CacheKey first{.group_id = 0, .content_hash = ContentHash{middle.hashes.front()}};
+    const auto location = store.LocationOf(device, 0, first);
+    ASSERT_TRUE(location);
+    const auto dependency = std::pair{CacheTier::kDevice, *location};
+    EXPECT_NE(std::ranges::find(preview.Protected(), dependency), preview.Protected().end());
     EXPECT_FALSE(Holds(middle));
     cache.Free(tables);
     const PublicationPreview missing{store, demands, publication};
     EXPECT_FALSE(missing.Holds(middle.Hash()));
-    EXPECT_EQ(missing.Points(store).size(), 1u);
+    EXPECT_EQ(store.Checkpoints().RecoveryPoints().size(), 1u);
+
+    Publish(middle);
+    const auto points = store.Checkpoints().RecoveryPoints();
+    const auto existing = std::ranges::find(points, longer.Hash(), &CheckpointTree::RecoveryPoint::hash);
+    ASSERT_NE(existing, points.end());
+    EXPECT_EQ(existing->parent, middle.Hash());
 }
 
 TEST(CheckpointMaterialization, OutputBecomesMaterializedOnlyAtItsComputedFrontier) {
@@ -794,6 +822,37 @@ protected:
     }
 };
 
+TEST_F(GdsWriteBack, PublicationPreviewProtectsHistoryAvailableOnlyOnHost) {
+    const Point point{kPage};
+    const auto& store = CacheCoordinatorTestAccess::Store(cache);
+    std::vector<BlockTable> tables(2);
+    ASSERT_TRUE(AdmitForTest(cache, tables, kPage));
+    const CheckpointPublication publication{
+        .tokens = point.tokens, .prefix_hashes = point.hashes, .first_new_prefix_page = 1, .publish_state = true};
+    const std::array demands{GroupDemand{.table = &tables[0]}, GroupDemand{.table = &tables[1]}};
+    const PublicationPreview missing{store, demands, publication};
+    EXPECT_FALSE(missing.Holds(point.Hash()));
+
+    auto history = host.AcquireBlock(0);
+    ASSERT_TRUE(history);
+    cache.Host().CacheHostBlock(history, {.group_id = 0, .content_hash = point.Hash()}, std::nullopt);
+    const PublicationPreview preview{store, demands, publication};
+    EXPECT_TRUE(preview.Holds(point.Hash()));
+    const auto dependency = std::pair{CacheTier::kHost, history->Location()};
+    EXPECT_NE(std::ranges::find(preview.Protected(), dependency), preview.Protected().end());
+    cache.Free(tables);
+}
+
+TEST_F(GdsWriteBack, ZeroWatermarkDemandDoesNotCommitAnEmptyPlan) {
+    const Point point{16};
+    Publish(point);
+    Fill();
+    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 2>{0, 0}, 0.95, 1.0);
+    cache.ReclaimDeviceCapacity();
+    EXPECT_EQ(cache.GdsStats().committed_plans, 0u);
+    EXPECT_TRUE(Holds(point));
+}
+
 TEST_F(GdsWriteBack, FreshLossChargesPublishedProductionOnlyAtCommit) {
     CompareHostLoss(16, 32, true, true);
 }
@@ -924,6 +983,26 @@ TEST_F(GdsEviction, CancelledImportDropsItsMetadataWithoutChangingResidency) {
     EXPECT_EQ(tree.PrefixSegments(), 0u);
 }
 
+TEST_F(GdsWriteBack, EvictionCountsOnlyCopiesStillOnTheOtherTier) {
+    const Point point{8};
+    Publish(point);
+    const CacheKey first{.group_id = 0, .content_hash = ContentHash{point.hashes.front()}};
+    const CacheKey last{.group_id = 0, .content_hash = ContentHash{point.hashes.back()}};
+    for (const auto& key : {first, last}) {
+        auto block = host.AcquireBlock(0);
+        cache.Host().CacheHostBlock(block, key, std::nullopt);
+    }
+
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(cache, first));
+    const auto location = CacheCoordinatorTestAccess::DeviceLocationOf(cache, 0, last);
+    ASSERT_TRUE(location);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *location));
+    EXPECT_EQ(cache.DeviceEvictions().admission.host_resident, 1u);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(cache, last));
+    EXPECT_EQ(cache.Evictor().HostEvictions().lru.blocks, 2u);
+    EXPECT_EQ(cache.Evictor().HostEvictions().lru.device_resident, 1u);
+}
+
 TEST_F(GdsWriteBack, HostSuffixChangesInvalidateAndRepairIndexedRoutes) {
     const Point point{32};
     Publish(point);
@@ -994,30 +1073,6 @@ TEST_F(GdsWriteBack, HostWithoutCapacityRequiresJointLogicalEviction) {
     EXPECT_EQ(cache.Prober().ProbePrefix(r8.hashes).device.num_common_tokens, 16);
 }
 
-TEST_F(GdsWriteBack, ExplicitPeerDemotionIsDroppedWithoutWriteBack) {
-    Point r4{16}, r8{32};
-    Publish(r4);
-    Publish(r8);
-    Use(r4);
-    Use(r8);
-    cache.SetCheckpointDemotion(true);
-    const std::array keys{CacheKey{.group_id = 1, .content_hash = r4.Hash()}};
-    const auto demoted = cache.DemoteEntriesWithEvents(keys, CacheCoordinator::DemotionCause::kPeerHandoff);
-    ASSERT_EQ(demoted.size(), 1u);
-    EXPECT_EQ(demoted[0].key, keys[0]);
-    EXPECT_EQ(demoted[0].tier, CacheTier::kDevice);
-    EXPECT_EQ(demoted[0].cause, CacheCoordinator::DemotionCause::kPeerHandoff);
-    Fill();
-    auto plan = Plan(1);
-    ASSERT_TRUE(plan);
-    ASSERT_EQ(Blocks(*plan), 1u);
-    CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
-    EXPECT_FALSE(Holds(r4));
-    EXPECT_TRUE(Holds(r8));
-    EXPECT_FALSE(transfers.StartEvictionStores());
-    EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0);
-}
-
 TEST_F(GdsEviction, SupersededRetentionHintDoesNotOverrideDeviceGds) {
     Point r4{16}, r8{32};
     Publish(r4);
@@ -1026,7 +1081,7 @@ TEST_F(GdsEviction, SupersededRetentionHintDoesNotOverrideDeviceGds) {
     Use(r8);
     cache.SetCheckpointDemotion(true);
     const std::array keys{CacheKey{.group_id = 1, .content_hash = r4.Hash()}};
-    EXPECT_EQ(cache.DemoteEntries(keys, CacheCoordinator::DemotionCause::kSupersededCheckpoint), 0);
+    EXPECT_EQ(cache.DemoteEntries(keys), 0);
     Fill();
     auto plan = Plan(1);
     ASSERT_TRUE(plan);
@@ -1343,7 +1398,7 @@ TEST_F(GdsWriteBack, SupersededHintDoesNotOverrideHostGds) {
         cache.Host().CacheHostBlock(block, key, std::nullopt);
     }
     cache.SetCheckpointDemotion(true);
-    EXPECT_EQ(cache.DemoteEntries(std::span{&key, 1}, CacheCoordinator::DemotionCause::kSupersededCheckpoint), 0);
+    EXPECT_EQ(cache.DemoteEntries(std::span{&key, 1}), 0);
     EXPECT_FALSE(cache.GroupPrefixIndex(1).Inspect(host, key)->metadata.demoted);
     EXPECT_FALSE(cache.GroupPrefixIndex(1).Inspect(device, key)->metadata.demoted);
 }

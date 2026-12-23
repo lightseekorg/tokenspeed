@@ -850,8 +850,7 @@ mod tests {
 
     #[test]
     fn real_mixed_rw_ro_vma_rejects_ro_read_with_efault_on_direct_and_bounced_pieces() {
-        // SAFETY: sysconf takes a constant and does not dereference a pointer.
-        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let page_size = crate::memory::page_size();
         let scratch = ScratchFile::new("psync-mixed-rw-ro");
         let file = DiskFile::create(&scratch.0, (2 * page_size) as u64).unwrap();
         let mut memory = Memory::map(2 * page_size).unwrap();
@@ -859,8 +858,8 @@ mod tests {
         let second = vec![0x8bu8; page_size];
         memory.write_at(0, &first);
         memory.write_at(page_size, &second);
-        // SAFETY: second page is owned by `memory`.
         assert_eq!(
+            // SAFETY: second page is owned by `memory`.
             unsafe {
                 libc::mprotect(
                     (memory.address() + page_size) as *mut libc::c_void,
@@ -996,6 +995,7 @@ mod tests {
             let done = issue(fd, req)?;
             assert_eq!(done, short_len);
             // Grow the file after the short read, before EOF confirmation.
+            // SAFETY: `fd` is the test file's open descriptor.
             assert_eq!(unsafe { libc::ftruncate(fd, ALIGNMENT as _) }, 0);
             Ok(done)
         })

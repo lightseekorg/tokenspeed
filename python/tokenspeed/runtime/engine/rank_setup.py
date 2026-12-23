@@ -184,7 +184,7 @@ def load_model_config(
             list(getattr(config.hf_config, "architectures", None) or []),
         )
         # Declared on every draft's config as well; only a draft that
-        # ServerArgs admits for it (DRAFT_QUANTIZATION_ARCHITECTURES) reads it.
+        # ServerArgs admits for it (DRAFT_MOE_QUANTIZATION_ARCHITECTURES) reads it.
         config.hf_text_config.draft_moe_quantization = (
             server_args.speculative_draft_moe_quantization
         )
@@ -386,6 +386,7 @@ def scheduler_config_from_args(
     prefill_kv_rows = min(prefill_limits) if prefill_limits else 0
     geometry = specs.cache_geometry
     has_l3 = server_args.kvstore_storage_backend is not None
+    store_hold_max_plans, store_hold_max_blocks = server_args.store_hold_caps()
     config = make_config(
         num_device_pages=geometry.num_device_pages,
         max_scheduled_tokens=max_scheduled_tokens,
@@ -408,6 +409,8 @@ def scheduler_config_from_args(
         num_disk_pages=num_disk_pages,
         disk_config=disk_config,
         host_write_policy=server_args.kvstore_write_policy,
+        host_store_hold_max_plans=store_hold_max_plans,
+        host_store_hold_max_blocks=store_hold_max_blocks,
         decode_allocation_policy=server_args.disaggregation_decode_allocation_policy,
         debug_force_retraction_interval=server_args.debug_force_retraction_interval,
         debug_force_retraction_max_per_request=server_args.debug_force_retraction_max_per_request,
@@ -428,6 +431,8 @@ def scheduler_config_from_args(
         demote_superseded_state_checkpoints=server_args.checkpoint_config.retention.demote_superseded,
         drop_short_prompt_end_checkpoints=server_args.checkpoint_config.publication.drop_short_prompt_end,
         prefix_cache_evict_policy=server_args.prefix_cache_evict_policy,
+        kv_cache_proactive_eviction_watermark=server_args.kv_cache_proactive_eviction_watermark,
+        kv_cache_proactive_eviction_fraction=server_args.kv_cache_proactive_eviction_fraction,
         evict_host_tail_checkpoints_first=server_args.kvstore_evict_tail_checkpoints_first,
         prefix_cache_gds_prefill_cost=server_args.prefix_cache_gds_prefill_cost,
         prefix_cache_gds_disk_block_costs=(
@@ -447,6 +452,9 @@ def scheduler_config_from_args(
     config.peer_config = peer_config
     if server_args.short_prefill_aging == "wait-rounds":
         config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.WaitRounds
+    elif server_args.short_prefill_aging == "wait-time":
+        config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.WaitTime
+        config.short_prefill_wait_seconds = server_args.short_prefill_wait_seconds
     elif server_args.short_prefill_aging == "none":
         config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.Disabled
     return config

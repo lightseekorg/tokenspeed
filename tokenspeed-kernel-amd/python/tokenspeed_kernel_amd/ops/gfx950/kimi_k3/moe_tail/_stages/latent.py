@@ -95,6 +95,167 @@ def stage_lnorm(
     EPS: gl.constexpr,
     FLAGS_OFFSET: gl.constexpr,
 ):
+    if S > 8:
+        _stage_lnorm_wide(
+            latr,
+            ln_w,
+            ln,
+            lmsq,
+            lnrdy,
+            red,
+            group,
+            tag,
+            epoch,
+            own,
+            peers,
+            rank,
+            S,
+            EPS,
+            FLAGS_OFFSET,
+        )
+    else:
+        _stage_lnorm_rows(
+            latr,
+            ln_w,
+            ln,
+            lmsq,
+            lnrdy,
+            red,
+            group,
+            tag,
+            epoch,
+            own,
+            peers,
+            rank,
+            S,
+            EPS,
+            FLAGS_OFFSET,
+        )
+
+
+@gluon.jit
+def _stage_lnorm_wide(
+    latr,
+    ln_w,
+    ln,
+    lmsq,
+    lnrdy,
+    red,
+    group,
+    tag,
+    epoch,
+    own,
+    peers,
+    rank,
+    S: gl.constexpr,
+    EPS: gl.constexpr,
+    FLAGS_OFFSET: gl.constexpr,
+):
+    """:func:`_stage_lnorm_rows` past 8 rows: a wave takes one row of each
+    group of eight, ``PARTS`` rows in all, with the same arithmetic."""
+    PARTS: gl.constexpr = gl.cdiv(S, 8)
+    tid = thread_ids()
+    lane = tid % 64
+    col = group * 128 + lane * 2
+    desc = descriptor(ln_w)
+    w0 = gl.amd.cdna3.buffer.load(desc, col)
+    w1 = gl.amd.cdna3.buffer.load(desc, col + 1)
+    los, his = (), ()
+    for part in gl.static_range(PARTS):
+        live = tid + 512 * part < S * 64
+        token = gl.minimum(tid // 64 + 8 * part, S - 1)
+        lo, hi = sent_sum(
+            latr,
+            col,
+            token,
+            live,
+            epoch,
+            own,
+            peers,
+            rank,
+            S,
+            3584,
+            FLAGS_OFFSET,
+            13,
+            False,
+        )
+        lo, hi = bf16_round(lo), bf16_round(hi)
+        square = butterfly(lo * lo + hi * hi, (32, 16, 8, 4, 2, 1))
+        put_pair(lmsq, group * S + token, square, tag, live & (lane == 0), "gpu")
+        los += (lo,)
+        his += (hi,)
+    gl.barrier()
+    for part in gl.static_range(PARTS):
+        live = tid + 512 * part < S * 64
+        token = gl.minimum(tid // 64 + 8 * part, S - 1)
+        value = poll_pairs(
+            lmsq,
+            (lane * S + token,),
+            tag,
+            live & (lane < 28),
+            "gpu",
+            (epoch, own, peers, rank, FLAGS_OFFSET, 15),
+        )[0]
+        store_mask_i32(
+            red,
+            token * 32 + lane,
+            value.to(gl.int32, bitcast=True),
+            live & (lane < 28),
+        )
+    gl.barrier()
+    for part in gl.static_range(PARTS):
+        live = tid + 512 * part < S * 64
+        token = gl.minimum(tid // 64 + 8 * part, S - 1)
+        total = load_f32(red, token * 32)
+        for q in gl.static_range(1, 28):
+            total = total + load_f32(red, token * 32 + q)
+        inverse = gl.rsqrt(total * (1.0 / 3584.0) + EPS)
+        word = bf16_pair(
+            (los[part] * inverse) * w0.to(gl.float32),
+            (his[part] * inverse) * w1.to(gl.float32),
+        )
+        gl.amd.cdna3.buffer.store(
+            word,
+            descriptor(ln.to(gl.pointer_type(gl.uint32))),
+            (token * 3584 + col) // 2,
+            mask=live,
+            scope="gpu",
+        )
+    publish(
+        lnrdy,
+        gl.full([512], 0, gl.int32, tid.type.layout) + group,
+        gl.full([512], 1, gl.int32, tid.type.layout),
+        tag,
+        tid == 0,
+    )
+    for part in gl.static_range(PARTS):
+        live = tid + 512 * part < S * 64
+        token = gl.minimum(tid // 64 + 8 * part, S - 1)
+        indices = ()
+        for src in gl.static_range(8):
+            indices += (sent_ix(src, col, token, S, 3584),)
+        rearm_sent(latr, indices, live)
+    gl.barrier()
+
+
+@gluon.jit
+def _stage_lnorm_rows(
+    latr,
+    ln_w,
+    ln,
+    lmsq,
+    lnrdy,
+    red,
+    group,
+    tag,
+    epoch,
+    own,
+    peers,
+    rank,
+    S: gl.constexpr,
+    EPS: gl.constexpr,
+    FLAGS_OFFSET: gl.constexpr,
+):
     tid = thread_ids()
     live = tid < S * 64
     token, lane = gl.minimum(tid // 64, S - 1), tid % 64

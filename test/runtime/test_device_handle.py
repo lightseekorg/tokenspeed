@@ -40,7 +40,6 @@ from __future__ import annotations
 import functools
 import json
 import os
-import socket
 import threading
 from contextlib import nullcontext
 from dataclasses import replace
@@ -190,6 +189,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
 
     model = SimpleNamespace(
         model=torch.nn.Module(),
+        drafter_impl=None,
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda count: None,
     )
@@ -359,8 +359,8 @@ def _handle(trace, *, fence_l2_transfers_before_forward: bool, **kwargs):
             default_stream=SimpleNamespace(
                 wait_stream=lambda stream: trace.append(("default waits", stream))
             ),
-            write_remote_spec_candidate_ids=lambda idx, ids: trace.append(
-                ("candidates", idx, list(ids))
+            write_remote_spec_candidate_ids=lambda idx, ids, probs: trace.append(
+                ("candidates", idx, list(ids), probs)
             ),
             mark_remote_cache_ready=lambda slot: trace.append(("ready", slot)),
             attn_backend=SimpleNamespace(
@@ -655,11 +655,11 @@ def test_unprofiled_forward_never_reads_profile_metadata(monkeypatch, missing_st
 def test_remote_prefill_landing_writes_both_on_the_device():
     trace: list = []
     _handle(trace, fence_l2_transfers_before_forward=False).run_remote_prefill_landing(
-        (7, [11, 12]), 7
+        (7, [11, 12], b"q"), 7
     )
     # The candidates precede the readiness arm: hydration reads the row the
     # candidates were just written into.
-    assert trace == [("candidates", 7, [11, 12]), ("ready", 7)]
+    assert trace == [("candidates", 7, [11, 12], b"q"), ("ready", 7)]
 
 
 def test_a_landing_without_device_work_touches_nothing():
@@ -675,9 +675,9 @@ def test_an_aborted_request_lands_its_candidates_without_arming():
     # moved: the candidates still land, the slot is not armed.
     trace: list = []
     _handle(trace, fence_l2_transfers_before_forward=False).run_remote_prefill_landing(
-        (7, [11, 12]), None
+        (7, [11, 12], None), None
     )
-    assert trace == [("candidates", 7, [11, 12])]
+    assert trace == [("candidates", 7, [11, 12], None)]
 
 
 # ----------------------------------------------------------------------
@@ -1645,7 +1645,7 @@ def test_the_forward_thread_takes_the_device_the_handle_was_built_on():
 
     def forward_thread(handle):
         seen.append(torch.cuda.current_device())
-        handle.bind_forward_thread()
+        handle.bind_device_thread()
         seen.append(torch.cuda.current_device())
 
     previous = torch.cuda.current_device()
@@ -2016,8 +2016,10 @@ class _SleepPool:
     def __init__(self, trace) -> None:
         self._trace = trace
         self.arena = _SleepArena(trace)
+        self.skipped_regions = []
 
-    def clear_kv_buffers(self) -> None:
+    def clear_kv_buffers(self, *, freshly_restored_host_regions=frozenset()) -> None:
+        self.skipped_regions.append(freshly_restored_host_regions)
         self._trace.append("clear_kv_buffers")
 
 
@@ -2042,6 +2044,8 @@ class _SleepExecutor:
         self.token_to_kv_pool = _SleepPool(trace)
         self.model_runner = None
         self.draft_model_runner = None
+        self.attn_backend = None
+        self.draft_attn_backend = None
 
     def complete_pending_drafting(self) -> None:
         # No drafter.
@@ -2090,6 +2094,30 @@ def test_kv_release_quiesces_copies_and_deregisters_the_peer():
     assert trace == ["clear_kv_buffers", "peer.register"]
 
 
+def test_kv_release_frees_host_storage_after_peer_deregister():
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.token_to_kv_pool.arena.release_host_storage = (
+        lambda *, synchronized=False: trace.append(
+            ("arena.release_host_storage", synchronized)
+        )
+    )
+    handle = DeviceHandle(
+        executor,
+        kv_transfer=_RegisteringDecodePeer(trace),
+        fence_l2_transfers_before_forward=False,
+    )
+
+    handle.prepare_kv_release()
+    # Host physical pages must only be unpinned/released after RDMA MRs are gone.
+    assert trace == [
+        "arena.synchronize",
+        "device.synchronize",
+        "peer.deregister",
+        ("arena.release_host_storage", True),
+    ]
+
+
 def test_kv_release_without_a_peer_only_quiesces_and_repairs():
     trace = []
     handle = DeviceHandle(
@@ -2127,7 +2155,106 @@ def test_replica_kv_resume_completes_clear_before_registration_and_reply():
     ]
 
 
-def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
+@pytest.mark.parametrize("draft", ["none", "distinct", "shared"])
+def test_every_release_drops_attention_forward_caches(draft):
+    """Both a KV release and a weights-only release drop the caches of past
+    forwards' ordinary allocations, before the weights pause, on the target's
+    attention backend and on a distinct draft backend (MTP or a block
+    drafter). A draft sharing the target's backend is released once."""
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.model_runner = SimpleNamespace(model=torch.nn.Identity())
+
+    def backend(name):
+        return SimpleNamespace(
+            prepare_kv_release=lambda: trace.append(f"{name}.prepare_kv_release"),
+            release_forward_caches=lambda: trace.append(
+                f"{name}.release_forward_caches"
+            ),
+        )
+
+    executor.attn_backend = backend("attn")
+    released = ["attn"]
+    if draft == "distinct":
+        executor.draft_attn_backend = backend("draft")
+        released.append("draft")
+    elif draft == "shared":
+        executor.draft_attn_backend = executor.attn_backend
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    adapter = SimpleNamespace(pause=lambda tag: trace.append(tag))
+    handle.release_weights(adapter)
+    for name in released:
+        assert trace.count(f"{name}.release_forward_caches") == 1
+        assert trace.index(f"{name}.release_forward_caches") < trace.index("weights")
+    trace.clear()
+    handle.prepare_kv_release()
+    for name in released:
+        assert trace.count(f"{name}.prepare_kv_release") == 1
+        assert trace.count(f"{name}.release_forward_caches") == 1
+
+
+def test_release_forward_caches_empties_resolved_write_slots():
+    """release_forward_caches leaves no resolved KVP write slots on the
+    backend's share. The memory-saver test in the sparse MQA PR checks the
+    ordinary allocator itself."""
+    from tokenspeed.runtime.layers.attention.backends.base import (
+        AttentionBackend,
+        SparseTopKShare,
+    )
+
+    backend = object.__new__(AttentionBackend)
+    backend._sparse_topk = SparseTopKShare()
+    slots = torch.arange(8)
+    backend._sparse_topk.write_slots.append(
+        (slots, 0, None, False, (slots, torch.ones(8, dtype=torch.bool)))
+    )
+    backend.release_forward_caches()
+    assert backend._sparse_topk.write_slots == []
+
+
+def test_host_sleep_follows_weights_and_failed_registration_blocks_wake():
+    from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
+
+    trace = []
+    executor = _SleepExecutor(trace)
+    executor.model_runner = SimpleNamespace(model=torch.nn.Identity())
+    state = WeightMemoryState(policy="cpu_backup", models=[])
+
+    def fail_restore():
+        trace.append("host.restore")
+        raise RuntimeError("Host registration failed")
+
+    handle = DeviceHandle(
+        executor,
+        weight_memory=state,
+        host_cache_sleep=SimpleNamespace(
+            release=lambda: trace.append("host.release"), restore=fail_restore
+        ),
+        fence_l2_transfers_before_forward=False,
+    )
+    adapter = SimpleNamespace(
+        pause=lambda tag: trace.append(tag), resume=lambda tag: trace.append(tag)
+    )
+    handle.prepare_kv_release()
+    assert "host.release" not in trace
+    trace.clear()
+    handle.release_weights(adapter)
+    assert trace == ["device.synchronize", "host.release", "weights"]
+    trace.clear()
+    with pytest.raises(RuntimeError, match="Host registration failed"):
+        handle.resume_weights(adapter)
+    assert trace == ["weights", "host.restore"]
+    assert state.failed and not state.resident
+    with pytest.raises(RuntimeError, match="weight transition failed"):
+        state.require_usable()
+    with pytest.raises(RuntimeError, match="weight transition failed"):
+        state.before_kv_resume()
+
+
+@pytest.mark.parametrize("host_sleep", [False, True])
+def test_release_and_resume_weights_manage_moe_external_storage(
+    monkeypatch, host_sleep
+):
     from tokenspeed_kernel.ops.communication.peer_weights import PreparedExpertWeights
 
     from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
@@ -2204,9 +2331,18 @@ def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
     executor.model_runner = SimpleNamespace(model=target_model)
     executor.draft_model_runner = SimpleNamespace(model=draft_model)
     adapter = _RecordingAdapter()
+
+    class _HostPool:
+        def release(self):
+            trace.append("host.release")
+
+        def restore(self):
+            trace.append("host.restore")
+
     handle = DeviceHandle(
         executor,
         weight_memory=WeightMemoryState(policy="cpu_backup", models=[]),
+        host_cache_sleep=_HostPool() if host_sleep else None,
         fence_l2_transfers_before_forward=False,
     )
 
@@ -2215,6 +2351,7 @@ def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
         handle.release_weights(adapter)
         assert trace == [
             "device.synchronize",
+            *(["host.release"] if host_sleep else []),
             ("target", "release", True),
             ("draft", "release", True),
             ("adapter.pause", "weights"),
@@ -2225,6 +2362,7 @@ def test_release_and_resume_weights_manage_moe_external_storage(monkeypatch):
             ("adapter.resume", "weights"),
             ("target", "resume", True),
             ("draft", "resume", True),
+            *(["host.restore"] if host_sleep else []),
         ]
 
 
@@ -2304,6 +2442,32 @@ def test_ascend_weights_only_sleep_keeps_cache_pages_usable():
     finally:
         saver.resume()
     torch.testing.assert_close(weight.cpu(), torch.full((16,), 17))
+
+
+@pytest.mark.parametrize(
+    ("policy", "stale", "clear"),
+    [
+        ("cpu_backup", False, False),
+        ("cpu_backup", True, True),
+        ("discard", False, True),
+    ],
+)
+def test_ascend_kv_resume_keeps_fresh_host_regions(policy, stale, clear):
+    from tokenspeed.runtime.execution.ascend_memory_saver_device import (
+        AscendMemorySaverDeviceHandle,
+    )
+
+    executor = _SleepExecutor([])
+    handle = AscendMemorySaverDeviceHandle(
+        executor,
+        weight_memory=SimpleNamespace(policy=policy),
+        fence_l2_transfers_before_forward=False,
+    )
+    handle._stale_kv_backup = stale
+    restored = frozenset({"host-kv"})
+    handle._restore_kv_contents(freshly_restored_host_regions=restored)
+    assert executor.token_to_kv_pool.skipped_regions == ([restored] if clear else [])
+    assert not handle._stale_kv_backup
 
 
 def test_ascend_saver_forwards_replay_retirement():
@@ -2572,6 +2736,47 @@ def test_registered_communication_owner_graph_lifetime(monkeypatch, strict_sync_
     ] * 2 + ["dispose", "close"]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_prefill_recapture_keeps_layerwise_progress(monkeypatch):
+    from tokenspeed.runtime.execution import device as device_module
+    from tokenspeed.runtime.pd.utils import StepCounter
+
+    counter = StepCounter("cuda", torch.cuda.current_device())
+    executor = _SleepExecutor([])
+    executor.attn_backend = SimpleNamespace(step_counter=counter)
+    executor.model_runner = SimpleNamespace(model=object(), dp_linear_max_tokens=None)
+    executor.release_graphs = lambda: None
+    executor.forget_served_inputs = lambda: None
+
+    def capture_graphs(**kwargs):
+        # Emulate an eager attention break during graph reconstruction.
+        executor.attn_backend.step_counter.record_cache()
+
+    executor.capture_graphs = capture_graphs
+    handle = DeviceHandle(
+        executor,
+        kv_transfer=SimpleNamespace(mode="prefill"),
+        fence_l2_transfers_before_forward=False,
+    )
+    monkeypatch.setattr(device_module, "suspend_nccl_communicators", lambda: None)
+    monkeypatch.setattr(device_module, "resume_nccl_communicators", lambda: None)
+    monkeypatch.setattr(torch.random, "fork_rng", lambda **kw: nullcontext())
+    owner = SimpleNamespace(release=lambda: None, restore=lambda: None)
+    register_comm_lifecycle_owner(owner)
+    try:
+        for expected in (1, 2):
+            counter.record_cache()
+            torch.cuda.synchronize()
+            handle.suspend_nccl()
+            handle.resume_nccl()
+            handle.finish_memory_resume()
+            torch.cuda.synchronize()
+            assert counter.h_ready_cache_step.item() == expected
+            assert counter.d_ready_cache_step.item() == expected
+    finally:
+        unregister_comm_lifecycle_owner(owner)
+
+
 def _projection_handle(trace, record):
     executor = _SleepExecutor([])
     executor.model_runner = SimpleNamespace(
@@ -2683,7 +2888,7 @@ def _asymmetric_owner_worker(rank, port):
     dist = torch.distributed
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
+        store=dist.TCPStore("127.0.0.1", port, is_master=False),
         rank=rank,
         world_size=2,
         timeout=timedelta(seconds=30),
@@ -2758,10 +2963,12 @@ def _asymmetric_owner_worker(rank, port):
 
 
 def test_communication_owner_asymmetric_failure():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    torch.multiprocessing.spawn(_asymmetric_owner_worker, args=(port,), nprocs=2)
+    # The store listens here, so no other process can take its port before the
+    # workers start.
+    store = torch.distributed.TCPStore(
+        "127.0.0.1", 0, is_master=True, wait_for_workers=False
+    )
+    torch.multiprocessing.spawn(_asymmetric_owner_worker, args=(store.port,), nprocs=2)
 
 
 @pytest.mark.parametrize("fail_drain", [False, True])

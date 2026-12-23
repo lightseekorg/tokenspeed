@@ -34,6 +34,7 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import _metadata as dsv41_metadata
+from tokenspeed_kernel.ops.quantization import rmsnorm_quantize_fp8_group32
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -452,6 +453,132 @@ def test_decode_swa_written_early_is_the_attention_write(monkeypatch, rope):
     assert backend._prepared_swa_writes
     _refresh_decode(backend, tables, 2, [9, 70])
     assert not backend._prepared_swa_writes
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_write_decode_swa_with_q_norm_matches_separate_fused_decode(monkeypatch):
+    """write_decode_swa_with_q_norm writes the decode SWA rows for fused decode.
+
+    The returned q-latent quantization and SWA cache bytes match separate
+    rmsnorm_quantize_fp8_group32 and forward_v41 bit for bit, and forward_v41
+    consumes the prepared write without scattering SWA rows again.
+    """
+    device = torch.device("cuda:0")
+    probe = torch.empty((1, 1280), dtype=torch.bfloat16, device=device)
+    if not dsv41.has_rmsnorm_quantize_fp8_group32_swa_scatter(probe):
+        pytest.skip("fused q-norm + SWA scatter kernel is not registered here")
+
+    backend = _backend(device, 2)
+    tables = _tables(device)
+    backend.refresh_decode_metadata(
+        2,
+        2,
+        torch.tensor([0, 1], dtype=torch.int32, device=device),
+        torch.tensor([9, 70], dtype=torch.int32, device=device),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    meta = backend.query_metadata(ForwardMode.DECODE)
+    n = meta.positions.numel()
+    torch.manual_seed(19)
+    qkv = torch.randn(n, 1280 + 512, dtype=torch.bfloat16, device=device)
+    qr, swa = qkv.split((1280, 512), dim=-1)
+    q_weight = torch.randn(1280, dtype=torch.bfloat16, device=device)
+    swa_weight = torch.randn(512, dtype=torch.bfloat16, device=device)
+    q = torch.randn(n, 64, 512, dtype=torch.bfloat16, device=device)
+    rope_table = torch.randn(256, 64, dtype=torch.float32, device=device)
+    sink = torch.zeros(64, dtype=torch.float32, device=device)
+
+    monkeypatch.setattr(
+        dsv41,
+        "selected_attention_fp8",
+        lambda q_in, *args, out=None, **kwargs: (q_in, q_in) if out is None else out,
+    )
+
+    # Separate baseline: rmsnorm_quantize_fp8_group32 + forward_v41 scatter.
+    backend.cache_pool.arena.buffer.zero_()
+    backend.begin_indexer_forward()
+    want_norm, want_codes, want_scales = rmsnorm_quantize_fp8_group32(
+        qr,
+        q_weight,
+        1e-6,
+        scale_layout="packed",
+        return_normalized=False,
+        override=None,
+        solution="triton",
+    )
+    backend.forward_v41(
+        q,
+        swa,
+        layer_id=1,
+        positions=meta.positions,
+        request_indices=meta.request_indices,
+        forward_mode=ForwardMode.DECODE,
+        index_q=None,
+        index_weights=None,
+        attn_sink=sink,
+        softmax_scale=512**-0.5,
+        index_process_group=None,
+        swa_rope_cache=rope_table,
+        swa_norm_weight=swa_weight,
+        swa_norm_eps=1e-6,
+        fused_decode_groups=8,
+        key_rows=None,
+    )
+    backend.end_indexer_forward()
+    want_cache = backend.cache_pool.swa(1).clone()
+
+    # Fused path: write_decode_swa_with_q_norm + forward_v41 (no second write).
+    backend.cache_pool.arena.buffer.zero_()
+    backend.begin_indexer_forward()
+    fused = backend.write_decode_swa_with_q_norm(
+        1,
+        swa,
+        qr,
+        q_weight,
+        1e-6,
+        "packed",
+        False,
+        meta.positions,
+        meta.request_indices,
+        ForwardMode.DECODE,
+        swa_rope_cache=rope_table,
+        swa_norm_weight=swa_weight,
+        swa_norm_eps=1e-6,
+    )
+    assert fused is not None
+    got_norm, got_codes, got_scales = fused
+    assert torch.equal(backend.cache_pool.swa(1), want_cache)
+    # Overwrite swa in place before forward_v41: if forward_v41 scattered again,
+    # the cached bytes would change away from want_cache.
+    swa.zero_()
+    backend.forward_v41(
+        q,
+        swa,
+        layer_id=1,
+        positions=meta.positions,
+        request_indices=meta.request_indices,
+        forward_mode=ForwardMode.DECODE,
+        index_q=None,
+        index_weights=None,
+        attn_sink=sink,
+        softmax_scale=512**-0.5,
+        index_process_group=None,
+        swa_rope_cache=rope_table,
+        swa_norm_weight=swa_weight,
+        swa_norm_eps=1e-6,
+        fused_decode_groups=8,
+        key_rows=None,
+    )
+    backend.end_indexer_forward()
+    assert not backend._prepared_swa_writes
+    assert got_norm is None and want_norm is None
+    assert torch.equal(got_codes.view(torch.uint8), want_codes.view(torch.uint8))
+    assert torch.equal(got_scales.contiguous(), want_scales.contiguous())
+    assert torch.equal(backend.cache_pool.swa(1), want_cache)
+    assert want_cache.any()
 
 
 def _tables(device):
@@ -2113,6 +2240,8 @@ def _build_v41_scheduler_cache_ops(
     cfg.num_snapshot_pages = 1
     cfg.disable_l2_cache = False
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
     cfg.enable_l3_storage = False
     cfg.max_scheduled_tokens = 2048
     cfg.max_batch_size = 2
@@ -2254,6 +2383,8 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         pool,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        release_host_cache_on_sleep=False,
+        release_snapshot_on_sleep=False,
         draft_pool=None,
         l2_tier=True,
         host_ratio=1.0,
@@ -2266,6 +2397,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         ),
         slot_state_exporters=None,
         io_backend="kernel",
+        huffman_config=None,
         attn_tp_rank=0,
         kvp_rank=0,
         nprocs_per_node=1,
@@ -2288,7 +2420,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         host_cache_executor=executor,
         fence_l2_transfers_before_forward=False,
     )
-    handle.bind_forward_thread()
+    handle.bind_device_thread()
 
     groups = [group.group_id for group in executor.layout.groups]
     r1_group = groups.index(R1)
@@ -2320,7 +2452,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         prefill_graph_capture_batch_sizes=None,
         full_vocab_top_k=0,
         input_logprob_chunk_tokens=bucket,
-        enable_speculative_sampling=False,
+        enable_adaptive_verify=False,
         query_shard_size=1,
         query_shard_rank=0,
         enable_memory_saver=False,
@@ -4368,16 +4500,66 @@ def test_canonical_prefill_batches_full_requests_into_one_index_topk(monkeypatch
     assert query_chunk == 16
 
 
-def test_one_request_full_window_splits_when_logits_exceed_budget(monkeypatch):
+def test_full_prefill_packs_one_history_for_multiple_logits_tiles(monkeypatch):
     monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: True)
     backend = _backend("cpu", 1)
-    # 12000 rows over ~1M history columns is ~24GB of BF16 logits.
     span = V41PrefillSpan(0, 0, 2_000_000, 12_000, 0)
-    limit = dsv41.index_logit_rows(backend._index_columns(span, 2))
-    windows = backend._merge_index_windows([(0, 12_000, span)], ratio=2, reindex=False)
-    assert [w[1] - w[0] for w in windows] == [limit, limit, 12_000 - 2 * limit]
-    assert [w[0] for w in windows] == [0, limit, 2 * limit]
-    assert all(w[2] == ((span, w[1] - w[0]),) for w in windows)
+    width = backend._index_columns(span, 2)
+    monkeypatch.setattr(dsv41_metadata, "INDEX_LOGIT_BYTES", 5000 * width * 2)
+    windows = [(0, 12_000, span)]
+    assert backend._split_index_windows(windows, 2) == [
+        (0, 5000, span),
+        (5000, 10_000, span),
+        (10_000, 12_000, span),
+    ]
+    assert backend._merge_index_windows(windows, 2, False) == [
+        (0, 12_000, ((span, 12_000),))
+    ]
+
+
+def test_full_prefill_tiles_one_history_without_changing_a_mixed_tail(monkeypatch):
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: True)
+    backend = _backend("cpu", 2)
+    # Four queries fit at the rounded width of 64. The last two queries
+    # share the final window with the next request.
+    monkeypatch.setattr(dsv41_metadata, "INDEX_LOGIT_BYTES", 4 * 64 * 2)
+    first = V41PrefillSpan(0, 0, 32, 10, 0)
+    second = V41PrefillSpan(1, 10, 32, 2, 0)
+    windows = [(0, 10, first), (10, 12, second)]
+    assert backend._merge_index_windows(windows, 2, False) == [
+        (0, 8, ((first, 8),)),
+        (8, 12, ((first, 2), (second, 2))),
+    ]
+    assert backend._merge_index_windows(windows, 2, True) == [
+        (0, 12, ((first, 10), (second, 2)))
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_full_prefill_merged_window_respects_logits_budget(monkeypatch):
+    if not dsv41.prefill_indexer_batching_supported(68):
+        pytest.skip("requires native indexer dependencies")
+    backend = _backend("cuda", 2)
+    monkeypatch.setattr(dsv41_metadata, "INDEX_LOGIT_BYTES", 4 * 64 * 2)
+    # Exercise the actual query chunk passed to the scorer, which rejects
+    # an over-budget tile. Give layer 2 valid packed index keys on both pages.
+    meta = _extend(backend, _tables("cuda"), [10, 2], [32, 32], [0, 0], [42, 34])
+    cache = backend.cache_pool.index_k(2)
+    cache.zero_()
+    q = torch.ones((12, 32, 128), dtype=torch.bfloat16, device="cuda")
+    weights = torch.ones_like(q[..., 0])
+    slots, lengths = backend.select_global(
+        2,
+        q,
+        weights,
+        meta.positions,
+        meta.request_indices,
+        ForwardMode.EXTEND,
+        None,
+        query_shard=None,
+    )
+    assert (lengths == backend.spec.index_topk).all()
+    assert (slots >= 0).all()
 
 
 def test_split_index_windows_uses_page_table_columns(monkeypatch):
@@ -5533,10 +5715,10 @@ def test_prefill_query_shard_planning_does_not_sync_the_host():
     finally:
         torch.cuda.set_sync_debug_mode(previous)
     # Every rank retains 32 rows of the completed request's tail window.
-    # Rank 2 also keeps the open request's final row; rank 0 samples.
-    assert local.decoder_plan.row_counts == (32, 32, 33, 32)
+    # Request 1 rotates by 1, so rank 3 also keeps its final row; rank 0 samples.
+    assert local.decoder_plan.row_counts == (32, 32, 32, 33)
     assert local.decoder_plan.sampled_rows_per_rank == (1, 0, 0, 0)
-    assert local.keep_rows.tolist() == list(range(32, 64))
+    assert local.keep_rows.tolist() == list(range(32, 65))
     assert local.sampled_rows.tolist() == [127]
 
 
@@ -5953,10 +6135,11 @@ def test_model_qcp_workspace_shards_per_query_buffers():
     # Sharding per-local-query buffers over QCP8 reclaims > 5 GiB/rank.
     assert qcp1_bytes - qcp8_bytes > 5 << 30
 
-    # Multi-request zigzag remainder skew: 127 x 257 = 32,639 <= 32,768 gives
-    # rank 0 4,191 rows (> ceil(32768 / 8) = 4,096). Both 64- and 128-head
-    # configs are unpadded, so only real_output + native_attention scale with
-    # num_attention_heads; dividing the delta recovers recipe's local_queries.
+    # Rotated multi-request zigzag spreads the 127 +1 remainders across all 8
+    # ranks (127 = 15 * 8 + 7), giving max 4,080 rows/rank. Both 64- and
+    # 128-head configs are unpadded, so only real_output + native_attention
+    # scale with num_attention_heads; dividing the delta recovers recipe's
+    # local_queries.
     lengths = [257] * 127
     plan = QueryShardPlan.from_forward(
         total_tokens=sum(lengths),
@@ -5966,7 +6149,7 @@ def test_model_qcp_workspace_shards_per_query_buffers():
         device="cpu",
     )
     max_local_rows = max(plan.row_counts)
-    assert max_local_rows == 4191
+    assert max_local_rows == 4080
     recipe.attn_config = replace(
         base_config,
         qcp_size=8,
@@ -7444,3 +7627,251 @@ def test_refresh_decode_metadata_dirty_block_table_tracking():
         for_graph_replay=True,
     )
     check_tables(2, 2, tables)
+
+
+def test_refresh_decode_metadata_compact_windowed_tracking():
+    """Compact windowed decode refresh matches dense copies across transitions.
+
+    Covers window slides, batch shrinks and grows, dense/idle transitions,
+    self-alias refreshes, and cache-pool rebinds.
+    """
+    from tokenspeed.runtime.engine.scheduler_utils import CompactWindowTable
+    from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+        BatchBlockTables,
+    )
+
+    backend = _backend("cpu", 4)
+    assert backend.compact_decode_block_table_groups() == frozenset({SWA, TAIL})
+    backend.warmup_decode_kernels()
+
+    def make_compact(rows, r1_cols, r2_cols, swa_starts, tail_starts, width, fill):
+        dense = {
+            R1: torch.full((rows, r1_cols), fill, dtype=torch.int32),
+            R2: torch.full((rows, r2_cols), fill + 1, dtype=torch.int32),
+        }
+        swa_win = torch.full((rows, width), fill + 2, dtype=torch.int32)
+        tail_win = torch.full((rows, width), fill + 3, dtype=torch.int32)
+        swa_fc = torch.tensor(swa_starts, dtype=torch.int32)
+        tail_fc = torch.tensor(tail_starts, dtype=torch.int32)
+        compact = {
+            SWA: CompactWindowTable(
+                windows=swa_win,
+                first_cols=swa_fc,
+                columns=max(swa_starts) + width if swa_starts else width,
+            ),
+            TAIL: CompactWindowTable(
+                windows=tail_win,
+                first_cols=tail_fc,
+                columns=max(tail_starts) + width if tail_starts else width,
+            ),
+        }
+        spans = {
+            gid: np.zeros((rows, 2), dtype=np.int32) for gid in (R1, R2, SWA, TAIL)
+        }
+        return BatchBlockTables(dense, spans, compact)
+
+    def check_compact(bs, actual_bs, bt):
+        meta = backend.query_metadata(ForwardMode.DECODE)
+        for gid in (R1, R2):
+            dst = meta.block_tables[gid]
+            src = bt[gid]
+            assert dst.shape[0] == bs
+            if actual_bs > 0:
+                torch.testing.assert_close(
+                    dst[:actual_bs, : src.shape[1]], src[:actual_bs], rtol=0, atol=0
+                )
+            if src.shape[1] < dst.shape[1]:
+                assert (dst[:, src.shape[1] :] == 0).all()
+            if actual_bs < bs:
+                assert (dst[actual_bs:, :] == 0).all()
+        for gid in (SWA, TAIL):
+            dst = meta.block_tables[gid]
+            cw = bt.compact_windows[gid]
+            expected = torch.zeros_like(dst)
+            for r in range(actual_bs):
+                s = int(cw.first_cols[r].item())
+                w = cw.windows.shape[1]
+                expected[r, s : s + w] = cw.windows[r]
+            torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+
+    # 1. Compact write at high columns for 4 rows.
+    bt1 = make_compact(4, 3, 2, [1, 2, 4, 5], [10, 40, 80, 120], 3, 11)
+    backend.refresh_decode_metadata(
+        4,
+        4,
+        torch.arange(4, dtype=torch.int64),
+        torch.full((4,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=bt1,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    check_compact(4, 4, bt1)
+
+    # 2. Shrink bs to 2 and slide windows; rows 2..3 keep tracked dirty spans.
+    bt2 = make_compact(2, 2, 1, [3, 6], [12, 50], 2, 21)
+    backend.refresh_decode_metadata(
+        2,
+        1,
+        torch.arange(2, dtype=torch.int64),
+        torch.full((2,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=bt2,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    check_compact(2, 1, bt2)
+
+    # 3. Grow bs back to 4; stale high columns from step 1 in rows 2..3 clear.
+    bt3 = make_compact(4, 2, 2, [0, 1, 2, 3], [0, 4, 8, 12], 2, 31)
+    backend.refresh_decode_metadata(
+        4,
+        3,
+        torch.arange(4, dtype=torch.int64),
+        torch.full((4,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=bt3,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    check_compact(4, 3, bt3)
+
+    # 4. Self-alias refresh (packed target) preserves compact rows.
+    meta_before = {
+        gid: t.clone()
+        for gid, t in backend.query_metadata(ForwardMode.DECODE).block_tables.items()
+    }
+    backend.refresh_decode_metadata(
+        4,
+        4,
+        torch.arange(4, dtype=torch.int64),
+        torch.full((4,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=backend.query_metadata(ForwardMode.DECODE).block_tables,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    for gid, expected in meta_before.items():
+        torch.testing.assert_close(
+            backend.query_metadata(ForwardMode.DECODE).block_tables[gid],
+            expected,
+            rtol=0,
+            atol=0,
+        )
+
+    # 5. Transition compact -> dense idle clears all tracked spans.
+    dense_idle = {
+        gid: torch.zeros((4, 1), dtype=torch.int32) for gid in (R1, R2, SWA, TAIL)
+    }
+    backend.refresh_decode_metadata(
+        4,
+        0,
+        torch.arange(4, dtype=torch.int64),
+        torch.full((4,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=dense_idle,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    for gid in (R1, R2, SWA, TAIL):
+        assert (backend.query_metadata(ForwardMode.DECODE).block_tables[gid] == 0).all()
+
+    # 6. Transition dense (live) -> compact clears dense rectangle first.
+    dense_live = {
+        gid: torch.full((4, 5), 77, dtype=torch.int32) for gid in (R1, R2, SWA, TAIL)
+    }
+    backend.refresh_decode_metadata(
+        4,
+        4,
+        torch.arange(4, dtype=torch.int64),
+        torch.full((4,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=dense_live,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    bt6 = make_compact(4, 2, 2, [2, 3, 4, 5], [20, 30, 40, 50], 2, 51)
+    backend.refresh_decode_metadata(
+        4,
+        4,
+        torch.arange(4, dtype=torch.int64),
+        torch.full((4,), 64, dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=bt6,
+        num_extends=0,
+        for_graph_replay=True,
+    )
+    check_compact(4, 4, bt6)
+
+    # 6b. A partial alias of the persistent decode table is rejected explicitly.
+    partial_alias = {
+        gid: tbl[:2] for gid, tbl in backend._decode_buffers.block_tables.items()
+    }
+    with pytest.raises(ValueError, match="aliases persistent decode storage"):
+        backend.refresh_decode_metadata(
+            4,
+            2,
+            torch.arange(4, dtype=torch.int64),
+            torch.full((4,), 64, dtype=torch.int32),
+            forward_mode=ForwardMode.DECODE,
+            block_tables=partial_alias,
+            num_extends=0,
+            for_graph_replay=True,
+        )
+
+    # 7. Pool rebind clears windowed dirty tracking cleanly.
+    backend.set_cache_pool(_pool(_recipe("cpu"), "cpu"))
+    assert backend._windowed_dirty_spans == {}
+    assert backend._windowed_dirty == {}
+
+
+@pytest.mark.parametrize("rank", [0, 1, 7])
+def test_sharded_prefill_plan_retains_identity_and_refreshes_addresses(rank):
+    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    shard = QueryShardPlan.from_forward(
+        total_tokens=4, input_lengths=[4], size=8, rank=rank, device="cpu"
+    )
+    meta = _extend(backend, tables, [4], [128], [0], [132])
+    first = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    assert (
+        backend._swa_query_plan(
+            meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+        )
+        is first
+    )
+    torch.testing.assert_close(first.positions, meta.positions[shard.local_row_ids])
+    # Empty owners retain request histories so all ranks join KVP collectives.
+    assert len(first.requests) == 1
+    assert first.requests[0].current_rows == slice(0, 4)
+    other_shard = QueryShardPlan.from_forward(
+        total_tokens=4, input_lengths=[4], size=8, rank=(rank + 1) % 8, device="cpu"
+    )
+    other = backend._swa_query_plan(
+        meta.positions,
+        meta.request_indices,
+        ForwardMode.EXTEND,
+        query_shard=other_shard,
+    )
+    assert other is not first
+    torch.testing.assert_close(
+        other.positions, meta.positions[other_shard.local_row_ids]
+    )
+    old_slots = first.requests[0].prefix_slots.clone()
+    tables[SWA][0, :2] = torch.tensor([3, 4])
+    meta = _extend(backend, tables, [4], [128], [0], [132])
+    refreshed = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    assert refreshed is not first
+    assert not torch.equal(old_slots, refreshed.requests[0].prefix_slots)
+    backend.end_indexer_forward()
+    assert not backend._sharded_swa_plans
+    after_end = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    assert after_end is not refreshed

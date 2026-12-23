@@ -31,8 +31,10 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.workspace import add_state_region_setter
 
 if current_platform().is_amd:
+    from tokenspeed_kernel_amd._scratch import set_scratch_region
     from tokenspeed_kernel_amd.ops.gfx950.attention.mha.decode import (
         launch_gluon_mha_decode_balanced_gfx950 as _decode_balanced_impl,
     )
@@ -57,6 +59,9 @@ if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mha.prefill import (
         launch_gluon_mha_prefill_gfx1250 as _prefill_gfx1250_impl,
     )
+
+    # The sliding-window decode's cached counters follow the zeroed-state region.
+    add_state_region_setter(set_scratch_region)
 
     @register_kernel(
         "attention",

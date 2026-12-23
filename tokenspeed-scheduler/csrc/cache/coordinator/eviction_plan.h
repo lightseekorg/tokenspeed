@@ -40,6 +40,12 @@ public:
     std::int64_t ParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
         return shadow_.ParentShortfall(block_demands);
     }
+    std::int64_t SharedParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
+        return shadow_.SharedParentShortfall(block_demands);
+    }
+    std::int64_t L1MappedHostGroupShortfall(std::uint32_t group_id, const BlockPlacementDemand& demand) const {
+        return shadow_.L1MappedHostGroupShortfall(group_id, demand);
+    }
 
     void Remove(std::uint32_t group_id, CacheBlockLocation location) {
         shadow_.Remove(group_id, location);
@@ -51,17 +57,14 @@ public:
         return shadow_.HolesByBucket(group_index);
     }
 
-    // Stops at the first selection after which the demand fits. A demand
-    // short by n parents cannot fit before n more Removes
-    // (ShadowOccupancy::ParentShortfall), so the fit is asked only then.
     template <typename SelectNext>
     bool SelectUntilFits(std::span<const BlockPlacementDemand> block_demands, SelectNext&& select_next) const {
-        std::int64_t shortfall = shadow_.ParentShortfall(block_demands);
+        std::int64_t shortfall = shadow_.RemovalShortfall(block_demands);
         std::int64_t asked_at = removals_;
         while (shortfall > 0) {
             if (!select_next()) return false;
             if (removals_ - asked_at >= shortfall) {
-                shortfall = shadow_.ParentShortfall(block_demands);
+                shortfall = shadow_.RemovalShortfall(block_demands);
                 asked_at = removals_;
             }
         }

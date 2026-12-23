@@ -13,7 +13,8 @@ load failure, or missing `dsv4_persistent_topk` export. Explicitly selecting
 another implementation stays quiet. Selection and override rules are unchanged;
 `TOKENSPEED_KERNEL_VERBOSE=1` with INFO logging shows the actual winner.
 
-For source installs, rebuild in the target CUDA environment from the repo root:
+For source installs, rebuild in the target CUDA environment from the
+repository root:
 
 ```sh
 TOKENSPEED_KERNEL_BACKEND=cuda python -m pip install -e tokenspeed-kernel/python/
@@ -26,6 +27,15 @@ error text; call `thirdparty.cuda.dsv4_attention._load_dsv4_attention_module()`
 within `tokenspeed_kernel` to inspect it locally. Restart after repair: both
 successful and failed availability checks are cached.
 
+## Compact QSA index
+
+On NVIDIA SM90+, the optional FP8 index rounds through BF16 before storing
+unscaled E4M3 keys (8 KiB per 64 × 128 page). Raw keys and verify staging
+keep their original precision. Triton and CuTe cast BF16 queries to E4M3
+and accumulate in FP32. On Triton, `triton_qsa_block_scores_fp8` produces
+logits and `triton_qsa_block_topk_stream_fp8` selects blocks directly.
+CuTe uses the overlap kernel for E4M3 with a scoring tile adapted from SGLang's [prefill_stream_topk](https://github.com/sgl-project/sglang/blob/c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd/python/sglang/srt/layers/attention/qsa/prefill_stream_topk.py).
+
 ## Streaming block selection
 
 On gfx950 the Gluon streaming registration scores and selects row chunks that
@@ -34,7 +44,7 @@ the same blocks there (see the gfx950 QSA indexer section of
 `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md`).
 
 The Blackwell CuTe implementation under `thirdparty/cute_dsl/_qsa_stream_topk/`
-computes BF16 dot products with FP32 accumulation, clamps each head at zero,
+computes BF16 or E4M3 dot products with FP32 accumulation, clamps each head at zero,
 and selects up to 512 compressed-block IDs. Scores retain FP32 precision;
 logical IDs remain int32. A bounded 528-candidate carry includes the coarse
 boundary bucket, with exact FP32 refinement on overflow and final output.
@@ -67,7 +77,7 @@ logical-ID boundary retain their synchronization contracts.
   the power-of-two logits tile otherwise cannot share K across these queries.
 * Four-query requests prefer streaming from 384 rows at capacity 32768.
 
-Other shapes retain the existing row/logits-budget policy. Smaller grids
+Other shapes retain the row/logits-budget policy. Smaller grids
 keep logits where producer/selector overhead outweighs reuse. Complete
 four-query SM107 target verification may also use live host compressed-page
 counts to prefer logits for short or sparsely occupied long tables; padded
@@ -86,11 +96,11 @@ histograms hold boundary candidates and carry overflow; exact histograms
 reuse a score stage only after its scores have been consumed. Running
 compaction scratch remains separate from live K and score storage.
 
-Small grids use the same warp-MMA score computation with optional bounded
+Small BF16 grids use the same warp-MMA score computation with optional bounded
 proposals. Every omitted score contributes to an exact upper bound. Merge
 accepts proposals only when that bound proves a complete top-k; otherwise it
 reads the original FP32 scores. Large ties and clipped histogram boundaries
-also retain exact refinement. Scratch is bounded by the caller's existing
+also retain exact refinement. Scratch is bounded by the caller's
 budget, with the grouped kernel handling zero-budget calls.
 
 Owners, frontiers, row counts, and tensor strides remain runtime inputs.
@@ -99,9 +109,12 @@ multiplying by runtime strides, including for strided query views. Key-page
 and partial-score row addressing retain 64-bit offsets for large cache pools
 and scratch buffers. Logical slots and TMA coordinates require fewer than
 `2**31` key slots.
-Only static geometry, explicit algorithm parameters, and bucketed capacity
-specialize compilation. Graph replay refreshes the same input buffers as
-eager execution; no backend-private request state is introduced.
+
+Warmup and serving share the same algorithm selector and launch code. The
+compilation cache uses the original key dtype, even when E4M3 data crosses
+DLPack as bytes. Only static geometry, algorithm parameters and capacity
+buckets further specialize the kernel. Graph replay refreshes the same input
+buffers as eager execution without adding backend-private request state.
 
 ## Numerical contract and validation
 
@@ -109,7 +122,8 @@ FP8 decode converts E4M3 K/V to BF16 exactly for finite values. QK/PV use
 BF16 operands and FP32 accumulators; online softmax stays FP32 and its P
 operand rounds to BF16. The copy/conversion pipeline does not add query or
 probability quantization. The independent FP8 direct-slot prefill solution
-below has a different, explicitly documented Q/P quantization contract.
+described in the following section has a different, explicitly documented Q/P
+quantization contract.
 
 Tests exhaust all 65536 adjacent FP8 byte pairs, comparing finite conversion
 results as raw BF16 bits, including signed zero and subnormals. Fixed ordered
@@ -145,16 +159,16 @@ and excludes projections, cache writes and other model/serving work.
 256-wide heads, twelve query heads per KV head, one or two KV heads, and
 512 four-token blocks plus three tail columns. Q/K/V must be dense and
 16-byte aligned. Int32 selected-slot rows may have padding; int64 query
-positions may be strided. Other inputs retain the existing registry candidates.
+positions may be strided. Other inputs retain the registry candidates.
 Use the full registered name to force this prefill implementation. A normal
 `solution="cute_dsl"` filter respects prefill/decode traits; a forced
 `override="cute_dsl"` retains the established decode entry.
 
 The independent implementation lives in `ops/attention/qsa/_cute_dsl/`.
-It reuses the existing MIT-licensed TMA, MMA, and descriptor helpers under
+It reuses the MIT-licensed TMA, MMA, and descriptor helpers under
 `thirdparty/cute_dsl/`, whose notices remain with those helpers. One CTA owns
-a query and KV head. TMA gathers existing physical slots into separate K/V
-stages, overlapping copies with native FP8 tensor-core operations. The existing
+a query and KV head. TMA gathers physical slots into separate K/V
+stages, overlapping copies with native FP8 tensor-core operations. The
 `QSASparseMetadata.query_positions` bounds the complete-block prefix and fixed
 tail columns, including cached prefixes and ragged requests. Nonpositive slots
 contribute no probability mass; empty rows produce zero. Q and the cache remain
@@ -176,7 +190,7 @@ rejected when this implementation is forced.
 These Q/P roundings can change attention values and generated tokens relative
 to FA2 or BF16-operand attention. Tests compare the implementation tightly to
 an independent reference with the same quantization, while real-input studies
-report the additional approximation separately. Force the existing FA2 kernel
+report the additional approximation separately. Force the FA2 kernel
 when these extra roundings are undesirable.
 
 Only device, head geometry, and PDL specialize compilation. Query counts, pool
@@ -239,20 +253,20 @@ caller-buffered entry for the SM107 TMA-gather4 sparse attention kernel.
 the default for SM107 BF16 prefill with 256-wide heads, twelve query heads per
 KV head, four-token blocks, and 512 selected blocks. Logical metadata must be
 present, K/V must use contiguous NHD storage, and K/V descales must be absent.
-The existing registry retains other hardware, layouts, dtypes, and decode/MTP.
+The registry retains other hardware, layouts, dtypes, and decode/MTP.
 The registered name can be overridden through the normal kernel selection API;
 no model-specific switch or direct third-party runtime import is needed.
-The solution override `cute_dsl` keeps its existing direct-slot decode kernel;
+The solution override `cute_dsl` keeps its direct-slot decode kernel;
 use the full registered name to force TMA prefill. Normal selection with
 `solution="cute_dsl"` still filters prefill/decode traits.
 
-The ops adapter launches each nonempty request span using the existing CPU
+The ops adapter launches each nonempty request span using the CPU
 `query_start_loc`. Positions are consecutive within a span; the forward layout's
-live `seq_lens` is passed through without per-request tensor arithmetic.
+live `seq_lens` passes through without per-request tensor arithmetic.
 This supports full, chunk, and ragged prefill
 without synchronizing GPU metadata to the CPU. Query counts, lengths, and page
 table strides remain runtime inputs. The prepared plan caches only static code;
-outputs belong to each call (or capture), while lengths are views of the existing
+outputs belong to each call (or capture), while lengths are views of the
 forward metadata, with no extra
 request state or persistent scratch. Warm the static page-size/PDL combination
 before standalone CUDA graph capture.
@@ -263,7 +277,7 @@ cannot silently diverge between selection and execution. The host check does
 not import CuTe or CUDA bindings; compilation and launch load them on demand.
 
 The port owns its computational source under `thirdparty/cute_dsl/_qsa_tma_gather/`.
-It uses the existing CUTLASS DSL 4.8/CUDA dependencies and does not import cuDNN
+It uses the CUTLASS DSL 4.8/CUDA dependencies and doesn't import cuDNN
 frontend. The core derives from NVIDIA's
 [`sparse_d256_f16.py`](https://github.com/NVIDIA/cudnn-frontend/blob/88561bbebb45c7459560490a1546f44ede4f6ea8/python/cudnn/sdpa/fwd/kernels/sm107/sparse_d256_f16.py).
 The local barrier, MMA, and descriptor helpers derive from
@@ -272,7 +286,7 @@ at the same revision, restricted to this kernel's single-CTA, unscaled BF16 path
 The Q loader accepts its tensor map and coordinates directly. PDL uses CuTe's
 standard primitive; TMEM allocation and release are explicit in the MMA role.
 `thirdparty/cute_dsl/conversion.py` and `tma.py` share the packed conversion and
-cached gather4 instruction with MSA, whose existing helper interfaces remain valid.
+cached gather4 instruction with MSA, whose helper interfaces remain valid.
 These files retain the applicable NVIDIA and MiniMax MIT notices.
 
 `common.py` contains the needed helpers from `sdpa/fwd/kernels/_common_blackwell.py`.
@@ -472,7 +486,7 @@ skip TMEM correction when every scaling coefficient is exactly one. All
 softmax warps capture the shared maxima before any warp advances to the next
 tile and updates them.
 
-For FP8, the existing CTA joins publish local partials and retire their readers.
+For FP8, the CTA joins publish local partials and retire their readers.
 Only split-KV calls additionally synchronize the cluster, because their peer
 CTAs read those partials through distributed shared memory. Unsplit calls avoid
 both redundant cluster barriers, including between serial query rows.
@@ -507,7 +521,7 @@ split merge. The bound is runtime data, not a compile-time parameter. Grid
 sizing still assumes full prefixes: rows with fewer selected slots, such as
 short contexts and padded rows, finish sooner.
 
-The tile and grid choice selects static geometry inside the existing decode
+The tile and grid choice selects static geometry inside the decode
 provider. Cache layout, writers, prefix/offload ownership and descales keep
 their contracts.
 Startup warmup enumerates every tile and launch configuration before graph
@@ -554,8 +568,8 @@ the page size, slot width and PDL are compile-time.
 On SM107 with twelve query heads per KV head over two KV heads,
 `qsa_prefill_reads_fp8_cache` holds and the runtime skips the scratch: its
 large target prefills with logical selections use the six-query kernel
-described below. The physical-slot route on the same FP8 cache uses the
-unregistered `cute_dsl_blackwell_qsa_sparse_attention_prefill`
+described in the following section. The physical-slot route on the same FP8
+cache uses the unregistered `cute_dsl_blackwell_qsa_sparse_attention_prefill`
 (`prefill=True`). That prefill tactic keeps three FP8 copies in flight and
 computes the 0-3 token private tail on the otherwise idle MMA warp as a
 separate FP32 partial, which the epilogue merges exactly as the BF16 path

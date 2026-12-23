@@ -35,7 +35,6 @@ from lib.gemm.rocm.intrinsics import (
     lds_load_masked,
     lds_store_masked,
 )
-from lib.moe.rocm.mem.input_mxfp4_packed import PackedInputState
 from lib.moe.rocm.memory_ops import MakeBufferResource
 from lib.tal.tensor_ops import (
     atomic_add,
@@ -227,7 +226,7 @@ def _scale_load(source, out, Input: l.constexpr):
         lds_store_masked(shm + index, 0xDEADBEEF, index < Input.kShmStageWords * 2)
     l.barrier()
     resource = MakeBufferResource(source, Input.kGroupM * Input.kRowStride)
-    state = PackedInputState(resource, 0, Input.kGroupM, 0, 0)
+    state = Input.Initialize(resource, Input.kGroupM)
     Input.LoadScalesAsync(state, shm, tid // 64, tid % 64)
     amdgcn_s_waitcnt_barrier(0)
     for start in l.static_range(0, WORDS, THREADS):
@@ -265,7 +264,15 @@ def test_partial_scale_load_preserves_lds(num_tokens):
         policy.kGroupM * policy.kRowStride // 4, dtype=torch.int32, device="cuda"
     )
     out = torch.empty(policy.kShmStageWords * 2, dtype=torch.int32, device="cuda")
-    _scale_load[(1,)](source, out, policy, num_warps=policy.kNumWarps)
+    # The kernel addresses its LDS through raw addresses; reserve the storage.
+    words = policy.kShmStageWords * 2
+    _scale_load[(1,)](
+        source,
+        out,
+        policy,
+        num_warps=policy.kNumWarps,
+        llvm_fn_attrs=(("amdgpu-lds-size", str((words + 3) // 4 * 16)),),
+    )
     expected = torch.full_like(out, -559038737)
     scales = source.reshape(policy.kGroupM, policy.kRowStride // 4)[
         :, policy.kValueBytes // 4 :
@@ -370,10 +377,12 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             uint8,
             int32,
             float32,
+            int32,  # live_rows: the launch's live-row pair
             stage1,
             grid=(stage1.kNumSMs,),
             num_warps=stage1.kNumWarps,
             enable_fp_fusion=False,
+            llvm_fn_attrs=mega_moe.raw_lds_attrs(stage1),
         )
         mega_moe.MegaMoECombine.warmup(
             bfloat16,
@@ -382,6 +391,7 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             config.compute_model_dim if reduce_routes else config.model_dim,
             uint8,
             0,
+            int32,  # live_rows
             combine,
             grid=(combine.kNumSMs,),
             num_warps=combine.kNumWarps,

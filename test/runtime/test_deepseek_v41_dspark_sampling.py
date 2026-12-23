@@ -106,11 +106,13 @@ def test_direct_proposals_graph_replay_then_eager():
         torch.testing.assert_close(captured, eager, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("numerics", ["auto", "rl-bitwise"])
 @pytest.mark.parametrize("vocab", [64, 129280])
 @pytest.mark.parametrize("block", [1, 5])
 def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
-    monkeypatch, vocab: int, block: int
+    monkeypatch, vocab: int, block: int, numerics: str
 ):
+    from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available
     from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
     from tokenspeed_kernel.platform import current_platform
 
@@ -123,6 +125,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
 
     if not current_platform().is_nvidia:
         pytest.skip("FlashInferSamplingBackend sampled DSpark requires NVIDIA CUDA")
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
     monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"
@@ -156,10 +159,12 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
             ).to(torch.bfloat16)
         )
     markov = DSparkVanillaMarkov(embedding, projection)
+    # Construct the weight tables first. This test exercises the sampling
+    # policy without requiring a batch-invariant LM-head GEMM provider.
+    monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
     backend = FlashInferSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=True,
             sampling_stream="per-request",
             logprob_order="torch",
             max_bs=rows,
@@ -273,31 +278,53 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
             vocab,
             output,
         )
-    base_logits.normal_()
-    start_pos += 29
-    anchors.copy_((anchors + 5) % vocab)
-    fused_draft_probs.fill_(-5.0)
-    graph.replay()
-    captured_tokens = captured.clone()
-    captured_probs = fused_draft_probs[write_slots].clone()
-    fused_draft_probs.fill_(-5.0)
-    eager = torch.empty_like(captured_tokens, memory_format=torch.contiguous_format)
-    sample_dspark_block_sampled(
-        base_logits,
-        anchors,
-        markov,
-        slots,
-        write_slots,
-        start_pos,
-        fused_draft_probs,
-        ws,
-        vocab,
-        eager,
-    )
-    assert torch.equal(captured_tokens, eager)
-    torch.testing.assert_close(
-        captured_probs, fused_draft_probs[write_slots], atol=0, rtol=0
-    )
+    # Reuse the same graph as slots move between direct writes and filtering.
+    # Poison both destinations to catch any leftover values from the last step.
+    for top_k, top_p in [(-1, 1.0), (12, 0.9), (1, 1.0), (-1, 0.95)]:
+        ws.pools.top_k[slots] = (1 << 30) if top_k == -1 else top_k
+        ws.pools.top_p[slots] = top_p
+        base_logits.normal_(generator=gen)
+        start_pos += 29
+        anchors.copy_((anchors + 5) % vocab)
+        fused_draft_probs.fill_(-5.0)
+        ws.kernel_ws.probs.fill_(float("nan"))
+        graph.replay()
+        captured_tokens = captured.clone()
+        captured_probs = fused_draft_probs[write_slots].clone()
+        fused_draft_probs.fill_(-5.0)
+        eager = torch.empty_like(captured_tokens, memory_format=torch.contiguous_format)
+        sample_dspark_block_sampled(
+            base_logits,
+            anchors,
+            markov,
+            slots,
+            write_slots,
+            start_pos,
+            fused_draft_probs,
+            ws,
+            vocab,
+            eager,
+        )
+        assert torch.equal(captured_tokens, eager)
+        # With fusion disabled, FlashInfer's generic Top-K normalization
+        # uses unordered FP32 atomics. Keep exact replay for the fused path.
+        torch.testing.assert_close(
+            captured_probs,
+            fused_draft_probs[write_slots],
+            atol=0 if fused_topk_topp_available else 2e-7,
+            rtol=0,
+        )
+        assert (fused_draft_probs[slots] == -5.0).all()
+        if top_k == 1:
+            assert ((captured_probs > 0).sum(-1) == 1).all()
+        elif top_k == 12:
+            assert ((captured_probs > 0).sum(-1) <= 12).all()
+        torch.testing.assert_close(
+            captured_probs.sum(-1),
+            torch.ones_like(captured_probs[..., 0]),
+            rtol=2e-5,
+            atol=2e-6,
+        )
 
 
 def test_small_vocab_topk1_matches_fused_topk_topp_renorm():
@@ -317,7 +344,6 @@ def test_small_vocab_topk1_matches_fused_topk_topp_renorm():
     backend = FlashInferSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=True,
             sampling_stream="per-request",
             logprob_order="torch",
             max_bs=rows,

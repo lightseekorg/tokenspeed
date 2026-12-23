@@ -24,26 +24,16 @@ bit. ``tokenspeed_kernel.ops.sampling.eagle4_candidate_supports`` says which
 heads they cover, and a launch outside it raises."""
 
 import functools
-from pathlib import Path
 
 import torch
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 __all__ = ["eagle4_candidate_tail", "eagle4_shard_topk"]
 
 
 @functools.cache
 def _module():
-    import tvm_ffi
-
-    so_path = (
-        Path(__file__).parent / "objs" / "eagle4_candidate" / "eagle4_candidate.so"
-    )
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel eagle4_candidate library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("eagle4_candidate")
 
 
 def eagle4_shard_topk(

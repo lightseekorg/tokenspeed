@@ -39,6 +39,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -150,13 +151,17 @@ protected:
     // `x_tokens` ending inside a page, then takes some of them. Once X
     // finishes, its prompt end is a cached tail entry.
     void LeaveATailBesideCache(std::int32_t parents, std::int32_t history_block_tokens, std::int32_t x_tokens,
-                               bool write_back) {
+                               bool write_back, bool proactive) {
         config_ = MakeConfig();
         config_.device_allocator.total_pages = parents + 1;
         config_.cache_groups[0].block_granularity = history_block_tokens;
         config_.cache_groups[0].total_pages = (parents + 1) * 4;
         config_.cache_groups[0].cache_blocks_per_lcm_block = 4;
         config_.cache_groups[1].total_pages = parents + 1;
+        if (proactive) {
+            config_.kv_cache_proactive_eviction_watermark = 0.95;
+            config_.kv_cache_proactive_eviction_fraction = 1.0;
+        }
         if (write_back) {
             config_.disable_l2_cache = false;
             config_.host_allocator.total_pages = 40;
@@ -1476,11 +1481,18 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionNeverClearsTheProbesT
 // plan and copies the tail into its own block from page 24, not from the
 // moved block, whose copy lands with it.
 TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionMovesTheProbesTailBlock) {
-    for (const auto& [write_back, grouped] :
-         {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+    struct Layout {
+        bool write_back;
+        bool grouped;
+        bool proactive;
+    };
+    for (const auto& [write_back, grouped, proactive] :
+         {Layout{}, Layout{.grouped = true}, Layout{.write_back = true}, Layout{.write_back = true, .grouped = true},
+          Layout{.write_back = true, .proactive = true}}) {
         SCOPED_TRACE(grouped ? "group owner" : "ungrouped");
         SCOPED_TRACE(write_back ? "write-back" : "no Host tier");
-        LeaveATailBesideCache(/*parents=*/10, /*history_block_tokens=*/kP, /*x_tokens=*/43, write_back);
+        SCOPED_TRACE(proactive ? "proactive" : "on demand");
+        LeaveATailBesideCache(/*parents=*/10, /*history_block_tokens=*/kP, /*x_tokens=*/43, write_back, proactive);
         CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
         const BlockPool& pool = SchedulerTestAccess::Pool(*scheduler_);
         const PrefixCacheIndex& index = coordinator.GroupPrefixIndex(0);
@@ -1498,6 +1510,14 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionMovesTheProbesTailBlo
         ASSERT_EQ(pool.ResolveCacheBlockId(0, tail_at.front()), 24);
         const CacheKey tail_key = *index.KeyOf(pool, tail_at.front());
 
+        if (proactive) {
+            // X's admission can put reclamation in backoff. Start R with
+            // one block due in each group so a skipped retry cannot hide
+            // a write-back from the pending copy destination.
+            coordinator.ConfigureEvictionWatermark(std::array<std::int64_t, 2>{1, 1},
+                                                   *config_.kv_cache_proactive_eviction_watermark,
+                                                   *config_.kv_cache_proactive_eviction_fraction);
+        }
         Submit(RequestSpec{.request_id = "R",
                            .session_id = grouped ? "cut" : "",
                            .cache_group_id = grouped ? "teacher-group" : "",
@@ -1519,6 +1539,18 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionMovesTheProbesTailBlo
         EXPECT_EQ(stats.lone_compactions, 1u);
         EXPECT_EQ(stats.lone_compaction_moves, 1u);
         EXPECT_EQ(stats.device_evictions.compaction.blocks, write_back ? 0u : 1u);
+        // The copy into the tail lands after stores. Even a watermark
+        // eviction must not read its new location in this plan.
+        EXPECT_EQ(stats.device_evictions.watermark.blocks, 0u);
+        for (const auto& operation : ExtractCacheOpsOfKind<WriteBackBatch>(plan)) {
+            const auto& stores = std::get<WriteBackBatch>(operation);
+            for (std::size_t op = 0; op < stores.op_ids.size(); ++op) {
+                for (std::size_t row = 0; row < stores.group_ids[op].size(); ++row) {
+                    if (stores.group_ids[op][row] != 0) continue;
+                    EXPECT_NE(stores.src_pages[op][row], moved_to);
+                }
+            }
+        }
         const std::optional<CacheBlockLocation> tail_now =
             CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, tail_key);
         ASSERT_TRUE(tail_now);
@@ -1546,7 +1578,8 @@ TEST_F(LoneRequestCompactionSuite, FirstAdmissionCompactionMovesTheProbesTailBlo
 // moved to page 1; S, a one-page prompt, waits behind R. The compaction's
 // plan copies the tail and runs nothing; S is admitted in the next plan.
 TEST_F(LoneRequestCompactionSuite, CompactionPlanAdmitsNoLaterPrompt) {
-    LeaveATailBesideCache(/*parents=*/10, /*history_block_tokens=*/kP, /*x_tokens=*/43, /*write_back=*/false);
+    LeaveATailBesideCache(/*parents=*/10, /*history_block_tokens=*/kP, /*x_tokens=*/43, /*write_back=*/false,
+                          /*proactive=*/false);
     CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
     const BlockPool& pool = SchedulerTestAccess::Pool(*scheduler_);
     const PrefixCacheIndex& index = coordinator.GroupPrefixIndex(0);
@@ -1588,7 +1621,8 @@ TEST_F(LoneRequestCompactionSuite, CompactionPlanAdmitsNoLaterPrompt) {
 // block from where it was in that plan: the first from page 3, the second
 // from page 11.
 TEST_F(LoneRequestCompactionSuite, MovesOneProbeTailBlockPerCompaction) {
-    LeaveATailBesideCache(/*parents=*/13, /*history_block_tokens=*/kP / 2, /*x_tokens=*/22, /*write_back=*/false);
+    LeaveATailBesideCache(/*parents=*/13, /*history_block_tokens=*/kP / 2, /*x_tokens=*/22, /*write_back=*/false,
+                          /*proactive=*/false);
     CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
     const BlockPool& pool = SchedulerTestAccess::Pool(*scheduler_);
     const std::vector<std::int32_t> prompt = MakeTokens(25, 20000);

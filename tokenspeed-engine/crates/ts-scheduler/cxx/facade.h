@@ -70,7 +70,6 @@ struct PeerAnswerView;
 struct PeerLookupView;
 struct PeerFetchView;
 struct PeerLocalChoice;
-struct PinSampleView;
 struct PeerStatsView;
 struct PeerLeaseView;
 struct PeerPageView;
@@ -81,6 +80,8 @@ void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<Ca
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs);
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler,
                                                                bool allow_prefill, bool apply_prefill_watermark);
+rust::Vec<SharedL2OpView> take_early_shared_l2_writes(tokenspeed::Scheduler& scheduler);
+std::unique_ptr<tokenspeed::ExecutionPlan> prepare_prefetch(tokenspeed::Scheduler& scheduler);
 void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> events);
 void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTickView> ticks,
                   rust::Slice<const StorageCancellationView> cancellations,
@@ -88,22 +89,14 @@ void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTic
                   bool disk_degraded, rust::Slice<const std::uint64_t> disk_quarantined,
                   rust::Slice<const CacheEvent> cache_events);
 void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events);
-bool release_peer_pin(const std::shared_ptr<tokenspeed::PeerPinRelease>& handle);
-std::shared_ptr<tokenspeed::PeerPinRelease> peer_release_handle(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease);
 bool enable_async_host_peer(tokenspeed::Scheduler& scheduler);
 rust::Vec<PeerFetchView> reserve_peer_host(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int32_t tokens, bool& retry);
-bool apply_peer_export(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us);
 bool pin_peer_offer(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us);
 bool close_peer_offer(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int64_t now_us);
 rust::Vec<PeerLookupView> take_peer_lookups(tokenspeed::Scheduler& scheduler);
 PeerAnswerView answer_peer_lookup(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup,
                                   std::size_t pending_new_leases, bool include_disk);
-bool peer_pages_match(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup, std::int32_t num_tokens,
-                      rust::Slice<const PeerPageView> pages);
-bool peer_lease_can_pin(const tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease);
-bool peer_lease_held(const tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease);
-std::int64_t plan_calls(const tokenspeed::Scheduler& scheduler);
-rust::Vec<PinSampleView> take_peer_pin_samples(tokenspeed::Scheduler& scheduler);
+bool has_unplanned_write_backs(const tokenspeed::Scheduler& scheduler);
 PeerStatsView peer_stats(const tokenspeed::Scheduler& scheduler);
 std::size_t demote_sessions(tokenspeed::Scheduler& scheduler, rust::Slice<const rust::String> ids, bool ended);
 std::size_t demote_session(tokenspeed::Scheduler& scheduler, rust::Str session_id, bool ended);
@@ -132,6 +125,7 @@ rust::Slice<const std::uint64_t> kv_event_hashes(const tokenspeed::KvEventBatch&
 rust::Slice<const std::int32_t> kv_event_tokens(const tokenspeed::KvEventBatch& batch);
 rust::Slice<const std::uint8_t> kv_event_media(const tokenspeed::KvEventBatch& batch);
 std::int32_t request_token_size(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
+rust::Vec<std::int32_t> live_decode_state_pages(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 bool defers_decode_state(const tokenspeed::Scheduler& scheduler);
 bool disk_has_quarantined(const tokenspeed::Scheduler& scheduler);
@@ -157,6 +151,7 @@ bool can_clear_l1_cache(const tokenspeed::Scheduler& scheduler);
 bool can_clear_cache(const tokenspeed::Scheduler& scheduler);
 std::int32_t max_single_request_tokens(const tokenspeed::Scheduler& scheduler);
 rust::Vec<SharedL2LookupView> start_shared_l2_lookups(tokenspeed::Scheduler& scheduler);
+rust::Vec<SharedL2LookupView> start_provisional_shared_l2_lookups(tokenspeed::Scheduler& scheduler);
 rust::Vec<SharedL2ProxyBlockView> apply_shared_l2_answers(tokenspeed::Scheduler& scheduler, rust::Slice<const SharedL2AnswerView> answers);
 
 rust::Vec<ForwardBatchView> plan_forward_batches(const tokenspeed::ExecutionPlan& plan);

@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import importlib.util
@@ -9,6 +29,7 @@ from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import pytest
+from transformers import GlmMoeDsaConfig
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -115,6 +136,14 @@ class TestGroupSpecsFromLayerTypesTest:
         assert (specs[0].group_id) == ("full_attention")
         assert (specs[0].attn_kind) == ("full_history")
         assert (specs[0].sliding_window_tokens) is None
+
+    def test_glm_dsa_config_yields_single_full_history_group(self):
+        specs = _specs(
+            layer_types=GlmMoeDsaConfig(num_hidden_layers=2).layer_types,
+            sliding_window_tokens=None,
+            prefix_granularity=16,
+        )
+        assert [s.attn_kind for s in specs] == ["full_history"]
 
     def test_group_order_is_first_appearance(self):
         specs = _specs(

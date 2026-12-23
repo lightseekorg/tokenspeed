@@ -15,7 +15,7 @@ Before you start, prepare the following resources:
 
 - Install TokenSpeed and SMG, and make `ts` and `smg` available in the
   environments where you run their commands. For TokenSpeed installation
-  instructions, see [Getting started](../guides/getting-started.md).
+  instructions, see [Get started with TokenSpeed](../guides/getting-started.md).
 - Install a Mooncake build that supports your platform's transport and the
   TokenSpeed transfer entry points on every engine host. For the transfer
   requirements, see [PD transport](../configuration/pd-transport.md).
@@ -115,6 +115,44 @@ Prompt logprobs come from the prefill node, and the gateway joins them with
 the decode node's output. For the response fields and limitations, see
 [Logprobs](../configuration/api.md#logprobs).
 
+<a id="gateway-settings-for-long-prompts"></a>
+
+### Gateway settings for long prompts and busy engines
+
+A TokenSpeed prefill engine answers a request's prefill side once the
+request's KV reached its decode engine: after the prompt's queue and
+computation, the decode allocation, and the transfer. The engines bound these
+waits themselves with `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT` and
+`TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` (see
+[Admission timeouts](../configuration/pd-transport.md#admission-timeouts));
+raise both for long prompts behind deep queues. Two SMG defaults fail requests
+that the engines are still serving:
+
+- **Prefill silence bound.** SMG gives up on a prefill side that has not
+  answered within `--worker-wedge-secs` (3 s by default), or within twice the
+  prefill time it estimates for the prompt, capped at 120 s, unless the same
+  worker answered another request meanwhile. A burst on an idle engine, a
+  prompt queued behind a long one, and a prompt whose prefill takes longer
+  than two minutes then end with HTTP 504 `prefill_worker_silent`. An
+  attention-DP prefill engine meets this first: each rank is a separate
+  worker, and a long prompt keeps its rank silent. Pass
+  `--worker-wedge-secs 0` to turn the bound off.
+- **PD admission.** SMG holds a request while its decode engine's running
+  window (`--max-num-seqs` plus the extra decode slots) is full, and answers
+  HTTP 503 `worker_overload_protection_shed` after `--pd-admission-wait-secs`
+  (30 s by default). A TokenSpeed decode engine queues PD requests itself,
+  and under `deferred` allocation a queued request holds no decode pages.
+  Pass `--disable-pd-admission` to let the engine admit them.
+
+With an attention-DP prefill engine, SMG routes each request to one rank.
+`--prefill-policy cache_aware` keeps a conversation on the rank that holds
+its prefix, and leaves it only when that rank's in-flight requests exceed the
+fleet mean by `--balance-abs-threshold` (64 by default) and by
+`--balance-rel-threshold`. Lower the absolute threshold to the rank count's
+scale, price deep prefixes with `--balance-prefix-margin-tokens`, and let
+`--overlap-decay` weigh each rank's reported prefill backlog, so a long
+conversation stays on its rank while new conversations spread.
+
 <a id="encodeprefilldecode"></a>
 <a id="encode-prefill-decode"></a>
 
@@ -160,6 +198,70 @@ configuration as in the PD example.
 
 4. [Check worker registration](#check-worker-registration), and then
    [verify the EPD request path](#verify-encode-prefill-and-decode).
+
+### Encoder embedding cache
+
+Each encode TP rank caches vision embeddings, including deepstack rows.
+The vision tower skips an item only when every TP rank has its embedding
+in either tier. Encode ranks require a `tokenspeed-engine` build with
+native embedding cache support, even when caching is disabled.
+
+- `TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB` sets the device budget per rank
+  (default 4096 MiB). Zero disables both tiers.
+- `TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB` sets the pinned host budget
+  per rank for entries evicted from the device (default 0, disabled).
+  Each entry occupies whole 2 MiB pages. Positive budgets round down to
+  whole pages with a minimum of one page.
+
+Each rank allocates and pins its entire host buffer at startup. On NVIDIA,
+the encoder binds the buffer to the GPU's local NUMA node when the GPU
+reports one. On other accelerators, pinned allocator rounding can reduce
+the number of pages that fit in the budget.
+
+### Optional: Send RVQ embeddings over HTTP
+
+RVQ-based VLMs can enable `TOKENSPEED_EPD_RVQ_TRANSPORT=http` on the native Encoder
+and Prefill ranks in an isolated routing group. An unset setting preserves
+the previous Mooncake path. Both native hosts and their Python packages
+must support the same RVQ HTTP wire version. Keep old and new Encoder/Prefill
+ranks in separate routing groups when switching transports.
+The original Python bootstrap settings remain valid with a new native host
+in the Mooncake mode, including during a rollback.
+Decode and the P→D KV handoff keep their existing transport.
+
+The Encoder still prepares, batches, caches and quantizes the inputs as
+before. The Prefill scheduler still waits for every image and every
+attention-TP rank, including empty shards, before admitting the request.
+The same per-image room and row ranges identify results across Encoders.
+Prefill reconstructs row-sharded items with the existing intra-TP collectives
+and invokes the language-side Bridge.
+
+The HTTP data plane sends a bounded binary body per nonempty rank shard over
+a re-used connection. The Prefill rank accepts a body only for a published
+lease of that room and incarnation with exactly the expected byte count.
+The body has no remote memory address. A timed-out or cancelled receive
+revokes the lease before returning its local credit. A body in flight when
+the lease is revoked can therefore never overwrite a later slot occupant.
+The existing control messages carry success, failure and cancellation.
+Clients address only the advertised rank IP and verify a successful HTTP reply.
+
+HTTP mode supports native int32 RVQ without deepstack. Each rank's body and
+each Encoder send slot are capped at 1 MiB. The configured slot counts
+still bound the in-flight items; an item uses a slot until its copy completes.
+Host staging uses pinned memory on accelerators. This replaces the EPD
+receive-pool reservation in device memory. An A/B run that compares latency
+should pin the same logical KV cache capacity in both modes.
+
+During HTTP-mode Prefill startup, all ranks initialize their KV peers before
+starting the EPD listeners. This allows the transfer library to finish
+selecting and binding its ports before the listeners request their ports.
+
+The sender's `tokenspeed:encoder_transfer_seconds` measurement covers the physical fanout after the
+send worker dequeues a job. It remains distinct from image preparation,
+Encoder queuing, device output copy, and Prefill scheduling. Setting
+`TS_HOST_LOG=info,ts_pd::epd::sender=trace` on a candidate Encoder also logs
+each completed fanout with room, shard count, payload size and elapsed
+milliseconds.
 
 ## Verify the deployment
 
@@ -253,6 +355,11 @@ is much faster for TokenSpeed's page-by-page KV writes: on MI355X with eight
 RDMA NICs, a 300K-token GLM-5.3 prompt reached a TP4 decode engine on the same
 host in about 2 s over RDMA and 15 s over HIP IPC, and HIP IPC slowed further
 while the prefill engine computed.
+
+Some amdgpu drivers charge a pinned dma-buf registration against the GPU's free
+memory a second time. On such GPUs each rank allocates its cache arena from
+buffers the driver charges once, so `--gpu-memory-utilization` keeps its usual
+value; see [Device memory the NICs register](../configuration/pd-transport.md#registration-charge).
 
 ## Complete deployment examples
 

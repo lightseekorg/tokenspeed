@@ -46,6 +46,19 @@ to Host L2:
   one, it copies them to the Host in the same scheduling step, and they can
   be reused from there once the copy completes.
 
+Under `write_through`, `--kvstore-store-hold-max-plans N` and
+`--kvstore-store-hold-max-blocks B` (which must be given together) let a
+copy to the Host wait for a scheduling step that already carries other cache
+work, so a decode-only step launches no copy: starting a copy costs a decode
+step a fixed amount whatever its size. A copy waits at most `N` steps, and the
+waiting copies at most `B` block transfers (GPU pages pinned); a step with a
+prefill chunk, a step without a forward, a step where a request waits for
+GPU memory, or one with another copy to or from the GPU takes every waiting
+copy. Both 0, the default, wait for nothing. Positive values are refused under
+`write_back`, without the local Host L2, and on a prefill or decode server,
+where both 0 is accepted: every prefill-server step carries a prefill chunk or
+no forward, so there is nothing to hold. Negative values are refused.
+
 `write_back` lets the two tiers cache more together: the GPU and the Host
 hold mostly different pages, up to about the sum of their capacities less
 pages in use or in transit, where under `write_through` the Host spends its
@@ -104,7 +117,7 @@ built.
 Under `write_back`:
 
 - Clearing only the GPU cache, as `POST /release_memory_occupation` does
-  when it releases `kv_cache`, loses what only the GPU holds. The Host pages
+  when it releases only `kv_cache`, loses what only the GPU holds. The Host pages
   that continue a prefix only the GPU held stay in Host L2: they serve hits
   again once a request recomputes that prefix on the GPU, and otherwise leave
   through Host pressure eviction. `/flush_cache` clears both tiers under
@@ -130,6 +143,33 @@ and, for `write_back`,
 [scheduler §3.1](../design/scheduler.md#31-p--prefill-worker) and, on the
 fused role,
 [§3.3](../design/scheduler.md#33-fused--one-engine-everything-local).
+
+### Proactive Device eviction
+
+By default, the scheduler evicts cached blocks on demand. To spread the
+work across rounds under sustained cache pressure, enable prefix caching
+and set both options together.
+
+```bash
+--kv-cache-proactive-eviction-watermark 0.95 \
+--kv-cache-proactive-eviction-fraction 0.5
+```
+
+The watermark is the target fraction of Device KV capacity in use and
+must be between 0 and 1, exclusive. The fraction sets how much of the
+remaining gap to recover per round and must be greater than 0 and at most
+1. At 99% occupancy, the settings above target 97% in the next round.
+Live references and cache layout can limit reclamation. Admission can
+still use all available space.
+
+Smaller, more frequent evictions can reduce tail latency when a full cache
+would otherwise trigger a large eviction during admission. They can also
+increase total scheduling CPU time, especially when each round places
+write-backs on Host. Compare both planning CPU time per token and high
+percentiles of the interval between batches on your workload.
+
+Omit both options to disable proactive eviction. They are incompatible
+with `--disable-prefix-caching` and the encode role.
 
 ### Host L2 sizing
 
@@ -191,6 +231,60 @@ they usually do on pipeline stages, which store different layers, so with
 `--pipeline-parallel-size > 1` size Host L2 with `--kvstore-ratio` rather
 than `--kvstore-size`.
 
+### Lossless Host KV compression
+
+Use `--kvstore-huffman-config` to pack more full-history KV blocks into each
+Host L2 parent. It is off by default. This requires a single rank, local L2
+with kernel IO, prefix caching, LRU and `write_back`. Shared L2, L3, Disk and
+peer prefix sharing cannot participate in local overflow reservations.
+
+For a layout that normally fits two KV blocks per parent, one possible
+configuration is
+
+```sh
+--kvstore-write-policy write_back \
+--kvstore-huffman-config '{"packing":3,"online":{"target_pages":96,"groups_per_kind":16}}'
+```
+
+- `packing` is the requested number of KV blocks per parent. Choose a value
+  above the raw packing. The worker derives the aligned slot size from its
+  merged target and draft layout. If multiple full-history groups exist,
+  specify `group_id`. Each participating layer needs equal-size K and V fields
+  in a common byte arena.
+- The scheduler reserves one overflow slot per codec page of up to 64
+  tokens before write-back. Slots share the Host L2 pool with KV and state
+  blocks. The write acknowledgment frees unused slots. A raw page retains
+  its slot until the last reference to the KV block is released. Empty
+  parents return to the shared pool. A write must fit as a whole, including
+  its temporary reservations. The `Host Huffman L2` startup log reports
+  `tail_slots_per_parent`, the number of slots per overflow parent.
+- `chunk_blocks` optionally sets the maximum KV blocks processed together on
+  the GPU, up to the Device group's block count. By default the raw buffer
+  in each direction fits 32 MiB or one larger block, capped by that count.
+  Larger chunks reduce launches but increase GPU memory use. For example,
+  with 3.25 MiB blocks, setting `"chunk_blocks":64` instead of the default 9
+  adds about 715 MiB across both directions, including slots and tails.
+  This does not reduce the tails reserved for the whole write.
+- Choose exactly one codebook source. `online` learns from the first
+  `target_pages` codec pages on each start. All pages written during calibration and
+  background table construction use raw storage and retain their tails.
+  A later write installs the finished table for subsequent encoding.
+  For reuse, replace
+  `"online":{...}` with `"table_path":"/path/to/table.npz"` on the worker.
+
+For offline calibration, save a representative sample as a `uint8` NumPy
+array with axes `[page, K/V, layer, token, byte channel]`, keys first.
+Use the serving model's consumer order and omit padding and unused rows.
+
+```sh
+python -m tokenspeed.runtime.cache.l2.calibrate_kv pages.npy tables.npz --groups-per-kind 16
+```
+
+Choose at most one group per layer-channel pair and at most 128 per kind.
+The saved table covers all 256 byte values, including unseen ones. Reuse it
+across starts with the same model and layout. A shape check cannot detect
+a change in field order.
+
 ### Requirements and deployment
 
 L3 requires Host L2 (omit `--disable-kvstore`) and currently supports PP=1.
@@ -238,7 +332,14 @@ separate DRAM provider over RDMA:
 
 Set `local_hostname` to this node's reachable address. For RDMA, validate
 connectivity between all clients and providers and set `device_name` when a
-specific HCA is required. The default protocol is `tcp`; choose `rdma`
+specific HCA is required. `device_name` applies to every rank on the node. To
+give each rank the NICs nearest its GPU, set `device_names` instead: a list
+indexed by local GPU, as in the [shared L2 pool](#shared-l2-pool-configuration),
+with one entry for each local GPU index. On a two-GPU node,
+`["rdma0", "rdma1"]` gives GPU 0 `rdma0` and GPU 1 `rdma1`. Each rank then
+registers its share of Host memory
+on its own NICs only, rather than every rank registering on every NIC. Set one
+or the other, not both. The default protocol is `tcp`; choose `rdma`
 explicitly. Without JSON connection settings, the client reads
 `MOONCAKE_MASTER` / `MOONCAKE_CLIENT` and the other Mooncake environment
 settings. `global_segment_size` defaults to 4 GiB, so explicitly set `0` for
@@ -409,7 +510,7 @@ owner, then the providers, then the engines.
   | `--num-providers K` | Provider processes to wait for (a node may run several). The pool is built when all `K` have joined and the first rank reports its cache geometry: the owner takes that rank's LCM block size and cuts each provider's bytes into whole blocks (a provider smaller than one block stops the pool from being built: every rank's start fails with that provider's name and both byte counts). The pool's size is fixed from then on. |
   | `--headroom-lcm-blocks H` | When fewer than `H/2` LCM blocks are empty, a write evicts back up to `H` in one pass. |
   | `--client-timeout-s S` | A rank silent for `S` seconds loses its pins and reservations, and the owner answers its next request with an error, which stops the rank's engine. A rank pings the owner whenever it has had no release or touch to send for 5 seconds; a ping fails after at most the rank's `request_timeout_ms`, and the engine's loop reads the failure at the head of its next round (an idle rank runs a round about every 10 ms). A running rank that cannot reach the owner therefore stops about 5 seconds plus its `request_timeout_ms` after the owner last heard it: keep `S` well above that, so that it stops before the owner drops its pins, and well above any pause a rank process can take (the frozen rank under [Known limits](#known-limits)). |
-  | `--checkpoint-retention-requests R` | `--checkpoint-retention-requests` of the scheduler, counted over the lookups of every rank together, hit or miss. A rank sends one lookup for each new prompt its own GPU cache does not cover already; a prompt it covers sends none and is not counted. A rank's own default is 16 x its batch size; for the pool use about 16 x the sum of the ranks' batch sizes. `0` ranks every entry by its own last use. |
+  | `--checkpoint-retention-requests R` | `--checkpoint-retention-requests` of the scheduler, counted over the lookups of every rank together, hit or miss. One prompt can count twice if the owner handles both a provisional lookup during a forward and its admission refresh. Each counts even on a miss or if the rank later discards the reply. A Device-only hit that requires no owner lookup does not count. A rank's own default is 16 x its batch size; for the pool use about 16 x the sum of the ranks' batch sizes. `0` ranks every entry by its own last use. |
   | `--checkpoint-retention-leaf-distance D` | As the scheduler's option of that name. |
 
 * `provider --owner-address ADDRESS --hostname HOST --device-name NICS --bytes B`: one

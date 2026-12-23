@@ -35,6 +35,7 @@ from typing import NamedTuple
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention.dsa import dsa_decode
+from tokenspeed_kernel.ops.attention.dsa import flashinfer as leaf
 from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     _flashinfer_batch_invariant_dsa_impl,
 )
@@ -142,6 +143,52 @@ def test_matches_triton_and_masks_rows_without_slots(heads, dtype, width):
         return_lse=False,
     )
     assert torch.equal(plain.reshape(-1, heads, RANK)[~empty], out[~empty].bfloat16())
+
+
+@pytest.mark.parametrize("rows", [1, 8, 64, 512])
+@pytest.mark.parametrize("garbage", ["nan", "inf", "random"])
+def test_core_writes_neg_inf_lse_for_empty_rows_over_any_buffer(rows, garbage):
+    """The leaf masks nothing after the core: FlashInfer's core must write LSE
+    -inf for every row this rank holds no slots of, whatever the buffer held."""
+    inputs = _inputs(96, torch.float8_e4m3fn, rows=rows, seed=1215 + rows)
+    # Every third row has no slots on this rank, the others 300 live ones.
+    counts = torch.full_like(inputs.counts, 300)
+    counts[::3] = 0
+    slots = torch.randint(
+        0, SLOTS, inputs.slots.shape, device="cuda", dtype=torch.int32
+    )
+    plan, seen = leaf._batch_invariant_plan(inputs.q, 96, ROPE)
+    out = torch.empty((rows, 96, RANK), device="cuda", dtype=torch.bfloat16)
+    lse = torch.empty((rows, 96), device="cuda", dtype=torch.float32)
+
+    def run():
+        plan.run(
+            inputs.q,
+            inputs.kv,
+            slots,
+            counts,
+            out=out,
+            lse=lse,
+            return_lse=True,
+            softmax_scale=SCALE,
+            validate=False,
+        )
+
+    if rows not in seen:
+        leaf._run_first_row_count(run, inputs.q.device)
+        seen.add(rows)
+    if garbage == "random":
+        lse.copy_(torch.randn(lse.shape, device="cuda") * 100)
+    else:
+        lse.fill_(float(garbage))
+    run()
+    empty = counts == 0
+    assert torch.isneginf(lse[empty]).all() and torch.isfinite(out[empty]).all(), (
+        "FlashInfer's batch-invariant sparse MLA no longer writes LSE -inf for "
+        "rows without slots: restore mask_empty_lse_rows (#4629) after the core "
+        "in _flashinfer_batch_invariant_dsa_impl"
+    )
+    assert torch.isfinite(lse[~empty]).all()
 
 
 def test_rows_keep_their_bits_in_any_call():

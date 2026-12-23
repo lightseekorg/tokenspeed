@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """GLM-5.3-Flash config protocol tests (cheap, no GPU)."""
 
 from __future__ import annotations
@@ -160,14 +180,8 @@ class TestGlm53FlashConfigTests:
         assert (len(config.linear_layer_ids)) == (_NUM_KDA)
         assert (len(config.full_attention_layer_ids)) == (_NUM_DSA)
         assert (config.full_attention_layer_ids) == (list(range(3, 45, 4)))
-        assert (config.layer_types[:4]) == (
-            [
-                "linear_attention",
-                "linear_attention",
-                "linear_attention",
-                "deepseek_sparse_attention",
-            ]
-        )
+        assert [config.is_kda_layer(i) for i in range(4)] == [True, True, True, False]
+        assert [config.is_dsa_layer(i) for i in range(4)] == [False, False, False, True]
         assert (config.layers_block_type[:4]) == (
             ["linear_attention", "linear_attention", "linear_attention", "attention"]
         )
@@ -204,14 +218,8 @@ class TestGlm53FlashConfigTests:
         assert (config.gate_lower_bound) == (-3.0)
         assert (config.linear_layer_ids) == ([0, 2])
         assert (config.full_attention_layer_ids) == ([1, 3])
-        assert (config.layer_types) == (
-            [
-                "linear_attention",
-                "deepseek_sparse_attention",
-                "linear_attention",
-                "deepseek_sparse_attention",
-            ]
-        )
+        assert [config.is_kda_layer(i) for i in range(4)] == [True, False, True, False]
+        assert [config.is_dsa_layer(i) for i in range(4)] == [False, True, False, True]
 
     def test_legacy_linear_attention_fields_materialize_nested_config(self):
         config = Glm53FlashTextConfig(

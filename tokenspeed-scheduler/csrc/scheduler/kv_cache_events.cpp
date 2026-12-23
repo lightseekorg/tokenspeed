@@ -81,7 +81,8 @@ std::uint64_t HashKvBlock(std::span<const std::int32_t> token_ids, std::optional
     return hash;
 }
 
-KvEventPrefixView::KvEventPrefixView(KvEventPrefixView&& other)
+// Moving std::deque<Node> allocates a replacement map in libstdc++ 13.
+KvEventPrefixView::KvEventPrefixView(KvEventPrefixView&& other) noexcept(false)
     : node_storage_{std::move(other.node_storage_)},
       free_nodes_{std::exchange(other.free_nodes_, nullptr)},
       nodes_{std::move(other.nodes_)},
@@ -95,7 +96,7 @@ KvEventPrefixView::KvEventPrefixView(KvEventPrefixView&& other)
       bucket_scratch_{std::move(other.bucket_scratch_)},
       bucket_counts_{std::move(other.bucket_counts_)} {}
 
-KvEventPrefixView& KvEventPrefixView::operator=(KvEventPrefixView&& other) {
+KvEventPrefixView& KvEventPrefixView::operator=(KvEventPrefixView&& other) noexcept {
     if (this != &other) {
         nodes_ = FlatPointerIndex<Node*, std::uint64_t, NodeHashOf, HashU64>{nullptr};
         node_storage_ = std::move(other.node_storage_);
@@ -312,11 +313,6 @@ KvEventBatch KvEventPrefixView::ApplyMutations(std::span<const KvEventMutation> 
     return applyMutationsImpl<false>(mutations, nullptr);
 }
 
-KvEventBatch KvEventPrefixView::applyMutationsForTest(std::span<const KvEventMutation> mutations, ApplyStats& stats) {
-    stats = {};
-    return applyMutationsImpl<true>(mutations, &stats);
-}
-
 template <bool TrackStats>
 KvEventBatch KvEventPrefixView::applyMutationsImpl(std::span<const KvEventMutation> mutations, ApplyStats* stats) {
     if (mutations.empty()) return {};
@@ -505,6 +501,10 @@ KvEventBatch KvEventPrefixView::applyMutationsImpl(std::span<const KvEventMutati
     removed_candidates_.clear();
     return result;
 }
+
+#ifdef TOKENSPEED_SCHEDULER_TESTING
+template KvEventBatch KvEventPrefixView::applyMutationsImpl<true>(std::span<const KvEventMutation>, ApplyStats*);
+#endif
 
 void KvEventBatch::Reserve(std::size_t events, std::size_t hashes, std::size_t tokens) {
     if (events == 0) return;

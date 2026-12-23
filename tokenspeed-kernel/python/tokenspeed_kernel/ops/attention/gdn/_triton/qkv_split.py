@@ -72,7 +72,7 @@ def _fused_qkv_split_kernel(
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    i_t = tl.program_id(0)
+    i_t = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_SIZE)
 
     q_dim: tl.constexpr = NUM_Q_HEADS * HEAD_Q
@@ -186,7 +186,7 @@ def _fused_qkv_split_l2norm_kernel(  # noqa: E501
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    i_t = tl.program_id(0)
+    i_t = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_SIZE)
 
     q_dim: tl.constexpr = NUM_Q_HEADS * HEAD_Q
@@ -418,9 +418,11 @@ def _pack_gdn_projection_kernel(
     stride_a,
     stride_b,
     QKV_DIM: tl.constexpr,
-    NUM_V_HEADS: tl.constexpr,
+    NUM_A_COLS: tl.constexpr,
+    NUM_B_COLS: tl.constexpr,
     BLOCK: tl.constexpr,
-    BLOCK_GATES: tl.constexpr,
+    BLOCK_A: tl.constexpr,
+    BLOCK_B: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     if ENABLE_PDL:
@@ -438,29 +440,31 @@ def _pack_gdn_projection_kernel(
     )
     # One tile owns each row's gates.
     if tile == 0:
-        heads = tl.arange(0, BLOCK_GATES)
-        gates = heads < NUM_V_HEADS
+        a_cols = tl.arange(0, BLOCK_A)
+        a_mask = a_cols < NUM_A_COLS
         tl.store(
-            b_out + row * NUM_V_HEADS + heads,
-            tl.load(b + row * stride_b + heads, mask=gates),
-            mask=gates,
+            a_out + row * NUM_A_COLS + a_cols,
+            tl.load(a + row * stride_a + a_cols, mask=a_mask),
+            mask=a_mask,
         )
+        b_cols = tl.arange(0, BLOCK_B)
+        b_mask = b_cols < NUM_B_COLS
         tl.store(
-            a_out + row * NUM_V_HEADS + heads,
-            tl.load(a + row * stride_a + heads, mask=gates),
-            mask=gates,
+            b_out + row * NUM_B_COLS + b_cols,
+            tl.load(b + row * stride_b + b_cols, mask=b_mask),
+            mask=b_mask,
         )
 
 
 def pack_gdn_projection(
     mixed_qkv: torch.Tensor, a: torch.Tensor, b: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Dense copies of a GDN input projection's row-strided views, in one launch.
+    """Dense copies of a GDN/GDP input projection's row-strided views, in one launch.
 
     Args:
         mixed_qkv: ``[T, qkv_dim]`` conv input, unit inner stride.
         a: ``[T, num_v_heads]`` decay input, unit inner stride.
-        b: ``[T, num_v_heads]`` beta gate input, unit inner stride.
+        b: ``[T, num_v_heads * num_householder]`` beta gate input, unit inner stride.
 
     Returns:
         Contiguous ``(mixed_qkv, a, b)`` with the inputs' shapes and dtypes.
@@ -468,9 +472,10 @@ def pack_gdn_projection(
     if any(t.stride(-1) != 1 for t in (mixed_qkv, a, b)):
         raise ValueError("pack_gdn_projection needs unit inner strides")
     rows, qkv_dim = mixed_qkv.shape
-    num_v_heads = a.shape[1]
-    if a.shape != (rows, num_v_heads) or b.shape != (rows, num_v_heads):
-        raise ValueError("pack_gdn_projection needs [T, num_v_heads] gates")
+    num_a_cols = a.shape[1]
+    num_b_cols = b.shape[1]
+    if a.shape != (rows, num_a_cols) or b.shape != (rows, num_b_cols):
+        raise ValueError("pack_gdn_projection needs 2D [T, cols] gates")
     outputs = tuple(
         torch.empty(t.shape, dtype=t.dtype, device=t.device) for t in (mixed_qkv, a, b)
     )
@@ -487,9 +492,11 @@ def pack_gdn_projection(
         a.stride(0),
         b.stride(0),
         QKV_DIM=qkv_dim,
-        NUM_V_HEADS=num_v_heads,
+        NUM_A_COLS=num_a_cols,
+        NUM_B_COLS=num_b_cols,
         BLOCK=block,
-        BLOCK_GATES=triton.next_power_of_2(num_v_heads),
+        BLOCK_A=triton.next_power_of_2(num_a_cols),
+        BLOCK_B=triton.next_power_of_2(num_b_cols),
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),
     )

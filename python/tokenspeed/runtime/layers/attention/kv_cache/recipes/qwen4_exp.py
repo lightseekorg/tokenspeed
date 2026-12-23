@@ -303,6 +303,21 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
                 "FP8 QSA index scoring requires FlatKV, ordinary decode and non-bitwise numerics"
             )
         ratio = self._qsa_compress_ratio
+        fp8_index = envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX.get()
+        if fp8_index and (
+            not self.uses_flat_kv
+            or self.server_args.decode_monokernel
+            or self.server_args.numerics in BITWISE_ENVELOPES
+        ):
+            raise ValueError(
+                "FP8 QSA indexing requires FlatKV, ordinary decode and non-bitwise numerics"
+            )
+        if fp8_score and fp8_index:
+            raise ValueError(
+                "FP8 QSA index scoring copies a BF16 index and cannot be combined "
+                "with FP8 QSA indexing"
+            )
+        compressed_dtype = torch.float8_e4m3fn if fp8_index else torch.bfloat16
         compressed_fields = []
         recent_fields = []
         for unit, (layer_id, index_dim) in enumerate(self._qsa_layers):
@@ -332,7 +347,7 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
                     qsa_compressed_field(layer_id),
                     f"unit.{2 * unit}",
                     (QWEN4_EXP_QSA_COMPRESSED_ROWS_PER_PAGE, 1, index_dim),
-                    cache_dtype_name(torch.bfloat16),
+                    cache_dtype_name(compressed_dtype),
                 )
             )
             if fp8_score and layer_id < self.num_target_layers:

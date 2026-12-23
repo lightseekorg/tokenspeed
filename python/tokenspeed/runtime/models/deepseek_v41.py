@@ -86,6 +86,7 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
     rope_quantize_fp8_grouped,
     rope_weights_inplace,
 )
+from tokenspeed_kernel.ops.communication import DeferredExpertRows
 from tokenspeed_kernel.ops.gemm import (
     dsv4_linear_fp32,
     fp8_projection,
@@ -93,26 +94,30 @@ from tokenspeed_kernel.ops.gemm import (
     grouped_bf16_projection_quantize_fp8,
     grouped_fp8_projection,
     grouped_fp8_projection_quantize_fp8,
+    grouped_mxfp8_projection_quantize_fp8,
     has_grouped_fp8_projection,
+    has_grouped_mxfp8_projection,
     mm,
     plan_fp8_projection,
     plan_grouped_fp8_output_projection,
     prepare_fp8_projection,
     prepare_grouped_fp8_projection,
+    prepare_grouped_mxfp8_projection,
     prepare_mxfp8_weight_scales,
     quantize_grouped_fp8_projection_input,
     warmup_fp8_projection,
     warmup_fp8_projections,
+    warmup_grouped_mxfp8_projection,
 )
 from tokenspeed_kernel.ops.moe import (
     MEGA_GATE_MIN_TOKENS,
     MegaMoEStagingBuffers,
-    deep_gemm,
     mega_gate_warmup_token_counts,
     moe_topk,
 )
 from tokenspeed_kernel.ops.moe import record_expert_load as kernel_record_expert_load
 from tokenspeed_kernel.ops.quantization import (
+    MXFP8Rows,
     plan_rmsnorm_quantize_fp8_group32,
     quantize_fp8,
     rmsnorm_quantize_fp8_group32,
@@ -191,7 +196,7 @@ from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.loader import build_moe_checkpoint_loader
 from tokenspeed.runtime.layers.moe.schema import ExpertCheckpointSchema
 from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
-from tokenspeed.runtime.layers.moe.utils import get_moe_backend
+from tokenspeed.runtime.layers.moe.utils import get_moe_backend, moe_live_requests
 from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.layers.parameter import ModelWeightParameter
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -221,7 +226,10 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
     is_engram_embed_checkpoint_name,
     resolve_engram_host_alloc,
 )
-from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE, V41GateRows
+from tokenspeed.runtime.models.deepseek_v41_moe import (
+    DeepseekV4MoE,
+    V41GateRows,
+)
 from tokenspeed.runtime.models.deepseek_v41_monokernel import DeepseekV41Monokernel
 from tokenspeed.runtime.models.deepseek_v41_vision import DeepseekV41Vision
 from tokenspeed.runtime.moe.expert_location import (
@@ -1832,6 +1840,11 @@ class DeepseekV41Attention(nn.Module):
             ),
         )
         self.register_buffer("wo_a_scales", None, persistent=False)
+        # CDNA4 decode: an E4M3 copy of the BF16 wo_a (exact for an FP8
+        # checkpoint) and its UE8M0 scales, for the grouped MXFP8 kernel; set
+        # by prepare_output_projections when a kernel serves it.
+        self.register_buffer("wo_a_decode_weight", None, persistent=False)
+        self.register_buffer("wo_a_decode_scales", None, persistent=False)
         # Decided by the first prepare_output_projections once wo_a runs in
         # FP8: True when wo_b reads wo_a's FP8 output through an FP8 kernel,
         # with wo_b_scales derived from its loaded scales; False keeps wo_b's
@@ -1987,6 +2000,8 @@ class DeepseekV41Attention(nn.Module):
                 torch.bfloat16, solution="triton"
             )
         if not self.wo_a_fp8:
+            if self.wo_a.weight.is_cuda and current_platform().is_cdna4:
+                self._prepare_wo_a_decode_weight()
             return
         prepared = prepare_grouped_fp8_projection(
             self.wo_a.weight, self.wo_a_scale_inv, self.n_local_groups
@@ -2048,6 +2063,22 @@ class DeepseekV41Attention(nn.Module):
                     self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1),
                     self.wo_b.weight,
                 )
+
+    def _prepare_wo_a_decode_weight(self) -> None:
+        prepared = prepare_grouped_mxfp8_projection(
+            self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+        )
+        if prepared is None:
+            if self.wo_a_decode_weight is not None:
+                # A graph may still read the FP8 copy at its old address.
+                raise ValueError("V4.1 wo_a decode weight is no longer exact FP8")
+            return
+        weight, scales = prepared
+        if self.wo_a_decode_weight is None:
+            self.wo_a_decode_weight, self.wo_a_decode_scales = weight, scales
+        else:
+            self.wo_a_decode_weight.copy_(weight)
+            self.wo_a_decode_scales.copy_(scales)
 
     def warmup_output_projections(self, max_tokens: int) -> None:
         """Compile the FP8 wo_a/wo_b kernels for every count up to max_tokens."""
@@ -2369,13 +2400,12 @@ class DeepseekV41Attention(nn.Module):
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
         reduce_output: bool,
-        hidden_codes: torch.Tensor | None = None,
-        hidden_scales: torch.Tensor | None = None,
+        hidden_fp8: MXFP8Rows | None = None,
         decoder_view: V41DecoderView | None = None,
     ) -> torch.Tensor:
         """Return the attention output, reducing its TP partial when requested.
 
-        hidden_codes/hidden_scales optionally carry hidden_states already
+        hidden_fp8 optionally carries hidden_states already
         quantized for wq_a_wkv (group-32 E4M3 codes and UE8M0 scales).
         decoder_view is supplied for the replayed CED source whose global KV
         the encoder has already written.
@@ -2387,8 +2417,7 @@ class DeepseekV41Attention(nn.Module):
                 hidden_states,
                 ctx,
                 reduce_output,
-                hidden_codes,
-                hidden_scales,
+                hidden_fp8,
                 decoder_source=True,
             )
         if decoder_view is not None or (
@@ -2402,7 +2431,7 @@ class DeepseekV41Attention(nn.Module):
             and (self.compressor is None or self.compressor.ratio == 2)
         ):
             return self._forward_with_prefill_stage(
-                positions, hidden_states, ctx, hidden_codes, hidden_scales
+                positions, hidden_states, ctx, hidden_fp8
             )
         if self._splits_prefill_attention(ctx, hidden_states):
             return self._forward_split_prefill(
@@ -2410,8 +2439,7 @@ class DeepseekV41Attention(nn.Module):
                 hidden_states,
                 ctx,
                 reduce_output,
-                hidden_codes,
-                hidden_scales,
+                hidden_fp8,
                 decoder_source=False,
             )
 
@@ -2430,14 +2458,13 @@ class DeepseekV41Attention(nn.Module):
                 hidden_states.shape[0],
                 zeroed=False,
             )
-        # Separate tensor arguments let the break borrow their graph storage.
+        # A frozen MXFP8Rows lets the break borrow both tensors as weak views.
         out = self._attention(
             positions,
             hidden_states,
             ctx,
             reduce_output,
-            hidden_codes,
-            hidden_scales,
+            hidden_fp8,
             handoff_codes=handoff_codes,
             handoff_scales=handoff_scales,
         )
@@ -2454,15 +2481,14 @@ class DeepseekV41Attention(nn.Module):
     def _project_qkv(
         self,
         hidden: torch.Tensor,
-        codes: torch.Tensor | None,
-        scales: torch.Tensor | None,
+        hidden_fp8: MXFP8Rows | None,
     ) -> torch.Tensor:
         if hidden.shape[0] == 0:
             return hidden.new_empty((0, self.q_norm.weight.numel() + self.head_dim))
         qkv, _ = self.wq_a_wkv(
-            hidden if codes is None else codes,
-            block_scale=scales,
-            output_dtype=None if codes is None else hidden.dtype,
+            hidden if hidden_fp8 is None else hidden_fp8.codes,
+            block_scale=None if hidden_fp8 is None else hidden_fp8.scales,
+            output_dtype=None if hidden_fp8 is None else hidden.dtype,
         )
         return qkv
 
@@ -2521,7 +2547,7 @@ class DeepseekV41Attention(nn.Module):
             )
         return q, index_q, swa
 
-    def _forward_with_prefill_stage(self, positions, hidden, ctx, codes, scales):
+    def _forward_with_prefill_stage(self, positions, hidden, ctx, hidden_fp8):
         """Run the staged attention. The replayed source already has its global KV."""
         backend = ctx.attn_backend
         decoder = self.layer_id >= self.ced_decoder_start
@@ -2563,7 +2589,7 @@ class DeepseekV41Attention(nn.Module):
                 if write_kv:
                     self.write_prefill_kv(hidden, ctx)
             q, index_q, swa = self._prefill_queries(
-                self._project_qkv(hidden, codes, scales), indexer
+                self._project_qkv(hidden, hidden_fp8), indexer
             )
 
         rope = self.rotary_emb.cos_sin_cache
@@ -2642,8 +2668,7 @@ class DeepseekV41Attention(nn.Module):
         hidden,
         ctx,
         reduce_output,
-        hidden_codes,
-        hidden_scales,
+        hidden_fp8,
         decoder_source,
     ):
         """Capture token-local projections around an eager attention core.
@@ -2651,7 +2676,7 @@ class DeepseekV41Attention(nn.Module):
         ``decoder_source`` runs the CED source on the decoder's retained rows;
         the encoder already wrote its global KV.
         """
-        qkv = self._project_qkv(hidden, hidden_codes, hidden_scales)
+        qkv = self._project_qkv(hidden, hidden_fp8)
         qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
         indexer = self.indexer
         index_fp8 = indexer is not None and isinstance(
@@ -2688,7 +2713,9 @@ class DeepseekV41Attention(nn.Module):
         out = self._prefill_attention_core(
             hidden, q, swa, index_q, index_weights, ctx, decoder_source
         )
-        return self._project_output(out, positions, reduce_output)
+        return self._project_output(
+            out, positions, reduce_output, target=self._output_target(out.shape[0], out)
+        )
 
     @break_point
     def _write_source_kv(self, hidden, ctx):
@@ -2773,29 +2800,59 @@ class DeepseekV41Attention(nn.Module):
             return self.rotary_emb.inverse_cos_sin_cache
         return None
 
-    def _project_output(self, out, positions, reduce_output):
-        """Project BF16 attention rows through wo_a and wo_b.
+    def _output_target(self, rows, like):
+        if self.mapping.attn.head_tp_size == 1:
+            return None
+        return _all_reduce_output(
+            (rows, self.wo_b.output_size), like, self.mapping.attn.head_tp_group
+        )
 
-        ``out`` is [T, local heads, 512].
+    def _project_output_mxfp8(self, codes, scales, reduce_output):
+        """Project MXFP8 attention rows through the FP8 copy of wo_a and wo_b.
+
+        ``codes`` is E4M3 [T, heads, 512] and ``scales`` its UE8M0 [T, heads
+        * 16]; only the first local heads project.
         """
-        weight = self.wo_a.weight.reshape(self.n_local_groups, self.o_lora_rank, -1)
-        target = None
-        if self.mapping.attn.head_tp_size > 1:
-            target = _all_reduce_output(
-                (out.shape[0], self.wo_b.output_size),
+        rows = codes.shape[0]
+        target = self._output_target(rows, self.wo_a.weight)
+        codes, scales = grouped_mxfp8_projection_quantize_fp8(
+            codes[:, : self.n_local_heads].reshape(rows, self.n_local_groups, -1),
+            scales[:, : self.n_local_heads * self.head_dim // 32],
+            self.wo_a_decode_weight,
+            self.wo_a_decode_scales,
+        )
+        out, _ = self.wo_b(codes, scale=scales, out=target)
+        if self.mapping.attn.head_tp_size > 1 and reduce_output:
+            out = all_reduce(
                 out,
-                self.mapping.attn.head_tp_group,
+                group=self.mapping.attn.head_tp_group,
+                backend=None,
+                op=torch.distributed.ReduceOp.SUM,
             )
+        return out
+
+    def _project_output(
+        self,
+        out: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        positions: torch.Tensor,
+        reduce_output: bool,
+        *,
+        target: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Project BF16 heads or canonical grouped FP8 codes and scales."""
+        weight = self.wo_a.weight.reshape(self.n_local_groups, self.o_lora_rank, -1)
         method = self.wo_b.quant_method
         if self.wo_a_fp8:
-            # One kernel undoes RoPE and casts every 32 channels to FP8, as the
-            # reference rounds o before wo_a. Only CDNA attention rotates back
-            # itself, and no grouped FP8 kernel serves CDNA.
-            codes, scales = self.rotary_emb.inverse_quantize_grouped(
-                out, positions, self.n_local_groups
+            codes, scales = (
+                out
+                if isinstance(out, tuple)
+                else self.rotary_emb.inverse_quantize_grouped(
+                    out[:, : self.n_local_heads], positions, self.n_local_groups
+                )
             )
             out = self._project_fp8(codes, scales, weight, self.wo_a_scales, target)
         else:
+            out = out[:, : self.n_local_heads]
             if self._out_rope_cache(out) is None:
                 out = self.rotary_emb.apply_owned(out, positions, True)
             grouped = out.reshape(out.shape[0], self.n_local_groups, -1)
@@ -2848,8 +2905,7 @@ class DeepseekV41Attention(nn.Module):
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
         reduce_output: bool,
-        hidden_codes: torch.Tensor | None,
-        hidden_scales: torch.Tensor | None,
+        hidden_fp8: MXFP8Rows | None,
         *,
         handoff_codes: torch.Tensor | None,
         handoff_scales: torch.Tensor | None,
@@ -2896,15 +2952,11 @@ class DeepseekV41Attention(nn.Module):
         # Prefill buckets pad token-local compute; cache writes and selection
         # must use only the live rows, including the decode suffix of a mixed batch.
         if current_forward_ctx() is not None:
-            positions, hidden_states, hidden_codes, hidden_scales = (
-                slice_to_real_tokens(
-                    source_count,
-                    positions,
-                    hidden_states,
-                    hidden_codes,
-                    hidden_scales,
-                )
+            positions, hidden_states = slice_to_real_tokens(
+                source_count, positions, hidden_states
             )
+            if hidden_fp8 is not None:
+                hidden_fp8 = hidden_fp8.leading(source_count)
         if (
             positions.shape != (source_count,)
             or positions.numel() != hidden_states.shape[0]
@@ -2958,7 +3010,7 @@ class DeepseekV41Attention(nn.Module):
                 "page-planar SWA MXFP8 and compressed NVFP4 KV"
             )
         fused_output = fused_decode or canonical_attention
-        qkv = self._project_qkv(hidden_states, hidden_codes, hidden_scales)
+        qkv = self._project_qkv(hidden_states, hidden_fp8)
         qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
         index_q, index_weights, index_group, prepared = None, None, None, None
         needs_scores = False
@@ -2984,6 +3036,13 @@ class DeepseekV41Attention(nn.Module):
             ("canonical" if rows.keep_rows is not None else "packed_int16")
             if canonical_attention
             else self._q_scale_layout(rows.keep_rows, fused_decode)
+        )
+        can_overlap_index = (
+            self.is_index_source
+            and hidden_states.is_cuda
+            and hidden_states.numel() > 0
+            and self.stream_fork.aux_stream is not None
+            and self.stream_fork.aux_stream.device == hidden_states.device
         )
         need_normalized = (
             (rows.keep_rows is not None)
@@ -3016,16 +3075,19 @@ class DeepseekV41Attention(nn.Module):
             # Write the scales in a layout every projection sharing them reads
             # as given. Narrowing forces canonical: only it selects by row.
             q_norm_result = None
+            # CDNA5 keeps query RoPE inside the stream fork.
+            rotates_decode_query = fused_decode or (
+                not canonical_attention and current_platform().is_cdna4
+            )
             if (
                 mode.is_decode()
-                and not fused_decode
-                and not canonical_attention
+                and rotates_decode_query
+                # With the indexer on the auxiliary stream, keep the SWA
+                # write after the Q projection so the two can overlap.
+                and not (fused_decode and can_overlap_index)
                 and rows.keep_rows is None
                 and query_gather is None
             ):
-                # Where the backend fuses them (gfx950), this step's SWA rows
-                # are written in the q latent's norm launch, and the attention
-                # rotates the query itself.
                 self.rotary_emb._prepare_cache(swa.device)
                 q_norm_result = backend.write_decode_swa_with_q_norm(
                     self.layer_id,
@@ -3042,8 +3104,11 @@ class DeepseekV41Attention(nn.Module):
                     swa_norm_weight=self.kv_norm.weight,
                     swa_norm_eps=self.kv_norm.variance_epsilon,
                 )
-            decode_query_rope = q_norm_result is not None
-            if decode_query_rope:
+            swa_written_with_q_norm = q_norm_result is not None
+            # FlashMLA already rotates Q in fused decode. Only the other
+            # path needs a separate query RoPE table in forward_v41.
+            decode_query_rope = swa_written_with_q_norm and not fused_decode
+            if swa_written_with_q_norm:
                 qr, q_input, q_scale = q_norm_result
             else:
                 qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
@@ -3057,6 +3122,7 @@ class DeepseekV41Attention(nn.Module):
                     plan=self._q_norm_quant_plan,
                 )
         else:
+            swa_written_with_q_norm = False
             decode_query_rope = False
             qr = q_input = _attention_norm(qr, self.q_norm) if qr.shape[0] else qr
             q_scale = None
@@ -3083,14 +3149,7 @@ class DeepseekV41Attention(nn.Module):
             and rows.keep_rows is None
             and partition is None
         )
-        overlap = (
-            (mode.is_decode() or prefill_overlap)
-            and self.is_index_source
-            and hidden_states.is_cuda
-            and hidden_states.numel() > 0
-            and self.stream_fork.aux_stream is not None
-            and self.stream_fork.aux_stream.device == hidden_states.device
-        )
+        overlap = (mode.is_decode() or prefill_overlap) and can_overlap_index
         consumer = torch.cuda.current_stream() if overlap else None
         if overlap:
             for tensor in (hidden_states, qr, positions, requests):
@@ -3340,9 +3399,24 @@ class DeepseekV41Attention(nn.Module):
             elif swa.shape[0]:
                 swa = _attention_norm(swa, self.kv_norm)
                 swa = self.rotary_emb.apply_owned(swa, positions, False)
-            swa_written = decode_query_rope
+            grouped_decode = None
             if (
-                not decode_query_rope
+                mode.is_decode()
+                and not defer_query_rope
+                and self.wo_a_fp8
+                and not fused_output
+                and query_gather is None
+                and isinstance(backend, DeepseekV41AttentionBackend)
+            ):
+                grouped_decode = backend.plan_grouped_decode(
+                    self.layer_id,
+                    q,
+                    self.n_local_groups,
+                    self.rotary_emb.inverse_cos_sin_cache,
+                )
+            swa_written = swa_written_with_q_norm
+            if (
+                not swa_written
                 and not fused_decode
                 and q.is_cuda
                 and mode.is_decode()
@@ -3370,10 +3444,11 @@ class DeepseekV41Attention(nn.Module):
                         swa_rope_cache=swa_rope_cache,
                         swa_norm_weight=swa_norm_weight,
                         swa_norm_eps=self.kv_norm.variance_epsilon,
-                        # The gfx950 attention takes the real heads: padding
-                        # would only add heads of zeros to its work.
+                        # Compact attention consumes the real heads directly.
                         heads_out=(
-                            self.n_local_heads if current_platform().is_cdna4 else None
+                            self.n_local_heads
+                            if grouped_decode is not None or current_platform().is_cdna4
+                            else None
                         ),
                     )
                 swa_written = padded is not None
@@ -3438,6 +3513,23 @@ class DeepseekV41Attention(nn.Module):
                         ):
                             tensor.record_stream(consumer)
         out_rope_cache = self._out_rope_cache(q)
+        # CDNA4 decode: the attention may hand wo_a group-32 MXFP8 codes.
+        mxfp8_out = (
+            self.wo_a_decode_weight is not None
+            and mode.is_decode()
+            and not fused_output
+            and handoff_codes is None
+            and out_rope_cache is not None
+            and backend.supports_mxfp8_output
+            and isinstance(self.wo_b.quant_method, _ReferenceFp8LinearMethod)
+            and self.wo_b.quant_method.prepared_weight_scales is None
+            and has_grouped_mxfp8_projection(
+                q.shape[0],
+                self.n_local_groups,
+                self.o_lora_rank,
+                self.wo_a.weight.shape[1],
+            )
+        )
         fp8_out = None
         if handoff_codes is not None:
             assert fused_decode and handoff_scales is not None
@@ -3455,10 +3547,15 @@ class DeepseekV41Attention(nn.Module):
             forward_mode=mode,
             index_q=index_q,
             index_weights=index_weights,
-            attn_sink=self._kernel_attn_sink(),
+            attn_sink=(
+                self.attn_sink
+                if grouped_decode is not None
+                else self._kernel_attn_sink()
+            ),
             softmax_scale=self.head_dim**-0.5,
             index_process_group=index_group,
             swa_rope_cache=swa_rope_cache,
+            grouped_decode=grouped_decode,
             swa_norm_weight=swa_norm_weight,
             swa_norm_eps=self.kv_norm.variance_epsilon,
             out_rope_cache=out_rope_cache,
@@ -3476,14 +3573,21 @@ class DeepseekV41Attention(nn.Module):
                 if defer_query_rope
                 else {}
             ),
+            **({"mxfp8_out": True} if mxfp8_out else {}),
         )
         if fp8_out is not None:
             return None
         if q.shape[0] == 0:
             return hidden_states[:0]
         if not fused_output:
+            # CDNA returns per-head codes. H16 already packs the projection groups.
+            if mxfp8_out and isinstance(out, tuple):
+                return self._project_output_mxfp8(*out, reduce_output)
             return self._project_output(
-                out[:, : self.n_local_heads], positions, reduce_output
+                out,
+                positions,
+                reduce_output,
+                target=self._output_target(hidden_states.shape[0], hidden_states),
             )
         # The fused weights exist only under head TP 1: nothing reduces here.
         codes, scales = out
@@ -3603,6 +3707,13 @@ class DeepseekV41MoE(DeepseekV4MoE):
                     prefix=add_prefix("shared_experts", prefix),
                 )
 
+    @property
+    def deferred_top_k(self) -> int | None:
+        """Route count for a collective that can finalize the expert output."""
+        if self.experts.supports_deferred_cuda_finalize:
+            return self.topk.topk_config.top_k
+        return None
+
     def _renormalize_routing_weights(self) -> bool:
         return self.config.norm_topk_prob and self.config.num_experts_per_tok > 1
 
@@ -3669,6 +3780,12 @@ class DeepseekV41MoE(DeepseekV4MoE):
         if out is not None:
             kwargs["out"] = out
             kwargs["topk_indices_dtype"] = out[1].dtype
+        elif self.use_mega_moe:
+            # DeepGEMM's bf16_mega_gate produces int64 IDs and MegaMoE's
+            # routing-staging kernel reads int64 directly, so keeping int64
+            # avoids a per-layer int64->int32 cast under CUDA-graph capture
+            # and EPLB.
+            kwargs["topk_indices_dtype"] = torch.int64
         config = self.topk.topk_config
         try:
             topk_weights, topk_ids = moe_topk(
@@ -3774,13 +3891,25 @@ class V41HCPost:
     or next-layer objects cross a layer boundary.
     """
 
-    x: torch.Tensor
+    x: torch.Tensor | DeferredExpertRows
     post: torch.Tensor
     comb: torch.Tensor
     reduce_group: Group | None
     # With a deferred reduction on AMD, the partial's second term (the MoE's
     # shared expert output), which the fused reduction adds itself.
     addend: torch.Tensor | None = None
+
+    def __post_init__(self):
+        if self.has_expert_rows and (
+            self.reduce_group is None or self.addend is not None
+        ):
+            raise ValueError(
+                "Deferred expert rows require an mHC reduction and own their shared output"
+            )
+
+    @property
+    def has_expert_rows(self) -> bool:
+        return isinstance(self.x, DeferredExpertRows)
 
     def finish(self, residual: torch.Tensor) -> torch.Tensor:
         """Materialize the HC stream at a stage end or before Engram.
@@ -3789,6 +3918,8 @@ class V41HCPost:
         (defers_all_reduce_to_mhc_post), it runs here, fused with the post
         (all_reduce_mhc_post, admitted by supports_all_reduce_mhc_post).
         """
+        if self.has_expert_rows:
+            raise RuntimeError("Deferred expert rows require the next attention norm")
         if self.reduce_group is None:
             return v41_hc_post(self.x, residual, self.post, self.comb)
         # all_reduce_mhc_norm boundaries prohibit deferral before the producer
@@ -3845,6 +3976,9 @@ class V41HCJoined:
 
 
 _MHC_ATTN_MAX_ROWS = 16
+# SM103 decode crossover where MegaMHC FP8 + DeepGEMM wq_a_wkv beats the
+# overlapped Triton mHC + FlashInfer projection path.
+_MHC_ATTN_MEGA_MIN_ROWS = 385
 # FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
 _MHC_FFN_MAX_ROWS = 336
 
@@ -3888,6 +4022,22 @@ def _v41_supports_reduce_fusion(
     return supports_all_reduce_mhc_norm(x, norm_weight, group)
 
 
+def _quantize_attention_input(
+    method, shifted_weight: torch.Tensor | None, pending: V41HCPost | V41HCJoined | None
+) -> bool:
+    """Request only a scale layout that the next QKV projection can read."""
+    if not isinstance(method, _ReferenceFp8LinearMethod):
+        return False
+    if isinstance(pending, V41HCPost) and pending.has_expert_rows:
+        return "swizzled" in method.activation_scale_layouts()
+    # The prepared join emits canonical scales, otherwise MegaMHC
+    # writes packed scales for the DeepGEMM projection.
+    return shifted_weight is not None or (
+        method.projection_weight_scales is not None
+        and method.projection_weight_scales.dtype in (torch.int16, torch.int32)
+    )
+
+
 def _v41_hc_post_pre(
     residual,
     pre_mix,
@@ -3912,19 +4062,25 @@ def _v41_hc_post_pre(
     Returns:
         Tuple ``(residual, x, mixes, quantized)`` containing the completed
         residual, optional normalized input, optional consumer coefficients,
-        and optional quantized outputs. When ``quantize_fp8`` is set and
-        MegaMHC serves the join, ``quantized`` is ``(codes, scales)``; with
-        ``fp8_staging`` (the FFN's MegaMoE staging buffers), MegaMHC writes
-        the codes and scales into those buffers and ``quantized`` is their
-        3-tuple ``x_quantized`` views. Otherwise ``quantized`` is ``None``.
+        and optional quantized outputs. Attention consumes MXFP8Rows with
+        row-addressable scales from MegaMHC or swizzled scales from the
+        routed all-reduce. The FFN consumes its routed destinations or
+        MegaMoE staging views. No quantized output is returned otherwise.
     """
     if pending is None:
         return residual, None, None, None
     if isinstance(pending, V41HCJoined):
         return residual, pending.x, (pending.pre, pending.post, pending.comb), None
-    if pending.reduce_group is not None and defers_all_reduce_to_mhc_post():
-        return pending.finish(residual), None, None, None
     if pending.reduce_group is not None:
+        if defers_all_reduce_to_mhc_post():
+            return pending.finish(residual), None, None, None
+        fp8_out = (
+            MXFP8Rows.empty_swizzled(
+                residual.shape[0], residual.shape[2], residual.device
+            )
+            if pending.has_expert_rows and quantize_fp8
+            else None
+        )
         residual, x = all_reduce_mhc_norm(
             pending.x,
             residual,
@@ -3934,8 +4090,9 @@ def _v41_hc_post_pre(
             norm.weight,
             norm.variance_epsilon,
             pending.reduce_group,
+            fp8_out=fp8_out,
         )
-        return residual, x, None, None
+        return residual, x, None, fp8_out
     if packed_weight is not None:
         _, scale, base = hc_weights
         shifted = try_mhc_decode_boundary(
@@ -4000,6 +4157,8 @@ def _v41_hc_post_pre(
         )
         if shifted is not None:
             residual, x, pre, post, comb, *quantized = shifted
+            if quantized and routed_out is None:
+                return residual, x, (pre, post, comb), MXFP8Rows(*quantized, "rowwise")
             return residual, x, (pre, post, comb), tuple(quantized) or None
     return pending.finish(residual), None, None, None
 
@@ -4297,17 +4456,23 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         # Decode graphs on HIP run the coefficient branch in line, so the
         # fused join is faster there; eager decode takes it too, which keeps
-        # the warmups on the captured kernels.
-        prefer_ffn_overlap = decode_hc and can_overlap and graph_branches_overlap()
-        # A MegaMHC join can write the FFN's MegaMoE inputs directly, but only
-        # outside graph capture: a replay at a padded batch needs the staging
-        # kernel to mask its filler rows (mega_moe_live_requests).
+        # the warmups on the captured kernels. Above _MHC_FFN_MAX_ROWS on CUDA,
+        # MegaMHC with direct FP8 staging beats the overlapped local path.
+        prefer_ffn_overlap = (
+            decode_hc
+            and can_overlap
+            and graph_branches_overlap()
+            and x.shape[0] <= _MHC_FFN_MAX_ROWS
+        )
+        # A MegaMHC join writes MegaMoE's FP8 activations and scales directly;
+        # under CUDA-graph capture, forward_mega_moe keeps routing_out=None so
+        # stage_mega_moe_routing_inputs still masks filler rows via
+        # mega_moe_live_requests.
         ffn_staging = (
             self.ffn.mega_moe_staging_buffers(residual.shape[0])
             if ffn_packed_weight is None
             and not prefer_ffn_overlap
             and not is_breakable_capture_active()
-            and not (residual.is_cuda and torch.cuda.is_current_stream_capturing())
             else None
         )
         residual, x, ffn_mixes, ffn_quantized = _v41_hc_post_pre(
@@ -4682,6 +4847,19 @@ class DeepseekV41DecoderLayer(nn.Module):
         # The FFN fork stays within its segment and is available in every phase.
         attn_overlap = decode_hc and can_overlap
         attn_method = self.attn.wq_a_wkv.quant_method
+        attn_quantize_fp8 = _quantize_attention_input(
+            attn_method, self.hc_attn_shifted_weight, pending_post
+        )
+        # Above _MHC_ATTN_MEGA_MIN_ROWS on FP8 wq_a_wkv, MegaMHC FP8 feeds
+        # DeepGEMM directly and avoids the overlapped local path and swizzled
+        # quantization; platforms without MegaMHC still fall back to overlap.
+        prefer_attn_overlap = (
+            attn_overlap
+            and graph_branches_overlap()
+            and not (
+                attn_quantize_fp8 and hidden_states.shape[0] >= _MHC_ATTN_MEGA_MIN_ROWS
+            )
+        )
         residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
             hidden_states,
             pre_mix,
@@ -4704,20 +4882,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
             sinkhorn_iters=self.hc_sinkhorn_iters,
-            # The coefficient branch only where graphs overlap it, as
-            # prefer_ffn_overlap in forward.
-            prefer_overlap=attn_overlap and graph_branches_overlap(),
-            # wq_a_wkv's DeepGEMM projection reads the packed scales as given.
-            quantize_fp8=isinstance(attn_method, _ReferenceFp8LinearMethod)
-            and (
-                (
-                    attn_method.projection_weight_scales is not None
-                    and attn_method.projection_weight_scales.dtype
-                    in (torch.int16, torch.int32)
-                )
-                # The prepared join writes the codes _v41_hc_input_fp8 does.
-                or self.hc_attn_shifted_weight is not None
-            ),
+            prefer_overlap=prefer_attn_overlap,
+            quantize_fp8=attn_quantize_fp8,
             fp8_staging=None,
         )
         # The model applies Engram before entry. Taps read the completed stream
@@ -4739,12 +4905,13 @@ class DeepseekV41DecoderLayer(nn.Module):
                         self.hc_eps,
                         self.hc_sinkhorn_iters,
                     )
-            codes, scales = attn_quantized or (None, None)
             if isinstance(pending_post, V41HCJoined) and isinstance(
                 attn_method, _ReferenceFp8LinearMethod
             ):
                 # As _v41_hc_input_fp8 below: the launch quantized the input.
-                codes, scales = pending_post.codes, pending_post.scales
+                attn_quantized = MXFP8Rows(
+                    pending_post.codes, pending_post.scales, "rowwise"
+                )
             if initial_stream is not None:
                 # First shifted-HC mix is [1, 0, ...]. Engram, when present,
                 # already updated this stream; the next mix is still learned.
@@ -4764,6 +4931,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                         override=None,
                         solution=None,
                     )
+                    attn_quantized = MXFP8Rows(codes, scales, "rowwise")
                 else:
                     x = _norm(initial_stream, self.attn_norm)
             elif x is None:
@@ -4773,6 +4941,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                     x, codes, scales = _v41_hc_input_fp8(
                         residual, pre_mix, self.attn_norm
                     )
+                    if codes is not None:
+                        attn_quantized = MXFP8Rows(codes, scales, "rowwise")
                 else:
                     x = _v41_hc_input(residual, pre_mix, self.attn_norm)
             # wo_b returns contiguous BF16 with these rows and hidden width;
@@ -4797,8 +4967,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 x,
                 ctx,
                 reduce_output=not defer_attn,
-                hidden_codes=codes,
-                hidden_scales=scales,
+                hidden_fp8=attn_quantized,
                 decoder_view=decoder_view,
             )
             attn_pre, post, comb = attn_mixes
@@ -4831,7 +5000,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         x_quantized=None,
         gate_rows=None,
         shared_quantized=None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None] | DeferredExpertRows:
         """MoE output after its communication.
 
         With defer_reduce, the pending plain all-reduce over the MoE TPxEP
@@ -4844,6 +5013,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             post (defers_all_reduce_to_mhc_post), the unreduced
             ``(routed, shared)`` instead (forward_normal_split), which that
             reduction adds itself; ``shared`` is None without a shared expert.
+            A norm that can finalize the routes takes DeferredExpertRows instead.
         """
         ctx = self._ffn_context(ctx)
         # Fused EP returns this rank's rows, including an empty tensor on idle
@@ -4910,6 +5080,17 @@ class DeepseekV41DecoderLayer(nn.Module):
                     else {}
                 ),
             )
+        if defer_reduce and all_reduced:
+            top_k = self.ffn.deferred_top_k
+            if top_k is not None and supports_all_reduce_mhc_norm(
+                x,
+                self.ffn_norm.weight,
+                self.comm_manager.mapping.moe.tp_ep_group,
+                routed_top_k=top_k,
+            ):
+                return self.ffn.forward_uncombined(
+                    x, image_mask, total, maximum, shared_x_quantized=shared_quantized
+                )
         target = None
         if x.shape[0] and all_reduced:
             # The routed + shared sum lands where the all-reduce reads it.
@@ -5953,10 +6134,11 @@ class DeepseekV41Model(nn.Module):
         return int(ctx.attn_backend.decoder_view().metadata.positions.numel())
 
     def dp_prefill_graph_live_counts(self) -> torch.Tensor | None:
-        """Borrow MegaMoE's live-row counts for full-world EP with local attention.
+        """Borrow the MegaMoE live-row counts for full-world EP with local attention.
 
         For this layout the model constructor already requires dense TP1,
         full-world EP implies MoE TP1, and attention TP1 implies replicated KV.
+        DeepGEMM's and Gluon Petit's MegaMoE both read such a pair.
         """
         if (
             self.mapping.attn.tp_size != 1
@@ -5964,16 +6146,16 @@ class DeepseekV41Model(nn.Module):
             or self.mapping.moe.ep_size != self.mapping.world_size
         ):
             return None
-        if any(
+        live = moe_live_requests(get_moe_backend(), self.embed_tokens.weight.device)
+        if live is None or any(
             not layer.ffn.owns_ep_communication
-            or layer.ffn.experts.plan["apply_kernel_name"]
-            != "deep_gemm_mxfp4_mega_moe_apply"
+            or layer.ffn.experts.plan["apply_kernel_name"] != live.apply_kernel_name
             for layer in self.layers
         ):
             return None
-        # Each stage writes its live token rows into the selected provider's
-        # persistent count pair, also used by ForwardStepRunner for decode.
-        return deep_gemm.mega_moe_live_requests(self.embed_tokens.weight.device)
+        # Each stage writes its live token rows into the backend's persistent
+        # count pair, also used by ForwardStepRunner for decode.
+        return live.pair
 
     def allocate_decoder_state(self, rows: int) -> V41RowState:
         """A zero ``rows``-row state laid out like ``narrowing_forward``'s output.
@@ -6922,6 +7104,18 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         ]
         if attentions:
             _warmup_query_projections(attentions, _max_forward_tokens())
+        # Decode reaches the MXFP8 wo_a copy at row counts startup need not run.
+        warmed = set()
+        for module in attentions:
+            weight = module.wo_a_decode_weight
+            if weight is not None and (weight.device, weight.shape) not in warmed:
+                warmup_grouped_mxfp8_projection(
+                    weight,
+                    module.wo_a_decode_scales,
+                    module.n_local_groups,
+                    _max_forward_tokens(),
+                )
+                warmed.add((weight.device, weight.shape))
         # Engram's gathered rows reach wkv through DeepGEMM's projection when
         # they carry its packed scales; compile its tile configurations too.
         engram_projections = {

@@ -18,8 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Draft-distribution verify on the triton sampling backend under
---enable-speculative-sampling: a chain against its recorded per-vocab draft
+"""Draft-distribution verification on the Triton sampling backend.
+
+A chain against its recorded per-vocabulary draft
 distributions (``SamplingBatchInfo.draft_probs``) and a sampled draft tree
 against its draft q (``DraftTreeQ``) both emit exactly the target
 distribution p' of the batch's route, and greedy requests stay deterministic.
@@ -37,6 +38,7 @@ from ci_system.ci_register import register_cuda_ci
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
+from tokenspeed.runtime.sampling.backends.triton_full import TritonFullSamplingBackend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
@@ -54,15 +56,17 @@ ROUTES = {
 
 
 def _backend(
-    n: int, params: list[dict], tag: str, *, tree: bool
+    n: int,
+    params: list[dict],
+    tag: str,
+    *,
+    tree: bool,
+    backend_cls=TritonSamplingBackend,
 ) -> TritonSamplingBackend:
-    # As SamplingBackendConfig.from_server_args splits the flag: a chain
-    # verifies recorded draft probs, a tree its q table.
-    backend = TritonSamplingBackend(
+    backend = backend_cls(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=not tree,
-            sampled_draft_trees=tree,
+            draft_tree=tree,
             sampling_stream="batch",
             logprob_order="torch",
             max_bs=BS,
@@ -70,7 +74,6 @@ def _backend(
             max_req_pool_size=BS,
             vocab_size=VOCAB,
             device="cuda",
-            spec_reject_draft_prob_threshold=THRESHOLD,
             enable_packed_verify=False,
         )
     )
@@ -185,6 +188,43 @@ def test_chain_with_recorded_draft_probs_emits_the_target_distribution(route):
     want = float(torch.minimum(p_rows[0], q_rows[0].double()).sum())
     total = rounds * BS
     assert abs(accepted / total - want) < 4 * (want * (1 - want) / total) ** 0.5
+
+
+@pytest.mark.parametrize(
+    "backend_cls", [TritonSamplingBackend, TritonFullSamplingBackend]
+)
+@pytest.mark.parametrize("mixed", [False, True])
+def test_filtered_chains_accept_when_target_mass_exceeds_proposal(backend_cls, mixed):
+    # Top-p keeps tokens 0 and 1. Both remain in support with min-p.
+    params = [dict(temperature=1.0, top_p=0.85, top_k=-1) for _ in range(BS)]
+    if mixed:
+        for row in params[1::2]:
+            row.update(top_k=1)
+    if backend_cls is TritonFullSamplingBackend:
+        for row in params:
+            row.update(min_p=0.2, frequency_penalty=0.1)
+    backend = _backend(2, params, "filtered", tree=False, backend_cls=backend_cls)
+    logits = torch.full((BS, 2, VOCAB), -torch.inf, device="cuda")
+    logits[:, 0, :3] = torch.tensor([0.55, 0.35, 0.10], device="cuda").log()
+    logits[:, 1, 4] = 0
+    q = torch.zeros(BS + 1, 2, VOCAB, device="cuda")
+    q[1:, 0, 0] = 0.8
+    q[1:, 0, 1] = 0.2
+    candidates = torch.zeros(BS, 2, dtype=torch.int32, device="cuda")
+    candidates[:, 1] = 1
+    if mixed:
+        q[2::2, 0, 0] = 1
+        q[2::2, 0, 1] = 0
+        candidates[1::2, 1] = 0
+    tokens, lengths = backend.verify(
+        LogitsProcessorOutput(next_token_logits=logits.flatten(0, 1)),
+        _info(42, q),
+        candidates,
+        tree=None,
+    )
+    assert (lengths == 2).all()
+    assert torch.equal(tokens[::2], candidates[:, 1])
+    assert (tokens[1::2] == 4).all()
 
 
 def test_greedy_requests_accept_the_argmax_chain():

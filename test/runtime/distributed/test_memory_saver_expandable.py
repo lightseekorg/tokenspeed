@@ -178,7 +178,7 @@ def worker(configuration):
 @pytest.mark.parametrize("configuration", [*_ENV_NAMES, "runtime_override", "sticky"])
 def test_expandable_allocations_around_managed_storage(configuration):
     pytest.importorskip("torch_memory_saver")
-    if Version(version("torch-memory-saver")) < Version("0.0.10"):
+    if Version(version("tokenspeed-torch-memory-saver")) < Version("0.0.10"):
         pytest.skip("requires memory saver with managed-pointer teardown support")
     with TorchMemorySaverAdapter.create(
         enable=True, device="cuda"

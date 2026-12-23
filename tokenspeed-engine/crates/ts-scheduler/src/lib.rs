@@ -751,30 +751,15 @@ mod ffi {
         local_tokens: i32,
     }
 
-    /// What a holder's answer answers.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum PeerAnswerKind {
-        /// A lookup's answer.
-        Lookup,
-        /// A pin's answer.
-        Pin,
-        /// A release's answer.
-        Release,
-    }
-
     /// A holder's answer, to send to the lease's reader (`tokenspeed::PeerAnswer`).
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct PeerAnswerView {
         /// The lease.
         lease: PeerLeaseView,
-        /// What it answers.
-        kind: PeerAnswerKind,
-        /// Lookup and pin: the boundary held, 0 for none.
+        /// The offered boundary in tokens, or zero for a miss.
         num_tokens: i32,
-        /// Pin: the pinned blocks.
+        /// Pages to revalidate when pinning the offer.
         pages: Vec<PeerPageView>,
-        /// Release: whether the hard pin held for its whole life.
-        held: bool,
     }
 
     /// Why a hinted request entered local prefill.
@@ -814,10 +799,6 @@ mod ffi {
     enum PeerEventKind {
         /// Holder: a reader's lookup (`cache::PeerLookup`).
         Lookup,
-        /// Holder: a reader's pin (`cache::PeerPin`).
-        Pin,
-        /// Holder: a reader's release (`cache::PeerRelease`).
-        Release,
         /// Reader: a holder's answer to a lookup (`cache::PeerLookupAnswered`).
         LookupAnswered,
         /// Reader: a landing's outcome (`cache::PeerFetchDone`).
@@ -844,26 +825,12 @@ mod ffi {
         max_tokens: i32,
         /// Pin: the pages the holder's answer named.
         pages: Vec<PeerPageView>,
-        /// Release: the reader has the whole prefix.
-        demote: bool,
-        /// Pin: the boundary the holder's answer named; LookupAnswered: the
-        /// holder's boundary; FetchDone: the boundary confirmed.
+        /// PIN or lookup boundary, or tokens confirmed at fetch completion.
         num_tokens: i32,
         /// LookupAnswered: the encoded offer, including its source pages, for later pinning.
         checkpoint: Vec<u8>,
         /// FetchDone: the landing request.
         request_id: String,
-    }
-
-    /// Duration and deadline headroom of a completed hard pin.
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    struct PinSampleView {
-        /// Time between applying and releasing the hard pin, in microseconds.
-        held_us: i64,
-        /// Signed microseconds left until the deadline at release.
-        remaining_us: i64,
-        /// Whether the holder reclaimed the pin on expiry.
-        expired: bool,
     }
 
     /// The scheduler's peer sharing observations.
@@ -1050,6 +1017,8 @@ mod ffi {
             allow_prefill: bool,
             apply_prefill_watermark: bool,
         ) -> UniquePtr<ExecutionPlan>;
+        fn take_early_shared_l2_writes(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2OpView>;
+        fn prepare_prefetch(scheduler: Pin<&mut Scheduler>) -> UniquePtr<ExecutionPlan>;
         fn advance(scheduler: Pin<&mut Scheduler>, events: &[ForwardEvent]) -> Result<()>;
         fn advance_head(
             scheduler: Pin<&mut Scheduler>,
@@ -1066,13 +1035,6 @@ mod ffi {
             now_us: i64,
             events: &[PeerEventView],
         ) -> Result<()>;
-        #[namespace = "tokenspeed"]
-        type PeerPinRelease;
-        fn peer_release_handle(
-            scheduler: Pin<&mut Scheduler>,
-            lease: &PeerLeaseView,
-        ) -> SharedPtr<PeerPinRelease>;
-        fn release_peer_pin(handle: &SharedPtr<PeerPinRelease>) -> bool;
         fn enable_async_host_peer(scheduler: Pin<&mut Scheduler>) -> bool;
         fn reserve_peer_host(
             scheduler: Pin<&mut Scheduler>,
@@ -1080,11 +1042,6 @@ mod ffi {
             tokens: i32,
             retry: &mut bool,
         ) -> Result<Vec<PeerFetchView>>;
-        fn apply_peer_export(
-            scheduler: Pin<&mut Scheduler>,
-            event: &PeerEventView,
-            now_us: i64,
-        ) -> Result<bool>;
         fn pin_peer_offer(
             scheduler: Pin<&mut Scheduler>,
             event: &PeerEventView,
@@ -1102,16 +1059,7 @@ mod ffi {
             pending_new_leases: usize,
             include_disk: bool,
         ) -> PeerAnswerView;
-        fn peer_pages_match(
-            scheduler: &Scheduler,
-            lookup: &PeerEventView,
-            num_tokens: i32,
-            pages: &[PeerPageView],
-        ) -> bool;
-        fn peer_lease_can_pin(scheduler: &Scheduler, lease: &PeerLeaseView) -> bool;
-        fn peer_lease_held(scheduler: &Scheduler, lease: &PeerLeaseView) -> bool;
-        fn plan_calls(scheduler: &Scheduler) -> i64;
-        fn take_peer_pin_samples(scheduler: Pin<&mut Scheduler>) -> Vec<PinSampleView>;
+        fn has_unplanned_write_backs(scheduler: &Scheduler) -> bool;
         fn peer_stats(scheduler: &Scheduler) -> PeerStatsView;
         fn demote_sessions(
             scheduler: Pin<&mut Scheduler>,
@@ -1152,6 +1100,7 @@ mod ffi {
         fn kv_event_tokens(batch: &KvEventBatch) -> &[i32];
         fn kv_event_media(batch: &KvEventBatch) -> &[u8];
         fn request_token_size(scheduler: &Scheduler, request_id: &str) -> i32;
+        fn live_decode_state_pages(scheduler: &Scheduler, request_id: &str) -> Vec<i32>;
         fn can_abort_before_admission(scheduler: &Scheduler, request_id: &str) -> bool;
         fn defers_decode_state(scheduler: &Scheduler) -> bool;
         fn disk_has_quarantined(scheduler: &Scheduler) -> bool;
@@ -1177,6 +1126,9 @@ mod ffi {
         fn can_clear_cache(scheduler: &Scheduler) -> bool;
         fn max_single_request_tokens(scheduler: &Scheduler) -> i32;
         fn start_shared_l2_lookups(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2LookupView>;
+        fn start_provisional_shared_l2_lookups(
+            scheduler: Pin<&mut Scheduler>,
+        ) -> Vec<SharedL2LookupView>;
         fn apply_shared_l2_answers(
             scheduler: Pin<&mut Scheduler>,
             answers: &[SharedL2AnswerView],
@@ -1252,13 +1204,13 @@ pub use ffi::{
     BlockTableView, CacheEvent, CacheEventKind, CacheGroupPages, CacheObservation,
     CacheObservationKind, CacheOpKind, CacheOpView, CacheReleaseView, DiskDoneView, DiskOpKind,
     DiskOpView, DiskStatsView, ForwardBatchView, ForwardEvent, ForwardEventKind, GdsStatsView,
-    KvEventView, PeerAnswerKind, PeerAnswerView, PeerEventKind, PeerEventView, PeerFetchView,
-    PeerLeaseView, PeerLookupView, PeerPageView, PeerStatsView, PeerTier, PinSampleView,
-    PrefillGateProbe, PrefixHitView, RequestSpec, SchedulerAbortView, SchedulerSizes,
-    SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind, SharedL2OpView,
-    SharedL2PoolStatsView, SharedL2ProxyBlockView, SharedL2ReservationView,
-    StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind, StorageOpView,
-    StorageStatsView, StorageTickView, TransferBatchView,
+    KvEventView, PeerAnswerView, PeerEventKind, PeerEventView, PeerFetchView, PeerLeaseView,
+    PeerLookupView, PeerPageView, PeerStatsView, PeerTier, PrefillGateProbe, PrefixHitView,
+    RequestSpec, SchedulerAbortView, SchedulerSizes, SharedL2AnswerView, SharedL2CheckpointView,
+    SharedL2LookupView, SharedL2OpKind, SharedL2OpView, SharedL2PoolStatsView,
+    SharedL2ProxyBlockView, SharedL2ReservationView, StorageCancellationView, StorageDoneView,
+    StorageKeyView, StorageOpKind, StorageOpView, StorageStatsView, StorageTickView,
+    TransferBatchView,
 };
 
 fn record_cache_observation(
@@ -1361,8 +1313,8 @@ pub fn python_module(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyModule
 /// A scheduler owned by a Python `tokenspeed_scheduler.Scheduler` object and
 /// driven from Rust.
 ///
-/// Python must not call into the scheduler while this exists; the control
-/// thread is its only user.
+/// Python must not call into the scheduler while Rust drives it. The control
+/// loop and peer worker serialize access with the scheduler lock.
 pub struct Scheduler {
     raw: NonNull<ffi::Scheduler>,
     /// Keeps the C++ scheduler alive.
@@ -1373,25 +1325,7 @@ pub struct Scheduler {
 // `&mut self`.
 unsafe impl Send for Scheduler {}
 
-// Unpin and owner-side revocation synchronize inside the ticket.
-/// A revocable handle to one native lease's existing strong references.
-pub struct PeerReleaseHandle(cxx::SharedPtr<ffi::PeerPinRelease>);
-impl PeerReleaseHandle {
-    /// Returns after all of this lease's strong references were dropped.
-    pub fn release(&self) -> bool {
-        ffi::release_peer_pin(&self.0)
-    }
-}
-use ffi::PeerPinRelease;
-unsafe impl Send for PeerPinRelease {}
-unsafe impl Sync for PeerPinRelease {}
-
 impl Scheduler {
-    /// A revocable, thread-safe release handle for an existing hard pin.
-    pub fn peer_release_handle(&mut self, lease: &PeerLeaseView) -> PeerReleaseHandle {
-        PeerReleaseHandle(ffi::peer_release_handle(self.pinned(), lease))
-    }
-
     /// Drive the scheduler a Python `tokenspeed_scheduler.Scheduler` owns.
     pub fn from_python(object: &Bound<'_, PyAny>) -> PyResult<Self> {
         // SAFETY: the GIL is held (`Bound`), and the returned pointer lives as
@@ -1447,6 +1381,19 @@ impl Scheduler {
         ))
     }
 
+    /// Take the finished requests' writes that can run without waiting for another forward.
+    pub fn take_early_shared_l2_writes(&mut self) -> Vec<SharedL2OpView> {
+        ffi::take_early_shared_l2_writes(self.pinned())
+    }
+
+    /// Advance L3, Disk, and Peer Host-tier prefetching without planning a
+    /// forward or device cache work (unbounded per round, matching
+    /// `next_execution_plan`).
+    pub fn prepare_prefetch(&mut self) -> ExecutionPlan {
+        let _span = profile::span("Scheduler::prepare_prefetch");
+        ExecutionPlan(ffi::prepare_prefetch(self.pinned()))
+    }
+
     /// Feed forward results back. Fails, applying none of `events`' later
     /// entries, on an event the request's state does not allow.
     pub fn advance(&mut self, events: &[ForwardEvent]) -> Result<(), cxx::Exception> {
@@ -1475,19 +1422,23 @@ impl Scheduler {
         )
     }
 
-    /// With a shared L2 pool: the lookups of the waiting prompts not handed
-    /// out yet, each once. A prompt is admitted only once its lookup is
-    /// answered; one whose Device prefix covers what it may reuse asks
-    /// nothing.
+    /// Admission lookups, including refreshes of provisional lookups.
+    /// A prompt whose Device prefix covers what it may reuse asks nothing.
     pub fn start_shared_l2_lookups(&mut self) -> Vec<SharedL2LookupView> {
         let _span = profile::span("Scheduler::start_shared_l2_lookups");
         ffi::start_shared_l2_lookups(self.pinned())
     }
 
-    /// Settle the lookups with the pool's answers, in order. Returns the
-    /// proxy Host blocks created, for the pool's loader. Fails on an answer
-    /// the scheduler cannot take: one no lookup waits for, or that does not
-    /// fit its prompt; the answers after it are not applied.
+    /// Provisional lookups while a forward is in flight; refreshed at admission.
+    pub fn start_provisional_shared_l2_lookups(&mut self) -> Vec<SharedL2LookupView> {
+        let _span = profile::span("Scheduler::start_provisional_shared_l2_lookups");
+        ffi::start_provisional_shared_l2_lookups(self.pinned())
+    }
+
+    /// Apply current replies and return the proxy Host blocks for the loader.
+    /// Replies match by request ID. The caller must discard superseded
+    /// provisional replies and release their tickets when they arrive.
+    /// An invalid answer stops the batch before later answers are applied.
     pub fn apply_shared_l2_answers(
         &mut self,
         answers: &[SharedL2AnswerView],
@@ -1496,9 +1447,9 @@ impl Scheduler {
         ffi::apply_shared_l2_answers(self.pinned(), answers)
     }
 
-    /// Feed the round head's peer events back: the agreed peer clock, then
-    /// the events in the order the replica agreed on (peer prefix sharing,
-    /// `docs/rfcs/0004-peer-prefix-sharing.md`).
+    /// Advance the agreed peer clock, then apply reader feedback in order.
+    /// If the round includes a holder lookup, reject it before advancing
+    /// the clock or applying any feedback.
     pub fn advance_peer(
         &mut self,
         now_us: i64,
@@ -1523,16 +1474,7 @@ impl Scheduler {
         ffi::reserve_peer_host(self.pinned(), lease, tokens, retry)
     }
 
-    /// Change only the holder's export ledger while holding the cache mutex.
-    pub fn apply_peer_export(
-        &mut self,
-        event: &PeerEventView,
-        now_us: i64,
-    ) -> Result<bool, cxx::Exception> {
-        ffi::apply_peer_export(self.pinned(), event, now_us)
-    }
-
-    /// Acquire one exact v1 member ticket, isolated from legacy timers.
+    /// Pin exactly the offered pages on this member until the protocol closes the offer.
     pub fn pin_peer_offer(
         &mut self,
         event: &PeerEventView,
@@ -1556,9 +1498,8 @@ impl Scheduler {
     }
 
     /// A holder's answer to `lookup` (a [`PeerEventKind::Lookup`] event),
-    /// read from the cache as it stands; it changes nothing. Bounded by the
-    /// `pending_new_leases` unsynced lookup hits already queued in the holder
-    /// servicer.
+    /// read without acquiring any pages. A caller with outstanding lookups
+    /// can bound them by passing their count in `pending_new_leases`.
     pub fn answer_peer_lookup_bounded(
         &self,
         lookup: &PeerEventView,
@@ -1578,35 +1519,11 @@ impl Scheduler {
         ffi::answer_peer_lookup(self.get(), lookup, pending_new_leases, false)
     }
 
-    /// Whether `lookup`'s prompt, up to `num_tokens`, still resolves to
-    /// exactly `pages`.
-    pub fn peer_pages_match(
-        &self,
-        lookup: &PeerEventView,
-        num_tokens: i32,
-        pages: &[PeerPageView],
-    ) -> bool {
-        ffi::peer_pages_match(self.get(), lookup, num_tokens, pages)
-    }
-
-    /// Whether `lease` still holds an active soft pin eligible to become hard.
-    pub fn peer_lease_can_pin(&self, lease: &PeerLeaseView) -> bool {
-        ffi::peer_lease_can_pin(self.get(), lease)
-    }
-
-    /// Whether `lease`'s pin holds its pages now.
-    pub fn peer_lease_held(&self, lease: &PeerLeaseView) -> bool {
-        ffi::peer_lease_held(self.get(), lease)
-    }
-
-    /// Plans built so far: no cache entry leaves between two plans.
-    pub fn plan_calls(&self) -> i64 {
-        ffi::plan_calls(self.get())
-    }
-
-    /// Drain hard pins released or expired since the last sample.
-    pub fn take_peer_pin_samples(&mut self) -> Vec<PinSampleView> {
-        ffi::take_peer_pin_samples(self.pinned())
+    /// Whether the scheduler holds a pinned Host store that no plan has
+    /// emitted yet (the Host store hold): the next plan without a forward
+    /// emits it, so the engine is not idle until then.
+    pub fn has_unplanned_write_backs(&self) -> bool {
+        ffi::has_unplanned_write_backs(self.get())
     }
 
     /// Current holder and reader state.
@@ -1655,7 +1572,8 @@ impl Scheduler {
         ffi::sizes(self.get())
     }
 
-    /// Pinned Host entries. Walks the cache index; use only for low-cadence sampling.
+    /// Pinned Host entries across all cache groups, summed in O(1) per group
+    /// from `CacheBlockControl`-maintained counters.
     pub fn host_pinned_entries(&self) -> i32 {
         ffi::host_pinned_entries(self.get())
     }
@@ -1682,6 +1600,15 @@ impl Scheduler {
     /// scheduler does not hold.
     pub fn request_token_size(&self, request_id: &str) -> i32 {
         ffi::request_token_size(self.get(), request_id)
+    }
+
+    /// Device State pages the request can still update in place, by group.
+    /// Query before advancing the batch that finishes the request.
+    pub fn live_decode_state_pages(&self, request_id: &str) -> impl Iterator<Item = (u32, i32)> {
+        ffi::live_decode_state_pages(self.get(), request_id)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(group, page)| (page != 0).then_some((group as u32, page)))
     }
 
     /// Whether the request holds no pages yet, so an abort can finish it

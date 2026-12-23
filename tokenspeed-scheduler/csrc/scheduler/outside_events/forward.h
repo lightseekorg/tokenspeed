@@ -45,7 +45,7 @@ struct Finish {
 
 struct UpdateReserveNumTokens {
     std::string request_id;
-    std::int32_t reserve_num_tokens_in_next_schedule_event;
+    std::int32_t reserve_num_tokens_in_next_schedule_event{0};
 };
 
 struct Abort {

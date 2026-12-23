@@ -36,7 +36,7 @@
 #include "core/token_container.h"
 #include "resource/allocator/req_pool_allocator.h"
 #include "cache/tier/peer.h"
-#include "scheduler/request_spec.h"
+#include "core/request_spec.h"
 #include "utils.h"
 
 namespace tokenspeed::fsm {
@@ -144,8 +144,7 @@ struct StorageReadyHold {
 
 // Resources shared by pre-admission states. Moving a state carries the hold
 // with it, including when a PD bootstrap completes after the L3 read.
-// A holder's answer to a waiting prompt's lookup: the boundary it soft-pinned
-// under the lease (docs/rfcs/0004-peer-prefix-sharing.md).
+// A holder's offered boundary. PIN revalidates the pages before the read.
 struct PeerHit {
     PeerLeaseId lease;
     std::int32_t num_tokens{0};
@@ -162,10 +161,13 @@ struct PeerLandingOutcome {
     bool cache_cleared{false};
 };
 
-// How far a waiting prompt's lookup at a shared L2 pool has come: not handed
-// out yet; handed out, its answer not applied yet; settled, that is answered
-// or never needed.
-enum class SharedL2LookupState { kNotAsked, kAsked, kSettled };
+// Shared L2 lookup lifecycle for a waiting prompt:
+// A provisional lookup during a forward moves kNotAsked -> kAskedProvisional
+// -> kProvisional if its reply arrives in time. Full Device coverage goes
+// straight to kProvisional since the probe does not pin Device pages.
+// Admission takes over from any of those three states, going to kAsked ->
+// kSettled or directly to kSettled if the pool cannot add anything.
+enum class SharedL2LookupState { kNotAsked, kAsked, kAskedProvisional, kProvisional, kSettled };
 
 struct AdmissionResources {
     TokenContainer* token_container;
@@ -181,7 +183,9 @@ struct AdmissionResources {
     // The request has asked its peer holder once (or has none to ask), and
     // what the holder answered.
     bool peer_prepared{false};
-    std::int32_t disk_wait_plans{0};
+    // Deadline on `peer_now_us_` until which `preparePeer` defers querying the
+    // peer holder while local Disk read credits are transiently busy.
+    std::optional<std::int64_t> peer_disk_wait_deadline_us{std::nullopt};
     // Backoff gate when a partial Host-credit reservation retries in prepareDisk:
     // skip re-probing until held Host blocks drop below this watermark, with
     // `disk_read_retries` capping total retry attempts.
@@ -197,9 +201,9 @@ struct AdmissionResources {
     // Fixed prompt identities for admission retries, never residency. Leaving
     // the pre-admission states releases them together with the storage hold.
     PreparedPrefixKeys prefix_keys;
-    // With a shared L2 pool: the prompt's lookup. It is handed out once, and
-    // the prompt is admitted only once the lookup is settled, so a prefix
-    // the pool holds is not recomputed. shared_l2_hit_blocks pins the proxy
+    // Lookups during a forward estimate work; the next planning round
+    // refreshes them before building a batch.
+    // shared_l2_hit_blocks pins the proxy
     // Host entries the answer mirrored until this state goes: admission
     // consumes it (the load-back it starts holds its sources itself), or the
     // request leaves. shared_l2_kv_tokens is how far the answer said the

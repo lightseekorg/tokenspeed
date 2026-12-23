@@ -53,7 +53,6 @@ MAX_BS = 4
 def _config(sampling_stream: str, device: str) -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream=sampling_stream,
         logprob_order="torch",
         max_bs=MAX_BS,
@@ -132,8 +131,8 @@ def cpu_kernels(monkeypatch: pytest.MonkeyPatch):
         calls["flashinfer"].append(kwargs)
         return torch.zeros(probs.shape[0], dtype=torch.int32)
 
+    monkeypatch.setattr(flashinfer_module, "_FUSED_TOPK_TOPP_AVAILABLE", False)
     for module in (flashinfer_module, flashinfer_full_module):
-        monkeypatch.setattr(module, "_FUSED_TOPK_TOPP_AVAILABLE", False)
         monkeypatch.setattr(module, "gather_and_expand_scalars", fake_gather)
         monkeypatch.setattr(
             module, "softmax", lambda logits, temperature: logits.softmax(-1)

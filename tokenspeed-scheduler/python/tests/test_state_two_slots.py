@@ -60,6 +60,8 @@ def _retraction_config() -> "ts.SchedulerConfig":
     cfg = _fused_config(decode_input_tokens=1)
     cfg.disable_l2_cache = False
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
     cfg.num_host_pages = cfg.num_snapshot_pages = 33
     cfg.host_group_packing = [1] * len(cfg.cache_groups)
     cfg.max_retracted_requests = 1
@@ -253,8 +255,6 @@ class TestDeferredDecodeState:
                 name="holder",
                 incarnation=1,
                 max_leases=4,
-                soft_pin_us=1000,
-                hard_pin_us=1000,
                 lookup_timeout_us=100,
                 min_fetch_tokens=cfg.prefix_granularity,
                 landing_tier=ts.PeerLandingTier.Host,

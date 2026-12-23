@@ -31,6 +31,7 @@ import torch
 from tokenspeed_kernel.ops.gemm import (
     mm,
     mm_activation_scale_layout,
+    prepare_mxfp8_decode_weight,
     prepare_mxfp8_weight_scales,
     prepare_shuffled_mxfp8_weight_scales,
 )
@@ -67,6 +68,7 @@ class Fp8LinearMethod(LinearMethodBase):
         # The canonical 1x32 weight scales shuffled for the native gfx950
         # GEMM, passed next to them; see prepare_weight_scales.
         self.shuffled_weight_scales: torch.Tensor | None = None
+        self.decode_weight: torch.Tensor | None = None
         # DeepGEMM's E4M3 projection scales, when it serves this layer. They
         # and the prepacked scales above are exclusive: a subclass that prepares
         # both lets the activation's scale layout pick the GEMM.
@@ -309,6 +311,10 @@ class Fp8LinearMethod(LinearMethodBase):
             self.shuffled_weight_scales,
             prepare_shuffled_mxfp8_weight_scales(layer.weight, layer.weight_scale_inv),
         )
+        self.decode_weight = _refresh_weight_scales(
+            self.decode_weight,
+            prepare_mxfp8_decode_weight(layer.weight, layer.weight_scale_inv),
+        )
 
     def apply_into(self, layer, x, bias, block_scale, output_dtype, out):
         if not self.block_quant:
@@ -393,6 +399,7 @@ class Fp8LinearMethod(LinearMethodBase):
             solution=self._get_block_solution(),
             out=out_2d,
             shuffled_B_scales=self.shuffled_weight_scales,
+            decode_B=self.decode_weight,
         )
         return (
             out

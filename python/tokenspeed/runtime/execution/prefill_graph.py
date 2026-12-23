@@ -619,10 +619,13 @@ class PrefillGraph:
             # forward's multimodal-ness is rank-local: one rank running its mm
             # prefill eager while text-only peers replay desyncs the EP
             # collectives. Until the DP metadata gather carries a multimodal
-            # flag, keep the graph off for multimodal models under DP.
+            # flag, keep the graph off for multimodal models under DP. A
+            # narrowing model's staged DP rounds vote first, and a rank with
+            # multimodal input vetoes the round's replay on every rank.
             or (
                 config.data_parallel_size > 1
                 and model_runner.model_config.is_multimodal_active
+                and self._narrowing is None
             )
         )
         self._dp_stage_live_counts: torch.Tensor | None = None
@@ -984,8 +987,10 @@ class PrefillGraph:
         for bucket in buckets:
             # Retain the ordinary graph for mixed/different-count batches.
             plan.append((bucket, None))
-            # DP admission must be rank-uniform; keep its existing route.
-            if self.dp_size > 1:
+            # DP admission must be rank-uniform; keep its existing route. A
+            # role streaming KV layerwise arms its step counter after capture,
+            # and replay then never takes an inline variant (_merged_capture_bs).
+            if self.dp_size > 1 or self.config.prefill_graph_ordinary_only:
                 continue
             plan.extend(
                 (bucket, bs)
@@ -1293,16 +1298,24 @@ class PrefillGraph:
         # Built on the host: make_dummy_batch's only use of these is
         # ``.cpu().numpy()`` for the contract packer, so a device tensor here
         # would be allocated and copied straight back off per group per bucket.
+        specs = self.token_to_kv_pool.arena.cache_group_specs
+        if not specs:
+            return out
+        contract = self.token_to_kv_pool.arena.runtime_contract
+        independent_groups = getattr(contract, "independent_group_ids", ())
         parent_offset = 0
-        for spec in self.token_to_kv_pool.arena.cache_group_specs:
-            packing = self.token_to_kv_pool.arena.runtime_contract.virtual_packing[
-                spec.group_id
-            ]
-            # Groups share byte planes, so each must own separate physical parents.
-            first_block = (
-                torch.arange(1, bs + 1, dtype=torch.int32) + parent_offset * packing
-            )
-            parent_offset += -(-bs // packing)
+        for spec in specs:
+            packing = contract.virtual_packing[spec.group_id]
+            if spec.group_id in independent_groups:
+                # Independent Host groups own private page planes and do not
+                # share LCM parents with other groups.
+                first_block = torch.arange(1, bs + 1, dtype=torch.int32)
+            else:
+                # Groups share byte planes, so each must own separate physical parents.
+                first_block = (
+                    torch.arange(1, bs + 1, dtype=torch.int32) + parent_offset * packing
+                )
+                parent_offset += -(-bs // packing)
             if spec.attn_kind == "state":
                 rows = torch.zeros((bs, STATE_TABLE_SLOTS), dtype=torch.int32)
                 rows[:, STATE_LIVE_SLOT] = first_block
@@ -1491,6 +1504,7 @@ class PrefillGraph:
                 num_requests=bs,
                 validate_page_ids=True,
                 host_tables=True,
+                compact_group_ids=frozenset(),
             )
             group_tables = dict(
                 cache_metadata.tables(active_forward_op=dummy_forward_op)
@@ -1917,7 +1931,9 @@ class PrefillGraph:
             multimodal_context is None or self._multimodal_input_embeds is not None
         )
         if self.dp_size > 1 and self._narrowing is not None:
-            return self._select_dp_stage_buckets(ctx, supports_inputs)
+            return self._select_dp_stage_buckets(
+                ctx, supports_inputs and multimodal_context is None
+            )
         if (
             not supports_inputs
             or ctx.num_extends <= 0

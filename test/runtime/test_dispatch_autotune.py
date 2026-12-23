@@ -602,9 +602,9 @@ def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
     plan = QueryShardPlan.from_forward(
         total_tokens=16, input_lengths=[4, 4, 4, 4], size=4, rank=2, device="cpu"
     )
-    # Every request is four rows, one per zigzag segment of the first four:
-    # rank 2 computes the third row of each.
-    assert plan.local_row_ids.tolist() == [2, 6, 10, 14]
+    # Every request is four rows, one per rotated zigzag segment:
+    # rank 2 computes rows 2, 5, 8, and 15 across the four requests.
+    assert plan.local_row_ids.tolist() == [2, 5, 8, 15]
     seen = {}
     events = []
     group = object()  # Stands in for the gloo CPU group.
@@ -658,9 +658,9 @@ def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
     )
     _tap(monkeypatch, executor_module, "autotune", lambda *args, **kwargs: None)
     ModelExecutor.autotune(executor, keep_loaded_tactics=False)
-    assert seen["input_ids"].tolist() == [2, 6, 10, 14]
-    assert seen["positions"].tolist() == [20, 60, 100, 140]
-    assert seen["rows"].tolist() == [2, 6, 10, 14] and seen["span"] == 16
+    assert seen["input_ids"].tolist() == [2, 5, 8, 15]
+    assert seen["positions"].tolist() == [20, 50, 80, 150]
+    assert seen["rows"].tolist() == [2, 5, 8, 15] and seen["span"] == 16
     assert pg_manager.requests == [("gloo", (0, 1, 2, 3))]
     assert events == [
         ("load", None, group, 0),
@@ -1307,7 +1307,7 @@ def _situ_backend(monkeypatch, calls, fail, tuning):
     monkeypatch.setattr(mxfp4_module, "mxfp8_quantize", quantizer)
     monkeypatch.setattr(mxfp4_module, "is_autotuning", lambda: tuning)
     # The doubles keep routing inside the launch, as FlashInfer does without a tile.
-    monkeypatch.setattr(mxfp4_module, "_mxfp4_situ_routing_slot", lambda *args: None)
+    monkeypatch.setattr(mxfp4_module, "_mxfp4_routing_slot", lambda *args: None)
     return quantizer
 
 

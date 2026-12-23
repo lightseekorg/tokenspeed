@@ -13,6 +13,12 @@ section on this page). DeepSeek V4.1
 attention is not a `PagedAttention` layer and keeps its own fused steps over
 its own cache groups.
 
+On Blackwell, V4.1 fused decode can write the sliding-window KV rows
+during Q-latent normalization and FP8 quantization. When an index source
+can run its indexer on an auxiliary stream, the main stream writes those
+rows after Q projection so the write overlaps the indexer. Both paths
+hand FlashMLA an unrotated query and reuse the completed cache write.
+
 For absorbed NoPE attention with a tensorwise FP8 cache, the absorption GEMM
 can write the query prefix directly from FP32 accumulation to FP8. The same
 MLA prologue entry completes its activation-dtype tail and writes latent KV
@@ -22,6 +28,11 @@ write/query-packing launch, leaving the prepared FP8 prefix untouched.
 When the decode top-k `StreamFork` has an auxiliary stream, DSA decode instead
 keeps the MLA prologue on the main stream to overlap with the forked top-k
 rather than folding it into the index-K write.
+
+Kimi-K3.1 DSA projects the index key and head weights together with BF16
+QKV-a and the gate in prefill and decode. With projection TP, each shard
+computes its share of the combined projection and the existing all-to-all
+restores local token rows. The cache writes read views of that result.
 
 ## One entry per attention shape
 
@@ -289,6 +300,11 @@ to slot 0 with a False mask, and every latent store skips them. Head caches
 are never sharded, so their pools take no mask. Without a placement the slots
 pass through and the mask is None.
 
+Index-K and latent KV writes at the same versioned slots and placement
+share one translation per forward on CUDA and ROCm. Resolve it on the main
+stream before the writers fork. Each draft window invalidates the previous
+translation, and graph replay recomputes it from the refreshed slots.
+
 Under query context parallelism a rank computes only its shard of the extend
 rows but may own pages of rows another rank computed, so the write gathers
 before it stores: `latent_prologue(..., key_rows=QueryShardGather(plan,
@@ -408,8 +424,7 @@ cache store. PrimTS and portable Triton decode the stored bytes during prefill, 
 so quantization error is part of the attention numerics. FP4 writes to padding
 slot 0 are masked to keep the null page finite for grouped reads. The prologue
 derives the logical head width from the format so norm and RoPE keep their
-full-width contract. The QSA indexer's compressed keys and raw-key tail stay
-BF16. Checkpoint per-tensor KV scales are incompatible with FP4 KV.
+full-width contract. Checkpoint per-tensor KV scales are incompatible with FP4 KV.
 
 With `TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX_SCORE=1`, target layers also publish an
 unscaled E4M3 copy of each completed index key into the same FlatKV cache group.
@@ -429,6 +444,13 @@ rows use a warp per token-head row. The warp reproduces the reference RMSNorm
 reduction across four 64-channel groups in registers, then applies RoPE and
 packs K/V with the native E2M1x2 conversion. Both FP4 scale layouts share the
 same byte contract and padding rules.
+
+The QSA indexer keeps raw keys in BF16. Compressed keys default to BF16
+independently of the KV format. With `TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX=1`,
+target and draft each store a single E4M3 index after normalization and RoPE.
+This experimental FlatKV option can change block selection and excludes
+bitwise numerics and monokernel decode. It cannot be combined with
+`TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX_SCORE`, which copies a BF16 index.
 
 Ascend native DSA exposes BF16 KV cache storage in the runtime.
 

@@ -1,10 +1,41 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
+import os
+import sys
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from transformers import MiniMaxM3VLTextConfig
+
+sys.path.insert(
+    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed.runtime.configs import MiniMaxM3Config
 from tokenspeed.runtime.configs.minimax_m3_config import MiniMaxM3VisionConfig
@@ -140,7 +171,7 @@ def test_minimax_m3_config() -> None:
 
     assert _CONFIG_REGISTRY["minimax_m3_vl"] is MiniMaxM3Config
     assert config.runtime_attention_arch == "MSA"
-    assert config.text_config.layer_types[-1] == "minimax_m3_sparse"
+    assert config.text_config.layer_types[-1] in config.runtime_attention_layer_types
     assert config.text_config.mlp_layer_types[-1] == "sparse"
     assert config.text_config.index_block_size == 128
     assert isinstance(config.vision_config, MiniMaxM3VisionConfig)
@@ -163,6 +194,10 @@ def test_minimax_m3_attention_family_selects_msa() -> None:
     assert model_config.attention_arch is AttentionArch.MSA
 
 
+# These fixtures isolate attention-config generation and CPU router/cache binding.
+# ModelConfig performs checkpoint discovery; ServerArgs also resolves launch
+# topology and hardware-dependent defaults. Keep those startup paths out of this
+# check. The attention specs, routers and cache pool constructed below are real.
 def _msa_model_config() -> SimpleNamespace:
     config = _tiny_config()
     return SimpleNamespace(
@@ -171,6 +206,7 @@ def _msa_model_config() -> SimpleNamespace:
         context_len=4096,
         num_attention_heads=8,
         num_key_value_heads=4,
+        num_attention_layers=config.text_config.num_hidden_layers,
         head_dim=16,
         dtype=torch.bfloat16,
     )
@@ -185,6 +221,7 @@ def _msa_server_args(**overrides) -> SimpleNamespace:
         speculative_num_draft_tokens=1,
         spec_context_pad=0,
         attention_backend="trtllm",
+        skip_softmax_threshold=0.0,
         drafter_attention_backend=None,
         max_num_seqs=16,
         disaggregation_decode_extra_slots=0,
@@ -215,6 +252,66 @@ def test_msa_config_kv_cache_dtype_guards() -> None:
         MSAConfig.generate(
             _msa_server_args(kv_cache_quant_method="per_token_head"), model_config
         )
+
+
+@pytest.mark.parametrize("dense_backend", [None, "triton"])
+@pytest.mark.parametrize("threshold", [0.0, 0.1])
+def test_msa_binds_real_dense_and_sparse_leaves(dense_backend, threshold) -> None:
+    from tokenspeed.runtime.layers.attention.backends.paged.msa import (
+        MSAHybridAttnBackend,
+    )
+    from tokenspeed.runtime.layers.attention.configs.msa import MSAConfig
+    from tokenspeed.runtime.layers.attention.kv_cache.factory import (
+        create_cache_arena,
+        create_cache_pool,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.setup import (
+        prepare_cache_setup,
+    )
+
+    model_config = _msa_model_config()
+    args = _msa_server_args(
+        attention_backend=dense_backend,
+        skip_softmax_threshold=threshold,
+        kv_cache_dtype="bfloat16",
+        kv_offload_config=None,
+        max_total_tokens=256,
+        enable_prefix_caching=True,
+    )
+    config = replace(
+        MSAConfig.generate(args, model_config), device="cpu", context_len=256
+    )
+    spec = config.component(MSAConfig)
+    setup = prepare_cache_setup(
+        family="msa",
+        server_args=args,
+        model_config=model_config,
+        attn_config=config,
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=4 * 1024**2,
+        probe_batch_rows=None,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    pool = create_cache_pool(
+        setup.spec, config, arena, num_layers=model_config.num_attention_layers, rank=0
+    )
+    backend = MSAHybridAttnBackend(config, spec)
+    # Binding constructs the real leaves; model-only tests missed this startup
+    # boundary and allowed an MSAConfig to reach the MHA constructor.
+    backend.set_cache_pool(pool)
+    backend.init_cuda_graph_state(config.max_bs)
+    dense = backend.full_router.leaves["full_attention"]
+    sparse = backend.sparse_router.leaves["full_attention"]
+    assert dense.cache_pool is pool and sparse.cache_pool is pool
+    assert dense.kernel_solution == dense_backend
+    assert dense.skip_softmax_threshold == threshold
+    assert dense.tp_q_head_num == sparse.tp_q_head_num == 2
+    assert dense.tp_kv_head_num == sparse.tp_kv_head_num == 1
+    assert config.component(MSAConfig) is spec
+    assert spec.backend_name == "msa"
 
 
 @pytest.mark.skipif(
@@ -332,6 +429,11 @@ def _mixed_precision_config() -> "ModelOptMixedConfig":
     return config
 
 
+@pytest.mark.skipif(
+    current_platform().is_nvidia
+    and current_platform().arch_version < ArchVersion(10, 0),
+    reason="NVFP4 expert dispatch requires Blackwell on NVIDIA",
+)
 def test_minimax_m3_mixed_precision_quant_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -340,7 +442,12 @@ def test_minimax_m3_mixed_precision_quant_dispatch(
         MinimaxM3QKVParallelLinearWithIndexer,
     )
 
-    model = _build_model(monkeypatch, quant_config=_mixed_precision_config())
+    config = _tiny_config()
+    # TP4 leaves 64 intermediate channels, a complete AMD weight tile.
+    config.text_config.intermediate_size = 256
+    model = _build_model(
+        monkeypatch, quant_config=_mixed_precision_config(), config=config
+    )
     attn = model.model.layers[3].self_attn
     # Sparse layers fuse q/k/v/index_q/index_k into one projection; its MXFP8
     # dispatch confirms the index members resolved to MXFP8 via the qkv unfuse.
@@ -396,6 +503,11 @@ def test_minimax_m3_language_only_keeps_vision_modules_disabled(
         model.get_image_feature([])
 
 
+@pytest.mark.skipif(
+    current_platform().is_nvidia
+    and current_platform().arch_version < ArchVersion(10, 0),
+    reason="NVFP4 expert dispatch requires Blackwell on NVIDIA",
+)
 def test_minimax_m3_mxfp8_nvfp4_quant_dispatch_and_expert_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -418,13 +530,20 @@ def test_minimax_m3_mxfp8_nvfp4_quant_dispatch_and_expert_names(
         == "mxfp8_nvfp4"
     )
     quant_config = Mxfp8Nvfp4Config.from_config(hf_quant_config)
-    model = _build_model(monkeypatch, quant_config=quant_config)
+    config = _tiny_config()
+    config.text_config.intermediate_size = 256
+    model = _build_model(monkeypatch, quant_config=quant_config, config=config)
     layer = model.model.layers[3]
     assert isinstance(layer.self_attn.qkv_proj.quant_method, Fp8LinearMethod)
     assert isinstance(
         layer.mlp.shared_experts.gate_up_proj.quant_method, Fp8LinearMethod
     )
     assert layer.mlp.experts._quant_kind == "nvfp4"
+    if torch.version.hip:
+        assert (
+            layer.mlp.experts.plan["apply_kernel_name"]
+            == "gluon_mxfp8_precomputed_moe_apply_gfx950"
+        )
 
     # compressed-tensors global scales are multipliers; the runtime loads
     # their reciprocals under the ModelOpt names.
@@ -446,6 +565,135 @@ def test_minimax_m3_mxfp8_nvfp4_quant_dispatch_and_expert_names(
     }
     assert renamed[f"{expert}.weight_scale_2"].item() == 0.25
     assert renamed[f"{expert}.input_scale"].item() == 2.0
+
+
+@pytest.mark.parametrize(
+    "vendor,arch,backend,accepted",
+    [
+        ("amd", (9, 5), "auto", True),
+        ("amd", (9, 5), "gluon", True),
+        ("amd", (9, 4), "auto", False),
+        ("amd", (12, 5), "auto", False),
+        ("amd", (9, 5), "flashinfer_trtllm", False),
+        ("nvidia", (9, 0), "auto", False),
+        ("nvidia", (9, 0), "flashinfer_trtllm", False),
+        ("nvidia", (9, 0), "gluon", False),
+        ("nvidia", (10, 0), "gluon", False),
+    ],
+)
+def test_mxfp8_nvfp4_provider_hardware_admission(
+    monkeypatch, tmp_path, vendor, arch, backend, accepted
+):
+    from dataclasses import replace
+
+    from tokenspeed_kernel.platform import ArchVersion, Platform, current_platform
+    from tokenspeed_kernel.registry import KernelRegistry
+    from tokenspeed_kernel.selection import NoKernelFoundError
+
+    from tokenspeed.runtime.configs.load_config import LoadConfig
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.layers.moe import utils as moe_utils
+    from tokenspeed.runtime.model_loader.loader import _get_quantization_config
+
+    # Exercise the in-tree provider even for rejected hardware configurations.
+    # Model construction uses meta tensors; no expert kernels are run.
+    config = _tiny_config()
+    config.text_config.intermediate_size = 256
+    config.architectures = ["MiniMaxM3SparseForConditionalGeneration"]
+    config.quantization_config = {
+        "quant_method": "mxfp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [1, 32],
+        "moe_quant_algo": "NVFP4",
+        "moe_quant_format": "nvfp4-pack-quantized",
+        "group_size": 16,
+    }
+    config.save_pretrained(tmp_path)
+    args = ServerArgs(model=str(tmp_path), device="cpu", dtype="bfloat16")
+    model_config = ModelConfig(
+        model_path=str(tmp_path),
+        model_override_args="{}",
+        dtype="bfloat16",
+        server_args=args,
+    )
+    monkeypatch.setattr(moe_utils, "MOE_BACKEND", moe_utils.MoeBackend(backend))
+    original = current_platform()
+    registry = KernelRegistry.get()
+    try:
+        # Substitute only hardware discovery. Exercise the real loader,
+        # model constructor and registry, with meta tensors instead of weights.
+        Platform.override(
+            replace(original, vendor=vendor, arch_version=ArchVersion(*arch))
+        )
+        registry.clear_cache()
+        quant_config = _get_quantization_config(model_config, LoadConfig())
+        if accepted:
+            model = _build_model(monkeypatch, quant_config=quant_config, config=config)
+            assert model.model.layers[3].mlp.experts.plan["apply_kernel_name"] == (
+                "gluon_mxfp8_precomputed_moe_apply_gfx950"
+            )
+        else:
+            with pytest.raises(NoKernelFoundError, match="moe.*apply"):
+                _build_model(monkeypatch, quant_config=quant_config, config=config)
+    finally:
+        Platform.override(original)
+        registry.clear_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required for norm/RoPE")
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@torch.inference_mode()
+def test_minimax_indexer_shards_and_replicas_match_full_heads(tp):
+    from tokenspeed.runtime.models.minimax_m3 import MiniMaxM3Indexer
+
+    torch.manual_seed(1847)
+    config = _tiny_config().text_config
+    heads, width = config.index_n_heads, config.index_head_dim
+
+    def build_indexer(rank, world_size):
+        with torch.device("cuda"):
+            indexer = MiniMaxM3Indexer(
+                config,
+                Mapping(rank=rank, world_size=world_size, attn_tp_size=world_size),
+            )
+        # Only model weights take BF16; RoPE tables must stay FP32.
+        indexer.q_norm.bfloat16()
+        indexer.k_norm.bfloat16()
+        return indexer
+
+    reference = build_indexer(0, 1)
+    positions = torch.tensor([0, 1, 7, 33], device="cuda")
+    query = torch.randn(4, heads * width, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(4, width, device="cuda", dtype=torch.bfloat16)
+    expected_q, expected_k = reference(positions, query.clone(), key.clone())
+    local_heads = max(1, heads // tp)
+    replicas = max(1, tp // heads)
+    for rank in range(tp):
+        indexer = build_indexer(rank, tp)
+        first_head = (rank // replicas) * local_heads
+        local_query = (
+            query.view(4, heads, width)[:, first_head : first_head + local_heads]
+            .reshape(4, -1)
+            .contiguous()
+        )
+        actual_q, actual_k = indexer(positions, local_query.clone(), key.clone())
+        torch.testing.assert_close(
+            actual_q,
+            expected_q[:, first_head : first_head + local_heads],
+            rtol=0.01,
+            atol=0.01,
+        )
+        torch.testing.assert_close(actual_k, expected_k, rtol=0.01, atol=0.01)
+
+
+def test_minimax_indexer_rejects_invalid_head_partition():
+    from tokenspeed.runtime.models.minimax_m3 import MiniMaxM3Indexer
+
+    with pytest.raises(ValueError, match="num_attention_heads"):
+        MiniMaxM3Indexer(
+            _tiny_config().text_config,
+            Mapping(rank=0, world_size=3, attn_tp_size=3),
+        )
 
 
 def test_minimax_m3_dspark_draft_layout_and_checkpoint_names() -> None:

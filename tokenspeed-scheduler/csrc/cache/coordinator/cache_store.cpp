@@ -106,7 +106,7 @@ CacheStore::GroupMetadata CacheStore::buildGroupMetadata(std::span<const CacheGr
 
 CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool,
                        BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
-                       std::int32_t checkpoint_retention_leaf_distance)
+                       std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins)
     : write_back_evictions_{write_back_evictions},
       pool_{pool},
       host_pool_{host_pool},
@@ -126,9 +126,31 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
     // Host writes back to Disk, and Disk feeds only Host.
     _assert(disk_pool_ == nullptr || (host_pool_ != nullptr && write_back_evictions),
             "a Disk tier needs a Host tier under the write-back policy");
+    // Bound the cost of maintaining a boundary's small, ordered member list.
+    constexpr std::int32_t kMaxRankedBlocksPerPage = 32;
+    if (write_back_evictions && metadata_.num_state_groups == 0 &&
+        std::ranges::all_of(groups_, [](const CacheGroup& group) {
+            return group.Spec().replayable || (group.Matcher().IsPrefixClosed() && !group.Spec().sink_tokens);
+        })) {
+        std::int64_t blocks = 0;
+        for (const CacheGroup& group : groups_) {
+            if (!group.Spec().replayable) blocks += BlocksPerBoundary(group.Id());
+        }
+        if (blocks > 0 && blocks <= kMaxRankedBlocksPerPage) {
+            boundary_tree_.EnableDeviceSegmentRanking(reuse_device_pins);
+        }
+    }
     for (CacheGroup& group : groups_) {
         const CacheGroupSpec& spec = group.Spec();
-        pool_.RegisterGroup(group.Id(), spec.cache_blocks_per_lcm_block, spec.shard_count);
+        if (spec.l1_mapped_host_blocks) {
+            _assert(spec.attn_kind == AttnKind::kFull && spec.shard_count == 1,
+                    "L1 mapped host pools require an unsharded Full group");
+            _assert(host_pool_ == nullptr && disk_pool_ == nullptr && !write_back_evictions_,
+                    "L1 mapped host pools are not supported with Host/Disk L2 tiers or write-back evictions");
+            pool_.RegisterL1MappedHostGroup(group.Id(), spec.l1_mapped_host_blocks);
+        } else {
+            pool_.RegisterGroup(group.Id(), spec.cache_blocks_per_lcm_block, spec.shard_count);
+        }
         if (host_pool_ != nullptr) {
             host_pool_->RegisterGroup(group.Id(), host_pool_->Packing(group.Id()), spec.shard_count);
         }
@@ -152,12 +174,15 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
         // cached groups on Device and Host; State groups stay on the
         // checkpoint-aging traversal, and replayable groups publish nothing.
         if (spec.attn_kind != AttnKind::kState && !spec.replayable) {
-            group.Index().TrackParentEntries(pool_);
+            if (!spec.l1_mapped_host_blocks) {
+                group.Index().TrackParentEntries(pool_);
+            }
             if (host_pool_ != nullptr) {
                 group.Index().TrackParentEntries(*host_pool_);
             }
         }
     }
+    active_parents_.SyncL1MappedHostGroups();
 }
 
 std::int32_t CacheStore::BlocksPerBoundary(std::int32_t i) const {
@@ -171,7 +196,7 @@ std::int32_t CacheStore::TailBlocksFor(std::int32_t i, std::int32_t tail_tokens)
         return 1;
     }
     const std::int32_t block_granularity = metadata_.geometry[static_cast<std::size_t>(i)].BlockGranularity();
-    return (tail_tokens + block_granularity - 1) / block_granularity;
+    return CeilDiv(tail_tokens, block_granularity);
 }
 
 CacheStore::BlockRange CacheStore::SlidingWindowBlocks(std::int32_t i, std::int32_t boundary_tokens) const {
@@ -551,7 +576,7 @@ void CacheStore::initGdsRanker() {
         cfg.device_group_weights.push_back(dev_units.Weight(static_cast<std::uint32_t>(g)));
         if (host_pool_ != nullptr) {
             cfg.host_group_weights.push_back(host_units->Weight(static_cast<std::uint32_t>(g)));
-            cfg.host_group_packing.push_back(host_pool_->Packing(g));
+            cfg.host_group_packing.push_back(host_pool_->Packing(static_cast<std::uint32_t>(g)));
         }
     }
 

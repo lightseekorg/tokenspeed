@@ -123,7 +123,6 @@ def test_warmup_sampling_offsets_handles_pool_and_greedy_backends():
         pytest.skip("CUDA required")
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=False,

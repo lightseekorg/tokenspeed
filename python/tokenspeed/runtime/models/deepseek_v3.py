@@ -209,6 +209,9 @@ def absorb_mla_kv_b_proj(self_attn) -> None:
             w, kv_b_proj.weight_scale_inv, method.quant_config.weight_block_size
         ).to(kv_b_proj.orig_dtype)
     self_attn.w_kc, self_attn.w_vc = _prepare_mla_kv_b_proj_weights(w, self_attn)
+    # A GLM DSA attention's KVP W_UV replica follows a re-derived w_vc.
+    if self_attn.group_value_weight is not None:
+        self_attn.refresh_group_value_weight()
 
 
 def _reject_query_shard(ctx: ForwardContext, where: str) -> None:
@@ -437,6 +440,7 @@ class DeepseekV3MoE(MoEBlock):
             correction_bias=gate.e_score_correction_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=experts.topk_output_format,
+            router_bias_space="score",
         )
         super().__init__(
             gate,
@@ -776,6 +780,7 @@ class DeepseekV3AttentionMLA(nn.Module):
 
         self.w_kc = None
         self.w_vc = None
+        self.group_value_weight: torch.Tensor | None = None
         self.absorption_kernel_plan = (
             plan_dense_gemm(
                 mode="bmm",
@@ -1649,6 +1654,11 @@ class DeepseekV3AttentionMLA(nn.Module):
     ) -> torch.Tensor:
         attn_backend = ctx.attn_backend
         chunk_meta = attn_backend.chunked_prefill_metadata
+        if chunk_meta.chunk_kv_indices_list is None:
+            raise RuntimeError(
+                f"{type(attn_backend).__name__} planned no prefix-chunk loops (a "
+                "sparse leaf's delegate); the dense chunked-prefix path needs them"
+            )
 
         scaling = self.attn_mha.scaling
 

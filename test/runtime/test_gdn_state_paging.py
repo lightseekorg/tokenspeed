@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """GDN two-slot state paging.
 
 compute_state_block_indices resolves each request's (in, out) state blocks
@@ -11,6 +31,7 @@ from __future__ import annotations
 
 import os
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -105,6 +126,8 @@ def _mamba_config_pair(
         tp_size=1,
         replay_ssm=replay_ssm,
         draft_tree=draft_tree,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     config = AttnConfig(
         device=device,
@@ -118,6 +141,99 @@ def _mamba_config_pair(
         components=(spec, linear),
     )
     return config, spec
+
+
+def _paged_gdn_backend(
+    *,
+    width,
+    history_capacity,
+    defer_recurrent_state,
+    num_householder=1,
+    decay_lower_bound=None,
+):
+    from dataclasses import replace
+    from test.runtime.cache_pool_test_utils import make_pool, one_group
+
+    import torch
+
+    from tokenspeed.runtime.layers.attention.backends.state.gdn import GdnAttnBackend
+    from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
+    from tokenspeed.runtime.layers.attention.kv_cache.hybrid_mha import (
+        HybridMHATokenToKVPool,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+        CacheFieldSpec,
+        pack,
+    )
+
+    config, spec = _mamba_config_pair(
+        torch, heads=2, head_dim=128, spec_tokens=width, replay_ssm=True
+    )
+    linear = replace(
+        config.component(LinearAttnConfig),
+        history_capacity=history_capacity,
+        num_householder=num_householder,
+        decay_lower_bound=decay_lower_bound,
+    )
+    backend = GdnAttnBackend(
+        replace(config, components=(spec, linear)),
+        spec,
+        writes_state_checkpoints_in_forward=False,
+        defer_recurrent_state=defer_recurrent_state,
+    )
+    group = one_group(
+        "linear_attention",
+        CacheFieldSpec("layer.0.conv", "conv", linear.conv_state_shape, "bfloat16"),
+        CacheFieldSpec("layer.0.ssm", "ssm", (2, 128, 128), "bfloat16"),
+        attn_kind="state",
+    )
+    _, pool = make_pool(
+        HybridMHATokenToKVPool,
+        pack((group,), prefix_granularity=64).bind(2),
+        cache_group_specs=(group[0],),
+        dtype=torch.bfloat16,
+        head_num=2,
+        head_dim=128,
+        layer_num=1,
+        rank=0,
+        layer_types=("linear_attention",),
+    )
+    backend.set_kv_pool(pool)
+    return backend
+
+
+@pytest.mark.parametrize("history_capacity", [None, 16])
+def test_gdn_packed_verify_requires_non_retained_state(history_capacity):
+    backend = _paged_gdn_backend(
+        width=4, history_capacity=history_capacity, defer_recurrent_state=False
+    )
+    assert backend.supports_packed_verify is (history_capacity is None)
+
+
+@pytest.mark.parametrize(
+    "num_householder, decay_lower_bound", [(1, -2.0), (3, None), (3, -2.0)]
+)
+def test_gdn_packed_verify_rejects_delta_product(num_householder, decay_lower_bound):
+    import torch
+
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+    backend = _paged_gdn_backend(
+        width=4,
+        history_capacity=None,
+        defer_recurrent_state=False,
+        num_householder=num_householder,
+        decay_lower_bound=decay_lower_bound,
+    )
+    assert not backend.supports_packed_verify
+    with pytest.raises(ValueError, match="does not support packed verify"):
+        backend.init_forward_metadata_capture_cuda_graph(
+            bs=1,
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([4]),
+            forward_mode=ForwardMode.DECODE,
+            verify_layout=object(),
+        )
 
 
 def _extend_kwargs(torch, extend_seq_lens_cpu, extend_prefix_lens_cpu, device):
@@ -382,7 +498,7 @@ class TestCacheContractMetadataTest:
                 "cpu",
             ),
         )
-        md = backend.forward_metadata
+        md = backend._eager_prefill_metadata()
         assert (md.state_in_blocks_by_group["linear_attention"].tolist()) == ([0])
         assert (md.state_out_blocks_by_group["linear_attention"].tolist()) == ([2])
         # The metadata builds the host boundary tensor once, next to
@@ -417,7 +533,7 @@ class TestCacheContractMetadataTest:
                 "cpu",
             ),
         )
-        md = backend.forward_metadata
+        md = backend._eager_prefill_metadata()
         # One extend row (5 tokens) plus one decode row padded to
         # spec_num_tokens (= 1): boundaries and the raw cat agree.
         assert (md.cu_extend_seq_lens_cpu.tolist()) == ([0, 5, 6])
@@ -429,6 +545,48 @@ class TestCacheContractMetadataTest:
         assert (md.query_start_loc_int64.tolist()) == ([0, 5, 6])
         assert (md.conv_prefill_metadata.batch_indices.tolist()) == ([0, 1])
         assert (md.conv_prefill_metadata.chunk_offsets.tolist()) == ([0, 0])
+
+    def test_an_eager_extend_plans_on_first_read_and_leaves_nothing_behind(self):
+        """An eager extend builds its convolution metadata on first read, once.
+        Replaced unread, as when a prefill-graph replay's metadata stands in,
+        it is freed with nothing built: only ``forward_metadata`` holds it."""
+        from tokenspeed.runtime.layers.attention.backends.state.mamba import (
+            MambaForwardMetadata,
+        )
+
+        torch = self.torch
+        backend = self.backend
+
+        def extend():
+            backend.init_forward_metadata(
+                bs=1,
+                num_extends=1,
+                req_pool_indices=torch.tensor([0], dtype=torch.int32),
+                seq_lens=torch.tensor([8], dtype=torch.int32),
+                forward_mode=self.ForwardMode.EXTEND,
+                block_tables={
+                    "linear_attention": torch.tensor([[0, 2]], dtype=torch.int32)
+                },
+                **_extend_kwargs(
+                    torch,
+                    torch.tensor([8], dtype=torch.int32),
+                    torch.zeros(1, dtype=torch.int32),
+                    "cpu",
+                ),
+            )
+            return backend.forward_metadata
+
+        live = extend()
+        assert live.conv_prefill_metadata is None
+        built = backend._eager_prefill_metadata().conv_prefill_metadata
+        assert built.batch_indices.tolist() == [0]
+        assert backend._eager_prefill_metadata().conv_prefill_metadata is built
+
+        unread = weakref.ref(extend())
+        backend.forward_metadata = MambaForwardMetadata(
+            query_start_loc=None, scan_query_start_loc=None
+        )
+        assert unread() is None
 
     def test_conv_metadata_is_owned_by_each_forward(self):
         torch = self.torch
@@ -449,7 +607,7 @@ class TestCacheContractMetadataTest:
                 },
                 **_extend_kwargs(torch, lens, torch.zeros(2, dtype=torch.int32), "cpu"),
             )
-            saved.append(self.backend.forward_metadata.conv_prefill_metadata)
+            saved.append(self.backend._eager_prefill_metadata().conv_prefill_metadata)
             boundaries.append(self.backend.forward_metadata.query_start_loc_int64)
         # Same total tokens/programs, different request partition. Keep the
         # first forward alive while preparing the next, as overlap can do.
@@ -565,6 +723,76 @@ class TestVerifyMetadataTest:
             assert (conv_scratch.shape[0]) == (10)
             assert (state_scratch.shape[0]) == (10)
         assert (self.backend.preallocate_verify_workspace(2, 4)) == (560)
+
+    @pytest.mark.parametrize("reads_committed", [False, True])
+    def test_packed_verify_seeds_first_layer_scratch(
+        self, monkeypatch, reads_committed
+    ):
+        from tokenspeed.runtime.layers.attention.backends.state import mamba
+
+        torch = self.torch
+        backend = self.backend
+        backend._verify_reads_committed_recurrent_state = reads_committed
+        backend.refresh_decode_metadata(
+            2,
+            2,
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.tensor([7, 10], dtype=torch.int32),
+            forward_mode=self.ForwardMode.DECODE,
+            block_tables={
+                "linear_attention_0": torch.tensor([[3, 4], [0, 6]], dtype=torch.int32),
+                "linear_attention_1": torch.tensor([[1, 2], [0, 5]], dtype=torch.int32),
+            },
+        )
+        backend.forward_metadata.query_start_loc = torch.tensor([0, 1, 3])
+        conv, state = self.state_buffers[0]
+        conv[3].fill_(3)
+        conv[6].fill_(6)
+        state[3].fill_(13)
+        state[6].fill_(16)
+        conv_scratch, state_scratch = backend._verify_scratch[0]
+        conv_scratch.zero_()
+        state_scratch.zero_()
+
+        # Emulate the first layer's device copies and expose the GDN input.
+        slabs = {t.data_ptr(): t for t in (conv, state, conv_scratch, state_scratch)}
+
+        def copy_rows(src, dst, src_rows, dst_rows, **kwargs):
+            source, target = slabs[src[0].item()], slabs[dst[0].item()]
+            target[dst_rows[:2]] = source[src_rows[:2]]
+
+        def read_state(q, k, v, *, initial_state, initial_state_indices, **kwargs):
+            return initial_state[initial_state_indices]
+
+        monkeypatch.setattr(mamba, "copy_state_rows", copy_rows)
+        monkeypatch.setattr(
+            mamba, "causal_conv1d_packed_verify", lambda x, *args, **kwargs: x
+        )
+        monkeypatch.setattr(mamba, "gdn_decode_packed", read_state)
+        result = backend._forward_packed_verify(
+            mixed_qkv=torch.zeros(3, 12),
+            conv_weights=None,
+            bias=None,
+            activation=None,
+            a=torch.zeros(3, 2),
+            b=torch.zeros(3, 2),
+            A_log=None,
+            dt_bias=None,
+            layer_id=0,
+            key_dim=4,
+            value_dim=4,
+            head_k_dim=2,
+            head_v_dim=2,
+            output_norm=None,
+            D=None,
+        )
+        # The private scratch stride stays W + 1 even for packed prefixes.
+        torch.testing.assert_close(conv_scratch[[0, 5]], conv[[3, 6]])
+        torch.testing.assert_close(result, state[[3, 6]])
+        if reads_committed:
+            assert not state_scratch.count_nonzero()
+        else:
+            torch.testing.assert_close(state_scratch[[0, 5]], state[[3, 6]])
 
     def test_target_verify_reuses_graph_stable_scratch_base_rows(self):
         rows = self.backend._verify_scratch_base_rows(3, 4)
@@ -1143,7 +1371,9 @@ class TestGDNStatePagingGPUTest:
         conv_slab[5].fill_(5)
         ssm_slab[3].fill_(3)
         ssm_slab[5].fill_(5)
-        if not self.gdn_replay_commit_supported(torch.bfloat16):
+        if not self.gdn_replay_commit_supported(
+            torch.bfloat16, num_householder=1, decay_lower_bound=None
+        ):
             pytest.skip("GDN ReplaySSM kernel unavailable")
         pool = _ContractPool({0: ("linear_attention", conv_slab, ssm_slab)})
         backend = self._make_backend(pool, spec_num_tokens=4, replay_ssm=True)
@@ -1160,7 +1390,7 @@ class TestGDNStatePagingGPUTest:
             },
         )
 
-        backend._seed_verify_scratch_batched(2, 4)
+        backend._seed_verify_scratch_batched(2, 4, reads_committed=False)
         conv_scratch, ssm_scratch = backend._verify_scratch[0]
         torch.cuda.synchronize()
 
