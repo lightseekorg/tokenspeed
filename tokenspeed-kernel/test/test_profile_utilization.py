@@ -21,28 +21,49 @@
 from __future__ import annotations
 
 import json
+import sys
+import threading
+import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
-from functools import partial
+from functools import partial, wraps
 from math import prod
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.op_profile import (
     CostRegistry,
+    OpCost,
     OpProfile,
     OpRecord,
     ProfileSession,
     TensorDescription,
+    _prepare_dsa_prefill_metadata,
+    _recording_inputs,
+    _recording_op,
+    _recording_values,
+    _snapshot_selection,
+    count_unique_valid_gpu,
     current_op_metadata,
+    default_engine_contract,
+    default_op_profile,
+    is_profile_observer_hook,
+    prepare_half_tensor_metadata,
+    prepare_torch_dense_gemm_metadata,
     profile_engine_contract,
+    profile_function,
     profile_session_active,
     profiled,
+    record_integer_selection,
     record_selected_kernel,
     wrap_op_for_profiling,
 )
 from tokenspeed_kernel.profile_costs import (
     AttentionMatmulCost,
+    CausalConv1dUpdateCost,
     CollectiveCost,
     CollectiveTraffic,
     DenseMatmulCost,
@@ -54,12 +75,28 @@ from tokenspeed_kernel.profile_costs import (
     mla_project_value_cost_v2,
 )
 from tokenspeed_kernel.profile_utilization import (
+    GraphReplayCollector,
     HardwareProfile,
     ScopeTiming,
+    _aggregate_communication,
+    _partition_from_inventory,
+    _torch_trace_args,
     analyze_utilization,
+    annotate_torch_trace,
+    classify_moe_kernel_substage,
+    compute_concurrent_overlap_ns,
+    compute_pdl_event_attribution,
+    hardware_for_analysis,
+    scope_metrics,
+    subtract_observer_overhead_ns,
 )
 from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, register_kernel
+from tokenspeed_kernel.selection import SelectedKernel
 from torch.testing import assert_close
+
+_PROFILES_DIR = Path(__file__).resolve().parents[2] / "docs" / "hardware-profiles"
+_HW_FIXTURE = HardwareProfile("FixtureGPU", {"bf16_tensor": 1e15}, 1e12, "fixture")
+_REPLAY_GEOM = {"batch_size": 1, "padded_batch_size": 1, "query_shard": False}
 
 
 @contextmanager
@@ -798,22 +835,20 @@ def test_nested_layer_counts_each_descendant_op_once(fixture):
 
 
 def test_torch_trace_projects_only_correlated_device_work(analysis_inputs):
-    from tokenspeed_kernel.profile_utilization import annotate_torch_trace
-
     report, _, hardware = analysis_inputs
     report["layers"][1]["layer_id"] = None
 
     def event(cat, name, start, duration, correlation=None, tid=5):
-        return dict(
-            cat=cat,
-            name=name,
-            ts=start,
-            dur=duration,
-            pid=1,
-            tid=tid,
-            ph="X",
-            args={"correlation": correlation},
-        )
+        return {
+            "cat": cat,
+            "name": name,
+            "ts": start,
+            "dur": duration,
+            "pid": 1,
+            "tid": tid,
+            "ph": "X",
+            "args": {"correlation": correlation},
+        }
 
     op, other = report["ops"]
     layer, model = report["layers"]
@@ -844,13 +879,14 @@ def test_torch_trace_projects_only_correlated_device_work(analysis_inputs):
     ]
     assert all("AI=" in e["name"] and "roofline=HBM" in e["name"] for e in projected)
     for item in projected:
-        assert item["args"]["mfu"] is not None
-        assert item["args"]["estimated_mbu"] is not None
-        assert item["args"]["gpu_duration_ns"] == item["dur"] * 1000
-        assert item["args"]["useful_flops"] > 0
-        assert item["args"]["estimated_hbm_bytes"] > 0
-        assert item["args"]["arithmetic_intensity_flops_per_byte"] > 0
-        assert "roofline=HBM" in item["args"]["roofline"]
+        a = item["args"]
+        assert a["mfu"] is not None and a["estimated_mbu"] is not None
+        assert a["gpu_duration_ns"] == item["dur"] * 1000
+        assert a["useful_flops"] > 0 and a["estimated_hbm_bytes"] > 0
+        assert (
+            a["arithmetic_intensity_flops_per_byte"] > 0
+            and "roofline=HBM" in a["roofline"]
+        )
     assert trace["tokenspeed"]["scopes"][-1]["useful_flops"] == 96
     no_gpu = annotate_torch_trace(report, {"traceEvents": events[:4]}, hardware)
     assert all(row["mfu"] is None for row in no_gpu["tokenspeed"]["scopes"])
@@ -1080,37 +1116,39 @@ def test_collective_bytes_and_busbw(
     assert "comm util N/A:" in label
 
 
-def test_parent_communication_uses_its_own_gpu_span_and_one_direction():
-    from tokenspeed_kernel.profile_utilization import _aggregate_communication
-
-    op = {
+def _comm_member(tx, rx, util, cap, ranks=(0, 1)):
+    return {
         "collective_count": 1,
-        "communication_capacity": {"bytes_per_second": 1000},
-        "communication_observation": {"comm_ranks": [0, 1]},
-        "estimated_comm_utilization": 0.8,
-        "estimated_comm_tx_payload_bytes": 80,
-        "estimated_comm_rx_payload_bytes": 20,
+        "communication_capacity": cap,
+        "communication_observation": {"comm_ranks": ranks},
+        "estimated_comm_utilization": util,
+        "estimated_comm_tx_payload_bytes": tx,
+        "estimated_comm_rx_payload_bytes": rx,
     }
-    reverse = {
-        **op,
-        "estimated_comm_tx_payload_bytes": 20,
-        "estimated_comm_rx_payload_bytes": 80,
+
+
+def _agg_base():
+    return {
+        "busbw_missing_reason": None,
+        "comm_unavailable_reason": None,
+        "estimated_comm_utilization": None,
     }
+
+
+def test_parent_communication_uses_its_own_gpu_span_and_one_direction():
+    cap = {"bytes_per_second": 1000}
+    op = _comm_member(80, 20, 0.8, cap, [0, 1])
+    reverse = _comm_member(20, 80, 0.8, cap, [0, 1])
     # Each op takes 100ms. The layer also includes 200ms of other work.
-    layer = dict(
-        busbw_missing_reason=None,
-        comm_unavailable_reason=None,
-        estimated_comm_utilization=None,
-    )
-    model = layer.copy()
+    layer, model = _agg_base(), _agg_base()
     _aggregate_communication(layer, [op, reverse], 400_000_000)
     _aggregate_communication(model, [op, reverse], 500_000_000)
     assert layer["estimated_comm_utilization"] == pytest.approx(0.25)
     assert model["estimated_comm_utilization"] == pytest.approx(0.20)
     assert model["communication_bottleneck_direction"] == "tx_and_rx"
-    missing = dict(model, estimated_comm_utilization=None)
+    missing = {**model, "estimated_comm_utilization": None}
     _aggregate_communication(
-        missing, [op, dict(reverse, estimated_comm_utilization=None)], 500_000_000
+        missing, [op, {**reverse, "estimated_comm_utilization": None}], 500_000_000
     )
     assert missing["estimated_comm_utilization"] is None
 
@@ -1192,29 +1230,69 @@ def test_attention_cost_uses_query_heads_and_causal_pairs():
 # --- Cost contracts ---
 
 
-def description(shape, size=2, dtype="torch.bfloat16"):
+def description(shape, size=2, dtype="torch.bfloat16", device="cuda:0"):
     stride = tuple(prod(shape[i + 1 :]) for i in range(len(shape)))
-    return TensorDescription(tuple(shape), dtype, stride, "cuda:0", prod(shape) * size)
+    return TensorDescription(tuple(shape), dtype, stride, device, prod(shape) * size)
 
 
-def record(inputs, output, metadata, values, rule):
-    return OpRecord(
-        0,
-        None,
-        None,
-        0,
-        "diagnostic.op",
-        "diagnostic_wrapper",
-        rule,
-        inputs,
-        {"return": output},
-        0,
-        100,
-        None,
-        "fixture",
-        scalar_args=metadata,
-        tensor_values=values,
+def _i32(shape):
+    return description(shape, 4, "torch.int32")
+
+
+def _f32(shape):
+    return description(shape, 4, "torch.float32")
+
+
+def _fp8(shape):
+    return description(shape, 1, "torch.float8_e4m3fn")
+
+
+def _u8(shape):
+    return description(shape, 1, "torch.uint8")
+
+
+def record(
+    inputs, output=None, metadata=None, values=None, rule=None, *, outputs=None, **kw
+):
+    if outputs is None:
+        outputs = {} if output is None else {"return": output}
+    base = dict(
+        iter_id=0,
+        layer_id=None,
+        occurrence=None,
+        inner_id=0,
+        op_name="diagnostic.op",
+        implementation="diagnostic_wrapper",
+        cpu_start_ns=0,
+        cpu_duration_ns=100,
+        error=None,
+        trace_label="fixture",
     )
+    base.update(kw)
+    return OpRecord(
+        **base,
+        cost_rule=rule,
+        inputs=inputs,
+        outputs=outputs,
+        scalar_args=metadata or {},
+        tensor_values=values or {},
+    )
+
+
+def _contract_args(kernel_name, compute_type, contract_id, *, as_list=True):
+    seq = list if as_list else tuple
+    args = {
+        "selected_compute_type": compute_type,
+        "selected_engine_contract_id": contract_id,
+        "selected_kernel_names": seq([kernel_name]),
+        "selected_compute_types": seq([compute_type]),
+        "selected_engine_contract_ids": seq([contract_id]),
+    }
+    if as_list:
+        args.update(selected_kernel_name=kernel_name, selected_solution="triton")
+    else:
+        args["selected_solutions"] = ("triton",)
+    return args
 
 
 def mla_record(layout, final=136, batch=1, *, width=8):
@@ -1232,8 +1310,8 @@ def mla_record(layout, final=136, batch=1, *, width=8):
     inputs = {
         "q": description((rows, axis, heads, latent + tail)),
         "kv_cache": description((32, 64, 1, latent + tail)),
-        "page_table": description((rows, 16), 4, "torch.int32"),
-        "cache_seqlens": description((rows,), 4, "torch.int32"),
+        "page_table": _i32((rows, 16)),
+        "cache_seqlens": _i32((rows,)),
     }
     metadata = dict(
         mla_logical_batch=batch,
@@ -1264,8 +1342,7 @@ def _check_contract_cost(cost, flops, reads, writes):
     assert cost.logical_read_bytes == reads
     assert cost.logical_write_bytes == writes
     assert cost.estimated_hbm_bytes == reads + writes
-    assert cost.executed_flops is None
-    assert cost.compute_type is None
+    assert cost.executed_flops is None and cost.compute_type is None
 
 
 def test_mla_layouts_share_useful_flops_and_request_union_not_metadata_rows():
@@ -1282,37 +1359,37 @@ def test_mla_layouts_share_useful_flops_and_request_union_not_metadata_rows():
 
 
 @pytest.mark.parametrize(
-    "failure", ["missing", "wrong_lengths", "wrong_mapping", "dcp", "policy"]
+    "scalar_upd,val_upd",
+    [
+        ({}, {"cache_seqlens": None}),
+        ({}, {"cache_seqlens": (136,) * 8}),
+        ({"mla_row_query_positions": ...}, {}),
+        ({"mla_dcp_size": 2}, {}),
+        ({"mla_cache_policy": "implicit_sharing"}, {}),
+    ],
+    ids=["missing", "wrong_lengths", "wrong_mapping", "dcp", "policy"],
 )
-def test_mla_missing_or_incompatible_live_metadata_is_unavailable(failure):
+def test_mla_missing_or_incompatible_live_metadata_is_unavailable(scalar_upd, val_upd):
     op = mla_record("flattened")
-    metadata, values = dict(op.scalar_args), dict(op.tensor_values)
-    if failure == "missing":
-        values["cache_seqlens"] = None
-    elif failure == "wrong_lengths":
-        values["cache_seqlens"] = (136,) * 8
-    elif failure == "wrong_mapping":
-        metadata.pop("mla_row_query_positions")
-    elif failure == "dcp":
-        metadata["mla_dcp_size"] = 2
-    else:
-        metadata["mla_cache_policy"] = "implicit_sharing"
+    metadata, values = dict(op.scalar_args), {**op.tensor_values, **val_upd}
+    for k, v in scalar_upd.items():
+        if v is ...:
+            metadata.pop(k)
+        else:
+            metadata[k] = v
     with pytest.raises(ValueError):
         mla_decode_cost_v2(replace(op, scalar_args=metadata, tensor_values=values))
 
 
 def _portable_mla(layout):
     op = mla_record(layout)
-    metadata = {
-        **op.scalar_args,
-        "selected_kernel_names": (_MLA_NAME,),
-        "selected_solutions": ("triton",),
-        "selected_compute_types": ("fp32_simt",),
-        "selected_engine_contract_ids": (_MLA_CONTRACT,),
-        "selected_compute_type": "fp32_simt",
-        "selected_engine_contract_id": _MLA_CONTRACT,
-    }
-    return replace(op, scalar_args=metadata)
+    return replace(
+        op,
+        scalar_args={
+            **op.scalar_args,
+            **_contract_args(_MLA_NAME, "fp32_simt", _MLA_CONTRACT, as_list=False),
+        },
+    )
 
 
 def test_mla_only_exact_single_leaf_contract_selects_fp32_simt():
@@ -1326,41 +1403,40 @@ def test_mla_only_exact_single_leaf_contract_selects_fp32_simt():
         {"selected_compute_types": (None,)},
         {"selected_solutions": ("unknown",)},
     ):
-        modified = replace(op, scalar_args={**op.scalar_args, **change})
-        assert mla_decode_cost_v2(modified).compute_type is None
+        assert (
+            mla_decode_cost_v2(
+                replace(op, scalar_args={**op.scalar_args, **change})
+            ).compute_type
+            is None
+        )
 
 
 def test_portable_contract_cannot_normalize_an_unsupported_query_axis_width():
     assert mla_decode_cost_v2(_portable_mla("query_axis")).compute_type is None
 
 
-def expert_record(routes=((2, 7), (2, 3))):
-    return _fp8_experts(
-        routes,
-        hidden=4,
-        useful=6,
-        allocated=8,
-        experts=2,
-        ep_size=4,
-        rank=1,
-        groups=1,
-        block=4,
-    )
-
-
 def _fp8_experts(
-    routes, *, hidden, useful, allocated, experts, ep_size, rank, groups, block
+    routes=((2, 7), (2, 3)),
+    *,
+    hidden=4,
+    useful=6,
+    allocated=8,
+    experts=2,
+    ep_size=4,
+    rank=1,
+    groups=1,
+    block=4,
 ):
     rows, topk = len(routes), len(routes[0])
     h_blocks, i_blocks = hidden // block, allocated // block
     inputs = dict(
         hidden_states=description((rows, hidden)),
-        routes=description((rows * topk,), 4, "torch.int32"),
-        weights=description((rows, topk), 4, "torch.float32"),
-        w13=description((experts, 2 * allocated, hidden), 1, "torch.float8_e4m3fn"),
-        w2=description((experts, hidden, allocated), 1, "torch.float8_e4m3fn"),
-        scale13=description((experts, 2 * i_blocks, h_blocks), 4, "torch.float32"),
-        scale2=description((experts, h_blocks, i_blocks), 4, "torch.float32"),
+        routes=_i32((rows * topk,)),
+        weights=_f32((rows, topk)),
+        w13=_fp8((experts, 2 * allocated, hidden)),
+        w2=_fp8((experts, hidden, allocated)),
+        scale13=_f32((experts, 2 * i_blocks, h_blocks)),
+        scale2=_f32((experts, h_blocks, i_blocks)),
     )
     metadata = dict(
         route_policy="global_expert_id",
@@ -1392,6 +1468,9 @@ def _fp8_experts(
         {"routes": tuple(i for row in routes for i in row)},
         "diagnostic_grouped_experts.v2",
     )
+
+
+expert_record = _fp8_experts
 
 
 @pytest.mark.parametrize(
@@ -1488,16 +1567,16 @@ def test_native_mla_adapter_uses_actual_lengths_and_matches_known_cost(layout, w
 
 def test_native_expert_adapter_keeps_route_instances_unique_weights_and_prepadding_size():
     fixture = expert_record()
-    inputs = fixture.inputs
+    inp = fixture.inputs
     op = record(
         {
-            "hidden_states": inputs["hidden_states"],
-            "topk_output.topk_ids": description((2, 2), 4, "torch.int32"),
-            "topk_output.topk_weights": inputs["weights"],
-            "self.w13_weight": inputs["w13"],
-            "self.w2_weight": inputs["w2"],
-            "self.w13_weight_scale_inv": inputs["scale13"],
-            "self.w2_weight_scale_inv": inputs["scale2"],
+            "hidden_states": inp["hidden_states"],
+            "topk_output.topk_ids": _i32((2, 2)),
+            "topk_output.topk_weights": inp["weights"],
+            "self.w13_weight": inp["w13"],
+            "self.w2_weight": inp["w2"],
+            "self.w13_weight_scale_inv": inp["scale13"],
+            "self.w2_weight_scale_inv": inp["scale2"],
         },
         fixture.outputs["return"],
         {
@@ -1523,7 +1602,6 @@ def test_native_expert_adapter_keeps_route_instances_unique_weights_and_prepaddi
             "do_finalize": True,
         },
         {"topk_output.topk_ids": fixture.tensor_values["routes"]},
-        None,
     )
     evaluate = partial(grouped_expert_cost, hbm_policy="logical_io_once")
     cost = evaluate(op)
@@ -1687,11 +1765,6 @@ def test_grouped_expert_group_major_routes_with_ep8():
     ["builtin", "same_name", "copied_wraps", "malformed_marker", "malformed_compute"],
 )
 def test_mla_engine_proof_belongs_to_selected_callable(variant):
-    from functools import wraps
-
-    from tokenspeed_kernel.registry import KernelRegistry
-    from tokenspeed_kernel.selection import SelectedKernel
-
     declared = _mla_leaf
     registry = KernelRegistry()
     spec = KernelSpec(name=_MLA_NAME, family="attention", mode="mla_decode")
@@ -1737,23 +1810,18 @@ def test_mla_engine_proof_belongs_to_selected_callable(variant):
 
 
 def test_output_bank_conv_pad_reads_only_source_index_and_leaves_output_untouched():
-    from tokenspeed_kernel.profile_costs import CausalConv1dUpdateCost
-
     op = record(
         dict(
             x=description((1, 3072)),
             weight=description((3072, 4)),
             conv_state=description((32, 3072, 3)),
-            conv_state_indices=description((1,), 4, "torch.int32"),
-            output_state_indices=description((1, 1), 4, "torch.int32"),
+            conv_state_indices=_i32((1,)),
+            output_state_indices=_i32((1, 1)),
         ),
         description((1, 3072)),
         {"pad_slot_id": -1},
         {"conv_state_indices": (-1,), "output_state_indices": (999,)},
         "causal_conv1d_update.v3",
-    )
-    op = replace(
-        op,
         op_name="conv.causal_conv1d_update",
         implementation="triton_causal_conv1d_update",
     )
@@ -1788,18 +1856,13 @@ def test_output_bank_conv_pad_reads_only_source_index_and_leaves_output_untouche
 
 
 def test_varlen_attention_accepts_json_roundtripped_window_size_list():
-    import json
-    from dataclasses import asdict
-
-    from tokenspeed_kernel.profile_costs import default_cost_registry
-
     op = record(
         dict(
             q=description((4, 2, 64)),
             k=description((4, 2, 64)),
             v=description((4, 2, 64)),
-            cu_seqlens_q=description((2,), 4, "torch.int32"),
-            cu_seqlens_k=description((2,), 4, "torch.int32"),
+            cu_seqlens_q=_i32((2,)),
+            cu_seqlens_k=_i32((2,)),
         ),
         description((4, 2, 64)),
         {"causal": True, "window_size": (-1, -1), "attention_chunk": 0},
@@ -1818,17 +1881,16 @@ def test_varlen_attention_accepts_json_roundtripped_window_size_list():
         )
     )
     assert isinstance(report["ops"][0]["scalar_args"]["window_size"], list)
-    analysis = default_cost_registry(hbm_policy="logical_io_once").analyze_recorded(
-        report
-    )
-    cost = analysis["ops"][0]["cost"]
+    cost = default_cost_registry(hbm_policy="logical_io_once").analyze_recorded(report)[
+        "ops"
+    ][0]["cost"]
     assert cost["useful_flops"] > 0 and cost["estimated_hbm_bytes"] > 0
 
 
 def test_eager_host_control_input_matches_conv_descriptor():
     from tokenspeed_kernel.profile_costs import _eager_host_control_input
 
-    descriptor = dict(
+    desc = dict(
         device="cpu",
         dtype="torch.int64",
         shape=[2],
@@ -1836,47 +1898,24 @@ def test_eager_host_control_input_matches_conv_descriptor():
         storage_offset=0,
         logical_bytes=16,
     )
-    assert _eager_host_control_input(
+    args = (
         "conv.causal_conv1d_prefill",
         "triton_causal_conv1d_prefill",
         "prefill_metadata.cu_seqlens_cpu",
-        descriptor,
     )
-    assert not _eager_host_control_input(
-        "conv.causal_conv1d_prefill",
-        "triton_causal_conv1d_prefill",
-        "prefill_metadata.cu_seqlens_cpu",
-        {**descriptor, "device": "cuda:0"},
-    )
+    assert _eager_host_control_input(*args, desc)
+    assert not _eager_host_control_input(*args, {**desc, "device": "cuda:0"})
 
 
 def test_collective_broadcast_allows_non_divisible_tensor():
-    from tokenspeed_kernel.profile_costs import CollectiveCost
-
-    op = record(
-        {"tensor": description((1,), 4, "torch.int32")},
-        description((1,), 4, "torch.int32"),
-        {},
-        {},
-        "sampling_broadcast.v1",
-    )
+    op = record({"tensor": _i32((1,))}, _i32((1,)), {}, {}, "sampling_broadcast.v1")
     cost = CollectiveCost("broadcast", "tensor", "input", 8, "tp")(op)
-    assert cost.communication.total_bytes == 4
-    assert cost.communication.bus_bytes == 4.0
+    assert cost.communication.total_bytes == 4 and cost.communication.bus_bytes == 4.0
 
 
 def test_mla_and_grouped_experts_malformed_inputs_raise_value_error():
-    from tokenspeed_kernel.profile_costs import (
-        grouped_experts_cost_v2,
-        mla_decode_cost_v2,
-        mla_project_value_cost_v2,
-    )
-
     proj = record(
-        dict(
-            attention=description((2, 4, 16)),
-            weight=description((4, 16, 8)),
-        ),
+        dict(attention=description((2, 4, 16)), weight=description((4, 16, 8))),
         description((2, 32)),
         {},
         {},
@@ -1884,13 +1923,11 @@ def test_mla_and_grouped_experts_malformed_inputs_raise_value_error():
     )
     with pytest.raises(ValueError, match="output boundary unavailable"):
         mla_project_value_cost_v2(replace(proj, outputs={}))
-
     mla = mla_record("flattened")
     with pytest.raises(ValueError, match="dimensions disagree"):
         mla_decode_cost_v2(
             replace(mla, scalar_args={**mla.scalar_args, "qk_rope_head_dim": None})
         )
-
     experts = expert_record()
     with pytest.raises(ValueError, match="Invalid contiguous EP ownership"):
         grouped_experts_cost_v2(
@@ -1911,28 +1948,24 @@ def test_mla_and_grouped_experts_malformed_inputs_raise_value_error():
             "scale_block_shape": (None, 128),
         },
     )
-    cost = grouped_experts_cost_v2(bad_scale)
-    assert cost.estimated_hbm_bytes is None
+    assert grouped_experts_cost_v2(bad_scale).estimated_hbm_bytes is None
 
 
 def test_h200_sxm_hardware_profile_validates_peaks_and_nvlink():
-    from pathlib import Path
-
-    from tokenspeed_kernel.profile_utilization import HardwareProfile
-
-    repo_root = Path(__file__).resolve().parents[2]
-    profile = HardwareProfile.from_file(
-        repo_root / "docs" / "hardware-profiles" / "nvidia-h200-sxm-141gb.yaml"
-    )
-    assert profile.schema_version == 2
-    assert profile.name == "NVIDIA H200 SXM 141GB"
+    profile = HardwareProfile.from_file(_PROFILES_DIR / "nvidia-h200-sxm-141gb.yaml")
+    assert profile.schema_version == 2 and profile.name == "NVIDIA H200 SXM 141GB"
     assert profile.hbm_bytes_per_second == 4_800_000_000_000
-    assert profile.compute_flops_per_second["bf16_tensor"] == 989_500_000_000_000
-    assert profile.compute_flops_per_second["fp8_e4m3_tensor"] == 1_979_000_000_000_000
-    assert profile.compute_flops_per_second["fp32_simt"] == 67_000_000_000_000
-    assert profile.compute_flops_per_second["bf16_simt"] == 134_000_000_000_000
-    assert profile.device["memory_gb"] == 141
-    assert profile.device["compute_capability"] == "9.0"
+    for engine, peak in (
+        ("bf16_tensor", 989_500_000_000_000),
+        ("fp8_e4m3_tensor", 1_979_000_000_000_000),
+        ("fp32_simt", 67_000_000_000_000),
+        ("bf16_simt", 134_000_000_000_000),
+    ):
+        assert profile.compute_flops_per_second[engine] == peak
+    assert (
+        profile.device["memory_gb"] == 141
+        and profile.device["compute_capability"] == "9.0"
+    )
     validated = profile.validate_device(
         {
             "name": "NVIDIA H200 141GB HBM3e",
@@ -1944,17 +1977,12 @@ def test_h200_sxm_hardware_profile_validates_peaks_and_nvlink():
     assert validated.selection["status"] == "explicit_selection_checked"
     assert len(profile.communication_capacities) == 4
     assert all(
-        cap["bytes_per_second"] == 450_000_000_000 and cap["active_link_count"] == 18
-        for cap in profile.communication_capacities
+        c["bytes_per_second"] == 450_000_000_000 and c["active_link_count"] == 18
+        for c in profile.communication_capacities
     )
 
 
 def test_builtin_mainline_gemm_profiles_and_engine_contracts():
-    from tokenspeed_kernel.op_profile import (
-        default_engine_contract,
-        default_op_profile,
-    )
-
     expected_rules = {
         ("gemm", "mm", "torch_mm"): "torch_mm.v1",
         ("gemm", "bmm", "torch_bmm"): "torch_bmm.v1",
@@ -1969,85 +1997,42 @@ def test_builtin_mainline_gemm_profiles_and_engine_contracts():
         ("gemm", "mm", "flashinfer_cute_dsl_mm_nvfp4_a16"): "nvfp4_mm.v1",
         ("gemm", "mv", "triton_rowcta_gemv"): "dense_mv.v1",
         ("gemm", "router_projection", "cute_dsl_ll_bf16_router"): "dense_router.v1",
-        ("gemm", "grouped_bf16_projection", "grouped_bf16_projection_rowcta"): (
-            "grouped_bf16_projection.v1"
-        ),
+        (
+            "gemm",
+            "grouped_bf16_projection",
+            "grouped_bf16_projection_rowcta",
+        ): "grouped_bf16_projection.v1",
     }
     for (family, mode, name), rule in expected_rules.items():
         profile = default_op_profile(KernelSpec(name=name, family=family, mode=mode))
         assert profile is not None and profile.cost_rule == rule
 
-    assert (
-        default_engine_contract(
-            KernelSpec(name="triton_mm_fp8_blockscale", family="gemm", mode="mm")
-        )[0]
-        == "fp8_e4m3_tensor"
-    )
-    assert (
-        default_engine_contract(
-            KernelSpec(name="cublaslt_mm_nvfp4", family="gemm", mode="mm")
-        )[0]
-        == "nvfp4_tensor"
-    )
-    assert (
-        default_engine_contract(
-            KernelSpec(
-                name="flashinfer_cute_dsl_mm_nvfp4_a16", family="gemm", mode="mm"
-            )
-        )[0]
-        == "bf16_tensor"
-    )
-    assert (
-        default_engine_contract(
-            KernelSpec(
-                name="cute_dsl_mm_fp8_tensor_scaled_m1", family="gemm", mode="mm"
-            )
-        )[0]
-        == "fp32_simt"
-    )
     # Portable fallback implementations must not claim a fixed hardware engine.
-    assert (
-        default_engine_contract(
-            KernelSpec(name="torch_mm_fp8_blockscale", family="gemm", mode="mm")
+    for name, expected in (
+        ("triton_mm_fp8_blockscale", "fp8_e4m3_tensor"),
+        ("cublaslt_mm_nvfp4", "nvfp4_tensor"),
+        ("flashinfer_cute_dsl_mm_nvfp4_a16", "bf16_tensor"),
+        ("cute_dsl_mm_fp8_tensor_scaled_m1", "fp32_simt"),
+        ("torch_mm_fp8_blockscale", None),
+    ):
+        contract = default_engine_contract(
+            KernelSpec(name=name, family="gemm", mode="mm")
         )
-        is None
-    )
+        assert (None if contract is None else contract[0]) == expected
 
 
 def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
-    from math import prod
-
     costs = default_cost_registry(hbm_policy="logical_io_once")
-
-    def _cuda_desc(shape, dtype, elem_size):
-        stride = [1] * len(shape)
-        for idx in range(len(shape) - 2, -1, -1):
-            stride[idx] = stride[idx + 1] * shape[idx + 1]
-        return TensorDescription(
-            shape, dtype, tuple(stride), "cuda:0", prod(shape) * elem_size
-        )
-
-    def _contract_args(kernel_name, compute_type, contract_id):
-        return {
-            "selected_kernel_name": kernel_name,
-            "selected_solution": "triton",
-            "selected_compute_type": compute_type,
-            "selected_engine_contract_id": contract_id,
-            "selected_kernel_names": [kernel_name],
-            "selected_compute_types": [compute_type],
-            "selected_engine_contract_ids": [contract_id],
-        }
-
     cases = [
         (
             "fp8_block_mm.v2",
             {
-                "A": _cuda_desc((2, 4, 128), "torch.float8_e4m3fn", 1),
-                "B": _cuda_desc((2, 64, 128), "torch.float8_e4m3fn", 1),
-                "A_scales": _cuda_desc((2, 4, 4), "torch.uint8", 1),
-                "B_scales": _cuda_desc((2, 64, 4), "torch.uint8", 1),
+                "A": _fp8((2, 4, 128)),
+                "B": _fp8((2, 64, 128)),
+                "A_scales": _u8((2, 4, 4)),
+                "B_scales": _u8((2, 64, 4)),
             },
-            _cuda_desc((2, 4, 64), "torch.bfloat16", 2),
+            description((2, 4, 64)),
             (
                 "triton_bmm_fp8_blockscale",
                 "fp8_e4m3_tensor",
@@ -2059,13 +2044,13 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
         (
             "fp8_scaled_mm.v1",
             {
-                "A": _cuda_desc((8, 64), "torch.float8_e4m3fn", 1),
-                "B": _cuda_desc((64, 32), "torch.float8_e4m3fn", 1),
-                "A_scales": _cuda_desc((8, 1), "torch.float32", 4),
-                "B_scales": _cuda_desc((32, 1), "torch.float32", 4),
-                "bias": _cuda_desc((32,), "torch.bfloat16", 2),
+                "A": _fp8((8, 64)),
+                "B": _fp8((64, 32)),
+                "A_scales": _f32((8, 1)),
+                "B_scales": _f32((32, 1)),
+                "bias": description((32,)),
             },
-            _cuda_desc((8, 32), "torch.bfloat16", 2),
+            description((8, 32)),
             (
                 "triton_mm_fp8_scaled",
                 "fp8_e4m3_tensor",
@@ -2077,13 +2062,13 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
         (
             "nvfp4_mm.v1",
             {
-                "A": _cuda_desc((4, 32), "torch.uint8", 1),
-                "B": _cuda_desc((32, 16), "torch.uint8", 1),
-                "A_scales": _cuda_desc((4, 4), "torch.uint8", 1),
-                "B_scales": _cuda_desc((16, 4), "torch.uint8", 1),
-                "alpha": _cuda_desc((1,), "torch.float32", 4),
+                "A": _u8((4, 32)),
+                "B": _u8((32, 16)),
+                "A_scales": _u8((4, 4)),
+                "B_scales": _u8((16, 4)),
+                "alpha": _f32((1,)),
             },
-            _cuda_desc((4, 16), "torch.bfloat16", 2),
+            description((4, 16)),
             (
                 "cublaslt_mm_nvfp4",
                 "nvfp4_tensor",
@@ -2095,11 +2080,11 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
         (
             "nvfp4_mm.v1",
             {
-                "A": _cuda_desc((4, 64), "torch.bfloat16", 2),
-                "B": _cuda_desc((16, 32), "torch.uint8", 1),
-                "B_scales": _cuda_desc((32, 4, 1, 4, 1, 1), "torch.uint8", 1),
+                "A": description((4, 64)),
+                "B": _u8((16, 32)),
+                "B_scales": _u8((32, 4, 1, 4, 1, 1)),
             },
-            _cuda_desc((4, 16), "torch.bfloat16", 2),
+            description((4, 16)),
             (
                 "flashinfer_cute_dsl_mm_nvfp4_a16",
                 "bf16_tensor",
@@ -2110,11 +2095,8 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
         ),
         (
             "dense_mv.v1",
-            {
-                "x": _cuda_desc((1, 128), "torch.bfloat16", 2),
-                "weight": _cuda_desc((64, 128), "torch.float32", 4),
-            },
-            _cuda_desc((1, 64), "torch.float32", 4),
+            {"x": description((1, 128)), "weight": _f32((64, 128))},
+            _f32((1, 64)),
             (
                 "triton_rowcta_gemm_fp32",
                 "fp32_simt",
@@ -2125,11 +2107,8 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
         ),
         (
             "dense_router.v1",
-            {
-                "hidden_states": _cuda_desc((2, 128), "torch.bfloat16", 2),
-                "weight": _cuda_desc((32, 128), "torch.bfloat16", 2),
-            },
-            _cuda_desc((2, 32), "torch.float32", 4),
+            {"hidden_states": description((2, 128)), "weight": description((32, 128))},
+            _f32((2, 32)),
             (
                 "cuda_dsv3_dsv4_linear_fp32",
                 "fp32_simt",
@@ -2140,11 +2119,8 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
         ),
         (
             "grouped_bf16_projection.v1",
-            {
-                "x": _cuda_desc((1, 2, 128), "torch.bfloat16", 2),
-                "weight": _cuda_desc((2, 64, 128), "torch.bfloat16", 2),
-            },
-            _cuda_desc((1, 2, 64), "torch.bfloat16", 2),
+            {"x": description((1, 2, 128)), "weight": description((2, 64, 128))},
+            description((1, 2, 64)),
             (
                 "grouped_bf16_projection_rowcta",
                 "fp32_simt",
@@ -2155,7 +2131,7 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
         ),
     ]
     ops = []
-    for rule, inputs, out, contract, expected_flops, expected_read_bytes in cases:
+    for rule, inputs, out, contract, expected_flops, expected_reads in cases:
         op = record(inputs, out, _contract_args(*contract), {}, rule)
         ops.append((rule, op))
         cost = costs._rules[rule](op)
@@ -2165,8 +2141,8 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
             assert cost.compute_components[0].contract_id == contract[2]
         elif rule == "fp8_block_mm.v2":
             pytest.fail("fp8_block_mm.v2 should populate compute_components")
-        if expected_read_bytes is not None:
-            assert cost.logical_read_bytes == expected_read_bytes
+        if expected_reads is not None:
+            assert cost.logical_read_bytes == expected_reads
 
     # Tampered / multi-leaf contract must be rejected and stay unresolved.
     tampered = replace(
@@ -2177,22 +2153,12 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
 
 
 def test_prepare_torch_dense_gemm_and_half_tensor_metadata(monkeypatch):
-    from types import SimpleNamespace
-
-    from tokenspeed_kernel.op_profile import (
-        _recording_op,
-        prepare_half_tensor_metadata,
-        prepare_torch_dense_gemm_metadata,
-    )
-
     class FakeCudaTensor(torch.Tensor):
         @property
         def is_cuda(self):
             return True
 
-    def _run_preparer(
-        fn, args, *, allow_tf32=False, precision="highest", autocast=False
-    ):
+    def _run(fn, args, *, allow_tf32=False, precision="highest", autocast=False):
         meta = {}
         monkeypatch.setattr(torch.version, "hip", None)
         monkeypatch.setattr(torch, "is_autocast_enabled", lambda *_a, **_kw: autocast)
@@ -2211,177 +2177,103 @@ def test_prepare_torch_dense_gemm_and_half_tensor_metadata(monkeypatch):
     bf16_gpu = bf16_cpu.as_subclass(FakeCudaTensor)
     fp16_gpu = torch.zeros((2, 4), dtype=torch.float16).as_subclass(FakeCudaTensor)
     fp32_gpu = torch.zeros((2, 4), dtype=torch.float32).as_subclass(FakeCudaTensor)
+    dense, half = prepare_torch_dense_gemm_metadata, prepare_half_tensor_metadata
 
     for fn, args, kw, expected in (
-        (prepare_torch_dense_gemm_metadata, {"A": bf16_cpu, "B": bf16_cpu}, {}, None),
+        (dense, {"A": bf16_cpu, "B": bf16_cpu}, {}, None),
+        (dense, {"A": bf16_gpu, "B": bf16_gpu}, {}, "bf16_tensor"),
+        (dense, {"A": fp16_gpu, "B": fp16_gpu}, {}, "fp16_tensor"),
         (
-            prepare_torch_dense_gemm_metadata,
-            {"A": bf16_gpu, "B": bf16_gpu},
-            {},
-            "bf16_tensor",
-        ),
-        (
-            prepare_torch_dense_gemm_metadata,
-            {"A": fp16_gpu, "B": fp16_gpu},
-            {},
-            "fp16_tensor",
-        ),
-        (
-            prepare_torch_dense_gemm_metadata,
+            dense,
             {"A": fp32_gpu, "B": fp32_gpu},
             {"allow_tf32": True, "precision": "high"},
             "tf32_tensor",
         ),
         (
-            prepare_torch_dense_gemm_metadata,
+            dense,
             {"A": fp32_gpu, "B": fp32_gpu},
             {"allow_tf32": False, "precision": "highest"},
             "fp32_simt",
         ),
-        (
-            prepare_torch_dense_gemm_metadata,
-            {"A": bf16_gpu, "B": bf16_gpu},
-            {"autocast": True},
-            None,
-        ),
-        (
-            prepare_half_tensor_metadata,
-            {"q": bf16_gpu, "is_fp8_kvcache": False},
-            {},
-            "bf16_tensor",
-        ),
-        (
-            prepare_half_tensor_metadata,
-            {"q": bf16_gpu, "is_fp8_kvcache": True},
-            {},
-            None,
-        ),
+        (dense, {"A": bf16_gpu, "B": bf16_gpu}, {"autocast": True}, None),
+        (half, {"q": bf16_gpu, "is_fp8_kvcache": False}, {}, "bf16_tensor"),
+        (half, {"q": bf16_gpu, "is_fp8_kvcache": True}, {}, None),
     ):
-        meta = _run_preparer(fn, args, **kw)
-        assert (meta.get("compute_type") if expected else meta) == (
-            expected if expected else {}
-        )
+        meta = _run(fn, args, **kw)
+        assert (meta.get("compute_type") if expected else meta) == (expected or {})
 
 
 def test_pr2588_review_regressions():
-    from pathlib import Path
-
-    from tokenspeed_kernel.import_ref import ImportRef
-    from tokenspeed_kernel.op_profile import OpProfile, OpRecord, TensorDescription
-    from tokenspeed_kernel.profile_costs import default_cost_registry
-    from tokenspeed_kernel.profile_utilization import HardwareProfile
-    from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
-
     costs = default_cost_registry(hbm_policy="logical_io_once")
-
-    def td(shape, dtype="torch.bfloat16", bpe=2, dev="cuda:0"):
-        n = 1
-        for d in shape:
-            n *= d
-        return TensorDescription(
-            device=dev,
-            dtype=dtype,
-            shape=shape,
-            stride=tuple(1 for _ in shape),
-            storage_offset=0,
-            logical_bytes=n * bpe,
-        )
-
-    def make_op(rule, inputs, outputs, scalar_args=None, tensor_values=None):
-        return OpRecord(
-            iter_id=0,
-            layer_id=0,
-            occurrence=0,
-            inner_id=0,
-            op_name="test.op",
-            implementation="test_impl",
-            cost_rule=rule,
-            inputs=inputs,
-            outputs=outputs,
-            cpu_start_ns=0,
-            cpu_duration_ns=1,
-            error=None,
-            trace_label="L0/op0",
-            autocast_enabled=False,
-            scalar_args=scalar_args or {},
-            tensor_values=tensor_values or {},
-        )
 
     def eval_cost(op):
         return costs._rules[op.cost_rule](op)
 
     # 1. MHA decode causal pairs (mq=2, L=2 -> 3 visible pairs, 2 touched KV rows)
-    mha = make_op(
-        "mha_decode_with_kvcache.v1",
+    mha = record(
         {
-            "q": td((2, 4, 64)),
-            "k_cache": td((4, 2, 64)),
-            "v_cache": td((4, 2, 64)),
-            "cache_seqlens": td((1,), "torch.int32", 4),
+            "q": description((2, 4, 64)),
+            "k_cache": description((4, 2, 64)),
+            "v_cache": description((4, 2, 64)),
+            "cache_seqlens": _i32((1,)),
         },
-        {"return": td((2, 4, 64))},
-        scalar_args={"max_seqlen_q": 2},
-        tensor_values={"mha_decode_kv_sum": (3, 2)},
+        description((2, 4, 64)),
+        {"max_seqlen_q": 2},
+        {"mha_decode_kv_sum": (3, 2)},
+        "mha_decode_with_kvcache.v1",
     )
-    mha_cost = eval_cost(mha)
-    assert mha_cost.useful_flops == 2 * 3 * 4 * (64 + 64)
+    assert eval_cost(mha).useful_flops == 2 * 3 * 4 * (64 + 64)
 
     # 2. DSA flat 2D cache & unavailable HBM when unique_rows < 0
-    dsa = make_op(
-        "dsa_prefill.v1",
+    dsa = record(
         {
-            "q": td((2, 4, 576)),
-            "kv_cache": td((128, 576)),
-            "topk_slots": td((2, 4), "torch.int32", 4),
+            "q": description((2, 4, 576)),
+            "kv_cache": description((128, 576)),
+            "topk_slots": _i32((2, 4)),
         },
-        {"return": td((2, 4, 512))},
-        scalar_args={"kv_lora_rank": 512, "qk_rope_head_dim": 64, "max_seqlen_k": 4},
-        tensor_values={"dsa_kv_summary": (8, -1)},
+        description((2, 4, 512)),
+        {"kv_lora_rank": 512, "qk_rope_head_dim": 64, "max_seqlen_k": 4},
+        {"dsa_kv_summary": (8, -1)},
+        "dsa_prefill.v1",
     )
     dsa_cost = eval_cost(dsa)
     assert dsa_cost.useful_flops == 2 * 8 * 4 * (576 + 512)
     assert dsa_cost.estimated_hbm_bytes is None
 
     # 3. Masked MLA scatter scales source reads by active written_rows
-    scatter = make_op(
-        "mla_cache_scatter.v1",
+    scatter = record(
         {
-            "kv_buffer": td((8, 1, 576)),
-            "loc": td((4,), "torch.int32", 4),
-            "cache_k_nope": td((4, 512)),
-            "cache_k_rope": td((4, 64)),
-            "write_mask": td((4,), "torch.bool", 1),
+            "kv_buffer": description((8, 1, 576)),
+            "loc": _i32((4,)),
+            "cache_k_nope": description((4, 512)),
+            "cache_k_rope": description((4, 64)),
+            "write_mask": description((4,), 1, "torch.bool"),
         },
+        None,
         {},
-        tensor_values={"write_mask_count": (0,)},
+        {"write_mask_count": (0,)},
+        "mla_cache_scatter.v1",
+        outputs={},
     )
     sc_cost = eval_cost(scatter)
     assert sc_cost.logical_write_bytes == 0
-    assert (
-        sc_cost.logical_read_bytes
-        == scatter.inputs["loc"].logical_bytes
-        + scatter.inputs["write_mask"].logical_bytes
+    assert sc_cost.logical_read_bytes == (
+        scatter.inputs["loc"].logical_bytes + scatter.inputs["write_mask"].logical_bytes
     )
 
     # 4. QKV split uses live valid_tokens for mixed_qkv reads
-    qkv = make_op(
+    qkv = record(
+        {"mixed_qkv": description((8, 64)), "valid_tokens": _i32((1,))},
+        None,
+        {},
+        {"valid_tokens": (2,)},
         "qkv_split.v1",
-        {
-            "mixed_qkv": td((8, 64)),
-            "valid_tokens": td((1,), "torch.int32", 4),
-        },
-        {"return[0]": td((1, 8, 2, 32))},
-        tensor_values={"valid_tokens": (2,)},
+        outputs={"return[0]": description((1, 8, 2, 32))},
     )
-    qkv_cost = eval_cost(qkv)
-    assert qkv_cost.logical_read_bytes == 2 * 64 * 2 + 4
+    assert eval_cost(qkv).logical_read_bytes == 2 * 64 * 2 + 4
 
     # 5. H200 RSAG inherits NVLink 4.0 / version 6
-    h200_path = (
-        Path(__file__).resolve().parents[2]
-        / "docs/hardware-profiles/nvidia-h200-sxm-141gb.yaml"
-    )
-    h200 = HardwareProfile.from_file(h200_path)
+    h200 = HardwareProfile.from_file(_PROFILES_DIR / "nvidia-h200-sxm-141gb.yaml")
     rsag = [c for c in h200.communication_capacities if c["algorithm"] == "rsag"]
     assert (
         len(rsag) == 1
@@ -2398,8 +2290,7 @@ def test_pr2588_review_regressions():
         registration_module="ext_plugin.mod",
     )
     ref = ImportRef("tokenspeed_kernel.op_profile", "OpProfile")
-    p1 = OpProfile("torch_mm.v1")
-    p2 = OpProfile("fp8_block_mm.v1")
+    p1, p2 = OpProfile("torch_mm.v1"), OpProfile("fp8_block_mm.v1")
     reg.register(spec, ref, profile=p1)
     snap = reg.snapshot()
     reg.register(spec, ref, profile=p2)
@@ -2409,76 +2300,66 @@ def test_pr2588_review_regressions():
 
 
 def test_pdl_overlap_and_multistream_concurrent_overlap_and_model_name(analysis_inputs):
-    from tokenspeed_kernel.profile_utilization import (
-        ScopeTiming,
-        _torch_trace_args,
-        analyze_utilization,
-        compute_concurrent_overlap_ns,
-        compute_pdl_event_attribution,
-        subtract_observer_overhead_ns,
-    )
-
     report, timings, hardware = analysis_inputs
     # 1. Hopper PDL same-stream overlap: ev2 starts at 160 while ev1 ends at 200 -> 40ns PDL wait, 60ns exclusive.
     ev1 = {"name": "k1", "device": 0, "stream": 7, "start_ns": 100, "end_ns": 200}
     ev2 = {"name": "k2", "device": 0, "stream": 7, "start_ns": 160, "end_ns": 260}
     ev3 = {"name": "k3", "device": 0, "stream": 8, "start_ns": 180, "end_ns": 280}
     pdl = compute_pdl_event_attribution([ev1, ev2, ev3])
-    assert pdl[id(ev1)] == (0.0, 100.0)
-    assert pdl[id(ev2)] == (40.0, 60.0)
-    assert pdl[id(ev3)] == (0.0, 100.0)
+    assert (pdl[id(ev1)], pdl[id(ev2)], pdl[id(ev3)]) == (
+        (0.0, 100.0),
+        (40.0, 60.0),
+        (0.0, 100.0),
+    )
 
     # 2. Multi-stream overlap: stream 7 busy [100, 260]=160, stream 8 busy [180, 280]=100, union [100, 280]=180 -> 80ns overlap.
     assert compute_concurrent_overlap_ns([ev1, ev2, ev3]) == 80.0
     assert compute_concurrent_overlap_ns([ev1, ev2]) == 0.0
 
     # 3. Observer overhead subtraction: sequential mid-layer observer [200, 250] excluded, overlapped [120, 140] ignored.
-    obs_ns = subtract_observer_overhead_ns(
-        [(100, 200), (250, 350)],
-        [(120, 140), (200, 250), (400, 450)],
-        100,
-        350,
+    assert (
+        subtract_observer_overhead_ns(
+            [(100, 200), (250, 350)], [(120, 140), (200, 250), (400, 450)], 100, 350
+        )
+        == 50.0
     )
-    assert obs_ns == 50.0
 
     # 4. Op-level PDL fields + Layer-level concurrent_overlap_ns & model_name.
     report["layers"][0]["model_name"] = "TargetModel"
     report["layers"][1]["model_name"] = "DraftModel"
     pdl_timings = [
         timings[0],
-        ScopeTiming(
-            timings[1].trace_label,
-            timings[1].start_timestamp,
-            timings[1].end_timestamp,
-            100_000_000,
+        replace(
+            timings[1],
+            gpu_duration_ns=100_000_000,
             pdl_wait_ns=40_000_000,
             exclusive_gpu_duration_ns=60_000_000,
         ),
-        ScopeTiming(
-            timings[2].trace_label,
-            timings[2].start_timestamp,
-            timings[2].end_timestamp,
-            200_000_000,
+        replace(
+            timings[2],
+            gpu_duration_ns=200_000_000,
             concurrent_overlap_ns=50_000_000,
             observer_overhead_ns=10_000_000,
         ),
         timings[3],
     ]
-    rows = analyze_utilization(report, pdl_timings, hardware)
-    op0, op1, ly0, ly1 = rows
+    op0, op1, ly0, ly1 = analyze_utilization(report, pdl_timings, hardware)
     assert "pdl_wait_ns" not in op0
-    assert op1["pdl_wait_ns"] == 40_000_000
-    assert op1["exclusive_gpu_duration_ns"] == 60_000_000
+    assert (
+        op1["pdl_wait_ns"] == 40_000_000
+        and op1["exclusive_gpu_duration_ns"] == 60_000_000
+    )
     assert op1["exclusive_mfu"] == pytest.approx(op1["mfu"] * (100 / 60))
     assert op1["exclusive_mbu"] == pytest.approx(op1["estimated_mbu"] * (100 / 60))
     op1_args = _torch_trace_args(op1)
     assert op1_args["pdl_wait_ns"] == 40_000_000
     assert op1_args["exclusive_mfu"] == pytest.approx(op1["exclusive_mfu"])
 
-    assert ly0["model_name"] == "TargetModel"
-    assert ly1["model_name"] == "DraftModel"
-    assert ly0["concurrent_overlap_ns"] == 50_000_000
-    assert ly0["observer_overhead_ns"] == 10_000_000
+    assert ly0["model_name"] == "TargetModel" and ly1["model_name"] == "DraftModel"
+    assert (
+        ly0["concurrent_overlap_ns"] == 50_000_000
+        and ly0["observer_overhead_ns"] == 10_000_000
+    )
     ly0_args = _torch_trace_args(ly0)
     assert ly0_args["model_name"] == "TargetModel"
     assert ly0_args["concurrent_overlap_ns"] == 50_000_000
@@ -2486,75 +2367,50 @@ def test_pdl_overlap_and_multistream_concurrent_overlap_and_model_name(analysis_
 
 
 def test_moe_experts_offline_substage_classification_and_intermediate_hbm():
-    from tokenspeed_kernel.profile_utilization import (
-        ScopeTiming,
-        _torch_trace_args,
-        analyze_utilization,
-        classify_moe_kernel_substage,
-    )
-
-    assert (
-        classify_moe_kernel_substage(
-            "void cutlass::device_kernel<cutlass::gemm::GemmUniversal<fp8>>()"
-        )
-        == "gemm"
-    )
-    assert (
-        classify_moe_kernel_substage("flashinfer::fp8_blockscale_scale_1x128_kernel")
-        == "quant"
-    )
-    assert (
-        classify_moe_kernel_substage("void cub::DeviceScanKernel<int>()")
-        == "prefix_sum"
-    )
-    assert (
-        classify_moe_kernel_substage("void doActivationKernel<__nv_bfloat16>()")
-        == "activation"
-    )
-    assert (
-        classify_moe_kernel_substage("void expandInputRowsKernel<__nv_bfloat16>()")
-        == "expand"
-    )
-    assert (
-        classify_moe_kernel_substage("void finalizeMoeRoutingKernel<__nv_bfloat16>()")
-        == "finalize"
-    )
-    assert classify_moe_kernel_substage("Memcpy DtoD") == "other"
+    for kernel_name, expected in (
+        ("void cutlass::device_kernel<cutlass::gemm::GemmUniversal<fp8>>()", "gemm"),
+        ("flashinfer::fp8_blockscale_scale_1x128_kernel", "quant"),
+        ("void cub::DeviceScanKernel<int>()", "prefix_sum"),
+        ("void doActivationKernel<__nv_bfloat16>()", "activation"),
+        ("void expandInputRowsKernel<__nv_bfloat16>()", "expand"),
+        ("void finalizeMoeRoutingKernel<__nv_bfloat16>()", "finalize"),
+        ("Memcpy DtoD", "other"),
+    ):
+        assert classify_moe_kernel_substage(kernel_name) == expected
 
     hidden, inter, a_local = 256, 128, 16
-    useful_flops = 6 * a_local * hidden * inter
-    base_hbm = 100_000
-    op_rec = {
-        "iter_id": 0,
-        "layer_id": 0,
-        "occurrence": 0,
-        "inner_id": 0,
-        "op_name": "moe.experts",
-        "implementation": "moe_experts_api",
-        "cost_rule": "grouped_experts.v2",
-        "inputs": {
-            "hidden_states": {
-                "shape": [8, hidden],
-                "dtype": "torch.bfloat16",
-                "stride": [hidden, 1],
-                "device": "cuda:0",
-                "logical_bytes": 8 * hidden * 2,
-            }
-        },
-        "outputs": {},
-        "cpu_start_ns": 0,
-        "cpu_duration_ns": 1000,
-        "error": None,
-        "trace_label": "moe_op",
-        "autocast_enabled": False,
-        "scalar_args": {
-            "self.hidden_size": hidden,
-            "self.profile_useful_intermediate_size": inter,
-            "self._quant_kind": "fp8",
-        },
-        "tensor_values": {},
-        "static_traits": {},
-    }
+    useful_flops, base_hbm = 6 * a_local * hidden * inter, 100_000
+    op_rec = asdict(
+        record(
+            {"hidden_states": description((8, hidden))},
+            None,
+            {
+                "self.hidden_size": hidden,
+                "self.profile_useful_intermediate_size": inter,
+                "self._quant_kind": "fp8",
+            },
+            {},
+            "grouped_experts.v2",
+            layer_id=0,
+            occurrence=0,
+            op_name="moe.experts",
+            implementation="moe_experts_api",
+            cpu_duration_ns=1000,
+            trace_label="moe_op",
+        )
+    )
+    cost = asdict(
+        OpCost(
+            useful_flops=useful_flops,
+            executed_flops=None,
+            logical_read_bytes=base_hbm,
+            logical_write_bytes=0,
+            estimated_hbm_bytes=base_hbm,
+            rule="grouped_experts.v2",
+            assumptions=(),
+            compute_type="fp8_e4m3_tensor",
+        )
+    )
     report = {
         "ops": [op_rec],
         "layers": [],
@@ -2564,86 +2420,30 @@ def test_moe_experts_offline_substage_classification_and_intermediate_hbm():
                     "iter_id": 0,
                     "layer_id": 0,
                     "inner_id": 0,
-                    "cost": {
-                        "useful_flops": useful_flops,
-                        "executed_flops": None,
-                        "logical_read_bytes": base_hbm,
-                        "logical_write_bytes": 0,
-                        "estimated_hbm_bytes": base_hbm,
-                        "rule": "grouped_experts.v2",
-                        "assumptions": (),
-                        "compute_type": "fp8_e4m3_tensor",
-                        "communication": None,
-                        "compute_components": None,
-                        "host_mapped_read_bytes": None,
-                    },
+                    "cost": cost,
                     "missing_reason": None,
                 }
             ],
             "layers": [],
         },
     }
-    gpu_evs = (
-        {
-            "name": "cub::DeviceScanKernel",
-            "device": 0,
-            "stream": 1,
-            "start_ns": 0,
-            "end_ns": 5_000,
-        },
-        {
-            "name": "expandInputRowsKernel",
-            "device": 0,
-            "stream": 1,
-            "start_ns": 5_000,
-            "end_ns": 15_000,
-        },
-        {
-            "name": "fp8_blockscale_scale_1x128_kernel",
-            "device": 0,
-            "stream": 1,
-            "start_ns": 15_000,
-            "end_ns": 25_000,
-        },
-        {
-            "name": "cutlass::device_kernel<GemmUniversal_fp8>",
-            "device": 0,
-            "stream": 1,
-            "start_ns": 25_000,
-            "end_ns": 55_000,
-        },
-        {
-            "name": "swiglu_kernel",
-            "device": 0,
-            "stream": 1,
-            "start_ns": 55_000,
-            "end_ns": 65_000,
-        },
-        {
-            "name": "fp8_blockscale_scale_1x128_kernel",
-            "device": 0,
-            "stream": 1,
-            "start_ns": 65_000,
-            "end_ns": 70_000,
-        },
-        {
-            "name": "cutlass::device_kernel<GemmUniversal_fp8>",
-            "device": 0,
-            "stream": 1,
-            "start_ns": 70_000,
-            "end_ns": 90_000,
-        },
-        {
-            "name": "finalizeMoeRoutingKernel",
-            "device": 0,
-            "stream": 1,
-            "start_ns": 90_000,
-            "end_ns": 100_000,
-        },
+    gpu_evs = tuple(
+        {"name": name, "device": 0, "stream": 1, "start_ns": start, "end_ns": end}
+        for name, start, end in (
+            ("cub::DeviceScanKernel", 0, 5_000),
+            ("expandInputRowsKernel", 5_000, 15_000),
+            ("fp8_blockscale_scale_1x128_kernel", 15_000, 25_000),
+            ("cutlass::device_kernel<GemmUniversal_fp8>", 25_000, 55_000),
+            ("swiglu_kernel", 55_000, 65_000),
+            ("fp8_blockscale_scale_1x128_kernel", 65_000, 70_000),
+            ("cutlass::device_kernel<GemmUniversal_fp8>", 70_000, 90_000),
+            ("finalizeMoeRoutingKernel", 90_000, 100_000),
+        )
     )
     hw = HardwareProfile("h200", {"fp8_e4m3_tensor": 1e15}, 4e12, "synthetic")
-    timing = ScopeTiming("moe_op", 0, 100_000, 100_000, gpu_events=gpu_evs)
-    row = analyze_utilization(report, [timing], hw)[0]
+    row = analyze_utilization(
+        report, [ScopeTiming("moe_op", 0, 100_000, 100_000, gpu_events=gpu_evs)], hw
+    )[0]
     sub = row["substages"]
     assert (
         sub["gemm"]["gpu_duration_ns"] == 50_000.0 and sub["gemm"]["kernel_count"] == 2
@@ -2652,28 +2452,24 @@ def test_moe_experts_offline_substage_classification_and_intermediate_hbm():
         sub["quant"]["gpu_duration_ns"] == 15_000.0
         and sub["quant"]["kernel_count"] == 2
     )
-    assert sub["prefix_sum"]["gpu_duration_ns"] == 5_000.0
-    assert sub["expand"]["gpu_duration_ns"] == 10_000.0
-    assert sub["activation"]["gpu_duration_ns"] == 10_000.0
-    assert sub["finalize"]["gpu_duration_ns"] == 10_000.0
+    for stage, dur in (
+        ("prefix_sum", 5_000.0),
+        ("expand", 10_000.0),
+        ("activation", 10_000.0),
+        ("finalize", 10_000.0),
+    ):
+        assert sub[stage]["gpu_duration_ns"] == dur
     assert sub["gemm_only_mfu"] == pytest.approx(row["mfu"] * 2.0)
-    assert sub["intermediate_hbm_bytes"] > 0
-    assert sub["total_estimated_mbu"] > row["estimated_mbu"]
+    assert (
+        sub["intermediate_hbm_bytes"] > 0
+        and sub["total_estimated_mbu"] > row["estimated_mbu"]
+    )
     assert _torch_trace_args(row)["substages"] == sub
 
 
 def test_multi_engine_roofline_diagnostics():
-    from tokenspeed_kernel.profile_utilization import (
-        HardwareProfile,
-        _torch_trace_args,
-        scope_metrics,
-    )
-
     hw = HardwareProfile(
-        "h200",
-        {"bf16_tensor": 1e15, "fp32_simt": 5e13},
-        4e12,
-        "synthetic",
+        "h200", {"bf16_tensor": 1e15, "fp32_simt": 5e13}, 4e12, "synthetic"
     )
     entry = {
         "cost": {
@@ -2690,9 +2486,9 @@ def test_multi_engine_roofline_diagnostics():
     }
     # Ideal times: bf16_tensor = 10ns, fp32_simt = 40ns, hbm = 15ns; actual = 50ns.
     m = scope_metrics([entry], 50.0, hw, scope_kind="op")
-    assert m["ideal_time_ns_by_resource"]["bf16_tensor"] == pytest.approx(10.0)
-    assert m["ideal_time_ns_by_resource"]["fp32_simt"] == pytest.approx(40.0)
-    assert m["ideal_time_ns_by_resource"]["hbm"] == pytest.approx(15.0)
+    assert m["ideal_time_ns_by_resource"] == pytest.approx(
+        {"bf16_tensor": 10.0, "fp32_simt": 40.0, "hbm": 15.0}
+    )
     assert m["bottleneck_resource"] == "fp32_simt"
     assert m["roofline_efficiency"] == pytest.approx(40.0 / 50.0)
     assert m["mfu"] == pytest.approx(10.0 / 50.0 + 40.0 / 50.0)
@@ -2706,24 +2502,16 @@ def test_multi_engine_roofline_diagnostics():
             "gpu_duration_ns": 50.0,
         }
     )
-    assert args["bottleneck_resource"] == "fp32_simt"
-    assert args["roofline_efficiency"] == pytest.approx(0.8)
+    assert args["bottleneck_resource"] == "fp32_simt" and args[
+        "roofline_efficiency"
+    ] == pytest.approx(0.8)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 def test_dsa_kv_summary_handles_pool_over_1m_and_cuda_graph_capture():
-    from tokenspeed_kernel.op_profile import (
-        ProfileSession,
-        _prepare_dsa_prefill_metadata,
-        _recording_inputs,
-        _recording_op,
-        _recording_values,
-    )
-
     class _DummyObserver:
         def __init__(self):
-            self.observer_entries = 0
-            self.captured = {}
+            self.observer_entries, self.captured = 0, {}
 
         def record_func(self, label, *, display_name):
             return nullcontext()
@@ -2738,76 +2526,64 @@ def test_dsa_kv_summary_handles_pool_over_1m_and_cuda_graph_capture():
             target[name] = None
 
         def snapshot_integer_selection(self, producer, target, inputs, name):
-            from tokenspeed_kernel.op_profile import _snapshot_selection
-
             _snapshot_selection(self, producer, target, inputs, name)
 
     # Pool capacity = 2_097_152 (> 1_048_576 cliff), referenced slots include duplicates,
     # invalid -1 sentinels, and values above 1_048_576!
-    pool_rows = 2_097_152
-    fake_cache = torch.empty((pool_rows, 1), dtype=torch.int8, device="meta")
-    topk_slots = torch.tensor(
-        [
-            [1_500_000, 1_500_000, 2_000_000, -1],
-            [2_000_000, 42, 999_999, 1_999_999],
-        ],
-        dtype=torch.int32,
-        device="cuda",
-    )
-    topk_lens = torch.tensor([3, 3], dtype=torch.int32, device="cuda")
-
+    call_args = {
+        "topk_slots": torch.tensor(
+            [
+                [1_500_000, 1_500_000, 2_000_000, -1],
+                [2_000_000, 42, 999_999, 1_999_999],
+            ],
+            dtype=torch.int32,
+            device="cuda",
+        ),
+        "topk_lens": torch.tensor([3, 3], dtype=torch.int32, device="cuda"),
+        "kv_cache": torch.empty((2_097_152, 1), dtype=torch.int8, device="meta"),
+    }
     obs = _DummyObserver()
     session = ProfileSession(run_id="dsa", model_id="m", rank=0, backend="none")
     with session.observe(obs), session.iteration(iter_id=0):
-        meta, inputs, values = {}, {}, {}
-        t1, t2, t3 = (
-            _recording_op.set(meta),
-            _recording_inputs.set(inputs),
-            _recording_values.set(values),
+        toks = (
+            _recording_op.set({}),
+            _recording_inputs.set({}),
+            _recording_values.set({}),
         )
         try:
             # Verify CUDA Graph capture safety as well as eager execution.
             s = torch.cuda.Stream()
             with torch.cuda.stream(s):
-                _prepare_dsa_prefill_metadata(
-                    {
-                        "topk_slots": topk_slots,
-                        "topk_lens": topk_lens,
-                        "kv_cache": fake_cache,
-                    }
-                )
+                _prepare_dsa_prefill_metadata(call_args)
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, stream=s):
-                    _prepare_dsa_prefill_metadata(
-                        {
-                            "topk_slots": topk_slots,
-                            "topk_lens": topk_lens,
-                            "kv_cache": fake_cache,
-                        }
-                    )
+                    _prepare_dsa_prefill_metadata(call_args)
                 g.replay()
             torch.cuda.synchronize()
         finally:
-            _recording_op.reset(t1)
-            _recording_inputs.reset(t2)
-            _recording_values.reset(t3)
+            for var, tok in zip(
+                (_recording_op, _recording_inputs, _recording_values), toks
+            ):
+                var.reset(tok)
 
     # Row 0 valid (len=3): {1_500_000, 2_000_000}; Row 1 valid (len=3, ignores 4th col 1_999_999): {2_000_000, 42, 999_999}
     # Total valid_kv = 6, unique_rows = 4 ({42, 999_999, 1_500_000, 2_000_000}).
-    assert obs.captured["dsa_kv_summary"].tolist() == [6, 4]
-    assert obs.observer_entries >= 2
-
-
-def test_graph_capture_observer_scope_excludes_selection_nodes(monkeypatch):
-    from tokenspeed_kernel.op_profile import (
-        CostRegistry,
-        OpProfile,
-        ProfileSession,
-        profile_function,
-        record_integer_selection,
+    assert (
+        obs.captured["dsa_kv_summary"].tolist() == [6, 4] and obs.observer_entries >= 2
     )
+
+
+def _make_graph_capture(
+    monkeypatch,
+    nodes,
+    *,
+    session=None,
+    capture_id="c1",
+    metadata=None,
+    modules=(),
+    max_scopes=16,
+):
     from tokenspeed_kernel.profile_cupti import GraphCapture
-    from tokenspeed_kernel.profile_utilization import HardwareProfile
 
     monkeypatch.setattr(
         torch,
@@ -2815,16 +2591,28 @@ def test_graph_capture_observer_scope_excludes_selection_nodes(monkeypatch):
         lambda *a, **kw: torch.empty(a[0], dtype=kw.get("dtype", torch.uint8)),
     )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    return GraphCapture(
+        session=session
+        or ProfileSession(run_id="r", model_id="m", rank=0, backend="none"),
+        costs=CostRegistry(),
+        hardware=HardwareProfile("test", {"bf16_tensor": 1e12}, 1e12, "synthetic"),
+        capture_id=capture_id,
+        graph_key=("default", 1),
+        nodes=nodes,
+        max_metadata_bytes=64,
+        max_scopes=max_scopes,
+        metadata={} if metadata is None else metadata,
+        modules=list(modules),
+    )
 
+
+def test_graph_capture_observer_scope_excludes_selection_nodes(monkeypatch):
     class FakeNodes:
         def __init__(self):
-            self.ids: set[int] = set()
-            self.node_types: dict[int, dict] = {}
-            self._next = 100
+            self.ids, self.node_types, self._next = set(), {}, 100
 
         def add_node(self, node_type: int = 0) -> int:
-            nid = self._next
-            self._next += 1
+            nid, self._next = self._next, self._next + 1
             self.ids.add(nid)
             self.node_types[nid] = {
                 "graph_node_id": nid,
@@ -2837,9 +2625,7 @@ def test_graph_capture_observer_scope_excludes_selection_nodes(monkeypatch):
         def snapshot(self):
             return 1, set(self.ids)
 
-    nodes = FakeNodes()
-    obs_node_id = None
-    model_node_id = None
+    nodes, obs_node_id, model_node_id = FakeNodes(), None, None
 
     def preparer(_args):
         def producer():
@@ -2862,16 +2648,9 @@ def test_graph_capture_observer_scope_excludes_selection_nodes(monkeypatch):
             return fake_op(x)
 
     layer = FakeLayer()
-    hw = HardwareProfile("test", {"bf16_tensor": 1e12}, 1e12, "synthetic")
-    cap = GraphCapture(
-        session=ProfileSession(run_id="r", model_id="m", rank=0, backend="none"),
-        costs=CostRegistry(),
-        hardware=hw,
-        capture_id="c1",
-        graph_key=("default", 1),
-        nodes=nodes,
-        max_metadata_bytes=64,
-        max_scopes=16,
+    cap = _make_graph_capture(
+        monkeypatch,
+        nodes,
         metadata={"run_id": "r"},
         modules=[(layer, 0, "layers.0", "TargetModel")],
     )
@@ -2883,21 +2662,15 @@ def test_graph_capture_observer_scope_excludes_selection_nodes(monkeypatch):
     assert obs_node_id in saved["observer_graph_node_ids"]
     assert model_node_id not in saved["observer_graph_node_ids"]
     for sc in saved["graph_scopes"]:
-        assert obs_node_id not in sc["graph_node_ids"]
-        assert model_node_id in sc["graph_node_ids"]
+        assert (
+            obs_node_id not in sc["graph_node_ids"]
+            and model_node_id in sc["graph_node_ids"]
+        )
     assert saved["layers"][0]["model_name"] == "TargetModel"
 
 
 def test_published_hardware_profiles_roundtrip_and_mig_checks():
-    from pathlib import Path
-
-    from tokenspeed_kernel.profile_utilization import (
-        _partition_from_inventory,
-        hardware_for_analysis,
-    )
-
-    profiles_dir = Path(__file__).resolve().parents[2] / "docs" / "hardware-profiles"
-    paths = sorted(profiles_dir.glob("*.yaml"))
+    paths = sorted(_PROFILES_DIR.glob("*.yaml"))
     assert paths
     for path in paths:
         profile = HardwareProfile.from_file(path)
@@ -2908,7 +2681,7 @@ def test_published_hardware_profiles_roundtrip_and_mig_checks():
             hardware_for_analysis(report, None).input_snapshot == profile.input_snapshot
         )
 
-    hw = HardwareProfile.from_file(profiles_dir / "nvidia-h800-pcie-80gb.yaml")
+    hw = HardwareProfile.from_file(_PROFILES_DIR / "nvidia-h800-pcie-80gb.yaml")
     observed = {"name": hw.device["match_names"][0], "partition": "full_device"}
     assert (
         hw.validate_device(observed).selection["status"] == "explicit_selection_checked"
@@ -2923,19 +2696,10 @@ def test_published_hardware_profiles_roundtrip_and_mig_checks():
 
 
 def test_communication_route_recording_and_mnnvl_directional_bw(monkeypatch):
-    from pathlib import Path
-
     from tokenspeed_kernel import profile_communication as comm
-    from tokenspeed_kernel.op_profile import OpCost, _recording_op
-    from tokenspeed_kernel.profile_costs import CollectiveTraffic
-    from tokenspeed_kernel.profile_utilization import (
-        _aggregate_communication,
-        scope_metrics,
-    )
 
-    profiles_dir = Path(__file__).resolve().parents[2] / "docs" / "hardware-profiles"
     hw = HardwareProfile.from_file(
-        profiles_dir / "nvidia-h800-sxm-80gb.yaml"
+        _PROFILES_DIR / "nvidia-h800-sxm-80gb.yaml"
     ).validate_device(
         {"name": "NVIDIA H800", "partition": "full_device", "uuid": "GPU-fixture-0"}
     )
@@ -2961,9 +2725,7 @@ def test_communication_route_recording_and_mnnvl_directional_bw(monkeypatch):
         for r in range(8)
     ]
     monkeypatch.setattr(
-        comm,
-        "_binding",
-        {"run_id": "fixture", "rank": 0, "rank_evidence": rows},
+        comm, "_binding", {"run_id": "fixture", "rank": 0, "rank_evidence": rows}
     )
     monkeypatch.setattr(comm, "_group_observations", {})
 
@@ -2977,6 +2739,30 @@ def test_communication_route_recording_and_mnnvl_directional_bw(monkeypatch):
         finally:
             _recording_op.reset(tok)
         return meta
+
+    group = f"nccl:{'tp'!r}:{tuple(range(8))}"
+
+    def _comm_cost(size, flops=0, compute_type=None):
+        return OpCost(
+            useful_flops=flops,
+            executed_flops=None,
+            logical_read_bytes=size,
+            logical_write_bytes=size,
+            estimated_hbm_bytes=2 * size,
+            rule="fixture",
+            assumptions=(),
+            compute_type=compute_type,
+            communication=CollectiveTraffic("all_reduce_sum", size, 8, group),
+        )
+
+    def _eval(cost, obs):
+        return scope_metrics(
+            [{"cost": asdict(cost)}],
+            8000,
+            hw,
+            scope_kind="op",
+            communication_observation=obs,
+        )
 
     # NCCL route records group/placement without NVLink directional model.
     nccl_obs = _run_route(
@@ -3010,24 +2796,8 @@ def test_communication_route_recording_and_mnnvl_directional_bw(monkeypatch):
         algorithm="oneshot",
         protocol="mnnvl",
     )
-    group = f"nccl:{'tp'!r}:{tuple(range(8))}"
-    cost_one = OpCost(
-        useful_flops=0,
-        executed_flops=None,
-        logical_read_bytes=payload,
-        logical_write_bytes=payload,
-        estimated_hbm_bytes=2 * payload,
-        rule="fixture",
-        assumptions=(),
-        communication=CollectiveTraffic("all_reduce_sum", payload, 8, group),
-    )
-    row_one = scope_metrics(
-        [{"cost": asdict(cost_one)}],
-        8000,
-        hw,
-        scope_kind="op",
-        communication_observation=oneshot_obs,
-    )
+    cost_one = _comm_cost(payload)
+    row_one = _eval(cost_one, oneshot_obs)
     assert row_one["estimated_comm_tx_payload_bytes"] == payload
     assert row_one["estimated_comm_rx_payload_bytes"] == 7 * payload
     assert row_one["estimated_comm_utilization"] == pytest.approx(
@@ -3050,23 +2820,8 @@ def test_communication_route_recording_and_mnnvl_directional_bw(monkeypatch):
         algorithm="twoshot",
         protocol="mnnvl",
     )
-    cost_two = OpCost(
-        useful_flops=4096,
-        executed_flops=None,
-        logical_read_bytes=ts_payload,
-        logical_write_bytes=ts_payload,
-        estimated_hbm_bytes=2 * ts_payload,
-        rule="fixture",
-        assumptions=(),
-        compute_type="fp32_simt",
-        communication=CollectiveTraffic("all_reduce_sum", ts_payload, 8, group),
-    )
-    row_two = scope_metrics(
-        [{"cost": asdict(cost_two)}],
-        8000,
-        hw,
-        scope_kind="op",
-        communication_observation=twoshot_obs,
+    row_two = _eval(
+        _comm_cost(ts_payload, flops=4096, compute_type="fp32_simt"), twoshot_obs
     )
     assert row_two["communication_capacity"]["algorithm"] == "twoshot"
     assert row_two["communication_payload_model"]["owned_tokens"] == 8
@@ -3077,14 +2832,7 @@ def test_communication_route_recording_and_mnnvl_directional_bw(monkeypatch):
     )
 
     # Mismatched active link count leaves CommBWUtil N/A while keeping BusBW.
-    bad_obs = {**oneshot_obs, "comm_rank_active_link_counts": (7,) * 8}
-    row_bad = scope_metrics(
-        [{"cost": asdict(cost_one)}],
-        8000,
-        hw,
-        scope_kind="op",
-        communication_observation=bad_obs,
-    )
+    row_bad = _eval(cost_one, {**oneshot_obs, "comm_rank_active_link_counts": (7,) * 8})
     assert row_bad["estimated_comm_utilization"] is None
     assert "active link count" in row_bad["estimated_comm_utilization_missing_reason"]
     assert row_bad["busbw_bytes_per_second"] == pytest.approx(14336 / 8e-6)
@@ -3101,41 +2849,17 @@ def test_communication_route_recording_and_mnnvl_directional_bw(monkeypatch):
             "comm_rank_min_link_rate_bytes_per_second": (13_281_000_000.0,) * 8,
         },
     ):
-        row_rate_bad = scope_metrics(
-            [{"cost": asdict(cost_one)}],
-            8000,
-            hw,
-            scope_kind="op",
-            communication_observation=rate_obs,
-        )
+        row_rate_bad = _eval(cost_one, rate_obs)
         assert row_rate_bad["estimated_comm_utilization"] is None
         assert "rates" in row_rate_bad["estimated_comm_utilization_missing_reason"]
 
     # _aggregate_communication handles mixed list/tuple comm_ranks and over-unity warning.
     cap = {"bytes_per_second": 1e9, "normalization": "fixture"}
     members = [
-        {
-            "collective_count": 1,
-            "estimated_comm_utilization": 0.6,
-            "communication_capacity": cap,
-            "communication_observation": {"comm_ranks": [0, 1]},
-            "estimated_comm_tx_payload_bytes": 800,
-            "estimated_comm_rx_payload_bytes": 800,
-        },
-        {
-            "collective_count": 1,
-            "estimated_comm_utilization": 0.6,
-            "communication_capacity": cap,
-            "communication_observation": {"comm_ranks": (0, 1)},
-            "estimated_comm_tx_payload_bytes": 800,
-            "estimated_comm_rx_payload_bytes": 800,
-        },
+        _comm_member(800, 800, 0.6, cap, [0, 1]),
+        _comm_member(800, 800, 0.6, cap, (0, 1)),
     ]
-    agg = {
-        "busbw_missing_reason": None,
-        "comm_unavailable_reason": None,
-        "estimated_comm_utilization": None,
-    }
+    agg = _agg_base()
     _aggregate_communication(agg, members, duration_ns=1000)
     assert agg["estimated_comm_utilization"] == pytest.approx(1.6)
     assert "exceeds reference capacity" in agg["estimated_comm_utilization_warning"]
@@ -3151,127 +2875,79 @@ def test_bind_communication_profile_rejects_mismatched_config_or_rank(monkeypatc
     monkeypatch.setattr(dist, "get_world_size", lambda _g: 2)
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda _g: [0, 1])
 
-    def _gather_mismatch(out, local, group=None):
-        del group
-        out[0] = dict(local)
-        out[1] = {
-            **local,
-            "rank": 1,
-            "config_sha256": comm._config_digest({"backend": "torch"}),
-        }
-
-    monkeypatch.setattr(dist, "all_gather_object", _gather_mismatch)
-    with pytest.raises(ValueError, match="mismatch"):
+    def _bind(cfg):
         comm.bind_communication_profile(
-            run_id="r1",
-            config={"backend": "cupti"},
-            rank=0,
-            device="cuda:0",
-            cpu_group=object(),
+            run_id="r1", config=cfg, rank=0, device="cuda:0", cpu_group=object()
         )
+
+    def _gather(extra):
+        def _fn(out, local, group=None):
+            del group
+            out[0], out[1] = dict(local), {**local, "rank": 1, **extra}
+
+        return _fn
+
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        _gather({"config_sha256": comm._config_digest({"backend": "torch"})}),
+    )
+    with pytest.raises(ValueError, match="mismatch"):
+        _bind({"backend": "cupti"})
     assert comm._binding is None
 
-    def _gather_match(out, local, group=None):
-        del group
-        out[0] = dict(local)
-        out[1] = {**local, "rank": 1}
-
-    monkeypatch.setattr(dist, "all_gather_object", _gather_match)
-    comm.bind_communication_profile(
-        run_id="r1",
-        config={"backend": "cupti"},
-        rank=0,
-        device="cuda:0",
-        cpu_group=object(),
-    )
+    monkeypatch.setattr(dist, "all_gather_object", _gather({}))
+    _bind({"backend": "cupti"})
     assert comm._binding is not None
     assert comm._binding["config_sha256"] == comm._config_digest({"backend": "cupti"})
     with pytest.raises(ValueError, match="already bound"):
-        comm.bind_communication_profile(
-            run_id="r1",
-            config={"backend": "torch"},
-            rank=0,
-            device="cuda:0",
-            cpu_group=object(),
-        )
+        _bind({"backend": "torch"})
 
 
 def test_probe_collects_nvlink_speed_and_board_identity(monkeypatch):
-    import sys
-    from types import SimpleNamespace
-
     from tokenspeed_kernel import profile_communication as comm
 
-    class _FakeNVML:
-        NVMLError = RuntimeError
-        NVML_SUCCESS = 0
-        NVML_VALUE_TYPE_UNSIGNED_INT = 1
-        NVML_VALUE_TYPE_UNSIGNED_LONG = 2
-        NVML_VALUE_TYPE_UNSIGNED_LONG_LONG = 3
-        NVML_VALUE_TYPE_SIGNED_LONG_LONG = 4
-        NVML_VALUE_TYPE_DOUBLE = 5
-        NVML_NVLINK_DEVICE_TYPE_SWITCH = 1
-        NVML_NVLINK_MAX_LINKS = 2
-        NVML_DEVICE_MIG_DISABLE = 0
-        NVML_FI_DEV_NVLINK_GET_SPEED = 149
-
-        @staticmethod
-        def nvmlInit():
-            pass
-
-        @staticmethod
-        def nvmlShutdown():
-            pass
-
-        @staticmethod
-        def nvmlDeviceGetHandleByUUID(_uuid):
-            return "h0"
-
-        @staticmethod
-        def nvmlDeviceGetPciInfo(_h):
-            return SimpleNamespace(pciDeviceId=0x232C10DE, pciSubSystemId=0x206310DE)
-
-        @staticmethod
-        def nvmlDeviceGetMigMode(_h):
-            return (0, 0)
-
-        @staticmethod
-        def nvmlDeviceGetNvLinkState(_h, _link):
-            return 1
-
-        @staticmethod
-        def nvmlDeviceGetNvLinkVersion(_h, _link):
-            return 6
-
-        @staticmethod
-        def nvmlDeviceGetNvLinkRemoteDeviceType(_h, _link):
-            return 1
-
-        @staticmethod
-        def nvmlDeviceGetNvLinkRemotePciInfo(_h, link):
-            return SimpleNamespace(busId=f"00000000:0{link + 5}:00.0")
-
-        @staticmethod
-        def nvmlDeviceGetFieldValues(_h, fields):
-            return [
-                SimpleNamespace(
-                    nvmlReturn=0,
-                    valueType=1,
-                    value=SimpleNamespace(uiVal=26562 if idx == 0 else 26562),
-                )
-                for idx, _ in enumerate(fields)
-            ]
-
-    monkeypatch.setitem(sys.modules, "pynvml", _FakeNVML)
+    fake_nvml = SimpleNamespace(
+        NVMLError=RuntimeError,
+        NVML_SUCCESS=0,
+        NVML_VALUE_TYPE_UNSIGNED_INT=1,
+        NVML_VALUE_TYPE_UNSIGNED_LONG=2,
+        NVML_VALUE_TYPE_UNSIGNED_LONG_LONG=3,
+        NVML_VALUE_TYPE_SIGNED_LONG_LONG=4,
+        NVML_VALUE_TYPE_DOUBLE=5,
+        NVML_NVLINK_DEVICE_TYPE_SWITCH=1,
+        NVML_NVLINK_MAX_LINKS=2,
+        NVML_DEVICE_MIG_DISABLE=0,
+        NVML_FI_DEV_NVLINK_GET_SPEED=149,
+        nvmlInit=lambda: None,
+        nvmlShutdown=lambda: None,
+        nvmlDeviceGetHandleByUUID=lambda _u: "h0",
+        nvmlDeviceGetPciInfo=lambda _h: SimpleNamespace(
+            pciDeviceId=0x232C10DE, pciSubSystemId=0x206310DE
+        ),
+        nvmlDeviceGetMigMode=lambda _h: (0, 0),
+        nvmlDeviceGetNvLinkState=lambda _h, _l: 1,
+        nvmlDeviceGetNvLinkVersion=lambda _h, _l: 6,
+        nvmlDeviceGetNvLinkRemoteDeviceType=lambda _h, _l: 1,
+        nvmlDeviceGetNvLinkRemotePciInfo=lambda _h, link: SimpleNamespace(
+            busId=f"00000000:0{link + 5}:00.0"
+        ),
+        nvmlDeviceGetFieldValues=lambda _h, fields: [
+            SimpleNamespace(
+                nvmlReturn=0, valueType=1, value=SimpleNamespace(uiVal=26562)
+            )
+            for _ in fields
+        ],
+    )
+    monkeypatch.setitem(sys.modules, "pynvml", fake_nvml)
     monkeypatch.setattr(comm, "_cuda_uuid", lambda _d: "GPU-fake-0")
     probed = comm._probe("cuda:0")
     assert probed["pci_device_id"] == 0x232C10DE
     assert probed["pci_subsystem_id"] == 0x206310DE
     assert probed["full_device"] is True
     assert [lnk["rate_bytes_per_second"] for lnk in probed["links"]] == [
-        26_562_000_000.0,
-        26_562_000_000.0,
-    ]
+        26_562_000_000.0
+    ] * 2
     monkeypatch.setattr(
         comm,
         "_binding",
@@ -3292,36 +2968,30 @@ def test_probe_collects_nvlink_speed_and_board_identity(monkeypatch):
 
 
 def test_count_unique_valid_gpu_handles_over_1m_pool_and_edge_cases():
-    from tokenspeed_kernel.op_profile import count_unique_valid_gpu
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     for max_domain in (1024, 2_500_000):
-        empty = torch.empty((0,), dtype=torch.int32, device=device)
-        assert (
-            int(count_unique_valid_gpu(empty, empty >= 0, max_domain=max_domain)) == 0
-        )
-        all_bad = torch.full((16,), -1, dtype=torch.int32, device=device)
-        assert (
-            int(count_unique_valid_gpu(all_bad, all_bad >= 0, max_domain=max_domain))
-            == 0
-        )
-        one_ok = torch.tensor([7], dtype=torch.int32, device=device)
-        assert (
-            int(count_unique_valid_gpu(one_ok, one_ok >= 0, max_domain=max_domain)) == 1
-        )
-        vals = torch.tensor(
-            [-1, 5, 5, 0, max_domain - 1, -1, max_domain, 5, 0],
-            dtype=torch.int32,
-            device=device,
-        )
-        valid = (vals >= 0) & (vals < max_domain)
-        assert int(count_unique_valid_gpu(vals, valid, max_domain=max_domain)) == 3
+        for tensor, expected in (
+            (torch.empty((0,), dtype=torch.int32, device=device), 0),
+            (torch.full((16,), -1, dtype=torch.int32, device=device), 0),
+            (torch.tensor([7], dtype=torch.int32, device=device), 1),
+            (
+                torch.tensor(
+                    [-1, 5, 5, 0, max_domain - 1, -1, max_domain, 5, 0],
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                3,
+            ),
+        ):
+            valid = (tensor >= 0) & (tensor < max_domain)
+            assert (
+                int(count_unique_valid_gpu(tensor, valid, max_domain=max_domain))
+                == expected
+            )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_count_unique_valid_gpu_over_1m_is_cuda_graph_capture_safe():
-    from tokenspeed_kernel.op_profile import count_unique_valid_gpu
-
     max_domain = 2_500_000
     slots = torch.tensor(
         [[-1, 10, 10, 2_000_001], [10, 2_000_001, -1, 42]],
@@ -3329,21 +2999,20 @@ def test_count_unique_valid_gpu_over_1m_is_cuda_graph_capture_safe():
         device="cuda",
     )
     out = torch.empty((), dtype=torch.int64, device="cuda")
-    out.copy_(
-        count_unique_valid_gpu(
-            slots, (slots >= 0) & (slots < max_domain), max_domain=max_domain
+
+    def _run():
+        out.copy_(
+            count_unique_valid_gpu(
+                slots, (slots >= 0) & (slots < max_domain), max_domain=max_domain
+            )
         )
-    )
+
+    _run()
     torch.cuda.synchronize()
     assert int(out.item()) == 3
-
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        res = count_unique_valid_gpu(
-            slots, (slots >= 0) & (slots < max_domain), max_domain=max_domain
-        )
-        out.copy_(res)
-
+        _run()
     slots.copy_(
         torch.tensor(
             [[1, 2, 3, 4], [1_500_000, 2_499_999, -1, 4]],
@@ -3356,169 +3025,96 @@ def test_count_unique_valid_gpu_over_1m_is_cuda_graph_capture_safe():
     assert int(out.item()) == 6
 
 
-@pytest.mark.parametrize(
-    ("dropped_records", "parse_errors"),
-    [(3, 0), (0, 2)],
-)
-def test_cupti_eager_dropped_records_and_parse_errors_invalidate_metrics(
-    tmp_path, monkeypatch, dropped_records, parse_errors
-):
+class _FakeCuptiExt:
+    def __init__(
+        self,
+        *,
+        kernels=(),
+        external_corrs=None,
+        dropped_records=0,
+        parse_errors=0,
+        strict_active=False,
+    ):
+        self._ts = 1_000_000
+        self._kernels, self._external_corrs = list(kernels), dict(external_corrs or {})
+        self._dropped, self._parse_errors, self._strict = (
+            dropped_records,
+            parse_errors,
+            strict_active,
+        )
+        self.active, self.start_calls, self.stop_calls = False, 0, 0
+
+    def start_activity(self):
+        if self._strict:
+            assert not self.active
+        self.active = True
+        self.start_calls += 1
+
+    def get_timestamp(self):
+        self._ts += 1000
+        return self._ts
+
+    def push_external_id(self, _eid):
+        pass
+
+    def pop_external_id(self):
+        return 0
+
+    def stop_and_flush(self):
+        if self._strict:
+            assert self.active
+        self.active = False
+        self.stop_calls += 1
+        return {
+            "kernels": self._kernels,
+            "memcpys": [],
+            "memsets": [],
+            "external_corrs": self._external_corrs,
+            "clone_map": {},
+            "dropped_records": self._dropped,
+            "parse_errors": self._parse_errors,
+        }
+
+
+class _FakeEvent:
+    def __init__(self, *, ready=False):
+        self.ready, self.queries = ready, 0
+
+    def query(self):
+        self.queries += 1
+        return self.ready
+
+    def synchronize(self):
+        self.ready = True
+
+
+def _cupti_session(monkeypatch, run_id, *, ext=None, costs=None, **kwargs):
     from tokenspeed_kernel import profile_cupti
 
-    class _FakeExt:
-        def __init__(self):
-            self._ts = 1_000_000
-
-        def start_activity(self):
-            pass
-
-        def get_timestamp(self):
-            self._ts += 1000
-            return self._ts
-
-        def push_external_id(self, _eid):
-            pass
-
-        def pop_external_id(self):
-            return 0
-
-        def stop_and_flush(self):
-            return {
-                "kernels": [
-                    (
-                        "gemm_k",
-                        0,
-                        7,
-                        10_000,
-                        20_000,
-                        101,
-                        0,
-                        0,
-                        1,
-                        1,
-                        1,
-                        128,
-                        1,
-                        1,
-                        32,
-                        0,
-                        0,
-                    )
-                ],
-                "memcpys": [],
-                "memsets": [],
-                "external_corrs": {101: 1},
-                "clone_map": {},
-                "dropped_records": dropped_records,
-                "parse_errors": parse_errors,
-            }
-
-    fake_ext = _FakeExt()
+    fake_ext = ext or _FakeCuptiExt()
     monkeypatch.setattr(
         profile_cupti,
         "load_cupti_extension",
         lambda: (fake_ext, "fake_cupti.so", "fake_cudart.so"),
     )
-    hw = HardwareProfile(
-        name="FixtureGPU",
-        compute_flops_per_second={"bf16_tensor": 1e15},
-        hbm_bytes_per_second=1e12,
-        source="fixture",
-    )
-    costs = default_cost_registry(hbm_policy="logical_io_once")
     sess = profile_cupti.CuptiTimelineSession(
-        run_id="drop-test", rank=0, hardware=hw, costs=costs
+        run_id=run_id,
+        rank=0,
+        hardware=_HW_FIXTURE,
+        costs=costs or default_cost_registry(hbm_policy="logical_io_once"),
+        **kwargs,
     )
-    sess.start()
-    op_rec = record(
-        dict(
-            A=description((16, 16), 2, "torch.bfloat16"),
-            B=description((16, 16), 2, "torch.bfloat16"),
-        ),
-        description((16, 16), 2, "torch.bfloat16"),
-        {"compute_type": "bf16_tensor"},
-        {},
-        "torch_mm.v1",
-    )
-    with sess.eager_record_func(op_rec.trace_label, display_name="op"):
-        pass
-    base_erep = {
-        "run_id": "drop-test",
-        "model_id": "fixture",
-        "rank": 0,
-        "ops": [asdict(op_rec)],
-        "layers": [],
-    }
-    erep = {**base_erep, "analysis": costs.analyze_recorded(base_erep)}
-    sess.register_eager_report(erep)
-    summary = sess.stop_and_export(trace_path=tmp_path / "trace.json.gz")
-    assert summary["dropped_records"] == dropped_records
-    assert summary["parse_errors"] == parse_errors
-    assert len(summary["scopes"]) == 1
-    row = summary["scopes"][0]
-    assert row["mfu_total"] is None
-    assert row["estimated_mbu"] is None
-    assert "CUPTI activity incomplete" in (row["mfu_missing_reason"] or "")
-    assert "CUPTI activity incomplete" in (row["mbu_missing_reason"] or "")
+    return sess, fake_ext
 
 
-def test_cupti_replay_metadata_recycles_slots_and_per_slot_budget(
-    tmp_path, monkeypatch
-):
-    from types import SimpleNamespace
-
-    from tokenspeed_kernel import profile_cupti
-
-    class _FakeExt:
-        def __init__(self):
-            self._ts = 1_000_000
-
-        def start_activity(self):
-            pass
-
-        def get_timestamp(self):
-            self._ts += 1000
-            return self._ts
-
-        def push_external_id(self, _eid):
-            pass
-
-        def pop_external_id(self):
-            return 0
-
-        def stop_and_flush(self):
-            return {
-                "kernels": [],
-                "memcpys": [],
-                "memsets": [],
-                "external_corrs": {},
-                "clone_map": {},
-                "dropped_records": 0,
-                "parse_errors": 0,
-            }
-
-    monkeypatch.setattr(
-        profile_cupti,
-        "load_cupti_extension",
-        lambda: (_FakeExt(), "fake_cupti.so", "fake_cudart.so"),
-    )
-    hw = HardwareProfile(
-        name="FixtureGPU",
-        compute_flops_per_second={"bf16_tensor": 1e15},
-        hbm_bytes_per_second=1e12,
-        source="fixture",
-    )
-    costs = default_cost_registry(hbm_policy="logical_io_once")
-    # 600 KiB capture with 1 MiB per-slot limit and 2 slots:
-    # recycling on finalize_replay_metadata allows 12 consecutive replays to all succeed.
-    cap_bytes = 600 * 1024
+def _fake_replay_capture(run_id, cap_bytes=600 * 1024, val=42):
     storage = torch.zeros(cap_bytes, dtype=torch.uint8)
-    storage[:4].view(torch.int32)[0] = 42
-    cap = SimpleNamespace(
+    storage[:4].view(torch.int32)[0] = val
+    return SimpleNamespace(
         used=cap_bytes,
         storage=storage,
         report={
-            "run_id": "slot-test",
+            "run_id": run_id,
             "model_id": "fixture",
             "rank": 0,
             "ops": [],
@@ -3537,114 +3133,115 @@ def test_cupti_replay_metadata_recycles_slots_and_per_slot_budget(
             ],
         },
     )
-    sess = profile_cupti.CuptiTimelineSession(
-        run_id="slot-test",
-        rank=0,
-        hardware=hw,
-        costs=costs,
-        max_metadata_bytes=1 << 20,
-        metadata_slots=2,
+
+
+def _replay_step(sess, step_id, iter_id, cap, *, event=None, finalize=False):
+    with sess.replay_scope(
+        step_id=step_id, iter_id=iter_id, capture=cap, geometry=_REPLAY_GEOM
+    ):
+        pass
+    if event is not None and sess._replays[-1]["host_buf"] is not None:
+        sess._replays[-1]["copy_event"] = event
+    if finalize:
+        sess.finalize_replay_metadata(step_id)
+    return sess._replays[-1]
+
+
+@pytest.mark.parametrize(("dropped_records", "parse_errors"), [(3, 0), (0, 2)])
+def test_cupti_eager_dropped_records_and_parse_errors_invalidate_metrics(
+    tmp_path, monkeypatch, dropped_records, parse_errors
+):
+    ext = _FakeCuptiExt(
+        kernels=[
+            ("gemm_k", 0, 7, 10_000, 20_000, 101, 0, 0, 1, 1, 1, 128, 1, 1, 32, 0, 0)
+        ],
+        external_corrs={101: 1},
+        dropped_records=dropped_records,
+        parse_errors=parse_errors,
+    )
+    costs = default_cost_registry(hbm_policy="logical_io_once")
+    sess, _ = _cupti_session(monkeypatch, "drop-test", ext=ext, costs=costs)
+    sess.start()
+    op_rec = record(
+        {"A": description((16, 16)), "B": description((16, 16))},
+        description((16, 16)),
+        {"compute_type": "bf16_tensor"},
+        {},
+        "torch_mm.v1",
+    )
+    with sess.eager_record_func(op_rec.trace_label, display_name="op"):
+        pass
+    base = {
+        "run_id": "drop-test",
+        "model_id": "fixture",
+        "rank": 0,
+        "ops": [asdict(op_rec)],
+        "layers": [],
+    }
+    sess.register_eager_report({**base, "analysis": costs.analyze_recorded(base)})
+    summary = sess.stop_and_export(trace_path=tmp_path / "trace.json.gz")
+    assert (
+        summary["dropped_records"] == dropped_records
+        and summary["parse_errors"] == parse_errors
+    )
+    assert len(summary["scopes"]) == 1
+    row = summary["scopes"][0]
+    assert row["mfu_total"] is None and row["estimated_mbu"] is None
+    assert "CUPTI activity incomplete" in (row["mfu_missing_reason"] or "")
+    assert "CUPTI activity incomplete" in (row["mbu_missing_reason"] or "")
+
+
+def test_cupti_replay_metadata_recycles_slots_and_per_slot_budget(
+    tmp_path, monkeypatch
+):
+    # 600 KiB capture with 1 MiB per-slot limit and 2 slots:
+    # recycling on finalize_replay_metadata allows 12 consecutive replays to all succeed.
+    cap = _fake_replay_capture("slot-test")
+    sess, _ = _cupti_session(
+        monkeypatch, "slot-test", max_metadata_bytes=1 << 20, metadata_slots=2
     )
     sess.start()
     for i in range(12):
-        step_id = f"slot-test:r0:s{i}"
-        with sess.replay_scope(
-            step_id=step_id,
-            iter_id=i,
-            capture=cap,
-            geometry={"batch_size": 1, "padded_batch_size": 1, "query_shard": False},
-        ):
-            pass
-        sess.finalize_replay_metadata(step_id)
-    assert sess._outstanding_replay_slots == 0
-    assert sess._outstanding_pinned_bytes == 0
+        _replay_step(sess, f"slot-test:r0:s{i}", i, cap, finalize=True)
+    assert sess._outstanding_replay_slots == 0 and sess._outstanding_pinned_bytes == 0
     assert all(
         r["decoded_snaps"] == {("op0", "val"): (42,)} and not r["metadata_overflow"]
         for r in sess._replays
     )
-    summary = sess.stop_and_export(trace_path=tmp_path / "recycled.json.gz")
-    assert summary["metadata_overflow_replays"] == 0
+    assert (
+        sess.stop_and_export(trace_path=tmp_path / "recycled.json.gz")[
+            "metadata_overflow_replays"
+        ]
+        == 0
+    )
 
     # Without completing/recycling, exceeding metadata_slots=2 overflows cleanly and reports count.
     sess.start()
     for i in range(4):
-        step_id = f"slot-test:r0:ov{i}"
-        with sess.replay_scope(
-            step_id=step_id,
-            iter_id=i,
-            capture=cap,
-            geometry={"batch_size": 1, "padded_batch_size": 1, "query_shard": False},
-        ):
-            pass
+        _replay_step(sess, f"slot-test:r0:ov{i}", i, cap)
     # Prevent CPU-tensor auto-drain by simulating in-flight CUDA events on first 2 slots.
     sess.abort()
     sess.start()
-
-    class _PendingEvent:
-        def query(self):
-            return False
-
-        def synchronize(self):
-            pass
-
     for i in range(4):
-        step_id = f"slot-test:r0:ov2_{i}"
-        with sess.replay_scope(
-            step_id=step_id,
-            iter_id=i,
-            capture=cap,
-            geometry={"batch_size": 1, "padded_batch_size": 1, "query_shard": False},
-        ):
-            pass
-        if sess._replays[-1]["host_buf"] is not None:
-            sess._replays[-1]["copy_event"] = _PendingEvent()
-    summary2 = sess.stop_and_export(trace_path=tmp_path / "overflow.json.gz")
-    assert summary2["metadata_overflow_replays"] == 2
+        _replay_step(
+            sess, f"slot-test:r0:ov2_{i}", i, cap, event=_FakeEvent(ready=False)
+        )
+    assert (
+        sess.stop_and_export(trace_path=tmp_path / "overflow.json.gz")[
+            "metadata_overflow_replays"
+        ]
+        == 2
+    )
 
 
 def test_cupti_concurrent_drain_and_finalize_single_release(tmp_path, monkeypatch):
-    import threading
-    import time
-    from types import SimpleNamespace
-
     from tokenspeed_kernel import profile_cupti
 
-    class _FakeExt:
-        def __init__(self):
-            self._ts = 1_000_000
-
-        def start_activity(self):
-            pass
-
-        def get_timestamp(self):
-            self._ts += 1000
-            return self._ts
-
-        def push_external_id(self, _eid):
-            pass
-
-        def pop_external_id(self):
-            return 0
-
-        def stop_and_flush(self):
-            return {
-                "kernels": [],
-                "memcpys": [],
-                "memsets": [],
-                "external_corrs": {},
-                "clone_map": {},
-                "dropped_records": 0,
-                "parse_errors": 0,
-            }
-
-    monkeypatch.setattr(
-        profile_cupti,
-        "load_cupti_extension",
-        lambda: (_FakeExt(), "fake_cupti.so", "fake_cudart.so"),
+    sess, _ = _cupti_session(
+        monkeypatch, "race-test", max_metadata_bytes=1 << 20, metadata_slots=4
     )
     orig_decode = profile_cupti._decode_snapshot_values
-    decode_lock = threading.Lock()
-    decode_calls = 0
+    decode_lock, decode_calls = threading.Lock(), 0
 
     def _tracked_decode(host_buf, snapshots):
         nonlocal decode_calls
@@ -3654,219 +3251,65 @@ def test_cupti_concurrent_drain_and_finalize_single_release(tmp_path, monkeypatc
         return orig_decode(host_buf, snapshots)
 
     monkeypatch.setattr(profile_cupti, "_decode_snapshot_values", _tracked_decode)
-
-    hw = HardwareProfile(
-        name="FixtureGPU",
-        compute_flops_per_second={"bf16_tensor": 1e15},
-        hbm_bytes_per_second=1e12,
-        source="fixture",
-    )
-    costs = default_cost_registry(hbm_policy="logical_io_once")
     cap_bytes = 600 * 1024
-    storage = torch.zeros(cap_bytes, dtype=torch.uint8)
-    storage[:4].view(torch.int32)[0] = 42
-    cap = SimpleNamespace(
-        used=cap_bytes,
-        storage=storage,
-        report={
-            "run_id": "race-test",
-            "model_id": "fixture",
-            "rank": 0,
-            "ops": [],
-            "layers": [],
-            "graph_scopes": [],
-            "graph_node_types": [],
-            "observer_graph_node_ids": [],
-            "integer_snapshots": [
-                {
-                    "trace_label": "op0",
-                    "name": "val",
-                    "offset": 0,
-                    "count": 1,
-                    "dtype": "torch.int32",
-                }
-            ],
-        },
-    )
-
-    class _PendingEvent:
-        def query(self):
-            return False
-
-        def synchronize(self):
-            pass
-
-    class _ReadyEvent:
-        def query(self):
-            return True
-
-        def synchronize(self):
-            pass
-
-    sess = profile_cupti.CuptiTimelineSession(
-        run_id="race-test",
-        rank=0,
-        hardware=hw,
-        costs=costs,
-        max_metadata_bytes=1 << 20,
-        metadata_slots=4,
-    )
+    cap = _fake_replay_capture("race-test", cap_bytes=cap_bytes)
     sess.start()
     try:
         # Keep one sentinel replay pending so any double decrement drops slots to 0 instead of 1.
-        with sess.replay_scope(
-            step_id="race:r0:sentinel",
-            iter_id=0,
-            capture=cap,
-            geometry={"batch_size": 1, "padded_batch_size": 1, "query_shard": False},
-        ):
-            pass
-        sess._replays[-1]["copy_event"] = _PendingEvent()
-        assert sess._outstanding_replay_slots == 1
-        assert sess._outstanding_pinned_bytes == cap_bytes
+        _replay_step(sess, "race:r0:sentinel", 0, cap, event=_FakeEvent(ready=False))
+        assert (
+            sess._outstanding_replay_slots == 1
+            and sess._outstanding_pinned_bytes == cap_bytes
+        )
 
         rounds = 40
         for i in range(1, rounds + 1):
             step_id = f"race:r0:s{i}"
-            with sess.replay_scope(
-                step_id=step_id,
-                iter_id=i,
-                capture=cap,
-                geometry={
-                    "batch_size": 1,
-                    "padded_batch_size": 1,
-                    "query_shard": False,
-                },
-            ):
-                pass
-            sess._replays[-1]["copy_event"] = _ReadyEvent()
-            assert sess._outstanding_replay_slots == 2
-            assert sess._outstanding_pinned_bytes == 2 * cap_bytes
+            _replay_step(sess, step_id, i, cap, event=_FakeEvent(ready=True))
+            assert (
+                sess._outstanding_replay_slots == 2
+                and sess._outstanding_pinned_bytes == 2 * cap_bytes
+            )
 
-            barrier = threading.Barrier(2)
-            errors: list[BaseException] = []
+            barrier, errors = threading.Barrier(2), []
 
-            def _run_drain():
+            def _run(fn):
                 try:
                     barrier.wait()
-                    sess._drain_completed_replays()
+                    fn()
                 except BaseException as exc:  # noqa: BLE001
                     errors.append(exc)
 
-            def _run_finalize(sid=step_id):
-                try:
-                    barrier.wait()
-                    sess.finalize_replay_metadata(sid)
-                except BaseException as exc:  # noqa: BLE001
-                    errors.append(exc)
-
-            t1 = threading.Thread(target=_run_drain)
-            t2 = threading.Thread(target=_run_finalize)
-            t1.start()
-            t2.start()
-            t1.join()
-            t2.join()
+            threads = [
+                threading.Thread(target=_run, args=(sess._drain_completed_replays,)),
+                threading.Thread(
+                    target=_run, args=(partial(sess.finalize_replay_metadata, step_id),)
+                ),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
             assert not errors
-            assert sess._outstanding_replay_slots == 1
-            assert sess._outstanding_pinned_bytes == cap_bytes
+            assert (
+                sess._outstanding_replay_slots == 1
+                and sess._outstanding_pinned_bytes == cap_bytes
+            )
             assert step_id not in sess._outstanding_replays
             assert sess._replays[-1]["decoded_snaps"] == {("op0", "val"): (42,)}
             assert sess._replays[-1]["host_buf"] is None
 
         assert decode_calls == rounds
         sess.finalize_replay_metadata("race:r0:sentinel")
-        assert sess._outstanding_replay_slots == 0
-        assert sess._outstanding_pinned_bytes == 0
-        assert not sess._outstanding_replays
-        assert decode_calls == rounds + 1
+        assert (
+            sess._outstanding_replay_slots == 0 and sess._outstanding_pinned_bytes == 0
+        )
+        assert not sess._outstanding_replays and decode_calls == rounds + 1
     finally:
         sess.abort()
 
 
 def test_cupti_drain_polls_only_outstanding_replays_not_history(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from tokenspeed_kernel import profile_cupti
-
-    class _FakeExt:
-        def __init__(self):
-            self._ts = 1_000_000
-
-        def start_activity(self):
-            pass
-
-        def get_timestamp(self):
-            self._ts += 1000
-            return self._ts
-
-        def push_external_id(self, _eid):
-            pass
-
-        def pop_external_id(self):
-            return 0
-
-        def stop_and_flush(self):
-            return {
-                "kernels": [],
-                "memcpys": [],
-                "memsets": [],
-                "external_corrs": {},
-                "clone_map": {},
-                "dropped_records": 0,
-                "parse_errors": 0,
-            }
-
-    monkeypatch.setattr(
-        profile_cupti,
-        "load_cupti_extension",
-        lambda: (_FakeExt(), "fake_cupti.so", "fake_cudart.so"),
-    )
-    hw = HardwareProfile(
-        name="FixtureGPU",
-        compute_flops_per_second={"bf16_tensor": 1e15},
-        hbm_bytes_per_second=1e12,
-        source="fixture",
-    )
-    costs = default_cost_registry(hbm_policy="logical_io_once")
-    cap_bytes = 64
-    storage = torch.zeros(cap_bytes, dtype=torch.uint8)
-    storage[:4].view(torch.int32)[0] = 77
-    cap = SimpleNamespace(
-        used=cap_bytes,
-        storage=storage,
-        report={
-            "run_id": "hist-test",
-            "model_id": "fixture",
-            "rank": 0,
-            "ops": [],
-            "layers": [],
-            "graph_scopes": [],
-            "graph_node_types": [],
-            "observer_graph_node_ids": [],
-            "integer_snapshots": [
-                {
-                    "trace_label": "op0",
-                    "name": "val",
-                    "offset": 0,
-                    "count": 1,
-                    "dtype": "torch.int32",
-                }
-            ],
-        },
-    )
-
-    class _CountingEvent:
-        def __init__(self, *, ready: bool):
-            self.ready = ready
-            self.queries = 0
-
-        def query(self):
-            self.queries += 1
-            return self.ready
-
-        def synchronize(self):
-            self.ready = True
-
     class _NoScanList(list):
         def __init__(self, items):
             super().__init__(items)
@@ -3880,125 +3323,45 @@ def test_cupti_drain_polls_only_outstanding_replays_not_history(tmp_path, monkey
             self.scans += 1
             return super().__getitem__(idx)
 
-    sess = profile_cupti.CuptiTimelineSession(
-        run_id="hist-test",
-        rank=0,
-        hardware=hw,
-        costs=costs,
-        max_metadata_bytes=1 << 20,
-        metadata_slots=4,
+    cap_bytes = 64
+    cap = _fake_replay_capture("hist-test", cap_bytes=cap_bytes, val=77)
+    sess, _ = _cupti_session(
+        monkeypatch, "hist-test", max_metadata_bytes=1 << 20, metadata_slots=4
     )
     sess.start()
     for i in range(500):
-        step_id = f"hist:r0:s{i}"
-        with sess.replay_scope(
-            step_id=step_id,
-            iter_id=i,
-            capture=cap,
-            geometry={"batch_size": 1, "padded_batch_size": 1, "query_shard": False},
-        ):
-            pass
-        sess.finalize_replay_metadata(step_id)
-    assert len(sess._replays) == 500
-    assert not sess._outstanding_replays
+        _replay_step(sess, f"hist:r0:s{i}", i, cap, finalize=True)
+    assert len(sess._replays) == 500 and not sess._outstanding_replays
 
-    pending_ev = _CountingEvent(ready=False)
-    ready_ev = _CountingEvent(ready=True)
-    with sess.replay_scope(
-        step_id="hist:r0:inflight_pending",
-        iter_id=500,
-        capture=cap,
-        geometry={"batch_size": 1, "padded_batch_size": 1, "query_shard": False},
-    ):
-        pass
-    sess._replays[-1]["copy_event"] = pending_ev
-    with sess.replay_scope(
-        step_id="hist:r0:inflight_ready",
-        iter_id=501,
-        capture=cap,
-        geometry={"batch_size": 1, "padded_batch_size": 1, "query_shard": False},
-    ):
-        pass
-    ready_replay = sess._replays[-1]
-    ready_replay["copy_event"] = ready_ev
+    pending_ev, ready_ev = _FakeEvent(ready=False), _FakeEvent(ready=True)
+    _replay_step(sess, "hist:r0:inflight_pending", 500, cap, event=pending_ev)
+    ready_replay = _replay_step(
+        sess, "hist:r0:inflight_ready", 501, cap, event=ready_ev
+    )
     pending_ev.queries = 0
 
     tracked_history = _NoScanList(sess._replays)
     sess._replays = tracked_history
     sess._drain_completed_replays()
-    assert tracked_history.scans == 0
-    assert ready_ev.queries == 1
-    assert pending_ev.queries == 1
+    assert (
+        tracked_history.scans == 0 and ready_ev.queries == 1 and pending_ev.queries == 1
+    )
     assert ready_replay["step_id"] not in sess._outstanding_replays
     assert ready_replay["decoded_snaps"] == {("op0", "val"): (77,)}
     assert "hist:r0:inflight_pending" in sess._outstanding_replays
-    assert sess._outstanding_replay_slots == 1
-    assert sess._outstanding_pinned_bytes == cap_bytes
+    assert (
+        sess._outstanding_replay_slots == 1
+        and sess._outstanding_pinned_bytes == cap_bytes
+    )
 
     sess._replays = list(tracked_history)
     summary = sess.stop_and_export(trace_path=tmp_path / "hist.json.gz")
     assert summary["replays"] == 502
-    assert sess._outstanding_replay_slots == 0
-    assert sess._outstanding_pinned_bytes == 0
+    assert sess._outstanding_replay_slots == 0 and sess._outstanding_pinned_bytes == 0
 
 
 def test_cupti_stop_and_export_disables_native_cupti_on_error(tmp_path, monkeypatch):
-    from tokenspeed_kernel import profile_cupti
-    from tokenspeed_kernel.op_profile import (
-        CostRegistry,
-        OpProfile,
-        ProfileSession,
-        profile_function,
-    )
-
-    class _TrackingFakeExt:
-        def __init__(self):
-            self._ts = 1_000_000
-            self.active = False
-            self.start_calls = 0
-            self.stop_calls = 0
-
-        def start_activity(self):
-            assert not self.active
-            self.active = True
-            self.start_calls += 1
-
-        def get_timestamp(self):
-            self._ts += 1000
-            return self._ts
-
-        def push_external_id(self, _eid):
-            pass
-
-        def pop_external_id(self):
-            return 0
-
-        def stop_and_flush(self):
-            assert self.active
-            self.active = False
-            self.stop_calls += 1
-            return {
-                "kernels": [],
-                "memcpys": [],
-                "memsets": [],
-                "external_corrs": {},
-                "clone_map": {},
-                "dropped_records": 0,
-                "parse_errors": 0,
-            }
-
-    fake_ext = _TrackingFakeExt()
-    monkeypatch.setattr(
-        profile_cupti,
-        "load_cupti_extension",
-        lambda: (fake_ext, "fake_cupti.so", "fake_cudart.so"),
-    )
-    hw = HardwareProfile(
-        name="FixtureGPU",
-        compute_flops_per_second={"bf16_tensor": 1e15},
-        hbm_bytes_per_second=1e12,
-        source="fixture",
-    )
+    fake_ext = _FakeCuptiExt(strict_active=True)
     saw_active_in_cost_rule: list[bool] = []
     costs = CostRegistry()
 
@@ -4007,9 +3370,7 @@ def test_cupti_stop_and_export_disables_native_cupti_on_error(tmp_path, monkeypa
         raise RuntimeError("custom cost rule failure")
 
     costs.register("failing_rule.v1", _failing_cost)
-    sess = profile_cupti.CuptiTimelineSession(
-        run_id="err-test", rank=0, hardware=hw, costs=costs
-    )
+    sess, _ = _cupti_session(monkeypatch, "err-test", ext=fake_ext, costs=costs)
 
     # 1. Custom cost rule raising during eager session.report() must propagate the error
     #    after native CUPTI has already been flushed and disabled.
@@ -4029,13 +3390,13 @@ def test_cupti_stop_and_export_disables_native_cupti_on_error(tmp_path, monkeypa
     sess.register_pending_eager(eager_session, observer)
     with pytest.raises(RuntimeError, match="custom cost rule failure"):
         sess.stop_and_export(trace_path=tmp_path / "fail-cost.json.gz")
-    assert saw_active_in_cost_rule == [False]
-    assert fake_ext.active is False
-    assert fake_ext.stop_calls == 1
-    assert sess._active is False
-    assert sess._pending_eager == []
-    assert sess._outstanding_pinned_bytes == 0
-    assert sess._outstanding_replay_slots == 0
+    assert (
+        saw_active_in_cost_rule == [False]
+        and fake_ext.active is False
+        and fake_ext.stop_calls == 1
+    )
+    assert sess._active is False and sess._pending_eager == []
+    assert sess._outstanding_pinned_bytes == 0 and sess._outstanding_replay_slots == 0
 
     # 2. Failure before stop_and_flush (e.g. cuda.synchronize) must also disable native CUPTI
     #    and preserve the original exception.
@@ -4049,6 +3410,59 @@ def test_cupti_stop_and_export_disables_native_cupti_on_error(tmp_path, monkeypa
     monkeypatch.setattr(torch.cuda, "synchronize", _boom_sync)
     with pytest.raises(RuntimeError, match="pre-flush cuda sync failure"):
         sess.stop_and_export(trace_path=tmp_path / "fail-sync.json.gz")
-    assert fake_ext.active is False
-    assert fake_ext.stop_calls == 2
-    assert sess._active is False
+    assert (
+        fake_ext.active is False and fake_ext.stop_calls == 2 and sess._active is False
+    )
+
+
+def test_review_blocker_and_major_regressions(monkeypatch):
+    # 1. BLOCKER-1: watch_module hooks are tagged as read-only profile observers.
+    mod = torch.nn.Linear(4, 4)
+    session = ProfileSession(run_id="r", model_id="m", rank=0, backend="none")
+    with session.watch_module(mod, layer_id=0, name="layers.0"):
+        assert mod._forward_pre_hooks and mod._forward_hooks
+        assert all(is_profile_observer_hook(h) for h in mod._forward_pre_hooks.values())
+        assert all(is_profile_observer_hook(h) for h in mod._forward_hooks.values())
+    assert not mod._forward_pre_hooks and not mod._forward_hooks
+
+    # 2. BLOCKER-3: observer_scope preserves root exception without calling _diff()
+    #    on an aborted capture stream, and never leaks _observer_depth on snapshot failure.
+    class _AbortingNodes:
+        def __init__(self):
+            self.aborted = self.fail_first = False
+
+        def snapshot(self):
+            if self.fail_first:
+                raise RuntimeError("snapshot boom")
+            if self.aborted:
+                raise RuntimeError("Graph capture is not active on this stream")
+            return 1, set()
+
+    nodes = _AbortingNodes()
+    cap = _make_graph_capture(
+        monkeypatch, nodes, session=session, capture_id="c-abort", max_scopes=8
+    )
+    with pytest.raises(ValueError, match="root capture error"):
+        with cap.observer_scope():
+            nodes.aborted = True
+            raise ValueError("root capture error")
+    assert cap._observer_depth == 0
+
+    nodes.aborted, nodes.fail_first = False, True
+    with pytest.raises(RuntimeError, match="snapshot boom"):
+        with cap.observer_scope():
+            pass
+    assert cap._observer_depth == 0
+
+    # 3. MAJOR-5: fused gemm+swiglu kernel classifies as gemm, not activation.
+    assert (
+        classify_moe_kernel_substage("cutlass_90_gemm1_swiglu_quant_fp8_kernel")
+        == "gemm"
+    )
+
+    # 4. MAJOR-1: GraphReplayCollector has a lock protecting step/record updates.
+    collector = GraphReplayCollector()
+    collector.record_selected_step()
+    collector.emit({"event": "window_started"})
+    assert collector.flush_ready()["selected_steps"] == 1
+    assert len(collector.drain_records()) == 1 and collector.drain_records() == []

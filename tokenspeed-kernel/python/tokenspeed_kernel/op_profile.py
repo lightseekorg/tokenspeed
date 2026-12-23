@@ -47,6 +47,11 @@ PROFILE_METADATA_COPY_LABEL = "Profiler integer metadata D2H"
 _SCALAR_TYPES = (type(None), bool, int, float, str)
 
 
+def is_profile_observer_hook(fn: Any) -> bool:
+    """Return True if ``fn`` is a read-only forward hook installed by ``watch_module``."""
+    return bool(getattr(fn, "_tokenspeed_profile_observer", False))
+
+
 @dataclass
 class _IntegerSnapshot:
     target: dict[str, tuple[int, ...] | None]
@@ -287,7 +292,11 @@ def _implementation_engine_contract(implementation: Callable) -> tuple[str, str]
 
 
 def record_selected_kernel(
-    name: str, solution: str, *, implementation: Callable
+    name: str,
+    solution: str,
+    *,
+    implementation: Callable,
+    default_contract: tuple[str, str] | None = None,
 ) -> None:
     """Attach the actual leaf and its implementation-owned proof to this op."""
     metadata = current_op_metadata()
@@ -300,7 +309,7 @@ def record_selected_kernel(
         or not solution
     ):
         raise ValueError("Selected kernel identity requires name and solution")
-    contract = _implementation_engine_contract(implementation)
+    contract = _implementation_engine_contract(implementation) or default_contract
     compute_type, engine_contract_id = (
         contract if contract is not None else (None, None)
     )
@@ -576,6 +585,9 @@ class ProfileSession:
             if stack:
                 stack.pop().__exit__(*sys.exc_info())
 
+        before._tokenspeed_profile_observer = True
+        after._tokenspeed_profile_observer = True
+
         first = module.register_forward_pre_hook(before)
         try:
             last = module.register_forward_hook(after, always_call=True)
@@ -738,6 +750,8 @@ def wrap_op_for_profiling(
         if len(values) == 1 and type(next(iter(values))) in _SCALAR_TYPES
     }
 
+    fallback_contract = default_engine_contract(spec)
+
     @wraps(target)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         ctx = _current.get()
@@ -789,7 +803,12 @@ def wrap_op_for_profiling(
         )
         try:
             if spec.solution:
-                record_selected_kernel(spec.name, spec.solution, implementation=fn)
+                record_selected_kernel(
+                    spec.name,
+                    spec.solution,
+                    implementation=fn,
+                    default_contract=fallback_contract,
+                )
             for name in profile.integer_tensor_args:
                 val = _profile_argument(bound.arguments, name)
                 _describe(val, name, inputs)

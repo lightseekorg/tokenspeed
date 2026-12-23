@@ -24,6 +24,7 @@ import bisect
 import dataclasses
 import functools
 import gc
+import inspect
 import os
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -1865,12 +1866,39 @@ class ForwardStepRunner:
                     nvtx_range("graph_replay", color="red"),
                 ):
                     if self.drafter is not None:
-                        self.drafter.replay_decode_graph(
-                            graph,
-                            bs=bs,
-                            graph_bs=padded_bs,
-                            profile_replay=profile_replay,
-                        )
+                        if self.utilization_profile is None:
+                            self.drafter.replay_decode_graph(
+                                graph,
+                                bs=bs,
+                                graph_bs=padded_bs,
+                            )
+                        else:
+                            replay_fn = self.drafter.replay_decode_graph
+                            try:
+                                params = inspect.signature(replay_fn).parameters
+                                accepts_profile_replay = (
+                                    "profile_replay" in params
+                                    or any(
+                                        p.kind is inspect.Parameter.VAR_KEYWORD
+                                        for p in params.values()
+                                    )
+                                )
+                            except (TypeError, ValueError):
+                                accepts_profile_replay = False
+                            if accepts_profile_replay:
+                                replay_fn(
+                                    graph,
+                                    bs=bs,
+                                    graph_bs=padded_bs,
+                                    profile_replay=profile_replay,
+                                )
+                            else:
+                                with profile_replay:
+                                    replay_fn(
+                                        graph,
+                                        bs=bs,
+                                        graph_bs=padded_bs,
+                                    )
                     else:
                         with profile_replay:
                             graph.replay()

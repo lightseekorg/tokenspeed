@@ -244,6 +244,7 @@ class Profiler:
         self._profile_sync_buf = torch.zeros(1, dtype=torch.int32, device="cpu")
         # A configured timeline owns one window for this engine's lifetime.
         self._timeline_window_started = False
+        self._startup_utilization_backend = self._read_configured_utilization_backend()
         self.init_profiler()
 
     def note_forward(self, forward_mode: ForwardMode) -> None:
@@ -268,8 +269,9 @@ class Profiler:
         self.viztracer = None
         self._active_utilization_backend: str | None = None
         self._active_utilization_window: bool = False
+        self._window_state_bound: bool = False
 
-    def _configured_utilization_backend(self) -> str | None:
+    def _read_configured_utilization_backend(self) -> str | None:
         cfg_path = os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
         if not cfg_path:
             return None
@@ -286,6 +288,12 @@ class Profiler:
             if backend in {"torch", "cupti"}:
                 return backend
         return None
+
+    def _configured_utilization_backend(self) -> str | None:
+        startup = getattr(self, "_startup_utilization_backend", None)
+        if startup is not None:
+            return startup
+        return self._read_configured_utilization_backend()
 
     def _timeline_start_error(self, *, profile_by_stage: bool) -> str | None:
         if not os.environ.get("TOKENSPEED_TIMELINE_CONFIG"):
@@ -509,7 +517,6 @@ class Profiler:
         if timeline_window_active:
             # Start the window after torch.profiler is armed (so every torch
             # scope falls inside the trace) and before cudaProfilerStart().
-            self._timeline_window_started = True
             local_util_error: Exception | None = None
             if self._device is not None:
                 try:
@@ -549,6 +556,7 @@ class Profiler:
                     message=f"Failed to start utilization window: {detail}. "
                     "Start a fresh engine/run to retry.",
                 )
+            self._timeline_window_started = True
 
         if "MEM" in activities:
             torch.cuda.memory._record_memory_history(max_entries=100000)
@@ -571,6 +579,14 @@ class Profiler:
                 start_profiling(profile_config_from_env(output=proton_output))
             except Exception as exc:
                 logger.exception("Failed to start Proton profiling")
+                if timeline_window_active and self._device is not None:
+                    try:
+                        self._device.abort_utilization_window()
+                    except Exception:
+                        logger.exception(
+                            "Failed to unwind utilization window after Proton failure"
+                        )
+                    self._timeline_window_started = False
                 if self.torch_profiler is not None:
                     self.torch_profiler.stop()
                     self.torch_profiler = None
@@ -608,6 +624,7 @@ class Profiler:
                 )
             self._active_utilization_backend = utilization_backend
             self._active_utilization_window = timeline_window_active
+            self._window_state_bound = True
             self.profile_in_progress = True
 
         return ProfileReqOutput(success=True, message="Succeeded")
@@ -645,14 +662,18 @@ class Profiler:
             stage_suffix = f"-{stage.name}" if stage else ""
             logger.info(f"Stop profiling{stage_suffix!s}...")
 
-            utilization_backend = (
-                self._active_utilization_backend
-                if self._active_utilization_backend is not None
-                else self._configured_utilization_backend()
-            )
-            utilization_window_active = self._active_utilization_window or bool(
-                os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
-            )
+            if getattr(self, "_window_state_bound", False):
+                utilization_backend = self._active_utilization_backend
+                utilization_window_active = self._active_utilization_window
+            else:
+                utilization_backend = (
+                    self._active_utilization_backend
+                    if self._active_utilization_backend is not None
+                    else self._configured_utilization_backend()
+                )
+                utilization_window_active = self._active_utilization_window or bool(
+                    os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
+                )
             utilization_stopped = False
             torch_util_error: Exception | None = None
             peer_torch_util_error = False
@@ -681,7 +702,11 @@ class Profiler:
                     else:
                         spans, threads = self._host_spans.stop()
                         _export_with_host_spans(
-                            self.torch_profiler, trace_path, spans, threads, os.getpid()
+                            self.torch_profiler,
+                            trace_path,
+                            spans,
+                            threads,
+                            os.getpid(),
                         )
                     if (
                         utilization_backend == "torch"
@@ -775,10 +800,6 @@ class Profiler:
                     f"Profiling done. Traces are saved to: {self.profiler_output_dir!s}",
                 )
 
-            self.torch_profiler = None
-            self.profile_in_progress = False
-            self.profiler_start_forward_ct = None
-
             if torch_util_error is not None:
                 return ProfileReqOutput(
                     success=False,
@@ -806,8 +827,12 @@ class Profiler:
                 )
             return ProfileReqOutput(success=True, message="Succeeded.")
         finally:
+            self.torch_profiler = None
+            self.profile_in_progress = False
+            self.profiler_start_forward_ct = None
             self._active_utilization_backend = None
             self._active_utilization_window = False
+            self._window_state_bound = False
 
     def _profile_batch_predicate(self, forward_mode=None):
         """Check and toggle profiling based on forward step count.

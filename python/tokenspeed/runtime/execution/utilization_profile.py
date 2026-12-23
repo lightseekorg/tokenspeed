@@ -356,11 +356,6 @@ class RuntimeUtilizationProfile:
         ):
             self._validated_hardware_for(torch.cuda.current_device())
         self._deferred_finish_error = None
-        if self._window.selected >= self.config.num_steps:
-            self._window = ProfileWindow(
-                start_step=self.config.start_step, num_steps=self.config.num_steps
-            )
-            self._finished = False
         collector = self._collector()
         if self._cupti is not None:
             self._cupti.start()

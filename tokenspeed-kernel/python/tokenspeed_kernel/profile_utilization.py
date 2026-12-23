@@ -28,6 +28,7 @@ import math
 import os
 import re
 import subprocess
+import threading
 import uuid
 from bisect import bisect_left
 from collections import defaultdict
@@ -913,14 +914,14 @@ _MOE_GEMM_PATTERNS = (
 def classify_moe_kernel_substage(name: str) -> str:
     """Classify a CUDA kernel name launched inside moe.experts into a sub-stage."""
     lower = name.lower()
+    is_gemm = any(tok in lower for tok in _MOE_GEMM_PATTERNS)
+    if is_gemm:
+        return "gemm"
     for stage, tokens in _MOE_STAGE_PATTERNS:
         if any(tok in lower for tok in tokens):
             return stage
-    is_gemm = any(tok in lower for tok in _MOE_GEMM_PATTERNS)
-    if not is_gemm and any(tok in lower for tok in _MOE_QUANT_PATTERNS):
+    if any(tok in lower for tok in _MOE_QUANT_PATTERNS):
         return "quant"
-    if is_gemm:
-        return "gemm"
     return "other"
 
 
@@ -2097,7 +2098,7 @@ class ProfileStep:
         self.capture = self.shared_eager_backend = self.unavailable_reason = None
         self._event = self.device_ready_sequence = None
         self._ready, self.geometry = False, {}
-        self.owner.selected_steps += 1
+        self.owner.record_selected_step()
 
     def identity(self) -> dict[str, Any]:
         return {
@@ -2159,46 +2160,60 @@ class GraphReplayCollector:
 
     def __init__(self, *, profile_config_sha256: str | None = None):
         self._profile_config_sha256 = profile_config_sha256
+        self._lock = threading.Lock()
         self.records: list[dict[str, Any]] = []
         self.selected_steps = self.device_ready_steps = self.shared_eager_steps = (
             self.dropped_metadata
         ) = 0
 
+    def record_selected_step(self) -> None:
+        with self._lock:
+            self.selected_steps += 1
+
     def persist_ready(self, step: ProfileStep) -> None:
-        self.device_ready_steps += 1
-        step.device_ready_sequence = self.device_ready_steps
-        row = step.ready_record()
-        self.emit(row)
-        if (
-            step.shared_eager_backend is not None
-            and row.get("unavailable_reason") is None
-        ):
-            self.shared_eager_steps += 1
+        with self._lock:
+            self.device_ready_steps += 1
+            step.device_ready_sequence = self.device_ready_steps
+            row = step.ready_record()
+            self._emit_locked(row)
+            if (
+                step.shared_eager_backend is not None
+                and row.get("unavailable_reason") is None
+            ):
+                self.shared_eager_steps += 1
 
     def flush_ready(self) -> dict[str, Any]:
-        return {
-            "selected_steps": self.selected_steps,
-            "device_results_ready": self.device_ready_steps,
-            "shared_eager_steps": self.shared_eager_steps,
-            "profile_config_sha256": self._profile_config_sha256,
-            "dropped_metadata": self.dropped_metadata,
-            "unresolved_result_metadata": self.selected_steps - self.device_ready_steps,
-            "writer_flushed": True,
-            "writer_error": None,
-        }
+        with self._lock:
+            return {
+                "selected_steps": self.selected_steps,
+                "device_results_ready": self.device_ready_steps,
+                "shared_eager_steps": self.shared_eager_steps,
+                "profile_config_sha256": self._profile_config_sha256,
+                "dropped_metadata": self.dropped_metadata,
+                "unresolved_result_metadata": self.selected_steps
+                - self.device_ready_steps,
+                "writer_flushed": True,
+                "writer_error": None,
+            }
 
     def drain_records(self) -> list[dict[str, Any]]:
-        drained = list(self.records)
-        self.records.clear()
-        return drained
+        with self._lock:
+            drained = list(self.records)
+            self.records.clear()
+            return drained
 
     def close(self) -> None:
-        self.records.clear()
+        with self._lock:
+            self.records.clear()
 
-    def emit(self, row: dict[str, Any]) -> None:
+    def _emit_locked(self, row: dict[str, Any]) -> None:
         self.records.append(row)
         if (
             row.get("event") == "device_results_ready"
             and row.get("unavailable_reason") is not None
         ):
             self.dropped_metadata += 1
+
+    def emit(self, row: dict[str, Any]) -> None:
+        with self._lock:
+            self._emit_locked(row)

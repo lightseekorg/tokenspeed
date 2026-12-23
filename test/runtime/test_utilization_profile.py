@@ -1265,5 +1265,62 @@ def test_profiler_stop_profile_clears_cached_backend_in_finally_on_exception(
     with pytest.raises(RuntimeError, match="export boom"):
         prof.stop_profile()
     assert syncs == [False]
+    assert prof.profile_in_progress is False
+    assert prof.torch_profiler is None
     assert prof._active_utilization_backend is None
     assert prof._active_utilization_window is False
+
+
+def test_profiler_proton_failure_aborts_utilization_window(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine import profiler as profiler_mod
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "cupti.json"
+    cfg_path.write_text(json.dumps({"backend": "cupti", "ranks": [0]}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    monkeypatch.setattr(profiler_mod, "proton_available", lambda: True)
+    monkeypatch.setattr(
+        profiler_mod, "profile_config_from_env", lambda *, output: output
+    )
+    monkeypatch.setattr(
+        profiler_mod,
+        "start_profiling",
+        lambda _cfg: (_ for _ in ()).throw(RuntimeError("proton boom")),
+    )
+
+    events: list[str] = []
+
+    class _FakeDevice:
+        def utilization_backend(self):
+            return "cupti"
+
+        def start_utilization_window(self):
+            events.append("start")
+
+        def abort_utilization_window(self):
+            events.append("abort")
+
+    prof = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=_FakeDevice(),
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
+        sync_size=1,
+        sync_group=None,
+        host_spans=None,
+    )
+    assert prof.init_profile(
+        output_dir=str(tmp_path / "out"),
+        start_step=None,
+        num_steps=None,
+        activities=["PROTON"],
+        with_stack=False,
+        record_shapes=False,
+        profile_by_stage=False,
+        profile_id="p-proton",
+    ).success
+    res = prof.start_profile()
+    assert res is not None and res.success is False
+    assert events == ["start", "abort"]
+    assert prof._timeline_window_started is False
