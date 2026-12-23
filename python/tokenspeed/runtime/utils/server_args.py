@@ -1535,6 +1535,12 @@ class ServerArgs:
 
         self.resolve_config_aliases()
 
+        if self.tokenizer_mode == "slow":
+            logger.warning(
+                "--tokenizer-mode slow is ignored: the engine always reads the "
+                "gateway's tokenizer."
+            )
+
         # Set missing default values
         if self.tokenizer is None:
             self.tokenizer = self.model
@@ -4492,9 +4498,8 @@ class ServerArgs:
             type=str,
             default=ServerArgs.tokenizer_mode,
             choices=["auto", "slow"],
-            help="Tokenizer mode. 'auto' will use the fast "
-            "tokenizer and model-specific tokenizer hooks if available, "
-            "'slow' will always use the slow tokenizer.",
+            help="Accepted for compatibility and ignored: the engine always "
+            "reads the gateway's tokenizer.",
         )
         parser.add_argument(
             "--language-model-only",

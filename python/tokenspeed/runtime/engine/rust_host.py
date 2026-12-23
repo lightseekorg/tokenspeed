@@ -193,7 +193,9 @@ from tokenspeed.runtime.utils import (
     get_colorful_logger,
 )
 from tokenspeed.runtime.utils.env import envs
-from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer
+from tokenspeed.runtime.utils.hf_transformers_utils import (
+    get_tokenizer_dir,
+)
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.jit_compile_check import (
     install_jit_compile_check,
@@ -208,6 +210,7 @@ from tokenspeed.runtime.utils.network import (
 )
 from tokenspeed.runtime.utils.process import set_parent_death_signal
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
+from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -595,12 +598,12 @@ class GrammarSettings:
     json_framing: JsonFraming | None
 
 
-def grammar_tokenizer_info(tokenizer, vocab_size: int, eos_token_ids) -> str:
+def grammar_tokenizer_info(
+    tokenizer: SmgTokenizer, vocab_size: int, eos_token_ids
+) -> str:
     """The vocabulary the grammar compiler works over, serialized: as
     xgrammar's Hugging Face integration builds it, ending a grammar on the model's
     EOS ids and the tokenizer's own and extra stop ids."""
-    from xgrammar import TokenizerInfo
-
     stop_token_ids = None
     if eos_token_ids:
         stop_token_ids = set(eos_token_ids)
@@ -611,9 +614,7 @@ def grammar_tokenizer_info(tokenizer, vocab_size: int, eos_token_ids) -> str:
             getattr(tokenizer, "additional_stop_token_ids", None) or ()
         )
         stop_token_ids = sorted(stop_token_ids)
-    return TokenizerInfo.from_huggingface(
-        tokenizer, vocab_size=vocab_size, stop_token_ids=stop_token_ids
-    ).serialize_json()
+    return tokenizer.grammar_vocabulary(vocab_size, stop_token_ids).serialize_json()
 
 
 @dataclass(frozen=True)
@@ -1754,15 +1755,23 @@ class HostBootstrap:
                 )
             else:
                 draft_model_config = None
+            tokenizer_kwargs = model_config.tokenizer_kwargs
+            ignored_kwargs = sorted(set(tokenizer_kwargs) - {"eos_token"})
+            if ignored_kwargs:
+                logger.warning(
+                    "The engine reads the gateway's tokenizer, which ignores these "
+                    f"ModelProfile.tokenizer_kwargs: {', '.join(ignored_kwargs)}"
+                )
             # Read source-directory metadata before post-model-init hooks run.
-            tokenizer = get_tokenizer(
-                server_args.tokenizer,
-                tokenizer_mode=server_args.tokenizer_mode,
-                trust_remote_code=server_args.trust_remote_code,
-                revision=server_args.revision,
-                architectures=model_config.hf_config.architectures,
-                download_dir=server_args.download_dir,
-                **model_config.tokenizer_kwargs,
+            # The gateway's tokenizer: the ids the engine resolves here are
+            # matched against the prompts it sends.
+            tokenizer = SmgTokenizer(
+                get_tokenizer_dir(
+                    server_args.tokenizer,
+                    revision=server_args.revision,
+                    download_dir=server_args.download_dir,
+                ),
+                eos_token=tokenizer_kwargs.get("eos_token"),
             )
             resolve_chunked_prefill_size(server_args, model_config, draft_model_config)
             ngram_context_len = engram_context_len(model_config.hf_text_config)

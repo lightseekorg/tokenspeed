@@ -1552,16 +1552,14 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
         events.append("load")
         return model
 
-    def get_tokenizer(path, **kwargs):
+    def get_tokenizer_dir(path, **kwargs):
         assert path == "configured-tokenizer"
-        assert kwargs == dict(
-            tokenizer_mode="auto",
-            trust_remote_code=False,
-            revision="revision",
-            architectures=["DeepseekV41ForCausalLM"],
-            download_dir=None,
-        )
+        assert kwargs == dict(revision="revision", download_dir=None)
         events.append("tokenizer")
+        return "tokenizer-dir"
+
+    def load_tokenizer(path):
+        assert path == "tokenizer-dir"
         return tokenizer
 
     class FixtureLoader:
@@ -1574,7 +1572,8 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
     monkeypatch.setattr(
         weight_loader, "get_model_loader", lambda config: FixtureLoader()
     )
-    monkeypatch.setattr(weight_loader, "get_tokenizer", get_tokenizer)
+    monkeypatch.setattr(weight_loader, "get_tokenizer_dir", get_tokenizer_dir)
+    monkeypatch.setattr(weight_loader, "SmgTokenizer", load_tokenizer)
     monkeypatch.setattr(weight_loader, "get_available_gpu_memory", lambda *args: 1.0)
     monkeypatch.setattr(weight_loader, "set_cuda_arch", lambda: None)
     monkeypatch.setattr(weight_loader, "LoadConfig", lambda **kwargs: kwargs)
