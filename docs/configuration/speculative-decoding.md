@@ -180,14 +180,14 @@ masses, rejection sampling reduces to matching their deterministic picks.
 The greedy backend uses this specialization after proposal validation.
 
 For Eagle, MTP, DeepSeek V4.1 DSpark, and DFlash2 selector chains on the
-`greedy` backend, each request slot stores one int32 token ID per proposal step. This
-identifies the entire point mass and lets the draft head keep its fused
-argmax where available. When Prefill sends proposals across PD, it still
-exports full FP32 one-hot rows. Decode checks that each row has unit mass
-only at the transmitted candidate before publishing its window.
-DFlash2 with `--enable-adaptive-verify` keeps dense rows, because the
-verification budget reads each proposal's probabilities. Greedy requests on a
-mixed sampling backend retain that backend's q storage.
+`greedy` backend, each request slot stores one int32 token ID per proposal step.
+This identifies the entire point mass and lets the draft head keep its fused
+argmax where available. When Prefill sends proposals across PD, it still exports
+full FP32 one-hot rows. Decode checks that each row has unit mass only at the
+transmitted candidate before publishing its window. DFlash2 with
+`--enable-adaptive-verify` keeps dense rows, because the verification budget
+reads each proposal's probabilities. Greedy requests on a mixed sampling backend
+retain that backend's q storage.
 
 | Backend | Verification scope |
 | --- | --- |

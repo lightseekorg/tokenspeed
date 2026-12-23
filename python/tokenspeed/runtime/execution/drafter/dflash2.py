@@ -170,8 +170,8 @@ class DFlash2(DFlash):
     def _bind_point_walk(self) -> None:
         """Best-edge walk for the greedy backend, whose q nothing reads.
 
-        The walk kernel still writes its chain tables, so they are private
-        scratch here. ``publish_draft_window`` records the drawn ids.
+        The walk kernel takes chain tables but does not write them here.
+        ``publish_draft_window`` records the drawn ids.
         """
         max_bs = self.input_buffers.max_bs
         self._walk_pools = SpeculativeSamplingPools(

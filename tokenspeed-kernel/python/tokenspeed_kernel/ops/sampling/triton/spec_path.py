@@ -151,9 +151,12 @@ def _dflash2_sample_path_kernel(
             lane = best_lane
             q_out = tl.where(lanes == best_lane, 1.0, 0.0)
 
-        tl.store(q_ptr + table_base + lanes, q_out, mask=lane_ok)
-        tl.store(q_ids_ptr + table_base + lanes, ids, mask=lane_ok)
-        tl.store(pos_ptr + table_row * (NUM_STEPS + 1) + step + 1, lane.to(tl.int32))
+        if not POINT_IDS:
+            tl.store(q_ptr + table_base + lanes, q_out, mask=lane_ok)
+            tl.store(q_ids_ptr + table_base + lanes, ids, mask=lane_ok)
+            tl.store(
+                pos_ptr + table_row * (NUM_STEPS + 1) + step + 1, lane.to(tl.int32)
+            )
         token = tl.load(candidate_ids_ptr + step_base + lane).to(tl.int32)
         if POINT_IDS:
             in_vocab = (token >= 0) & (token <= max_token_id)
@@ -165,11 +168,12 @@ def _dflash2_sample_path_kernel(
 
     # The anchor (node 0) has no q and no lane. Node l + 1 reads q row l when
     # the request proposes; otherwise every node is -1 (the target-only rule).
-    node_base = table_row * (NUM_STEPS + 1)
-    tl.store(pos_ptr + node_base, 0)
-    tl.store(slot_ptr + node_base, -1)
-    for step in tl.static_range(NUM_STEPS):
-        tl.store(slot_ptr + node_base + step + 1, tl.where(proposal, step, -1))
+    if not POINT_IDS:
+        node_base = table_row * (NUM_STEPS + 1)
+        tl.store(pos_ptr + node_base, 0)
+        tl.store(slot_ptr + node_base, -1)
+        for step in tl.static_range(NUM_STEPS):
+            tl.store(slot_ptr + node_base + step + 1, tl.where(proposal, step, -1))
 
 
 def dflash2_sample_path(
@@ -234,11 +238,11 @@ def dflash2_sample_path(
         q_ids: ``[rows, L, K]`` int32 table; each step's candidate ids.
         pos: ``[rows, L + 1]`` int32 table; each node's lane (0 for node 0).
         slot: ``[rows, L + 1]`` int32 table; each node's q row, or -1.
-        point_ids: For greedy callers that keep only ``tokens``. The picks
-            follow ``draft_sample_and_record``: an exact tie goes to the lowest
-            token id instead of the lowest lane, and a step whose scores are
-            not finite or whose pick is outside the vocabulary stores -1
-            instead of a clamped token.
+        point_ids: For greedy callers that keep only ``tokens``: the tables
+            are not written. The picks follow ``draft_sample_and_record``: an
+            exact tie goes to the lowest token id instead of the lowest lane,
+            and a step whose scores are not finite or whose pick is outside
+            the vocabulary stores -1 instead of a clamped token.
 
     Returns:
         ``tokens``, filled in place.

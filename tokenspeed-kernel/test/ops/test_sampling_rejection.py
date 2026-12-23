@@ -264,7 +264,8 @@ _WALK_VOCAB = 1000
 
 def _walk(candidate_ids, scores, anchors, pools: _WalkPools, *, point_ids: bool):
     """Run the walk; returns ``(tokens, q, lanes [bs, L], has_proposal [bs])``
-    after checking its chain tables against the draft-q layout."""
+    after checking its chain tables against the draft-q layout, or only
+    ``tokens`` with point ids."""
     bs, steps, top_k = candidate_ids.shape
     device = candidate_ids.device
     rows = pools.table_size
@@ -293,11 +294,13 @@ def _walk(candidate_ids, scores, anchors, pools: _WalkPools, *, point_ids: bool)
         slot,
         point_ids=point_ids,
     )
-    # Rows no request writes keep their contents.
+    # Rows no request writes keep their contents; point ids write no row.
     untouched = torch.ones(rows, dtype=torch.bool, device=device)
-    untouched[pools.table_rows] = False
+    untouched[pools.table_rows] = point_ids
     assert (q[untouched] == -1.0).all() and (q_ids[untouched] == -5).all()
     assert (pos[untouched] == -5).all() and (slot[untouched] == -5).all()
+    if point_ids:
+        return tokens
     q, q_ids = q[pools.table_rows], q_ids[pools.table_rows]
     pos, slot = pos[pools.table_rows], slot[pools.table_rows]
     # Node 0 is the anchor; node l + 1 reads q row l, or every node is -1.
@@ -498,7 +501,7 @@ def test_dflash2_sample_path_point_ids_break_ties_by_id(device: str) -> None:
     by_id = _walk(candidate_ids, scores, anchors, pools, point_ids=True)
 
     assert by_lane[0].tolist() == [[5, 41, 7]]
-    assert by_id[0].tolist() == [[5, 3, 9]]
+    assert by_id.tolist() == [[5, 3, 9]]
 
 
 def test_dflash2_sample_path_point_ids_mark_invalid_steps(device: str) -> None:
@@ -517,10 +520,9 @@ def test_dflash2_sample_path_point_ids_mark_invalid_steps(device: str) -> None:
         expected[request, step + 1] = -1
     # All lanes of request 0's bad step tie at -inf. The modes break that tie
     # differently, so they may go on from different lanes.
-    assert torch.equal(marked[0][0, :4], expected[0, :4])
+    assert torch.equal(marked[0, :4], expected[0, :4])
     # In the other requests the marks change ids only, not the lanes.
-    assert torch.equal(marked[0][1:], expected[1:])
-    assert torch.equal(marked[2][1:], plain[2][1:])
+    assert torch.equal(marked[1:], expected[1:])
 
 
 # ---------------------------------------------------------------------------
