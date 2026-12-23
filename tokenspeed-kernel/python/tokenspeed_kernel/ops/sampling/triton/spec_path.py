@@ -46,7 +46,7 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
 __all__ = ["dflash2_sample_path"]
 
 
-@triton.jit(do_not_specialize=["start_step"])
+@triton.jit(do_not_specialize=["start_step", "anchor_stride"])
 def _dflash2_sample_path_kernel(
     candidate_ids_ptr,
     scores_ptr,
@@ -63,6 +63,7 @@ def _dflash2_sample_path_kernel(
     q_ids_ptr,
     pos_ptr,
     slot_ptr,
+    anchor_stride,
     tokens_row_stride,
     offset_scale,
     max_token_id,
@@ -105,7 +106,7 @@ def _dflash2_sample_path_kernel(
         if start_step > 0:
             proposal = proposal & (tl.load(slot_ptr + node_base + start_step) >= 0)
     if (not SINGLE_STEP) or start_step == 0:
-        anchor = tl.load(anchor_ptr + req).to(tl.int32)
+        anchor = tl.load(anchor_ptr + req * anchor_stride).to(tl.int32)
         tl.store(
             tokens_ptr + tokens_base, tl.minimum(tl.maximum(anchor, 0), max_token_id)
         )
@@ -358,6 +359,7 @@ def dflash2_sample_path(
         q_ids,
         pos,
         slot,
+        anchor_token_ids.stride(0),
         tokens.stride(0),
         offset_scale,
         vocab_size - 1,

@@ -381,8 +381,30 @@ def test_dflash2_standard_flashinfer_uses_dense_conditional_proposals(monkeypatc
             candidate_ids, scores[rows, step, lanes], anchors, out, step=step
         )
         lanes = (candidate_ids[:, step] == tokens.view(-1, 1)).int().argmax(dim=1)
-    expected = torch.zeros_like(out)
+
+    assert out[:, 0].tolist() == anchors.tolist()
+    # Independently verify recorded q against the realized predecessor's edges.
+    lanes = torch.zeros(2, dtype=torch.int64, device="cuda")
+    for step in range(STEPS):
+        ids = candidate_ids[:, step]
+        edges = torch.full((2, VOCAB), float("-inf"), device="cuda")
+        edges.scatter_(1, ids, scores[rows, step, lanes])
+        q = states.draft_probs[:, step]
+        # Slot 2 samples under top-p alone: q is softmax(edges / T) over the K
+        # candidates and zero elsewhere.
+        expected_q = torch.softmax(edges[0] / 0.7, dim=-1)
+        torch.testing.assert_close(q[2], expected_q)
+        assert int((q[2] > 0).sum()) == K
+        assert int((q[2] == 0).sum()) == VOCAB - K
+        # Slot 1 is greedy: best edge and one-hot point mass.
+        assert out[1, step + 1] == edges[1].argmax()
+        assert torch.equal(q[1], F.one_hot(edges[1].argmax(), VOCAB).float())
+        lanes = (ids == out[:, step + 1 : step + 2].long()).int().argmax(dim=1)
+        assert torch.equal(ids[rows, lanes], out[:, step + 1].long())
+
     step_probs = states.draft_probs.clone()
+    states.draft_probs[:, :-1].fill_(states.draft_probs_sentinel)
+    expected = torch.zeros_like(out)
     drafter._sample_dense(candidate_ids, scores, anchors, expected)
     assert torch.equal(out, expected)
     assert torch.equal(states.draft_probs, step_probs)

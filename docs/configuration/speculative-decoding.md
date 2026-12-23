@@ -197,10 +197,9 @@ sentinel is written as
 would read as the sentinel, and the cap keeps the `+ 1.0` representable.
 Under PD disaggregation the prefill node's candidates land the same way, so
 the decode node's first verify of a landed request accepts nothing.
-TokenSpeed refuses the flag on the prefill role (`--disaggregation-mode
-prefill`): that role never verifies a chain and its candidates ship without
-`q`, so it would only allocate the distribution buffer. Pass it to the decode
-role only.
+The prefill role (`--disaggregation-mode prefill`) accepts the flag so PD roles
+can share launch arguments, and automatically disables unused verification
+state and proposal distribution buffers there.
 
 Requirements: `--speculative-algorithm EAGLE3`, `MTP`, `DSPARK` (each
 DSpark Markov step samples its token), or `DFLASH` (described in the following
@@ -281,8 +280,8 @@ greedily is a measurement, not a given.
   when the flag goes on.
 - No proposal: a fresh admission and a PD landing hold the sentinel, so their
   first verify rejects every draft and samples from the full target, as for the
-  step drafters. `--spec-reject-draft-prob-threshold` applies. Pass the flag to
-  the decode role only.
+  step drafters. `--spec-reject-draft-prob-threshold` applies. The prefill role
+  accepts the flag and disables unused verification state there.
 - The draft head: sampling needs the whole row, so the head's logits are
   gathered to full vocabulary rather than reduced to an argmax. Under
   `--lm-head-tp-size` with attention DP the draft already holds a rank-local
