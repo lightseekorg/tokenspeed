@@ -24,7 +24,9 @@ Each 32-bit value that one CTA gives another is an aligned 8-byte pair
 ``(tag << 32) | payload``. One 64-bit store writes the pair. The tag is unique
 per launch (:func:`launch_tag`), so a pair is its own ready flag: the consumer
 re-loads it until the tag matches. The protocol needs no flag, fence or
-clearing. A stale pair from an earlier launch never matches.
+clearing, as long as all launches that share the buffer use one region layout
+and each region holds pairs in all of them or plain words in all of them
+("Mailboxes" in ``README.md``).
 
 Memory rules on gfx950 (coarse-grained VRAM):
 
@@ -57,23 +59,9 @@ caches, since an XCD's L2 does not see another XCD's stores.
 Zero-sentinel words (:meth:`Mailbox.store_zs`, :meth:`Mailbox.store_zs_peer`,
 :meth:`Mailbox.poll_mixed`, :meth:`Mailbox.rearm_zs`): a 32-bit word that is
 its own ready flag, at half a tagged pair's bytes. The producer stores the
-value complemented (:func:`zs_enc`: never 0) write-through, and neither
-waits for its stores nor raises a flag. A word that reads 0 has not arrived.
-The words sit in a fixed region (``Plan.fixed``): the same address for every
-row count, zero when the buffer is made. A word with one reader in a launch
-is polled past the caches and, after its last use, stored 0 again by that
-reader. A word that several tasks read is stored 0 in the next launch by a
-stage that re-arms the region (``Stage.rearms``), before that launch's
-writers store it; its readers poll it only after words that this launch's
-writers stored, so they never take the last launch's value for this one's.
-A launch's stores land after the last launch's zeros: launches on one rank
-run in stream order. Another rank's next launch may start before this
-rank's ends. So a fixed peer region (one copy on each rank, which every
-rank's writers store into with :meth:`Mailbox.store_zs_peer`) needs two more
-rules. A writer stores into a rank's copy only after it waited, through a
-peer region, for that rank's part of the same launch, which starts after
-that rank's last launch ended. A stage that re-arms the region waits for its
-zeros to land before the puts that the writers wait for.
+value complemented (:func:`zs_enc`: never 0), and a word that reads 0 has not
+arrived. "Zero-sentinel words" in ``README.md`` has all of their rules: who
+zeroes them and when, and what writers and readers must wait for.
 
 Fail-stop: a poll gives up after about a minute of waiting (the realtime
 clock, read every ``Plan.poll_check`` retries only) and executes
@@ -291,11 +279,36 @@ def _poll_asm(outputs, inputs, cache, stuck, flag=False):
             "s_cmp_eq_u64 vcc, 0",
             "s_cbranch_scc1 2f",
         ]
-    lines += [f"s_mov_b32 {retries}, 0", f"s_mov_b64 {start}, 0"]
-    lines += [f"global_load_dwordx2 {p}, {a}, off {cache}" for p, a in zip(pairs, ptrs)]
+    record = []
+    if stuck:
+        (rec,), (slot,) = inputs[groups + 1], inputs[groups + 2]
+        record = _stuck_record(
+            pairs, ptrs, tmp, retries, save, tag, start, acc, rec, slot, flag
+        )
+    operands = [
+        (f"global_load_dwordx2 {p}, {a}, off {cache}", _late(p, tag, tmp, flag))
+        for p, a in zip(pairs, ptrs)
+    ]
+    lines += _poll_loop(
+        operands, tmp, acc, retries, save, start, poll_check, timeout_shift, record
+    )
+    return "\n".join(lines)
+
+
+@gluon.constexpr_function
+def _poll_loop(
+    operands, tmp, acc, retries, save, start, poll_check, timeout_shift, record
+):
+    """The lines of every poll's retry loop, for :func:`_poll_asm` and
+    :func:`_poll_mixed_asm`. ``operands``: for each, the line that loads it
+    and the lines that set VCC on the lanes where it is late. ``record``: the
+    lines that write the stuck-poll record before the trap. The loop ends at
+    label 2, past the trap."""
+    lines = [f"s_mov_b32 {retries}, 0", f"s_mov_b64 {start}, 0"]
+    lines += [load for load, _ in operands]
     lines += ["1:", "s_waitcnt vmcnt(0)", f"s_mov_b64 {acc}, 0"]
-    for p in pairs:
-        lines += _late(p, tag, tmp, flag) + [f"s_or_b64 {acc}, {acc}, vcc"]
+    for _, late in operands:
+        lines += late + [f"s_or_b64 {acc}, {acc}, vcc"]
     lines += [f"s_cmp_eq_u64 {acc}, 0", "s_cbranch_scc1 2f"]
     # Only a retry counts, so a poll that succeeds at once costs nothing more,
     # and only every plan.poll_check-th retry reads the clock.
@@ -322,22 +335,15 @@ def _poll_asm(outputs, inputs, cache, stuck, flag=False):
         "s_sleep 1",
         f"s_mov_b64 {save}, exec",
     ]
-    # Load again the stale pairs only: each load runs on the lanes whose
-    # pair still holds another tag. EXEC returns to the saved mask after.
-    for p, a in zip(pairs, ptrs):
-        lines += _late(p, tag, tmp, flag) + [
+    # Load again the late operands only, each on its late lanes. EXEC returns
+    # to the saved mask after each.
+    for load, late in operands:
+        lines += late + [
             f"s_and_b64 exec, {save}, vcc",
-            f"global_load_dwordx2 {p}, {a}, off {cache}",
+            load,
             f"s_mov_b64 exec, {save}",
         ]
-    lines += ["s_branch 1b", "3:"]
-    if stuck:
-        (rec,), (slot,) = inputs[groups + 1], inputs[groups + 2]
-        lines += _stuck_record(
-            pairs, ptrs, tmp, retries, save, tag, start, acc, rec, slot, flag
-        )
-    lines += ["s_trap 2", "2:"]
-    return "\n".join(lines)
+    return lines + ["s_branch 1b", "3:"] + record + ["s_trap 2", "2:"]
 
 
 @gluon.constexpr_function
@@ -362,27 +368,41 @@ def _stuck_record(
     the record keeps its tag half, as for a tagged poll. ``failed``: None,
     or a gl.atomic_poll flag poll's per-pair failure bits, which then tell
     the stale pairs (:func:`_record_flag_timeout`)."""
-    lines = []
-    for j, p in enumerate(pairs):
-        if failed is None:
-            lines += _late(p, tag, tmp, flag)
-        else:
-            lines += [f"v_cmp_ne_u32 vcc, 0, {failed[j]}"]
-        lines += ["s_cmp_eq_u64 vcc, 0", f"s_cbranch_scc0 {10 + j}f"]
-    lines += ["s_branch 9f"]
+    operands = []
     for j, (p, a) in enumerate(zip(pairs, ptrs)):
+        late = (
+            _late(p, tag, tmp, flag)
+            if failed is None
+            else [f"v_cmp_ne_u32 vcc, 0, {failed[j]}"]
+        )
+        observed = [f"global_store_dwordx2 {tmp}, {p}, off offset:8 sc0 sc1"]
+        operands += [(late, a, observed, p)]
+    return _record_lines(operands, tmp, lane, mask, tag, start, now, rec, slot, flag)
+
+
+@gluon.constexpr_function
+def _record_lines(operands, tmp, lane, mask, tag, start, now, rec, slot, flag):
+    """The lines of every stuck-poll record (:func:`_stuck_record`,
+    :func:`_stuck_record_mixed`). ``operands``: for each, the lines that set
+    VCC on the lanes where it is late, its address, the lines that store what
+    the poll observed, and a VGPR pair that may then stage the other
+    fields."""
+    lines = []
+    for j, (late, _, _, _) in enumerate(operands):
+        lines += late + ["s_cmp_eq_u64 vcc, 0", f"s_cbranch_scc0 {10 + j}f"]
+    lines += ["s_branch 9f"]
+    for j, (_, a, observed, stage) in enumerate(operands):
         lines += [
             f"{10 + j}:",
-            # The stale lane alone writes: its pair and address are its own.
+            # The late lane alone writes: its operand and address are its own.
             f"s_ff1_i32_b64 {lane}, vcc",
             f"s_lshl_b64 {mask}, 1, {lane}",
             f"s_mov_b64 exec, {mask}",
             f"v_mov_b64 {tmp}, {rec}",
             f"v_lshl_add_u64 {tmp}, {slot}, 0, {tmp}",
-            f"global_store_dwordx2 {tmp}, {p}, off offset:8 sc0 sc1",
-            f"global_store_dwordx2 {tmp}, {a}, off offset:16 sc0 sc1",
-            # X2 stores have no Table 11 writedata VGPR overwrite hazard.
         ]
+        # X2 and X1 stores have no Table 11 writedata VGPR overwrite hazard.
+        lines += observed + [f"global_store_dwordx2 {tmp}, {a}, off offset:16 sc0 sc1"]
         for offset, value in (
             (24, start),
             (32, now),
@@ -392,13 +412,14 @@ def _stuck_record(
         ):
             # A flag's tag operand is its whole pair: record the tag half.
             if flag and offset == 0:
-                lines += [f"v_lshrrev_b64 {p}, 32, {tag}"]
+                lines += [f"v_lshrrev_b64 {stage}, 32, {tag}"]
             else:
-                lines += [f"v_mov_b64 {p}, {value}"]
-            lines += [f"global_store_dwordx2 {tmp}, {p}, off offset:{offset} sc0 sc1"]
+                lines += [f"v_mov_b64 {stage}, {value}"]
+            lines += [
+                f"global_store_dwordx2 {tmp}, {stage}, off offset:{offset} sc0 sc1"
+            ]
         lines += ["s_waitcnt vmcnt(0)", "s_branch 9f"]
-    lines += ["9:"]
-    return lines
+    return lines + ["9:"]
 
 
 @gluon.constexpr_function
@@ -708,7 +729,7 @@ def _poll_mixed_types(pairs, words, num_warps, stage=False):
 
 @gluon.constexpr_function
 def _poll_mixed_asm(outputs, inputs, pair_groups, stuck):
-    """:func:`_poll_asm`'s loop over a thread's tagged pairs (the first
+    """:func:`_poll_loop` over a thread's tagged pairs (the first
     ``pair_groups`` operand groups: ``sc1`` loads, in when the tag half
     matches) and zero-sentinel words (the other groups: ``sc0 sc1`` loads,
     past the L2 that another XCD's store does not update, in when not 0).
@@ -731,78 +752,36 @@ def _poll_mixed_asm(outputs, inputs, pair_groups, stuck):
     (tmp,), (acc,), (retries,), (save,), (start,) = outputs[groups : groups + 5]
     (tag,) = inputs[groups]
     pair_cache, word_cache = _POLL_CACHE["agent"], _POLL_CACHE["system"]
-    lines = [f"s_mov_b32 {retries}, 0", f"s_mov_b64 {start}, 0"]
-    lines += [
-        f"global_load_dwordx2 {p}, {a}, off {pair_cache}"
-        for p, a in zip(pairs, pair_ptrs)
-    ]
-    lines += [
-        f"global_load_dword {w}, {a}, off {word_cache}"
-        for w, a in zip(words, word_ptrs)
-    ]
-    lines += ["1:", "s_waitcnt vmcnt(0)", f"s_mov_b64 {acc}, 0"]
-    for p in pairs:
-        lines += [
-            f"v_lshrrev_b64 {tmp}, 32, {p}",
-            f"v_cmp_ne_u64 vcc, {tag}, {tmp}",
-            f"s_or_b64 {acc}, {acc}, vcc",
-        ]
-    for w in words:
-        lines += [f"v_cmp_eq_u32 vcc, 0, {w}", f"s_or_b64 {acc}, {acc}, vcc"]
-    lines += [f"s_cmp_eq_u64 {acc}, 0", "s_cbranch_scc1 2f"]
-    # The retry count and the time bound as in _poll_asm.
-    lines += [
-        f"s_add_u32 {retries}, {retries}, 1",
-        f"s_cmp_lt_u32 {retries}, {poll_check}",
-        "s_cbranch_scc1 4f",
-        f"s_mov_b32 {retries}, 0",
-        f"s_memrealtime {acc}",
-        "s_waitcnt lgkmcnt(0)",
-        f"s_cmp_eq_u64 {start}, 0",
-        "s_cbranch_scc0 5f",
-        f"s_mov_b64 {start}, {acc}",
-        "s_branch 4f",
-        "5:",
-        f"s_mov_b64 {save}, {POLL_TIMEOUT_MANTISSA}",
-        f"s_lshl_b64 {save}, {save}, {timeout_shift}",
-        f"v_mov_b64 {tmp}, {start}",
-        f"v_lshl_add_u64 {tmp}, {save}, 0, {tmp}",
-        f"v_cmp_lt_u64 vcc, {tmp}, {acc}",
-        "s_cmp_lg_u64 vcc, 0",
-        "s_cbranch_scc1 3f",
-        "4:",
-        "s_sleep 1",
-        f"s_mov_b64 {save}, exec",
-    ]
-    # Load again the late operands only, each on its late lanes. EXEC
-    # returns to the saved mask after each.
-    for p, a in zip(pairs, pair_ptrs):
-        lines += [
-            f"v_lshrrev_b64 {tmp}, 32, {p}",
-            f"v_cmp_ne_u64 vcc, {tag}, {tmp}",
-            f"s_and_b64 exec, {save}, vcc",
-            f"global_load_dwordx2 {p}, {a}, off {pair_cache}",
-            f"s_mov_b64 exec, {save}",
-        ]
-    for w, a in zip(words, word_ptrs):
-        lines += [
-            f"v_cmp_eq_u32 vcc, 0, {w}",
-            f"s_and_b64 exec, {save}, vcc",
-            f"global_load_dword {w}, {a}, off {word_cache}",
-            f"s_mov_b64 exec, {save}",
-        ]
-    lines += ["s_branch 1b", "3:"]
+    record = []
     if stuck:
         (rec,), (slot,) = inputs[groups + 1], inputs[groups + 2]
         # The first pair's registers stage the record's fields; a poll of
         # words alone has a VGPR pair of its own for them.
         stage = pairs[0] if pairs else outputs[groups + 5][0]
-        lines += _stuck_record_mixed(
+        record = _stuck_record_mixed(
             pairs, pair_ptrs, words, word_ptrs, tmp, retries, save, tag, start,
             acc, rec, slot, stage,
         )  # fmt: skip
-    lines += ["s_trap 2", "2:"]
-    return "\n".join(lines)
+    operands = [
+        (f"global_load_dwordx2 {p}, {a}, off {pair_cache}", _late(p, tag, tmp, False))
+        for p, a in zip(pairs, pair_ptrs)
+    ]
+    operands += [
+        (f"global_load_dword {w}, {a}, off {word_cache}", _late_word(w))
+        for w, a in zip(words, word_ptrs)
+    ]
+    return "\n".join(
+        _poll_loop(
+            operands, tmp, acc, retries, save, start, poll_check, timeout_shift, record
+        )
+    )
+
+
+@gluon.constexpr_function
+def _late_word(word):
+    """The lines that set VCC on the lanes whose zero-sentinel ``word`` has
+    not arrived."""
+    return [f"v_cmp_eq_u32 vcc, 0, {word}"]
 
 
 @gluon.constexpr_function
@@ -828,49 +807,28 @@ def _stuck_record_mixed(
     launch's, which is never 0 (an empty record's is). ``stage``, a VGPR
     pair (the first pair's registers when the poll has pairs), stages the
     other fields."""
-    tests = [
-        [f"v_lshrrev_b64 {tmp}, 32, {p}", f"v_cmp_ne_u64 vcc, {tag}, {tmp}"]
-        for p in pairs
-    ] + [[f"v_cmp_eq_u32 vcc, 0, {w}"] for w in words]
-    lines = []
-    for j, test in enumerate(tests):
-        lines += test + ["s_cmp_eq_u64 vcc, 0", f"s_cbranch_scc0 {10 + j}f"]
-    lines += ["s_branch 9f"]
-    operands = [(p, a, None) for p, a in zip(pairs, pair_ptrs)]
-    operands += [(None, a, w) for w, a in zip(words, word_ptrs)]
-    for j, (p, a, w) in enumerate(operands):
-        lines += [
-            f"{10 + j}:",
-            # The late lane alone writes: its operand and address are its own.
-            f"s_ff1_i32_b64 {lane}, vcc",
-            f"s_lshl_b64 {mask}, 1, {lane}",
-            f"s_mov_b64 exec, {mask}",
-            f"v_mov_b64 {tmp}, {rec}",
-            f"v_lshl_add_u64 {tmp}, {slot}, 0, {tmp}",
-        ]
-        if w is None:
-            lines += [f"global_store_dwordx2 {tmp}, {p}, off offset:8 sc0 sc1"]
-        else:
-            lines += [
+    operands = [
+        (
+            _late(p, tag, tmp, False),
+            a,
+            [f"global_store_dwordx2 {tmp}, {p}, off offset:8 sc0 sc1"],
+            stage,
+        )
+        for p, a in zip(pairs, pair_ptrs)
+    ]
+    operands += [
+        (
+            _late_word(w),
+            a,
+            [
                 f"global_store_dword {tmp}, {w}, off offset:8 sc0 sc1",
                 f"global_store_dword {tmp}, {w}, off offset:12 sc0 sc1",
-            ]
-        # X2 and X1 stores have no Table 11 writedata VGPR overwrite hazard.
-        lines += [f"global_store_dwordx2 {tmp}, {a}, off offset:16 sc0 sc1"]
-        for offset, value in (
-            (24, start),
-            (32, now),
-            (40, str(j)),
-            (48, slot),
-            (0, tag),
-        ):
-            lines += [
-                f"v_mov_b64 {stage}, {value}",
-                f"global_store_dwordx2 {tmp}, {stage}, off offset:{offset} sc0 sc1",
-            ]
-        lines += ["s_waitcnt vmcnt(0)", "s_branch 9f"]
-    lines += ["9:"]
-    return lines
+            ],
+            stage,
+        )
+        for w, a in zip(words, word_ptrs)
+    ]
+    return _record_lines(operands, tmp, lane, mask, tag, start, now, rec, slot, False)
 
 
 @gluon.constexpr_function
@@ -1114,7 +1072,9 @@ class Mailbox:
 
     A caller addresses a region by name, with pair indices relative to the
     region's row 0. :meth:`row` gives the view of another row, so a
-    stage written for one row serves any row through that view.
+    stage written for one row serves any row through that view. A fixed
+    region does not move with the rows: only the launch's mailbox, not a
+    :meth:`row` view (``row_view``), addresses it.
     """
 
     scratch: gl.tensor
@@ -1123,15 +1083,19 @@ class Mailbox:
     trace: gl.shared_memory_descriptor | gl.constexpr
     peers: Peers | gl.constexpr
     stuck: gl.tensor | gl.constexpr
+    row_view: gl.constexpr
 
     @gluon.constexpr_function
-    def __init__(self, scratch, tag, plan, trace_table, peers=None, stuck=None):
+    def __init__(
+        self, scratch, tag, plan, trace_table, peers=None, stuck=None, row_view=False
+    ):
         self.scratch = scratch
         self.tag = tag
         self.plan = gl.constexpr(plan)
         self.trace = gl.constexpr(None) if trace.disabled(trace_table) else trace_table
         self.peers = gl.constexpr(None) if peers is None else peers
         self.stuck = gl.constexpr(None) if _no_buffer(stuck) else stuck
+        self.row_view = gl.constexpr(row_view)
 
     @gluon.jit
     def row_offset(self, row):
@@ -1145,7 +1109,8 @@ class Mailbox:
     @gluon.jit
     def row(self, row):
         """This mailbox as seen by row ``row``: every region index
-        addresses that row's copy of the region."""
+        addresses that row's copy of the region. The view does not compile
+        with a fixed region, whose place it would shift."""
         return Mailbox(
             self.scratch + row * schedule.row_pairs(self.plan),
             self.tag,
@@ -1153,6 +1118,17 @@ class Mailbox:
             self.trace,
             self.peers,
             self.stuck,
+            True,
+        )
+
+    @gluon.jit
+    def _check_fixed(self):
+        """A fixed region is addressed from the launch's mailbox: a row
+        view's ``scratch`` starts at the row."""
+        gl.static_assert(
+            not self.row_view,
+            "a fixed region does not move with the rows: use the launch's "
+            "mailbox, not a row view",
         )
 
     @gluon.jit
@@ -1186,6 +1162,7 @@ class Mailbox:
         peer region, the one copy of a fixed region (a fixed peer region
         too)."""
         if schedule.is_fixed(self.plan, region):
+            self._check_fixed()
             return schedule.region(self.plan, region)
         elif schedule.is_peer(self.plan, region):
             return schedule.region(self.plan, region) + self.peers.parity * (
@@ -1568,10 +1545,8 @@ class Mailbox:
         ``region`` as zero-sentinel words (:func:`zs_enc`), write-through
         (``sc0 sc1``). Each word is its own ready flag: the producer neither
         waits for its stores nor raises a flag. Word indices count from the
-        region's start, so call it on the launch's mailbox, not a
-        :meth:`row` view: a fixed region does not move with the rows. The
-        word's one reader polls it (:meth:`poll_mixed`) and zeroes it
-        (:meth:`rearm_zs`)."""
+        region's start, for every row. ``README.md``, "Zero-sentinel words",
+        has the rules."""
         gl.static_assert(
             schedule.is_fixed(self.plan, region),
             "zero-sentinel words need a fixed region",
@@ -1593,11 +1568,9 @@ class Mailbox:
         """:meth:`store_zs` into rank ``peer``'s copy of fixed peer region
         ``region`` (``peer`` may be this rank): zero-sentinel words that
         cross the links write-through (``sc0 sc1``), with no wait and no
-        flag. The region has one copy on each rank, so call it only after
-        this launch's wait for a peer region that every rank ``peer`` writes
-        after its last launch ended and after the stages that re-arm the
-        region (``Plan.fixed``, ``Stage.rearms``). The owner's readers poll
-        the words (:meth:`poll_mixed`) and zero them (:meth:`rearm_zs`)."""
+        flag. Call it only after this launch waited, through a peer region,
+        for rank ``peer``'s part of it (``README.md``, "Zero-sentinel
+        words", rule 4)."""
         gl.static_assert(
             schedule.is_fixed(self.plan, region),
             "zero-sentinel words need a fixed region",
@@ -1658,10 +1631,13 @@ class Mailbox:
 
         Every wave spins, and leaves only when one check finds all of its
         pairs and words in, after every load has returned; the values are
-        the registers that check read. Call it on the launch's mailbox, not
-        a :meth:`row` view, and add the row offset to the pairs' indices
-        (:meth:`row_offset`)."""
+        the registers that check read. Add the row offset to the pairs'
+        indices (:meth:`row_offset`): the poll does not compile on a
+        :meth:`row` view. A re-armed region (``Stage.rearms``) is polled on
+        its own, after what proves the re-arm (``README.md``, "Zero-sentinel
+        words", rule 6)."""
         PAIRS: gl.constexpr = _leading_pairs(self.plan, regions)
+        self._check_fixed()
         pairs = ()
         for k in gl.static_range(PAIRS):
             gl.static_assert(
@@ -1684,14 +1660,17 @@ class Mailbox:
     def rearm_zs(self, region: gl.constexpr, index, mask=None):
         """Store 0 at words ``index`` of this rank's copy of fixed region
         ``region`` (write-through), so that the next writer's store is the
-        next value its reader finds. A word's one reader calls it after its
-        last use of the word. A word that several tasks read is zeroed
-        instead by a stage that names the region in ``Stage.rearms``, before
-        the launch's writers store it: that stage waits for these stores to
-        land before the puts its writers wait for."""
+        next value its reader finds. Only a stage that names the region in
+        ``Stage.clears`` or ``Stage.rearms`` calls it; one that re-arms waits
+        for these stores to land before its first put (``README.md``,
+        "Zero-sentinel words", rules 3 and 5)."""
         gl.static_assert(
             schedule.is_fixed(self.plan, region),
             "zero-sentinel words need a fixed region",
+        )
+        gl.static_assert(
+            schedule.is_zeroed(self.plan, region),
+            "rearm_zs needs a stage that names the region in rearms or clears",
         )
         gl.amd.cdna4.buffer_store(
             gl.zeros_like(index),
@@ -1816,10 +1795,15 @@ __all__ = [
     "LAYER_SLOTS",
     "Mailbox",
     "Peers",
+    "SENT_NAN",
+    "STUCK_RECORD_BYTES",
+    "STUCK_WORDS",
+    "ZS_ONES",
     "load_peers",
     "lane_layout",
     "launch_tag",
     "poll",
+    "poll_many_waves",
     "pre_poll",
     "put",
     "put_branch_free",

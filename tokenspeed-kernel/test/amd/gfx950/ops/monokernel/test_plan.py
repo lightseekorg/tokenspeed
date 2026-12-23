@@ -236,12 +236,13 @@ def test_plan_dims_are_part_of_the_key_and_kept_by_slices():
 
 
 def _fixed_plan(rows=2) -> Plan:
-    # Stage w writes row region x and fixed region z; stage r reads both.
+    # Stage w writes row region x and fixed region z; stage r reads both and
+    # clears z.
     return Plan(
         grid=8,
         stages=(
             Stage("w", 1, 0, writes=("x", "z")),
-            Stage("r", 1, 1, reads=("x", "z")),
+            Stage("r", 1, 1, reads=("x", "z"), clears=("z",)),
         ),
         regions=(("x", 40),),
         rows=rows,
@@ -305,8 +306,8 @@ def test_plan_rejects_a_base_without_fixed_regions():
 
 
 def test_plan_rejects_a_fixed_region_no_later_stage_reads():
-    """The reader of a fixed region's words zeroes them: a region written
-    after its last reader would stay set into the next launch."""
+    """A fixed region written after its last reader would hold words that no
+    stage of the launch takes."""
     with pytest.raises(ValueError, match=r"fixed regions \['z'\] are written"):
         replace(
             _fixed_plan(),
@@ -375,6 +376,17 @@ def test_plan_rejects_a_clear_that_is_not_after_every_reader(tail, match):
         _cleared_plan(*tail)
 
 
+def test_plan_rejects_a_fixed_region_that_nothing_zeroes():
+    """Without a stage that zeroes them, z's words would read as arrived in
+    the next launch. A slice without that stage leaves it to the host."""
+    with pytest.raises(ValueError, match=r"fixed regions \['z'\] .* no stage zeroes"):
+        _cleared_plan()
+    plan = _cleared_plan(Stage("late", 1, 2, reads=("y",), clears=("z",)))
+    assert plan.only(("w", "r")).external == ("z",)
+    rearmed = _peer_fixed_plan()
+    assert rearmed.only(("second", "store", "read")).external == ("a", "z")
+
+
 def test_plan_rejects_a_clear_of_a_rearmed_region_or_before_its_writer():
     plan = _peer_fixed_plan()
     reader = Stage("read", 1, 3, reads=("c", "z"), clears=("z",))
@@ -432,50 +444,32 @@ def test_plan_rearms_are_in_the_key_only_when_present():
     assert stages[0]["rearms"] == ["z"]
     for stage in stages[1:]:
         assert set(stage) == {"name", "tasks", "base", "reads", "writes"}
+    # The same plan with the words cleared by their reader.
     plain = replace(
-        plan, stages=(replace(plan.stages[0], rearms=()),) + plan.stages[1:]
+        plan,
+        stages=(replace(plan.stages[0], rearms=()),)
+        + plan.stages[1:3]
+        + (replace(plan.stages[3], clears=("z",)),),
     )
     assert "rearms" not in json.loads(plain.key)["stages"][0]
     assert plain.key != plan.key
     assert plan.only(("first", "second", "store", "read")).key == plan.key
 
 
-def _local_rearm_plan(read: tuple[str, ...], **change) -> Plan:
-    # "first" re-arms local fixed region z; "store" waits for it through c,
-    # stores z and puts into d; "read" polls ``read``.
-    fields = dict(
-        grid=8,
-        stages=(
-            Stage("first", 1, 0, writes=("c",), rearms=("z",)),
-            Stage("store", 1, 1, reads=("c",), writes=("z", "d")),
-            Stage("read", 2, 2, reads=read),
-        ),
-        regions=(("c", 8), ("d", 8)),
-        rows=1,
-        chain=1,
-        fixed=(("z", 100),),
-        fixed_base=1024,
-    )
-    fields.update(change)
-    return Plan(**fields)
+def test_plan_rejects_a_rearm_of_a_local_region():
+    """Only a fixed peer region is re-armed. A stage of the same launch can
+    clear a local one after its readers (Stage.clears)."""
+    with pytest.raises(ValueError, match="'first' re-arms 'z', which is not a fixed"):
+        _peer_fixed_plan(peers=("a", "b"))
 
 
-@pytest.mark.parametrize("other", ["c", "d"])
-def test_plan_takes_a_local_fixed_region_rearmed_before_its_writer(other):
-    """A re-armed local fixed region needs its writer and its reader to wait
-    for the re-arming stage, through any region that is not re-armed: the
-    reader directly (c) or through the writer (d)."""
-    plan = _local_rearm_plan((other, "z"))
-    assert plan.stage("first").rearms == ("z",)
-
-
-def test_plan_rejects_a_reader_that_does_not_wait_for_the_rearm():
-    """Until "first" zeroes z, it holds the last launch's words: a reader
-    that polls only z can take them."""
-    with pytest.raises(
-        ValueError, match="'read' reads 'z' but does not wait for stage 'first'"
-    ):
-        _local_rearm_plan(("z",))
+@pytest.mark.parametrize("other", ["a", "c"])
+def test_plan_takes_a_reader_that_waits_for_the_rearm(other):
+    """The reader of a re-armed region waits for the re-arming stage through
+    any region that is not re-armed: directly (a) or through a writer (c)."""
+    plan = _peer_fixed_plan()
+    read = Stage("read", 2, 3, reads=(other, "z"))
+    assert replace(plan, stages=plan.stages[:3] + (read,)).stage("read") == read
 
 
 def test_plan_rejects_a_reader_that_waits_only_through_a_rearmed_region():
@@ -484,21 +478,22 @@ def test_plan_rejects_a_reader_that_waits_only_through_a_rearmed_region():
     with pytest.raises(
         ValueError, match="'read' reads 'z' but does not wait for stage 'first'"
     ):
-        _local_rearm_plan(
-            ("z", "y"),
-            stages=(
-                Stage("first", 1, 0, writes=("c",), rearms=("z", "y")),
-                Stage("store", 1, 1, reads=("c",), writes=("z", "y")),
+        _peer_fixed_plan(
+            (
+                Stage("first", 1, 0, writes=("a",), rearms=("z", "y")),
+                Stage("store", 1, 1, reads=("a",), writes=("z", "y")),
                 Stage("read", 2, 2, reads=("z", "y")),
             ),
+            peers=("a", "b", "z", "y"),
             fixed=(("z", 100), ("y", 100)),
         )
 
 
-def test_plan_rejects_a_reader_of_a_fixed_peer_region_without_the_rearm_wait():
-    """The same for a fixed peer region. The reader reads its own rank's
-    copy, so a wait through a local region is enough
-    (``_peer_fixed_plan``'s "read" polls c)."""
+def test_plan_rejects_a_reader_that_does_not_wait_for_the_rearm():
+    """Until "first" zeroes z, it holds the last launch's words: a reader
+    that polls only z can take them. It reads its own rank's copy, so a wait
+    through a local region is enough (``_peer_fixed_plan``'s "read" polls
+    c)."""
     plan = _peer_fixed_plan()
     with pytest.raises(
         ValueError, match="'read' reads 'z' but does not wait for stage 'first'"
@@ -509,29 +504,8 @@ def test_plan_rejects_a_reader_of_a_fixed_peer_region_without_the_rearm_wait():
 def test_plan_rejects_a_writer_that_waits_only_through_a_rearmed_region():
     """A re-armed region holds the last launch's words until its re-arm, so
     "mid" can pass its poll of z at once and store y before "first" zeroes
-    y: reading z is no wait for "first"."""
-    with pytest.raises(
-        ValueError, match="'mid' writes 'y' but does not wait for stage 'first'"
-    ):
-        Plan(
-            grid=8,
-            stages=(
-                Stage("first", 1, 0, writes=("c",), rearms=("z", "y")),
-                Stage("store", 1, 1, reads=("c",), writes=("z",)),
-                Stage("mid", 1, 2, reads=("z",), writes=("y",)),
-                Stage("read", 2, 3, reads=("y",)),
-            ),
-            regions=(("c", 8),),
-            rows=1,
-            chain=1,
-            fixed=(("z", 100), ("y", 100)),
-            fixed_base=1024,
-        )
-
-
-def test_plan_rejects_a_peer_writer_that_waits_only_through_a_rearmed_region():
-    """The same for fixed peer regions: z's stale words give "mid" neither a
-    wait for "first" nor one through a peer region."""
+    y: reading z gives neither a wait for "first" nor one through a peer
+    region."""
     with pytest.raises(ValueError, match="'mid' stores into fixed peer region 'y'"):
         _peer_fixed_plan(
             (
@@ -554,12 +528,13 @@ def test_plan_refuses_a_mixed_poll_of_a_rearmed_region():
         (
             Stage("first", 1, 0, writes=("a",), rearms=("z",)),
             Stage("store", 1, 2, reads=("a",), writes=("z", "y", "c")),
-            Stage("read", 1, 3, reads=("c", "y", "z")),
+            Stage("read", 1, 3, reads=("c", "y", "z"), clears=("y",)),
         ),
         peers=("a", "b", "z", "y"),
         fixed=(("z", 100), ("y", 100)),
     )
     assert plan.is_rearmed("z") and not plan.is_rearmed("y")
+    assert plan.is_zeroed("z") and plan.is_zeroed("y") and not plan.is_zeroed("a")
     assert plan.mixed_pairs(("z", "z")) == 0
     assert plan.mixed_pairs(("c", "y")) == 1
     for mix in (("c", "z"), ("y", "z"), ("z", "y"), ("c", "y", "z")):
@@ -570,7 +545,7 @@ def test_plan_refuses_a_mixed_poll_of_a_rearmed_region():
 
 
 def test_plan_without_fixed_regions_rejects_rearms():
-    with pytest.raises(ValueError, match="re-arms 'a', which is not a fixed region"):
+    with pytest.raises(ValueError, match="re-arms 'a', which is not a fixed peer"):
         Plan(
             grid=2,
             stages=(Stage("w", 1, 0, writes=("a",), rearms=("a",)),),
@@ -596,7 +571,10 @@ def test_plan_keeps_fixed_region_words_within_an_int32_offset():
     def plan(pairs, base):
         return Plan(
             grid=2,
-            stages=(Stage("w", 1, 0, writes=("z",)), Stage("r", 1, 1, reads=("z",))),
+            stages=(
+                Stage("w", 1, 0, writes=("z",)),
+                Stage("r", 1, 1, reads=("z",), clears=("z",)),
+            ),
             regions=(("x", 8),),
             rows=1,
             chain=1,
@@ -627,7 +605,10 @@ def test_plan_put_reach_counts_from_the_region_base():
     assert two.put_reach("x") > PUT_RECORD_BYTES
     fixed = Plan(
         grid=2,
-        stages=(Stage("w", 1, 0, writes=("z",)), Stage("r", 1, 1, reads=("z",))),
+        stages=(
+            Stage("w", 1, 0, writes=("z",)),
+            Stage("r", 1, 1, reads=("z",), clears=("z",)),
+        ),
         regions=(("x", 8),),
         rows=4,
         chain=1,
@@ -661,7 +642,7 @@ def test_plan_put_reach_counts_from_the_region_base():
                 Stage("read", 1, 3, reads=("z",)),
             ),
             {},
-            "re-arms 'a', which is not a fixed region",
+            "re-arms 'a', which is not a fixed peer region",
         ),
         # A re-arm after the launch's writer would zero its words.
         (

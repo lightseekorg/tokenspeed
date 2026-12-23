@@ -146,9 +146,12 @@ launches; the CTA that draws the last ticket resets it.
 tag encodes the step and the layer. The kernel stores and loads each pair as
 one single-copy-atomic 64-bit access that no non-coherent cache serves. The
 step counter is a device tensor that changes once per forward, inside the
-CUDA graph, after the forward's last fused layer. So no write from an earlier
-layer or step can satisfy a poll. All layers share the scratch buffer, and
-nothing clears it but the readers of zero-sentinel words (below).
+CUDA graph, after the forward's last fused layer. So a pair from an earlier
+layer or step does not satisfy a poll. This needs two things from the launches
+that share the buffer: they all use one region layout, and each region holds
+pairs in all of them or plain words in all of them, since two plain words can
+have the bits of a pair. All layers share the scratch buffer, and nothing
+clears it but the stages that zero zero-sentinel words (below).
 
 **A tensor-parallel group runs one plan.** In a plan of several ranks, every
 rank runs the same stages, and a stage can put into another rank's copy of a
@@ -180,22 +183,13 @@ the words past the caches and moves on: no wait for its stores and no
 flag. The consumer polls the words themselves, in the same spin as its
 tagged pairs, until none is 0, so the data comes back with the poll
 instead of one round trip after a flag. Tags cannot guard these words,
-so zeros do. They live in a fixed region, one copy at the same offset
-for every row count, zero when the buffer is made. A word with one
-reader in a launch is stored 0 by that reader after its last use, and
-the plan refuses a fixed region that no later stage reads. A word that
-several tasks read is stored 0 in the next launch by a stage that the
-plan names as its re-arm, before that launch's writers store it. Such
-words have a region of their own: their readers first wait for this
-launch's re-arm through another region, so they never take the last
-launch's value, and the plan refuses other readers. Launches on one rank
-run in stream order. A peer's next launch may start before this rank's
-launch ends, so a fixed region that peers write (one copy on each rank)
-needs a wait: a writer stores into a rank's copy only after it waited,
-through a peer region, for that rank's part of the same launch. A stage
-that re-arms a fixed region, local or peer, lets its zeros land before
-the puts that the writers wait for: a zero that lands later erases a
-writer's value, and its reader never finds it.
+so zeros do: one stage, which the plan names, zeroes each word between two
+uses. It does so after the last reader in the same launch or, for words
+that peers write and several tasks read, before the writers of the next
+launch. The words live in a fixed region, at the same offset for every row
+count. The rules for the stages that write, read and zero them are in one
+place, "Zero-sentinel words" in the monokernel package's `README.md`, with
+what the plan checks and what a stage's author must make sure of.
 
 **A step starts and ends in the model.** One step is one forward. The model
 calls `start_step()` on its monokernel state before its layers and

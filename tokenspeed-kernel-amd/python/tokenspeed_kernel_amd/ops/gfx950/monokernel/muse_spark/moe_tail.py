@@ -472,7 +472,9 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
         out_lo = gl.sum(lo * scale[:, None], axis=0)
         out_hi = gl.sum(hi * scale[:, None], axis=0)
         word = _bf16_word(out_lo, out_hi)
-    CMB_ZS: gl.constexpr = zs_cmb(schedule.rows(mb.plan), schedule.standins(mb.plan))
+    CMB_ZS: gl.constexpr = zs_cmb(
+        schedule.rows(mb.plan), schedule.standin_mask(mb.plan)
+    )
     if CMB_ZS:
         at_cmbz = row * CMBZ_ROW_WORDS + (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj
         for p in gl.static_range(WORLD):
@@ -512,7 +514,7 @@ def _rearm_sums(launch_mb, row, task):
     N: gl.constexpr = SUMS_WORDS // COMB_TASKS
     w = gl.arange(0, N, mailbox.lane_layout(gl.num_warps()))
     at = row * SUMS_WORDS + task * N + w
-    ABSENT: gl.constexpr = schedule.standins(launch_mb.plan)
+    ABSENT: gl.constexpr = schedule.standin_mask(launch_mb.plan)
     if ABSENT:
         launch_mb.rearm_zs("ffzs", at, mask=(((w * 0 + ABSENT) >> task) & 1) == 0)
     else:
@@ -602,7 +604,9 @@ def unpool_stages(
     b_hi = gl.load(beta + RANK * OWNED + c + 1)
     a_lo = gl.load(alpha + c)
     a_hi = gl.load(alpha + c + 1)
-    CMB_ZS: gl.constexpr = zs_cmb(schedule.rows(mb.plan), schedule.standins(mb.plan))
+    CMB_ZS: gl.constexpr = zs_cmb(
+        schedule.rows(mb.plan), schedule.standin_mask(mb.plan)
+    )
     if not CMB_ZS and R > 1:
         # Past one row every wave of many CTAs polls several whole rows:
         # one wave spins on hints first (unthrottled, the flood of polls
@@ -756,8 +760,10 @@ def out_stage(
     pw, ah_lo, ah_hi = launch_mb.poll_mixed(
         ("ffz", "ffz", "ffz"), (p_at, ah_at, ah_at + 1)
     )
-    CMB_ZS: gl.constexpr = zs_cmb(schedule.rows(mb.plan), schedule.standins(mb.plan))
-    if schedule.standins(mb.plan):
+    CMB_ZS: gl.constexpr = zs_cmb(
+        schedule.rows(mb.plan), schedule.standin_mask(mb.plan)
+    )
+    if schedule.standin_mask(mb.plan):
         # The host wrote the absent ranks' p words before the launch: this
         # rank's own cmb pair of the row (comb2 task 0's) carries the order.
         if CMB_ZS:
@@ -811,7 +817,7 @@ def out_stage(
         wl = gl.arange(0, 64 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
         col_w = task * CMBZ_PER_OUT + (wl % CMBZ_PER_OUT)
         live_c = wl < CMBZ_PER_OUT
-        ABSENT: gl.constexpr = schedule.standins(launch_mb.plan)
+        ABSENT: gl.constexpr = schedule.standin_mask(launch_mb.plan)
         if ABSENT:
             col_rank = col_w // (int(OWNED_OUT) // 2)
             live_c = live_c & ((((wl * 0 + ABSENT) >> col_rank) & 1) == 0)

@@ -65,7 +65,7 @@ def flag_poll_loop(plan):
 
 
 @gluon.constexpr_function
-def standins(plan):
+def standin_mask(plan):
     """The ranks the host stands in for (``Plan.standins``) as a bit mask,
     bit ``r`` for rank ``r``: 0 in serving."""
     return sum(1 << r for r in plan.plan.standins)
@@ -118,6 +118,13 @@ def is_fixed(plan, name):
     """Whether mailbox region ``name`` is fixed (``Plan.fixed``): one copy at
     the same pair offset for every row count."""
     return plan.plan.is_fixed(name)
+
+
+@gluon.constexpr_function
+def is_zeroed(plan, name):
+    """Whether a stage of the plan zeroes fixed region ``name``'s words
+    (``Plan.is_zeroed``)."""
+    return plan.plan.is_zeroed(name)
 
 
 @gluon.constexpr_function
@@ -225,14 +232,18 @@ def head_sleep(
 __all__ = [
     "chain",
     "dims",
+    "flag_poll_loop",
     "grid",
     "has_stage",
     "head_sleep",
+    "is_fixed",
     "is_flag",
     "is_peer",
+    "is_zeroed",
     "peer_copy",
     "poll_check",
     "poll_timeout_shift",
+    "put_reach_fits",
     "region",
     "row_pairs",
     "row_task",
@@ -242,5 +253,6 @@ __all__ = [
     "stage_rounds",
     "stage_task",
     "stage_tasks",
+    "standin_mask",
     "world",
 ]

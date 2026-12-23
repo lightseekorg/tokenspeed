@@ -63,7 +63,7 @@ def _zs_plan() -> Plan:
         stages=(
             Stage("go", 2, 0, writes=("go",)),
             Stage("produce", 2, 2, reads=("go",), writes=("p0", "p1", "p2", "z")),
-            Stage("consume", 2, 0, reads=("p0", "p1", "p2", "z")),
+            Stage("consume", 2, 0, reads=("p0", "p1", "p2", "z"), clears=("z",)),
         ),
         regions=(("pad", 3), ("go", 2), ("p0", 512), ("p1", 512), ("p2", 512)),
         rows=1,
@@ -252,6 +252,64 @@ if is_cdna4():
         torch.cuda.synchronize()
         assert bad[:consumers].tolist() == [0] * consumers
         assert (int(scratch[0].item()) >> 32) & 0xFFFFFFFF == launch_tag(value, 3)
+
+    def _late_flags_plan(loop):
+        # CTA 0 reads, CTAs 1-4 store.
+        return Plan(
+            grid=5,
+            stages=(
+                Stage("go", 1, 0, writes=("go",)),
+                Stage("store", 4, 1, reads=("go",), writes=("w", "flag")),
+                Stage("read", 1, 0, reads=("w", "flag")),
+            ),
+            regions=(("go", 1), ("w", 128), ("flag", 4)),
+            rows=1,
+            chain=1,
+            # A retry that never finds a late flag traps after about 0.1 s.
+            poll_timeout_shift=20,
+            flag_poll_loop=loop,
+        )
+
+    @gluon.jit
+    def _late_flags_kernel(scratch, step_ptr, out, PLAN: gl.constexpr):
+        # The reader announces itself, then polls all four flags. Producer p
+        # waits for it and then sleeps about p * 15 us before it stores its
+        # words and raises its flag, so flags arrive one after another, long
+        # after the poll's first loads.
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 3), PLAN, None)
+        i = gl.arange(0, 64, mailbox.lane_layout(1))
+        pid = gl.program_id(0)
+        if pid == 0:
+            mb.put("go", i * 0, i * 0 + 1, i == 0)
+            mb.poll_flags("flag", i % 4)
+            gl.barrier()
+            for p in gl.static_range(4):
+                gl.store(out + p * 64 + i, mb.load_words("w", p * 64 + i))
+        else:
+            p = pid - 1
+            mb.poll("go", i * 0)
+            for _ in range(4 * p):
+                gl.inline_asm("s_sleep 127")
+            mb.store_words("w", p * 64 + i, (p * 64 + i) * 3 + mb.tag)
+            mb.raise_flag("flag", p)
+
+    @pytest.mark.parametrize("loop", [True, False], ids=["loop", "atomic_poll"])
+    def test_a_flag_poll_waits_for_flags_that_arrive_late(loop):
+        """Flags raised long after the poll's first loads end the wait, in
+        the tagged polls' loop (Plan.flag_poll_loop) and in gl.atomic_poll:
+        a retry reads them again. The second launch finds the first one's
+        flags, whose tag is old."""
+        plan = _late_flags_plan(loop)
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        for launch in (5, 6):
+            step = torch.full((1,), launch, dtype=torch.int32, device="cuda")
+            out = torch.zeros(256, dtype=torch.int32, device="cuda")
+            _late_flags_kernel[(plan.grid,)](
+                scratch, step, out, plan.key, num_warps=1, **extern_compile_options()
+            )
+            torch.cuda.synchronize()
+            want = torch.arange(256) * 3 + launch_tag(launch, 3)
+            assert out.tolist() == want.tolist()
 
     @gluon.jit
     def _waves_kernel(scratch, step_ptr, out, SPIN: gl.constexpr, PLAN: gl.constexpr):
@@ -1058,6 +1116,63 @@ if is_cdna4():
             pytest.fail(f"no {match!r} in {chain}")
 
     @gluon.jit
+    def _row_view_kernel(
+        scratch,
+        step_ptr,
+        bases,
+        OP: gl.constexpr,
+        ROW: gl.constexpr,
+        PLAN: gl.constexpr,
+    ):
+        peers = mailbox.load_peers(bases, 0, gl.load(step_ptr) & 1, 2)
+        mb = mailbox.Mailbox(
+            scratch, mailbox.launch_tag(step_ptr, 0), PLAN, None, peers
+        )
+        i = gl.arange(0, 256, mailbox.lane_layout(gl.num_warps()))
+        if ROW:
+            mb = mb.row(1)
+        if OP == "store_zs":
+            mb.store_zs("z", i, i)
+        elif OP == "store_zs_peer":
+            mb.store_zs_peer("zp", 1, i, i)
+        elif OP == "zs_peer_words":
+            mb.store_zs_words(mb.zs_peer_words("zp", 1), i, i)
+        elif OP == "poll_mixed":
+            mb.store_zs("z", i, mb.poll_mixed(("z",), (i,))[0])
+        else:
+            mb.rearm_zs("z", i)
+
+    @pytest.mark.parametrize(
+        "op", ["store_zs", "store_zs_peer", "zs_peer_words", "poll_mixed", "rearm_zs"]
+    )
+    def test_a_fixed_region_through_a_row_view_does_not_compile(op):
+        """A fixed region has one place for every row; a row view would shift
+        it by the row. The same call on the launch's mailbox compiles."""
+        plan = Plan(
+            grid=1,
+            stages=(
+                Stage("go", 1, 0, writes=("go",)),
+                Stage("store", 1, 0, reads=("go",), writes=("z", "zp")),
+                Stage("read", 1, 0, reads=("z", "zp"), clears=("z", "zp")),
+            ),
+            regions=(("go", 2),),
+            rows=2,
+            chain=1,
+            world=2,
+            peers=("go", "zp"),
+            fixed=(("z", 128), ("zp", 128)),
+            fixed_base=1024,
+        )
+        args = (
+            torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda"),
+            torch.full((1,), 5, dtype=torch.int32, device="cuda"),
+            torch.zeros(2, dtype=torch.int64, device="cuda"),
+            op,
+        )
+        _does_not_compile("not a row view", _row_view_kernel, *args, True, plan)
+        _row_view_kernel.warmup(*args, False, plan.key, grid=(1,), num_warps=4)
+
+    @gluon.jit
     def _rearmed_poll_kernel(
         scratch, step_ptr, out, MIXED: gl.constexpr, PLAN: gl.constexpr
     ):
@@ -1069,6 +1184,32 @@ if is_cdna4():
             mb.poll("d", i)
             (word,) = mb.poll_mixed(("z",), (i,))
         gl.store(out + i, word)
+
+    @gluon.jit
+    def _zero_kernel(scratch, step_ptr, PLAN: gl.constexpr):
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 0), PLAN, None)
+        mb.rearm_zs("z", gl.arange(0, 256, mailbox.lane_layout(gl.num_warps())))
+
+    def test_zeroing_a_region_that_no_stage_names_does_not_compile():
+        """rearm_zs needs a stage that names the region in Stage.rearms or
+        Stage.clears, so that the plan has checked its order."""
+        reader = Stage("read", 1, 0, reads=("z",))
+        plan = Plan(
+            grid=1,
+            stages=(reader,),
+            regions=(),
+            rows=1,
+            chain=1,
+            external=("z",),
+            fixed=(("z", 128),),
+        )
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
+        _does_not_compile(
+            "names the region in rearms or clears", _zero_kernel, scratch, step, plan
+        )
+        named = replace(plan, stages=(replace(reader, clears=("z",)),))
+        _zero_kernel.warmup(scratch, step, named.key, grid=(1,), num_warps=4)
 
     def test_a_mixed_poll_of_a_rearmed_region_does_not_compile():
         """Pairs that prove a re-arm and the re-armed words in one poll fail

@@ -85,17 +85,11 @@ class Stage:
         base: CTA that runs task 0.
         reads: Mailbox regions the stage polls.
         writes: Mailbox regions the stage fills.
-        rearms: Fixed regions whose zero-sentinel words the stage zeroes
-            before this launch's writers store them: words that more than
-            one task reads, so no reader can zero them (``Plan.fixed``).
-            Every writer of such a region comes after the stage and waits
-            for it, through a peer region for a fixed peer region. Every
-            reader waits for it too, through the other regions it reads.
+        rearms: Fixed peer regions whose zero-sentinel words the stage zeroes
+            before this launch's writers store them.
         clears: Fixed regions whose zero-sentinel words the stage zeroes
-            after their last use in the launch: its own words, as their one
-            reader, or words that earlier stages read. It waits for every
-            other stage that reads the region, and no later stage reads or
-            writes it.
+            after their last use in the launch. ``README.md``,
+            "Zero-sentinel words", has the rules of both.
     """
 
     name: str
@@ -122,7 +116,9 @@ class Plan:
             tokens). Row ``r`` is token ``r % chain`` of request
             ``r // chain``. A request's state carries from token to token.
         external: Regions the host fills before the launch (for example in a
-            test that runs a suffix of a layer's stages).
+            test that runs a suffix of a layer's stages). The host also
+            zeroes a fixed region that a slice (:meth:`only`) writes when
+            the stage that would zero it is left out.
         world: Ranks that run the plan together (a tensor-parallel group).
             Every rank runs the same plan, so the deadlock rule holds across
             ranks too: the earliest unfinished stage on any rank reads only
@@ -157,30 +153,12 @@ class Plan:
             key; None for a model whose stages hold them as constants.
         fixed: ``(name, pairs)`` of the regions that do not move with the
             rows: one copy each, from ``fixed_base`` on, at the same address
-            for every row count. Zero-sentinel words (``Mailbox.store_zs``)
-            need one: a word that a launch of another row count left set
-            would read as ready. A stage that writes a fixed region must have
-            a later stage that reads it. A word with one reader is zeroed by
-            that reader after its last use, so the launch leaves it as it
-            found it. A word that several tasks read is zeroed by an earlier
-            stage of the next launch that names the region in
-            ``Stage.rearms``, before that launch's writers store it.
-            A fixed region in ``peers`` (a fixed peer region) also has one
-            copy, which every rank's writers store into
-            (``Mailbox.store_zs_peer``), so a writer must not store into a
-            rank's copy before that rank's last launch is done with it:
-            each of its writers waits, through a peer region, for every rank
-            it stores into in the same launch, which starts after that
-            rank's last launch ended. The plan checks that every writer
-            reads a peer region, directly or through the stages it waits
-            for, and that every writer waits for each stage that re-arms the
-            region through a peer region; that the wait covers every rank is
-            the writer's code. A read of a re-armed region counts as no wait
-            here: until its re-arm, it holds the last launch's words. So
-            every reader of one also waits for each stage that re-arms it,
-            through regions that are not re-armed, and its code polls those
-            first. Words that their reader zeroes need no such wait: keep
-            them in another region.
+            for every row count. They hold zero-sentinel words
+            (``Mailbox.store_zs``). A fixed region in ``peers`` (a fixed peer
+            region) has one copy on each rank, which every rank's writers
+            store into (``Mailbox.store_zs_peer``). ``README.md``,
+            "Zero-sentinel words", has the rules, and which of them the plan
+            checks.
         fixed_base: Pair offset of the first fixed region: past
             ``rows * row_pairs`` of every plan that shares the buffer.
     """
@@ -394,21 +372,35 @@ class Plan:
                 writers.setdefault(region, []).append(stage.name)
             unread.update((r, stage.name) for r in stage.writes if r in fixed)
         if unread:
-            # The reader zeroes a fixed region's words: without one, the next
-            # launch would find them set.
             raise ValueError(
                 f"fixed regions {sorted(unread)} are written but no later stage "
                 "reads them"
             )
+        # Words that nothing zeroes would read as arrived in the next launch.
+        set_forever = [
+            region
+            for region in fixed
+            if region in writers
+            and region not in rearmed
+            and region not in clearers
+            and region not in self.external
+        ]
+        if set_forever:
+            raise ValueError(
+                f"fixed regions {set_forever} are written but no stage zeroes "
+                "them: name them in Stage.clears of a stage after their readers, "
+                "or in Stage.rearms of one before their writers"
+            )
 
     def _check_rearms(self, stage: Stage, fixed: dict, written: set) -> None:
-        """``stage`` re-arms only fixed regions, and before any stage (or the
-        host) writes them in the launch."""
+        """``stage`` re-arms only fixed peer regions, and before any stage
+        (or the host) writes them in the launch."""
         for region in stage.rearms:
-            if region not in fixed:
+            if region not in fixed or region not in self.peers:
                 raise ValueError(
                     f"stage {stage.name!r} re-arms {region!r}, which is not a "
-                    "fixed region"
+                    "fixed peer region (a stage after its readers clears a "
+                    "local one: Stage.clears)"
                 )
             if region in written or region in stage.writes:
                 raise ValueError(
@@ -426,29 +418,28 @@ class Plan:
     ) -> None:
         """``stage``, a writer of fixed region ``region``, waits for what its
         one copy needs. A fixed peer region's writer reads a peer region
-        (``on_peers``), so that it can wait for every rank it stores into.
-        Every writer waits (``waits``: the stages ``stage`` waits for) for
-        each stage that re-arms the region, through a peer region when the
-        region is a peer region: the re-arm of every rank's copy comes
-        first."""
-        peer = region in self.peers
-        if peer and not on_peers:
+        (``on_peers``), so that it can wait for every rank it stores into,
+        and waits (``waits``: the stages ``stage`` waits for) through a peer
+        region for each stage that re-arms the region: the re-arm of every
+        rank's copy comes first."""
+        if region in self.peers and not on_peers:
             raise ValueError(
                 f"stage {stage.name!r} stores into fixed peer region {region!r} "
                 "but reads no peer region"
             )
         for name in rearmers.get(region, ()):
-            if name not in waits or (peer and not waits[name]):
-                through = " through a peer region" if peer else ""
+            if not waits.get(name, False):
                 raise ValueError(
-                    f"stage {stage.name!r} writes {region!r} but does not wait"
-                    f"{through} for stage {name!r}, which re-arms it"
+                    f"stage {stage.name!r} writes {region!r} but does not wait "
+                    f"through a peer region for stage {name!r}, which re-arms it"
                 )
 
     def only(self, names: tuple[str, ...]) -> Plan:
         """This plan with only the stages ``names`` (for example, to test a
         module's stages alone). The regions that those stages read before one
-        of them writes become ``external``, for the host to fill."""
+        of them writes become ``external``, for the host to fill, and so do
+        the fixed regions they write whose zeroing stage is left out, for the
+        host to zero."""
         stages = tuple(stage for stage in self.stages if stage.name in names)
         missing = set(names) - {stage.name for stage in stages}
         if missing:
@@ -457,6 +448,11 @@ class Plan:
         for stage in stages:
             external += [r for r in stage.reads + stage.clears if r not in written]
             written.update(stage.reads + stage.writes)
+        kept = {r for stage in stages for r in stage.rearms + stage.clears}
+        for stage in self.stages:
+            for region in stage.rearms + stage.clears:
+                if region in written and region not in kept:
+                    external.append(region)
         return Plan(
             grid=self.grid,
             stages=stages,
@@ -516,6 +512,11 @@ class Plan:
     def is_rearmed(self, region: str) -> bool:
         """Whether a stage of the plan re-arms ``region`` (``Stage.rearms``)."""
         return any(region in stage.rearms for stage in self.stages)
+
+    def is_zeroed(self, region: str) -> bool:
+        """Whether a stage of the plan zeroes fixed region ``region``'s words
+        (``Stage.rearms``, ``Stage.clears``)."""
+        return any(region in stage.rearms + stage.clears for stage in self.stages)
 
     def mixed_pairs(self, regions: tuple[str, ...]) -> int:
         """How many of ``regions``, the regions of one
@@ -644,4 +645,16 @@ def launch_tag(step: int, layer: int) -> int:
     return (step * LAYER_SLOTS + layer + 1) & 0xFFFFFFFF
 
 
-__all__ = ["LAYER_SLOTS", "Plan", "PlanKey", "Stage", "launch_tag", "placement"]
+__all__ = [
+    "DEFAULT_POLL_CHECK",
+    "DEFAULT_POLL_TIMEOUT_SHIFT",
+    "LAYER_SLOTS",
+    "POLL_TIMEOUT_MANTISSA",
+    "PUT_RECORD_BYTES",
+    "Plan",
+    "PlanKey",
+    "REGION_ALIGN_PAIRS",
+    "Stage",
+    "launch_tag",
+    "placement",
+]
