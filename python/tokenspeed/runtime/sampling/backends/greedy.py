@@ -340,8 +340,10 @@ class GreedySamplingBackend(SamplingBackend):
         self._vocab_shard_landing = torch.empty(
             (tp_size * rows, 2), dtype=torch.float32, device=config.device
         )
+        # ``verify``'s target ids, in the dtype the CUDA chain verifier takes;
+        # ``sample`` writes its int32 tokens to ``_sample_token_buf``.
         self._vocab_shard_ids = torch.empty(
-            (rows, 1), dtype=torch.int32, device=config.device
+            (rows,), dtype=torch.int64, device=config.device
         )
         self._vocab_shard_values = torch.empty(
             (rows, 1), dtype=torch.float32, device=config.device
@@ -390,33 +392,41 @@ class GreedySamplingBackend(SamplingBackend):
                     (rows, words), -1, dtype=torch.int32, device=shard.logits.device
                 )
             )
+        assert self._vocab_shard_ids is not None
+        sampled = shard.rows(slice(0, min(rows, self.config.max_bs)))
         for mask in masks:
-            self._vocab_shard_argmax(shard, mask)
+            # ``verify`` writes int64 ids and ``sample`` int32 ones.
+            self._vocab_shard_argmax(shard, mask, self._vocab_shard_ids[:rows])
+            self._vocab_shard_argmax(
+                sampled, mask, self._sample_token_buf[: sampled.logits.shape[0]]
+            )
 
     def _vocab_shard_argmax(
-        self, shard: SampledVocabShard, vocab_mask: torch.Tensor | None
+        self,
+        shard: SampledVocabShard,
+        vocab_mask: torch.Tensor | None,
+        ids: torch.Tensor,
     ) -> torch.Tensor:
-        """Each row's best token over the whole vocabulary (int32): the argmax
-        of the gathered, softcapped and masked rows, the lowest id among equal
+        """Each row's best token over the whole vocabulary: the argmax of the
+        gathered, softcapped and masked rows, the lowest id among equal
         logits. As in the ``argmax`` kernels, NaNs are skipped and a row of
-        only NaNs gets -1."""
+        only NaNs gets -1. Written to and returned as ``ids``, contiguous
+        int32 or int64 ``[rows]``."""
         assert self._vocab_shard_staged is not None
         assert self._vocab_shard_landing is not None
-        assert self._vocab_shard_ids is not None
         assert self._vocab_shard_values is not None
         rows = shard.logits.shape[0]
-        ids = self._vocab_shard_ids[:rows]
         shard.top_k(
             1,
             None if vocab_mask is None else vocab_mask[:rows],
             self._vocab_shard_staged[:rows],
             self._vocab_shard_landing[: shard.tp_size * rows],
-            ids,
+            ids.view(rows, 1),
             self._vocab_shard_values[:rows],
             None,
             skip_nan=True,
         )
-        return ids.view(-1)
+        return ids
 
     @nvtx_range("sampling:sample", color="yellow")
     def sample(
@@ -435,7 +445,9 @@ class GreedySamplingBackend(SamplingBackend):
             )
         bs = logits.shape[0] if shard is None else shard.logits.shape[0]
         if shard is not None:
-            tokens = self._vocab_shard_argmax(shard, sampling_info.vocab_mask)
+            tokens = self._vocab_shard_argmax(
+                shard, sampling_info.vocab_mask, self._sample_token_buf[:bs]
+            )
         elif logits_output.next_token_ids is not None:
             tokens = self._sample_token_buf[:bs].copy_(logits_output.next_token_ids)
         else:
@@ -511,7 +523,12 @@ class GreedySamplingBackend(SamplingBackend):
                 vocab_mask=sampling_info.vocab_mask,
             )
         if shard is not None:
-            target_predict = self._vocab_shard_argmax(shard, sampling_info.vocab_mask)
+            assert self._vocab_shard_ids is not None
+            target_predict = self._vocab_shard_argmax(
+                shard,
+                sampling_info.vocab_mask,
+                self._vocab_shard_ids[: shard.logits.shape[0]],
+            )
         elif logits_output.next_token_ids is not None:
             target_predict = logits_output.next_token_ids
         else:

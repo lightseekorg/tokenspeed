@@ -32,6 +32,7 @@ torch reference of their contract stands in, so only the sampler is tested.
 
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 from test.runtime.sampling.proposal_fixtures import point_proposals
@@ -56,6 +57,7 @@ from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
 from tokenspeed.runtime.layers.sampled_vocab_shard import (  # noqa: E402
     SampledVocabShard,
 )
+from tokenspeed.runtime.sampling.backends import greedy as greedy_module  # noqa: E402
 from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
     SamplingBackendConfig,
 )
@@ -65,6 +67,7 @@ from tokenspeed.runtime.sampling.backends.greedy import (  # noqa: E402
 from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
     SamplingBatchInfo,
 )
+from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch  # noqa: E402
 
 RANKS = 8
 SHARD = 2600
@@ -386,6 +389,109 @@ def test_packed_verify_on_shards_matches_whole_rows(monkeypatch, device) -> None
     assert results[0][1].tolist() == [1, 1, 8]
 
 
+def _check_cuda_chain_inputs(
+    *,
+    predicts,
+    accept_index,
+    accept_token_num,
+    candidates,
+    target_predict,
+    batch_size,
+    num_draft_tokens,
+    active_mask=None,
+) -> None:
+    """The input checks of the CUDA ``verify_chain_greedy`` (sampling_chain.cu),
+    which reads raw pointers and which other platforms do not run."""
+    assert active_mask is None
+    shape = (batch_size, num_draft_tokens)
+    assert candidates.shape == accept_index.shape == target_predict.shape == shape
+    assert predicts.shape == (batch_size * num_draft_tokens,)
+    assert accept_token_num.shape == (batch_size,)
+    assert target_predict.dtype == torch.int64
+    for tensor in (predicts, accept_index, accept_token_num, candidates):
+        assert tensor.dtype == torch.int32
+    for tensor in (
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        target_predict,
+    ):
+        assert tensor.is_contiguous()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mask", ["none", "best_banned"])
+@pytest.mark.parametrize("window", ["chain", "one_token", "packed"])
+def test_verify_on_shards_meets_the_cuda_verifier_contract(
+    monkeypatch, device, mask, window
+) -> None:
+    width = 1 if window == "one_token" else N
+    group = _group(monkeypatch, device, "distinct", mask, BS * width)
+    calls = []
+    signature = inspect.signature(greedy_module._verify_chain_greedy)
+
+    def verifier(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs).arguments
+        _check_cuda_chain_inputs(**bound)
+        calls.append(bound["target_predict"].clone())
+
+    monkeypatch.setattr(greedy_module, "_verify_chain_greedy", verifier)
+    candidates = torch.zeros((BS, width), dtype=torch.int32, device=device)
+    packed = window == "packed"
+    starts = torch.arange(BS + 1, dtype=torch.int32, device=device) * width
+    _backend(device, enable_packed_verify=packed).verify(
+        group.shard(3),
+        _verify_info(group, candidates),
+        candidates,
+        tree=None,
+        query_start_loc=starts if packed else None,
+    )
+    assert len(calls) == 1
+    assert torch.equal(calls[0].view(-1), _targets(group).to(torch.int64))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the tree verifier is a GPU kernel"
+)
+@pytest.mark.parametrize("mask", ["none", "best_banned"])
+def test_tree_verify_on_shards_matches_whole_rows(monkeypatch, mask) -> None:
+    group = _group(monkeypatch, "cuda", "tied", mask, BS * N)
+    targets = _targets(group).view(BS, N)
+    # Every node n > 0 hangs under (n - 1) // 2. Request 1 follows the root's
+    # second child and request 2 a path of three drafts.
+    parents = torch.tensor([-1, 0, 0, 1, 1, 2, 2, 3], dtype=torch.int32, device="cuda")
+    candidates = torch.full((BS, N), VOCAB, dtype=torch.int32, device="cuda")
+    candidates[1, 2] = targets[1, 0]
+    candidates[2, 1] = targets[2, 0]
+    candidates[2, 3] = targets[2, 1]
+    candidates[2, 7] = targets[2, 3]
+    tree = TreeVerifyBatch(
+        parents=parents.expand(BS, N).contiguous(),
+        depths=torch.tensor(
+            [0, 1, 1, 2, 2, 2, 2, 3], dtype=torch.int32, device="cuda"
+        ).repeat(BS, 1),
+        draft_q=None,
+    )
+    results = []
+    for logits_output in (group.whole(), group.shard(3)):
+        predict, lengths = _backend("cuda").verify(
+            logits_output, _info(group), candidates, tree=tree
+        )
+        results.append((predict.clone().view(BS, N), lengths.tolist()))
+    assert results[0][1] == results[1][1] == [1, 2, 4]
+    for b, length in enumerate(results[0][1]):
+        assert torch.equal(results[1][0][b, :length], results[0][0][b, :length])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_sample_on_shards_returns_int32_tokens(monkeypatch, device) -> None:
+    group = _group(monkeypatch, device, "distinct", "none", BS)
+    tokens, _ = _backend(device).sample(group.shard(3), _info(group))
+    assert tokens.dtype == torch.int32
+    assert torch.equal(tokens, _targets(group))
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("with_vocab_mask", [False, True])
 def test_warmup_runs_the_served_selection(monkeypatch, device, with_vocab_mask) -> None:
@@ -397,9 +503,19 @@ def test_warmup_runs_the_served_selection(monkeypatch, device, with_vocab_mask) 
         masks.append(None if vocab_mask is None else vocab_mask.clone())
         select(*args, vocab_mask=vocab_mask, **kwargs)
 
+    dtypes = []
+    merge = shard_module.vocab_topk_merge
+
+    def record_merge(pairs, k, softcap, ids_out, values_out, skip_nan):
+        dtypes.append(ids_out.dtype)
+        merge(pairs, k, softcap, ids_out, values_out, skip_nan=skip_nan)
+
     monkeypatch.setattr(shard_module, "vocab_shard_topk", record)
+    monkeypatch.setattr(shard_module, "vocab_topk_merge", record_merge)
     monkeypatch.setattr(
-        shard_module, "all_gather_single", lambda landing, staged, group: None
+        shard_module,
+        "all_gather_single",
+        lambda landing, staged, group: landing.zero_(),
     )
     _backend(device).warmup_vocab_shard_sampling(
         group.shard(0).vocab_shard,
@@ -408,9 +524,12 @@ def test_warmup_runs_the_served_selection(monkeypatch, device, with_vocab_mask) 
         with_vocab_mask=with_vocab_mask,
         draft_probs=None,
     )
-    assert masks[0] is None and len(masks) == 1 + with_vocab_mask
+    # Each mask runs for verify's int64 target ids and sample's int32 tokens.
+    assert dtypes == [torch.int64, torch.int32] * (1 + with_vocab_mask)
+    assert masks[:2] == [None, None] and len(masks) == len(dtypes)
     if with_vocab_mask:
-        assert torch.equal(masks[1], group.mask)
+        assert torch.equal(masks[2], group.mask)
+        assert torch.equal(masks[3], group.mask[:BS])
 
 
 def _check_against_whole_rows(group: _Group, want: torch.Tensor) -> None:

@@ -153,7 +153,7 @@ class SampledVocabShard:
                 the :meth:`logprob_halo` columns with ``logprob_values``,
                 else 0.
             landing: Contiguous fp32 ``[tp_size * rows, 2k + halo]`` scratch.
-            ids_out: Contiguous int32 ``[rows, k]`` token ids.
+            ids_out: Contiguous int32 or int64 ``[rows, k]`` token ids.
             values_out: Contiguous fp32 ``[rows, k]`` values.
             logprob_values: Contiguous ``[rows, V]`` scratch of the logits'
                 dtype for :meth:`token_logprobs`, or None: it receives the
