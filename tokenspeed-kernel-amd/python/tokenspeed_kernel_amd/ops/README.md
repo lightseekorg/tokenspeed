@@ -4602,6 +4602,50 @@ The fused gate activations use approximate (2.5 ULP) reciprocals and an
 exponential form of `tanh`; libdevice `tanh` made the SiTU epilogue 15% to
 20% slower and, on newer Triton, spilled about 400 VGPRs.
 
+### RDNA4 route-direct dynamic-MXFP4 (A4W4) experts
+
+`gluon_mxfp4_moe_decode_gfx120x` runs the routed experts of dynamic-MXFP4
+checkpoints (`internal_activation_dtype="mxfp4"`, for example Quark MXFP4) on
+gfx1201 one route at a time, for batches where few routes share an expert.
+
+#### Contract
+
+- BF16 `x [M, 2048]`, precomputed top-k ids (int32 or int64) and weights, and
+  packed E2M1 banks in checkpoint order with one UE8M0 scale per 32 values:
+  `w13 [E, 2I, 1024]` (gate rows first) and `w2 [E, 2048, I/2]`, `I` 128,
+  256 or 512. SiLU or standard SwiGLU; no clamp, bias or EP.
+- Activations are quantized exactly as `mxfp4_quantize` does. Gate, up, SiLU
+  and their product are rounded to BF16 before the intermediate is
+  requantized, and the BF16 route rows are summed in FP32 in slot order by
+  the portable combine.
+- Expert ids outside `[0, E)` contribute zero. The route-direct kernels test
+  an int64 id at full width; the portable path narrows it to int32 first.
+- The route-direct kernels serve up to 8 routes per local expert (256 rows
+  at top-8 for 256 experts) with an immediate finalize. Empty inputs, more
+  routes and `do_finalize=False` run the portable grouped experts on the same
+  tensors and return their results. The plan only validates the weights, and
+  neither the row nor the route count is a compile key.
+
+#### Algorithm
+
+Five launches: the dense decode GEMM's quantizer once per token, the gate/up
+projection, `gluon_mxfp4_moe_decode_swiglu_quantize_gfx120x`, the down
+projection and the portable combine. A projection program reads its route's
+expert id and reduces its rows with the dense decode GEMM's integer E2M1 dot
+and `v_ldexp_f32`, so no kernel sorts or groups the routes. A wave holds one
+gate/up row, two groups to a lane; the 512-, 256- and 128-wide down
+reductions split it into two, four and eight rows. Every route adds two idle
+programs to a projection: a launch of exactly 2048 waves, which one token at
+`I` 128 would need, takes about 10 us longer on the R9700 than a slightly
+larger one. Expert, route and token bases are int64; offsets inside an expert
+stay int32.
+
+Every route streams its expert's whole bank, so the cost grows with the
+route count, while the grouped experts level off once every expert is
+streamed. The break-even route count therefore scales with the expert count:
+on banks of 32 to 256 Qwen4-35B-A3B experts it lies at 12 to 22 routes per
+expert, and at 8 the route-direct kernels are 1.5x to 2.6x faster.
+
 ### Causal MLA verification on gfx950
 
 `gluon_mla_decode_fp8_query_blocks_gfx950` decodes 2–16 causal queries per
