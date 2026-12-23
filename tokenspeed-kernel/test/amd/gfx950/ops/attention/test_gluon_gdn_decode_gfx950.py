@@ -20,6 +20,11 @@
 
 """gfx950 Gluon GDN decode / MTP verify at Qwen3.8 TP2 shapes."""
 
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -51,6 +56,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.decode_step import (  # noqa
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.retained import (  # noqa: E402
     gluon_gdn_decode_mtp_retained_gfx950,
+    gluon_gdn_decode_mtp_retained_products_gfx950,
 )
 
 DEVICE = "cuda"
@@ -374,65 +380,174 @@ def test_output_only_verify_fuses_gated_output_norm():
     torch.testing.assert_close(out.double(), expected, rtol=4e-3, atol=2e-4)
 
 
-@pytest.mark.parametrize(
-    "state_dtype,dim,capacity,normalize",
-    [
-        (torch.bfloat16, 128, 16, True),
-        (torch.float32, 31, 40, False),
-        (torch.float16, 24, 12, True),
-    ],
-)
-def test_retained_verify_matches_chunked_outputs_and_records(
-    state_dtype, dim, capacity, normalize
-):
+def _retained_inputs(batch, tokens, state_dtype, dim, capacity, normalize):
     heads, value_heads = 2, 6
     width = heads * D + value_heads * (dim + 1)
     gen = torch.Generator(device=DEVICE).manual_seed(791)
-    state = torch.randn(4, value_heads, dim, D, device=DEVICE, generator=gen)
-    state = state.to(state_dtype)
-    original = state.clone()
-    pages = torch.tensor([3, -1, 0, -1, 2, -1, -1, -1], device=DEVICE)[::2]
-    slots = torch.tensor([2, 1, 0, 3], device=DEVICE)
-    previous = torch.tensor([7, -1, 6, 6], device=DEVICE, dtype=torch.int32)
-    lengths = torch.zeros(2, 4, device=DEVICE, dtype=torch.int32)
-    records = torch.randn(5, capacity, width, device=DEVICE, generator=gen) * 0.02
+    state = torch.randn(6, value_heads, dim, D, device=DEVICE, generator=gen)
+    pages = torch.arange(2 * batch, device=DEVICE).remainder_(3)[1::2]
+    slots = torch.arange(batch, 0, -1, device=DEVICE)
+    previous = torch.arange(batch, 2 * batch, device=DEVICE, dtype=torch.int32)
+    lengths = torch.zeros(2, batch, device=DEVICE, dtype=torch.int32)
+    lengths[1, ::8] = capacity - tokens
+    lengths[1, 5::8] = min(16, capacity - tokens)
+    lengths[1, 6::8] = min(17, capacity - tokens)
+    previous[1::8] = -1
+    # Both reserved slots and negative pages must mask stale history indices.
+    slots[2::8] = 0
+    pages[3::8] = -1
+    slots[4::8] = batch + 1
+    for row in (2, 3, 4):
+        previous[row::8] = torch.iinfo(previous.dtype).max
+    records = torch.randn(batch + 2, capacity, width, device=DEVICE, generator=gen)
+    records.mul_(0.02)
     records[..., -value_heads:] = -records[..., -value_heads:].abs()
+    records[:, -tokens:] = torch.nan
+    records[0] = records[-1] = torch.nan
 
+    q, k, v, a, b, A_log, dt_bias = _packed_inputs(
+        batch, tokens, heads=heads, value_heads=value_heads
+    )
+    if dim != D:
+        k = k.contiguous()
+        v = v[..., :dim].contiguous()
+    if tokens == 1:
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    if state_dtype == torch.float16:
+        q, k, v = q.half(), k.half(), v.half()
+    A_log[0] = 12.0
+    return dict(
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        initial_state=state.to(state_dtype)[::2],
+        initial_state_indices=pages,
+        scale=-0.25,
+        use_qk_l2norm=normalize,
+        tree_ancestors=None,
+        num_householder=1,
+        decay_lower_bound=None,
+        pending_replay=GdnRetainedReplay(records, slots, previous, lengths),
+    )
+
+
+@pytest.mark.parametrize(
+    "state_dtype,dim,capacity,normalize,first_batch,shared",
+    [
+        (torch.bfloat16, 128, 16, True, 1, False),
+        (torch.float32, 31, 40, False, 1, False),
+        (torch.float16, 24, 12, True, 1, False),
+        (torch.bfloat16, 128, 16, True, 96, True),
+        (torch.float32, 47, 40, False, 256, True),
+    ],
+)
+def test_retained_verify_matches_chunked_outputs_and_records(
+    state_dtype, dim, capacity, normalize, first_batch, shared
+):
     def check(batch, tokens):
-        q, k, v, a, b, A_log, dt_bias = _packed_inputs(
-            batch, tokens, heads=heads, value_heads=value_heads
-        )
-        if dim != D:
-            k = k.contiguous()
-            v = v[..., :dim].contiguous()
-        if state_dtype == torch.float16:
-            q, k, v = q.half(), k.half(), v.half()
-        lengths[1, 3] = capacity - tokens
-        A_log[0] = 12.0
-        candidates = records.clone()
-        reference = records.clone()
-
-        def verify(arena, indices, solution):
-            return gdn_decode_mtp(
-                q, k, v, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
-                initial_state=state, initial_state_indices=indices,
-                scale=-0.25, use_qk_l2norm=normalize, tree_ancestors=None,
-                num_householder=1, decay_lower_bound=None, solution=solution,
-                pending_replay=GdnRetainedReplay(
-                    arena, slots[:batch], previous[:batch], lengths
-                ),
-            )  # fmt: skip
-
+        inputs = _retained_inputs(batch, tokens, state_dtype, dim, capacity, normalize)
+        state = inputs["initial_state"]
+        original = state.clone()
+        replay = inputs["pending_replay"]
+        reference = replace(replay, records=replay.records.clone())
         with recorded_triton_launches() as launches:
-            actual = verify(candidates, pages[:batch], None)
+            actual = gdn_decode_mtp(**inputs)
         assert "gluon_gdn_decode_mtp_retained_gfx950" in launches
-        expected = verify(reference, pages[:batch].contiguous(), "triton")
+        assert ("gluon_gdn_decode_mtp_retained_products_gfx950" in launches) == shared
+        inputs["initial_state_indices"] = inputs["initial_state_indices"].contiguous()
+        inputs["pending_replay"] = reference
+        expected = gdn_decode_mtp(**inputs, solution="triton")
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        torch.testing.assert_close(candidates, reference, atol=0, rtol=0)
+        torch.testing.assert_close(
+            replay.records, reference.records, atol=0, rtol=0, equal_nan=True
+        )
         torch.testing.assert_close(state, original, atol=0, rtol=0)
 
-    check(1, 4)
-    with assert_no_triton_compile(gluon_gdn_decode_mtp_retained_gfx950):
-        check(4, 3)
-        check(2, 2)
-        check(1, 1)
+    check(first_batch, 4)
+    with assert_no_triton_compile(
+        gluon_gdn_decode_mtp_retained_gfx950,
+        gluon_gdn_decode_mtp_retained_products_gfx950,
+    ):
+        check(first_batch + 3, 3)
+        check(first_batch + 1, 2)
+        check(first_batch, 1)
+
+
+def test_retained_products_far_slot():
+    inputs = _retained_inputs(96, 4, torch.bfloat16, D, 16, True)
+    replay = inputs["pending_replay"]
+    start = 2**31 // replay.records.stride(0) + 1
+    count = start + replay.records.shape[0]
+    if torch.cuda.mem_get_info()[0] < count * replay.records.stride(0) * 4 + 2**26:
+        pytest.skip("requires room for a record offset above 2**31 FP32 elements")
+    far = replay.records.new_empty((count, *replay.records.shape[1:]))
+    far[start:].copy_(replay.records)
+    expected = gdn_decode_mtp(**inputs)
+    inputs["pending_replay"] = replace(
+        replay,
+        records=far,
+        slots=torch.where(replay.slots == 0, 0, start + replay.slots),
+    )
+    with recorded_triton_launches() as launches:
+        actual = gdn_decode_mtp(**inputs)
+    assert "gluon_gdn_decode_mtp_retained_products_gfx950" in launches
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(
+        far[start:], replay.records, atol=0, rtol=0, equal_nan=True
+    )
+
+
+def _check_retained_scratch():
+    # On ROCm a private pool stands in for the persistent input region.
+    pool = torch.cuda.MemPool()
+    with torch.cuda.use_mem_pool(pool):
+        inputs = _retained_inputs(96, 4, torch.bfloat16, D, 16, True)
+    replay = inputs["pending_replay"]
+    with recorded_triton_launches() as launches:
+        expected = gdn_decode_mtp(**inputs).cpu()
+    assert "gluon_gdn_decode_mtp_retained_products_gfx950" in launches
+    records = replay.records.cpu()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = gdn_decode_mtp(**inputs)
+    addresses = replay.records.data_ptr(), output.data_ptr()
+    for _ in range(3):
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        ordinary = sum(
+            s["total_size"]
+            for s in torch.cuda.memory_snapshot()
+            if s["device"] == torch.cuda.current_device()
+            and tuple(s["segment_pool_id"]) == (0, 0)
+        )
+        assert ordinary == 0
+        assert (replay.records.data_ptr(), output.data_ptr()) == addresses
+        torch.testing.assert_close(
+            gdn_decode_mtp(**inputs).cpu(), expected, atol=0, rtol=0
+        )
+        replay.records[:, -4:] = torch.nan
+        output.fill_(torch.nan)
+        graph.replay()
+        torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
+        torch.testing.assert_close(
+            replay.records.cpu(), records, atol=0, rtol=0, equal_nan=True
+        )
+
+
+def test_retained_scratch_releases_between_replays():
+    # Isolate ordinary allocations from other tests in the same process.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from amd.gfx950.ops.attention.test_gluon_gdn_decode_gfx950 "
+            "import _check_retained_scratch; _check_retained_scratch()",
+        ],
+        cwd=Path(__file__).resolve().parents[4],
+        check=True,
+        timeout=600,
+    )
