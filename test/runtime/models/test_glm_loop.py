@@ -924,18 +924,31 @@ def test_loop_rejects_layouts_that_scatter_rows(layout, message):
         glm_loop.GlmLoopModel(config, Mapping(rank=0, **layout))
 
 
+def _plan_routes(layer):
+    from tokenspeed_kernel.ops.moe.block_scaled import block_scaled_moe_routes_plan
+
+    routes = block_scaled_moe_routes_plan(
+        formats=("mxfp8", "mxfp8"),
+        hidden=6144,
+        intermediate=256,
+        device=torch.device("cuda"),
+        solution="gluon",
+    )
+    layer.mlp.experts.plan["block_scaled_routes"] = replace(routes, w13_tiled=True)
+
+
 @pytest.fixture
 def target(monkeypatch):
     if not current_platform().is_cdna4:
         pytest.skip("requires the gfx950 route plan")
-    from tokenspeed_kernel.ops.moe.block_scaled import block_scaled_moe_routes_plan
-
     mapping = Mapping(
         rank=0, world_size=8, attn_tp_size=8, dense_tp_size=8, moe_tp_size=8, nnodes=1
     )
     monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
     monkeypatch.setitem(global_server_args_dict, "enable_memory_saver", False)
     monkeypatch.setattr(torch.cuda, "Stream", lambda: None)
+    # get_rope shares its tables, and a GPU test moves them to its device.
+    monkeypatch.setattr(rotary_embedding, "_ROPE_DICT", {})
     monkeypatch.setattr(
         glm_loop, "prepare_fp8_linear_weight_scales", lambda model: None
     )
@@ -975,14 +988,7 @@ def target(monkeypatch):
             if attn.indexer is not None:
                 attn.indexer.set_wk_weights_proj_loaded()
     for layer in model.model.layers[1:]:
-        routes = block_scaled_moe_routes_plan(
-            formats=("mxfp8", "mxfp8"),
-            hidden=6144,
-            intermediate=256,
-            device=torch.device("cuda"),
-            solution="gluon",
-        )
-        layer.mlp.experts.plan["block_scaled_routes"] = replace(routes, w13_tiled=True)
+        _plan_routes(layer)
     return model
 
 
@@ -1057,12 +1063,28 @@ def test_prefill_topk_warmup_takes_the_indexer_weight_dtype(target, monkeypatch)
     assert warmed["weights"].dtype == served.weights.dtype == torch.float32
 
 
-def test_monokernel_switch(target, caplog):
+@pytest.fixture
+def draft(target):
+    """The draft of ``target``, and its regular build."""
+    models = []
+    for switch in (True, False):
+        target.config.decode_monokernel = switch
+        with torch.device("meta"), set_default_torch_dtype(torch.bfloat16):
+            model = glm_loop.GlmLoopForConditionalGenerationNextN(
+                target.config, target.mapping, target.quant_config
+            )
+        models.append(model)
+    target.config.decode_monokernel = True
+    _plan_routes(models[0].model.decoder)
+    return models
 
+
+def test_monokernel_switch(target, caplog):
     arch = ["GlmLoopForConditionalGeneration"]
-    assert not draft_takes_decode_monokernel(
-        True, arch, ["GlmLoopForConditionalGenerationNextN"]
-    )
+    nextn = ["GlmLoopForConditionalGenerationNextN"]
+    assert draft_takes_decode_monokernel(True, arch, nextn)
+    assert not draft_takes_decode_monokernel(False, arch, nextn)
+    assert not draft_takes_decode_monokernel(True, ["GlmMoeDsaForCausalLM"], nextn)
     with caplog.at_level("INFO"):
         target.post_quant_warmup()
     assert (
@@ -1077,17 +1099,114 @@ def test_monokernel_switch(target, caplog):
         in caplog.messages
     )
 
+    target.config.decode_monokernel = False
     with torch.device("meta"), set_default_torch_dtype(torch.bfloat16):
-        draft = glm_loop.GlmLoopModelNextN(
-            target.config, target.mapping, target.quant_config
-        )
-        target.config.decode_monokernel = False
         regular = glm_loop.GlmLoopModel(
             target.config, target.mapping, target.quant_config
         )
+    assert type(regular.layers[1]) is glm_loop.GlmLoopDecoderLayer
+
+
+def test_draft_monokernel_switch(draft, caplog):
+    from tokenspeed.runtime.models import glm_loop_monokernel as mk
+
+    draft, regular = draft
+    regular.config.decode_monokernel = False
+    regular.post_quant_warmup()
+    assert type(regular.model.decoder) is glm_loop.GlmLoopDecoderLayer
+    draft.config.decode_monokernel = True
+    with caplog.at_level("INFO"):
+        draft.post_quant_warmup()
+    layer = draft.model.decoder
+    assert type(layer) is mk.GlmLoopMonokernelDraftDecoderLayer
     assert (
-        type(draft.decoder) is type(regular.layers[1]) is glm_loop.GlmLoopDecoderLayer
+        "GLM Loop decode monokernel: packed the draft layer's MoE launch"
+        in caplog.messages
     )
+    assert layer.ffn_launches.keys() == set(range(1, 17))
+
+    layer.mlp.router_topk_fused = True
+    with pytest.raises(ValueError, match="1 GLM Loop draft MoE layers have no mono"):
+        draft.post_quant_warmup()
+
+
+@pytest.mark.parametrize(
+    "mode, rows, launched",
+    [
+        *((ForwardMode.DECODE, rows, True) for rows in (1, 4, 16)),
+        (ForwardMode.DECODE, 17, False),
+        (ForwardMode.EXTEND, 4, False),
+        (ForwardMode.IDLE, 0, False),
+    ],
+)
+def test_draft_moe_launch_takes_the_regular_experts(
+    draft, monkeypatch, mode, rows, launched
+):
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import draft_moe
+
+    draft[0].post_quant_warmup()
+    layer = draft[0].model.decoder
+    layer.comm_manager = CpuComm()
+    topk = SimpleNamespace(topk_ids=object(), topk_weights=object())
+    hidden = torch.arange(rows, dtype=torch.float32)[:, None]
+    launches = []
+
+    def route(rows_in):
+        assert torch.equal(rows_in, hidden + 1)
+        return topk, None
+
+    def launch(plan, buffers, inputs, *, ticks, stuck):
+        assert plan == draft_moe.draft_moe_plan(rows, poll_timeout_shift=None)
+        assert buffers is layer.ffn_launches[rows].buffers
+        assert inputs.keys() == set(draft_moe.INPUT_KEYS)
+        assert inputs["ids"] is topk.topk_ids and inputs["gamma"] is topk.topk_weights
+        assert inputs["w13"] is layer.mlp.experts.w13_weight
+        assert inputs["shared_w2"] is layer.mlp.shared_experts.down_proj.weight
+        launches.append(rows)
+        return inputs["hidden"] * 2
+
+    monkeypatch.setattr(layer.mlp, "route", route)
+    monkeypatch.setattr(layer.mlp, "forward", lambda x, *args: x * 2)
+    monkeypatch.setattr(draft_moe, "launch_gluon_glm_loop_draft_moe_gfx950", launch)
+    ctx = SimpleNamespace(forward_mode=mode)
+    monkeypatch.setattr(layer, "defers_moe_combine", lambda *args: False)
+    out = layer.forward_mlp(hidden, None, ctx, rows, rows)
+    assert torch.equal(out, (hidden + 1) * 2 + 3)
+    assert launches == [rows] * launched
+
+
+@pytest.mark.skipif(
+    not current_platform().is_cdna4 or not torch.cuda.is_available(),
+    reason="requires a visible gfx950 GPU",
+)
+def test_draft_moe_launch_matches_the_regular_block(draft, monkeypatch):
+    """The rank partial is the regular block's, bit for bit."""
+    from tokenspeed.runtime.models import glm_loop_monokernel as mk
+
+    # The fixture replaces streams to build the model. The kernels need real ones.
+    monkeypatch.setattr(torch.cuda, "Stream", torch.cuda.streams.Stream)
+    generator = torch.Generator("cuda").manual_seed(5)
+    layer = draft[0].model.decoder.to_empty(device="cuda")
+    for name, param in layer.mlp.named_parameters():
+        if param.dtype == torch.uint8:
+            param.data.random_(114, 118, generator=generator)
+        else:
+            scale = 32 if param.dtype == torch.float8_e4m3fn else 1 / 64
+            for part in param.data.split(8):
+                values = torch.randn(part.shape, device="cuda", generator=generator)
+                part.copy_(values * scale)
+    # to_empty does not move this reference off the meta device.
+    layer.mlp.topk.topk_config.correction_bias = layer.mlp.gate.e_score_correction_bias
+    # The loader interleaves and tiles the gate and up rows of a bank.
+    layer.mlp.experts.process_weights_after_loading(layer.mlp.experts)
+    mk.pack_draft_monokernels(layer)
+    for rows in (1, 2, 4, 6, 8, 16):
+        for _ in range(4):
+            hidden = torch.randn((rows, 6144), device="cuda", generator=generator)
+            hidden = hidden.bfloat16()
+            regular = layer.mlp(hidden, rows, rows).view(torch.int16).clone()
+            partial = layer.launch_ffn(hidden)
+            assert torch.equal(partial.view(torch.int16), regular)
 
 
 def test_monokernel_pack_errors(target):

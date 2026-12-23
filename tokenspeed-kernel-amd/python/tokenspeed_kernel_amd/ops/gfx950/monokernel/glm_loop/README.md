@@ -8,9 +8,10 @@ run these launches (see [Serving](#serving)):
 | Attention front | `attn_layer.py` | QKV, norms, MLA prologue, index query |
 | Repeat attention | `repeat_attn.py`, `repeat_value.py` | History and loop window |
 | MoE FFN | `moe_ffn.py` | Router, routed and shared experts, rank sum |
+| Draft MoE | `draft_moe.py` | Routed and shared experts, rank sum |
 
-`routed_up.py`, `routed_mlp.py` and `moe_mlp.py` hold stages of the MoE FFN
-launch. They have no launch of their own. The plans follow the
+`routed_up.py`, `routed_mlp.py` and `moe_mlp.py` hold stages of the two MoE
+launches. They have no launch of their own. The plans follow the
 [monokernel design](../../../../../../../docs/design/monokernel.md).
 
 The projections read the regular row-major E4M3 weights and UE8M0 scales in
@@ -247,4 +248,8 @@ decode and MTP verification with 1–16 token rows.
 
 Startup checks every TP8 EP1 shard and binds the weights in place.
 Visits on the same stream share buffers per launch kind and row count.
-Dense FFNs, NextN and all other forward shapes keep their regular code.
+Dense FFNs and all other forward shapes keep their regular code.
+
+The MTP draft layer runs the regular router and top-k, then one `draft_moe`
+launch for the routed and shared experts. The router stage of `moe_ffn` sums in
+another order than the BLAS library, so it could change the draft's bits.

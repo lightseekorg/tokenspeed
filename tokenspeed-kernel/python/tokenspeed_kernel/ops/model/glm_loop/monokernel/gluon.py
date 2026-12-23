@@ -36,6 +36,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (
         attn_layer as _attn_layer,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (
+        draft_moe as _draft_moe,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import moe_ffn as _moe_ffn
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (
         repeat_attn as _repeat_attn,
@@ -119,6 +122,39 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             renormalize=True,
             ticks=None,
             stuck=None,
+        )
+
+    @register_kernel(
+        "monokernel",
+        "glm_loop_draft_moe_prepare",
+        name="gluon_glm_loop_draft_moe_prepare_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits=_TRAITS,
+    )
+    def gluon_glm_loop_draft_moe_prepare_gfx950(
+        rows: int, device: torch.device
+    ) -> tuple[Any, Any]:
+        plan = _draft_moe.draft_moe_plan(rows, poll_timeout_shift=None)
+        return plan, _moe_ffn.MoeFfnBuffers.allocate(plan, device)
+
+    @register_kernel(
+        "monokernel",
+        "glm_loop_draft_moe_decode",
+        name="gluon_glm_loop_draft_moe_decode_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits=_TRAITS,
+    )
+    def gluon_glm_loop_draft_moe_decode_gfx950(
+        plan: Any, buffers: Any, inputs: dict[str, torch.Tensor]
+    ) -> torch.Tensor:
+        return _draft_moe.launch_gluon_glm_loop_draft_moe_gfx950(
+            plan, buffers, inputs, ticks=None, stuck=None
         )
 
     @register_kernel(

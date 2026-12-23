@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.residual import gated_blend  # noqa: E402
 from tokenspeed_kernel_amd._triton import gluon, triton  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (  # noqa: E402
     attn_layer,
+    draft_moe,
     moe_ffn,
 )
 
@@ -73,13 +74,10 @@ def _attn_front(rows, kind):
     )
 
 
-def _moe_ffn(rows):
-    plan = moe_ffn.moe_ffn_plan(rows, poll_timeout_shift=None)
-    bf, q = torch.bfloat16, torch.float8_e4m3fn
-    inputs = dict(
-        hidden=_empty((rows, 6144), bf),
-        router_weight=_empty((256, 6144), bf),
-        router_bias=_empty((256,), torch.float32),
+def _expert_inputs(rows):
+    q = torch.float8_e4m3fn
+    return dict(
+        hidden=_empty((rows, 6144), torch.bfloat16),
         w13=_empty((256, 512, 6144), q),
         w13_scale=_empty((256, 512, 192), torch.uint8),
         w2=_empty((256, 6144, 256), q),
@@ -88,6 +86,28 @@ def _moe_ffn(rows):
         shared_w13_scale=_empty((512, 192), torch.uint8),
         shared_w2=_empty((6144, 256), q),
         shared_w2_scale=_empty((6144, 8), torch.uint8),
+    )
+
+
+def _draft_moe(rows):
+    plan = draft_moe.draft_moe_plan(rows, poll_timeout_shift=None)
+    inputs = dict(
+        _expert_inputs(rows),
+        ids=_empty((rows, 8), torch.int32),
+        gamma=_empty((rows, 8), torch.float32),
+    )
+    buffers = moe_ffn.MoeFfnBuffers.allocate(plan, "meta")
+    return plan, lambda: draft_moe.launch_gluon_glm_loop_draft_moe_gfx950(
+        plan, buffers, inputs, ticks=None, stuck=None
+    )
+
+
+def _moe_ffn(rows):
+    plan = moe_ffn.moe_ffn_plan(rows, poll_timeout_shift=None)
+    inputs = dict(
+        _expert_inputs(rows),
+        router_weight=_empty((256, 6144), torch.bfloat16),
+        router_bias=_empty((256,), torch.float32),
     )
     buffers = moe_ffn.MoeFfnBuffers.allocate(plan, "meta")
     return plan, lambda: moe_ffn.launch_gluon_glm_loop_moe_ffn_gfx950(
@@ -152,11 +172,14 @@ def _check_resident(compiled, ctas_per_cu):
 
 
 @pytest.mark.parametrize("rows", range(1, 17))
-@pytest.mark.parametrize("kind", ["S", "I", "Ib", "moe_ffn"])
+@pytest.mark.parametrize("kind", ["S", "I", "Ib", "moe_ffn", "draft_moe"])
 def test_every_cta_is_resident(monkeypatch, kind, rows):
     if kind == "moe_ffn":
         module, name = moe_ffn, "gluon_glm_loop_moe_ffn_gfx950"
         plan, launch = _moe_ffn(rows)
+    elif kind == "draft_moe":
+        module, name = draft_moe, "gluon_glm_loop_draft_moe_gfx950"
+        plan, launch = _draft_moe(rows)
     else:
         module, name = attn_layer, "gluon_glm_loop_attn_front_gfx950"
         plan, launch = _attn_front(rows, kind)

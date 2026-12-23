@@ -20,11 +20,12 @@
 
 """GLM-5.4 decode monokernels (``docs/design/monokernel.md``).
 
-Three launches serve a decode step of 1 to 16 token rows: the attention front
+Four launches serve decode steps of 1 to 16 token rows: the attention front
 (the projections, norms and cache writes before the sparse core), the MoE FFN,
-and the attention of a repeat visit, which reads the history and the loop
-window. The runtime prepares the first two once a row count after loading, and
-every layer shares the prepared buffers.
+the experts of the MTP draft, which keeps the regular router, and the attention
+of a repeat visit, which reads the history and the loop window. The runtime
+prepares the first three once a row count after loading, and the layers of a
+model share the prepared buffers.
 """
 
 from __future__ import annotations
@@ -39,10 +40,12 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 __all__ = [
     "GlmLoopLaunch",
     "glm_loop_attn_front_decode",
+    "glm_loop_draft_moe_decode",
     "glm_loop_moe_ffn_decode",
     "glm_loop_monokernel_served",
     "glm_loop_repeat_attn_decode",
     "prepare_glm_loop_attn_front",
+    "prepare_glm_loop_draft_moe",
     "prepare_glm_loop_moe_ffn",
 ]
 
@@ -97,6 +100,12 @@ def prepare_glm_loop_moe_ffn(rows: int, device: torch.device) -> GlmLoopLaunch:
     return GlmLoopLaunch(_select("glm_loop_moe_ffn_decode", rows), plan, buffers)
 
 
+def prepare_glm_loop_draft_moe(rows: int, device: torch.device) -> GlmLoopLaunch:
+    """Plan the draft's experts for ``rows`` token rows and allocate the buffers."""
+    plan, buffers = _select("glm_loop_draft_moe_prepare", rows)(rows, device)
+    return GlmLoopLaunch(_select("glm_loop_draft_moe_decode", rows), plan, buffers)
+
+
 def glm_loop_attn_front_decode(
     launch: GlmLoopLaunch, inputs: dict[str, torch.Tensor]
 ) -> dict[str, torch.Tensor]:
@@ -120,6 +129,22 @@ def glm_loop_moe_ffn_decode(
 ) -> dict[str, torch.Tensor]:
     """Run a prepared MoE FFN on ``hidden`` and the layer's weights by role.
     ``partial`` of the result is this rank's output before the all-reduce."""
+    return launch.decode(launch.plan, launch.buffers, inputs)
+
+
+def glm_loop_draft_moe_decode(
+    launch: GlmLoopLaunch, inputs: dict[str, torch.Tensor]
+) -> torch.Tensor:
+    """Run the draft's routed and shared experts.
+
+    Args:
+        launch: From :func:`prepare_glm_loop_draft_moe`.
+        inputs: ``hidden``, the regular router's int32 top-k ``ids`` and FP32
+            ``gamma`` ``[rows, 8]``, and the layer's expert weights by role.
+
+    Returns:
+        This rank's BF16 output ``[rows, hidden]`` before the all-reduce.
+    """
     return launch.decode(launch.plan, launch.buffers, inputs)
 
 

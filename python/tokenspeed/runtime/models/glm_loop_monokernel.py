@@ -28,10 +28,12 @@ import torch
 from tokenspeed_kernel.ops.model.glm_loop.monokernel import (
     GlmLoopLaunch,
     glm_loop_attn_front_decode,
+    glm_loop_draft_moe_decode,
     glm_loop_moe_ffn_decode,
     glm_loop_monokernel_served,
     glm_loop_repeat_attn_decode,
     prepare_glm_loop_attn_front,
+    prepare_glm_loop_draft_moe,
     prepare_glm_loop_moe_ffn,
 )
 from tokenspeed_kernel.platform import current_platform
@@ -391,11 +393,38 @@ class GlmLoopMonokernelDecoderLayer(GlmLoopDecoderLayer):
 
         comm = self.comm_manager
         hidden_states = comm.pre_mlp_comm(hidden_states, ctx)
-        outputs = glm_loop_moe_ffn_decode(
-            self.ffn_launches[rows], {"hidden": hidden_states, **self.ffn_weights}
-        )
-        hidden_states, _ = comm.post_mlp_fused(outputs["partial"], residual, ctx)
+        partial = self.launch_ffn(hidden_states)
+        hidden_states, _ = comm.post_mlp_fused(partial, residual, ctx)
         return hidden_states
+
+    def launch_ffn(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This rank's partial MoE output for 1 to 16 rows."""
+        outputs = glm_loop_moe_ffn_decode(
+            self.ffn_launches[hidden_states.shape[0]],
+            {"hidden": hidden_states, **self.ffn_weights},
+        )
+        return outputs["partial"]
+
+
+class GlmLoopMonokernelDraftDecoderLayer(GlmLoopMonokernelDecoderLayer):
+    """The MTP draft's layer. Its launch takes the regular router's experts:
+    the router inside the target's launch sums in another order."""
+
+    @property
+    def attention_cls(self):
+        return GlmLoopAttention
+
+    def launch_ffn(self, hidden_states):
+        topk, _ = self.mlp.route(hidden_states)
+        return glm_loop_draft_moe_decode(
+            self.ffn_launches[hidden_states.shape[0]],
+            dict(
+                self.ffn_weights,
+                hidden=hidden_states,
+                ids=topk.topk_ids,
+                gamma=topk.topk_weights,
+            ),
+        )
 
 
 def pack_monokernels(layers: torch.nn.ModuleList) -> None:
@@ -448,13 +477,38 @@ def pack_monokernels(layers: torch.nn.ModuleList) -> None:
     )
 
 
-def _prepare_launches(device: torch.device, kinds: set[str]):
+def pack_draft_monokernels(layer: GlmLoopMonokernelDraftDecoderLayer) -> None:
+    """Check the draft layer's shard and install its launches."""
+    try:
+        weights = _weights(layer)
+    except NoMonokernel as exc:
+        raise ValueError(
+            unserved_error("GLM Loop draft MoE", {layer.layer_id: exc.reasons})
+        ) from exc
+    layer.ffn_weights = {
+        name: weight
+        for name, weight in weights.items()
+        if not name.startswith("router_")
+    }
+    device = layer.input_layernorm.weight.device
+    with _workspace(device):
+        for rows in range(1, _MAX_ROWS + 1):
+            layer.ffn_launches[rows] = prepare_glm_loop_draft_moe(rows, device)
+    logger.info("GLM Loop decode monokernel: packed the draft layer's MoE launch")
+
+
+def _workspace(device: torch.device):
+    """The memory region of the launches' persistent buffers."""
     saver = TorchMemorySaverAdapter.create(
         enable=global_server_args_dict["enable_memory_saver"], device=device.type
     )
+    return saver.named_region("workspace")
+
+
+def _prepare_launches(device: torch.device, kinds: set[str]):
     ffns = {}
     fronts = {kind: {} for kind in sorted(kinds)}
-    with saver.named_region("workspace"):
+    with _workspace(device):
         for rows in range(1, _MAX_ROWS + 1):
             ffns[rows] = prepare_glm_loop_moe_ffn(rows, device)
             for kind, launches in fronts.items():

@@ -850,6 +850,15 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
 class GlmLoopModelNextN(GlmMoeDsaModelNextN):
     decoder_cls = GlmLoopDecoderLayer
 
+    def __init__(self, config, mapping, quant_config=None) -> None:
+        if config.decode_monokernel:
+            from tokenspeed.runtime.models.glm_loop_monokernel import (
+                GlmLoopMonokernelDraftDecoderLayer,
+            )
+
+            self.decoder_cls = GlmLoopMonokernelDraftDecoderLayer
+        super().__init__(config, mapping, quant_config)
+
 
 class GlmLoopForConditionalGenerationNextN(GlmMoeDsaForCausalLMNextN):
     model_cls = GlmLoopModelNextN
@@ -860,13 +869,19 @@ class GlmLoopForConditionalGenerationNextN(GlmMoeDsaForCausalLMNextN):
     ) -> None:
         super().__init__(get_hf_text_config(config), mapping, quant_config)
 
+    def post_quant_warmup(self) -> None:
+        _warmup_mega_moe(self.model)
+        if self.config.decode_monokernel:
+            from tokenspeed.runtime.models.glm_loop_monokernel import (
+                pack_draft_monokernels,
+            )
+
+            initialize_communication(lambda: pack_draft_monokernels(self.model.decoder))
+
     def _map_checkpoint_name(self, raw_name: str) -> str | None:
         return super()._map_checkpoint_name(
             raw_name.replace("model.language_model.", "model.", 1)
         )
-
-    def post_quant_warmup(self) -> None:
-        _warmup_mega_moe(self.model)
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         return _prepare_prefill_all_reduce(
