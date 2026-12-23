@@ -711,13 +711,24 @@ class DevicePolicy:
         # A tree round's verify_num, tagged as go_host (select_verify stores
         # it). Only where the host launches each depth: device-chained rounds
         # (CUDA) never read it, so their select_verify stores nothing.
-        # (_init_verify_caps reads it.)
         self.publishes_verify_num = (
             not self.chain and not eagle_harness_device_chain_available()
         )
         # The cost data's batch sizes, ascending.
         self.cost_batch_sizes = tuple(sorted(cost_data))
-        self._init_verify_caps(w_table, verify_num)
+        # Each live batch size's verify width caps per context bucket (index
+        # 0..max_bs): a round's verify cap is its (cap batch size, context
+        # bucket) entry (next_round).
+        self._w_caps = self._verify_caps(
+            w_table, verify_num, self.max_bs, self.publishes_verify_num, self.chain
+        )
+        self.w_table_buckets = len(self._w_caps[0]) if len(self._w_caps[0]) > 1 else 0
+        self.w_table_step = w_table.step if self.w_table_buckets else 1
+        # Each live batch size's widest verify width cap (index 0..max_bs).
+        self.verify_cap = [max(row) for row in self._w_caps]
+        # The round's verify cap (state ``_VERIFY_CAP``, 0: none) as last
+        # written (on the host).
+        self._verify_cap_host = 0
         self._tables = _build_tables(self, cost_data, self.max_bs)
         # Loaded here: the first launch may be inside a graph capture.
         eagle_harness_policy_load()
@@ -774,35 +785,37 @@ class DevicePolicy:
         self.ranked = self._ranked
         self.flat = self._state[_FLAT : _FLAT + 1]
 
-    def _init_verify_caps(self, w_table: WTable | None, verify_num: int) -> None:
+    @staticmethod
+    def _verify_caps(
+        w_table: WTable | None,
+        verify_num: int,
+        max_bs: int,
+        publishes_verify_num: bool,
+        chain: bool,
+    ) -> list[list[int]]:
         """The verify width table's (``w_table``, None: no cap) caps per (live
-        batch size, context bucket): a round's verify cap is its (cap batch
-        size, context bucket) entry (next_round), which bounds its verify
-        floor, verify_num and history; each batch size's widest bounds its
-        starting history. Only a published verify_num is capped: elsewhere
-        a table would only bound the history (and the verify floor) of
-        full-window verifies."""
-        if w_table is not None and not self.publishes_verify_num:
-            rounds = "chains" if self.chain else "device-chained tree rounds"
+        batch size 0..``max_bs``, context bucket), one column when no batch
+        size's vary with the context. A round's cap bounds its verify floor,
+        verify_num and history; each batch size's widest bounds its starting
+        history. Only a published verify_num is capped: elsewhere a table
+        would only bound the history (and the verify floor) of full-window
+        verifies.
+
+        Raises:
+            ValueError: A table for rounds that publish no verify_num.
+        """
+        if w_table is not None and not publishes_verify_num:
+            rounds = "chains" if chain else "device-chained tree rounds"
             raise ValueError(
                 f"EAGLE-Harness: {rounds} verify the full window: no verify "
                 "width table caps them"
             )
-        w_caps = [[verify_num]] * (self.max_bs + 1)
-        if w_table is not None:
-            w_caps = w_table_caps(w_table, self.max_bs, verify_num)
-        # Each live batch size's caps per context bucket (index 0..max_bs; one
-        # column when no batch size's vary with the context).
+        if w_table is None:
+            return [[verify_num]] * (max_bs + 1)
+        w_caps = w_table_caps(w_table, max_bs, verify_num)
         if all(min(row) == max(row) for row in w_caps):
-            w_caps = [row[:1] for row in w_caps]
-        self._w_caps = w_caps
-        self.w_table_buckets = len(w_caps[0]) if len(w_caps[0]) > 1 else 0
-        self.w_table_step = w_table.step if self.w_table_buckets else 1
-        # Each live batch size's widest verify width cap (index 0..max_bs).
-        self.verify_cap = [max(row) for row in w_caps]
-        # The round's verify cap (state ``_VERIFY_CAP``, 0: none) as last
-        # written (on the host).
-        self._verify_cap_host = 0
+            return [row[:1] for row in w_caps]
+        return w_caps
 
     def next_round(
         self,

@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -47,6 +48,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
     DEFAULT_SPECULATIVE_CAPTURE_SIZE,
     read_full_window,
     verify_graph_width,
+    write_full_window,
 )
 
 register_cuda_ci(est_time=2, suite="runtime-1gpu")
@@ -289,6 +291,49 @@ def test_a_full_window_batch_measures_full_window_verifies() -> None:
     # so does every width's timing.
     full = [verify_graph_width(16, w, 32, full_only=True) for w in widths]
     assert full == [32] * len(widths)
+
+
+def test_measure_batch_keeps_the_engines_full_window_record_with_the_cost(
+    tmp_path, monkeypatch
+) -> None:
+    """measure_batch copies the engine's record of a batch (test/bs_<n>) to
+    its cost (cost/bs_<n>), where offline_w reads it, before timing a width; a
+    batch the engine kept no record for fails rather than guessing."""
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+
+    class Timed(Exception):
+        """The batch's first attention timing began."""
+
+    def attention_samples(**_):
+        raise Timed
+
+    class Engine:
+        """Serves the batch, recording ``full_window`` (None: no record)."""
+
+        def __init__(self, full_window: bool | None) -> None:
+            self.full_window = full_window
+
+        def generate(self, requests) -> None:
+            if self.full_window is not None:
+                write_full_window(str(tmp_path / "test" / "bs_16"), self.full_window)
+
+    monkeypatch.setattr(measure_run, "attention_samples", attention_samples)
+    args = SimpleNamespace(
+        run_dir=str(tmp_path), compute_intensity="high_intensity", tp_size=1,
+        topk=4, num_steps=12, num_draft_tokens=16, fast=True, context_step=1024,
+        context_stop=4096, attention_backend="mha", kv_cache_dtype="auto",
+    )  # fmt: skip
+    model = SimpleNamespace(num_attention_heads=8, num_key_value_heads=2, head_dim=128)
+    cost_dir = str(tmp_path / "cost" / "bs_16")
+    with pytest.raises(RuntimeError, match="no full-window record"):
+        measure_run.measure_batch(args, Engine(None), [1, 2, 3], 16, model, model)
+    assert read_full_window(cost_dir) is None
+    for full_window in (True, False):
+        with pytest.raises(Timed):
+            measure_run.measure_batch(
+                args, Engine(full_window), [1, 2, 3], 16, model, model
+            )
+        assert read_full_window(cost_dir) is full_window
 
 
 def _measure_run_engines(monkeypatch, *argvs: list[str]) -> list[list[str]]:
