@@ -52,6 +52,9 @@ from tokenspeed.runtime.layers.attention.backends.support import (
     CudaGraphSupport,
     TreeSupport,
 )
+from tokenspeed.runtime.layers.attention.chunk import (
+    build_chunked_prefill_metadata_arrays,
+)
 from tokenspeed.runtime.layers.attention.dcp.cache import PrefixHistoryGather
 from tokenspeed.runtime.utils.common import ceil_div
 
@@ -625,6 +628,20 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
 
 class PagedMLABackend(PagedAttentionBackend):
     """An MLA leaf: extend requests lead, decode requests follow them."""
+
+    def warmup_prefill_kernels(self) -> None:
+        """Compile the cached-prefix chunk planning an extend over a prefix
+        runs (``build_chunked_prefill_metadata_arrays``); the startup's
+        extends carry no prefix. One request's one-token prefix resolves the
+        null page's slot into a scratch index list."""
+        super().warmup_prefill_kernels()
+        prefix_lens = torch.ones(1, dtype=torch.int32, device=self.device)
+        build_chunked_prefill_metadata_arrays(
+            prefix_lens,
+            prefix_lens.cpu(),
+            torch.zeros((1, 1), dtype=torch.int32, device=self.device),
+            self.kernel_page_size,
+        )
 
     def validate_cache_group_read_range(
         self, cache_pool: CachePool, group_id: str

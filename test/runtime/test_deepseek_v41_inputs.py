@@ -1239,8 +1239,12 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         assert "engram_token_mask" not in vars(ctx)
         events.append("forward")
 
+    class Model(nn.Module):
+        def forward(self, ctx, input_ids, positions, **kwargs):
+            return forward(ctx, input_ids, positions, **kwargs)
+
     runner = ModelRunner.__new__(ModelRunner)
-    runner.model = SimpleNamespace(forward=forward)
+    runner.model = Model()
     runner.is_generation = True
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = ib.device
