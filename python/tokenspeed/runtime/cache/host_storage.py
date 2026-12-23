@@ -294,7 +294,12 @@ class HostL2Allocator(Protocol):
         ...
 
     def allocate(self, nbytes: int) -> torch.Tensor:
-        """Return an aligned pinned CPU uint8 vector whose storage owns the pin."""
+        """Return an aligned pinned CPU uint8 vector whose storage owns the pin.
+
+        The tensor and its views must report is_pinned() from the actual
+        registered storage. Copies into pageable storage must report False,
+        even when they inherit the tensor subclass.
+        """
         ...
 
 

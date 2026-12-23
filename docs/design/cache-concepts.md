@@ -357,11 +357,15 @@ from `available_bytes` so all ranks finish the capacity check. The allocator rep
 payload capacity per rank sharing the external pool, including any page rounding.
 All ranks must agree on the block count and fit the full requested size.
 Snapshots and slot-state rows still count against ordinary Host memory.
+An external L2 with neither reservation needs no ordinary Host memory budget,
+even when the available share falls below the per-rank headroom.
 
 The allocator returns a pinned CPU byte vector of exactly the requested
 length, aligned to 4 KiB when required. Its storage owns the registration
 through the last view and any peer references. The tensor and its views
-must report the registration through `is_pinned()`.
+must report the registration through `is_pinned()`, keyed to the actual
+registered storage. Copies into pageable storage must report `False`, even
+when they inherit the tensor subclass.
 
 On NVIDIA, a positive registration chunk size applies to both Host L2 and
 the retraction snapshot page pool. Each pool has a separate contiguous,

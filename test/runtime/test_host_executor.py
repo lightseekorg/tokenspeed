@@ -186,6 +186,86 @@ def test_external_l2_ranks_agree_before_refusing_capacity(tmp_path):
     )
 
 
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("snapshot", [False, True])
+@pytest.mark.parametrize("free_gib", [8, 64])
+def test_external_l2_ordinary_memory_budget(monkeypatch, external, snapshot, free_gib):
+    import torch
+
+    from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+    from tokenspeed.runtime.cache.transfer import lanes
+    from tokenspeed.runtime.cache.transfer.layout import (
+        CacheField,
+        CacheGroupLayout,
+        CacheTransferLayout,
+    )
+
+    # Model low ordinary RAM without consuming the test host's memory.
+    memory = lanes.psutil.virtual_memory()._replace(available=free_gib << 30)
+    monkeypatch.setattr(lanes.psutil, "virtual_memory", lambda: memory)
+    monkeypatch.setattr(lanes, "cgroup_memory_headroom", lambda: None)
+
+    class Pool:
+        def available_bytes(self, ranks):
+            return 4096 // ranks
+
+        def allocate(self, nbytes):
+            return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+
+    field = CacheField("k", 0, 0, 32, 32)
+    layout = CacheTransferLayout(
+        5,
+        (CacheGroupLayout("kv", 1, (field,)),),
+        (torch.empty(6 * 32, dtype=torch.uint8),),
+        (("k",),),
+    )
+    snapshot_pool = (
+        RetractionPoolRequest(
+            host_gb=0,
+            ratio=1,
+            max_retracted_requests=1,
+            tail_lcm_blocks_per_request=1,
+        )
+        if snapshot
+        else NO_POOL
+    )
+    refused = free_gib == 8 and (not external or snapshot)
+    with (
+        pytest.raises(ValueError, match="Not enough Host memory")
+        if refused
+        else nullcontext()
+    ):
+        executor = HostCacheExecutor(
+            _SyntheticPool(layout),
+            l2_tier=True,
+            host_ratio=2,
+            host_size_gb=0,
+            host_l2_allocator=Pool() if external else None,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
+            snapshot_pool=snapshot_pool,
+            slot_state_exporters=() if snapshot else None,
+            io_backend="direct",
+            huffman_config=None,
+            block_alignment=1,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=1,
+            world_cpu_group=None,
+        )
+    if not refused:
+        assert executor.num_host_pages == 11
+        buffer = executor.host_storage.host_buffer
+        assert buffer.numel() == 320 and buffer.is_pinned()
+        buffer.fill_(23)
+        assert buffer.tolist() == [23] * 320
+        assert (executor.snapshot_storage is not None) == snapshot
+        if snapshot:
+            assert executor.snapshot_storage.host_buffer.is_pinned()
+
+
 def _ratio_alignment_rank(rank, rendezvous):
     torch = import_module("torch")
     # Import the executor before the group exists. Its imports reach

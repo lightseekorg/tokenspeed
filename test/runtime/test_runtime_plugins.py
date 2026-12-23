@@ -463,15 +463,22 @@ def test_external_host_l2_storage_and_views(isolated, monkeypatch):
     )
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 
+    registered_storage = {}
+
     class PinnedTensor(torch.Tensor):
         def is_pinned(self):
-            return True
+            storage = self.untyped_storage()
+            return (
+                registered_storage.get(storage.data_ptr()) == storage.nbytes()
+                or super().is_pinned()
+            )
 
     class Allocator:
         def allocate(self, nbytes):
-            return torch.arange(nbytes, dtype=torch.uint8, device="cpu").as_subclass(
-                PinnedTensor
-            )
+            buffer = torch.arange(nbytes, dtype=torch.uint8, device="cpu")
+            storage = buffer.untyped_storage()
+            registered_storage[storage.data_ptr()] = storage.nbytes()
+            return buffer.as_subclass(PinnedTensor)
 
     monkeypatch.setattr(registry, "_HOST_L2_ALLOCATORS", {})
     args = SimpleNamespace(device="fixture")
@@ -510,6 +517,11 @@ def test_external_host_l2_storage_and_views(isolated, monkeypatch):
             HostCacheStorage(layout, **(options | conflict))
     storage = HostCacheStorage(layout, **options)
     tail = storage.host_buffer[32:]
+    assert storage.host_buffer.is_pinned()
+    assert tail.detach().is_pinned()
+    for copy in (tail.clone(), tail.to(device="cpu", copy=True)):
+        assert copy.tolist() == tail.tolist()
+        assert not copy.is_pinned()
     del storage, allocator
     assert tail.tolist() == list(range(32, 64))
     assert tail.is_pinned()

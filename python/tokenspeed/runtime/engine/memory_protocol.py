@@ -61,7 +61,7 @@ def check_memory_protocol(
         else WEIGHT_UPDATE_PROTOCOL
     )
     # Preserve the original integer handshake for built-in allocation. External
-    # pools add a NUMA collective, so all ranks must select the same backend.
+    # pools size and refuse L2 differently, so all ranks must select the same backend.
     local: int | tuple[int, str] = protocol
     if host_l2_allocator is not None:
         cls = type(host_l2_allocator)

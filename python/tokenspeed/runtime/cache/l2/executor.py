@@ -297,7 +297,7 @@ def _min_over_ranks(value: int, cpu_group) -> int:
 
 
 def _ranks_on_numa_node(numa_node: int | None, nprocs_per_node: int, cpu_group) -> int:
-    """Count local ranks sharing this node or the unbound process-policy pool."""
+    """Count local ranks sharing this NUMA node."""
     if cpu_group is None or nprocs_per_node == 1:
         return nprocs_per_node
     # Even ranks without a NUMA binding must join the collective. World
@@ -677,12 +677,15 @@ class HostCacheExecutor:
             if host_l2_allocator is None
             else 0
         )
-        check_host_memory(
-            l2_pinned_bytes + pool_pinned_bytes,
-            share_bytes=share_bytes,
-            share_source=share_source,
-            purpose="the compact Host cache",
-        )
+        # An external L2 with no snapshot pool pins no ordinary Host memory,
+        # even when the per-rank share is negative after headroom.
+        if host_l2_allocator is None or pool_pinned_bytes:
+            check_host_memory(
+                l2_pinned_bytes + pool_pinned_bytes,
+                share_bytes=share_bytes,
+                share_source=share_source,
+                purpose="the compact Host cache",
+            )
         if chunked_registration and fitting_l2_blocks < host_lcm_blocks:
             # A peer failed its local budget check. Do not pin on the
             # remaining ranks when even one block or an explicit size fails.
