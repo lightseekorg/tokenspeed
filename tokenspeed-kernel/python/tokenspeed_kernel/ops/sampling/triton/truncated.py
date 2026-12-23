@@ -150,7 +150,7 @@ def _scatter_support(
 @triton.jit
 def _draw(Ids, Logq, Slots, Seeds, Offsets, Out, K: tl.constexpr):
     # The same token-keyed Gumbels as the dense, unfiltered pool path.
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     slot = tl.load(Slots + row)
     seed = tl.load(Seeds + slot).to(tl.int64)
     position = tl.load(Offsets + slot).to(tl.int64)
