@@ -705,7 +705,15 @@ class K3AttnComm:
         if supported.item() == 0:
             logger.info(f"K3 AttnRes junctions not armed: {error}")
             return False
-        K3AttnComm.attnres_junction = AttnResJunction(group, max_rows, self.hidden_size)
+        saver = TorchMemorySaverAdapter.create(
+            enable=global_server_args_dict["enable_memory_saver"],
+            device=global_server_args_dict["device"],
+        )
+        # Its tables and Lamport rows survive a memory release; the symmetric buffers keep the communication lifecycle.
+        with saver.named_region("runtime_states"):
+            K3AttnComm.attnres_junction = AttnResJunction(
+                group, max_rows, self.hidden_size
+            )
         logger.info(f"K3 AttnRes junctions prepared through M={max_rows}")
         return True
 
