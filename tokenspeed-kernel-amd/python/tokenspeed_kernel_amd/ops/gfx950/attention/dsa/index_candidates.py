@@ -57,9 +57,23 @@ _PREFILL_MIN_ROWS = 64
 _BALANCE_MIN_REQUESTS = 3
 _BALANCE_MAX_REQUESTS = 64
 # mxfp4 verify groups instead take a power-of-two count of programs per
-# request, about two per CU in all and at least 16 each.
+# request, about two per CU in all and at least 64 each so each program's
+# tile stride stays short at 16+ requests.
 _MXFP4_GROUP_PROGRAMS_PER_CU = 2
-_MXFP4_GROUP_MIN_SPLITS = 16
+_MXFP4_GROUP_MIN_SPLITS = 64
+
+
+def _mxfp4_group_splits(requests: int, chunks: int, compute_units: int) -> int:
+    """Programs per request for an mxfp4 verify group."""
+    return min(
+        chunks,
+        max(
+            _MXFP4_GROUP_MIN_SPLITS,
+            triton.next_power_of_2(
+                triton.cdiv(_MXFP4_GROUP_PROGRAMS_PER_CU * compute_units, requests)
+            ),
+        ),
+    )
 
 
 def _scores_prefill_rows(rows: int, requests: int | None, heads: int) -> bool:
@@ -233,18 +247,8 @@ def launch_gluon_dsa_index_candidates_gfx950(
     if mxfp4_groups:
         # Each program scans its share of the request's live span, so the
         # grid follows the GPU, not the compact list's width.
-        splits = min(
-            chunks,
-            max(
-                _MXFP4_GROUP_MIN_SPLITS,
-                triton.next_power_of_2(
-                    triton.cdiv(
-                        _MXFP4_GROUP_PROGRAMS_PER_CU
-                        * _device_compute_units(device_index),
-                        requests,
-                    )
-                ),
-            ),
+        splits = _mxfp4_group_splits(
+            requests, chunks, _device_compute_units(device_index)
         )
     else:
         splits = _fp8_rows_decode_splits(requests, chunks, waves, q.device)
@@ -260,6 +264,18 @@ def launch_gluon_dsa_index_candidates_gfx950(
         work_target = _device_compute_units(device_index) * waves
         grid = (requests, triton.cdiv(work_target, requests) + 1)
         batch_pad = 16 if requests <= 16 else _BALANCE_MAX_REQUESTS
+    q_format = _ROWS_Q_FORMATS[q.dtype]
+    use_buffer_load = _fp8_rows_buffer_load(index_k_cache)
+    use_buffer_store = logits.nbytes < 2**31
+    # Only pass REQUEST_ROTATE when the kernel takes its mxfp4 body (batch_pad
+    # is always 0 for mxfp4_groups), so non-mxfp4 launches reuse their binary.
+    request_rotate = (
+        mxfp4_groups
+        and q_format == "mxfp4"
+        and use_buffer_load
+        and use_buffer_store
+        and block_n == page_size
+    )
     gluon_dsa_decode_topk_fp8_rows_gfx950[grid](
         q,
         q_scales,
@@ -292,14 +308,15 @@ def launch_gluon_dsa_index_candidates_gfx950(
         WARPS_M=warps_m,
         WARPS_N=warps_n,
         NUM_STAGES=_FP8_ROWS_DECODE_NUM_STAGES,
-        Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
-        USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
-        USE_BUFFER_STORE=logits.nbytes < 2**31,
+        Q_FORMAT=q_format,
+        USE_BUFFER_LOAD=use_buffer_load,
+        USE_BUFFER_STORE=use_buffer_store,
         CHUNK_LOOP=splits < chunks,
         explicit_row_lens=lengths,
         NONFINITE_TO_NEG_INF=True,
         work_target=work_target,
         BATCH_PAD=batch_pad,
+        REQUEST_ROTATE=request_rotate,
         num_warps=_BF16_DECODE_NUM_WARPS,
         waves_per_eu=waves,
         llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
