@@ -980,6 +980,15 @@ before capture begins. This applies to ordinary, encoder, and decoder captures.
 Graph-memory observation wraps only capture; eager warmups, decoder rearming
 and smoke-test replay stay outside the measured region.
 
+Only full captures of ordinary and inline target variants can use a
+[single warmup](../configuration/scheduler-memory.md#prefill-graph-warmup).
+Each variant still checks the shared output layout and runs a smoke replay.
+The sampled memory probe, narrowing stages, drafter and decode keep their
+own warmup counts. Eager warmups can issue collectives, so prefill and
+fused workers compare the effective count across ranks before capture.
+The full plan check includes this count. Other fused workers compare only
+the count, with zero for a disabled prefill graph.
+
 An eager break returns a tensor or a fixed plain-tuple structure of tensors
 and optional `None` leaves. Each tensor lands in stable handoff storage before
 the next segment runs; same-shaped leaves that are live together have separate

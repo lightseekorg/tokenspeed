@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import faulthandler
 import logging
+import math
 import os
 import threading
 from dataclasses import dataclass
@@ -67,6 +68,7 @@ from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.multimodal.embedder import _item_token_count
 from tokenspeed.runtime.multimodal.inputs import MultimodalDataItem
+from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle
 from tokenspeed.runtime.pd.host_peer import (
     enable_mooncake_ipv6_for_host,
     mooncake_library,
@@ -367,6 +369,36 @@ class EncodeDataPlane:
                     logger.warning("encoder metric observer unavailable", exc_info=True)
         self._observe("start", [])
 
+    def _open_pixels(
+        self, handles: list[ShmTensorHandle]
+    ) -> dict[ShmTensorHandle, torch.Tensor]:
+        """Only one handle on TP rank zero owns each publication's name."""
+        group = self._tp_cpu_group
+        owner = group is None or dist.get_rank(group) == 0
+        owned = set()
+        readers = {}
+        for handle in handles:
+            name = handle.shm_name.removeprefix("/")
+            if not name or "/" in name or name in (".", ".."):
+                raise ValueError(f"Invalid pixel SHM name {handle.shm_name!r}")
+            if owner and name not in owned:
+                handle.attach()
+                owned.add(name)
+            else:
+                # SharedMemory registers even a close-only reader for unlink
+                # at process exit on Python < 3.13. Map the Linux segment
+                # privately so a late reader never touches a reused name.
+                readers[handle] = torch.from_file(
+                    f"/dev/shm/{name}",
+                    shared=False,
+                    size=math.prod(handle.shape),
+                    dtype=handle.dtype,
+                    device="cpu",
+                ).reshape(handle.shape)
+        if group is not None:
+            dist.barrier(group=group)
+        return readers
+
     def admit(self, requests: list[tuple[int, list[bytes]]]) -> None:
         """Keep pixels until the host resolves cache hits across the TP group.
 
@@ -382,17 +414,15 @@ class EncodeDataPlane:
             for item in request.items
             if item.feature_shm is not None
         ]
-        for handle in handles:
-            handle.attach()
-        if handles and self._tp_cpu_group is not None:
-            # Consuming a segment unlinks it, even on a cache hit: every rank
-            # opens all of them before any rank consumes one.
-            dist.barrier(group=self._tp_cpu_group)
+        readers = self._open_pixels(handles) if handles else {}
         for admission, request in decoded:
             for item in request.items:
                 if item.feature_shm is not None:
                     handle, item.feature_shm = item.feature_shm, None
-                    item.feature = handle.consume()
+                    pixels = readers.pop(handle, None)
+                    item.feature = (
+                        handle.consume() if pixels is None else pixels.pin_memory()
+                    )
             if len(request.items) == 1:
                 item = request.items[0]
                 self._observe("admit", [item])

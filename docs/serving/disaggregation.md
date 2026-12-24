@@ -199,6 +199,37 @@ configuration as in the PD example.
 4. [Check worker registration](#check-worker-registration), and then
    [verify the EPD request path](#verify-encode-prefill-and-decode).
 
+### Encoder input limits
+
+The encode worker holds each media item until prefill supplies a destination
+and the encoder finishes reading its input. Set these limits on the encode
+worker, with the same values on every attention-TP rank.
+
+| Environment variable | Default | Limit |
+| --- | ---: | --- |
+| `TOKENSPEED_EPD_ENCODE_MAX_PENDING_ITEMS` | 1024 | Pending media items |
+| `TOKENSPEED_EPD_ENCODE_MAX_PENDING_MB` | 16384 | Input frames and shared tensor data in MiB |
+
+Both settings take positive integers. A prompt with several images uses one
+entry per image. If an item exceeds either remaining limit, the encoder
+fails its transfer to prefill. The gateway can already have sent the input
+by then. An overload does not produce a direct HTTP response from the encoder.
+If one image fails, prefill cancels the other pending images in the request,
+including those still waiting for a receive slot. With older peers these
+inputs can wait until `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT`.
+Use a fresh room for each item on every attempt.
+
+Publish each SHM input once. The producer can reuse a name after the
+encoder unlinks it. On refusal the encoder removes single-link tensor
+segments with owner read/write access and optional group or public read
+access, including custom names. The prefixes `tsimg_v1_`, `tsimg_attached_`
+and `sem.` are reserved. For a retry, publish fresh pixels.
+
+Allow memory for a copy on each rank, transport buffers, shared memory and
+allocator rounding. For example, 170 video inputs of 96 MiB fit in the
+default budget. A pinned allocator using 128 MiB blocks for these inputs
+needs 21.25 GiB per rank.
+
 ### Encoder embedding cache
 
 Each encode TP rank caches vision embeddings, including deepstack rows.
