@@ -121,6 +121,10 @@ BUILTIN_MODELS = {
     "DSparkMiniMaxDraftModel": ImportRef(
         "tokenspeed.runtime.models.minimax_m3_dspark", "DSparkMiniMaxDraftModel"
     ),
+    "MuseGlimmerForConditionalGeneration": ImportRef(
+        "tokenspeed.runtime.models.muse_glimmer",
+        "MuseGlimmerForConditionalGeneration",
+    ),
     "MuseSparkForConditionalGeneration": ImportRef(
         "tokenspeed.runtime.models.muse_spark", "MuseSparkForConditionalGeneration"
     ),

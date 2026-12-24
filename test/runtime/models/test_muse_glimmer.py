@@ -1,0 +1,437 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Muse Glimmer against a reference written from the checkpoint's definition."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from test.ci_system.ci_register import register_cuda_ci
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+register_cuda_ci(est_time=60, suite="runtime-1gpu")
+
+requires_gpu = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires a GPU"
+)
+
+PAGE = 64
+WINDOW = 13
+MAX_LEN = 3 * PAGE
+SLIDING, FULL = "sliding_attention", "full_attention"
+
+
+def checkpoint_config() -> dict:
+    """The ``config.json`` of a tiny checkpoint with the released layer pattern."""
+    layer_types = [SLIDING, SLIDING, SLIDING, FULL]
+    return {
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "model_type": "muse_glimmer",
+        "dtype": "bfloat16",
+        "image_token_id": 126,
+        "video_token_id": 127,
+        "text_config": {
+            "model_type": "muse_glimmer_text",
+            "vocab_size": 128,
+            # The query heads are narrower than the hidden rows, as released.
+            "hidden_size": 384,
+            "intermediate_size": 512,
+            "num_hidden_layers": len(layer_types),
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 128,
+            "hidden_activation": "silu",
+            "max_position_embeddings": MAX_LEN,
+            "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8,
+            "qk_scale_factor": 3.87,
+            "output_multiplier": 0.8,
+            "final_logit_softcapping": 20.0,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+            "layer_rope_theta": [10000.0 if t == SLIDING else 0 for t in layer_types],
+            "layer_types": layer_types,
+            "sliding_window": WINDOW,
+            "attention_bias": False,
+            "tie_word_embeddings": False,
+            "bos_token_id": 0,
+            "eos_token_id": 1,
+            "pad_token_id": 2,
+        },
+        "vision_config": {"hidden_size": 32},
+    }
+
+
+def checkpoint_weights(raw: dict) -> dict[str, torch.Tensor]:
+    """Random BF16 language-model tensors under their checkpoint names.
+
+    Every norm gets its own weights, so loading one in another's place, or
+    centering it wrongly, changes the output.
+    """
+    t = raw["text_config"]
+    rng = torch.Generator().manual_seed(0)
+    hidden, wide = t["hidden_size"], t["intermediate_size"]
+    q_width = t["num_attention_heads"] * t["head_dim"]
+    kv_width = t["num_key_value_heads"] * t["head_dim"]
+
+    def rand(*shape: int, scale: float = 1.0, center: float = 0.0) -> torch.Tensor:
+        return (center + scale * torch.randn(shape, generator=rng)).bfloat16()
+
+    def projection(rows: int, columns: int) -> torch.Tensor:
+        return rand(rows, columns, scale=1 / math.sqrt(columns))
+
+    prefix = "model.language_model."
+    weights = {
+        f"{prefix}embed_tokens.weight": rand(t["vocab_size"], hidden),
+        f"{prefix}norm.weight": rand(hidden, scale=0.3, center=1.0),
+        "lm_head.weight": projection(t["vocab_size"], hidden) * 4,
+    }
+    for i in range(t["num_hidden_layers"]):
+        layer = f"{prefix}layers.{i}."
+        for norm in (
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+        ):
+            weights[f"{layer}{norm}.weight"] = rand(hidden, scale=0.3)
+        for name, rows, columns in (
+            ("self_attn.q_proj", q_width, hidden),
+            ("self_attn.k_proj", kv_width, hidden),
+            ("self_attn.v_proj", kv_width, hidden),
+            ("self_attn.gate_proj", q_width, hidden),
+            ("self_attn.o_proj", hidden, q_width),
+            ("mlp.gate_proj", wide, hidden),
+            ("mlp.up_proj", wide, hidden),
+            ("mlp.down_proj", hidden, wide),
+        ):
+            weights[f"{layer}{name}.weight"] = projection(rows, columns)
+    return weights
+
+
+def reference_logits(
+    raw: dict, weights: dict[str, torch.Tensor], ids: torch.Tensor
+) -> torch.Tensor:
+    """FP32 logits of every position, computed on CPU without a cache.
+
+    BF16 rounds the rows where the checkpoint's modules hand them over.
+    """
+    t = raw["text_config"]
+    heads, kv_heads, dim = (
+        t["num_attention_heads"],
+        t["num_key_value_heads"],
+        t["head_dim"],
+    )
+    tokens = len(ids)
+
+    def rms(x: torch.Tensor, scale: torch.Tensor | float, eps: float) -> torch.Tensor:
+        x = x.float()
+        return (
+            x * (x.square().mean(-1, keepdim=True) + eps).rsqrt() * scale
+        ).bfloat16()
+
+    position = torch.arange(tokens)
+    age = position[:, None] - position[None, :]
+    frequency = t["rope_parameters"]["rope_theta"] ** (-torch.arange(0, dim, 2) / dim)
+    angle = (position[:, None] * frequency).repeat(1, 2)[:, None]
+
+    def rotate(x: torch.Tensor) -> torch.Tensor:
+        first, second = x.float().chunk(2, dim=-1)
+        turned = torch.cat((-second, first), dim=-1)
+        return (x.float() * angle.cos() + turned * angle.sin()).bfloat16()
+
+    x = rms(
+        weights["model.language_model.embed_tokens.weight"][ids], 1, t["rms_norm_eps"]
+    )
+    for i, layer_type in enumerate(t["layer_types"]):
+        layer = f"model.language_model.layers.{i}."
+
+        def project(rows: torch.Tensor, name: str) -> torch.Tensor:
+            return F.linear(rows, weights[f"{layer}{name}.weight"])
+
+        def norm(rows: torch.Tensor, name: str, eps: float) -> torch.Tensor:
+            return rms(rows, 1 + weights[f"{layer}{name}.weight"].float(), eps)
+
+        rows = norm(x, "input_layernorm", t["rms_norm_eps"])
+        q = project(rows, "self_attn.q_proj").view(tokens, heads, dim)
+        k = project(rows, "self_attn.k_proj").view(tokens, kv_heads, dim)
+        v = project(rows, "self_attn.v_proj").view(tokens, kv_heads, dim)
+        q = rms(q, t["qk_scale_factor"], t["rms_norm_eps"])
+        k = rms(k, 1, t["rms_norm_eps"])
+        visible = age >= 0
+        if layer_type == SLIDING:
+            q, k = rotate(q), rotate(k)
+            visible &= age < t["sliding_window"]
+        k, v = (kv.repeat_interleave(heads // kv_heads, dim=1) for kv in (k, v))
+        score = torch.einsum("qhd,khd->hqk", q.float(), k.float()) / math.sqrt(dim)
+        share = score.masked_fill(~visible, -torch.inf).softmax(-1)
+        attended = torch.einsum("hqk,khd->qhd", share, v.float()).flatten(1)
+        gate = project(rows, "self_attn.gate_proj").float().sigmoid()
+        attended = project((attended.bfloat16() * gate).bfloat16(), "self_attn.o_proj")
+        x = x + norm(attended, "post_attention_layernorm", t["post_norm_eps"])
+
+        rows = norm(x, "pre_feedforward_layernorm", t["rms_norm_eps"])
+        wide = F.silu(project(rows, "mlp.gate_proj")) * project(rows, "mlp.up_proj")
+        x = x + norm(
+            project(wide, "mlp.down_proj"),
+            "post_feedforward_layernorm",
+            t["post_norm_eps"],
+        )
+    x = rms(x, weights["model.language_model.norm.weight"].float(), t["rms_norm_eps"])
+    logits = x.float() @ weights["lm_head.weight"].float().T * t["output_multiplier"]
+    cap = t["final_logit_softcapping"]
+    return cap * torch.tanh(logits / cap)
+
+
+def build_model(raw: dict, device: str):
+    from tokenspeed.runtime.configs.muse_glimmer_config import MuseGlimmerConfig
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.models.muse_glimmer import (
+        MuseGlimmerForConditionalGeneration,
+    )
+
+    config = MuseGlimmerConfig(**copy.deepcopy(raw))
+    with set_default_torch_dtype(torch.bfloat16), torch.device(device):
+        return MuseGlimmerForConditionalGeneration(
+            config, Mapping(rank=0, world_size=1), quant_config=None
+        )
+
+
+class CachedModel:
+    """The model on one GPU with the attention backend and KV pool it serves with."""
+
+    def __init__(self, raw: dict, weights: dict[str, torch.Tensor], directory) -> None:
+        from test.runtime.models.conftest import model_config, server_args
+
+        from tokenspeed.runtime.layers.attention.registry import create_attn_components
+        from tokenspeed.runtime.layers.paged_attention import bind_cache_groups
+
+        (directory / "config.json").write_text(json.dumps(raw))
+        self.model = build_model(raw, "cuda")
+        self.model.load_weights(weights.items())
+        # Each of the four cache groups gets its own pages; page 0 is reserved.
+        pages = MAX_LEN // PAGE
+        args = server_args(
+            directory,
+            device="cuda",
+            max_model_len=MAX_LEN,
+            max_total_tokens=(1 + 4 * pages) * PAGE,
+        )
+        build = create_attn_components(
+            args,
+            model_config(args),
+            gpu_id=0,
+            rank=0,
+            gpu_memory=1 << 30,
+            enable_memory_saver=False,
+            graph_reserve_bytes=0,
+            post_profile_bytes=0,
+            probe_batch_rows=None,
+            profiled_cache_bytes=16 << 20,
+            reuse_target_backend=None,
+            reuse_draft_backend=None,
+        )
+        self.router, self.pool = build.attn_backend, build.token_to_kv_pool
+        self.router.init_cuda_graph_state(1, max_extend_tokens=MAX_LEN)
+        bind_cache_groups(self.model, self.pool)
+        groups = sorted(set(self.pool.history_group_by_layer().values()))
+        self.tables = {
+            group: torch.arange(
+                1 + i * pages, 1 + (i + 1) * pages, dtype=torch.int32, device="cuda"
+            )[None]
+            for i, group in enumerate(groups)
+        }
+
+    def forward(self, ids: torch.Tensor, start: int, stop: int, **kwargs):
+        """Last-token logits of ``ids[start:stop]`` after a cached ``ids[:start]``.
+
+        One token on top of a prefix decodes; anything else is a prefill.
+        """
+        from tokenspeed.runtime.execution.context import ForwardContext
+        from tokenspeed.runtime.execution.forward_batch_info import (
+            CaptureHiddenMode,
+            ForwardMode,
+        )
+        from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+
+        length = stop - start
+        decoding = start > 0 and length == 1
+        mode = ForwardMode.DECODE if decoding else ForwardMode.EXTEND
+        slot = torch.zeros(1, dtype=torch.int32, device="cuda")
+        total = torch.tensor([stop], dtype=torch.int32, device="cuda")
+        if decoding:
+            self.router.refresh_decode_metadata(
+                1, 1, slot, total, forward_mode=mode, block_tables=self.tables
+            )
+        else:
+            new = torch.tensor([length], dtype=torch.int32)
+            cached = torch.tensor([start], dtype=torch.int32)
+            self.router.init_forward_metadata(
+                1,
+                1,
+                slot,
+                total,
+                mode,
+                block_tables=self.tables,
+                extend_seq_lens=new.cuda(),
+                extend_seq_lens_cpu=new,
+                extend_prefix_lens=cached.cuda(),
+                extend_prefix_lens_cpu=cached,
+                extend_replay_lens_cpu=torch.zeros_like(new),
+                extend_prompt_lens_cpu=new + cached,
+                extend_with_prefix=start > 0,
+                query_shard=None,
+                block_tables_cpu={},
+            )
+        extends = 0 if decoding else 1
+        ctx = ForwardContext(
+            self.router,
+            self.pool,
+            bs=1,
+            num_extends=extends,
+            input_num_tokens=length,
+            forward_mode=mode,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            output_layout=ForwardOutputLayout(extends, extends, 1 - extends, 1),
+        )
+        if not decoding:
+            ctx.gather_ids = torch.tensor([length - 1], device="cuda")
+        with torch.inference_mode():
+            output = self.model(
+                ctx,
+                ids[start:stop].cuda(),
+                torch.arange(start, stop, device="cuda"),
+                **kwargs,
+            )
+        return output.next_token_logits.float().cpu()[0]
+
+
+@pytest.fixture(scope="module")
+def raw() -> dict:
+    return checkpoint_config()
+
+
+@pytest.fixture(scope="module")
+def weights(raw) -> dict[str, torch.Tensor]:
+    return checkpoint_weights(raw)
+
+
+@pytest.fixture(scope="module")
+def ids(raw) -> torch.Tensor:
+    vocab = raw["text_config"]["vocab_size"]
+    return torch.randint(
+        vocab, (2 * PAGE + 9,), generator=torch.Generator().manual_seed(1)
+    )
+
+
+@pytest.fixture(scope="module")
+def expected(raw, weights, ids) -> torch.Tensor:
+    return reference_logits(raw, weights, ids)
+
+
+@pytest.fixture(scope="module")
+def cached(raw, weights, tmp_path_factory) -> CachedModel:
+    return CachedModel(raw, weights, tmp_path_factory.mktemp("glimmer"))
+
+
+def assert_logits_match(got: list[torch.Tensor], want: torch.Tensor) -> None:
+    """Compare rows of logits by their RMS difference.
+
+    BF16 rounding alone moves these logits by an RMS of about 0.09 (the reference
+    against itself in FP32). A window off by one, two norms swapped or RoPE pairs
+    in another order move them by 0.8 or more, a missing embedding norm by 0.26.
+    """
+    error = (torch.stack(got) - want).square().mean().sqrt().item()
+    assert error < 0.15, error
+
+
+@requires_gpu
+def test_prefill_matches_the_reference(cached, ids, expected):
+    lengths = [5, WINDOW, WINDOW + 1, 40, PAGE + 1, 2 * PAGE + 9]
+    got = [cached.forward(ids, 0, length) for length in lengths]
+    assert_logits_match(got, expected[[length - 1 for length in lengths]])
+
+
+@requires_gpu
+def test_decode_continues_a_prefill(cached, ids, expected):
+    # The steps leave the window behind and cross into a new page.
+    prompt, stop = PAGE - 3, PAGE + 6
+    cached.forward(ids, 0, prompt)
+    got = [cached.forward(ids, n, n + 1) for n in range(prompt, stop)]
+    assert_logits_match(got, expected[prompt:stop])
+
+
+@requires_gpu
+def test_supplied_embeddings_pass_the_embedding_norm(cached, weights, ids):
+    length = WINDOW + 5
+    looked_up = weights["model.language_model.embed_tokens.weight"][ids[:length]]
+    got = cached.forward(ids, 0, length, input_embeds=looked_up.cuda())
+    assert torch.equal(got, cached.forward(ids, 0, length))
+
+
+def test_loading_requires_every_language_tensor(raw, weights):
+    model = build_model(raw, "cpu")
+    # The vision encoder is not served; its tensors are skipped.
+    vision = {"model.vision_tower.ln_pre.weight": torch.zeros(4)}
+    model.load_weights({**weights, **vision}.items())
+
+    gate = "model.language_model.layers.2.self_attn.gate_proj.weight"
+    partial = {name: tensor for name, tensor in weights.items() if name != gate}
+    # The gate fills a slice of a parameter that Q, K and V fill as well.
+    with pytest.raises(ValueError, match=rf"Missing .*{gate}"):
+        model.load_weights(partial.items())
+    unknown = "model.language_model.layers.0.self_attn.q_norm.weight"
+    with pytest.raises(ValueError, match=rf"Unexpected .*{unknown}"):
+        model.load_weights({**weights, unknown: torch.zeros(128)}.items())
+
+
+def test_unsupported_launches_are_refused(raw):
+    from tokenspeed.runtime.configs.muse_glimmer_config import MuseGlimmerConfig
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.models.muse_glimmer import (
+        MuseGlimmerForConditionalGeneration,
+    )
+
+    config = MuseGlimmerConfig(**copy.deepcopy(raw))
+    one_gpu = Mapping(rank=0, world_size=1)
+    with set_default_torch_dtype(torch.bfloat16):
+        with pytest.raises(ValueError, match="one GPU"):
+            MuseGlimmerForConditionalGeneration(config, Mapping(rank=0, world_size=2))
+        with pytest.raises(ValueError, match="unquantized"):
+            MuseGlimmerForConditionalGeneration(config, one_gpu, Mxfp4Config())
+    with set_default_torch_dtype(torch.float16):
+        with pytest.raises(ValueError, match="bfloat16"):
+            MuseGlimmerForConditionalGeneration(config, one_gpu)
+
+
+def test_config_rejects_rope_that_disagrees_with_the_layer_types(raw):
+    from tokenspeed.runtime.configs.muse_glimmer_config import MuseGlimmerConfig
+
+    broken = copy.deepcopy(raw)
+    broken["text_config"]["layer_rope_theta"][3] = 10000.0
+    with pytest.raises(ValueError, match="layer 3 is full_attention"):
+        MuseGlimmerConfig(**broken)
