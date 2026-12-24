@@ -270,7 +270,9 @@ def qsa_sparse_attention(
     SM107 FP8 prefill uses native CuTe FP8 Q/P operands
     for its supported dense geometry; these extra roundings can change outputs.
     Other supported NVIDIA inputs retain FA2.
-    GFX950 uses the Gluon kernel and other AMD GPUs the portable Triton kernel.
+    GFX950 uses Gluon. GFX1151 uses Gluon for BF16 queries and caches with
+    256 channels per head and up to 16 query heads per KV head. Other AMD
+    configurations use the portable Triton kernel.
     SM100/SM103 D256 FP4 KV uses PrimTS with compatible logical metadata and
     cache strides. The portable Triton kernel reads FP4 KV over physical slots.
     Selection preserves prefill versus decode before adapting ragged inputs to
