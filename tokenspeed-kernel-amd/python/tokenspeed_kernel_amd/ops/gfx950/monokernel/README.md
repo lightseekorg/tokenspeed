@@ -187,7 +187,9 @@ launch's tag. That holds under two conditions, which no code checks:
   of them. Two neighbouring plain words can have the bits of a tagged pair, so
   a word that is stored in both formats needs two regions.
 
-A tag comes back only after 2^26 steps.
+A tag comes back only after 2^26 steps. A kernel that counts its own launches
+(`mailbox.count_tag`) has no layer in its tag, which comes back only after
+2^32 - 1 launches.
 
 The launch's tag is `launch_tag(step, layer) = step * 64 + layer + 1`, modulo 2^32
 (`plan.py`), from a device step counter. The counter moves on once per
