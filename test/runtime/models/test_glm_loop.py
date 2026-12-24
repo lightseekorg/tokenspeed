@@ -866,6 +866,23 @@ def test_monokernel_rejects_sharded_kv():
         glm_loop.GlmLoopModel(config, mapping)
 
 
+@pytest.mark.parametrize(
+    "layout,message",
+    [
+        (dict(world_size=2, pp_size=2), "pipeline parallelism"),
+        (
+            dict(world_size=4, attn_tp_size=2, attn_dp_size=2, moe_ep_size=4),
+            "MoE TP x EP",
+        ),
+    ],
+)
+def test_loop_rejects_layouts_that_scatter_rows(layout, message):
+    config = GlmLoopConfig(text_config=_text_config()).text_config
+    config.decode_monokernel = False
+    with pytest.raises(ValueError, match=message):
+        glm_loop.GlmLoopModel(config, Mapping(rank=0, **layout))
+
+
 @pytest.fixture
 def target(monkeypatch):
     if not current_platform().is_cdna4:
@@ -945,7 +962,7 @@ def test_router_logits_are_fp32_on_both_moe_routes(target, monkeypatch, mega_moe
         layer.mapping = Mapping(
             rank=0, world_size=8, attn_dp_size=8, dense_tp_size=1, moe_ep_size=8
         )
-    layer.resolve_mlp("")
+    assert layer.resolve_mlp("").router_topk_fused is False
     assert built["float32_router_logits"] is True
     assert ("mega_moe_capacity" in built) == mega_moe
 
@@ -1592,15 +1609,20 @@ def _check_buffer_release():
 )
 def test_monokernel_buffers_survive_weight_release():
     saver = pytest.importorskip("torch_memory_saver")
-    with saver.configure_subprocess():
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from test.runtime.models.test_glm_loop import "
-                "_check_buffer_release; _check_buffer_release()",
-            ],
-            cwd=Path(__file__).resolve().parents[3],
-            check=True,
-            timeout=90,
-        )
+    try:
+        with saver.configure_subprocess():
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "from test.runtime.models.test_glm_loop import "
+                    "_check_buffer_release; _check_buffer_release()",
+                ],
+                cwd=Path(__file__).resolve().parents[3],
+                check=True,
+                timeout=90,
+            )
+    except RuntimeError as error:
+        if "could not detect CUDA runtime" not in str(error):
+            raise
+        pytest.skip("requires ROCm torch_memory_saver preload hooks")

@@ -464,30 +464,31 @@ class GlmLoopDecoderLayer(GlmMoeDsaDecoderLayer):
                 alt_stream=self.alt_stream,
                 float32_router_logits=float32_logits,
             )
-            if float32_logits:
-                # The fused router/top-k rounds the logits to the gate weight dtype.
-                mlp.router_topk_fused = False
-            return mlp
-        if not isinstance(self.quant_config, Mxfp8Config):
-            raise ValueError("GLM-5.4 MegaMoE requires MXFP8 expert weights")
-        if (
-            mapping.attn.has_tp
-            or mapping.dense.has_tp
-            or mapping.moe.has_tp
-            or not mapping.attn.has_dp
-            or mapping.attn.dp_size != mapping.moe.ep_size
-        ):
-            raise ValueError("GLM-5.4 MegaMoE requires DP=EP>1 and TP1")
-        return DeepseekV3MoE(
-            self.config,
-            mapping,
-            self.quant_config,
-            layer_index=self.layer_id,
-            prefix=add_prefix("mlp", prefix),
-            alt_stream=self.alt_stream,
-            float32_router_logits=float32_logits,
-            mega_moe_capacity=mega_moe_capacity(mapping.attn.dp_size),
-        )
+        else:
+            if not isinstance(self.quant_config, Mxfp8Config):
+                raise ValueError("GLM-5.4 MegaMoE requires MXFP8 expert weights")
+            if (
+                mapping.attn.has_tp
+                or mapping.dense.has_tp
+                or mapping.moe.has_tp
+                or not mapping.attn.has_dp
+                or mapping.attn.dp_size != mapping.moe.ep_size
+            ):
+                raise ValueError("GLM-5.4 MegaMoE requires DP=EP>1 and TP1")
+            mlp = DeepseekV3MoE(
+                self.config,
+                mapping,
+                self.quant_config,
+                layer_index=self.layer_id,
+                prefix=add_prefix("mlp", prefix),
+                alt_stream=self.alt_stream,
+                float32_router_logits=float32_logits,
+                mega_moe_capacity=mega_moe_capacity(mapping.attn.dp_size),
+            )
+        if float32_logits:
+            # The fused router/top-k rounds the logits to the gate weight dtype.
+            mlp.router_topk_fused = False
+        return mlp
 
     def forward_mlp(
         self, hidden_states, residual, ctx, num_global_tokens, max_num_tokens_per_gpu
@@ -530,6 +531,8 @@ class GlmLoopModel(GlmMoeDsaModel):
     layer_cls = GlmLoopDecoderLayer
 
     def __init__(self, config, mapping, quant_config=None, prefix="") -> None:
+        if mapping.has_pp:
+            raise ValueError("GLM-5.4 does not support pipeline parallelism")
         if config.decode_monokernel:
             if mapping.attn.has_kvp:
                 # The fused launches read the whole history on each rank.
@@ -541,6 +544,14 @@ class GlmLoopModel(GlmMoeDsaModel):
             )
 
             self.layer_cls = GlmLoopMonokernelDecoderLayer
+        widths = {mapping.dense.tp_size, mapping.moe.tp_ep_size}
+        if mapping.has_attn_tp and widths != {mapping.attn.tp_size}:
+            # Other widths scatter a layer's rows; the loop blends whole ones.
+            raise ValueError(
+                "GLM-5.4 requires dense TP and MoE TP x EP to equal attention TP "
+                f"{mapping.attn.tp_size}; got {mapping.dense.tp_size} and "
+                f"{mapping.moe.tp_ep_size}"
+            )
         super().__init__(config, mapping, quant_config, prefix)
         self.core_start = config.loop_prelude_layers
         self.core_end = self.core_start + config.loop_layers
