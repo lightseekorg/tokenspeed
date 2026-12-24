@@ -59,6 +59,7 @@ The following table lists the server parameters that control logprob collection 
 | --- | --- |
 | `--enable-output-logprobs` | Gate for every logprob request. Off by default; the sampler gathers logprobs only when on, and a request asking for them on a server without the flag is rejected. |
 | `--full-vocab-top-k K` | Enable fixed-width binary head/tail scoring for requests with `return_full_vocab_topk=true`; `0` disables it. Requires output logprobs, a blockwise logprob order, and request `top_logprobs_num=K` (1–128). See [binary output](../design/full-vocabulary-output.md). |
+| `--enable-truncated-logprobs` | Require `sampling_params.logprob_mode="truncated"` on binary requests. Set the binary width above. The selected scalar and the fixed-width rows both use the distribution after top-k and top-p. Ordinary requests remain available. |
 | `--input-logprob-chunk-tokens` | Prompt rows pushed through the LM head per chunk when a request asks for prompt (input) logprobs. Defaults to `256`. A sizing knob only: the transient per-chunk cost is about `chunk × vocab × (2 + 2 + 4)` bytes (the bf16 logits shard, the bf16 TP-gathered logits, the fp32 log-softmax), so the default costs about 256 MiB at a 128K vocabulary, and the value never changes a result (log-softmax is row-local). |
 
 ### Request and response fields
@@ -132,6 +133,16 @@ node forwards the bootstrap token's logprob to the decode node, so the decode
 node's `output_token_logprobs` covers every generated token. Merging the two
 into one response is the router's job: it joins the prefill node's prompt
 logprobs with the decode node's output, just as it does for SGLang.
+
+### Binary candidate distributions
+
+Binary requests set `return_full_vocab_topk=true`, `return_logprob=true` and
+`top_logprobs_num=K`. The default `sampling_params.logprob_mode="full_vocab"`
+requires the unfiltered model distribution. A truncated deployment accepts
+`logprob_mode="truncated"` with temperature one, `1 <= top_k <= K` and
+`0 < top_p <= 1`. It renormalizes the top-k set before applying top-p.
+A mismatched mode is rejected. See the
+[wire layout and deployment restrictions](../design/full-vocabulary-output.md).
 
 ### Top logprob candidates
 

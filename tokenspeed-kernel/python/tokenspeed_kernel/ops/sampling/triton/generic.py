@@ -43,6 +43,7 @@ def _gumbel_sample_generic_pool_kernel(
     top_k_pool_ptr,
     top_p_pool_ptr,
     min_p_pool_ptr,
+    truncation_pool_ptr,
     seed_pool_ptr,
     offsets_pool_ptr,
     out_ptr,
@@ -68,6 +69,12 @@ def _gumbel_sample_generic_pool_kernel(
     top_p = tl.load(top_p_pool_ptr + pool_idx).to(tl.float32)
     seed = tl.load(seed_pool_ptr + pool_idx).to(tl.int64)
     offset = tl.load(offsets_pool_ptr + pool_idx).to(tl.int64) + spec_pos
+
+    # A positive per-slot k means the row already contains normalized logq.
+    # Even p=1 can reject a valid tail token if the prefix rounds to total.
+    prefiltered = tl.full((), False, tl.int1)
+    if truncation_pool_ptr is not None:
+        prefiltered = tl.load(truncation_pool_ptr + pool_idx.to(tl.int64) * 2) > 0
 
     top_k_disabled = top_k_raw == TOP_K_DISABLED
     top_k = tl.minimum(tl.maximum(top_k_raw, 1), TOPK_PAD)
@@ -237,7 +244,7 @@ def _gumbel_sample_generic_pool_kernel(
             before += tl.sum(tl.where(mask & before_mask, weights, 0.0), axis=0)
 
         min_p_accept = best_logit >= row_max + min_p_log_threshold
-        accepted = (before < (top_p * total)) & min_p_accept
+        accepted = (prefiltered | (before < (top_p * total))) & min_p_accept
         take = accepted
         disabled_token = tl.where(take, best_id, disabled_token)
         disabled_found = tl.where(accepted, 1, disabled_found)
@@ -259,9 +266,16 @@ def gumbel_sample_from_pools_generic(
     out: torch.Tensor,
     *,
     min_p_pool: torch.Tensor | None = None,
+    truncation_pool: torch.Tensor | None = None,
     num_tokens_per_req: int = 1,
 ) -> torch.Tensor:
-    """Graph-safe Gumbel sampler for mixed top-k/top-p rows."""
+    """Graph-safe Gumbel sampler for mixed top-k/top-p rows.
+
+    Optional truncation_pool contains contiguous FP32 [k, p] pairs indexed
+    by request slot on the logits device. A positive k marks a prefiltered
+    row: logits must already hold normalized log probabilities with -inf
+    outside the retained support. Ordinary and padding slots use k = 0.
+    """
     if logits.ndim != 2:
         raise ValueError(f"gumbel_sample_from_pools_generic expects 2D logits")
     if logits.device.type != "cuda":
@@ -299,6 +313,15 @@ def gumbel_sample_from_pools_generic(
         raise ValueError(f"out must be int32, got {out.dtype}")
     if out.shape[0] < rows:
         raise ValueError(f"out is too small: {out.shape[0]} < {rows}")
+    if truncation_pool is not None:
+        if truncation_pool.device != logits.device:
+            raise ValueError("truncation_pool must be on the logits device")
+        if truncation_pool.dtype != torch.float32:
+            raise ValueError("truncation_pool must be float32")
+        if truncation_pool.shape != (top_k_pool.shape[0], 2):
+            raise ValueError("truncation_pool must have shape [pool_size, 2]")
+        if not truncation_pool.is_contiguous():
+            raise ValueError("truncation_pool must be contiguous")
     if min_p_pool is not None:
         if min_p_pool.device.type != "cuda":
             raise ValueError("min_p_pool must be CUDA")
@@ -314,6 +337,7 @@ def gumbel_sample_from_pools_generic(
         top_k_pool,
         top_p_pool,
         min_p_pool,
+        truncation_pool,
         seed_pool,
         offsets_pool,
         out,

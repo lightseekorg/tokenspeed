@@ -36,6 +36,20 @@ pub fn validate_row(
     k: usize,
     vocab_size: i64,
 ) -> Result<()> {
+    validate_binary_row(row, token, logprob, k, vocab_size, None)
+}
+
+/// Validate the host's binary row under the explicitly admitted normalization
+/// mode. A full-vocabulary row can also have zero tail mass, so the tail alone
+/// must not select the relaxed padding rules.
+pub fn validate_binary_row(
+    row: &mut [u8],
+    token: i32,
+    logprob: f64,
+    k: usize,
+    vocab_size: i64,
+    truncated_top_k: Option<usize>,
+) -> Result<()> {
     let invalid = |reason: &str| Error::Invalid(format!("full-vocabulary top-k: {reason}"));
     if !(1..=128).contains(&k) || row.len() != row_bytes(k) {
         return Err(invalid("invalid row width"));
@@ -52,10 +66,26 @@ pub fn validate_row(
     if tail.is_nan() || tail > 1e-4 || (k as i64 == vocab_size && tail != f32::NEG_INFINITY) {
         return Err(invalid("invalid tail log mass"));
     }
+    let truncated = truncated_top_k.is_some();
+    if truncated_top_k.is_some_and(|limit| !(1..=k).contains(&limit)) {
+        return Err(invalid("invalid truncated head limit"));
+    }
+    if truncated && tail != f32::NEG_INFINITY {
+        return Err(invalid("truncated rows require zero tail mass"));
+    }
+    let mut valid = 0;
+    let mut found = false;
     let mut head_ids = [0i32; 128];
     for (j, head_id) in head_ids[..k].iter_mut().enumerate() {
         let id = int(2 + j);
         let value = float(2 + k + j);
+        if truncated && id == -1 && value == f32::NEG_INFINITY {
+            continue;
+        }
+        if valid != j {
+            return Err(invalid("truncated padding must be a suffix"));
+        }
+        valid += 1;
         if id < 0 || i64::from(id) >= vocab_size {
             return Err(invalid("head IDs must be distinct vocabulary IDs"));
         }
@@ -63,12 +93,26 @@ pub fn validate_row(
         if !value.is_finite() || value > 0.0 {
             return Err(invalid("head logprobs must be finite and nonpositive"));
         }
-        if id == token && (f64::from(value) - logprob).abs() > 1e-6 {
-            return Err(invalid("head and sampled logprobs disagree"));
+        if id == token {
+            found = true;
+            let matches = if truncated {
+                f64::from(value).to_bits() == logprob.to_bits()
+            } else {
+                (f64::from(value) - logprob).abs() <= 1e-6
+            };
+            if !matches {
+                return Err(invalid("head and sampled logprobs disagree"));
+            }
         }
     }
-    head_ids[..k].sort_unstable();
-    if head_ids[..k].windows(2).any(|pair| pair[0] == pair[1]) {
+    if truncated_top_k.is_some_and(|limit| valid > limit) {
+        return Err(invalid("truncated head exceeds the request's top_k"));
+    }
+    if truncated && !found {
+        return Err(invalid("sampled ID absent from truncated distribution"));
+    }
+    head_ids[..valid].sort_unstable();
+    if head_ids[..valid].windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(invalid("head IDs must be distinct vocabulary IDs"));
     }
     if tail > 0.0 {
@@ -160,6 +204,34 @@ mod tests {
         assert_eq!(&packed[4..8], &0f32.to_le_bytes());
         assert_eq!(&packed[..4], &original[..4]);
         assert_eq!(&packed[8..], &original[8..]);
+    }
+
+    #[test]
+    fn truncated_rows_require_exact_scores_and_paired_suffix_padding() {
+        let empty = f32::NEG_INFINITY;
+        let pad = (-1, empty);
+        let mut packed = row(3, empty, &[(3, -0.0), pad, pad]);
+        let original = packed.clone();
+        validate_binary_row(&mut packed, 3, -0.0, 3, 9, Some(3)).unwrap();
+        assert_eq!(packed, original);
+        assert!(validate_row(&mut packed, 3, -0.0, 3, 9).is_err());
+        assert!(validate_binary_row(&mut packed, 3, 0.0, 3, 9, Some(3)).is_err());
+        for head in [
+            [pad, pad, pad],
+            [(3, 0.0), pad, (2, -1.0)],
+            [(1, 0.0), pad, pad],
+            [(3, 0.0), (-1, 0.0), pad],
+            [(3, 0.0), (1, empty), pad],
+            [(3, 0.0), (3, 0.0), pad],
+            [(3, -1e-8), pad, pad],
+        ] {
+            assert!(validate_binary_row(&mut row(3, empty, &head), 3, 0.0, 3, 9, Some(3)).is_err());
+        }
+        assert!(validate_binary_row(&mut valid(), 3, -0.5, 2, 9, Some(2)).is_err());
+        let mut wide = row(3, empty, &[(3, -0.5), (4, -1.0)]);
+        assert!(validate_binary_row(&mut wide, 3, -0.5, 2, 9, Some(1)).is_err());
+        validate_binary_row(&mut wide, 3, -0.5, 2, 9, Some(2)).unwrap();
+        validate_binary_row(&mut row(3, empty, &[(3, 0.0)]), 3, 0.0, 1, 9, Some(1)).unwrap();
     }
 
     #[test]

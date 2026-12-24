@@ -638,6 +638,38 @@ def test_full_vocab_output_uses_registry_selection(k):
     assert args.full_vocab_top_k == k
 
 
+def test_truncated_binary_output_is_an_explicit_supported_deployment():
+    flags = [
+        "--model",
+        "x",
+        "--enable-output-logprobs",
+        "--logprob-order",
+        "blockwise",
+        "--sampling-backend",
+        "triton",
+        "--enable-truncated-logprobs",
+    ]
+    with pytest.raises(ValueError, match="--full-vocab-top-k"):
+        prepare_server_args(flags)
+    args = prepare_server_args([*flags, "--full-vocab-top-k", "128"])
+    assert args.enable_truncated_logprobs and args.full_vocab_top_k == 128
+    with pytest.raises(ValueError, match="does not support truncated"):
+        prepare_server_args(
+            [*flags, "--full-vocab-top-k", "128", "--sampling-backend", "greedy"]
+        )
+    args.speculative_algorithm = "DFLASH"
+    args.speculative_eagle_topk = 1
+    args.speculative_rejection_sample_method = "block"
+    with pytest.raises(ValueError, match="standard rejection"):
+        args.validate_full_vocab_topk()
+    args.speculative_rejection_sample_method = "standard"
+    args.speculative_eagle_topk = 2
+    with pytest.raises(ValueError, match="DFlash chain"):
+        args.validate_full_vocab_topk()
+    args.speculative_eagle_topk = 1
+    args.validate_full_vocab_topk()
+
+
 def test_full_vocab_output_rejects_removed_solution_argument():
     with pytest.raises(SystemExit):
         prepare_server_args(["--model", "x", "--full-vocab-top-k-solution", "torch"])

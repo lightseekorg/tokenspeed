@@ -456,6 +456,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
             reasoning_usage: None,
             logprobs: LogprobServability {
                 full_vocab_top_k: 0,
+                enable_truncated_logprobs: false,
                 supports_prompt_logprobs: true,
                 logprob_order: "torch".to_owned(),
                 blockwise_logprob_order: false,

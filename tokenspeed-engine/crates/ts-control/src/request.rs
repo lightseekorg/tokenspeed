@@ -315,6 +315,8 @@ pub struct RequestState {
     pub output_full_vocab_topk: Vec<u8>,
     /// Zero for ordinary requests; otherwise the launch-time head width.
     pub full_vocab_top_k: usize,
+    /// When present, require a bounded prefix and exact sampled score.
+    pub truncated_top_k: Option<usize>,
     /// Vocabulary bound used when validating the binary rows.
     pub full_vocab_topk_vocab_size: i64,
     /// The prompt positions' logprobs as the chunks deliver them, over
@@ -448,6 +450,7 @@ impl RequestState {
             output_top_logprobs: None,
             output_full_vocab_topk: Vec::new(),
             full_vocab_top_k: 0,
+            truncated_top_k: None,
             full_vocab_topk_vocab_size: 0,
             input_logprob_rows: None,
             input_top_logprob_rows: None,

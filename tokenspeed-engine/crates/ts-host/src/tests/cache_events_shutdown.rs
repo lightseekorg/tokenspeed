@@ -107,6 +107,7 @@ class LogprobConfig:
     logprob_order: str = 'torch'
     blockwise_logprob_order: bool = False
     full_vocab_top_k: int = 0
+    enable_truncated_logprobs: bool = False
     pipeline_parallel: bool = False
     disaggregated: bool = False
 

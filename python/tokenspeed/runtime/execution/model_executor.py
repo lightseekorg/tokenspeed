@@ -169,6 +169,7 @@ from tokenspeed.runtime.sampling.sampling_batch_info import (
     request_vocab_mask,
 )
 from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch, accepted_path_rows
+from tokenspeed.runtime.sampling.truncated import TruncatedTopK
 from tokenspeed.runtime.sampling.utils import top_token_logprobs
 from tokenspeed.runtime.utils import get_colorful_logger, is_pin_memory_available
 from tokenspeed.runtime.utils.common import maybe_inference_mode
@@ -707,17 +708,20 @@ class ModelExecutor:
 
         from tokenspeed.runtime.configs.numerics import BLOCKWISE_LOGPROB_ORDERS
 
-        self.full_vocab_topk: FullVocabTopK | None = None
+        self.full_vocab_topk: FullVocabTopK | TruncatedTopK | None = None
         if config.full_vocab_top_k:
-            vocab_block, form = BLOCKWISE_LOGPROB_ORDERS[
-                sampling_backend.config.logprob_order
-            ]
-            self.full_vocab_topk = FullVocabTopK(
-                k=config.full_vocab_top_k,
-                vocab_block=vocab_block,
-                form=form,
-                solution=None,
-            )
+            if sampling_backend.truncation_pool is not None:
+                self.full_vocab_topk = TruncatedTopK(config.full_vocab_top_k)
+            else:
+                vocab_block, form = BLOCKWISE_LOGPROB_ORDERS[
+                    sampling_backend.config.logprob_order
+                ]
+                self.full_vocab_topk = FullVocabTopK(
+                    k=config.full_vocab_top_k,
+                    vocab_block=vocab_block,
+                    form=form,
+                    solution=None,
+                )
         self.attn_backend = attn_backend
         self.token_to_kv_pool = token_to_kv_pool
         # Every pool runs on the shared cache arena and publishes a runtime
@@ -2141,15 +2145,24 @@ class ModelExecutor:
                 raise ValueError(
                     "full-vocabulary logits must match the forward output layout"
                 )
-            full_scores = self.full_vocab_topk.begin(
-                logits_output.next_token_logits,
-                defer_head=(
-                    ctx.output_layout.num_decodes > 0
-                    and ctx.output_layout.decode_width > 1
-                ),
-            )
-            if sampling_info.vocab_mask is None:
-                logits_output.logprob_scores = full_scores
+            if isinstance(self.full_vocab_topk, TruncatedTopK):
+                self.full_vocab_topk.begin(
+                    logits_output,
+                    ctx.output_layout,
+                    sampling_info.req_pool_indices,
+                    self.sampling_backend.truncation_pool,
+                    truncated_only=self.sampling_backend.truncated_only,
+                )
+            else:
+                full_scores = self.full_vocab_topk.begin(
+                    logits_output.next_token_logits,
+                    defer_head=(
+                        ctx.output_layout.num_decodes > 0
+                        and ctx.output_layout.decode_width > 1
+                    ),
+                )
+                if sampling_info.vocab_mask is None:
+                    logits_output.logprob_scores = full_scores
         output_tokens, accept_lengths = sample_with_diagnostics(
             logits_output,
             sampling_info,
@@ -2182,7 +2195,9 @@ class ModelExecutor:
             decode_width=ctx.output_layout.decode_width,
             padding_index=ib.state_write_padding_pool_index,
         )
-        if full_scores is not None:
+        if isinstance(self.full_vocab_topk, TruncatedTopK):
+            self.full_vocab_topk.finish(logits_output, output_tokens)
+        elif full_scores is not None:
             prediction_rows = None
             if self.tree_spec is not None and ctx.num_extends == 0:
                 prediction_rows = accepted_path_rows(
@@ -2289,6 +2304,11 @@ class ModelExecutor:
                     if logits_output.logprob_scores is None
                     else logits_output.logprob_scores.rows(prefill)
                 ),
+                truncated_scores=(
+                    None
+                    if logits_output.truncated_scores is None
+                    else logits_output.truncated_scores.rows(prefill)
+                ),
             )
             tokens, lengths = self.sampling_backend.sample(
                 prefill_out,
@@ -2329,6 +2349,11 @@ class ModelExecutor:
                     None
                     if logits_output.logprob_scores is None
                     else logits_output.logprob_scores.rows(decode_outputs)
+                ),
+                truncated_scores=(
+                    None
+                    if logits_output.truncated_scores is None
+                    else logits_output.truncated_scores.rows(decode_outputs)
                 ),
             )
             tokens, lengths = self.sampling_backend.verify(

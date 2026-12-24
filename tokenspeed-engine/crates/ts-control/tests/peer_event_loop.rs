@@ -191,6 +191,7 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
                 logprob_order: "torch".into(),
                 blockwise_logprob_order: false,
                 full_vocab_top_k: 0,
+                enable_truncated_logprobs: false,
                 pipeline_parallel: false,
                 disaggregated: false,
                 computes_prompt_logprobs: true,

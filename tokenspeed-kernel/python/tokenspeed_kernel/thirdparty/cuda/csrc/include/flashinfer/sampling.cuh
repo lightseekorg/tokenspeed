@@ -652,7 +652,6 @@ __device__ __forceinline__ void DeviceSamplingFromProb(
     __syncthreads();
   }
 
-  // Target-only chain sampling never reads this fallback index.
   if constexpr (TRACK_LAST_VALID) {
     int valid_index[VEC_SIZE];
 #pragma unroll
@@ -2259,6 +2258,9 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
       (draft_probs != nullptr) && (num_accepted_tokens != num_speculative_steps);
 
   // sample from relu(target_probs - draft_probs)
+  // Keep a thread-local fallback during the mass pass. Only a rounded
+  // CDF miss needs a block reduction, including for a bonus draw.
+  int last_positive = -1;
   DType sum_relu_q_minus_p(0);
   vec_t<DType, VEC_SIZE> q_vec, p_vec;
   DType relu_q_minus_p[VEC_SIZE];
@@ -2296,6 +2298,9 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
       relu_q_minus_p[j] = max(q_vec[j] - p_vec[j], DType(0));
+      if (relu_q_minus_p[j] > 0) {
+        last_positive = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;
+      }
     }
     sum_relu_q_minus_p += BlockReduce<DType, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
                               .Sum<VEC_SIZE>(relu_q_minus_p);
@@ -2303,9 +2308,8 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
   }
   if (tx == 0) {
     temp_storage.block_aggregate.value = sum_relu_q_minus_p;
+    temp_storage.sampled_id = d;
   }
-  // init the first rejected token to (d - 1)
-  temp_storage.sampled_id = d - 1;
   __syncthreads();
   sum_relu_q_minus_p = temp_storage.block_aggregate.value;
   DType u = coin * sum_relu_q_minus_p;
@@ -2353,8 +2357,17 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
   }
   __syncthreads();
 
-  // set the first rejected token
-  predicts[uint64_t(bx) * num_draft_tokens + pos] = temp_storage.sampled_id;
+  // The mass reduction and the prefix scan can round differently.
+  int sampled_id = temp_storage.sampled_id;
+  if (sampled_id == d) {
+    int fallback = BlockReduce<int, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce_int)
+                       .Reduce(last_positive, MaxReduceOp{});
+    // Preserve the prior behavior for a degenerate, empty residual.
+    sampled_id = fallback >= 0 ? fallback : int(d - 1);
+  }
+  if (tx == 0) {
+    predicts[uint64_t(bx) * num_draft_tokens + pos] = sampled_id;
+  }
 
   if constexpr (!USE_DRAFT_PROB) {
     // Preserve the observable line-2181 effect for callers that provide a real

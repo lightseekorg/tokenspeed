@@ -399,6 +399,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             out[:rows],
             min_p_pool=self._min_p_pool,
             num_tokens_per_req=num_tokens_per_req,
+            truncation_pool=self.truncation_pool,
         )
 
     @nvtx_range("sampling:sample", color="yellow")
@@ -532,6 +533,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             predict,
             accept_index,
             accept_length,
+            logits_output.truncated_scores,
         )
         self.broadcast_verify_outputs()
 

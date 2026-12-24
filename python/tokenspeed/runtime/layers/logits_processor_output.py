@@ -28,7 +28,10 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 if TYPE_CHECKING:
-    from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabScores
+    from tokenspeed_kernel.ops.sampling.full_vocab import (
+        FullVocabScores,
+        TruncatedScores,
+    )
 
     from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
     from tokenspeed.runtime.sampling.logits_layout import LogitsLayoutPlan
@@ -77,6 +80,8 @@ class LogitsProcessorOutput:
     full_vocab_logprobs: torch.Tensor | None = None
     # Original-logit scores reusable by samplers scoring that same distribution.
     logprob_scores: FullVocabScores | None = None
+    # The target actually sampled by bounded top-k then top-p requests.
+    truncated_scores: TruncatedScores | None = None
 
     ## Part 3: Prefill-only. This part will be assigned in python/tokenspeed/runtime/layers/logits_processor.py::LogitsProcessor
     # The logprobs of the prompt rows the forward's ``InputLogprobPlan``

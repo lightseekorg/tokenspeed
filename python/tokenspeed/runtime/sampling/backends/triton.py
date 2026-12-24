@@ -89,6 +89,8 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.sampling.full_vocab import TruncatedScores
+
     from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
@@ -223,6 +225,8 @@ class TritonSamplingBackend(SamplingBackend):
     _HAS_POOL_STATE = True
     supports_tree_verify = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
+
+    supports_truncated_logprobs = True
 
     def __init__(self, config: SamplingBackendConfig) -> None:
         super().__init__(config)
@@ -709,8 +713,8 @@ class TritonSamplingBackend(SamplingBackend):
         if len(sampling_params_list) == 0:
             return _SAMPLE_ROUTE_GUMBEL_GENERIC
 
-        top_ks = [int(sp.top_k) for sp in sampling_params_list]
-        top_ps = [float(sp.top_p) for sp in sampling_params_list]
+        top_ks = [int(sp.sampler_top_k) for sp in sampling_params_list]
+        top_ps = [float(sp.sampler_top_p) for sp in sampling_params_list]
         all_top_p_one = all(abs(p - 1.0) <= _SAMPLING_EPS for p in top_ps)
         all_top_k_disabled = all(k == _TOP_K_DISABLED for k in top_ks)
         all_top_k_finite = all(k != _TOP_K_DISABLED for k in top_ks)
@@ -718,6 +722,10 @@ class TritonSamplingBackend(SamplingBackend):
         if all_top_k_disabled and all_top_p_one:
             return _SAMPLE_ROUTE_GUMBEL_NO_FILTER
         if all_top_k_disabled:
+            # The parallel top-p route would apply a second cutoff to logq.
+            # Only the generic route reads the per-request truncation pool.
+            if any(sp.logprob_mode == "truncated" for sp in sampling_params_list):
+                return _SAMPLE_ROUTE_GUMBEL_GENERIC
             return _SAMPLE_ROUTE_GUMBEL_TOP_P
         if all_top_k_finite:
             if all_top_p_one:
@@ -727,14 +735,15 @@ class TritonSamplingBackend(SamplingBackend):
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         self._temperature_pool[pool_idx].fill_(float(sp.temperature))
-        self._top_k_pool[pool_idx].fill_(int(sp.top_k))
-        self._top_p_pool[pool_idx].fill_(float(sp.top_p))
+        self._top_k_pool[pool_idx].fill_(int(sp.sampler_top_k))
+        self._top_p_pool[pool_idx].fill_(float(sp.sampler_top_p))
         self._seed_pool[pool_idx].fill_(int(sp.seed))
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
         # The Gumbel-max streams are keyed by (seed, cache length) on the
         # Device, so the scalars are the whole per-slot state here.
         return [
+            *super().slot_state_rows(slot),
             self._temperature_pool[slot],
             self._top_k_pool[slot],
             self._top_p_pool[slot],
@@ -768,9 +777,9 @@ class TritonSamplingBackend(SamplingBackend):
     @staticmethod
     def _select_top_k_top_p_pad(sampling_params_list: list[SamplingParams]) -> int:
         finite_top_ks = [
-            int(sp.top_k)
+            int(sp.sampler_top_k)
             for sp in sampling_params_list
-            if int(sp.top_k) != _TOP_K_DISABLED
+            if int(sp.sampler_top_k) != _TOP_K_DISABLED
         ]
         if finite_top_ks and max(finite_top_ks) <= _TOP_K_TOP_P_SMALL_PAD:
             return _TOP_K_TOP_P_SMALL_PAD
@@ -945,6 +954,7 @@ class TritonSamplingBackend(SamplingBackend):
                 self._seed_pool,
                 offsets_pool,
                 self._gumbel_out[:bs],
+                truncation_pool=self.truncation_pool,
             )
 
         sampled = batch_next_token_ids.to(torch.int32)
@@ -1328,10 +1338,13 @@ class TritonSamplingBackend(SamplingBackend):
         predict: torch.Tensor,
         accept_index: torch.Tensor,
         accept_length: torch.Tensor,
+        truncated_scores: TruncatedScores | None,
     ) -> None:
         target_probs = self._verify_target_probs(
             logits, req_pool_indices, candidates.shape[1]
         )
+        if truncated_scores is not None:
+            truncated_scores.write_(target_probs, probabilities=True)
         if self.config.enable_output_logprobs:
             # Logprob gathering also indexes the unused tail after rejection.
             predict.copy_(target_probs.argmax(dim=-1))
@@ -1462,7 +1475,10 @@ class TritonSamplingBackend(SamplingBackend):
         expand_sparse = (
             tree is None
             and sampling_info.draft_q is not None
-            and self._sample_route not in _POOL_TARGET_ROUTES
+            and (
+                self._sample_route not in _POOL_TARGET_ROUTES
+                or logits_output.truncated_scores is not None
+            )
         )
         dense_chain = (
             not block
@@ -1530,6 +1546,8 @@ class TritonSamplingBackend(SamplingBackend):
             target_probs = self._verify_target_probs(
                 logits, req_pool_indices, num_tokens_per_req
             )
+            if logits_output.truncated_scores is not None:
+                logits_output.truncated_scores.write_(target_probs, probabilities=True)
             if self.config.enable_output_logprobs:
                 predict.copy_(target_probs.argmax(dim=-1))
             chain_verify_draft_probs(
@@ -1575,6 +1593,7 @@ class TritonSamplingBackend(SamplingBackend):
                 predict,
                 accept_index,
                 accept_length,
+                logits_output.truncated_scores,
             )
         # Rank 0 remains the source of truth for attention-TP agreement.
         self.broadcast_verify_outputs()

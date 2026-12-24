@@ -156,6 +156,7 @@ fn generate_text() {
         stop_strs: stops,
         stop_str_max_len: 4,
         is_normalized: true,
+        logprob_mode: s("full_vocab"),
     };
     check_add(
         "generate_text",
