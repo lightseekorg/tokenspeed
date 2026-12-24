@@ -2851,7 +2851,9 @@ _DECODE_RESIDENT_MAX_HIDDEN = 3072
 # resident stage 1 serves the route sets of _wide_resident_stage1; past it
 # stage 1 streams.
 _DECODE_WIDE_RESIDENT_MAX_HIDDEN = 4096
-_DECODE_WIDE_RESIDENT_CONFIG = _A4W4DecodeConfig(True, 32, 2, 0, 128, 4, "")
+# The resident stage 1 with 32-column gate/up tiles: for these widths, and
+# for small grids of narrower experts (see _run_decode_stage1).
+_DECODE_NARROW_RESIDENT_CONFIG = _A4W4DecodeConfig(True, 32, 2, 0, 128, 4, "")
 # The SIMDs of a compute unit, each running one resident stage-1 wave.
 _SIMDS_PER_CU = 4
 # Routes per expert from which the resident stage 1 of the widths above
@@ -2908,13 +2910,16 @@ def _decode_config(
     num_routes: int, num_experts: int, hidden: int, inter: int, num_cus: int
 ) -> _A4W4DecodeConfig:
     """Pick the decode-stage launch shape for a route set, the widths ``H``
-    and ``I`` and the device's compute units."""
+    and ``I`` and the device's compute units.
+
+    ``_run_decode_stage1`` narrows a resident gate/up tile to 32 columns for
+    small grids, whose size also counts the shared expert's groups."""
     if hidden <= _DECODE_RESIDENT_MAX_HIDDEN:
         return _DECODE_CONFIG
     if hidden <= _DECODE_WIDE_RESIDENT_MAX_HIDDEN and _wide_resident_stage1(
         num_routes, num_experts, inter, num_cus
     ):
-        return _DECODE_WIDE_RESIDENT_CONFIG
+        return _DECODE_NARROW_RESIDENT_CONFIG
     if num_routes <= _TINY_ROUTES:
         return _DECODE_STREAM_TINY_CONFIG
     return _DECODE_STREAM_CONFIG
@@ -3569,7 +3574,7 @@ def _run_decode_stage1(
         )
         # Spread the gate/up loads over more compute units when even
         # the 32-column grid fits one workgroup per compute unit.
-        narrow = _DECODE_WIDE_RESIDENT_CONFIG
+        narrow = _DECODE_NARROW_RESIDENT_CONFIG
         if num_groups * (shape.inter // narrow.s1_block_n) <= num_cus:
             cfg = narrow
         gluon_mxfp4_a4w4_moe_apply_decode_stage1_gfx950[
