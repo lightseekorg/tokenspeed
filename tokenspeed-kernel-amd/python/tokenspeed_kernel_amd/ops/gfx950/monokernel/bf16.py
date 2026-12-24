@@ -464,6 +464,11 @@ def _with_extras(region, extra_regions):
     return (region,) + tuple(extra_regions)
 
 
+@gluon.constexpr_function
+def _append_region(extra_regions, region):
+    return tuple(extra_regions) + (region,)
+
+
 # Pairs per thread of one poll of load_rows (see "Few pairs per thread").
 POLL_PAIRS = 16
 
@@ -722,3 +727,53 @@ def load_rows(
         gl.bfloat16, [RP, KP, 32], mx._padded_rows([RP, KP, 32], KP * 32, 16)
     )
     return x_smem, got[1:]
+
+
+@gluon.jit
+def load_zs_rows(
+    launch_mb,
+    region: gl.constexpr,
+    first,
+    k0,
+    KS: gl.constexpr,
+    R: gl.constexpr,
+    extra_regions: gl.constexpr = (),
+    extra_indices=(),
+):
+    """:func:`load_rows` for a fixed peer region of zero-sentinel BF16 pair
+    words (``KS // 2`` int32 words per row, row ``r`` at ``r * (KS // 2)``).
+    Polls ``extra_regions`` (local tagged pairs, with launch-level indices)
+    and ``region`` (fixed zero-sentinel words) together in one ``poll_mixed``
+    spin per row group."""
+    gl.static_assert(KS % 32 == 0)
+    KI: gl.constexpr = KS // 32
+    KP: gl.constexpr = triton.next_power_of_2(KI)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    G: gl.constexpr = _poll_group_rows(RP, KP, gl.num_warps())
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+    p = gl.arange(0, G * KP * 16, lanes)
+    at = p % (KP * 16)
+    pair = k0 // 2 + gl.minimum(at, KS // 2 - 1)
+    ROW_WORDS: gl.constexpr = KS // 2
+    words = gl.allocate_shared_memory(
+        gl.int32, [RP, KP, 16], mx._padded_rows([RP, KP, 16], KP * 16, 8)
+    )
+    row = first + gl.minimum(p // (KP * 16), R - 1)
+    got = launch_mb.poll_mixed(
+        _append_region(extra_regions, region),
+        extra_indices + (row * ROW_WORDS + pair,),
+    )
+    words.slice(0, G, 0).store(
+        gl.reshape(gl.where(at < KS // 2, got[len(extra_regions)], 0), [G, KP, 16])
+    )
+    for g in gl.static_range(1, RP // G):
+        row = first + gl.minimum(g * G + p // (KP * 16), R - 1)
+        (more,) = launch_mb.poll_mixed((region,), (row * ROW_WORDS + pair,))
+        words.slice(g * G, G, 0).store(
+            gl.reshape(gl.where(at < KS // 2, more, 0), [G, KP, 16])
+        )
+    gl.barrier()
+    x_smem = words.reinterpret(
+        gl.bfloat16, [RP, KP, 32], mx._padded_rows([RP, KP, 32], KP * 32, 16)
+    )
+    return x_smem, got[: len(extra_regions)]

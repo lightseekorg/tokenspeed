@@ -4439,3 +4439,88 @@ if platform.is_amd:
             routed_out=kwargs["routed_out"],
             shared_out=kwargs["shared_out"],
         )
+
+
+# ===-----------------------------------------------------------------------===#
+# Squared-ReLU expert routes
+# ===-----------------------------------------------------------------------===#
+
+
+if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.relu2_routes import (
+        launch_gluon_relu2_moe_routes_gfx950,
+    )
+
+    @register_kernel(
+        "moe",
+        "relu2_routes",
+        name="gluon_relu2_moe_routes_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={
+            "weight_dtype": frozenset({"mxfp4"}),
+            # The up projection gathers rows of x with 32-bit buffer offsets.
+            "buffer_offsets_fit_int32": frozenset({True}),
+            # Hidden and per-partition intermediate (ispp) widths divisible by
+            # 128 keep each weight row's K / 32 scale bytes 4-byte aligned.
+            "hidden_alignment": frozenset({128}),
+            "ispp_alignment": frozenset({128}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_relu2_moe_routes_gfx950(
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_start: int,
+        up: torch.Tensor,
+        down: torch.Tensor,
+        up_scale: torch.Tensor,
+        down_scale: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Project MXFP4 expert routes with scaled upcasts into BF16 MFMAs."""
+        return launch_gluon_relu2_moe_routes_gfx950(
+            x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
+        )
+
+
+# ===-----------------------------------------------------------------------===#
+# Per-expert output norm
+# ===-----------------------------------------------------------------------===#
+
+
+if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.moe import (
+        launch_gluon_expert_norm_combine_gfx950,
+    )
+
+    @register_kernel(
+        "moe",
+        "expert_norm_combine",
+        name="gluon_expert_norm_combine_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16, torch.float32}),
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_expert_norm_combine_gfx950(
+        routes: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        scale: torch.Tensor,
+        expert_start: int,
+        eps: float,
+    ) -> torch.Tensor:
+        """Normalize each local route and sum the weighted rows per token."""
+        return launch_gluon_expert_norm_combine_gfx950(
+            routes, ids, weights, scale, expert_start, eps
+        )
