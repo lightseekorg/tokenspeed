@@ -761,6 +761,14 @@ serves every `eval` and `perf` task with `error`, which a
 task cannot relax; the commit's event wait and the non-blocking copies pass
 unflagged, so a report is always a real stall. A deliberate wait off the
 per-round path is wrapped in `allow_host_sync` (`utils/host_sync.py`).
+A drafter that reads the batch's mean context length
+(`BaseDrafter.reads_mean_context_len`) makes each staging wait on the event
+of the decode context copy made two stagings earlier
+(`InputBuffers._stage_mean_context_len`): that copy's forward has committed
+at in-flight depth at most 1, so the wait (an event wait, unflagged) returns
+at once, and `ModelExecutor._check_mean_context_reader` refuses the
+configurations where it would not (off draft trees, at PP > 1 or in-flight
+depth > 1).
 
 One named exception: a drafter may leave its round pending after the forward
 (`BaseDrafter.finish_round`) and finish it in the next forward's `settle`,
