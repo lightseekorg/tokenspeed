@@ -688,12 +688,12 @@ under TP and row sharding, with replica-wide agreement on request admission.
 The lease-aware E/P wire requires matching versions.
 
 An EPD encode rank runs its own loop with the same split. The first
-attention-TP rank relays requests to the others. Each forward thread opens
-the pixel-SHM segments before a CPU-group barrier. Only the first handle
-per name on TP rank zero unlinks it after the barrier. All other readers
-keep private mappings of the original segment, so the producer can reuse
-the name while they finish copying. Each rank retains the pixels until the
-group decides which items need the TP-sharded vision tower.
+attention-TP rank relays requests to the others. Each rank maps the shared
+pixels and closes the file descriptor. After a CPU-group barrier, the
+first rank unlinks each name once. Queued mappings keep the pages in
+`/dev/shm` until dispatch or cancellation. Only cache misses copy pixels
+into pinned memory for the vision tower. Hits and cancellations release
+the mappings without reading the pixels.
 
 The socket thread limits each handoff to 1024 units of 64 KiB, rounding
 each message up to at least one unit. A larger message travels alone.
@@ -722,7 +722,10 @@ on different ranks. One local miss makes every rank charge the item
 against the tower budget. Only items with leased send slots acquire
 cached tensors. Queued items keep their pixels and are checked again
 because residency can change between batches. The forward thread
-copies hits into their send slots before launching the tower on misses.
+copies hits into their send slots before pinning pixels for misses.
+For batches with shared-memory misses, TP ranks check over the CPU group
+that every rank pinned its inputs before entering the tower collectives.
+If any rank fails, all ranks fail the misses and keep the hits.
 The control thread polls completion events and gives ready rows to
 `ts-pd`'s sender. A completed tower output can enter the cache independently
 of its transfer to prefill.

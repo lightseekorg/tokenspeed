@@ -37,6 +37,7 @@ import time
 from dataclasses import replace
 from datetime import timedelta
 from multiprocessing import shared_memory
+from pathlib import Path
 
 import pytest
 import torch
@@ -164,6 +165,7 @@ def _plane(
     host_bytes=0,
     deepstack=False,
     metrics_options=None,
+    tp_cpu_group=None,
 ):
     ring = SendRing(
         slots=slots,
@@ -177,7 +179,7 @@ def _plane(
         cache=EmbeddingStorage(cache_bytes, host_bytes, torch.device("cpu")),
         ring=ring,
         device="cpu",
-        tp_cpu_group=None,
+        tp_cpu_group=tp_cpu_group,
         metrics_options=metrics_options,
     )
     return plane, ring
@@ -284,10 +286,18 @@ def test_an_item_larger_than_its_slot_fails_alone():
 def test_a_request_with_two_items_is_taken_but_not_kept():
     plane, _ = _plane(_Tower())
     # The host refuses it and releases it; the cache is not consulted.
-    plane.admit([(1, _frames(_item(7, 1), _item(8, 1), room=1))])
-    plane.release([1])
-    with pytest.raises(KeyError):
-        plane.encode([(1, 0)])
+    item = _item(7, 1)
+    handle = ShmTensorHandle.publish(item.feature)
+    item.feature, item.feature_shm = None, handle
+    try:
+        plane.admit([(1, _frames(item, _item(8, 1), room=1))])
+        assert not Path("/dev/shm", handle.shm_name).exists()
+        assert handle.shm_name not in Path("/proc/self/maps").read_text()
+        plane.release([1])
+        with pytest.raises(KeyError):
+            plane.encode([(1, 0)])
+    finally:
+        handle.release()
 
 
 def test_a_full_collection_runs_every_interval_of_batches():
@@ -332,7 +342,7 @@ def test_a_copy_is_reported_only_once_it_finished():
     )
     item = _item(7, 3)
     item.feature = item.feature.cuda()
-    plane._items[1] = item
+    plane._items[1] = (item, False)
     torch.cuda.synchronize()
     # Hold the stream behind a long kernel so the copy is still queued.
     torch.cuda._sleep(1 << 30)
@@ -345,6 +355,62 @@ def test_a_copy_is_reported_only_once_it_finished():
 # --- shared-memory pixels across the TP ranks ---
 
 
+@pytest.mark.parametrize("name", ["", "/", ".", "..", "a/b", "/a/b"])
+def test_admission_rejects_invalid_pixel_segment_names(name):
+    plane, _ = _plane(_Tower())
+    item = _item(7, 3)
+    item.feature_shm = ShmTensorHandle(
+        name, tuple(item.feature.shape), item.feature.dtype
+    )
+    item.feature = None
+    with pytest.raises(ValueError, match="Invalid pixel SHM name"):
+        plane.admit([(1, _frames(item))])
+
+
+def test_queued_pixels_keep_only_the_mapping_until_hit_miss_or_release():
+    class PinnedTower(_Tower):
+        def image_encoder(self, items):
+            assert all(item.feature.is_pinned() for item in items)
+            return super().image_encoder(items)
+
+    tower = PinnedTower()
+    plane, ring = _plane(tower)
+    plane._cache.stage(0, (torch.full((3, HIDDEN), 7.0), None))
+    plane.apply_cache([], [], (0, 7), [], [])
+    handles = {}
+
+    def mapped():
+        regions = Path("/proc/self/maps").read_text()
+        return {key for key, handle in handles.items() if handle.shm_name in regions}
+
+    try:
+        requests = []
+        for key in (7, 8, 9):
+            item = _item(key, 3)
+            handles[key] = ShmTensorHandle.publish(item.feature)
+            item.feature, item.feature_shm = None, handles[key]
+            requests.append((key, _frames(item, room=key)))
+        plane.admit(requests)
+        assert mapped() == {7, 8, 9}
+        targets = [fd.resolve().name for fd in Path("/proc/self/fd").iterdir()]
+        for handle in handles.values():
+            assert not Path("/dev/shm", handle.shm_name).exists()
+            assert all(handle.shm_name not in target for target in targets)
+
+        plane.release([9])
+        assert mapped() == {7, 8}
+        plane.apply_cache([], [(7, 7)], None, [], [])
+        assert mapped() == {8}
+        plane.encode([(7, 0), (8, 1)])
+        assert not mapped()
+        assert tower.calls == [[8]]
+        assert torch.equal(_slot(ring, 0, 3), torch.full((3, HIDDEN), 7.0))
+        assert torch.equal(_slot(ring, 1, 3), torch.full((3, HIDDEN), 8.0))
+    finally:
+        for handle in handles.values():
+            handle.release()
+
+
 def _admit_on_rank(rank, rendezvous, metadata, cached):
     dist.init_process_group(
         "gloo",
@@ -354,19 +420,10 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
         timeout=timedelta(seconds=20),
     )
     try:
-        cache = EmbeddingStorage(1 << 20, 0, torch.device("cpu"))
+        plane, ring = _plane(_Tower(), slots=1, tp_cpu_group=dist.group.WORLD)
         if cached:
-            cache.stage(10, (torch.zeros(3, HIDDEN), None))
-            cache.apply([], [], (10, 0), [], [])
-        plane = EncodeDataPlane(
-            model=_Tower(),
-            cache=cache,
-            ring=SendRing(
-                slots=1, slot_bytes=1024, deepstack=False, device="cpu", http_rvq=False
-            ),
-            device="cpu",
-            tp_cpu_group=dist.group.WORLD,
-        )
+            plane._cache.stage(10, (torch.zeros(3, HIDDEN), None))
+            plane.apply_cache([], [], (10, 0), [], [])
         item = MultimodalDataItem(
             modality=Modality.IMAGE,
             hash=0,
@@ -377,47 +434,41 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
         # opened it.
         if rank == 1:
             time.sleep(0.5)
-
-        # Pause rank 1 on an inline item after all mappings are open. Rank 0
-        # consumes the first reference, then the producer reuses its name
-        # before rank 1 or the second reference on rank 0 reads the pixels.
-        def republish(phase, items):
-            if phase != "admit":
-                return
-            if rank == 1 and items[0].hash == 7:
-                dist.barrier()
-            if rank == 0 and items[0].hash == 0:
-                replacement = shared_memory.SharedMemory(
-                    name=metadata[0], create=True, size=3
-                )
-                replacement.buf[:] = b"new"
-                replacement.close()
-                dist.barrier()
-
-        first = _frames(item)
-        item.hash = 8
-        plane._metric_observers.append(republish)
-        plane.admit(
-            [
-                (0, _frames(_item(7, 1), room=0)),
-                (1, first),
-                (2, _frames(item, room=2)),
-            ]
+        # Both requests refer to one publication. Reuse its name while the
+        # original pixels are still queued on both ranks.
+        plane.admit([(1, _frames(item)), (2, _frames(item, room=2))])
+        dist.barrier()
+        if rank == 0:
+            replacement = shared_memory.SharedMemory(
+                name=metadata[0], create=True, size=3
+            )
+            replacement.buf[:] = b"new"
+            replacement.close()
+        dist.barrier()
+        second, _ = plane._items[2]
+        assert torch.equal(
+            second.feature, torch.arange(12, dtype=torch.float32).reshape(3, HIDDEN)
         )
-        assert plane._items[2].feature.is_pinned()
-        assert torch.equal(plane._items[2].feature, torch.arange(12).reshape(3, 4))
+        del second
+        plane.release([2])
         if cached:
             plane.apply_cache([], [(1, 0)], None, [], [])
-            assert torch.equal(plane._items[1].encoded, torch.zeros(3, HIDDEN))
-        else:
-            assert torch.equal(plane._items[1].feature, torch.arange(12).reshape(3, 4))
+        plane.encode([(1, 0)])
+        expected = (
+            torch.zeros(3, HIDDEN)
+            if cached
+            else torch.arange(12, dtype=torch.float32).reshape(3, HIDDEN)
+        )
+        assert torch.equal(_slot(ring, 0, 3), expected)
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("cached", [False, True], ids=["cache-miss", "cache-hit"])
-def test_late_tp_readers_preserve_republished_pixels(tmp_path, cached):
-    handle = ShmTensorHandle.publish(torch.arange(12).reshape(3, 4))
+def test_ranks_keep_original_pixels_when_the_producer_reuses_a_name(tmp_path, cached):
+    handle = ShmTensorHandle.publish(
+        torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    )
     try:
         mp.spawn(
             _admit_on_rank,
@@ -433,6 +484,67 @@ def test_late_tp_readers_preserve_republished_pixels(tmp_path, cached):
             assert bytes(replacement.buf) == b"new"
         finally:
             replacement.close()
+    finally:
+        handle.release()
+
+
+def _pin_failure_on_rank(rank, rendezvous, metadata):
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        tower = _Tower()
+        plane, ring = _plane(tower, tp_cpu_group=dist.group.WORLD)
+        plane._cache.stage(0, (torch.full((3, HIDDEN), 7.0), None))
+        plane.apply_cache([], [], (0, 7), [], [])
+        miss = _item(8, 3)
+        miss.feature, miss.feature_shm = None, ShmTensorHandle(*metadata)
+        plane.admit([(1, _frames(miss)), (2, _frames(_item(7, 3), room=2))])
+        plane.apply_cache([], [(2, 7)], None, [], [])
+
+        # Simulate one rank running out of pinned memory. The sender must
+        # already be able to collect the hit when pinning starts.
+        ready = []
+
+        def out_of_memory(tensor):
+            ready.extend(plane.encoded())
+            raise RuntimeError("pinned memory exhausted")
+
+        with pytest.MonkeyPatch.context() as patch:
+            if rank == 1:
+                patch.setattr(torch.Tensor, "pin_memory", out_of_memory)
+            plane.encode([(1, 0), (2, 1)])
+        if rank == 1:
+            assert [result[0] for result in ready] == [2]
+        hit, failed = ready + plane.encoded()
+        assert hit[:2] == (2, None)
+        assert torch.equal(_slot(ring, 1, 3), torch.full((3, HIDDEN), 7.0))
+        assert failed[0] == 1 and "pin" in failed[1]
+        assert tower.calls == []
+
+        plane.admit([(3, _frames(_item(9, 3), room=3))])
+        plane.encode([(3, 0)])
+        assert plane.encoded()[0][:2] == (3, None)
+        assert tower.calls == [[9]]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_a_pin_failure_on_one_rank_preserves_hits_and_skips_the_tower(tmp_path):
+    handle = ShmTensorHandle.publish(torch.full((3, HIDDEN), 8.0))
+    try:
+        mp.spawn(
+            _pin_failure_on_rank,
+            args=(
+                f"file://{tmp_path / 'rendezvous'}",
+                (handle.shm_name, handle.shape, handle.dtype),
+            ),
+            nprocs=2,
+        )
     finally:
         handle.release()
 
@@ -512,7 +624,7 @@ def test_npu_encode_lands_rows_on_selected_device():
         item = _item(7, 3)
         item.feature = item.feature.to(device)
         # Admission reads CPU wire frames; seed an NPU tensor to test the device copy.
-        plane._items[1] = item
+        plane._items[1] = (item, False)
         plane.encode([(1, 0)])
         torch.npu.synchronize()
         assert plane.encoded()[0][:3] == (1, None, 3)
