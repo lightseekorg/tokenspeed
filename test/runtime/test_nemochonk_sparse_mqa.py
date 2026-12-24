@@ -1232,15 +1232,20 @@ def _kernel_test_utils():
     return utils
 
 
-def _record_calls(monkeypatch, owner, name, record):
-    """Wrap ``owner.name`` so each call appends ``record(*args, **kwargs)``."""
-    calls, original = [], getattr(owner, name)
+def _wrap_into(calls, original, record):
+    """``original``, appending ``record(*args, **kwargs)`` to ``calls`` on each call."""
 
     def recorded(*args, **kwargs):
         calls.append(record(*args, **kwargs))
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(owner, name, recorded)
+    return recorded
+
+
+def _record_calls(monkeypatch, owner, name, record):
+    """Wrap ``owner.name`` so each call appends ``record(*args, **kwargs)``."""
+    calls = []
+    monkeypatch.setattr(owner, name, _wrap_into(calls, getattr(owner, name), record))
     return calls
 
 
@@ -1254,10 +1259,12 @@ def test_sparse_mqa_prefill_index_topk_warmup_covers_a_long_prefill(
     the GVR prefill plans and, under KVP, the paged candidate scoring that a
     prefill over a long cached prefix runs."""
     from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa_deep_gemm
-    from tokenspeed_kernel.ops.attention.dsa import dsa_index_candidates, gvr_topk
+    from tokenspeed_kernel.ops.attention.dsa import gvr_topk
+    from tokenspeed_kernel.ops.attention.dsa._triton import candidate_exchange
     from tokenspeed_kernel.ops.tuning import kernel_warmup
     from tokenspeed_kernel.platform import pdl_enabled
 
+    import tokenspeed.runtime.layers.attention.dcp.indexer as dcp_indexer
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
 
     if not gvr_topk.has_gvr_topk():
@@ -1290,8 +1297,41 @@ def test_sparse_mqa_prefill_index_topk_warmup_covers_a_long_prefill(
     executor.token_to_kv_pool = pool
     executor.attn_backend = backend
 
+    def query_signature(kind):
+        def record(q, kv, weights, *args, **kwargs):
+            q = q[0] if isinstance(q, tuple) else q
+            return kind, q.dtype, tuple(q.shape[1:]), weights.dtype, "indices" in kwargs
+
+        return record
+
     def plans(monkeypatch):
         host = gvr_topk._gvr_host
+        scoring = _record_calls(
+            monkeypatch,
+            dsa_deep_gemm.deep_gemm,
+            "fp8_fp4_paged_mqa_logits",
+            query_signature("paged"),
+        )
+        monkeypatch.setattr(
+            dsa_deep_gemm.deep_gemm,
+            "fp8_fp4_mqa_logits",
+            _wrap_into(
+                scoring,
+                dsa_deep_gemm.deep_gemm.fp8_fp4_mqa_logits,
+                query_signature("ragged"),
+            ),
+        )
+        merges = _record_calls(
+            monkeypatch,
+            dcp_indexer,
+            "dsa_merge_candidates",
+            lambda records, *a, topk, **k: (
+                records.shape[0],
+                tuple(records.shape[2:]),
+                records.dtype,
+                topk,
+            ),
+        )
         return (
             _record_calls(
                 monkeypatch,
@@ -1313,51 +1353,67 @@ def test_sparse_mqa_prefill_index_topk_warmup_covers_a_long_prefill(
                     pdl,
                 ),
             ),
-            _record_calls(
-                monkeypatch,
-                dsa_deep_gemm.deep_gemm,
-                "fp8_fp4_paged_mqa_logits",
-                lambda q, cache, weights, *a, **k: (
-                    q[0].dtype if isinstance(q, tuple) else q.dtype,
-                    tuple((q[0] if isinstance(q, tuple) else q).shape[1:]),
-                    weights.dtype,
-                    "indices" in k,
-                ),
-            ),
+            scoring,
+            merges,
         )
 
     with pytest.MonkeyPatch.context() as monkeypatch:
-        warmed_plans, _, warmed_scoring = plans(monkeypatch)
+        warmed_plans, _, warmed_scoring, warmed_merges = plans(monkeypatch)
         with kernel_warmup(enabled=True), torch.no_grad():
             executor._warmup_prefill_index_topk()
     with pytest.MonkeyPatch.context() as monkeypatch:
-        _, served_plans, served_scoring = plans(monkeypatch)
+        _, served_plans, served_scoring, served_merges = plans(monkeypatch)
         # 128 new rows over a cached prefix that fills the workspace.
         rows = 128
         ends_cpu = slots - rows + torch.arange(1, rows + 1, dtype=torch.int32)
         hidden = torch.randn(rows, mixer.hidden_size, device="cuda").bfloat16()
         with torch.no_grad():
             q_idx, w_idx, _, idx_scale = mixer.indexer.project(hidden)
-        with torch.no_grad(), _kernel_test_utils().assert_no_cute_compile():
             if kvp:
-                table = (kv_slots[::page] // page).to(torch.int32).view(1, -1)
-                dsa_index_candidates(
+                # The forward's KVP selection; only the all-gather is replaced,
+                # landing this rank's records as every rank of the group.
+                monkeypatch.setattr(
+                    dcp_indexer, "lends_exchange_input", lambda *a, **k: False
+                )
+                monkeypatch.setattr(
+                    dcp_indexer,
+                    "all_gather_single",
+                    lambda out, inp, group: out.view(len(group), -1).copy_(
+                        inp.view(1, -1).expand(len(group), -1)
+                    ),
+                )
+                metadata = dcp_indexer.build_dcp_index_metadata(
                     q_idx,
                     w_idx,
                     plane,
-                    table,
+                    (kv_slots[::page] // page).to(torch.int32).view(1, -1),
                     torch.zeros(rows, device="cuda", dtype=torch.int32),
                     ends_cpu.cuda(),
+                    query_group_size=None,
+                    logits_dtype=mixer.indexer_logits_dtype,
+                    placement=placement,
+                    page_size=page,
+                    index_k_format=pool.index_k_format,
+                )
+        utils = _kernel_test_utils()
+        no_triton = utils.assert_no_triton_compile(
+            candidate_exchange._extract_rank_major_scores,
+            candidate_exchange._select_through_threshold,
+        )
+        with torch.no_grad(), utils.assert_no_cute_compile(), no_triton:
+            if kvp:
+                dcp_indexer.select_dsa_topk(
+                    q_idx,
+                    w_idx,
+                    plane,
+                    metadata,
                     page_size=page,
                     topk=mixer.index_topk,
                     softmax_scale=idx_scale,
                     initial_tokens=0,
                     local_tokens=0,
-                    solution=None,
-                    pages=None,
-                    q_scales=None,
-                    index_k_format=pool.index_k_format,
-                    logits_dtype=mixer.indexer_logits_dtype,
+                    max_logits_bytes=1 << 30,
+                    row_owner=False,
                 )
             else:
                 mixer._score_prefill_topk_rows(
@@ -1374,8 +1430,10 @@ def test_sparse_mqa_prefill_index_topk_warmup_covers_a_long_prefill(
                     index_k_format=pool.index_k_format,
                 )
     # DeepGEMM's JIT is not traced by the CuTe check: its signatures must match.
-    assert set(served_scoring) <= set(warmed_scoring)
-    if not kvp:
+    assert served_scoring and set(served_scoring) <= set(warmed_scoring)
+    if kvp:
+        assert served_merges and set(served_merges) <= set(warmed_merges)
+    else:
         assert served_plans and set(served_plans) <= set(warmed_plans)
         assert all(pdl == pdl_enabled() for _, _, pdl in warmed_plans)
 
