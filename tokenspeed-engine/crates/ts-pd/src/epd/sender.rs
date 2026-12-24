@@ -343,6 +343,7 @@ impl DataTransport {
 }
 
 struct Shared {
+    sender_id: String,
     transport: DataTransport,
     stop: Arc<AtomicBool>,
     engine_rank: i64,
@@ -424,6 +425,12 @@ impl Shared {
     }
 
     fn handle(self: &Arc<Self>, frames: &[Bytes], queues: &[mpsc::Sender<Ready>]) {
+        if let Some((sender, room)) = super::pending_drop(frames) {
+            if sender == self.sender_id.as_bytes() {
+                self.drop_pending(room);
+            }
+            return;
+        }
         if is_registration(frames) {
             return;
         }
@@ -484,6 +491,20 @@ impl Shared {
         if let Some((chunk, infos)) = ready {
             self.dispatch(queues, chunk, infos);
         }
+    }
+
+    /// Before publication there is no lease to revoke. Fence a late input
+    /// even if the notification arrived before begin(). Once a destination
+    /// exists, only a cancellation matching its exact lease can revoke it.
+    fn drop_pending(&self, room: u64) {
+        let mut state = self.state();
+        if let Some(entry) = state.rooms.get_mut(&room) {
+            if !entry.input_pending || !entry.infos.is_empty() {
+                return;
+            }
+            entry.cancelled = true;
+        }
+        state.tombstones.insert(room);
     }
 
     fn expire(&self) {
@@ -842,6 +863,7 @@ impl Sender {
             .unwrap_or_default();
         let port = transport.sockets().port();
         let shared = Arc::new(Shared {
+            sender_id: crate::new_instance_id()?,
             transport,
             stop: stop.clone(),
             engine_rank: config.peer.engine_rank,
@@ -897,6 +919,7 @@ impl Sender {
             "dp_size": 1,
             "rank_ip": config.peer.local_ip,
             "rank_port": port,
+            "epd_sender_id": shared.sender_id,
             "engine_rank": config.peer.engine_rank,
         });
         let mut registered = Err(String::new());

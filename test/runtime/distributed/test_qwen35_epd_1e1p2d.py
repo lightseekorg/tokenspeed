@@ -33,6 +33,12 @@ silently corrupt the image.
 The smoke requests disable thinking explicitly so their 32-token budget tests
 the vision result instead of reasoning length; the OCRBench eval remains native-think.
 
+The encode worker serves with a small VRAM (L1) embedding cache and a host-DRAM
+(L2) tier, so a second pass over more images than L1 holds must be answered from
+L2: ``test_l2_embedding_reuse`` checks the encoder's cache counters and that the
+reloaded embeddings still give the same answers. The OCRBench eval keeps the
+default cache settings.
+
 Usage:
     pytest test/runtime/distributed/test_qwen35_epd_1e1p2d.py -v -s
 """
@@ -61,6 +67,17 @@ MODEL = os.environ.get("MODEL", "nvidia/Qwen3.5-122B-A10B-NVFP4")
 SERVED_MODEL_NAME = os.environ.get("SERVED_MODEL_NAME", MODEL)
 STARTUP_TIMEOUT = int(os.environ.get("EPD_STARTUP_TIMEOUT", "7200"))
 LOG_DIR = os.environ.get("EPD_CI_LOG_DIR", ".ci-artifacts/epd-qwen35-122b-1e1p2d")
+ENCODE_METRICS_PORT = int(os.environ.get("ENCODE_METRICS_PORT", "29081"))
+
+# One 512x256 test image is 128 vision tokens of 3072 bf16 values, 0.75 MiB
+# (2 MiB once the cache rounds entries to whole pages). A 4 MiB L1 holds at most
+# five of them, fewer than L2_IMAGE_COUNT, so replaying the images in the same
+# order misses L1 every time (LRU) and each hit must come from L2. 64 MiB of L2
+# holds them all.
+L1_CACHE_MB = 4
+L2_CACHE_MB = 64
+L2_NUMBERS = ["17", "23", "38", "46", "59", "61", "74", "85"]
+L2_IMAGE_COUNT = len(L2_NUMBERS)
 
 
 def _truetype_font(size: int):
@@ -176,6 +193,48 @@ def _chat(port: int, image: str, prompt: str, max_tokens=32, temperature=0):
     return resp.json()
 
 
+def _encoder_cache_counters(port: int) -> tuple[float, float]:
+    """``(lookups, hits)`` summed over label sets from the encode worker's
+    Prometheus endpoint."""
+    resp = requests.get(f"http://127.0.0.1:{port}/metrics", timeout=10)
+    resp.raise_for_status()
+    totals = {"lookups": 0.0, "hits": 0.0}
+    for line in resp.text.splitlines():
+        if line.startswith("#"):
+            continue
+        for kind in totals:
+            name = f"tokenspeed:encoder_cache_{kind}"
+            metric = line.split("{", 1)[0].split(" ", 1)[0]
+            if metric in (name, f"{name}_total"):
+                totals[kind] += float(line.rsplit(" ", 1)[1])
+    return totals["lookups"], totals["hits"]
+
+
+def _wait_for_lookups(port: int, lookups: float, timeout: float = 30):
+    """Counters reach the endpoint through an asynchronous relay; wait until
+    ``lookups`` lookups are visible, then return ``(lookups, hits)``."""
+    deadline = time.time() + timeout
+    while True:
+        counters = _encoder_cache_counters(port)
+        if counters[0] >= lookups or time.time() > deadline:
+            return counters
+        time.sleep(0.5)
+
+
+def _settled_counters(port: int, quiet_s: float = 3, timeout: float = 30):
+    """Counters once they stop changing, so lookups from earlier tests still in
+    the relay do not land inside this test's deltas."""
+    deadline = time.time() + timeout
+    counters = _encoder_cache_counters(port)
+    while time.time() < deadline:
+        time.sleep(quiet_s)
+        latest = _encoder_cache_counters(port)
+        if latest == counters:
+            return counters
+        counters = latest
+    raise AssertionError(f"encoder cache counters kept changing: {counters}")
+
+
 def _tail_file(path: str, stop_event: threading.Event, prefix: str = "[encode] "):
     while not os.path.exists(path):
         if stop_event.wait(1):
@@ -194,6 +253,9 @@ def _tail_file(path: str, stop_event: threading.Event, prefix: str = "[encode] "
 def epd_server():
     env = os.environ.copy()
     env.setdefault("LB_PORT", str(LB_PORT))
+    env.setdefault("ENCODE_METRICS_PORT", str(ENCODE_METRICS_PORT))
+    env.setdefault("TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB", str(L1_CACHE_MB))
+    env.setdefault("TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB", str(L2_CACHE_MB))
     proc = subprocess.Popen(
         ["bash", os.path.abspath(SERVE_SCRIPT)],
         env=env,
@@ -237,3 +299,37 @@ def test_quality(epd_server):
                 f"  check[{i}]: expected {check['expected']!r} in {content!r}"
             )
     assert not failures, "Quality check failures:\n" + "\n".join(failures)
+
+
+def test_l2_embedding_reuse(epd_server):
+    """A second pass over images L1 cannot hold is served from L2, correctly."""
+    assert epd_server.poll() is None, "EPD server exited unexpectedly"
+    images = [_image_data_uri(n, bg="white", fg="black") for n in L2_NUMBERS]
+    prompt = "What number is written in this image? Reply with digits only."
+    lookups, hits = _settled_counters(ENCODE_METRICS_PORT)
+
+    answers = {}
+    for round_index in range(2):
+        for number, image in zip(L2_NUMBERS, images):
+            data = _chat(LB_PORT, image, prompt)
+            content = data["choices"][0]["message"]["content"]
+            print(f"[L2 round {round_index}] {number} -> {content!r}")
+            answers.setdefault(number, []).append(content)
+        lookups_after, hits_after = _wait_for_lookups(
+            ENCODE_METRICS_PORT, lookups + L2_IMAGE_COUNT
+        )
+        new_lookups, new_hits = lookups_after - lookups, hits_after - hits
+        print(f"[L2 round {round_index}] lookups={new_lookups} hits={new_hits}")
+        assert new_lookups == L2_IMAGE_COUNT
+        # Round 0 sees new images; in round 1, L1 alone would hit none of them.
+        assert new_hits == (0 if round_index == 0 else L2_IMAGE_COUNT)
+        lookups, hits = lookups_after, hits_after
+
+    # Reading the digits exactly is test_quality's job (the model can misread
+    # one, e.g. 38 as 39). Here the claim is that L2 hands back each image's own
+    # embedding: under greedy decoding the reloaded one repeats the first
+    # answer, and distinct first answers make a swapped embedding visible.
+    first_answers = [first for first, _ in answers.values()]
+    assert len(set(first_answers)) == L2_IMAGE_COUNT, first_answers
+    for number, (first, second) in answers.items():
+        assert first == second, f"{number}: {first!r} then {second!r} after L2 reuse"

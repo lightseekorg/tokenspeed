@@ -936,7 +936,7 @@ std::int32_t Scheduler::EffectiveEmptyLcmBlocks() const {
 }
 
 HostCacheStats Scheduler::GetHostCacheStats() const {
-    auto policy_stats = coordinator_.GdsStats();
+    auto policy_stats = coordinator_.LatestGdsStats();
     policy_stats.checkpoint_planned = checkpoint_stats_->planned;
     policy_stats.checkpoint_allocated = checkpoint_stats_->allocated;
     policy_stats.checkpoint_materialized = checkpoint_stats_->materialized;
@@ -1082,7 +1082,7 @@ bool Scheduler::belowPrefillWatermark() const {
 
 ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     ProfileSpan profile_span{"Scheduler::NextExecutionPlan"};
-    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();
+    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound(/*flush_on_end=*/true);
     // The stream-ordered stores this plan makes (retraction images, eviction
     // write-backs) go out in it; the pinned ones wait in held_write_backs_
     // until a plan emits them (below).
@@ -1406,7 +1406,7 @@ ExecutionPlan Scheduler::PreparePrefetch() {
     if (!storage_transfers_ && !disk_transfers_ && !config_.peer_config) {
         return plan;
     }
-    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();
+    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound(/*flush_on_end=*/false);
     preparePrefetchStage(/*planning_forward=*/false);
     collectPrefetchOperations(plan, /*include_background_io=*/false);
     return plan;

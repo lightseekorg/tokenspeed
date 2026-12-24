@@ -267,7 +267,7 @@ def _unpack_top_k_candidates(top_packed, vocab_size: tl.constexpr):
     return top_vals, top_ids
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["target_probs_row_stride"])
 def _top_k_top_p_candidates_stage1_kernel(
     logits_ptr,
     req_pool_indices_ptr,
@@ -280,6 +280,8 @@ def _top_k_top_p_candidates_stage1_kernel(
     BLOCK_SIZE: tl.constexpr,
     TOPK_PAD: tl.constexpr,
     NUM_TOKENS_PER_REQ: tl.constexpr,
+    target_probs_ptr=None,
+    target_probs_row_stride=None,
 ):
     row = tl.program_id(0)
     block_idx = tl.program_id(1)
@@ -323,6 +325,11 @@ def _top_k_top_p_candidates_stage1_kernel(
         best_val, best_id = _unpack_top_k_candidates(tl.max(packed, axis=0), vocab_size)
         tl.store(candidate_logits_ptr + out_base, best_val)
         tl.store(candidate_ids_ptr + out_base, best_id)
+
+    if target_probs_ptr is not None:
+        # Dense verification scatters the kept probabilities in the next launch.
+        out_row = target_probs_ptr + row.to(tl.int64) * target_probs_row_stride
+        tl.store(out_row + token_offsets, 0.0, mask=mask)
 
 
 @triton.jit

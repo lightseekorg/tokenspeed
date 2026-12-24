@@ -43,7 +43,10 @@ use pyo3::{
 };
 use ts_collective::{Group, Listener, Mesh};
 use ts_control::{
-    encode::{CachePlan, EncodeConfig, EncodeDataPlane, EncodeLoop, EncodedRows, Intake, Ring},
+    encode::{
+        CachePlan, EncodeConfig, EncodeDataPlane, EncodeLoop, EncodedRows, InputLease, InputLimits,
+        Intake, Ring,
+    },
     event_loop::DataPlaneError,
     transport::EncodeIntake,
 };
@@ -247,9 +250,35 @@ metrics_app_key = 'app'
     });
 }
 
+fn input_limits() -> Result<InputLimits, HostError> {
+    let read = |name, default| match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        value => value
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| HostError::DataPlane(format!("{name} must be a positive integer"))),
+    };
+    let defaults = InputLimits::default();
+    let items = read(
+        "TOKENSPEED_EPD_ENCODE_MAX_PENDING_ITEMS",
+        defaults.items as u64,
+    )?;
+    let mb = read("TOKENSPEED_EPD_ENCODE_MAX_PENDING_MB", defaults.bytes >> 20)?;
+    Ok(InputLimits {
+        items: usize::try_from(items).map_err(|_| {
+            HostError::DataPlane("TOKENSPEED_EPD_ENCODE_MAX_PENDING_ITEMS is too large".into())
+        })?,
+        bytes: mb.checked_mul(1 << 20).ok_or_else(|| {
+            HostError::DataPlane("TOKENSPEED_EPD_ENCODE_MAX_PENDING_MB is too large".into())
+        })?,
+    })
+}
+
 /// Serve an encode rank built by `bootstrap` (an `EncodeBootstrap`) until
 /// `stop` is set on the group's first rank.
 pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
+    let limits = input_limits()?;
     let (settings, data_plane) = Python::attach(|py| {
         let built = (|| {
             let bootstrap = bootstrap.bind(py);
@@ -331,9 +360,12 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
         rank = settings.rank,
         tp_ranks = ?settings.tp_ranks,
         slots = settings.config.ring.slots,
+        max_pending_items = limits.items,
+        max_pending_bytes = limits.bytes,
         "encoding"
     );
     let mut encode = EncodeLoop::new(settings.config, data_plane, sender, intake, mesh, group)
+        .with_input_limits(limits)
         .with_metrics(logical_metrics);
     if let Some((device_bytes, host_pages, page_bytes)) = settings.cache {
         encode = encode.with_embedding_cache(device_bytes, host_pages, page_bytes);
@@ -354,6 +386,7 @@ enum Op {
     Cache(CachePlan),
     Encode(Vec<(u64, usize)>),
     Release(Vec<u64>),
+    RetireInputs(Vec<InputLease>),
 }
 
 /// The first failure of the data plane; nothing runs after it.
@@ -493,6 +526,10 @@ fn forward_loop(
                 )
                 .map(drop),
             Op::Encode(batch) => plane.call_method1("encode", (batch,)).map(drop),
+            Op::RetireInputs(inputs) => {
+                drop(inputs);
+                Ok(())
+            }
             Op::Release(admissions) => plane.call_method1("release", (admissions,)).map(drop),
         })();
         if let Err(error) = ran {
@@ -542,6 +579,11 @@ impl EncodeDataPlane for PythonEncodePlane {
 
     fn release(&mut self, admissions: &[u64]) -> Result<(), DataPlaneError> {
         self.queue(Op::Release(admissions.to_vec()))
+    }
+
+    fn retire_inputs(&mut self, leases: Vec<InputLease>) -> Result<(), DataPlaneError> {
+        // An event may complete before the forward call drops its tensors.
+        self.queue(Op::RetireInputs(leases))
     }
 
     fn rvq_bytes(&mut self, slot: usize, nbytes: usize) -> Result<Bytes, DataPlaneError> {

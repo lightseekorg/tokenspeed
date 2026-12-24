@@ -51,16 +51,32 @@ class ProfileCacheGroup:
     first_page: int
     pages_per_request: int
     batch_size: int
+    table_width: int | None = None
+    head_pages: int = 0
+
+    def __post_init__(self) -> None:
+        if self.table_width is not None:
+            if self.table_width < self.pages_per_request:
+                raise ValueError("table_width must be >= pages_per_request")
+            if not 0 <= self.head_pages <= self.pages_per_request:
+                raise ValueError("head_pages must lie in [0, pages_per_request]")
 
     @property
     def page_stop(self) -> int:
         return self.first_page + self.pages_per_request * self.batch_size
 
     def block_tables(self) -> tuple[tuple[int, ...], ...]:
+        width = self.pages_per_request if self.table_width is None else self.table_width
+        gap = width - self.pages_per_request
         rows = []
         for row in range(self.batch_size):
             first = self.first_page + row * self.pages_per_request
-            rows.append(tuple(range(first, first + self.pages_per_request)))
+            if gap == 0:
+                rows.append(tuple(range(first, first + self.pages_per_request)))
+            else:
+                head = range(first, first + self.head_pages)
+                tail = range(first + self.head_pages, first + self.pages_per_request)
+                rows.append((*head, *((0,) * gap), *tail))
         return tuple(rows)
 
 
@@ -98,12 +114,43 @@ def plan_profile_cache(
             max_tokens_per_req=verify_width,
             overlap_schedule_depth=overlap_schedule_depth,
         )
+        table_width: int | None = None
+        head_pages = 0
         pages = width
+        if spec.attn_kind == "sliding_window" and spec.sink_tokens:
+            # Match scheduler retention (GroupGeometry::ExpiredBlockEndAt +
+            # GroupAllocator::ReclaimExpired): sink-bearing SWA groups export
+            # absolute logical columns with null-page (0) holes across expired
+            # middle blocks. Allocate physical pages only for the leading sink
+            # pages and the worst-case alignment trailing window + reservation
+            # span, keeping physical page demand strictly monotonic in
+            # context_length for binary search while covering every visible
+            # token and write position.
+            granularity = spec.block_granularity
+            reservation_horizon = (overlap_schedule_depth + 1) * verify_width
+            head = (spec.sink_tokens + granularity - 1) // granularity
+            max_tail = (
+                spec.sliding_window_tokens
+                + verify_width
+                - 1
+                + reservation_horizon
+                + granularity
+                - 1
+                + granularity
+                - 1
+            ) // granularity
+            tail_start = max(head, width - max_tail)
+            if tail_start > head:
+                pages = head + (width - tail_start)
+                table_width = width
+                head_pages = head
         group = ProfileCacheGroup(
             spec.group_id,
             1 + parent_offset * packing,
             pages,
             batch_size,
+            table_width=table_width,
+            head_pages=head_pages,
         )
         if group.page_stop > page_counts[spec.group_id]:
             return None
@@ -183,18 +230,19 @@ def measure_startup_graph(
     """
     if warmup < 0 or samples < 1:
         raise ValueError("invalid startup profiling sample counts")
-    if device.type != "cuda":
-        raise ValueError("startup graph profiling requires CUDA")
+    if device.type not in ("cuda", "npu"):
+        raise ValueError("startup graph profiling requires CUDA or NPU")
+    device_module = torch.get_device_module(device)
     measurements = []
-    with torch.cuda.device(device):
+    with device_module.device(device):
         for index in range(warmup + samples):
             prepare()
-            torch.cuda.synchronize(device)
+            device_module.synchronize(device)
             if host_group is not None:
                 torch.distributed.barrier(group=host_group)
             start = perf_counter()
             replay()
-            torch.cuda.synchronize(device)
+            device_module.synchronize(device)
             elapsed_ms = (perf_counter() - start) * 1000
             if index >= warmup:
                 measurements.append(elapsed_ms)

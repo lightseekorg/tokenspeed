@@ -114,7 +114,6 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
       disk_pool_{disk_pool},
       snapshot_pool_{snapshot_pool},
       prefix_granularity_{prefix_granularity},
-      recovery_index_{*this},
       checkpoints_{prefix_granularity, checkpoint_retention_leaf_distance},
       boundary_tree_{boundaryTreeConfig(groups, prefix_granularity, write_back_evictions, host_pool != nullptr,
                                         disk_pool != nullptr),
