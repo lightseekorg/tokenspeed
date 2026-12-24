@@ -269,11 +269,14 @@ def _check_eager_prefill_after_startup(rank, args, ports):
     )
     from tokenspeed.runtime.engine.rank_setup import init_distributed
     from tokenspeed.runtime.execution.device import build_device_side
+    from tokenspeed.runtime.layers.attention import registry
     from tokenspeed.runtime.utils.jit_compile_check import (
         install_jit_compile_check,
         mark_jit_compile_serving,
     )
 
+    # No transfer peer registers the cache arena, so the host needs no RDMA NIC.
+    registry.cache_arena_pool = lambda **kwargs: None
     args.mapping.rank = rank
     torch.cuda.set_device(rank)
     install_jit_compile_check()
@@ -297,6 +300,7 @@ def _check_eager_prefill_after_startup(rank, args, ports):
             kv_transfer_builder=lambda *args, **kwargs: None,
             peer_outbox=None,
             shared_l2_handle=None,
+            host_l2_allocator=None,
         )
         executor = built.handle._executor
         assert executor.prefill_graph.disable and executor.prefill_graph.capture_buckets
