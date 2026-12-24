@@ -722,6 +722,10 @@ class TritonSamplingBackend(SamplingBackend):
         if all_top_k_disabled and all_top_p_one:
             return _SAMPLE_ROUTE_GUMBEL_NO_FILTER
         if all_top_k_disabled:
+            # The parallel top-p route would apply a second cutoff to logq.
+            # Only the generic route reads the per-request truncation pool.
+            if any(sp.logprob_mode == "truncated" for sp in sampling_params_list):
+                return _SAMPLE_ROUTE_GUMBEL_GENERIC
             return _SAMPLE_ROUTE_GUMBEL_TOP_P
         if all_top_k_finite:
             if all_top_p_one:

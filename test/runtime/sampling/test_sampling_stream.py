@@ -100,6 +100,7 @@ def cpu_kernels(monkeypatch: pytest.MonkeyPatch):
         out,
         *,
         min_p_pool=None,
+        truncation_pool=None,
         num_tokens_per_req=1,
     ):
         calls["gumbel"].append(
@@ -113,6 +114,7 @@ def cpu_kernels(monkeypatch: pytest.MonkeyPatch):
                 offsets_pool=offsets_pool,
                 out=out,
                 min_p_pool=min_p_pool,
+                truncation_pool=truncation_pool,
             )
         )
         out[: logits.shape[0]].copy_(torch.arange(logits.shape[0], dtype=torch.int32))
@@ -181,6 +183,7 @@ def test_per_request_route_reads_the_request_pools(cpu_kernels):
     # buffers, and offsets as the target positions derived from the frontier.
     assert call["req_pool_indices"].dtype == torch.int32
     assert call["req_pool_indices"].tolist() == [3, 5]
+    assert call["truncation_pool"] is None
     assert call["seed_pool"] is backend._seed_pool
     assert call["seed_pool"][3].item() == 11 and call["seed_pool"][5].item() == 22
     assert call["temperature_pool"][3].item() == pytest.approx(0.7)

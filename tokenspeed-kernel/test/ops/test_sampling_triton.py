@@ -422,6 +422,33 @@ def test_gumbel_no_filter_verify_idx_mapping_matches_expanded_rows(
     torch.testing.assert_close(mapped, expanded)
 
 
+def test_gumbel_generic_rejects_invalid_truncation_pool(device: str) -> None:
+    logits = torch.zeros((1, 128), dtype=torch.float32, device=device)
+    slots = torch.zeros(1, dtype=torch.int32, device=device)
+    floats = logits.new_ones(4)
+    seeds = slots.new_zeros(4, dtype=torch.int64)
+    for pool, error in (
+        (torch.zeros(4, 2, device="cpu"), "device"),
+        (logits.new_zeros(4, 2, dtype=torch.float16), "float32"),
+        (logits.new_zeros(4), "shape"),
+        (logits.new_zeros(4, 3), "shape"),
+        (logits.new_zeros(3, 2), "shape"),
+        (logits.new_zeros(4, 4)[:, ::2], "contiguous"),
+    ):
+        with pytest.raises(ValueError, match=f"truncation_pool.*{error}"):
+            gumbel_sample_from_pools_generic(
+                logits,
+                slots,
+                floats,
+                slots.new_ones(4),
+                floats,
+                seeds,
+                seeds,
+                torch.empty_like(slots),
+                truncation_pool=pool,
+            )
+
+
 def test_gumbel_generic_mixed_batch_samples_allowed_set(device: str) -> None:
     torch.manual_seed(321)
     rows, vocab_size = 4, 257
