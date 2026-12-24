@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -1315,6 +1316,33 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 deferred_out=output,
                 routing_staged=False,
             )
+
+        if rows == 64 and ep_size in (1, 4):
+            # Observe both real launches. Equal outputs alone cannot tell
+            # paired loads from byte loads on the same expert schedule.
+            up = gluon_mxfp4_moe_stage1_route_tiles_gfx950
+            down = gluon_mxfp4_moe_stage2_route_tiles_gfx950
+            storage = s2.new_empty(s2.numel() + 1)
+            offset = storage[1:].as_strided(s2.shape, s2.stride()).copy_(s2)
+            for panel, paired in ((s2, True), (offset, False)):
+                with patch.object(module.w2_precision_config, "b_mx_scale", panel):
+                    warmup(128)
+                    with (
+                        assert_no_triton_compile(*kernels),
+                        patch.object(up, "run", wraps=up.run) as gate,
+                        patch.object(down, "run", wraps=down.run) as proj,
+                    ):
+                        output, _, mapping = run_actual(destination)
+                    if paired:
+                        baseline = output.clone(), mapping.clone()
+                    else:
+                        assert torch.equal(
+                            output.view(torch.int16), baseline[0].view(torch.int16)
+                        )
+                        assert torch.equal(mapping, baseline[1])
+                    assert gate.call_count == proj.call_count == 1
+                    assert gate.call_args.kwargs["PAIR_SCALES"] is True
+                    assert proj.call_args.kwargs["PAIR_SCALES"] is paired
 
         run_reference()
         with assert_no_triton_compile(*kernels):

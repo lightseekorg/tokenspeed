@@ -2005,6 +2005,10 @@ if platform.is_amd:
                 tensor.dtype,
                 tuple(tensor.shape),
                 tensor.stride(),
+                # Equal strides can select different scale loads on offset
+                # views. Cover word alignment and Triton pointer specialization.
+                tensor.data_ptr() % 4 == 0,
+                tensor.data_ptr() % 16 == 0,
                 getattr(tensor, "is_shuffled_for_gluon_dot", False),
                 getattr(tensor, "gluon_dot_block_k_pk", None),
                 getattr(tensor, "gluon_dot_block_n", None),
