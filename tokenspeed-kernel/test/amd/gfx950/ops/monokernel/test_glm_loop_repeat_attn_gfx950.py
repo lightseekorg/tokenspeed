@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel_amd._triton import gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (
     repeat_attn,
@@ -188,3 +189,75 @@ def test_value_codegen(rows, monkeypatch):
     )
     assert out.shape == codes.shape == (rows, 2048)
     assert scales.shape == (rows, 64)
+
+
+def test_rows_limit():
+    """The kernels compute their row offsets in int32."""
+    with pytest.raises(ValueError, match="1 to 16 rows, got 17"):
+        repeat_attn.launch_gluon_glm_loop_repeat_core_gfx950(
+            _empty((17, 8, 576), torch.bfloat16), (), (), softmax_scale=1 / 16
+        )
+    with pytest.raises(ValueError, match="1 to 16 rows, got 17"):
+        repeat_value.launch_gluon_glm_loop_repeat_value_gfx950(
+            _empty((17, 8, 32, 512), torch.float32), None, None, None, None
+        )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="requires a gfx950 GPU",
+)
+@pytest.mark.parametrize("cache_rows", [8192, 2**21], ids=["short", "wide"])
+@pytest.mark.parametrize("rows", [1, 3, 4, 8, 16])
+def test_matches_reference(rows, cache_rows):
+    """One softmax over the history and the window, then the value projection.
+    The byte offsets of the last rows of the wide cache do not fit in int32."""
+    device, heads = torch.device("cuda"), 8
+    generator = torch.Generator(device).manual_seed(rows)
+
+    def randn(*shape):
+        return torch.randn(
+            shape, device=device, dtype=torch.bfloat16, generator=generator
+        )
+
+    def source(width, lens):
+        kv = torch.zeros((cache_rows, 576), device=device, dtype=torch.bfloat16)
+        kv[-8192:] = randn(8192, 576)
+        slots = torch.stack(
+            [
+                torch.randperm(8192, device=device, generator=generator)[:width]
+                for _ in range(rows)
+            ]
+        )
+        slots = (slots + cache_rows - 8192).int()
+        lens = torch.tensor(lens, dtype=torch.int32, device=device)
+        return kv, slots, lens.repeat(rows)[:rows]
+
+    query, weight = randn(rows, heads, 576), randn(heads, 256, 512) / 16
+    history = source(2048, [2048, 1, 33, 1000])
+    window = source(512, [512, 1, 100])
+    out, codes, scales = repeat_attn.launch_gluon_glm_loop_repeat_attn_gfx950(
+        query, history, window, weight, softmax_scale=1 / 16
+    )
+
+    expected = []
+    for row in range(rows):
+        kv = torch.cat(
+            [
+                kv[slots[row, : lens[row]].long()]
+                for kv, slots, lens in (history, window)
+            ]
+        ).double()
+        probs = (query[row].double() @ kv.T / 16).softmax(-1)
+        latent = probs @ kv[:, :512]
+        expected.append((weight.double() @ latent[:, :, None]).flatten())
+    expected = torch.stack(expected)
+    error = (out.double() - expected).abs().amax(1)
+    assert (error < 0.02 * expected.square().mean(1).sqrt()).all(), error
+
+    # E4M3 keeps four significant bits, and one scale serves 32 columns.
+    values = codes.double() * torch.exp2(scales.double() - 127).repeat_interleave(32, 1)
+    largest = out.double().abs().view(rows, -1, 32).amax(-1).repeat_interleave(32, 1)
+    assert (
+        (values - out.double()).abs() <= out.double().abs() / 16 + largest / 2**13
+    ).all()

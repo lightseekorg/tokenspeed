@@ -24,7 +24,6 @@
 from tokenspeed_kernel_amd._triton import gl, gluon, tl
 
 
-# Adapted from DeepSeek V4.1 moe_input._quantize_e4m3 (bcf59f839).
 @gluon.jit
 def dense_codes(values):
     """Encode FP32 groups of 32 with the regular dense rule."""
@@ -35,7 +34,6 @@ def dense_codes(values):
     return (values * inverse[:, None]).to(gl.float8e4nv), exponent.to(gl.uint8)
 
 
-# Adapted from Inkling2 quant.mxfp8_groups (c2ab05377).
 @gluon.jit
 def routed_codes(values):
     """Encode FP32 groups of 32 with the regular routed rule."""
@@ -53,13 +51,3 @@ def routed_codes(values):
         propagate_nan=tl.PropagateNan.ALL,
     )
     return clamped.to(gl.float8e4nv), exponent.to(gl.uint8)
-
-
-# Adapted from DeepSeek V4.1 moe_input._pack_exponents (bcf59f839).
-
-
-# Adapted from DeepSeek V4.1 shared._issue_groups and shared._group_chain
-# (bcf59f839 and d7e58061b). Use the contiguous K spans of decode.py.
-
-
-# Adapted from DeepSeek V4.1 front._qkv_row (bcf59f839).

@@ -805,7 +805,7 @@ def _w8a8_block_fp8_bmm(
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
-    a_rows = A + batch * stride_ab + offs_m.to(tl.int64) * stride_am
+    a_rows = A + batch.to(tl.int64) * stride_ab + offs_m.to(tl.int64) * stride_am
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
     for k_start in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
@@ -817,7 +817,7 @@ def _w8a8_block_fp8_bmm(
         )
         b = tl.load(
             B
-            + batch * stride_bb
+            + batch.to(tl.int64) * stride_bb
             + offs_n[None, :] * stride_bn
             + k_offsets[:, None] * stride_bk,
             mask=(offs_n[None, :] < N) & (k_offsets[:, None] < K),
@@ -843,7 +843,7 @@ def _w8a8_block_fp8_bmm(
             b_scale = tl.exp2(b_scale.to(tl.float32) - 127.0)
         acc += tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]
 
-    c_rows = C + batch * stride_cb + offs_m.to(tl.int64) * stride_cm
+    c_rows = C + batch.to(tl.int64) * stride_cb + offs_m.to(tl.int64) * stride_cm
     tl.store(
         c_rows[:, None] + offs_n[None, :] * stride_cn,
         acc,

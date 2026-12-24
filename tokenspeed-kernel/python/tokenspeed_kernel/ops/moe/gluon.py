@@ -233,8 +233,8 @@ if platform.is_amd:
         # rows. At decode, 64-wide output tiles give more tiles than the 2-per-CU
         # persistent programs. Prefill MXFP8 feeds the codes and scales to
         # scaled MFMA instead of upcasting each weight tile once per 64 rows.
-        # From 512 MXFP8 rows, 32x128 output tiles beat the decode tile with
-        # the same bits (848 rows: gate/up and down 0.53 vs 0.76 ms).
+        # From 512 MXFP8 rows, 32x128 output tiles are faster than the decode
+        # tile and give the same bits.
         rows = x.shape[0]
         prefill = rows >= 1024
         mxfp8 = formats == ("mxfp8", "mxfp8")

@@ -331,7 +331,7 @@ def gluon_glm_loop_repeat_core_gfx950(
             acc2,
             acc3,
             total,
-            (token * (HEADS * D_V)).to(gl.int64),
+            token.to(gl.int64) * (HEADS * D_V),
             D_V,
             0,
             HEADS,
@@ -351,7 +351,7 @@ def gluon_glm_loop_repeat_core_gfx950(
             acc2,
             acc3,
             total,
-            ((token * (HEADS * SPLITS) + split) * D_V).to(gl.int64),
+            (token.to(gl.int64) * (HEADS * SPLITS) + split) * D_V,
             SPLITS * D_V,
             0,
             HEADS,
@@ -380,6 +380,9 @@ def launch_gluon_glm_loop_repeat_core_gfx950(
     Return the history's split partials and LSEs, then the window's output and LSE."""
     tokens, device = query.shape[0], query.device
     heads, latent, width = dims.HEADS, dims.KV_LORA, dims.KV_LORA + dims.ROPE
+    # The row offsets are int32.
+    if not 1 <= tokens <= 16:
+        raise ValueError(f"repeat attention requires 1 to 16 rows, got {tokens}")
     for name, tensor, shape, dtype in (
         ("query", query, (tokens, heads, width), torch.bfloat16),
         ("history cache", history[0], (len(history[0]), width), torch.bfloat16),

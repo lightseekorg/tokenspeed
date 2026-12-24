@@ -23,9 +23,17 @@
 from __future__ import annotations
 
 import logging
-from importlib.util import find_spec
 
 import torch
+from tokenspeed_kernel.ops.model.glm_loop.monokernel import (
+    GlmLoopLaunch,
+    glm_loop_attn_front_decode,
+    glm_loop_moe_ffn_decode,
+    glm_loop_monokernel_served,
+    glm_loop_repeat_attn_decode,
+    prepare_glm_loop_attn_front,
+    prepare_glm_loop_moe_ffn,
+)
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -40,16 +48,12 @@ _MAX_ROWS = 16
 # Below this the library's value product rounds in another order than the repeat visit's launch.
 _REPEAT_ATTN_MIN_ROWS = 3
 
-# The standalone launches have no registry ops. Keep vendor imports
-# off other platforms during model discovery.
-if current_platform().is_cdna4 and find_spec("tokenspeed_kernel_amd") is not None:
-    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (
-        attn_layer,
-        moe_ffn,
-        repeat_attn,
+
+def _served() -> bool:
+    # The launches fill 512 programs, two on a compute unit.
+    return (
+        glm_loop_monokernel_served(_MAX_ROWS) and current_platform().sm_count * 2 >= 512
     )
-else:
-    attn_layer = moe_ffn = repeat_attn = None
 
 
 def _weights(layer: GlmLoopDecoderLayer) -> dict[str, torch.Tensor]:
@@ -59,7 +63,7 @@ def _weights(layer: GlmLoopDecoderLayer) -> dict[str, torch.Tensor]:
     shared = mlp.shared_experts
     routes = bank.plan.get("block_scaled_routes")
     reasons = []
-    if moe_ffn is None or current_platform().sm_count * 2 < 512:
+    if not _served():
         reasons.append(NO_KERNEL)
     if (
         layer.mapping.attn.tp_size,
@@ -128,7 +132,7 @@ def _front_weights(
     attn = layer.self_attn
     mapping = layer.mapping.attn
     reasons = []
-    if attn_layer is None or current_platform().sm_count * 2 < 512:
+    if not _served():
         reasons.append(NO_KERNEL)
     if (
         mapping.tp_size != 8
@@ -224,8 +228,8 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.front_weights: dict[str, torch.Tensor] = {}
-        self.front_plans: dict[int, tuple] = {}
-        self.repeat_plans: dict[int, tuple] = {}
+        self.front_launches: dict[int, GlmLoopLaunch] = {}
+        self.repeat_launches: dict[int, GlmLoopLaunch] = {}
 
     def repeat_query(
         self, positions, hidden_states, ctx, comm_manager, layer, slots
@@ -237,22 +241,20 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
             return super().repeat_query(
                 positions, hidden_states, ctx, comm_manager, layer, slots
             )
-        plan, buffers = self.repeat_plans[rows]
         cache = ctx.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        weights = {
+            name: weight
+            for name, weight in self.front_weights.items()
+            if not name.startswith("index_")
+        }
         inputs = dict(
-            self.front_weights,
+            weights,
             hidden=hidden_states,
             positions=positions,
             write_slots=slots,
             kv_cache=cache.view(-1, 64, 576),
         )
-        return attn_layer.launch_gluon_glm_loop_attn_front_gfx950(
-            plan,
-            buffers,
-            {name: inputs[name] for name in attn_layer.INPUT_KEYS["S"]},
-            ticks=None,
-            stuck=None,
-        )["query"]
+        return glm_loop_attn_front_decode(self.repeat_launches[rows], inputs)["query"]
 
     def forward_repeat(
         self,
@@ -291,7 +293,7 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
             ctx.attn_backend.write_locations(layer, ForwardMode.DECODE),
         )
         pool = ctx.token_to_kv_pool
-        _, codes, scales = repeat_attn.launch_gluon_glm_loop_repeat_attn_gfx950(
+        _, codes, scales = glm_loop_repeat_attn_decode(
             query,
             (
                 pool.get_key_buffer(self.attn_mqa.layer_id).view(-1, 576),
@@ -341,10 +343,7 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
                 index_write_slots=slots,
                 index_cache=pool.get_index_k_buffer(layer.layer_id).view(-1, 64 * 132),
             )
-        plan, buffers = self.front_plans[rows]
-        outputs = attn_layer.launch_gluon_glm_loop_attn_front_gfx950(
-            plan, buffers, inputs, ticks=None, stuck=None
-        )
+        outputs = glm_loop_attn_front_decode(self.front_launches[rows], inputs)
 
         shared = backend.sparse_topk
         if not self.skip_indexer_topk:
@@ -369,7 +368,7 @@ class GlmLoopMonokernelDecoderLayer(GlmLoopDecoderLayer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.ffn_weights: dict[str, torch.Tensor] = {}
-        self.ffn_plans: dict[int, tuple] = {}
+        self.ffn_launches: dict[int, GlmLoopLaunch] = {}
 
     @property
     def attention_cls(self):
@@ -390,15 +389,8 @@ class GlmLoopMonokernelDecoderLayer(GlmLoopDecoderLayer):
 
         comm = self.comm_manager
         hidden_states = comm.pre_mlp_comm(hidden_states, ctx)
-        plan, buffers = self.ffn_plans[rows]
-        outputs = moe_ffn.launch_gluon_glm_loop_moe_ffn_gfx950(
-            plan,
-            buffers,
-            {"hidden": hidden_states, **self.ffn_weights},
-            routed_scaling_factor=2.5,
-            renormalize=True,
-            ticks=None,
-            stuck=None,
+        outputs = glm_loop_moe_ffn_decode(
+            self.ffn_launches[rows], {"hidden": hidden_states, **self.ffn_weights}
         )
         hidden_states, _ = comm.post_mlp_fused(outputs["partial"], residual, ctx)
         return hidden_states
@@ -436,15 +428,15 @@ def pack_monokernels(layers: torch.nn.ModuleList) -> None:
     kinds = {kind for _, kind, _ in fronts}
     if any(attn.loop_attn for attn, _, _ in fronts):
         kinds.add("S")
-    plans, front_plans = _allocate_plans(device, kinds)
+    ffns, front_launches = _prepare_launches(device, kinds)
     for attn, kind, weights in fronts:
         attn.front_weights = weights
-        attn.front_plans = front_plans[kind]
+        attn.front_launches = front_launches[kind]
         if attn.loop_attn:
-            attn.repeat_plans = front_plans["S"]
+            attn.repeat_launches = front_launches["S"]
     for layer, weights in packed:
         layer.ffn_weights = weights
-        layer.ffn_plans = plans
+        layer.ffn_launches = ffns
     shared = sum(kind == "S" for _, kind, _ in fronts)
     logger.info(
         f"GLM Loop decode monokernel: packed attention fronts for {shared} S and {len(fronts) - shared} Ib layers"
@@ -454,17 +446,15 @@ def pack_monokernels(layers: torch.nn.ModuleList) -> None:
     )
 
 
-def _allocate_plans(device: torch.device, kinds: set[str]):
+def _prepare_launches(device: torch.device, kinds: set[str]):
     saver = TorchMemorySaverAdapter.create(
         enable=global_server_args_dict["enable_memory_saver"], device=device.type
     )
-    plans = {}
+    ffns = {}
     fronts = {kind: {} for kind in sorted(kinds)}
     with saver.named_region("workspace"):
         for rows in range(1, _MAX_ROWS + 1):
-            plan = moe_ffn.moe_ffn_plan(rows, poll_timeout_shift=None)
-            plans[rows] = plan, moe_ffn.MoeFfnBuffers.allocate(plan, device)
-            for kind, buffers in fronts.items():
-                plan = attn_layer.attn_front_plan(kind, rows, poll_timeout_shift=None)
-                buffers[rows] = plan, attn_layer.AttnFrontBuffers.allocate(plan, device)
-    return plans, fronts
+            ffns[rows] = prepare_glm_loop_moe_ffn(rows, device)
+            for kind, launches in fronts.items():
+                launches[rows] = prepare_glm_loop_attn_front(kind, rows, device)
+    return ffns, fronts

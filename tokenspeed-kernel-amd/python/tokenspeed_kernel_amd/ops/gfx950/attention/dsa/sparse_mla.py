@@ -2258,7 +2258,7 @@ def _dsa_multi_cta_select_kernel(
         if FLASHINFER_TIES:
             if tied > remaining:
                 _emit_flashinfer_ties(
-                    logits + gl.multiple_of(row * logits_stride, 4),
+                    logits + gl.multiple_of(row.to(gl.int64) * logits_stride, 4),
                     candidate_len,
                     threshold,
                     topk - remaining,

@@ -485,7 +485,6 @@ def _norm(mb, row, q_weight, kv_weight):
     k_layout: gl.constexpr = gl.BlockedLayout([2], [64], [4], [0])
     qw = gl.load(q_weight + gl.arange(0, _Q, q_layout)).to(gl.float32)
     kw = gl.load(kv_weight + gl.arange(0, _LATENT, k_layout)).to(gl.float32)
-    gl.amd.hint.sched_barrier()
     f = gl.arange(0, 256, layout)
     row_mb.poll_flags("qa_ready", gl.minimum(f, 163))
     gl.barrier()
@@ -643,6 +642,8 @@ def _index_gemv(mb, vector, matrix, M: gl.constexpr, STAGE: gl.constexpr):
                 matrix, row[:, None] * _H + at, mask=(row < M)[:, None], other=0.0
             ),
         )
+    # Without this hint the LLVM scheduler moves the first multiplies up between
+    # these loads. Each of them then waits for its own load.
     gl.amd.hint.sched_barrier()
     mb.stamp(STAGE, trace.READY)
     for j in gl.static_range(3):

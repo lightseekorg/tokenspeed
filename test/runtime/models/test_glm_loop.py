@@ -918,7 +918,7 @@ def test_monokernel_front_layout(target, monkeypatch):
 def test_monokernel_platform(target, monkeypatch):
     from tokenspeed.runtime.models import glm_loop_monokernel as mk
 
-    monkeypatch.setattr(mk, "moe_ffn", None)
+    monkeypatch.setattr(mk, "glm_loop_monokernel_served", lambda rows: False)
     with pytest.raises(
         ValueError, match="no monokernel for this platform: layers 1, 2"
     ):
@@ -971,8 +971,13 @@ def test_monokernel_pack_shards(target, fault):
     ],
 )
 def test_monokernel_visits(target, monkeypatch, mode, rows, launched):
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (
+        attn_layer,
+        moe_ffn,
+        repeat_attn,
+    )
+
     from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
-    from tokenspeed.runtime.models import glm_loop_monokernel as mk
 
     positions = torch.arange(rows).repeat(3, 1)
     slots = torch.arange(rows) + 64
@@ -1072,10 +1077,8 @@ def test_monokernel_visits(target, monkeypatch, mode, rows, launched):
         i = order[len(fronts)]
         attn = model.layers[i if i < 3 else 1].self_attn
         kind = "Ib" if i in (0, 2) else "S"
-        assert plan == mk.attn_layer.attn_front_plan(
-            kind, rows, poll_timeout_shift=None
-        )
-        assert inputs.keys() == set(mk.attn_layer.INPUT_KEYS[kind])
+        assert plan == attn_layer.attn_front_plan(kind, rows, poll_timeout_shift=None)
+        assert inputs.keys() == set(attn_layer.INPUT_KEYS[kind])
         assert inputs["positions"] is positions
         assert inputs["write_slots"] is slots
         assert inputs["kv_cache"].shape == (2, 64, 576)
@@ -1132,9 +1135,9 @@ def test_monokernel_visits(target, monkeypatch, mode, rows, launched):
         glm_loop.GlmLoopAttention, "_compute_decode_topk_indices", score
     )
     monkeypatch.setattr(glm_loop.GlmLoopAttention, "forward_absorb_attn_v_proj", core)
-    monkeypatch.setattr(mk.attn_layer, "launch_gluon_glm_loop_attn_front_gfx950", front)
+    monkeypatch.setattr(attn_layer, "launch_gluon_glm_loop_attn_front_gfx950", front)
     monkeypatch.setattr(
-        mk.repeat_attn, "launch_gluon_glm_loop_repeat_attn_gfx950", repeat_launch
+        repeat_attn, "launch_gluon_glm_loop_repeat_attn_gfx950", repeat_launch
     )
     visits = []
     workspaces = set()
@@ -1142,7 +1145,7 @@ def test_monokernel_visits(target, monkeypatch, mode, rows, launched):
     def launch(
         plan, buffers, inputs, *, routed_scaling_factor, renormalize, ticks, stuck
     ):
-        assert inputs.keys() == set(mk.moe_ffn.INPUT_KEYS)
+        assert inputs.keys() == set(moe_ffn.INPUT_KEYS)
         assert renormalize and routed_scaling_factor == 2.5
         visits.append(inputs["router_weight"])
         workspaces.add(id(buffers))
@@ -1150,7 +1153,7 @@ def test_monokernel_visits(target, monkeypatch, mode, rows, launched):
         assert buffers.outputs["partial"].shape == (rows, 6144)
         return {"partial": inputs["hidden"] * 3}
 
-    monkeypatch.setattr(mk.moe_ffn, "launch_gluon_glm_loop_moe_ffn_gfx950", launch)
+    monkeypatch.setattr(moe_ffn, "launch_gluon_glm_loop_moe_ffn_gfx950", launch)
     x = torch.ones(rows, 1)
     out, _ = model(None, positions, ctx, input_embeds=x)
     assert repeats == ([] if mode.is_idle() else [0, 1])
@@ -1180,6 +1183,8 @@ def test_monokernel_visits(target, monkeypatch, mode, rows, launched):
 def test_repeat_front_matches_regular_caches(target, monkeypatch, rows):
     """Decode past the loop window. Each repeat visit must write only its own
     cache, and both visits must read the same rows as on the regular path."""
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import repeat_attn
+
     from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
     from tokenspeed.runtime.models import glm_loop_monokernel as mk
 
@@ -1326,17 +1331,17 @@ def test_repeat_front_matches_regular_caches(target, monkeypatch, rows):
         return kv, torch.stack(outputs)
 
     regular_kv, regular = run(regular_attn)
-    attn.repeat_plans = mk._allocate_plans(device, {"S"})[1]["S"]
+    attn.repeat_launches = mk._prepare_launches(device, {"S"})[1]["S"]
     attn.front_weights = mk._front_weights(layer, device)
     launches = []
-    launch = mk.repeat_attn.launch_gluon_glm_loop_repeat_attn_gfx950
+    launch = repeat_attn.launch_gluon_glm_loop_repeat_attn_gfx950
 
     def counted(*args, **kwargs):
         launches.append(rows)
         return launch(*args, **kwargs)
 
     monkeypatch.setattr(
-        mk.repeat_attn, "launch_gluon_glm_loop_repeat_attn_gfx950", counted
+        repeat_attn, "launch_gluon_glm_loop_repeat_attn_gfx950", counted
     )
     kv, actual = run(attn)
     assert len(launches) == (2 * steps if rows >= 3 else 0)
@@ -1376,14 +1381,14 @@ class CpuComm:
 
 
 def _check_buffer_release():
-    from tokenspeed.runtime.models.glm_loop_monokernel import _allocate_plans
+    from tokenspeed.runtime.models.glm_loop_monokernel import _prepare_launches
 
     global_server_args_dict["enable_memory_saver"] = True
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
-    plans, fronts = _allocate_plans(torch.device("cuda"), {"S", "Ib"})
+    ffns, fronts = _prepare_launches(torch.device("cuda"), {"S", "Ib"})
     tensors = [
         t
-        for _, b in plans.values()
+        for b in (launch.buffers for launch in ffns.values())
         for t in (
             b.storage,
             b.steps,
@@ -1395,7 +1400,7 @@ def _check_buffer_release():
         )
     ]
     for by_rows in fronts.values():
-        for _, buffers in by_rows.values():
+        for buffers in (launch.buffers for launch in by_rows.values()):
             tensors.extend((buffers.query, buffers.scratch, buffers.steps))
             if buffers.index_query is not None:
                 tensors.extend((buffers.index_query, buffers.index_head_weights))

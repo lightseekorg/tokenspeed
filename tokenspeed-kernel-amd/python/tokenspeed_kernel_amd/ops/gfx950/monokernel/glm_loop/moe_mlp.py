@@ -252,6 +252,7 @@ def _shared_dot(x, weights, ops, hidden, k0, save, UP: gl.constexpr, R: gl.const
         acc = gl.amd.cdna4.mfma_scaled(
             slots.index(j).load(a), scales[j], "e4m3", b, bs, "e4m3", acc
         )
+    # The conversion can reuse the LDS that other waves still read above.
     gl.barrier()
     return gl.convert_layout(acc, _OUT)
 

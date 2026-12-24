@@ -252,6 +252,9 @@ def launch_gluon_glm_loop_repeat_value_gfx950(
     """Return the BF16 values ``[tokens, heads * N]`` with their E4M3 codes and UE8M0 scales per 32 columns."""
     tokens = partial_out.shape[0]
     heads, splits, latent, columns = dims.HEADS, SPLITS, dims.KV_LORA, dims.VALUE
+    # buffer_load and buffer_store take int32 offsets.
+    if not 1 <= tokens <= 16:
+        raise ValueError(f"repeat values require 1 to 16 rows, got {tokens}")
     for name, tensor, shape, dtype in (
         ("partial_out", partial_out, (tokens, heads, splits, latent), torch.float32),
         ("partial_lse", partial_lse, (tokens, heads, splits), torch.float32),

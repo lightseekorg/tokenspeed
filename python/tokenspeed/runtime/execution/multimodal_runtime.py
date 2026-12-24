@@ -202,7 +202,7 @@ class MultimodalRuntime:
                 deltas = [self._mrope_delta_scalar(item) for item in mm_inputs]
                 # Mid-chunk drafts are discarded. Their logical frontier can be
                 # smaller than the final prompt's MRoPE compression delta.
-                for i in range(num_extends):
+                for i in range(min(num_extends, len(deltas))):
                     if (
                         forward_op.extend_prefix_lens[i] + forward_op.input_lengths[i]
                         < forward_op.prefill_lengths[i]

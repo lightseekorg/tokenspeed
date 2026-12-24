@@ -723,20 +723,11 @@ def gluon_mm_mxfp8_decode_gfx950(
             )
 
     # Software pipeline over the K tiles: fill NUM_BUFFERS - 1 stages, run the
-    # steady stages (each consumes one stage and issues the next), then drain.
-    # The in-flight stages ride in a register tuple, oldest first. A runtime
-    # loop that rotates the tuple every stage makes the compiler copy
-    # registers that in-flight loads still write, and each copy waits for its
-    # load: the ring holds about two stages. So a long loop runs a whole
-    # rotation per iteration, and each new stage takes the registers of a
-    # consumed stage. With register scales, that is NUM_BUFFERS stages; other
-    # loops keep one stage per iteration: a ring of three buffers holds one
-    # stage anyway, and LLVM unrolls a short loop whole (a loop of two
-    # NUM_BUFFERS-stage iterations gets its scale masks scheduled at the top,
-    # where they wait for the previous iteration's loads). The fill also runs
-    # the steady stages that the loop leaves over. The preshuffled weight's
-    # registers rotate with the NUM_BUFFERS - 1 stage tuple, so that loop runs
-    # NUM_BUFFERS - 1 stages per iteration and the leftover stages after it.
+    # steady stages, then drain. The in-flight stages ride in a register tuple,
+    # oldest first. A long loop runs a whole rotation of the tuple per iteration:
+    # rotating it every stage would copy registers that loads still write, and
+    # each copy waits for its load. LLVM unrolls a short loop whole, so that one
+    # keeps one stage per iteration.
     STEADY: gl.constexpr = TILES_PER_SPLIT - (NUM_BUFFERS - 1)
     UNROLL: gl.constexpr = (
         NUM_BUFFERS - 1
