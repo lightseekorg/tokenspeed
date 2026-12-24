@@ -37,6 +37,7 @@ register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 from tokenspeed.runtime.execution import model_executor as module  # noqa: E402
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter  # noqa: E402
+from tokenspeed.runtime.execution.input_buffer import InputBuffers  # noqa: E402
 from tokenspeed.runtime.execution.model_executor import ModelExecutor  # noqa: E402
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
     TorchMemorySaverAdapter,
@@ -325,6 +326,60 @@ def test_the_drafter_hooks_take_the_pool_and_drop_what_named_the_old_one(monkeyp
     producer.set_cache_pool(_pool("real draft"))
     with pytest.raises(ValueError, match="ownership"):
         producer.set_cache_pool(None)
+
+
+@pytest.mark.parametrize("reads", [True, False])
+def test_arming_draft_trees_tells_the_input_buffers_whether_the_drafter_reads_the_context(
+    monkeypatch, reads
+):
+    """The input buffers estimate a batch's mean cached length only for a
+    drafter that reads it (EAGLE-Harness online verify caps)."""
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.device = "cpu"
+    executor.config = SimpleNamespace(spec_topk=2, spec_num_steps=3, spec_num_tokens=8)
+    executor.runtime_states = Mock(
+        has_request_token_history=False, ngram_accepted_tokens=None
+    )
+    executor.sampling_backend = SimpleNamespace(supports_tree_verify=True)
+    executor.attn_backend, executor.draft_attn_backend = Mock(), Mock()
+    executor.drafter = Mock(reads_mean_context_len=reads)
+    executor.input_buffers = InputBuffers(4, 32, 8, "cpu")
+    monkeypatch.setattr(module, "resolve_tree_support", lambda target, draft: None)
+
+    assert executor.input_buffers.reads_mean_context_len is False
+    executor._init_tree_spec(max_bs=4)
+
+    assert executor.input_buffers.reads_mean_context_len is reads
+
+
+@pytest.mark.parametrize(
+    "draft_tree, pp_size, depth, refused",
+    [
+        (True, 1, 1, None),
+        (True, 1, 0, None),
+        (False, 1, 1, "draft trees only"),
+        (True, 2, 1, "PP=1"),
+        (True, 1, 2, "PP=1"),
+    ],
+)
+def test_a_drafter_reads_the_mean_context_only_where_the_buffers_track_it(
+    draft_tree, pp_size, depth, refused
+):
+    """The executor refuses a drafter that reads the batch's mean context
+    length off draft trees or past one pipeline stage and one forward in
+    flight; a drafter that does not read it is never refused."""
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.config = SimpleNamespace(
+        spec_draft_tree=draft_tree, pp_size=pp_size, overlap_schedule_depth=depth
+    )
+    executor.drafter = Mock(reads_mean_context_len=False)
+    executor._check_mean_context_reader()
+    executor.drafter = Mock(reads_mean_context_len=True)
+    if refused is None:
+        executor._check_mean_context_reader()
+        return
+    with pytest.raises(NotImplementedError, match=refused):
+        executor._check_mean_context_reader()
 
 
 def test_a_drafter_that_captures_a_prefill_graph_declares_and_releases_it():
