@@ -2187,7 +2187,8 @@ slots and the smaller of 8,192 tokens and the current forward budget, including
 prefix replay. To limit work on decode rounds, the scheduler probes at most
 32 waiting prompts per attempt. On deeper queues it rotates through waiting
 prompts and rechecks the previous shortest by request ID within the same
-budget. Finishing decodes do not move the cursor.
+budget. Finishing decodes and rounds with the prefill gate closed do not move
+the cursor or drop the saved prompt.
 It ranks the probed prompts by remaining input, breaking ties in submission
 order. Normal admission rechecks each prefix and page allocation. If a later
 admission fails, already admitted prompts still run. If none fits, decode

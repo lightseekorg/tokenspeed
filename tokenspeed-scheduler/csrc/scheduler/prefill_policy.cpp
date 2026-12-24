@@ -316,11 +316,14 @@ bool EarlyPrefillSearch::TrySchedule(PrefillSchedulingContext& context) {
     const auto candidates = context.Candidates();
     // Keep the cursor independent of running decodes. A resident chunk
     // always keeps its place, even if two submitted prompts are ready.
+    // A closed prefill gate rejects every prompt alike, so it returns here,
+    // before the cursor or the saved shortest prompt changes.
     std::vector<std::size_t> waiting;
     for (std::size_t i = 0; i < candidates.size(); ++i) {
         const auto* request = candidates[i];
         if (request->Is<fsm::Prefilling>()) return false;
-        if (request->Is<fsm::Submitted>() && request->PrefillDeferredRounds() >= SchedulerConfig::kEarlyPrefillRounds) {
+        if (request->Is<fsm::Submitted>() && request->PrefillDeferredRounds() >= SchedulerConfig::kEarlyPrefillRounds &&
+            context.Eligible(*request) && context.PrefillAllowed(*request)) {
             waiting.push_back(i);
         }
     }
@@ -351,7 +354,6 @@ bool EarlyPrefillSearch::TrySchedule(PrefillSchedulingContext& context) {
     std::vector<WholePrompt> prompts;
     for (const auto i : waiting) {
         auto* request = candidates[i];
-        if (!context.Eligible(*request) || !context.PrefillAllowed(*request)) continue;
         const auto tokens = context.WholePromptTokens(*request, nullptr);
         if (tokens && *tokens <= limit) {
             prompts.push_back(

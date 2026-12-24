@@ -2145,8 +2145,9 @@ protected:
     // "-" for no forward. `chunking` names prompts whose chunk this round
     // leaves incomplete (an intermediate chunk produces no token). Retraction
     // images and restores the plan starts land with it.
-    std::string Round(const std::set<std::string>& chunking = {}) {
-        const ExecutionPlan plan = PlanOnce();
+    std::string Round(const std::set<std::string>& chunking = {}) { return Land(PlanOnce(), chunking); }
+
+    std::string Land(const ExecutionPlan& plan, const std::set<std::string>& chunking = {}) {
         AckImageStores(plan);
         AckRestores(plan);
         const ForwardBatch* batch = FindForwardBatch(plan);
@@ -2188,6 +2189,13 @@ protected:
             SCOPED_TRACE(i);
             ASSERT_EQ(Round(), "D:" + ids);
         }
+    }
+
+    // Plans with the prefill watermark applied: above 90 percent active
+    // pages the gate is closed for every submitted prompt.
+    std::string WatermarkRound() {
+        return Land(scheduler_->NextExecutionPlan(
+            Scheduler::PlanOptions{.allow_prefill = true, .apply_prefill_watermark = true}));
     }
 };
 
@@ -2232,6 +2240,35 @@ TEST_F(EarlyPrefillSuite, ShortPromptsInSeparateProbeWindowsSurviveDecoderComple
     Decode(1, "x");
     EXPECT_EQ(Round(), "P:bc");
     EXPECT_EQ(Round(), "D:xbc");
+}
+
+class EarlyPrefillWatermarkSuite : public EarlyPrefillSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        auto cfg = EarlyPrefillSuite::MakeConfig();
+        cfg.device_allocator.total_pages = 6400;
+        cfg.cache_groups.front().total_pages = cfg.device_allocator.total_pages;
+        SetTestSnapshotPool(cfg);
+        return cfg;
+    }
+};
+
+TEST_F(EarlyPrefillWatermarkSuite, ClosedGateKeepsTheSearchPosition) {
+    // The decoder holds more than 90 percent of the pages.
+    Submit(MakeRequestSpec("a", 5800));
+    ASSERT_EQ(Round(), "P:a");
+    Submit(MakeRequestSpec("b", 2, 10000));
+    for (int i = 0; i < 96; ++i) {
+        if (i == 32) Submit(MakeRequestSpec("c", 2, 20000));
+        // These prompts exceed the early budget on their own.
+        Submit(MakeRequestSpec("long" + std::to_string(i), 4097, 30000 + i * 5000));
+    }
+    // The first bounded search finds only b. The closed gate must not move
+    // the search past c's window or drop b, so the next open search pairs.
+    Decode(49, "a");
+    ASSERT_EQ(WatermarkRound(), "D:a");
+    EXPECT_EQ(Round(), "P:bc");
+    EXPECT_EQ(Round(), "D:abc");
 }
 
 TEST_F(EarlyPrefillSuite, LateEarlyBatchCanDelayALongPromptBeyondOneInterval) {
