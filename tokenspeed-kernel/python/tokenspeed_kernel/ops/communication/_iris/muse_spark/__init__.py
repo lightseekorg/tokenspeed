@@ -103,6 +103,9 @@ if current_platform().is_cdna4:
     )
 
 _MUSE_BOUNDARY_MAX_ROWS = 26
+# TP8 projection through normalization was measured with 4–10 requests
+# of eight verification rows each. Leave larger batches on the plain two-shot.
+_MUSE_TP8_TWOSHOT_BOUNDARY_MAX_ROWS = 80
 _MUSE_WEIGHTED_BOUNDARY_MAX_ROWS = 25
 _MUSE_BOUNDARY_WIDTH = 8192
 # Workgroups that push each small-boundary row; one more waits and normalizes.
@@ -291,17 +294,17 @@ class MuseIrisState:
     def _twoshot_boundary_max_rows(
         max_numel: int, *, world_size: int, enable_lamport: bool
     ) -> int:
-        """Most rows the fused two-shot boundary serves (TP4 gfx950), or 0.
-
-        That is the Lamport two-shot's last whole-rows-a-rank count, if it is
-        past the one-shot boundary's rows.
-        """
-        if not (current_platform().is_cdna4 and world_size == 4 and enable_lamport):
+        """Last whole-row batch per rank in the fused two-shot window, or 0."""
+        if not (
+            current_platform().is_cdna4 and world_size in (4, 8) and enable_lamport
+        ):
             return 0
         two_shot = ProducerAllReduce.lamport_two_shot_capacity(
             max_numel, world_size=world_size, enable_lamport=enable_lamport
         )
         rows = two_shot // _MUSE_BOUNDARY_WIDTH // world_size * world_size
+        if world_size == 8:
+            rows = min(rows, _MUSE_TP8_TWOSHOT_BOUNDARY_MAX_ROWS)
         return rows if rows > _MUSE_BOUNDARY_MAX_ROWS else 0
 
     @staticmethod
@@ -662,7 +665,9 @@ class MuseIrisState:
                 for address in peers.addresses[: self.world_size]
             )
             self.twoshot_boundary_sender_epochs = torch.zeros(
-                self.twoshot_boundary_max_rows, dtype=torch.int32, device=peers.device
+                4 * (self.twoshot_boundary_max_rows // self.world_size),
+                dtype=torch.int32,
+                device=peers.device,
             )
             # [owner][row slot], row slot < max rows / world size.
             self.twoshot_boundary_finisher_epochs = torch.zeros(
@@ -2312,7 +2317,9 @@ class MuseIrisState:
         if compile_only:
             kernel.warmup(*args, grid=(1,), **options)
         else:
-            kernel[(2 * rows,)](*args, **options)
+            # Four 2048-element senders cover each shard row on every rank.
+            senders = 4 * (rows // self.world_size)
+            kernel[(senders + rows,)](*args, **options)
 
     def _sliding_attention_config(
         self,
