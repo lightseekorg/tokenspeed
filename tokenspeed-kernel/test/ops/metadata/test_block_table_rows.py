@@ -105,10 +105,10 @@ def _aligned_values(total_values: int, byte_offset: int, device) -> torch.Tensor
     return pool[byte_offset:]
 
 
-@pytest.mark.parametrize("host_tables", [False, True])
-def test_full_width_windows_need_no_expansion(host_tables):
-    # One history group and one two-column state group.
-    def needs_expansion(history_width):
+def test_full_width_windows_need_no_expansion():
+    # One history group and one two-column state group; on non-NPU devices the
+    # upload policy depends only on window widths, not host_tables.
+    def needs_expansion(history_width, *, host_tables):
         return uses_compact_block_table_upload(
             torch.device("cuda"),
             host_tables=host_tables,
@@ -116,9 +116,11 @@ def test_full_width_windows_need_no_expansion(host_tables):
             window_shapes=iter(((3, history_width), (3, 2))),
         )
 
-    assert not needs_expansion(16)
-    assert needs_expansion(15)
-    assert needs_expansion(0)
+    for history_width, expected in ((16, False), (15, True), (0, True)):
+        without_host = needs_expansion(history_width, host_tables=False)
+        with_host = needs_expansion(history_width, host_tables=True)
+        assert without_host is expected
+        assert with_host is without_host
 
 
 @pytest.mark.parametrize("shapes", _ROW_SHAPES)
