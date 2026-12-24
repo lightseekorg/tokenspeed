@@ -275,7 +275,10 @@ def _check(p, scratch, step, layer, host, rt, rank, rows, present) -> None:
         .split(ref.INTER_RANK, dim=-1)
     )
     ref.assert_bf16_close(act, (torch.nn.functional.silu(gate) * up).to(torch.bfloat16))
-    partial = (act.float() @ host["down_w"].float().T).to(torch.bfloat16)
+    dpart = words("dpart", 7 * HIDDEN).view(torch.float32).view(rows, 7, HIDDEN)
+    projected = act.float() @ host["down_w"].float().T
+    torch.testing.assert_close(dpart.sum(dim=1), projected, atol=5e-5, rtol=5e-5)
+    partial = projected.to(torch.bfloat16)
     mlp_part = ref.grouped_conv(partial, m_delta[:, 1], host["m_base"][1])
     if rt["normed"] is None:
         ref.assert_bf16_close(rt["out"].cpu(), mlp_part)

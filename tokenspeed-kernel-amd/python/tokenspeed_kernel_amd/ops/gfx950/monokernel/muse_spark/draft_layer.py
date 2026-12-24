@@ -505,40 +505,28 @@ def gluon_muse_spark_draft_layer_gfx950(
         draft_mlp.proj_compute(
             mb, task, tiles, gu_x, "gpart", draft_mlp.GU, H, nr, ks, "gu"
         )
-    d_task, d_rounds = schedule.stage_rounds(PLAN, "down")
+    # Rotate the first round by four tasks. The 192 two-round CTAs
+    # then start at 4..195 and finish at 256..447, advancing by 252
+    # (36 groups of seven K parts). Reuse their activation tile in LDS.
+    down, d_rounds = schedule.stage_rounds(PLAN, "down")
+    shift: gl.constexpr = G % draft_mlp.DOWN_KPARTS
+    stride: gl.constexpr = G - shift
+    gl.static_assert(G <= schedule.stage_tasks(PLAN, "down"))
+    gl.static_assert(schedule.stage_tasks(PLAN, "down") <= G + stride)
+    d_task = (down + shift) % G
     a_task, has_act = schedule.stage_task(PLAN, "act")
-    I: gl.constexpr = draft_mlp.INTER
+    inter: gl.constexpr = draft_mlp.INTER
+    dn: gl.constexpr = draft_mlp.DOWN_ROWS
+    dk: gl.constexpr = draft_mlp.DOWN_KS
+    tiles = draft_mlp.proj_issue(d_task, down_w, inter, dn, dk)
     if has_act:
-        tiles = draft_mlp.proj_issue(
-            d_task, down_w, I, draft_mlp.DOWN_ROWS, draft_mlp.DOWN_KS
-        )
         draft_mlp.act_stage(mb, a_task, "act")
-        xs = draft_mlp.proj_poll(mb, d_task, "act", I, draft_mlp.DOWN_KS, "down")
-        draft_mlp.proj_compute(
-            mb,
-            d_task,
-            tiles,
-            xs,
-            "dpart",
-            H,
-            I,
-            draft_mlp.DOWN_ROWS,
-            draft_mlp.DOWN_KS,
-            "down",
-        )
-    for i in range(gl.where(has_act, 1, 0), d_rounds):
-        draft_mlp.proj_task(
-            mb,
-            d_task + i * G,
-            down_w,
-            "act",
-            "dpart",
-            H,
-            I,
-            draft_mlp.DOWN_ROWS,
-            draft_mlp.DOWN_KS,
-            "down",
-        )
+    xs = draft_mlp.proj_poll(mb, d_task, "act", inter, dk, "down")
+    draft_mlp.proj_compute(mb, d_task, tiles, xs, "dpart", H, inter, dn, dk, "down")
+    if d_rounds == 2:
+        task = d_task + stride
+        tiles = draft_mlp.proj_issue(task, down_w, inter, dn, dk)
+        draft_mlp.proj_compute(mb, task, tiles, xs, "dpart", H, inter, dn, dk, "down")
     task, active = schedule.stage_task(PLAN, "fin")
     if LAST:
         # The draft's final norm: the MLP partial goes to its owners, and
