@@ -83,7 +83,11 @@ from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.selection import resolve_kernel_override
 from torch import nn
 
-from tokenspeed.runtime.configs.muse_spark_config import MuseSparkConfig
+from tokenspeed.runtime.configs.muse_spark_config import (
+    MUSE_OWNED_ROWS_MAX_TOKENS,
+    MuseSparkConfig,
+    muse_owned_rows_limit,
+)
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_backend.projection import (
     ProjectionSpec,
@@ -1548,34 +1552,6 @@ MUSE_OWNED_ROWS_MIN_TOKENS = 192
 MUSE_OWNED_QKVG_MIN_TOKENS = 2048
 # NVIDIA owns rows from here; below it the split collectives cost more than they save.
 MUSE_OWNED_PROJECTIONS_MIN_TOKENS = 2048
-# The owned-row layout serves forwards up to the prefill chunk the server is
-# configured for (--chunked-prefill-size), and at least 8192 rows. Startup
-# sizes three per-rank buffers from min(max forward tokens, that) full
-# 8192-wide BF16 rows: the Iris producer buffer, its pull scratch holding one
-# rank's share of them, and the prepared gather's local output. Larger
-# forwards take the replicated-row path, whose attention-output and expert
-# sums add the ranks in another order.
-MUSE_OWNED_ROWS_MAX_TOKENS = 8192
-# The largest chunk the layout follows: the size its outputs were checked
-# at against the replicated path. It is well inside the producer buffer's
-# 32-bit offset range (131071 rows).
-MUSE_OWNED_ROWS_LIMIT_TOKENS = 24576
-# Expert TP (EP1) owner-side route staging is [rows, 8, 4096] BF16, so its row
-# limit stays at 8192; larger expert-TP forwards replicate rows.
-MUSE_OWNED_ROUTE_MAX_TOKENS = 8192
-
-
-def _owned_rows_max_tokens() -> int:
-    """The most token rows a forward takes on the owned-row layout.
-
-    Chunks above 8192 tokens stay on owned rows instead of replicated rows,
-    which changes the order their sums are taken in; --numerics rl-bitwise
-    keeps 8192, and the layout follows the chunk size up to 24576 rows.
-    """
-    chunk = global_server_args_dict["chunked_prefill_size"]
-    if global_server_args_dict["numerics"] in BITWISE_ENVELOPES or chunk is None:
-        return MUSE_OWNED_ROWS_MAX_TOKENS
-    return min(max(chunk, MUSE_OWNED_ROWS_MAX_TOKENS), MUSE_OWNED_ROWS_LIMIT_TOKENS)
 
 
 def _owned_heads_to_owners(o_proj: nn.Module) -> bool:
@@ -4043,11 +4019,17 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             prepare_muse_communication,
         )
 
-        capacity = (
-            min(max_num_tokens, _owned_rows_max_tokens()) * self.config.hidden_size
+        row_limit = muse_owned_rows_limit(
+            global_server_args_dict["chunked_prefill_size"],
+            global_server_args_dict["numerics"],
         )
+        owned_rows = min(max_num_tokens, row_limit)
+        capacity = owned_rows * self.config.hidden_size
+        # The layers with column-split weights exchange packed intermediates.
+        # The BF16 layers still need route staging for the same rows.
+        route_limit = row_limit if down_columns else MUSE_OWNED_ROWS_MAX_TOKENS
         owned_route_max_rows = (
-            min(max_num_tokens, MUSE_OWNED_ROUTE_MAX_TOKENS)
+            min(max_num_tokens, route_limit)
             if mapping.moe.tp_size > 1
             and mapping.moe.ep_size == 1
             and self.config.moe_hidden_size == 4096

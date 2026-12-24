@@ -22,10 +22,35 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+from tokenspeed_kernel.platform import current_platform
 from transformers.configuration_utils import PretrainedConfig
+
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.utils.server_args import ServerArgs
 
 FULL_ATTENTION = "full_attention"
 SLIDING_ATTENTION = "sliding_attention"
+
+MUSE_OWNED_ROWS_MAX_TOKENS = 8192
+# At 24576 rows the largest BF16 route buffer fits in signed 32-bit byte offsets.
+MUSE_OWNED_ROWS_LIMIT_TOKENS = 24576
+
+
+def muse_owned_rows_limit(chunk_size: int | None, numerics: str) -> int:
+    """Return the owned-row limit for prefill and the KV cache identity.
+
+    Owned rows change the order of attention and expert sums. Bitwise
+    execution keeps the original limit even with larger prefill chunks.
+    """
+    if numerics in BITWISE_ENVELOPES or chunk_size is None:
+        return MUSE_OWNED_ROWS_MAX_TOKENS
+    return min(
+        max(chunk_size, MUSE_OWNED_ROWS_MAX_TOKENS), MUSE_OWNED_ROWS_LIMIT_TOKENS
+    )
 
 
 class MuseSparkConfig(PretrainedConfig):
@@ -158,6 +183,38 @@ class MuseSparkConfig(PretrainedConfig):
         kwargs["architectures"] = ["MuseSparkForConditionalGeneration"]
         kwargs["tie_word_embeddings"] = False
         super().__init__(**kwargs)
+
+    def owned_prefill_kv_options(
+        self, args: ServerArgs, *, quantization: str | None
+    ) -> dict[str, int | str]:
+        """Return the KV producer options for large column-split prefills.
+
+        The route layout, attention reduction, and payload encoding affect
+        rounding. Keep the default cache identity outside this prefill range.
+        """
+        mapping = args.mapping
+        assert mapping is not None
+        limit = muse_owned_rows_limit(args.chunked_prefill_size, args.numerics)
+        if not (
+            limit > MUSE_OWNED_ROWS_MAX_TOKENS
+            and mapping.attn.tp_size == mapping.moe.tp_size == 8
+            and mapping.moe.ep_size == mapping.pp_size == mapping.nnodes == 1
+            and quantization == "mxfp4"
+            and not args.moe_mxfp4_fp8_activation
+            and not args.force_deterministic_rsag
+            and not args.batch_invariant_collectives
+            and self.hidden_size == 8192
+            and self.moe_hidden_size == self.moe_intermediate_size == 4096
+            and self.num_local_experts == 256
+            and self.num_experts_per_tok == 8
+            and current_platform().is_cdna4
+        ):
+            return {}
+        return {
+            "muse_owned_rows_limit": limit,
+            "owned_attention_output": args.owned_attention_output,
+            "prefill_collective_payload": args.prefill_collective_payload,
+        }
 
     def uses_rope(self, layer_id: int) -> bool:
         """Return whether zero-based decoder layer ``layer_id`` applies interleaved RoPE."""

@@ -276,6 +276,46 @@ def test_settings_separate_the_qsa_bf16_prefill_scratch(construction):
     assert with_scratch.deployment_id != without.deployment_id
 
 
+@pytest.mark.parametrize("for_peer", [False, True], ids=["l3", "peer"])
+def test_muse_tp8_cache_identity_tracks_the_owned_row_limit(
+    construction, for_peer, request
+):
+    from test.runtime.test_muse_spark_monokernel_seam import _config, _mapping
+
+    from tokenspeed_kernel.platform import ArchVersion, Platform, current_platform
+
+    args, model, _, kwargs = construction
+    args.mapping = _mapping(8, 1)
+    original = current_platform()
+    request.addfinalizer(lambda: Platform.override(original))
+    Platform.override(replace(original, vendor="amd", arch_version=ArchVersion(9, 5)))
+
+    def identity(chunk_size):
+        args.chunked_prefill_size = chunk_size
+        return cache_deployment_id(args, model, None, for_peer=for_peer, **kwargs)
+
+    # At expert TP8 the larger owned-row limit requires column-split weights.
+    assert identity(8192) == identity(24576)
+    model.hf_config = _config()
+    assert identity(8192) == identity(24576)
+    model.quantization = "mxfp4"
+    args.moe_mxfp4_fp8_activation = True
+    assert identity(8192) == identity(24576)
+    args.moe_mxfp4_fp8_activation = False
+    args.numerics = "rl-bitwise"
+    assert identity(8192) == identity(24576)
+
+    args.numerics = "auto"
+    large = identity(24576)
+    assert len({identity(8192), identity(16384), large}) == 3
+    assert identity(32768) == large
+    args.owned_attention_output = "all-to-all"
+    heads = identity(24576)
+    args.owned_attention_output = "reduce-scatter"
+    args.prefill_collective_payload = "int8-block16"
+    assert len({large, heads, identity(24576)}) == 3
+
+
 def test_settings_separate_plugin_execution_options(construction):
     from dataclasses import dataclass
 

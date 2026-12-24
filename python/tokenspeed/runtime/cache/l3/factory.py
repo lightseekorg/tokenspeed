@@ -279,6 +279,7 @@ def cache_layout_deployment_id(
     Returns:
         The id; the weight version is not part of it.
     """
+    from tokenspeed.runtime.configs.muse_spark_config import MuseSparkConfig
     from tokenspeed.runtime.utils.server_args import AUX_CAPTURE_SPEC_ALGORITHMS
 
     eagle3_layers_to_capture: tuple[int, ...] = ()
@@ -330,6 +331,23 @@ def cache_layout_deployment_id(
     layout_only = (
         for_peer and server_args.enable_memory_saver and draft_model_config is None
     )
+    kv_producer = _kv_producer_options(
+        server_args,
+        plugin_runtime_config=(
+            model_config.runtime_config is not None
+            or draft_model_config is not None
+            and draft_model_config.runtime_config is not None
+        ),
+        draft_dtype=(
+            str(draft_model_config.dtype) if draft_model_config is not None else ""
+        ),
+    )
+    if isinstance(model_config.hf_config, MuseSparkConfig):
+        kv_producer.update(
+            model_config.hf_config.owned_prefill_kv_options(
+                server_args, quantization=model_config.quantization
+            )
+        )
     return storage_deployment_id(
         "" if layout_only else str(server_args.model),
         revision="" if layout_only else checkpoint_id,
@@ -347,17 +365,7 @@ def cache_layout_deployment_id(
         skip_softmax_threshold=float(server_args.skip_softmax_threshold),
         eagle3_layers_to_capture=eagle3_layers_to_capture,
         for_peer=for_peer,
-        kv_producer=_kv_producer_options(
-            server_args,
-            plugin_runtime_config=(
-                model_config.runtime_config is not None
-                or draft_model_config is not None
-                and draft_model_config.runtime_config is not None
-            ),
-            draft_dtype=(
-                str(draft_model_config.dtype) if draft_model_config is not None else ""
-            ),
-        ),
+        kv_producer=kv_producer,
     )
 
 
