@@ -3518,7 +3518,8 @@ compute unit and each key head serves at least 64 value channels.
 matrices and products with the first 16 accepted keys once per key head.
 Temporary storage is 1,312 FP32 words per request and key head, independent
 of history capacity. Both schedules apply history in tiles of 16 records
-and solve the same short causal system in registers.
+and solve the same short causal system in registers. Startup warmup
+compiles both schedules whenever the head shape can share products.
 The checkpoint is read-only. A negative page index produces zero output.
 Neither a negative page index nor a reserved slot writes candidate records.
 
