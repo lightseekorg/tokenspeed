@@ -143,35 +143,38 @@ _ATTN_NAMES = (
 _MLP_NAMES = ("sum", "coef", "conv0", "gu", "act", "down", "fin")
 
 
-# Placement: the attention half (draft_attn) then the MLP half (draft_mlp).
-# isum and sum share CTAs, so sum takes isum's residual from registers.
-BASES = {
-    "iscat": 0,
-    "isum": 128,
-    # acoef's CTAs host no earlier stage: its weights load from the launch's
-    # start.
-    "acoef": 192,
-    "aconv0": 128,
-    "qkv": 0,
-    "head": 160,
-    "attn": 240,
-    "merge": 0,
-    "oproj": 64,
-    "afin": 0,
-    "sum": 128,
-    # Off sum's CTAs at 8 rows (at 16 rows sum takes all of 128 .. 255). 16
-    # CTAs past acoef, so no CTA runs the same task in both stages: the
-    # compiler would otherwise keep acoef's weight-tile offsets and poll
-    # indices live across the attention half for coef, which spills
-    # registers.
-    "coef": 208,
-    "conv0": 128,
-    "gu": 0,
-    "act": 144,
-    "down": 0,
-    "fin": 0,
-    "fout": 192,
-}
+def _bases(rows: int) -> dict[str, int]:
+    # Both sums use the same CTAs to keep the residual in registers.
+    # End them before acoef so both coefficient stages can load early.
+    acoef = 192
+    start = acoef - rows * int(draft_mlp.SUM_TASKS)
+    return {
+        "iscat": 0,
+        "isum": start,
+        "acoef": acoef,
+        "aconv0": 128,
+        "qkv": 0,
+        "head": 160,
+        "attn": 240,
+        "merge": 0,
+        "oproj": 64,
+        "afin": 0,
+        "sum": start,
+        # The offset keeps each CTA from running the same task in both
+        # projections. Otherwise the compiler reuses tile offsets and poll
+        # indices across the attention half, spilling registers.
+        "coef": acoef + 16,
+        "conv0": 128,
+        "gu": 0,
+        "act": 144,
+        "down": 0,
+        "fin": 0,
+        "fout": 192,
+    }
+
+
+# The exported placement for a single request.
+BASES = _bases(int(BLOCK_ROWS))
 
 
 @functools.lru_cache(maxsize=None)
@@ -180,9 +183,10 @@ def layer_plan(rows: int, last: bool) -> Plan:
     requests' blocks); the ``last`` layer's launch ends in the draft's final
     norm."""
     splits = int(SPLITS)
+    bases = _bases(rows)
     return Plan(
         grid=256,
-        stages=(Stage("code", CODE_TASKS, 0),) + stages(BASES, splits, rows, last),
+        stages=(Stage("code", CODE_TASKS, 0),) + stages(bases, splits, rows, last),
         regions=regions(splits),
         rows=rows,
         chain=min(rows, BLOCK_ROWS),
@@ -371,6 +375,7 @@ def gluon_muse_spark_draft_layer_gfx950(
             "inorm",
             False,
         )
+    gl.static_assert(not schedule.share_ctas(PLAN, "acoef", "isum1"))
     task, active = schedule.stage_task(PLAN, "acoef")
     if active:
         tiles = draft_mlp.coef_issue(task, a_coef)
@@ -428,17 +433,13 @@ def gluon_muse_spark_draft_layer_gfx950(
             draft_attn.OPROJ_KS,
             "oproj",
         )
-    # Where no CTA hosts both a coef and a sum task (8 rows), coef's CTAs
-    # issue its weight loads before afin, so they stream while afin waits and
-    # the ranks exchange the sum and norm. Otherwise coef follows the sum: its
-    # poll of the norm would block the CTA's own sum task (norm has sum1's
-    # tasks and CTAs). Every CTA hosts an afin task. The call of fin_to_owners
-    # is in both branches: the tiles of coef_issue must stay in one block with
-    # their coef_task.
-    COEF_FIRST: gl.constexpr = not schedule.share_ctas(PLAN, "coef", "sum1")
+    # Issue coefficient weights before afin so they stream during the
+    # exchange. The subsequent norm poll must never block a sum producer.
+    # Keep the tiles and their consumer in the same branch.
+    gl.static_assert(not schedule.share_ctas(PLAN, "coef", "sum1"))
     coef, has_coef = schedule.stage_task(PLAN, "coef")
     task, active = schedule.stage_task(PLAN, "afin")
-    if COEF_FIRST and has_coef:
+    if has_coef:
         tiles = draft_mlp.coef_issue(coef, m_coef)
         draft_mlp.fin_to_owners(
             mb,
@@ -483,10 +484,6 @@ def gluon_muse_spark_draft_layer_gfx950(
             "norm",
             True,
         )
-    if not COEF_FIRST:
-        if has_coef:
-            tiles = draft_mlp.coef_issue(coef, m_coef)
-            draft_mlp.coef_task(mb, coef, tiles, "hin", "cpart", RANK, "coef")
     # The CTAs that host no conv0 task start their first gate/up task (its
     # weight loads) right after coef. vmcnt counts loads in order, so on the
     # CTAs that do host one, conv0's polls run first, with no weight loads in

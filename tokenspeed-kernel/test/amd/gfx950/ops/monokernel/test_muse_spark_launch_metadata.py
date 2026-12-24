@@ -224,16 +224,16 @@ def test_draft_layer_reports_its_rows_and_the_weight_bytes_it_reads(rows, last):
 
 
 @pytest.mark.parametrize("last", [False, True])
-@pytest.mark.parametrize("rows,shared", [(8, False), (16, True)])
-def test_draft_layer_runs_coef_first_only_off_the_sum_tasks(rows, shared, last):
-    """coef polls the norm, which sum's CTAs write: on a CTA that hosts both,
-    coef ahead of sum would wait for ever. One request's block (8 rows) leaves
-    coef's CTAs free of sum tasks, two requests' (16) does not. These are all
-    the row counts the draft launches."""
+@pytest.mark.parametrize("rows", [8, 16])
+@pytest.mark.parametrize("projection,reduction", [("acoef", "isum1"), ("coef", "sum1")])
+def test_draft_layer_coefficient_ctas_are_free_of_sum(
+    rows, last, projection, reduction
+):
+    """Each projection can wait for the norm without blocking its producer."""
     plan = draft_layer.layer_plan(rows, last)
     hosts = [
         {(plan.stage(name).base + i) % plan.grid for i in range(plan.stage(name).tasks)}
-        for name in ("coef", "sum1")
+        for name in (projection, reduction)
     ]
-    assert bool(hosts[0] & hosts[1]) == shared
-    assert schedule.share_ctas(plan.key, "coef", "sum1") == shared
+    assert hosts[0].isdisjoint(hosts[1])
+    assert not schedule.share_ctas(plan.key, projection, reduction)
