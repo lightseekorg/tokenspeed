@@ -193,6 +193,12 @@ configuration as in the PD example.
    gateway, which sends each image as an encode request. The embeddings then
    travel to the prefill engine over Mooncake.
 
+   If the gateway sends pixels through shared memory, size `/dev/shm` for
+   the [pending input limit](#encoder-input-limits) plus inputs being
+   published. Queued pixels occupy space until dispatch or cancellation,
+   even after the encoder unlinks the segment names. A full mount can cause
+   `SIGBUS` in the process writing the next input.
+
 3. On the prefill and decode hosts, start the engines from steps 2 and 3 in
    [Deploy prefill/decode disaggregation](#prefilldecode).
 
@@ -225,10 +231,11 @@ segments with owner read/write access and optional group or public read
 access, including custom names. The prefixes `tsimg_v1_`, `tsimg_attached_`
 and `sem.` are reserved. For a retry, publish fresh pixels.
 
-Allow memory for a copy on each rank, transport buffers, shared memory and
-allocator rounding. For example, 170 video inputs of 96 MiB fit in the
-default budget. A pinned allocator using 128 MiB blocks for these inputs
-needs 21.25 GiB per rank.
+Queued shared-memory inputs stay in `/dev/shm`. Each rank copies them into
+pinned memory only when it dispatches a cache miss. Inline inputs need
+memory for a copy on each rank while queued. Also allow for transport
+buffers and allocator rounding. For example, 170 video inputs of 96 MiB fit
+in the default budget and occupy 15.9 GiB of `/dev/shm` when shared.
 
 ### Encoder embedding cache
 
