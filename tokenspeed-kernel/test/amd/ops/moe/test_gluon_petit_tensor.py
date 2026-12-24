@@ -265,8 +265,9 @@ def _dispatch_only(base, tokens, ids, weights, rows, Dispatch: l.constexpr):
     [(_DSV4_PROFILE, 8), (_GPT_OSS_120B_PROFILE, 64)],
     ids=["dsv4", "gpt-oss-120b"],
 )
-def test_dispatch_with_fewer_resident_ctas_than_producers(profile, rows):
-    """Two CTAs must be able to deliver all routes without the rest of the grid."""
+@pytest.mark.parametrize("ctas", [1, 2])
+def test_dispatch_with_fewer_resident_ctas_than_producers(profile, rows, ctas):
+    """One or two CTAs must deliver every route without the rest of the grid."""
     config = _megamoe_config(profile, world_size=8, max_tokens_per_rank=64)
     mega = importlib.import_module("lib.moe.rocm.mega_moe")
     adapter = mega._MegaMoESolution(config._solution_id_for_tokens(rows))
@@ -296,7 +297,7 @@ def test_dispatch_with_fewer_resident_ctas_than_producers(profile, rows):
             control[ws.DirectPushCountDoneOffset(0, epoch & 1, peer) // 4] = signal
             control[ws.DirectPushPlanReadyOffset(0, epoch & 1, peer) // 4] = signal
         masks.zero_()
-        _dispatch_only[(2,)](
+        _dispatch_only[(ctas,)](
             base,
             tokens,
             ids,
@@ -307,6 +308,11 @@ def test_dispatch_with_fewer_resident_ctas_than_producers(profile, rows):
             llvm_fn_attrs=mega.raw_lds_attrs(dispatch),
         )
         torch.testing.assert_close(masks, expected)
+        if ctas == 1:
+            # With no competing claims, discovering an empty queue must not
+            # increment the counter past the last producer slot.
+            head = ws.kLocalOffsetBase + ws.DirectPushWorkHeadOffset(0, 1)
+            assert control[head // 4].item() == dispatch.kProducerBlocks
 
 
 def _gpt_oss_capacity() -> int:

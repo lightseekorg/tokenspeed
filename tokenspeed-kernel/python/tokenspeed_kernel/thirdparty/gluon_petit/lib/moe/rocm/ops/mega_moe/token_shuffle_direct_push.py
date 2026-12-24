@@ -176,16 +176,27 @@ class DirectPushTokenShuffle(DeviceTemplate):
 
     @device_method
     def NextProducer(self, state, tid):
-        # BuildDestinationPlan resets both sets of work heads before opening
-        # the gate. Set zero holds the compute tickets.
+        # The plan gate orders the reset before this load. The head only
+        # increases, so a stale low value costs at most one extra atomic.
+        head = self.Workspace.DirectPushWorkHeadOffset(0, 1)
+        observed = load_words(
+            state.workspace_.local_,
+            head,
+            0,
+            1,
+            BufferResource.kSC0Bit | BufferResource.kSC1Bit,
+            tid == 0,
+        )
+        claim = observed < self.kProducerBlocks
         slot = atomic_add(
             state.workspace_.local_,
-            self.Workspace.DirectPushWorkHeadOffset(0, 1),
+            head,
             0,
             1,
             BufferResource.kAtomicScopeAgent,
-            tid == 0,
+            (tid == 0) & claim,
         )
+        slot = l.where(claim, slot, self.kProducerBlocks)
         lds_store_masked(
             state.shm_.payload_plan + l.full(tid.shape, 0, l.uint32, tid.type.layout),
             slot,

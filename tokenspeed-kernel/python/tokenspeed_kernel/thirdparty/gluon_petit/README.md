@@ -52,10 +52,14 @@ or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 CTA 0 publishes the dispatch plan and opens the local epoch gate. Before
 opening the gate it resets both sets of work heads in the rank's private
 area. The first set schedules compute tiles. The first counter of the second
-set assigns payload copies to resident CTAs, including CTA 0. Each producer
-slot serves one destination. A CTA can process several slots before it starts
-compute, so a tile waiting on a payload no longer depends on a specific
-producer CTA getting scheduled.
+set assigns payload copies to resident CTAs, including CTA 0. After the gate
+opens, the counter only increases. A CTA that sees an exhausted queue skips
+the atomic add. Otherwise it checks the slot returned by the atomic add
+because another CTA may have taken the last slot in the meantime.
+
+Each producer slot serves one destination. A CTA can process several slots
+before it starts compute, so a tile waiting on a payload no longer depends on
+a specific producer CTA getting scheduled.
 
 The planner and peer ranks still need to make progress. Keep launches that
 share a workspace ordered. Combine still requires its grid to be resident
