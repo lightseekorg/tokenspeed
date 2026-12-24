@@ -2039,9 +2039,10 @@ if platform.is_amd:
             for rows in (min_rows, max_rows)
         }
         if route_tile_shape in _LOCAL_ROUTE_MAP_ROWS:
-            # Warm both integer-alignment classes when the chunked sort resumes.
+            # Cover alignment of both rows and rows * 8 (the route count)
+            # when the separate map resumes.
             first = _LOCAL_ROUTE_MAP_ROWS[route_tile_shape].stop
-            route_tile_rows.update((first, (first + 15) // 16 * 16))
+            route_tile_rows.update((first | 1, (first + 15) // 16 * 16))
         representatives = sorted(
             route_tile_rows
             | {
