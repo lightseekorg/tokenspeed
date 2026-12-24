@@ -65,6 +65,17 @@ struct JunctionArgs {
 cudaError_t run_attn_res_junction(const JunctionArgs& args, int N, bool has_delta, int dev,
                                   cudaStream_t stream, bool enable_pdl);
 
+// ``run_attn_res_junction`` with row owners of ceil(T / 8) rows each; non-null ``columns`` collect this rank's residual block.
+cudaError_t run_attn_res_junction_owned(const JunctionArgs& args, bf16_t* reduced,
+                                        const long long* column_peers, bf16_t* column_rows,
+                                        bf16_t* columns, int N, bool has_delta, int dev,
+                                        cudaStream_t stream, bool enable_pdl);
+
+// Every rank's owned rows of a T-row tensor into ``output`` on every rank, through ``gather``'s Lamport rows.
+cudaError_t run_owned_rows_gather(const bf16_t* owned, bf16_t* gather, long long gather_multicast,
+                                  int rank, int T, bf16_t* output, int dev, cudaStream_t stream,
+                                  bool enable_pdl);
+
 // One row-owned junction launch: rank ``rank`` sums, mixes and multicasts rows [first_row, first_row + rows).
 struct RowsJunctionArgs {
   long long partial_multicast;    // multicast address of the staged partial's row 0

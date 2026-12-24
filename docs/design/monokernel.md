@@ -150,7 +150,9 @@ CUDA graph, after the forward's last fused layer. So a pair from an earlier
 layer or step does not satisfy a poll. This needs two things from the launches
 that share the buffer: they all use one region layout, and each region holds
 pairs in all of them or plain words in all of them, since two plain words can
-have the bits of a pair. All layers share the scratch buffer, and nothing
+have the bits of a pair. A plan can declare which regions hold plain words
+(`Plan.words`); a kernel that uses a region in the other format then does not
+compile. All layers share the scratch buffer, and nothing
 clears it but the stages that zero zero-sentinel words (below).
 
 **A tensor-parallel group runs one plan.** In a plan of several ranks, every
@@ -265,6 +267,15 @@ alone does (tests compare them bit for bit):
   row's view and operands. Tasks past the grid run in rounds. Vector work that
   reads little weight also runs one task per (row, task). Spread over more
   CTAs, it finishes sooner than when batched in one task.
+
+One launch shape is an exception. In a launch of requests of 8 rows, Muse
+Spark's full layer gives each attention task two of a request's key splits,
+one a key group, so its attention runs in one round of the grid. Each
+request's attention sums there differ in order from those of a launch of
+fewer rows. They do not depend on the other request: a request keeps its 128
+splits when two share the launch. Its tests check those rows against the
+regular path's math, and against the request's own launch (the model's gfx950
+README).
 
 **A speculative verify is a chain of rows, not a mode.** The plan's chain
 length is the number of consecutive rows that are one request's tokens (1 in
