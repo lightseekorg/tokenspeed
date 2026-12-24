@@ -18,13 +18,18 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The greedy sampler on vocab-sharded logits equals it on gathered rows.
+"""The greedy sampler on vocab-sharded logits follows the ``argmax`` contract.
 
 Each of eight simulated ranks holds its raw LM-head shard. The sampler takes
 the best token of its shard (logit scale, softcap and grammar mask fused) and
-gathers one candidate per rank. Tokens and accept lengths must equal those of
-the same backend on the whole rows the logits processor produces, ties
-included: the lowest token id wins, inside a shard and across shards.
+gathers one candidate per rank. Its tokens must be those that ``argmax``
+documents for the whole rows: the lowest id among equal logits, inside a shard
+and across shards, NaNs skipped, and -1 for a row of only NaNs.
+
+The expected ids are computed here by definition, not by the whole-row kernel:
+``cute_dsl_argmax`` may pick another of several tied ids, and returns 0 for a
+row without a number above -inf. The sampler on whole rows is compared only
+where a row has one finite maximum, on which every kernel agrees.
 
 On a GPU the shard selection and the merge are the real kernels. On a CPU a
 torch reference of their contract stands in, so only the sampler is tested.
@@ -164,6 +169,13 @@ class _Group:
         logits = _finish(self.raw) if self.capped else self.raw.clone()
         return LogitsProcessorOutput(next_token_logits=logits.float())
 
+    def targets(self) -> LogitsProcessorOutput:
+        """The expected ids as the output of a fused argmax: a backend given
+        them runs its verifier on the contract's targets, and no argmax."""
+        return LogitsProcessorOutput(
+            next_token_logits=None, next_token_ids=_targets(self).to(torch.int64)
+        )
+
     def _gather_full(self, logits: torch.Tensor) -> torch.Tensor:
         raise AssertionError("the greedy sampler gathered whole rows")
 
@@ -293,10 +305,15 @@ def _info(group: _Group) -> SamplingBatchInfo:
     )
 
 
-def _verify_info(group: _Group, candidates: torch.Tensor) -> SamplingBatchInfo:
+def _verify_info(
+    group: _Group, candidates: torch.Tensor, output: LogitsProcessorOutput
+) -> SamplingBatchInfo:
     """The step's info with the one-hot proposals of a greedy drafter. The
     filler id VOCAB, which no target equals, is declared as the last token."""
     info = _info(group)
+    if output.next_token_ids is not None:
+        # The expected ids already obey the mask.
+        info.vocab_mask = None
     info.draft_probs = point_proposals(
         info.req_pool_indices, candidates.clamp(max=VOCAB - 1), POOL, VOCAB
     )
@@ -313,6 +330,29 @@ def _targets(group: _Group) -> torch.Tensor:
     return ids.masked_fill(~best, VOCAB).min(-1).values.to(torch.int32)
 
 
+def _check_shards(group: _Group, want: torch.Tensor) -> None:
+    """Every rank samples ``want`` from its shard."""
+    device = str(group.raw.device)
+    for rank in range(RANKS):
+        tokens, _ = _backend(device).sample(group.shard(rank), _info(group))
+        assert tokens.dtype == torch.int32
+        assert torch.equal(tokens, want)
+
+
+def _check_whole_rows(group: _Group, want: torch.Tensor) -> None:
+    """The sampler picks ``want`` from the whole rows too. Only for rows with
+    one finite maximum: the whole-row kernels differ on ties and on rows
+    without a number above -inf."""
+    x = _finish(group.raw).float() if group.capped else group.raw.float()
+    if group.mask is not None:
+        x = x.masked_fill(~_allowed(group.mask, 0, VOCAB), float("-inf"))
+    x = x.masked_fill(x.isnan(), float("-inf"))
+    top = x.max(-1, keepdim=True).values
+    assert top.isfinite().all() and ((x == top).sum(-1) == 1).all()
+    tokens, _ = _backend(str(group.raw.device)).sample(group.whole(), _info(group))
+    assert torch.equal(tokens, want)
+
+
 LOGITS = ["distinct", "tied", "tied_across_shards", "tied_by_softcap"]
 MASKS = ["none", "all_allowed", "best_banned"]
 
@@ -320,21 +360,38 @@ MASKS = ["none", "all_allowed", "best_banned"]
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("mask", MASKS)
 @pytest.mark.parametrize("logits", LOGITS)
-def test_sample_on_shards_matches_whole_rows(monkeypatch, device, logits, mask) -> None:
+def test_sample_on_shards_picks_the_lowest_best_token(
+    monkeypatch, device, logits, mask
+) -> None:
     group = _group(monkeypatch, device, logits, mask, BS)
-    whole, _ = _backend(device).sample(group.whole(), _info(group))
-    for rank in range(RANKS):
-        tokens, _ = _backend(device).sample(group.shard(rank), _info(group))
-        assert tokens.dtype == torch.int32
-        assert torch.equal(tokens, whole)
-    assert torch.equal(whole, _targets(group))
+    _check_shards(group, _targets(group))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mask", ["none", "all_allowed", "winner_banned"])
+def test_shards_and_whole_rows_agree_on_a_unique_maximum(
+    monkeypatch, device, mask
+) -> None:
+    group = _group(monkeypatch, device, "distinct", "none", BS)
+    want = _targets(group)
+    if mask != "none":
+        allowed = torch.ones_like(group.raw, dtype=torch.bool)
+        if mask == "winner_banned":
+            # A runner-up in another shard of each row takes over.
+            rows = torch.arange(BS, device=device)
+            allowed[rows, want.long()] = False
+            want = ((want + 3 * SHARD + 7) % VOCAB).to(torch.int32)
+            group.raw[rows, want.long()] = 60.0
+        group.mask = _Group(group.raw, allowed).mask
+    _check_shards(group, want)
+    _check_whole_rows(group, want)
 
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("synthetic", [None, 4.05])
 @pytest.mark.parametrize("mask", MASKS)
 @pytest.mark.parametrize("logits", LOGITS)
-def test_verify_on_shards_matches_whole_rows(
+def test_verify_on_shards_accepts_the_lowest_best_tokens(
     monkeypatch, device, logits, mask, synthetic
 ) -> None:
     group = _group(monkeypatch, device, logits, mask, BS * N)
@@ -345,7 +402,7 @@ def test_verify_on_shards_matches_whole_rows(
         candidates[b, 1 : 1 + 3 * b] = targets[b, : 3 * b]
     results = []
     for rank in (None, 0, 5, 7):
-        logits_output = group.whole() if rank is None else group.shard(rank)
+        logits_output = group.targets() if rank is None else group.shard(rank)
         backend = _backend(device, synthetic_acceptance_length=synthetic)
         backend.prepare_step(
             admission_ids=list(range(1, BS + 1)),
@@ -354,7 +411,10 @@ def test_verify_on_shards_matches_whole_rows(
             num_tokens_per_req=N,
         )
         predict, lengths = backend.verify(
-            logits_output, _verify_info(group, candidates), candidates, tree=None
+            logits_output,
+            _verify_info(group, candidates, logits_output),
+            candidates,
+            tree=None,
         )
         results.append((predict.clone(), lengths.clone()))
     for predict, lengths in results[1:]:
@@ -366,7 +426,9 @@ def test_verify_on_shards_matches_whole_rows(
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_packed_verify_on_shards_matches_whole_rows(monkeypatch, device) -> None:
+def test_packed_verify_on_shards_accepts_the_lowest_best_tokens(
+    monkeypatch, device
+) -> None:
     group = _group(monkeypatch, device, "tied", "best_banned", BS * N)
     # The packed rows are the first ones; the rest is graph padding.
     starts = torch.tensor([0, 3, 4, 12], dtype=torch.int32, device=device)
@@ -374,11 +436,11 @@ def test_packed_verify_on_shards_matches_whole_rows(monkeypatch, device) -> None
     candidates = torch.full((BS, N), VOCAB, dtype=torch.int32, device=device)
     candidates[2, 1:] = targets[4:11]
     results = []
-    for logits_output in (group.whole(), group.shard(3)):
+    for logits_output in (group.targets(), group.shard(3)):
         backend = _backend(device, enable_packed_verify=True)
         predict, lengths = backend.verify(
             logits_output,
-            _verify_info(group, candidates),
+            _verify_info(group, candidates, logits_output),
             candidates,
             tree=None,
             query_start_loc=starts,
@@ -440,9 +502,10 @@ def test_verify_on_shards_meets_the_cuda_verifier_contract(
     candidates = torch.zeros((BS, width), dtype=torch.int32, device=device)
     packed = window == "packed"
     starts = torch.arange(BS + 1, dtype=torch.int32, device=device) * width
+    logits_output = group.shard(3)
     _backend(device, enable_packed_verify=packed).verify(
-        group.shard(3),
-        _verify_info(group, candidates),
+        logits_output,
+        _verify_info(group, candidates, logits_output),
         candidates,
         tree=None,
         query_start_loc=starts if packed else None,
@@ -455,7 +518,9 @@ def test_verify_on_shards_meets_the_cuda_verifier_contract(
     not torch.cuda.is_available(), reason="the tree verifier is a GPU kernel"
 )
 @pytest.mark.parametrize("mask", ["none", "best_banned"])
-def test_tree_verify_on_shards_matches_whole_rows(monkeypatch, mask) -> None:
+def test_tree_verify_on_shards_accepts_the_lowest_best_tokens(
+    monkeypatch, mask
+) -> None:
     group = _group(monkeypatch, "cuda", "tied", mask, BS * N)
     targets = _targets(group).view(BS, N)
     # Every node n > 0 hangs under (n - 1) // 2. Request 1 follows the root's
@@ -473,23 +538,13 @@ def test_tree_verify_on_shards_matches_whole_rows(monkeypatch, mask) -> None:
         ).repeat(BS, 1),
         draft_q=None,
     )
-    results = []
-    for logits_output in (group.whole(), group.shard(3)):
-        predict, lengths = _backend("cuda").verify(
-            logits_output, _info(group), candidates, tree=tree
-        )
-        results.append((predict.clone().view(BS, N), lengths.tolist()))
-    assert results[0][1] == results[1][1] == [1, 2, 4]
-    for b, length in enumerate(results[0][1]):
-        assert torch.equal(results[1][0][b, :length], results[0][0][b, :length])
-
-
-@pytest.mark.parametrize("device", DEVICES)
-def test_sample_on_shards_returns_int32_tokens(monkeypatch, device) -> None:
-    group = _group(monkeypatch, device, "distinct", "none", BS)
-    tokens, _ = _backend(device).sample(group.shard(3), _info(group))
-    assert tokens.dtype == torch.int32
-    assert torch.equal(tokens, _targets(group))
+    predict, lengths = _backend("cuda").verify(
+        group.shard(3), _info(group), candidates, tree=tree
+    )
+    assert lengths.tolist() == [1, 2, 4]
+    # The target's picks along each accepted path, root first.
+    for b, path in enumerate(([0], [0, 2], [0, 1, 3, 7])):
+        assert torch.equal(predict.view(BS, N)[b, : len(path)], targets[b, path])
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -532,18 +587,6 @@ def test_warmup_runs_the_served_selection(monkeypatch, device, with_vocab_mask) 
         assert torch.equal(masks[3], group.mask[:BS])
 
 
-def _check_against_whole_rows(group: _Group, want: torch.Tensor) -> None:
-    """The shards' tokens are ``want``, and so are the whole rows' on a GPU
-    (``torch.argmax``, which takes NaNs, stands in for its kernel on a CPU)."""
-    device = str(group.raw.device)
-    if device != "cpu":
-        whole, _ = _backend(device).sample(group.whole(), _info(group))
-        assert torch.equal(whole, want)
-    for rank in range(RANKS):
-        tokens, _ = _backend(device).sample(group.shard(rank), _info(group))
-        assert torch.equal(tokens, want)
-
-
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("mask", ["none", "all_allowed"])
 def test_a_nan_is_dropped_before_its_shard_picks(monkeypatch, device, mask) -> None:
@@ -554,7 +597,10 @@ def test_a_nan_is_dropped_before_its_shard_picks(monkeypatch, device, mask) -> N
         for token in range((winner + 1) % SHARD, VOCAB, SHARD):
             group.raw[row, token] = float("nan")
         group.raw[row, winner // SHARD * SHARD + (winner - 1) % SHARD] = float("nan")
-    _check_against_whole_rows(group, want)
+    _check_shards(group, want)
+    if device != "cpu":
+        # On a CPU ``torch.argmax``, which takes NaNs, reads the whole rows.
+        _check_whole_rows(group, want)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -562,13 +608,15 @@ def test_a_nan_is_dropped_before_its_shard_picks(monkeypatch, device, mask) -> N
 def test_a_shard_of_nans_has_no_candidate(monkeypatch, device, mask) -> None:
     group = _group(monkeypatch, device, "distinct", mask, BS)
     # Row 0: numbers in shard 6 only. Row 1: one number. Row 2: none.
-    numbers = group.raw[0, 6 * SHARD : 7 * SHARD].clone()
-    group.raw[:] = float("nan")
-    group.raw[0, 6 * SHARD : 7 * SHARD] = numbers
+    group.raw[:, : 6 * SHARD] = float("nan")
+    group.raw[:, 7 * SHARD :] = float("nan")
+    group.raw[1:] = float("nan")
+    group.raw[0, 6 * SHARD + 17] = 90.0
     group.raw[1, 2 * SHARD + 2599] = -50.0
-    best = 6 * SHARD + int(_finish(numbers).float().argmax())
-    want = torch.tensor([best, 2 * SHARD + 2599, -1], dtype=torch.int32, device=device)
-    _check_against_whole_rows(group, want)
+    want = torch.tensor(
+        [6 * SHARD + 17, 2 * SHARD + 2599, -1], dtype=torch.int32, device=device
+    )
+    _check_shards(group, want)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -591,7 +639,7 @@ def test_minus_infinity_beats_a_nan(monkeypatch, device, banned) -> None:
                 group.raw[row, column] = float("-inf")
     if banned:
         group.mask = _Group(group.raw, allowed).mask
-    _check_against_whole_rows(group, want)
+    _check_shards(group, want)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -608,7 +656,7 @@ def test_signed_zeros_tie(monkeypatch, device, dtype) -> None:
     ):
         group.raw[row, token] = -0.0
         group.raw[row, other] = 0.0
-    _check_against_whole_rows(group, want)
+    _check_shards(group, want)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -624,11 +672,8 @@ def test_a_banned_nan_loses_to_a_finite_token(monkeypatch, device) -> None:
             group.raw[row, token] = float("nan")
             allowed[row, token] = False
     group.mask = _Group(group.raw, allowed).mask
-    whole, _ = _backend(device).sample(group.whole(), _info(group))
-    assert torch.equal(whole, want)
-    for rank in range(RANKS):
-        tokens, _ = _backend(device).sample(group.shard(rank), _info(group))
-        assert torch.equal(tokens, want)
+    _check_shards(group, want)
+    _check_whole_rows(group, want)
 
 
 def test_readers_of_whole_rows_keep_the_gather() -> None:
