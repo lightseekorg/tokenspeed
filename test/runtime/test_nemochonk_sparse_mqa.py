@@ -1281,7 +1281,8 @@ def test_sparse_mqa_prefill_index_topk_warmup_covers_a_long_prefill(
     slots = 2 * mixer.index_topk
     assert plane.numel() // 132 >= page + slots
     kv_slots = torch.arange(page, page + slots, device="cuda", dtype=torch.int64)
-    placement = CachePlacement(1, slots // page + 2, (0, 1), 0) if kvp else None
+    # One index page per cache block; rank 0 of two owns every other page.
+    placement = CachePlacement(page, slots // page + 2, (0, 1), 0) if kvp else None
     backend = router
     if kvp:
         # A two-rank placement needs a second rank; only the layer's
