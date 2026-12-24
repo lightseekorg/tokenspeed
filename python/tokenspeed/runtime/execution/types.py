@@ -402,6 +402,7 @@ class ModelExecutionResult:
     output_top_logprobs_idx: torch.Tensor | None = None
     full_vocab_topk: torch.Tensor | None = None
     full_vocab_logprobs: torch.Tensor | None = None
+    sdma_status: torch.Tensor | None = None
     _synced: bool = field(default=False, init=False, repr=False, compare=False)
 
     def sync(self) -> None:
@@ -421,4 +422,6 @@ class ModelExecutionResult:
         if self.copy_event is None:
             raise RuntimeError("copy_event is required before synchronizing results.")
         self.copy_event.synchronize()
+        if self.sdma_status is not None and int(self.sdma_status[0]):
+            raise RuntimeError(f"Muse SDMA failure code {int(self.sdma_status[0])}")
         self._synced = True

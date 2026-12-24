@@ -2610,6 +2610,7 @@ def _package_prefill_gate_up(
     out: torch.Tensor | None,
     fuse_scale: bool,
     zero_out: bool,
+    exchange=None,
 ) -> tuple[MXFP4SortedRoutes, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sort routes and run the gate/up GEMM into sorted block-scaled rows.
 
@@ -2759,6 +2760,7 @@ def _package_prefill_gate_up(
         output_format=activation_format,
         input_sorted=input_sorted,
         source_tokens=n_tokens,
+        exchange=exchange,
     )
     routes = MXFP4SortedRoutes(
         sorted_ids,
@@ -2789,6 +2791,7 @@ def _package_prefill_down(
     activation_format: str,
     logical_k: int,
     out_initialized: bool,
+    exchange=None,
 ) -> torch.Tensor:
     """Run the down GEMM over sorted block-scaled rows.
 
@@ -2837,6 +2840,7 @@ def _package_prefill_down(
             b_layout,
             reduces=not do_finalize or force_reduce,
         ),
+        exchange=exchange,
     )
 
 
@@ -2905,6 +2909,7 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
     swiglu_alpha: float,
     swiglu_limit: float,
     swiglu_beta: float,
+    exchange=None,
 ) -> MXFP4SortedRoutes:
     """Write sorted E2M1 gate/up rows for an all-local expert range.
 
@@ -2995,6 +3000,7 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
         out=None,
         fuse_scale=False,
         zero_out=False,
+        exchange=exchange,
     )
     return routes
 
@@ -3006,6 +3012,7 @@ def gluon_mxfp4_sorted_down_gfx950(
     w2_weight: torch.Tensor,
     *,
     deferred_out: torch.Tensor,
+    exchange=None,
 ) -> torch.Tensor:
     """Project sorted E2M1 rows through a down weight into unweighted routes.
 
@@ -3061,6 +3068,7 @@ def gluon_mxfp4_sorted_down_gfx950(
         activation_format="e2m1",
         logical_k=k,
         out_initialized=False,
+        exchange=exchange,
     )
 
 

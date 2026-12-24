@@ -92,6 +92,23 @@ class _CopyEvent:
         self.waits += 1
 
 
+def test_sdma_error_landing_at_the_copy_fence_rejects_the_result():
+    status = torch.zeros(1, dtype=torch.int64, device="cpu")
+
+    class LateError(_CopyEvent):
+        def synchronize(self):
+            super().synchronize()
+            status.fill_(1)
+
+    result = ModelExecutionResult(
+        output_tokens=torch.tensor([7], dtype=torch.int32, device="cpu"),
+        copy_event=LateError(),
+        sdma_status=status,
+    )
+    with pytest.raises(RuntimeError, match="Muse SDMA failure"):
+        result.sync()
+
+
 def test_completed_result_exports_every_column_after_the_copy_lands():
     event = _CopyEvent()
     result = ModelExecutionResult(

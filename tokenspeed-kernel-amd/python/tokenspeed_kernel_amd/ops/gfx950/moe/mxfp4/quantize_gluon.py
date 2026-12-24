@@ -140,6 +140,7 @@ def _mxfp4_store_cdna4_scale(
     mask,
     M_SWIZZLE: gl.constexpr,
     K_SWIZZLE: gl.constexpr,
+    WRITE_THROUGH: gl.constexpr = False,
 ):
     m_in_block = scale_m % M_SWIZZLE
     m_hi = m_in_block // 16
@@ -156,6 +157,7 @@ def _mxfp4_store_cdna4_scale(
         + m_block.to(gl.int64) * stride_mblock,
         scale_byte,
         mask=mask,
+        cache_modifier=".wt" if WRITE_THROUGH else "",
     )
 
 

@@ -28,11 +28,14 @@ has the complete intermediate rows, each produces complete route values for
 its columns. The copy costs one more down projection of memory per rank.
 """
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.ops.moe import moe_sorted_down, prepare_moe_sorted_down_weight
 from torch import nn
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.staged import StagedRoutes
 
 _MXFP4_BLOCK = 32
 
@@ -117,6 +120,8 @@ class MoEDownColumns(nn.Module):
         intermediate_scale: torch.Tensor,
         routes: Any,
         output: torch.Tensor,
+        *,
+        exchange: "StagedRoutes | None" = None,
     ) -> torch.Tensor:
         """Project complete sorted intermediate rows into this rank's columns.
 
@@ -124,6 +129,7 @@ class MoEDownColumns(nn.Module):
             intermediate: Sorted MXFP4 rows over the full intermediate.
             intermediate_scale: Their block scales.
             routes: The sorted-route handle from ``moe_sorted_gate_up``.
+            exchange: Optional rank-major transport for sorted TP8 routes.
             output: BF16 ``[tokens * top_k, H / P]`` destination.
 
         Returns:
@@ -131,5 +137,10 @@ class MoEDownColumns(nn.Module):
         """
         assert self.prepared is not None, "weights were not processed"
         return moe_sorted_down(
-            intermediate, intermediate_scale, routes, self.prepared, output
+            intermediate,
+            intermediate_scale,
+            routes,
+            self.prepared,
+            output,
+            exchange=exchange,
         )

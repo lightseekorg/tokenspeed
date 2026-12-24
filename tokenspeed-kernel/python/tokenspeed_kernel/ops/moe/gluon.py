@@ -2125,6 +2125,8 @@ if platform.is_amd:
         w: torch.nn.Module,
         intermediate: torch.Tensor,
         intermediate_scale: torch.Tensor,
+        *,
+        exchange=None,
     ) -> Any:
         """gfx950 kernel of :func:`tokenspeed_kernel.ops.moe.moe_sorted_gate_up`."""
         if w.num_local_experts != w.num_experts:
@@ -2140,6 +2142,7 @@ if platform.is_amd:
             swiglu_alpha=swiglu_alpha,
             swiglu_limit=swiglu_limit,
             swiglu_beta=swiglu_beta,
+            exchange=exchange,
         )
 
     @register_kernel(
@@ -2157,6 +2160,8 @@ if platform.is_amd:
         routes: Any,
         weight: torch.Tensor,
         deferred_out: torch.Tensor,
+        *,
+        exchange=None,
     ) -> torch.Tensor:
         """gfx950 kernel of :func:`tokenspeed_kernel.ops.moe.moe_sorted_down`."""
         return _sorted_down_gfx950(
@@ -2165,6 +2170,7 @@ if platform.is_amd:
             routes,
             weight,
             deferred_out=deferred_out,
+            exchange=exchange,
         )
 
     def _warmup_sorted_prefill_gfx950(

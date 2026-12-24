@@ -3429,6 +3429,7 @@ class ModelExecutor:
             grammar_completion = None
 
             forward_logprobs = None
+            prefill_exchange = None
             if total_tokens == 0:
                 settle()
                 # Fully prefix-cached prefill: no tokens to process.
@@ -3584,6 +3585,14 @@ class ModelExecutor:
                     ),
                 ):
                     self._log_dp_sampling_route(bs, ctx)
+                    if num_extends and ctx.forward_mode.is_extend():
+                        exchange_for = getattr(
+                            self.model_runner.model, "prefill_exchange", None
+                        )
+                        if exchange_for is not None:
+                            prefill_exchange = exchange_for(total_tokens, ctx)
+                            if prefill_exchange is not None:
+                                prefill_exchange.arm()
                     forward_step_start = 0.0
                     if timing_enabled:
                         graph_capable = self.forward_step.can_run(bs, ctx)
@@ -3717,6 +3726,10 @@ class ModelExecutor:
                     "cpu", non_blocking=True
                 )
 
+                # Include the rank-wide transport verdict in this result's fence.
+                sdma_status = (
+                    prefill_exchange.collect() if prefill_exchange is not None else None
+                )
                 copy_event = self.device_module.Event()
                 copy_event.record()
                 if timing_enabled:
@@ -3793,6 +3806,7 @@ class ModelExecutor:
             bootstrap_draft_probs=bootstrap_draft_probs,
             output_nan_flags=output_nan_flags,
             output_request_ends=output_request_ends,
+            sdma_status=sdma_status,
             spec_candidate_tokens=spec_candidate_tokens,
             input_token_logprobs=forward_logprobs.input_token_logprobs,
             # The plan rides along whether or not this rank scored the rows: a

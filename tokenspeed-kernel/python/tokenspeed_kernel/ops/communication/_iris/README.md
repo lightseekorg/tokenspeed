@@ -243,6 +243,30 @@ to BF16 before their unchanged arithmetic, at 1.25 bytes an element. Both
 modes share each kernel; the int8 reduce-scatter runs a wider grid on its own
 ready flags.
 
+### Optional staged Muse exchange
+
+Set `TOKENSPEED_MUSE_TP8_SDMA=1` on every rank to try SDMA for the
+24,576-token eager prefill of the 60 routed layers. This requires one
+eight-rank gfx950 group, expert tensor parallelism with all experts local,
+MXFP4 intermediates, BF16 collectives, and Iris triggered plans with prefix
+waits and deferred errors. Prefill graphs, decode monokernels, memory
+saver and disaggregated serving are excluded. The setting defaults to off.
+Ranks agree before heap allocation. Missing transport support keeps the
+standard gather, and disagreement about enabling the option fails startup.
+
+Each sender publishes seven chunks in sorted route order. Write-through
+stores cover the local payload and its block scales before each release.
+The down projection reads rank-major slices in three windows after four,
+six and seven chunks from each sender. The last wait also covers outgoing
+copies. The same stream submits every consumer before the reuse fence.
+Deferred errors are reduced across ranks before the result's copy event,
+then checked on the host before commit. Startup compares one layer with
+the standard gather.
+
+The extra symmetric reservation per rank is 498,565,120 bytes for data
+and scales plus 1 MiB for overhead. It reduces the space available for KV
+cache. Other token counts keep the standard exchange.
+
 ## Heap configuration
 
 Configure the allocator and optional heap capacity on every rank before the

@@ -69,6 +69,8 @@ branch is retained only as a kernel-level config.
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import _n16_weight_offset
@@ -248,6 +250,8 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
     INPUT_SORTED: gl.constexpr = False,
     A_FORMAT: gl.constexpr = "e2m1",
     NUM_XCDS: gl.constexpr = 1,
+    WINDOW_START: gl.constexpr = 0,
+    WINDOW_ROWS: gl.constexpr = 0,
 ):
     """Stage 2 1x2 kernel: 2 waves/CTA, BLOCK_N=256, 2-stage v3 pipeline.
 
@@ -465,9 +469,17 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
         )
 
     cta_id = gl.program_id(axis=0)
-    num_pid_m = gl.cdiv(EM, BLOCK_M)
     num_pid_n = gl.cdiv(N, BLOCK_N)
     num_tokens_post_padded = gl.load(num_tokens_post_padded_ptr)
+    if WINDOW_ROWS:
+        gl.static_assert(WINDOW_START % BLOCK_M == 0 and WINDOW_ROWS % BLOCK_M == 0)
+        gl.static_assert(INPUT_SORTED and not COALESCE_SCALES and not PERSISTENT)
+        gl.static_assert(USE_REDUCE and not APPLY_ROUTED_WEIGHT)
+        gl.static_assert(K == 4096 and BLOCK_K == 128 and A_FORMAT == "e2m1")
+        num_pid_m = WINDOW_ROWS // BLOCK_M
+        num_tokens_post_padded = gl.maximum(0, num_tokens_post_padded - WINDOW_START)
+    else:
+        num_pid_m = gl.cdiv(EM, BLOCK_M)
     if PERSISTENT:
         worker_id = gl.program_id(axis=1)
         worker_count = gl.num_programs(axis=1)
@@ -512,6 +524,8 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
             & (pid_m * BLOCK_M < num_tokens_post_padded)
         )
         if tile_ok:
+            if WINDOW_ROWS:
+                pid_m += WINDOW_START // BLOCK_M
             # A row gather (topk-aware): sorted_token_ids packs (topk_id << 24 | token_id)
             m_layout: gl.constexpr = gl.SliceLayout(1, gload_a_layout)
             k_layout: gl.constexpr = gl.SliceLayout(0, gload_a_layout)
@@ -1219,10 +1233,21 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                     # intermediate (K=3072 for Kimi-K3), while retaining the
                     # same two-buffer schedule used by the short TP shard.
                     for pair_k in range(2, NUM_K_ITERS - NUM_K_ITERS % 2, 2):
+                        if WINDOW_ROWS:
+                            # Rank-major shards start every EM rows. The
+                            # scale index already includes each 32-row panel.
+                            k_rank = pair_k // 4
+                            payload = k_rank * EM * 256 + (pair_k % 4) * A_DATA_K_STEP
+                            payload_next = payload + A_DATA_K_STEP
+                            panel_offset = k_rank * (EM - 32) * 16
+                        else:
+                            payload = pair_k * A_DATA_K_STEP
+                            payload_next = (pair_k + 1) * A_DATA_K_STEP
+                            panel_offset = 0
                         _load_a_to_shared(
                             smem_a.index(0),
                             a_base_ptr,
-                            a_copy_offsets + pair_k * A_DATA_K_STEP,
+                            a_copy_offsets + payload,
                             token_mask[:, None],
                             USE_ASYNC=USE_ASYNC_A,
                         )
@@ -1230,7 +1255,7 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                         _load_a_to_shared(
                             smem_a.index(1),
                             a_base_ptr,
-                            a_copy_offsets + (pair_k + 1) * A_DATA_K_STEP,
+                            a_copy_offsets + payload_next,
                             token_mask[:, None],
                             USE_ASYNC=USE_ASYNC_A,
                         )
@@ -1243,7 +1268,7 @@ def gluon_mxfp4_moe_stage2_1x2_kernel(
                             + ((a_k_even % 8) // 4) * 2
                         )[None, :]
                         a_scale_even, a_scale_odd = _load_scale_pair(
-                            a_scales_ptr, a_m_part + a_k_part_even
+                            a_scales_ptr, a_m_part + a_k_part_even + panel_offset
                         )
 
                         if B_LAYOUT != B_LAYOUT_MFMA16:
@@ -1919,6 +1944,16 @@ def gluon_mxfp4_moe_stage2_reduce_kernel(
 # ---------------------------------------------------------------------------
 
 
+def _launch_down_windows(exchange, *args, **kwargs):
+    # Wait for the remote slices of this window, including a full final
+    # wait for outbound transfers. Each M tile has two 256-column results.
+    for stop, start, rows in exchange.windows:
+        exchange.wait(stop)
+        gluon_mxfp4_moe_stage2_1x2_kernel[(rows // 128 * 2,)](
+            *args, **kwargs, WINDOW_START=start, WINDOW_ROWS=rows
+        )
+
+
 def invoke_gluon_mxfp4_moe_stage2_1x2(
     inter_states,
     w2,
@@ -1942,6 +1977,7 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     a_format: str = "e2m1",
     deferred_out: torch.Tensor | None = None,
     *,
+    exchange=None,
     b_layout: int,
     wide_tile: bool,
     out_initialized: bool,
@@ -2211,6 +2247,26 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
         c_stride_m = out.stride(0)
         c_stride_n = out.stride(1)
 
+    if exchange is not None:
+        if not (
+            (token_num, topk, EM, N, K) == (24576, 8, 229120, 512, 4096)
+            and (BLOCK_M, SORT_BLOCK_M, BLOCK_N, BLOCK_K) == (128, 128, 256, 128)
+            and grid == (3580,)
+            and _use_reduce
+            and not do_finalize
+            and deferred_out is not None
+            and input_sorted
+            and not wide_tile
+            and not initialize_unowned_routes
+            and (stride_am, stride_ak, stride_se_n_pad) == (2048, 1, 128)
+            and b_layout == B_LAYOUT_GDOT128.value
+            and a_format == "e2m1"
+        ):
+            raise ValueError("Staged down requires the TP8 sorted 24K E2M1 tile")
+        exchange.check_input(kernel_inter, a2_scale)
+        stride_am = 256
+        stride_se_n_pad = 16
+
     if wide_tile:
         if not (
             _use_reduce
@@ -2266,7 +2322,12 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     else:
         # Step 5: GEMM. Writes either to `partials` (reduce mode) or directly
         # to `out` (atomic mode), selected by ``USE_REDUCE``.
-        gluon_mxfp4_moe_stage2_1x2_kernel[grid](
+        launch = (
+            gluon_mxfp4_moe_stage2_1x2_kernel[grid]
+            if exchange is None
+            else partial(_launch_down_windows, exchange)
+        )
+        launch(
             kernel_inter,
             w2,
             c_ptr,

@@ -444,6 +444,7 @@ class Envs:
     TOKENSPEED_HOST_IP = EnvStr("")
     TOKENSPEED_LOGGING_CONFIG_PATH = EnvStr(None)
     TOKENSPEED_MODEL_REDIRECT_PATH = EnvStr(None)
+    TOKENSPEED_MUSE_TP8_SDMA = EnvBool(False)
     TOKENSPEED_MOE_PADDING = EnvBool(False)
     TOKENSPEED_MOE_CONFIG_DIR = EnvStr(None)
     # "uniform" routes each token to a fixed random set of experts, so dummy

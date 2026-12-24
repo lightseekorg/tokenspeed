@@ -171,8 +171,10 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.staged import StagedRoutes
 
     from tokenspeed.runtime.layers.attention.backends.base import DecodeKVView
+    from tokenspeed.runtime.models.muse_spark_sdma import StagedExperts
 
 logger = get_colorful_logger(__name__)
 
@@ -1967,6 +1969,7 @@ class MuseSparkMoE(nn.Module):
             raise ValueError("Muse Spark runs Gluon Petit only under attention DP")
         # The fused decode router reuses the selected backend's per-layer metadata.
         self.prepared_routing: dict[int, _PreparedExpertRouting | None] = {}
+        self._sdma_owner: StagedExperts | None = None
         self.iris_state: MuseIrisState | None = None
         self.owned_projections: _OwnedRowProjections | None = (
             _OwnedRowProjections(mapping.attn.tp_group)
@@ -2226,6 +2229,10 @@ class MuseSparkMoE(nn.Module):
             and iris is not None
             and iris.can_gather_expert_intermediate(topk_ids.shape[0])
         ):
+            if topk_ids.shape[0] == 24576:
+                owner = self._sdma_owner
+                if owner is not None and owner.armed:
+                    return owner.execute(self, compressed, topk_weights, topk_ids)
             return self._column_split_combined(compressed, topk_weights, topk_ids)
         deferred_out = None
         if (
@@ -2348,6 +2355,8 @@ class MuseSparkMoE(nn.Module):
         compressed: tuple[torch.Tensor, torch.Tensor],
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        *,
+        exchange: StagedRoutes | None = None,
     ) -> torch.Tensor:
         """Owned rows' routed sums via gathered intermediates and column-split w2.
 
@@ -2358,7 +2367,11 @@ class MuseSparkMoE(nn.Module):
         """
         iris = self.iris_state
         rows = topk_ids.shape[0]
-        intermediate, intermediate_scale = iris.acquire_expert_intermediate(rows)
+        intermediate, intermediate_scale = (
+            iris.acquire_expert_intermediate(rows)
+            if exchange is None
+            else exchange.local
+        )
         routes = moe_sorted_gate_up(
             compressed,
             topk_weights,
@@ -2366,8 +2379,13 @@ class MuseSparkMoE(nn.Module):
             self.experts,
             intermediate,
             intermediate_scale,
+            exchange=exchange,
         )
-        intermediate, intermediate_scale = iris.gather_expert_intermediate(routes, rows)
+        intermediate, intermediate_scale = (
+            iris.gather_expert_intermediate(routes, rows)
+            if exchange is None
+            else exchange.full
+        )
         columns = self.down_columns(
             intermediate,
             intermediate_scale,
@@ -2377,7 +2395,10 @@ class MuseSparkMoE(nn.Module):
                 dtype=torch.bfloat16,
                 device=topk_ids.device,
             ),
+            exchange=exchange,
         )
+        if exchange is not None:
+            exchange.finish()
         norm = self.post_expert_norm
         return iris.column_routed_rmsnorm_sum(
             columns, topk_weights, norm.weight, norm.eps, norm.weight_offset, rows
@@ -3957,6 +3978,13 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
     model_cls = MuseSparkModel
     supports_aux_capture = True
 
+    def prefill_exchange(self, rows: int, ctx: ForwardContext) -> StagedExperts | None:
+        """Use the staged exchange only for a full eager prefill."""
+        if self._muse_sdma is None or rows != 24576:
+            return None
+        # Match the decoder's row ownership decision before arming the plan.
+        return self._muse_sdma if self.model._can_use_owned_rows(rows, ctx) else None
+
     def stores_capture_taps(self, ctx: ForwardContext) -> bool:
         """Whether this step's decode monokernels store the draft's taps (the
         forward then hands them over in one block, see ``MuseSparkModel``)."""
@@ -4042,7 +4070,29 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         )
         intermediate_gather_max_rows = owned_route_max_rows if down_columns else 0
         state = self.model.iris_state
+        sdma = None
         if state is None:
+            if (
+                intermediate_gather_max_rows == 24576
+                and mapping.moe.tp_size == 8
+                and mapping.moe.ep_size == 1
+                and tuple(group) == tuple(range(8))
+                and dist.get_world_size() == 8
+            ):
+                from tokenspeed.runtime.models.muse_spark_sdma import reserve
+
+                sdma = reserve(
+                    process_group_manager.get_process_group("gloo", group),
+                    process_group_manager.get_device_process_group(group),
+                    eligible=(
+                        global_server_args_dict["disable_prefill_graph"]
+                        and global_server_args_dict["disaggregation_mode"] == "null"
+                        and not global_server_args_dict["enable_memory_saver"]
+                        and global_server_args_dict["prefill_collective_payload"]
+                        == "bf16"
+                        and not self.model.config.decode_monokernel
+                    ),
+                )
             state = prepare_muse_communication(
                 group=process_group_manager.get_device_process_group(group),
                 rank_in_group=group.index(dist.get_rank()),
@@ -4232,6 +4282,8 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 state.intermediate_gather_min_rows,
                 intermediate_gather_max_rows,
             )
+            if sdma is not None:
+                self._muse_sdma = sdma.bind(mlps, state)
         if self.model.config.decode_monokernel:
             # The mailbox scratch lives on the same Iris heap.
             prepare_monokernel_state(
@@ -4261,6 +4313,7 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             prefix="",
             encoder_only=False,
         )
+        self._muse_sdma: StagedExperts | None = None
         self.is_multimodal_active = is_multimodal_active
         self._loaded_audio: set[str] = set()
         self.multimodal_embedder = (

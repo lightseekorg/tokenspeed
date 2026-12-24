@@ -29,11 +29,14 @@ the slices of all ranks line up row by row and concatenate along K.
 projection's output columns.
 """
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_format_signature
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.staged import StagedRoutes
 
 
 def moe_sorted_gate_up(
@@ -43,6 +46,8 @@ def moe_sorted_gate_up(
     w: torch.nn.Module,
     intermediate: torch.Tensor,
     intermediate_scale: torch.Tensor,
+    *,
+    exchange: "StagedRoutes | None" = None,
 ) -> Any:
     """Write each route's gate/up activation as sorted MXFP4 rows.
 
@@ -57,6 +62,7 @@ def moe_sorted_gate_up(
             kernel's largest padded route count for this many tokens.
         intermediate_scale: Contiguous uint8 ``[>= capacity rounded up to 32,
             I / 32]`` scale destination.
+        exchange: Optional rank-major transport shared by the two stages.
 
     Returns:
         An opaque sorted-route handle for ``moe_sorted_down``.
@@ -64,6 +70,16 @@ def moe_sorted_gate_up(
     kernel = select_kernel(
         "moe", "sorted_gate_up", dense_format_signature(("x",), (torch.uint8,))
     )
+    if exchange is not None:
+        return kernel(
+            x_quantized,
+            topk_weights,
+            topk_ids,
+            w,
+            intermediate,
+            intermediate_scale,
+            exchange=exchange,
+        )
     return kernel(
         x_quantized, topk_weights, topk_ids, w, intermediate, intermediate_scale
     )
@@ -79,6 +95,8 @@ def moe_sorted_down(
     routes: Any,
     weight: torch.Tensor,
     deferred_out: torch.Tensor,
+    *,
+    exchange: "StagedRoutes | None" = None,
 ) -> torch.Tensor:
     """Project sorted MXFP4 rows into unweighted routes in token/slot order.
 
@@ -89,12 +107,22 @@ def moe_sorted_down(
         routes: Handle from ``moe_sorted_gate_up``.
         weight: Output of ``prepare_moe_sorted_down_weight`` with N columns.
         deferred_out: Contiguous BF16 ``[tokens * top_k, N]`` destination.
+        exchange: Optional rank-major transport shared by the two stages.
 
     Returns:
         ``deferred_out``, each route accumulated over K in FP32 and rounded
         once to BF16.
     """
     kernel = _sorted_down_kernel(intermediate.dtype)
+    if exchange is not None:
+        return kernel(
+            intermediate,
+            intermediate_scale,
+            routes,
+            weight,
+            deferred_out,
+            exchange=exchange,
+        )
     return kernel(intermediate, intermediate_scale, routes, weight, deferred_out)
 
 

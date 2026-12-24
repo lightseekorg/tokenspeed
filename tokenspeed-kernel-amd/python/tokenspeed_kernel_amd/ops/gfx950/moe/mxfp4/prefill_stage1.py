@@ -84,6 +84,8 @@ in for indexing only; the C-side is ``I_r``.
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import _n16_weight_offset
@@ -580,6 +582,7 @@ def _store_swiglu_tile_group(
     OUTPUT_SORTED: gl.constexpr,
     OUTPUT_QUANTIZED: gl.constexpr,
     OUTPUT_FP8: gl.constexpr,
+    WRITE_THROUGH: gl.constexpr = False,
 ):
     output_layout: gl.constexpr = acc_swiglu.type.layout
     cm_layout: gl.constexpr = gl.SliceLayout(1, output_layout)
@@ -628,7 +631,21 @@ def _store_swiglu_tile_group(
         quantized_mask = (quantized_rows[:, None] < EM) & (
             quantized_cols[None, :] < output_cols
         )
-        gl.store(quantized_ptrs, quantized, mask=quantized_mask)
+        if WRITE_THROUGH:
+            # Every chunk is consumed by a copy engine after a same-stream mark.
+            gl.static_assert(OUTPUT_K == I_r and I_r == 512 and not OUTPUT_FP8)
+            gl.amd.cdna4.buffer_store(
+                quantized,
+                c_ptr,
+                (
+                    quantized_rows[:, None] * stride_cm
+                    + quantized_cols[None, :] * stride_cn
+                ).to(gl.int32),
+                mask=quantized_mask,
+                cache=".wt",
+            )
+        else:
+            gl.store(quantized_ptrs, quantized, mask=quantized_mask)
 
         scale_layout: gl.constexpr = scale_byte.type.layout
         scale_m = (
@@ -649,6 +666,7 @@ def _store_swiglu_tile_group(
             (scale_m[:, None] < EM) & (scale_k[None, :] < I_r // 32),
             M_SWIZZLE=32,
             K_SWIZZLE=8,
+            WRITE_THROUGH=WRITE_THROUGH,
         )
         if OUTPUT_K > I_r and pid_n == gl.cdiv(I_r, BLOCK_N) - 1:
             # W2 alignment can require more than one logical output tile of
@@ -1107,6 +1125,7 @@ def gluon_mxfp4_moe_stage1_kernel(
     INPUT_SORTED: gl.constexpr,
     NUM_XCDS: gl.constexpr = 1,
     EARLY_A: gl.constexpr = False,
+    first_pid=None,
 ):
     """Stage 1 kernel with per-token A gather and fused SwiGLU.
 
@@ -1163,6 +1182,10 @@ def gluon_mxfp4_moe_stage1_kernel(
     GROUP_MFMA_M: gl.constexpr = min(BLOCK_M, 32)
 
     pid = gl.program_id(axis=0)
+    if first_pid is not None:
+        gl.static_assert(NUM_XCDS == 1 and GROUP_SIZE_M == 1 and I_r == 512)
+        gl.static_assert(OUTPUT_SORTED and OUTPUT_QUANTIZED and OUTPUT_K == I_r)
+        pid += first_pid
     num_pid_m = gl.cdiv(EM, BLOCK_M)
     # gdot128 and N16 banks both hold gate and up rows in one stream; the
     # epilogue pairs them for each layout.
@@ -2563,6 +2586,7 @@ def gluon_mxfp4_moe_stage1_kernel(
         OUTPUT_SORTED,
         OUTPUT_QUANTIZED,
         OUTPUT_FP8,
+        WRITE_THROUGH=first_pid is not None,
     )
     if BLOCK_M >= 64:
         _store_swiglu_tile_group(
@@ -2586,6 +2610,7 @@ def gluon_mxfp4_moe_stage1_kernel(
             OUTPUT_SORTED,
             OUTPUT_QUANTIZED,
             OUTPUT_FP8,
+            WRITE_THROUGH=first_pid is not None,
         )
     if BLOCK_M == 128:
         _store_swiglu_tile_group(
@@ -2609,6 +2634,7 @@ def gluon_mxfp4_moe_stage1_kernel(
             OUTPUT_SORTED,
             OUTPUT_QUANTIZED,
             OUTPUT_FP8,
+            WRITE_THROUGH=first_pid is not None,
         )
         _store_swiglu_tile_group(
             acc_swiglu_group3,
@@ -2631,6 +2657,7 @@ def gluon_mxfp4_moe_stage1_kernel(
             OUTPUT_SORTED,
             OUTPUT_QUANTIZED,
             OUTPUT_FP8,
+            WRITE_THROUGH=first_pid is not None,
         )
 
 
@@ -3326,6 +3353,16 @@ def gluon_mxfp4_moe_stage1_e2m1_wide_gfx950(
     )
 
 
+def _launch_gate_chunks(exchange, *args, **kwargs):
+    # Each M tile has eight 64-column gate/up results. Publish even an
+    # entirely masked chunk. The consumer waits for a fixed sender count.
+    for index, (start, rows) in enumerate(exchange.chunks):
+        gluon_mxfp4_moe_stage1_kernel[(rows // 128 * 8,)](
+            *args, **kwargs, first_pid=start // 128 * 8
+        )
+        exchange.publish(index)
+
+
 def invoke_gluon_mxfp4_moe_stage1(
     hidden_states,
     w1,
@@ -3354,6 +3391,7 @@ def invoke_gluon_mxfp4_moe_stage1(
     input_sorted: bool = False,
     source_tokens: int | None = None,
     *,
+    exchange=None,
     b_layout: int,
     num_warps: int,
     wide_tile: bool,
@@ -3641,6 +3679,23 @@ def invoke_gluon_mxfp4_moe_stage1(
     stride_se_n_pad = a1_scale.shape[1]
     K_packed_total = K // 2
 
+    if exchange is not None:
+        if not (
+            (num_tokens, topk, EM, I_r, K) == (24576, 8, 229120, 512, 4096)
+            and (BLOCK_M, BLOCK_N, GROUP_SIZE_M) == (128, 128, 1)
+            and grid == (14320,)
+            and output_sorted
+            and output_quantized
+            and output_k == I_r
+            and not input_sorted
+            and not wide_tile
+            and (stride_cm, stride_cn) == (256, 1)
+            and b_layout == B_LAYOUT_GDOT128.value
+            and a_format == output_format == "e2m1"
+        ):
+            raise ValueError("Staged gate requires the TP8 sorted 24K E2M1 tile")
+        exchange.begin(out_2d, out_scale_ptr)
+
     use_e4m3_async = (
         a_format == "e4m3"
         and b_layout == B_LAYOUT_GDOT128.value
@@ -3748,7 +3803,12 @@ def invoke_gluon_mxfp4_moe_stage1(
     # Step 4: launch the GEMM. One CTA per (M-tile, N-tile); the per-CTA
     # expert id is ``sorted_expert_ids[pid_m]``. Interleaved W13 tiles produce
     # BLOCK_N / 2 outputs; separate gate/up layouts produce BLOCK_N outputs.
-    gluon_mxfp4_moe_stage1_kernel[grid](
+    launch = (
+        gluon_mxfp4_moe_stage1_kernel[grid]
+        if exchange is None
+        else partial(_launch_gate_chunks, exchange)
+    )
+    launch(
         kernel_hidden_states,
         w1,
         out_2d,
@@ -3788,7 +3848,7 @@ def invoke_gluon_mxfp4_moe_stage1(
         A_FORMAT=a_format,
         OUTPUT_FP8=output_format == "e4m3",
         INPUT_SORTED=bool(input_sorted),
-        NUM_XCDS=_NUM_XCDS,
+        NUM_XCDS=_NUM_XCDS if exchange is None else 1,
         # Narrow tiles finish their A tile before the next one is issued, so
         # issuing it ahead of the MFMAs hides its latency. The 128-row tile
         # already overlaps it with its second half.

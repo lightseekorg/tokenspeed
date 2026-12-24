@@ -184,6 +184,8 @@ def get_or_create_context(*, heap_size: int):
             # Only vmem_chunked maps peers on other hosts.
             allocator_type = "vmem_chunked"
         options = {} if allocator_type is None else {"allocator_type": allocator_type}
+        if "muse-tp8-sdma" in _reserved:
+            options["engines"] = ("sdma",)
         _context = iris.iris(
             heap_size=size, device=torch.cuda.current_device(), **options
         )
