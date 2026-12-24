@@ -78,8 +78,10 @@ each row's 8 picks as for one row.
   into LDS, its first 4 slots' weights issued before that poll, then runs
   those slots with each slot's weights 4 slots ahead and no poll between
   them. Past one row the gather also keeps each slot's row picks in LDS, so
-  a slot reads them in one load rather than a reduction a row. The BF16
-  partials go to the rank that owns those columns, which sums the 8 ranks'
+  a slot reads them in one load rather than a reduction a row. At 8 rows
+  each wave takes one real row of the 16-row MFMA result and drops its
+  padding row before forming the store. The BF16 partials go to the rank
+  that owns those columns, which sums the 8 ranks'
   partials: from 2 to :data:`RZ_ROWS` rows as zero-sentinel words in ``rz``
   (:data:`RZ_ROW_WORDS`), half the bytes, and otherwise as tagged pairs in
   ``rr``.
@@ -3226,9 +3228,9 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, RANK: gl.constexpr, rz):
         cl: gl.constexpr = gl.BlockedLayout(
             [1, 1], [1, 64], [gl.num_warps(), 1], [1, 0]
         )
-        mm = gl.arange(0, M_DUP, gl.SliceLayout(1, cl))[:, None]
+        mm = gl.arange(0, R, gl.SliceLayout(1, cl))[:, None]
         p = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, cl))[None, :]
-        pick_of = picks_smem.permute([1, 0]).load(cl)
+        pick_of = picks_smem.slice(0, R, dim=1).permute([1, 0]).load(cl)
         col = (blk * BLOCK_N) % OWNED_OUT
         at = ((RANK * TOP_K + pick_of) * OWNED_OUT + col) // 2 + p
         index = mm * RZ_ROW_WORDS + at
@@ -3244,7 +3246,13 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, RANK: gl.constexpr, rz):
         gl.amd.hint.sched_barrier()
         out = gl.reshape(acc.to(gl.bfloat16), [M_DUP, BLOCK_N // 2, 2])
         word = gl.convert_layout(mx.pack_bf16_pairs(out), cl)
-        mb.store_zs_words(rz, index, word)
+        # Each wave holds row w and its padding row w + 8. Only w has a pick.
+        pair = gl.permute(gl.reshape(word, [2, R, BLOCK_N // 2]), [1, 2, 0])
+        halves: gl.constexpr = gl.BlockedLayout(
+            [1, 1, 2], [1, 64, 1], [gl.num_warps(), 1, 1], [2, 1, 0]
+        )
+        useful, _ = gl.split(gl.convert_layout(pair, halves))
+        mb.store_zs_words(rz, index, gl.convert_layout(useful, cl))
     else:
         owner = (blk * BLOCK_N) // OWNED_OUT
         acc = _mma_rows(p_smem, s_smem, loads)

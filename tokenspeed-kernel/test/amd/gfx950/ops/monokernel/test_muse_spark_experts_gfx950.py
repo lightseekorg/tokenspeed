@@ -523,8 +523,12 @@ def _spawn(worker, nprocs: int, *args) -> None:
         (6, False, None, None, None),
         (8, False, None, None, None),
         (8, False, None, None, 8),
+        # At 33 through 40 experts some lanes gather just two slots.
+        # At 41 below every lane uses the larger gather.
+        (8, False, None, None, 33),
         (8, False, None, None, 35),
         (8, False, None, None, 38),
+        (8, False, None, None, 40),
         (8, False, None, None, 56),
         (8, False, None, None, 64),
         # From 33 to 44 slots (5 to 8 rows) the lanes of lone slots take
