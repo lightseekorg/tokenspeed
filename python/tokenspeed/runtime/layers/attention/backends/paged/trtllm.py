@@ -447,6 +447,7 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
             return self._tree_cascade(
                 q, layer, token_to_kv_pool, lanes, sinks=kwargs.get("sinks")
             )
+        q_len_per_req = q.shape[0] // bs if bs > 0 else 1
         if self.block_decode_active:
             # The draft's decode slot describes its query packing and holds the
             # block-end lengths refreshed in-graph for this round.
@@ -454,16 +455,17 @@ class TRTLLMMHAAttnBackend(PagedAttentionBackend):
         else:
             # Multi-token decode (q_len > 1) reads the verify slot's
             # uniform-stride metadata; plain decode reads the single-token slot.
-            q_len_per_req = q.shape[0] // bs if bs > 0 else 1
             metadata = (
                 self.forward_prefill_metadata
                 if q_len_per_req > 1
                 else self.forward_decode_metadata
             )
 
+        # The rows this forward verifies per request, which may be fewer
+        # than the verify slot's window (a narrower verify).
         tree = self._tree_verify_rows(
             bs,
-            metadata.max_seq_len_q,
+            q_len_per_req,
             metadata.page_table,
             metadata.cache_seqlens_int32,
         )

@@ -61,6 +61,9 @@ from tokenspeed.runtime.execution.memory_delta import (
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.types import ForwardLogprobs
+from tokenspeed.runtime.layers.attention.backends.base import (
+    tree_verify_query_width,
+)
 from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
     BatchBlockTables,
 )
@@ -1888,6 +1891,18 @@ class ForwardStepRunner:
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req
             )
             packed = query_tokens != padded_bs * self.max_tokens_per_req
+            if self.config.spec_draft_tree and verify_layout is None and bs > 0:
+                # A tree verify's commit reads the verify at the rows per
+                # request declared since its metadata refresh
+                # (set_verify_query_width; one row is the root verify). A
+                # replay runs none of the backend's Python, so these rows are
+                # its only host-side signal of the graph's width (an eager
+                # forward checks its own against the same rule).
+                self.attn_backend.set_verify_query_width(
+                    tree_verify_query_width(
+                        padded_bs, query_tokens // padded_bs, self.max_tokens_per_req
+                    )
+                )
             if self._expert_load_rows is not None:
                 if packed:
                     self._expert_load_rows.validate_packed()

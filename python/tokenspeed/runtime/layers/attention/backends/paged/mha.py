@@ -710,6 +710,9 @@ class MHAAttnBackend(PagedAttentionBackend):
                 pdl_enabled(),
             )
 
+        # A tree verify of the root alone decodes it over the committed prefix,
+        # where that is exact (_tree_verify_rows refused it elsewhere).
+        root_seq_lens = self._tree_root_seq_lens(bs, max_seqlen_q)
         scale_kwargs = {}
         if self.is_mxfp8:
             q, q_sf = self._quantize_mxfp8_tokens(q)
@@ -722,12 +725,13 @@ class MHAAttnBackend(PagedAttentionBackend):
 
         k_cache, v_cache = self._get_kv_cache(layer, token_to_kv_pool)
         sinks = kwargs.get("sinks")
+        cache_seqlens = metadata.seq_lens if root_seq_lens is None else root_seq_lens
         schedule = self._decode_schedule(
             layer,
             q,
             k_cache,
             v_cache,
-            metadata.seq_lens,
+            cache_seqlens,
             max_seqlen_q,
             sinks,
             scale_kwargs,
@@ -737,11 +741,13 @@ class MHAAttnBackend(PagedAttentionBackend):
             k_cache=k_cache,
             v_cache=v_cache,
             page_table=metadata.page_table,
-            cache_seqlens=metadata.seq_lens,
+            cache_seqlens=cache_seqlens,
             window_left=layer.sliding_window_size,
             window_sink=layer.sliding_window_sink,
             logit_cap=layer.logit_cap,
             sinks=sinks,
+            # The root's row of a wider verify takes the cascade's scale.
+            softmax_scale=None if root_seq_lens is None else layer.scaling,
             max_seqlen_k=self.max_context_len,
             max_seqlen_q=max_seqlen_q,
             schedule=schedule,
@@ -760,6 +766,18 @@ class MHAAttnBackend(PagedAttentionBackend):
             **scale_kwargs,
         )
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+    def root_verify_decode_supported(self) -> bool:
+        """``forward_decode`` decodes a one-row verify's root over
+        ``_tree_root_seq_lens``, on a model-dtype cache only: over an FP8
+        cache that decode would quantize the query, which the tree decode
+        keeps in the model dtype (``query_dtype``)."""
+        return self.kv_cache_dtype == self.qkv_dtype
+
+    def packed_tree_verify_supported(self) -> bool:
+        """The verify cascade reads each request's leading rows' mask words
+        request-major (``_tree_cascade``)."""
+        return True
 
     def tree_support(self) -> TreeSupport:
         # The Triton cascade reads model-dtype K/V; the one-pass tree decode
