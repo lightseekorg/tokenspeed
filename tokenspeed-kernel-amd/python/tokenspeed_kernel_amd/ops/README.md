@@ -5133,6 +5133,18 @@ From 769 to 1536 rows, each CTA of the main kernel takes one K tile
 finishes one token a CTA: it reads the whole collapse row and sums its squares
 itself.
 
+### gfx1151 Qwen4 hyper-connection mix
+
+`gluon_hyperconnection_mix_gfx1151` handles 1 to 16 BF16 rows, four branches
+of width 2048, and rank 256. It requires contiguous, 16-byte aligned inputs.
+The down projection, optional inject output, projection scale and SiLU keep
+the portable implementation. One wave expands 16 features for all four
+branches and directly accumulates the gated residual streams. The up
+projection rounds to BF16 before the sigmoid, as in the separate GEMM.
+The four gates stay in registers. The original up weight is used as stored.
+Deterministic mode and larger batches retain the portable path. Forcing
+the gfx1151 kernel by name in either case raises an error.
+
 ### gfx950 Qwen4 hyper-connection mix
 
 `gluon_hyperconnection_mix_gfx950` serves `gated_residual_mix` for HC4
