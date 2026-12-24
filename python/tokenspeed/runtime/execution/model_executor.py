@@ -1264,42 +1264,49 @@ class ModelExecutor:
         captures every graph.
         """
         workspace_pool(self.device).freeze()
-        # Eager and prefill-only boots still validate their managed weights and KV.
-        with (
-            contextlib.nullcontext()
-            if self.forward_step.disable and self.prefill_graph.disable
-            else freeze_gc(self.config.enable_cudagraph_gc)
-        ):
-            if not self.forward_step.disable:
-                with startup_phase("graph.capture.decode"):
-                    self.forward_step.capture(entries=entries, observer=observer)
-            if not self.prefill_graph.disable:
-                with startup_phase("graph.capture.prefill"):
-                    self.prefill_graph.capture(
-                        self.forward_step, entries=entries, observer=observer
-                    )
-                # Only a drafter that declared the ladder gets a window to fill.
-                if self.captures_drafter_prefill_graph:
-                    self.drafter.capture_prefill_graph(
-                        self.forward_step.stream, observer.measure("prefill:drafter")
-                    )
-                # The drafter's extend graphs: the entries the projection prices.
-                plan = self._drafter_extend_plan()
-                if plan:
-                    width, dtype = self.prefill_graph.captured_hidden_spec()
-                    self.drafter.capture_extend_graphs(
-                        DrafterExtendCapture(
-                            plan=plan,
-                            ladders=self.drafter_extend_ladders(entries),
-                            stream=self.forward_step.stream,
-                            memory_saver_adapter=self.memory_saver_adapter,
-                            num_warmup=self.prefill_graph.num_warmup,
-                            target_hidden_width=width,
-                            target_hidden_dtype=dtype,
-                            prepare_batch=self._prepare_drafter_capture_batch,
-                        ),
-                        observer=observer,
-                    )
+        if self.utilization_profile is not None:
+            self.utilization_profile.on_capture_begin()
+        try:
+            # Eager and prefill-only boots still validate their managed weights and KV.
+            with (
+                contextlib.nullcontext()
+                if self.forward_step.disable and self.prefill_graph.disable
+                else freeze_gc(self.config.enable_cudagraph_gc)
+            ):
+                if not self.forward_step.disable:
+                    with startup_phase("graph.capture.decode"):
+                        self.forward_step.capture(entries=entries, observer=observer)
+                if not self.prefill_graph.disable:
+                    with startup_phase("graph.capture.prefill"):
+                        self.prefill_graph.capture(
+                            self.forward_step, entries=entries, observer=observer
+                        )
+                    # Only a drafter that declared the ladder gets a window to fill.
+                    if self.captures_drafter_prefill_graph:
+                        self.drafter.capture_prefill_graph(
+                            self.forward_step.stream,
+                            observer.measure("prefill:drafter"),
+                        )
+                    # The drafter's extend graphs: the entries the projection prices.
+                    plan = self._drafter_extend_plan()
+                    if plan:
+                        width, dtype = self.prefill_graph.captured_hidden_spec()
+                        self.drafter.capture_extend_graphs(
+                            DrafterExtendCapture(
+                                plan=plan,
+                                ladders=self.drafter_extend_ladders(entries),
+                                stream=self.forward_step.stream,
+                                memory_saver_adapter=self.memory_saver_adapter,
+                                num_warmup=self.prefill_graph.num_warmup,
+                                target_hidden_width=width,
+                                target_hidden_dtype=dtype,
+                                prepare_batch=self._prepare_drafter_capture_batch,
+                            ),
+                            observer=observer,
+                        )
+        finally:
+            if self.utilization_profile is not None:
+                self.utilization_profile.on_capture_complete()
 
         if self.device == "npu" and self.config.enable_memory_saver:
             from tokenspeed.runtime.layers.moe.peer_weights import (

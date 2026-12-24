@@ -1975,7 +1975,7 @@ def test_h200_sxm_hardware_profile_validates_peaks_and_nvlink():
         }
     )
     assert validated.selection["status"] == "explicit_selection_checked"
-    assert len(profile.communication_capacities) == 4
+    assert len(profile.communication_capacities) == 5
     assert all(
         c["bytes_per_second"] == 450_000_000_000 and c["active_link_count"] == 18
         for c in profile.communication_capacities
@@ -2272,13 +2272,16 @@ def test_pr2588_review_regressions():
     )
     assert eval_cost(qkv).logical_read_bytes == 2 * 64 * 2 + 4
 
-    # 5. H200 RSAG inherits NVLink 4.0 / version 6
+    # 5. H200 RSAG & Lamport A2A inherit NVLink 4.0 board evidence
     h200 = HardwareProfile.from_file(_PROFILES_DIR / "nvidia-h200-sxm-141gb.yaml")
     rsag = [c for c in h200.communication_capacities if c["algorithm"] == "rsag"]
+    a2a = [c for c in h200.communication_capacities if c["algorithm"] == "all_to_all"]
     assert (
         len(rsag) == 1
-        and rsag[0]["link_version"] == 6
+        and rsag[0]["nvlink_board"]["pci_device_id"] == 0x233510DE
         and rsag[0]["link_generation"] == "4.0"
+        and len(a2a) == 1
+        and a2a[0]["normalization"] == "tokenspeed_lamport_a2a_remote_payload"
     )
 
     # 6. Registry deferred profile re-registration & snapshot/restore

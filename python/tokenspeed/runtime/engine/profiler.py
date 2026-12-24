@@ -242,8 +242,9 @@ class Profiler:
         # Rendezvous buffer for _profile_sync, allocated once -- see
         # _profile_sync.
         self._profile_sync_buf = torch.zeros(1, dtype=torch.int32, device="cpu")
-        # A configured timeline owns one window for this engine's lifetime.
+        # Tracks active utilization window state and completed window count.
         self._timeline_window_started = False
+        self._timeline_window_count = 0
         self._startup_utilization_backend = self._read_configured_utilization_backend()
         self.init_profiler()
 
@@ -285,8 +286,11 @@ class Profiler:
             return None
         if isinstance(data, dict):
             backend = data.get("backend")
-            if backend in {"torch", "cupti"}:
-                return backend
+            if isinstance(backend, str):
+                from tokenspeed_kernel.timeline_backend import get_timeline_backend
+
+                if get_timeline_backend(backend) is not None:
+                    return backend
         return None
 
     def _configured_utilization_backend(self) -> str | None:
@@ -300,13 +304,13 @@ class Profiler:
             return None
         if profile_by_stage:
             return (
-                "Utilization timelines support one window; "
-                "profile_by_stage is unsupported."
+                "Utilization timelines do not support profile_by_stage; "
+                "use explicit start_step/num_steps or /stop_profile windows."
             )
         if self._timeline_window_started:
             return (
-                "A utilization timeline has one window per engine; "
-                "start a fresh engine/run to profile again."
+                "A utilization timeline window is already active; "
+                "call /stop_profile before starting another window."
             )
         return None
 
@@ -557,6 +561,7 @@ class Profiler:
                     "Start a fresh engine/run to retry.",
                 )
             self._timeline_window_started = True
+            self._timeline_window_count += 1
 
         if "MEM" in activities:
             torch.cuda.memory._record_memory_history(max_entries=100000)
@@ -687,7 +692,19 @@ class Profiler:
                         utilization_stopped = True
                         if self._device is not None:
                             try:
-                                self._device.stop_utilization_window()
+                                if self._timeline_window_count > 1:
+                                    win_suffix = (
+                                        self.profile_id
+                                        or f"w{self._timeline_window_count}"
+                                    )
+                                    try:
+                                        self._device.stop_utilization_window(
+                                            suffix=win_suffix
+                                        )
+                                    except TypeError:
+                                        self._device.stop_utilization_window()
+                                else:
+                                    self._device.stop_utilization_window()
                             except Exception as exc:
                                 logger.exception(
                                     "Failed to stop Torch utilization window"
@@ -748,7 +765,17 @@ class Profiler:
             if not utilization_stopped and utilization_window_active:
                 try:
                     if self._device is not None:
-                        self._device.stop_utilization_window()
+                        if self._timeline_window_count > 1:
+                            win_suffix = (
+                                self.profile_id
+                                or f"w{self._timeline_window_count}"
+                            )
+                            try:
+                                self._device.stop_utilization_window(suffix=win_suffix)
+                            except TypeError:
+                                self._device.stop_utilization_window()
+                        else:
+                            self._device.stop_utilization_window()
                 except Exception as exc:
                     logger.exception("Failed to stop utilization window")
                     util_error = exc
@@ -832,6 +859,7 @@ class Profiler:
             self.profiler_start_forward_ct = None
             self._active_utilization_backend = None
             self._active_utilization_window = False
+            self._timeline_window_started = False
             self._window_state_bound = False
 
     def _profile_batch_predicate(self, forward_mode=None):

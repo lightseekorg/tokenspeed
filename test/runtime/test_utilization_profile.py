@@ -287,7 +287,7 @@ def test_torch_backend_validation_rejects_graph_mode_and_unknown_backend(
 ):
     hardware = _hardware(tmp_path, compute={"fp32_simt": 1e12}, hbm=1e12)
     for bad in ("invalid", "nvtx"):
-        with pytest.raises(ValueError, match="backend must be 'torch' or 'cupti'"):
+        with pytest.raises(ValueError, match="backend must be"):
             UtilizationProfileConfig(
                 **_profile_config(
                     tmp_path / f"bad-{bad}",

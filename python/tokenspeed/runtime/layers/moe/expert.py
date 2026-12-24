@@ -208,6 +208,10 @@ def _prepare_moe_profile_metadata(arguments: dict[str, Any]) -> None:
     moe_group_size = int(layer.routing_config.get("moe_group_size", 1))
     metadata.setdefault("moe_group_count", moe_group_size)
     metadata.setdefault("moe_enable_eplb", enable_eplb)
+    metadata.setdefault("moe_top_k", int(layer.top_k))
+    router_logits = getattr(topk_output, "router_logits", None)
+    if isinstance(router_logits, torch.Tensor):
+        metadata.setdefault("moe_router_logits_bytes", int(router_logits.numel() * router_logits.element_size()))
     topk_ids = getattr(topk_output, "topk_ids", None)
     if (
         isinstance(topk_ids, torch.Tensor)
@@ -256,7 +260,7 @@ def _prepare_moe_profile_metadata(arguments: dict[str, Any]) -> None:
             layer.support_routing and not layer.supports_precomputed_topk
         )
         if use_kernel_routing:
-            route_policy = "in_kernel_routing"
+            route_policy = "kernel_routing"
         elif (
             arguments["routing_staged"]
             or arguments.get("routing_prepared") is not None
@@ -1154,6 +1158,7 @@ class MoELayer(torch.nn.Module):
                 "self.profile_useful_intermediate_size",
                 "self.num_experts",
                 "self.num_local_experts",
+                "self.top_k",
                 "self.ep_rank",
                 "self.ep_size",
                 "self.tp_size",

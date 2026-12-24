@@ -35,6 +35,7 @@ import math
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.ops.attention.mha._triton.decode import _folded_tiles
 from tokenspeed_kernel.platform import current_platform
 
@@ -214,6 +215,15 @@ def _invariant_decode_kernel(
         )
 
 
+@profile_function(
+    "attention",
+    "invariant_decode",
+    implementation="triton_invariant_decode",
+    profile=OpProfile(
+        "invariant_decode.v1",
+        scalar_args=("max_seqlen_q", "window_left", "window_sink"),
+    ),
+)
 def invariant_decode_attention_fwd(
     q: torch.Tensor,
     k_buffer: torch.Tensor,

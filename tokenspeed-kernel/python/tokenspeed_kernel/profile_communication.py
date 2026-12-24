@@ -316,6 +316,19 @@ def record_communication_route(
         ("triton", "symm_mem", "multimem", "single_node_nvswitch"),
     ):
         metadata["comm_transport"] = "nvlink"
+    elif (backend, workspace, algorithm, protocol, topo) == (
+        "tokenspeed",
+        "symm_mem",
+        "all_to_all",
+        "lamport",
+        "single_node_nvswitch",
+    ):
+        metadata.update(
+            comm_transport="nvlink",
+            comm_addressing="nvlink_peer_unicast_lamport",
+            comm_normalization="tokenspeed_lamport_a2a_remote_payload",
+            comm_payload_model="tokenspeed_lamport_a2a_remote_payload",
+        )
     elif (
         (backend, workspace, protocol) == ("trtllm", "mnnvl", "mnnvl")
         and algorithm in _MNNVL_MODES

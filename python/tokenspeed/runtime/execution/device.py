@@ -1426,17 +1426,17 @@ class DeviceHandle:
             return profile.config.backend
         return None
 
-    def start_utilization_window(self) -> None:
-        """Start the configured utilization profiling window."""
+    def start_utilization_window(self, *, window_id: str | None = None) -> None:
+        """Start a configured utilization profiling window."""
         profile = getattr(self._executor, "utilization_profile", None)
         if profile is not None:
-            profile.start_window()
+            profile.start_window(window_id=window_id)
 
-    def stop_utilization_window(self) -> None:
-        """Flush CPU-ready profile records only, without querying GPU events."""
+    def stop_utilization_window(self, *, suffix: str | None = None) -> None:
+        """Flush CPU-ready profile records and export the active window."""
         profile = getattr(self._executor, "utilization_profile", None)
         if profile is not None:
-            profile.stop_window()
+            profile.stop_window(suffix=suffix)
 
     def abort_utilization_window(self) -> None:
         """Idempotently unwind a started utilization window after a peer startup failure."""

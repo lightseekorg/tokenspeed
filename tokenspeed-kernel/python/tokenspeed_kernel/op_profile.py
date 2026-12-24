@@ -1455,8 +1455,17 @@ class CostRegistry:
             Callable[[OpRecord, OpCost, dict], dict | None] | None
         ) = None
 
-    def register(self, name: str, rule: Callable[[OpRecord], OpCost]) -> None:
-        if name in self._rules:
+    def get(self, name: str) -> Callable[[OpRecord], OpCost] | None:
+        return self._rules.get(name)
+
+    def register(
+        self,
+        name: str,
+        rule: Callable[[OpRecord], OpCost],
+        *,
+        override: bool = False,
+    ) -> None:
+        if name in self._rules and not override:
             raise ValueError(f"Duplicate cost rule: {name}")
         self._rules[name] = rule
 

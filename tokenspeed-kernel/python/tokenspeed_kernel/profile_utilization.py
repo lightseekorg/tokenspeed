@@ -54,7 +54,15 @@ def roofline_label(metrics: dict) -> str:
     if metrics.get("collective_count") or metrics.get("comm_unavailable_reason"):
         fractions["communication"] = metrics.get("estimated_comm_utilization")
     limit = "N/A"
-    if None not in fractions.values() and max(fractions.values()) > 0:
+    if (
+        metrics.get("collective_count")
+        and metrics.get("useful_flops") == 0
+        and metrics.get("estimated_mbu") is None
+    ):
+        comm_util = metrics.get("estimated_comm_utilization")
+        if comm_util is not None and comm_util > 0:
+            limit = "communication"
+    elif None not in fractions.values() and max(fractions.values()) > 0:
         peak = max(fractions.values())
         limit = "+".join(k for k, v in fractions.items() if v == peak)
     return f"AI={intensity} FLOP/B | roofline={limit}"
@@ -102,6 +110,7 @@ def communication_diagnostics(row, *, native):
 _ROUTE = ("transport", "topology", "backend", "algorithm", "protocol")
 _ONE_SHOT = "trtllm_mnnvl_oneshot_remote_payload"
 _TWO_SHOT = "trtllm_mnnvl_twoshot_remote_payload"
+_LAMPORT_A2A = "tokenspeed_lamport_a2a_remote_payload"
 _NVLINK_VERSIONS = (None, "1.0", "2.0", "2.2", "3.0", "3.1", "4.0", "5.0", "6.0")
 _PLACEHOLDER_TEXT = frozenset(
     ("", "unknown", "unavailable", "n/a", "auto", "not_recorded", "*")
@@ -235,10 +244,12 @@ class HardwareProfile:
         )
         if not all(_positive(v) for v in values):
             raise ValueError("Hardware peaks must be finite and positive")
-        if type(self.schema_version) is not int or self.schema_version not in (1, 2):
+        if type(self.schema_version) is not int or self.schema_version not in (1, 2, 3):
             raise ValueError("Unsupported hardware schema_version")
         if self.schema_version == 2:
             self._validate_v2()
+        elif self.schema_version == 3:
+            self._validate_v3()
         elif any(
             v is not None
             for v in (
@@ -250,7 +261,9 @@ class HardwareProfile:
                 self.communication_capacities,
             )
         ):
-            raise ValueError("Structured hardware identity requires schema_version: 2")
+            raise ValueError(
+                "Structured hardware identity requires schema_version: 2 or 3"
+            )
         if self.input_snapshot is not None:
             snap = self.input_snapshot
             if not isinstance(snap, dict) or not isinstance(snap.get("content"), str):
@@ -387,6 +400,99 @@ class HardwareProfile:
                     f"Dense peak for {key} disagrees with its published conversion"
                 )
 
+    def _validate_v3(self) -> None:
+        """Multi-vendor schema v3 supporting NVIDIA GPU, Ascend NPU, AMD, and TPU."""
+        dev = self.device
+        supported_vendors = {"NVIDIA", "Huawei", "Ascend", "Google", "AMD"}
+        if not isinstance(dev, dict) or dev.get("vendor") not in supported_vendors:
+            raise ValueError(
+                f"Version 3 requires device.vendor in {sorted(supported_vendors)}"
+            )
+        for key in ("sku", "form_factor"):
+            if not _nonempty_text(dev.get(key)):
+                raise ValueError(f"Missing device {key}")
+        if not all(_positive(dev.get(k)) for k in ("memory_gb", "power_watts")):
+            raise ValueError(
+                "Device memory_gb and nominal power_watts must be positive"
+            )
+        if dev.get("partition") not in {"full_device", "mig", "vnpu", "chip"}:
+            raise ValueError(
+                "Version 3 device partition must be full_device, mig, vnpu, or chip"
+            )
+        if dev["partition"] == "mig" and not _nonempty_text(dev.get("mig_profile")):
+            raise ValueError("MIG profiles require the exact mig_profile")
+        names = dev.get("match_names")
+        if (
+            not isinstance(names, list)
+            or not names
+            or any(not _nonempty_text(n) for n in names)
+            or len(names) != len(set(names))
+        ):
+            raise ValueError("match_names must contain unique exact device names")
+        if self.units != {"compute": "FLOP/s", "hbm": "byte/s"}:
+            raise ValueError("Hardware units must be FLOP/s and byte/s")
+        if not isinstance(self.sources, list) or not self.sources:
+            raise ValueError("Structured official sources are required")
+        ids = []
+        for src in self.sources:
+            if not isinstance(src, dict) or any(
+                not _nonempty_text(src.get(k))
+                for k in ("id", "title", "url", "accessed")
+            ):
+                raise ValueError("Sources require id, title, url and accessed")
+            if not src["url"].startswith("https://"):
+                raise ValueError("Hardware sources must use HTTPS URLs")
+            ids.append(src["id"])
+        if len(ids) != len(set(ids)):
+            raise ValueError("Hardware source IDs must be unique")
+        id_set = set(ids)
+        if (
+            self.hbm_bytes_per_second is not None
+            and self.bandwidth_source_id not in id_set
+        ):
+            raise ValueError("Bandwidth needs an explicit source ID")
+        peaks, info = self.compute_flops_per_second, self.compute_metadata
+        if not isinstance(info, dict) or info.keys() != peaks.keys():
+            raise ValueError("Every compute peak needs matching explicit metadata")
+        allowed_engines = {"tensor", "simt", "cube", "vector", "mxu"}
+        for key, meta in info.items():
+            if not isinstance(meta, dict):
+                raise ValueError(f"Invalid compute metadata for {key}")
+            precision, engine = meta.get("precision"), meta.get("engine")
+            if (
+                not isinstance(precision, str)
+                or re.fullmatch(r"[a-z][a-z0-9_]*", precision) is None
+                or engine not in allowed_engines
+                or key != f"{precision}_{engine}"
+            ):
+                raise ValueError(
+                    f"Compute key {key} must identify precision and engine ({sorted(allowed_engines)})"
+                )
+            if meta.get("sparsity") != "dense" or meta.get("source_id") not in id_set:
+                raise ValueError(
+                    "Compute peaks require dense semantics and a source ID"
+                )
+            pub_sparsity = meta.get("published_sparsity", "dense")
+            factor = meta.get("dense_conversion_factor", 1)
+            if (
+                pub_sparsity not in {"dense", "sparse"}
+                or type(factor) not in (int, float)
+                or factor != (0.5 if pub_sparsity == "sparse" else 1)
+            ):
+                raise ValueError(
+                    "Published sparsity requires an explicit dense conversion (1 or 0.5)"
+                )
+            unit, value = meta.get("published_unit"), meta.get("published_value")
+            if unit not in {"FLOP/s", "TFLOP/s", "TOP/s"} or not _positive(value):
+                raise ValueError(
+                    "Published compute peaks need explicit values and units"
+                )
+            scale = 1e12 if unit in {"TFLOP/s", "TOP/s"} else 1
+            if not _matches_peak(peaks[key], value * scale * factor):
+                raise ValueError(
+                    f"Dense peak for {key} disagrees with its published conversion"
+                )
+
     def _validate_communication_capacities(self, source_ids: set[str]) -> None:
         capacities = self.communication_capacities
         if capacities is None:
@@ -406,11 +512,25 @@ class HardwareProfile:
             if (
                 cap.get("scope") != "per_rank"
                 or cap.get("direction") != "one_direction"
-                or cap.get("normalization") not in {"nccl_tests_bus_bytes", _ONE_SHOT}
+                or cap.get("normalization")
+                not in {"nccl_tests_bus_bytes", _ONE_SHOT, _LAMPORT_A2A}
                 or self.device["partition"] != "full_device"
             ):
                 raise ValueError(
                     "Communication capacity requires full-device per-rank one-direction bandwidth and a supported traffic model"
+                )
+            if cap["normalization"] == _LAMPORT_A2A and (
+                (
+                    cap["backend"],
+                    cap["algorithm"],
+                    cap["protocol"],
+                    cap["transport"],
+                    cap.get("placement"),
+                )
+                != ("tokenspeed", "all_to_all", "lamport", "nvlink", "single_node")
+            ):
+                raise ValueError(
+                    "Lamport all-to-all directional payload model requires a single-node NVLink tokenspeed lamport route"
                 )
             if cap["normalization"] == _ONE_SHOT and (
                 (
@@ -671,6 +791,48 @@ class HardwareProfile:
                 )
         return self.validate_device(observed)
 
+    def validate_npu_device(self, device: Any) -> HardwareProfile:
+        """Validate a schema v3 Ascend NPU hardware profile against torch.npu."""
+        import torch
+
+        npu_mod = getattr(torch, "npu", None)
+        if npu_mod is None or not npu_mod.is_available():
+            raise ValueError("torch.npu is unavailable for NPU hardware validation")
+        props = npu_mod.get_device_properties(device)
+        name = getattr(props, "name", None) or npu_mod.get_device_name(device)
+        total_mem = getattr(props, "total_memory", None)
+        observed: dict[str, Any] = {
+            "name": str(name),
+            "partition": (self.device or {}).get("partition", "full_device"),
+            "partition_evidence": {"method": "torch.npu.get_device_properties"},
+        }
+        if total_mem is not None:
+            observed["total_memory_bytes"] = int(total_mem)
+            if self.schema_version == 3 and self.device is not None:
+                expected_gb = self.device["memory_gb"]
+                if not expected_gb * 0.85 <= total_mem / 1e9 <= expected_gb * 1.15:
+                    raise ValueError(
+                        "Selected hardware memory capacity does not match NPU device"
+                    )
+        return self.validate_device(observed)
+
+    def validate_runtime_device(self, device: Any) -> HardwareProfile:
+        """Dispatch device identity verification by runtime device type / vendor."""
+        import torch
+
+        dev = torch.device(device) if not isinstance(device, int) else None
+        dev_type = dev.type if dev is not None else "cuda"
+        if dev_type == "npu":
+            return self.validate_npu_device(device)
+        if dev_type == "cuda":
+            return self.validate_cuda_device(device)
+        return self.validate_device(
+            {
+                "name": self.device["match_names"][0] if self.device else self.name,
+                "partition": (self.device or {}).get("partition", "full_device"),
+            }
+        )
+
 
 def hardware_for_analysis(
     recorded: dict[str, Any], path: str | Path | None
@@ -704,6 +866,8 @@ class ScopeTiming:
     concurrent_overlap_ns: float = 0.0
     observer_overhead_ns: float = 0.0
     gpu_events: tuple[dict[str, Any], ...] = ()
+    attribution_granularity: str = "op_and_layer"
+    hardware_pmu: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.start_timestamp < 0 or self.end_timestamp < self.start_timestamp:
@@ -1198,10 +1362,32 @@ def scope_metrics(
     else:
         result["mfu"] = result["mfu_total"] = result["mfu_total_known"]
 
-    if any(c["estimated_hbm_bytes"] is None for c in costs):
-        result["mbu_missing_reason"] = "HBM traffic estimate unavailable"
+    def _is_comm_only_no_hbm(cost: dict[str, Any]) -> bool:
+        return (
+            cost.get("communication") is not None
+            and cost.get("useful_flops") == 0
+            and cost.get("estimated_hbm_bytes") is None
+        )
+
+    hbm_costs = (
+        [c for c in costs if not _is_comm_only_no_hbm(c)]
+        if scope_kind == "layer"
+        else costs
+    )
+    if not hbm_costs:
+        result["mbu_missing_reason"] = (
+            "communication op evaluated by communication bandwidth, not HBM MBU"
+            if all(_is_comm_only_no_hbm(c) for c in costs)
+            else "HBM traffic estimate unavailable"
+        )
+    elif any(c["estimated_hbm_bytes"] is None for c in hbm_costs):
+        result["mbu_missing_reason"] = (
+            "communication op evaluated by communication bandwidth, not HBM MBU"
+            if scope_kind == "op" and len(costs) == 1 and _is_comm_only_no_hbm(costs[0])
+            else "HBM traffic estimate unavailable"
+        )
     else:
-        total = sum(c["estimated_hbm_bytes"] for c in costs)
+        total = sum(c["estimated_hbm_bytes"] for c in hbm_costs)
         rate = total / seconds
         result.update(estimated_hbm_bytes=total, estimated_hbm_bytes_per_second=rate)
         if hardware.hbm_bytes_per_second is None:
@@ -1471,6 +1657,48 @@ def _communication_utilization(
             "only NCCL-equivalent reference efficiency is available; selected route has no reviewed directional payload model"
         )
 
+    if capacity["normalization"] == _LAMPORT_A2A:
+        if (
+            obs.get("comm_payload_model") != _LAMPORT_A2A
+            or obs.get("comm_addressing") != "nvlink_peer_unicast_lamport"
+            or obs.get("comm_workspace") != "symm_mem"
+            or metrics["communication_collectives"] != ["all_to_all"]
+        ):
+            return unavailable(
+                "selected Lamport all-to-all directional payload contract is incomplete or differs from collective cost"
+            )
+        remote_bytes = metrics["bus_bytes"]
+        remote_rate = metrics["busbw_bytes_per_second"]
+        if not _positive(remote_bytes) or not _positive(remote_rate):
+            return unavailable("Lamport all-to-all payload traffic unavailable")
+        result["communication_payload_model"] = {
+            "id": _LAMPORT_A2A,
+            "tx_definition": "(P-1)/P * S remote useful payload bytes sent to peer ranks via NVLink P2P",
+            "rx_definition": "(P-1)/P * S remote useful payload bytes received from peer ranks via NVLink P2P",
+            "unmodeled": [
+                "64-bit Lamport packet framing (32-bit epoch per 32-bit payload, 2x physical wire bytes)",
+                "epoch polling and protocol control traffic",
+            ],
+            "source": "tokenspeed_lamport_a2a",
+        }
+        _directional_metrics(
+            result,
+            capacity,
+            remote_bytes,
+            remote_bytes,
+            remote_rate,
+            remote_rate,
+        )
+        value = result["estimated_comm_utilization"]
+        if not math.isfinite(value) or value < 0:
+            result["estimated_comm_utilization"] = None
+            return unavailable(
+                "communication utilization ratio is not finite and nonnegative"
+            )
+        if value > 1:
+            result["estimated_comm_utilization_warning"] = _EXCEEDED_CAP_WARN
+        return result
+
     payload = obs.get("comm_payload_bytes")
     if (
         obs.get("comm_payload_model") != capacity["normalization"]
@@ -1707,6 +1935,13 @@ def format_scope_nvtx_label(
         f"Est.MBU(HBM)={_percentage(metrics['estimated_mbu'])} | "
         f"{roofline_label(metrics)}"
     )
+    cov = metrics.get("gpu_time_coverage")
+    if (
+        metrics.get("kind") == "layer"
+        and cov is not None
+        and cov < 0.90
+    ):
+        label += f" | Cov={100 * cov:.1f}%"
     if comm and metrics.get("kind") == "op":
         label += f" | {_communication_details(metrics)}"
     return label
@@ -1767,6 +2002,84 @@ def analyze_utilization(
         if kind == "layer":
             metrics["model_name"] = _resolve_layer_model_name(record, report)
             metrics["concurrent_overlap_ns"] = timing.concurrent_overlap_ns
+            # Layer GPU time coverage gate: measure fraction of layer active GPU time
+            # accounted for by registered child ops (prevents misleading low MFU/MBU).
+            if timing.gpu_events:
+                layer_merged = _merge_intervals(
+                    [(ev["start_ns"], ev["end_ns"]) for ev in timing.gpu_events]
+                )
+                layer_active_ns = float(sum(e - s for s, e in layer_merged))
+                child_ivs = [
+                    (ev["start_ns"], ev["end_ns"])
+                    for lbl in children
+                    for ev in by_label[lbl].gpu_events
+                ]
+                child_merged = _merge_intervals(child_ivs)
+                covered_active_ns = float(sum(e - s for s, e in child_merged))
+                if layer_active_ns > 0:
+                    cov = min(1.0, max(0.0, covered_active_ns / layer_active_ns))
+                    metrics["layer_gpu_active_ns"] = layer_active_ns
+                    metrics["covered_gpu_time_ns"] = covered_active_ns
+                    metrics["gpu_time_coverage"] = cov
+                    metrics["coverage_status"] = (
+                        "complete" if cov >= 0.90 else "partial"
+                    )
+                    if cov < 0.90:
+                        metrics["coverage_warning"] = (
+                            f"op GPU time coverage is {cov * 100:.1f}% (< 90%); "
+                            "layer MFU/MBU reflects registered ops only"
+                        )
+            # Layer-wise dual MBU: algorithmic lower bound (layer_min_mbu) excluding
+            # redundant intermediate activation round-trips between consecutive ops,
+            # alongside realized op-sum MBU (estimated_mbu) and io_amplification.
+            op_sum_hbm = metrics.get("estimated_hbm_bytes")
+            if (
+                op_sum_hbm is not None
+                and op_sum_hbm > 0
+                and len(entries) >= 2
+                and _positive(timing.gpu_duration_ns)
+                and hardware.hbm_bytes_per_second is not None
+            ):
+                child_costs = [
+                    e["cost"]
+                    for e in entries
+                    if e["cost"] is not None
+                    and e["cost"].get("estimated_hbm_bytes") is not None
+                ]
+                if len(child_costs) >= 2:
+                    # Intermediate activation writes from ops 0..N-2 that are consumed by
+                    # subsequent ops inside the same layer represent fusible HBM hops (W+R).
+                    inter_writes = sum(
+                        max(0, int(c.get("logical_write_bytes") or 0))
+                        for c in child_costs[:-1]
+                    )
+                    layer_min_bytes = max(
+                        1,
+                        op_sum_hbm - min(op_sum_hbm // 2, 2 * inter_writes),
+                    )
+                    # Floor at sum of pure read excess (weights + KV) across child ops.
+                    net_weight_kv = sum(
+                        max(
+                            0,
+                            int(c.get("logical_read_bytes") or 0)
+                            - int(c.get("logical_write_bytes") or 0),
+                        )
+                        for c in child_costs
+                    )
+                    layer_min_bytes = min(
+                        op_sum_hbm, max(layer_min_bytes, net_weight_kv)
+                    )
+                    metrics["layer_min_hbm_bytes"] = layer_min_bytes
+                    metrics["layer_min_mbu"] = (
+                        layer_min_bytes / (timing.gpu_duration_ns * 1e-9)
+                    ) / hardware.hbm_bytes_per_second
+                    metrics["io_amplification"] = (
+                        op_sum_hbm / layer_min_bytes if layer_min_bytes > 0 else 1.0
+                    )
+        if timing.attribution_granularity != "op_and_layer":
+            metrics["attribution_granularity"] = timing.attribution_granularity
+        if timing.hardware_pmu is not None:
+            metrics["hardware_pmu"] = timing.hardware_pmu
         if timing.observer_overhead_ns > 0:
             metrics["observer_overhead_ns"] = timing.observer_overhead_ns
         if kind == "op" and timing.pdl_wait_ns > 0:
@@ -1796,6 +2109,47 @@ def analyze_utilization(
             _aggregate_communication(
                 metrics, [op_metrics[lbl] for lbl in children], timing.gpu_duration_ns
             )
+            comm_only_ivs = [
+                (ev["start_ns"], ev["end_ns"])
+                for lbl in children
+                if op_metrics[lbl].get("collective_count")
+                and op_metrics[lbl].get("useful_flops") == 0
+                for ev in by_label[lbl].gpu_events
+            ]
+            if comm_only_ivs and _positive(timing.gpu_duration_ns):
+                non_comm_ivs = [
+                    (ev["start_ns"], ev["end_ns"])
+                    for lbl in children
+                    if not (
+                        op_metrics[lbl].get("collective_count")
+                        and op_metrics[lbl].get("useful_flops") == 0
+                    )
+                    for ev in by_label[lbl].gpu_events
+                ]
+                comm_merged = _merge_intervals(comm_only_ivs)
+                comm_dur_ns = float(sum(e - s for s, e in comm_merged))
+                compute_active_ns = float(
+                    sum(e - s for s, e in _merge_intervals(non_comm_ivs))
+                )
+                all_active_ns = float(
+                    sum(
+                        e - s
+                        for s, e in _merge_intervals(non_comm_ivs + comm_only_ivs)
+                    )
+                )
+                comm_exposed_ns = max(0.0, all_active_ns - compute_active_ns)
+                metrics["comm_duration_ns"] = comm_dur_ns
+                metrics["comm_exposed_ns"] = comm_exposed_ns
+                metrics["comm_time_fraction"] = min(
+                    1.0, comm_exposed_ns / timing.gpu_duration_ns
+                )
+                compute_dur_ns = max(0.0, timing.gpu_duration_ns - comm_exposed_ns)
+                if compute_dur_ns > 0:
+                    scale = timing.gpu_duration_ns / compute_dur_ns
+                    if metrics.get("mfu") is not None:
+                        metrics["compute_only_mfu"] = metrics["mfu"] * scale
+                    if metrics.get("estimated_mbu") is not None:
+                        metrics["compute_only_mbu"] = metrics["estimated_mbu"] * scale
         invalid_reason = (
             f"{kind} failed: {record['error']}"
             if record["error"] is not None
@@ -1888,6 +2242,19 @@ def _torch_trace_args(row: dict[str, Any]) -> dict[str, Any]:
         "ideal_time_ns_by_resource",
         "bottleneck_resource",
         "roofline_efficiency",
+        "gpu_time_coverage",
+        "coverage_status",
+        "coverage_warning",
+        "layer_min_hbm_bytes",
+        "layer_min_mbu",
+        "io_amplification",
+        "comm_duration_ns",
+        "comm_exposed_ns",
+        "comm_time_fraction",
+        "compute_only_mfu",
+        "compute_only_mbu",
+        "attribution_granularity",
+        "hardware_pmu",
     ):
         if key in row:
             args[key] = row[key]
@@ -2045,19 +2412,28 @@ def annotate_torch_trace(report: dict, trace: dict, hardware: HardwareProfile) -
 
 
 class ProfileWindow:
-    """Bounded serving-step selection window."""
+    """Bounded serving-step selection window (supports repeatable start/stop cycles)."""
 
-    def __init__(self, *, start_step: int, num_steps: int):
+    def __init__(
+        self, *, start_step: int, num_steps: int, repeatable: bool = True
+    ):
         self.start_step, self.num_steps = start_step, num_steps
+        self.repeatable = repeatable
         self.active = self._started = False
         self.observed = self.selected = 0
+        self.window_count = 0
 
     def start(self) -> None:
-        if self._started:
+        if self.active:
+            raise ValueError("A utilization window is already active")
+        if self._started and not self.repeatable:
             raise ValueError(
                 "A utilization run has one window; choose a new run/output to profile again"
             )
+        self.observed = 0
+        self.selected = 0
         self._started = self.active = True
+        self.window_count += 1
 
     def select(self) -> bool:
         if not self.active:

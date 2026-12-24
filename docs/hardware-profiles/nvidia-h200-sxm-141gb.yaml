@@ -41,12 +41,17 @@ communication_capacities:
       normalization_source_id: nvidia-nccl-tests,
       published_value: 25, published_unit: GB/s, published_direction: one_direction,
       published_scope: per_link, conversion_factor: 1, active_link_count: 18,
-      link_version: 6, link_generation: "4.0", link_version_source_id: nvidia-nvml-version,
+      link_generation: "4.0",
+      nvlink_board: {pci_device_id: 0x233510DE, pci_subsystem_id: 0x18BE10DE, switch_count: 4,
+        pci_source_id: nvidia-spec, generation_source_id: nvidia-hopper-nvlink4, switch_source_id: nvidia-hopper-nvlink4},
       required_link_rate_bytes_per_second: 26562000000,
       conversion_reason: "Eighteen verified NVLink 4.0 links at 25 GB/s each per direction (450 GB/s uni / 900 GB/s bi).",
       normalization_reason: "NCCL-tests equivalent bytes per rank over the full op span."}
   - {<<: *ipc, id: nvlink4-eighteen-link-trtllm-ipc-twoshot, algorithm: twoshot}
   - {<<: *ipc, id: nvlink4-eighteen-link-triton-rsag-multimem, backend: triton, algorithm: rsag, protocol: multimem}
+  - {<<: *ipc, id: nvlink4-eighteen-link-tokenspeed-lamport-a2a, backend: tokenspeed, algorithm: all_to_all, protocol: lamport,
+     normalization: tokenspeed_lamport_a2a_remote_payload,
+     normalization_reason: "Symmetric intra-node NVLink all-to-all: each rank sends and receives (P-1)/P * S remote useful payload bytes over the full op span."}
   - {<<: *ipc, id: nvlink4-eighteen-link-trtllm-mnnvl-oneshot, protocol: mnnvl,
      normalization: trtllm_mnnvl_oneshot_remote_payload,
      normalization_source_id: nvidia-cuda-multicast, addressing_source_id: nvidia-cuda-multicast,

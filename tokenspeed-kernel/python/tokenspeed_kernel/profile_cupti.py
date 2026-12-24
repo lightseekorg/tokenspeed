@@ -403,13 +403,9 @@ void CUPTIAPI buffer_completed(
     free(buffer);
 }
 
-static PyObject* py_init(PyObject* /*self*/, PyObject* args) {
-    const char* cupti_path = nullptr;
-    const char* cudart_path = nullptr;
-    if (!PyArg_ParseTuple(args, "ss", &cupti_path, &cudart_path)) return nullptr;
-    std::string err;
-    if (!ensure_api_loaded(cupti_path, cudart_path, err)) return set_err(err);
+static PyObject* py_ensure_subscribed(PyObject* /*self*/, PyObject* /*args*/) {
     std::lock_guard<std::mutex> lk(g_init_mu);
+    if (!g_api_loaded) return set_err("Call init() before ensure_subscribed()");
     if (!g_tracker_initialized) {
         CUptiResult st = g_api.subscribe(&g_subscriber, resource_callback, nullptr);
         if (st == CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED) {
@@ -429,15 +425,39 @@ static PyObject* py_init(PyObject* /*self*/, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+static PyObject* py_unsubscribe_tracker(PyObject* /*self*/, PyObject* /*args*/) {
+    std::lock_guard<std::mutex> lk(g_init_mu);
+    if (g_tracker_initialized && g_subscriber) {
+        g_api.enableCallback(0, g_subscriber, CUPTI_CB_DOMAIN_RESOURCE, CUPTI_CBID_RESOURCE_GRAPHNODE_CLONED);
+        CUptiResult st = g_api.unsubscribe(g_subscriber);
+        g_subscriber = nullptr;
+        g_tracker_initialized = false;
+        if (st != CUPTI_SUCCESS) return set_cupti_err("cuptiUnsubscribe", st);
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject* py_is_subscribed(PyObject* /*self*/, PyObject* /*args*/) {
+    std::lock_guard<std::mutex> lk(g_init_mu);
+    return PyBool_FromLong(g_tracker_initialized ? 1 : 0);
+}
+
+static PyObject* py_init(PyObject* /*self*/, PyObject* args) {
+    const char* cupti_path = nullptr;
+    const char* cudart_path = nullptr;
+    if (!PyArg_ParseTuple(args, "ss", &cupti_path, &cudart_path)) return nullptr;
+    std::string err;
+    if (!ensure_api_loaded(cupti_path, cudart_path, err)) return set_err(err);
+    return py_ensure_subscribed(nullptr, nullptr);
+}
+
 static PyObject* py_start_activity(PyObject* /*self*/, PyObject* /*args*/) {
     std::lock_guard<std::mutex> lk(g_init_mu);
     if (!g_api_loaded) return set_err("Call init() before start_activity()");
     if (g_activity_active) return set_err("CUPTI activity collection is already active");
-    if (!g_callbacks_registered) {
-        CUptiResult st = g_api.actRegisterCallbacks(buffer_requested, buffer_completed);
-        if (st != CUPTI_SUCCESS) return set_cupti_err("cuptiActivityRegisterCallbacks", st);
-        g_callbacks_registered = true;
-    }
+    CUptiResult reg_st = g_api.actRegisterCallbacks(buffer_requested, buffer_completed);
+    if (reg_st != CUPTI_SUCCESS) return set_cupti_err("cuptiActivityRegisterCallbacks", reg_st);
+    g_callbacks_registered = true;
     clear_activity_records();
     size_t enabled_count = 0;
     for (CUpti_ActivityKind kind : kActivityKinds) {
@@ -600,6 +620,9 @@ static PyObject* py_get_timestamp(PyObject* /*self*/, PyObject* /*args*/) {
 
 static PyMethodDef kMethods[] = {
     {"init", py_init, METH_VARARGS, "Load CUPTI/CUDART and subscribe graph node clone tracker."},
+    {"ensure_subscribed", py_ensure_subscribed, METH_NOARGS, "Subscribe graph node clone tracker if not currently subscribed."},
+    {"unsubscribe_tracker", py_unsubscribe_tracker, METH_NOARGS, "Unsubscribe graph node clone callback while retaining clone map."},
+    {"is_subscribed", py_is_subscribed, METH_NOARGS, "Return whether the CUPTI graph node clone subscriber is currently active."},
     {"start_activity", py_start_activity, METH_NOARGS, "Enable CUPTI GPU activity collection."},
     {"push_external_id", py_push_external_id, METH_VARARGS, "Push CUSTOM0 external correlation ID."},
     {"pop_external_id", py_pop_external_id, METH_NOARGS, "Pop CUSTOM0 external correlation ID."},
@@ -1218,6 +1241,32 @@ class CuptiTimelineSession:
         self._outstanding_pinned_bytes = 0
         self._outstanding_replay_slots = 0
         self._pinned_pool: list[torch.Tensor] = []
+        self._export_thread: threading.Thread | None = None
+        self._export_result: dict[str, Any] | None = None
+        self._export_error: BaseException | None = None
+
+    def on_capture_begin(self) -> None:
+        """Ensure the CUPTI graph-node clone subscriber is armed before graph capture."""
+        self._ext.ensure_subscribed()
+
+    def on_capture_complete(self) -> None:
+        """Release the CUPTI subscriber slot after graph capture; clone map stays valid."""
+        self._ext.unsubscribe_tracker()
+
+    def is_capture_subscribed(self) -> bool:
+        """Return True if the CUPTI resource subscriber is currently attached."""
+        return bool(self._ext.is_subscribed())
+
+    def wait_export(self) -> dict[str, Any] | None:
+        """Block until any background async trace export finishes and surface errors."""
+        thread = self._export_thread
+        if thread is not None:
+            thread.join()
+            self._export_thread = None
+        if self._export_error is not None:
+            err, self._export_error = self._export_error, None
+            raise err
+        return self._export_result
 
     def _acquire_pinned_buffer(self, nbytes: int) -> torch.Tensor:
         with self._metadata_lock:
@@ -1402,6 +1451,7 @@ class CuptiTimelineSession:
         self._pending_eager.append((session, observer))
 
     def start(self) -> None:
+        self.wait_export()
         if self._active:
             return
         self._reset_state()
@@ -1410,6 +1460,10 @@ class CuptiTimelineSession:
 
     def abort(self) -> None:
         """Idempotently disable CUPTI activity collection and release retained buffers."""
+        if self._export_thread is not None:
+            self._export_thread.join()
+            self._export_thread = None
+            self._export_error = None
         if self._active:
             try:
                 self._ext.stop_and_flush()
@@ -1425,11 +1479,27 @@ class CuptiTimelineSession:
         iter_id: int,
         capture: Any,
         geometry: dict[str, Any] | None = None,
+        seq_lens: Any = None,
     ) -> Iterator[None]:
         """Wrap one ``graph.replay()`` call with a unique CUPTI external correlation ID."""
         if not self._active or capture is None:
             yield
             return
+        seq_lens_host = None
+        geom_copy = dict(geometry or {})
+        if isinstance(seq_lens, torch.Tensor) and seq_lens.numel() > 0:
+            flat_sl = seq_lens.reshape(-1)
+            if flat_sl.device.type == "cpu":
+                geom_copy["step_seq_lens"] = [int(v) for v in flat_sl.tolist()]
+            else:
+                with self.observer_scope():
+                    seq_lens_host = torch.empty(
+                        flat_sl.numel(),
+                        dtype=flat_sl.dtype,
+                        device="cpu",
+                        pin_memory=True,
+                    )
+                    seq_lens_host.copy_(flat_sl, non_blocking=True)
         ext_id = self._next_ext_id
         self._next_ext_id += 1
         cpu_start_ns = self._ext.get_timestamp()
@@ -1468,7 +1538,8 @@ class CuptiTimelineSession:
             "step_id": step_id,
             "iter_id": iter_id,
             "capture_report": capture.report,
-            "geometry": dict(geometry or {}),
+            "geometry": geom_copy,
+            "seq_lens_host": seq_lens_host,
             "host_buf": host_buf,
             "copy_event": copy_event,
             "decoded_snaps": None,
@@ -1523,12 +1594,80 @@ class CuptiTimelineSession:
         *,
         trace_path: str | Path,
         summary_path: str | Path | None = None,
-    ) -> dict[str, Any]:
-        """Flush CUPTI activity, compute MFU/MBU for all replays/eager scopes, and export Perfetto JSON."""
-        try:
-            return self._stop_and_export_impl(
-                trace_path=trace_path, summary_path=summary_path
+        async_export: bool = False,
+    ) -> dict[str, Any] | None:
+        """Flush CUPTI activity, compute MFU/MBU, and export Perfetto JSON (sync or async)."""
+        self.wait_export()
+        snapshot = self._flush_window_snapshot()
+        if async_export:
+            self._export_result = None
+            self._export_error = None
+
+            def _worker() -> None:
+                try:
+                    self._export_result = self._build_and_write_export(
+                        snapshot, trace_path=trace_path, summary_path=summary_path
+                    )
+                except BaseException as exc:
+                    self._export_error = exc
+
+            thread = threading.Thread(
+                target=_worker,
+                name=f"tokenspeed-cupti-export-r{self.rank}",
+                daemon=True,
             )
+            self._export_thread = thread
+            thread.start()
+            return None
+        result = self._build_and_write_export(
+            snapshot, trace_path=trace_path, summary_path=summary_path
+        )
+        self._export_result = result
+        return result
+
+    def _flush_window_snapshot(self) -> dict[str, Any]:
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            if self._active:
+                try:
+                    raw = self._ext.stop_and_flush()
+                finally:
+                    self._active = False
+            else:
+                raw = {
+                    "kernels": [],
+                    "memcpys": [],
+                    "memsets": [],
+                    "external_corrs": {},
+                    "clone_map": {},
+                    "dropped_records": 0,
+                    "parse_errors": 0,
+                }
+            for session, observer in self._pending_eager:
+                observer.resolve_pending()
+                if session.ops or session.layers:
+                    self._eager_sessions.append(session.report(costs=self.costs))
+            self._pending_eager.clear()
+            self._finalize_all_outstanding_replays()
+            replays = list(self._replays)
+            for r in replays:
+                seq_lens_host = r.get("seq_lens_host")
+                if seq_lens_host is not None and "step_seq_lens" not in (
+                    r.get("geometry") or {}
+                ):
+                    r.setdefault("geometry", {})["step_seq_lens"] = [
+                        int(v) for v in seq_lens_host.tolist()
+                    ]
+                    r["seq_lens_host"] = None
+            snapshot = {
+                "raw": raw,
+                "replays": replays,
+                "eager_sessions": list(self._eager_sessions),
+                "eager_scopes": list(self._eager_scopes),
+                "observer_ext_ids": set(self._observer_ext_ids),
+            }
+            return snapshot
         finally:
             if self._active:
                 try:
@@ -1539,35 +1678,18 @@ class CuptiTimelineSession:
                     self._active = False
             self._reset_state(sync_outstanding=True)
 
-    def _stop_and_export_impl(
+    def _build_and_write_export(
         self,
+        snapshot: dict[str, Any],
         *,
         trace_path: str | Path,
         summary_path: str | Path | None = None,
     ) -> dict[str, Any]:
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        if self._active:
-            try:
-                raw = self._ext.stop_and_flush()
-            finally:
-                self._active = False
-        else:
-            raw = {
-                "kernels": [],
-                "memcpys": [],
-                "memsets": [],
-                "external_corrs": {},
-                "clone_map": {},
-                "dropped_records": 0,
-                "parse_errors": 0,
-            }
-        for session, observer in self._pending_eager:
-            observer.resolve_pending()
-            if session.ops or session.layers:
-                self._eager_sessions.append(session.report(costs=self.costs))
-        self._pending_eager.clear()
-        self._finalize_all_outstanding_replays()
+        raw = snapshot["raw"]
+        replays = snapshot["replays"]
+        eager_sessions = snapshot["eager_sessions"]
+        eager_scopes = snapshot["eager_scopes"]
+        observer_ext_ids = snapshot["observer_ext_ids"]
         ext_corr: dict[int, int] = raw["external_corrs"]
         clone_map: dict[int, int] = raw["clone_map"]
         dropped_records = int(raw.get("dropped_records", 0))
@@ -1691,12 +1813,12 @@ class CuptiTimelineSession:
         replay_cpu_events: list[dict[str, Any]] = []
         covered_event_ids: set[int] = set()
         observer_event_ids: set[int] = {
-            id(ev) for ev in all_gpu_events if ev["ext_id"] in self._observer_ext_ids
+            id(ev) for ev in all_gpu_events if ev["ext_id"] in observer_ext_ids
         }
 
         # Base timestamp (in ns) for clean readable Perfetto timelines starting near 0.
         all_ts = [e["start_ns"] for e in all_gpu_events] + [
-            r["cpu_start_ns"] for r in self._replays
+            r["cpu_start_ns"] for r in replays
         ]
         t0_ns = min(all_ts) if all_ts else 0
 
@@ -1827,7 +1949,7 @@ class CuptiTimelineSession:
                 )
 
         # 1. Attribute every CUDA Graph replay step using exact graphNodeId matching.
-        for replay in self._replays:
+        for replay in replays:
             cap = replay["capture_report"]
             if cap is None:
                 continue
@@ -1862,6 +1984,10 @@ class CuptiTimelineSession:
                     overflow_by_lbl[snap["trace_label"]].append(snap["name"])
 
             replay_geom = replay.get("geometry") or {}
+            seq_lens_host = replay.get("seq_lens_host")
+            if seq_lens_host is not None and "step_seq_lens" not in replay_geom:
+                replay_geom["step_seq_lens"] = [int(v) for v in seq_lens_host.tolist()]
+                replay["seq_lens_host"] = None
             padded_batch = replay_geom.get("padded_batch_size")
             if type(padded_batch) is not int:
                 padded_batch = (cap.get("graph_capture") or {}).get("batch_size")
@@ -1889,6 +2015,8 @@ class CuptiTimelineSession:
                         sa["logical_tokens"] = replay_geom["input_tokens"]
                     if replay_geom.get("query_width") is not None:
                         sa["query_width"] = replay_geom["query_width"]
+                    if replay_geom.get("step_seq_lens") is not None:
+                        sa["step_seq_lens"] = list(replay_geom["step_seq_lens"])
                     op_copy["scalar_args"] = sa
                 tv = dict(op.get("tensor_values") or {})
                 lbl = op["trace_label"]
@@ -1997,11 +2125,11 @@ class CuptiTimelineSession:
             )
 
         # 2. Attribute any eager sessions recorded under the same CUPTI window.
-        if self._eager_sessions and self._eager_scopes:
+        if eager_sessions and eager_scopes:
             children_map: dict[int, list[int]] = defaultdict(list)
             ext_to_label: dict[int, str] = {}
             label_to_ext: dict[str, int] = {}
-            for sc in self._eager_scopes:
+            for sc in eager_scopes:
                 label_to_ext[sc["trace_label"]] = sc["ext_id"]
                 ext_to_label[sc["ext_id"]] = sc["trace_label"]
                 if sc["parent_ext_id"] is not None:
@@ -2010,25 +2138,25 @@ class CuptiTimelineSession:
             eager_non_obs_evs = [
                 ev
                 for eid, evs in by_ext.items()
-                if eid not in self._observer_ext_ids and eid in ext_to_label
+                if eid not in observer_ext_ids and eid in ext_to_label
                 for ev in evs
             ]
             eager_pdl = compute_pdl_event_attribution(eager_non_obs_evs)
             eager_obs_ivs = [
                 (ev["start_ns"], ev["end_ns"])
-                for eid in self._observer_ext_ids
+                for eid in observer_ext_ids
                 for ev in by_ext.get(eid, ())
             ]
 
             def _subtree_events(root_ext: int) -> list[dict[str, Any]]:
-                if root_ext in self._observer_ext_ids:
+                if root_ext in observer_ext_ids:
                     return []
                 out_evs = list(by_ext.get(root_ext, ()))
                 for ch in children_map.get(root_ext, ()):
                     out_evs.extend(_subtree_events(ch))
                 return out_evs
 
-            for erep in self._eager_sessions:
+            for erep in eager_sessions:
                 e_op_labels = {op["trace_label"] for op in erep["ops"]}
                 eager_descendants = {
                     ly["trace_label"]: _descendant_ops(
@@ -2120,9 +2248,9 @@ class CuptiTimelineSession:
             "rank": self.rank,
             "hardware": asdict(self.hardware),
             "trace": str(out_trace),
-            "replays": len(self._replays),
+            "replays": len(replays),
             "metadata_overflow_replays": sum(
-                1 for r in self._replays if r.get("metadata_overflow")
+                1 for r in replays if r.get("metadata_overflow")
             ),
             "dropped_records": dropped_records,
             "parse_errors": parse_errors,
@@ -2156,5 +2284,4 @@ class CuptiTimelineSession:
             for p in created:
                 p.unlink(missing_ok=True)
             raise
-        self._replays.clear()
         return summary

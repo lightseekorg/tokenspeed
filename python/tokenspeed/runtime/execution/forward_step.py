@@ -1844,16 +1844,23 @@ class ForwardStepRunner:
             live_requests = (
                 self._mega_moe_live_requests if padded_bs != bs and not packed else None
             )
+            active_profile = (
+                self.utilization_profile
+                if self.utilization_profile is not None
+                and self.utilization_profile.current_step is not None
+                else None
+            )
             profile_replay = (
-                self.utilization_profile.replay(
+                active_profile.replay(
                     graph_key=graph_key,
                     batch_size=bs,
                     padded_batch_size=padded_bs,
                     query_width=self.max_tokens_per_req,
                     query_shard=ctx.query_shard,
+                    seq_lens=seq_lens[:bs],
                 )
-                if self.utilization_profile is not None
-                else nullcontext()
+                if active_profile is not None
+                else None
             )
             if live_requests is not None:
                 live_requests[0].fill_(bs)
@@ -1866,7 +1873,7 @@ class ForwardStepRunner:
                     nvtx_range("graph_replay", color="red"),
                 ):
                     if self.drafter is not None:
-                        if self.utilization_profile is None:
+                        if profile_replay is None:
                             self.drafter.replay_decode_graph(
                                 graph,
                                 bs=bs,
@@ -1874,17 +1881,24 @@ class ForwardStepRunner:
                             )
                         else:
                             replay_fn = self.drafter.replay_decode_graph
-                            try:
-                                params = inspect.signature(replay_fn).parameters
-                                accepts_profile_replay = (
-                                    "profile_replay" in params
-                                    or any(
-                                        p.kind is inspect.Parameter.VAR_KEYWORD
-                                        for p in params.values()
+                            accepts_profile_replay = getattr(
+                                self, "_drafter_accepts_profile_replay", None
+                            )
+                            if accepts_profile_replay is None:
+                                try:
+                                    params = inspect.signature(replay_fn).parameters
+                                    accepts_profile_replay = (
+                                        "profile_replay" in params
+                                        or any(
+                                            p.kind is inspect.Parameter.VAR_KEYWORD
+                                            for p in params.values()
+                                        )
                                     )
+                                except (TypeError, ValueError):
+                                    accepts_profile_replay = False
+                                self._drafter_accepts_profile_replay = (
+                                    accepts_profile_replay
                                 )
-                            except (TypeError, ValueError):
-                                accepts_profile_replay = False
                             if accepts_profile_replay:
                                 replay_fn(
                                     graph,
@@ -1899,6 +1913,8 @@ class ForwardStepRunner:
                                         bs=bs,
                                         graph_bs=padded_bs,
                                     )
+                    elif profile_replay is None:
+                        graph.replay()
                     else:
                         with profile_replay:
                             graph.replay()

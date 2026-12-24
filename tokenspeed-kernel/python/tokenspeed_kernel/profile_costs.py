@@ -1581,6 +1581,84 @@ def default_cost_registry(*, hbm_policy: str) -> CostRegistry:
     return registry
 
 
+def _lamport_a2a_cost(op: OpRecord, *, hbm_policy: str) -> OpCost:
+    del hbm_policy
+    reads = sum(t.logical_bytes for t in op.inputs.values())
+    writes = sum(t.logical_bytes for t in op.outputs.values())
+    tp_size = int(
+        op.scalar_args.get("state.tp_size")
+        or op.scalar_args.get("comm_world_size")
+        or 8
+    )
+    payload_bytes = op.inputs["inputs"].logical_bytes
+    if "input_scales" in op.inputs:
+        payload_bytes += op.inputs["input_scales"].logical_bytes
+    group = op.scalar_args.get("comm_group") or f"lamport_a2a:tp={tp_size}"
+    comm = CollectiveTraffic(
+        "all_to_all",
+        payload_bytes if tp_size > 1 else 0,
+        tp_size,
+        group,
+    )
+    return _cost(
+        "unavailable",
+        0,
+        reads,
+        writes,
+        "lamport_a2a.v1",
+        notes=(),
+        extra=(
+            f"Lamport all-to-all across {tp_size} ranks over NVLink; evaluated by CommAlgBW/CommBusBW/Est.CommBWUtil (not HBM MBU); 64-bit Lamport packets add 2x wire epoch framing",
+        ),
+        comm=comm,
+    )
+
+
+def _invariant_decode_cost(op: OpRecord, *, hbm_policy: str) -> OpCost:
+    q = op.inputs["q"]
+    k = op.inputs["k_buffer"]
+    v = op.inputs["v_buffer"]
+    o = op.inputs["o"]
+    total_q, h_q, lk = q.shape
+    h_kv = k.shape[-2]
+    lv = v.shape[-1]
+    q_per_req = int(op.scalar_args.get("max_seqlen_q") or 1)
+    bs = max(1, total_q // q_per_req)
+    win = int(op.scalar_args.get("window_left", -1) or -1)
+    sink = int(op.scalar_args.get("window_sink", 0) or 0)
+    step_seq_lens = op.scalar_args.get("step_seq_lens")
+    if step_seq_lens is None:
+        step_seq_lens = op.tensor_values.get("cache_seqlens")
+    if isinstance(step_seq_lens, (list, tuple)) and len(step_seq_lens) == bs:
+        seq_ends = [max(0, int(x)) for x in step_seq_lens]
+    else:
+        _fail("invariant_decode requires per-step sequence lengths (step_seq_lens or cache_seqlens)")
+    attended = 0
+    kv_rows = 0
+    for end_l in seq_ends:
+        eff_max = min(end_l, win + sink) if win > 0 else end_l
+        kv_rows += eff_max
+        for qi in range(q_per_req):
+            cur = max(0, end_l - (q_per_req - 1) + qi)
+            attended += min(cur, win + sink) if win > 0 else cur
+    flops = 2 * h_q * attended * (lk + lv)
+    k_elem = k.logical_bytes // prod(k.shape)
+    v_elem = v.logical_bytes // prod(v.shape)
+    reads = q.logical_bytes + kv_rows * h_kv * (lk * k_elem + lv * v_elem)
+    writes = o.logical_bytes
+    ct = "bf16_tensor" if q.device.startswith("cuda:") else None
+    return _cost(
+        hbm_policy,
+        flops,
+        reads,
+        writes,
+        "invariant_decode.v1",
+        notes=(),
+        ct=ct,
+        extra=("Triton invariant decode attention over paged KV cache (Host step_seq_lens)",),
+    )
+
+
 def register_compute_costs(registry: CostRegistry, *, hbm_policy: str) -> None:
     _check_hbm_policy(hbm_policy)
     small = partial(_small_op, hbm_policy=hbm_policy)
@@ -1600,6 +1678,8 @@ def register_compute_costs(registry: CostRegistry, *, hbm_policy: str) -> None:
         ("nvfp4_mm.v1", _nvfp4_matmul),
         ("dense_mv.v1", _dense_mv),
         ("dense_router.v1", partial(_dense_projection, **_DENSE_ROUTER_KW)),
+        ("lamport_a2a.v1", _lamport_a2a_cost),
+        ("invariant_decode.v1", _invariant_decode_cost),
     ):
         registry.register(name, partial(rule, hbm_policy=hbm_policy))
     for item in (
@@ -1648,6 +1728,7 @@ class CollectiveTraffic:
             "all_reduce_sum",
             "reduce_scatter_sum",
             "all_gather",
+            "all_to_all",
             "broadcast",
         }:
             _fail(f"Unsupported collective: {self.collective}")
@@ -2100,15 +2181,27 @@ def grouped_experts_cost_v2(op):
         *_EXPERT_FIELDS,
         *"dcp_size do_finalize shared_projection allocated_intermediate logical_tokens".split(),
     )
-    x, ids, weights, w13, w2 = _require_contract(
-        op, fields, "hidden_states routes weights w13 w2".split()
+    a = op.scalar_args
+    kernel_routing = a.get("route_policy") == "kernel_routing" and (
+        "routes" not in op.inputs or "weights" not in op.inputs
     )
-    a, routes = op.scalar_args, op.tensor_values.get("routes")
+    if kernel_routing:
+        x, w13, w2 = _require_contract(op, fields, "hidden_states w13 w2".split())
+        ids = op.inputs.get("routes")
+        weights = op.inputs.get("weights")
+    else:
+        x, ids, weights, w13, w2 = _require_contract(
+            op, fields, "hidden_states routes weights w13 w2".split()
+        )
+    routes = op.tensor_values.get("routes")
     route_summary = op.tensor_values.get("local_route_summary")
-    if routes is None and route_summary is None:
+    if not kernel_routing and routes is None and route_summary is None:
         _fail("Actual per-call routing IDs unavailable")
-    if a["route_policy"] != "global_expert_id" or a["expert_placement"] != "trivial":
-        _fail("Require trivial placement with global expert IDs")
+    if (
+        a["route_policy"] not in ("global_expert_id", "kernel_routing")
+        or a["expert_placement"] != "trivial"
+    ):
+        _fail("Require trivial placement with global or kernel expert routing")
     if a["enable_eplb"] or a["redundant_experts"] != 0:
         _fail("Expert redundancy and EPLB are unsupported")
     if (a["zero_experts"], a["tp_size"]) != (0, 1) or a["dcp_size"] < 1:
@@ -2130,16 +2223,54 @@ def grouped_experts_cost_v2(op):
         or not 0 <= a["ep_rank"] < a["ep_size"]
     ):
         _fail("Invalid contiguous EP ownership")
-    if (len(x.shape), len(weights.shape)) != (2, 2) or x.shape[1] != hidden:
-        _fail("Expected grouped rows and rectangular top-k weights")
-    (rows, topk), groups, tokens = weights.shape, a["group_count"], a["logical_tokens"]
-    if not _positive_ints(groups) or rows != groups * tokens or x.shape[0] != rows:
-        _fail("Invalid group-major row geometry")
-    _check(ids.shape == (rows * topk,), "Route count disagrees with live row geometry")
     if w13.shape != (experts, 2 * allocated, hidden):
         _fail("Expert gate/up weight geometry mismatch")
     if w2.shape != (experts, hidden, allocated):
         _fail("Expert down weight geometry mismatch")
+    groups, tokens = a["group_count"], a["logical_tokens"]
+    if kernel_routing:
+        if len(x.shape) != 2 or x.shape[1] != hidden:
+            _fail("Expected 2D hidden_states matching hidden_dim")
+        topk = a.get("moe_top_k", a.get("self.top_k"))
+        if not _positive_ints(groups, topk):
+            _fail("kernel_routing requires positive group_count and top_k")
+        x_rows = x.shape[0]
+        if groups == a["ep_size"] and x_rows >= 1:
+            # Grouped MoE where each EP rank owns 1 group: every row in x_rows
+            # routes topk experts within this rank's local expert bank (exact FLOPs).
+            local_count = x_rows * topk
+            eff_tokens = x_rows
+        else:
+            local_count = round(x_rows * topk / a["ep_size"])
+            eff_tokens = max(1, round(x_rows / a["ep_size"]))
+        # Analytical expected unique local experts under uniform routing occupancy
+        p_miss = max(0.0, 1.0 - float(topk) / float(experts)) ** eff_tokens
+        unique = min(experts, max(1, round(experts * (1.0 - p_miss))))
+        router_bytes = int(a.get("moe_router_logits_bytes") or (x_rows * experts * 4))
+        scales, complete_io = _scale_bytes(op, experts, hidden, allocated, unique)
+        r = x.logical_bytes + router_bytes + scales + _bytes(w13, w2) // experts * unique
+        out = op.outputs.get("return")
+        if out is None or out.shape != x.shape:
+            _fail("Expected finalized expert output matching input")
+        note = (
+            "kernel_routing analytical occupancy (exact FLOPs for EP==G; expected unique experts for HBM)"
+            if complete_io
+            else "kernel_routing; scale descriptions unavailable"
+        )
+        hbm, f = (
+            "logical_io_once" if complete_io else "unavailable"
+        ), 6 * local_count * hidden * useful
+        ct = _matmul_compute_type(op, w13, w2)
+        if ct is None and x.device.startswith("cuda:"):
+            ct = "fp8_e4m3_tensor" if a["weight_format"] == "fp8" else "bf16_tensor"
+        w = out.logical_bytes
+        return _cost(hbm, f, r, w, "diagnostic_grouped_experts.v2", ct=ct, extra=(note,))
+    if (len(x.shape), len(weights.shape)) != (2, 2) or x.shape[1] != hidden:
+        _fail("Expected grouped rows and rectangular top-k weights")
+    rows, topk = weights.shape
+    if not _positive_ints(groups) or rows != groups * tokens or x.shape[0] != rows:
+        _fail("Invalid group-major row geometry")
+    _check(ids.shape == (rows * topk,), "Route count disagrees with live row geometry")
     if routes is not None:
         if len(routes) != rows * topk:
             _fail("Route count disagrees with live row geometry")
@@ -2199,9 +2330,17 @@ def _aliased(values, aliases):
 
 def grouped_expert_cost(op, *, hbm_policy):
     fields = (*_EXPERT_FIELDS.values(), "logical_batch", "dcp_size", "do_finalize")
+    kernel_routing = op.scalar_args.get("moe_route_policy") == "kernel_routing" and (
+        _EXPERT_INPUTS["routes"] not in op.inputs
+        or _EXPERT_INPUTS["weights"] not in op.inputs
+    )
     tensors = (
-        "hidden_states",
-        *(_EXPERT_INPUTS[n] for n in ("w13", "w2", "routes", "weights")),
+        ("hidden_states", *(_EXPERT_INPUTS[n] for n in ("w13", "w2")))
+        if kernel_routing
+        else (
+            "hidden_states",
+            *(_EXPERT_INPUTS[n] for n in ("w13", "w2", "routes", "weights")),
+        )
     )
     _require_contract(op, fields, tensors)
     a = _aliased(op.scalar_args, _EXPERT_FIELDS)
@@ -2231,11 +2370,13 @@ def grouped_expert_cost(op, *, hbm_policy):
     ):
         _fail("Invalid logical/expert parallel geometry")
     inputs = _aliased(op.inputs, _EXPERT_INPUTS)
-    ids, w2 = inputs["routes"], inputs["w2"]
+    w2 = inputs["w2"]
     _check(len(w2.shape) == 3, "Actual expert weight geometry unavailable")
-    if len(ids.shape) != 2 or ids.stride != (ids.shape[1], 1):
-        _fail("Expected a contiguous matrix of live routes")
-    inputs["routes"] = replace(ids, shape=(prod(ids.shape),), stride=(1,))
+    if not kernel_routing:
+        ids = inputs["routes"]
+        if len(ids.shape) != 2 or ids.stride != (ids.shape[1], 1):
+            _fail("Expected a contiguous matrix of live routes")
+        inputs["routes"] = replace(ids, shape=(prod(ids.shape),), stride=(1,))
     a.update(
         allocated_intermediate=w2.shape[-1],
         logical_tokens=tokens,
