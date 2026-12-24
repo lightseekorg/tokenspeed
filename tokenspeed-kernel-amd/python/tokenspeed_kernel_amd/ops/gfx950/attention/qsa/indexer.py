@@ -1318,6 +1318,13 @@ def _span_bytes(tensor: torch.Tensor) -> int:
     return (span + 1) * tensor.element_size()
 
 
+def _head_dim_pad(head_dim: int) -> int:
+    # The MFMA reduces 32 elements per step; padded dims load zeros. The
+    # scorer and the streamed prefix rescoring share it, so rescored
+    # suffixes extend the stored prefixes of the same FP32 scores.
+    return max(32, triton.next_power_of_2(head_dim))
+
+
 def _launch_block_scores(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -1386,8 +1393,7 @@ def _launch_block_scores(
         NUM_HEADS=num_heads,
         HEADS_PAD=heads_pad,
         HEAD_DIM=head_dim,
-        # The MFMA reduces 32 elements per step; padded dims load zeros.
-        HEAD_DIM_PAD=max(32, triton.next_power_of_2(head_dim)),
+        HEAD_DIM_PAD=_head_dim_pad(head_dim),
         BLOCK_Q=block_q,
         BLOCK_N=_SCORE_BLOCK_N,
         NUM_STAGES=_SCORE_STAGES,
@@ -1944,7 +1950,7 @@ def launch_gluon_qsa_block_topk_stream_gfx950(
                 HEADS=query.shape[1],
                 HEADS_PAD=tile["heads_pad"],
                 DIM=query.shape[2],
-                DIM_PAD=max(32, triton.next_power_of_2(query.shape[2])),
+                DIM_PAD=_head_dim_pad(query.shape[2]),
                 TOPK=block_topk,
                 GROUP=min(_SELECT_LIST // block_topk, _SELECT_MAX_GROUP),
                 CAP=_SELECT_LIST,
