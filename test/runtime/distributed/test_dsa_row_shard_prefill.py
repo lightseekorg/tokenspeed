@@ -189,8 +189,10 @@ def _worker(rank: int, rendezvous: str) -> None:
 
 
 def test_row_shard_prefill_matches_the_plain_prefill(tmp_path):
-    if torch.cuda.device_count() < 2:
-        pytest.skip("needs 2 GPUs")
+    from tokenspeed_kernel.platform import current_platform
+
+    if torch.cuda.device_count() < 2 or not current_platform().is_nvidia:
+        pytest.skip("needs 2 NVIDIA GPUs")
     rendezvous = f"file://{tmp_path / 'rendezvous'}"
     mp.spawn(_worker, args=(rendezvous,), nprocs=2, join=True)
 

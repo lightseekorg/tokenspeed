@@ -191,6 +191,8 @@ def test_omitted_scale_block_uses_legacy_fp8_on_gfx950(mi350_platform):
 
 
 def test_nvidia_mxfp8_apply_selection(b300_platform):
+    if not Platform.get().is_nvidia:
+        pytest.skip("FlashInfer MoE kernels are registered only on NVIDIA")
     try:
         from flashinfer import block_scale_interleave  # noqa: F401
         from flashinfer.fused_moe.core import (  # noqa: F401

@@ -1436,6 +1436,8 @@ def test_monokernel_visits(target, monkeypatch, mode, rows, launched):
 def test_repeat_front_matches_regular_caches(target, monkeypatch, rows):
     """Decode past the loop window. Each repeat visit must write only its own
     cache, and both visits must read the same rows as on the regular path."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import repeat_attn
 
     from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
