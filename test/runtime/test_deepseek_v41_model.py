@@ -5183,9 +5183,14 @@ def test_engram_publication_follows_final_dummy_fill(monkeypatch):
     # Snapshot the rows a peer may read at publication.
     weight = model.model.layers[1].engram.embed.weight
     published = []
+
+    def publish(*, mxfp8_tables):
+        assert not list(mxfp8_tables)  # BF16 WKV needs the original rows.
+        published.append(weight.view(torch.uint8).clone())
+
     model.model.engram_group = Mock(
         spec=v41.EngramGroup,
-        publish_loaded=lambda: published.append(weight.view(torch.uint8).clone()),
+        publish_loaded=publish,
     )
     monkeypatch.setattr(loader_module, "_initialize_model", lambda *_: model)
     loader = loader_module.DummyModelLoader(LoadConfig(load_format="dummy"))
