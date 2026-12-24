@@ -46,7 +46,8 @@ from tokenspeed_kernel.platform import current_platform
 ```
 
 On ROCm, `current_platform()` recognizes AMD Strix Halo (`gfx1151`) as RDNA 3.5.
-It uses portable kernels and keeps CDNA-specific capabilities disabled.
+The registry selects gfx1151 kernels for supported operations and uses portable
+kernels otherwise. CDNA-specific capabilities stay disabled.
 
 Ascend platform detection enables timing by default for `torch.npu.Event()`.
 Explicit `enable_timing` arguments and the other event options retain their
