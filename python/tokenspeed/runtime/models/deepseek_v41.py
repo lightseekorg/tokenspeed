@@ -6412,6 +6412,20 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     expert_placement_local_rows = True
 
     @property
+    def rope_positions(self) -> int | None:
+        """Positions every layer's RoPE table covers, which the executor checks
+        the physical context extent against (RopeTableModel); None for an
+        encoder-only model."""
+        return next(
+            (
+                module.max_positions
+                for module in self.modules()
+                if isinstance(module, DeepseekV41RotaryEmbedding)
+            ),
+            None,
+        )
+
+    @property
     def routed_experts_weights_of_layer(self):
         """Return contiguous expert weight and scale slot views.
 
