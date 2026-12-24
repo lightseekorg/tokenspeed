@@ -640,7 +640,10 @@ def _packed_route_members(
     # keeping the hit mask in the low 16 bits. The scan is over runs.
     RUN: gl.constexpr = 16
     RUNS: gl.constexpr = ROUTE_BLOCK // RUN
-    gl.static_assert(ROUTE_BLOCK == 256 or ROUTE_BLOCK == 512 or ROUTE_BLOCK == 1024)
+    gl.static_assert(
+        ROUTE_BLOCK % RUN == 0 and RUNS <= 64,
+        "packed lookup needs complete 16-slot runs and a single-subgroup scan",
+    )
     route = gl.arange(0, ROUTE_BLOCK, layout=layout)
     tag = 65536 + (1 << (route % RUN))
     hits = gl.where(route_expert == expert, tag, 0)

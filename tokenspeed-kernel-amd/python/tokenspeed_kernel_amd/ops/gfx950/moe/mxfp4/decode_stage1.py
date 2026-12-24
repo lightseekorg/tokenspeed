@@ -431,6 +431,7 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     NUM_EXPERTS: gl.constexpr,
     MAX_ROWS: gl.constexpr,
     PREGROUPED: gl.constexpr,
+    PACK_MEMBERS: gl.constexpr,
 ):
     """Batch one expert's route tile and store intermediates in token/slot order.
 
@@ -444,6 +445,9 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     already wrote that grouping, route map and group count, and every program
     reads its jobs' groups as stage 2 does.
     """
+    gl.static_assert(
+        not PACK_MEMBERS or not PREGROUPED, "packed lookup requires ungrouped routes"
+    )
     gl.static_assert(HIDDEN % BLOCK_K == 0, "route tiles require complete K tiles")
     gl.static_assert(
         BLOCK_N % 64 == 0 and (2 * INTERMEDIATE) % BLOCK_N == 0,
@@ -491,25 +495,8 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
                 plan_routes + group * BLOCK_M + gl.minimum(member, count - 1)
             )
         else:
-            # The scan fits in one subgroup. Packing slowed the EP4
-            # 16-row tiles at a route capacity of 64.
-            pack_members: gl.constexpr = (
-                TOPK == 8
-                and gl.num_warps() == 4
-                and (
-                    (
-                        NUM_EXPERTS == 64
-                        and BLOCK_M == 32
-                        and (MAX_ROWS == 64 or MAX_ROWS == 128)
-                    )
-                    or (
-                        NUM_EXPERTS == 256
-                        and (MAX_ROWS == 32 or MAX_ROWS == 64 or MAX_ROWS == 128)
-                    )
-                )
-            )
             expert, count, members = _group_routes(
-                route_expert, counts, first_group, group, BLOCK_M, pack_members
+                route_expert, counts, first_group, group, BLOCK_M, PACK_MEMBERS
             )
             if n == 0:
                 # Stage 2 reads this grouping instead of rebuilding it.

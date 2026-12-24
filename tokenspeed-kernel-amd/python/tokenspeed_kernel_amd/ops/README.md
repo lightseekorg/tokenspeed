@@ -4359,7 +4359,7 @@ directly from the token-ordered IDs. With four subgroups, the following
 slots into a hit count and a 16-bit mask.
 
 - TP8/EP1 with 256 local experts and route capacity 32, 64 or 128.
-- TP4/EP4 with 64 local experts, 32-route tiles and capacity 64 or 128.
+- TP4/EP4 with 64 local experts, 32-route tiles and capacity 128 (96–128 rows).
 
 A prefix scan over at most 64 counts locates the run for each tile member.
 For example, if the first run holds three matches, the fourth match is
