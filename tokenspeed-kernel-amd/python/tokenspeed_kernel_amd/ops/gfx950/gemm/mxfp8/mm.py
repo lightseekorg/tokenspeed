@@ -57,6 +57,7 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_midm import (
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
     DECODE_M_BUCKETS,
     _choose_config,
+    _choose_preshuffled_config,
     gluon_mm_mxfp8_decode_num_counters_gfx950,
     gluon_mm_mxfp8_decode_partial_scratch_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
@@ -3106,8 +3107,12 @@ def mxfp8_decode_warmup_rows_gfx950(n: int, k: int) -> tuple[int, ...]:
         for m in range(first, bound + 1):
             if not is_mxfp8_decode_problem(m, n, k):
                 continue
-            # The heuristic can change split-K at a tile boundary within a bucket.
-            config = _choose_config(m, n, k, fp32_scales=False)
+            # The heuristic can change split-K at a tile boundary within a bucket,
+            # and the preshuffled configs can split one.
+            config = (
+                _choose_config(m, n, k, fp32_scales=False),
+                _choose_preshuffled_config(m, n, k),
+            )
             if config not in configs:
                 rows.append(m)
                 configs.add(config)
