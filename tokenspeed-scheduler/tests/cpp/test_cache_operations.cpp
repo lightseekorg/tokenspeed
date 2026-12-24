@@ -2479,4 +2479,162 @@ TEST_F(AsyncStorageTailTest, RetainingClearDropsTailAndBoundaryMetadataWithoutDr
     EXPECT_EQ(storage.NumPublishedKeys(), 0u);
 }
 
+TEST_F(AsyncStorageTailTest, RetainingClearReleasesPendingGdsGetRecoveryMetadata) {
+    coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
+    const auto prefix = prompt(11, true);
+    const auto keys = coordinator.Storage().MissingStorageKeys(prefix, 64).keys;
+    auto read = storage.StartRead(prefix, keys);
+    ASSERT_TRUE(read);
+    const auto id = read.OperationId();
+    const auto get = std::get<StorageGetOperation>(storage.TakeCommands().front());
+    ASSERT_GT(coordinator.Store().Boundaries().Size(), 0u);
+    ASSERT_EQ(coordinator.Store().Checkpoints().Size(), 1u);
+
+    ASSERT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    read.reset();
+    EXPECT_EQ(coordinator.Store().Boundaries().Size(), 0u);
+    EXPECT_EQ(coordinator.Store().Checkpoints().Size(), 0u);
+    {
+        const auto snap = coordinator.Store().GdsRanker()->SyncAndSnapshot();
+        ASSERT_NE(snap, nullptr);
+        EXPECT_EQ(snap->total_boundary_nodes, 0u);
+        EXPECT_EQ(snap->total_checkpoints, 0u);
+    }
+
+    storage.RetainForClear();
+    coordinator.ClearCacheRetainingStorage();
+    EXPECT_EQ(coordinator.Store().Boundaries().Size(), 0u);
+    EXPECT_EQ(coordinator.Store().Checkpoints().Size(), 0u);
+    EXPECT_EQ(coordinator.Host().NumHostCachedBlocks(), 0);
+    EXPECT_EQ(host.NumOccupiedSlots(), static_cast<std::int64_t>(get.keys.size()));
+
+    storage.Complete(cache::StorageDone{id, std::vector<std::uint8_t>(get.keys.size(), 1), true,
+                                        std::vector<std::uint8_t>(get.keys.size(), 0)});
+    EXPECT_EQ(host.NumOccupiedSlots(), 0);
+    EXPECT_EQ(coordinator.Host().NumHostCachedBlocks(), 0);
+    EXPECT_FALSE(storage.HasRetainedOperations());
+}
+
+TEST_F(AsyncStorageTailTest, RetainingClearReleasesQuarantinedGdsGetRecoveryMetadata) {
+    coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
+    const auto prefix = prompt(11, true);
+    const auto keys = coordinator.Storage().MissingStorageKeys(prefix, 64).keys;
+    auto read = storage.StartRead(prefix, keys);
+    ASSERT_TRUE(read);
+    const auto id = read.OperationId();
+    const auto get = std::get<StorageGetOperation>(storage.TakeCommands().front());
+    ASSERT_GT(coordinator.Store().Boundaries().Size(), 0u);
+    ASSERT_EQ(coordinator.Store().Checkpoints().Size(), 1u);
+
+    storage.Complete(cache::StorageDone{id, std::vector<std::uint8_t>(get.keys.size(), 0), false,
+                                        std::vector<std::uint8_t>(get.keys.size(), 0)});
+    EXPECT_EQ(coordinator.Store().Boundaries().Size(), 0u);
+    EXPECT_EQ(coordinator.Store().Checkpoints().Size(), 0u);
+    {
+        const auto snap = coordinator.Store().GdsRanker()->SyncAndSnapshot();
+        ASSERT_NE(snap, nullptr);
+        EXPECT_EQ(snap->total_boundary_nodes, 0u);
+        EXPECT_EQ(snap->total_checkpoints, 0u);
+    }
+
+    ASSERT_TRUE(coordinator.CacheIsClearableRetainingStorage(storage.HeldBlockRefs()));
+    read.reset();
+    storage.RetainForClear();
+    coordinator.ClearCacheRetainingStorage();
+    EXPECT_EQ(coordinator.Store().Boundaries().Size(), 0u);
+    EXPECT_EQ(coordinator.Store().Checkpoints().Size(), 0u);
+    EXPECT_EQ(storage.NumQuarantined(), 1u);
+    EXPECT_EQ(storage.NumBlockingQuarantined(), 0u);
+    EXPECT_EQ(host.NumOccupiedSlots(), static_cast<std::int64_t>(get.keys.size()));
+}
+
+TEST_F(AsyncStorageTailTest, CompletedGdsGetTransfersOwnershipToPublishedHostAndDropsOnFailure) {
+    coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
+    const auto prefix = prompt(11, true);
+    const auto keys = coordinator.Storage().MissingStorageKeys(prefix, 64).keys;
+
+    // A retired failed GET drops its recovery metadata immediately on Complete(),
+    // even while the request still holds the completed lease, without leaking
+    // mirrored boundary nodes in GdsRankWorker.
+    auto failed_read = storage.StartRead(prefix, keys);
+    ASSERT_TRUE(failed_read);
+    const auto failed_get = std::get<StorageGetOperation>(storage.TakeCommands().front());
+    ASSERT_GT(coordinator.Store().Boundaries().Size(), 0u);
+    ASSERT_EQ(coordinator.Store().Checkpoints().Size(), 1u);
+    storage.Complete(cache::StorageDone{failed_read.OperationId(), std::vector<std::uint8_t>(failed_get.keys.size(), 0),
+                                        true, std::vector<std::uint8_t>(failed_get.keys.size(), 0)});
+    EXPECT_EQ(coordinator.Store().Boundaries().Size(), 0u);
+    EXPECT_EQ(coordinator.Store().Checkpoints().Size(), 0u);
+    {
+        const auto snap = coordinator.Store().GdsRanker()->SyncAndSnapshot();
+        ASSERT_NE(snap, nullptr);
+        EXPECT_EQ(snap->total_boundary_nodes, 0u);
+        EXPECT_EQ(snap->total_checkpoints, 0u);
+    }
+    failed_read.reset();
+
+    // A retired successful GET transfers boundary/checkpoint ownership to the
+    // published Host entries and remains recoverable after lease detachment.
+    auto ok_read = storage.StartRead(prefix, keys);
+    ASSERT_TRUE(ok_read);
+    const auto ok_get = std::get<StorageGetOperation>(storage.TakeCommands().front());
+    storage.Complete(cache::StorageDone{ok_read.OperationId(), std::vector<std::uint8_t>(ok_get.keys.size(), 1), true,
+                                        std::vector<std::uint8_t>(ok_get.keys.size(), 0)});
+    ok_read.reset();
+    EXPECT_EQ(coordinator.NumTailEntries(), 1u);
+    EXPECT_GT(coordinator.Store().Boundaries().Size(), 0u);
+    EXPECT_EQ(coordinator.Store().Checkpoints().Size(), 1u);
+    {
+        const auto snap = coordinator.Store().GdsRanker()->SyncAndSnapshot();
+        ASSERT_NE(snap, nullptr);
+        EXPECT_GT(snap->total_boundary_nodes, 0u);
+        EXPECT_EQ(snap->total_checkpoints, 1u);
+    }
+    EXPECT_EQ(coordinator.Prober().ProbePromptPrefix(prompt(11, false)).host.num_common_tokens, 11);
+}
+
+TEST_F(AsyncStorageTailTest, PartialGdsGetDropsUnpublishedCheckpointWhileKeepingPublishedKv) {
+    coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
+    const auto prefix = prompt(11, true);
+    const auto keys = coordinator.Storage().MissingStorageKeys(prefix, 64).keys;
+    auto read = storage.StartRead(prefix, keys);
+    ASSERT_TRUE(read);
+    const auto get = std::get<StorageGetOperation>(storage.TakeCommands().front());
+
+    // KV blocks succeed while the State checkpoint block (group 2) fails.
+    std::vector<std::uint8_t> success(get.keys.size(), 1);
+    std::vector<std::uint8_t> object_failures(get.keys.size(), 0);
+    std::size_t state_count = 0;
+    for (std::size_t i = 0; i < get.keys.size(); ++i) {
+        if (get.keys[i].group_id == 2) {
+            success[i] = 0;
+            object_failures[i] = 1;
+            ++state_count;
+        }
+    }
+    ASSERT_EQ(state_count, 1u);
+    storage.Complete(cache::StorageDone{read.OperationId(), std::move(success), true, std::move(object_failures)});
+    EXPECT_EQ(coordinator.Store().Checkpoints().Size(), 0u);
+    EXPECT_GT(coordinator.Store().Boundaries().Size(), 0u);
+    EXPECT_EQ(coordinator.Host().NumHostCachedBlocks(), static_cast<std::int32_t>(get.keys.size() - 1));
+    {
+        const auto snap = coordinator.Store().GdsRanker()->SyncAndSnapshot();
+        ASSERT_NE(snap, nullptr);
+        EXPECT_EQ(snap->total_checkpoints, 0u);
+        EXPECT_GT(snap->total_boundary_nodes, 0u);
+    }
+
+    read.reset();
+    storage.RetainForClear();
+    coordinator.ClearCacheRetainingStorage();
+    EXPECT_EQ(coordinator.Store().Boundaries().Size(), 0u);
+    EXPECT_EQ(coordinator.Store().Checkpoints().Size(), 0u);
+    {
+        const auto snap = coordinator.Store().GdsRanker()->SyncAndSnapshot();
+        ASSERT_NE(snap, nullptr);
+        EXPECT_EQ(snap->total_boundary_nodes, 0u);
+        EXPECT_EQ(snap->total_checkpoints, 0u);
+    }
+}
+
 }  // namespace tokenspeed::test
