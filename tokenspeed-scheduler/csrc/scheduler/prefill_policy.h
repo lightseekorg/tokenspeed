@@ -25,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 
 namespace tokenspeed {
 
@@ -102,9 +103,10 @@ public:
     bool TrySchedule(PrefillSchedulingContext& context);
 
 private:
-    // Positions are hints only. No request or prefix match survives a plan.
+    // Cursor in the waiting queue. Recheck the saved request by ID because
+    // completions and cancellations can change candidate positions.
     std::size_t next_{0};
-    std::optional<std::size_t> previous_best_;
+    std::optional<std::string> previous_best_id_;
 };
 
 class PrefillPolicy {

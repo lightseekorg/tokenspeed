@@ -314,48 +314,53 @@ bool EarlyPrefillSearch::TrySchedule(PrefillSchedulingContext& context) {
     if (budget.stopped || budget.request_slots < 2 || budget.batch_slots < 2 || budget.tokens < 2) return false;
 
     const auto candidates = context.Candidates();
-    const auto ready = [](const Request* request) {
-        return request->Is<fsm::Submitted>() &&
-               request->PrefillDeferredRounds() >= SchedulerConfig::kEarlyPrefillRounds;
-    };
-    // A resident chunk always keeps its place. Avoid prefix probes until at
-    // least two prompts have waited long enough to justify a separate batch.
-    if (std::ranges::any_of(candidates, [](const Request* request) { return request->Is<fsm::Prefilling>(); }))
-        return false;
-    const auto waiting = std::ranges::count_if(candidates, ready);
-    if (waiting < 2) return false;
+    // Keep the cursor independent of running decodes. A resident chunk
+    // always keeps its place, even if two submitted prompts are ready.
+    std::vector<std::size_t> waiting;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const auto* request = candidates[i];
+        if (request->Is<fsm::Prefilling>()) return false;
+        if (request->Is<fsm::Submitted>() && request->PrefillDeferredRounds() >= SchedulerConfig::kEarlyPrefillRounds) {
+            waiting.push_back(i);
+        }
+    }
+    if (waiting.size() < 2) return false;
+
+    // Rotate through deep queues. If the previous shortest is outside this
+    // window, spend one probe on it so prompts in different windows can pair.
+    const bool rotate = waiting.size() > kMaxProbes;
+    if (rotate) {
+        next_ %= waiting.size();
+        std::rotate(waiting.begin(), waiting.begin() + next_, waiting.end());
+        auto advance = kMaxProbes;
+        if (previous_best_id_) {
+            const auto tail = std::span{waiting}.subspan(kMaxProbes);
+            const auto saved = std::ranges::find(tail, *previous_best_id_,
+                                                 [&](std::size_t i) -> const auto& { return candidates[i]->Id(); });
+            if (saved != tail.end()) {
+                --advance;
+                waiting[advance] = *saved;
+            }
+        }
+        next_ = (next_ + advance) % waiting.size();
+        waiting.resize(kMaxProbes);
+        std::ranges::sort(waiting);
+    }
 
     const auto limit = std::min(budget.tokens, kMaxEarlyTokens);
     std::vector<WholePrompt> prompts;
-    std::size_t probes = 0;
-    const auto probe = [&](std::size_t i) {
+    for (const auto i : waiting) {
         auto* request = candidates[i];
-        if (!ready(request) || !context.Eligible(*request) || !context.PrefillAllowed(*request)) return;
-        ++probes;
+        if (!context.Eligible(*request) || !context.PrefillAllowed(*request)) continue;
         const auto tokens = context.WholePromptTokens(*request, nullptr);
         if (tokens && *tokens <= limit) {
             prompts.push_back(
                 {i, request, *tokens, CeilDiv(request->PrefillSize(), context.Config().prefix_granularity)});
         }
-    };
-    // Rotate through deep queues instead of walking every cached prefix on
-    // every decode. Recheck the previous shortest so two prompts in different
-    // windows can still run together. A changed queue can only move the hint.
-    const bool rotate = std::cmp_greater(waiting, kMaxProbes);
-    if (!rotate) {
-        next_ = 0;
-        previous_best_.reset();
     }
-    if (previous_best_ && *previous_best_ < candidates.size()) probe(*previous_best_);
-    if (next_ >= candidates.size()) next_ = 0;
-    for (std::size_t n = 0; n < candidates.size() && probes < kMaxProbes; ++n) {
-        const auto i = next_;
-        if (++next_ == candidates.size()) next_ = 0;
-        if (i != previous_best_) probe(i);
-    }
-    std::ranges::sort(prompts, {}, [](const WholePrompt& prompt) { return std::pair{prompt.tokens, prompt.index}; });
-    previous_best_.reset();
-    if (rotate && !prompts.empty()) previous_best_ = prompts.front().index;
+    std::ranges::stable_sort(prompts, {}, &WholePrompt::tokens);
+    previous_best_id_.reset();
+    if (rotate && !prompts.empty()) previous_best_id_ = prompts.front().request->Id();
     if (prompts.size() < 2 || prompts[1].tokens > limit - prompts[0].tokens) return false;
 
     if (context.Config().max_kv_page_num > 0 && std::int64_t{prompts[0].pages} + prompts[1].pages > budget.kv_pages)

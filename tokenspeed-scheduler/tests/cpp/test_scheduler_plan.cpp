@@ -2217,8 +2217,9 @@ TEST_F(EarlyPrefillSuite, OneExceptionThenRegularIntervalAndStableTies) {
     EXPECT_EQ(Round(), "P:fg");
 }
 
-TEST_F(EarlyPrefillSuite, ShortPromptsInSeparateProbeWindowsCanRunTogether) {
-    StartDecode();
+TEST_F(EarlyPrefillSuite, ShortPromptsInSeparateProbeWindowsSurviveDecoderCompletion) {
+    Submit({MakeRequestSpec("a", 1), MakeRequestSpec("x", 1, 500)});
+    ASSERT_EQ(Round(), "P:ax");
     Submit(MakeRequestSpec("b", 2048, 10000));
     for (int i = 0; i < 96; ++i) {
         if (i == 63) Submit(MakeRequestSpec("c", 2048, 20000));
@@ -2226,9 +2227,11 @@ TEST_F(EarlyPrefillSuite, ShortPromptsInSeparateProbeWindowsCanRunTogether) {
         Submit(MakeRequestSpec("long" + std::to_string(i), 2049, 30000 + i * 5000));
     }
     // The first two bounded searches cannot reach c. The third rechecks b.
-    Decode(50, "a");
+    Decode(49, "ax");
+    SendFinish("a");
+    Decode(1, "x");
     EXPECT_EQ(Round(), "P:bc");
-    EXPECT_EQ(Round(), "D:abc");
+    EXPECT_EQ(Round(), "D:xbc");
 }
 
 TEST_F(EarlyPrefillSuite, LateEarlyBatchCanDelayALongPromptBeyondOneInterval) {
