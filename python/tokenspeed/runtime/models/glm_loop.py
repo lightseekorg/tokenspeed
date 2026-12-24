@@ -88,6 +88,9 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import initialize_commu
 # The kernels also take four ranks, but the staged two-shot is tested only on
 # the eight ranks that serve this model.
 _PREFILL_TWO_SHOT_RANKS = 8
+# The MXFP8 expert kernels change variants at 512 and 1024 rows, and exactly
+# 1024 rows take one that no other row count does.
+_EXPERT_WARMUP_ROWS = (512, 1024)
 
 
 def _prepare_prefill_all_reduce(
@@ -675,8 +678,11 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
             return ()
         return tuple(
             rows
-            for rows in extra_warmup_forward_rows(max_num_tokens)
-            if rows > max_graph_rows
+            for rows in (
+                *extra_warmup_forward_rows(max_num_tokens),
+                *_EXPERT_WARMUP_ROWS,
+            )
+            if max_graph_rows < rows < max_num_tokens
         )
 
     def get_multimodal_encoder_specs(self) -> dict[Modality, EncoderSpec]:
