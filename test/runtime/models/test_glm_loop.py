@@ -25,6 +25,7 @@ import sys
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -71,6 +72,12 @@ from tokenspeed.runtime.utils.server_args import (
     draft_takes_decode_monokernel,
 )
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+register_cuda_ci(
+    est_time=120,
+    suite="runtime-1gpu",
+    exclusive_gpu="runs persistent decode launches, which need every compute unit",
+)
 
 if current_platform().is_cdna4 and not torch.cuda.is_available():
     # The vision import probes the Triton driver even for a text-only model.

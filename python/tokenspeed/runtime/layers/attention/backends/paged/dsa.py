@@ -489,10 +489,11 @@ class DSABackend(PagedAttentionBackend):
             and self.num_attention_heads <= 128
         )
         self._row_shard_prefill = row_shard and platform.is_nvidia
-        # The gfx950 core reads the selection once per tile of 16 heads.
+        # The gfx950 core reads the selection once per tile of 16 heads. This
+        # checks its geometry; configure_runtime asks the registry for the core.
         self._gfx950_row_shard = (
             row_shard
-            and platform.is_cdna4
+            and not self._row_shard_prefill
             and not config.kv_cache_mxfp8
             and self.q_data_type == self.data_type == torch.bfloat16
             and config.kv_cache_quant_method != "per_token_head"

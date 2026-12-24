@@ -1049,7 +1049,8 @@ def test_row_shard_prefill_admission(monkeypatch, vendor, settings, amd, nvidia)
         if solution == "missing":
             raise NoKernelFoundError("missing solution")
         name = "triton" if solution == "triton" else "gluon"
-        return SimpleNamespace(name=f"{name}_{mode}_gfx950")
+        target = "gfx950" if arch == ArchVersion(9, 5) else "gfx1250"
+        return SimpleNamespace(name=f"{name}_{mode}_{target}")
 
     monkeypatch.setattr(dsa, "select_kernel", select)
     leaf, connected = _row_shard_leaf(monkeypatch, platform, **settings)
