@@ -6177,8 +6177,7 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
     row's columns and the choice among scores that tie at the cutoff can
     differ from launch to launch. With it the columns ascend and the tied ones
     follow FlashInfer's order, for one more launch. ``warm_variants`` also
-    compiles, without launching, the selection at the residency another row
-    count picks.
+    compiles, without launching, what another row count or width picks.
     """
     topk = int(topk)
     out, lens_out = _check_logical_topk_args(
@@ -6192,16 +6191,6 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
     rows, cols = logits.shape
     if rows == 0:
         return out, lens_out
-    if cols <= topk:
-        return _dsa_topk_indices(
-            logits,
-            torch.zeros_like(row_ends) if row_starts is None else row_starts,
-            row_ends,
-            topk=topk,
-            out=out,
-            lens_out=lens_out,
-            emit_positions=False,
-        )
     select = partial(
         _dsa_oneblock_topk_indices,
         logits,
@@ -6220,23 +6209,53 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
         out=out,
         lens_out=lens_out,
     )
+    sort = partial(
+        _sort_topk_rows,
+        out,
+        row_ends,
+        row_starts,
+        row_ends,
+        block_table_cols=0,
+        page_size=1,
+        topk=topk,
+        q_len_per_req=1,
+        is_decode=False,
+    )
     if warm_variants:
         for waves_per_eu in (0, _ONEBLOCK_SHARED_CU_WAVES_PER_EU):
             select(compile_only=True, waves_per_eu=waves_per_eu)
-    select(compile_only=False)
-    if ascending:
-        _sort_topk_rows(
-            out,
+        if ascending:
+            sort(compile_only=True)
+        _launch_dsa_topk_plan(
+            logits,
             row_ends,
-            row_starts,
             row_ends,
+            block_table=row_ends,
             block_table_cols=0,
             page_size=1,
             topk=topk,
             q_len_per_req=1,
             is_decode=False,
-            compile_only=False,
+            emit_positions=False,
+            flashinfer_ties=False,
+            plan=_TopKLaunchPlan("trivial"),
+            out=out,
+            lens_out=lens_out,
+            compile_only=True,
         )
+    if cols <= topk:
+        return _dsa_topk_indices(
+            logits,
+            torch.zeros_like(row_ends) if row_starts is None else row_starts,
+            row_ends,
+            topk=topk,
+            out=out,
+            lens_out=lens_out,
+            emit_positions=False,
+        )
+    select(compile_only=False)
+    if ascending:
+        sort(compile_only=False)
     return out, lens_out
 
 
