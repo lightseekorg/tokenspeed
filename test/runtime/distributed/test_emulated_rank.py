@@ -29,6 +29,7 @@ from unittest import mock
 import pytest
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.platform import ArchVersion
 
 # CPU-only tests scheduled in runtime-1gpu because they import the full runtime.
 sys.path.insert(
@@ -135,9 +136,13 @@ def test_shared_expert_check_is_sized_by_its_process_group(emulated_manager):
         assert shared_expert_tp.validate_shared_expert_settings(mapping, 1) is None
 
 
-def _server_args(**overrides) -> ServerArgs:
+def _server_args(arch: ArchVersion = ArchVersion(9, 5), **overrides) -> ServerArgs:
     platform = SimpleNamespace(
-        is_amd=True, is_nvidia=False, is_npu=False, is_hopper_plus=False
+        is_amd=True,
+        is_nvidia=False,
+        is_npu=False,
+        is_hopper_plus=False,
+        arch_version=arch,
     )
     with (
         mock.patch.object(
@@ -159,6 +164,20 @@ def test_emulation_keeps_the_layout_without_fused_all_reduce():
     # The non-emulated layout auto-enables the fusion an emulated rank skips.
     assert _server_args(attn_tp_size=8).enable_allreduce_fusion
     assert not args.enable_allreduce_fusion
+
+
+@pytest.mark.parametrize(
+    ("arch", "fused"),
+    [
+        (ArchVersion(9, 5), True),
+        (ArchVersion(12, 5), True),
+        (ArchVersion(12, 0), False),
+    ],
+    ids=["gfx950", "gfx1250", "gfx1201"],
+)
+def test_amd_auto_enables_fused_all_reduce_only_with_iris_kernels(arch, fused):
+    # Only GPUs with Iris kernels auto-enable it; gfx1201 keeps the unfused chain.
+    assert _server_args(arch=arch, attn_tp_size=8).enable_allreduce_fusion is fused
 
 
 @pytest.mark.parametrize(
