@@ -412,6 +412,16 @@ multistep bitpack/unpack, TP candidate sharding, and verification resolve
   `temperature`, penalties) remains compatible in both whole-vocab and TP-sharded
   paths, and Triton compiles stay invariant to runtime `query_start_loc` extents.
 
+## Dense DFlash2 greedy proposals
+
+For contiguous CUDA and ROCm inputs with 2–32 candidates, the greedy backend
+walks the selector's edges directly. It breaks ties by lowest vocabulary ID,
+matching the dense proposal sampler. A second launch expands all selected
+tokens to one-hot rows at the request write slots and records the IDs.
+NaN, positive infinity or no finite edge gives the same
+invalid-row sentinel as the tiled sampler. The sparse walk retains lane-order
+ties. Sampled and canonical dense recipes retain their existing sampler.
+
 ## Canonical draft probability recording
 
 `draft_sample_workspace` requires an explicit `probability_order`. `tiled`

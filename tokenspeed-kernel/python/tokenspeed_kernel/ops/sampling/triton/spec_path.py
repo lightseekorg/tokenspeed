@@ -25,9 +25,9 @@
 anchor, so all of its ``p`` rows are equal. One Triton program walks one
 request.
 
-A greedy request takes the best edge at every step (ties toward the lowest
-lane). A sampled request draws each step's lane from ``q = softmax(scores /
-temperature)`` by Gumbel-max, so the verifier can accept the draft by
+The sparse walk breaks greedy ties by lowest lane. The dense walk chooses
+the lowest token ID. A sampled request draws each step's lane from
+``q = softmax(scores / temperature)`` by Gumbel-max, so the verifier can use
 rejection sampling against the recorded ``q``. The noise is keyed by the
 candidate's token id, never its lane, so tensor-parallel ranks holding the
 same scores draw the same token whatever order their top-k returned.
@@ -43,7 +43,150 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
     TOP_P_ONE_EPS,
 )
 
-__all__ = ["dflash2_sample_path"]
+__all__ = ["dflash2_greedy_path", "dflash2_sample_path"]
+
+
+@triton.jit
+def _dflash2_greedy_walk(
+    candidate_ids,
+    scores,
+    anchors,
+    tokens,
+    valid,
+    STEPS: tl.constexpr,
+    K: tl.constexpr,
+    PAD: tl.constexpr,
+    VOCAB: tl.constexpr,
+):
+    req = tl.program_id(0).to(tl.int64)
+    dest = tokens + req * (STEPS + 1)
+    tl.store(dest, tl.load(anchors + req))
+    lanes = tl.arange(0, PAD)
+    previous = 0
+    for step in range(STEPS):
+        row = req * STEPS + step
+        edges = tl.load(
+            scores + (row * K + previous) * K + lanes, lanes < K, float("-inf")
+        ).to(tl.float32)
+        ids = tl.load(candidate_ids + row * K + lanes, lanes < K, VOCAB).to(tl.int32)
+        # The dense greedy reduction ignores NaNs and breaks ties by token ID.
+        nan = edges != edges
+        best = tl.max(tl.where(nan, float("-inf"), edges), 0)
+        token = tl.min(tl.where(edges == best, ids, VOCAB), 0)
+        if best == float("-inf"):
+            # Every noncandidate scores -inf too. Find the first column not
+            # occupied by a NaN, falling back to zero if all columns are NaN.
+            excluded = tl.sort(tl.where(nan, ids, VOCAB))
+            first = tl.min(tl.where(excluded != lanes, lanes, K), 0)
+            token = tl.where(first == VOCAB, 0, first)
+        lane = tl.min(tl.where(ids == token, lanes, K), 0)
+        previous = tl.where(lane == K, 0, lane)
+        finite = (best > float("-inf")) & (best < float("inf"))
+        tl.store(valid + row, finite & (tl.sum(nan.to(tl.int32), 0) == 0))
+        tl.store(dest + step + 1, token)
+
+
+@triton.jit
+def _dflash2_greedy_record(
+    tokens,
+    valid,
+    write_slots,
+    q,
+    sample_ids,
+    sentinel,
+    STEPS: tl.constexpr,
+    VOCAB: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    req = row // STEPS
+    step = row % STEPS
+    slot = tl.load(write_slots + req).to(tl.int64)
+    # Only the first trailing padding row publishes to the shared sink.
+    if slot == tl.load(write_slots + req - 1, req > 0, -1):
+        return
+    token = tl.load(tokens + req * (STEPS + 1) + step + 1)
+    if tl.program_id(1) == 0:
+        tl.store(sample_ids + slot * STEPS + step, token)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mass = tl.where(tl.load(valid + row) != 0, (cols == token).to(tl.float32), sentinel)
+    offset = (slot * (STEPS + 1) + step) * VOCAB
+    tl.store(q + offset + cols, mass, cols < VOCAB)
+
+
+def dflash2_greedy_path(
+    candidate_ids: torch.Tensor,
+    scores: torch.Tensor,
+    anchors: torch.Tensor,
+    tokens: torch.Tensor,
+    valid: torch.Tensor,
+    write_slots: torch.Tensor,
+    q: torch.Tensor,
+    sample_ids: torch.Tensor,
+    sentinel: float,
+) -> None:
+    """Walk the dense verifier's greedy edges and publish its one-hot rows.
+
+    The selector gives distinct candidate IDs [B,S,K] and conditional scores
+    [B,S,K,K]. Each request starts from lane zero. Write its anchor and S
+    tokens to tokens [B,S+1], recording q [pool,S+1,V] and sample_ids [pool,S]
+    at write_slots [B]. Active slots are unique. Trailing padding rows share a
+    sink, where only the first publishes. Invalid distributions write sentinel
+    across the affected q row. All tensors are contiguous. Reuse B*S elements
+    of the logits scratch for validity flags, leaving the bonus q row untouched.
+    """
+    bs, steps, k = candidate_ids.shape
+    vocab = q.shape[-1]
+    pool = q.shape[0]
+    if (
+        not 2 <= k <= vocab
+        or scores.shape != (bs, steps, k, k)
+        or anchors.shape != (bs,)
+        or tokens.shape != (bs, steps + 1)
+        or valid.numel() < bs * steps
+        or write_slots.shape != (bs,)
+        or q.shape != (pool, steps + 1, vocab)
+        or sample_ids.shape != (pool, steps)
+    ):
+        raise ValueError("DFlash2 greedy edges, tokens and proposal rows must agree")
+    for tensor in (
+        candidate_ids,
+        scores,
+        anchors,
+        tokens,
+        valid,
+        write_slots,
+        q,
+        sample_ids,
+    ):
+        if not tensor.is_contiguous() or tensor.device != q.device:
+            raise ValueError("DFlash2 greedy tensors must be contiguous on one device")
+    if not bs or not steps:
+        return
+    _dflash2_greedy_walk[(bs,)](
+        candidate_ids,
+        scores,
+        anchors,
+        tokens,
+        valid,
+        STEPS=steps,
+        K=k,
+        PAD=triton.next_power_of_2(k),
+        VOCAB=vocab,
+        num_warps=1,
+    )
+    block = 1024
+    _dflash2_greedy_record[(bs * steps, triton.cdiv(vocab, block))](
+        tokens,
+        valid,
+        write_slots,
+        q,
+        sample_ids,
+        sentinel,
+        STEPS=steps,
+        VOCAB=vocab,
+        BLOCK=block,
+    )
 
 
 @triton.jit

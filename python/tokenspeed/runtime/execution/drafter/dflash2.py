@@ -22,10 +22,11 @@
 
 The candidate selector scores, for every draft step, ``K`` candidate tokens
 against each of the previous step's ``K`` candidates; the walk then picks one
-candidate per step. Greedy requests take the best edge (lowest index on ties).
+candidate per step. Ties favor the lowest lane for a sparse walk and the
+lowest token ID for a dense walk.
 A stochastic row draws from the conditional softmax over those edges.
-Triton can verify the sparse walk directly. Dense verifiers use the shared
-proposal sampler with -inf outside the candidate set, recording a full row.
+Triton can verify the sparse walk directly. Dense verifiers record a full
+row, with -inf logits outside the candidate set.
 """
 
 from __future__ import annotations
@@ -33,9 +34,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path
+from tokenspeed_kernel.ops.sampling.triton import (
+    dflash2_greedy_path,
+    dflash2_sample_path,
+)
 from typing_extensions import override
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
@@ -43,6 +48,7 @@ from tokenspeed.runtime.layers.vocab_parallel_topk import VocabParallelTopK
 from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import takes_head
 from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ
+from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
@@ -87,10 +93,10 @@ class DFlash2(DFlash):
         self._walk_pools: SpeculativeSamplingPools | None = None
         self._walk_positions: torch.Tensor | None = None
         self._draft_q: DraftTreeQ | None = None
-        # Each dense draw's logits over the whole vocabulary, -inf off the
-        # step's candidates; allocated by bind_sampling_backend under block
-        # verification.
+        # Each dense draw's full logits. The greedy walk borrows one element
+        # per request and step for its validity flags.
         self._pick_logits: torch.Tensor | None = None
+        self._greedy_dense = False
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
@@ -111,13 +117,26 @@ class DFlash2(DFlash):
         """
         super().bind_sampling_backend(sampling_backend)
         self._walk_positions = None
+        self._greedy_dense = False
         if self.runtime_states.draft_probs is not None:
+            from tokenspeed.runtime.sampling.backends.greedy import (
+                GreedySamplingBackend,
+            )
+
             width = self.runtime_states.draft_probs.shape[2]
             if width != self.runtime_states.vocab_size or width < self.draft_vocab_size:
                 raise ValueError(
                     "DFlash2 records a dense q over whole vocabulary rows that "
                     "hold every draft token"
                 )
+            self._greedy_dense = (
+                isinstance(sampling_backend, GreedySamplingBackend)
+                and self.runtime_states.draft_probs.is_cuda
+                and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+                # Keep one candidate per lane on either GPU backend.
+                and 2 <= self.selector_top_k <= 32
+                and self.spec_num_tokens - 1 <= width
+            )
             self._pick_logits = torch.empty(
                 (self.input_buffers.max_bs, width),
                 dtype=torch.float32,
@@ -326,13 +345,31 @@ class DFlash2(DFlash):
         anchor_token_ids: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
-        """Walk the lattice into ``out``, drawing each step through the shared
-        proposal sampler, which records q as whole-vocabulary rows.
+        """Walk the lattice into ``out``, recording full-vocabulary rows.
+
+        The greedy backend can select all edges directly. Mixed batches draw
+        each step through the shared sampler.
 
         Step ``l`` draws from the edges out of the previous step's lane (lane 0
         for step 0), as the walk does; greedy rows take the best edge.
         """
         bs, num_steps, _ = candidate_ids.shape
+        if self._greedy_dense and all(
+            t.is_contiguous() for t in (candidate_ids, scores, anchor_token_ids, out)
+        ):
+            states = self.runtime_states
+            dflash2_greedy_path(
+                candidate_ids,
+                scores,
+                anchor_token_ids,
+                out,
+                self._pick_logits,
+                self.input_buffers.state_write_req_pool_indices_buf[:bs],
+                states.draft_probs,
+                states.draft_sample_ids,
+                states.draft_probs_sentinel,
+            )
+            return
         rows = torch.arange(bs, device=candidate_ids.device)
         lanes = torch.zeros(bs, dtype=torch.int64, device=candidate_ids.device)
         ids = candidate_ids.to(torch.int64)
