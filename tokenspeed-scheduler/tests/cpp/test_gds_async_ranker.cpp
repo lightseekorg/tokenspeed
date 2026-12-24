@@ -2060,8 +2060,10 @@ namespace {
 
 enum class CkptMetaCompare {
     kExact,
-    // Full-tree reference snapshots populate ckpt_meta for Disk-only checkpoints
-    // that the active-set production path intentionally omits.
+    // Requires every entry in a.ckpt_meta to match b.ckpt_meta while ignoring
+    // entries present only in b.ckpt_meta, because full-tree reference
+    // snapshots populate ckpt_meta for Disk-only checkpoints that the
+    // active-set production path omits.
     kOmitFullTreeOnly,
 };
 
@@ -2137,39 +2139,41 @@ std::vector<std::string> SnapshotMismatches(const GdsRankSnapshot& a, const GdsR
         }
     }
 
-    if (ckpt_meta_mode == CkptMetaCompare::kExact) {
-        if (a.ckpt_meta.size() != b.ckpt_meta.size()) {
-            diffs.push_back("ckpt_meta.size: " + std::to_string(a.ckpt_meta.size()) +
-                            " != " + std::to_string(b.ckpt_meta.size()));
-        } else {
-            for (const auto& [hash, u] : a.ckpt_meta) {
-                const auto it = b.ckpt_meta.find(hash);
-                if (it == b.ckpt_meta.end()) {
-                    diffs.push_back("ckpt_meta missing " + hash.ToString());
-                    continue;
-                }
-                const auto& v = it->second;
-                if (u.parent_hash != v.parent_hash || u.tokens != v.tokens || u.fallback_tokens != v.fallback_tokens ||
-                    !near_eq(u.stamp, v.stamp) || !near_eq(u.host_stamp, v.host_stamp) ||
-                    !near_eq(u.benefit, v.benefit) || u.sequence != v.sequence || u.fresh != v.fresh ||
-                    u.available != v.available || u.device_ready != v.device_ready) {
-                    diffs.push_back("ckpt_meta mismatch for " + hash.ToString());
-                }
+    if (ckpt_meta_mode == CkptMetaCompare::kExact && a.ckpt_meta.size() != b.ckpt_meta.size()) {
+        diffs.push_back("ckpt_meta.size: " + std::to_string(a.ckpt_meta.size()) +
+                        " != " + std::to_string(b.ckpt_meta.size()));
+    } else {
+        for (const auto& [hash, u] : a.ckpt_meta) {
+            const auto it = b.ckpt_meta.find(hash);
+            if (it == b.ckpt_meta.end()) {
+                diffs.push_back("ckpt_meta missing " + hash.ToString());
+                continue;
+            }
+            const auto& v = it->second;
+            if (u.parent_hash != v.parent_hash || u.tokens != v.tokens || u.fallback_tokens != v.fallback_tokens ||
+                !near_eq(u.stamp, v.stamp) || !near_eq(u.host_stamp, v.host_stamp) || !near_eq(u.benefit, v.benefit) ||
+                u.sequence != v.sequence || u.fresh != v.fresh || u.available != v.available ||
+                u.device_ready != v.device_ready) {
+                diffs.push_back("ckpt_meta mismatch for " + hash.ToString());
             }
         }
     }
     return diffs;
 }
 
-void ExpectSnapshotsEquivalent(const GdsRankSnapshot& a, const GdsRankSnapshot& b) {
+void ExpectSnapshotsMatch(const GdsRankSnapshot& a, const GdsRankSnapshot& b, CkptMetaCompare ckpt_meta_mode) {
     EXPECT_EQ(a.epoch, b.epoch);
     EXPECT_EQ(a.disk_route_losses, b.disk_route_losses);
-    const auto diffs = SnapshotMismatches(a, b, CkptMetaCompare::kOmitFullTreeOnly);
+    const auto diffs = SnapshotMismatches(a, b, ckpt_meta_mode);
     if (!diffs.empty()) {
         std::string msg = "snapshots diverged:";
         for (const auto& d : diffs) msg += "\n  - " + d;
         ADD_FAILURE() << msg;
     }
+}
+
+void ExpectSnapshotsEquivalent(const GdsRankSnapshot& prod, const GdsRankSnapshot& full_tree) {
+    ExpectSnapshotsMatch(prod, full_tree, CkptMetaCompare::kOmitFullTreeOnly);
 }
 
 }  // namespace
@@ -2251,13 +2255,13 @@ TEST(GdsAsyncRankerTest, EqualEpochWithDifferentBatchTimingIsBitExact) {
         auto snap3_2 = s2.GdsRanker()->SnapshotAt(e3_2);
         ASSERT_TRUE(snap3_2);
         EXPECT_EQ(snap3_2->epoch, e3_2);
-        ExpectSnapshotsEquivalent(*snap3_1, *snap3_2);
+        ExpectSnapshotsMatch(*snap3_1, *snap3_2, CkptMetaCompare::kExact);
 
         auto snap4_1 = s1.GdsRanker()->SnapshotAt(e4_1);
         auto snap4_2 = s2.GdsRanker()->SnapshotAt(e4_2);
         ASSERT_TRUE(snap4_1);
         ASSERT_TRUE(snap4_2);
-        ExpectSnapshotsEquivalent(*snap4_1, *snap4_2);
+        ExpectSnapshotsMatch(*snap4_1, *snap4_2, CkptMetaCompare::kExact);
     }
 }
 
