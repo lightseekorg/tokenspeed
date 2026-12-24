@@ -1223,6 +1223,7 @@ def _row_copy_kernels(world_size):
         iris_pull_allgather_rows,
     )
     from tokenspeed_kernel.ops.communication._iris.all_reduce import iris_arch_policy
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
     from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
         iris_pull_allgather_moe_inputs,
     )
@@ -1254,17 +1255,26 @@ def _row_copy_kernels(world_size):
                 "PRODUCER_WRITES_THROUGH": writes_through,
                 "EXIT_BARRIER": exit_barrier,
             }
-    for exit_barrier in (False, True):
-        yield iris_pull_allgather_moe_inputs, {
-            "packet": "*u8",
-            "data": "*u8",
-            "scales": "*u8",
-            "ids": "*u8",
-            "weights": "*u8",
-            "ready_flags": "*i32",
-            "heaps": heaps,
-            "rows": "i32",
-        }, {**launch, "QUANTIZED": True, "EXIT_BARRIER": exit_barrier}
+    for quantized in (False, True):
+        num_warps = MuseIrisState._moe_input_gather_num_warps(
+            world_size, quantized=quantized
+        )
+        for exit_barrier in (False, True):
+            yield iris_pull_allgather_moe_inputs, {
+                "packet": "*u8",
+                "data": "*u8",
+                "scales": "*u8",
+                "ids": "*u8",
+                "weights": "*u8",
+                "ready_flags": "*i32",
+                "heaps": heaps,
+                "rows": "i32",
+            }, {
+                **launch,
+                "NUM_WARPS": num_warps,
+                "QUANTIZED": quantized,
+                "EXIT_BARRIER": exit_barrier,
+            }
     for int8_block16 in (False, True):
         yield iris_a2a_transpose_qkvg, {
             "source": "*i8" if int8_block16 else "*bf16",
@@ -1292,7 +1302,11 @@ def test_row_copies_issue_every_peer_load_before_a_store(world_size):
     """
     for fn, types, constexprs in _row_copy_kernels(world_size):
         kernel = _compile_gfx950(
-            fn, types, constexprs, num_warps=4, unspecialized=("rows",)
+            fn,
+            types,
+            constexprs,
+            num_warps=constexprs["NUM_WARPS"],
+            unspecialized=("rows",),
         )
         lines = [line.strip() for line in kernel.asm["amdgcn"].splitlines()]
         first_store = next(
