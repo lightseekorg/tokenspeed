@@ -684,7 +684,7 @@ def _dense_scores(
     },
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     priority=Priority.SPECIALIZED,
@@ -924,7 +924,7 @@ def _finish_tile(
     traits={"native_indexer": frozenset({True})},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     priority=Priority.SPECIALIZED,

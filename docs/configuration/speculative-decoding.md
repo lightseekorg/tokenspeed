@@ -263,6 +263,19 @@ verifier reads the recorded dense distribution for every position.
   vocabulary logits to the request owners. Idle ranks participate in the
   exchange whenever another rank in the group has rows.
 
+### DeepSeek V4.1 DSpark with a sharded LM head
+
+For small decode batches on GB200 or GB300, try `--lm-head-tp-size 4` with
+attention DP and TP1 for attention and dense layers. The size sets how many
+consecutive ranks share one LM head. Decode can overlap projection with
+communication within a host or across hosts with NVLink fabric memory
+available on every rank in the group. The default replicated head can be
+faster at high concurrency because it avoids exchanging logits.
+
+Sharding a BF16 head across DP ranks changes draft base logits from FP32
+to BF16, which can affect acceptance length. Markov correction and recorded
+proposal probabilities remain FP32.
+
 ### Dense proposals across PD
 
 Match the model, draft, output vocabulary, numerical mode, sampling parameters
@@ -323,7 +336,11 @@ position. The batch stream keeps its pre-round offset.
 Base DFlash, static Markov DSpark, Inkling2 and DFlash2 Domino use the
 shared proposal sampler for both greedy and stochastic requests. A greedy
 draw records unit mass at the selected token. Each drafter requires a bound
-sampler before it can write a candidate block. The sparse DFlash2 selector
+sampler before it can write a candidate block. On the `greedy` backend, static
+Markov DSpark proposes point IDs instead, the tiled sampler's greedy draw
+outside the bitwise envelopes. When equal, unpadded tensor-parallel shards
+tile the vocabulary, each Markov step runs on the rank's own shard and
+exchanges one best key per row, not the logits. The sparse DFlash2 selector
 records its own conditional probabilities and token IDs.
 
 `DFLASH` and `DSPARK` are block drafters: one draft forward proposes a whole

@@ -199,6 +199,19 @@ the model context.
 `--max-num-batched-tokens`: in TokenSpeed it is the scheduler's per-iteration
 issue budget, while `--max-total-tokens` controls the global token pool.
 
+### Prefill graph warmup
+
+Set `TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP=1` on every node to run one
+eager forward instead of the default three before capturing each ordinary
+and inline target prefill graph. All ranks must use the same setting because
+warmup forwards can issue collectives.
+
+Before enabling this option in production, verify that one forward completes
+lazy initialization for each shape on your model and backend. Check graph
+replay, first-request latency and serving throughput. See
+[Graded CUDA-graph support](../design/unified_path.md#graded-cuda-graph-support)
+for the capture and rank agreement rules.
+
 ### KDA prefill graphs
 
 KDA prefill graphs capture the KDA scan together with the surrounding
