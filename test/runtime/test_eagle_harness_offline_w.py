@@ -373,6 +373,11 @@ def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> N
     none.write_text("no curves\n")
     with pytest.raises(SystemExit, match="no EAGLE-Harness accept curves"):
         offline_w.main(["build", "--run-dir", str(run), "--accept-log", str(none)])
+    # Cost data timed at another verify window prices none of these curves.
+    (run / "config").mkdir()
+    (run / "config" / "measure_config.json").write_text('{"num_draft_tokens": 32}')
+    with pytest.raises(SystemExit, match="--num-draft-tokens 32, not 16"):
+        offline_w.main(["build", "--run-dir", str(run), "--accept-log", str(log)])
 
 
 def test_build_cli_follows_the_cost_datas_full_window_record(

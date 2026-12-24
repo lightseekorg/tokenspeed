@@ -26,17 +26,22 @@
         --num-steps 15 --num-draft-tokens 16 --max-bs 8 --mamba-ssm-dtype float32 \\
         --attention-backend trtllm --kv-cache-dtype auto
 
-For each sampled batch size the driver writes ``config/measure_config.json``,
-serves that many identical greedy requests on an exec-mode-2 engine (whose
-rounds record the draft and verify stage samples, see :mod:`measurement`),
-then times one attention layer of the target's verify and of the draft's
-lanes over the context range with the kernels serving runs
-(:func:`attention_samples`), and processes everything into
-``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`). A batch whose averages do not
-converge is measured again (three retries).
+For each sampled batch size the driver writes ``config/measure_config.json``
+(the batch size and the run's setup), serves that many identical greedy
+requests on an exec-mode-2 engine (whose rounds record the draft and verify
+stage samples, see :mod:`measurement`), then times one attention layer of the
+target's verify and of the draft's lanes over the context range with the
+kernels serving runs
+(:func:`attention_samples`, at the rows the engine's verifies forwarded per its
+full-window record), and processes everything into
+``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`), keeping the record there for
+``offline_w``. A batch whose averages do not converge is measured again (three
+retries). A run directory holds one setup's cost data: a run with another
+setup refuses it.
 
 Serving reads the run directory as its ``--speculative-data-path``, with the
-same draft shape, TP size, attention backends, KV-cache dtype and state dtype.
+same draft shape, TP size, attention backends, KV-cache dtype and state dtype
+(``check_cost_config`` checks the record).
 """
 
 from __future__ import annotations
@@ -57,9 +62,16 @@ from tokenspeed_kernel.ops.attention.tree import (
     tree_decode_query_dtype,
     tree_window_attention,
 )
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_sampled_max_rows,
+    eagle_harness_sampled_trees_available,
+)
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+    TREE_REJECTION_SAMPLING_BACKENDS,
     check_chain_measure_shape,
+    load_run_config,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     CHAIN_RULE_MAX_BATCH_SIZE,
@@ -74,6 +86,11 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
     draft_widths,
     verify_widths,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
+    read_full_window,
+    verify_graph_width,
+    write_full_window,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (
     canonicalize_stride,
@@ -122,8 +139,8 @@ def attention_samples(
     kernel serves the cache (``mha`` on gfx950), serving and this timing run
     it instead: one pass over the prefix and the window.
 
-    Serving forwards all ``rows`` whatever the round's width, so one timing
-    per context stands for every swept width.
+    Each sample stands for every width in ``widths``: the caller times each
+    verify graph's rows once (``verify_graph_width``).
 
     Returns:
         A sample per (context, width): microseconds over ``repeat`` layers.
@@ -331,8 +348,11 @@ def _full_attention_layers(config) -> int:
     return sum(t == "full_attention" for t in types)
 
 
-def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) -> bool:
-    """Measure one batch size; whether its averages converged."""
+def measure_batch(
+    args, engine, input_ids, batch_size, target_cfg, draft_cfg, setup
+) -> bool:
+    """Measure one batch size; whether its averages converged. ``setup``: the
+    measurement's setup, recorded with the batch size."""
     from tokenspeed.runtime.entrypoints.wire_driver import generate_request
 
     ci = args.compute_intensity
@@ -341,8 +361,7 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     config_dir = os.path.join(args.run_dir, "config")
     os.makedirs(config_dir, exist_ok=True)
     with open(os.path.join(config_dir, "measure_config.json"), "w") as f:
-        # tp_size: the server refuses the cost data at another TP size.
-        json.dump({"batch_size": batch_size, "tp_size": args.tp_size}, f)
+        json.dump({"batch_size": batch_size, **setup}, f)
     engine.generate(
         [
             generate_request(
@@ -363,9 +382,19 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     repeat = 8 if args.fast else 16
     if args.context_stop >= 16384:
         repeat = max(repeat // 2, 1)
+    # The engine's full-window record, kept with the cost for offline_w.
+    full_window = read_full_window(test)
+    if full_window is None:
+        raise RuntimeError(f"{test}: the engine wrote no full-window record")
+    write_full_window(cost, full_window)
+    # Each verify graph's rows per request, timed once for the widths it serves.
+    verify_rows: dict[int, list[int]] = {}
+    for w in verifies:
+        rows = verify_graph_width(w, args.num_draft_tokens, full_only=full_window)
+        verify_rows.setdefault(rows, []).append(w)
     for kind, widths, rows, window, shape, sliding in (
-        ("llm", verifies, args.num_draft_tokens, args.num_draft_tokens,
-         (heads, kv_heads, head_dim), 0),
+        *(("llm", widths, rows, args.num_draft_tokens, (heads, kv_heads, head_dim), 0)
+          for rows, widths in sorted(verify_rows.items())),
         ("slm", drafts, args.topk, (args.num_steps - 1) * args.topk,
          (d_heads, d_kv_heads, d_head_dim), d_window),
     ):  # fmt: skip
@@ -450,9 +479,26 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--gpu-memory-utilization",
         type=float,
-        default=0.85,
+        default=0.80,
         help="the engine's share of each GPU; the rest leaves room for the "
-        "attention microbenchmark on rank 0's GPU",
+        "attention microbenchmark on rank 0's GPU (a tree rejection "
+        "sampling engine holds more than a greedy one)",
+    )
+    parser.add_argument(
+        "--max-cudagraph-capture-size",
+        type=int,
+        default=None,
+        help="largest batch run in a CUDA graph, as serving runs it (the "
+        "server default otherwise; larger batches measure eager rounds)",
+    )
+    parser.add_argument(
+        "--sampling-backend",
+        default="triton",
+        choices=["triton", "flashinfer", "greedy"],
+        help="the engine's sampling backend, as serving runs it: under triton "
+        "or flashinfer the measured (greedy) requests' rounds verify by tree "
+        "rejection sampling, as serving's greedy requests' do; greedy times "
+        "argmax verifies",
     )
     parser.add_argument("--context-step", type=int, default=64)
     parser.add_argument("--context-stop", type=int, default=8192)
@@ -472,6 +518,51 @@ def main(argv: list[str] | None = None) -> None:
             check_chain_measure_shape(args.num_steps, args.num_draft_tokens)
         except ValueError as e:
             raise SystemExit(str(e)) from None
+    batch_sizes = [b for b in COST_BATCH_SIZES if args.start_bs <= b <= args.max_bs]
+    if not batch_sizes:
+        raise SystemExit(
+            f"--start-bs {args.start_bs} to --max-bs {args.max_bs} holds none of "
+            f"the measured batch sizes {', '.join(map(str, COST_BATCH_SIZES))}"
+        )
+    # The engine refuses these too, but only once its model has loaded.
+    if args.sampling_backend in TREE_REJECTION_SAMPLING_BACKENDS:
+        if not eagle_harness_sampled_trees_available():
+            raise SystemExit(
+                "this platform registers no EAGLE-Harness sampled-tree kernels: "
+                "measure argmax rounds with --sampling-backend greedy"
+            )
+        sampled_rows = eagle_harness_sampled_max_rows()
+        if args.max_bs * args.topk > sampled_rows:
+            raise SystemExit(
+                f"--max-bs * --topk must be <= {sampled_rows} under "
+                f"--sampling-backend {args.sampling_backend} (the rows a sampled "
+                f"round draws per depth), got {args.max_bs} * {args.topk}: lower "
+                "--max-bs or measure argmax rounds with --sampling-backend greedy"
+            )
+    platform = current_platform()
+    # One setup per run directory: serving prices a batch with its nearest
+    # measured one's costs.
+    setup = {
+        "model": args.model, "draft_model": args.draft_model,
+        "platform": f"{platform.vendor}:{platform.arch}", "tp_size": args.tp_size,
+        "attention_backend": args.attention_backend,
+        "kv_cache_dtype": args.kv_cache_dtype, "mamba_ssm_dtype": args.mamba_ssm_dtype,
+        "compute_intensity": args.compute_intensity, "topk": args.topk,
+        "num_steps": args.num_steps, "num_draft_tokens": args.num_draft_tokens,
+        "sampling_backend": args.sampling_backend,
+        "max_cudagraph_capture_size": args.max_cudagraph_capture_size,
+        "context_step": args.context_step, "context_stop": args.context_stop,
+    }  # fmt: skip
+    cost_dir = os.path.join(args.run_dir, "cost")
+    if os.path.isdir(cost_dir) and os.listdir(cost_dir):
+        path = os.path.join(args.run_dir, "config", "measure_config.json")
+        recorded = load_run_config(path) if os.path.exists(path) else {}
+        other = [k for k, v in setup.items() if k not in recorded or recorded[k] != v]
+        if other:
+            raise SystemExit(
+                f"{cost_dir} holds batches measured with another (or an "
+                f"unrecorded) {', '.join(other)}: measure into a new --run-dir"
+            )
 
     from transformers import AutoConfig, AutoTokenizer
 
@@ -487,13 +578,19 @@ def main(argv: list[str] | None = None) -> None:
     max_model_len = max(
         4096, len(input_ids) + _MAX_NEW_TOKENS + 2 * args.num_draft_tokens
     )
+    capture_size = []
+    if args.max_cudagraph_capture_size is not None:
+        capture_size = [
+            "--max-cudagraph-capture-size",
+            str(args.max_cudagraph_capture_size),
+        ]
     engine = WireDriver(
         [
             "--model", args.model, "--attn-tp-size", str(args.tp_size),
             "--dtype", "bfloat16", "--max-model-len", str(max_model_len),
             "--max-num-seqs", str(args.max_bs), "--attention-backend", args.attention_backend,
             "--kv-cache-dtype", args.kv_cache_dtype,
-            "--sampling-backend", "greedy", "--disable-kvstore",
+            "--sampling-backend", args.sampling_backend, "--disable-kvstore",
             "--speculative-algorithm", "EAGLE4",
             "--speculative-draft-model-path", args.draft_model,
             "--speculative-eagle-topk", str(args.topk),
@@ -503,18 +600,17 @@ def main(argv: list[str] | None = None) -> None:
             "--speculative-compute-intensity", args.compute_intensity,
             "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
             "--gpu-memory-utilization", str(args.gpu_memory_utilization),
+            *capture_size,
         ],
         num_engines=1,
         routing="round_robin",
         startup_timeout_s=3600,
     )  # fmt: skip
     try:
-        for batch_size in COST_BATCH_SIZES:
-            if not args.start_bs <= batch_size <= args.max_bs:
-                continue
+        for batch_size in batch_sizes:
             for attempt in range(4):
                 if measure_batch(
-                    args, engine, input_ids, batch_size, target_cfg, draft_cfg
+                    args, engine, input_ids, batch_size, target_cfg, draft_cfg, setup
                 ):
                     print(f"[measure] batch {batch_size}: done", flush=True)
                     break

@@ -88,6 +88,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import (  # noqa
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (  # noqa: E402
     RoundStats,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (  # noqa: E402
+    verify_graph_widths,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (  # noqa: E402
     CaptureHiddenMode,
     ForwardMode,
@@ -1035,6 +1038,8 @@ def test_narrow_verify_widths_double_from_8_below_the_window(
     ):
         monkeypatch.setattr(drafter, "spec_num_tokens", window)
         assert drafter.decode_graph_query_capacities(1) == capacities
+        # The ladder measure_run and offline_w time and score.
+        assert verify_graph_widths(window, full_only=False) == capacities
 
 
 class _SelectVerifyLaunches:

@@ -37,6 +37,9 @@ import re
 import sys
 from collections.abc import Container
 
+from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+    check_cost_config,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     BatchCost,
     load_cost_data,
@@ -317,6 +320,10 @@ def main(argv: list[str] | None = None) -> None:
     verify_num, accept = parse_accept_logs(a.accept_log)
     if verify_num is None:
         raise SystemExit("no EAGLE-Harness accept curves in the --accept-log files")
+    try:
+        check_cost_config(a.run_dir, {"num_draft_tokens": verify_num})
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
     cost_dir = os.path.join(a.run_dir, "cost")
     cost_data = load_cost_data(cost_dir)
     # Cost data without the record predates it: it timed every verify at the

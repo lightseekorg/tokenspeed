@@ -50,6 +50,7 @@ __all__ = [
     "decode_graph_floors",
     "first_rank_value",
     "load_run_config",
+    "uses_sampled_trees",
     "validate_server_args",
 ]
 
@@ -140,34 +141,38 @@ def check_chain_cost_domain(
         )
 
 
-def check_cost_tp_size(data_path: str, tp_size: int) -> None:
-    """Refuse cost data measured at another tensor-parallel size: a round's
-    draft and verify times depend on it (the TP2 tables of a dense 27B target
-    run 5-40% below its TP1 ones), so a server would price its rounds with
-    another topology's costs without notice. ``measure_run`` stamps
-    ``tp_size`` into ``<data path>/config/measure_config.json``; data without
-    the stamp predates it and passes.
+def check_cost_config(data_path: str, serving: dict) -> None:
+    """Refuse cost data measured with another value of a ``serving`` key (a
+    ``measure_run`` flag) than serving runs: a round's draft and verify times
+    depend on the TP size (the TP2 tables of a dense 27B target run 5-40% below
+    its TP1 ones), the compute intensity's swept widths and the draft shape, so
+    a server would price its rounds with another setup's costs without notice.
+    ``measure_run`` records its setup in
+    ``<data path>/config/measure_config.json``; a key it did not record (older
+    data) passes.
 
     Raises:
-        ValueError: The cost data was measured at another TP size.
+        ValueError: The cost data was measured with another setup.
     """
     path = os.path.join(data_path, "config", "measure_config.json")
     if not os.path.exists(path):
         return
-    measured = load_run_config(path).get("tp_size")
-    if measured is not None and int(measured) != tp_size:
-        raise ValueError(
-            f"EAGLE-Harness cost data {data_path} was measured at TP {measured}, "
-            f"but this server runs TP {tp_size}: re-run measure_run with "
-            f"--tp-size {tp_size}"
-        )
+    measured = load_run_config(path)
+    for key, value in serving.items():
+        if key in measured and measured[key] != value:
+            flag = "--" + key.replace("_", "-")
+            raise ValueError(
+                f"EAGLE-Harness cost data {data_path} was measured with {flag} "
+                f"{measured[key]}, not {value}: re-run measure_run with {flag} "
+                f"{value}"
+            )
 
 
 @dataclasses.dataclass(frozen=True)
 class EagleHarnessConfig:
     """``--speculative-exec-mode``, ``--speculative-data-path``,
     ``--speculative-compute-intensity`` and ``--speculative-chain-width-table``;
-    ``sampled_trees`` is active outside cost measurement."""
+    ``sampled_trees``: :func:`uses_sampled_trees`."""
 
     exec_mode: int
     data_path: str
@@ -198,7 +203,7 @@ class EagleHarnessConfig:
             data_path=server_args.speculative_data_path,
             compute_intensity=server_args.speculative_compute_intensity,
             is_moe_target=_routes_experts(model_config.hf_text_config),
-            sampled_trees=server_args.speculative_exec_mode != 2,
+            sampled_trees=uses_sampled_trees(server_args),
             seed=server_args.seed,
             eos_token_id=min(eos_token_ids) if eos_token_ids else None,
             chain_width_table=chain_width_table(server_args),
@@ -270,6 +275,15 @@ _T = TypeVar("_T")
 # The sampling backends that verify a sampled draft tree by tree rejection
 # sampling (TreeRejectionSampler) against their own target p'.
 TREE_REJECTION_SAMPLING_BACKENDS = ("flashinfer", "triton")
+
+
+def uses_sampled_trees(server_args: ServerArgs) -> bool:
+    """Whether tree rounds sample their children: serving, and exec mode 2
+    under a tree rejection sampling backend (measuring as serving runs)."""
+    return (
+        server_args.speculative_exec_mode != 2
+        or server_args.sampling_backend in TREE_REJECTION_SAMPLING_BACKENDS
+    )
 
 
 def first_rank_value(load: Callable[[], _T], group: dist.ProcessGroup | None) -> _T:
@@ -398,14 +412,14 @@ def validate_server_args(server_args: ServerArgs) -> None:
             f"requests per rank{' in exec mode 2' if mode == 2 else ''}; got "
             f"--max-num-seqs {server_args.max_num_seqs}"
         )
-    if mode != 2 and not chain:
+    if uses_sampled_trees(server_args) and not chain:
         # Imported here: the kernel package needs a device at import; ServerArgs does not.
         from tokenspeed_kernel.ops.sampling.eagle_harness import (
             eagle_harness_sampled_max_rows,
         )
 
-        # Serving rounds sample: each depth draws children for requests * topk
-        # rows (a chain's 512 requests always fit).
+        # Sampled rounds: each depth draws children for requests * topk rows
+        # (a chain's 512 requests always fit).
         sampled_rows = eagle_harness_sampled_max_rows()
         if server_args.max_num_seqs * topk > sampled_rows:
             raise ValueError(
@@ -413,6 +427,11 @@ def validate_server_args(server_args: ServerArgs) -> None:
                 "depth (the draft noise key's row bits): --max-num-seqs * "
                 f"--speculative-eagle-topk must be <= {sampled_rows}, got "
                 f"{server_args.max_num_seqs} * {topk}"
+                + (
+                    " (exec mode 2 measures more under --sampling-backend greedy)"
+                    if mode == 2
+                    else ""
+                )
             )
     if chain and mode != 2:
         _validate_chain_rule_domain(server_args)
