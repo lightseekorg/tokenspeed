@@ -230,11 +230,14 @@ window. Prefill, the QKVG all-to-all rows, INT8 payloads, draft taps, the
 column-split intermediate exchange and each forward's last gather keep their
 exit waits.
 
-Batches below the reduce-scatter range complete their routes column-owned in
-one launch, with its own mailboxes and per-(token, owner) stages: rank q sums
+The column-owned path completes routes in one launch with its own mailboxes
+and per-(token, owner) stages. Rank q sums
 the partials of columns [512q, 512q + 512) of every route and publishes them
 with their partial sums of squares, then every rank normalizes, weights,
-and sums all columns.
+and sums all columns. The final BF16 sum preserves the sign of zero through
+the two-shot window (up to 43 rows). Only a full two-shot heap serves larger
+batches on this path. For rows 44 through 64, it converts negative zero to
+positive zero to match the token-owner gather.
 
 The owned-row prefill collectives (the QKVG all-to-all and the attention and
 expert reduce-scatters) take an explicit payload encoding. `bf16` pulls the

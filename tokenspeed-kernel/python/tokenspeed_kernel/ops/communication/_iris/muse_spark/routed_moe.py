@@ -757,8 +757,9 @@ def _iris_column_routes_finish(
         combined = gl.fma(selected, weight, combined)
     v_column = gl.arange(0, _SLICE_FEATURES, layout=combined.type.layout)
     result = combined.to(gl.bfloat16)
-    # Beyond the two-shot window the token-owner gather sends negative
-    # zero as positive zero. Match that output, leaving smaller rows alone.
+    # Only full heaps may exceed the two-shot window (see
+    # MuseIrisState._column_routes_max_rows), so its maximum is the
+    # threshold for matching the token-owner gather's positive zero.
     if rows > _TWO_SHOT_ELEMENTS // (8 * _ROUTE_FEATURES):
         result = _iris_sanitize_lamport_bf16(result)
     gl.store(
@@ -805,8 +806,9 @@ def iris_fused_lamport_column_routed_rmsnorm_sum(
     region holds [stage][slices from peers, completed slices from every rank,
     sums of squares] of 32-bit words for MAX_ROWS tokens. epochs[t, q] is the
     stage of token t's mailboxes for owner q's columns; only finisher (t, q)
-    advances it, after every local reader has used it. Negative zero is sent
-    as zero.
+    advances it, after every local reader has used it. Mailbox payloads
+    encode negative zero as positive zero. The final BF16 sum preserves the
+    sign of zero through the two-shot window and clears it above that window.
     """
     WORLD_SIZE: gl.constexpr = len(regions)
     gl.static_assert(WORLD_SIZE == 8)

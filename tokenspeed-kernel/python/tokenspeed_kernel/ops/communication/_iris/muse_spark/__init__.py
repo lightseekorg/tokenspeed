@@ -372,6 +372,8 @@ class MuseIrisState:
         if world_size != 8 or not owned_route_max_rows or not two_shot:
             return 0
         rows = two_shot // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH)
+        # The column finisher uses the full two-shot limit to decide when
+        # to clear negative zero. Only a full heap may cross that limit.
         if two_shot == ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS:
             rows = max(rows, _MUSE_COLUMN_ROUTES_MAX_ROWS)
         return min(rows, owned_route_max_rows)
@@ -2871,7 +2873,9 @@ class MuseIrisState:
         applies the routed RMSNorm (gain first; inverse RMS bitwise equal to
         the portable kernel's) and the weighted route sum (within one BF16 ULP
         of the portable kernel's). Returns independent BF16 ``[rows, 4096]``,
-        equal on every rank.
+        equal on every rank. The final BF16 sum retains the sign of zero
+        through the two-shot window. Above it, negative zero becomes
+        positive zero to match the token-owner gather.
         """
         rows = route_weights.shape[0]
         assert self.can_reduce_column_routed_rmsnorm_sum(rows)

@@ -86,3 +86,44 @@ def test_only_the_preparation_creates_the_heap(created_sizes) -> None:
     context = _iris.get_or_create_context(heap_size=300 * MiB)
     assert _iris.existing_context() is context
     assert created_sizes == [300 * MiB]
+
+
+@pytest.mark.parametrize(
+    ("world_size", "max_numel", "owned_rows", "column_rows"),
+    [
+        (8, 171 * 8192, 64, 42),
+        (8, 172 * 8192, 64, 64),
+        (8, 172 * 8192, 51, 51),
+        (4, 172 * 8192, 64, 0),
+    ],
+)
+def test_muse_column_route_capacity_and_heap(
+    world_size, max_numel, owned_rows, column_rows
+) -> None:
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
+
+    assert (
+        MuseIrisState._column_routes_max_rows(
+            max_numel,
+            world_size=world_size,
+            enable_lamport=True,
+            owned_route_max_rows=owned_rows,
+        )
+        == column_rows
+    )
+
+    def heap(rows):
+        return MuseIrisState.heap_bytes(
+            max_numel,
+            world_size=world_size,
+            enable_lamport=True,
+            owned_route_max_rows=rows,
+            intermediate_gather_max_rows=0,
+            int8_payloads=False,
+        )
+
+    # With one row already reserved, only route staging and mailboxes grow.
+    # Each TP8 mailbox stage holds 15 packed slices and 8 x 8 x 8 square sums.
+    staging = (owned_rows - 1) * 8 * 4096 * 2
+    mailbox = max(0, column_rows - 1) * 3 * (15 * 2048 + 8 * 8 * 8) * 4
+    assert heap(owned_rows) - heap(1) == staging + mailbox
