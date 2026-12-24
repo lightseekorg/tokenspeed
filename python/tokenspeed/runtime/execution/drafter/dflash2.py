@@ -443,10 +443,6 @@ class DFlash2(DFlash):
             raise RuntimeError("The DFlash2 selector requires bound proposal tables")
         point_rows = self._point_rows
         if point_rows is not None:
-            if step is not None:
-                # Per-step launches carry chain validity in the tables, which
-                # the point walk shares across rows.
-                raise RuntimeError("The point walk takes the whole chain at once")
             pool_indices = table_rows = point_rows[:bs]
         else:
             pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
@@ -479,7 +475,7 @@ class DFlash2(DFlash):
         if step is None:
             dflash2_sample_path(*walk_args, point_ids=point_rows is not None)
         else:
-            dflash2_sample_step(*walk_args, step=step)
+            dflash2_sample_step(*walk_args, step=step, point_ids=point_rows is not None)
         if point_rows is not None:
             return
         if step is not None and step != self.spec_num_tokens - 2:

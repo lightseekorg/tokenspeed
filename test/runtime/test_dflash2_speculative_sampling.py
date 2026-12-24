@@ -753,17 +753,9 @@ def test_greedy_dflash2_publishes_ids_without_a_dense_q():
     assert states.draft_probs is None and states.future_draft_q is None
     assert states.draft_sample_ids.shape == (POOL + 1, STEPS)
     assert drafter.draft_sampler is None and drafter._pick_logits is None
-    # The point walk writes no tables, so it binds one placeholder row.
+    # The point walk neither reads nor writes tables, so it binds one
+    # placeholder row.
     assert drafter._draft_q.q.shape == (1, STEPS, K)
-    # A per-step walk would carry chain validity in that shared row.
-    with pytest.raises(RuntimeError, match="whole chain"):
-        drafter._walk(
-            torch.empty(1, STEPS, K),
-            torch.empty(1, K),
-            torch.zeros(1),
-            torch.empty(1, N),
-            step=0,
-        )
 
 
 def test_greedy_dflash2_keeps_dense_rows_for_adaptive_verify():
@@ -806,6 +798,27 @@ def test_the_point_walk_proposes_the_dense_walks_ids(ties):
         assert not states.invalid_draft_rows(slots, outs[1][:, 1:]).any()
         if ties == "chosen":
             assert outs[0].tolist() == [[5, 3, 30, 1]] * 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_the_per_step_point_walk_matches_the_whole_chain():
+    """A head that draws step by step gets the whole-chain point tokens."""
+    drafter, _ = _greedy_dflash2("cuda")
+    batch = torch.arange(2, device="cuda")
+    for seed in range(8):
+        ids, scores, anchors = _lattice(seed)
+        scores = scores.round()  # Most steps tie; both go to the lowest id.
+        whole, stepped = (
+            torch.zeros(2, N, dtype=torch.int32, device="cuda") for _ in range(2)
+        )
+        drafter._walk(ids, scores, anchors, whole, step=None)
+        lane = torch.zeros_like(batch)
+        for step in range(STEPS):
+            token = drafter._sample_candidate_step(
+                ids, scores[batch, step, lane], anchors, stepped, step=step
+            )
+            lane = (ids[:, step] == token[:, None]).int().argmax(dim=1)
+        assert torch.equal(stepped, whole)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

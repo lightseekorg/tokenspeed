@@ -315,8 +315,15 @@ def _walk(
                 else nullcontext()
             )
             with check:
-                dflash2_sample_step(candidate_ids, row, *args, step=step)
-            previous = pos[pools.table_rows, step + 1].long()
+                dflash2_sample_step(
+                    candidate_ids, row, *args, step=step, point_ids=point_ids
+                )
+            if point_ids:
+                # Point steps record no lane; the next row follows the token.
+                picked = tokens[:, step + 1].long().unsqueeze(1)
+                previous = (candidate_ids[:, step].long() == picked).int().argmax(1)
+            else:
+                previous = pos[pools.table_rows, step + 1].long()
             assert (tokens[:, step + 2 :] == -5).all()
             assert (q[:, step + 1 :] == -1).all()
     else:
@@ -433,6 +440,21 @@ def test_dflash2_incremental_walk_matches_full_path(steps, width, device):
             assert torch.equal(result, reference)
 
 
+@pytest.mark.parametrize(("steps", "width"), [(1, 3), (5, 6), (7, 16)])
+def test_dflash2_incremental_point_walk_matches_full_path(steps, width, device):
+    ids, scores, anchors = _lattice(6, steps, width, device, seed=23)
+    pools = _WalkPools([1.0] * 6, [1] * 6, [1.0] * 6, device=device)
+    # All-tied rows take the lowest id; a non-finite last step stores -1
+    # without any state carried from the earlier launches.
+    scores[0].zero_()
+    scores[2, steps - 1, :, -1] = float("nan")
+    expected = _walk(ids, scores, anchors, pools, point_ids=True)
+    actual = _walk(ids, scores, anchors, pools, point_ids=True, incremental=True)
+    assert torch.equal(actual, expected)
+    assert int(expected[2, steps]) == -1
+    assert expected[0, 1:].tolist() == ids[0].min(dim=1).values.tolist()
+
+
 def test_dflash2_sample_path_validates_step_and_score_shape(device: str) -> None:
     ids, scores, anchors = _lattice(2, 4, 5, device, seed=19)
     pools = _WalkPools([1.0, 0.8], [1, TOP_K_DISABLED], [1.0, 1.0], device=device)
@@ -457,9 +479,9 @@ def test_dflash2_sample_path_validates_step_and_score_shape(device: str) -> None
     row = scores[:, 0, 0].contiguous()
     for bad_step in (-1, 4, True, 0.0, None):
         with pytest.raises(ValueError, match="step must be"):
-            dflash2_sample_step(ids, row, *args, step=bad_step)
+            dflash2_sample_step(ids, row, *args, step=bad_step, point_ids=False)
     with pytest.raises(ValueError, match="scores shape"):
-        dflash2_sample_step(ids, scores, *args, step=0)
+        dflash2_sample_step(ids, scores, *args, step=0, point_ids=False)
     with pytest.raises(ValueError, match="scores shape"):
         dflash2_sample_path(ids, row, *args, point_ids=False)
 
