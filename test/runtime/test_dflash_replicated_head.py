@@ -18,10 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DFlash shares the target head. DFlash2's selector retains a replica.
+"""DFlash and regular DFlash2 share the target head across attention DP.
 
-The selector consumes rank-local full-vocabulary rows. Its head setup gathers
-the target's vocabulary shards once, before cache capacity is profiled.
+The regular DFlash2 path shares cross-DP head shards and exchanges per-shard
+top-k candidates (or full logits when shard geometry does not qualify). Only
+the monokernel fallback path retains a replicated head copy before cache
+capacity is profiled.
 
 The CPU tests use real heads, processor and shard geometry, substituting the
 process group and, for bitwise drafting, the GPU GEMM.
