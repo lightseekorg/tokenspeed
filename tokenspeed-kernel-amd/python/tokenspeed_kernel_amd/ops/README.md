@@ -5354,6 +5354,10 @@ banks keep the kernel above.
   stream through three LDS slots, one in use, one ready and one refilling.
   `scaled_upcast` turns their codes and exponents into BF16.
 
+The GEMMs and the quantizers around them change variants with the row count.
+During startup, the caller compiles every variant for each bank, up to the
+largest row count that startup runs.
+
 Both kernels take whole tiles only and run two programs per CU. The prefill
 kernel needs 248 of the 256 VGPRs that this allows. It spills with 1024
 experts, so a new bank shape needs a register check and a time measurement

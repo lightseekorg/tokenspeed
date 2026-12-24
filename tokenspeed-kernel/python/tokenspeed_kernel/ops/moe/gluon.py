@@ -193,9 +193,11 @@ if platform.is_amd:
     # Experts, gate/up rows, hidden width, intermediate width and routes per
     # token of the bank on which the prefill and decode GEMMs were timed.
     _TIMED_MXFP8_BANK = (256, 512, 6144, 256, 8)
-    # A row count of each choice that _block_scaled_route_matmuls makes for it.
-    _TIMED_MXFP8_BANK_WARMUP_ROWS = (1, 64, 128, 512, 1024, 2048, 4096)
-    _warmed_mxfp8_bank_devices: set[torch.device] = set()
+    # Together these row counts compile every GEMM that _block_scaled_route_matmuls
+    # selects and every variant of the quantizers around it, for any bank.
+    _ROUTE_WARMUP_ROWS = (1, 64, 128, 512, 1024, 2048, 4096)
+    # The largest row count that startup ran, by device and compiled bank.
+    _warmed_route_rows: dict[tuple, int] = {}
 
     def _block_scaled_route_matmuls(
         rows: int, formats: tuple[str, str], timed_bank: bool, w13_tiled: bool
@@ -319,21 +321,30 @@ if platform.is_amd:
                 bf16_activations=bf16_activations,
             )
 
-        if (
-            timed_bank
-            and is_warming_up()
-            and x.device not in _warmed_mxfp8_bank_devices
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            # The startup forwards do not reach every choice of GEMMs.
-            for rows in _TIMED_MXFP8_BANK_WARMUP_ROWS:
-                apply(
-                    x.new_zeros((rows, x.shape[1])),
-                    weights.new_zeros((rows, ids.shape[1])),
-                    ids.new_zeros((rows, ids.shape[1])),
-                    None,
-                )
-            _warmed_mxfp8_bank_devices.add(x.device)
+        if is_warming_up() and not torch.cuda.is_current_stream_capturing():
+            # Startup runs few row counts, but its largest one bounds serving.
+            bank = (
+                x.device,
+                formats,
+                w13.shape,
+                w2.shape,
+                ids.shape[1],
+                w13_tiled,
+                gate_cap,
+                up_cap,
+                zero_remote_routes,
+                fold_slots,
+            )
+            warmed = _warmed_route_rows.get(bank, 0)
+            for rows in _ROUTE_WARMUP_ROWS:
+                if warmed < rows <= x.shape[0]:
+                    apply(
+                        x.new_zeros((rows, x.shape[1])),
+                        weights.new_zeros((rows, ids.shape[1])),
+                        ids.new_zeros((rows, ids.shape[1])),
+                        None,
+                    )
+            _warmed_route_rows[bank] = max(warmed, x.shape[0])
         return apply(x, weights, ids, fold_into)
 
 

@@ -505,40 +505,44 @@ def test_gfx950_timed_bank_kernels_keep_the_bits(monkeypatch, routing):
 
 
 @gfx950
-def test_gfx950_startup_compiles_every_gemm_of_the_timed_bank():
-    from tokenspeed_kernel.ops.moe import gluon
+@pytest.mark.parametrize(
+    ("experts", "local", "hidden", "ispp"),
+    [
+        pytest.param(256, 256, 6144, 256, id="timed"),
+        pytest.param(16, 16, 512, 512, id="tiled"),
+        pytest.param(16, 4, 160, 64, id="ep-untiled"),
+    ],
+)
+def test_gfx950_startup_compiles_every_row_class(experts, local, hidden, ispp):
+    from tokenspeed_kernel.ops.moe._triton.block_scaled import (
+        _route_and_block_quantize,
+        _swiglu_quantize,
+    )
     from tokenspeed_kernel.ops.tuning import kernel_warmup
     from tokenspeed_kernel_amd.ops.gfx950.moe import block_scaled as mm
 
     generator = torch.Generator(device="cuda").manual_seed(32)
-    _, rank, plan = _gpu_rank(256, 256, 6144, 256, 0, generator)
-    x = torch.randn((8192, 6144), generator=generator, device="cuda").bfloat16()
-    weights, ids = _routing(8192, 256, 8, "cuda", generator)
-    gluon._warmed_mxfp8_bank_devices.clear()
+    _, rank, plan = _gpu_rank(experts, local, hidden, ispp, 0, generator)
+    x = torch.randn((8192, hidden), generator=generator, device="cuda").bfloat16()
+    weights, ids = _routing(8192, experts, 8, "cuda", generator)
+
+    def run(rows):
+        _apply(plan, rank, x[:rows], weights[:rows], ids[:rows])
+
+    # A small forward first must not hide the classes above it.
     with kernel_warmup(enabled=True, decode_bounds=None):
-        _apply(plan, rank, x[:16], weights[:16], ids[:16])
+        run(24)
+        run(8192)
+    edges = (16, 32, 64, 128, 512, 1024, 2048, 4096)
     with assert_no_triton_compile(
+        _route_and_block_quantize,
+        _swiglu_quantize,
         mm.gluon_block_scaled_moe_routes_mm_gfx950,
         mm.gluon_mxfp8_moe_routes_decode_mm_gfx950,
         mm.gluon_mxfp8_moe_routes_prefill_mm_gfx950,
     ):
-        for rows in (
-            1,
-            31,
-            32,
-            63,
-            64,
-            128,
-            129,
-            511,
-            512,
-            1023,
-            1024,
-            2048,
-            4096,
-            8192,
-        ):
-            _apply(plan, rank, x[:rows], weights[:rows], ids[:rows])
+        for rows in (1, *(edge + step for edge in edges for step in (-1, 0, 1))):
+            run(rows)
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="the rule loads with the AMD kernels")
