@@ -548,6 +548,31 @@ def prepare_all_reduce_lane(
     return backend.prepare_all_reduce_lane(group, hidden_dim)
 
 
+def prepare_token_rsag(
+    group: Group, width: int, max_rows: int, backend: CommBackend | None = None
+) -> bool:
+    """Prepare backend-owned states for small token reduce-scatters and all-gathers.
+
+    Collective: every rank of ``group`` calls in the same order with the same
+    arguments, before cache planning and graph capture. ``token_reduce_scatter``,
+    ``token_all_gather`` and ``acquire_token_reduce_scatter_input`` then take
+    the states for calls of at most ``max_rows`` rows per rank.
+
+    Args:
+        group: Global ranks of the collectives.
+        width: Row width in elements.
+        max_rows: Rows per rank the states serve; larger calls keep the
+            ordinary token collectives.
+        backend: Backend to prepare, or ``None`` for the global backend.
+
+    Returns:
+        Whether the backend prepared dedicated states.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_token_rsag(group, width, max_rows)
+
+
 def prepare_shard_exchange(
     group: Group,
     channels: int,

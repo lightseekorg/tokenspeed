@@ -241,6 +241,46 @@ class TestAutoBackendTopology:
         assert result == "nccl-result"
         getattr(backend._rsag, method).assert_not_called()
 
+    @pytest.mark.parametrize("deterministic", [False, True])
+    @pytest.mark.parametrize("rows", [4, 5])
+    @pytest.mark.parametrize("method", ["token_all_gather", "token_reduce_scatter"])
+    def test_prepared_one_shot_token_ops_serve_up_to_their_capacity(
+        self, backend, monkeypatch, method, rows, deterministic
+    ):
+        from tokenspeed.runtime.distributed.comm_backend.auto import (
+            AutoBackend,
+            _OneShotTokenStates,
+        )
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        monkeypatch.setitem(
+            global_server_args_dict, "force_deterministic_rsag", deterministic
+        )
+        group = (0, 1, 2, 3)
+        backend._token_rsag[(group, 256)] = _OneShotTokenStates(
+            Mock(max_rows=4), Mock(max_rows=4)
+        )
+        one_shot = Mock(return_value="one-shot-result")
+        kernel = (
+            "_one_shot_token_all_gather"
+            if method == "token_all_gather"
+            else "_one_shot_token_reduce_scatter"
+        )
+        monkeypatch.setattr(AutoBackend, kernel, staticmethod(one_shot))
+        getattr(backend._rsag, method).return_value = "rsag-result"
+        getattr(backend._nccl, method).return_value = "nccl-result"
+        tensor = torch.empty(rows, 256, dtype=torch.bfloat16)
+
+        result = getattr(backend, method)(tensor, group, [rows] * 4)
+
+        if deterministic:
+            assert result == "nccl-result"
+        elif rows <= 4:
+            assert result == "one-shot-result"
+        else:
+            assert result == "rsag-result"
+        assert one_shot.called == (rows <= 4 and not deterministic)
+
     @pytest.mark.parametrize("method", ["token_all_gather", "token_reduce_scatter"])
     def test_node_local_token_ops_use_rsag(self, backend, method):
         tensor = Mock()
@@ -1063,12 +1103,13 @@ def _test_token_ops(rank, world_size, device, group, ref_group):
     assert gathered.shape[0] == total_tokens
 
 
-def _test_decode_rsag(rank, world_size, device, group, ref_group):
+def _test_decode_rsag(rank, world_size, device, group, ref_group, *, one_shot=False):
     from tokenspeed_kernel.workspace import register_workspace_region
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
     from tokenspeed.runtime.distributed.comm_ops import (
         acquire_token_reduce_scatter_input,
+        prepare_token_rsag,
         token_all_gather,
         token_reduce_scatter,
     )
@@ -1092,6 +1133,17 @@ def _test_decode_rsag(rank, world_size, device, group, ref_group):
     global_server_args_dict.update(
         force_deterministic_rsag=False, max_num_seqs=2, chunked_prefill_size=8
     )
+    if one_shot:
+        # The decode tail's uneven slices pad into the one-shot states' rows.
+        assert prepare_token_rsag(group, 256, max(counts), backend)
+        assert not prepare_token_rsag(group, 256, max(counts) + 1, backend)
+        with saver.named_region("runtime_states"):
+            even = torch.ones(2 * world_size, 256, device=device, dtype=torch.bfloat16)
+        borrowed = acquire_token_reduce_scatter_input(even, group, backend)
+        borrowed.fill_(rank + 1)
+        owned = token_reduce_scatter(borrowed, group, [2] * world_size, backend)
+        assert (owned == world_size * (world_size + 1) // 2).all()
+        del owned
     # Hidden-dimension gather and token RS can first select RSAG while serving.
     previous = torch.cuda.get_sync_debug_mode()
     try:
@@ -1103,7 +1155,8 @@ def _test_decode_rsag(rank, world_size, device, group, ref_group):
     assert torch.equal(gathered, torch.cat([prefix] * world_size, dim=1))
     # An ordinary RS stages its input in the same buffer the projection borrows.
     rs_input = acquire_token_reduce_scatter_input(prefix, group, backend)
-    assert torch.equal(rs_input, prefix)
+    if not one_shot:
+        assert torch.equal(rs_input, prefix)
     larger = prefix[:1].expand(9, -1)
     assert acquire_token_reduce_scatter_input(larger, group, backend) is None
 
@@ -1454,6 +1507,13 @@ class TestCommOps:
         memory_saver = pytest.importorskip("torch_memory_saver")
         with memory_saver.configure_subprocess():
             _run(2, _test_decode_rsag)
+
+    def test_decode_one_shot_rsag_replay_and_release(self):
+        if torch.cuda.device_count() < 2 or torch.version.hip is not None:
+            pytest.skip("requires NVIDIA peer access and CUDA memory saver")
+        memory_saver = pytest.importorskip("torch_memory_saver")
+        with memory_saver.configure_subprocess():
+            _run(2, partial(_test_decode_rsag, one_shot=True))
 
     @pytest.mark.parametrize("world_size", WORLD_SIZES)
     def test_fused_ops(self, world_size):

@@ -133,6 +133,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather,
     all_reduce,
     can_acquire_all_reduce_outputs,
+    prepare_token_rsag,
     reduce_scatter,
     token_all_gather,
     token_reduce_scatter,
@@ -6242,6 +6243,23 @@ class KimiLinearForCausalLM(BaseCausalLM):
             )
             prepared = (
                 attn_comm.prepare_attnres_junction(min(max_num_tokens, decode_rows))
+                or prepared
+            )
+        if self.mapping.attn.has_dp and self.mapping.attn.tp_size > 1:
+            # The attention-DP MoE tail moves decode rows over attention TP.
+            decode_rows = (
+                global_server_args_dict["max_num_seqs"]
+                // self.mapping.attn.dp_size
+                * _decode_verify_width()
+            )
+            prepared = (
+                prepare_token_rsag(
+                    self.mapping.attn.tp_group,
+                    self.config.hidden_size,
+                    ceil_div(
+                        min(max_num_tokens, decode_rows), self.mapping.attn.tp_size
+                    ),
+                )
                 or prepared
             )
         prepared = self._prepare_decode_chain() or prepared

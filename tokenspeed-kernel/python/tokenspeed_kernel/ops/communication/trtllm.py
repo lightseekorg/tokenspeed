@@ -2098,8 +2098,8 @@ if current_platform().is_nvidia:
                 (self.tp_size * max_rows, hidden), dtype=torch.bfloat16, device=device
             )
 
-        def gather(self, inputs):
-            """Return borrowed [TP*M,H] BF16 rows, valid until the next gather."""
+        def gather(self, inputs, out=None):
+            """Return [TP*M,H] BF16 rows: ``out``, or borrowed until the next gather."""
             if (
                 inputs.dtype != torch.bfloat16
                 or not inputs.is_contiguous()
@@ -2107,10 +2107,18 @@ if current_platform().is_nvidia:
                 or not 0 < inputs.shape[0] <= self.max_rows
             ):
                 raise ValueError("Invalid TRT-LLM AllGather input")
+            rows = self.tp_size * inputs.shape[0]
+            if out is None:
+                out = self.out[:rows]
+            elif (
+                out.shape != (rows, self.hidden)
+                or out.dtype != torch.bfloat16
+                or not out.is_contiguous()
+            ):
+                raise ValueError("Invalid TRT-LLM AllGather destination")
             from tokenspeed_kernel.thirdparty.cuda.trtllm import trtllm_allgather_fusion
 
             local = inputs.view(-1, self.kernel_hidden)
-            out = self.out[: self.tp_size * inputs.shape[0]]
             trtllm_allgather_fusion(
                 allgather_in=local,
                 world_size=self.tp_size,
@@ -2241,13 +2249,14 @@ if current_platform().is_nvidia:
         solution="trtllm",
         signatures=format_signatures(("inputs",), "dense", {torch.bfloat16}),
     )
-    def trtllm_allgather(state, inputs):
-        """Gather BF16 [M,H] rows into borrowed [TP*M,H] subgroup-rank order.
+    def trtllm_allgather(state, inputs, out=None):
+        """Gather BF16 [M,H] rows into [TP*M,H] subgroup-rank order.
 
         state is a preallocated TrtllmAllGatherState. All peers call on one
-        serialized stream; finish reading the returned view before the next call.
+        serialized stream. The rows land in ``out``, contiguous [TP*M,H] BF16,
+        or else in a borrowed view; finish reading it before the next call.
         """
-        return state.gather(inputs)
+        return state.gather(inputs, out)
 
     class TrtllmReduceScatterState:
         """Own peer scratch shared by sequential layers, not by concurrent streams.

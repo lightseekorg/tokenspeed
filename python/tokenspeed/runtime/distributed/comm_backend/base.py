@@ -116,6 +116,12 @@ class CommBackend(ABC):
         """
         return False
 
+    def prepare_token_rsag(self, group: Group, width: int, max_rows: int) -> bool:
+        """Collectively prepare one-shot states for token reduce-scatters and
+        all-gathers of ``width``-wide rows, up to ``max_rows`` rows per rank;
+        False keeps the backend's ordinary token collectives."""
+        return False
+
     def prepare_shard_exchange(
         self, group: Group, channels: int, max_rows: int, dtype: torch.dtype
     ) -> bool:
