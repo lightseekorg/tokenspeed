@@ -528,7 +528,7 @@ program reads all of them, so both weight streams finish together.
 ### gfx950 dense BF16 decode GEMV
 
 `gluon_gemv_a16w16_gfx950` (`gemm/fp16/gemv.py`) computes `x @ w.T` for
-decode batches, `1 <= M <= 16`, with one program per CU.
+decode batches, `1 <= M <= 64`, with one program per CU.
 
 #### Contract
 
@@ -536,20 +536,22 @@ decode batches, `1 <= M <= 16`, with one program per CU.
   of `x`'s dtype (BF16 or FP16), `out` an `[M, N]` destination with unit
   inner stride; `K` is a multiple of 16 and at least 64.
 - Automatic selection (`gemm.mv`, which `gemm.mm` takes for BF16 decode rows)
-  uses it only for the `(N, K)` shapes and M buckets (1, 2-4, 5-16) listed in
-  `_PREFERRED_BUCKETS`, where it beat the default (Torch's skinny GEMM at one
-  row, the decode GEMM or hipBLASLt above) in cold-cache standalone sweeps
-  (Qwen4-35B-A3B TP1: the MTP draft layer's shared expert, gate|up 1024 x
-  2048 and down 2048 x 512, at 1-16 rows, 0.64-0.85x of hipBLASLt; the down's
-  1-4 rows tie it at the 3.7 us launch floor). Direct calls take any
-  supported shape.
+  uses it only for the `(N, K)` shapes and M buckets (1, 2-4, 5-16, 17-32,
+  33-64) listed in `_PREFERRED_BUCKETS`, where it beat the default (Torch's
+  skinny GEMM at one row, the decode GEMM or hipBLASLt above) in cold-cache
+  standalone sweeps (Qwen4-35B-A3B TP1: the MTP draft layer's shared expert,
+  gate|up 1024 x 2048 and down 2048 x 512, at 1-16 rows, 0.64-0.85x of
+  hipBLASLt; the down's 1-4 rows tie it at the 3.7 us launch floor). Past 16
+  rows only the GLM-5.3-Flash KDA output-gate up projection (2048 x 128,
+  whose row-strided input no other kernel takes) lists buckets. Direct calls
+  take any supported shape.
 - Two rows of a shape with a measured row-CTA tile (`_ROWS_CONFIGS`) keep
   that tile.
-- One binary per (shape, M bucket): M = 1, and M = 2-16 (M = 2-4 and 5-16
-  for other outputs wider than 32 columns a CU). Shapes in
-  `_ROWS_PER_PROGRAM` may take a tile height of their own for the row
-  buckets 1, 2-4, 5-8 and 9-16, and then one binary per such bucket. `M` and
-  `N` are runtime arguments.
+- One binary per (shape, M bucket): M = 1, M = 2-16 (M = 2-4 and 5-16
+  for other outputs wider than 32 columns a CU), M = 17-32 and M = 33-64.
+  Shapes in `_ROWS_PER_PROGRAM` may take a tile height of their own for the
+  row buckets 1, 2-4, 5-8 and 9-16, and then one binary per such bucket. `M`
+  and `N` are runtime arguments.
 
 #### Algorithm
 
@@ -581,6 +583,15 @@ output's MFMA chain is fixed by the constexprs alone.
   wave, so the waves split every K iteration and reduce through LDS once;
   weights load K-contiguous and reach the operand layout through LDS. K >= 8192
   uses eight waves instead of four.
+- M = 17-64 (tall MFMA tile): the same tile over 32 or 64 rows. Every
+  program reads all M activation rows, so a program takes 16 to 32 columns
+  (never a half-empty 16-column block), and the per-wave K step shrinks to
+  keep the activation tile within 128 bytes a lane (as in the FP8-weight
+  GEMV) and to K over the waves for a short K (32 a wave at K = 128, where
+  the 16-row tile's 64 idles two waves).
+  On weight-bound shapes the activation re-reads make it slower than the
+  decode and pipelined GEMMs (the 6416 x 4096 KDA projection: 17.0 against
+  14.4 us at 17 rows, MI350X), so selection lists only short-K shapes.
 - Weight loads are streaming (`.cg`). K loops are unrolled: a loop-carried
   register copy of a pending load waits for the load and serializes the chunks.
 
