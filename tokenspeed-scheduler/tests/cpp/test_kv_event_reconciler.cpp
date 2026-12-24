@@ -121,7 +121,14 @@ TEST(KvEventReconcilerTest, DetachesMutationSinkOnTeardownBeforeCoordinatorDestr
         EXPECT_TRUE(disabled.DrainBatch(/*disk_routes_enabled=*/false).Empty());
     }
     EXPECT_TRUE(static_cast<bool>(coordinator.Store().MutationSink()));
+    Request probe_req(RequestSpec{.request_id = "external_sink_probe", .tokens = {9, 10, 11, 12}}, kPageTokens,
+                      /*awaits_bootstrap=*/false);
+    PublishPages(coordinator, /*reconciler=*/nullptr, probe_req, probe_req.PromptPrefixHashes(), /*num_tokens=*/4,
+                 std::nullopt);
+    EXPECT_GT(external_sink_calls, 0);
     coordinator.SetCacheMutationSink(nullptr);
+    ASSERT_TRUE(coordinator.ClearCache());
+    const int calls_before_enabled = external_sink_calls;
 
     Request request(RequestSpec{.request_id = "teardown", .tokens = {1, 2, 3, 4}}, kPageTokens,
                     /*awaits_bootstrap=*/false);
@@ -138,7 +145,7 @@ TEST(KvEventReconcilerTest, DetachesMutationSinkOnTeardownBeforeCoordinatorDestr
     // in coordinator so later mutations and coordinator teardown never call into it.
     EXPECT_FALSE(static_cast<bool>(coordinator.Store().MutationSink()));
     EXPECT_TRUE(coordinator.ClearCache());
-    EXPECT_EQ(external_sink_calls, 0);
+    EXPECT_EQ(external_sink_calls, calls_before_enabled);
 }
 
 TEST(KvEventReconcilerTest, ReconcilesDirtyBoundariesCoalescesWithinRoundAndDropsUnpublishedDescriptors) {

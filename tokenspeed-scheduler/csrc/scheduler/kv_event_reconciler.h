@@ -55,25 +55,43 @@ public:
 
     // Exclusive consumer of coordinator boundary route refreshes.
     KvEventBatch DrainBatch(bool disk_routes_enabled);
-    std::vector<KvCacheEvent> DrainEvents(bool disk_routes_enabled);
 
     void ClearUndescribedLowerTier() noexcept { undescribed_lower_tier_.clear(); }
 
+    // Registers the descriptors of full pages [first_page, past_end_page).
     void RegisterPrefixPages(Request& request, std::span<const std::string> prefix_hashes, std::int32_t first_page,
                              std::int32_t past_end_page);
+    // Registers descriptors for candidate prefix pages that are already
+    // resident on Host/Disk without a local descriptor (e.g., an L3 read into
+    // Host after local eviction when a partial State read prevented a Host
+    // admission extension), while still skipping genuinely absent cold pages.
     void RegisterUndescribedLowerTierPages(Request& request, std::span<const std::string> prefix_hashes);
+    // The descriptors a publication mutates: its full pages from the first it
+    // registers an entry under (CacheCoordinator::FirstPublishedPage) and, at
+    // a tail, the partial page under its tail hash (token_ids = the rows below
+    // T, parent = the last full page).
     void RegisterPublication(Request& request, std::span<const std::string> prefix_hashes,
                              const CompletedPages& completed);
+    // The boundaries (in tokens) of the tails an image's published slots sit
+    // at, read off their descriptors at the retraction (none with the feed
+    // off): the restore republishes such a slot after a drain may have
+    // dropped its descriptor.
     std::vector<std::int32_t> TailsOf(const RetractionImage& image) const;
+    // The descriptors a restore's ACK mutates when it republishes the image's
+    // L2 slots: the whole prefix chain and the image's tails (TailsOf).
+    // A drain dropped them when the victim's pages left the Device.
     void RegisterRestore(Request& request, std::span<const std::string> prefix_hashes,
                          std::span<const std::int32_t> tails);
-    void RegisterTail(Request& request, std::span<const std::string> prefix_hashes, const TailPublication& tail);
 
 private:
     struct Boundary {
         ContentHash content_hash{};
         KvEventDescriptorRef stored{};
+        // Position in the prefix chain (page index). Consumers resolve a
+        // Stored event's parent_block_hash on receipt, so DrainBatch
+        // orders each batch by depth rather than by mutation order.
         std::int32_t depth{0};
+        // Out on each medium (KvEventMedium order).
         std::array<bool, kNumKvEventMedia> published{};
         bool needs_reconcile{false};
         Boundary* next_free{nullptr};
@@ -83,6 +101,8 @@ private:
         const ContentHash& operator()(const Boundary* boundary) const noexcept { return boundary->content_hash; }
     };
 
+    // The descriptor of `tail` past the full pages `prefix_hashes`.
+    void registerTail(Request& request, std::span<const std::string> prefix_hashes, const TailPublication& tail);
     void onBoundaryMutation(const ContentHash& content_hash);
     void onLowerTierResidencyChange(const ContentHash& content_hash);
     Boundary* acquireBoundarySlot(const ContentHash& content_hash, KvEventDescriptorRef stored, std::int32_t depth);
@@ -92,13 +112,32 @@ private:
     CacheCoordinator& coordinator_;
     std::int32_t prefix_granularity_{0};
     bool enabled_{false};
+    // What the prefix index cannot tell us about a boundary: the token
+    // descriptor the external event carries, and whether that event is
+    // currently out (a BlockStored not yet followed by its BlockRemoved).
+    // Residency itself is the coordinator's answer, never mirrored here.
+    // Cache mutations and registrations only mark a boundary for reconcile;
+    // DrainBatch reconciles each marked boundary against its residency on
+    // the Device and on the Host, so the order of evictions and publications
+    // inside one admission does not matter. After a drain, a descriptor exists
+    // exactly for the boundaries with any Device cached child, including State
+    // entries excluded from routing residency, or any Host entry or pending
+    // Host store: their later mutations still need the descriptor.
     // Declared before `boundaries_` so the pointer index is destroyed before its nodes.
     std::deque<Boundary> boundary_storage_;
     Boundary* free_boundaries_{nullptr};
     FlatPointerIndex<Boundary*, ContentHash, BoundaryKey, std::hash<ContentHash>> boundaries_{nullptr};
+    // The boundaries marked for reconcile. Mutations mark them in whatever
+    // order the coordinator touches pages (evictions run suffix-first), so
+    // this order carries no meaning; DrainBatch sorts the batch.
     std::vector<Boundary*> boundaries_to_reconcile_;
     std::vector<KvEventMutation> mutations_;
     KvEventPrefixView prefix_view_;
+    // Tracks boundaries currently holding lower-tier (Host/Disk) residency with
+    // no local KV-event descriptor (such as an L3 read into Host after local
+    // eviction). Entries are added/removed by kLowerTierResidency notifications
+    // and erased once a prompt registers their descriptor, so unrelated cold
+    // admissions stay O(1) even while Host/Disk remain warm.
     std::unordered_set<ContentHash> undescribed_lower_tier_;
 };
 

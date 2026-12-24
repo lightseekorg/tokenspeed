@@ -58,10 +58,6 @@ KvEventReconciler::~KvEventReconciler() {
     }
 }
 
-std::vector<KvCacheEvent> KvEventReconciler::DrainEvents(bool disk_routes_enabled) {
-    return DrainBatch(disk_routes_enabled).ToEvents();
-}
-
 KvEventBatch KvEventReconciler::DrainBatch(bool disk_routes_enabled) {
     if (!enabled_) {
         return {};
@@ -196,12 +192,18 @@ void KvEventReconciler::RegisterPublication(Request& request, std::span<const st
     if (!enabled_) {
         return;
     }
+    // Pages below the new ones keep their descriptors while the request's own
+    // published blocks hold them on the Device -- not after a restore brought
+    // the request back on unpublished copies -- so the range starts at the
+    // first page the publication registers an entry under.
     const auto num_pages = static_cast<std::int32_t>(prefix_hashes.size());
     const std::int32_t first_page = coordinator_.FirstPublishedPage(completed);
     RegisterPrefixPages(request, prefix_hashes, first_page, num_pages);
+    // A sliding group's sink blocks are registered again under the pages
+    // that hold them, below the window's.
     RegisterPrefixPages(request, prefix_hashes, 0, std::min(coordinator_.PublishedSinkPages(completed), first_page));
     if (completed.tail) {
-        RegisterTail(request, prefix_hashes, *completed.tail);
+        registerTail(request, prefix_hashes, *completed.tail);
     }
 }
 
@@ -215,6 +217,8 @@ std::vector<std::int32_t> KvEventReconciler::TailsOf(const RetractionImage& imag
             if (!slot.InHostCache()) {
                 continue;
             }
+            // A published slot's boundary is on the Device, so it has its
+            // descriptor; one with fewer tokens than a page is a tail's.
             const Boundary* boundary = boundaries_.Find(slot.key.content_hash);
             FatalCheck(boundary != nullptr, "an imaged published slot has no KV event descriptor");
             const auto tail_tokens = static_cast<std::int32_t>(boundary->stored->token_ids.size());
@@ -240,11 +244,11 @@ void KvEventReconciler::RegisterRestore(Request& request, std::span<const std::s
         const std::optional<TailPublication> tail =
             request.TailPublicationAt(boundary, pages.empty() ? std::string{} : pages.back());
         _assert(tail.has_value(), "an imaged tail lies strictly inside a page");
-        RegisterTail(request, pages, *tail);
+        registerTail(request, pages, *tail);
     }
 }
 
-void KvEventReconciler::RegisterTail(Request& request, std::span<const std::string> prefix_hashes,
+void KvEventReconciler::registerTail(Request& request, std::span<const std::string> prefix_hashes,
                                      const TailPublication& tail) {
     if (!enabled_) {
         return;
