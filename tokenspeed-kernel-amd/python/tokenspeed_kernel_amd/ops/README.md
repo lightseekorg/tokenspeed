@@ -104,6 +104,19 @@ direct-to-LDS loads reach 5.8–5.9 TB/s, and operand-layout loads reach
 
 ## GEMM
 
+### gfx1151 small BF16 projections
+
+`gluon_mm_bf16_decode_gfx1151` reads the original contiguous BF16
+`[N, 2048]` weights for `N = 12352` or `248320`. It accepts one or two
+activation rows and a contiguous BF16 result. The operands and result need
+32-byte alignment. Tuned hipBLASLt replays keep the library path.
+
+One wave produces 16 output channels. It prefetches the next 128 columns
+while the current tile accumulates in FP32 with WMMA. Each wave starts
+one tile later than its predecessor and wraps around K, matching the block
+order of the tested default library solution. It stores only the valid
+columns of the transposed result and needs no second copy of the weights.
+
 ### gfx950 BF16 projections with FP32 output
 
 `gfx950/gemm/fp16/fp32_output.py` returns FP32 output for the measured `[N,K]`
