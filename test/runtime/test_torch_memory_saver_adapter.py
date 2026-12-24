@@ -605,12 +605,20 @@ def _check_managed_metadata_on_cuda():
     rows.publish((5,))
     counts = rows.source_token_counts
     retained = [(table, address, expected), (counts, counts.data_ptr(), counts.cpu())]
-    for count, host_tables in ((1, False), (257, True), (3, False)):
+    # Keep views across growth and transitions between direct uploads and
+    # expansion of windows with reclaimed prefixes.
+    for count, host_tables, first_col in (
+        (1, False, 0),
+        (257, True, 0),
+        (3, False, 7),
+        (3, False, 0),
+    ):
+        columns = first_col + 2
         arrays = np.ones((count, 2), dtype=np.int32)
-        spans = np.tile(np.array([0, 2], dtype=np.int32), (count, 1))
+        spans = np.tile(np.array([first_col, columns], dtype=np.int32), (count, 1))
         forward_op = SimpleNamespace(
-            block_table_windows=lambda arrays=arrays: {
-                group.group_id: (arrays, arrays.shape[1])
+            block_table_windows=lambda arrays=arrays, columns=columns: {
+                group.group_id: (arrays, columns)
             },
             block_table_spans=lambda spans=spans: {group.group_id: spans},
         )

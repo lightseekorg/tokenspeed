@@ -682,11 +682,11 @@ again in it. Batch construction copies one owned window per row. A group's
 window width is the largest `pages - released` of its rows; each row starts
 at `max(pages - window_width, 0)`. Its `(released, pages)` span and absolute
 column count preserve logical indexing without writing long zero prefixes.
-No borrowed table escapes into an execution plan. The runtime uploads these
-windows and reconstructs absolute rows, including zero holes and `-1`
-padding, with the existing row-expansion kernel; a host mirror is built only
-when requested. CUDA and NPU use the same Triton row-expansion kernel through
-their respective vendor backends; other devices use the tensor fallback.
+No borrowed table escapes into an execution plan. When the windows for all
+groups requiring absolute rows already cover their full widths, the runtime
+uploads those rows directly. Otherwise it reconstructs the missing zero holes
+and `-1` padding. The upload policy determines whether expansion runs on the
+host or the device. A host mirror is kept only when requested.
 The legacy absolute-table accessors materialize a stable, thread-safe cached
 buffer on demand. Copies share the immutable snapshot,
 and NumPy views keep their owning batch alive. Pinned staging remains
