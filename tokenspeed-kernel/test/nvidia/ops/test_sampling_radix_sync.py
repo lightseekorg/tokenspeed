@@ -20,11 +20,11 @@
 
 """Check radix CTA join before completion publication, including graph replay.
 
-This runtime test delays a non-warp-0 global histogram write in CTA 0 so a
-missing ``__syncthreads()`` before thread 0 increments the completion counter
-causes an undelayed peer CTA to read an incomplete histogram. GPU-scope
-acquire-release ordering across CTAs is verified by PTX memory-model and
-generated-code checks rather than this timing harness.
+In pass 0, the test delays a global histogram write outside warp 0 in CTA 0
+and briefly holds CTA 1. Without ``__syncthreads()`` before the completion
+increment, CTA 1 can publish last and read the histogram before CTA 0's
+delayed write lands. PTX memory-model and generated-code checks cover
+GPU-scope acquire-release ordering across CTAs.
 """
 
 import shutil

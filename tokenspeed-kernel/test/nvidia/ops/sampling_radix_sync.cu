@@ -141,10 +141,9 @@ int run_topp(bool graph_mode) {
     air_top_p::resolveWorkspace<float>(batch, vocab, parts[3], topp_counters,
                                        topp_histograms, topp_counts, topp_buf1, topp_buf2);
 
-    // Concentrate all top-mass tokens (pass-0 bucket 547, warp 1) in CTA 0 and
-    // lower-mass tokens (pass-0 bucket 551, warp 1) in CTA 1. Missing CTA 0's
-    // delayed warp-1 write lets an undelayed peer CTA become last block, miss
-    // bucket 547 completely, and choose v_lo instead of v_hi.
+    // CTA 0 owns pass-0 bucket 547 (v_hi and v_mid), CTA 1 owns 551 (v_lo).
+    // Without the join, the shorter hold on CTA 1 makes it publish last and
+    // read the histogram before CTA 0's warp 1 writes bucket 547.
     const float v_hi = bits_to_float(0x3b801007u);
     const float v_mid = bits_to_float(0x3b801003u);
     const float v_lo = bits_to_float(0x3b000000u);
@@ -256,9 +255,10 @@ int run_topk_radix(bool graph_mode) {
     DeviceBuffer<float> out_vals(size_t(batch) * k);
     DeviceBuffer<int> out_idx(size_t(batch) * k);
 
-    // Put all 128 winning maxima (pass-0 bucket 547, warp 1) in CTA 0 and one
-    // extra tie in CTA 1. Missing CTA 0's delayed bucket-547 write leaves a
-    // count of 1 (< k), causing the last CTA to pick the background bucket.
+    // The 129 tied maxima force a second pass to refine bucket 547.
+    // Delay the background count so that without the join it lands after
+    // CTA 1 clears the histogram. In pass 1 this stale count reaches k in
+    // bucket 588 before the maxima in bucket 2047.
     const float max_val = 1.0f / 256.0f;
     const float bg_val = (1.0f - 129.0f / 256.0f) / (vocab - 129);
     std::vector<float> row(vocab, bg_val);
@@ -270,16 +270,15 @@ int run_topk_radix(bool graph_mode) {
                           vocab * sizeof(float), cudaMemcpyHostToDevice));
 
     constexpr int num_buckets = nv::air_topk_stable::calc_num_buckets<11>();
-    constexpr int max_bucket = 547;
+    constexpr int background_bucket = 588;
     auto parts = nv::calc_aligned_pointers(workspace.data, {
         sizeof(nv::air_topk_stable::Counter<float, int>) * batch,
         sizeof(int) * num_buckets * batch,
     });
     auto* histograms = static_cast<int*>(parts[1]);
-    const auto hist_begin =
-        reinterpret_cast<uintptr_t>(histograms + size_t(batch - 1) * num_buckets + max_bucket);
-    const auto hist_end =
-        reinterpret_cast<uintptr_t>(histograms + size_t(batch - 1) * num_buckets + max_bucket + 1);
+    auto* background = histograms + size_t(batch - 1) * num_buckets + background_bucket;
+    const auto hist_begin = reinterpret_cast<uintptr_t>(background);
+    const auto hist_end = reinterpret_cast<uintptr_t>(background + 1);
 
     cudaStream_t stream;
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
