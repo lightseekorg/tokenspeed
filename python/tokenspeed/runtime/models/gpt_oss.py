@@ -56,6 +56,7 @@ from tokenspeed.runtime.layers.quantization import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
     BaseCausalLM,
     BaseMoEDecoderLayer,
     BaseTransformerModel,
@@ -325,6 +326,7 @@ class GptOssSparseMoeBlock(nn.Module):
             topk_indices_dtype=(
                 torch.int64 if get_all2all_backend().is_deepep() else torch.int32
             ),
+            router_bias_space="score",
         )
 
     def forward(
@@ -464,9 +466,8 @@ class GptOssModel(BaseTransformerModel):
     layer_cls = GptOssDecoderLayer
 
 
-class GptOssForCausalLM(BaseCausalLM):
+class GptOssForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = GptOssModel
-    supports_aux_capture = True
 
     @property
     def routed_experts_weights_of_layer(self) -> dict[int, list[torch.Tensor]]:

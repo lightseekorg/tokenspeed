@@ -92,12 +92,7 @@ fn interpreter() {
     });
 }
 
-fn configured_peer_scheduler(
-    name: &str,
-    soft_pin_us: i64,
-    incarnation: u64,
-    role: &str,
-) -> Scheduler {
+fn configured_peer_scheduler(name: &str, incarnation: u64, role: &str) -> Scheduler {
     interpreter();
     Python::attach(|py| {
         let code = format!(
@@ -110,7 +105,7 @@ fn configured_peer_scheduler(
              cfg.cache_groups = [ts.CacheGroupConfig(group_id='full_attention', block_granularity={PAGE}, \
                total_pages={PAGES}, attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\n\
              cfg.peer_config = ts.PeerConfig(name='{name}', incarnation={incarnation}, max_leases=16, \
-               soft_pin_us={soft_pin_us}, hard_pin_us=5_000_000, lookup_timeout_us=2_000_000, \
+               lookup_timeout_us=2_000_000, \
                min_fetch_tokens={PAGE}, landing_tier=ts.PeerLandingTier.Host, \
                max_host_landing_bytes=64 * {PAGE_BYTES}, host_block_bytes=[{PAGE_BYTES}], host_rank_count=1, host_ready_timeout_us=1_000_000, versioned_shards=True)\n\
              result = ts.Scheduler(cfg)\n"
@@ -790,7 +785,6 @@ fn blocked_peer_read_case(remappable: bool) {
         let name = format!("127.0.0.1:{}", pl.port());
         let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
             &name,
-            5_000_000,
             incarnation,
             if pd.is_some() { "P" } else { "Fused" },
         )));
@@ -1036,9 +1030,7 @@ fn paired_memory_ranks(
         .map(|(rank, (listener, registration))| {
             let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
             let name = format!("127.0.0.1:{}", pl.port());
-            let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
-                &name, 5_000_000, 1, "Fused",
-            )));
+            let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(&name, 1, "Fused")));
             let probe = registration
                 .as_ref()
                 .map(|r| r.probe.clone())
@@ -1352,9 +1344,7 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
     let start = |initial, layouts, reader: Arc<dyn PageReader>| {
         let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
         let name = format!("127.0.0.1:{}", listener.port());
-        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
-            &name, 5_000_000, 1, "Fused",
-        )));
+        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(&name, 1, "Fused")));
         let probe = Arc::new(MemoryProbe::default());
         let mut peer = Peer::start(
             peer_settings(&name),
@@ -1602,9 +1592,7 @@ fn async_complete_releases_finished_request_before_next_execute() {
     let arena = Arena::new(200_000);
     let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
     let name = format!("127.0.0.1:{}", pl.port());
-    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
-        &name, 5_000_000, 1, "P",
-    )));
+    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(&name, 1, "P")));
     let layout = test_layout(4096, "local");
     let mut peer = Peer::start(
         peer_settings(&name),
@@ -1718,9 +1706,7 @@ fn async_complete_propagates_forward_failure_without_hanging() {
     let arena = Arena::new(200_000);
     let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
     let name = format!("127.0.0.1:{}", pl.port());
-    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
-        &name, 5_000_000, 1, "P",
-    )));
+    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(&name, 1, "P")));
     let layout = test_layout(4096, "local");
     let mut peer = Peer::start(
         peer_settings(&name),
@@ -1794,9 +1780,7 @@ fn fused_peer_engine_keeps_blocking_commit_without_async_poll() {
     let arena = Arena::new(200_000);
     let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
     let name = format!("127.0.0.1:{}", pl.port());
-    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
-        &name, 5_000_000, 1, "Fused",
-    )));
+    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(&name, 1, "Fused")));
     let layout = test_layout(4096, "local");
     let mut peer = Peer::start(
         peer_settings(&name),

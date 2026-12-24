@@ -581,14 +581,16 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
-V4.1 can skip that staging: its MegaMHC join writes the FFN input's FP8 codes
-and scales, and its fused router the routes, straight into MegaMoE's buffer
-(`MegaMoEStagingBuffers`). Only uncaptured forwards do this, since they are
-unpadded and see (1, 1); captured decode graphs and prefill graph segments
-stage through the kernel. Under expert placement the kernel still stages the
-routes, mapping and counting them. The fused router allocates its per-stream
-barrier at its first uncaptured launch on a stream, inside the persistent
-workspace region, so a capture must follow a warmup on its stream.
+V4.1 can skip activation staging: its MegaMHC join writes the FFN input's FP8
+codes and scales straight into MegaMoE's buffer (`MegaMoEStagingBuffers`) on
+uncaptured forwards and captured decode graphs above `_MHC_FFN_MAX_ROWS`, and
+the fused router writes the routes directly on uncaptured forwards without
+expert placement. Captured decode graphs and prefill graph segments still stage
+routing through the kernel so padded replays mask filler rows via
+`mega_moe_live_requests`; under expert placement the kernel also maps and
+counts the routes. The fused router allocates its per-stream barrier at its
+first uncaptured launch on a stream, inside the persistent workspace region, so
+a capture must follow a warmup on its stream.
 
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.
@@ -629,6 +631,14 @@ Kernel page tables store int32 page IDs. Token write slots are computed in
 int64 before multiplying a page by its size. Eager, captured and draft
 windows all publish int64 slots, including after ownership translation.
 Cache binding checks the translated page and slot ranges before allocation.
+
+Replayable sliding-window groups declared via
+`compact_decode_block_table_groups()` (DeepSeek V4.1's SWA and compressor-tail
+groups) skip full-width expansion during pure decode: the scheduler bridge
+carries their compact `(windows, first_cols)` views inside the same single H2D
+upload, and `refresh_decode_metadata` updates the persistent decode tables in
+place with `update_windowed_page_table`, tracking each row's active column span
+in `attention_state` so stale spans clear without touching reclaimed columns.
 
 Helpers that memoize tensors created inside capture must not return those
 tensors to eager callers. Keeping a Python reference preserves the allocation,
@@ -1124,7 +1134,7 @@ the same stage gathers the Engram layer's rows on the HC stream beside the
 preceding layer's own FFN and joins the fork before returning complete rows.
 The fork opens after the attention break, so this overlap relies on the FFN
 holding no graph break; a decode monokernel launch skips Engram prefetch.
-On SM100/SM103, target and DSpark decode use packed CuTe mHC for up to 16
+On SM100/SM103/SM107, target and DSpark decode use packed CuTe mHC for up to 16
 local attention rows or 336 local FFN rows after padding and row selection.
 Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.
 Eligible shifted MegaMHC joins run inside the prefill graph segments. Warmup
@@ -1511,16 +1521,23 @@ drafter loop itself — not the sampling or metadata shape of the target.
 ### DFlash RoPE table extent
 
 DFlash draft forwards can index a full block beyond the accepted prefix,
-including when Prefill produces the initial candidates. For DeepSeek YaRN,
-`spec_rope_positions` sets the cache extent from the resolved target context and
-the verify width. The target's model config supplies the context when
-`--max-model-len` is omitted. For DeepSeek YaRN, the draft can cover up to the
-native table size (`ceil(original_max_position_embeddings * factor)`)
+including when Prefill produces the initial candidates. For YaRN and DeepSeek
+YaRN, `spec_rope_positions` sets the cache extent from the resolved target
+context and the verify width. The target's model config supplies the context
+when `--max-model-len` is omitted. For YaRN and DeepSeek YaRN, the draft can
+cover up to the native table size (`ceil(original_max_position_embeddings *
+factor)`)
 regardless of its declared `max_position_embeddings`. Startup fails if the
 resolved target context exceeds that capacity. With default RoPE, DFlash and
 DSpark keep the declared table and extend it when the target's context plus
 speculative lookahead reaches past its last row. The additional rows use the
 same frequencies and allow a final block to finish at the advertised limit.
+
+DeepSeek V4.1 targets and their DSpark drafts share one table per frequency
+schedule. It covers the longer of the checkpoint's context and
+`--max-model-len`, extended by `spec_rope_positions`, because verify steps near
+the limit index positions past it. Admission is unchanged: requests still end
+at `--max-model-len`.
 
 ### Sampling positions are independent of the KV frontier
 
@@ -3400,10 +3417,10 @@ KDA and GDN verify windows wider than one token default to 16 records on
 supported configurations. GDN at verify width 1 (ordinary decode, or MTP with
 `--speculative-num-steps 0`) retains history only when
 `--linear-attn-history-capacity` is set. The option sets the capacity and
-selects retained history when both GDN options are given. Each execution slot
-owns its accepted count, FP32 records, and pre-convolution ring. These survive
-reordering and rounds where the request is absent. A fresh owner starts with
-an empty slot.
+selects retained history when both GDN options are given. With the default
+Triton backend each execution slot owns its accepted count, FP32 records,
+and pre-convolution ring. These survive reordering and rounds where the
+request is absent. A fresh owner starts with an empty slot.
 
 One cross-layer launch prepares the live rows before eager or graph decode.
 It folds accepted records when the next full window would exceed capacity. A
@@ -3424,15 +3441,14 @@ their verify history. Retraction uses the same State fold and peer
 acknowledgment as KDA. The cache recipe budgets the records, rings, and verify
 metadata in the CPU-backed `attention_state` region.
 
-On a Rubin GDN target, the optional FlashInfer retained verifier keeps private
-FP16 state per execution slot. A fresh slot imports its public BF16 checkpoint.
-The backend publishes accepted state and convolution taps on stop, retraction,
-or transition to prefill. It budgets one verify output shared by sequential
-layers and clears padded output rows when refreshing the decode metadata.
-This verifier selects rows by their execution slots, not by the padded State
-pages. A capture or idle replay, which prepares no round, therefore marks
-every row's slot as padding so that the verifier skips the slots of an
-earlier round.
+On Rubin, both FlashInfer verifiers keep the history ring per execution
+slot. The FP16 base lives in a private slot for `flashinfer` or in the
+[exclusive State page](cache-concepts.md#recurrent-state-two-slots-natural-checkpoints)
+for `flashinfer_paged`. The paged verifier imports the BF16 checkpoint at
+first use because metadata can be refreshed without running a forward.
+Sequential layers share one output buffer. Metadata refresh clears padded
+output rows. Capture and idle replay mark every execution slot as padding
+to prevent a second verify of the previous batch.
 
 ## Canonical draft sampling scratch
 

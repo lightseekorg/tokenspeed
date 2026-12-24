@@ -338,10 +338,10 @@ public:
                 CeilDiv(static_cast<std::size_t>(usable_blocks), static_cast<std::size_t>(kInlineOccupancySlots));
             mapped->wide_occupied = std::make_unique<std::uint64_t[]>(words);
         }
-        l1_mapped_host_groups_.reserve(l1_mapped_host_groups_.size() + 1);
-        group.packing = 0;
-        group.free_slots_by_bucket.assign(1, usable_blocks);
+        std::vector<std::int64_t> free_slots(1, usable_blocks);
         l1_mapped_host_groups_.push_back(group_id);
+        group.packing = 0;
+        group.free_slots_by_bucket = std::move(free_slots);
         group.l1_mapped_host = std::move(mapped);
     }
 

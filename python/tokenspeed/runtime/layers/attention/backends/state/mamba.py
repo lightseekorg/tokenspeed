@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.attention.gdn import (
     GdnStateCheckpoints,
     gdn_chunk_prefill,
     gdn_decode_mtp,
+    gdn_decode_packed,
     gdn_decode_step,
     gdn_replay_commit,
     gdn_tree_verify_needs_node_states,
@@ -45,6 +46,7 @@ from tokenspeed_kernel.ops.attention.gdn.triton import (
     CAUSAL_CONV1D_BLOCK_M,
     CausalConv1dPrefillMetadata,
     build_causal_conv1d_prefill_metadata,
+    clear_chunk_plan_cache,
     fused_qkv_split_gdn_prefill,
 )
 from tokenspeed_kernel.ops.attention.gdn.triton import (
@@ -66,6 +68,7 @@ from tokenspeed_kernel.ops.attention.kda.triton import (
 from tokenspeed_kernel.ops.conv import (
     PREFILL_QKV_CHANNEL_MULTIPLE,
     causal_conv1d_fn,
+    causal_conv1d_packed_verify,
     causal_conv1d_qkv_fn,
     causal_conv1d_qkv_l2norm_supported,
     causal_conv1d_update,
@@ -79,6 +82,7 @@ from tokenspeed_kernel.ops.kvcache.triton import (
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.workspace import persistent_workspace_region
 
+from tokenspeed.runtime.execution.adaptive_verify_layout import packed_commit_lengths
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     scrub_padding_tail,
 )
@@ -136,19 +140,26 @@ def _packed_qkv_views(
     head_q: int,
     head_k: int,
     head_v: int,
+    num_householder: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Expose packed Q/K/V rows without changing storage or materializing copies."""
     seq_len = mixed_qkv.shape[0]
     widths = (
         num_q_heads * head_q,
-        num_k_heads * head_k,
-        num_v_heads * head_v,
+        num_k_heads * num_householder * head_k,
+        num_v_heads * num_householder * head_v,
     )
     query, key, value = mixed_qkv.split(widths, dim=-1)
+    if num_householder == 1:
+        return (
+            query.view(1, seq_len, num_q_heads, head_q),
+            key.view(1, seq_len, num_k_heads, head_k),
+            value.view(1, seq_len, num_v_heads, head_v),
+        )
     return (
         query.view(1, seq_len, num_q_heads, head_q),
-        key.view(1, seq_len, num_k_heads, head_k),
-        value.view(1, seq_len, num_v_heads, head_v),
+        key.view(1, seq_len, num_k_heads, num_householder, head_k),
+        value.view(1, seq_len, num_v_heads, num_householder, head_v),
     )
 
 
@@ -235,6 +246,8 @@ class MambaForwardMetadata:
     # from scan_query_start_loc (``_build_prefill_scan_plan``); None for scans
     # that plan inside each launch.
     prefill_scan_plan: Any = None
+    packed_verify: bool = False
+
     # The convolution schedule and scan plan above are still to build, on the
     # eager forward's first read (``_eager_prefill_metadata``).
     plans_on_first_read: bool = False
@@ -281,6 +294,8 @@ class _GDNReplayWorkspace:
     initialized_layers: set[int]
     geometry: tuple[int, int, int, int]
     state_dtype: torch.dtype
+    num_householder: int
+    decay_lower_bound: float | None
 
     def __post_init__(self) -> None:
         validate_replay_commit_setup(
@@ -288,6 +303,8 @@ class _GDNReplayWorkspace:
             self.parameters,
             geometry=self.geometry,
             state_dtype=self.state_dtype,
+            num_householder=self.num_householder,
+            decay_lower_bound=self.decay_lower_bound,
         )
 
 
@@ -347,6 +364,12 @@ class MambaAttnBackend(AttentionBackend):
         self._state_layer_geometry: _StateLayerGeometry = ()
         self._prefill_uses_state_pages = False
         linear_attn = config.component(LinearAttnConfig)
+        self._num_householder: int = (
+            1 if linear_attn is None else linear_attn.num_householder
+        )
+        self._decay_lower_bound: float | None = (
+            None if linear_attn is None else linear_attn.decay_lower_bound
+        )
         self.replay_ssm = linear_attn is not None and bool(linear_attn.replay_ssm)
         self._gdn_replay: _GDNReplayWorkspace | None = None
         # ReplaySSM tree verify: node states shared by all layers; payload addresses for the commit.
@@ -633,14 +656,17 @@ class MambaAttnBackend(AttentionBackend):
         if self.replay_ssm:
             conv, ssm = self._state_components(layer_ids[0])
             num_v_heads, head_v_dim, head_k_dim = ssm.shape[1:]
-            key_width = (conv.shape[1] - num_v_heads * head_v_dim) // 2
+            n = self._num_householder
+            q_width = (conv.shape[1] - n * num_v_heads * head_v_dim) // (1 + n)
+            key_width = n * q_width
+            value_width = n * num_v_heads * head_v_dim
             with torch.inference_mode(False):
                 self._gdn_replay = _GDNReplayWorkspace(
                     payload=torch.empty(
                         (
                             len(layer_ids),
                             max_bs * draft_token_num,
-                            key_width + num_v_heads * head_v_dim + 2 * num_v_heads,
+                            key_width + value_width + num_v_heads * (1 + n),
                         ),
                         dtype=self.dtype,
                         device=self.device,
@@ -653,12 +679,14 @@ class MambaAttnBackend(AttentionBackend):
                     layer_ids=layer_ids,
                     initialized_layers=set(),
                     geometry=(
-                        key_width // head_k_dim,
+                        q_width // head_k_dim,
                         num_v_heads,
                         head_k_dim,
                         head_v_dim,
                     ),
                     state_dtype=ssm.dtype,
+                    num_householder=n,
+                    decay_lower_bound=self._decay_lower_bound,
                 )
             if (
                 self.draft_tree
@@ -927,6 +955,11 @@ class MambaAttnBackend(AttentionBackend):
             (len(group_ids), bs), dtype=torch.int32, device=accepted_length.device
         )
         steps = torch.empty(bs, dtype=torch.int32, device=accepted_length.device)
+        packed = self.forward_metadata.packed_verify
+        if packed:
+            accepted_length = packed_commit_lengths(
+                accepted_length, self.forward_metadata.query_start_loc
+            )
         for out_row, group_id in enumerate(group_ids):
             commit_state_pages(
                 accepted_length,
@@ -937,6 +970,9 @@ class MambaAttnBackend(AttentionBackend):
                 out_row=out_row,
                 steps_out=steps,
             )
+        if packed:
+            write_stack.masked_fill_(accepted_length[None, :] == 0, -1)
+            steps.copy_(accepted_length)
         return write_stack, steps
 
     def _replay_commit(
@@ -951,6 +987,8 @@ class MambaAttnBackend(AttentionBackend):
             payload,
             parameters,
             rows_aligned=self._verify_copy_tables_get()["ssm_rows_aligned"],
+            num_householder=self._num_householder,
+            decay_lower_bound=self._decay_lower_bound,
             **tables,
             request_mask=None,
             selected_requests=None,
@@ -1099,6 +1137,9 @@ class MambaAttnBackend(AttentionBackend):
     ) -> None:
         reject_query_shard(query_shard, "MambaStateBackend")
         del extend_with_prefix
+        # Chunk plans are keyed by offsets-tensor identity: scope them to one
+        # forward, so its layers share them and a reused tensor rebuilds them.
+        clear_chunk_plan_cache()
         self._mixed_forward_metadata = None
         del extend_seq_lens, extend_prompt_lens_cpu, kwargs
         reject_bounded_replay(extend_replay_lens_cpu, "MambaStateBackend")
@@ -1453,6 +1494,9 @@ class MambaAttnBackend(AttentionBackend):
         forward_mode: ForwardMode,
         **kwargs,
     ):
+        layout = kwargs.get("verify_layout")
+        if layout is not None and not self.supports_packed_verify:
+            raise ValueError("recurrent attention does not support packed verify")
         is_target_verify = (
             forward_mode.is_decode_or_idle() and self.deferred_state_commit
         )
@@ -1470,6 +1514,11 @@ class MambaAttnBackend(AttentionBackend):
             self.query_start_loc_list[bs - 1].copy_(
                 self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
             )
+            # Warmups cached plans built by the ordinary allocator for these
+            # offsets, and the next refresh frees them. Drop them so the
+            # capture records the plan build into the graph's pool, sized by
+            # the host hint the scan binds and recomputed on every replay.
+            clear_chunk_plan_cache()
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
 
@@ -1501,10 +1550,21 @@ class MambaAttnBackend(AttentionBackend):
                 state_out_blocks_by_group[gid] = state_out
         self._qsl_dirty[bs - 1] = False
         self._qsl_last_mode[bs - 1] = (forward_mode, self.spec_num_tokens > 1)
+        if layout is not None:
+            self._qsl_dirty[bs - 1] = True
         self.forward_metadata = MambaForwardMetadata(
-            query_start_loc=self.query_start_loc_list[bs - 1],
-            scan_query_start_loc=self.query_start_loc_list[bs - 1],
+            query_start_loc=(
+                layout.query_start_loc
+                if layout is not None
+                else self.query_start_loc_list[bs - 1]
+            ),
+            scan_query_start_loc=(
+                layout.query_start_loc
+                if layout is not None
+                else self.query_start_loc_list[bs - 1]
+            ),
             mamba_output_indices=mamba_output_indices,
+            packed_verify=layout is not None,
             state_in_blocks_by_group=state_in_blocks_by_group,
             state_out_blocks_by_group=state_out_blocks_by_group,
         )
@@ -1522,9 +1582,14 @@ class MambaAttnBackend(AttentionBackend):
         for_graph_replay: bool = False,
         **kwargs,
     ) -> None:
+        layout = kwargs.get("verify_layout")
+        if layout is not None and not self.supports_packed_verify:
+            raise ValueError("recurrent attention does not support packed verify")
         if num_extends == 0:
             self._prefill_request_layout = None
         del kwargs
+        # A draft extend rewrites its offsets in place: plan its scan afresh.
+        clear_chunk_plan_cache()
         self._mixed_forward_metadata = None
         real_bs = actual_bs
         num_padding = bs - actual_bs
@@ -1620,10 +1685,21 @@ class MambaAttnBackend(AttentionBackend):
                 self._replay_contract_state_blocks(bs, real_bs, seq_lens, block_tables)
             )
 
+        if layout is not None:
+            self._qsl_dirty[bs - 1] = True
         self.forward_metadata = MambaForwardMetadata(
-            query_start_loc=self.query_start_loc_list[bs - 1],
-            scan_query_start_loc=self.query_start_loc_list[bs - 1],
+            query_start_loc=(
+                layout.query_start_loc
+                if layout is not None
+                else self.query_start_loc_list[bs - 1]
+            ),
+            scan_query_start_loc=(
+                layout.query_start_loc
+                if layout is not None
+                else self.query_start_loc_list[bs - 1]
+            ),
             mamba_output_indices=mamba_output_indices,
+            packed_verify=layout is not None,
             state_in_blocks_by_group=state_in_blocks_by_group,
             state_out_blocks_by_group=state_out_blocks_by_group,
         )
@@ -1774,6 +1850,22 @@ class MambaAttnBackend(AttentionBackend):
             replay.payload[slot, : grid.numel()],
         )
 
+    def _layer_decay_lower_bound(self, kwargs: dict) -> float | None:
+        """The decay floor a layer's scan uses.
+
+        The ReplaySSM commit, the pending-state commit and the kernel traits
+        all use the backend's floor, so a layer must pass that same floor.
+        """
+        if "lower_bound" not in kwargs:
+            return self._decay_lower_bound
+        lower_bound = kwargs["lower_bound"]
+        if lower_bound != self._decay_lower_bound:
+            raise ValueError(
+                f"layer decay lower_bound={lower_bound} disagrees with backend "
+                f"decay_lower_bound={self._decay_lower_bound}"
+            )
+        return lower_bound
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -1818,7 +1910,13 @@ class MambaAttnBackend(AttentionBackend):
         f_b_weight = kwargs.get("f_b_weight")
         g_raw = kwargs.get("g_raw")
         beta_raw = kwargs.get("beta_raw")
-        gate_lower_bound = kwargs.get("lower_bound")
+        gate_lower_bound = self._layer_decay_lower_bound(kwargs)
+        n = self._num_householder
+        if "num_householder" in kwargs and kwargs["num_householder"] != n:
+            raise ValueError(
+                f"layer num_householder={kwargs['num_householder']} disagrees "
+                f"with backend num_householder={n}"
+            )
         A_log = kwargs["A_log"]
         dt_bias = kwargs["dt_bias"]
         D = kwargs.get("D")
@@ -1870,23 +1968,27 @@ class MambaAttnBackend(AttentionBackend):
             ready_history_row_step=None,
         )
 
+        q_split_dim = key_dim // attn_tp_size
+        k_split_dim = q_split_dim * n
+        v_split_dim = (value_dim // attn_tp_size) * n
         query, key, value = torch.split(
             mixed_qkv,
-            [
-                key_dim // attn_tp_size,
-                key_dim // attn_tp_size,
-                value_dim // attn_tp_size,
-            ],
+            [q_split_dim, k_split_dim, v_split_dim],
             dim=-1,
         )
         seq_len = query.shape[0]
-        num_heads = query.shape[1] // head_k_dim
-        # [B, 1, H, K] / [B, 1, HV, V]: B=this decode step's request count,
-        # T=1. gdn_decode_step's K-last state pool means no transpose is
-        # needed between this call and the pool/state-slab storage.
+        num_heads = q_split_dim // head_k_dim
+        num_value_heads = (value_dim // attn_tp_size) // head_v_dim
+        # [B, 1, H, K] / [B, 1, H, (n,) K] / [B, 1, HV, (n,) V]: B=this decode
+        # step's request count, T=1. gdn_decode_step's K-last state pool means
+        # no transpose is needed between this call and the pool/state-slab.
         query = query.view(seq_len, 1, num_heads, head_k_dim)
-        key = key.view(seq_len, 1, num_heads, head_k_dim)
-        value = value.view(seq_len, 1, value.shape[1] // head_v_dim, head_v_dim)
+        if n == 1:
+            key = key.view(seq_len, 1, num_heads, head_k_dim)
+            value = value.view(seq_len, 1, num_value_heads, head_v_dim)
+        else:
+            key = key.view(seq_len, 1, num_heads, n, head_k_dim)
+            value = value.view(seq_len, 1, num_value_heads, n, head_v_dim)
 
         core_attn_out = self._decode_scan(
             query,
@@ -2006,6 +2108,10 @@ class MambaAttnBackend(AttentionBackend):
             ``[1, B, Hv, V]`` layer output.
         """
         _reject_skip_term(D)
+        n = self._num_householder
+        b_in = (
+            b.unsqueeze(1) if n == 1 else b.view(query.shape[0], 1, value.shape[2], n)
+        )
         core_attn_out = gdn_decode_step(
             q=query,
             k=key,
@@ -2013,9 +2119,11 @@ class MambaAttnBackend(AttentionBackend):
             A_log=A_log,
             a=a.unsqueeze(1),
             dt_bias=dt_bias,
-            b=b.unsqueeze(1),
+            b=b_in,
             initial_state=ssm_states,
             initial_state_indices=read_indices,
+            num_householder=n,
+            decay_lower_bound=lower_bound,
             # Write to the out page, not the possibly shared input page.
             output_state_indices=write_indices,
             use_qk_l2norm=True,
@@ -2143,7 +2251,13 @@ class MambaAttnBackend(AttentionBackend):
         f_a_out = kwargs.get("f_a_out")
         f_b_weight = kwargs.get("f_b_weight")
         beta_raw = kwargs.get("beta_raw")
-        gate_lower_bound = kwargs.get("lower_bound")
+        gate_lower_bound = self._layer_decay_lower_bound(kwargs)
+        n = self._num_householder
+        if "num_householder" in kwargs and kwargs["num_householder"] != n:
+            raise ValueError(
+                f"layer num_householder={kwargs['num_householder']} disagrees "
+                f"with backend num_householder={n}"
+            )
         A_log = kwargs["A_log"]
         dt_bias = kwargs["dt_bias"]
         D = kwargs.get("D")
@@ -2156,12 +2270,41 @@ class MambaAttnBackend(AttentionBackend):
         )
 
         query_start_loc = self.forward_metadata.query_start_loc
+        if is_target_verify and self.forward_metadata.packed_verify:
+            return self._forward_packed_verify(
+                mixed_qkv,
+                conv_weights,
+                bias,
+                activation,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                layer_id=layer_id,
+                key_dim=key_dim // attn_tp_size,
+                value_dim=value_dim // attn_tp_size,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                output_norm=output_norm,
+                D=D,
+            )
 
         conv_replay = None
         conv_rows = None
         conv_qkv = None
         conv_l2norm_head_dim = None
         prefill_conv = None
+        if (
+            is_target_verify
+            and n > 1
+            and self.replay_ssm
+            and self.tree_verify is not None
+        ):
+            # Only GDN captures tree replay payloads; the recipe stages a GDP
+            # tree's states instead of enabling ReplaySSM.
+            raise NotImplementedError(
+                f"num_householder={n} has no ReplaySSM draft-tree verify"
+            )
         if is_target_verify:
             # Verify scratch rows keep the full tree's spacing; a single
             # request may verify fewer leading nodes (a narrower decode graph).
@@ -2323,6 +2466,7 @@ class MambaAttnBackend(AttentionBackend):
             )
             if (
                 prefill_conv is None
+                and n == 1
                 and not self._prefill_supports_strided_qkv()
                 and _prefill_conv_writes_qkv(
                     key_dim // attn_tp_size, value_dim // attn_tp_size
@@ -2426,8 +2570,15 @@ class MambaAttnBackend(AttentionBackend):
                 head_q=head_k_dim,
                 head_k=head_k_dim,
                 head_v=head_v_dim,
+                num_householder=n,
             )
         else:
+            if n > 1:
+                # The split kernel and its replay payload are n == 1 only.
+                raise NotImplementedError(
+                    f"num_householder={n} needs packed q/k/v views without a "
+                    "replay payload"
+                )
             valid_tokens = (
                 query_start_loc[-1:]
                 if current_platform().is_hopper and not is_target_verify
@@ -2477,6 +2628,12 @@ class MambaAttnBackend(AttentionBackend):
             scan_query_start_loc = metadata.scan_query_start_loc
             if extend_seq_lens_cpu is not None:
                 set_total_chunks_hint(extend_seq_lens_cpu, scan_query_start_loc)
+            elif forward_mode.is_decode_or_idle() and bs > 0:
+                # A multi-token draft decode: bind the host chunk count to the
+                # offsets this scan reads, right before it plans, so another
+                # backend's metadata never replaces it. Padded rows span zero
+                # tokens; prepare_chunk_indices pins their chunks to the last row.
+                set_total_chunks_hint_uniform(bs, seq_len // bs, scan_query_start_loc)
             core_attn_out, last_recurrent_state = self._prefill_scan(
                 query,
                 key,
@@ -2524,6 +2681,84 @@ class MambaAttnBackend(AttentionBackend):
 
         return apply_kda_output_norm(core_attn_out, output_norm)
 
+    def _forward_packed_verify(
+        self,
+        mixed_qkv,
+        conv_weights,
+        bias,
+        activation,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        *,
+        layer_id,
+        key_dim,
+        value_dim,
+        head_k_dim,
+        head_v_dim,
+        output_norm,
+        D,
+    ):
+        """CSR target verify; private state keeps its fixed W scratch coordinates."""
+        _reject_skip_term(D)
+        metadata = self.forward_metadata
+        indptr = metadata.query_start_loc
+        bs, width = indptr.numel() - 1, self.speculative_num_draft_tokens
+        capacity = mixed_qkv.shape[0]
+        state_in, _, _, ssm_comp = self.layer_state(layer_id)
+        conv_scratch, ssm_scratch = self._verify_scratch[layer_id]
+        read_committed = self.replay_ssm or self._verify_reads_committed_recurrent_state
+        if layer_id == self._state_layer_ids()[0]:
+            self._seed_verify_scratch_batched(bs, width, reads_committed=read_committed)
+        bases = self._verify_scratch_base_rows(bs, width)
+        output_indices = metadata.mamba_output_indices
+        conv_replay = (
+            self._replay_inputs(layer_id, capacity, a, b, A_log=A_log, dt_bias=dt_bias)
+            if self.replay_ssm
+            else None
+        )
+        rows = causal_conv1d_packed_verify(
+            mixed_qkv,
+            conv_scratch,
+            conv_weights,
+            bias,
+            activation,
+            query_start_loc=indptr,
+            conv_state_indices=bases,
+            output_state_indices=output_indices,
+            replay_payload=conv_replay,
+        )
+        q, k, v = _packed_qkv_views(
+            rows,
+            num_q_heads=key_dim // head_k_dim,
+            num_k_heads=key_dim // head_k_dim,
+            num_v_heads=value_dim // head_v_dim,
+            head_q=head_k_dim,
+            head_k=head_k_dim,
+            head_v=head_v_dim,
+        )
+        result = gdn_decode_packed(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a.reshape(1, capacity, -1),
+            dt_bias=dt_bias,
+            b=b.reshape(1, capacity, -1),
+            initial_state=ssm_comp if read_committed else ssm_scratch,
+            initial_state_indices=state_in[:bs] if read_committed else bases,
+            output_state=None if self.replay_ssm or not read_committed else ssm_scratch,
+            output_state_indices=None if self.replay_ssm else output_indices,
+            query_start_loc=indptr,
+            verify_width=width,
+        )
+        if output_norm is None:
+            return result
+        return apply_kda_output_norm(result, output_norm).view(
+            1, capacity, -1, head_v_dim
+        )
+
     def _replay_inputs(
         self,
         layer_id: int,
@@ -2547,8 +2782,13 @@ class MambaAttnBackend(AttentionBackend):
             replay.parameters[layer_slot, 1].copy_(dt_bias)
             replay.initialized_layers.add(layer_id)
         # A family without a beta gate (Mamba2) repeats a in the unused b slot.
+        payload_rows = seq_len
+        if self.forward_metadata.packed_verify:
+            payload_rows = (
+                self.forward_metadata.query_start_loc.numel() - 1
+            ) * self.speculative_num_draft_tokens
         return (
-            replay.payload[layer_slot, :seq_len],
+            replay.payload[layer_slot, :payload_rows],
             a.view(seq_len, -1),
             (a if b is None else b).view(seq_len, -1),
         )
@@ -2690,16 +2930,26 @@ class MambaAttnBackend(AttentionBackend):
             whether the kernel or the scan applied it.
         """
         _reject_skip_term(D)
+        n = self._num_householder
         num_heads = query.shape[2]
         head_k_dim = query.shape[3]
         num_value_heads = value.shape[2]
-        head_v_dim = value.shape[3]
-        # Request-major varlen layout: [B, T, H, D] is a plain view, no movement.
+        head_v_dim = value.shape[-1]
+        # Request-major varlen layout: [B, T, H, (n,) D] is a plain view, no movement.
         query_b = query.view(batch_size, draft_token_num, num_heads, head_k_dim)
-        key_b = key.view(batch_size, draft_token_num, num_heads, head_k_dim)
-        value_b = value.view(batch_size, draft_token_num, num_value_heads, head_v_dim)
-        a_b = a.view(batch_size, draft_token_num, -1)
-        b_b = b.view(batch_size, draft_token_num, -1)
+        if n == 1:
+            key_b = key.view(batch_size, draft_token_num, num_heads, head_k_dim)
+            value_b = value.view(
+                batch_size, draft_token_num, num_value_heads, head_v_dim
+            )
+            b_b = b.view(batch_size, draft_token_num, num_value_heads)
+        else:
+            key_b = key.view(batch_size, draft_token_num, num_heads, n, head_k_dim)
+            value_b = value.view(
+                batch_size, draft_token_num, num_value_heads, n, head_v_dim
+            )
+            b_b = b.view(batch_size, draft_token_num, num_value_heads, n)
+        a_b = a.view(batch_size, draft_token_num, num_value_heads)
 
         traits = self._verify_kernel_traits(draft_token_num)
         intermediate_states = None
@@ -2738,6 +2988,8 @@ class MambaAttnBackend(AttentionBackend):
             b=b_b,
             initial_state=initial_state,
             initial_state_indices=initial_indices,
+            num_householder=n,
+            decay_lower_bound=lower_bound,
             use_qk_l2norm=True,
             output_state_indices=output_state_indices,
             output_state=output_state,
@@ -2870,11 +3122,16 @@ class MambaAttnBackend(AttentionBackend):
             raise NotImplementedError(
                 f"{type(self).__name__} applies no prefill convolution"
             )
+        n = self._num_householder
         head_k_dim = query.shape[3]
-        beta = b.sigmoid()
-        g = fused_gdn_gating(A_log, a, dt_bias)
-        g = g.unsqueeze(0)
-        beta = beta.unsqueeze(0)
+        g = fused_gdn_gating(A_log, a, dt_bias, lower_bound=lower_bound).unsqueeze(0)
+        if n == 1 and lower_bound is None:
+            beta = b.sigmoid().unsqueeze(0)
+        else:
+            # FP32 sigmoid for GDP, as decode and replay compute it: in BF16,
+            # beta > 0.998 snaps to 1.0 and the cached state would depend on
+            # where prefill ends. The prefill entry drops a size-1 axis.
+            beta = b.float().sigmoid().view(1, seq_len, value.shape[2], n)
 
         gdn_result = gdn_chunk_prefill(
             query,
@@ -2885,6 +3142,8 @@ class MambaAttnBackend(AttentionBackend):
             scale=head_k_dim**-0.5,
             initial_state=recurrent_state,
             cu_seqlens=query_start_loc,
+            num_householder=n,
+            decay_lower_bound=lower_bound,
             qk_l2norm=qk_l2norm,
             output_final_state=True,
             output_h=False,
@@ -2902,6 +3161,11 @@ class MambaAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         """Return the device boundary tensor consumed by prefill scans."""
         return query_start_loc
+
+    def release_forward_caches(self) -> None:
+        """Drop the Triton prefill's cached chunk plans (ordinary allocations)."""
+        super().release_forward_caches()
+        clear_chunk_plan_cache()
 
     def _eager_prefill_metadata(self) -> MambaForwardMetadata:
         """``forward_metadata``, with an eager extend's convolution metadata

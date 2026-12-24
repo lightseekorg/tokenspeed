@@ -74,6 +74,8 @@ def _backend():
         head_k_dim=D_STATE,
         head_v_dim=HEAD_DIM,
         conv_kernel_size=4,
+        num_householder=1,
+        decay_lower_bound=None,
         layer_ids=(0,),
         tp_size=1,
         chunk_size=CHUNK,

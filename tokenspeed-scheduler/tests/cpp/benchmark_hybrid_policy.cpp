@@ -33,6 +33,18 @@
 
 using namespace tokenspeed;  // NOLINT(google-build-using-namespace): a standalone benchmark binary
 
+namespace tokenspeed::benchmark {
+[[gnu::noinline]] std::uint64_t RunHybridPolicyStep(CacheStore& store, const PrefixProber& prober,
+                                                    std::span<const GroupDemand> demand, bool write_back) {
+    auto plan = planAdmission(store, CheckpointAging{}, prober.ProbePrefix({}), demand, std::nullopt, std::nullopt, {},
+                              {}, write_back);
+    FatalCheck(plan.has_value(), "benchmark pressure plan fits");
+    std::uint64_t count = 0;
+    for (const auto& set : plan->eviction.victims) count += set.members.size();
+    return count;
+}
+}  // namespace tokenspeed::benchmark
+
 // Compare read-only admission plans on an unchanged populated checkpoint chain.
 // "blocked" has no reclaimable Host capacity; it measures migration/loss trials,
 // not a populated large Host cache or a complete scheduler round. "mirrored"
@@ -102,12 +114,7 @@ int main(int argc, char** argv) {
     std::uint64_t victims = 0;
     for (int repeat = 0; repeat < iterations + 2; ++repeat) {
         const auto begin = std::chrono::steady_clock::now();
-        {
-            auto plan = planAdmission(store, CheckpointAging{}, cache.Prober().ProbePrefix({}), demand, std::nullopt,
-                                      std::nullopt, {}, {}, write_back);
-            FatalCheck(plan.has_value(), "benchmark pressure plan fits");
-            for (const auto& set : plan->eviction.victims) victims += set.members.size();
-        }
+        victims += benchmark::RunHybridPolicyStep(store, cache.Prober(), demand, write_back);
         if (repeat >= 2)
             timings.push_back(
                 std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count());
@@ -118,5 +125,5 @@ int main(int argc, char** argv) {
         << "policy,host,points,iterations,kv_blocks,p50_us,p95_us,p99_us,max_us,dependency_ranges,victim_checksum\n"
         << policy << ',' << host_mode << ',' << points << ',' << iterations << ',' << kv_blocks << ',' << quantile(50)
         << ',' << quantile(95) << ',' << quantile(99) << ',' << timings.back() << ','
-        << store.RecoveryDependencies().GetStats().ranges << ',' << victims << '\n';
+        << store.GdsStats().dependency_ranges << ',' << victims << '\n';
 }

@@ -2256,7 +2256,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             metrics.record_generation_tokens(self.outputs.take_generated_tokens());
             let (prompt_tokens, cache_hit_tokens) = self.outputs.take_request_tokens();
             metrics.record_request_tokens(prompt_tokens, cache_hit_tokens);
-            let request = self.outputs.take_request_metrics();
+            let (request, tpot_samples) = self.outputs.take_weighted_request_metrics();
             for (phase, seconds) in request.pd_phase_seconds {
                 metrics.observe_pd_phase(phase, seconds);
             }
@@ -2297,8 +2297,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             for seconds in request.decode_seconds {
                 metrics.observe_decode_time(seconds);
             }
-            for seconds in request.tpot_seconds {
-                metrics.observe_time_per_output_token(seconds);
+            for sample in tpot_samples {
+                metrics.observe_tpot_sample(sample);
             }
             for seconds in request.e2e_tpot_seconds {
                 metrics.observe_e2e_time_per_output_token(seconds);
@@ -4741,9 +4741,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         Ok((inputs, reports))
     }
 
-    /// The round's peer agreement, fed to the scheduler: the holder's
-    /// changes and the reader's answers and landings, then the clock its
-    /// deadlines run on. Returns whether anything happened.
+    /// Apply holder votes during agreement, then advance the peer clock
+    /// and deliver reader feedback. Returns whether the reader had events.
     fn peer_round(&mut self, reports: &[Vec<u8>]) -> Result<bool, LoopError> {
         let Some(peer) = self.peer.as_mut() else {
             return Ok(false);
@@ -4782,7 +4781,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 }
             }
         }
-        peer.sample_scheduler(&mut self.scheduler, round.now_us);
+        peer.sample_scheduler(&self.scheduler, round.now_us);
         self.scheduler
             .advance_peer(round.now_us, &round.events)
             .map_err(|error| LoopError::Scheduler(error.what().to_owned()))?;

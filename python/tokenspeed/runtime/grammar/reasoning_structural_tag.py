@@ -429,11 +429,8 @@ def _reasoning_implicit_closer(reasoning_parser: str, tokenizer) -> tuple[int, .
     ids = _single_token_ids(tokenizer, (_DSML_OPENER,))
     if ids is not None:
         return ids
-    ids = tuple(
-        tokenizer.convert_tokens_to_ids(piece)
-        for piece in tokenizer.tokenize(_DSML_OPENER_CORE)
-    )
-    if not ids or any(not isinstance(i, int) for i in ids):
+    ids = tuple(tokenizer.encode(_DSML_OPENER_CORE, add_special_tokens=False))
+    if not ids:
         return ()
     # Decoded, not joined from the token strings: a byte-level vocabulary
     # spells a space as "Ġ" there.

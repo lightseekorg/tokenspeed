@@ -323,6 +323,7 @@ def _regular_moe(
         renormalize=SHAPE.renormalize,
         routed_scaling_factor=SHAPE.routed_scaling_factor,
         correction_bias=weights["router_bias"],
+        bias_space="score",
     )
     scores = logits.sigmoid() + weights["router_bias"]
     if swap_last_route:

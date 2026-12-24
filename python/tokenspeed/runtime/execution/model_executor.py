@@ -493,6 +493,7 @@ class ModelExecutorConfig:
     input_logprob_chunk_tokens: int
     # --full-vocab-top-k width; the registry selects the normalizer.
     full_vocab_top_k: int
+    enable_adaptive_verify: bool
     # Query context parallelism (mapping.attn.qcp_size / qcp_rank): an extend
     # forward's rows are split over the attention TP group and this executor
     # computes shard ``query_shard_rank``; size 1 means every rank computes
@@ -655,6 +656,7 @@ class ModelExecutorConfig:
             ),
             spec_num_steps=server_args.speculative_num_steps,
             spec_num_tokens=server_args.speculative_num_draft_tokens,
+            enable_adaptive_verify=server_args.enable_adaptive_verify,
             spec_topk=(
                 server_args.speculative_eagle_topk
                 if server_args.speculative_algorithm
@@ -870,6 +872,7 @@ class ModelExecutor:
             self._pp_is_last_stage
             and self.full_vocab_topk is None
             and shard_top_k is not None
+            and (self.drafter is None or not self.drafter.requires_full_target_logits)
             and self.model_runner.model.logits_processor.keep_sampled_logits_vocab_sharded(
                 self.model_runner.model.lm_head,
                 self.sampling_backend.supports_vocab_shard,
@@ -1165,7 +1168,12 @@ class ModelExecutor:
         A graph owner is built for one pool: a rebind releases its graphs and
         replaces it rather than re-pointing it at a new arena.
         """
-        self.forward_step = ForwardStepRunner(
+        runner_cls = (
+            self.drafter.decode_step_runner_type(ForwardStepRunner)
+            if self.drafter is not None and not self.config.prefill_only
+            else ForwardStepRunner
+        )
+        self.forward_step = runner_cls(
             forward_func=self._forward_step,
             attn_backend=self.attn_backend,
             token_to_kv_pool=self.token_to_kv_pool,
@@ -1572,6 +1580,7 @@ class ModelExecutor:
             self.attn_backend.warmup_prefill_kernels()
             if self.draft_attn_backend not in (None, self.attn_backend):
                 self.draft_attn_backend.warmup_prefill_kernels()
+            self._warmup_prefill_index_topk()
         if not self.config.prefill_only:
             # Prefill-only roles never run a decode round.
             self.attn_backend.warmup_decode_kernels()
@@ -1675,6 +1684,29 @@ class ModelExecutor:
                 0,
                 padding_index,
             )
+
+    def _warmup_prefill_index_topk(self) -> None:
+        """Warm the target's sparse prefill index top-k once, on its first
+        indexer layer: its DSA layers share the indexer geometry, the index-K
+        format and the cache placement."""
+        from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
+
+        layer = next(
+            (
+                module
+                for module in self.model_runner.model.modules()
+                if isinstance(module, GlmDsaSparseAttentionMixin)
+                and module.indexer is not None
+            ),
+            None,
+        )
+        if layer is None:
+            return
+        layer.warmup_prefill_index_topk(
+            self.token_to_kv_pool,
+            activation_dtype=self.model_runner.model_config.dtype,
+            placement=self.attn_backend.cache_placement(layer.attn_mqa),
+        )
 
     def _warmup_vocab_shard_sampling(self) -> None:
         """Compile the sampler's selection from vocabulary shards before serving.
@@ -1870,6 +1902,10 @@ class ModelExecutor:
     def _pp_is_first_stage(self) -> bool:
         return self.config.pp_rank == 0
 
+    def run_target_forward(self, ctx: ForwardContext):
+        """Execute the target model forward pass for a prepared decode/capture context."""
+        return self._run_target_forward(ctx)
+
     @nvtx_range("target_forward", color="red")
     def _run_target_forward(self, ctx: ForwardContext):
         # The model's rows: the whole packed span, or this rank's shard of it
@@ -2051,7 +2087,7 @@ class ModelExecutor:
         if ctx.decode_query_indptr is not None:
             if self.drafter is None:
                 raise ValueError("packed verification requires a drafter")
-            return self.drafter.verify_candidates()
+            return self.drafter.verify_candidates_for_context(ctx)
         n = self.config.output_length
         num_prefill_tokens = ctx.input_num_tokens - num_decodes * n
         return self.input_buffers.input_ids_buf[
@@ -2064,6 +2100,17 @@ class ModelExecutor:
             for spec in self._cache_runtime_contract.group_specs
             if spec.attn_kind == "state"
         )
+
+    def _compact_decode_group_ids(self) -> frozenset[str]:
+        target = self.attn_backend.compact_decode_block_table_groups()
+        if not target:
+            return frozenset()
+        if self.draft_attn_backend not in (None, self.attn_backend):
+            target = (
+                target & self.draft_attn_backend.compact_decode_block_table_groups()
+            )
+        # State groups are masked in place on the dense upload; never compact.
+        return target - frozenset(self._state_group_ids())
 
     @nvtx_range("sampling", color="yellow")
     def _run_sampling(
@@ -2394,13 +2441,15 @@ class ModelExecutor:
             stream=self.device_module.current_stream(),
         )
         ctx.dspark_context_producer = self.dspark_context_producer
-        if self.drafter is not None:
-            self.drafter.prepare_target_forward(ctx)
-
         if self.drafter is None:
             logits_output = self._run_target_forward(ctx)
         else:
             with self.drafter.target_forward_context(ctx):
+                if ctx.adaptive_verify_layout is not None:
+                    self.forward_step.mark_packed_expert_rows(
+                        ctx.adaptive_verify_layout
+                    )
+                self.drafter.prepare_target_forward(ctx)
                 logits_output = self._run_target_forward(ctx)
             logits_output = self.drafter.target_forward_outputs(ctx, logits_output)
 
@@ -2481,7 +2530,8 @@ class ModelExecutor:
             if self.forward_step.draft_overlap is not None:
                 indices = self.forward_step.draft_overlap.snapshot(indices)
             draft_accept_lengths = accept_lengths
-            if ctx.output_layout.num_decodes:
+            preserve_zero_commits = ctx.adaptive_verify_layout is not None
+            if ctx.output_layout.num_decodes and not preserve_zero_commits:
                 draft_accept_lengths = drafter_accept_lengths(
                     accept_lengths, ctx.output_layout.decode_request_slice
                 )
@@ -2612,6 +2662,10 @@ class ModelExecutor:
             self._init_draft_probs(config, spec_num_tokens)
             if self.drafter is not None:
                 self.drafter.bind_sampling_backend(self.sampling_backend)
+                if config.enable_adaptive_verify:
+                    self.drafter.bind_target_verify_backend(
+                        self.attn_backend, self.sampling_backend
+                    )
 
     def _init_draft_probs(
         self, config: ModelExecutorConfig, spec_num_tokens: int
@@ -3209,6 +3263,11 @@ class ModelExecutor:
             block_tables = {}
             block_tables_cpu = {}
             if bs > 0:
+                compact_group_ids = (
+                    self._compact_decode_group_ids()
+                    if num_extends == 0
+                    else frozenset()
+                )
                 # Check the per-group tables' structure and pack them once for
                 # this batch; the page IDs only under the diagnostic.
                 cache_metadata = build_managed_cache_metadata(
@@ -3220,6 +3279,7 @@ class ModelExecutor:
                     validate_page_ids=self._validate_page_ids,
                     # Only an extend plans from host tables.
                     host_tables=num_extends > 0,
+                    compact_group_ids=compact_group_ids,
                 )
                 block_tables = cache_metadata.tables(active_forward_op=forward_op)
                 if num_extends > 0:
@@ -3296,6 +3356,8 @@ class ModelExecutor:
                 nonlocal grammar_completion, mrope_ms, invalid_drafts
                 # The previous round's drafts are this forward's inputs.
                 self.complete_pending_drafting()
+                if self.config.enable_adaptive_verify and self.drafter is not None:
+                    self.drafter.reset_verify_step_inputs(self.input_buffers)
                 invalid_drafts = self.input_buffers.load_round_inputs(
                     forward_op,
                     self.runtime_states,
@@ -3362,6 +3424,8 @@ class ModelExecutor:
                     forward_op.request_pool_indices,
                     num_extends,
                 )
+                if self.config.enable_adaptive_verify:
+                    self.drafter.prepare_verify_context_bounds(stop_criteria)
             if timing_enabled:
                 input_fill_done = time.perf_counter()
                 input_fill_ms = (input_fill_done - timing_start) * 1000.0
@@ -3475,6 +3539,9 @@ class ModelExecutor:
                     decode_input_ids=decode_input_ids,
                     output_layout=output_layout,
                     query_shard=query_shard,
+                    adaptive_verify_native_required=(
+                        grammar_inputs is not None and grammar_inputs.has_matchers
+                    ),
                 )
                 ctx.apply_dp_metadata(
                     dp_metadata,
@@ -3586,6 +3653,12 @@ class ModelExecutor:
                     input_lengths=self.input_buffers.input_lengths_buf[:bs],
                     num_extends=num_extends,
                     output_layout=ctx.output_layout,
+                )
+            if self.drafter is not None and total_tokens > 0:
+                self.drafter.observe_round_outcomes(
+                    ctx,
+                    output_lengths=output_lengths,
+                    request_ends=self.request_ends[:bs],
                 )
             with nvtx_range("output_d2h", color="green"):
                 output_d2h_start = time.perf_counter() if timing_enabled else 0.0

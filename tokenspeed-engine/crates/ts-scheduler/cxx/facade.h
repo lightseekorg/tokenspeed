@@ -71,7 +71,6 @@ struct PeerAnswerView;
 struct PeerLookupView;
 struct PeerFetchView;
 struct PeerLocalChoice;
-struct PinSampleView;
 struct PeerStatsView;
 struct PeerLeaseView;
 struct PeerPageView;
@@ -92,23 +91,14 @@ void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTic
                   bool disk_degraded, rust::Slice<const std::uint64_t> disk_quarantined,
                   rust::Slice<const CacheEvent> cache_events);
 void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events);
-bool release_peer_pin(const std::shared_ptr<tokenspeed::PeerPinRelease>& handle);
-std::shared_ptr<tokenspeed::PeerPinRelease> peer_release_handle(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease);
 bool enable_async_host_peer(tokenspeed::Scheduler& scheduler);
 rust::Vec<PeerFetchView> reserve_peer_host(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int32_t tokens, bool& retry);
-bool apply_peer_export(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us);
 bool pin_peer_offer(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us);
 bool close_peer_offer(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int64_t now_us);
 rust::Vec<PeerLookupView> take_peer_lookups(tokenspeed::Scheduler& scheduler);
 PeerAnswerView answer_peer_lookup(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup,
                                   std::size_t pending_new_leases, bool include_disk);
-bool peer_pages_match(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup, std::int32_t num_tokens,
-                      rust::Slice<const PeerPageView> pages);
-bool peer_lease_can_pin(const tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease);
-bool peer_lease_held(const tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease);
-std::int64_t plan_calls(const tokenspeed::Scheduler& scheduler);
 bool has_unplanned_write_backs(const tokenspeed::Scheduler& scheduler);
-rust::Vec<PinSampleView> take_peer_pin_samples(tokenspeed::Scheduler& scheduler);
 PeerStatsView peer_stats(const tokenspeed::Scheduler& scheduler);
 std::size_t demote_sessions(tokenspeed::Scheduler& scheduler, rust::Slice<const rust::String> ids, bool ended);
 std::size_t demote_session(tokenspeed::Scheduler& scheduler, rust::Str session_id, bool ended);

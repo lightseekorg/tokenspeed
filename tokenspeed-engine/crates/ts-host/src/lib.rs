@@ -1498,6 +1498,7 @@ fn cache_event_protocol() -> String {
 /// The rank's native control loop and its single scheduler implementation.
 #[pymodule]
 fn _host(module: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
+    module.add("epd_embedding_cache_v1", true)?;
     module.add("epd_http_rvq_v1", true)?;
     module.add("scheduler", ts_scheduler::python_module(module.py())?)?;
     module.add_class::<data_plane::CompletionStamp>()?;

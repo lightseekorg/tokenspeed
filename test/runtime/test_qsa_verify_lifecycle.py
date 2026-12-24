@@ -35,6 +35,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import current_platform
 
 # CI registration (AST-parsed, runtime no-op).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -170,7 +171,10 @@ def _runner(
     wrapper._padded_bs = lambda bs, ctx: 4
     wrapper._prepare_decode_metadata = lambda *args, **kwargs: events.append("metadata")
     wrapper._init_forward_metadata = lambda *args, **kwargs: events.append("metadata")
-    wrapper._cuda_graph_key = lambda bs: (CUDA_GRAPH_VARIANT_DEFAULT, bs)
+    wrapper._cuda_graph_key = lambda bs, *, verify_layout: (
+        CUDA_GRAPH_VARIANT_DEFAULT,
+        bs,
+    )
     wrapper._prepare_request_token_history_graph_inputs = lambda **kwargs: None
     wrapper._expert_load_rows = None
     wrapper._mega_moe_live_requests = None
@@ -463,17 +467,8 @@ def test_whole_batch_layouts_are_attention_tp_1_or_the_moe_size(
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize(
-    "attn_tp_size,moe_ep_size,armed",
-    # Whole-batch layouts arm the pair; Qwen3.5's DP4/TP2/EP8 does not.
-    [(4, 4, True), (1, 8, True), (2, 8, False)],
-)
-def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
-    monkeypatch, attn_tp_size, moe_ep_size, armed
-):
-    from tokenspeed_kernel.ops.moe.deep_gemm import mega_moe_live_requests
-
+def _runner_live_pair(monkeypatch, moe_backend, attn_tp_size, moe_ep_size):
+    """A CUDA ForwardStepRunner's live-request pair under ``moe_backend``."""
     from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
     from tokenspeed.runtime.layers.moe import utils as moe_utils
 
@@ -481,7 +476,7 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         def init_cuda_graph_state(self, *args, **kwargs):
             pass
 
-    monkeypatch.setattr(moe_utils, "MOE_BACKEND", moe_utils.MoeBackend.MEGA_MOE)
+    monkeypatch.setattr(moe_utils, "MOE_BACKEND", moe_backend)
     world_size = max(attn_tp_size, moe_ep_size)
     config = ModelExecutorConfig(
         max_req_pool_size=5,
@@ -509,6 +504,7 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
+        enable_adaptive_verify=False,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,
@@ -528,10 +524,61 @@ def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
         input_buffers=object(),
         config=config,
     )
+    return runner._mega_moe_live_requests
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "attn_tp_size,moe_ep_size,armed",
+    # Whole-batch layouts arm the pair; Qwen3.5's DP4/TP2/EP8 does not.
+    [(4, 4, True), (1, 8, True), (2, 8, False)],
+)
+def test_runner_arms_mega_moe_counts_only_for_whole_batch_layouts(
+    monkeypatch, attn_tp_size, moe_ep_size, armed
+):
+    from tokenspeed_kernel.ops.moe.deep_gemm import mega_moe_live_requests
+
+    from tokenspeed.runtime.layers.moe.utils import MoeBackend
+
+    pair = _runner_live_pair(
+        monkeypatch, MoeBackend.MEGA_MOE, attn_tp_size, moe_ep_size
+    )
     # Armed, the runner's padded replays write the very pair every MegaMoE
     # staging reads; otherwise it writes none and MegaMoE routes every row.
-    expected = mega_moe_live_requests(config.device) if armed else None
-    assert runner._mega_moe_live_requests is expected
+    expected = mega_moe_live_requests("cuda") if armed else None
+    assert pair is expected
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="Gluon Petit runs on an AMD CDNA4 GPU",
+)
+@pytest.mark.parametrize(
+    "attn_tp_size,moe_ep_size,armed",
+    # DeepSeek V4.1 serves Petit at attention DP with TP 1 (DEP4, DEP8).
+    [(1, 4, True), (1, 8, True), (2, 8, False)],
+)
+def test_runner_arms_gluon_petit_live_rows_only_for_whole_batch_layouts(
+    monkeypatch, attn_tp_size, moe_ep_size, armed
+):
+    from tokenspeed_kernel.ops.moe.gluon import gluon_petit_live_requests
+
+    from tokenspeed.runtime.layers.moe.utils import MoeBackend
+
+    pair = _runner_live_pair(
+        monkeypatch, MoeBackend.GLUON_PETIT, attn_tp_size, moe_ep_size
+    )
+    # Armed, a padded decode replay writes the pair every Petit launch reads
+    # (its Stage1 dispatch and Combine take num_tokens * live // padded rows),
+    # so the replay's filler rows reach no expert.
+    expected = (
+        gluon_petit_live_requests(torch.device("cuda", torch.cuda.current_device()))
+        if armed
+        else None
+    )
+    assert pair is expected
+    if armed:
+        assert pair.dtype == torch.int32 and pair.tolist() == [1, 1]
 
 
 @pytest.mark.parametrize("mode", ["chain", "packed", "tree", "overlap", "dependent"])

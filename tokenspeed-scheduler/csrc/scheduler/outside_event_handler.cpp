@@ -417,7 +417,7 @@ void Scheduler::demoteSupersededCheckpoint(const fsm::CacheProgress& progress) {
     const std::array<std::int32_t, 2> kept_boundaries{resumed, checkpoint};
     const std::vector<CacheKey> keys =
         coordinator_.BoundaryCheckpointKeys(chain.first(static_cast<std::size_t>(superseded / page)), kept_boundaries);
-    std::int32_t demoted = coordinator_.DemoteEntries(keys, CacheCoordinator::DemotionCause::kSupersededCheckpoint);
+    std::int32_t demoted = coordinator_.DemoteEntries(keys);
     // Under the write-back policy an eviction may still be carrying one of
     // them to the Host: it lands demoted as well.
     demoted += tier_transfers_.DemoteInFlightEvictions(keys);

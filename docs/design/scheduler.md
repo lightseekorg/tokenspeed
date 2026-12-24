@@ -1537,7 +1537,7 @@ the fold. A block the publication swapped for another request's equal entry
 is left out. Local readers order behind the fold on the device, but a peer
 does not: with peers, the slot-1 blocks this publication put into the index
 for a decoded victim join the plan's `state_commit_fence`, and
-`PeerPagesMatch` refuses them until `cache::StateCommitDone`.
+`PinPeerOffer` refuses them until `cache::StateCommitDone`.
 
 The split plans the L2 leg before anything is acquired or evicted for it. The
 slots to copy are grouped by boundary (a content hash, with every group's slot
@@ -2800,6 +2800,6 @@ Publication moves those outputs into the published holder and registers their
 existing canonical identities. Natural prompt/end filtering is unchanged.
 Retention is a later decision under capacity pressure, using the Device
 LRU/GDS policy described in [Cache concepts](cache-concepts.md#hybrid-recovery-eviction).
-Explicit demotion causes distinguish superseded retention hints from a peer
-handoff. A policy choice changes retention without adding another forward path
-or requesting different checkpoint targets.
+Closing a peer offer leaves the checkpoint's retention priority unchanged.
+A policy choice changes retention without adding another forward path or
+requesting different checkpoint targets.

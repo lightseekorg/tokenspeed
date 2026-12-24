@@ -112,7 +112,6 @@ from tokenspeed_kernel.ops.gemm import (
 from tokenspeed_kernel.ops.moe import (
     MEGA_GATE_MIN_TOKENS,
     MegaMoEStagingBuffers,
-    deep_gemm,
     mega_gate_warmup_token_counts,
     moe_topk,
 )
@@ -197,7 +196,7 @@ from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.loader import build_moe_checkpoint_loader
 from tokenspeed.runtime.layers.moe.schema import ExpertCheckpointSchema
 from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
-from tokenspeed.runtime.layers.moe.utils import get_moe_backend
+from tokenspeed.runtime.layers.moe.utils import get_moe_backend, moe_live_requests
 from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.layers.parameter import ModelWeightParameter
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -248,6 +247,7 @@ from tokenspeed.runtime.multimodal.inputs import (
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict
+from tokenspeed.runtime.utils.server_args import spec_rope_positions
 
 logger = logging.getLogger(__name__)
 _ROPE_TABLES = WeakValueDictionary()
@@ -713,7 +713,20 @@ class DeepseekV41RotaryEmbedding(nn.Module):
             smooth = 1 - ramp
             freqs = freqs / factor * (1 - smooth) + freqs * smooth
         self.register_buffer("inv_freq", freqs, persistent=False)
-        self.max_positions = config.max_position_embeddings
+        # The kernels index the table by raw position, so it covers the longer of
+        # the checkpoint's context and --max-model-len, plus the positions
+        # speculative decoding writes past it. The frequencies do not depend on
+        # the table length: the added rows continue the same schedule.
+        args = global_server_args_dict
+        context = max(
+            int(config.max_position_embeddings), int(args["max_model_len"] or 0)
+        )
+        verify_width = (
+            int(args["speculative_num_draft_tokens"])
+            if args["speculative_algorithm"] is not None
+            else 0
+        )
+        self.max_positions = spec_rope_positions(context, verify_width)
         self._table_key = (
             self.dim,
             base,
@@ -3977,6 +3990,9 @@ class V41HCJoined:
 
 
 _MHC_ATTN_MAX_ROWS = 16
+# SM103 decode crossover where MegaMHC FP8 + DeepGEMM wq_a_wkv beats the
+# overlapped Triton mHC + FlashInfer projection path.
+_MHC_ATTN_MEGA_MIN_ROWS = 385
 # FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
 _MHC_FFN_MAX_ROWS = 336
 
@@ -4454,17 +4470,23 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         # Decode graphs on HIP run the coefficient branch in line, so the
         # fused join is faster there; eager decode takes it too, which keeps
-        # the warmups on the captured kernels.
-        prefer_ffn_overlap = decode_hc and can_overlap and graph_branches_overlap()
-        # A MegaMHC join can write the FFN's MegaMoE inputs directly, but only
-        # outside graph capture: a replay at a padded batch needs the staging
-        # kernel to mask its filler rows (mega_moe_live_requests).
+        # the warmups on the captured kernels. Above _MHC_FFN_MAX_ROWS on CUDA,
+        # MegaMHC with direct FP8 staging beats the overlapped local path.
+        prefer_ffn_overlap = (
+            decode_hc
+            and can_overlap
+            and graph_branches_overlap()
+            and x.shape[0] <= _MHC_FFN_MAX_ROWS
+        )
+        # A MegaMHC join writes MegaMoE's FP8 activations and scales directly;
+        # under CUDA-graph capture, forward_mega_moe keeps routing_out=None so
+        # stage_mega_moe_routing_inputs still masks filler rows via
+        # mega_moe_live_requests.
         ffn_staging = (
             self.ffn.mega_moe_staging_buffers(residual.shape[0])
             if ffn_packed_weight is None
             and not prefer_ffn_overlap
             and not is_breakable_capture_active()
-            and not (residual.is_cuda and torch.cuda.is_current_stream_capturing())
             else None
         )
         residual, x, ffn_mixes, ffn_quantized = _v41_hc_post_pre(
@@ -4839,6 +4861,19 @@ class DeepseekV41DecoderLayer(nn.Module):
         # The FFN fork stays within its segment and is available in every phase.
         attn_overlap = decode_hc and can_overlap
         attn_method = self.attn.wq_a_wkv.quant_method
+        attn_quantize_fp8 = _quantize_attention_input(
+            attn_method, self.hc_attn_shifted_weight, pending_post
+        )
+        # Above _MHC_ATTN_MEGA_MIN_ROWS on FP8 wq_a_wkv, MegaMHC FP8 feeds
+        # DeepGEMM directly and avoids the overlapped local path and swizzled
+        # quantization; platforms without MegaMHC still fall back to overlap.
+        prefer_attn_overlap = (
+            attn_overlap
+            and graph_branches_overlap()
+            and not (
+                attn_quantize_fp8 and hidden_states.shape[0] >= _MHC_ATTN_MEGA_MIN_ROWS
+            )
+        )
         residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
             hidden_states,
             pre_mix,
@@ -4861,12 +4896,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
             sinkhorn_iters=self.hc_sinkhorn_iters,
-            # The coefficient branch only where graphs overlap it, as
-            # prefer_ffn_overlap in forward.
-            prefer_overlap=attn_overlap and graph_branches_overlap(),
-            quantize_fp8=_quantize_attention_input(
-                attn_method, self.hc_attn_shifted_weight, pending_post
-            ),
+            prefer_overlap=prefer_attn_overlap,
+            quantize_fp8=attn_quantize_fp8,
             fp8_staging=None,
         )
         # The model applies Engram before entry. Taps read the completed stream
@@ -6117,10 +6148,11 @@ class DeepseekV41Model(nn.Module):
         return int(ctx.attn_backend.decoder_view().metadata.positions.numel())
 
     def dp_prefill_graph_live_counts(self) -> torch.Tensor | None:
-        """Borrow MegaMoE's live-row counts for full-world EP with local attention.
+        """Borrow the MegaMoE live-row counts for full-world EP with local attention.
 
         For this layout the model constructor already requires dense TP1,
         full-world EP implies MoE TP1, and attention TP1 implies replicated KV.
+        DeepGEMM's and Gluon Petit's MegaMoE both read such a pair.
         """
         if (
             self.mapping.attn.tp_size != 1
@@ -6128,16 +6160,16 @@ class DeepseekV41Model(nn.Module):
             or self.mapping.moe.ep_size != self.mapping.world_size
         ):
             return None
-        if any(
+        live = moe_live_requests(get_moe_backend(), self.embed_tokens.weight.device)
+        if live is None or any(
             not layer.ffn.owns_ep_communication
-            or layer.ffn.experts.plan["apply_kernel_name"]
-            != "deep_gemm_mxfp4_mega_moe_apply"
+            or layer.ffn.experts.plan["apply_kernel_name"] != live.apply_kernel_name
             for layer in self.layers
         ):
             return None
-        # Each stage writes its live token rows into the selected provider's
-        # persistent count pair, also used by ForwardStepRunner for decode.
-        return deep_gemm.mega_moe_live_requests(self.embed_tokens.weight.device)
+        # Each stage writes its live token rows into the backend's persistent
+        # count pair, also used by ForwardStepRunner for decode.
+        return live.pair
 
     def allocate_decoder_state(self, rows: int) -> V41RowState:
         """A zero ``rows``-row state laid out like ``narrowing_forward``'s output.
@@ -6378,6 +6410,20 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     supports_expert_placement = True
     # MegaMoE dispatches rank-local attention rows itself.
     expert_placement_local_rows = True
+
+    @property
+    def rope_positions(self) -> int | None:
+        """Positions every layer's RoPE table covers, which the executor checks
+        the physical context extent against (RopeTableModel); None for an
+        encoder-only model."""
+        return next(
+            (
+                module.max_positions
+                for module in self.modules()
+                if isinstance(module, DeepseekV41RotaryEmbedding)
+            ),
+            None,
+        )
 
     @property
     def routed_experts_weights_of_layer(self):
