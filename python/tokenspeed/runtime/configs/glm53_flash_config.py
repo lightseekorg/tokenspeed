@@ -298,7 +298,11 @@ class Glm53FlashTextConfig(PretrainedConfig):
         return self.layer_types[layer_id] == _LINEAR_ATTENTION_LAYER
 
     def is_dsa_layer(self, layer_id: int) -> bool:
-        return self.layer_types[layer_id] == "deepseek_sparse_attention"
+        # Newer transformers releases rewrite the first label to the second.
+        return self.layer_types[layer_id] in (
+            "deepseek_sparse_attention",
+            "indexed_attention",
+        )
 
     @property
     def layers_block_type(self) -> list[str]:

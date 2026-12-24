@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.kvcache.triton import _fp4_value_scale_offset
 from tokenspeed_kernel.ops.quantization._triton_mxfp4 import _e2m1_decode
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
+    ArchVersion,
     CapabilityRequirement,
     current_platform,
     max_active_ctas,
@@ -670,19 +671,21 @@ def _qwen4_exp_qsa_compress_and_store_kernel(
             compressed_page * compressed_rows_per_page + within // compress_ratio
         ) * stride_cc_row
         out_dtype = compressed_cache.dtype.element_ty
+        # Round the same normalized and rotated values as the BF16 index.
+        rounded_dtype = tl.bfloat16 if out_dtype == tl.float8e4nv else out_dtype
         tl.store(
             compressed_cache + target + half_offsets * stride_cc_d,
-            rotated_first.to(out_dtype),
+            rotated_first.to(rounded_dtype).to(out_dtype),
             mask=half_mask,
         )
         tl.store(
             compressed_cache + target + second_offsets * stride_cc_d,
-            rotated_second.to(out_dtype),
+            rotated_second.to(rounded_dtype).to(out_dtype),
             mask=half_mask,
         )
         tl.store(
             compressed_cache + target + dim_offsets * stride_cc_d,
-            norm_pass.to(out_dtype),
+            norm_pass.to(rounded_dtype).to(out_dtype),
             mask=pass_mask,
         )
     if STAGE_VERIFY or STAGE_DRAFT:
@@ -830,6 +833,10 @@ def qwen4_exp_qsa_compress_and_store(
         otherwise ``None``.
     """
 
+    if compressed_cache.dtype == torch.float8_e4m3fn and (
+        not current_platform().is_hopper_plus or token_k.dtype != torch.bfloat16
+    ):
+        raise ValueError("FP8 QSA indexing requires BF16 projections and NVIDIA SM90+")
     rows = logical_positions.shape[0]
     rotary_dim = cos_sin_cache.shape[-1]
     if rotary_dim % 2:
@@ -1548,6 +1555,8 @@ def _qwen4_exp_qsa_stream_block_topk_kernel(
                 mask=head_mask[:, None] & dim_mask[None, :],
                 other=0.0,
             )
+            if key_cache.dtype.element_ty == tl.float8e4nv:
+                q = q.to(tl.float8e4nv)
             keys = tl.load(
                 key_cache
                 + slots[None, :] * stride_k_n
@@ -1652,6 +1661,8 @@ def _qwen4_exp_qsa_score_blocks_kernel(
                 mask=head_mask[:, None] & dim_mask[None, :],
                 other=0.0,
             )
+            if key_cache.dtype.element_ty == tl.float8e4nv:
+                q = q.to(tl.float8e4nv)
             for start in range(
                 tile * BLOCK_N, max_complete, tl.num_programs(1) * BLOCK_N
             ):
@@ -1923,6 +1934,17 @@ def triton_qsa_block_topk_select(
 
 
 _FP32_SCORES = format_signature(logits=dense_tensor_format(torch.float32))
+_FP8_INDEX_CAPABILITY = CapabilityRequirement(
+    vendors=frozenset({"nvidia"}), min_arch_version=ArchVersion(9, 0)
+)
+_FP8_INDEX_SIGNATURES = frozenset(
+    {
+        format_signature(
+            query=dense_tensor_format(torch.bfloat16),
+            key_cache=dense_tensor_format(torch.float8_e4m3fn),
+        )
+    }
+)
 
 register_kernel(
     "attention",
@@ -1958,6 +1980,28 @@ register_kernel(
             for dtype in (torch.bfloat16, torch.float16, torch.float32)
         }
     ),
+    priority=Priority.PORTABLE,
+    features=frozenset({"stream"}),
+)(triton_qsa_block_topk_stream)
+
+register_kernel(
+    "attention",
+    "qsa_block_scores",
+    name="triton_qsa_block_scores_fp8",
+    solution="triton",
+    capability=_FP8_INDEX_CAPABILITY,
+    signatures=_FP8_INDEX_SIGNATURES,
+    priority=Priority.PORTABLE,
+    features=frozenset({"logits"}),
+)(triton_qsa_block_scores)
+
+register_kernel(
+    "attention",
+    "qsa_block_topk_stream",
+    name="triton_qsa_block_topk_stream_fp8",
+    solution="triton",
+    capability=_FP8_INDEX_CAPABILITY,
+    signatures=_FP8_INDEX_SIGNATURES,
     priority=Priority.PORTABLE,
     features=frozenset({"stream"}),
 )(triton_qsa_block_topk_stream)

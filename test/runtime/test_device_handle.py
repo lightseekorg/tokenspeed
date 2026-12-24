@@ -308,6 +308,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
             kv_transfer_builder=functools.partial(build_host_peer, outbox=None),
             peer_outbox=None,
             shared_l2_handle=None,
+            host_l2_allocator=None,
         )
     # Once, before tuning and capture, only where the checkpoint declares the contract.
     assert events.count(("plan-check",)) == int(declares_padded_replay)
@@ -2818,6 +2819,7 @@ def test_communication_owner_release_failure(
     monkeypatch.setattr(torch.random, "fork_rng", lambda **kw: nullcontext())
     votes = []
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
     monkeypatch.setattr(
         "tokenspeed.runtime.distributed.process_group_manager.process_group_manager",
@@ -2852,7 +2854,11 @@ def test_communication_owner_release_failure(
         unregister_comm_lifecycle_owner(owner)
 
 
-def test_communication_owner_multiple_failures():
+def test_communication_owner_multiple_failures(monkeypatch, caplog):
+    from tokenspeed.runtime.execution import device as device_module
+
+    monkeypatch.setattr(device_module.logger, "handlers", [caplog.handler])
+    caplog.set_level("INFO", logger=device_module.logger.name)
     trace = []
     handle = _projection_handle(trace, trace.append)
 
@@ -2878,6 +2884,16 @@ def test_communication_owner_multiple_failures():
                 transition()
             assert [str(error) for error in exc.value.exceptions] == ["first", "second"]
         assert trace == ["dispose"]
+        messages = [m for m in caplog.messages if "memory resume rank=" in m]
+        for stage in (
+            "owner[0].SimpleNamespace",
+            "owner[1].SimpleNamespace",
+            "owner_agreement",
+        ):
+            events = [m for m in messages if f"pid={os.getpid()} stage={stage} " in m]
+            assert len(events) == 2
+            assert events[0].endswith(" start")
+            assert "end success=False elapsed_ms=" in events[1]
     finally:
         for owner in owners:
             unregister_comm_lifecycle_owner(owner)

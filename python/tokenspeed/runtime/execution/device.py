@@ -153,6 +153,7 @@ import contextlib
 import enum
 import json
 import os
+import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -212,7 +213,10 @@ logger = get_colorful_logger(__name__)
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.cache.host_allocation import HostCacheSleep
-    from tokenspeed.runtime.cache.host_storage import HostCacheResources
+    from tokenspeed.runtime.cache.host_storage import (
+        HostCacheResources,
+        HostL2Allocator,
+    )
     from tokenspeed.runtime.cache.peer import PeerGeometry
     from tokenspeed.runtime.cache.shared_l2.client import SharedL2ClientConfig
     from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -221,6 +225,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.forward_reload import ForwardReloader
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.execution.model_runner import ModelRunner
+    from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.attention.registry import AttentionBuild
@@ -242,6 +247,22 @@ def _any_rank(flag: bool) -> bool:
     value = torch.tensor(int(flag), device="cpu")
     torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MAX, group=group)
     return bool(value.item())
+
+
+@contextlib.contextmanager
+def memory_resume_stage(stage: str) -> Iterator[None]:
+    """Host timings only. Never add a synchronization to diagnose a stall."""
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    label = f"memory resume rank={rank} pid={os.getpid()} stage={stage}"
+    logger.info(f"{label} start")
+    start = time.monotonic()
+    success = False
+    try:
+        yield
+        success = True
+    finally:
+        elapsed_ms = (time.monotonic() - start) * 1000
+        logger.info(f"{label} end success={success} elapsed_ms={elapsed_ms:.1f}")
 
 
 def _collect_lifecycle_error(
@@ -1378,15 +1399,19 @@ class DeviceHandle:
 
         with allow_host_sync("restore DP projection workspaces and CUDA graphs"):
             owner_errors: list[Exception] = []
-            for owner in self._released_comm_owners:
-                _collect_lifecycle_error(owner.restore, owner_errors)
-            _raise_lifecycle_errors(
-                "restore", owner_errors, _any_rank(bool(owner_errors))
-            )
+            for index, owner in enumerate(self._released_comm_owners):
+                stage = memory_resume_stage(f"owner[{index}].{type(owner).__name__}")
+                _collect_lifecycle_error(stage(owner.restore), owner_errors)
+            with memory_resume_stage("owner_agreement"):
+                _raise_lifecycle_errors(
+                    "restore", owner_errors, _any_rank(bool(owner_errors))
+                )
             # Coordinated retry ends here: projection setup and capture cannot retry rank-locally.
-            for runner, capacity in self._released_dp_projections:
-                runner.prepare_dp_linear_communication(capacity)
+            for index, (runner, capacity) in enumerate(self._released_dp_projections):
+                with memory_resume_stage(f"dp_projection[{index}]"):
+                    runner.prepare_dp_linear_communication(capacity)
             with (
+                memory_resume_stage("graph_capture"),
                 torch.random.fork_rng(devices=[self._forward_device.index]),
                 self._suspend_layerwise_publication(),
             ):
@@ -1923,12 +1948,21 @@ def _forward_reloader(server_args: ServerArgs, global_rank: int) -> ForwardReloa
     )
 
 
-def _replays_prefill_graphs(server_args: ServerArgs, model_config) -> bool:
-    """Whether breaks of the prefill graphs may run collectives; an instance-wide fact, so ranks agree."""
-    return server_args.disaggregation_mode == "prefill" or (
-        server_args.disaggregation_mode == "null"
-        and model_config.dsa_padded_prefill_replay
+def _check_prefill_graph_startup(
+    prefill_graph: PrefillGraph, server_args: ServerArgs, model_config: ModelConfig
+) -> None:
+    """Choose the collective from instance-wide facts, never a rank's local graph settings."""
+    from tokenspeed.runtime.execution.prefill_graph import (
+        check_rank_uniform_prefill_plan,
+        check_rank_uniform_prefill_warmups,
     )
+
+    role = server_args.disaggregation_mode
+    if role == "prefill" or (role == "null" and model_config.dsa_padded_prefill_replay):
+        check_rank_uniform_prefill_plan(prefill_graph, server_args)
+    elif role == "null" and server_args.mapping.world_size > 1:
+        # Even without collectives at eager breaks, warmup forwards can issue them.
+        check_rank_uniform_prefill_warmups(prefill_graph, server_args)
 
 
 def _warm_rebound_draft(executor, server_args: ServerArgs, *, has_draft: bool) -> None:
@@ -2232,6 +2266,7 @@ def build_device_side(
     kv_transfer_builder,
     peer_outbox,
     shared_l2_handle,
+    host_l2_allocator: HostL2Allocator | None,
 ) -> DeviceBuild:
     """Construct the whole device side and return the three views of it.
 
@@ -2274,6 +2309,7 @@ def build_device_side(
             pool's owner and hands over its loads (see
             ``cache/shared_l2/rank.py``); a rank without a pool leaves it
             unused.
+        host_l2_allocator: Local pool selected at startup, or None for built-in allocation.
 
     Returns:
         A ``DeviceBuild``. No device object escapes except inside the
@@ -2295,6 +2331,7 @@ def build_device_side(
         DistributedConfig,
     )
     from tokenspeed.runtime.execution.drafter import needs_pd_draft_probs
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.execution.factory import (
         ModelExecutorConfig,
         create_model_executor,
@@ -2304,10 +2341,7 @@ def build_device_side(
         NULL_MEMORY_DELTA_OBSERVER,
         DriverMemoryDeltaObserver,
     )
-    from tokenspeed.runtime.execution.prefill_graph import (
-        check_rank_uniform_prefill_plan,
-        narrowing_prefill_model,
-    )
+    from tokenspeed.runtime.execution.prefill_graph import narrowing_prefill_model
     from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
     from tokenspeed.runtime.layers.attention.dcp.cache import (
         prepare_prefix_history_transport,
@@ -2401,6 +2435,12 @@ def build_device_side(
                 prepare_logits_exchanges(
                     runner.model, max_tokens=max_batch_size * decode_input_tokens
                 )
+        if (
+            draft is not None
+            and drafter_impl is not None
+            and issubclass(drafter_impl, BaseDrafter)
+        ):
+            drafter_impl.prepare_decode_projections(target, draft)
         prepare_prefix_history_transport(
             server_args,
             model_config,
@@ -2506,6 +2546,7 @@ def build_device_side(
     from tokenspeed.runtime.plugins.registry import (
         PostModelInitContext,
         get_post_model_init_hooks,
+        get_post_profile_reserve_hooks,
     )
 
     hooks = get_post_model_init_hooks()
@@ -2534,6 +2575,18 @@ def build_device_side(
             "EPD receive pool (TOKENSPEED_EPD_RECV_POOL_SLOTS x "
             "TOKENSPEED_EPD_RECV_POOL_SLOT_MB)"
         )
+    for hook_name, reserve_hook in get_post_profile_reserve_hooks():
+        extra_bytes = reserve_hook(server_args, max_batch_size)
+        if extra_bytes < 0:
+            raise ValueError(
+                f"Post-profile reserve hook {hook_name!r} returned negative bytes: {extra_bytes}"
+            )
+        if extra_bytes:
+            post_profile_bytes += extra_bytes
+            logger.info(
+                f"KV cache budget leaves out {extra_bytes / (1 << 30):.2f} GiB "
+                f"for plugin workspace ({hook_name})"
+            )
 
     @startup_phase("kv.build")
     def build_components(
@@ -2621,10 +2674,7 @@ def build_device_side(
             draft_attn_backend=attention.draft_attn_backend,
             draft_token_to_kv_pool=views.draft_token_to_kv_pool,
         )
-    replays_prefill_graphs = _replays_prefill_graphs(server_args, model_config)
-    if replays_prefill_graphs:
-        # Ranks must plan alike: one rank eager while its peers replay hangs them.
-        check_rank_uniform_prefill_plan(executor.prefill_graph, server_args)
+    _check_prefill_graph_startup(executor.prefill_graph, server_args, model_config)
     # Once per process, before the probe: a graph keeps its capture-time tactic.
     with (
         startup_memory.measure("startup"),
@@ -2808,6 +2858,7 @@ def build_device_side(
                 server_args.kvstore_host_register_chunk_size * 1024**3
             ),
             host_register_serialize=server_args.kvstore_host_register_serialize,
+            host_l2_allocator=host_l2_allocator,
             release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
             release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
             host_headroom_bytes=server_args.kvstore_host_headroom_gib * 1024**3,

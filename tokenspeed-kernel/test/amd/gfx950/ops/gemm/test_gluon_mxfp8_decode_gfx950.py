@@ -74,10 +74,14 @@ def _reference(a, b, a_scales, b_scales) -> torch.Tensor:
     )
 
 
-def _run(a, b, a_scales, b_scales, out=None) -> torch.Tensor:
+def _run(a, b, a_scales, b_scales, out=None, b_preshuffled=None) -> torch.Tensor:
     counters = zeroed_state(
         gluon_mm_mxfp8_decode_num_counters_gfx950(
-            a.shape[0], b.shape[0], a.shape[1], fp32_scales=False, preshuffled=False
+            a.shape[0],
+            b.shape[0],
+            a.shape[1],
+            fp32_scales=False,
+            preshuffled=b_preshuffled is not None,
         ),
         dtype=torch.int32,
         device=a.device,
@@ -92,7 +96,7 @@ def _run(a, b, a_scales, b_scales, out=None) -> torch.Tensor:
         block_size=[1, 32],
         counters=counters,
         out=out,
-        B_preshuffled=None,
+        B_preshuffled=b_preshuffled,
     )
 
 
@@ -118,6 +122,18 @@ def test_matches_dequantized_reference(m: int, n: int, k: int) -> None:
     torch.manual_seed(0)
     a, b, a_scales, b_scales = _operands(m, n, k)
     actual = _run(a, b, a_scales, b_scales)
+    torch.testing.assert_close(
+        actual.float(), _reference(a, b, a_scales, b_scales), atol=_ATOL, rtol=_RTOL
+    )
+
+
+@pytest.mark.parametrize("m", [144, 288])
+def test_preshuffled_matches_dequantized_reference(m: int) -> None:
+    torch.manual_seed(0)
+    a, b, a_scales, b_scales = _operands(m, 8192, 1280)
+    actual = _run(
+        a, b, a_scales, b_scales, b_preshuffled=preshuffle_mxfp8_decode_weight(b)
+    )
     torch.testing.assert_close(
         actual.float(), _reference(a, b, a_scales, b_scales), atol=_ATOL, rtol=_RTOL
     )

@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
     all_gather_single,
@@ -60,6 +61,7 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
     SpeculativeSamplingPools,
 )
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
 def uses_sampled_dspark_proposals(backend: type[SamplingBackend]) -> bool:
@@ -138,7 +140,7 @@ def sample_dspark_block_greedy(
     """Apply the trained Markov correction and greedily sample a fixed block.
 
     Args:
-        local_base_logits: ``[rows, block, local_vocab]`` FP32 logits of this
+        local_base_logits: ``[rows, block, local_vocab]`` FP32 or BF16 logits of this
             rank's head shard for every block position.
         bonus_token_ids: ``[rows]`` token each block continues from.
         markov_head: Bigram table and projection shard.
@@ -256,12 +258,19 @@ def dspark_sampled_workspace(
     device: torch.device | str,
 ) -> DsparkSampledWorkspace:
     """Allocate static scratch buffers for :func:`sample_dspark_block_sampled`."""
+    # Only the fused in-place filter guarantees that it never reads an
+    # already recorded row. Keep the original reduction for bitwise draws.
+    record_uncut = (
+        topk_topp_workspace_bytes > 0
+        and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+    )
     kernel_ws = dspark_markov_sample_workspace(
         max_rows=max_rows,
         vocab_size=vocab_size,
         rank=rank,
         embed_dtype=embed_dtype,
         device=device,
+        record_uncut_rows=record_uncut,
     )
     topk_topp_ws = (
         torch.empty((topk_topp_workspace_bytes,), dtype=torch.uint8, device=device)
@@ -291,7 +300,7 @@ def sample_dspark_block_sampled(
     """Sample a block of DSpark proposals and record normalized draft laws in ``draft_probs``.
 
     Args:
-        base_logits: ``[rows, block, padded_vocab]`` FP32 logits for the full vocabulary.
+        base_logits: ``[rows, block, padded_vocab]`` FP32 or BF16 logits for the full vocabulary.
         bonus_token_ids: ``[rows]`` anchor tokens preceding step 0.
         markov_head: Replicated bigram table and projection.
         slots: ``[rows]`` request pool indices reading scalars and Philox seeds.
@@ -313,6 +322,7 @@ def sample_dspark_block_sampled(
     pools = workspace.pools
     kernel_ws = workspace.kernel_ws
     base_positions = start_pos.to(torch.int64)
+    direct = kernel_ws.draw_stats is not None
     for step in range(block):
         probs = dspark_markov_softmax(
             base_logits,
@@ -328,6 +338,8 @@ def sample_dspark_block_sampled(
             kernel_ws,
             vocab_size,
             prepare_step_inputs=(step == 0),
+            write_slots=write_slots if direct else None,
+            draft_probs=draft_probs if direct else None,
         )
         filtered = workspace.renorm_probs(
             probs,

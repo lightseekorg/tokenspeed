@@ -193,11 +193,68 @@ configuration as in the PD example.
    gateway, which sends each image as an encode request. The embeddings then
    travel to the prefill engine over Mooncake.
 
+   If the gateway sends pixels through shared memory, size `/dev/shm` for
+   the [pending input limit](#encoder-input-limits) plus inputs being
+   published. Queued pixels occupy space until dispatch or cancellation,
+   even after the encoder unlinks the segment names. A full mount can cause
+   `SIGBUS` in the process writing the next input.
+
 3. On the prefill and decode hosts, start the engines from steps 2 and 3 in
    [Deploy prefill/decode disaggregation](#prefilldecode).
 
 4. [Check worker registration](#check-worker-registration), and then
    [verify the EPD request path](#verify-encode-prefill-and-decode).
+
+### Encoder input limits
+
+The encode worker holds each media item until prefill supplies a destination
+and the encoder finishes reading its input. Set these limits on the encode
+worker, with the same values on every attention-TP rank.
+
+| Environment variable | Default | Limit |
+| --- | ---: | --- |
+| `TOKENSPEED_EPD_ENCODE_MAX_PENDING_ITEMS` | 1024 | Pending media items |
+| `TOKENSPEED_EPD_ENCODE_MAX_PENDING_MB` | 16384 | Input frames and shared tensor data in MiB |
+
+Both settings take positive integers. A prompt with several images uses one
+entry per image. If an item exceeds either remaining limit, the encoder
+fails its transfer to prefill. The gateway can already have sent the input
+by then. An overload does not produce a direct HTTP response from the encoder.
+If one image fails, prefill cancels the other pending images in the request,
+including those still waiting for a receive slot. With older peers these
+inputs can wait until `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT`.
+Use a fresh room for each item on every attempt.
+
+Publish each SHM input once. The producer can reuse a name after the
+encoder unlinks it. On refusal the encoder removes single-link tensor
+segments with owner read/write access and optional group or public read
+access, including custom names. The prefixes `tsimg_v1_`, `tsimg_attached_`
+and `sem.` are reserved. For a retry, publish fresh pixels.
+
+Queued shared-memory inputs stay in `/dev/shm`. Each rank copies them into
+pinned memory only when it dispatches a cache miss. Inline inputs need
+memory for a copy on each rank while queued. Also allow for transport
+buffers and allocator rounding. For example, 170 video inputs of 96 MiB fit
+in the default budget and occupy 15.9 GiB of `/dev/shm` when shared.
+
+### Encoder embedding cache
+
+Each encode TP rank caches vision embeddings, including deepstack rows.
+The vision tower skips an item only when every TP rank has its embedding
+in either tier. Encode ranks require a `tokenspeed-engine` build with
+native embedding cache support, even when caching is disabled.
+
+- `TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB` sets the device budget per rank
+  (default 4096 MiB). Zero disables both tiers.
+- `TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB` sets the pinned host budget
+  per rank for entries evicted from the device (default 0, disabled).
+  Each entry occupies whole 2 MiB pages. Positive budgets round down to
+  whole pages with a minimum of one page.
+
+Each rank allocates and pins its entire host buffer at startup. On NVIDIA,
+the encoder binds the buffer to the GPU's local NUMA node when the GPU
+reports one. On other accelerators, pinned allocator rounding can reduce
+the number of pages that fit in the budget.
 
 ### Optional: Send RVQ embeddings over HTTP
 

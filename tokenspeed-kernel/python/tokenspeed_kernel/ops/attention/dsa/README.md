@@ -136,9 +136,12 @@ One launch per call writes the BF16 output and the natural-log LSE. It takes
 the query's heads as they are, so a 96-head KVP decode query is not padded to
 128 heads; the padded-query probe (see FlashInfer sparse query head counts)
 names only the trtllm-gen cores. Rows without selected slots get an LSE of
-−inf. A supplied `out` must be BF16 on the query device: the leaf runs the
-plan without FlashInfer's own validation. A row's output does not depend on
-the other rows of the call, but it is not bitwise equal to trtllm-gen's.
+−inf from the core itself, whatever the LSE buffer held, so the leaf launches
+nothing after it; a test pins that contract, and a FlashInfer that breaks it
+needs `mask_empty_lse_rows` back. A supplied `out` must be BF16 on the query
+device: the leaf runs the plan without FlashInfer's own validation. A row's
+output does not depend on the other rows of the call, but it is not bitwise
+equal to trtllm-gen's.
 
 The plan API takes no caller-owned buffers. One plan per device, head count,
 query dtype, and rope width allocates each row count's list, length, and LSE

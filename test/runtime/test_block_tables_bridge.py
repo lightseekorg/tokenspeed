@@ -329,6 +329,7 @@ def test_packed_tables_keep_independent_host_staging(device_type):
     for result, value in ((first, 7), (second, 19)):
         assert result.tables_cpu["state"].is_pinned() == (device_type != "cpu")
         assert result.tables["state"].cpu().tolist() == [[value, -1], [0, value + 1]]
+        result.tables["state"][0].fill_(-1)
         assert result.tables_cpu["state"].tolist() == [[value, -1], [0, value + 1]]
     assert first.tables_cpu["state"].data_ptr() != second.tables_cpu["state"].data_ptr()
 

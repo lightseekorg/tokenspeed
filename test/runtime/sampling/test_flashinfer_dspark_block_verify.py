@@ -87,7 +87,10 @@ from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
     DRAFT_REJECT_THRESHOLD,
     SamplingBatchInfo,
 )
-from tokenspeed.runtime.sampling.sampling_params import SamplingParams  # noqa: E402
+from tokenspeed.runtime.sampling.sampling_params import (  # noqa: E402
+    _TOP_K_DISABLED,
+    SamplingParams,
+)
 from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
@@ -113,14 +116,16 @@ def _backend(
     *,
     rejection_method: str,
     synthetic_acceptance_length: float | None,
+    vocab: int = VOCAB,
 ) -> FlashInferSamplingBackend:
     """A flashinfer verifier for fixed-width sampled chains.
 
     Args:
         monkeypatch: Pytest fixture scoping the server-args overrides.
         max_bs: Maximum request rows per verify step.
-        rejection_method: ``"block"`` or ``"synthetic"``.
+        rejection_method: Speculative rejection sampling method.
         synthetic_acceptance_length: Forced acceptance length, or ``None``.
+        vocab: Target vocabulary size.
 
     Returns:
         The configured ``FlashInferSamplingBackend``.
@@ -140,7 +145,7 @@ def _backend(
             max_bs=max_bs,
             max_draft_tokens_per_req=WIDTH,
             max_req_pool_size=POOL,
-            vocab_size=VOCAB,
+            vocab_size=vocab,
             device="cuda",
         )
     )
@@ -212,8 +217,73 @@ def _chi2_deviate(counts: torch.Tensor, probs: torch.Tensor, total: int) -> floa
     return (chi2 - dof) / math.sqrt(2 * dof)
 
 
+@pytest.mark.parametrize(
+    "method,numerics,vocab,use_fast_path",
+    [
+        ("block", "auto", 65536, True),
+        ("synthetic", "auto", 65539, True),
+        ("block", "auto", 24575, False),
+        ("block", "auto", 32768, False),
+        ("synthetic", "auto", 65535, False),
+        ("standard", "auto", 65536, False),
+        ("block", "rl-bitwise", 65536, False),
+        ("synthetic", "rl-bitwise", 65536, False),
+    ],
+)
 @torch.inference_mode()
-def test_block_verified_markov_drafts_follow_the_target_joint_law(monkeypatch):
+def test_verify_target_law_on_filter_changes(
+    monkeypatch, method, numerics, vocab, use_fast_path
+):
+    """One graph must handle every filter and preserve exact fallback rounding."""
+    monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
+    backend = _backend(
+        monkeypatch,
+        2,
+        rejection_method=method,
+        synthetic_acceptance_length=2.0 if method == "synthetic" else None,
+        vocab=vocab,
+    )
+    rows = 2 * WIDTH
+    generator = torch.Generator(device="cuda").manual_seed(129)
+    logits = torch.randn(rows, vocab, generator=generator, device="cuda").bfloat16()
+    logits[:, [13, vocab - 1]] = 6
+    temps = torch.linspace(0.7, 1.3, rows, device="cuda")
+    ks = torch.full((rows,), _TOP_K_DISABLED, device="cuda", dtype=torch.int32)
+    ps = torch.ones(rows, device="cuda")
+
+    def target():
+        return backend._native_verify_probabilities(logits, temps, ks, ps)
+
+    target()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = target()
+    for mode in ("open", "mixed", "greedy", "open"):
+        ks.fill_(_TOP_K_DISABLED)
+        ps.fill_(1)
+        if mode == "mixed":
+            ks[1] = 1
+            ks[2:4] = 50
+            ps[3:5] = 0.95
+        elif mode == "greedy":
+            ks.fill_(1)
+        graph.replay()
+        plain = backend._verify_softmax(logits, temperature=temps)
+        expected = backend._filter_target_probs(logits, plain, ks, ps)
+        if use_fast_path and backend._uses_fused_filter(logits):
+            uncut = (ks == _TOP_K_DISABLED) & (ps == 1)
+            expected[uncut] = plain[uncut]
+            expected[ks == 1] = 0
+            expected[ks == 1, 13] = 1
+        assert torch.equal(actual, expected)
+        assert torch.equal(actual, target())
+
+
+@pytest.mark.parametrize("base_dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_block_verified_markov_drafts_follow_the_target_joint_law(
+    monkeypatch, base_dtype: torch.dtype
+):
     """Two emitted tokens follow the target's joint law under block verify.
 
     Each round samples a two-step Markov chain per request and block-verifies
@@ -244,7 +314,7 @@ def test_block_verified_markov_drafts_follow_the_target_joint_law(monkeypatch):
     # Proposals: the first two target rows plus noise on the same support.
     base_logits = target[:BLOCK].repeat(rows, 1, 1)
     base_logits[..., :SUPPORT] += torch.randn(rows, BLOCK, SUPPORT) * 0.7
-    base_logits = base_logits.cuda()
+    base_logits = base_logits.to(device="cuda", dtype=base_dtype)
     markov = _markov_head()
     workspace = _workspace(backend, rows)
     draft_probs = _draft_probs()
@@ -517,9 +587,11 @@ def test_dp_local_capacities_replay_drafting_and_block_verify(monkeypatch):
         verify_coins._chain_verify_coins,
         dspark_markov._dspark_markov_init_kernel,
         dspark_markov._dspark_markov_stage1_kernel,
+        dspark_markov._dspark_markov_stage1_vector_kernel,
         dspark_markov._dspark_markov_stage1_triton_dot_kernel,
         dspark_markov._dspark_markov_stage2_norm_kernel,
         dspark_markov._dspark_scatter_and_mass_kernel,
+        dspark_markov._dspark_scatter_filtered_kernel,
         dspark_markov._dspark_select_and_embed_kernel,
     )
     with _kernel_test_utils().assert_no_triton_compile(*kernels):
@@ -554,9 +626,11 @@ def test_dp_local_capacities_replay_drafting_and_synthetic_verify(monkeypatch):
         verify_coins._chain_verify_coins,
         dspark_markov._dspark_markov_init_kernel,
         dspark_markov._dspark_markov_stage1_kernel,
+        dspark_markov._dspark_markov_stage1_vector_kernel,
         dspark_markov._dspark_markov_stage1_triton_dot_kernel,
         dspark_markov._dspark_markov_stage2_norm_kernel,
         dspark_markov._dspark_scatter_and_mass_kernel,
+        dspark_markov._dspark_scatter_filtered_kernel,
         dspark_markov._dspark_select_and_embed_kernel,
     )
     with _kernel_test_utils().assert_no_triton_compile(*kernels):

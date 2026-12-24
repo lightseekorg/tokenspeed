@@ -37,6 +37,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from tokenspeed_kernel.platform import ArchVersion
 
 from tokenspeed.runtime.distributed.comm_ops import all_to_all_single
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -143,7 +144,9 @@ class TestAutoBackendTopology:
         monkeypatch.setattr(
             auto,
             "current_platform",
-            lambda: SimpleNamespace(is_amd=amd, is_cdna5=False),
+            lambda: SimpleNamespace(
+                is_amd=amd, is_cdna5=False, arch_version=ArchVersion(9, 5)
+            ),
         )
         monkeypatch.setitem(
             global_server_args_dict, "force_deterministic_rsag", deterministic
@@ -341,14 +344,17 @@ class TestAutoBackendTopology:
         backend._iris.can_run.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("cdna5", "maps_world", "group", "expected"),
+        ("arch", "maps_world", "group", "expected"),
         [
-            (True, True, tuple(range(8)), "iris"),
-            (True, False, tuple(range(8)), "nccl"),
-            (True, None, tuple(range(8)), "nccl"),
-            (False, True, tuple(range(8)), "nccl"),
-            (False, False, (0, 1, 2, 3), "nccl"),
-            (False, None, (0, 1, 2, 3), "iris"),
+            (ArchVersion(12, 5), True, tuple(range(8)), "iris"),
+            (ArchVersion(12, 5), False, tuple(range(8)), "nccl"),
+            (ArchVersion(12, 5), None, tuple(range(8)), "nccl"),
+            (ArchVersion(9, 5), True, tuple(range(8)), "nccl"),
+            (ArchVersion(9, 5), False, (0, 1, 2, 3), "nccl"),
+            (ArchVersion(9, 5), None, (0, 1, 2, 3), "iris"),
+            # Iris builds no kernels for gfx1201, whatever the heap maps.
+            (ArchVersion(12, 0), True, (0, 1, 2, 3), "nccl"),
+            (ArchVersion(12, 0), None, (0, 1, 2, 3), "nccl"),
         ],
         ids=[
             "gfx1250-mapped-world",
@@ -357,17 +363,21 @@ class TestAutoBackendTopology:
             "gfx950-across-nodes",
             "unmapped-world-node-local",
             "undecided-node-local",
+            "gfx1201-mapped-world",
+            "gfx1201-undecided",
         ],
     )
     def test_all_reduce_uses_iris_only_where_the_heap_maps_the_group(
-        self, backend, monkeypatch, cdna5, maps_world, group, expected
+        self, backend, monkeypatch, arch, maps_world, group, expected
     ):
         import tokenspeed.runtime.distributed.comm_backend.auto as auto
 
         monkeypatch.setattr(
             auto,
             "current_platform",
-            lambda: SimpleNamespace(is_amd=True, is_cdna5=cdna5),
+            lambda: SimpleNamespace(
+                is_amd=True, is_cdna5=arch == ArchVersion(12, 5), arch_version=arch
+            ),
         )
         # The verdict needs a process group spanning real hosts.
         monkeypatch.setattr(backend, "_iris_maps_world", lambda: maps_world)

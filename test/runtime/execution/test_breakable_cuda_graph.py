@@ -694,7 +694,11 @@ class TestPrefillGraphSharedOutputs:
         with torch.inference_mode():
             captures = {
                 bucket: PrefillGraph._capture_bucket(
-                    graph, bucket, None, contextlib.nullcontext()
+                    graph,
+                    bucket,
+                    None,
+                    contextlib.nullcontext(),
+                    num_warmup=graph.num_warmup,
                 )
                 for bucket in (16, 8)
             }

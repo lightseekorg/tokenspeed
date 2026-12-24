@@ -34,14 +34,14 @@ class PublicationPreview {
 public:
     PublicationPreview(const CacheStore& store, std::span<const GroupDemand> demands,
                        const CheckpointPublication& publication);
-    void Apply(RecoveryIndex::View& view) const { view.Apply(publications_); }
     bool Holds(const ContentHash& hash) const { return std::ranges::find(points_, hash) != points_.end(); }
+    const auto& ProducedDeviceKeys() const { return produced_device_keys_; }
     const auto& Protected() const { return protected_; }
 
 private:
     // At most the in-forward checkpoint and the endpoint, each with a complete recovery route.
     std::vector<ContentHash> points_;
-    std::vector<RecoveryIndex::View::Change> publications_;
+    std::vector<CacheKey> produced_device_keys_;
     std::vector<std::pair<CacheTier, CacheBlockLocation>> protected_;
 };
 }  // namespace tokenspeed

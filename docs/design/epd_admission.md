@@ -37,12 +37,13 @@ execute text.
    capacity. D admission still requires the embeddings to land on P and P
    to claim the PD room.
 
-Today the native encoder checks its embedding cache at intake. On a miss,
-it launches a ViT batch once the item's P destinations are registered and
-a send-ring slot is available. Advertising P's staging addresses promptly
-lets ViT overlap with text execution. Running a native cache miss before P
-has any address would require E to compute into its own bounded cache
-independently of the send ring.
+The native encoder checks embedding hits across TP ranks when forming
+each batch. Both cache loads and ViT execution require registered P
+destinations and a free send-ring slot on every rank.
+Advertising P's staging addresses promptly lets ViT overlap with text
+execution. Running a native cache miss before P has any address would
+require E to compute into its own bounded cache independently of the send
+ring.
 [Native encode scheduling][encode-scheduling] · [Encoder embedding cache][encoder-cache]
 
 <a id="1-what-a-slow-encoder-costs-text-today"></a>
@@ -69,10 +70,10 @@ sequenceDiagram
     participant P as Prefill
     participant D as Decode
     par E and P intake
-        E->>E: Accept media items and look up cached embeddings
+        E->>E: Accept media items
         P->>P: Stage prompt with per-item handshakes
         P->>E: Advertise embedding destinations
-        E->>E: Batch cache misses when a send slot is available
+        E->>E: Check the cache and batch misses when send slots are available
     and Early decode intake
         D->>D: Register receiver, acquire resident slot and KV pages
         D->>P: Early PD manifest
@@ -219,7 +220,7 @@ sequenceDiagram
     participant W as D replica owner (attention TP0)
     participant D as All D replica ranks
     par Encoder intake
-        E->>E: Accept encoder items and look up cached embeddings
+        E->>E: Accept encoder items
     and D arrives before P in this example
         W->>D: Relay incoming request, each rank stages the attempt
         W->>P: Read status for this PD room
@@ -389,7 +390,7 @@ the admission design:
 | Race a cancel or restart with partial item publication, a late rank reply, or partial manifest fanout | One terminal result per attempt, no reuse before the applicable write fence, and no promotion from another generation or DP group. |
 
 [encode-scheduling]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/tokenspeed-engine/crates/ts-control/src/encode.rs
-[encoder-cache]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/python/tokenspeed/runtime/epd/encode_host.py
+[encoder-cache]: ../serving/disaggregation.md#encoder-embedding-cache
 [receive-pool]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/python/tokenspeed/runtime/epd/recv_pool.py
 [embedding-publisher]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/python/tokenspeed/runtime/epd/prefill_receive.py
 [event-loop-source]: https://github.com/lightseekorg/tokenspeed/blob/8934a94d59469a3127db9b9a95d502d42598ed00/tokenspeed-engine/crates/ts-control/src/event_loop.rs

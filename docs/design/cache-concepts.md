@@ -37,6 +37,17 @@ Only the original holder's matching CLOSED/COMPLETE reply can publish a hit.
 Unknown retirement freezes the landing. A restarted holder or a conflicting
 close ends the business attempt with zero reused tokens.
 
+The Rust offer protocol owns lookup deadlines, votes and retirement. A lookup
+holds no source pages. Under the scheduler lock, `PinPeerOffer` rechecks
+Device readiness and the entire page mapping before storing one ticket per
+lease. A failed or duplicate PIN leaves existing tickets intact. After the
+members agree on closure, `ClosePeerOffer` drops the ticket's block references
+once, with no change to the source's eviction priority. A reader clock tick
+can expire a wait or a Host ready hold, but cannot release a holder ticket.
+
+The registered protocol reports current lease and pinned block counts.
+The legacy hard-pin timing samples were never populated by registered offers.
+
 Wire revision 5 retains cross-layout peer reads to holder Disk-tier pages while
 preserving revision 2's bounded submission window. When every member of a holder
 replica serves Disk pushes, its versioned descriptor (format version 3) advertises
@@ -152,9 +163,13 @@ cancellation or shutdown. Before each RDMA WRITE, the write worker checks the
 job's cancellation flag and deadline, and fences both the sub-chunk lease and
 any reserved pack slot if a write returns `Unknown` retirement. A failed read,
 write error, cancellation, executor fault, or deadline expiry stops admitting
-new sub-chunks, drops pending read leases so shared cache entries release once
-unreferenced, waits for in-flight writes to retire, and evicts uncertain entries
-before replying. A final WRITE started before the deadline can finish after it
+new sub-chunks, discards completed reads waiting on write depth, waits for
+in-flight writes to retire before sending the terminal reply (`Done { ok: false }`
+or `Unknown`) and acknowledging `Cancel` (`Cancelled` or `Unknown`), keeps
+in-flight Disk reads draining so source Disk pins remain held until their
+executor callbacks retire (abandoning them only when the executor breaks
+permanently or during holder shutdown), and evicts uncertain entries before
+dropping the job. A final WRITE started before the deadline can finish after it
 and still land the push if all sub-chunks land and the job is still live.
 
 After all reader members have retired their reads (or finished quarantining an
@@ -347,6 +362,30 @@ Ratio sizing also caps L2 to each rank's Host memory share. An explicit
 size that exceeds the Host memory budget is rejected. Ranks agree on the
 resulting block count before allocation.
 
+Device plugins may register a local L2 allocator through
+`register_host_l2_allocator(device, factory)`. The factory receives the
+launch arguments and returns `None` for built-in allocation or a
+`HostL2Allocator` backed by a separate pool. Select the same allocator type
+on every rank from launch arguments alone. The NPU startup handshake rejects
+mixed selections. If a local pool is absent or unreadable, raise `OSError`
+from `available_bytes` so all ranks finish the capacity check. The allocator
+reports the payload capacity per rank sharing the external pool, including
+any page rounding. Both `--kvstore-ratio` and `--kvstore-size` cap L2 to the
+smallest requested or available whole-LCM block count across ranks and log
+the reduced size. Once capacities are agreed, an unreadable pool or capacity
+for no block on any rank stops startup before further checks or allocation.
+All ranks agree on the resulting block count before allocation.
+Snapshots and slot-state rows still count against ordinary Host memory.
+An external L2 with neither reservation needs no ordinary Host memory budget,
+even when the available share falls below the per-rank headroom.
+
+The allocator returns a pinned CPU byte vector of exactly the requested
+length, aligned to 4 KiB when required. Its storage owns the registration
+through the last view and any peer references. The tensor and its views
+must report the registration through `is_pinned()`, keyed to the actual
+registered storage. Copies into pageable storage must report `False`, even
+when they inherit the tensor subclass.
+
 On NVIDIA, a positive registration chunk size applies to both Host L2 and
 the retraction snapshot page pool. Each pool has a separate contiguous,
 OS-page-aligned mapping. The pinned budget rounds each payload up to whole
@@ -427,8 +466,8 @@ in LRU order. Request reclaims and lone-request recovery use the block walk.
 Only ranked trees pool segment storage and retain it until teardown.
 Protected hits block ancestors for one admission. After each attempt,
 `BoundaryTree` remembers one pin per blocked Device subtree, rechecks it
-on reuse, and clears the path on removal. Peer exports disable pin reuse
-because a peer can release a reference during a scan.
+on reuse, and clears the path on removal. Peer-enabled schedulers continue
+to recheck pins on each scan.
 
 Set both parameters to enable proactive eviction or omit both to keep it
 disabled. For example,
@@ -647,11 +686,11 @@ again in it. Batch construction copies one owned window per row. A group's
 window width is the largest `pages - released` of its rows; each row starts
 at `max(pages - window_width, 0)`. Its `(released, pages)` span and absolute
 column count preserve logical indexing without writing long zero prefixes.
-No borrowed table escapes into an execution plan. The runtime uploads these
-windows and reconstructs absolute rows, including zero holes and `-1`
-padding, with the existing row-expansion kernel; a host mirror is built only
-when requested. CUDA and NPU use the same Triton row-expansion kernel through
-their respective vendor backends; other devices use the tensor fallback.
+No borrowed table escapes into an execution plan. When the windows for all
+groups requiring absolute rows already cover their full widths, the runtime
+uploads those rows directly. Otherwise it reconstructs the missing zero holes
+and `-1` padding. The upload policy determines whether expansion runs on the
+host or the device. A host mirror is kept only when requested.
 The legacy absolute-table accessors materialize a stable, thread-safe cached
 buffer on demand. Copies share the immutable snapshot,
 and NumPy views keep their owning batch alive. Pinned staging remains
@@ -694,8 +733,13 @@ request never wedges. From the second decode step on -- from the first, with
 nothing to publish or after a tight-pool fallback -- slot 0 is null and decode
 evolves slot 1 in place. A null slot 0 also means "read slot 1" for the rows
 the runtime fabricates (capture dummies) and for the decode role's landing row.
-Speculative verify commits the accepted state into slot 1 unconditionally
-(`commit_state_pages`).
+Slot 1 owns the accepted state. A retained GDN verify can defer materializing
+it until stop, retraction, or prefill reentry. With `flashinfer_paged` the
+unpublished, exclusive SSM field temporarily holds the FP16 base and the
+execution slot holds the accepted updates and convolution history. Only the
+owner may interpret these bits. A move copies the base without rounding.
+Before exposing a checkpoint to another reader, fold the accepted entries,
+restore BF16 and write back convolution taps. A shared slot 0 stays immutable.
 
 A slot's state block is a whole snapshot, so the token count that keys it
 must be exactly the tokens it consumed. The device therefore ends a request
@@ -2373,7 +2417,7 @@ cache entries and credits this step's releasable State input and newly expired
 window slots, never the live history or State output. Expired slots may still
 be shared or null. The bound ignores bucket and segment constraints.
 It counts unpinned entries when pin reuse is enabled and uses the available
-order otherwise, since the pin counter can lag a peer's release.
+order otherwise.
 The bound counts the allocator's unreclaimed expired-slot range; the full
 pass filters that same range by ownership. State inputs use the same
 release-eligibility check in both passes, so the bound cannot fall below the
@@ -3823,11 +3867,9 @@ RAII binding (`CacheBlockPinnedCounterBinding`), so admission, metrics, and
 clearability checks read pinned counts without walking the index; Host L2
 entries also bind their `BoundaryTree::Node` pinned counter as the secondary
 counter on `CacheBlockControl` for eviction. Each physical `CacheBlock` can
-bind to at most one `PrefixCacheIndex` entry at a time. While a cross-thread
-peer unpin (`PeerPinRelease::Release()`) is pending completion on the scheduler
-thread (`kPending` set before `finishPeerRelease()`), the entry remains counted
-as pinned until `finishPeerRelease()` drains it, keeping clearability checks
-conservative and Debug exact-walk assertions race-free.
+bind to at most one `PrefixCacheIndex` entry at a time. Closing a peer offer
+updates these counters and runs unique-owner callbacks under the same
+exclusive scheduler access as ordinary block release.
 The normal scheduler tables and PD transfer manifests carry the pages of
 each group, so the prefill and decode ranks may use different placements.
 Device history, hot rows and metadata fit the ordinary device budget.
@@ -4099,9 +4141,10 @@ checkpoints and snapshots. Until then the bank and live block together
 describe the logical frontier. This adds no State slot or cache span.
 
 Retained GDN history uses `RequestSlotLayout(max_bs).capacity` rows, the
-same execution-slot layout as KDA. Each row owns an FP32 record arena for
-normalized keys, corrections, and log decays, plus a pre-convolution ring
-and its accepted count and head. The workspace keeps its addresses and
+same execution-slot layout as KDA. Each row owns its accepted count,
+pre-convolution ring and head. The default Triton verifier also stores FP32
+records for normalized keys, corrections and log decays per row.
+The workspace keeps its addresses and
 contents in the restorable `attention_state` region across `weights`
 release and resume. A prefill continuation restores recurrent history into
 its gathered input before the scan writes the next dense checkpoint.
@@ -4128,8 +4171,7 @@ the only operation that creates readable cache identities.
 
 Typed residency, reserved-promise and checkpoint-use events connect existing
 RAII owners to dependency metadata. Peer use and last-use release retain
-distinct causes, and precise demotion results identify the keys and tiers
-actually changed. They do not introduce a second event queue or allocator.
+distinct causes without a second event queue or allocator.
 
 Recovery availability counters update with the index and are sampled in O(1).
 Metrics distinguish Host-loaded KV suffix tokens from the additional resume
@@ -4169,14 +4211,13 @@ and Host. Published Disk data participates in recovery, but future Disk
 capacity and unfinished cleaning do not guarantee retention. Retention rejection never
 rejects the producing request.
 
-`CheckpointTree` owns lineage, freshness and reuse stamps. Its non-owning
-`RecoveryIndex` registrations describe history, sliding windows, sinks and
-partial tails with shared binary ranges. Canonical residency handles update
-shared ancestors and affected cached routes. Destroy registrations before
-cache groups so callbacks cannot query destroyed matchers. LRU does not
-register ranges. Matching and planning share the exact-boundary resolver:
-one Device-prefix/Host-suffix split, whole tails on one tier, independent
-State groups and required windows. Arbitrary per-key tier unions are invalid.
+`CheckpointTree` owns lineage, freshness and reuse stamps. `BoundaryTree` owns
+the shared prefix topology, tier residency counts and checkpoint dependencies.
+Recovery routes are resolved from these trees when a plan needs them, so there
+is no second registration index to destroy with the cache groups. LRU does not
+register ranges. Matching and planning share the exact-boundary resolver: one
+Device-prefix/Host-suffix split, whole tails on one tier, independent State
+groups and required windows. Arbitrary per-key tier unions are invalid.
 
 With Host, a pressure plan overlays hypothetical residency changes without
 mutating the index. Overlay mutations refresh only routes watching changed
@@ -4270,18 +4311,17 @@ orphan rather than bypassing logical selection. Explicit lifecycle cleanup
 remains separate from pressure ranking.
 
 Superseded-checkpoint hints do not override GDS on either tier or in-flight
-stores. Explicit peer handoff keeps its no-write-back disposition and access
-epoch race checks. Imports hold metadata through their owning transfer;
-metadata alone makes no recovery point readable.
+stores. Imports hold metadata through their owning transfer. Metadata alone
+makes no recovery point readable.
 
-Disk is a source for the existing logical Host suffix, not a third GDS domain.
-The range index tracks published Disk residency and distinguishes a ready
-memory route from one requiring prefetch. Read cost is the explicit per-block
-fixed cost plus the aligned Host block bytes times the byte coefficient;
-unique logical blocks across groups are summed consistently by every scheduler.
-Ordinary admission still requires Device/Host data. Disk replacement remains
-LRU/retention; losing a Disk-only dependency invalidates affected routes without
-advancing either GDS watermark.
+Disk is a third physical cache tier below Host. The BoundaryTree and GDS ranker
+track published Disk residency and distinguish a ready memory route from one
+requiring prefetch. Read cost is the explicit per-block fixed cost plus the
+aligned Host block bytes times the byte coefficient; unique logical blocks
+across groups are summed consistently by every scheduler. Ordinary admission
+still requires Device or Host data. Losing a Disk-only dependency invalidates
+affected routes and updates Disk recovery statistics without advancing the
+Device or Host watermark.
 
 Host placement reclaims dead entries and usable Device duplicates before
 safe same-key Disk copies, then considers dirty logical losses.
@@ -4340,9 +4380,9 @@ exponential cooldown unconditionally until expiry or placement/completion.
 Fallback LRU repair scans bound both raw RB-tree steps and surviving dirty
 repair candidates per tick and rotate a resume-epoch cursor across ticks so
 newer repairable ancestors behind thousands of older clean entries are reached
-without starving or stalling a single scheduling step. Maintenance
-source handles let peer no-write-back demotion reach queued and issued
-cleaning; issued buffers retire at ACK and demoted results are not published.
+without starving or stalling a single scheduling step. Superseding a checkpoint
+can cancel queued LRU cleaning or suppress publication of an issued write.
+Issued buffers retire at ACK.
 A newer real use cancels an older demotion. Failed reads invalidate only their
 exact source incarnation, even if another I/O owner still holds its bytes.
 
