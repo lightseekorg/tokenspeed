@@ -194,6 +194,10 @@ class MuseSparkConfig(PretrainedConfig):
         """
         mapping = args.mapping
         assert mapping is not None
+        from tokenspeed.runtime.utils.env import envs
+
+        if envs.TOKENSPEED_MUSE_TP4_FP8_PREFILL.get() and mapping.attn.tp_size == 4:
+            return {"muse_tp4_owner": "fp8-row-e4m3fn-qkvg-o-m2048-v1"}
         limit = muse_owned_rows_limit(args.chunked_prefill_size, args.numerics)
         if not (
             limit > MUSE_OWNED_ROWS_MAX_TOKENS

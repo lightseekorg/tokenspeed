@@ -154,6 +154,17 @@ The following table describes the parameters that control scheduling, prefix reu
 | `--retraction-snapshot-max-requests` | Slot-state image rows of the retraction snapshot pool, that is, the most requests suspended at once, and the request count the derived pool size is multiplied by. `0` (the default) derives to the rank-local resident capacity C: B+E on decode and B on fused, where B is max-num-seqs divided by attention-DP size. An explicit positive cap is preserved. Refused with `--retraction-snapshot-ratio 0`, which has no rows to size. When no row is free the scheduler aborts a resident rather than waiting. |
 | `--debug-force-retraction-interval` | **Test only.** Every `N` scheduler plans retract the oldest quiescent decoding request (`N > 0`), or with `-N` the one prefilling request between its chunks, without capacity pressure, so a test run exercises the suspend/restore path on every request (the bitwise continuation oracle of [Numerics](../design/numerics.md)). Refused with `--retraction-snapshot-ratio 0` (no pool to image into). `0` (the default) is off; never set it in serving. |
 
+The experimental `TOKENSPEED_MUSE_TP4_FP8_PREFILL=1` setting also quantizes
+Muse Spark's replicated attention projections on gfx950. It affects eager
+TP4/EP4 prefills with at least 2,048 tokens, including their cached keys
+and values. It uses row and channel scales with BF16 output. This changes
+numerical results and cache identity. Set the same value on every rank.
+
+The experiment requires `--dense-fp8-small-m qkv`, all-to-all attention
+output, BF16 collectives, FP8 E4M3 KV, a 24,576-token chunk limit and
+eight speculative positions. It excludes graph prefill, bitwise execution,
+disaggregated serving and memory saver. It is off by default.
+
 ## Retained linear-attention history
 
 Capacity must cover the effective verify width, with a width of 1 for

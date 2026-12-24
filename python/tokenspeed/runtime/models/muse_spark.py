@@ -167,7 +167,7 @@ from tokenspeed.runtime.multimodal.inputs import (
 from tokenspeed.runtime.utils import add_prefix, get_colorful_logger
 from tokenspeed.runtime.utils.common import make_layers
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
-from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.env import envs, global_server_args_dict
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris.muse_spark import MuseIrisState
@@ -217,7 +217,7 @@ def _fp8_projections(forward_mode: ForwardMode) -> bool:
     """Whether this forward's rows may take the dense FP8 projections
     (--dense-fp8-small-m): decode and verify forwards only. Prompt rows write
     the K / V every later token and every prefix-cache reuse reads, so they
-    stay BF16; mixed rounds never run (MuseSparkDecoderLayer.forward raises).
+    stay BF16 under this flag. The owner prefill experiment is separate.
     Each FP8 projection also needs its row window (_DenseFp8Weight.applies).
     """
     return forward_mode.is_decode()
@@ -243,6 +243,118 @@ def _quantize_rows_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         scale_encoding="float32",
         enable_pdl=False,
         required_features=frozenset({"token_fp8_amax_div"}),
+    )
+
+
+def _owner_quantize(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    from tokenspeed_kernel.ops.quantization.triton import fp8_quantize_per_token
+
+    if (
+        rows.ndim != 2
+        or rows.dtype != torch.bfloat16
+        or not rows.is_contiguous()
+        or rows.shape[1] != 8192
+    ):
+        raise RuntimeError("Expected contiguous owner BF16 rows of width 8192")
+    return fp8_quantize_per_token(rows, enable_pdl=False)
+
+
+def _owner_w8a8(rows, weights, out):
+    codes, scales = _owner_quantize(rows)
+    weight, channels = weights
+    if out is None:
+        out = rows.new_empty((len(rows), len(weight)))
+    if (
+        out.shape != (len(rows), len(weight))
+        or not out.is_contiguous()
+        or out.device != rows.device
+        or out.dtype != torch.bfloat16
+    ):
+        raise RuntimeError("Invalid owner projection destination")
+    return torch._scaled_mm(
+        codes,
+        weight.T,
+        scale_a=scales,
+        scale_b=channels.T.contiguous(),
+        out_dtype=torch.bfloat16,
+        out=out,
+        use_fast_accum=False,
+    )
+
+
+def _prepare_owner_w8a8(model) -> None:
+    """Quantize the replicated projections after preparing local decode weights."""
+    args = global_server_args_dict
+    layers = model.model.layers
+    mapping = model.mapping
+    if not (
+        current_platform().is_cdna4
+        and args["numerics"] not in BITWISE_ENVELOPES
+        and args["disaggregation_mode"] == "null"
+        and mapping.attn.tp_size == mapping.moe.ep_size == 4
+        and mapping.moe.tp_size == mapping.pp_size == mapping.nnodes == 1
+        and mapping.attn.tp_group == mapping.moe.tp_ep_group
+        and not model.model.config.decode_monokernel
+        and not _gemm_dispatch_required()
+        and not args["batch_invariant_collectives"]
+        and not args["force_deterministic_rsag"]
+        and args["owned_attention_output"] == "all-to-all"
+        and args["kv_cache_dtype"] == "fp8_e4m3"
+        and args["prefill_collective_payload"] == "bf16"
+        and args["chunked_prefill_size"] == 24576
+        and args["disable_prefill_graph"]
+        and not args["enable_memory_saver"]
+        and _dense_fp8_qkv()
+        and len(layers) == 62
+        and args["speculative_num_draft_tokens"] == 8
+        and max(args["max_num_seqs"] or 0, args["max_cudagraph_capture_size"] or 0)
+        * args["speculative_num_draft_tokens"]
+        < MUSE_OWNED_QKVG_MIN_TOKENS
+    ):
+        raise ValueError(
+            "FP8 owner projections require eager Muse Spark TP4/EP4 prefill"
+        )
+
+    for i, layer in enumerate(layers):
+        attn = layer.self_attn
+        q, o = attn.qkv_proj, attn.owned_output_proj
+        if not (
+            q.replicate_for_owned_rows == (i != 0)
+            and q.weight.shape == ((18432 if i else 4608), 8192)
+            and q.dense_fp8.weight.shape == (4608, 8192)
+            and attn.owned_heads_to_owners
+            and o is not None
+            and o.weight.shape == (8192, 8192)
+            and attn.o_proj.weight.shape == (8192, 2048)
+            and q.bias is o.bias is attn.o_proj.bias is None
+            and q.owner_w8 is attn.owner_out_w8 is None
+            and all(
+                w.dtype == torch.bfloat16 and w.is_contiguous()
+                for w in (o.weight, q.weight)
+            )
+        ):
+            raise ValueError(f"Unexpected owner projection at layer {i}")
+
+    change = 0
+    for i, layer in enumerate(layers):
+        attn = layer.self_attn
+        q = attn.qkv_proj
+        attn.owner_out_w8 = _owner_quantize(attn.owned_output_proj.weight.data)
+        change += sum(t.nbytes for t in attn.owner_out_w8)
+        if i:
+            before_local = q._local_weight().data
+            q.owner_w8 = _owner_quantize(q.weight.data)
+            # Keep the local BF16 shard for ordinary projection. The old
+            # local view would otherwise keep the full replica resident.
+            local = before_local.clone()
+            change += sum(t.nbytes for t in q.owner_w8) + local.nbytes - q.weight.nbytes
+            q.weight.data = local
+            if not torch.equal(before_local, q._local_weight()):
+                raise RuntimeError("QKVG compaction changed the local BF16 shard")
+            del before_local
+    logger.info(
+        f"Muse Spark FP8 owner projection weights changed by {change} bytes "
+        f"on rank {mapping.attn.tp_rank}"
     )
 
 
@@ -879,6 +991,7 @@ class QKVOGateParallelLinear(ColumnParallelLinear):
                 f"--dense-fp8-small-m converts a BF16 QKV weight; {prefix} is "
                 f"quantized by {type(self.quant_method).__name__}"
             )
+        self.owner_w8 = None
         self.dense_fp8 = _DenseFp8Weight(
             "qkv_proj",
             _dense_fp8_qkv(),
@@ -903,7 +1016,7 @@ class QKVOGateParallelLinear(ColumnParallelLinear):
         return self(input_)[0]
 
     def _local_weight(self) -> torch.Tensor:
-        if not self.replicate_for_owned_rows:
+        if not self.replicate_for_owned_rows or self.owner_w8 is not None:
             return self.weight
         width = 2 * self.q_shard + 2 * self.kv_shard
         return self.weight[self.tp_rank * width : (self.tp_rank + 1) * width]
@@ -936,6 +1049,8 @@ class QKVOGateParallelLinear(ColumnParallelLinear):
         target_start = output.data_ptr()
         target_end = target_start + output.numel() * output.element_size()
         assert source_end <= target_start or target_end <= source_start
+        if self.owner_w8 is not None:
+            return _owner_w8a8(inputs, self.owner_w8, output)
         if _gemm_dispatch_required():
             output.copy_(self.quant_method.apply(self, inputs, None))
         else:
@@ -1204,6 +1319,7 @@ class MuseSparkAttention(nn.Module):
         # partials. The whole weight is gathered after loading into a
         # projection of its own (prepare_owned_output_weight).
         self.owned_heads_to_owners = _owned_heads_to_owners(self.o_proj)
+        self.owner_out_w8 = None
         self.owned_output_proj: ReplicatedLinear | None = None
         self.iris_state: MuseIrisState | None = None
         self.owned_projections: _OwnedRowProjections | None = (
@@ -1270,6 +1386,12 @@ class MuseSparkAttention(nn.Module):
         heads_to_owners = heads_to_owners_rows is not None
         owner_gate = None
         if owned_global_rows is not None and not gathered:
+            if self.qkv_proj.owner_w8 is not None and not (
+                heads_to_owners
+                and ctx.forward_mode.is_extend()
+                and MUSE_OWNED_QKVG_MIN_TOKENS <= owned_global_rows <= 24576
+            ):
+                raise RuntimeError("FP8 owner projections require a large prefill")
             projected = self.qkv_proj.project_owned_rows(normalized, owned_global_rows)
             iris = self.iris_state
             assert iris is not None
@@ -1421,7 +1543,10 @@ class MuseSparkAttention(nn.Module):
         gathered = self.iris_state.all_to_all_heads_to_owners(
             heads.reshape(rows, -1), rows
         )
+        w8 = self.owner_out_w8 if rows >= MUSE_OWNED_QKVG_MIN_TOKENS else None
         if gate is None:
+            if w8 is not None:
+                return _owner_w8a8(gathered, w8, None), None, 1
             return self.owned_output_proj(gathered)[0], None, 1
         # One row per rank's heads: the same per-head tiles, so the same bits,
         # as gating on the head ranks (BF16 payload; under int8-block16 the
@@ -1437,6 +1562,8 @@ class MuseSparkAttention(nn.Module):
             pdl_enabled(),
             out=gate.view(-1, local_width),
         )
+        if w8 is not None:
+            return _owner_w8a8(gated.view_as(gathered), w8, None), None, 1
         return self.owned_output_proj(gated.view_as(gathered))[0], None, 1
 
     def prepare_owned_output_weight(self) -> None:
@@ -4621,6 +4748,8 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 layer.self_attn.qkv_proj.prepare_fp8_weight()
             self._warm_dense_fp8_boundaries()
             self._log_dense_fp8_memory()
+        if envs.TOKENSPEED_MUSE_TP4_FP8_PREFILL.get():
+            _prepare_owner_w8a8(self)
         if self.model.config.decode_monokernel:
             if fp8_value != "none":
                 logger.info(

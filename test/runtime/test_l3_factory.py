@@ -316,6 +316,40 @@ def test_muse_tp8_cache_identity_tracks_the_owned_row_limit(
     assert len({large, heads, identity(24576)}) == 3
 
 
+@pytest.mark.parametrize("for_peer", [False, True], ids=["l3", "peer"])
+def test_muse_tp4_cache_identity_separates_fp8_prefill(
+    construction, for_peer, monkeypatch
+):
+    from test.runtime.test_muse_spark_monokernel_seam import _config
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+
+    args, model, _, kwargs = construction
+    args.mapping = Mapping(
+        rank=0,
+        world_size=4,
+        attn_tp_size=4,
+        dense_tp_size=4,
+        moe_tp_size=1,
+        moe_ep_size=4,
+        vision_tp_size=4,
+        linear_attn_tp_size=4,
+        nprocs_per_node=4,
+        nnodes=1,
+    )
+    args.chunked_prefill_size = 24576
+    args.owned_attention_output = "all-to-all"
+    args.dense_fp8_small_m = "qkv"
+    model.hf_config = _config()
+    model.quantization = "mxfp4"
+
+    def identity(enabled):
+        monkeypatch.setenv("TOKENSPEED_MUSE_TP4_FP8_PREFILL", enabled)
+        return cache_deployment_id(args, model, None, for_peer=for_peer, **kwargs)
+
+    assert identity("0") != identity("1")
+
+
 def test_settings_separate_plugin_execution_options(construction):
     from dataclasses import dataclass
 

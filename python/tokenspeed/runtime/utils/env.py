@@ -344,6 +344,7 @@ class Envs:
     # Model loading
     TOKENSPEED_PREFETCH_RUN_DIR = EnvStr(None)
     TOKENSPEED_USE_MODELSCOPE = EnvBool(False)
+    TOKENSPEED_MUSE_TP4_FP8_PREFILL = EnvBool(False)
 
     # Breakable prefill capture
     TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP = EnvBool(False)
