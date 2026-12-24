@@ -3867,6 +3867,47 @@ argmax that breaks ties toward the lower slot.
 
 ## MoE
 
+### gfx1151 routed experts
+
+`gluon_fp8_moe_apply_gfx1151` and `gluon_mxfp4_moe_apply_gfx1151` read the
+original linear gate/up and down weights. Each wave computes 16 route rows
+with BF16 WMMA and FP32 accumulation. For up to four tokens with at most
+one route per eight experts, the first occurrence of each expert in a
+16-slot window projects all matching rows. This lets consecutive tokens
+share weights without a separate routing pass. FP8 uses this schedule
+only for split-K and at most 16 slots. Grouping across windows avoids
+repeating the FP8 weight loads for each K split.
+
+Larger batches group route ids by expert. Each expert reserves consecutive
+16-row tiles. Adjacent waves visit the same weight columns across tiles.
+Both projections scatter to the original slots, so the final FP32 sum
+follows top-k order regardless of the order in which slots were assigned.
+Invalid expert ids contribute zero. All scratch belongs to the invocation
+or graph. Route tables are rebuilt on replay. The launcher accepts at most
+16,384 routes and at most 64 routes per expert on average. The route-id
+matrix, gate/up and route-output buffers are capped at 32, 32 and 64 MiB
+respectively.
+
+Block FP8 decodes E4M3 to BF16 and scales each FP32 partial after 128
+columns. Short batches can split at those boundaries, using up to 8 MiB
+for partials and reducing them in K order. Otherwise a persistent grid
+walks the occupied tiles and fuses gate and up with SwiGLU.
+The combine masks loads from dropped routes so the down projection can
+write into uninitialized storage. Valid rows are accumulated in slot order.
+
+Dynamic MXFP4 decodes E2M1 weight pairs with an E8M0 scale per 32 values.
+The down projection consumes the quantized product of the BF16 SiLU result
+and the BF16 up projection. Activation quantization preserves the portable
+AMD kernel's 32-bit shift behavior for tiny normalized values. For example,
+at unit scale, `2^-33` becomes `0.5` on both paths while the mathematical
+E2M1 reference rounds it to zero. This keeps routing across the workspace
+limit from changing the quantizer. The expanded BF16 activations are shared
+across output column tiles. If only the loaded module specifies SiTU or
+expert parallelism, the same weights run on portable Triton.
+For invalid experts, the activation pass skips the unwritten gate and up
+values and clears only those route outputs. Every valid route overwrites
+its own gate, up and output rows, including on graph replay.
+
 ### Packed FP8 routed experts on gfx950
 
 The GLM-5.3 path computes clamped SwiGLU routed experts from BF16 activations
