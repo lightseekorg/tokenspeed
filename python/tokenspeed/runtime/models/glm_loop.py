@@ -21,7 +21,7 @@
 """Text serving for GLM-5.4's weight-shared decoder region."""
 
 from collections.abc import Iterable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import cache, partial
 
 import torch
@@ -199,16 +199,22 @@ class GlmLoopRotaryEmbedding(nn.Module):
             "_columns", torch.arange(rope.rotary_dim, device=device), persistent=False
         )
 
-    def as_rotary(self, positions: torch.Tensor) -> Rotary:
-        if positions.ndim == 1:
-            return self.rope.as_rotary(positions)
-        table = self.rope.cos_sin_cache[
+    def gather(self, positions: torch.Tensor) -> torch.Tensor:
+        """The cos/sin row of each ``[3, rows]`` T/H/W position."""
+        return self.rope.cos_sin_cache[
             positions.T[:, self._axis_rows], self._columns
         ].contiguous()
+
+    def as_rotary(self, positions: "torch.Tensor | GlmLoopRopeRows") -> Rotary:
+        if isinstance(positions, GlmLoopRopeRows):
+            table, rows = positions.table_of(self), positions.rows
+        elif positions.ndim == 1:
+            return self.rope.as_rotary(positions)
+        else:
+            table = self.gather(positions)
+            rows = torch.arange(table.shape[0], device=positions.device)
         style = RopeStyle.NEOX if self.rope.is_neox_style else RopeStyle.GPTJ
-        return Rotary(
-            table, torch.arange(table.shape[0], device=positions.device), style, None
-        )
+        return Rotary(table, rows, style, None)
 
     def forward(self, positions, query, key):
         rotary = self.as_rotary(positions)
@@ -220,6 +226,48 @@ class GlmLoopRotaryEmbedding(nn.Module):
             cos_sin_cache=rotary.cos_sin_cache,
             is_neox=self.rope.is_neox_style,
         )
+
+
+@dataclass(frozen=True)
+class GlmLoopRopeRows:
+    """What the layers of one forward take as ``positions``: the RoPE tables
+    gathered once from the forward's T/H/W positions, and the table row of
+    each token. Slicing the tokens slices ``rows`` only.
+
+    A frozen dataclass: the breakable graph rebinds its tensors.
+    """
+
+    rows: torch.Tensor
+    rope: GlmLoopRotaryEmbedding
+    table: torch.Tensor
+    index_rope: GlmLoopRotaryEmbedding
+    index_table: torch.Tensor
+
+    @classmethod
+    def gather(
+        cls,
+        positions: torch.Tensor,
+        rope: GlmLoopRotaryEmbedding,
+        index_rope: GlmLoopRotaryEmbedding,
+    ) -> "GlmLoopRopeRows":
+        table = rope.gather(positions)
+        return cls(
+            rows=torch.arange(positions.shape[-1], device=positions.device),
+            rope=rope,
+            table=table,
+            index_rope=index_rope,
+            index_table=table if index_rope is rope else index_rope.gather(positions),
+        )
+
+    def __getitem__(self, tokens) -> "GlmLoopRopeRows":
+        return replace(self, rows=self.rows[tokens])
+
+    def table_of(self, rope: GlmLoopRotaryEmbedding) -> torch.Tensor:
+        if rope is self.rope:
+            return self.table
+        if rope is self.index_rope:
+            return self.index_table
+        raise ValueError("the forward gathered no table for this rotary embedding")
 
 
 @cache
@@ -295,6 +343,16 @@ class GlmLoopAttention(GlmMoeDsaAttention):
                 )
                 for repeat in range(config.loop_cycles - 1)
             )
+
+    def layer_positions(
+        self, positions: torch.Tensor, ctx: ForwardContext
+    ) -> torch.Tensor | GlmLoopRopeRows:
+        """What every layer visit of a forward over ``positions`` takes."""
+        if positions.ndim == 1:
+            return positions
+        return GlmLoopRopeRows.gather(
+            positions, self.attn_mqa.rotary_emb, self.indexer.rotary_emb
+        )
 
     def repeat_query(
         self,
@@ -583,6 +641,8 @@ class GlmLoopModel(GlmMoeDsaModel):
         hidden = self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         residual = None
         idle = ctx.forward_mode.is_idle()
+        num_rows = positions.shape[-1]
+        positions = self.layers[0].self_attn.layer_positions(positions, ctx)
         for layer_id in range(self.core_start):
             hidden, residual = self.layers[layer_id](positions, hidden, ctx, residual)
 
@@ -607,7 +667,7 @@ class GlmLoopModel(GlmMoeDsaModel):
                     repeat_layer = self.layers[self.core_start].self_attn.loop_attn[0]
                     window = _loop_window(
                         ctx,
-                        positions.shape[-1],
+                        num_rows,
                         topk.prefill,
                         repeat_layer,
                         self.window,
@@ -859,6 +919,9 @@ class GlmLoopModelNextN(GlmMoeDsaModelNextN):
 
             self.decoder_cls = GlmLoopMonokernelDraftDecoderLayer
         super().__init__(config, mapping, quant_config)
+
+    def decoder_positions(self, positions, ctx):
+        return self.decoder.self_attn.layer_positions(positions, ctx)
 
 
 class GlmLoopForConditionalGenerationNextN(GlmMoeDsaForCausalLMNextN):
