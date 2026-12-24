@@ -230,3 +230,8 @@ def _select_verify_max_rows() -> int:
 
 
 eagle_harness_policy_select_verify.max_rows = _select_verify_max_rows
+# The tree-round ops ignore the state's verify cap word
+# (eagle_harness_policy_verify_cap_supported).
+eagle_harness_policy_begin_round.verify_cap = False
+eagle_harness_policy_decide_tree.verify_cap = False
+eagle_harness_policy_select_verify.verify_cap = False
