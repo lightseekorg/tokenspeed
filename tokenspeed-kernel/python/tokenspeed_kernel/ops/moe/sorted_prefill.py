@@ -37,7 +37,7 @@ from tokenspeed_kernel.signature import dense_format_signature
 
 
 def moe_sorted_gate_up(
-    x_quantized: tuple[torch.Tensor, torch.Tensor],
+    x_quantized: tuple[torch.Tensor, torch.Tensor] | torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     w: torch.nn.Module,
@@ -48,7 +48,10 @@ def moe_sorted_gate_up(
 
     Args:
         x_quantized: Token-order E2M1 rows ``[tokens, hidden / 2]`` and their
-            CDNA4-swizzled E8M0 scales.
+            CDNA4-swizzled E8M0 scales, or BF16 rows for a plan with
+            ``supports_bf16_sorted_gate_up``. The latter requires 256 local
+            experts, hidden width 4096, local intermediate 1024, top-8
+            routing and unclamped SiLU.
         topk_weights: FP32 route weights ``[tokens, top_k]``.
         topk_ids: Expert IDs ``[tokens, top_k]``; every expert must be local.
         w: The processed MoE layer whose gate/up weight to apply.
@@ -61,8 +64,11 @@ def moe_sorted_gate_up(
     Returns:
         An opaque sorted-route handle for ``moe_sorted_down``.
     """
+    dtype = (
+        x_quantized[0].dtype if isinstance(x_quantized, tuple) else x_quantized.dtype
+    )
     kernel = select_kernel(
-        "moe", "sorted_gate_up", dense_format_signature(("x",), (torch.uint8,))
+        "moe", "sorted_gate_up", dense_format_signature(("x",), (dtype,))
     )
     return kernel(
         x_quantized, topk_weights, topk_ids, w, intermediate, intermediate_scale

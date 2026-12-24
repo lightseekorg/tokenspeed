@@ -2904,6 +2904,12 @@ def moe_plan(
     supports_prequantized_input = True in apply_spec.traits.get(
         "supports_prequantized_input", frozenset({False})
     )
+    supports_bf16_sorted_gate_up = (
+        activation == "silu"
+        and not activation_clamped
+        and (hidden, ispp, num_experts, top_k)
+        in apply_spec.traits.get("bf16_sorted_gate_up_shapes", ())
+    )
     supports_fp8_per_tensor_input = True in apply_spec.traits.get(
         "supports_fp8_per_tensor_input", frozenset({False})
     )
@@ -2979,6 +2985,7 @@ def moe_plan(
         "overlaps_shared_experts": overlaps_shared_experts,
         "topk_weights_dtype": topk_weights_dtype,
         "supports_prequantized_input": supports_prequantized_input,
+        "supports_bf16_sorted_gate_up": supports_bf16_sorted_gate_up,
         # The fused router quantizes logical rows. A provider that pads hidden
         # width internally needs to quantize those padded rows itself.
         "linear_nvfp4_input": hidden is not None

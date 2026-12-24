@@ -985,6 +985,8 @@ class ServerArgs:
     # layers); fewer bytes, a different summation order. Refused where Iris
     # owned rows do not run.
     owned_attention_output: str = "reduce-scatter"
+    # Trade KV capacity for smaller transfers on expert TP4.
+    moe_tp4_column_prefill: bool = False
     # Muse Spark's dense FP8 projections on gfx950 (docs/configuration/server.md).
     dense_fp8_small_m: str = "none"
     # Trainer-operation-order switches (docs/design/numerics.md,
@@ -1282,6 +1284,8 @@ class ServerArgs:
             )
         self.resolve_communication()
         self.resolve_numerics()
+        if self.moe_tp4_column_prefill:
+            self._validate_tp4_column_prefill()
         self.resolve_disaggregation()
         self.normalize_adaptive_verify()
         self.validate_full_vocab_topk()
@@ -1587,13 +1591,15 @@ class ServerArgs:
         if (
             (
                 self.owned_attention_output != "reduce-scatter"
+                or self.moe_tp4_column_prefill
                 or self.prefill_collective_payload != "bf16"
             )
             and architectures is not None
             and "MuseSparkForConditionalGeneration" not in architectures
         ):
             raise ValueError(
-                "--prefill-collective-payload and --owned-attention-output apply "
+                "--moe-tp4-column-prefill, --prefill-collective-payload "
+                "and --owned-attention-output apply "
                 "to Muse Spark's owned-row prefill only; this checkpoint is "
                 f"{architectures}"
             )
@@ -2840,6 +2846,34 @@ class ServerArgs:
             # reason).
             self.enforce_eager = True
             logger.info("CUDA graph is disabled under --deepep-mode normal")
+
+    def _validate_tp4_column_prefill(self) -> None:
+        mapping = self.mapping
+        if not (
+            mapping.attn.tp_size == mapping.moe.tp_size == 4
+            and mapping.moe.ep_size == mapping.pp_size == mapping.nnodes == 1
+        ):
+            raise ValueError(
+                "--moe-tp4-column-prefill requires single-node attention TP4, "
+                "MoE TP4, EP1 and no pipeline parallelism"
+            )
+        if (
+            self.numerics in BITWISE_ENVELOPES
+            or self.batch_invariant_collectives
+            or self.force_deterministic_rsag
+        ):
+            raise ValueError(
+                "--moe-tp4-column-prefill changes the expert reduction order "
+                "and requires Iris collectives"
+            )
+        if (
+            self.weight_memory_policy == "discard"
+            or self.model_update_config is not None
+        ):
+            raise ValueError(
+                "--moe-tp4-column-prefill cannot rebuild its down projections "
+                "after weight discard or live updates"
+            )
 
     def resolve_numerics(self):
         """Fold the ``--numerics`` envelope into the individual switches.
@@ -6874,6 +6908,16 @@ class ServerArgs:
             "with a row's offset in the buffer, so neither is "
             "batch-invariant. Gathers keep the multicast kernels. Turns off "
             "the fused all-reduce+norm. Folded in by --numerics rl-bitwise.",
+        )
+        parser.add_argument(
+            "--moe-tp4-column-prefill",
+            action="store_true",
+            default=ServerArgs.moe_tp4_column_prefill,
+            help="Muse Spark on gfx950 with attention and MoE TP4, EP1. "
+            "Exchange packed MXFP4 intermediates on owned-row prefills of "
+            "192 to 8192 tokens. Compute complete output columns on each rank. "
+            "Changes the summation order. Extra weights cost 544 MiB per "
+            "MXFP4 layer per GPU, reducing KV capacity.",
         )
         parser.add_argument(
             "--owned-attention-output",

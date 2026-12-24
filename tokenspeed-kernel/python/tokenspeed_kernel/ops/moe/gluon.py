@@ -2115,11 +2115,11 @@ if platform.is_amd:
         name="gluon_mxfp4_sorted_gate_up_gfx950",
         solution="gluon",
         capability=_GFX950,
-        signatures=format_signatures("x", "dense", {torch.uint8}),
+        signatures=format_signatures("x", "dense", {torch.uint8, torch.bfloat16}),
         priority=Priority.SPECIALIZED,
     )
     def gluon_mxfp4_sorted_gate_up_gfx950(
-        x_quantized: tuple[torch.Tensor, torch.Tensor],
+        x_quantized: tuple[torch.Tensor, torch.Tensor] | torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         w: torch.nn.Module,
@@ -2134,7 +2134,11 @@ if platform.is_amd:
             x_quantized,
             topk_weights,
             topk_ids,
-            w.w13_weight_triton_tensor,
+            (
+                w.w13_weight_triton_tensor
+                if isinstance(x_quantized, tuple)
+                else _sorted_n16_gate_up_weights(w)
+            ),
             intermediate=intermediate,
             intermediate_scale=intermediate_scale,
             swiglu_alpha=swiglu_alpha,
@@ -2167,6 +2171,18 @@ if platform.is_amd:
             deferred_out=deferred_out,
         )
 
+    def _sorted_n16_gate_up_weights(
+        w: torch.nn.Module,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Expose the N16 cells as package-prefill rows without copying them."""
+        experts, hidden, inter = n16_mxfp4_shape(
+            w.w13_weight, w.w13_weight_scale, w.w2_weight, w.w2_weight_scale
+        )
+        return (
+            w.w13_weight.view(experts, 2 * inter, hidden // 2),
+            w.w13_weight_scale.view(experts, 2 * inter, hidden // 32),
+        )
+
     def _warmup_sorted_prefill_gfx950(
         w: torch.nn.Module, weight: torch.Tensor, min_rows: int, max_rows: int
     ) -> None:
@@ -2178,13 +2194,20 @@ if platform.is_amd:
             empty_swizzled_cdna4_mxfp4_scale,
         )
 
-        w13 = w.w13_weight_triton_tensor.gluon_package_prefill_weight
+        # N16 keeps the checkpoint parameters. gdot128 replaces them with
+        # preshuffled tensors carrying package-prefill aliases.
+        n16 = "w13_weight" in w._parameters
+        w13 = (
+            _sorted_n16_gate_up_weights(w)[0]
+            if n16
+            else w.w13_weight_triton_tensor.gluon_package_prefill_weight
+        )
         hidden = int(w13.shape[2]) * 2
         inter = int(w13.shape[1]) // 2
         width = int(weight.gluon_package_prefill_weight.shape[1])
         k = int(weight.gluon_package_prefill_weight.shape[2]) * 2
         device = w13.device
-        for rows in package_prefill_row_families(
+        representatives = package_prefill_row_families(
             min_rows,
             max_rows,
             hidden_dim=hidden,
@@ -2192,19 +2215,34 @@ if platform.is_amd:
             num_experts=w.num_experts,
             top_k=w.top_k,
             swiglu_args=_swiglu_args(w),
-        ):
+        )
+        if n16:
+            # The BF16 quantizer also specializes on the token count's
+            # divisibility by 16, independently of the sort's route count.
+            other = min_rows + 1 if min_rows % 16 == 0 else (min_rows + 15) // 16 * 16
+            if other <= max_rows and other not in representatives:
+                representatives.append(other)
+        for rows in representatives:
             capacity = sorted_route_capacity(rows, w.num_experts, w.top_k)
             panels = (capacity + 31) // 32 * 32
-            packed = torch.zeros((rows, hidden // 2), device=device, dtype=torch.uint8)
-            scales = empty_swizzled_cdna4_mxfp4_scale(rows, hidden // 32, device=device)
-            scales.fill_(127)
+            if n16:
+                x = torch.zeros((rows, hidden), device=device, dtype=torch.bfloat16)
+            else:
+                packed = torch.zeros(
+                    (rows, hidden // 2), device=device, dtype=torch.uint8
+                )
+                scales = empty_swizzled_cdna4_mxfp4_scale(
+                    rows, hidden // 32, device=device
+                )
+                scales.fill_(127)
+                x = (packed, scales)
             ids = torch.arange(rows * w.top_k, device=device, dtype=torch.int32)
             ids = ids.remainder(w.num_experts).view(rows, w.top_k)
             weights = torch.full(
                 (rows, w.top_k), 1.0 / w.top_k, device=device, dtype=torch.float32
             )
             routes = gluon_mxfp4_sorted_gate_up_gfx950(
-                (packed, scales),
+                x,
                 weights,
                 ids,
                 w,
@@ -3173,6 +3211,8 @@ if platform.is_amd:
             "supports_deferred_finalize": frozenset({True}),
             "deferred_output_is_token_order": frozenset({True}),
             "deferred_finalize_is_slot_sum": frozenset({True}),
+            # Hidden, intermediate per partition, experts, top-k.
+            "bf16_sorted_gate_up_shapes": frozenset({(4096, 1024, 256, 8)}),
             "supports_ep": frozenset({False}),
             "supports_all_to_all_ep": frozenset({False}),
             "ispp_alignment": frozenset({64}),

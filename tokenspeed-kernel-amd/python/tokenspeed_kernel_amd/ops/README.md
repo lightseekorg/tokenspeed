@@ -4091,8 +4091,17 @@ Expert tiles support 16, 32, 64 and 128 rows. Sparse route counts select smaller
 tiles to limit per-expert padding, while dense routes retain larger tiles to
 amortize weight loads. This does not change activation precision or routing.
 
-Over N16 weights a 64-row stage-1 tile runs four waves across 256 interleaved
-gate/up weight columns (128 outputs), two waves per SIMD; narrower tiles load
+For the column-split down projection with 256 local experts, top-8, hidden
+width 4096 and local intermediate width 1024, stage 1 views the existing N16
+gate/up cells in place. It quantizes the BF16 tokens in input order and
+gathers their scales in deterministic expert order. Gate, up, SiLU and
+product each round to BF16 as in the routed A4W4 path before MXFP4 packing.
+The 64-row tile runs two waves over 128 weight columns. Keeping that tile at
+2049 to 4096 tokens limits per-expert padding and scale-panel traffic.
+The packed gdot128 input path retains its FP32 activation.
+
+For N16 SiTU a 64-row stage-1 tile runs four waves across 256 interleaved
+gate/up weight columns (128 outputs), two waves per SIMD. Narrower tiles load
 weights two K tiles ahead. Stage 1's SiTU builds both `tanh` factors and the
 sigmoid from `exp2` with one approximate division: libdevice `tanh` and IEEE
 divisions cost about as much issue time as the K loop. Its MoE output is

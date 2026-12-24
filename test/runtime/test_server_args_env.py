@@ -93,6 +93,21 @@ def test_layerwise_prefill_graph_is_refused_where_no_layerwise_prefill_runs(
         )
 
 
+def test_tp4_column_prefill_reaches_model_initialization_and_resets():
+    original = global_server_args_dict.copy()
+    try:
+        argv = ["--model", "x", "--tp", "4"]
+        args = prepare_server_args([*argv, "--moe-tp4-column-prefill"])
+        global_server_args_dict_update(args)
+        assert args.mapping.moe.tp_size == 4 and args.mapping.moe.ep_size == 1
+        assert global_server_args_dict["moe_tp4_column_prefill"] is True
+        global_server_args_dict_update(prepare_server_args(argv))
+        assert global_server_args_dict["moe_tp4_column_prefill"] is False
+    finally:
+        global_server_args_dict.clear()
+        global_server_args_dict.update(original)
+
+
 def test_prefill_kv_limit_reaches_model_initialization_and_can_be_disabled():
     original = global_server_args_dict.copy()
     try:

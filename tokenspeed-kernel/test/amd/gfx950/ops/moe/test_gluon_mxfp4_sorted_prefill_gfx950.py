@@ -24,7 +24,10 @@ from __future__ import annotations
 
 import pytest
 import torch
-from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
+from tokenspeed_kernel.numerics.torch.quantization import (
+    dequantize_mxfp4,
+    quantize_e2m1,
+)
 from utils import assert_no_triton_compile, is_cdna4, recorded_triton_launches
 
 if not is_cdna4():
@@ -41,6 +44,7 @@ from tokenspeed_kernel.ops.moe import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import (  # noqa: E402
     moe_sorting,
+    mxfp4_gemm,
     prefill_stage1,
     prefill_stage2,
     scale,
@@ -49,9 +53,13 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (  # noqa: E402
     sorted_route_capacity,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (  # noqa: E402
+    _mxfp4_quantize_cdna4_scale_tiled_kernel,
     _mxfp4_quantize_sorted_scale_kernel,
     _quantize_mxfp4_activation,
     quantize_mxfp4_sorted_scale,
+)
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (  # noqa: E402
+    preprocess_n16_mxfp4_weights,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (  # noqa: E402
     empty_swizzled_cdna4_mxfp4_scale,
@@ -379,6 +387,81 @@ def test_gate_up_slices_concatenate_into_the_full_intermediate(rows: int) -> Non
         logical = _logical_scales(scales, sorted_rows, width // 32)
         groups = slice(index * width // 32, (index + 1) * width // 32)
         assert torch.equal(logical[real], full_logical[:, groups][real])
+
+
+def test_sorted_bf16_gate_up_matches_routed_n16() -> None:
+    """Changing the route order preserves every quantized activation."""
+    g = torch.Generator(device="cuda").manual_seed(13)
+    experts, hidden, inter = 256, 4096, 1024
+    w = torch.nn.Module()
+    w.num_local_experts = w.num_experts = experts
+    w.top_k = TOP_K
+    w.w13_weight = torch.nn.Parameter(
+        _codes(g, experts, 2 * inter, hidden // 2), requires_grad=False
+    )
+    w.w13_weight_scale = torch.nn.Parameter(
+        _scales(g, experts, 2 * inter, hidden // 32), requires_grad=False
+    )
+    # Identity down projection with unit scales. The first 1024 output
+    # columns expose the routed intermediate without any summation error.
+    down = torch.zeros(experts, hidden, inter // 2, device="cuda", dtype=torch.uint8)
+    down[:, :inter] = quantize_e2m1(torch.eye(inter, device="cuda"))
+    w.w2_weight = torch.nn.Parameter(down, requires_grad=False)
+    w.w2_weight_scale = torch.nn.Parameter(
+        torch.full(
+            (experts, hidden, inter // 32), 127, device="cuda", dtype=torch.uint8
+        ),
+        requires_grad=False,
+    )
+    del down
+    preprocess_n16_mxfp4_weights(w)
+    columns = prepare_moe_sorted_down_weight(
+        _codes(g, experts, inter, hidden // 2),
+        _scales(g, experts, inter, hidden // 32),
+    )
+    # The sort sees a multiple of 16 routes at both 2050 and 2064. Only
+    # the latter has a multiple of 16 token rows for the BF16 quantizer.
+    warmup_moe_sorted_prefill(w, columns, 2050, 2064)
+
+    for rows in (2062, 2064):
+        x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16, generator=g)
+        ids, weights = _decode_routes(rows, TOP_K, experts, rows)
+        capacity = sorted_route_capacity(rows, experts, TOP_K)
+        data = torch.empty((capacity, inter // 2), device="cuda", dtype=torch.uint8)
+        scales = torch.empty(
+            ((capacity + 31) // 32 * 32, inter // 32), device="cuda", dtype=torch.uint8
+        )
+        with assert_no_triton_compile(
+            _mxfp4_quantize_cdna4_scale_tiled_kernel,
+            prefill_stage1.gluon_mxfp4_moe_stage1_kernel,
+        ):
+            routes = moe_sorted_gate_up(x, weights, ids, w, data, scales)
+        native, _, _ = mxfp4_gemm.launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
+            x,
+            w.w13_weight,
+            w.w13_weight_scale,
+            w.w2_weight,
+            w.w2_weight_scale,
+            weights,
+            ids,
+            False,
+            swiglu_limit=0.0,
+            shared=None,
+            prepared=None,
+        )
+        count = int(routes.num_valid_ids[0])
+        sorted_ids = routes.sorted_ids[:count]
+        token = sorted_ids & 0xFFFFFF
+        real = token < rows
+        order = token[real] * TOP_K + (sorted_ids[real] >> 24)
+        assert torch.equal(
+            order.sort().values, torch.arange(rows * TOP_K, device="cuda")
+        )
+        logical = _logical_scales(scales, count, inter // 32)
+        actual = dequantize_mxfp4(data[:count][real], logical[real])
+        torch.testing.assert_close(
+            actual, native[order, :inter].float(), atol=0, rtol=0
+        )
 
 
 def test_stage1_rejects_rows_past_32_bit_offsets() -> None:

@@ -114,6 +114,16 @@ def _kv_producer_options(
         "dense_tp_size": mapping.dense.tp_size,
         "moe_tp_size": mapping.moe.tp_size,
         "moe_ep_size": mapping.moe.ep_size,
+        # The column split changes the order of expert sums.
+        **(
+            {
+                "moe_tp4_column_prefill": True,
+                "owned_attention_output": args.owned_attention_output,
+                "prefill_collective_payload": args.prefill_collective_payload,
+            }
+            if args.moe_tp4_column_prefill
+            else {}
+        ),
         # Large prefill calls attend through another kernel; listed only when
         # on, so deployments without it keep their identity.
         **(

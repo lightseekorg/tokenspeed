@@ -176,6 +176,22 @@ _GROUPED_MOE_CONFIGS = {
     for local_experts in (32, 64)
 }
 
+# In this range 128-row blocks inflate the sorted intermediate exchanged
+# across the four ranks. Keep the adjacent 64-row tile through this band.
+_GROUPED_MOE_CONFIGS[4096, 1024, 1024, 256, 256, 8] = (
+    (
+        2049,
+        4096,
+        _GroupedMoEConfig(
+            64,
+            2,
+            use_minimum_route_chunks=False,
+            runtime_rows=False,
+            wide_tiles=False,
+        ),
+    ),
+)
+
 # SiTU package prefill, same key and entries; rows outside every range keep the
 # density-based fallback.
 _GROUPED_SITU_MOE_CONFIGS = {

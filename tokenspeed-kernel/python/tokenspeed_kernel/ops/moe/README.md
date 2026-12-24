@@ -178,6 +178,12 @@ token order; on gfx950 token-order routes up to 8192 columns and top-8 take
 `gluon_moe_finalize_add_shared_gfx950` (`DeferredMoECombine.finalize`, which
 runs when the fused all-reduce after the block does not serve the group).
 
+For expert tensor parallelism, `moe_sorted_gate_up` writes one MXFP4 slice per
+rank in deterministic route order. Gathering these slices along the intermediate
+width lets `moe_sorted_down` compute disjoint columns of each route. A plan with
+`supports_bf16_sorted_gate_up` takes BF16 rows directly and quantizes them
+inside the gate/up path. Other supported plans take packed rows and scales.
+
 The solution modules register these operations. Shared Triton helpers live in
 `_triton/`, and the CuTe DSL routed reduction lives in `_cute_dsl/`. They use
 the same registry and public dispatchers as the other MoE operations.

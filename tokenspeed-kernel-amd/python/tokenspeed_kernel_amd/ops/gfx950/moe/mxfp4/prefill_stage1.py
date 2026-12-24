@@ -64,8 +64,9 @@ gdot128 banks (128 x 128 tiles with gate and up rows interleaved) and N16
 banks (``n16_weights.py``: 16-row groups, 16 gate rows then the same 16 up
 rows in each 32 rows) are both read in their stored row order. For N16 the
 epilogue pairs accumulator column c with column c + 16 in each 32-column
-group. Every output is the same dot product summed in the same K order, so
-the two layouts give bitwise-equal results.
+group. Both layouts accumulate the same dot products in the same K order.
+For unclamped SiLU the N16 epilogue rounds gate, up, SiLU and product to
+BF16 to match routed A4W4 experts. The gdot128 epilogue uses FP32.
 
 Layout contract:
   hidden_states  (M_padded, K_packed)        packed MXFP4 or MXFP8
@@ -547,6 +548,13 @@ def _apply_interleaved_gate_activation(
         )
         acc = gl.convert_layout(acc, pair_layout)
     gate, up = gl.split(acc.reshape((block_m, OUT_BLOCK_N, 2)))
+    if N16_HALVES and not DO_SITU and ALPHA == 1.0 and LIMIT == 0.0 and BETA == 0.0:
+        # Match the routed N16 bank (mxfp4_gemm._silu_and_mul) before
+        # choosing E8M0 scales. Each BF16 rounding can change a packed row.
+        gate = gate.to(gl.bfloat16).to(gl.float32)
+        up = up.to(gl.bfloat16).to(gl.float32)
+        silu = (gate / (1.0 + gl.exp(-gate))).to(gl.bfloat16).to(gl.float32)
+        return (silu * up).to(gl.bfloat16).to(gl.float32)
     return _apply_gate_activation(
         gate,
         up,

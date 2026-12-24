@@ -856,6 +856,7 @@ def test_muse_spark_moe_matches_torch_reference(bf16_default_dtype) -> None:
         None,
         project=True,
         payload="bf16",
+        column_prefill=False,
         exit_wait=True,
     )
     assert sentinel is None
@@ -2082,6 +2083,7 @@ def test_experts_combined_prepares_routing_once_per_token_count(
             prepared,
             False,
             payload="bf16",
+            column_prefill=False,
             exit_wait=True,
         )
 

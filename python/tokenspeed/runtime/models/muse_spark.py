@@ -1946,9 +1946,9 @@ class MuseSparkMoE(nn.Module):
             has_weight=True,
             weight_offset=ZERO_CENTERED_GAIN_OFFSET,
         )
-        # At expert TP8 (EP1) on gfx950, owned-row prefill gathers MXFP4
-        # intermediates and projects this rank's output columns of a second,
-        # column-split down copy instead of reduce-scattering route partials.
+        # With a column-split down projection, prefill gathers MXFP4
+        # intermediates and computes this rank's output columns instead
+        # of reduce-scattering route partials.
         # The copy costs one more down projection of weight memory per GPU.
         # Other layouts and the BF16 expert layers keep the reduce-scatter.
         self.down_columns: MoEDownColumns | None = None
@@ -1956,9 +1956,15 @@ class MuseSparkMoE(nn.Module):
             self.quantized_experts
             and current_platform().is_cdna4
             and self.expert_quant_kind == "mxfp4"
-            and self.experts.supports_prequantized_input
             and not global_server_args_dict["moe_mxfp4_fp8_activation"]
-            and self.tp_size == 8
+            and (
+                (self.tp_size == 8 and self.experts.supports_prequantized_input)
+                or (
+                    self.tp_size == 4
+                    and global_server_args_dict["moe_tp4_column_prefill"]
+                    and self.experts.plan.get("supports_bf16_sorted_gate_up", False)
+                )
+            )
             and self.ep_size == 1
             and compressed_size == 4096
             and config.moe_intermediate_size == 4096
@@ -2234,6 +2240,7 @@ class MuseSparkMoE(nn.Module):
         prepared: _PreparedExpertRouting | None,
         owned_rows: bool,
         *,
+        column_prefill: bool,
         payload: str,
         exit_wait: bool,
     ) -> torch.Tensor:
@@ -2246,6 +2253,7 @@ class MuseSparkMoE(nn.Module):
         iris = self.iris_state
         if (
             owned_rows
+            and (self.tp_size == 8 or column_prefill)
             and self.down_columns is not None
             and iris is not None
             and iris.can_gather_expert_intermediate(topk_ids.shape[0])
@@ -2357,6 +2365,7 @@ class MuseSparkMoE(nn.Module):
             max_num_tokens_per_gpu,
             None,
             False,
+            column_prefill=False,
             # Rank-local rows: no owned-row collective reads the payload or
             # waits at exit.
             payload="bf16",
@@ -2369,7 +2378,7 @@ class MuseSparkMoE(nn.Module):
 
     def _column_split_combined(
         self,
-        compressed: tuple[torch.Tensor, torch.Tensor],
+        compressed: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
     ) -> torch.Tensor:
@@ -2569,6 +2578,7 @@ class MuseSparkMoE(nn.Module):
         owned_global_rows: int | None,
         project: bool,
         *,
+        column_prefill: bool,
         payload: str,
         exit_wait: bool,
     ) -> tuple[torch.Tensor, int | None]:
@@ -2713,6 +2723,7 @@ class MuseSparkMoE(nn.Module):
             max_num_tokens_per_gpu,
             prepared,
             owned_global_rows is not None,
+            column_prefill=column_prefill,
             payload=payload,
             exit_wait=exit_wait,
         )
@@ -3279,6 +3290,7 @@ class MuseSparkDecoderLayer(nn.Module):
                 max_num_tokens_per_gpu,
                 owned_global_rows,
                 project=not project_in_boundary,
+                column_prefill=ctx.forward_mode.is_extend(),
                 payload=_collective_payload(ctx.forward_mode),
                 exit_wait=exit_wait,
             )
@@ -4011,6 +4023,23 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             layer.mlp.down_columns is not None for layer in self.model.layers
         )
         unprepared = _iris_unprepared(mapping, backend, group)
+        tp4_column_prefill = global_server_args_dict["moe_tp4_column_prefill"]
+        if tp4_column_prefill:
+            chunk = global_server_args_dict["chunked_prefill_size"]
+            if chunk is not None and 0 < chunk < MUSE_OWNED_ROWS_MIN_TOKENS:
+                raise RuntimeError(
+                    "--moe-tp4-column-prefill requires a chunk size of at least "
+                    f"{MUSE_OWNED_ROWS_MIN_TOKENS} tokens"
+                )
+            if unprepared is not None:
+                raise RuntimeError(
+                    f"--moe-tp4-column-prefill requires Iris ({unprepared})"
+                )
+            if not down_columns or max_num_tokens < MUSE_OWNED_ROWS_MIN_TOKENS:
+                raise RuntimeError(
+                    "--moe-tp4-column-prefill needs owned rows and MXFP4 experts "
+                    "with a BF16 sorted gate/up projection"
+                )
         heads_to_owners = any(
             layer.self_attn.owned_heads_to_owners for layer in self.model.layers
         )
@@ -4113,6 +4142,12 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 _payload_refusal(
                     f"no owned-row layout for forwards of up to {max_num_tokens} tokens"
                 )
+            )
+        if tp4_column_prefill and not state.can_gather_expert_intermediate(
+            MUSE_OWNED_ROWS_MIN_TOKENS
+        ):
+            raise RuntimeError(
+                "--moe-tp4-column-prefill requires the Iris intermediate exchange"
             )
         if heads_to_owners and not state.can_use_owned_rows(MUSE_OWNED_ROWS_MIN_TOKENS):
             # Prepared Iris whose owned-row layout serves no forward here (too
@@ -4503,7 +4538,7 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             raise RuntimeError(
                 f"{type(self).__name__}: live weight updates are not supported "
                 "while the expert down projections keep a column-split copy "
-                "(MXFP4 experts at MoE TP8, EP1 on gfx950)"
+                "(MXFP4 experts at MoE TP4 or TP8, EP1 on gfx950)"
             )
         if any(
             layer.self_attn.owned_output_proj is not None for layer in self.model.layers

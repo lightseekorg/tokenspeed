@@ -2895,10 +2895,10 @@ def _package_prefill_weights(
 
 
 def gluon_mxfp4_sorted_gate_up_gfx950(
-    x_quantized: tuple[torch.Tensor, torch.Tensor],
+    x_quantized: tuple[torch.Tensor, torch.Tensor] | torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
-    w13_weight: torch.Tensor,
+    w13_weight: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     *,
     intermediate: torch.Tensor,
     intermediate_scale: torch.Tensor,
@@ -2914,10 +2914,11 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
 
     Args:
         x_quantized: Token-order E2M1 rows ``[tokens, hidden / 2]`` and their
-            CDNA4-swizzled E8M0 scales.
+            CDNA4-swizzled E8M0 scales, or BF16 rows for the N16 bank.
         topk_weights: FP32 route weights ``[tokens, top_k]``.
         topk_ids: Expert IDs ``[tokens, top_k]``; every expert is local.
-        w13_weight: Processed gate/up weight with package-prefill aliases.
+        w13_weight: Processed gdot128 gate/up weight with package-prefill
+            aliases, or views of N16 gate/up cells and their scales.
         intermediate: uint8 destination with at least
             ``sorted_route_capacity`` rows of ``I / 2`` bytes, where
             I is this weight's intermediate width.
@@ -2929,8 +2930,44 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
     Returns:
         The sorted route metadata for ``gluon_mxfp4_sorted_down_gfx950``.
     """
-    package_w13, package_w13_scale = _package_prefill_weights(w13_weight, required=True)
-    rows, hidden_dim, _, _ = _mxfp4_input_metadata(x_quantized)
+    rows, hidden_dim, device, dtype = _mxfp4_input_metadata(x_quantized)
+    if isinstance(w13_weight, tuple):
+        package_w13, package_w13_scale = w13_weight
+        b_layout = B_LAYOUT_N16.value
+        if (
+            isinstance(x_quantized, tuple)
+            or dtype != torch.bfloat16
+            or hidden_dim != 4096
+            or package_w13.shape != (256, 2048, 2048)
+            or package_w13_scale.shape != (256, 2048, 128)
+            or topk_ids.shape != (rows, 8)
+            or topk_weights.shape != topk_ids.shape
+            or (swiglu_alpha, swiglu_limit, swiglu_beta) != (1.0, 0.0, 0.0)
+        ):
+            raise ValueError(
+                "N16 sorted gate/up requires BF16, 256 experts, H=4096, I=1024, "
+                "top-8 and unclamped SiLU"
+            )
+        if any(
+            t.device != device
+            for t in (
+                package_w13,
+                package_w13_scale,
+                topk_ids,
+                topk_weights,
+                intermediate,
+                intermediate_scale,
+            )
+        ):
+            raise ValueError("N16 sorted gate/up requires colocated tensors")
+        # The BF16 input quantizer uses signed 32-bit buffer offsets.
+        if rows * hidden_dim * x_quantized.element_size() >= 1 << 31:
+            raise ValueError("N16 sorted gate/up input must span less than 2^31 bytes")
+    else:
+        package_w13, package_w13_scale = _package_prefill_weights(
+            w13_weight, required=True
+        )
+        b_layout = B_LAYOUT_GDOT128.value
     experts = int(package_w13.shape[0])
     inter_dim = int(package_w13.shape[1]) // 2
     top_k = int(topk_ids.shape[1])
@@ -2981,7 +3018,7 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
         package_w13,
         package_w13_scale,
         config,
-        b_layout=B_LAYOUT_GDOT128.value,
+        b_layout=b_layout,
         expert_start=0,
         out_dtype=torch.bfloat16,
         model_dim=hidden_dim,

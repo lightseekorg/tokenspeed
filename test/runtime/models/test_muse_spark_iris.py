@@ -196,6 +196,9 @@ def _prepare_muse_backend(
     state = owner.model.iris_state
     assert prepare(owner, max_num_tokens)
     assert owner.model.iris_state is state
+    if moe.down_columns is not None:
+        with pytest.raises(RuntimeError, match="column-split copy"):
+            MuseSparkForConditionalGeneration.begin_weight_update(owner)
     assert projection.iris_state is state and moe.iris_state is state
     assert backend.get_prepared_all_gather(group, torch.bfloat16) is state.gather
     return group, state
@@ -819,10 +822,9 @@ def _muse_tp_owned_forward_worker(
 ):
     """Exercise the real router/pool/gather/expert/unpool caller on uneven rows.
 
-    MXFP4 experts at expert TP8 build the column-split down copy. With
-    ``down_columns`` the owned rows take it (assembled from every rank's down
-    shard) and must agree with the full-row path within BF16 rounding; without
-    it the test drops the copy to check the full-row path.
+    TP4 opts into the column-split down projection. TP8 builds it by
+    default. Assemble the columns from every rank's down shard and compare
+    owned outputs to the replicated path within BF16 rounding.
     """
     from tokenspeed.runtime.configs.muse_spark_config import MuseSparkConfig
     from tokenspeed.runtime.distributed import process_group_manager as pgm
@@ -832,7 +834,10 @@ def _muse_tp_owned_forward_worker(
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
     from tokenspeed.runtime.models.muse_spark import MuseSparkMoE
+    from tokenspeed.runtime.utils.env import global_server_args_dict
 
+    if world_size == 4 and down_columns:
+        global_server_args_dict["moe_tp4_column_prefill"] = True
     torch.set_grad_enabled(False)
     torch.set_default_dtype(torch.bfloat16)
     mapping = Mapping(
@@ -896,7 +901,9 @@ def _muse_tp_owned_forward_worker(
     )
     with torch.device(device):
         moe = MuseSparkMoE(config, mapping, quant_config, 0, "model.layers.0.mlp", None)
-    assert (moe.down_columns is not None) == quantized
+    assert (moe.down_columns is not None) == (
+        quantized and (world_size == 8 or down_columns)
+    )
     if not down_columns:
         moe.down_columns = None
     torch.manual_seed(117)
@@ -932,7 +939,22 @@ def _muse_tp_owned_forward_worker(
     moe.experts.process_weights_after_loading(moe.experts)
     moe.gate.process_weights_after_loading(moe.gate)
     _, state = _prepare_muse_backend(world_size, None, moe, expert_tp_size=world_size)
-    for rows in (192, 193, 1029):
+    column_outputs = []
+    if down_columns:
+        assert not state.can_gather_expert_intermediate(191)
+        assert state.can_gather_expert_intermediate(8192)
+        assert not state.can_gather_expert_intermediate(8193)
+
+        def record_columns(module, inputs, output):
+            column_outputs.append(output.shape)
+
+        moe.down_columns.register_forward_hook(record_columns)
+    else:
+        assert state.intermediate_slice is None
+    sizes = (192, 193, 1029)
+    if world_size == 4 and down_columns and quantized:
+        sizes = (192, 193, 257, 1029)
+    for rows in sizes:
         local_rows = (rows + world_size - 1) // world_size
         first = rank * local_rows
         valid = min(local_rows, rows - first)
@@ -950,47 +972,32 @@ def _muse_tp_owned_forward_worker(
                 project=True,
                 payload="bf16",
                 exit_wait=True,
+                column_prefill=True,
             )
             expected_rows = expected_rows.clone()
+            assert not column_outputs
             expected = expected_rows[first : first + valid]
-            # Owned decode layers skip the exit waits: the MoE-input gather's
-            # and the route reduce-scatter's (or, with down_columns, the MoE
-            # input gather's ahead of the waiting column-split exchange).
+
+            def owned(*, column_prefill: bool, exit_wait: bool):
+                output, _ = moe(
+                    local,
+                    local.float(),
+                    rows,
+                    rows,
+                    rows,
+                    project=True,
+                    payload="bf16",
+                    exit_wait=exit_wait,
+                    column_prefill=column_prefill,
+                )
+                # The next call can overwrite the borrowed post projection.
+                return output.clone()
+
+            # A waiting decode closes any reads the exit-free call left open.
             assert state.can_skip_owned_exit_waits(rows)
-            exit_free, _ = moe(
-                local,
-                local.float(),
-                rows,
-                rows,
-                rows,
-                project=True,
-                payload="bf16",
-                exit_wait=False,
-            )
-            exit_free = exit_free.clone()
-            # The waiting run's first collective also closes whatever source
-            # the exit-free run left open.
-            actual, _ = moe(
-                local,
-                local.float(),
-                rows,
-                rows,
-                rows,
-                project=True,
-                payload="bf16",
-                exit_wait=True,
-            )
-            actual = actual.clone()
-            repeat, _ = moe(
-                local,
-                local.float(),
-                rows,
-                rows,
-                rows,
-                project=True,
-                payload="bf16",
-                exit_wait=True,
-            )
+            exit_free = owned(column_prefill=False, exit_wait=False)
+            actual = owned(column_prefill=False, exit_wait=True)
+            repeat = owned(column_prefill=False, exit_wait=True)
             if torch.equal(repeat.view(torch.int16), actual.view(torch.int16)):
                 # Only waits differ, so a run that repeats its bits keeps them.
                 assert torch.equal(
@@ -1000,13 +1007,27 @@ def _muse_tp_owned_forward_worker(
                 # Experts that do not repeat their bits: within a repeat's spread.
                 spread = (repeat.float() - actual.float()).abs().max().item()
                 torch.testing.assert_close(exit_free, actual, atol=2 * spread, rtol=0)
-            # Post projection borrows the generic producer; retain it before reuse.
+            outputs = [actual]
+            if quantized:
+                # At the same row count TP4 only exchanges intermediates for
+                # prefill. TP8 also uses columns for all three decode calls.
+                shape = (rows * 8, 4096 // world_size)
+                assert column_outputs == (
+                    [shape] * 3 if down_columns and world_size == 8 else []
+                )
+                column_outputs.clear()
+                outputs.append(owned(column_prefill=True, exit_wait=True))
+                assert column_outputs == ([shape] if down_columns else [])
+                column_outputs.clear()
             state.all_reduce.producer.data.fill_(torch.nan)
-            torch.testing.assert_close(actual[:valid], expected, atol=2**-7, rtol=2**-7)
-            torch.testing.assert_close(
-                actual[valid:], torch.zeros_like(actual[valid:]), atol=0, rtol=0
-            )
-            if quantized and rows == 192:
+            for output in outputs:
+                torch.testing.assert_close(
+                    output[:valid], expected, atol=2**-7, rtol=2**-7
+                )
+                torch.testing.assert_close(
+                    output[valid:], torch.zeros_like(output[valid:]), atol=0, rtol=0
+                )
+            if quantized and world_size == 8 and rows == 192:
                 # Decode batches route and quantize in two launches; each row
                 # matches the same row of the 192-row batch, too large for them.
                 for small in (8, 16):
@@ -1024,6 +1045,7 @@ def _muse_tp_owned_forward_worker(
                         True,
                         payload="bf16",
                         exit_wait=True,
+                        column_prefill=False,
                     )
                     torch.testing.assert_close(
                         decode, expected_rows[:small], atol=2**-7, rtol=2**-7
@@ -1920,12 +1942,13 @@ def test_muse_runtime_collective_replay(check, backend, world_size):
 
 
 @pytest.mark.parametrize("down_columns", [False, True])
-def test_muse_tp8_owned_a4w4_forward(down_columns):
-    _skip_if_unsupported(8, "Muse A4W4 owned forward")
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_muse_owned_a4w4_forward(world_size, down_columns):
+    _skip_if_unsupported(world_size, "Muse A4W4 owned forward")
     _spawn_and_collect(
         _communication_worker,
         (
-            8,
+            world_size,
             file_rendezvous(),
             partial(
                 _muse_tp_owned_forward_worker,
@@ -1934,5 +1957,5 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
             ),
             "nccl",
         ),
-        8,
+        world_size,
     )

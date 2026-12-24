@@ -276,6 +276,17 @@ def test_settings_separate_the_qsa_bf16_prefill_scratch(construction):
     assert with_scratch.deployment_id != without.deployment_id
 
 
+def test_settings_separate_column_prefill(construction):
+    args, model, _, factory_kwargs = construction
+    original = l3_settings(args, model, None, **factory_kwargs)
+    args.moe_tp4_column_prefill = True
+    columns = l3_settings(args, model, None, **factory_kwargs)
+    assert columns.deployment_id != original.deployment_id
+    args.owned_attention_output = "all-to-all"
+    heads = l3_settings(args, model, None, **factory_kwargs)
+    assert heads.deployment_id != columns.deployment_id
+
+
 def test_settings_separate_plugin_execution_options(construction):
     from dataclasses import dataclass
 

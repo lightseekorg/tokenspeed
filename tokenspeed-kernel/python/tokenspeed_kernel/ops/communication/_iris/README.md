@@ -212,8 +212,9 @@ all-reduce (44 rows) and stay below the owned-row cutoff reduce-scatter each
 token's raw routes onto its owner through the owned-row route staging,
 normalize them there, and gather the 8x smaller sums through the Lamport
 one-shot mailbox. With Muse's output-column-split down copy, owned-row batches
-instead gather the sorted MXFP4 intermediate slices, and ranks add their FP32
-partial sums of squares in rank order for the routed RMSNorm. Per-program flags
+on TP8 and owned-row prefills on TP4 gather the sorted MXFP4 intermediate
+slices. Ranks add their FP32 partial sums of squares in rank order for the
+routed RMSNorm. Per-program flags
 pair the same tokens on every rank in each phase. Each kernel's entry wait
 passes only after every peer launched it, and so finished its earlier launches
 and their reads. Owned-row decode layers use that as the reuse guard and skip
