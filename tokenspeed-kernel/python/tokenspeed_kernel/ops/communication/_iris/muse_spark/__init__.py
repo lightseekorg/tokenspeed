@@ -860,6 +860,16 @@ class MuseIrisState:
         )
         return output
 
+    def can_return_owner_heads(self, rows: int) -> bool:
+        """Whether equal shards of QKVG and all heads fit in the producer."""
+        return (
+            self.world_size == 4
+            and rows % self.world_size == 0
+            and self.can_use_owned_rows(rows)
+            and rows // self.world_size * (18432 + _MUSE_BOUNDARY_WIDTH)
+            <= self.all_reduce.producer_direct_max_numel
+        )
+
     def acquire_owner_heads(self, rows: int) -> OwnerHeads:
         """Borrow a return destination after the QKVG transpose's exit wait.
 
@@ -868,8 +878,7 @@ class MuseIrisState:
         and consume the result before reusing the producer. The next
         transpose must wait for every owner before the next peer store.
         """
-        assert self.world_size == 4 and self.can_use_owned_rows(rows)
-        assert rows % self.world_size == 0
+        assert self.can_return_owner_heads(rows)
         local_rows = rows // self.world_size
         data = self.all_reduce.producer.data
         start = local_rows * 18432
@@ -891,15 +900,24 @@ class MuseIrisState:
 
     def _wait_owner_heads(self) -> None:
         """Join the peer writes with the same two epochs as the return exchange."""
-        iris_join_owner_heads[(_MUSE_ROW_GATHER_PROGRAMS,)](
+        self._join_owner_heads(compile_only=False)
+        self._record_peer_reads(self.all_reduce.producer.data, True)
+
+    def _join_owner_heads(self, *, compile_only: bool) -> None:
+        args = (
             self.row_gather_flags,
             self.all_reduce.peers.addresses[: self.world_size],
+        )
+        options = dict(
             RANK=self.all_reduce.rank_in_group,
             NUM_WARPS=4,
             WAIT_VMEM=self._arch.wait_vmem,
             num_warps=4,
         )
-        self._record_peer_reads(self.all_reduce.producer.data, True)
+        if compile_only:
+            iris_join_owner_heads.warmup(*args, grid=(1,), **options)
+        else:
+            iris_join_owner_heads[(_MUSE_ROW_GATHER_PROGRAMS,)](*args, **options)
 
     def prepare_owned_gate(self) -> None:
         """Allocate the token owners' gate buffer once, for every row count
@@ -911,6 +929,9 @@ class MuseIrisState:
         """
         if self.owned_gate is not None:
             return
+        # Startup's largest forward can exceed the owned-row capacity.
+        if self.world_size == 4:
+            self._join_owner_heads(compile_only=True)
         max_rows = self.all_reduce.producer_direct_max_numel // _MUSE_BOUNDARY_WIDTH
         self.owned_gate = torch.empty(
             (triton.cdiv(max_rows, self.world_size), _MUSE_BOUNDARY_WIDTH),

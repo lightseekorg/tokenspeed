@@ -3224,10 +3224,12 @@ the partials by LSE.
 - With an optional `owner_heads` destination, a TP4 sender can store
   BF16 heads directly into its columns on each token owner. This requires
   causal, unsplit FP8 E4M3 queries and KV with 32 query heads, 4 KV heads,
-  head dim 64, 24,576 rows, no sinks and no LSE. It applies to the
-  eight-wave full-attention tile and the four-wave 2,048-key sliding
-  window. Other schedules return local heads for the ordinary exchange.
-  The sliding grid interleaves pairs of query blocks across row shards.
+  head dim 64, equal row shards, no sinks and no LSE. Each shard must
+  hold at least one query block so a store crosses at most one boundary.
+  This applies to the eight-wave full-attention tile and the single-buffered
+  four-wave 2,048-key sliding window. Other schedules return local heads
+  for the ordinary exchange. The sliding grid interleaves complete pairs
+  of query blocks across row shards and leaves the tail in place.
   Both grids split a store crossing a shard boundary and drain write-through
   stores before the caller joins the senders.
 

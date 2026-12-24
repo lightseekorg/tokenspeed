@@ -2982,10 +2982,10 @@ def _owner_heads_worker(rank, world_size, device):
     )
     from utils import assert_no_triton_compile
 
-    rows = 24576
-    state = _muse_state(rank, device, rows, False)
+    state = _muse_state(rank, device, 24576, False)
+    flags = state.row_gather_flags.clone()
     state.prepare_owned_gate()
-    source = state.acquire_owned_qkvg_output(rows)
+    assert torch.equal(flags, state.row_gather_flags)
     rng = torch.Generator(device=device).manual_seed(17 + rank)
     fp8 = torch.float8_e4m3fn
     k = torch.randn(1024, 64, 4, 64, device=device, generator=rng).to(fp8)
@@ -2994,17 +2994,21 @@ def _owner_heads_worker(rank, world_size, device):
 
     def norm(heads, gate, out=None):
         return weightless_rmsnorm_gated_sigmoid(
-            heads.view(rows, 2048), gate.view(rows, 2048), 32, 64, 1e-6, False, out=out
+            heads.view(-1, 2048), gate.view(-1, 2048), 32, 64, 1e-6, False, out=out
         )
 
-    def run(lengths, prefix, window):
+    def run(lengths, prefix, window, *, direct):
+        rows = sum(lengths)
+        source = state.acquire_owned_qkvg_output(rows)
         # The transpose orders peer stores after previous reads and
         # after this local poison.
         state.acquire_owner_heads(rows).output.fill_(torch.nan)
         source.normal_(generator=rng)
         gate = state.owned_gate_columns(source, rows)
         qkv = state.all_to_all_transpose_qkvg(source, rows, payload="bf16", gate=False)
-        q = qkv[:, :2048].contiguous().view(rows, 32, 64).to(fp8)
+        q = qkv.to(fp8)[:, :2048].view(rows, 32, 64)
+        if prefix:
+            q = q.contiguous()
         lens = torch.tensor(lengths, device=device, dtype=torch.int32)
         zero = lens.new_zeros(1)
         cu_q = torch.cat((zero, lens.cumsum(0, dtype=torch.int32)))
@@ -3024,24 +3028,34 @@ def _owner_heads_worker(rank, world_size, device):
             solution="gluon",
         )
         local = mha_extend_with_kvcache(**inputs)
-        target = state.acquire_owner_heads(rows)
-        returned = mha_extend_with_kvcache(**inputs, owner_heads=target)
-        if window < 0 and prefix == 8192 and len(lengths) == 1:
-            # A graph must not retain the eager peer addresses.
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                captured = mha_extend_with_kvcache(**inputs, owner_heads=target)
-            assert captured is not target.output
-            graph.replay()
-            assert torch.equal(captured.view(torch.int16), local.view(torch.int16))
-        if window < 0 and prefix < 8192:
-            # The short full-attention tile keeps the local layout.
-            assert returned is not target.output
-            assert torch.equal(returned.view(torch.int16), local.view(torch.int16))
-            returned = state.all_to_all_heads_to_owners(returned.view(rows, -1), rows)
-        else:
-            assert returned is target.output
-            if prefix:
+        if not prefix:
+            # Warm the local path without an owner offer.
+            expected = state.all_to_all_heads_to_owners(local.view(rows, -1), rows)
+            norm(expected, gate, out=gate.view(rows, 2048))
+            return
+        with assert_no_triton_compile(
+            gluon_mha_extend_gfx950,
+            iris_join_owner_heads,
+            _weightless_rmsnorm_gated_sigmoid_kernel,
+        ):
+            target = state.acquire_owner_heads(rows)
+            returned = mha_extend_with_kvcache(**inputs, owner_heads=target)
+            if window < 0 and prefix == 8192 and rows == 24576 and len(lengths) == 1:
+                # A graph must not retain the eager peer addresses.
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = mha_extend_with_kvcache(**inputs, owner_heads=target)
+                assert captured is not target.output
+                graph.replay()
+                assert torch.equal(captured.view(torch.int16), local.view(torch.int16))
+            if not direct:
+                assert returned is not target.output
+                assert torch.equal(returned.view(torch.int16), local.view(torch.int16))
+                returned = state.all_to_all_heads_to_owners(
+                    returned.view(rows, -1), rows
+                )
+            else:
+                assert returned is target.output
                 # Compare the strided gate against the copy before the
                 # reference exchange reuses the projection.
                 reference = norm(returned, gate)
@@ -3052,26 +3066,20 @@ def _owner_heads_worker(rank, world_size, device):
                 )
         expected = state.all_to_all_heads_to_owners(local.view(rows, -1), rows)
         assert torch.equal(returned.view(torch.int16), expected.view(torch.int16))
-        if not prefix:
-            # Fresh postwrite warmup discards extend's result and consumes
-            # local heads through the ordinary exchange and copied gate.
-            norm(expected, gate, out=gate.view(rows, 2048))
 
-    # The startup input has no prefix. A later hit must already have both
-    # long-prefix grids and both sliding grids, including a ragged request
-    # starting one row before an owner boundary.
+    # Warmup sees only strided queries and no owner destination.
     with kernel_warmup(enabled=True):
         for window in (-1, 2047):
-            run([rows], 0, window)
-    with assert_no_triton_compile(
-        gluon_mha_extend_gfx950,
-        iris_join_owner_heads,
-        _weightless_rmsnorm_gated_sigmoid_kernel,
-    ):
-        for window in (-1, 2047):
-            run([rows], 8192, window)
-            run([6143, rows - 6143], 8192, window)
-        run([rows], 8191, -1)
+            run([2048], 0, window, direct=False)
+    for window in (-1, 2047):
+        run([24576], 8192, window, direct=True)
+        run([6143, 18433], 8192, window, direct=True)
+    # Cross a shard boundary on the smaller full-attention grid and
+    # leave an incomplete pair of blocks in the sliding grid.
+    run([1022, 3070], 8192, -1, direct=True)
+    run([2564, 7696], 8192, 2047, direct=True)
+    run([8192], 8192, 2047, direct=False)
+    run([24576], 8191, -1, direct=False)
 
 
 def test_muse_attention_returns_heads_to_owners():

@@ -1200,7 +1200,6 @@ class MuseSparkAttention(nn.Module):
         # partials. The whole weight is gathered after loading into a
         # projection of its own (prepare_owned_output_weight).
         self.owned_heads_to_owners = _owned_heads_to_owners(self.o_proj)
-        self._tp4_ep4 = self.tp_size == 4 and mapping.moe.ep_size == 4
         self.owned_output_proj: ReplicatedLinear | None = None
         self.iris_state: MuseIrisState | None = None
         self.owned_projections: _OwnedRowProjections | None = (
@@ -1272,11 +1271,11 @@ class MuseSparkAttention(nn.Module):
             iris = self.iris_state
             assert iris is not None
             if heads_to_owners:
-                # Only the measured 24K eager TP4 prefill can return heads
-                # beside QKVG, leaving the projection's gate columns live.
+                # The direct return keeps the gate live beside the heads.
+                # Uneven shards need the exchange to zero their padding.
                 defer_gate = (
-                    owned_global_rows == heads_to_owners_rows == 24576
-                    and self._tp4_ep4
+                    owned_global_rows == heads_to_owners_rows
+                    and iris.can_return_owner_heads(owned_global_rows)
                     and ctx.forward_mode.is_extend()
                     and ctx.token_to_kv_pool.dtype == torch.float8_e4m3fn
                     and _collective_payload(ctx.forward_mode) == "bf16"
