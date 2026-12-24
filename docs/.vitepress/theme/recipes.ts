@@ -1676,7 +1676,7 @@ export const recipes: Recipe[] = [
                 set: [
                   "--kv-parallel-size 8",
                   "--decode-context-parallel-size 8",
-                  "--max-model-len 200000",
+                  "--max-model-len 1048576",
                   "--enable-prefix-caching",
                   "--max-num-seqs 16",
                   "--cudagraph-capture-sizes 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16",
