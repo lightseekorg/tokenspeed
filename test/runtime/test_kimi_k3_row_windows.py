@@ -535,8 +535,25 @@ def _ordinary_bytes() -> int:
     )
 
 
+def _owned_rows_run(junction, inputs):
+    """One attention and one MoE owned-row launch and a gather of the residual, from fresh residual rows."""
+    partial, prefix, blocks, weights = inputs
+    first, count = junction.owned_rows(partial.shape[0], dist.get_rank())
+    residual = prefix[first : first + count].clone()
+    num_blocks = blocks.shape[0]
+    attention = junction.mix_owned(
+        partial, 0, residual, True, blocks, num_blocks, *weights, EPS, True
+    ).clone()
+    columns = junction.columns[: partial.shape[0]].clone()
+    moe = junction.mix_owned(
+        partial, 1, residual, False, blocks, num_blocks, *weights, EPS, False
+    ).clone()
+    gathered = junction.gather_owned(residual, partial.shape[0], 0)
+    return attention, columns, moe, residual, gathered
+
+
 def _check_row_junction_survives_release() -> None:
-    """Release and resume the prepared row junction on one rank of eight.
+    """Release and resume the prepared row and owned-row junctions on one rank of eight.
 
     The rank runs with the memory-saver hooks.
     """
@@ -568,11 +585,33 @@ def _check_row_junction_survives_release() -> None:
     comm.hidden_size = HIDDEN_SIZE
     assert comm.prepare_row_junction()
     junction = K3AttnComm.row_junction
+    assert comm.prepare_attnres_junction(1024)
+    owned = K3AttnComm.attnres_junction
     with saver.named_region("executor_inputs"):
         cases = [_Junction(world, kind, 8113, 9) for kind in ("attention", "moe")]
         expected = [
             case.snapshot(case.run(windowed=False, mixed=True)) for case in cases
         ]
+        shared = torch.Generator(device=device).manual_seed(1021)
+        local = torch.Generator(device=device).manual_seed(1022 + dist.get_rank())
+        owned_inputs = (
+            (
+                torch.randn((1021, HIDDEN_SIZE), generator=local, device=device) * 0.3
+            ).bfloat16(),
+            torch.randn(
+                (1021, HIDDEN_SIZE), generator=shared, device=device
+            ).bfloat16(),
+            torch.randn(
+                (8, 1021, HIDDEN_SIZE), generator=shared, device=device
+            ).bfloat16(),
+            tuple(
+                (
+                    1 + 0.1 * torch.randn(HIDDEN_SIZE, generator=shared, device=device)
+                ).bfloat16()
+                for _ in range(3)
+            ),
+        )
+        owned_expected = _owned_rows_run(owned, owned_inputs)
     tables = (junction.flag_peers, junction.column_peers, junction.ready_peers)
     pointers = [table.data_ptr() for table in tables]
     contents = [table.cpu() for table in tables]
@@ -607,6 +646,18 @@ def _check_row_junction_survives_release() -> None:
                     f"{name} of {case.kind} after release {cycle}",
                 )
             del got
+        owned_got = _owned_rows_run(owned, owned_inputs)
+        torch.cuda.synchronize()
+        for name, actual, expected_part in zip(
+            ("attention mix", "columns", "moe mix", "residual", "gather"),
+            owned_got,
+            owned_expected,
+        ):
+            _agree(
+                _same_bits(actual, expected_part),
+                f"owned-row {name} after release {cycle}",
+            )
+        del owned_got, actual
     dist.destroy_process_group()
 
 

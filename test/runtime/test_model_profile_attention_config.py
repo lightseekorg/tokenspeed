@@ -236,20 +236,26 @@ def gdn_verify_options(model_and_args):
     ]
 
 
-def test_flashinfer_verify_requires_bf16_ssm(gdn_verify_options):
+@pytest.mark.parametrize("backend", ["flashinfer", "flashinfer_paged"])
+def test_flashinfer_verify_requires_bf16_ssm(gdn_verify_options, backend):
     _, argv = gdn_verify_options
-    with pytest.raises(ValueError, match="--mamba-ssm-dtype bfloat16"):
-        prepare_server_args([*argv, "--gdn-verify-backend", "flashinfer"])
+    with pytest.raises(
+        ValueError, match=f"{backend} requires --mamba-ssm-dtype bfloat16"
+    ):
+        prepare_server_args([*argv, "--gdn-verify-backend", backend])
 
 
-def test_flashinfer_verify_rejects_fp16_activations(gdn_verify_options):
+@pytest.mark.parametrize("backend", ["flashinfer", "flashinfer_paged"])
+def test_flashinfer_verify_rejects_fp16_activations(gdn_verify_options, backend):
     model, argv = gdn_verify_options
     model.dtype = torch.float16
     args = prepare_server_args(
-        [*argv, "--gdn-verify-backend", "flashinfer", "--mamba-ssm-dtype", "bfloat16"]
+        [*argv, "--gdn-verify-backend", backend, "--mamba-ssm-dtype", "bfloat16"]
     )
     args.mapping.rank = 0
-    with pytest.raises(ValueError, match="--dtype bfloat16"):
+    with pytest.raises(
+        ValueError, match=f"{backend} requires BF16 activations.*--dtype bfloat16"
+    ):
         _create_attn_config(args, model)
 
 
@@ -262,15 +268,16 @@ def test_triton_verify_accepts_fp16_activations_and_fp32_ssm(gdn_verify_options)
     assert (target.gdn_verify_backend, target.history_capacity) == ("triton", 16)
 
 
-def test_flashinfer_verify_uses_private_history_only_on_the_target(gdn_verify_options):
+@pytest.mark.parametrize("backend", ["flashinfer", "flashinfer_paged"])
+def test_flashinfer_verify_uses_history_only_on_the_target(gdn_verify_options, backend):
     model, argv = gdn_verify_options
     args = prepare_server_args(
-        [*argv, "--gdn-verify-backend", "flashinfer", "--mamba-ssm-dtype", "bfloat16"]
+        [*argv, "--gdn-verify-backend", backend, "--mamba-ssm-dtype", "bfloat16"]
     )
     args.mapping.rank = 0
     target = _create_attn_config(args, model).component(LinearAttnConfig)
     draft = _create_attn_config(args, model, is_draft=True).component(LinearAttnConfig)
-    assert (target.gdn_verify_backend, target.history_capacity) == ("flashinfer", 16)
+    assert (target.gdn_verify_backend, target.history_capacity) == (backend, 16)
     assert (draft.gdn_verify_backend, draft.history_capacity) == ("triton", None)
 
 

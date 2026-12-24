@@ -188,6 +188,12 @@ def test_fraction_tuning_rejects_invalid_values(key, value):
         DiskTierTuning(**{key: value})
 
 
+@pytest.mark.parametrize("value", [True, False, "0.5", 0, -0.1, 1.5, float("nan")])
+def test_clean_reserve_fraction_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="clean_reserve_fraction"):
+        DiskTierTuning(clean_reserve_fraction=value)
+
+
 @pytest.mark.parametrize("value", ["false", 1, 0, None])
 def test_require_reuse_for_cleaning_rejects_non_booleans(value):
     with pytest.raises(
@@ -202,7 +208,17 @@ def test_the_scheduler_limits_take_their_shares_of_the_host_pool():
         num_host_blocks=100,
     )
     assert (config.max_host_blocks, config.max_write_host_blocks) == (25, 12)
+    assert config.clean_reserve_host_blocks == 0
     assert (config.wait_timeout_us, config.ready_timeout_us) == (10_000_000, 5_000_000)
+    explicit_reserve = disk_scheduler_config(
+        DiskTierTuning(
+            host_blocks_fraction=0.25,
+            write_host_blocks_fraction=0.5,
+            clean_reserve_fraction=0.5,
+        ),
+        num_host_blocks=100,
+    )
+    assert explicit_reserve.clean_reserve_host_blocks == 50
     # A tiny pool still lends one block to each.
     config = disk_scheduler_config(DiskTierTuning(), num_host_blocks=2)
     assert (config.max_host_blocks, config.max_write_host_blocks) == (1, 1)
@@ -253,6 +269,7 @@ def _host_storage(monkeypatch) -> HostCacheStorage:
         num_host_lcm_blocks=8,
         block_alignment=DIRECT_IO_ALIGNMENT,
         align_host_buffer=True,
+        host_l2_allocator=None,
     )
 
 

@@ -358,6 +358,30 @@ Ratio sizing also caps L2 to each rank's Host memory share. An explicit
 size that exceeds the Host memory budget is rejected. Ranks agree on the
 resulting block count before allocation.
 
+Device plugins may register a local L2 allocator through
+`register_host_l2_allocator(device, factory)`. The factory receives the
+launch arguments and returns `None` for built-in allocation or a
+`HostL2Allocator` backed by a separate pool. Select the same allocator type
+on every rank from launch arguments alone. The NPU startup handshake rejects
+mixed selections. If a local pool is absent or unreadable, raise `OSError`
+from `available_bytes` so all ranks finish the capacity check. The allocator
+reports the payload capacity per rank sharing the external pool, including
+any page rounding. Both `--kvstore-ratio` and `--kvstore-size` cap L2 to the
+smallest requested or available whole-LCM block count across ranks and log
+the reduced size. Once capacities are agreed, an unreadable pool or capacity
+for no block on any rank stops startup before further checks or allocation.
+All ranks agree on the resulting block count before allocation.
+Snapshots and slot-state rows still count against ordinary Host memory.
+An external L2 with neither reservation needs no ordinary Host memory budget,
+even when the available share falls below the per-rank headroom.
+
+The allocator returns a pinned CPU byte vector of exactly the requested
+length, aligned to 4 KiB when required. Its storage owns the registration
+through the last view and any peer references. The tensor and its views
+must report the registration through `is_pinned()`, keyed to the actual
+registered storage. Copies into pageable storage must report `False`, even
+when they inherit the tensor subclass.
+
 On NVIDIA, a positive registration chunk size applies to both Host L2 and
 the retraction snapshot page pool. Each pool has a separate contiguous,
 OS-page-aligned mapping. The pinned budget rounds each payload up to whole
@@ -658,11 +682,11 @@ again in it. Batch construction copies one owned window per row. A group's
 window width is the largest `pages - released` of its rows; each row starts
 at `max(pages - window_width, 0)`. Its `(released, pages)` span and absolute
 column count preserve logical indexing without writing long zero prefixes.
-No borrowed table escapes into an execution plan. The runtime uploads these
-windows and reconstructs absolute rows, including zero holes and `-1`
-padding, with the existing row-expansion kernel; a host mirror is built only
-when requested. CUDA and NPU use the same Triton row-expansion kernel through
-their respective vendor backends; other devices use the tensor fallback.
+No borrowed table escapes into an execution plan. When the windows for all
+groups requiring absolute rows already cover their full widths, the runtime
+uploads those rows directly. Otherwise it reconstructs the missing zero holes
+and `-1` padding. The upload policy determines whether expansion runs on the
+host or the device. A host mirror is kept only when requested.
 The legacy absolute-table accessors materialize a stable, thread-safe cached
 buffer on demand. Copies share the immutable snapshot,
 and NumPy views keep their owning batch alive. Pinned staging remains
@@ -705,8 +729,13 @@ request never wedges. From the second decode step on -- from the first, with
 nothing to publish or after a tight-pool fallback -- slot 0 is null and decode
 evolves slot 1 in place. A null slot 0 also means "read slot 1" for the rows
 the runtime fabricates (capture dummies) and for the decode role's landing row.
-Speculative verify commits the accepted state into slot 1 unconditionally
-(`commit_state_pages`).
+Slot 1 owns the accepted state. A retained GDN verify can defer materializing
+it until stop, retraction, or prefill reentry. With `flashinfer_paged` the
+unpublished, exclusive SSM field temporarily holds the FP16 base and the
+execution slot holds the accepted updates and convolution history. Only the
+owner may interpret these bits. A move copies the base without rounding.
+Before exposing a checkpoint to another reader, fold the accepted entries,
+restore BF16 and write back convolution taps. A shared slot 0 stays immutable.
 
 A slot's state block is a whole snapshot, so the token count that keys it
 must be exactly the tokens it consumed. The device therefore ends a request
@@ -4110,9 +4139,10 @@ checkpoints and snapshots. Until then the bank and live block together
 describe the logical frontier. This adds no State slot or cache span.
 
 Retained GDN history uses `RequestSlotLayout(max_bs).capacity` rows, the
-same execution-slot layout as KDA. Each row owns an FP32 record arena for
-normalized keys, corrections, and log decays, plus a pre-convolution ring
-and its accepted count and head. The workspace keeps its addresses and
+same execution-slot layout as KDA. Each row owns its accepted count,
+pre-convolution ring and head. The default Triton verifier also stores FP32
+records for normalized keys, corrections and log decays per row.
+The workspace keeps its addresses and
 contents in the restorable `attention_state` region across `weights`
 release and resume. A prefill continuation restores recurrent history into
 its gathered input before the scan writes the next dense checkpoint.
@@ -4179,14 +4209,13 @@ and Host. Published Disk data participates in recovery, but future Disk
 capacity and unfinished cleaning do not guarantee retention. Retention rejection never
 rejects the producing request.
 
-`CheckpointTree` owns lineage, freshness and reuse stamps. Its non-owning
-`RecoveryIndex` registrations describe history, sliding windows, sinks and
-partial tails with shared binary ranges. Canonical residency handles update
-shared ancestors and affected cached routes. Destroy registrations before
-cache groups so callbacks cannot query destroyed matchers. LRU does not
-register ranges. Matching and planning share the exact-boundary resolver:
-one Device-prefix/Host-suffix split, whole tails on one tier, independent
-State groups and required windows. Arbitrary per-key tier unions are invalid.
+`CheckpointTree` owns lineage, freshness and reuse stamps. `BoundaryTree` owns
+the shared prefix topology, tier residency counts and checkpoint dependencies.
+Recovery routes are resolved from these trees when a plan needs them, so there
+is no second registration index to destroy with the cache groups. LRU does not
+register ranges. Matching and planning share the exact-boundary resolver: one
+Device-prefix/Host-suffix split, whole tails on one tier, independent State
+groups and required windows. Arbitrary per-key tier unions are invalid.
 
 With Host, a pressure plan overlays hypothetical residency changes without
 mutating the index. Overlay mutations refresh only routes watching changed
@@ -4283,14 +4312,14 @@ Superseded-checkpoint hints do not override GDS on either tier or in-flight
 stores. Imports hold metadata through their owning transfer. Metadata alone
 makes no recovery point readable.
 
-Disk is a source for the existing logical Host suffix, not a third GDS domain.
-The range index tracks published Disk residency and distinguishes a ready
-memory route from one requiring prefetch. Read cost is the explicit per-block
-fixed cost plus the aligned Host block bytes times the byte coefficient;
-unique logical blocks across groups are summed consistently by every scheduler.
-Ordinary admission still requires Device/Host data. Disk replacement remains
-LRU/retention; losing a Disk-only dependency invalidates affected routes without
-advancing either GDS watermark.
+Disk is a third physical cache tier below Host. The BoundaryTree and GDS ranker
+track published Disk residency and distinguish a ready memory route from one
+requiring prefetch. Read cost is the explicit per-block fixed cost plus the
+aligned Host block bytes times the byte coefficient; unique logical blocks
+across groups are summed consistently by every scheduler. Ordinary admission
+still requires Device or Host data. Losing a Disk-only dependency invalidates
+affected routes and updates Disk recovery statistics without advancing the
+Device or Host watermark.
 
 Host placement reclaims dead entries and usable Device duplicates before
 safe same-key Disk copies, then considers dirty logical losses.

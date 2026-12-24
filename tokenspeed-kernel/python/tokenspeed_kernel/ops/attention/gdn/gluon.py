@@ -39,7 +39,9 @@ if TYPE_CHECKING:
 if current_platform().is_amd:
     from tokenspeed_kernel.ops.attention.gdn import (
         GdnChunkPrefillResult,
+        GdnRetainedReplay,
         GdnStateCheckpoints,
+        _chain_rows_dense,
     )
     from tokenspeed_kernel.ops.attention.gdn._triton.index import (
         prepare_chunk_indices,
@@ -63,6 +65,9 @@ if current_platform().is_amd:
         GDN_CHUNK_PREFILL_KEY_DIM,
         GDN_CHUNK_PREFILL_VALUE_DIM,
         launch_gluon_gdn_chunk_prefill_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.retained import (
+        launch_gluon_gdn_decode_mtp_retained_gfx950,
     )
 
     _GFX950 = CapabilityRequirement(
@@ -238,6 +243,75 @@ if current_platform().is_amd:
             norm_gate=None if output_norm is None else output_norm.gate,
             norm_weight=None if output_norm is None else output_norm.weight,
             norm_eps=None if output_norm is None else output_norm.eps,
+        )
+
+    @register_kernel(
+        "attention",
+        "gdn_decode_mtp_retained",
+        name="gluon_gdn_decode_mtp_retained_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=format_signatures(
+            ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
+        ),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "head_dim": frozenset({128}),
+            "state_dtype": GDN_DECODE_MTP_STATE_DTYPES,
+            "verify_tokens": frozenset(range(1, 5)),
+            "dense_chain_rows": frozenset({True}),
+            "supported_gate_params": frozenset({True}),
+        },
+    )
+    def gluon_gdn_decode_mtp_retained_gfx950(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        dt_bias: torch.Tensor,
+        b: torch.Tensor,
+        initial_state: torch.Tensor,
+        initial_state_indices: torch.Tensor,
+        scale: float | None,
+        use_qk_l2norm: bool,
+        pending_replay: GdnRetainedReplay,
+    ) -> torch.Tensor:
+        """Verify a short chain and append its candidates without writing the checkpoint."""
+        # Explicit overrides bypass the registry's signature and trait checks.
+        if (
+            q.dtype not in (torch.float16, torch.bfloat16)
+            or q.dtype != k.dtype
+            or q.dtype != v.dtype
+            or initial_state.dtype not in GDN_DECODE_MTP_STATE_DTYPES
+        ):
+            raise ValueError("unsupported input or state dtype for retained GDN")
+        if (
+            not 1 <= q.shape[1] <= 4
+            or q.shape[-1] != 128
+            or not _chain_rows_dense(q, k, v, a, b)
+        ):
+            raise ValueError(
+                "retained GDN requires 1 to 4 tokens, K=128 and dense chain rows"
+            )
+        return launch_gluon_gdn_decode_mtp_retained_gfx950(
+            q,
+            k,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            records=pending_replay.records,
+            slots=pending_replay.slots,
+            previous_rows=pending_replay.previous_rows,
+            previous_lengths=pending_replay.previous_lengths,
+            scale=q.shape[-1] ** -0.5 if scale is None else scale,
+            use_qk_l2norm=use_qk_l2norm,
+            warm_variants=is_warming_up(),
         )
 
     @register_kernel(

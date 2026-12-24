@@ -980,6 +980,15 @@ before capture begins. This applies to ordinary, encoder, and decoder captures.
 Graph-memory observation wraps only capture; eager warmups, decoder rearming
 and smoke-test replay stay outside the measured region.
 
+Only full captures of ordinary and inline target variants can use a
+[single warmup](../configuration/scheduler-memory.md#prefill-graph-warmup).
+Each variant still checks the shared output layout and runs a smoke replay.
+The sampled memory probe, narrowing stages, drafter and decode keep their
+own warmup counts. Eager warmups can issue collectives, so prefill and
+fused workers compare the effective count across ranks before capture.
+The full plan check includes this count. Other fused workers compare only
+the count, with zero for a disabled prefill graph.
+
 An eager break returns a tensor or a fixed plain-tuple structure of tensors
 and optional `None` leaves. Each tensor lands in stable handoff storage before
 the next segment runs; same-shaped leaves that are live together have separate
@@ -1502,16 +1511,23 @@ drafter loop itself — not the sampling or metadata shape of the target.
 ### DFlash RoPE table extent
 
 DFlash draft forwards can index a full block beyond the accepted prefix,
-including when Prefill produces the initial candidates. For DeepSeek YaRN,
-`spec_rope_positions` sets the cache extent from the resolved target context and
-the verify width. The target's model config supplies the context when
-`--max-model-len` is omitted. For DeepSeek YaRN, the draft can cover up to the
-native table size (`ceil(original_max_position_embeddings * factor)`)
+including when Prefill produces the initial candidates. For YaRN and DeepSeek
+YaRN, `spec_rope_positions` sets the cache extent from the resolved target
+context and the verify width. The target's model config supplies the context
+when `--max-model-len` is omitted. For YaRN and DeepSeek YaRN, the draft can
+cover up to the native table size (`ceil(original_max_position_embeddings *
+factor)`)
 regardless of its declared `max_position_embeddings`. Startup fails if the
 resolved target context exceeds that capacity. With default RoPE, DFlash and
 DSpark keep the declared table and extend it when the target's context plus
 speculative lookahead reaches past its last row. The additional rows use the
 same frequencies and allow a final block to finish at the advertised limit.
+
+DeepSeek V4.1 targets and their DSpark drafts share one table per frequency
+schedule. It covers the longer of the checkpoint's context and
+`--max-model-len`, extended by `spec_rope_positions`, because verify steps near
+the limit index positions past it. Admission is unchanged: requests still end
+at `--max-model-len`.
 
 ### Sampling positions are independent of the KV frontier
 
@@ -2013,7 +2029,7 @@ summarizes what each layer can and cannot access:
 | Layer | Sees | Never sees |
 | --- | --- | --- |
 | C++ scheduler | per-group `BlockTable`s: rows in `block_granularity` logical index, entries are `CacheBlock` ids | kernel pages, backends |
-| bridge (`CacheBatchMetadata`) | contract-ordered group ids; `{gid: [bs, W_g]}` views over one packed int32 table, uploaded once as each row's span from the scheduler (its released prefix's null holes and its padding stay behind) and rebuilt on the device | pages, backends |
+| bridge (`CacheBatchMetadata`) | contract-ordered group IDs, dense views over one packed int32 table and any explicitly requested compact windows, delivered in one upload | pages, backends |
 | **`CacheGroupRouter`** | attention group geometry (`CacheGroupGeometry`), each leaf's `kernel_page_size`, expansion, padding, and KV write-location slot math | kernel calls |
 | `QSAIndexerBackend` | its raw compressed/recent group tables, query lengths, full-KV address view, and private verify workspace | MHA leaf metadata, persistent cache allocation |
 | `Qwen4ExpPLEBackend` | its PLE state table, input/output state blocks, and verify workspace | Mamba metadata and verify context, persistent cache allocation |
@@ -2299,6 +2315,19 @@ drafting is required, the drafter validates the backend at binding and
 allocates its workspace in `runtime_states`. Sampled drafting gathers sharded
 LM head logits once per block. Each rank records full-vocabulary proposal
 probabilities even when Sonic verifies sharded target logits.
+
+Native V4.1 DSpark uses separate target and draft buffers for its
+[sharded LM head](../configuration/speculative-decoding.md#deepseek-v4-1-dspark-with-a-sharded-lm-head).
+Fused greedy argmax skips the target buffer. Idle ranks join the exchange.
+The Markov walk uses the unpadded vocabulary on each DP owner. Only the
+target masks control tokens.
+
+Uniform Blackwell decode graphs split each BF16 vocabulary shard into
+four equal tiles when the LM head group can map symmetric memory. Each
+rank writes its hidden rows to all peers, then overlaps tile GEMMs with
+returning logits to row owners. The input barrier protects reuse of the
+previous output. The final barrier publishes complete logits and protects
+input reuse. Other layouts use the standard TP exchange.
 
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
@@ -2934,7 +2963,8 @@ The contract a model (in tree or a plugin) implements:
 * The existing DP batch exchange identifies ranks whose current chunk has
   prompt rows to score. Only LM-head groups spanning attention DP replicas
   with at least one such rank exchange prompt counts and chunk limits
-  alongside sampled row counts. All ranks derive each chunk's split sizes
+  alongside sampled row counts. A dedicated Gloo group exchanges these
+  counts without waiting for the GPU. All ranks derive each chunk's split sizes
   from that exchange using the smallest active limit. With attention TP1,
   the all-to-all returns only each owner's rows, so the limit applies per
   owner. With replicated rows, each rank gathers the full vocabulary for
@@ -3391,10 +3421,10 @@ KDA and GDN verify windows wider than one token default to 16 records on
 supported configurations. GDN at verify width 1 (ordinary decode, or MTP with
 `--speculative-num-steps 0`) retains history only when
 `--linear-attn-history-capacity` is set. The option sets the capacity and
-selects retained history when both GDN options are given. Each execution slot
-owns its accepted count, FP32 records, and pre-convolution ring. These survive
-reordering and rounds where the request is absent. A fresh owner starts with
-an empty slot.
+selects retained history when both GDN options are given. With the default
+Triton backend each execution slot owns its accepted count, FP32 records,
+and pre-convolution ring. These survive reordering and rounds where the
+request is absent. A fresh owner starts with an empty slot.
 
 One cross-layer launch prepares the live rows before eager or graph decode.
 It folds accepted records when the next full window would exceed capacity. A
@@ -3415,15 +3445,14 @@ their verify history. Retraction uses the same State fold and peer
 acknowledgment as KDA. The cache recipe budgets the records, rings, and verify
 metadata in the CPU-backed `attention_state` region.
 
-On a Rubin GDN target, the optional FlashInfer retained verifier keeps private
-FP16 state per execution slot. A fresh slot imports its public BF16 checkpoint.
-The backend publishes accepted state and convolution taps on stop, retraction,
-or transition to prefill. It budgets one verify output shared by sequential
-layers and clears padded output rows when refreshing the decode metadata.
-This verifier selects rows by their execution slots, not by the padded State
-pages. A capture or idle replay, which prepares no round, therefore marks
-every row's slot as padding so that the verifier skips the slots of an
-earlier round.
+On Rubin, both FlashInfer verifiers keep the history ring per execution
+slot. The FP16 base lives in a private slot for `flashinfer` or in the
+[exclusive State page](cache-concepts.md#recurrent-state-two-slots-natural-checkpoints)
+for `flashinfer_paged`. The paged verifier imports the BF16 checkpoint at
+first use because metadata can be refreshed without running a forward.
+Sequential layers share one output buffer. Metadata refresh clears padded
+output rows. Capture and idle replay mark every execution slot as padding
+to prevent a second verify of the previous batch.
 
 ## Canonical draft sampling scratch
 

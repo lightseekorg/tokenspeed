@@ -9,6 +9,8 @@ metrics.
 
 The attention tensor-parallel (TP) group's first rank reports logical requests,
 image items, queues, cache decisions, batching, and copy-complete outcomes.
+Each dispatched item counts as one cache lookup. A hit requires a local
+hit on every rank.
 Every encode TP rank reports its physical writes with a `tp_rank` label. A write
 timeout is counted as a transfer failure. Vision and ring-copy failures belong
 to the logical failed-item counter and do not increment transfer failures.
@@ -21,18 +23,27 @@ ranges within one image are not separate images. Encode wire requests usually
 carry one item; an original HTTP request with multiple images can create
 multiple encode items.
 
+`tokenspeed:encoder_overloaded_requests_total` counts media requests
+refused by the encoder input limits. These requests count towards
+arrivals and image counts and skip cache lookup and encoding. `tokenspeed:encoder_pending_items`
+and `tokenspeed:encoder_pending_bytes` report the first rank's charged
+inputs, including running items and those awaiting forward-thread release.
+The byte count includes serialized frames and shared tensor data. Other
+TP ranks may still hold inputs that the first rank has released.
+
 Queue snapshots refresh on state changes and at most once per second while
-unchanged. Oldest age reads each FIFO queue head. Execution timing covers
-data-plane submission through the already-existing device-copy completion
-event; it includes forward-thread queueing and is not a synchronized GPU-only
-measurement. Transfer timing covers the successful room-write worker and
-excludes the wait for the full peer fanout.
+unchanged. Oldest age reads the head of the admission queue. Queue time
+runs from insertion into that queue until batch submission. Python
+admission runs asynchronously and can overlap this interval. Execution
+timing runs from batch submission to device-copy completion and
+includes time queued on the forward thread. Transfer timing covers the
+successful room-write worker and excludes the wait for the full peer fanout.
 
 Model plugins can provide `EncoderSpec.make_metrics_observer`. The optional
 factory receives the standard metric labels, enabled flag, reporter selection,
 and event sink, and returns a nonblocking `(phase, items)` callback. The forward
 thread constructs it once when metrics are enabled on the first TP rank.
-Callbacks receive `start`, `admit` (including embedding-cache hits), and
+Callbacks receive `start`, `admit` (before the TP cache decision), and
 `encoded`. A callback failure disables that observer without failing encoding.
 Model counters, metadata formats, and metric definitions belong in the model
 plugin. The core never interprets model-specific cache fields or private

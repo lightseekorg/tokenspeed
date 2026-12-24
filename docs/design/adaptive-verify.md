@@ -158,6 +158,11 @@ participation.
 
 ## Ownership and teardown
 
+In-place weight updates keep DFlash's captured graphs and their measured costs;
+DSpark discards its costs. They discard stale request feedback, pending
+calibration observations and forced reservations. Releasing the graphs also
+clears their cost profiles so recapture can measure the new tiers.
+
 The drafter owns the host controller and device state independently. The
 controller retains no device allocation callbacks. Device state receives the
 controller and profiling inputs only for the duration of a call. Pending copies

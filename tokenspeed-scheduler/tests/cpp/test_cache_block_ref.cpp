@@ -426,36 +426,42 @@ TEST(CacheBlockRefTest, LiveControlsStayStableWhileOtherControlsGrowAndRecycle) 
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2000);
 }
 
-TEST(CacheBlockRefTest, PinnedCounterBindingTracksPrimaryAndSecondaryAcrossTransitions) {
+TEST(CacheBlockRefTest, PinnedCounterBindingTracksAllCountersAcrossTransitions) {
     BlockPool pool(2, {1});
     std::int32_t primary = 0;
     std::int32_t secondary = 0;
+    std::int32_t parent = 0;
 
     CacheBlockRef external;
     {
         CacheBlockRef owner = pool.AcquireBlock(0);
         CacheBlockPinnedCounterBinding binding;
-        binding.Bind(owner, &primary, &secondary);
+        binding.Bind(owner, &primary, &secondary, &parent);
         EXPECT_EQ(primary, 0);
         EXPECT_EQ(secondary, 0);
+        EXPECT_EQ(parent, 0);
         EXPECT_TRUE(owner.unique());
 
         {
             CacheBlockRef pin1 = owner;
             EXPECT_EQ(primary, 1);
             EXPECT_EQ(secondary, 1);
+            EXPECT_EQ(parent, 1);
             EXPECT_FALSE(owner.unique());
 
             CacheBlockRef pin2 = pin1;
             EXPECT_EQ(primary, 1);
             EXPECT_EQ(secondary, 1);
+            EXPECT_EQ(parent, 1);
 
             pin1.reset();
             EXPECT_EQ(primary, 1);
             EXPECT_EQ(secondary, 1);
+            EXPECT_EQ(parent, 1);
         }
         EXPECT_EQ(primary, 0);
         EXPECT_EQ(secondary, 0);
+        EXPECT_EQ(parent, 0);
         EXPECT_TRUE(owner.unique());
 
         // Binding an already-shared block immediately counts it; leaving scope
@@ -463,12 +469,15 @@ TEST(CacheBlockRefTest, PinnedCounterBindingTracksPrimaryAndSecondaryAcrossTrans
         external = owner;
         EXPECT_EQ(primary, 1);
         EXPECT_EQ(secondary, 1);
+        EXPECT_EQ(parent, 1);
     }
     EXPECT_EQ(primary, 0);
     EXPECT_EQ(secondary, 0);
+    EXPECT_EQ(parent, 0);
     external.reset();
     EXPECT_EQ(primary, 0);
     EXPECT_EQ(secondary, 0);
+    EXPECT_EQ(parent, 0);
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
 }
 

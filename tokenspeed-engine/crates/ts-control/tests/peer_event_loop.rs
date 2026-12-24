@@ -2566,3 +2566,209 @@ fn private_tail_copy_does_not_emit_state_commit_or_block_unrelated_device_pins()
     stop.store(true, Ordering::Relaxed);
     handle.join().unwrap().unwrap();
 }
+
+fn make_lookup_prompt(prefix: Vec<i32>) -> ts_control::peer::wire::Prompt {
+    make_lookup_prompt_with(
+        configured_peer_scheduler("probe-reader:1", 99, "Fused"),
+        prefix,
+    )
+}
+
+#[test]
+fn late_release_during_kv_sleep_does_not_panic_install_layout_on_resume() {
+    use ts_control::peer::{
+        net::PeerNet,
+        v1::{Closure, Disposition, Generation, Key, Message},
+    };
+
+    let arena = Arena::new(200_000);
+    let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+    let holder_name = format!("127.0.0.1:{}", pl.port());
+    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+        &holder_name,
+        1,
+        "Fused",
+    )));
+    let memory = Arc::new(MemoryProbe::default());
+    let initial = test_layout(4096, "old");
+    let restored = test_layout(8192, "new");
+    let mut peer = Peer::start(
+        peer_settings(&holder_name),
+        0,
+        initial,
+        Some(pl),
+        scheduler.clone(),
+        PeerTransfers {
+            reader: Arc::new(arena),
+            pusher: Arc::new(NoPushes),
+        },
+        300_000,
+    )
+    .unwrap();
+    peer.enable_memory_transitions(Box::new(TestRegistration {
+        probe: memory.clone(),
+        layouts: [restored].into(),
+        fail: false,
+        wait_for: None,
+    }));
+
+    let fe = Arc::new(FrontendState::default());
+    let listener = Listener::bind("127.0.0.1").unwrap();
+    let addr = format!("127.0.0.1:{}", listener.port().unwrap());
+    let mesh = Mesh::connect(0, listener, &[addr], Duration::from_secs(10)).unwrap();
+    let outputs = OutputProcessor::new(
+        None,
+        1,
+        None,
+        Role::Plain,
+        false,
+        RequestLogConfig {
+            is_reporting_rank: false,
+            include_finish_stats: false,
+        },
+        false,
+        None,
+    );
+    let mut config = loop_config(0);
+    config.controls.replica_memory_transitions = true;
+    config.controls.shared_weight_version = Some("v1".into());
+    config.controls.allow_reload_forward = false;
+
+    let mut ev = EventLoop::new(
+        scheduler,
+        HookedDevice {
+            gen: HashMap::new(),
+            acks: Vec::new(),
+            hooks: Arc::new(DeviceHooks {
+                peer_fence: Some(peer.fence()),
+                memory: Some(memory.clone()),
+                ..DeviceHooks::default()
+            }),
+        },
+        Some(ChannelFrontend { state: fe.clone() }),
+        outputs,
+        config,
+        Ranks {
+            mesh,
+            replica: Group::new(1, vec![0], 0).unwrap(),
+            pp: None,
+            dp: None,
+            ep: None,
+        },
+        Subsystems {
+            transfer: None,
+            embeddings: None,
+            metrics: None,
+            kv_events: None,
+            eplb: None,
+            grammars: None,
+            l3_metrics: None,
+            l3: None,
+            disk: None,
+            disk_metrics: None,
+            shared_l2: None,
+            peer: Some(peer),
+        },
+    );
+
+    let prefix: Vec<i32> = (1..=4 * PAGE).collect();
+    fe.push(add_req("seed", prefix.clone(), 1));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fe.finished.lock().unwrap().contains_key("seed") {
+        assert!(Instant::now() < deadline, "seed never finished");
+        ev.round(false).unwrap();
+    }
+
+    let (tx, replies) = mpsc::channel();
+    let probe = PeerNet::start("127.0.0.1", 0, tx).unwrap();
+    let callback = format!("127.0.0.1:{}", probe.port());
+    let (holder_gen, semantic, digest) = discover_holder(&probe, &replies, &holder_name, &callback);
+    assert_eq!(holder_gen.epoch, 1);
+
+    // Send Lookup to create a Phase::Soft offer on the holder, without pinning it.
+    let key = Key {
+        reader: Generation {
+            name: callback.clone(),
+            incarnation: 9,
+            epoch: 1,
+        },
+        holder: holder_gen,
+        lease: 1,
+    };
+    probe
+        .versioned(
+            &holder_name,
+            &Message::Lookup(
+                key.clone(),
+                semantic,
+                digest,
+                digest,
+                make_lookup_prompt(prefix),
+            ),
+        )
+        .unwrap();
+    let offer = loop {
+        ev.round(false).unwrap();
+        if let Ok(frames) = replies.try_recv() {
+            match Message::decode(&frames[1], true) {
+                Some(Message::Offered(k, Some((offer, _, _)))) => {
+                    assert_eq!(k, key);
+                    break offer;
+                }
+                other => panic!("expected Offered, got {other:?}"),
+            }
+        }
+        assert!(Instant::now() < deadline, "holder never answered Lookup");
+    };
+
+    // Release KV memory occupation (`pause_admission` -> `memory_drained` -> unmap).
+    fe.push(release_kv());
+    while fe.replies.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "release_kv never replied");
+        ev.round(false).unwrap();
+    }
+    assert!(matches!(
+        &fe.replies.lock().unwrap()[0],
+        ControlOutput::ReleaseMemoryOccupation(reply) if reply.success
+    ));
+    assert_eq!(memory.events(), ["unregister", "unmap"]);
+
+    // While KV is asleep, send a late Release(Abort) for the unpinned Soft offer,
+    // wait for demux delivery, then queue resume_kv() in the same round so
+    // `peer_round()` runs immediately before `gate()` -> `install_layout()`.
+    probe
+        .versioned(
+            &holder_name,
+            &Message::Release(key.clone(), offer.id, Disposition::Abort),
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    fe.push(resume_kv());
+    while fe.replies.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "resume_kv never replied");
+        ev.round(false).unwrap();
+    }
+    assert!(matches!(
+        &fe.replies.lock().unwrap()[1],
+        ControlOutput::ResumeMemoryOccupation(reply) if reply.success
+    ));
+
+    // The late Release must have been answered as Closure::Gone before epoch bumped
+    // (if it arrived after resume it would have answered Closure::Stale).
+    let frames = replies
+        .recv_timeout(Duration::from_secs(2))
+        .expect("holder did not ack late Release");
+    assert_eq!(
+        Message::decode(&frames[1], true),
+        Some(Message::Ack(
+            key,
+            offer.id,
+            Disposition::Abort,
+            Closure::Gone
+        ))
+    );
+
+    // Confirm the resumed layout advertised epoch 2 cleanly.
+    let (resumed_gen, _, _) = discover_holder(&probe, &replies, &holder_name, &callback);
+    assert_eq!(resumed_gen.epoch, 2);
+}

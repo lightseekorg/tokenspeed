@@ -584,6 +584,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
             kv_transfer_builder=functools.partial(build_host_peer, outbox=None),
             peer_outbox=None,
             shared_l2_handle=None,
+            host_l2_allocator=None,
         )
     return charged, set(reads), stack[0]
 
@@ -799,44 +800,6 @@ def test_each_refusal_turns_the_probe_off_and_names_itself() -> None:
     assert "--disable-cudagraph-memory-reserve" in refusal(disable=True)
     assert "--enforce-eager" in refusal(eager=True)
     assert "tagged CUDA-graph probe pool" in refusal(memory_saver=True)
-
-
-def test_the_roles_that_replay_prefill_graphs_agree_on_the_plan() -> None:
-    """The prefill role, and the aggregated role of a model that declares
-    the DSA padded-replay contract (Kimi-K3.1's DSA prefill graph is
-    admitted on both), agree on the prefill graph plan before any capture,
-    keyed on the role and the checkpoint so every rank enters the
-    collective. The decode role and other models' aggregated role do not
-    enter that collective."""
-    build = _function("execution/device.py", "build_device_side")
-    (assigned,) = [
-        node.value
-        for node in ast.walk(build)
-        if isinstance(node, ast.Assign)
-        and [ast.unparse(target) for target in node.targets]
-        == ["replays_prefill_graphs"]
-    ]
-    assert ast.unparse(assigned) == "_replays_prefill_graphs(server_args, model_config)"
-    replays = _function("execution/device.py", "_replays_prefill_graphs")
-    (returned,) = [n.value for n in ast.walk(replays) if isinstance(n, ast.Return)]
-    assert ast.unparse(returned) == (
-        "server_args.disaggregation_mode == 'prefill' or "
-        "(server_args.disaggregation_mode == 'null' and "
-        "model_config.dsa_padded_prefill_replay)"
-    )
-    guards = []
-    for node in ast.walk(build):
-        if not isinstance(node, ast.If):
-            continue
-        called = {
-            _callee(call)
-            for statement in node.body
-            for call in ast.walk(statement)
-            if isinstance(call, ast.Call)
-        }
-        if "check_rank_uniform_prefill_plan" in called:
-            guards.append(ast.unparse(node.test))
-    assert guards == ["replays_prefill_graphs"]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU allocator")

@@ -106,11 +106,14 @@ def test_direct_proposals_graph_replay_then_eager():
         torch.testing.assert_close(captured, eager, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("numerics", ["auto", "rl-bitwise"])
+@pytest.mark.parametrize(
+    "numerics,base_dtype",
+    [("auto", torch.float32), ("auto", torch.bfloat16), ("rl-bitwise", torch.float32)],
+)
 @pytest.mark.parametrize("vocab", [64, 129280])
 @pytest.mark.parametrize("block", [1, 5])
 def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
-    monkeypatch, vocab: int, block: int, numerics: str
+    monkeypatch, vocab: int, block: int, numerics: str, base_dtype: torch.dtype
 ):
     from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available
     from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
@@ -207,6 +210,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
 
     base_logits = torch.randn(
         (rows, block, projection.num_embeddings_per_partition),
+        dtype=base_dtype,
         device="cuda",
         generator=gen,
     )

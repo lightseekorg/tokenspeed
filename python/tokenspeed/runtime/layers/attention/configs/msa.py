@@ -72,13 +72,13 @@ class MSAConfig(SoftmaxAttnConfig):
         is_draft: bool = False,
     ) -> AttnConfig:
         text_config = model_config.hf_text_config
-        sparse_layer_type = model_config.hf_config.runtime_attention_layer_type
+        sparse_layer_types = model_config.hf_config.runtime_attention_layer_types
 
         compute_layer_types = tuple(text_config.layer_types)
         sparse_layer_ids = frozenset(
             layer_id
             for layer_id, layer_type in enumerate(compute_layer_types)
-            if layer_type == sparse_layer_type
+            if layer_type in sparse_layer_types
         )
 
         kv_cache_dtype = server_args.kv_cache_dtype

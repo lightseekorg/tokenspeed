@@ -31,7 +31,10 @@ from pathlib import Path
 
 import pytest
 from tokenspeed_kernel.ops.attention.gdn.flashinfer import is_rubin_decode_available
-from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error
+from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import (
+    _clone_function,
+    compatibility_error,
+)
 
 requires_rubin = pytest.mark.skipif(
     not is_rubin_decode_available(), reason="Audited FlashInfer on SM107 is required"
@@ -46,10 +49,7 @@ def test_pinned_release_passes_rubin_source_check(operation):
 
 def test_pdl_adapter_refuses_code_without_a_pin():
     pytest.importorskip("cutlass")
-    from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import (
-        _adapt_module,
-        _clone_function,
-    )
+    from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import _adapt_module
 
     module = types.ModuleType("flashinfer.gdn_kernels.unaudited")
     with pytest.raises(RuntimeError, match="unaudited has no audited source"):

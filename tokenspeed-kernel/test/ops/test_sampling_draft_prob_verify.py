@@ -185,6 +185,39 @@ def test_target_probs_match_the_route_distribution(
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-7)
 
 
+def test_top_k_clears_reused_rows_without_touching_padding(device: str) -> None:
+    vocab, pad = 8 * _BLOCK + 1, 64
+    logits = torch.empty(2, vocab, dtype=torch.bfloat16, device=device)
+    req = torch.arange(2, dtype=torch.int32, device=device)
+    top_k = torch.tensor([1, 2], dtype=torch.int32, device=device)
+    ones = torch.ones(2, device=device)
+    shape = (2, triton.cdiv(vocab, _BLOCK) * pad)
+    ids = torch.empty(shape, dtype=torch.int32, device=device)
+    values = torch.empty(shape, device=device)
+    # Cross the alignment boundary when reusing the compiled kernel.
+    storage = torch.full((2, vocab + 15), -1.0, device=device)
+    out = storage[:, :vocab]
+
+    def run(out):
+        target_probs_from_pools(
+            logits, req, ones, top_k, ones, ids, values, out,
+            top_k_filter=True, block_size=_BLOCK, top_k_pad=pad, num_tokens_per_req=1,
+        )  # fmt: skip
+
+    logits.zero_()
+    run(torch.empty(2, vocab, device=device))
+    with assert_no_triton_compile(dpv._top_k_top_p_candidates_stage1_kernel):
+        for first, second in ((0, vocab - 1), (_BLOCK - 1, _BLOCK)):
+            logits.fill_(-1.0)
+            logits[:, first] = logits[:, second] = 0.0
+            run(out)
+            expected = torch.zeros_like(out)
+            expected[0, first] = 1.0
+            expected[1, first] = expected[1, second] = 0.5
+            torch.testing.assert_close(out, expected, rtol=1e-6, atol=0)
+            assert (storage[:, vocab:] == -1.0).all()
+
+
 # ---------------------------------------------------------------------------
 # The chain rule.
 # ---------------------------------------------------------------------------

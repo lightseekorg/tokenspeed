@@ -34,6 +34,8 @@ import numpy as np
 import pytest
 import torch
 
+from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
+from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
 from tokenspeed.runtime.utils import torch_memory_saver_adapter as adapter
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
@@ -603,12 +605,20 @@ def _check_managed_metadata_on_cuda():
     rows.publish((5,))
     counts = rows.source_token_counts
     retained = [(table, address, expected), (counts, counts.data_ptr(), counts.cpu())]
-    for count, host_tables in ((1, False), (257, True), (3, False)):
+    # Keep views across growth and transitions between direct uploads and
+    # expansion of windows with reclaimed prefixes.
+    for count, host_tables, first_col in (
+        (1, False, 0),
+        (257, True, 0),
+        (3, False, 7),
+        (3, False, 0),
+    ):
+        columns = first_col + 2
         arrays = np.ones((count, 2), dtype=np.int32)
-        spans = np.tile(np.array([0, 2], dtype=np.int32), (count, 1))
+        spans = np.tile(np.array([first_col, columns], dtype=np.int32), (count, 1))
         forward_op = SimpleNamespace(
-            block_table_windows=lambda arrays=arrays: {
-                group.group_id: (arrays, arrays.shape[1])
+            block_table_windows=lambda arrays=arrays, columns=columns: {
+                group.group_id: (arrays, columns)
             },
             block_table_spans=lambda spans=spans: {group.group_id: spans},
         )
@@ -1081,14 +1091,14 @@ def _check_retained_gdn_on_cuda(backend="triton"):
         tensors = (
             *(
                 (
-                    history.state,
+                    history.state if history.state is not None else retained.state[5:7],
                     history.keys,
                     history.updates,
                     history.gates,
                     history.output,
                     history.bases,
                 )
-                if backend == "flashinfer"
+                if backend.startswith("flashinfer")
                 else (history.records[:, 1:3, :2],)
             ),
             history.ring[:, 1:3],
@@ -1134,6 +1144,100 @@ def test_flashinfer_retained_gdn_survives_weights_release():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("requires NVIDIA SM107")
     _run_with_cuda_memory_saver(_check_fi_gdn_on_cuda, timeout=300)
+
+
+def _check_compact_qsa_pages_on_cuda():
+    """Restore a target and draft page from the same compact FlatKV arena."""
+    from test.runtime.test_flat_kv_cache import _qwen4_exp_recipe
+
+    from tokenspeed.runtime.layers.attention.kv_cache.factory import create_cache_arena
+    from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+        qsa_compressed_field,
+    )
+
+    os.environ["TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX"] = "1"
+    recipe = _qwen4_exp_recipe(
+        flat=True,
+        device="cuda",
+        kv_dtype=torch.bfloat16,
+        state_layers=7,
+        draft_num_kv_heads=1,
+    )
+    arena = create_cache_arena(
+        recipe.setup().spec,
+        device="cuda",
+        enable_memory_saver=True,
+        backup_device_kv=True,
+    )
+    pages = [arena.field(qsa_compressed_field(layer))[0] for layer in (7, 9)]
+    assert all(page.dtype == torch.float8_e4m3fn for page in pages)
+    addresses = [page.data_ptr() for page in pages]
+    saver = arena.memory_saver_adapter
+
+    def check_selection(page):
+        from tokenspeed_kernel.ops.attention.qsa import qwen4_exp_qsa_block_topk
+        from tokenspeed_kernel.platform import current_platform
+
+        if not current_platform().is_blackwell:
+            return
+        # Exercise lazy CuTe compilation and the temporary FP8 Q storage.
+        ids = qwen4_exp_qsa_block_topk(
+            torch.ones((8, 4, 128), device="cuda", dtype=torch.bfloat16),
+            page.view(64, 1, 128),
+            torch.zeros((1, 12), device="cuda", dtype=torch.int32),
+            torch.zeros(8, device="cuda", dtype=torch.int32),
+            torch.full((8,), 641, device="cuda", dtype=torch.int32),
+            page_size=64,
+            block_topk=512,
+            queries_per_request=8,
+            enable_pdl=False,
+            solution="cute_dsl",
+            override=None,
+            path="stream",
+            max_partial_bytes=0,
+            max_logits_bytes=0,
+        )
+        assert ((ids >= 0) & (ids < 641)).all()
+        assert (ids.sort(dim=1).values.diff(dim=1) > 0).all()
+
+    for value in (1.25, -2.5, 3.0):
+        pages[0].copy_(torch.full(pages[0].shape, value))
+        pages[1].copy_(torch.full(pages[1].shape, -value))
+        check_selection(pages[0])
+        expected = [page.view(torch.uint8).cpu() for page in pages]
+        torch.cuda.synchronize()
+        saver.pause(tag="kv_cache")
+        saver.pause(tag="weights")
+        try:
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+        finally:
+            saver.resume(tag="weights")
+            saver.resume(tag="kv_cache")
+        assert [page.data_ptr() for page in pages] == addresses
+        check_selection(pages[1])
+        for page, data in zip(pages, expected, strict=True):
+            torch.testing.assert_close(page.view(torch.uint8).cpu(), data)
+    torch.cuda.synchronize()
+    os._exit(0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_compact_qsa_pages_survive_repeated_release():
+    _run_with_cuda_memory_saver(_check_compact_qsa_pages_on_cuda)
+
+
+def _check_paged_gdn_on_cuda():
+    _check_retained_gdn_on_cuda("flashinfer_paged")
+
+
+def test_flashinfer_paged_retained_gdn_survives_weights_release():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("requires NVIDIA SM107")
+    _run_with_cuda_memory_saver(_check_paged_gdn_on_cuda, timeout=300)
 
 
 def _check_qwen_flat_kv_on_cuda():
@@ -3039,6 +3143,13 @@ def _check_packed_mha_lengths_on_cuda():
         indptr.copy_(torch.tensor(next_starts, dtype=torch.int64))
 
 
+class _MirroredPeerBackend(NcclBackend):
+    """The process group this test lacks: a peer whose rows equal this rank's."""
+
+    def all_gather_single(self, output, input, group):
+        output.view(len(group), *input.shape).copy_(input)
+
+
 def _check_shared_draft_workspace_on_cuda(runtime_kind):
     from test.runtime.block_draft_test_utils import make_greedy_block
 
@@ -3088,7 +3199,9 @@ def _check_shared_draft_workspace_on_cuda(runtime_kind):
             drafter.vocab_size = vocab
             drafter.logits_processor = model.logits_processor
             drafter.bind_memory_saver_adapter(saver)
-            states, slots = bind_greedy_block(drafter, rows, width, vocab, "cuda")
+            states, slots = bind_greedy_block(
+                drafter, rows, width, vocab, "cuda", point_proposals=False
+            )
             hidden = torch.randn(
                 rows, width, config.hidden_size, dtype=torch.bfloat16, device="cuda"
             )
@@ -3096,12 +3209,22 @@ def _check_shared_draft_workspace_on_cuda(runtime_kind):
         drafter.wire_target(model)
     else:
         vocab = 128
+        # The sharded point walk runs as rank 0 of two, its peer mirrored.
+        shards = 2 if runtime_kind == "dspark_point_shard" else 1
+        if shards > 1:
+            set_global_backend(_MirroredPeerBackend())
         with saver.named_region("runtime_states"):
             drafter, states, slots = make_greedy_block(
-                runtime_kind, rows, width, vocab, "cuda"
+                runtime_kind.split("_")[0],
+                rows,
+                width,
+                vocab,
+                "cuda",
+                point_proposals="_point" in runtime_kind,
+                vocab_shards=shards,
             )
             logits = torch.randn(
-                width - 1, rows, vocab, dtype=torch.bfloat16, device="cuda"
+                width - 1, rows, vocab // shards, dtype=torch.bfloat16, device="cuda"
             )
             hidden = logits.new_empty(rows, width, 0)
     with saver.named_region("runtime_states"):
@@ -3109,19 +3232,38 @@ def _check_shared_draft_workspace_on_cuda(runtime_kind):
             rows, width
         )
         out = torch.empty_like(anchors)
-    retained = [
-        states.draft_probs,
-        states.draft_sample_ids,
-        drafter.draft_sampler._gumbel_out,
-    ]
+    if "_point" in runtime_kind:
+        # Point proposals keep no q; the greedy walk's workspace is the scratch.
+        retained = [
+            states.draft_sample_ids,
+            drafter._greedy_workspace.keys,
+            drafter._greedy_workspace.arrivals,
+        ]
+        assert (drafter._greedy_keys is not None) == (runtime_kind != "dspark_point")
+        if drafter._greedy_keys is not None:
+            retained += [drafter._greedy_keys, drafter._greedy_gathered_keys]
+    else:
+        retained = [
+            states.draft_probs,
+            states.draft_sample_ids,
+            drafter.draft_sampler._gumbel_out,
+        ]
     if runtime_kind == "inkling2":
         retained.append(drafter._step_logits_buf)
 
     def propose(count):
-        states.reset_draft_probs(slots)
         kwargs = (
             {} if runtime_kind == "inkling2" else {"block_logits": logits[:, :count]}
         )
+        if "_point" in runtime_kind:
+            drafter._sample_block(
+                hidden[:count], anchors[:count], out[:count], **kwargs
+            )
+            # The executor records point proposals when it publishes the window.
+            states.record_draft_samples(slots[:count], out[:count, 1:], step=0)
+            assert not states.invalid_draft_rows(slots[:count], out[:count, 1:]).any()
+            return out[:count].cpu()
+        states.reset_draft_probs(slots)
         drafter._sample_block(hidden[:count], anchors[:count], out[:count], **kwargs)
         assert not states.invalid_draft_rows(slots[:count], out[:count, 1:]).any()
         q = torch.nn.functional.one_hot(out[:count, 1:].long(), vocab).float()
@@ -3166,7 +3308,10 @@ def test_packed_mha_graph_lengths_survive_repeated_release():
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-@pytest.mark.parametrize("runtime_kind", ["dflash", "dspark", "inkling2"])
+@pytest.mark.parametrize(
+    "runtime_kind",
+    ["dflash", "dspark", "dspark_point", "dspark_point_shard", "inkling2"],
+)
 def test_shared_draft_scratch_survives_sleep_with_zero_ordinary_bytes(runtime_kind):
     memory_saver = pytest.importorskip("torch_memory_saver")
     with memory_saver.configure_subprocess():

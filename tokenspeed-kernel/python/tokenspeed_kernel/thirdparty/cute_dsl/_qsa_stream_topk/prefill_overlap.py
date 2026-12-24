@@ -52,6 +52,9 @@ from tokenspeed_kernel.thirdparty.cute_dsl._qsa_stream_topk.score import (
 _HEADS = 4
 _HEAD_DIM = 128
 _MMA_M = 128
+_SWIZZLE_BYTES = 128
+_QUERY_VECTOR_BYTES = 16
+_K_BAND_BYTES = _MMA_M * _SWIZZLE_BYTES
 _ACC_STAGES = 2
 _TOPK = 512
 _RUNNING_CAPACITY = 528
@@ -131,6 +134,7 @@ class OverlapPrefillTopK(PrefillTopK):
         query_group: int,
         k_stages: int,
         stream_tile: int,
+        fp8: bool,
     ):
         self.enable_pdl = enable_pdl
         self.group_layout = group_layout
@@ -141,7 +145,16 @@ class OverlapPrefillTopK(PrefillTopK):
         assert k_stages >= 2
         self.query_group = query_group
         self.k_stages = k_stages
-        self.query_band_bytes = query_group * _HEADS * 128
+        # Adapt the E4M3 tile from SGLang's prefill_stream_topk (c2f1df56e)
+        # to our paged TMA loads. Each swizzle band is 128 bytes per key.
+        self.elem_dtype = cutlass.Float8E4M3FN if fp8 else cutlass.BFloat16
+        self.elem_bytes = 1 if fp8 else 2
+        self.band_cols = _SWIZZLE_BYTES // self.elem_bytes
+        self.dim_bands = _HEAD_DIM // self.band_cols
+        self.k_stage_bytes = self.dim_bands * _K_BAND_BYTES
+        self.vector_cols = _QUERY_VECTOR_BYTES // self.elem_bytes
+        self.vectors_per_head = _HEAD_DIM // self.vector_cols
+        self.query_band_bytes = query_group * _HEADS * _SWIZZLE_BYTES
         self.selector_end_warp = (
             _TOPK_FIRST_WARP + query_group * _SELECTOR_WARPS_PER_ROW
         )
@@ -153,7 +166,7 @@ class OverlapPrefillTopK(PrefillTopK):
         self.histogram_items_per_thread = 512 // self.selector_threads_per_row
         self.exact_items_per_thread = 256 // self.selector_threads_per_row
         self.mma_n = self.query_group * _HEADS
-        query_vectors = self.query_group * _HEADS * (_HEAD_DIM // 8)
+        query_vectors = self.query_group * _HEADS * self.vectors_per_head
         self.query_copy_iterations = query_vectors // _K_COPY_THREADS
         self.mma_warp = _MMA_WARP
         self.topk_first_warp = _TOPK_FIRST_WARP
@@ -217,7 +230,7 @@ class OverlapPrefillTopK(PrefillTopK):
         page_size: cutlass.Constexpr[int],
         stream: cuda.CUstream,
     ):
-        mma_dtype = cutlass.BFloat16
+        mma_dtype = self.elem_dtype
         acc_dtype = cutlass.Float32
         mma_tile_mnk = (_MMA_M, self.mma_n, _HEAD_DIM)
         tiled_mma = sm100_utils.make_trivial_tiled_mma(
@@ -240,21 +253,21 @@ class OverlapPrefillTopK(PrefillTopK):
             1,
         )
         k_source = cute.make_tensor(
-            keys.iterator,
+            cute.recast_ptr(keys.iterator, dtype=mma_dtype),
             cute.make_layout((keys.shape[0], _HEAD_DIM), stride=(_HEAD_DIM, 1)),
         )
         k_page_layout = cute.tile_to_shape(
             tcgen05.make_smem_layout_atom(
                 tcgen05.SmemLayoutAtomKind.K_SW128, mma_dtype
             ),
-            (64, 64),
+            (page_size, self.band_cols),
             order=(1, 0),
         )
         k_tma_atom, k_tma_tensor = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileG2SOp(),
             k_source,
             k_page_layout,
-            (64, 64),
+            (page_size, self.band_cols),
         )
         load_mma = sm100_utils.make_trivial_tiled_mma(
             mma_dtype,
@@ -1571,10 +1584,10 @@ class OverlapPrefillTopK(PrefillTopK):
             _SCORE_STAGES * 4,
         )
         sK = smem.allocate_tensor(
-            cutlass.BFloat16, smem_layout_k.outer, 1024, smem_layout_k.inner
+            self.elem_dtype, smem_layout_k.outer, 1024, smem_layout_k.inner
         )
         sQ = smem.allocate_tensor(
-            cutlass.BFloat16, smem_layout_q.outer, 128, smem_layout_q.inner
+            self.elem_dtype, smem_layout_q.outer, 128, smem_layout_q.inner
         )
         score_buffers = smem.allocate_tensor(
             cutlass.Float32,
@@ -1850,7 +1863,7 @@ class OverlapPrefillTopK(PrefillTopK):
             num_stages=self.k_stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
-            tx_count=32768,
+            tx_count=self.k_stage_bytes,
             barrier_storage=k_pipeline_ptr,
             defer_sync=True,
         ).make_participants()
@@ -1916,15 +1929,15 @@ class OverlapPrefillTopK(PrefillTopK):
         ):
             q_base_addr = cute.recast_ptr(
                 sQ.iterator,
-                dtype=cutlass.BFloat16,
+                dtype=self.elem_dtype,
             ).toint()
             for iteration in cutlass.range_constexpr(
                 self.query_copy_iterations,
             ):
                 copy_thread = tidx - _K_COPY_FIRST_WARP * 32
                 vector = copy_thread + iteration * _K_COPY_THREADS
-                q_head = vector // 16
-                col = (vector - q_head * 16) * 8
+                q_head = vector // self.vectors_per_head
+                col = (vector - q_head * self.vectors_per_head) * self.vector_cols
                 q_row = q_head // _HEADS
                 head = q_head - q_row * _HEADS
                 # Runtime strides scale in int64; the in-row column stays int32.
@@ -1934,16 +1947,19 @@ class OverlapPrefillTopK(PrefillTopK):
                     + cutlass.Int64(head) * q_stride_head
                     + col
                 )
-                head_offset = q_head * 128 + (col % 64) * 2
-                logical_byte = head_offset + (col // 64) * self.query_band_bytes
+                logical_byte = (
+                    (col // self.band_cols) * self.query_band_bytes
+                    + q_head * _SWIZZLE_BYTES
+                    + (col % self.band_cols) * self.elem_bytes
+                )
                 logical_address = q_base_addr + logical_byte
                 swizzle_bits = (logical_address >> 3) & 0x70
                 swizzled_address = logical_address ^ swizzle_bits
                 destination = cute.make_ptr(
-                    cutlass.BFloat16,
+                    self.elem_dtype,
                     swizzled_address,
                     cute.AddressSpace.smem,
-                    assumed_align=16,
+                    assumed_align=_QUERY_VECTOR_BYTES,
                 )
                 self._copy_query(destination, source, q_row, valid_rows)
             cute.arch.cp_async_commit_group()
@@ -2010,49 +2026,51 @@ class OverlapPrefillTopK(PrefillTopK):
         )
         k_base_addr = cute.recast_ptr(
             sK.iterator,
-            dtype=cutlass.BFloat16,
+            dtype=self.elem_dtype,
         ).toint()
 
         if warp_idx == _K_COPY_FIRST_WARP:
             # Coalesced page-table reads precede the TMA stage wait; shuffles
             # supply both physical pages without a dependent load per tile.
+            pages_per_tile = _MMA_M // page_size
+            tiles_per_warp = 32 // pages_per_tile
+            page_band_bytes = page_size * _SWIZZLE_BYTES
             prefetched_page = cutlass.Int32(0)
             for tile_idx in cutlass.range(num_subtiles):
-                if tile_idx % 16 == 0:
-                    page_column = (tile_idx // 16) * 32 + lane_idx
+                if tile_idx % tiles_per_warp == 0:
+                    page_column = (tile_idx // tiles_per_warp) * 32 + lane_idx
                     prefetched_page = cutlass.Int32(0)
                     if (
                         page_column < page_table.shape[1]
-                        and page_column * 64 < group_complete
+                        and page_column * page_size < group_complete
                     ):
                         prefetched_page = page_table[
                             cutlass.Int64(request), page_column
                         ]
                 k_handle = k_producer.acquire_and_advance()
-                # Two physical pages, each split into the two 64-feature bands
-                # of the existing MMA swizzle. All four transactions complete
-                # the stage barrier; the next slot can be issued independently.
-                for row_half in cutlass.range_constexpr(2):
-                    logical_start = tile_idx * _MMA_M + row_half * 64
-                    physical_page = cute.arch.shuffle_sync(
-                        prefetched_page, (tile_idx % 16) * 2 + row_half
-                    )
-                    for dim_half in cutlass.range_constexpr(2):
+                # K is laid out as [stage, band, page, row, column]. Each
+                # band spans both pages, with one band for E4M3 and two for BF16.
+                for page_idx in cutlass.range_constexpr(pages_per_tile):
+                    page_lane = (tile_idx % tiles_per_warp) * pages_per_tile + page_idx
+                    physical_page = cute.arch.shuffle_sync(prefetched_page, page_lane)
+                    for band_idx in cutlass.range_constexpr(self.dim_bands):
                         address = (
                             k_base_addr
-                            + k_handle.index * 32768
-                            + row_half * 8192
-                            + dim_half * 16384
+                            + k_handle.index * self.k_stage_bytes
+                            + band_idx * _K_BAND_BYTES
+                            + page_idx * page_band_bytes
                         )
                         pointer = cute.make_ptr(
-                            cutlass.BFloat16,
+                            self.elem_dtype,
                             address,
                             cute.AddressSpace.smem,
                             assumed_align=128,
                         )
                         destination = cute.make_tensor(pointer, k_page_layout)
                         source = cute.local_tile(
-                            k_tma_tensor, (64, 64), (physical_page, dim_half)
+                            k_tma_tensor,
+                            (page_size, self.band_cols),
+                            (physical_page, band_idx),
                         )
                         tS, tG = cpasync.tma_partition(
                             k_tma_atom,

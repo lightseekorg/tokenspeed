@@ -36,8 +36,10 @@ from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode_dcp_records_supported,
     dsa_decode_dcp_records_workspace_bytes,
     dsa_decode_topk,
+    dsa_index_candidates,
     dsa_prefill_topk,
     dsa_quantize_index_query_mxfp4,
+    plan_dsa_index_candidates,
     warmup_dsa_prefill_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.triton import (
@@ -96,6 +98,7 @@ from tokenspeed.runtime.layers.attention.dcp.indexer import (
     owned_topm_score_bytes,
     select_dsa_topk,
     select_owned_dsa_topk,
+    warmup_index_candidate_merge,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import (
     CachePlacement,
@@ -103,6 +106,7 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
 )
 from tokenspeed.runtime.layers.attention.dsa.utils import DsaPrefillTopK
 from tokenspeed.runtime.layers.attention.dsa_recovery import observe_prefill_requests
+from tokenspeed.runtime.layers.attention.kv_cache.dsa import DSATokenToKVPool
 from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
 )
@@ -1346,6 +1350,101 @@ class GlmDsaSparseAttentionMixin:
         )
         return gathered[:num_rows], gathered_lens[:num_rows]
 
+    def warmup_prefill_index_topk(
+        self,
+        pool: DSATokenToKVPool,
+        *,
+        activation_dtype: torch.dtype,
+        placement: CachePlacement | None,
+    ) -> None:
+        """Compile, under kernel warmup, the index top-k of a prefill row with
+        more than ``index_topk`` candidates.
+
+        The startup's extends never exceed ``index_topk`` candidates a row,
+        which select every candidate without scoring, so the prefill top-k's
+        selection plans, and under KVP the candidate scoring's JIT kernels,
+        would otherwise compile in the first longer served prompt. One scratch
+        row scores ``index_topk + 1`` candidates of the null page through the
+        scorers a served prefill calls; the leaves compile every plan they
+        can pick under kernel warmup. Under KVP the row's pages are planned
+        at an owned width and its candidates merged as ``placement``'s group
+        would merge them, without the exchange.
+        """
+        index_k_cache = pool.get_index_k_buffer(self.attn_mqa.layer_id)
+        page_size = pool.index_k_page_size
+        index_k_format = pool.index_k_format
+        heads = self.indexer.index_n_heads
+        head_dim = self.indexer.index_head_dim
+        keys = self.index_topk + 1
+        device = index_k_cache.device
+        query = torch.zeros((1, heads, head_dim), dtype=activation_dtype, device=device)
+        # The indexer's head weights are a strided view of its key projection.
+        weights = torch.zeros(
+            (1, head_dim + heads), dtype=activation_dtype, device=device
+        )[:, head_dim:]
+        candidate_lens_cpu = torch.full((1,), keys, dtype=torch.int32)
+        self._score_prefill_topk_rows(
+            query=query,
+            max_visible_keys=keys,
+            weights=weights,
+            kv_workspace_slots=torch.zeros(keys, dtype=torch.int64, device=device),
+            row_starts=torch.zeros(1, dtype=torch.int32, device=device),
+            row_ends=candidate_lens_cpu.to(device),
+            candidate_lens_cpu=candidate_lens_cpu,
+            index_k_cache=index_k_cache,
+            page_size=page_size,
+            max_logits_bytes=None,
+            topk=self.index_topk,
+            index_k_format=index_k_format,
+            out=None,
+            lens_out=None,
+        )
+        if placement is None:
+            return
+        q, q_scales, weights, softmax_scale = self._scorer_index_query_and_weights(
+            query, weights, index_k_cache
+        )
+        table = torch.zeros(
+            (1, -(-keys // page_size)), dtype=torch.int32, device=device
+        )
+        requests = torch.zeros(1, dtype=torch.int32, device=device)
+        causal_lens = candidate_lens_cpu.to(device)
+        # A prefill plans its owned-width pages, which records each row's overflow.
+        pages = plan_dsa_index_candidates(
+            q,
+            weights,
+            index_k_cache,
+            table,
+            requests,
+            causal_lens,
+            query_group_size=None,
+            columns=table.shape[1],
+            page_size=page_size,
+            index_k_format=index_k_format,
+            logits_dtype=self.indexer_logits_dtype,
+        )
+        offsets, scores = dsa_index_candidates(
+            q,
+            weights,
+            index_k_cache,
+            table,
+            requests,
+            causal_lens,
+            page_size=page_size,
+            topk=self.index_topk,
+            softmax_scale=softmax_scale,
+            initial_tokens=0,
+            local_tokens=0,
+            solution=None,
+            pages=pages,
+            q_scales=q_scales,
+            index_k_format=index_k_format,
+            logits_dtype=self.indexer_logits_dtype,
+        )
+        warmup_index_candidate_merge(
+            offsets, scores, topk=self.index_topk, degree=len(placement.group)
+        )
+
     def _score_prefill_topk_rows(
         self,
         *,
@@ -1358,7 +1457,7 @@ class GlmDsaSparseAttentionMixin:
         candidate_lens_cpu: torch.Tensor,
         index_k_cache: torch.Tensor,
         page_size: int,
-        max_logits_bytes: int,
+        max_logits_bytes: int | None,
         topk: int,
         index_k_format: str | None,
         out: torch.Tensor | None,
