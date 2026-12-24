@@ -71,7 +71,8 @@ each row's 8 picks as for one row.
   bound by the memory-side bandwidth, and each of a lane's 32 ex2 tasks
   would requantize the same rows. Past KSPLIT_ROWS rows exr's stage-wide
   wait (the last ex1 CTA's partials, then exr's own round) is gone: an ex2
-  task waits only for the ex1 tasks of its lane's slots.
+  task waits only for the ex1 tasks of its lane's slots, and at 8 rows also
+  for those of row 0's first pick (:func:`_ex2_poll_indices_8`).
 * ex2, 256 tasks: lane ``l``, 128 of the 4096 output columns over the rank's
   512 intermediate values (32 KiB a slot). A task polls the MXFP4
   intermediates of its lane's first 8 slots at once (every row of each)

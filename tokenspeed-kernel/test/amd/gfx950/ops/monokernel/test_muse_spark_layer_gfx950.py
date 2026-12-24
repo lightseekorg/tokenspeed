@@ -2472,8 +2472,8 @@ def test_out_tasks_read_the_sums_after_p_words_of_fixed_peer_regions(full: bool)
             clears = {x: plan.stage(x).clears for x in names if plan.stage(x).clears}
             assert clears.pop("merge", ("part_zs",)) == ("part_zs",)
             comb2 = {"comb2": ("rz",)} if moe_experts.zs_partials(rows) else {}
-            # With every rank present, out clears comb2's words after
-            # unpool has published all of the row's sums.
+            # Out clears comb2's words after unpool has published all of the
+            # row's sums.
             use_cmbz = rows in (8, 16)
             cleared = ("ffz", "cmbz") if use_cmbz else ("ffz",)
             assert clears == comb2 | {"out": cleared}

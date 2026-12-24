@@ -383,17 +383,16 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
     # The row's sums in this rank's ffzs, this task's share: zeroed before
     # the poll, so the stores land during the wait.
     _rearm_sums(launch_mb, row, task)
-    # At 8 rows, and at 16 with all ranks, comb1 puts ss3 with one store
-    # per wave. _put_all issues eight, one per rank.
+    # At 8 and 16 rows comb1 puts ss3 with one store per wave. _put_all
+    # issues eight, one per rank.
     # [route, 64] in L2 holds one element per thread. Waves 2m and 2m + 1
     # hold routes 2m and 2m + 1, columns 0 .. 31 and 32 .. 63. Column c
     # puts to rank c // 8, so each wave sends its two routes to four ranks.
     # The eight lanes for a route and rank put the same pair.
     # Compute the pointers before the poll so that rank selection
     # stays off the path between the barrier and the store.
-    ONE_STORE: gl.constexpr = schedule.rows(mb.plan) == 8 or (
-        schedule.rows(mb.plan) == 16 and not schedule.standin_mask(mb.plan)
-    )
+    ROWS: gl.constexpr = schedule.rows(mb.plan)
+    ONE_STORE: gl.constexpr = ROWS == 8 or ROWS == 16
     if ONE_STORE:
         route = gl.arange(0, TOP_K, gl.SliceLayout(1, L2))[:, None]
         col = gl.arange(0, 64, gl.SliceLayout(0, L2))[None, :]
@@ -442,7 +441,7 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
     # In L2 each of the two weighted route sums after the poll goes through
     # LDS, with barriers (the routes sit on a lane bit and two wave bits).
-    # At 2–8 and 16 rows, move each column's routes to one thread before
+    # At 2 to 8 and at 16 rows, move each column's routes to one thread before
     # the poll, while the other comb tasks' sums arrive. The weighted sums
     # then stay in registers with the same order and rounding.
     IN_THREADS: gl.constexpr = routes_in_threads(schedule.rows(mb.plan))
