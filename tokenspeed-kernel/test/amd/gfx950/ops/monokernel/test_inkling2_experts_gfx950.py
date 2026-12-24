@@ -24,7 +24,6 @@ TokenSpeed's block-scaled MoE routes, at each geometry."""
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import pytest
@@ -35,7 +34,7 @@ from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_nvfp4_blocks,
     fake_quantize_block_scaled_nvfp4,
 )
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -563,11 +562,11 @@ def _fold_inputs(dims, rows):
     return ids.int(), outs
 
 
-def _fold_worker(rank, port, dims, rows, chain):
+def _fold_worker(rank, init_method, dims, rows, chain):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=300),
@@ -710,7 +709,7 @@ def _fold_worker(rank, port, dims, rows, chain):
 def test_expert_fold_exchange_folds_slots_then_ranks(dims, rows, chain):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_fold_worker, args=(port, dims, rows, chain), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _fold_worker, args=(init_method, dims, rows, chain), nprocs=WORLD, join=True
+        )

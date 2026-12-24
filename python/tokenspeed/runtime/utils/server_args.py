@@ -1392,7 +1392,7 @@ class ServerArgs:
                 raise ValueError(
                     "adaptive DFlash requires chain sampling without DP sampling"
                 )
-            if self.sampling_backend not in ("flashinfer", "triton"):
+            if self.sampling_backend not in ("flashinfer", "triton", "ascend_full"):
                 raise ValueError("adaptive DFlash requires a packed-capable sampler")
         if (
             type(self.dsv41_dspark_min_batch_size) is not int
@@ -1534,6 +1534,12 @@ class ServerArgs:
             self.kv_cache_dtype = "fp8_e4m3"
 
         self.resolve_config_aliases()
+
+        if self.tokenizer_mode == "slow":
+            logger.warning(
+                "--tokenizer-mode slow is ignored: the engine always reads the "
+                "gateway's tokenizer."
+            )
 
         # Set missing default values
         if self.tokenizer is None:
@@ -2787,15 +2793,22 @@ class ServerArgs:
             )
 
     def resolve_communication(self):
+        from tokenspeed_kernel.ops.communication.iris_support import (
+            iris_kernels_supported,
+        )
+
         # Auto-enable allreduce fusion on supported single-node TP configurations,
         # and for Beam on Hopper or newer at any node count: across nodes Beam's
         # boundaries fuse only where the attention TP group has an MNNVL
         # workspace and keep the unfused chain otherwise (beam_sandwich_fusion.py).
+        # On AMD the fused all-reduce + norm runs on Iris; on GPUs outside Iris's
+        # architectures it is no faster than the unfused chain, so only GPUs
+        # with Iris kernels qualify.
         platform = current_platform()
         if (
             not self.enable_allreduce_fusion
             and not self.emulate_rank_zero
-            and (current_platform().is_hopper_plus or platform.is_amd)
+            and (platform.is_hopper_plus or iris_kernels_supported(platform))
             and (
                 self.mapping.nnodes == 1
                 or (self._beam_checkpoint and platform.is_hopper_plus)
@@ -4492,9 +4505,8 @@ class ServerArgs:
             type=str,
             default=ServerArgs.tokenizer_mode,
             choices=["auto", "slow"],
-            help="Tokenizer mode. 'auto' will use the fast "
-            "tokenizer and model-specific tokenizer hooks if available, "
-            "'slow' will always use the slow tokenizer.",
+            help="Accepted for compatibility and ignored: the engine always "
+            "reads the gateway's tokenizer.",
         )
         parser.add_argument(
             "--language-model-only",
@@ -4976,8 +4988,9 @@ class ServerArgs:
             type=int,
             default=ServerArgs.kvstore_size,
             help="The size of the KVStore host memory pool in gigabytes, which will override kvstore_ratio if set. "
-            "Refused at startup if it does not fit in this rank's share of the Host memory its node has available, "
-            "or if the ranks resolve it to different page counts, as pipeline stages may (use --kvstore-ratio there).",
+            "An external Host L2 allocator caps it to the smallest requested or available block count across ranks. "
+            "With the built-in allocator, refused at startup if it does not fit in this rank's share of Host memory, "
+            "or if ranks resolve different page counts, as pipeline stages may (use --kvstore-ratio there).",
         )
         parser.add_argument(
             "--kvstore-io-backend",

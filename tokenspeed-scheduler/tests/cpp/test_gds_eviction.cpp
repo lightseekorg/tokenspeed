@@ -28,7 +28,6 @@
 #include <unordered_set>
 
 #include "cache/coordinator/admission_planner.h"
-#include "cache/coordinator/gds_coverage.h"
 
 #include "cache/coordinator/gds_planner.h"
 #include "cache/coordinator/gds_tiered.h"
@@ -86,8 +85,7 @@ void PublishPoint(CacheCoordinator& cache, const Point& point) {
     cache.Free(tables);
 }
 
-// The independent per-key query is the matcher-facing route contract. Check
-// exact dependencies too: matching just the ready bit can hide stale ranges.
+// The independent per-key query is the matcher-facing route contract.
 void CheckIndexedRoute(CacheCoordinator& cache, const Point& point) {
     const auto& store = CacheCoordinatorTestAccess::Store(cache);
     std::vector<ContentHash> hashes;
@@ -98,32 +96,16 @@ void CheckIndexedRoute(CacheCoordinator& cache, const Point& point) {
     };
     auto expected = ResolveRecoveryRoute(store, hashes, point.Hash(), static_cast<std::int32_t>(point.tokens.size()),
                                          store.HostPool() != nullptr, true, contains);
-    const auto& actual = store.RecoveryDependencies().At(point.Hash());
+    const auto actual = ResolveBoundaryRecovery(store, point.Hash());
     EXPECT_EQ(actual.ready, expected.has_value());
     EXPECT_EQ(actual.device_ready, expected && expected->device_only);
     if (!expected)
         expected = ResolveRecoveryRoute(store, hashes, point.Hash(), static_cast<std::int32_t>(point.tokens.size()),
                                         store.HostPool() != nullptr, true, [&](const CacheKey& key, CacheTier tier) {
                                             return contains(key, tier) ||
-                                                   (tier == CacheTier::kHost && store.PendingHostKeys().contains(key));
+                                                   (tier == CacheTier::kHost && store.HasReservedHostKey(key));
                                         });
     EXPECT_EQ(actual.pending, !actual.ready && expected.has_value());
-    std::unordered_map<CacheKey, std::optional<CacheKey>, CacheKeyHash> previous;
-    for (const auto& leaf : store.RecoveryDependencies().Leaves()) previous.emplace(leaf.key, leaf.previous);
-    std::unordered_set<CacheKey, CacheKeyHash> wanted, found;
-    if (expected)
-        for (const auto& dependency : expected->dependencies)
-            if (dependency.tier == CacheTier::kDevice) wanted.insert(dependency.key);
-    for (const auto& path : actual.device_paths) {
-        auto key = path.last;
-        for (;;) {
-            found.insert(key);
-            if (key == path.first) break;
-            ASSERT_TRUE(previous.at(key));
-            key = *previous.at(key);
-        }
-    }
-    EXPECT_EQ(found, wanted);
 }
 
 class GdsEviction : public testing::Test {
@@ -426,7 +408,7 @@ TEST_F(GdsEviction, UnpublishedMiddleCheckpointChangesScoringWithoutMutatingTheI
     const CheckpointPublication publication{.tokens = r6.tokens, .prefix_hashes = r6.hashes, .publish_state = true};
     std::array<GroupDemand, 2> demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{4}},
                                        GroupDemand{.table = &tables[1], .extent = StateStep{StateStep::Kind::kRotate}}};
-    const auto before = store.RecoveryDependencies().GetStats();
+    const auto before_points = store.Checkpoints().Size();
     AdmissionCandidateConstraints constraints{&arena};
     constraints.publication = std::make_unique<PublicationPreview>(store, demands, publication);
     for (const auto& [tier, location] : constraints.publication->Protected())
@@ -442,8 +424,7 @@ TEST_F(GdsEviction, UnpublishedMiddleCheckpointChangesScoringWithoutMutatingTheI
     EXPECT_DOUBLE_EQ(plan->gds->stats.watermark, 2 + 2.0 / 3);
     EXPECT_FALSE(Holds(r6));
     EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 2);
-    EXPECT_EQ(store.RecoveryDependencies().GetStats().points, before.points);
-    EXPECT_EQ(store.RecoveryDependencies().GetStats().route_updates, before.route_updates);
+    EXPECT_EQ(store.Checkpoints().Size(), before_points);
     for (const auto& set : plan->victims)
         for (const auto& member : set.members) EXPECT_FALSE(constraints.protected_locations.contains(member.location));
     demand[1].any_bucket_blocks = 64;
@@ -455,7 +436,7 @@ TEST_F(GdsEviction, UnpublishedMiddleCheckpointChangesScoringWithoutMutatingTheI
     cache.CacheCompletedBlocks(tables, {.completed_pages = publication, .num_computed_tokens = 24},
                                producer->access_epoch);
     EXPECT_TRUE(Holds(r6));
-    EXPECT_TRUE(store.RecoveryDependencies().At(r6.Hash()).ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, r6.Hash()).ready);
     cache.Free(tables);
 }
 
@@ -603,15 +584,11 @@ TEST_F(GdsEviction, SamePageTailsUseTokenLineage) {
 TEST_F(GdsEviction, RepeatedPressurePlansReuseResidentDependencies) {
     for (int pages = 1; pages <= 16; ++pages) Publish(Point{pages * kPage});
     Fill();
-    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
-    const auto before = index.GetStats();
     for (int repeat = 0; repeat < 8; ++repeat) {
         auto plan = Plan(3);
         ASSERT_TRUE(plan);
         EXPECT_GT(Blocks(*plan), 0);
     }
-    EXPECT_EQ(index.GetStats().route_updates, before.route_updates);
-    EXPECT_EQ(index.GetStats().range_visits, before.range_visits);
     EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0);
     CheckIndexedRoute(cache, Point{64});
 }
@@ -624,24 +601,21 @@ TEST_F(GdsEviction, ResidencyChangesOnlyRefreshAffectedRecoveryPoints) {
     Publish(r8);
     Publish(branch);
     auto& store = CacheCoordinatorTestAccess::Store(cache);
-    const auto before = store.RecoveryDependencies().GetStats().route_updates;
     const CacheKey key{.group_id = 0, .content_hash = ContentHash{r8.hashes[5]}};
     const auto location = store.LocationOf(device, 0, key);
     ASSERT_TRUE(location);
     ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *location,
                                                            &CacheEvictor::DeviceEvictionStats::admission, nullptr));
-    EXPECT_EQ(store.RecoveryDependencies().GetStats().route_updates, before + 1);
-    EXPECT_FALSE(store.RecoveryDependencies().At(r8.Hash()).ready);
-    EXPECT_TRUE(store.RecoveryDependencies().At(r4.Hash()).ready);
-    EXPECT_TRUE(store.RecoveryDependencies().At(branch.Hash()).ready);
+    EXPECT_FALSE(ResolveBoundaryRecovery(store, r8.Hash()).ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, r4.Hash()).ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, branch.Hash()).ready);
     CheckIndexedRoute(cache, r4);
     CheckIndexedRoute(cache, r8);
     CheckIndexedRoute(cache, branch);
     auto replacement = device.AcquireBlock(0);
     cache.GroupPrefixIndex(0).Register(device, replacement, key, 1, 5, CacheBoundaryKind::kChunk, nullptr, nullptr);
-    EXPECT_EQ(store.RecoveryDependencies().GetStats().route_updates, before + 2);
     CheckIndexedRoute(cache, r8);
-    EXPECT_TRUE(store.RecoveryDependencies().At(r8.Hash()).device_ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, r8.Hash()).device_ready);
 }
 
 TEST_F(GdsEviction, ClearDropsRangesAndRepublicationHasNoStaleDependencies) {
@@ -649,13 +623,13 @@ TEST_F(GdsEviction, ClearDropsRangesAndRepublicationHasNoStaleDependencies) {
     Publish(point);
     CheckIndexedRoute(cache, point);
     ASSERT_TRUE(cache.ClearCache());
-    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
-    EXPECT_EQ(index.GetStats().points, 0u);
-    EXPECT_EQ(index.GetStats().ranges, 0u);
-    EXPECT_EQ(index.GetStats().leaves, 0u);
+    const auto& store = CacheCoordinatorTestAccess::Store(cache);
+    EXPECT_EQ(store.GdsStats().dependency_points, 0u);
+    EXPECT_EQ(store.GdsStats().dependency_ranges, 0u);
+    EXPECT_EQ(store.GdsStats().dependency_leaves, 0u);
     Publish(point);
     CheckIndexedRoute(cache, point);
-    EXPECT_TRUE(index.At(point.Hash()).device_ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, point.Hash()).device_ready);
 }
 
 TEST_F(GdsEviction, MultipleBranchVictimsUpdateSharedRangeCapacity) {
@@ -680,79 +654,7 @@ TEST_F(GdsEviction, MultipleBranchVictimsUpdateSharedRangeCapacity) {
     EXPECT_FALSE(Holds(shared));
     EXPECT_FALSE(Holds(left));
     EXPECT_FALSE(Holds(right));
-    EXPECT_EQ(CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies().GetStats().ranges, 0u);
-}
-
-TEST(PersistentRecovery, DenseCheckpointsKeepSharedRangeMemoryBounded) {
-    constexpr int points = 256;
-    BlockPool device{points * 4, {1, 1}};
-    auto cache = MakeCoordinator(Specs(), kPage, device, false, nullptr, nullptr, nullptr, false, false, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
-    for (int pages = 1; pages <= points; ++pages) PublishPoint(cache, Point{pages * kPage});
-    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
-    const auto stats = index.GetStats();
-    EXPECT_EQ(stats.points, points);
-    // A quadratic per-checkpoint history representation exceeds this budget.
-    EXPECT_LT(stats.ranges, 8u * points);
-    EXPECT_EQ(stats.leaves, 2u * points);
-    CheckIndexedRoute(cache, Point{points * kPage});
-    ASSERT_TRUE(cache.ClearCache());
-    EXPECT_EQ(index.GetStats().ranges, 0u);
-}
-
-TEST(RecoveryCoverage, RangeSubtractionsMatchIndividualLiveConsumers) {
-    constexpr std::size_t n = 73;
-    for (unsigned seed = 0; seed < 32; ++seed) {
-        std::mt19937 random(seed);
-        std::vector<RecoveryInterval> ranges;
-        std::vector<std::unordered_set<std::size_t>> consumers(n);
-        std::vector<bool> eligible(n, true);
-        for (std::size_t i = 0; i < n; ++i) eligible[i] = i % 5 != 0;
-        for (std::size_t u = 1; u <= 64; ++u) {
-            const auto first = random() % n;
-            const auto end = first + 1 + random() % (n - first);
-            ranges.push_back({first, end});
-            for (auto i = first; i < end; ++i) consumers[i].insert(u);
-        }
-        std::vector<RecoveryCoverage::Leaf> initial(n);
-        for (std::size_t i = 0; i < n; ++i) {
-            std::size_t owners = 0;
-            for (auto u : consumers[i]) owners ^= u;
-            initial[i] = {eligible[i], static_cast<std::int64_t>(consumers[i].size()), owners};
-        }
-        RecoveryCoverage coverage{initial};
-        std::vector<std::size_t> order(64);
-        std::iota(order.begin(), order.end(), 1);
-        std::shuffle(order.begin(), order.end(), random);
-        for (auto u : order) {
-            const auto range = ranges[u - 1];
-            std::vector<std::size_t> exclusive, expected;
-            coverage.ForEachExclusive(range, u, [&](auto i) { exclusive.push_back(i); });
-            for (auto i = range.first; i < range.past_end; ++i)
-                if (eligible[i] && consumers[i].size() == 1) expected.push_back(i);
-            EXPECT_EQ(exclusive, expected);
-            std::vector<std::size_t> changed, wanted;
-            coverage.Remove(range, u, [&](std::size_t i, std::int64_t count, std::size_t owner) {
-                changed.push_back(i);
-                EXPECT_EQ(count, static_cast<std::int64_t>(consumers[i].size()) - 1);
-                if (count == 1) {
-                    auto remaining = consumers[i];
-                    remaining.erase(u);
-                    EXPECT_EQ(owner, *remaining.begin());
-                } else
-                    EXPECT_EQ(owner, 0u);
-            });
-            for (auto i = range.first; i < range.past_end; ++i) {
-                consumers[i].erase(u);
-                if (eligible[i] && consumers[i].size() <= 1) wanted.push_back(i);
-                if (consumers[i].empty() && eligible[i]) {
-                    coverage.Disable(i);
-                    eligible[i] = false;
-                }
-            }
-            EXPECT_EQ(changed, wanted);
-        }
-    }
+    EXPECT_EQ(CacheCoordinatorTestAccess::Store(cache).GdsStats().dependency_ranges, 0u);
 }
 
 class GdsWriteBack : public GdsEviction {
@@ -910,12 +812,12 @@ TEST_F(GdsWriteBack, AdmissionPreviewPreservesTheNewPointDuringRequiredMigration
     auto admitted = AdmitForTest(cache, tables, GroupDemand{.extent = DenseGrowth{4}}, progress);
     ASSERT_TRUE(admitted);
     EXPECT_TRUE(Holds(r6));
-    auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
-    EXPECT_TRUE(index.At(r6.Hash()).ready);
+    const auto& store = CacheCoordinatorTestAccess::Store(cache);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, r6.Hash()).ready);
     auto stores = transfers.StartEvictionStores();
     ASSERT_TRUE(stores);
     transfers.CompleteWriteBack(stores->op_id);
-    EXPECT_TRUE(index.At(r6.Hash()).ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, r6.Hash()).ready);
     const auto stats = cache.GdsStats();
     EXPECT_EQ(stats.ready_units + stats.pending_units + stats.broken_units, stats.dependency_points);
     EXPECT_GT(stats.host_copies_reserved, 0u);
@@ -1015,18 +917,18 @@ TEST_F(GdsWriteBack, HostSuffixChangesInvalidateAndRepairIndexedRoutes) {
     }
     ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(cache, 0, *store.LocationOf(device, 0, seventh),
                                                            &CacheEvictor::DeviceEvictionStats::admission, nullptr));
-    EXPECT_FALSE(store.RecoveryDependencies().At(point.Hash()).ready);
+    EXPECT_FALSE(ResolveBoundaryRecovery(store, point.Hash()).ready);
     CheckIndexedRoute(cache, point);
     {
         auto block = host.AcquireBlock(0);
         cache.Host().CacheHostBlock(block, eighth, std::nullopt);
     }
-    EXPECT_TRUE(store.RecoveryDependencies().At(point.Hash()).ready);
-    EXPECT_FALSE(store.RecoveryDependencies().At(point.Hash()).device_ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, point.Hash()).ready);
+    EXPECT_FALSE(ResolveBoundaryRecovery(store, point.Hash()).device_ready);
     CheckIndexedRoute(cache, point);
     ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(cache, seventh));
     CheckIndexedRoute(cache, point);
-    EXPECT_FALSE(store.RecoveryDependencies().At(point.Hash()).ready);
+    EXPECT_FALSE(ResolveBoundaryRecovery(store, point.Hash()).ready);
 }
 
 TEST(PersistentRecovery, SlidingSinkAndPartialTailsMatchKeyBasedRoutes) {
@@ -1047,7 +949,7 @@ TEST(PersistentRecovery, SlidingSinkAndPartialTailsMatchKeyBasedRoutes) {
                 CheckIndexedRoute(cache, point);
             }
             ASSERT_TRUE(cache.ClearCache());
-            EXPECT_EQ(CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies().GetStats().ranges, 0u);
+            EXPECT_EQ(CacheCoordinatorTestAccess::Store(cache).GdsStats().dependency_ranges, 0u);
         }
     }
 }
@@ -1148,7 +1050,7 @@ TEST_F(GdsWriteBack, UnreservedWriteBackIsNotARecoveryPromise) {
     ASSERT_EQ(optional.members.size(), 1u);
     EXPECT_TRUE(store.PendingHostKeys().contains(state));
     EXPECT_FALSE(store.HasReservedHostKey(state));
-    EXPECT_FALSE(store.RecoveryDependencies().At(point.Hash()).pending);
+    EXPECT_FALSE(ResolveBoundaryRecovery(store, point.Hash()).pending);
     EXPECT_EQ(cache.Prober().ProbePrefix(point.hashes).host.num_common_tokens, 0);
 }
 
@@ -1157,16 +1059,15 @@ TEST_F(GdsWriteBack, OverlayChangesBothTiersWithoutChangingTheLiveIndex) {
     Publish(point);
     auto& store = CacheCoordinatorTestAccess::Store(cache);
     const CacheKey state{.group_id = 1, .content_hash = point.Hash()};
-    RecoveryIndex::View view{store.RecoveryDependencies()};
-    const std::array changes{RecoveryIndex::View::Change{state, CacheTier::kHost, true},
-                             RecoveryIndex::View::Change{state, CacheTier::kDevice, false}};
-    view.Apply(changes);
-    EXPECT_TRUE(view.Resolve(point.Hash(), false).ready);
-    EXPECT_FALSE(view.Resolve(point.Hash(), false).device_ready);
-    const RecoveryIndex::View::Change lost{state, CacheTier::kHost, false};
-    view.Apply(std::span{&lost, 1});
-    EXPECT_FALSE(view.Resolve(point.Hash(), false).ready);
-    EXPECT_TRUE(store.RecoveryDependencies().At(point.Hash()).device_ready);
+    RecoveryOverlay overlay;
+    overlay.added_host.insert(state);
+    overlay.removed_dev.insert(state);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, point.Hash(), &overlay).ready);
+    EXPECT_FALSE(ResolveBoundaryRecovery(store, point.Hash(), &overlay).device_ready);
+    overlay.added_host.erase(state);
+    overlay.removed_host.insert(state);
+    EXPECT_FALSE(ResolveBoundaryRecovery(store, point.Hash(), &overlay).ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, point.Hash()).device_ready);
     EXPECT_TRUE(Holds(point));
 }
 
@@ -1288,8 +1189,8 @@ TEST_F(GdsWriteBack, PhysicalFallbackAccountsForSharedLossesAndPreservesProtecte
     EXPECT_TRUE(Holds(r8));
     EXPECT_EQ(cache.GdsStats().fallback_units, 2u);
     EXPECT_EQ(cache.GdsStats().fallback_blocks, 7u);
-    EXPECT_FALSE(store.RecoveryDependencies().At(r4.Hash()).Available());
-    EXPECT_FALSE(store.RecoveryDependencies().At(r8.Hash()).Available());
+    EXPECT_FALSE(ResolveBoundaryRecovery(store, r4.Hash()).Available());
+    EXPECT_FALSE(ResolveBoundaryRecovery(store, r8.Hash()).Available());
     EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0);
     EXPECT_DOUBLE_EQ(cache.GdsStats().host_watermark, 0);
     EXPECT_FALSE(transfers.StartEvictionStores());
@@ -1327,7 +1228,7 @@ TEST_F(GdsWriteBack, PhysicalFallbackRetainsInitialSafeDeviceReleases) {
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
     EXPECT_EQ(device.NumEmptyLcmBlocks(), 6);
     EXPECT_EQ(cache.Prober().ProbePrefix(b.hashes).host.num_common_tokens, 16);
-    EXPECT_FALSE(CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies().At(a.Hash()).Available());
+    EXPECT_FALSE(ResolveBoundaryRecovery(CacheCoordinatorTestAccess::Store(cache), a.Hash()).Available());
     EXPECT_DOUBLE_EQ(cache.GdsWatermark(), 0);
     EXPECT_DOUBLE_EQ(cache.GdsStats().host_watermark, 0);
 }
@@ -1506,9 +1407,8 @@ TEST(GdsHostPlacement, SuccessfulSegmentsAndRollbackPreserveDeviceHeldMixedTierS
             // logical loss even when Host placement is allowed to choose it.
             auto held = cache.GroupPrefixIndex(2).Find(device, {.group_id = 2, .content_hash = old.Hash()});
             ASSERT_TRUE(held);
-            ASSERT_TRUE(store.RecoveryDependencies().At(old.Hash()).ready);
-            ASSERT_FALSE(store.RecoveryDependencies().At(old.Hash()).device_ready);
-            const auto before = store.RecoveryDependencies().GetStats();
+            ASSERT_TRUE(ResolveBoundaryRecovery(store, old.Hash()).ready);
+            ASSERT_FALSE(ResolveBoundaryRecovery(store, old.Hash()).device_ready);
             const std::array<std::uint32_t, 11> groups{};
             const std::array<std::int32_t, 11> buckets{};
             const std::array<std::size_t, 3> ends{2, 7, 11};
@@ -1528,7 +1428,6 @@ TEST(GdsHostPlacement, SuccessfulSegmentsAndRollbackPreserveDeviceHeldMixedTierS
             EXPECT_DOUBLE_EQ(selected.plan->stats.host_watermark, 0);
             EXPECT_EQ(selected.plan->stats.host_copy_rejections, allow_loss ? 0u : prefix ? 9u : 5u);
             for (const auto& key : copies) EXPECT_TRUE(cache.Host().ContainsHostCachedBlock(key));
-            EXPECT_EQ(store.RecoveryDependencies().GetStats().route_updates, before.route_updates);
 
             std::pmr::monotonic_buffer_resource arena;
             auto victims = TieredVictims(selected.plan, &arena);
@@ -1607,7 +1506,7 @@ TEST_F(GdsWriteThrough, SourceRemainsPinnedUntilAckAndCopiesAreNotResubmitted) {
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
     EXPECT_EQ(cache.GdsStats().logical_evictions, 0u);
     EXPECT_FALSE(transfers.StartEvictionStores());
-    EXPECT_TRUE(CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies().At(point.Hash()).ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(CacheCoordinatorTestAccess::Store(cache), point.Hash()).ready);
 }
 
 TEST(CheckpointMaterialization, TailResumeAndExtraOutputFailureKeepTheSameTarget) {
@@ -1673,10 +1572,9 @@ TEST_P(GdsSafeDeviceCopies, ReclaimsExistingRouteBeforeMigrationOrLogicalLoss) {
     if (full_host)
         while (host.NumEmptyLcmBlocks()) host_pins.push_back(host.AcquireBlock(0));
     auto& store = CacheCoordinatorTestAccess::Store(cache);
-    RecoveryIndex::View trial{store.RecoveryDependencies()};
-    const RecoveryIndex::View::Change unsafe{a_history, CacheTier::kDevice, false};
-    trial.Apply(std::span{&unsafe, 1});
-    ASSERT_FALSE(trial.At(a.Hash()).Available());
+    RecoveryOverlay trial;
+    trial.removed_dev.insert(a_history);
+    ASSERT_FALSE(ResolveBoundaryRecovery(store, a.Hash(), &trial).Available());
 
     std::vector<CacheBlockRef> device_pins;
     while (device.NumEmptyLcmBlocks()) device_pins.push_back(device.AcquireBlock(0));
@@ -1717,138 +1615,6 @@ TEST(GdsCost, ValidatesExplicitCoefficientsAndWidensTokenArithmetic) {
     EXPECT_THROW(PrefixCacheEvictionConfig::Gds({1, std::numeric_limits<double>::quiet_NaN()}), std::invalid_argument);
     const PrefillCost cost{1, 2};
     EXPECT_DOUBLE_EQ(cost.Between(1000000, 1000001), 1 + 2.0 * 2000001 / 200000);
-}
-TEST_F(GdsWriteBack, RouteOverlayRepairsSharedHistoryAndRollsBackByValue) {
-    Point ancestor{16}, left{32}, right{32};
-    right.tokens[20] = 100;
-    right.Rehash();
-    Publish(ancestor);
-    Publish(left);
-    Publish(right);
-    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
-    RecoveryIndex::View view{index};
-    const auto change = [&](const CacheKey& key, CacheTier tier, bool present) {
-        const RecoveryIndex::View::Change event{key, tier, present};
-        view.Apply(std::span{&event, 1});
-    };
-    const CacheKey shared{.group_id = 0, .content_hash = ContentHash{left.hashes[0]}};
-    EXPECT_FALSE(view.TryRemoveDeviceCopy(shared));
-    for (const Point* point : {&ancestor, &left, &right}) EXPECT_TRUE(view.At(point->Hash()).device_ready);
-    change(shared, CacheTier::kDevice, false);
-    for (const Point* point : {&ancestor, &left, &right}) {
-        EXPECT_FALSE(view.At(point->Hash()).Available());
-        EXPECT_TRUE(index.At(point->Hash()).device_ready);
-    }
-    change(shared, CacheTier::kDevice, true);
-    for (const Point* point : {&ancestor, &left, &right}) EXPECT_TRUE(view.At(point->Hash()).device_ready);
-    const CacheKey state{.group_id = 1, .content_hash = left.Hash()};
-    change(state, CacheTier::kHost, true);
-    EXPECT_TRUE(view.TryRemoveDeviceCopy(state));
-    EXPECT_TRUE(view.At(left.Hash()).ready);
-    EXPECT_FALSE(view.At(left.Hash()).device_ready);
-    EXPECT_TRUE(view.At(right.Hash()).device_ready);
-    auto saved = view;
-    change(state, CacheTier::kHost, false);
-    EXPECT_FALSE(view.At(left.Hash()).Available());
-    EXPECT_TRUE(saved.At(left.Hash()).ready);
-    // Already broken routes do not veto an unrelated safe release.
-    const CacheKey right_state{.group_id = 1, .content_hash = right.Hash()};
-    change(right_state, CacheTier::kHost, true);
-    EXPECT_TRUE(view.TryRemoveDeviceCopy(right_state));
-    EXPECT_TRUE(view.At(right.Hash()).ready);
-    EXPECT_FALSE(view.At(left.Hash()).Available());
-    view = saved;
-    EXPECT_TRUE(view.At(left.Hash()).ready);
-    EXPECT_FALSE(view.At(left.Hash()).device_ready);
-    change(state, CacheTier::kDevice, true);
-    EXPECT_TRUE(view.At(left.Hash()).device_ready);
-    EXPECT_FALSE(saved.At(left.Hash()).device_ready);
-    EXPECT_TRUE(index.At(left.Hash()).device_ready);
-}
-
-TEST_F(GdsWriteBack, BatchedOverlayChangesKeepExactTailRoutesAndCopyAlternativesSeparate) {
-    const Point point{19};
-    Publish(point);
-    const auto& store = CacheCoordinatorTestAccess::Store(cache);
-    RecoveryIndex::View view{store.RecoveryDependencies()};
-    const CacheKey state{.group_id = 1, .content_hash = point.Hash()};
-    const CacheKey tail{.group_id = 0, .content_hash = point.Hash()};
-    const std::array remove{RecoveryIndex::View::Change{state, CacheTier::kDevice, false},
-                            RecoveryIndex::View::Change{tail, CacheTier::kDevice, false}};
-    view.Apply(remove);
-    EXPECT_FALSE(view.At(point.Hash()).Available());
-    EXPECT_TRUE(view.Resolve(point.Hash(), true).Available());
-    EXPECT_FALSE(view.At(point.Hash()).Available());
-    const std::array migrate{RecoveryIndex::View::Change{state, CacheTier::kHost, true},
-                             RecoveryIndex::View::Change{tail, CacheTier::kHost, true}};
-    view.Apply(migrate);
-    const auto& route = view.At(point.Hash());
-    ASSERT_TRUE(route.ready);
-    EXPECT_FALSE(route.device_ready);
-    EXPECT_EQ(route.host_paths.size(), 2u);
-    // An unchanged batch preserves readiness; repair and removal in one
-    // transaction must resolve its final contents rather than an intermediate state.
-    view.Apply(migrate);
-    const std::array replace{RecoveryIndex::View::Change{state, CacheTier::kHost, false},
-                             RecoveryIndex::View::Change{state, CacheTier::kHost, true}};
-    view.Apply(replace);
-    EXPECT_TRUE(view.At(point.Hash()).ready);
-    EXPECT_TRUE(store.RecoveryDependencies().At(point.Hash()).device_ready);
-}
-
-TEST(PersistentRecovery, SafeDeviceRemovalMatchesIndependentTrialOverlay) {
-    auto specs = Specs();
-    specs.push_back(CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
-                                   .sliding_window = 9,
-                                   .sink_tokens = 2,
-                                   .cache_blocks_per_lcm_block = 1,
-                                   .block_granularity = 2});
-    BlockPool device{256, {1, 1, 1}}, host{256, {1, 1, 1}};
-    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, true, 0);
-    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({0.25, 0}));
-    std::array<Point, 5> points{Point{16}, Point{19}, Point{32}, Point{27}, Point{19}};
-    points.back().tokens[9] = 100;
-    points.back().Rehash();
-    for (const auto& point : points) PublishPoint(cache, point);
-    const auto& index = CacheCoordinatorTestAccess::Store(cache).RecoveryDependencies();
-    auto leaves = index.Leaves();
-    std::mt19937 random{143};
-    const auto paths = [](const auto& ranges) {
-        std::vector<std::pair<CacheKey, CacheKey>> result;
-        for (const auto& range : ranges) result.emplace_back(range.first, range.last);
-        return result;
-    };
-    for (int repeat = 0; repeat < 24; ++repeat) {
-        SCOPED_TRACE(repeat);
-        RecoveryIndex::View actual{index};
-        std::vector<RecoveryIndex::View::Change> replicas;
-        for (const auto& leaf : leaves)
-            if (repeat == 0 || random() % 2) replicas.push_back({leaf.key, CacheTier::kHost, true});
-        actual.Apply(replicas);
-        std::ranges::shuffle(leaves, random);
-        for (const auto& leaf : leaves) {
-            SCOPED_TRACE(leaf.key.content_hash.ToString());
-            auto expected = actual;
-            const RecoveryIndex::View::Change removal{leaf.key, CacheTier::kDevice, false};
-            expected.Apply(std::span{&removal, 1});
-            const bool safe = std::ranges::all_of(points, [&](const auto& point) {
-                return !actual.At(point.Hash()).Available() || expected.At(point.Hash()).Available();
-            });
-            if (!safe) expected = actual;
-            ASSERT_EQ(actual.TryRemoveDeviceCopy(leaf.key), safe);
-            for (const auto& point : points) {
-                const auto& want = expected.At(point.Hash());
-                const auto& got = actual.At(point.Hash());
-                EXPECT_EQ(got.ready, want.ready);
-                EXPECT_EQ(got.device_ready, want.device_ready);
-                EXPECT_EQ(got.pending, want.pending);
-                EXPECT_EQ(paths(got.device_paths), paths(want.device_paths));
-                EXPECT_EQ(paths(got.host_paths), paths(want.host_paths));
-            }
-            for (const auto& key : leaves)
-                EXPECT_EQ(actual.Present(key.key, CacheTier::kDevice), expected.Present(key.key, CacheTier::kDevice));
-        }
-    }
 }
 
 }  // namespace

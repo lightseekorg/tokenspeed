@@ -125,5 +125,5 @@ int main(int argc, char** argv) {
         << "policy,host,points,iterations,kv_blocks,p50_us,p95_us,p99_us,max_us,dependency_ranges,victim_checksum\n"
         << policy << ',' << host_mode << ',' << points << ',' << iterations << ',' << kv_blocks << ',' << quantile(50)
         << ',' << quantile(95) << ',' << quantile(99) << ',' << timings.back() << ','
-        << store.RecoveryDependencies().GetStats().ranges << ',' << victims << '\n';
+        << store.GdsStats().dependency_ranges << ',' << victims << '\n';
 }

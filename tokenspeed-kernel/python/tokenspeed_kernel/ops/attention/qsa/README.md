@@ -27,6 +27,15 @@ error text; call `thirdparty.cuda.dsv4_attention._load_dsv4_attention_module()`
 within `tokenspeed_kernel` to inspect it locally. Restart after repair: both
 successful and failed availability checks are cached.
 
+## Compact QSA index
+
+On NVIDIA SM90+, the optional FP8 index rounds through BF16 before storing
+unscaled E4M3 keys (8 KiB per 64 × 128 page). Raw keys and verify staging
+keep their original precision. Triton and CuTe cast BF16 queries to E4M3
+and accumulate in FP32. On Triton, `triton_qsa_block_scores_fp8` produces
+logits and `triton_qsa_block_topk_stream_fp8` selects blocks directly.
+CuTe uses the overlap kernel for E4M3 with a scoring tile adapted from SGLang's [prefill_stream_topk](https://github.com/sgl-project/sglang/blob/c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd/python/sglang/srt/layers/attention/qsa/prefill_stream_topk.py).
+
 ## Streaming block selection
 
 On gfx950 the Gluon streaming registration scores and selects row chunks that
@@ -35,7 +44,7 @@ the same blocks there (see the gfx950 QSA indexer section of
 `tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md`).
 
 The Blackwell CuTe implementation under `thirdparty/cute_dsl/_qsa_stream_topk/`
-computes BF16 dot products with FP32 accumulation, clamps each head at zero,
+computes BF16 or E4M3 dot products with FP32 accumulation, clamps each head at zero,
 and selects up to 512 compressed-block IDs. Scores retain FP32 precision;
 logical IDs remain int32. A bounded 528-candidate carry includes the coarse
 boundary bucket, with exact FP32 refinement on overflow and final output.
@@ -87,7 +96,7 @@ histograms hold boundary candidates and carry overflow; exact histograms
 reuse a score stage only after its scores have been consumed. Running
 compaction scratch remains separate from live K and score storage.
 
-Small grids use the same warp-MMA score computation with optional bounded
+Small BF16 grids use the same warp-MMA score computation with optional bounded
 proposals. Every omitted score contributes to an exact upper bound. Merge
 accepts proposals only when that bound proves a complete top-k; otherwise it
 reads the original FP32 scores. Large ties and clipped histogram boundaries
@@ -100,9 +109,12 @@ multiplying by runtime strides, including for strided query views. Key-page
 and partial-score row addressing retain 64-bit offsets for large cache pools
 and scratch buffers. Logical slots and TMA coordinates require fewer than
 `2**31` key slots.
-Only static geometry, explicit algorithm parameters, and bucketed capacity
-specialize compilation. Graph replay refreshes the same input buffers as
-eager execution; no backend-private request state is introduced.
+
+Warmup and serving share the same algorithm selector and launch code. The
+compilation cache uses the original key dtype, even when E4M3 data crosses
+DLPack as bytes. Only static geometry, algorithm parameters and capacity
+buckets further specialize the kernel. Graph replay refreshes the same input
+buffers as eager execution without adding backend-private request state.
 
 ## Numerical contract and validation
 
