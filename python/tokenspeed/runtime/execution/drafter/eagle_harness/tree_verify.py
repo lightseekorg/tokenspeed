@@ -43,9 +43,10 @@ class TreeRejectionSampler:
     comes from the last accepted node's residual. Exact for any draft.
 
     A greedy row (top-k 1) has a one-hot p' at the logits' lowest-index argmax
-    (``sampling_argmax``): its first child holding the argmax is accepted and
-    its bonus is the argmax, so it skips the residual scan and its row of p'
-    is never read.
+    (``sampling_argmax``, or the backend's own ``argmax``): its first child
+    holding the argmax is accepted and its bonus is the argmax, so it skips the
+    residual scan and its row of p' is never read. Nor are the rows of the
+    nodes past a tree (non-root nodes without a parent).
     """
 
     def __init__(self, max_bs: int, device: torch.device | str) -> None:
@@ -68,6 +69,7 @@ class TreeRejectionSampler:
         path: torch.Tensor,
         predict: torch.Tensor,
         accept_length: torch.Tensor,
+        argmax: torch.Tensor | None = None,
     ) -> None:
         """Verify ``candidates`` (``[bs, N]`` tree tokens) against the target
         ``probs`` (``[bs * N, V]`` fp32 p') of ``logits`` (``[bs * N, V]``),
@@ -75,10 +77,12 @@ class TreeRejectionSampler:
         per child in ``coins`` (``[bs, N]``) and per bonus in ``final_coins``
         (``[bs]``); writes ``path`` (``[bs, N]``), ``predict`` (``[bs * N]``)
         and ``accept_length`` (``[bs]``) as ``SamplingBackend.verify`` returns
-        them."""
+        them. ``argmax`` (int64 ``[bs * N]``) is the greedy rows' token when
+        the backend computed it, else the logits' argmax."""
         bs, n = candidates.shape
         last_row = self.last_row[:bs]
-        argmax = sampling_argmax(logits)
+        if argmax is None:
+            argmax = sampling_argmax(logits)
         draft_q = tree.draft_q
         q = draft_q if draft_q is not None else self.no_draft_q
         eagle_harness_tree_reject_sample(

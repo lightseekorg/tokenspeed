@@ -25,7 +25,9 @@ The target distribution ``p'`` of a verify row is the one the backend's own
 route samples plain rows from: ``softmax(logits / T)`` on the no-filter
 route; on the top-k routes the softmax over the row's kept tokens (its
 ``min(top_k, top_k_pad)`` best logits, lowest id first among equal logits,
-after the top-p cut), zero elsewhere.
+after the top-p cut), zero elsewhere. A tree verify on the top-k routes
+(``tree_parents``) skips the nodes past each tree and writes no ``p'`` for
+greedy rows (top-k 1): it takes their best candidate (``argmax_out``) instead.
 
 Coins follow the position-keyed noise of ``rejection.py``: a request with
 seed ``s`` and verify offset ``o`` draws the uniform of verify row ``r`` from
@@ -72,15 +74,21 @@ def _target_probs_top_k_kernel(
     num_blocks: tl.constexpr,
     TOPK_PAD: tl.constexpr,
     NUM_BLOCKS_PAD: tl.constexpr,
+    tree_parents_ptr=None,
+    argmax_ptr=None,
 ):
     row = tl.program_id(0)
+    if tree_parents_ptr is not None:
+        # A tree verify never reaches a node past the tree (no parent).
+        if (row % num_tokens_per_req != 0) & (tl.load(tree_parents_ptr + row) < 0):
+            return
     pool_idx = tl.load(req_pool_indices_ptr + row // num_tokens_per_req)
     # The plain top-k sampler's arithmetic (_top_k_top_p_gumbel_stage2_kernel).
     temperature = tl.maximum(
         tl.load(temperature_pool_ptr + pool_idx).to(tl.float32), 1.0e-20
     )
-    top_k = tl.load(top_k_pool_ptr + pool_idx)
-    top_k = tl.minimum(tl.maximum(top_k, 1), vocab_size)
+    raw_top_k = tl.load(top_k_pool_ptr + pool_idx)
+    top_k = tl.minimum(tl.maximum(raw_top_k, 1), vocab_size)
     top_p = tl.load(top_p_pool_ptr + pool_idx).to(tl.float32)
     top_logits, top_ids = _merge_top_k_candidates(
         candidate_ids_ptr,
@@ -103,6 +111,14 @@ def _target_probs_top_k_kernel(
     lse = max_logit + tl.log(tl.sum(kept_weights, axis=0))
     kept_p = tl.where(keep, tl.exp(scaled_logits - lse), 0.0)
 
+    if argmax_ptr is not None:
+        # The row's best candidate: the token its sampler draws at top-k 1.
+        best_id = tl.sum(tl.where(rank_offsets == 0, top_ids, 0), axis=0)
+        tl.store(argmax_ptr + row, best_id.to(tl.int64))
+    if tree_parents_ptr is not None:
+        # A tree verify takes a greedy row's best candidate, not its p'.
+        keep = keep & (raw_top_k != 1)
+
     out_row = out_ptr + row.to(tl.int64) * out_row_stride
     tl.store(out_row + top_ids, kept_p, mask=keep)
 
@@ -121,6 +137,8 @@ def target_probs_from_pools(
     block_size: int,
     top_k_pad: int,
     num_tokens_per_req: int,
+    tree_parents: torch.Tensor | None = None,
+    argmax_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Each verify row's target distribution ``p'`` (see the module docstring).
 
@@ -139,6 +157,14 @@ def target_probs_from_pools(
         block_size: Stage-1 vocabulary block of the top-k routes.
         top_k_pad: Most kept tokens per row (power of two).
         num_tokens_per_req: Verify window width ``N``.
+        tree_parents: Optional int32 ``[bs, N]`` contiguous parent of each
+            tree node (-1 for the root and for the nodes past the tree), with
+            ``argmax_out``, on the top-k routes only. The rows of the nodes
+            past the tree are left as they were, and so are the ``p'`` rows
+            of greedy rows (top-k 1).
+        argmax_out: Optional int64 ``[bs * N]`` output: each row's best
+            candidate (highest logit, lowest id first), the token the row's
+            sampler draws at top-k 1, given with ``tree_parents``.
 
     Returns:
         ``out``.
@@ -156,6 +182,27 @@ def target_probs_from_pools(
             f"target_probs_from_pools: {rows} rows for "
             f"{req_pool_indices.shape[0]} requests of {num_tokens_per_req}"
         )
+    if (tree_parents is None) != (argmax_out is None):
+        raise ValueError(
+            "target_probs_from_pools: tree_parents and argmax_out go together"
+        )
+    if tree_parents is not None:
+        if not top_k_filter:
+            raise ValueError(
+                "target_probs_from_pools: tree verify applies to the top-k routes"
+            )
+        if (
+            tree_parents.dtype != torch.int32
+            or not tree_parents.is_contiguous()
+            or tree_parents.numel() != rows
+            or argmax_out.dtype != torch.int64
+            or argmax_out.shape != (rows,)
+            or argmax_out.stride(0) != 1
+        ):
+            raise ValueError(
+                "target_probs_from_pools: tree_parents must be contiguous int32 "
+                f"[bs, N] and argmax_out int64 ({rows},)"
+            )
     if rows == 0:
         return out
     if not top_k_filter:
@@ -193,6 +240,7 @@ def target_probs_from_pools(
         NUM_TOKENS_PER_REQ=num_tokens_per_req,
         target_probs_ptr=out,
         target_probs_row_stride=out.stride(0),
+        tree_parents_ptr=tree_parents,
         num_warps=1 if block_size <= 1024 else 8,
     )
     _target_probs_top_k_kernel[(rows,)](
@@ -210,6 +258,8 @@ def target_probs_from_pools(
         num_blocks=num_blocks,
         TOPK_PAD=top_k_pad,
         NUM_BLOCKS_PAD=triton.next_power_of_2(num_blocks),
+        tree_parents_ptr=tree_parents,
+        argmax_ptr=argmax_out,
         num_warps=4,
     )
     return out

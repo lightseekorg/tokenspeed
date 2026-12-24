@@ -282,9 +282,14 @@ def _top_k_top_p_candidates_stage1_kernel(
     NUM_TOKENS_PER_REQ: tl.constexpr,
     target_probs_ptr=None,
     target_probs_row_stride=None,
+    tree_parents_ptr=None,
 ):
     row = tl.program_id(0)
     block_idx = tl.program_id(1)
+    if tree_parents_ptr is not None:
+        # A tree verify never reaches a node past the tree (no parent).
+        if (row % NUM_TOKENS_PER_REQ != 0) & (tl.load(tree_parents_ptr + row) < 0):
+            return
     token_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = token_offsets < vocab_size
 
@@ -328,8 +333,12 @@ def _top_k_top_p_candidates_stage1_kernel(
 
     if target_probs_ptr is not None:
         # Dense verification scatters the kept probabilities in the next launch.
+        clear = mask
+        if tree_parents_ptr is not None:
+            # A tree verify takes a greedy row's best candidate, not its p'.
+            clear = mask & (top_k != 1)
         out_row = target_probs_ptr + row.to(tl.int64) * target_probs_row_stride
-        tl.store(out_row + token_offsets, 0.0, mask=mask)
+        tl.store(out_row + token_offsets, 0.0, mask=clear)
 
 
 @triton.jit

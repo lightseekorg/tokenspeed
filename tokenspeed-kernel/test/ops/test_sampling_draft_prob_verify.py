@@ -218,6 +218,99 @@ def test_top_k_clears_reused_rows_without_touching_padding(device: str) -> None:
             assert (storage[:, vocab:] == -1.0).all()
 
 
+@pytest.mark.parametrize("route", ["top_k", "top_k_top_p"])
+def test_tree_verify_skips_the_rows_it_never_reads(route: str, device: str) -> None:
+    """With a tree, a sampled node's p' is the plain one bit for bit, greedy
+    rows keep no p', nodes past the tree are untouched, and each node's
+    argmax is its best logit, lowest id first."""
+    generator = torch.Generator().manual_seed(5)
+    bs, n, vocab, pad = 6, 5, 3000, 128
+    logits = torch.randn(bs * n, vocab, generator=generator) * 3
+    # Tied best logits across vocabulary blocks.
+    logits[[0, 5, 6, 16], 2900] = logits[[0, 5, 6, 16], 1500] = 30.0
+    temperature = torch.tensor([1.0, 0.7, 1.0, 1.3, 0.9, 0.5, 1.0, 1.1])
+    top_k = torch.tensor([1, 5, 20, 1, 300, 64, 1, 2], dtype=torch.int32)
+    top_p = (
+        torch.ones(8)
+        if route == "top_k"
+        else torch.tensor([1.0, 0.9, 0.5, 1.0, 0.95, 0.3, 1.0, 0.8])
+    )
+    # Requests 3, 4 and 5 are greedy; 0 and 4 have only a root.
+    req = torch.tensor([4, 1, 5, 0, 6, 3], dtype=torch.int32)
+    parents = torch.tensor(
+        [
+            [-1, -1, -1, -1, -1],
+            [-1, 0, 0, 1, 2],
+            [-1, 0, 1, -1, -1],
+            [-1, 0, 0, 1, -1],
+            [-1, -1, -1, -1, -1],
+            [-1, 0, 1, 2, 3],
+        ],
+        dtype=torch.int32,
+    )
+    live = ((parents >= 0) | (torch.arange(n) == 0)).view(-1)
+    greedy = (top_k[req.long()] == 1).repeat_interleave(n)
+    blocks = triton.cdiv(vocab, _BLOCK)
+
+    def run(out, **tree):
+        ids = torch.empty(bs * n, blocks * pad, dtype=torch.int32, device=device)
+        values = torch.empty(bs * n, blocks * pad, device=device)
+        target_probs_from_pools(
+            logits.to(device), req.to(device), temperature.to(device),
+            top_k.to(device), top_p.to(device), ids, values, out,
+            top_k_filter=True, block_size=_BLOCK, top_k_pad=pad,
+            num_tokens_per_req=n, **tree,
+        )  # fmt: skip
+        return out.cpu()
+
+    want = run(torch.full((bs * n, vocab), float("nan"), device=device))
+    argmax = torch.full((bs * n,), -7, dtype=torch.int64, device=device)
+    got = run(
+        torch.full((bs * n, vocab), -1.0, device=device),
+        tree_parents=parents.to(device),
+        argmax_out=argmax,
+    )
+    argmax = argmax.cpu()
+    read = live & ~greedy
+    assert torch.equal(got[read], want[read])
+    assert (got[~read] == -1.0).all()
+    best = logits.argmax(-1)
+    assert torch.equal(argmax[live], best[live])
+    assert (argmax[~live] == -7).all()
+    # The plain p' of a greedy row is one-hot at the same token.
+    assert torch.equal(want[greedy].argmax(-1), best[greedy])
+    assert (want[greedy].sum(-1) == 1.0).all()
+    assert int(best[0]) == 1500 and int(best[16]) == 1500
+
+
+def test_tree_verify_arguments_are_checked(device: str) -> None:
+    rows, vocab = 4, 64
+    logits = torch.zeros(rows, vocab, device=device)
+    req = torch.zeros(2, dtype=torch.int32, device=device)
+    pool = torch.ones(1, device=device)
+    top_k = torch.ones(1, dtype=torch.int32, device=device)
+    ids = torch.empty(rows, 128, dtype=torch.int32, device=device)
+    parents = torch.full((2, 2), -1, dtype=torch.int32, device=device)
+    argmax = torch.empty(rows, dtype=torch.int64, device=device)
+
+    def run(top_k_filter=True, **tree):
+        target_probs_from_pools(
+            logits, req, pool, top_k, pool, ids, ids.float(),
+            torch.empty_like(logits), top_k_filter=top_k_filter,
+            block_size=_BLOCK, top_k_pad=128, num_tokens_per_req=2, **tree,
+        )  # fmt: skip
+
+    with pytest.raises(ValueError, match="go together"):
+        run(tree_parents=parents)
+    with pytest.raises(ValueError, match="top-k routes"):
+        run(top_k_filter=False, tree_parents=parents, argmax_out=argmax)
+    with pytest.raises(ValueError, match="contiguous int32"):
+        run(tree_parents=parents.t(), argmax_out=argmax)
+    with pytest.raises(ValueError, match="contiguous int32"):
+        run(tree_parents=parents, argmax_out=argmax.int())
+    run(tree_parents=parents, argmax_out=argmax)
+
+
 # ---------------------------------------------------------------------------
 # The chain rule.
 # ---------------------------------------------------------------------------
@@ -461,6 +554,13 @@ def test_kernels_do_not_recompile_across_batches(device: str) -> None:
                 top_k_filter=top_k_filter, block_size=_BLOCK, top_k_pad=128,
                 num_tokens_per_req=n,
             )  # fmt: skip
+        parents = torch.arange(-1, n - 1, dtype=torch.int32, device=device)
+        target_probs_from_pools(
+            logits, req, temperature, top_k, top_p, ids, values, probs,
+            top_k_filter=True, block_size=_BLOCK, top_k_pad=128,
+            num_tokens_per_req=n, tree_parents=parents.repeat(bs, 1),
+            argmax_out=torch.empty(rows, dtype=torch.int64, device=device),
+        )  # fmt: skip
         triton_softmax_module.softmax_rows(
             logits, torch.ones(rows, device=device), torch.empty_like(probs),
             index=None, rows_per_index=1,
