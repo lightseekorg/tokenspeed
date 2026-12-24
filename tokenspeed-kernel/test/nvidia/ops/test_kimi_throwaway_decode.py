@@ -105,7 +105,7 @@ def test_paged_six_token_decode_replay(batch):
 
     def run():
         module().paged_scores(
-            q, scales, cache, weights, seq, table, scores, current_platform().sm_count
+            q, scales, cache, weights, seq, table, scores, plan.schedule
         )
         return dsa_decode_topk(
             q,
@@ -126,7 +126,7 @@ def test_paged_six_token_decode_replay(batch):
     with torch.cuda.graph(graph):
         run()
     limits = [0, 1, 6, 2048, 2049, 2054, 4095, 65283, n - 1, n]
-    for step in range(3):
+    for step in range(4):
         if step:
             seq.copy_(
                 seq.new_tensor(
@@ -136,7 +136,11 @@ def test_paged_six_token_decode_replay(batch):
             table.copy_(table.flip(1))
             weights.normal_()
         if step == 2:
+            seq.fill_(2048)
+        if step == 3:
             weights.zero_()
+            seq[::3] = 0
+            seq[1::3] = 2049
         scores.fill_(-torch.inf)
         out.fill_(-2)
         ends = (seq[:, None] + seq.new_tensor(range(-5, 1))).clamp_min(0).reshape(-1, 1)
@@ -157,10 +161,41 @@ def test_paged_six_token_decode_replay(batch):
             ).repeat_interleave(6),
         )
         live = torch.arange(n, device="cuda") < ends
-        torch.testing.assert_close(scores[live], ref[live], atol=0, rtol=0)
+        if seq.max() <= 2048:
+            assert scores.isneginf().all()
+        else:
+            torch.testing.assert_close(scores[live], ref[live], atol=0, rtol=0)
         _verify(ref, seq, table, out, lens)
     with assert_no_cute_compile(), assert_no_triton_compile():
         run()
+
+
+def test_decode_short_row_pairs_replay():
+    sms = current_platform().sm_count
+    batch = (sms + 5) // 6
+    pages = 132
+    table = torch.rand(batch, pages, device="cuda").argsort(1).int()
+    scores = torch.randn(batch * 6, pages * 64, device="cuda", dtype=torch.bfloat16)
+    seq = table.new_full((batch,), 8192)
+    out = table.new_empty(batch * 6, 2048)
+    lens = table.new_empty(batch * 6)
+    selector = module()
+    selector.select_slots(scores, seq, table, out, lens, sms)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        selector.select_slots(scores, seq, table, out, lens, sms)
+
+    limits = [0, 3, 2048, 2049, 2053, 8191, 8192, 8193, 8197, 8198]
+    for shift in (0, 1, 5):
+        seq.copy_(
+            seq.new_tensor([limits[(i + shift) % len(limits)] for i in range(batch)])
+        )
+        table.copy_(table.flip(1))
+        scores.normal_()
+        out.fill_(-2)
+        lens.fill_(-2)
+        graph.replay()
+        _verify(scores, seq, table, out, lens)
 
 
 def test_decode_far_page_address():
@@ -175,9 +210,8 @@ def test_decode_far_page_address():
     weights = torch.ones(6, 32, device="cuda", dtype=torch.bfloat16)
     ref = weights.new_zeros((6, 64))
     obs = torch.zeros_like(ref)
-    module().paged_scores(
-        q, scales, far, weights, seq, table, obs, current_platform().sm_count
-    )
+    schedule = table.new_tensor([[0, 0], [1, 0]])
+    module().paged_scores(q, scales, far, weights, seq, table, obs, schedule)
     module().paged_scores(
         q,
         scales,
@@ -186,7 +220,7 @@ def test_decode_far_page_address():
         seq,
         table.zero_(),
         ref,
-        current_platform().sm_count,
+        schedule,
     )
     torch.testing.assert_close(obs, ref, atol=0, rtol=0)
 
@@ -214,3 +248,25 @@ def test_decode_selector_exact_with_ties_and_outliers(batch):
     scores[:, -3:] = 128
     module().select_slots(scores, seq, table, out, lens, current_platform().sm_count)
     _verify(scores, seq, table, out, lens)
+
+
+@pytest.mark.parametrize("batch", [21, 64])
+def test_decode_selector_skewed_candidates(batch):
+    pages = 4096
+    width = pages * 64
+    torch.manual_seed(47)
+    table = torch.rand(batch, pages, device="cuda").argsort(1).int()
+    seq = table.new_full((batch,), width)
+    scores = torch.rand(batch * 6, width, device="cuda", dtype=torch.bfloat16)
+    out = table.new_full((batch * 6, 2048), -2)
+    lens = table.new_full((batch * 6,), -2)
+
+    # Concentrate candidates in one lane group and put the winners at the end.
+    for offset in (0, 8, 16, 24):
+        scores[:, offset::32] = 2
+        scores[:, width - 65536 + offset :: 32] = 4
+        module().select_slots(
+            scores, seq, table, out, lens, current_platform().sm_count
+        )
+        _verify(scores, seq, table, out, lens)
+        scores.uniform_()

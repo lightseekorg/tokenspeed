@@ -44,7 +44,7 @@ void map(desc& d, void* ptr, CUtensorMapDataType type, int x, int y, int z, int 
 }
 
 void launch(TensorView q, TensorView sq, TensorView k, TensorView w, TensorView seq,
-            TensorView table, TensorView logits, int64_t sms) {
+            TensorView table, TensorView logits, TensorView schedule) {
   int device = q.device().device_id;
   check(q, dl_uint8, device, 3);
   check(sq, dl_int32, device, 2);
@@ -56,6 +56,9 @@ void launch(TensorView q, TensorView sq, TensorView k, TensorView w, TensorView 
                  seq.dtype() == dl_int32 && table.dtype() == dl_int32);
   TVM_FFI_ICHECK(seq.ndim() == 1 && table.ndim() == 2 && table.size(0) == seq.size(0));
   check(logits, dl_bfloat16, device, 2);
+  check(schedule, dl_int32, device, 2);
+  TVM_FFI_ICHECK(schedule.size(1) == 2);
+  int64_t sms = schedule.size(0) - 1;
   int64_t batch = seq.size(0), rows = batch * 6;
   TVM_FFI_ICHECK(batch > 0 && batch <= 65535 && sms > 0 && sms <= 65535);
   TVM_FFI_ICHECK(k.size(1) == 68 && k.size(0) % 64 == 0 && k.size(0) > 0 && k.size(0) <= INT_MAX);
@@ -63,8 +66,6 @@ void launch(TensorView q, TensorView sq, TensorView k, TensorView w, TensorView 
   TVM_FFI_ICHECK(q.size(0) == rows && q.size(1) == 32 && q.size(2) == 64);
   TVM_FFI_ICHECK(table.size(1) > 0 && table.size(1) <= (INT_MAX - 256) / 64);
   TVM_FFI_ICHECK(logits.size(0) == rows && logits.size(1) == table.size(1) * 64);
-  // The score grid partitions the tile count using unsigned 32-bit products.
-  TVM_FFI_ICHECK(std::max(batch, sms) * ((logits.size(1) + 255) / 256) <= UINT_MAX);
   int pages = k.size(0) / 64;
   desc a, bq, c, d, e;
   map(a, q.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 64, batch * 192, 0, 64, 192, 64, 0, true);
@@ -76,14 +77,13 @@ void launch(TensorView q, TensorView sq, TensorView k, TensorView w, TensorView 
   constexpr int bytes = sizeof(Storage);
   TVM_FFI_ICHECK(cudaFuncSetAttribute(score, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) ==
                  cudaSuccess);
-  score<<<std::max(batch, sms), 512, bytes, get_stream(q.device())>>>(
+  score<<<sms, 512, bytes, get_stream(q.device())>>>(
       (const int*)table.data_ptr(), (const int*)seq.data_ptr(), table.size(1), logits.size(1),
-      batch, (bf*)logits.data_ptr(), a, bq, c, d, e);
+      (const int2*)schedule.data_ptr(), (bf*)logits.data_ptr(), a, bq, c, d, e);
   TVM_FFI_ICHECK(cudaGetLastError() == cudaSuccess);
 }
 
-// With more rows than SMs, three 512-thread CTAs share each row. This
-// keeps four CTAs resident per SM without duplicating the entire sample.
+// Two CTAs fit per SM. Leave room for cluster placement at larger widths.
 void select_slots(TensorView logits, TensorView seq, TensorView table, TensorView out,
                   TensorView lens, int64_t sms) {
   int device = logits.device().device_id;
@@ -103,12 +103,12 @@ void select_slots(TensorView logits, TensorView seq, TensorView table, TensorVie
   TVM_FFI_ICHECK(logits.size(1) > 0 && logits.size(1) <= INT_MAX - 65536);
   TVM_FFI_ICHECK(out.size(0) == rows && out.size(1) == 2048 && lens.size(0) == rows);
   int budget = 2 * sms / rows;
-  auto fn = budget >= 8   ? selection::launch<8, 1024>
-            : budget >= 5 ? selection::launch<5, 1024>
-            : budget >= 4 ? selection::launch<4, 1024>
-            : budget >= 3 ? selection::launch<3, 1024>
-            : budget >= 2 ? selection::launch<2, 1024>
-                          : selection::launch<3, 512>;
+  auto fn = budget >= 12  ? selection::launch<8>
+            : budget >= 9 ? selection::launch<5>
+            : budget >= 4 ? selection::launch<4>
+            : budget >= 3 ? selection::launch<3>
+            : budget >= 1 ? selection::launch<2>
+                          : selection::launch<1>;
   auto status =
       fn(static_cast<const unsigned short*>(logits.data_ptr()), logits.size(1),
          static_cast<const int*>(seq.data_ptr()), static_cast<const int*>(table.data_ptr()),

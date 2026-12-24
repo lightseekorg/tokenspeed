@@ -126,15 +126,18 @@ The `cuda_throwaway` solution handles six causal queries per request,
 widths use the ordinary decode path. The implementation is local to
 TokenSpeed and uses the FlashInfer JIT build utility and CUTLASS headers.
 
-The scorer reuses each key for all six rows. TMA loads mark the streaming
-keys and scales for early L2 eviction. Row `j` sees `max(0, length - 5 + j)`
-keys. A thread-block cluster samples the BF16 logits. With more rows than
-SMs, three smaller blocks split the sample and combine their histograms
-to agree on a threshold. Otherwise each block computes the same threshold
-independently. The cluster filters score pairs into shared memory and
-selects the exact cutoff with a radix histogram. If the sample leaves
-too few candidates or the buffer overflows, the cluster rescans the
-row. Output entries are physical slots with -1 padding. Equal scores at
+The plan balances 256-key tiles across SMs once per forward. The scorer
+reuses each key for all six rows. Row `j` sees `max(0, length - 5 + j)`
+keys. Rows of at most 2048 keys pass through directly. Up to 8192 keys,
+the selector finds the cutoff with two radix passes. When a two-block
+cluster handles a request of at most 8192 keys, its blocks select adjacent
+rows independently to avoid cross-block synchronization.
+For longer rows, a cluster samples BF16 logits to estimate a threshold.
+Clusters with fewer blocks expand the sample on long rows to keep the
+candidate count within the shared buffer. Each block appends score pairs to
+four interleaved queues in shared memory to reduce atomic contention.
+A radix histogram gives the exact cutoff. If any queue overflows or the
+sample leaves too few candidates, the cluster rescans the row. Output entries are physical slots with -1 padding. Equal scores at
 the cutoff may yield different valid subsets, so bitwise mode is unsupported.
 
 The scorer materializes a temporary BF16 matrix with one row per query

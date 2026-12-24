@@ -48,7 +48,7 @@ struct alignas(512) Storage {
   u32 sq[2][256], sk[Steps][256];
   bf2 weight[2][6][16];
   Barrier kscale[Steps], kready[Steps], kempty[Steps];
-  Barrier qscale[2], qready[2], full[2], empty[2];
+  Barrier qempty[2], qscale[2], qready[2], full[2], empty[2];
   u32 base;
 };
 __device__ __forceinline__ uint64_t* bar(Barrier& b) { return reinterpret_cast<uint64_t*>(&b); }
@@ -128,7 +128,7 @@ struct Span {
   int request, first, count, length;
 };
 __global__ __launch_bounds__(512, 1) void score(
-    const int* table, const int* lengths, int stride, int n, int batch, bf* logits,
+    const int* table, const int* lengths, int stride, int n, const int2* schedule, bf* logits,
     const __grid_constant__ desc q, const __grid_constant__ desc sq, const __grid_constant__ desc k,
     const __grid_constant__ desc sk, const __grid_constant__ desc w) {
   extern __shared__ __align__(512) unsigned char buf[];
@@ -153,6 +153,8 @@ __global__ __launch_bounds__(512, 1) void score(
 #pragma unroll
     for (int j = 0; j < 2; j++) {
       sm.qready[j].init(2);
+      // Reuse Q after the MMA and all weight readers finish.
+      sm.qempty[j].init(1 + 384);
       sm.qscale[j].init(1);
       sm.full[j].init(1);
       sm.empty[j].init(384);
@@ -161,19 +163,15 @@ __global__ __launch_bounds__(512, 1) void score(
   }
   if (warp == 14) cute::TMEM::Allocator1Sm().allocate(512, &sm.base);
   cudaGridDependencySynchronize();
-  // Partition the request axis into equal fractional intervals. The grid
-  // has at least one CTA per request so a CTA touches at most two requests.
-  unsigned start = blockIdx.x * batch;
-  unsigned req = start / gridDim.x, rem = start % gridDim.x;
-  int count = 1 + (rem + batch > gridDim.x);
+  int2 begin = schedule[blockIdx.x], end = schedule[blockIdx.x + 1];
+  int count = end.x - begin.x + (end.y != 0);
   __syncthreads();
   auto span = [&](int task) {
-    int r = req + task;
-    unsigned len = min(max(lengths[r], 0), n);
-    unsigned tiles = (len + 255) >> 8;
-    unsigned lo = task ? 0 : rem * tiles / gridDim.x;
-    unsigned hi = min(gridDim.x, rem + batch - task * gridDim.x) * tiles / gridDim.x;
-    return Span{r, int(lo), int(hi - lo), int(len)};
+    int r = begin.x + task;
+    int len = min(max(lengths[r], 0), n);
+    int lo = task ? 0 : begin.y;
+    int hi = r == end.x ? end.y : (len + 255) >> 8;
+    return Span{r, lo, hi - lo, len};
   };
   int stage = 0, phase = 0, turn = 0;
   auto advance = [&]() {
@@ -185,9 +183,11 @@ __global__ __launch_bounds__(512, 1) void score(
   if (warp >= 12) {
     cutlass::arch::warpgroup_reg_dealloc<56>();
     if (warp == 12 || warp == 13) {
-      for (int j = 0; j < count; j++) {
-        auto tile = span(j);
+      for (int task = 0; task < count; task++) {
+        int j = task & 1;
+        auto tile = span(task);
         if (warp == 12 && cute::elect_one_sync()) {
+          if (task >= 2) sm.qempty[j].wait(((task >> 1) & 1) ^ 1);
           cute::SM90_TMA_LOAD_2D::copy(&sq, bar(sm.qscale[j]), hint, sm.sq[j], 0, tile.request * 6);
           sm.qscale[j].arrive_and_expect_tx(192 * 4);
           cute::SM90_TMA_LOAD_2D::copy(&q, bar(sm.qready[j]), hint, sm.q[j], 0, tile.request * 192);
@@ -230,9 +230,10 @@ __global__ __launch_bounds__(512, 1) void score(
         }
       }
     } else if (warp == 14) {
-      for (int j = 0; j < count; j++) {
-        auto tile = span(j);
-        sm.qscale[j].wait(0);
+      for (int task = 0; task < count; task++) {
+        int j = task & 1;
+        auto tile = span(task);
+        sm.qscale[j].wait((task >> 1) & 1);
         after_sync();
         scales<true>(sm.sq[j], 384 + j * 8);
         if (cute::elect_one_sync()) sm.qready[j].arrive();
@@ -245,9 +246,10 @@ __global__ __launch_bounds__(512, 1) void score(
         }
       }
     } else if (cute::elect_one_sync()) {
-      for (int j = 0; j < count; j++) {
-        auto tile = span(j);
-        sm.qready[j].wait(0);
+      for (int task = 0; task < count; task++) {
+        int j = task & 1;
+        auto tile = span(task);
+        sm.qready[j].wait((task >> 1) & 1);
         for (int t = 0; t < tile.count; t++) {
           sm.kready[stage].wait(phase);
 #pragma unroll
@@ -262,14 +264,16 @@ __global__ __launch_bounds__(512, 1) void score(
           turn ^= 1;
           advance();
         }
+        if (task + 2 < count) signal(sm.qempty[j]);
       }
     }
   } else {
     cutlass::arch::warpgroup_reg_alloc<152>();
     int token = 2 * (warp / 4);
-    for (int j = 0; j < count; j++) {
-      auto tile = span(j);
-      sm.qready[j].wait(0);
+    for (int task = 0; task < count; task++) {
+      int j = task & 1;
+      auto tile = span(task);
+      sm.qready[j].wait((task >> 1) & 1);
       bf2 weights[32];
 #pragma unroll
       for (int i = 0; i < 32; i++) {
@@ -279,6 +283,7 @@ __global__ __launch_bounds__(512, 1) void score(
                      : "r"(cute::cast_smem_ptr_to_uint(&sm.weight[j][token + i / 16][i % 16])));
         weights[i] = *reinterpret_cast<bf2*>(&a);
       }
+      if (task + 2 < count) sm.qempty[j].arrive();
 #pragma unroll 2
       for (int t = 0; t < tile.count * 2; t++) {
         int h = t & 1;

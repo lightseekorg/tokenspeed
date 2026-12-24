@@ -21,6 +21,7 @@
 """Paged MXFP4 scoring for Kimi's six-token causal verification."""
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.attention.dsa import MXFP4_INDEX_QUERY_FORMAT
 from tokenspeed_kernel.ops.attention.dsa._triton.topk import mxfp4_scoring_weights
 from tokenspeed_kernel.ops.attention.dsa.deep_gemm import _check_out
@@ -40,7 +41,23 @@ _CAPABILITY = CapabilityRequirement(
     vendors=frozenset({"nvidia"}),
 )
 
-if _CAPABILITY.satisfied_by(_PLATFORM):
+if _CAPABILITY.satisfied_by(_PLATFORM) and has_optional_package(
+    "cutlass", "cuda", "cuda.bindings"
+):
+
+    @register_kernel(
+        "attention",
+        "dsa_plan",
+        name="cuda_throwaway_dsa_plan",
+        solution="cuda_throwaway",
+        capability=_CAPABILITY,
+        signatures=frozenset({format_signature()}),
+        traits={"page_size": frozenset({64})},
+    )
+    def _throwaway_schedule(*, seq_lens_2d, config, out):
+        from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import _paged_schedule
+
+        return _paged_schedule(seq_lens_2d, config.topk, out)
 
     @register_kernel(
         "attention",
@@ -61,9 +78,11 @@ if _CAPABILITY.satisfied_by(_PLATFORM):
             "index_k_layout": frozenset({"packed"}),
             "logits_dtype": frozenset({torch.bfloat16}),
             "q_len": frozenset({6}),
+            "slot_order": frozenset({"selection"}),
             "page_size": frozenset({64}),
             "topk": frozenset({2048}),
         },
+        features=frozenset({"requires_dsa_schedule"}),
         priority=Priority.PORTABLE - 1,
     )
     def cuda_throwaway_dsa_decode_topk_mxfp4(
@@ -82,15 +101,25 @@ if _CAPABILITY.satisfied_by(_PLATFORM):
         q_len_per_req,
         seq_lens_2d,
         plan,
+        initial_tokens,
+        local_tokens,
+        batch_invariant,
+        slot_order,
         out,
         lens_out,
     ):
         """Return physical slots and lengths for each row of a six-token verify.
 
         Q and the paged K plane contain packed MXFP4 codes. Query scale words
-        are separate. The request lengths determine causal bounds directly,
-        so this scorer needs no per-row DeepGEMM scheduling metadata.
+        are separate. The plan partitions 256-key tiles across SMs.
         """
+        if (
+            initial_tokens
+            or local_tokens
+            or batch_invariant
+            or slot_order != "selection"
+        ):
+            raise ValueError("Throwaway decode requires ordinary selection order")
         out, lens_out = _check_out(
             out, lens_out, tokens=q.shape[0], topk=topk, device=q.device
         )
@@ -110,7 +139,7 @@ if _CAPABILITY.satisfied_by(_PLATFORM):
             seq_lens,
             block_table,
             scores,
-            _PLATFORM.sm_count,
+            plan,
         )
         kernels.select_slots(
             scores, seq_lens, block_table, out, lens_out, _PLATFORM.sm_count

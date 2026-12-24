@@ -30,8 +30,9 @@ using bf2 = nv_bfloat162;
 using u16 = unsigned short;
 using u32 = unsigned;
 constexpr int K = 2048;
-template <int T>
-constexpr int Capacity = T == 512 ? 6144 : 8192;
+constexpr int T = 1024;
+template <int C>
+constexpr int Capacity = C == 1 ? 12288 : 8192;
 
 // A sign-aware radix key preserves the ordering of finite BF16 scores.
 __device__ __forceinline__ int key(int val) { return val ^ ((val & 32768) ? 65535 : 32768); }
@@ -95,45 +96,90 @@ __device__ __forceinline__ void scan_bins(Scratch &s, int rank, int *hist) {
   }
   __syncthreads();
 }
-// With 1024 threads each CTA can sample a full row independently. Smaller
-// CTAs split the strata and combine their histograms across the cluster.
-template <int T, int Peers>
+// Use exact radix selection for short rows and failed samples. Only the
+// boundary bin participates in the low-byte pass.
+template <int C>
+__device__ __forceinline__ void radix_select(Scratch &s, const u16 *row, int n, const int *pages,
+                                             int *out) {
+  int tid = threadIdx.x, part = blockIdx.x % C;
+  int first = part * T + tid;
+  int step = C * T;
+  int *high = s.bins, *low = high + 256;
+  if (tid < 512) s.bins[tid] = 0;
+  __syncthreads();
+  for (int j = first; j < n; j += step) atomicAdd(high + (key(row[j]) >> 8), 1);
+  scan_bins<C, 256>(s, K, high);
+  int hi = s.cutoff, remain = s.remaining;
+  __syncthreads();
+  for (int j = first; j < n; j += step) {
+    int k = key(row[j]);
+    if ((k >> 8) == hi) atomicAdd(low + (k & 255), 1);
+  }
+  scan_bins<C, 256>(s, remain, low);
+  int cutoff = (hi << 8) | s.cutoff;
+  for (int j = first; j < n; j += step) {
+    int k = key(row[j]);
+    if (k >= cutoff) {
+      int b = k >> 8;
+      int pos = b == hi ? K - remain + atomicAdd(low + (k & 255), 1) : atomicAdd(high + b, 1);
+      if (pos < K) out[pos] = slot(pages, j);
+    }
+  }
+}
+
+template <int Pairs, int Group>
 __device__ __forceinline__ int sample_cut(Scratch &s, const u16 *row, int n) {
-  constexpr int Group = Peers == 1 ? 1 : 2;
-  constexpr int count = T * Peers * 2;
-  constexpr int groups = T * Peers / Group;
-  constexpr float margin = Peers == 1 ? 5.75f : 6.0f;
+  constexpr int count = T * Pairs * 2;
+  constexpr int groups = T * Pairs / Group;
   int tid = threadIdx.x;
-  int group = (tid + (blockIdx.x % Peers) * T) / Group;
-  unsigned hash = group * 2654435769u;
-  int first = size_t(group) * (n / (2 * Group)) / groups;
-  int delta = (size_t(hash >> 20) * max(1, n / count)) >> 12;
-  int index = min(n / 2 - 1, (first + delta) * Group + tid % Group);
-  u32 pair = reinterpret_cast<const u32 *>(row)[index];
-  int a = key(pair & 65535), b = key(pair >> 16);
+  u32 samples[Pairs];
   s.bins[tid] = 0;
   __syncthreads();
-  atomicAdd(s.bins + (a >> 8), 1);
-  atomicAdd(s.bins + (b >> 8), 1);
+#pragma unroll
+  for (int j = 0; j < Pairs; j++) {
+    int group = (tid + j * T) / Group;
+    unsigned hash = group * 2654435769u;
+    int first = size_t(group) * (n / (2 * Group)) / groups;
+    int delta = (size_t(hash >> 20) * max(1, n / count)) >> 12;
+    int index = min(n / 2 - 1, (first + delta) * Group + tid % Group);
+    u32 pair = reinterpret_cast<const u32 *>(row)[index];
+    samples[j] = pair;
+    atomicAdd(s.bins + (key(pair & 65535) >> 8), 1);
+    atomicAdd(s.bins + (key(pair >> 16) >> 8), 1);
+  }
   float mu = float(K * count) / n;
+  float margin = mu >= 32 ? 4.5f : 5.75f;
   int target = min(count, max(1, int(mu + margin * sqrtf(mu))));
-  scan_bins<Peers, 256>(s, target, s.bins);
+  scan_bins<1, 256>(s, target, s.bins);
   int hi = s.cutoff, remain = s.remaining;
   __syncthreads();
   s.bins[tid] = 0;
   __syncthreads();
-  if ((a >> 8) == hi) atomicAdd(s.bins + (a & 255), 1);
-  if ((b >> 8) == hi) atomicAdd(s.bins + (b & 255), 1);
-  scan_bins<Peers, 256>(s, remain, s.bins);
+#pragma unroll
+  for (int j = 0; j < Pairs; j++) {
+    int a = key(samples[j] & 65535), b = key(samples[j] >> 16);
+    if ((a >> 8) == hi) atomicAdd(s.bins + (a & 255), 1);
+    if ((b >> 8) == hi) atomicAdd(s.bins + (b & 255), 1);
+  }
+  scan_bins<1, 256>(s, remain, s.bins);
   return hi * 256 + s.cutoff;
 }
 
-template <int C, int T>
+template <int C>
 __global__ __launch_bounds__(T, 2048 / T) void select_rows(const u16 *x, int stride,
                                                            const int *lengths, const int *table,
                                                            int ld, int *dst, int *lens) {
   int tid = threadIdx.x, part = blockIdx.x % C, r = blockIdx.x / C;
-  int n = max(0, min(stride, lengths[r / 6]) - 5 + r % 6);
+  // Six rows per request keep each pair within one page table. For short
+  // requests, let the even cluster process both rows without peer barriers.
+  int length = lengths[r / 6];
+  bool paired = C == 2 && length <= 4 * K;
+  if (paired) {
+    if (r & 1) return;
+    r += part;
+    part = 0;
+  }
+  int n = max(0, min(stride, length) - 5 + r % 6);
   auto row = x + (size_t)r * stride;
   auto pages = table + (size_t)(r / 6) * ld;
   auto out = dst + (size_t)r * K;
@@ -144,15 +190,33 @@ __global__ __launch_bounds__(T, 2048 / T) void select_rows(const u16 *x, int str
     return;
   }
   __shared__ Scratch s;
+  if (n <= 4 * K) {
+    if (paired)
+      radix_select<1>(s, row, n, pages, out);
+    else
+      radix_select<C>(s, row, n, pages, out);
+    return;
+  }
   constexpr int H = T;
-  constexpr int Peers = T == 512 ? C : 1;
-  int low = sample_cut<T, Peers>(s, row, n);
+  // Without peer buffers, expand the sample below 16 expected top-k hits.
+  int low;
+  if constexpr (C == 1) {
+    low = n > K * 2 * T / 16 ? sample_cut<4, 2>(s, row, n) : sample_cut<1, 1>(s, row, n);
+  } else if constexpr (C == 2) {
+    low = n > K * 2 * T / 8 ? sample_cut<2, 2>(s, row, n) : sample_cut<1, 1>(s, row, n);
+  } else {
+    low = sample_cut<1, 1>(s, row, n);
+  }
   int start = low;
   u32 bits = undo(low) * 65537u;
   auto th = *reinterpret_cast<bf2 *>(&bits);
-  __shared__ int tally;
-  if (!tid) tally = 0;
-  constexpr int CAP = Capacity<T>;
+  // Interleave independent queues so adjacent lanes need not serialize on one counter.
+  constexpr int Stripes = 4;
+  static_assert(T % Stripes == 0 && Capacity<C> % Stripes == 0);
+  const int stripe = tid % Stripes;
+  __shared__ int tally[Stripes];
+  if (tid < Stripes) tally[tid] = 0;
+  constexpr int CAP = Capacity<C>;
   constexpr int V = 8;
   extern __shared__ uint2 candidates[];
   __syncthreads();
@@ -165,7 +229,7 @@ __global__ __launch_bounds__(T, 2048 / T) void select_rows(const u16 *x, int str
   // Keep both BF16 values in a surviving pair. Its column and the two
   // scores fit in one shared-memory write.
   auto append = [&](int col, u32 pair) {
-    int off = atomicAdd(&tally, 1);
+    int off = atomicAdd(tally + stripe, 1) * Stripes + stripe;
     if (off < CAP) candidates[off] = make_uint2(col, pair);
   };
 #pragma unroll 4
@@ -189,15 +253,17 @@ __global__ __launch_bounds__(T, 2048 / T) void select_rows(const u16 *x, int str
   __syncthreads();
   // Count consecutive BF16 keys above the sample threshold. The last bin
   // catches larger values and overflow from any CTA in the cluster.
-  int len = tally;
+  // Every stride of T stays in the same queue. Overflow in any queue retries the row.
+  int limit = tally[stripe] * Stripes;
+  bool overflow = tid < Stripes && limit > CAP;
   if (tid == 0) s.cutoff = -1;
-  for (int j = tid; j < min(len, CAP); j += T) {
+  for (int j = tid; j < min(limit, CAP); j += T) {
     auto v = candidates[j].y;
     int b = key(v & 65535) - start, c = key(v >> 16) - start;
     if (b >= 0) atomicAdd(s.bins + min(H - 1, b), 1);
     if (c >= 0) atomicAdd(s.bins + min(H - 1, c), 1);
   }
-  if (tid == 0 && len > CAP) atomicAdd(s.bins + H - 1, K);
+  if (overflow) atomicAdd(s.bins + H - 1, K);
   scan_bins<C, H>(s, K, s.bins);
   int cut = s.cutoff;
   if (cut == H - 1) {
@@ -206,20 +272,20 @@ __global__ __launch_bounds__(T, 2048 / T) void select_rows(const u16 *x, int str
     __syncthreads();
     s.bins[tid] = 0;
     __syncthreads();
-    for (int j = tid; j < min(len, CAP); j += T) {
+    for (int j = tid; j < min(limit, CAP); j += T) {
       auto v = candidates[j].y;
       int b = key(v & 65535), c = key(v >> 16);
       if (b >= low) atomicAdd(s.bins + (b >> 8), 1);
       if (c >= low) atomicAdd(s.bins + (c >> 8), 1);
     }
-    if (tid == 0 && len > CAP) atomicAdd(s.bins + 255, K);
+    if (overflow) atomicAdd(s.bins + 255, K);
     scan_bins<C, 256>(s, K, s.bins);
     start = s.cutoff == 255 ? 65536 : min(s.cutoff * 256, 65536 - H);
     __syncthreads();
     s.bins[tid] = 0;
     __syncthreads();
     if (!tid) s.cutoff = -1;
-    for (int j = tid; j < min(len, CAP); j += T) {
+    for (int j = tid; j < min(limit, CAP); j += T) {
       auto v = candidates[j].y;
       int b = key(v & 65535) - start, c = key(v >> 16) - start;
       if (b >= 0) atomicAdd(s.bins + min(H - 1, b), 1);
@@ -231,38 +297,8 @@ __global__ __launch_bounds__(T, 2048 / T) void select_rows(const u16 *x, int str
   bool fail = cut < 0 || cut >= H - 1 || cut + start < low;
 
   if (fail) {
-    // A sample can miss the tail or admit too many keys. Recompute the
-    // exact radix cut from all causal logits and reserve ties separately.
     __syncthreads();
-    s.bins[tid] = 0;
-    __syncthreads();
-    for (int i = part * T + tid; i < n; i += T * C) atomicAdd(s.bins + (key(row[i]) >> 8), 1);
-    scan_bins<C, 256>(s, K, s.bins);
-    int hi = s.cutoff, left = s.remaining;
-    __syncthreads();
-    s.bins[tid] = 0;
-    __syncthreads();
-    for (int i = part * T + tid; i < n; i += T * C) {
-      int k = key(row[i]);
-      if ((k >> 8) == hi) atomicAdd(s.bins + (k & 255), 1);
-    }
-    scan_bins<C, 256>(s, left, s.bins);
-    int exact = hi * 256 + s.cutoff;
-    if (!tid) {
-      s.bins[0] = 0;
-      s.bins[1] = K - s.remaining;
-    }
-    auto c = cg::this_cluster();
-    c.sync();
-    int *ptr = c.map_shared_rank(s.bins, 0);
-    for (int i = part * T + tid; i < n; i += T * C) {
-      int k = key(row[i]);
-      if (k >= exact) {
-        int j = atomicAdd(ptr + (k == exact), 1);
-        if (j < K) out[j] = slot(pages, i);
-      }
-    }
-    c.sync();
+    radix_select<C>(s, row, n, pages, out);
     return;
   }
   auto emit = [&](int off, int code) {
@@ -273,19 +309,19 @@ __global__ __launch_bounds__(T, 2048 / T) void select_rows(const u16 *x, int str
     }
   };
 
-  for (int j = tid; j < len; j += T) {
+  for (int j = tid; j < limit; j += T) {
     auto v = candidates[j];
     emit(v.x, key(v.y & 65535));
     emit(v.x + 1, key(v.y >> 16));
   }
 }
 
-template <int C, int T>
+template <int C>
 cudaError_t launch(const u16 *scores, int stride, const int *seq, const int *table, int pages,
                    int *out, int *lens, int rows, cudaStream_t stream) {
-  constexpr int bytes = Capacity<T> * sizeof(uint2);
+  constexpr int bytes = Capacity<C> * sizeof(uint2);
   auto result =
-      cudaFuncSetAttribute(select_rows<C, T>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+      cudaFuncSetAttribute(select_rows<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
   if (result != cudaSuccess) return result;
   cudaLaunchConfig_t cfg{};
   cudaLaunchAttribute attr{};
@@ -297,6 +333,6 @@ cudaError_t launch(const u16 *scores, int stride, const int *seq, const int *tab
   cfg.gridDim = dim3(rows * C);
   cfg.blockDim = dim3(T);
   cfg.dynamicSmemBytes = bytes;
-  return cudaLaunchKernelEx(&cfg, select_rows<C, T>, scores, stride, seq, table, pages, out, lens);
+  return cudaLaunchKernelEx(&cfg, select_rows<C>, scores, stride, seq, table, pages, out, lens);
 }
 }  // namespace throwaway::selection

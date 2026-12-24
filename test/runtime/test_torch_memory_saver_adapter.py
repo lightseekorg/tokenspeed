@@ -5312,10 +5312,24 @@ def _check_kimi_throwaway_decode_on_cuda():
         run()
         saved = [
             (v, v.data_ptr(), v.cpu())
-            for v in (q, scales, weights, cache, table, lengths, causal, out, lens)
+            for v in (
+                q,
+                scales,
+                weights,
+                cache,
+                table,
+                lengths,
+                causal,
+                plan.schedule,
+                out,
+                lens,
+            )
         ]
         for _ in range(2):
             _assert_sleep_cycle_zero_ordinary_bytes(saver, saved)
+            dsa_plan(
+                config=config, seq_lens_2d=causal, solution="cuda_throwaway", out=plan
+            )
             out.fill_(-1)
             run()
             saved[-2] = (out, out.data_ptr(), out.cpu())
