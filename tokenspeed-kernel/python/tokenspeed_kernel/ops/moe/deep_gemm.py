@@ -247,6 +247,8 @@ def deep_gemm_mxfp4_mega_moe_process_weights(
 def deep_gemm_mxfp8_mega_moe_process_weights(
     plan: dict, w: torch.nn.Module
 ) -> _DeepGemmMegaMoEState:
+    if w.tp_size != 1:
+        raise ValueError("DeepGEMM MXFP8 MegaMoE requires MoE TP=1")
     return _prepare_mega_moe_weights(
         w,
         w.w13_weight.data,
@@ -893,6 +895,8 @@ if _HAS_DEEP_GEMM:
         "tensor_core:f8",
         deep_gemm_mxfp8_mega_moe_process_weights,
         fp8_scale_block_shape=frozenset({(1, 32)}),
+        # Legacy FP8 plans can omit the scale block.
+        problem_filter=frozenset({lambda traits: "fp8_scale_block_shape" in traits}),
     )
     def deep_gemm_mxfp8_mega_moe_apply(*args, **kwargs):
         return _deep_gemm_mega_moe_apply(*args, routing_staged=False, **kwargs)

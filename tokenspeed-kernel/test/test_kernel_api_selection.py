@@ -3697,6 +3697,61 @@ def test_deepep_apply_kernels_only_register_bf16(kernel_name: str) -> None:
     assert spec.storage_dtypes_for_role("x") == frozenset({torch.bfloat16})
 
 
+@pytest.mark.parametrize("platform_fixture", ["b200_platform", "b300_platform"])
+@pytest.mark.parametrize("capacity", [None, 8192])
+def test_omitted_scale_block_never_selects_mxfp8_experts(
+    platform_fixture, capacity, request
+) -> None:
+    """Legacy FP8 plans can omit the scale block; [1, 32] kernels misread them."""
+    if capacity is None:
+        pytest.importorskip("flashinfer")
+        module = "tokenspeed_kernel.ops.moe._flashinfer.block_scaled"
+        kernel_name = "flashinfer_trtllm_mxfp8_moe_apply"
+    else:
+        module = "tokenspeed_kernel.ops.moe.deep_gemm"
+        kernel_name = "deep_gemm_mxfp8_mega_moe_apply"
+    # The fresh registry does not reload these modules.
+    importlib.reload(importlib.import_module(module))
+    registry = KernelRegistry.get()
+    if registry.get_by_name(kernel_name) is None:
+        pytest.skip(f"{kernel_name!r} is unavailable (optional backend missing)")
+
+    real_platform = Platform.get()
+    try:
+        Platform.override(request.getfixturevalue(platform_fixture))
+        registry.clear_cache()
+        selected = kernel_moe_plan(
+            "fp8",
+            input_dtype=torch.bfloat16,
+            activation="swiglu",
+            routing_mode="precomputed_topk",
+            a2a_backend="none",
+            ep_size=4,
+            ispp=2048,
+            hidden=6144,
+            num_experts=256,
+            top_k=8,
+            swiglu_form="standard",
+            activation_clamped=False,
+            expert_id_repeats=False,
+            fp8_scale_block_shape=None,
+            internal_activation_dtype="input",
+            persistent_max_num_tokens_per_gpu=capacity,
+            process_group=object(),
+            fast_math=True,
+            combine_order="rank",
+            features=frozenset(),
+        )["apply_kernel_name"]
+    except (kernel_NoKernelFoundError, ValueError):
+        selected = None  # No legacy kernel keeps a persistent workspace.
+    finally:
+        Platform.override(real_platform)
+        registry.clear_cache()
+    assert selected == (
+        "flashinfer_trtllm_fp8_routed_moe_apply" if capacity is None else None
+    )
+
+
 def test_deepep_plan_carries_mode_and_low_latency_capacity(b200_platform) -> None:
     """Mode and capacity live on the plan, not on the first forward's shapes.
 

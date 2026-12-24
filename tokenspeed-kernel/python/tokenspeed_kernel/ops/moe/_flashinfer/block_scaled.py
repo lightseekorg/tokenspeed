@@ -54,6 +54,7 @@ from tokenspeed_kernel.thirdparty.flashinfer.trtllm_block_scaled_bmm import (
     BlockScaleMode,
     load_block_scaled_bmm_module,
 )
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 
 def _prepare_mxfp8_moe(plan: dict, w: torch.nn.Module) -> None:
@@ -103,6 +104,8 @@ def _prepare_mxfp8_moe(plan: dict, w: torch.nn.Module) -> None:
         "hidden_alignment": frozenset({256}),
         "internal_activation_dtype": frozenset({"input"}),
         "fp8_scale_block_shape": frozenset({(1, 32)}),
+        # Legacy FP8 plans can omit the scale block.
+        "problem_filter": frozenset({lambda traits: "fp8_scale_block_shape" in traits}),
         "supports_bias": frozenset({False}),
     },
     priority=Priority.SPECIALIZED,
@@ -121,6 +124,8 @@ def flashinfer_trtllm_mxfp8_moe_apply(
     enable_pdl: bool = False,
 ) -> torch.Tensor:
     """Run this EP rank's expert contributions using the block-scaled route kernel."""
+    if not do_finalize:
+        raise ValueError("TRT-LLM MXFP8 experts finalize their routes")
     if x.shape[0] == 0:
         return x
     return block_scaled_moe_routes(
@@ -180,7 +185,8 @@ def _block_scaled_bmm_launch(
 def _unit_scales(device: torch.device, experts: int) -> torch.Tensor:
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("run the batched expert GEMMs before graph capture")
-    return torch.ones(experts, device=device, dtype=torch.float32)
+    with persistent_workspace_region():
+        return torch.ones(experts, device=device, dtype=torch.float32)
 
 
 def flashinfer_trtllm_block_scaled_route_tensor(
