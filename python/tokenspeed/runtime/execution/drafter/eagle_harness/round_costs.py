@@ -1,0 +1,549 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""EAGLE-Harness round costs: what one serving round costs, which the online
+verify width controller (:mod:`online_w`) prices each verify cap with.
+
+A round is one cycle of the forward's stream, ``F_w(ctx) + D * dep(ctx)``:
+the verify forward at graph width ``w`` with everything a round runs
+whatever its depth, plus ``D`` draft depths (none in a W=0 round), each a
+line ``a + b * ctx / 1000`` (ms) in the batch's mean context per decode graph
+key. They are fitted from serving's own rounds (every cap's, run in turn by
+:class:`online_w.SweepVerifyWidth` and timed by :class:`RoundTimer`):
+per-stage microbenchmarks miss the cycle's fixed part (1 to 11 ms on MI355X)
+and price a draft step's attention two to ten times too steep at long
+contexts. Rounds that another job on the host disturbed are left out.
+
+``<speculative-data-path>/cost/round_costs.json``::
+
+    {"version": 1, "config": {...}, "graph": {"<bs>": entry, ...}}
+
+    entry: {"verify": {"<w>": [a, b], ...}, "depth": [a, b] or null,
+            "caps": {"<C>": {"depth": mean depth, "mix": {"<w>": share}}},
+            "samples": rounds fitted}
+
+``config``: what the measuring server ran (window, models, draft shape,
+platform, TP, dtypes, backends, decode graphs; the sweep's :class:`RoundTimer`
+header holds it). A file merges only rounds of its own config, and a server
+of another config reads none of it. ``caps``: the measured rounds' depth and
+verify widths per verify cap, the controller's priors.
+"""
+
+from __future__ import annotations
+
+import bisect
+import collections
+import json
+import logging
+import os
+import statistics
+import time
+from collections.abc import Iterable
+
+import torch
+
+__all__ = [
+    "ROUND_COSTS_FILE",
+    "ROUND_SAMPLES_DIR",
+    "ROUND_SAMPLES_PREFIX",
+    "RoundCosts",
+    "RoundTimer",
+    "fit_round_costs",
+    "load_round_costs",
+    "read_round_samples",
+    "round_samples",
+    "write_round_costs",
+]
+
+logger = logging.getLogger(__name__)
+
+ROUND_COSTS_FILE = "round_costs.json"
+# Where a measurement run's RoundTimer files go, under its run directory.
+ROUND_SAMPLES_DIR = "test/round"
+ROUND_SAMPLES_PREFIX = "samples_"
+_VERSION = 1
+# A fitted line needs this many samples: per-depth times, and rounds per width.
+_MIN_DEPTH_SAMPLES = 20
+_MIN_WIDTH_SAMPLES = 10
+# Rounds whose host gap exceeds this (ms) stalled on something else.
+_MAX_GAP_MS = 5.0
+# A round whose slowest depth exceeds its median depth by this factor was
+# disturbed (another job on the host or device): its depths run the same
+# kernels at one context.
+_DISTURBED_DEPTH = 1.3
+# A key's line further than this off the line between its held neighbours
+# (at the anchor contexts) was measured while disturbed: dropped.
+_OFF_NEIGHBOURS = 0.15
+_ANCHOR_CTX = (1000.0, 4000.0)
+
+
+def _line(xs: list[float], ys: list[float]) -> tuple[float, float]:
+    """``(a, b)`` of ``y = a + b * x / 1000`` by least squares, refitted
+    three times without the points beyond four scaled MADs of the median
+    residual (slow rounds are one-sided: they pull the line up, off the clean
+    rounds); the median (``b = 0``) when ``x`` spans under 500."""
+    x = [v / 1000.0 for v in xs]
+    keep = list(range(len(ys)))
+    a = b = 0.0
+    for _ in range(3):
+        kx = [x[i] for i in keep]
+        ky = [ys[i] for i in keep]
+        if max(kx) - min(kx) < 0.5:
+            a, b = statistics.median(ky), 0.0
+        else:
+            mx, my = statistics.fmean(kx), statistics.fmean(ky)
+            sxx = sum((v - mx) ** 2 for v in kx)
+            b = sum((u - mx) * (v - my) for u, v in zip(kx, ky)) / sxx
+            a = my - b * mx
+        res = [ys[i] - (a + b * x[i]) for i in range(len(ys))]
+        kres = [res[i] for i in keep]
+        med = statistics.median(kres)
+        mad = statistics.median(abs(r - med) for r in kres) + 1e-6
+        new = [i for i in range(len(ys)) if abs(res[i] - med) < 4 * 1.4826 * mad]
+        if len(new) < 2:
+            break
+        keep = new
+    return a, b
+
+
+class RoundCosts:
+    """Fitted round costs (``round_costs.json``), read per key: a key the
+    file does not hold reads the line between its nearest held keys. Past
+    the keys holding a width (a large batch's measured rounds rarely
+    verify the window: its device policy verifies narrower), the width
+    reads another width the last key holding it holds, the one held nearest
+    the key (on a tie, the nearest width), scaled by the two widths' ratio
+    at that last key; with none held nearer the key, that last key's line."""
+
+    def __init__(self, data: dict) -> None:
+        if data.get("version") != _VERSION:
+            raise ValueError(
+                f"EAGLE-Harness round costs version {data.get('version')}, "
+                f"expected {_VERSION}"
+            )
+        self._entries = {int(k): v for k, v in data.get("graph", {}).items()}
+
+    def _term(self, key: int, pick) -> tuple[float, float] | None:
+        """``pick(entry)``'s line at ``key``, interpolated linearly in the key."""
+        entries = self._entries
+        held = sorted(k for k, e in entries.items() if pick(e))
+        if not held:
+            return None
+        i = bisect.bisect_left(held, key)
+        if i < len(held) and held[i] == key:
+            return tuple(pick(entries[key]))
+        if i == 0 or i == len(held):
+            return tuple(pick(entries[held[min(i, len(held) - 1)]]))
+        lo, hi = held[i - 1], held[i]
+        t = (key - lo) / (hi - lo)
+        (a0, b0), (a1, b1) = pick(entries[lo]), pick(entries[hi])
+        return a0 + t * (a1 - a0), b0 + t * (b1 - b0)
+
+    def _held(self, width: int) -> list[int]:
+        return sorted(k for k, e in self._entries.items() if str(width) in e["verify"])
+
+    def _verify_line(self, key: int, ctx: float, width: int) -> float:
+        line = self._term(key, lambda e: e["verify"].get(str(width)))
+        return line[0] + line[1] * ctx / 1000.0
+
+    def verify(self, key: int, ctx: float, width: int) -> float | None:
+        """``F_width`` (ms) at mean context ``ctx`` (None: never measured)."""
+        held = self._held(width)
+        if not held:
+            return None
+        if held[0] <= key <= held[-1]:
+            return self._verify_line(key, ctx, width)
+        edge = held[-1] if key > held[-1] else held[0]
+        # Per width the edge holds: how far short of the key its keys stop.
+        short = {}
+        for w in self._entries[edge]["verify"]:
+            if int(w) != width:
+                ref_held = self._held(int(w))
+                short[int(w)] = max(ref_held[0] - key, key - ref_held[-1], 0)
+        for ref in sorted(short, key=lambda w: (short[w], abs(w - width))):
+            if short[ref] >= abs(key - edge):
+                break
+            base = self._verify_line(edge, ctx, ref)
+            if base > 0:
+                ratio = self._verify_line(edge, ctx, width) / base
+                return self._verify_line(key, ctx, ref) * ratio
+        return self._verify_line(key, ctx, width)
+
+    def depth(self, key: int, ctx: float) -> float | None:
+        """One draft depth (ms) at mean context ``ctx``."""
+        line = self._term(key, lambda e: e.get("depth"))
+        return None if line is None else line[0] + line[1] * ctx / 1000.0
+
+    def prior(self, key: int, cap: int) -> dict | None:
+        """The nearest held key's measured ``{"depth", "mix"}`` at ``cap``."""
+        entries = self._entries
+        held = [k for k, e in entries.items() if str(cap) in e.get("caps", {})]
+        if not held:
+            return None
+        nearest = min(held, key=lambda k: (abs(k - key), -k))
+        return entries[nearest]["caps"][str(cap)]
+
+
+def load_round_costs(cost_dir: str, config: dict) -> RoundCosts | None:
+    """``<cost_dir>/round_costs.json`` for a server running ``config``
+    (None: none).
+
+    Raises:
+        ValueError: The file is of another version or config, or prices nothing.
+    """
+    path = os.path.join(cost_dir, ROUND_COSTS_FILE)
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        data = json.load(f)
+    costs = RoundCosts(data)
+    # As the file holds it: JSON has no tuples.
+    config = json.loads(json.dumps(config))
+    measured = data.get("config") or {}
+    differ = sorted(
+        k for k in config.keys() | measured.keys() if config.get(k) != measured.get(k)
+    )
+    if differ:
+        raise ValueError(
+            f"{path} was measured with "
+            + ", ".join(f"{k}={measured.get(k)!r}" for k in differ)
+            + ", this server runs "
+            + ", ".join(f"{k}={config.get(k)!r}" for k in differ)
+        )
+    if not data.get("graph"):
+        raise ValueError(f"{path} prices no decode graph")
+    return costs
+
+
+def write_round_costs(cost_dir: str, fitted: dict) -> str:
+    """Write ``fitted`` (:func:`fit_round_costs`), merged into the existing
+    file of its config (a key measured again replaces its entry, the others
+    stay); a file of another config is replaced.
+
+    Raises:
+        ValueError: ``fitted`` prices no decode graph.
+    """
+    if not fitted["graph"]:
+        raise ValueError("EAGLE-Harness round costs: no decode graph's rounds fitted")
+    path = os.path.join(cost_dir, ROUND_COSTS_FILE)
+    # As the file holds it: JSON has no tuples.
+    config = json.loads(json.dumps(fitted["config"]))
+    data = {"version": _VERSION, "config": config, "graph": {}}
+    if os.path.exists(path):
+        with open(path) as f:
+            old = json.load(f)
+        if old.get("version") == _VERSION and old.get("config") == config:
+            data = old
+        else:
+            logger.warning(
+                f"EAGLE-Harness round costs: replacing {path} of another config"
+            )
+    data["graph"].update(fitted["graph"])
+    os.makedirs(cost_dir, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+    return path
+
+
+def read_round_samples(paths: Iterable[str]) -> list[dict]:
+    """The records of :class:`RoundTimer` files."""
+    records = []
+    for path in paths:
+        with open(path) as f:
+            for line in f:
+                if line.strip():
+                    records.append(json.loads(line))
+    return records
+
+
+def _disturbed(rounds: list[dict]) -> list[bool]:
+    """Per round in timing order: was it disturbed? A round of two or more
+    depths by their spread (``_DISTURBED_DEPTH``); a one-depth round if the
+    nearest such round on either side was."""
+    own = [
+        (
+            max(r["ds"]) > _DISTURBED_DEPTH * statistics.median(r["ds"])
+            if len(r["ds"]) > 1
+            else None
+        )
+        for r in rounds
+    ]
+    out = list(own)
+    for order in (range(len(own)), range(len(own) - 1, -1, -1)):
+        last = False
+        for i in order:
+            if own[i] is not None:
+                last = own[i]
+            elif last:
+                out[i] = True
+    return [bool(x) for x in out]
+
+
+def round_samples(records: Iterable[dict]) -> list[dict]:
+    """The timed rounds a cycle fit reads: decode graph rounds (no prefill)
+    of their padded batch's live size whose host gap is short and that were
+    not disturbed (:func:`_disturbed`), none entering or leaving W=0."""
+    rounds = [r for r in records if r.get("t") == "r"]
+    out = []
+    for r, disturbed in zip(rounds, _disturbed(rounds)):
+        if disturbed or r["ext"] or not r["graph"] or r["bs"] != r["key"]:
+            continue
+        if r["bs"] == 0 or r["gap"] > _MAX_GAP_MS:
+            continue
+        width, depths = r["vw"], r["ds"]
+        if width <= 0:
+            continue
+        if r.get("cap") == 0 and width > 1:
+            # Entering W=0: a drafted tree's verify, then a round drafting
+            # nothing, whose finalize writes the root alone.
+            continue
+        if r.get("cap") and r.get("vcap") == 0:
+            # Leaving W=0: the roots' verify, then a drafted tree's first
+            # step and finalize, which no W=0 round runs.
+            continue
+        out.append(
+            dict(
+                key=r["key"],
+                ctx=r["ctx"],
+                width=width,
+                depth=len(depths),
+                ds=depths,
+                cycle=r["cycle"],
+                cap=r.get("cap"),
+                vcap=r.get("vcap"),
+            )
+        )
+    return out
+
+
+def fit_round_costs(records: list[dict]) -> dict:
+    """Fit round costs (the ``round_costs.json`` layout, see the module) from
+    :class:`RoundTimer` records: per key, ``dep`` from every per-depth time,
+    and ``F_w`` from each round's cycle less its depths; a key's line far off
+    its neighbours' (:func:`_drop_off_neighbours`) is dropped.
+
+    Raises:
+        ValueError: The records hold no header, or are of more than one
+            config (their headers').
+    """
+    configs = [r.get("config") for r in records if r.get("t") == "h"]
+    if not configs:
+        raise ValueError("EAGLE-Harness round samples without a header (config)")
+    if any(c != configs[0] for c in configs):
+        raise ValueError("EAGLE-Harness round samples of more than one config")
+    samples = round_samples(records)
+    by_key = collections.defaultdict(list)
+    for s in samples:
+        by_key[s["key"]].append(s)
+    fitted = {"config": configs[0], "graph": {}}
+    for key, rows in sorted(by_key.items()):
+        dx = [s["ctx"] for s in rows for _ in s["ds"]]
+        dy = [d for s in rows for d in s["ds"]]
+        if len(dy) < _MIN_DEPTH_SAMPLES:
+            continue
+        entry = {"depth": list(_line(dx, dy)), "verify": {}, "caps": {}}
+        for width, n in collections.Counter(s["width"] for s in rows).items():
+            if n < _MIN_WIDTH_SAMPLES:
+                continue
+            sel = [s for s in rows if s["width"] == width]
+            entry["verify"][str(width)] = list(
+                _line(
+                    [s["ctx"] for s in sel],
+                    [s["cycle"] - sum(s["ds"]) for s in sel],
+                )
+            )
+        if not entry["verify"]:
+            continue
+        caps = collections.defaultdict(lambda: {"depths": [], "widths": []})
+        for s in rows:
+            if s["cap"]:
+                caps[s["cap"]]["depths"].append(s["depth"])
+            if s["vcap"]:
+                caps[s["vcap"]]["widths"].append(s["width"])
+        for cap, seen in caps.items():
+            if not seen["depths"] or not seen["widths"]:
+                continue
+            mix = collections.Counter(seen["widths"])
+            entry["caps"][str(cap)] = {
+                "depth": statistics.fmean(seen["depths"]),
+                "mix": {str(w): n / len(seen["widths"]) for w, n in mix.items()},
+            }
+        entry["samples"] = len(rows)
+        fitted["graph"][str(key)] = entry
+    _drop_off_neighbours(fitted["graph"])
+    return fitted
+
+
+def _drop_off_neighbours(graph: dict[str, dict]) -> None:
+    """Drop from ``graph``, in place and with a warning, keys' lines (a
+    width's, the depth's) further than ``_OFF_NEIGHBOURS`` off the line
+    between their held neighbours' at an anchor context, the furthest first.
+    A key off its neighbours beside the first (last) key, yet on the line of
+    the two keys past it, was thrown off by that first (last) key, which goes
+    instead. A line at or below zero (past a disturbed key) holds no key.
+    Three keys off each other cannot tell which one is: they are kept, with
+    a warning. A dropped key reads between its neighbours; a dropped depth
+    is ``None``."""
+    entries = {int(k): e for k, e in graph.items()}
+
+    def at(line, ctx):
+        return line[0] + line[1] * ctx / 1000.0
+
+    def off(pick, k, a, b):
+        # Key k's line off the line across keys a and b (past them too), at
+        # its worst anchor context.
+        t = (k - a) / (b - a)
+        worst = 0.0
+        for ctx in _ANCHOR_CTX:
+            ref = (1 - t) * at(pick(entries[a]), ctx) + t * at(pick(entries[b]), ctx)
+            if ref <= 0:
+                return float("inf")
+            worst = max(worst, abs(at(pick(entries[k]), ctx) / ref - 1))
+        return worst
+
+    terms = [
+        (
+            f"width {w}",
+            lambda e, w=w: e["verify"].get(w),
+            lambda e, w=w: e["verify"].pop(w),
+        )
+        for w in sorted({w for e in entries.values() for w in e["verify"]}, key=int)
+    ]
+    terms.append(("depth", lambda e: e["depth"], lambda e: e.update(depth=None)))
+    for name, pick, drop in terms:
+        held = sorted(k for k, e in entries.items() if pick(e))
+        while True:
+            worst, i = _OFF_NEIGHBOURS, None
+            for j in range(1, len(held) - 1):
+                o = off(pick, held[j], held[j - 1], held[j + 1])
+                if o > worst:
+                    worst, i = o, j
+            if i is None:
+                break
+            if len(held) < 4:
+                logger.warning(
+                    f"EAGLE-Harness round costs: the {name} lines of keys {held} "
+                    f"are {worst:.0%} off each other, too few to tell which: kept"
+                )
+                break
+            last = len(held) - 1
+            if i == 1 and off(pick, held[1], held[2], held[3]) <= _OFF_NEIGHBOURS:
+                i = 0
+            elif i == last - 1:
+                if off(pick, held[i], held[i - 2], held[i - 1]) <= _OFF_NEIGHBOURS:
+                    i = last
+            key = held.pop(i)
+            drop(entries[key])
+            logger.warning(
+                f"EAGLE-Harness round costs: dropped key {key}'s {name} line, "
+                "off its neighbours'"
+            )
+
+
+class RoundTimer:
+    """Times serving's rounds on the GPU for :func:`fit_round_costs` (the
+    sweep policy only): per decode forward its verify (``fwd``: start to the
+    round's open), each depth, the finalize and the gap to the next
+    forward's start, from CUDA events read back once the next forward has
+    started (``Event.query``, never a synchronization). Writes JSON lines to
+    ``<directory>/samples_<pid>.jsonl``: a header (``"t": "h"``, the time and
+    the server's ``config``) and a round (``"r"``) per timed forward."""
+
+    def __init__(self, directory: str, header: dict) -> None:
+        os.makedirs(directory, exist_ok=True)
+        self.path = os.path.join(
+            directory, f"{ROUND_SAMPLES_PREFIX}{os.getpid()}.jsonl"
+        )
+        self._file = open(self.path, "w", buffering=1)
+        self._write({"t": "h", "time": time.time(), **header})
+        self._pool: list[torch.cuda.Event] = []
+        self._pending: collections.deque[dict] = collections.deque()
+        self._cur: dict | None = None
+
+    def _write(self, record: dict) -> None:
+        self._file.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+    def _event(self) -> torch.cuda.Event:
+        event = self._pool.pop() if self._pool else torch.cuda.Event(enable_timing=True)
+        event.record()
+        return event
+
+    def forward(self, width: int, vcap: int) -> None:
+        """A decode forward starts (its verify at ``width`` rows per request
+        of trees drafted under cap ``vcap``), on the forward's stream."""
+        prev = self._cur
+        self._cur = {"e0": self._event(), "vw": width, "vcap": vcap, "d": []}
+        if prev is not None:
+            prev["next"] = self._cur["e0"]
+            self._pending.append(prev)
+        self._flush()
+
+    def open(self, **fields) -> None:
+        """The forward's round opens (after its verify and first draft step)."""
+        r = self._cur
+        if r is None or "e1" in r:
+            # A forward without a decode layout (a prefill): untimed.
+            r = self._cur = {"vw": 0, "vcap": 0, "d": []}
+        r.update(fields, e1=self._event())
+
+    def depth(self) -> None:
+        r = self._cur
+        if r is not None and "e1" in r:
+            r["d"].append(self._event())
+
+    def finalized(self) -> None:
+        r = self._cur
+        if r is not None and "e1" in r:
+            r["ef"] = self._event()
+
+    def _flush(self) -> None:
+        while self._pending:
+            r = self._pending[0]
+            if not r["next"].query():
+                return
+            self._pending.popleft()
+            events = [r.get(k) for k in ("e0", "e1", "ef")] + r["d"]
+            if all(r.get(k) is not None for k in ("e0", "e1", "ef")):
+                prev, depths = r["e1"], []
+                for event in r["d"]:
+                    depths.append(prev.elapsed_time(event))
+                    prev = event
+                fwd = r["e0"].elapsed_time(r["e1"])
+                draft = r["e1"].elapsed_time(r["ef"])
+                gap = r["ef"].elapsed_time(r["next"])
+                fields = {
+                    k: v
+                    for k, v in r.items()
+                    if k not in ("e0", "e1", "ef", "d", "next")
+                }
+                self._write(
+                    {
+                        "t": "r",
+                        **fields,
+                        "fwd": round(fwd, 4),
+                        "ds": [round(d, 4) for d in depths],
+                        "fin": round(prev.elapsed_time(r["ef"]), 4),
+                        "gap": round(gap, 4),
+                        "cycle": round(fwd + draft + gap, 4),
+                    }
+                )
+            self._pool.extend(e for e in events if e is not None)
