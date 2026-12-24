@@ -414,6 +414,21 @@ that removed dependencies stay removed. When you intentionally remove an
 exception, rerun the command with `--update-baseline` and verify that the diff
 only removes that exception.
 
+## Check C++ header self-containment
+
+Every header under `csrc/` must compile cleanly as the sole `#include` of a
+C++20 translation unit (and tolerate double inclusion via `#pragma once` or
+include guards). After configuring a build directory (which writes
+`compile_commands.json`), run:
+
+```bash
+python3 tokenspeed-scheduler/tests/check_header_self_containment.py \
+  --build-dir tokenspeed-scheduler/build
+```
+
+The checker is also registered as the `header_self_containment` CTest test and
+runs in `.github/workflows/scheduler-cpp-test.yml`.
+
 ## Build with sanitizers
 
 `TOKENSPEED_SCHEDULER_SANITIZE` lists the sanitizers used to build the core
@@ -517,10 +532,10 @@ this test runs and passes rather than being skipped; confirm the same locally.
 ## Compiler warnings
 
 The scheduler's own targets build with `-Wall -Wextra
--Wno-missing-field-initializers`. These targets include the core library,
-tests, benchmarks, and Python extension, but exclude GoogleTest and nanobind.
-Designated initializers that leave members at their defaults are idiomatic in
-this project.
+-Wno-missing-field-initializers -Wnon-virtual-dtor -Woverloaded-virtual`.
+These targets include the core library, tests, benchmarks, and Python
+extension, but exclude GoogleTest and nanobind. Designated initializers that
+leave members at their defaults are idiomatic in this project.
 
 `TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS=ON` adds `-Werror`. GCC continues to
 report, without failing on, flow-sensitive warnings that misfire inside

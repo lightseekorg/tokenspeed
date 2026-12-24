@@ -247,6 +247,15 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     # never runs the (possibly sanitized) binary under the build tools.
     gtest_discover_tests(tokenspeed_scheduler_tests DISCOVERY_MODE PRE_TEST)
 
+    add_test(
+        NAME header_self_containment
+        COMMAND "${Python_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_header_self_containment.py"
+            --build-dir "${CMAKE_CURRENT_BINARY_DIR}"
+            --csrc-root "${CMAKE_CURRENT_SOURCE_DIR}/csrc"
+            -j 1
+    )
+
     # Not registered with CTest: it reports timings on stdout rather than
     # asserting, so it is built on demand and read by a human.
     add_executable(tokenspeed_scheduler_gds_benchmark tests/cpp/benchmark_gds_recovery.cpp)
@@ -381,7 +390,13 @@ endif()
 # leave members at their defaults are idiomatic here, hence
 # -Wno-missing-field-initializers.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set(tokenspeed_scheduler_warning_flags -Wall -Wextra -Wno-missing-field-initializers)
+    set(tokenspeed_scheduler_warning_flags
+        -Wall
+        -Wextra
+        -Wno-missing-field-initializers
+        -Wnon-virtual-dtor
+        -Woverloaded-virtual
+    )
     if(TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS)
         list(APPEND tokenspeed_scheduler_warning_flags -Werror)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
