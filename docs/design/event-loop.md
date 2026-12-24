@@ -1445,6 +1445,13 @@ through the scheduler's storage tick and suppresses idle forwards. This covers
 staggered and partial resumes without building a batch that cannot execute;
 control operations and cache acknowledgments continue to progress.
 
+[Memory resume diagnostics](../configuration/observability.md#memory-resume-diagnostics)
+observe each rank without adding a device synchronization or changing control
+deadlines. Partial wakes stop timing between calls. Only coordinated wakes time
+the all-rank gate, since independent ranks can intentionally stay asleep.
+Both paths time the deferred rebuild. A stalled rank takes at most one
+nonblocking Python stack sample per wake, even across phase changes.
+
 **Coordinated memory transitions (protocol 3)** extend the same control gate
 from 12 columns under protocol 2 to 15. The three added values coordinate
 call readiness, cancellation and timeout over the replica, or the existing
