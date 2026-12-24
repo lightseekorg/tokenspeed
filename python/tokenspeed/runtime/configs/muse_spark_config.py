@@ -30,6 +30,7 @@ from transformers.configuration_utils import PretrainedConfig
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
 FULL_ATTENTION = "full_attention"
@@ -184,7 +185,37 @@ class MuseSparkConfig(PretrainedConfig):
         kwargs["tie_word_embeddings"] = False
         super().__init__(**kwargs)
 
-    def owned_prefill_kv_options(
+    def supports_iris_owned_rows(self, mapping: Mapping) -> bool:
+        """Static layout constraints shared by dispatch and cache identity."""
+        return (
+            current_platform().is_cdna4
+            and mapping.pp_size == 1
+            and mapping.attn.tp_size == mapping.moe.tp_ep_size
+            and mapping.attn.tp_size in (4, 8)
+            and (mapping.moe.tp_size == 1 or mapping.moe.ep_size == 1)
+            and self.hidden_size == 8192
+            and self.moe_hidden_size == 4096
+            and self.num_local_experts == 256
+            and self.num_experts_per_tok == 8
+        )
+
+    def supports_down_columns(
+        self, mapping: Mapping, *, expert_kind: str | None, fp8_activation: bool
+    ) -> bool:
+        """Whether this expert layout supports a column-split down projection."""
+        return (
+            current_platform().is_cdna4
+            and expert_kind == "mxfp4"
+            and not fp8_activation
+            and mapping.moe.tp_size == 8
+            and mapping.moe.ep_size == 1
+            and self.moe_hidden_size == 4096
+            and self.moe_intermediate_size == 4096
+            and self.num_local_experts == 256
+            and self.num_experts_per_tok == 8
+        )
+
+    def kv_producer_options(
         self, args: ServerArgs, *, quantization: str | None
     ) -> dict[str, int | str]:
         """Return the owned-row choices that affect rounding of cached KV.
@@ -195,27 +226,21 @@ class MuseSparkConfig(PretrainedConfig):
         mapping = args.mapping
         assert mapping is not None
         limit = muse_owned_rows_limit(args.chunked_prefill_size, args.numerics)
-        column_split = (
-            mapping.moe.tp_size == 8
-            and mapping.moe.ep_size == 1
-            and quantization == "mxfp4"
-            and not args.moe_mxfp4_fp8_activation
-            and self.moe_intermediate_size == 4096
-        )
         # Expert parallelism does not need the TP route staging buffer.
         large_owned_rows = (
             limit > MUSE_OWNED_ROWS_MAX_TOKENS
-            and mapping.attn.tp_size in (4, 8)
-            and mapping.attn.tp_size == mapping.moe.tp_ep_size
-            and (mapping.moe.tp_size == 1 or column_split)
-            and mapping.pp_size == mapping.nnodes == 1
+            and self.supports_iris_owned_rows(mapping)
+            and mapping.nnodes == 1
             and not args.force_deterministic_rsag
             and not args.batch_invariant_collectives
-            and self.hidden_size == 8192
-            and self.moe_hidden_size == 4096
-            and self.num_local_experts == 256
-            and self.num_experts_per_tok == 8
-            and current_platform().is_cdna4
+            and (
+                mapping.moe.tp_size == 1
+                or self.supports_down_columns(
+                    mapping,
+                    expert_kind=quantization,
+                    fp8_activation=args.moe_mxfp4_fp8_activation,
+                )
+            )
         )
         options: dict[str, int | str] = {}
         if large_owned_rows:

@@ -1930,16 +1930,12 @@ class MuseSparkMoE(nn.Module):
         self.down_columns: MoEDownColumns | None = None
         if (
             self.quantized_experts
-            and current_platform().is_cdna4
-            and self.expert_quant_kind == "mxfp4"
+            and config.supports_down_columns(
+                mapping,
+                expert_kind=self.expert_quant_kind,
+                fp8_activation=global_server_args_dict["moe_mxfp4_fp8_activation"],
+            )
             and self.experts.supports_prequantized_input
-            and not global_server_args_dict["moe_mxfp4_fp8_activation"]
-            and self.tp_size == 8
-            and self.ep_size == 1
-            and compressed_size == 4096
-            and config.moe_intermediate_size == 4096
-            and self.num_experts == 256
-            and self.topk == 8
         ):
             self.down_columns = MoEDownColumns(
                 self.experts_per_rank,
@@ -3489,18 +3485,10 @@ class MuseSparkModel(BaseTransformerModel):
                 )
             )
         if not (
-            current_platform().is_cdna4
+            self.config.supports_iris_owned_rows(mapping)
             and not ctx.forward_mode.is_idle()
             and not ctx.forward_mode.is_mixed()
-            and mapping.pp_size == 1
-            and mapping.attn.tp_size == mapping.moe.tp_ep_size
-            and mapping.attn.tp_size in (4, 8)
-            and (mapping.moe.tp_size == 1 or mapping.moe.ep_size == 1)
             and mapping.attn.tp_group == mapping.moe.tp_ep_group
-            and self.config.hidden_size == 8192
-            and self.config.moe_hidden_size == 4096
-            and self.config.num_local_experts == 256
-            and self.config.num_experts_per_tok == 8
             # The owned-row path gathers its rows, including the hidden states
             # captured for a draft, in BF16.
             and self.embed_tokens.weight.dtype == torch.bfloat16

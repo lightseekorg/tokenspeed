@@ -758,6 +758,21 @@ def _configure_inkling2_loop(
     text_config.configure_loop(num_passes=num_passes, share_cache=share_cache)
 
 
+def model_kv_producer_options(
+    model_config: "ModelConfig", server_args: ServerArgs
+) -> dict[str, int | str]:
+    """Resolve model-specific numerical choices that affect cached KV.
+
+    Read the policy from the config class so checkpoint fields cannot supply
+    or shadow it. Models without a policy keep their existing cache identity.
+    """
+    config = model_config.hf_config
+    policy = getattr(type(config), "kv_producer_options", None)
+    if policy is None:
+        return {}
+    return policy(config, server_args, quantization=model_config.quantization)
+
+
 def _apply_constrained_decoding_policy(
     hf_config: PretrainedConfig,
     server_args: ServerArgs | None,
