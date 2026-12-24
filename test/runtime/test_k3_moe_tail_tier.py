@@ -445,7 +445,8 @@ def test_up_proj_inject_ar_keeps_owned_rows_in_the_decode_junction(
     elif m > 1024:
         # The staged reduce's output is copied out of the reused staging buffer.
         all_reduce.assert_not_called()
-        assert multimem.call_args.args == (shared, "moe_tp8")
+        staged, group = multimem.call_args.args
+        assert staged.data_ptr() == shared.data_ptr() and group == "moe_tp8"
         torch.testing.assert_close(output, reduced, rtol=0, atol=0)
         assert output.data_ptr() != reduced.data_ptr()
     else:
