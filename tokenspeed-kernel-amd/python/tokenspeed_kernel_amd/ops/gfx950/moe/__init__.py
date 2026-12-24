@@ -20,6 +20,9 @@
 
 """gfx950 mixture-of-experts kernels."""
 
+from tokenspeed_kernel_amd.ops.gfx950.moe.expert_norm_combine import (
+    launch_gluon_expert_norm_combine_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.moe.finalize import (
     launch_gluon_moe_finalize_add_shared_gfx950,
 )
@@ -34,6 +37,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.sqrt_softplus_topk import (
 )
 
 __all__ = [
+    "launch_gluon_expert_norm_combine_gfx950",
     "launch_gluon_moe_finalize_add_shared_gfx950",
     "launch_gluon_router_sqrt_softplus_topk_gemv_gfx950",
     "launch_gluon_softmax_topk_gfx950",

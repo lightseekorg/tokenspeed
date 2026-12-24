@@ -2261,6 +2261,7 @@ def build_device_side(
         DistributedConfig,
     )
     from tokenspeed.runtime.execution.drafter import needs_pd_draft_probs
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.execution.factory import (
         ModelExecutorConfig,
         create_model_executor,
@@ -2367,6 +2368,12 @@ def build_device_side(
                 prepare_logits_exchanges(
                     runner.model, max_tokens=max_batch_size * decode_input_tokens
                 )
+        if (
+            draft is not None
+            and drafter_impl is not None
+            and issubclass(drafter_impl, BaseDrafter)
+        ):
+            drafter_impl.prepare_decode_projections(target, draft)
         prepare_prefix_history_transport(
             server_args,
             model_config,
