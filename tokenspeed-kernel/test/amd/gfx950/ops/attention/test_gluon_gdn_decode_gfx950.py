@@ -484,16 +484,18 @@ def test_retained_verify_matches_chunked_outputs_and_records(
 def test_retained_warmup_compiles_the_other_schedule(
     warm_batch, later_batch, normalize
 ):
-    # FP16 inputs with 128 channels and a 40-record history compile nowhere
+    # BF16 inputs with 128 channels and a 40-record history compile nowhere
     # else in this module, so only the warmup can build the later schedule.
+    # BF16 keeps both schedules bitwise equal to the Triton verifier; with
+    # FP16 inputs a few outputs round one unit apart on either schedule.
     products = "gluon_gdn_decode_mtp_retained_products_gfx950"
-    warm = _retained_inputs(warm_batch, 4, torch.float16, D, 40, normalize)
+    warm = _retained_inputs(warm_batch, 4, torch.bfloat16, D, 40, normalize)
     with kernel_warmup(enabled=True), recorded_triton_launches() as launches:
         gdn_decode_mtp(**warm)
     # Warmup compiles the other schedule without launching it.
     assert (products in launches) == (warm_batch > later_batch)
 
-    inputs = _retained_inputs(later_batch, 4, torch.float16, D, 40, normalize)
+    inputs = _retained_inputs(later_batch, 4, torch.bfloat16, D, 40, normalize)
     replay = inputs["pending_replay"]
     reference = replace(replay, records=replay.records.clone())
     with (
