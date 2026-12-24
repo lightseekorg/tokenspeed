@@ -196,7 +196,7 @@ def test_the_sampled_walk_records_each_chain_at_its_state_write_slot():
     )
 
     out = torch.empty(bs, N, dtype=torch.int32, device=device)
-    drafter._walk(candidate_ids, scores, anchors, out)
+    drafter._walk(candidate_ids, scores, anchors, out, step=None)
 
     # The same walk on explicit arguments, into tables of its own.
     expected = DraftTreeQ.zeros(bs, STEPS, K, N, device)
@@ -276,7 +276,7 @@ def test_sparse_pd_round_trip_preserves_verify(filters, incremental):
             )
             lane = (ids[:, step] == token[:, None]).int().argmax(dim=1)
     else:
-        drafter._walk(ids, scores, anchors, out)
+        drafter._walk(ids, scores, anchors, out, step=None)
     assert torch.equal(states.draft_sample_ids[slots], out[:, 1:])
     states.future_input_map[slots] = out
     states.mark_spec_candidates_drafted(slots)
@@ -627,7 +627,7 @@ def test_triton_walk_uses_the_same_frontier_across_roles_and_chunks(
             )
             out = torch.empty((2, N), dtype=torch.int32, device="cuda")
             if drafter.draft_sampler is None:
-                drafter._walk(*lattice, out)
+                drafter._walk(*lattice, out, step=None)
             else:
                 drafter._sample_dense(*lattice, out)
             states.future_input_map[slots] = out
@@ -763,6 +763,7 @@ def test_unbound_selector_refuses_to_publish_a_greedy_chain():
             torch.empty(1, STEPS, K, K),
             torch.zeros(1),
             torch.empty(1, N),
+            step=None,
         )
 
 

@@ -33,7 +33,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path
+from tokenspeed_kernel.ops.sampling.triton import (
+    dflash2_sample_path,
+    dflash2_sample_step,
+)
 from typing_extensions import override
 
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
@@ -320,7 +323,7 @@ class DFlash2(DFlash):
                 anchor_token_ids,
             )
         if self.draft_sampler is None:
-            self._walk(candidate_ids, scores, anchor_token_ids, next_tokens)
+            self._walk(candidate_ids, scores, anchor_token_ids, next_tokens, step=None)
         else:
             self._sample_dense(candidate_ids, scores, anchor_token_ids, next_tokens)
         return next_tokens
@@ -382,7 +385,7 @@ class DFlash2(DFlash):
         anchor_token_ids: torch.Tensor,
         out: torch.Tensor,
         *,
-        step: int | None = None,
+        step: int | None,
     ) -> None:
         """Sample conditional edges and publish probabilities at the write slots."""
         bs = candidate_ids.shape[0]
@@ -393,7 +396,7 @@ class DFlash2(DFlash):
         table_rows = self.input_buffers.state_write_req_pool_indices_buf[:bs]
         # The batch stream retains its pre-round position. Per-request draws
         # use the same frontier as DraftProposalSampler.prepare_round.
-        dflash2_sample_path(
+        walk_args = (
             candidate_ids,
             scores,
             anchor_token_ids,
@@ -415,8 +418,11 @@ class DFlash2(DFlash):
             tables.q_ids,
             tables.pos,
             tables.slot,
-            step=step,
         )
+        if step is None:
+            dflash2_sample_path(*walk_args)
+        else:
+            dflash2_sample_step(*walk_args, step=step)
         if step is not None and step != self.spec_num_tokens - 2:
             return
         # A greedy selector reports -1 slots but does write one-hot q.

@@ -42,6 +42,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     DRAFT_SAMPLE_OFFSET_SALT,
     TOP_K_DISABLED,
     dflash2_sample_path,
+    dflash2_sample_step,
     gumbel_sample_from_pools,
     gumbel_sample_top_k_top_p_from_pools,
     gumbel_scratch_shape,
@@ -305,7 +306,7 @@ def _walk(candidate_ids, scores, anchors, pools: _WalkPools, *, incremental=Fals
                 else nullcontext()
             )
             with check:
-                dflash2_sample_path(candidate_ids, row, *args, step=step)
+                dflash2_sample_step(candidate_ids, row, *args, step=step)
             previous = pos[pools.table_rows, step + 1].long()
             assert (tokens[:, step + 2 :] == -5).all()
             assert (q[:, step + 1 :] == -1).all()
@@ -434,11 +435,11 @@ def test_dflash2_sample_path_validates_step_and_score_shape(device: str) -> None
         torch.empty((rows, 5), dtype=torch.int32, device=device),
     )
     row = scores[:, 0, 0].contiguous()
-    for bad_step in (-1, 4, True, 0.0):
+    for bad_step in (-1, 4, True, 0.0, None):
         with pytest.raises(ValueError, match="step must be"):
-            dflash2_sample_path(ids, row, *args, step=bad_step)
+            dflash2_sample_step(ids, row, *args, step=bad_step)
     with pytest.raises(ValueError, match="scores shape"):
-        dflash2_sample_path(ids, scores, *args, step=0)
+        dflash2_sample_step(ids, scores, *args, step=0)
     with pytest.raises(ValueError, match="scores shape"):
         dflash2_sample_path(ids, row, *args)
 

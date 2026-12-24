@@ -43,7 +43,7 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
     TOP_P_ONE_EPS,
 )
 
-__all__ = ["dflash2_sample_path"]
+__all__ = ["dflash2_sample_path", "dflash2_sample_step"]
 
 
 @triton.jit(do_not_specialize=["start_step", "anchor_stride"])
@@ -182,7 +182,7 @@ def _dflash2_sample_path_kernel(
             tl.store(slot_ptr + node_base + node + 1, tl.where(proposal, node, -1))
 
 
-def dflash2_sample_path(
+def _launch_dflash2_sample_path(
     candidate_ids: torch.Tensor,
     scores: torch.Tensor,
     anchor_token_ids: torch.Tensor,
@@ -201,61 +201,9 @@ def dflash2_sample_path(
     pos: torch.Tensor,
     slot: torch.Tensor,
     *,
-    step: int | None = None,
+    step: int | None,
+    api_name: str,
 ) -> torch.Tensor:
-    """Walk the lattice, sampling each step's lane or taking the best one.
-
-    Step ``l`` reads the scores out of the previous step's lane (lane 0 for
-    step 0). A sampled request draws the lane from ``softmax(scores /
-    temperature)`` with Gumbel noise from seed ``seed`` at offset
-    ``DRAFT_SAMPLE_OFFSET_SALT + valid_cache_lengths[pool] * offset_scale +
-    l``, keyed by the candidate's token id. Greedy requests (``top_k == 1``
-    or temperature 0), requests with top-p but no top-k, and requests that
-    meet a non-finite score row take the lowest-index best lane, record a
-    one-hot ``q`` for such steps, and propose nothing.
-
-    ``q``, ``q_ids``, ``pos`` and ``slot`` are tables in the verifier's
-    draft-q layout, and request ``b`` writes its chain to row
-    ``table_rows[b]`` of each: node 0 is the anchor (slot -1, pos 0) and node
-    ``l + 1`` (draft token ``l + 1``) reads q row ``l`` at lane ``pos``. A
-    request that proposes nothing has slot -1 on every node. Other table rows
-    are left untouched.
-
-    Args:
-        candidate_ids: ``[bs, L, K]`` int32/int64 candidate token ids.
-        scores: ``[bs, L, K, K]`` predecessor-conditioned edge weights, or
-            ``[bs, K]`` scores conditioned on the realized prefix at ``step``.
-        anchor_token_ids: ``[bs]`` token each request's walk starts from.
-        req_pool_indices: ``[bs]`` int64 pool slot each request reads its
-            sampling parameters and cache length at.
-        temperature_pool: ``[pool]`` fp32 temperature.
-        top_k_pool: ``[pool]`` int32 top-k (``TOP_K_DISABLED`` when off).
-        top_p_pool: ``[pool]`` fp32 top-p.
-        seed_pool: ``[pool]`` int64 seed.
-        valid_cache_lengths: ``[pool]`` int32 each slot's valid cache length
-            (the verify window's start position).
-        offset_scale: The verify window's width; the noise offset base is the
-            window's start position times it.
-        vocab_size: Tokens are clamped into ``[0, vocab_size)``.
-        tokens: ``[bs, L + 1]`` int32 output; column 0 receives the anchor
-            and column ``l + 1`` the step-``l`` token.
-        table_rows: ``[bs]`` int64 row of the tables each request's chain is
-            written to.
-        q: ``[rows, L, K]`` fp32 table; each step's lane probabilities.
-        q_ids: ``[rows, L, K]`` int32 table; each step's candidate ids.
-        pos: ``[rows, L + 1]`` int32 table; each node's lane (0 for node 0).
-        slot: ``[rows, L + 1]`` int32 table; each node's q row, or -1.
-        step: Omit to walk the whole lattice. For prefix-dependent scores,
-            call in order from 0 to L - 1 with the same output and tables.
-            Only the completed chain can be verified.
-
-    Returns:
-        ``tokens``, filled in place.
-
-    Raises:
-        ValueError: An input is not the shape, dtype or layout the kernel
-            indexes with.
-    """
     if candidate_ids.ndim != 3:
         raise ValueError(f"candidate_ids must be 3D, got {candidate_ids.ndim}D")
     batch_size, num_steps, top_k = candidate_ids.shape
@@ -337,7 +285,7 @@ def dflash2_sample_path(
         slot,
     )
     if not all(tensor.device.type == "cuda" for tensor in tensors):
-        raise ValueError("dflash2_sample_path requires CUDA tensors")
+        raise ValueError(f"{api_name} requires CUDA tensors")
     if batch_size == 0 or num_steps == 0:
         return tokens
 
@@ -371,3 +319,182 @@ def dflash2_sample_path(
         DRAFT_SALT=DRAFT_SAMPLE_OFFSET_SALT,
     )
     return tokens
+
+
+def dflash2_sample_path(
+    candidate_ids: torch.Tensor,
+    scores: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    temperature_pool: torch.Tensor,
+    top_k_pool: torch.Tensor,
+    top_p_pool: torch.Tensor,
+    seed_pool: torch.Tensor,
+    valid_cache_lengths: torch.Tensor,
+    offset_scale: int,
+    vocab_size: int,
+    tokens: torch.Tensor,
+    table_rows: torch.Tensor,
+    q: torch.Tensor,
+    q_ids: torch.Tensor,
+    pos: torch.Tensor,
+    slot: torch.Tensor,
+) -> torch.Tensor:
+    """Walk the lattice, sampling each step's lane or taking the best one.
+
+    Step ``l`` reads the scores out of the previous step's lane (lane 0 for
+    step 0). A sampled request draws the lane from ``softmax(scores /
+    temperature)`` with Gumbel noise from seed ``seed`` at offset
+    ``DRAFT_SAMPLE_OFFSET_SALT + valid_cache_lengths[pool] * offset_scale +
+    l``, keyed by the candidate's token id. Greedy requests (``top_k == 1``
+    or temperature 0), requests with top-p but no top-k, and requests that
+    meet a non-finite score row take the lowest-index best lane, record a
+    one-hot ``q`` for such steps, and propose nothing.
+
+    ``q``, ``q_ids``, ``pos`` and ``slot`` are tables in the verifier's
+    draft-q layout, and request ``b`` writes its chain to row
+    ``table_rows[b]`` of each: node 0 is the anchor (slot -1, pos 0) and node
+    ``l + 1`` (draft token ``l + 1``) reads q row ``l`` at lane ``pos``. A
+    request that proposes nothing has slot -1 on every node. Other table rows
+    are left untouched.
+
+    Args:
+        candidate_ids: ``[bs, L, K]`` int32/int64 candidate token ids.
+        scores: ``[bs, L, K, K]`` predecessor-conditioned edge weights.
+        anchor_token_ids: ``[bs]`` token each request's walk starts from.
+        req_pool_indices: ``[bs]`` int64 pool slot each request reads its
+            sampling parameters and cache length at.
+        temperature_pool: ``[pool]`` fp32 temperature.
+        top_k_pool: ``[pool]`` int32 top-k (``TOP_K_DISABLED`` when off).
+        top_p_pool: ``[pool]`` fp32 top-p.
+        seed_pool: ``[pool]`` int64 seed.
+        valid_cache_lengths: ``[pool]`` int32 each slot's valid cache length
+            (the verify window's start position).
+        offset_scale: The verify window's width; the noise offset base is the
+            window's start position times it.
+        vocab_size: Tokens are clamped into ``[0, vocab_size)``.
+        tokens: ``[bs, L + 1]`` int32 output; column 0 receives the anchor
+            and column ``l + 1`` the step-``l`` token.
+        table_rows: ``[bs]`` int64 row of the tables each request's chain is
+            written to.
+        q: ``[rows, L, K]`` fp32 table; each step's lane probabilities.
+        q_ids: ``[rows, L, K]`` int32 table; each step's candidate ids.
+        pos: ``[rows, L + 1]`` int32 table; each node's lane (0 for node 0).
+        slot: ``[rows, L + 1]`` int32 table; each node's q row, or -1.
+
+    Returns:
+        ``tokens``, filled in place.
+
+    Raises:
+        ValueError: An input is not the shape, dtype or layout the kernel
+            indexes with.
+    """
+    return _launch_dflash2_sample_path(
+        candidate_ids,
+        scores,
+        anchor_token_ids,
+        req_pool_indices,
+        temperature_pool,
+        top_k_pool,
+        top_p_pool,
+        seed_pool,
+        valid_cache_lengths,
+        offset_scale,
+        vocab_size,
+        tokens,
+        table_rows,
+        q,
+        q_ids,
+        pos,
+        slot,
+        step=None,
+        api_name="dflash2_sample_path",
+    )
+
+
+def dflash2_sample_step(
+    candidate_ids: torch.Tensor,
+    scores: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    temperature_pool: torch.Tensor,
+    top_k_pool: torch.Tensor,
+    top_p_pool: torch.Tensor,
+    seed_pool: torch.Tensor,
+    valid_cache_lengths: torch.Tensor,
+    offset_scale: int,
+    vocab_size: int,
+    tokens: torch.Tensor,
+    table_rows: torch.Tensor,
+    q: torch.Tensor,
+    q_ids: torch.Tensor,
+    pos: torch.Tensor,
+    slot: torch.Tensor,
+    *,
+    step: int,
+) -> torch.Tensor:
+    """Sample one prefix-conditioned step into the sparse draft-q tables.
+
+    Uses the same sampling rules, Gumbel noise stream, and table layout as
+    :func:`dflash2_sample_path`, but consumes one ``[bs, K]`` score row
+    conditioned on the realized prefix at ``step``. Call in order from ``0``
+    through ``L - 1`` with the same ``tokens`` and tables; chain validity
+    (including non-finite score invalidation) carries across launches via
+    ``slot``, and only the completed chain can be verified.
+
+    Args:
+        candidate_ids: ``[bs, L, K]`` int32/int64 candidate token ids.
+        scores: ``[bs, K]`` scores conditioned on the realized prefix at ``step``.
+        anchor_token_ids: ``[bs]`` token each request's walk starts from
+            (written to ``tokens[:, 0]`` on ``step == 0``).
+        req_pool_indices: ``[bs]`` int64 pool slot each request reads its
+            sampling parameters and cache length at.
+        temperature_pool: ``[pool]`` fp32 temperature.
+        top_k_pool: ``[pool]`` int32 top-k (``TOP_K_DISABLED`` when off).
+        top_p_pool: ``[pool]`` fp32 top-p.
+        seed_pool: ``[pool]`` int64 seed.
+        valid_cache_lengths: ``[pool]`` int32 each slot's valid cache length
+            (the verify window's start position).
+        offset_scale: The verify window's width; the noise offset base is the
+            window's start position times it.
+        vocab_size: Tokens are clamped into ``[0, vocab_size)``.
+        tokens: ``[bs, L + 1]`` int32 output; column 0 receives the anchor
+            at ``step == 0`` and column ``step + 1`` receives this step's token.
+        table_rows: ``[bs]`` int64 row of the tables each request's chain is
+            written to.
+        q: ``[rows, L, K]`` fp32 table; this step's lane probabilities.
+        q_ids: ``[rows, L, K]`` int32 table; this step's candidate ids.
+        pos: ``[rows, L + 1]`` int32 table; this step's lane (0 for node 0).
+        slot: ``[rows, L + 1]`` int32 table; this step's q row, or -1.
+        step: Zero-based step index in ``[0, L)``.
+
+    Returns:
+        ``tokens``, updated in place for ``step``.
+
+    Raises:
+        ValueError: ``step`` is out of range or an input is not the shape,
+            dtype or layout the kernel indexes with.
+    """
+    if type(step) is not int:
+        raise ValueError(f"step must be an int, got {step!r}")
+    return _launch_dflash2_sample_path(
+        candidate_ids,
+        scores,
+        anchor_token_ids,
+        req_pool_indices,
+        temperature_pool,
+        top_k_pool,
+        top_p_pool,
+        seed_pool,
+        valid_cache_lengths,
+        offset_scale,
+        vocab_size,
+        tokens,
+        table_rows,
+        q,
+        q_ids,
+        pos,
+        slot,
+        step=step,
+        api_name="dflash2_sample_step",
+    )
