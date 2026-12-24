@@ -3278,6 +3278,47 @@ def test_shared_draft_scratch_survives_sleep_with_zero_ordinary_bytes(runtime_ki
         )
 
 
+def _check_draft_tree_state_on_cuda():
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.execution.tree_spec import TreeSpec, TreeSpecConfig
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    # As ModelExecutor._init_tree_spec: the tree state in the runtime states region.
+    with saver.named_region("runtime_states"):
+        states = RuntimeStates(8, 32, 32, 3, "cuda")
+        tree = TreeSpec(
+            TreeSpecConfig(topk=2, num_steps=3, num_nodes=8),
+            max_bs=4,
+            device=torch.device("cuda"),
+        )
+        states.init_draft_trees(8)
+    tensors = (
+        tree.chain_parent,
+        tree.chain_depth,
+        tree.chain_mask,
+        tree.parent_buf,
+        tree.draft_parent_buf,
+        tree.depth_buf,
+        tree.mask_buf,
+        states.future_parent_map,
+    )
+    for cycle in range(3):
+        tree.depth_buf.fill_(cycle)
+        _check_weights_release_and_resume(
+            saver, [(tensor, tensor.data_ptr(), tensor.cpu()) for tensor in tensors]
+        )
+    # The subprocess owns these pools (see _check_retained_gdn_on_cuda).
+    os._exit(0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_draft_tree_state_survives_sleep_with_zero_ordinary_bytes():
+    _run_with_cuda_memory_saver(_check_draft_tree_state_on_cuda)
+
+
 def _bind_sampled_dspark_drafter(
     saver, make_sampler, *, sampling_stream: str, prefill_only: bool
 ):

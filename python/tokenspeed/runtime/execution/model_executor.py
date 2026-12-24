@@ -1025,24 +1025,27 @@ class ModelExecutor:
             )
         resolve_tree_support(self.attn_backend, self.draft_attn_backend)
         config = self.config
-        self.tree_spec = TreeSpec(
-            TreeSpecConfig(
-                topk=config.spec_topk,
-                num_steps=config.spec_num_steps,
-                num_nodes=config.spec_num_tokens,
-            ),
-            max_bs=max_bs,
-            device=torch.device(self.device),
-        )
-        self.runtime_states.init_draft_trees(config.spec_num_tokens)
-        self.attn_backend.bind_tree_verify(
-            TreeVerifyInputs(
-                self.tree_spec.mask_buf,
-                config.spec_num_tokens,
-                parent=self.tree_spec.parent_buf,
+        # Tree state and the drafter's tree buffers (bind_tree) persist
+        # across memory saver releases, as the drafter itself does.
+        with self.memory_saver_adapter.named_region("runtime_states"):
+            self.tree_spec = TreeSpec(
+                TreeSpecConfig(
+                    topk=config.spec_topk,
+                    num_steps=config.spec_num_steps,
+                    num_nodes=config.spec_num_tokens,
+                ),
+                max_bs=max_bs,
+                device=torch.device(self.device),
             )
-        )
-        self.drafter.bind_tree(self.tree_spec)
+            self.runtime_states.init_draft_trees(config.spec_num_tokens)
+            self.attn_backend.bind_tree_verify(
+                TreeVerifyInputs(
+                    self.tree_spec.mask_buf,
+                    config.spec_num_tokens,
+                    parent=self.tree_spec.parent_buf,
+                )
+            )
+            self.drafter.bind_tree(self.tree_spec)
 
     def _compact_accepted_tree(
         self, bs: int, logits_output: LogitsProcessorOutput
