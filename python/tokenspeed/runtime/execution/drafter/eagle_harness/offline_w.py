@@ -26,7 +26,7 @@ curves; t(W, L) a settled round's logged host time at width R (W if well
 measured, else the widest well-measured width) plus measure_run's verify cost
 difference cost(W, L) - cost(R, 0). Batch sizes whose cost data verified the
 full window (all of them without that record) score the full window alone and
-cap nothing."""
+cap nothing, as do those whose cost sweep never ran the window's verify graph."""
 
 from __future__ import annotations
 
@@ -48,9 +48,16 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
     read_full_window,
     verify_graph_width,
+    verify_graph_widths,
 )
 
-__all__ = ["build_w_table", "compact_w_table", "main", "parse_accept_logs"]
+__all__ = [
+    "build_w_table",
+    "compact_w_table",
+    "main",
+    "parse_accept_logs",
+    "unpriced_windows",
+]
 
 # Rounds a (batch size, verify width)'s logged time needs to count.
 MIN_ROUNDS = 20
@@ -147,6 +154,21 @@ def _interp(points: dict[int, float], w: int) -> float | None:
     return points[a] + (points[b] - points[a]) * (w - a) / (b - a)
 
 
+def unpriced_windows(
+    cost_data: dict[int, BatchCost], verify_num: int, full_window: Container[int]
+) -> dict[int, int]:
+    """Batch sizes (not ``full_window``) whose cost sweep stops at or below the
+    widest verify graph under the window, with their widest cost width: no cost
+    prices the window's graph, so a cap there was never compared with it."""
+    below = verify_graph_widths(verify_num, full_only=False)[:-1]
+    if not below:
+        return {}
+    widest = {bs: max(_verify_ms(c, 0)) for bs, c in cost_data.items()}
+    return {
+        bs: w for bs, w in widest.items() if bs not in full_window and w <= below[-1]
+    }
+
+
 def build_w_table(
     cost_data: dict[int, BatchCost],
     accept: dict[int, dict[int, dict]],
@@ -159,20 +181,22 @@ def build_w_table(
 ) -> tuple[WTable, dict[int, list[dict[int, tuple[float, float, float]]]]]:
     """Per batch size with cost data and a ``min_rounds`` curve, and per context
     bucket, the verify graph width with the most accepted tokens per round ms (a
-    ``full_window`` batch scores the full window alone). Returns the table and the
+    ``full_window`` batch scores the full window alone; an
+    :func:`unpriced_windows` batch caps nothing). Returns the table and the
     report."""
     # Interval n - 1 of n starts at n * step (and holds longer contexts).
     max_context = max_context or max(
         len(c.intervals) * c.cache_length_step for c in cost_data.values()
     )
     buckets = max_context // step + 1
+    unpriced = unpriced_windows(cost_data, verify_num, full_window)
     rows, report = [], {}
     for bs in sorted(accept):
         cost = cost_data.get(bs)
         logged = accept[bs]
         measured = {w: e for w, e in logged.items() if e["rounds"] >= min_rounds}
         curves = [w for w, e in logged.items() if e["al"]]
-        if cost is None or not measured or not curves:
+        if cost is None or bs in unpriced or not measured or not curves:
             continue
         # The widest well-measured curve, with wider widths from wider verifies.
         al: dict[int, float] = {}
@@ -233,15 +257,16 @@ def build_w_table(
             report[bs] = scores
     if not rows:
         raise ValueError(
-            "verify width table: no batch size has cost data and an acceptance "
-            f"curve of {min_rounds}+ rounds"
+            "verify width table: no batch size has cost data on the window's "
+            f"verify graph and an acceptance curve of {min_rounds}+ rounds"
         )
-    # A full-window batch caps nothing; its row keeps the caps below it out.
+    # A full-window or unpriced batch caps nothing; its row keeps the caps below
+    # it out.
     scored = {bs for bs, _ in rows}
     rows += [
         (bs, (verify_num,) * buckets)
         for bs in cost_data
-        if bs in full_window and bs not in scored
+        if (bs in full_window or bs in unpriced) and bs not in scored
     ]
     return WTable(step=step, rows=tuple(sorted(rows))), report
 
@@ -307,6 +332,13 @@ def main(argv: list[str] | None = None) -> None:
             f"warning: round time not monotone in the batch size: {line}",
             file=sys.stderr,
         )
+    unpriced = unpriced_windows(cost_data, verify_num, full_window)
+    for bs, widest in sorted(unpriced.items()):
+        print(
+            f"warning: bs{bs}'s cost data times verify widths up to {widest}, none "
+            f"on the window-{verify_num} verify graph: its row caps nothing",
+            file=sys.stderr,
+        )
     table, report = build_w_table(
         cost_data, accept, verify_num=verify_num, step=a.step,
         max_context=a.max_context, min_rounds=a.min_rounds, full_window=full_window,
@@ -329,6 +361,7 @@ def main(argv: list[str] | None = None) -> None:
         "verify_num": verify_num,
         "min_rounds": a.min_rounds,
         "full_window_batch_sizes": sorted(full_window),
+        "unpriced_window_batch_sizes": sorted(unpriced),
         "nonmonotone_round_times": suspect,
     }
     print(json.dumps(data))

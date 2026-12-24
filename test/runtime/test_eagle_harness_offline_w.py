@@ -45,6 +45,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.offline_w import (  # no
     build_w_table,
     compact_w_table,
     parse_accept_logs,
+    unpriced_windows,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # noqa: E402
     VerifyCaps,
@@ -212,8 +213,10 @@ def test_build_costs_a_verify_past_the_widest_measured_width() -> None:
     assert report[16][0][32][1] == 40.0
     assert report[16][0][16][1] == 30.0
     # Cost data up to a rung (16): the w32 verify's graph is not measured, so
-    # the batch gets no row.
+    # the batch is not scored, and caps nothing.
     data = {16: _cost([{1: 15.0, 4: 15.0, 8: 21.0, 16: 23.0}])}
+    assert unpriced_windows(data, 32, ()) == {16: 16}
+    assert unpriced_windows(data, 32, {16}) == {} == unpriced_windows(data, 8, ())
     with pytest.raises(ValueError):
         build_w_table(data, accept, verify_num=32, full_window=(), step=1024)
     data[4] = _cost([{1: 10.0, 8: 10.5, 16: 11.0, 32: 12.0}])
@@ -221,7 +224,7 @@ def test_build_costs_a_verify_past_the_widest_measured_width() -> None:
     table, report = build_w_table(
         data, accept, verify_num=32, full_window=(), step=1024
     )
-    assert [bs for bs, _ in table.rows] == [4] and set(report) == {4}
+    assert set(report) == {4} and table.rows[1] == (16, (32, 32))
 
 
 def test_build_scores_the_graph_widths_only() -> None:
@@ -432,6 +435,39 @@ def test_build_cli_keeps_an_unscored_full_window_row(tmp_path, monkeypatch) -> N
     assert written["caps"] == {"64": [8], "96": [16]}
     table = WTable.from_json(written)
     assert table.cap(64, 0, 16) == 8 and table.cap(96, 0, 16) == 16
+
+
+def test_build_cli_caps_nothing_where_the_cost_sweep_misses_the_window(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    # Window 12 logs; bs16's cost sweep stops at 8, the widest graph under 12, so
+    # no cost prices the w12 verify: scored, bs16 would cap at 8 (its only
+    # candidate) though its logs favor 12.
+    data = {
+        4: _cost([{1: 9.0, 8: 10.0, 16: 14.0}]),
+        16: _cost([{1: 15.0, 2: 15.0, 4: 15.0, 8: 18.0}]),
+    }
+    monkeypatch.setattr(offline_w, "load_cost_data", lambda path: data)
+    log = tmp_path / "acc_w12.log"
+    log.write_text(
+        "x EAGLE-Harness accept curves: window 12: "
+        + _curves(4, 12, 100, 15.0, {1: 1.0, 8: 3.0, 12: 3.2})
+        + " | "
+        + _curves(16, 12, 100, 20.0, {1: 1.0, 8: 3.0, 12: 5.0})
+        + " | "
+        + _curves(16, 8, 100, 19.0, {1: 1.0, 8: 3.0})
+        + "\n"
+    )
+    run = tmp_path / "run"
+    for bs in data:
+        write_full_window(str(run / "cost" / f"bs_{bs}"), False)
+    offline_w.main(["build", "--run-dir", str(run), "--accept-log", str(log)])
+    written = json.loads((run / run_dir_w_table(12)).read_text())
+    # bs4: 3.0 / (15 + 10 - 12) ms at 8 beats 3.2 / 15 ms at 12.
+    assert written["caps"] == {"4": [8], "16": [12]}
+    assert written["meta"]["unpriced_window_batch_sizes"] == [16]
+    err = capsys.readouterr().err
+    assert "bs16's cost data times verify widths up to 8" in err and "bs4" not in err
 
 
 def test_the_builder_loads_no_device_kernels() -> None:
