@@ -760,9 +760,16 @@ def fin_to_owners(
     """Fin task ``task`` (:func:`_fin_values`) put into the owner rank's
     ``RED`` slot of this rank, as scat would: the next sum in the same
     launch reads it from there."""
+    _, _, y = _fin_values(mb, task, base, SRC, KP, CPART, COLS, STAGE)
+    put_owner(mb, task, y, COLS, RANK, RED)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def put_owner(mb, task, y, COLS: gl.constexpr, RANK: gl.constexpr, RED: gl.constexpr):
+    """Publish the BF16 partial y to the sum owner in the destination mailbox."""
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
-    r2, c2, y = _fin_values(mb, task, base, SRC, KP, CPART, COLS, STAGE)
     pairs: gl.constexpr = gl.BlockedLayout(
         [1, 2], [64 // (COLS // 2), COLS // 2], [gl.num_warps(), 1], [1, 0]
     )
@@ -779,4 +786,3 @@ def fin_to_owners(
     mb.put_peer(
         RED, col0 // OWNED, mb.row_offset(r) + at, word, mask=(r < R) & (p >= 0)
     )
-    mb.stamp(STAGE, trace.END)

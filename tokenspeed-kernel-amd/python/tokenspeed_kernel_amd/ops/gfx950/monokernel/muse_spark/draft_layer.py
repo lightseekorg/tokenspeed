@@ -326,6 +326,7 @@ def gluon_muse_spark_draft_layer_gfx950(
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
     LAST: gl.constexpr,
+    CHAINED: gl.constexpr,
 ):
     """One step of draft layer ``layer`` on rank ``RANK`` (see the module
     docstring and :func:`launch_gluon_muse_spark_draft_layer_gfx950`).
@@ -351,7 +352,7 @@ def gluon_muse_spark_draft_layer_gfx950(
     G: gl.constexpr = schedule.grid(PLAN)
     # The attention half.
     task, active = schedule.stage_task(PLAN, "iscat")
-    if active:
+    if active and (not CHAINED or layer == 0):
         draft_mlp.scat_stage(mb, task, x, RANK, "ared", "iscat")
     r_lo = draft_mlp.residual_zeros()
     r_hi = draft_mlp.residual_zeros()
@@ -562,6 +563,20 @@ def gluon_muse_spark_draft_layer_gfx950(
         task, active = schedule.stage_task(PLAN, "fout")
         if active:
             fout_stage(mb, task, normed)
+    elif CHAINED and active:
+        cols: gl.constexpr = draft_mlp.FIN_COLS
+        r, c, y = draft_mlp._fin_values(
+            mb, task, m_base, "dpart", draft_mlp.DOWN_KPARTS, "cpart", cols, "fin"
+        )
+        # The layouts agree across layers, including the last. A put for
+        # layer i+1 reuses i-1's copy. To reach fin in i this rank needed
+        # every rank's sum of squares from i, so every rank has already
+        # finished i-1. The next launch consumes this put in its input sum.
+        dst_peers = mailbox.Peers(peers.deltas, parity ^ 1)
+        dst = mailbox.Mailbox(scratch, mb.tag + 1, PLAN, table_, dst_peers)
+        draft_mlp.put_owner(dst, task, y, cols, RANK, "ared")
+        gl.store(out + r * H + c, y.to(gl.bfloat16))
+        mb.stamp("fin", trace.END)
     elif active:
         draft_mlp.fin_stage(
             mb,
@@ -617,12 +632,17 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
     layer: int,
     trace_buf,
     compile_only: bool,
+    chained: bool,
 ) -> None:
     """One step of a packed draft layer for the blocks of one or two
     requests (8 rows each, request by request), on every rank of the TP8
     group at once (the launches exchange values).
 
     Args:
+        chained: True only for all ``DRAFT_LAYERS`` in order, sharing one step,
+            scratch, peer group and width. Only layer 0 reads x. Later
+            layers consume the partials published by the preceding launch,
+            so the caller must not transform them between layers.
         weights: From :func:`pack_draft_layer`.
         x: BF16 ``[rows, 8192]``: this rank's partial of the layer input
             (the previous layer's MLP partial, or the embedding's).
@@ -671,6 +691,8 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
     ):
         raise ValueError(f"page_table: int32 [>= {requests}, pages], rows contiguous")
     last = normed is not None
+    if chained and last != (layer == int(DRAFT_LAYERS) - 1):
+        raise ValueError("only layer 4 runs the final norm in a chained draft")
     if (out is None) != last or (final_gain is not None) != last:
         raise ValueError("either out, or (the last layer) final_gain and normed")
     owned, hidden = int(OWNED), int(HIDDEN)
@@ -758,6 +780,7 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
             plan.key,
             w.rank,
             last,
+            chained,
         )
 
     kernel = gluon_muse_spark_draft_layer_gfx950.warmup(

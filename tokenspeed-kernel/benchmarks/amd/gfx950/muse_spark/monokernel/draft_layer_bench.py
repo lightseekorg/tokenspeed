@@ -102,6 +102,7 @@ def worker(rank: int, port: int, args) -> None:
             layer=i % LAYERS,
             trace_buf=trace_buf,
             compile_only=False,
+            chained=False,
         )
 
     # Compile both binaries (the last layer's is another) before the capture.

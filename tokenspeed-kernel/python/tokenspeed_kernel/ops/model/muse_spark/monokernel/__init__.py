@@ -510,6 +510,7 @@ def muse_spark_draft_layer_decode(
     peer_bases: torch.Tensor,
     layer_index: int,
     compile_only: bool,
+    chained: bool,
 ) -> None:
     """One step of a packed DFlash2 draft layer for the blocks of one or two
     requests (8 rows each, request by request), on every rank of the TP8
@@ -543,6 +544,10 @@ def muse_spark_draft_layer_decode(
             (CUDA graph safe: the kernel reads it on device).
         peer_bases: int64 ``[8]`` Iris heap bases of the group's ranks.
         layer_index: Draft layer index, below 5.
+        chained: Run all five layers consecutively on every rank, with the
+            same width, scratch and step. Only layer 0 reads x. Later layers
+            consume the unchanged partial published by their predecessor.
+            False for an independent layer that reads x itself.
         compile_only: Only compile the launch for these operands, without
             running it: compile on every rank, synchronize the ranks, then
             launch (a launch polls its peers for about a minute before it
@@ -568,6 +573,7 @@ def muse_spark_draft_layer_decode(
         peer_bases=peer_bases,
         layer_index=layer_index,
         compile_only=compile_only,
+        chained=chained,
     )
 
 
