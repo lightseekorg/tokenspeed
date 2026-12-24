@@ -888,6 +888,74 @@ fn empty_prefill_shards_join_parallel_retirement() {
 }
 
 #[test]
+fn pending_drop_fences_a_late_input_but_cannot_revoke_a_destination() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let (server, mut encoder) = sender(&library, &source);
+    let id = Bytes::from(encoder.shared.sender_id.clone());
+    let drop = crate::epd::drop_pending_frames(&id, u64::MAX);
+    encoder.shared.handle(&drop, &encoder.queues);
+    assert!(!encoder.begin(u64::MAX));
+
+    // Neither a retry directed to a previous process at this endpoint nor
+    // a notification after publication may cancel this transfer.
+    let pool = vec![0; BYTES];
+    let mut prefill = receiver(&library, &pool, Duration::from_secs(5), 1);
+    assert!(encoder.begin(1));
+    let stale = crate::epd::drop_pending_frames(&Bytes::from_static(b"old"), 1);
+    encoder.shared.handle(&stale, &encoder.queues);
+    assert_eq!(encoder.readiness(1), Readiness::Waiting);
+    prefill.stage("published", &[item(&server, 1)]);
+    publish(&mut prefill, &encoder, 1);
+    let late = crate::epd::drop_pending_frames(&id, 1);
+    encoder.shared.handle(&late, &encoder.queues);
+    assert_eq!(encoder.readiness(1), Readiness::Ready);
+    encoder.send(chunk(&source, 1));
+    land(&mut prefill);
+    assert_eq!(pool, source);
+    prefill.release(&[0]);
+}
+
+#[test]
+fn an_unpublished_input_is_cancelled_even_if_the_first_notice_is_lost() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let (server, mut encoder) = sender(&library, &source);
+    let (incoming, messages) = mpsc::channel();
+    let remote = crate::Sockets::start("127.0.0.1", incoming).unwrap();
+    http::put_json(
+        &format!("http://127.0.0.1:{}/route", server.port()),
+        &json!({"role": "Prefill", "world_size": 1, "dp_size": 1,
+            "rank_ip": "127.0.0.1", "rank_port": remote.port(), "engine_rank": 0,
+            "epd_sender_id": encoder.shared.sender_id}),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool = vec![0; BYTES];
+    let mut prefill = receiver(&library, &pool, Duration::from_secs(60), 1);
+    assert!(encoder.begin(42));
+    prefill.stage("unpublished", &[item(&server, 42)]);
+    // Fail without polling or waiting for the connect thread.
+    prefill.settle(&[0]);
+    assert!(!prefill.awaiting_release());
+    let notice = || loop {
+        let frames = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        if !is_registration(&frames) {
+            break frames;
+        }
+    };
+    let lost = notice();
+    let retry = notice();
+    assert_eq!(retry, lost);
+    encoder.shared.handle(&retry, &encoder.queues);
+    encoder.shared.handle(&retry, &encoder.queues);
+    assert_eq!(encoder.readiness(42), Readiness::Cancelled);
+    encoder.timed_out(42);
+    assert_eq!(encoder.concluded(), [42]);
+    assert!(!encoder.begin(42));
+}
+
+#[test]
 fn lost_retirement_replies_keep_the_slot_until_a_retry_is_answered() {
     let library = NativeLibrary::new();
     let server = BootstrapServer::start(0, Registry::Addresses).unwrap();
@@ -904,7 +972,11 @@ fn lost_retirement_replies_keep_the_slot_until_a_retry_is_answered() {
     .unwrap();
     let pool = vec![0x5a; BYTES];
     let mut prefill = receiver(&library, &pool, Duration::from_secs(60), 1);
-    prefill.stage("unacknowledged", &[item(&server, 30)]);
+    // This sender advertised no pending-drop support. Only the published
+    // lease should get cancellation frames, even with an unpublished sibling.
+    let mut sibling = item(&server, 32);
+    sibling.index = 1;
+    prefill.stage("unacknowledged", &[item(&server, 30), sibling]);
     let mut published = None;
     wait(|| {
         prefill.poll();

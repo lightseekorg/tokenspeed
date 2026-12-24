@@ -66,14 +66,15 @@ def plans_of(
     layers: dict[int, dict],
     launches: list[tuple[int, int]],
     check_parity: bool,
-    flags: dict[str, bool] | None,
+    flags: dict | None,
 ):
     """``plan_of(layer)`` for :func:`stuck.decode`: the plan of each
     compiled ``(rows, chain)`` launch of layer ``layer`` (its kind from
     ``layers``: ``{"full": bool}``), with ``flags`` (``layer_plan``'s
-    ``warm_next``, ``own_qkvg`` and ``next_qkvg`` of every launch), or with
-    :func:`served_flags` when ``flags`` is None. ``check_parity`` (the layer
-    bench's launches check it; serving's do not) moves the regions."""
+    ``warm_next``, ``own_qkvg``, ``next_qkvg`` and ``standins`` of every
+    launch), or with :func:`served_flags` when ``flags`` is None.
+    ``check_parity`` (the layer bench's launches check it; serving's do not)
+    moves the regions."""
 
     def plan_of(layer: int):
         kind = layers.get(layer)
@@ -98,7 +99,7 @@ def describe(
     layers: dict[int, dict],
     launches,
     check_parity: bool,
-    flags: dict[str, bool] | None,
+    flags: dict | None,
 ) -> list[str]:
     """The records of buffer ``t`` (by CTA and wave) decoded under the
     launches' plans (:func:`plans_of`), one group a wait, the first stalled
@@ -113,13 +114,17 @@ def describe_file(path: str) -> list[str]:
     with open(f"{path}.json") as f:
         side = json.load(f)
     layers = {int(k): v for k, v in side["layers"].items()}
-    # Only a writer whose launches do not follow serving's rule sets flags.
+    # Only a writer whose launches do not follow serving's rule sets flags. A
+    # plan holds its standins as a tuple, which JSON turns into a list.
+    flags = side.get("flags")
+    if flags is not None:
+        flags["standins"] = tuple(flags.get("standins", ()))
     return describe(
         stuck.read_file(path),
         layers,
         side["launches"],
         side["check_parity"],
-        side.get("flags"),
+        flags,
     )
 
 

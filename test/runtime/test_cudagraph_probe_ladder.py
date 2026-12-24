@@ -152,8 +152,11 @@ def _prefill_graph(buckets, *, decoder_buckets=None, context_len=4096, sizes=Non
     graph._encoders = {}
     graph._decoders = {}
     graph._run_encoder = lambda rows: ("encoded", rows)
-    graph._capture_bucket = lambda bucket, _wrapper, observer: _enter(observer, bucket)
-    graph._capture_encoder = graph._capture_bucket
+    graph.num_warmup = 3
+    graph._capture_bucket = lambda bucket, _wrapper, observer, *, num_warmup: _enter(
+        observer, bucket
+    )
+    graph._capture_encoder = lambda bucket, _wrapper, observer: _enter(observer, bucket)
     graph._capture_decoder = lambda statics, _rearm, _wrapper, observer: _enter(
         observer, statics
     )
@@ -405,7 +408,7 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
         order.append("rearm")
 
     if stage == "bucket":
-        graph._capture_bucket(8, wrapper, observer)
+        graph._capture_bucket(8, wrapper, observer, num_warmup=graph.num_warmup)
     elif stage == "encoder":
         graph._capture_encoder(8, wrapper, observer)
     else:
