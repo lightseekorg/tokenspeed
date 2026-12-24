@@ -2217,7 +2217,11 @@ gather scratch use the memory saver's workspace region.
 On Ascend 950, V4.1 DSpark and its target project the shared BF16 vocabulary
 weights directly into FP32 logits with the registered GEMM when the numerics
 envelope allows it. The draft Markov walk consumes those FP32 logits.
-DFlash2 retains a replicated head for its rank-local candidate selector.
+DFlash2 also shares cross-DP head shards: it gathers proposal hidden rows across
+the head's TP group (with eager idle ranks participating), selects per-shard
+top-k pairs (or exchanges full logits when the shard geometry does not qualify),
+exchanges those pairs back to owning DP ranks, and merges them locally. It
+retains a replicated head only when draft monokernels are active.
 
 Draft heads with uniform, unpadded vocabulary shards select shard-local
 value/ID pairs through the shared `vocab_shard_topk` sampling entry before

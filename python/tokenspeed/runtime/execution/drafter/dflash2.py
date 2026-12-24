@@ -196,7 +196,7 @@ class DFlash2(DFlash):
     @override
     def _configure_target_head(self) -> None:
         """Share a cross-DP target head unless monokernels need a local replica."""
-        if getattr(self.model, "monokernel_state", None) is not None:
+        if self.model.monokernel_state is not None:
             self._shares_dp_head = False
             self._head_max_bs = int(self.input_buffers.max_bs)
             self._replicate_head_over_attention_dp()
@@ -311,7 +311,7 @@ class DFlash2(DFlash):
 
     def _project_shared_shard_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Project gathered draft rows onto this rank's LM-head shard."""
-        fp8_head = getattr(self.model, "fp8_head", None)
+        fp8_head = self.model.fp8_head
         if fp8_head is not None:
             weight, scale = fp8_head
             return mv_fp8_weight(hidden_states, weight, scale)
