@@ -417,8 +417,11 @@ def test_decode_stages_at_qwen38_widths(m: int, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("with_shared", [False, True])
-def test_small_resident_groups_match_full_batch(with_shared: bool) -> None:
+def test_small_resident_groups_match_full_batch(with_shared: bool, monkeypatch) -> None:
     """Changing the gate/up tile width preserves shared and routed rows."""
+    # The tile width depends on the compute units. Fix them so that one row
+    # takes 32-column tiles and 18 rows 64-column ones on partitioned devices.
+    monkeypatch.setattr(mxfp4_gemm, "_num_cus", lambda device: 256)
     w = _weights(inter=SHARED_INTER)
     moe_process_weights(_plan(None, inter=SHARED_INTER), w)
     shared = _shared_expert(seed=3)[0] if with_shared else None
