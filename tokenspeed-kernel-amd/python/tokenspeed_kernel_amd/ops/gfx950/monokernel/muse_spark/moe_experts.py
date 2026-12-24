@@ -2960,7 +2960,8 @@ def _ex2_gather_lane(
     The picks of all ``S`` slots come from one reduction over the slot table
     (``union``), or past 8 rows from the CTA's table (``slot_picks``: the
     picks of :func:`lane_slots`, the same picks; up to 8 rows a placeholder).
-    A slot past the lane's last polls slot ``lane``. At 8 rows a row
+    A slot past the lane's last polls slot ``lane``, except with whole K
+    at 8 rows, where its wave skips the poll. At 8 rows a row
     without a pick polls row 0's pick 0 (:func:`_ex2_poll_indices_8`).
     At other widths it polls the slot's first routed row and masks the
     result to zero. Past 8 rows the scale polls' offsets and routed flags
@@ -3071,13 +3072,22 @@ def _ex2_gather_lane(
     else:
         row_s = gl.convert_layout(row, gl.SliceLayout(2, sl))[:, :, None]
         pick_s = gl.convert_layout(pick, gl.SliceLayout(2, sl))[:, :, None]
-        got, sc = mb.poll_many(
-            ("h1", "h1"),
-            (
-                mb.row_offset(row_w) + pick_w * H1W + v[None, None, :],
-                mb.row_offset(row_s) + pick_s * H1W + INTER // 8 + b[None, None, :],
-            ),
+        indices = (
+            mb.row_offset(row_w) + pick_w * H1W + v[None, None, :],
+            mb.row_offset(row_s) + pick_s * H1W + INTER // 8 + b[None, None, :],
         )
+        if R == 8 and not SPLIT:
+            # Both layouts assign slot k to wave k. ex2_finish skips the
+            # product of an absent slot, so no row reads that wave's LDS
+            # slice. Use the same slot assignment, including the XQ move.
+            gl.static_assert(S == nw and K0 == 0)
+            thread = gl.arange(0, 64 * nw, mailbox.lane_layout(nw))
+            slot_id = _ex2_slot(lane, thread // 64, count, LONE_DEAL, XQ_GIVES)
+            got, sc = mb.poll_many_waves(
+                ("h1", "h1"), indices, (slot_id < count).to(gl.int32)
+            )
+        else:
+            got, sc = mb.poll_many(("h1", "h1"), indices)
         if R != 8:
             got = gl.where(
                 gl.convert_layout(routed, gl.SliceLayout(2, wl))[:, :, None], got, 0

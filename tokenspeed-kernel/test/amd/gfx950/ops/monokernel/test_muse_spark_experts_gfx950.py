@@ -536,7 +536,12 @@ def _spawn(worker, nprocs: int, *args) -> None:
         # The last lone lane at 39 has one slot and one unused poll.
         (8, False, None, None, 39),
         (8, False, None, None, 40),
+        # At 57 experts only lane 0 needs its eighth slot. At 63
+        # every lane except lane 7 does. Exercise both ends of the
+        # per-wave poll mask against the regular path.
         (8, False, None, None, 56),
+        (8, False, None, None, 57),
+        (8, False, None, None, 63),
         (8, False, None, None, 64),
         # From 33 to 44 slots (5 to 8 rows) the lanes of lone slots take
         # those first (moe_experts._lane_slot); 35 and 38 above, and 33 at 5
