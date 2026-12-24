@@ -569,6 +569,7 @@ class DeepseekV3AttentionMLA(nn.Module):
         skip_rope: bool = False,
         q_lora_scale: float | None = None,
         kv_lora_scale: float | None = None,
+        rope_cache_position_count: int | None = None,
     ) -> None:
         """
         Args:
@@ -578,6 +579,10 @@ class DeepseekV3AttentionMLA(nn.Module):
                 such scale or it is folded into ``q_a_layernorm``'s weight.
             kv_lora_scale: Runtime multiplier applied to the latent after
                 ``kv_a_layernorm``; None as above.
+            rope_cache_position_count: Exact row count for a YaRN RoPE table
+                when the caller needs a size other than the native table (for
+                example, a DFlash2 MLA draft covering speculative positions
+                past the target context); None keeps ``get_rope``'s default.
         """
         super().__init__()
         self.mapping = mapping
@@ -742,6 +747,7 @@ class DeepseekV3AttentionMLA(nn.Module):
                 base=rope_theta,
                 rope_scaling=rope_scaling,
                 is_neox_style=False,
+                cache_position_count=rope_cache_position_count,
             )
 
             if rope_scaling:
