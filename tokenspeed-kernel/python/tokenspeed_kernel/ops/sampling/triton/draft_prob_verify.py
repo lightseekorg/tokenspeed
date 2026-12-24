@@ -53,7 +53,6 @@ __all__ = [
     "tree_verify_coins",
 ]
 
-_ZERO_BLOCK = 4096
 _RESIDUAL_BLOCK = 4096
 
 
@@ -73,7 +72,6 @@ def _target_probs_top_k_kernel(
     num_blocks: tl.constexpr,
     TOPK_PAD: tl.constexpr,
     NUM_BLOCKS_PAD: tl.constexpr,
-    ZERO_BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     pool_idx = tl.load(req_pool_indices_ptr + row // num_tokens_per_req)
@@ -106,11 +104,6 @@ def _target_probs_top_k_kernel(
     kept_p = tl.where(keep, tl.exp(scaled_logits - lse), 0.0)
 
     out_row = out_ptr + row.to(tl.int64) * out_row_stride
-    cols = tl.arange(0, ZERO_BLOCK)
-    for start in range(0, vocab_size, ZERO_BLOCK):
-        tl.store(out_row + start + cols, 0.0, mask=start + cols < vocab_size)
-    # The kept entries overwrite zeros other threads stored.
-    tl.debug_barrier()
     tl.store(out_row + top_ids, kept_p, mask=keep)
 
 
@@ -198,6 +191,8 @@ def target_probs_from_pools(
         BLOCK_SIZE=block_size,
         TOPK_PAD=top_k_pad,
         NUM_TOKENS_PER_REQ=num_tokens_per_req,
+        target_probs_ptr=out,
+        target_probs_row_stride=out.stride(0),
         num_warps=1 if block_size <= 1024 else 8,
     )
     _target_probs_top_k_kernel[(rows,)](
@@ -215,7 +210,6 @@ def target_probs_from_pools(
         num_blocks=num_blocks,
         TOPK_PAD=top_k_pad,
         NUM_BLOCKS_PAD=triton.next_power_of_2(num_blocks),
-        ZERO_BLOCK=_ZERO_BLOCK,
         num_warps=4,
     )
     return out
