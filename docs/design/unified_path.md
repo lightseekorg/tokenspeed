@@ -1513,6 +1513,12 @@ DSpark keep the declared table and extend it when the target's context plus
 speculative lookahead reaches past its last row. The additional rows use the
 same frequencies and allow a final block to finish at the advertised limit.
 
+DeepSeek V4.1 targets and their DSpark drafts share one table per frequency
+schedule. It covers the longer of the checkpoint's context and
+`--max-model-len`, extended by `spec_rope_positions`, because verify steps near
+the limit index positions past it. Admission is unchanged: requests still end
+at `--max-model-len`.
+
 ### Sampling positions are independent of the KV frontier
 
 `SamplingBatchInfo` borrows the accepted frontier (`valid_cache_lengths`)
