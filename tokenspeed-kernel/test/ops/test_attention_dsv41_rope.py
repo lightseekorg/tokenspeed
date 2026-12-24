@@ -30,7 +30,14 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
     index_key_norm_rope,
     index_query_rope_weights,
 )
-from tokenspeed_kernel.ops.attention.dsv41.triton import pack_index_inputs, rope_inplace
+from tokenspeed_kernel.ops.attention.dsv41.triton import (
+    _rope_pad_query,
+    _rope_pad_query_swa_insert,
+    pack_index_inputs,
+    rope_inplace,
+)
+from tokenspeed_kernel.ops.tuning import kernel_warmup
+from utils import assert_warmup_covers
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 
@@ -724,3 +731,105 @@ def test_rope_scatter_writes_far_pages_past_int32_bytes():
     )
     torch.testing.assert_close(i_far, i_ref, rtol=0, atol=0)
     assert torch.all(i_far[0] == 0xA7)
+
+
+@pytest.mark.parametrize("heads", [13, 48, 64, 96])
+@pytest.mark.parametrize("strided", [False, True])
+def test_rope_pad_query_coarsened_matches_reference_without_recompiling(heads, strided):
+    """Verify bit-exact RoPE padding and zero recompiles across CTA buckets."""
+    torch.manual_seed(613)
+    hp = 64 if heads <= 64 else 128
+    angles = torch.randn(4096, 32, device="cuda")
+    cache = torch.cat((angles.cos(), angles.sin()), dim=-1)
+
+    def run(tokens):
+        storage = torch.randn(
+            tokens,
+            heads * (2 if strided else 1),
+            512,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        values = storage[:, ::2] if strided else storage
+        positions = torch.arange(tokens, device="cuda", dtype=torch.int64) * 3 - 2
+        actual = dsv41.rope_pad_query(values, positions, cache, None)
+        expected = torch.zeros((tokens, hp, 512), device="cuda", dtype=torch.bfloat16)
+        expected[:, :heads] = _rope_reference(values, positions, cache)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            run(1)
+
+    assert_warmup_covers([_rope_pad_query], warm, run, (1, 16, 186, 744))
+
+
+def test_rope_pad_query_swa_scatter_warmup_covers_coarsen_buckets():
+    """Verify fused query RoPE + SWA scatter warms both CTA coarsen buckets."""
+    torch.manual_seed(617)
+    heads, hp, pages = 48, 64, 16
+    angles = torch.randn(4096, 32, device="cuda")
+    cache = torch.cat((angles.cos(), angles.sin()), dim=-1)
+    norm_weight = torch.randn(512, device="cuda", dtype=torch.bfloat16)
+
+    def run(tokens):
+        values = torch.randn(tokens, heads, 512, device="cuda", dtype=torch.bfloat16)
+        positions = torch.arange(tokens, device="cuda", dtype=torch.int32) - 1
+        swa = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16)
+        slots = (torch.arange(tokens, device="cuda", dtype=torch.int32) % 512) + 64
+        swa_cache = torch.zeros((pages, 64, 528), device="cuda", dtype=torch.uint8)
+        ref_cache = swa_cache.clone()
+        want = dsv41.rope_pad_query(values, positions, cache, None)
+        dsv41.swa_rope_scatter(
+            swa, positions, cache, ref_cache, slots, "swa", None, norm_weight, 1e-6
+        )
+        got = dsv41.rope_pad_query_swa_scatter(
+            values,
+            positions,
+            cache,
+            swa,
+            positions,
+            cache,
+            swa_cache,
+            slots,
+            "swa",
+            norm_weight,
+            1e-6,
+            hp,
+            None,
+        )
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+        torch.testing.assert_close(swa_cache, ref_cache, rtol=0, atol=0)
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            run(1)
+
+    assert_warmup_covers(
+        [_rope_pad_query, _rope_pad_query_swa_insert], warm, run, (1, 16, 186, 512)
+    )
+
+
+def test_rope_pad_query_large_offset():
+    """Verify 64-bit output element offsets past 2**31 in rope_pad_query."""
+    if torch.cuda.mem_get_info()[0] < 6 * 1024**3:
+        pytest.skip("large-offset test requires 6 GiB free")
+    torch.manual_seed(619)
+    tokens, heads = 65_600, 48
+    angles = torch.randn(256, 32, device="cuda")
+    cache = torch.cat((angles.cos(), angles.sin()), dim=-1)
+    out = None
+    try:
+        # Broadcast one token row (stride 0) so the test only allocates the
+        # 4.3 GiB output tensor while crossing 2**31 elements at the last row.
+        row = torch.randn(1, heads, 512, device="cuda", dtype=torch.bfloat16)
+        values = row.expand(tokens, heads, 512)
+        positions = torch.zeros(tokens, device="cuda", dtype=torch.int32)
+        positions[-1] = 17
+        out = dsv41.rope_pad_query(values, positions, cache, None)
+        expected_last = _rope_reference(row, positions[-1:], cache)[0]
+        torch.testing.assert_close(out[-1, :heads], expected_last, rtol=0, atol=0)
+        assert torch.count_nonzero(out[-1, heads:]) == 0
+    finally:
+        del out
+        torch.cuda.empty_cache()
