@@ -200,6 +200,10 @@ impl Intake for Queue {
     fn receive(&mut self, wait: Duration) -> Vec<Vec<Bytes>> {
         self.0.recv_timeout(wait).unwrap_or_default()
     }
+
+    fn closed(&self) -> bool {
+        false
+    }
 }
 
 /// Stops the loop however the driver ends, a panic included, so the loop's

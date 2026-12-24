@@ -595,7 +595,9 @@ fn intake_units(frames: &[Bytes]) -> u32 {
 /// a control call is answered as one this server does not take, and any
 /// other message is dropped.
 pub struct EncodeIntake {
+    engine_index: u16,
     messages: mpsc::Receiver<(Vec<Bytes>, OwnedSemaphorePermit)>,
+    closed: bool,
     outputs: OutgoingSender,
     runtime: Option<Runtime>,
 }
@@ -664,23 +666,55 @@ impl EncodeIntake {
             }
         });
         Ok(Self {
+            engine_index,
             messages,
+            closed: false,
             outputs,
             runtime: Some(runtime),
         })
+    }
+
+    /// The input task ended (its socket failed): note it once.
+    fn input_closed(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            tracing::error!(
+                engine_index = self.engine_index,
+                "the frontend's encode input socket closed; the encoder stops"
+            );
+        }
     }
 }
 
 impl Intake for EncodeIntake {
     fn receive(&mut self, wait: Duration) -> Vec<Vec<Bytes>> {
+        // What arrived before the input closed is still delivered first.
         let first = if wait.is_zero() {
-            self.messages.try_recv().ok()
+            match self.messages.try_recv() {
+                Ok(message) => Some(message),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.input_closed();
+                    None
+                }
+            }
         } else {
-            self.messages.recv_timeout(wait).ok()
+            match self.messages.recv_timeout(wait) {
+                Ok(message) => Some(message),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.input_closed();
+                    None
+                }
+            }
         };
         // Keep the permits until the entire batch has been selected.
         let batch: Vec<_> = first.into_iter().chain(self.messages.try_iter()).collect();
         batch.into_iter().map(|(frames, _)| frames).collect()
+    }
+
+    fn closed(&self) -> bool {
+        self.closed
     }
 }
 
@@ -721,7 +755,9 @@ mod tests {
         let (incoming, messages) = mpsc::channel();
         let (outputs, _sent) = tokio::sync::mpsc::unbounded_channel();
         let mut intake = EncodeIntake {
+            engine_index: 0,
             messages,
+            closed: false,
             outputs,
             runtime: None,
         };
@@ -742,6 +778,34 @@ mod tests {
         // Many references to one frame model a large multipart video.
         let video = vec![Bytes::from(vec![0; INTAKE_UNIT_BYTES]); INTAKE_UNITS + 1];
         assert_eq!(intake_units(&video) as usize, INTAKE_UNITS);
+    }
+
+    #[test]
+    fn a_closed_encode_intake_is_noticed_after_its_last_messages() {
+        for wait in [Duration::ZERO, Duration::from_secs(10)] {
+            let (incoming, messages) = mpsc::channel();
+            let (outputs, _sent) = tokio::sync::mpsc::unbounded_channel();
+            let mut intake = EncodeIntake {
+                engine_index: 0,
+                messages,
+                closed: false,
+                outputs,
+                runtime: None,
+            };
+            let capacity = std::sync::Arc::new(Semaphore::new(2));
+            let last = vec![Bytes::from_static(b"last-encode")];
+            let permit = capacity.clone().try_acquire_many_owned(1).unwrap();
+            incoming.send((last.clone(), permit)).unwrap();
+            // The input task ended.
+            drop(incoming);
+            assert_eq!(intake.receive(wait), [last]);
+            assert!(!intake.closed());
+            // A wait returns at once: nothing can arrive any more.
+            let started = std::time::Instant::now();
+            assert!(intake.receive(wait).is_empty());
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(intake.closed());
+        }
     }
 
     fn call(call_id: i64, method: &str, args: Vec<Value>) -> EngineRequest {
