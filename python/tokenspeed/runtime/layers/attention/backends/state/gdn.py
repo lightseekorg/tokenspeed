@@ -302,6 +302,13 @@ class GdnAttnBackend(CapacityPrefillBackend):
             and not self._defer_recurrent_state
         )
 
+    def packed_tree_verify_supported(self) -> bool:
+        """The shared base reads each request's leading nodes request-major
+        (``_tree_parents``, ``_verify_ancestors``, ``_verify_node_states``)
+        and commits the payload at their width (``set_verify_query_width``);
+        tested on GDN only (the Mamba2 kernels need NVIDIA)."""
+        return True
+
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_capturable
 
