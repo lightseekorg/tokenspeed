@@ -2364,9 +2364,8 @@ def _maybe_gluon_package_mxfp4_prefill(
             "package prefill activation_format must be e2m1 or e4m3, "
             f"got {activation_format}"
         )
-    if (
-        x_quantized is not None or isinstance(hidden_states, tuple)
-    ) and activation_format != "e2m1":
+    prequantized = x_quantized is not None or isinstance(hidden_states, tuple)
+    if prequantized and activation_format != "e2m1":
         raise ValueError("prequantized package input must use the E2M1 format")
     operands = _package_prefill_operands(
         w13_weight, w2_weight, w13_mx_scale, w2_mx_scale
@@ -2507,7 +2506,7 @@ def _maybe_gluon_package_mxfp4_prefill(
         not do_finalize
         and config.wide_tiles
         and b_layout == B_LAYOUT_GDOT128.value
-        and isinstance(hidden_states, tuple)
+        and prequantized
         and n_tokens in _LOCAL_ROUTE_MAP_ROWS.get(shape, ())
     ):
         local_route_map = torch.empty(
