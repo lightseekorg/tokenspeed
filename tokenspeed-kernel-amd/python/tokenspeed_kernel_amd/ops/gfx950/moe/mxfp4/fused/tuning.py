@@ -176,6 +176,10 @@ _GROUPED_MOE_CONFIGS = {
     for local_experts in (32, 64)
 }
 
+# Prequantized EP4 routes just above the route tiles fit in one histogram.
+# Use the existing shape key (hidden, intermediate, local/global experts, top-k).
+_LOCAL_ROUTE_MAP_ROWS = {(4096, 4096, 64, 256, 8): range(257, 289)}
+
 # SiTU package prefill, same key and entries; rows outside every range keep the
 # density-based fallback.
 _GROUPED_SITU_MOE_CONFIGS = {
