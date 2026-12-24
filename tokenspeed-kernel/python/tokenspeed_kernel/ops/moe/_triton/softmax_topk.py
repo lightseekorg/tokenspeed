@@ -46,6 +46,7 @@ def _softmax_topk_kernel(
     RENORMALIZE: tl.constexpr,
     ROUTED_SCALING_FACTOR: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    COMPACT_BF16: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     expert = tl.arange(0, BLOCK_EXPERTS)
@@ -64,12 +65,23 @@ def _softmax_topk_kernel(
     # Softmax preserves ordering, so route directly on logits. Packing the
     # ordered FP32 bits with the inverse expert id gives one bitonic top-k and
     # deterministic lowest-id tie breaking.
-    packed = (_float32_to_ordered_key(logits).to(tl.uint64) << 32) | (
-        BLOCK_EXPERTS - expert
-    ).to(tl.uint64)
-    packed = tl.where(valid, packed, 0)
-    selected = tl.topk(packed, TOPK_PAD, dim=0)
-    selected_ids = (BLOCK_EXPERTS - (selected & 0xFFFFFFFF).to(tl.int32)).to(tl.int32)
+    if COMPACT_BF16:
+        # A BF16 value widened to FP32 has 16 zero low bits. The ordered key
+        # flips them according to the sign, so they carry no extra rank bits.
+        # Use those bits for the same descending tie break as the wide path.
+        ordered = _float32_to_ordered_key(logits) & 0xFFFF0000
+        packed = ordered | (BLOCK_EXPERTS - expert).to(tl.uint32)
+        selected = tl.topk(tl.where(valid, packed, 0).to(tl.uint32), TOPK_PAD, dim=0)
+        selected_ids = BLOCK_EXPERTS - (selected & 0xFFFF).to(tl.int32)
+    else:
+        packed = (_float32_to_ordered_key(logits).to(tl.uint64) << 32) | (
+            BLOCK_EXPERTS - expert
+        ).to(tl.uint64)
+        packed = tl.where(valid, packed, 0)
+        selected = tl.topk(packed, TOPK_PAD, dim=0)
+        selected_ids = (BLOCK_EXPERTS - (selected & 0xFFFFFFFF).to(tl.int32)).to(
+            tl.int32
+        )
 
     rank = tl.arange(0, TOPK_PAD)
     selected_mask = rank < TOPK
@@ -170,6 +182,18 @@ def triton_softmax_topk(
     else:
         num_warps = 4
 
+    # Keep the original policy for wide precision, full softmax, large
+    # prefill batches and other platforms. Only small PPU router tiles use
+    # the narrower ordering key. The selected weights are still FP32.
+    compact_bf16 = (
+        router_logits.dtype == torch.bfloat16
+        and renormalize
+        and topk_pad == 8
+        and block_experts == 256
+        and tokens <= 256
+        and Platform.get().is_ppu
+    )
+
     _softmax_topk_kernel[(tokens,)](
         router_logits,
         weights,
@@ -187,6 +211,7 @@ def triton_softmax_topk(
         RENORMALIZE=renormalize,
         ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
         ENABLE_PDL=use_pdl,
+        COMPACT_BF16=compact_bf16,
         num_warps=num_warps,
         num_stages=1,
         **({"launch_pdl": True} if use_pdl else {}),

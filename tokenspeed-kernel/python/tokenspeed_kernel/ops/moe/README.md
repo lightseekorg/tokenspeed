@@ -17,6 +17,13 @@ weighted FP32 sum. With TP, the runtime first reduces the FP32 partial
 projections across the TP/EP group. With pure EP, it reduces the per-token
 weighted sum.
 
+## BF16 routing on PPU
+
+For 1–256 tokens, 129–256 experts and a renormalized top-k of 5–8,
+`triton_softmax_topk` packs the ordered BF16 score and expert tie-breaker
+into a 32-bit key. It reloads the selected logits for FP32 normalization.
+Other shapes and full-softmax routing keep the 64-bit key.
+
 ## Original block-scaled expert rows
 
 The shared Triton route table stores route IDs and expert counts as signed
