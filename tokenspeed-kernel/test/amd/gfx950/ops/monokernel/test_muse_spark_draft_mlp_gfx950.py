@@ -237,6 +237,7 @@ def _plan(rows: int) -> Plan:
         chain=rows,
         world=WORLD,
         peers=draft_mlp.PEERS,
+        words=("gpart",),
     )
 
 
@@ -258,6 +259,7 @@ def test_input_conv_reuses_the_previous_row_only_within_a_block(rows: int):
         rows=rows,
         chain=8,
         world=1,
+        words=("gpart",),
     ).only(("conv0",))
     device = torch.device("cuda")
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device=device)
