@@ -681,6 +681,37 @@ def test_the_dense_walk_draws_each_step_from_the_edges_it_follows(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_dflash2_greedy_walk_matches_dense_sampler(monkeypatch):
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    drafter, states = _dense_dflash2(monkeypatch, "cuda")
+    drafter.bind_sampling_backend(GreedySamplingBackend(_sampling_config("cuda")))
+    slots = drafter.input_buffers.state_write_req_pool_indices_buf[:2]
+    slots.copy_(torch.tensor([4, 1], device="cuda"))
+    ids, scores, anchors = _lattice()
+    ids.copy_(torch.tensor([[31, 0, 2], [6, 4, 3], [9, 8, 7]], device="cuda"))
+    scores.fill_(1.0)
+    scores[0, 1, 1, 0] = float("inf")
+    scores[1, 0, :, 2] = float("nan")
+    scores[1, 1, 1] = float("-inf")
+    scores[:, 2, 0, 1] = 2.0
+
+    # A strided score table takes the original per-step dense path.
+    strided = scores.transpose(-1, -2).contiguous().transpose(-1, -2)
+    expected = torch.empty(2, N, dtype=torch.int32, device="cuda")
+    drafter._sample_dense(ids, strided, anchors, expected)
+    expected_q = states.draft_probs[slots]
+    expected_ids = states.draft_sample_ids[slots]
+    states.draft_probs[slots, :-1] = -1
+    states.draft_sample_ids[slots] = -1
+
+    actual = torch.empty_like(expected)
+    drafter._sample_dense(ids, scores, anchors, actual)
+    assert torch.equal(actual, expected)
+    assert torch.equal(states.draft_probs[slots], expected_q)
+    assert torch.equal(states.draft_sample_ids[slots], expected_ids)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_dflash2_greedy_walk_replays_token_ties_and_new_write_slots(monkeypatch):
     from test.runtime.test_dflash_context_projection import _kernel_test_utils
 
@@ -730,7 +761,7 @@ def test_dflash2_greedy_walk_replays_token_ties_and_new_write_slots(monkeypatch)
     assert torch.equal(before_ids, states.draft_sample_ids)
 
     targets = torch.tensor(
-        [[0, 6, 9, 1], [31, 5, 7, 1]], dtype=torch.int32, device="cuda"
+        [[0, 6, 9, 1], [31, 5, 7, 1]], dtype=torch.int64, device="cuda"
     )
     _, lengths = backend.verify(
         LogitsProcessorOutput(next_token_logits=None, next_token_ids=targets.flatten()),

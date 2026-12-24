@@ -130,6 +130,8 @@ class DFlash2(DFlash):
                     "DFlash2 records a dense q over whole vocabulary rows that "
                     "hold every draft token"
                 )
+            # The DFlash2 lattice walk has one Triton implementation shared by
+            # CUDA and ROCm. Keep other backends on the registered dense sampler.
             self._greedy_dense = (
                 isinstance(sampling_backend, GreedySamplingBackend)
                 and self.runtime_states.draft_probs.is_cuda

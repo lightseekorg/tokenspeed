@@ -127,7 +127,7 @@ def dflash2_greedy_path(
 ) -> None:
     """Walk the dense verifier's greedy edges and publish its one-hot rows.
 
-    The selector gives distinct candidate IDs [B,S,K] and conditional scores
+    The selector gives 2 to 32 distinct candidate IDs [B,S,K] and conditional scores
     [B,S,K,K]. Each request starts from lane zero. Write its anchor and S
     tokens to tokens [B,S+1], recording q [pool,S+1,V] and sample_ids [pool,S]
     at write_slots [B]. Active slots are unique. Trailing padding rows share a
@@ -139,7 +139,7 @@ def dflash2_greedy_path(
     vocab = q.shape[-1]
     pool = q.shape[0]
     if (
-        not 2 <= k <= vocab
+        not 2 <= k <= min(vocab, 32)
         or scores.shape != (bs, steps, k, k)
         or anchors.shape != (bs,)
         or tokens.shape != (bs, steps + 1)

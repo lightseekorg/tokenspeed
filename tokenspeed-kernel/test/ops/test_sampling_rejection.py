@@ -41,6 +41,7 @@ from tokenspeed_kernel.numerics.torch.sampling import (
 from tokenspeed_kernel.ops.sampling.triton import (
     DRAFT_SAMPLE_OFFSET_SALT,
     TOP_K_DISABLED,
+    dflash2_greedy_path,
     dflash2_sample_path,
     dflash2_sample_step,
     gumbel_sample_from_pools,
@@ -442,6 +443,36 @@ def test_dflash2_sample_path_validates_step_and_score_shape(device: str) -> None
         dflash2_sample_step(ids, scores, *args, step=0)
     with pytest.raises(ValueError, match="scores shape"):
         dflash2_sample_path(ids, row, *args)
+
+
+def test_dflash2_greedy_path_records_past_int32_offset(device: str) -> None:
+    vocab = 65536
+    slot = (1 << 31) // (2 * vocab) + 1
+    required_bytes = (slot + 1) * 2 * vocab * 4
+    if torch.cuda.mem_get_info(device)[0] < required_bytes + (256 << 20):
+        pytest.skip("Need a proposal pool larger than 8 GiB")
+    q = torch.empty((slot + 1, 2, vocab), dtype=torch.float32, device=device)
+    sampled = torch.empty((slot + 1, 1), dtype=torch.int32, device=device)
+    q[-2:].fill_(-1)
+    sampled[-2:].fill_(-1)
+    tokens = torch.empty((1, 2), dtype=torch.int32, device=device)
+    dflash2_greedy_path(
+        torch.tensor([[[0, vocab - 1]]], device=device),
+        torch.tensor([[[[0.0, 1.0], [0.0, 1.0]]]], device=device),
+        torch.tensor([3], device=device),
+        tokens,
+        torch.empty(1, device=device),
+        torch.tensor([slot], device=device),
+        q,
+        sampled,
+        -2.0,
+    )
+    assert tokens.tolist() == [[3, vocab - 1]]
+    assert sampled[-2:].tolist() == [[-1], [vocab - 1]]
+    expected = torch.full_like(q[-2:], -1)
+    expected[1, 0].zero_()
+    expected[1, 0, -1] = 1
+    assert torch.equal(q[-2:], expected)
 
 
 def test_dflash2_sample_path_greedy_rows_match_the_old_walk(device: str) -> None:
