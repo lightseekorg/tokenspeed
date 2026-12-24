@@ -242,11 +242,13 @@ async fn tracked_inputs_require_support_at_registration() {
     let engine = thread::spawn(move || {
         let mut ready = ready();
         ready.declare_encoder();
-        let _intake = EncodeIntake::connect(&handshake, 0, ready, Duration::from_secs(20)).unwrap();
+        // The frontend can reject registration and close its sockets
+        // before the encoder finishes connecting its output socket.
+        let _ = EncodeIntake::connect(&handshake, 0, ready, Duration::from_secs(20));
     });
     assert!(matches!(
         listener.accept_encoder(Duration::from_secs(2)).await,
-        Err(ts_client::Error::Handshake(_))
+        Err(ts_client::Error::Handshake(reason)) if reason.contains("encode_input_window_v1")
     ));
     engine.join().unwrap();
 }

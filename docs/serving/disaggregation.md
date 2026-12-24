@@ -273,12 +273,16 @@ except BaseException:
 ```
 
 Start prefill alongside the writes so it can publish destinations as items
-arrive. `wait_sent()` waits only for the writes. The frontend recovers space
-per item once all ranks have released its pixels. Choose a release timeout
-long enough for the upload, prefill rendezvous and forward queue. If an
-input exceeds that timeout, the frontend withdraws it. A second interval
-without a receipt closes the connection. `frontend.wait_closed()` reports
-the reason.
+arrive. `wait_sent()` waits only for the writes. Set `send_timeout_s` long
+enough for the largest input. A failed or timed-out write closes the
+connection.
+
+The frontend recovers space per item once all ranks have released its
+pixels. Choose `release_timeout_s` to cover the upload, prefill rendezvous
+and forward queue. If an input exceeds that timeout, the frontend queues
+a withdrawal. Once the withdrawal is sent, the frontend waits another
+`release_timeout_s` for a receipt before closing the connection.
+`frontend.wait_closed()` reports the reason.
 
 ### Encoder embedding cache
 

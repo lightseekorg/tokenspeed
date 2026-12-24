@@ -55,7 +55,8 @@ pub enum InputError {
 enum Progress {
     Reserved,
     Sent(Instant),
-    Withdrawing(Instant),
+    WithdrawalQueued,
+    WithdrawalSent(Instant),
 }
 
 struct Entry {
@@ -350,7 +351,7 @@ impl Shared {
                 // A receipt or another withdrawal may have won the race.
                 if let Some(entry) = state.entries.get_mut(&ticket) {
                     if matches!(entry.progress, Progress::Sent(_)) {
-                        entry.progress = Progress::Withdrawing(Instant::now());
+                        entry.progress = Progress::WithdrawalQueued;
                         pending.push(ticket);
                     }
                 }
@@ -374,6 +375,11 @@ impl Shared {
                     .is_err()
                 {
                     break;
+                }
+                // Only a sent withdrawal can be overdue. The original
+                // receipt may already have arrived during the write.
+                if let Some(entry) = lock(&inputs.state).entries.get_mut(&ticket) {
+                    entry.progress = Progress::WithdrawalSent(Instant::now());
                 }
             }
         });
@@ -403,7 +409,7 @@ pub(super) async fn watch_inputs(shared: Arc<Shared>, limit: Duration) {
             for (&ticket, entry) in &state.entries {
                 match entry.progress {
                     Progress::Sent(at) if at.elapsed() >= limit => overdue.push(ticket),
-                    Progress::Withdrawing(at) if at.elapsed() >= limit => {
+                    Progress::WithdrawalSent(at) if at.elapsed() >= limit => {
                         shared.close(StreamError::Transport(
                             "encoder input release timed out after withdrawal".into(),
                         ));
@@ -416,5 +422,52 @@ pub(super) async fn watch_inputs(shared: Arc<Shared>, limit: Duration) {
         if !overdue.is_empty() {
             shared.withdraw_inputs(overdue);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_withdrawal_waiting_for_the_writer_cannot_time_out() {
+        let inputs = Inputs::new(EncoderCapacity { items: 1, bytes: 8 });
+        let shared = Arc::new(crate::client::tests::shared(Some(inputs)));
+        let inputs = shared.inputs.as_ref().unwrap();
+        let client = EngineClient {
+            shared: shared.clone(),
+            tasks: Vec::new(),
+        };
+        let reservation = client.try_reserve_inputs(&[8]).unwrap();
+        let ticket = reservation.tickets.start;
+        {
+            let mut state = lock(&inputs.state);
+            state.entries.get_mut(&ticket).unwrap().progress = Progress::Sent(Instant::now());
+        }
+
+        // Another upload owns the socket for several release intervals.
+        let writer = inputs.writer.lock().await;
+        shared.withdraw_inputs([ticket]);
+        let limit = Duration::from_millis(10);
+        assert!(
+            tokio::time::timeout(limit * 5, watch_inputs(shared.clone(), limit))
+                .await
+                .is_err()
+        );
+        assert_eq!(client.pending_inputs(), Some((1, 8)));
+
+        // The original input can retire before the withdrawal goes out.
+        let engine_index = shared.first_engine_index;
+        inputs.release(
+            EncodeInputsReleased {
+                engine_index,
+                tickets: vec![ticket],
+            },
+            engine_index,
+        );
+        drop(writer);
+        // Let the queued withdrawal observe the receipt.
+        let _writer = inputs.writer.lock().await;
+        assert!(client.try_reserve_inputs(&[8]).is_ok());
     }
 }

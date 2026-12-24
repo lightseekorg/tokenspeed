@@ -682,7 +682,8 @@ impl ClientListener {
     }
 
     /// Connect one encoder. Withdraw an overdue input after `release_timeout`
-    /// and close the connection if a second interval passes without a receipt.
+    /// and close the connection if no receipt arrives within the same
+    /// interval after sending the withdrawal.
     pub async fn accept_encoder(self, release_timeout: Duration) -> Result<EngineClient> {
         if self.config.num_engines != 1 || release_timeout.is_zero() {
             return Err(Error::InvalidRequest(
@@ -1328,19 +1329,15 @@ mod tests {
         assert_eq!(*closed.borrow(), Some(StreamError::EngineDead));
     }
 
-    /// A close that drains a stream after another close already published
-    /// ends it with the first close's reason, not its own: a submission that
-    /// raced the earlier drain still learns the reason the client closed for.
-    #[tokio::test]
-    async fn a_later_close_ends_drained_streams_with_the_first_reason() {
+    pub(super) fn shared(inputs: Option<Inputs>) -> Shared {
         use ts_wire::EngineCoreReadyResponse;
         use zeromq::{RouterSocket, Socket};
 
         let socket = RouterSocket::new();
         let (input, _input_recv) = socket.split();
         let (closed_tx, _) = watch::channel(None);
-        let shared = Shared {
-            inputs: None,
+        Shared {
+            inputs,
             engines: vec![Engine {
                 info: EngineInfo {
                     index: 7,
@@ -1361,7 +1358,15 @@ mod tests {
             closed_tx,
             round_robin: AtomicUsize::new(0),
             runtime: Handle::current(),
-        };
+        }
+    }
+
+    /// A close that drains a stream after another close already published
+    /// ends it with the first close's reason, not its own: a submission that
+    /// raced the earlier drain still learns the reason the client closed for.
+    #[tokio::test]
+    async fn a_later_close_ends_drained_streams_with_the_first_reason() {
+        let shared = shared(None);
         shared.close(StreamError::EngineDead);
 
         // A submission that passed its closed check before the first close
