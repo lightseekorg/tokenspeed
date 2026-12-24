@@ -173,10 +173,6 @@ def _bases(rows: int) -> dict[str, int]:
     }
 
 
-# The exported placement for a single request.
-BASES = _bases(int(BLOCK_ROWS))
-
-
 @functools.lru_cache(maxsize=None)
 def layer_plan(rows: int, last: bool) -> Plan:
     """The plan of a draft layer for ``rows`` token rows (one or two
@@ -437,6 +433,8 @@ def gluon_muse_spark_draft_layer_gfx950(
     # exchange. The subsequent norm poll must never block a sum producer.
     # Keep the tiles and their consumer in the same branch.
     gl.static_assert(not schedule.share_ctas(PLAN, "coef", "sum1"))
+    # Every CTA hosts an afin task, so a coef host runs its own below.
+    gl.static_assert(schedule.stage_tasks(PLAN, "afin") == G)
     coef, has_coef = schedule.stage_task(PLAN, "coef")
     task, active = schedule.stage_task(PLAN, "afin")
     if has_coef:
@@ -780,7 +778,6 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
 
 __all__ = [
     "BLOCK_ROWS",
-    "BASES",
     "DraftLayerWeights",
     "MAX_ROWS",
     "SPLITS",

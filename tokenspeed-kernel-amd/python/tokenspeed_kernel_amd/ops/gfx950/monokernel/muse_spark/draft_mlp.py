@@ -439,7 +439,8 @@ def proj_compute(
 ):
     """Task ``task`` of a projection from its weight tiles (:func:`proj_issue`)
     and input rows (:func:`proj_poll`): every row's FP32 partial into
-    ``DST [K part][N]``. Word regions use one flag per task in row 0."""
+    ``DST [K part][N]``, as tagged pairs. ``gpart`` holds plain words
+    instead, with one ``gflag`` a task for all rows."""
     R: gl.constexpr = schedule.rows(mb.plan)
     KP: gl.constexpr = K // KS
     kpart = task % KP
