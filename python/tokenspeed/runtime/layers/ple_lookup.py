@@ -431,22 +431,28 @@ class PLELookup(nn.Module):
 
     def gather_device(self, ids: torch.Tensor) -> torch.Tensor:
         """Read this rank's device table without reducing other ranks yet."""
-        from tokenspeed.runtime.layers.vocab_parallel_embedding import (
-            UnquantizedEmbeddingMethod,
-        )
-
         table = self.ngram_embedding
-        if (
-            self.embed_store_dtype == torch.float8_e4m3fn
-            and type(table.quant_method) is UnquantizedEmbeddingMethod
-            and table.weight.dtype == self.embed_store_dtype
-            and table.num_added_embeddings == 0
-            and ids.is_cuda
-            and ids.is_contiguous()
-            and table.weight.is_contiguous()
-            and ids.ndim == 2
-            and ids.shape[1] == self.ngram_heads
-        ):
+        # An FP8 table on a GPU gathers, scales and casts in one kernel. Other
+        # tables use the module lookup below.
+        if self.embed_store_dtype == torch.float8_e4m3fn and table.weight.is_cuda:
+            from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+                UnquantizedEmbeddingMethod,
+            )
+
+            # __init__ builds a plain FP8 row table and start() passes
+            # contiguous [tokens, ngram_heads] IDs on its device. Raise on a
+            # broken invariant (ple_device_gather checks the table dtype and
+            # layout, and the IDs' device and layout) rather than take the
+            # slower lookup.
+            if (
+                type(table.quant_method) is not UnquantizedEmbeddingMethod
+                or table.num_added_embeddings
+            ):
+                raise RuntimeError(
+                    "PLE FP8 table must be unquantized without added vocabulary"
+                )
+            if ids.ndim != 2 or ids.shape[1] != self.ngram_heads:
+                raise ValueError("PLE IDs must have shape [tokens, ngram_heads]")
             shard = table.shard_indices
             return ple_device_gather(
                 table.weight,
