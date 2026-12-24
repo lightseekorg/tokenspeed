@@ -1951,6 +1951,9 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 2.
 
+    Only the wide E2M1 tile supports streaming packed weight loads with
+    ``stream_weights=True``.
+
     ``out_initialized`` says ``out`` already holds its base rows (zeros or
     rows to add onto), so the atomic epilogue skips zeroing it and accumulates
     onto them.
@@ -2015,6 +2018,10 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     ``splitk not in {0, 1, None}``; ``sorted_weights=None``.
     """
     # Step 1: validate inputs and reject unsupported modes.
+    if stream_weights and (not wide_tile or a_format != "e2m1"):
+        raise ValueError(
+            "stream_weights requires the wide stage-2 tile with E2M1 input"
+        )
     if splitk not in (0, 1, None):
         raise NotImplementedError(f"splitk in {{0, 1}} expected, got {splitk!r}")
     if sorted_weights is None or sorted_weights.numel() == 0:

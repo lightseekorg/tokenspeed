@@ -3378,6 +3378,9 @@ def invoke_gluon_mxfp4_moe_stage1(
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 1.
 
+    Only the wide E2M1 tile supports streaming packed weight loads with
+    ``stream_weights=True``.
+
     ``num_warps`` explicitly selects the stage's subgroup geometry.
     ``wide_tile`` selects ``gluon_mxfp4_moe_stage1_e2m1_wide_gfx950`` (64-row x
     128-output tiles on 4 waves, three-slot activation ring, one-pass
@@ -3427,6 +3430,10 @@ def invoke_gluon_mxfp4_moe_stage1(
       ``dst_type != bfloat16``.
     """
     # Step 1: validate inputs and reject unsupported modes.
+    if stream_weights and (not wide_tile or a_format != "e2m1"):
+        raise ValueError(
+            "stream_weights requires the wide stage-1 tile with E2M1 input"
+        )
     if splitk not in (0, 1, None):
         raise NotImplementedError(
             "invoke_gluon_mxfp4_moe_stage1: splitk in {0, 1} expected "
