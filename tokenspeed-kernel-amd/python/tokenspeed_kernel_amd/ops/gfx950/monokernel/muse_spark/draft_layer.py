@@ -192,7 +192,7 @@ def layer_plan(rows: int, last: bool) -> Plan:
         chain=min(rows, BLOCK_ROWS),
         world=int(WORLD),
         peers=PEERS,
-        words=draft_attn.WORDS,
+        words=draft_attn.WORDS + ("gpart",),
     )
 
 

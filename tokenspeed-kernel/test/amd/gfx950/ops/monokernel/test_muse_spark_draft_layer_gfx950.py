@@ -38,6 +38,7 @@ if not is_cdna4():
 
 import muse_spark_standins as standins  # noqa: E402
 from monokernel_testing import payloads  # noqa: E402
+from monokernel_testing import words as plain_words  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -266,7 +267,17 @@ def _check(p, scratch, step, layer, host, rt, rank, rows, present) -> None:
     # Check all K parts before their reduction, including the final
     # gate/up round that only half of the CTAs execute.
     width = 2 * ref.INTER_RANK
-    parts = words("gpart", 16 * width).view(torch.float32).view(rows, 16, width)
+    assert torch.all(payloads(scratch, p, "gflag", 16 * width // 128, tag) == 1)
+    parts = (
+        torch.stack(
+            [
+                plain_words(scratch, p, "gpart", 16 * width, row=r).cpu()
+                for r in range(rows)
+            ]
+        )
+        .view(torch.float32)
+        .view(rows, 16, width)
+    )
     for k in range(16):
         cols = slice(k * 512, (k + 1) * 512)
         expected = hc[:, cols].float() @ host["gu_w"][:, cols].float().T

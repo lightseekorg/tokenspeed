@@ -54,7 +54,8 @@ norm, as in ``attn_tail``:
   ``(base0 + delta0) h[t] + (base1 + delta1) h[t - 1]`` within each block of
   8 rows, rounded once to BF16, into ``hc``.
 * gu, 896 tasks in rounds: gate/up (3584 + 3584 rows a rank, 112 MiB) in 56
-  groups of 128 rows x 16 K parts of 512, FP32 partials into ``gpart``.
+  groups of 128 rows x 16 K parts of 512. Each task writes FP32 words
+  into ``gpart`` and raises its own ``gflag`` for all token rows.
 * act, 112 tasks of 32 dimensions: the K parts' sums rounded to BF16, then
   ``silu(g) u`` rounded to BF16, into ``act``.
 * down, 448 tasks in rounds: down (8192 x 3584, 56 MiB) in 64 groups of 128
@@ -121,7 +122,7 @@ PEERS = ("red", "ss", "hin", "cpart")
 
 def regions() -> tuple[tuple[str, int], ...]:
     """The MLP half's regions as (name, int64 pairs): red, ss, hin, cpart, hc,
-    gpart, act, dpart."""
+    gpart, gflag, act, dpart."""
     world, owned, tasks = int(WORLD), int(OWNED), int(SUM_TASKS)
     return (
         ("red", world * owned // 2),  # BF16 pairs [source rank][owned column]
@@ -129,7 +130,8 @@ def regions() -> tuple[tuple[str, int], ...]:
         ("hin", int(HIDDEN) // 2),  # BF16 pairs of the whole MLP input
         ("cpart", int(COEF_KPARTS) * int(COEFS)),  # FP32 [K part][coefficient]
         ("hc", int(HIDDEN) // 2),  # BF16 pairs of the convolved MLP input
-        ("gpart", int(GU_KPARTS) * int(GU)),  # FP32 [K part][gate, up row]
+        ("gpart", int(GU_KPARTS) * int(GU) // 2),  # FP32 words
+        ("gflag", int(GU_KPARTS) * int(GU) // int(GU_ROWS)),
         ("act", int(INTER) // 2),  # BF16 pairs of silu(g) u
         ("dpart", int(DOWN_KPARTS) * int(HIDDEN)),  # FP32 [K part][column]
     )
@@ -157,9 +159,9 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
             int(GU_KPARTS) * int(GU) // int(GU_ROWS),
             gu,
             reads=("hc",),
-            writes=("gpart",),
+            writes=("gpart", "gflag"),
         ),
-        Stage("act", int(ACT_TASKS), act, reads=("gpart",), writes=("act",)),
+        Stage("act", int(ACT_TASKS), act, reads=("gpart", "gflag"), writes=("act",)),
         Stage(
             "down",
             int(DOWN_KPARTS) * int(HIDDEN) // int(DOWN_ROWS),
@@ -437,7 +439,7 @@ def proj_compute(
 ):
     """Task ``task`` of a projection from its weight tiles (:func:`proj_issue`)
     and input rows (:func:`proj_poll`): every row's FP32 partial into
-    ``DST [K part][N]``."""
+    ``DST [K part][N]``. Word regions use one flag per task in row 0."""
     R: gl.constexpr = schedule.rows(mb.plan)
     KP: gl.constexpr = K // KS
     kpart = task % KP
@@ -449,8 +451,15 @@ def proj_compute(
     out = gl.convert_layout(out, bl)
     r = gl.arange(0, RP, gl.SliceLayout(1, bl))[:, None]
     n = gl.arange(0, NR, gl.SliceLayout(0, bl))[None, :]
-    at = mb.row_offset(r) + kpart * N + group * NR + n
-    mb.put(DST, at, out.to(gl.int32, bitcast=True), mask=(r < R) & (n >= 0))
+    if DST == "gpart":
+        # One flag covers this task's NR columns of this K part in every
+        # row. Later rounds on the same CTA have distinct task numbers.
+        at = 2 * mb.row_offset(r) + kpart * N + group * NR + n
+        mb.store_words(DST, at, out, mask=(r < R) & (n >= 0))
+        mb.raise_flag("gflag", task)
+    else:
+        at = mb.row_offset(r) + kpart * N + group * NR + n
+        mb.put(DST, at, out.to(gl.int32, bitcast=True), mask=(r < R) & (n >= 0))
     mb.stamp(STAGE, trace.END)
 
 
@@ -612,10 +621,18 @@ def act_stage(mb, task, STAGE: gl.constexpr):
     q = gl.arange(0, ACT_COLS // 2, gl.SliceLayout(0, gl.SliceLayout(1, ll)))[
         None, None, :
     ]
-    at = mb.row_offset(gl.minimum(r, R - 1)) + k * GU + task * ACT_COLS + 2 * q
-    g_lo, g_hi, u_lo, u_hi = mb.poll_many(
-        ("gpart", "gpart", "gpart", "gpart"), (at, at + 1, at + INTER, at + INTER + 1)
-    )
+    # Each 32-column tile is inside one gate group and the matching up
+    # group. Wait for every K part of both groups before reading any row.
+    gl.static_assert(GU_ROWS % ACT_COLS == 0)
+    idx = gl.arange(0, 2 * GU_KPARTS, gl.BlockedLayout([1], [64], [nw], [0]))
+    at_group = task * ACT_COLS // GU_ROWS + (idx // GU_KPARTS) * (INTER // GU_ROWS)
+    mb.poll_flags("gflag", at_group * GU_KPARTS + idx % GU_KPARTS)
+    gl.barrier()
+    at = 2 * mb.row_offset(gl.minimum(r, R - 1)) + k * GU + task * ACT_COLS + 2 * q
+    g_lo = mb.load_words("gpart", at)
+    g_hi = mb.load_words("gpart", at + 1)
+    u_lo = mb.load_words("gpart", at + INTER)
+    u_hi = mb.load_words("gpart", at + INTER + 1)
     mb.stamp(STAGE, trace.READY)
     # The regular path's GEMV rounds gate and up to BF16 before silu * mul.
     lo_g = (
