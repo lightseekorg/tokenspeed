@@ -73,6 +73,7 @@ pub enum Registry {
 struct RankAddress {
     ip: Value,
     port: i64,
+    epd_sender_id: Option<String>,
     readiness: Option<(String, String)>,
 }
 
@@ -219,6 +220,7 @@ impl Table {
             self.ranks.entry(dp_group).or_default().insert(
                 tp_rank,
                 RankAddress {
+                    epd_sender_id: data["epd_sender_id"].as_str().map(str::to_owned),
                     readiness: data
                         .get("epd_readiness")
                         .map(|v| serde_json::from_value(v.clone()))
@@ -317,7 +319,11 @@ impl Table {
             .get(&dp_group)
             .and_then(|ranks| ranks.get(&engine_rank))
             .ok_or_else(|| internal("Bootstrap info not Found"))?;
-        Ok(json!({"rank_ip": address.ip, "rank_port": address.port}))
+        let mut route = json!({"rank_ip": address.ip, "rank_port": address.port});
+        if let Some(id) = &address.epd_sender_id {
+            route["epd_sender_id"] = json!(id);
+        }
+        Ok(route)
     }
 }
 

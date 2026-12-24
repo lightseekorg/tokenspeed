@@ -42,9 +42,12 @@
 //! when the room concludes, independently on each rank.
 
 mod cache;
+mod inputs;
 
 pub use cache::CachePlan;
 use cache::EmbeddingCache;
+use inputs::{Incoming, InputBudget, Message, Refusal};
+pub use inputs::{InputLease, InputLimits};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -59,7 +62,6 @@ use std::{
 use bytes::Bytes;
 use ts_collective::{Group, Mesh};
 use ts_pd::{EmbeddingChunk, EmbeddingSender, Readiness};
-use ts_wire::EncodeRequest;
 
 use crate::{
     codec::{Reader, Writer},
@@ -112,6 +114,13 @@ pub trait EncodeDataPlane {
 
     /// Forget admitted requests that will not be encoded.
     fn release(&mut self, admissions: &[u64]) -> Result<(), DataPlaneError>;
+
+    /// Return input capacity after all earlier encode and release operations
+    /// have returned. Asynchronous planes must enqueue these leases in order.
+    fn retire_inputs(&mut self, leases: Vec<InputLease>) -> Result<(), DataPlaneError> {
+        drop(leases);
+        Ok(())
+    }
 
     /// The encoded items whose rows reached their slots since the last
     /// call: each one's rows, or why it failed.
@@ -177,6 +186,7 @@ pub enum EncodeError {
 /// One admitted request, until its rows go to the sender.
 #[derive(Debug)]
 struct Admitted {
+    input: InputLease,
     key: Option<u64>,
     /// The data plane already holds the embedding, either at intake or
     /// through a cache hit committed at dispatch.
@@ -195,8 +205,9 @@ struct Admitted {
 /// The round as every rank agrees on it.
 #[derive(Debug)]
 struct Round {
+    available: InputLimits,
     stop: bool,
-    messages: Vec<Vec<Bytes>>,
+    messages: Vec<Message>,
     /// The send slots free on every rank.
     free: usize,
     /// Some rank has work in flight.
@@ -220,6 +231,7 @@ pub struct EncodeLoop<D: EncodeDataPlane, S: EmbeddingSender> {
     mesh: Mesh,
     /// The attention-TP group.
     group: Group,
+    inputs: InputBudget,
     next_admission: u64,
     requests: HashMap<u64, Admitted>,
     cache: EmbeddingCache,
@@ -236,7 +248,7 @@ pub struct EncodeLoop<D: EncodeDataPlane, S: EmbeddingSender> {
     /// What the first rank waits for a request before the next round.
     wait: Duration,
     metrics: Option<Arc<ts_metrics::EncoderMetrics>>,
-    last_snapshot: Option<(Instant, (usize, usize, usize))>,
+    last_snapshot: Option<(Instant, (usize, usize, usize), InputLimits)>,
 }
 
 impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
@@ -257,6 +269,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             intake,
             mesh,
             group,
+            inputs: InputBudget::new(InputLimits::default()),
             next_admission: 0,
             requests: HashMap::new(),
             cache: EmbeddingCache::new(0, 0, NonZeroU64::MIN),
@@ -269,6 +282,12 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             metrics: None,
             last_snapshot: None,
         }
+    }
+
+    /// Bound the pending media on each rank of this encoder.
+    pub fn with_input_limits(mut self, limits: InputLimits) -> Self {
+        self.inputs = InputBudget::new(limits);
+        self
     }
 
     /// Match this rank's device byte budget and the allocated Host arena.
@@ -300,7 +319,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                 return Ok(());
             }
             let mut moved = !round.messages.is_empty();
-            self.admit(round.messages)?;
+            self.admit(round.messages, round.available)?;
             moved |= self.drop_queued(&round.dropped)?;
             moved |= self.batch(round.free, &round.ready)?;
             moved |= self.hand_over()?;
@@ -321,12 +340,14 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             return;
         };
         let state = (self.queued.len(), self.encoding, self.sending.len());
-        if self.last_snapshot.is_some_and(|(at, previous)| {
-            previous == state && at.elapsed() < Duration::from_secs(1)
+        let inputs = self.inputs.used();
+        if self.last_snapshot.is_some_and(|(at, previous, usage)| {
+            previous == state && usage == inputs && at.elapsed() < Duration::from_secs(1)
         }) {
             return;
         }
-        self.last_snapshot = Some((Instant::now(), state));
+        metrics.pending_inputs(inputs.items, inputs.bytes);
+        self.last_snapshot = Some((Instant::now(), state, inputs));
         let oldest = self.queued.front().map_or(0.0, |id| {
             self.requests[id].queued_at.elapsed().as_secs_f64()
         });
@@ -345,8 +366,13 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
     fn exchange(&mut self, stop: bool, messages: Vec<Vec<Bytes>>) -> Result<Round, EncodeError> {
         let (free, busy) = (self.free.len(), self.busy());
         let (ready, dropped) = self.hand_over_states();
+        let messages = messages
+            .into_iter()
+            .map(|frames| self.inputs.receive(frames));
         if self.group.size() == 1 {
+            let messages = messages.map(Message::Input).collect();
             return Ok(Round {
+                available: self.inputs.available(),
                 stop,
                 messages,
                 free,
@@ -355,9 +381,13 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                 dropped,
             });
         }
+        let messages: Vec<_> = messages.collect();
+        let available = self.inputs.available();
         let mut part = Writer::new();
         part.flag(busy);
         part.count(free);
+        part.count(available.items);
+        part.u64(available.bytes);
         // `ready` is bounded by outstanding asks (each implies a leased
         // receive slot on the asking ranks) plus retries of a room that is
         // already ready; a waiting duplicate stays out, and a terminal one
@@ -376,9 +406,19 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         if self.group.index() == 0 {
             part.flag(stop);
             part.count(messages.len());
-            for frames in &messages {
-                part.count(frames.len());
-                for frame in frames {
+            for input in &messages {
+                let refused = input.overloaded_room(available);
+                part.flag(refused.is_some());
+                if let Some(room) = refused {
+                    part.u64(room);
+                    continue;
+                }
+                part.flag(input.bytes.is_some());
+                if let Some(bytes) = input.bytes {
+                    part.u64(bytes);
+                }
+                part.count(input.frames.len());
+                for frame in &input.frames {
                     part.bytes(frame);
                 }
             }
@@ -387,8 +427,9 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         // must join this rendezvous, so the configured budget also applies here.
         let parts = self.mesh.all_gather(&self.group, &part.finish())?;
         let mut round = Round {
-            stop: false,
-            messages: Vec::new(),
+            available,
+            stop,
+            messages: messages.into_iter().map(Message::Input).collect(),
             free,
             busy: false,
             ready,
@@ -398,6 +439,10 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             let mut reader = Reader::new(part);
             round.busy |= reader.flag().ok_or(EncodeError::Exchange)?;
             round.free = round.free.min(reader.count().ok_or(EncodeError::Exchange)?);
+            round.available.intersect(InputLimits {
+                items: reader.count().ok_or(EncodeError::Exchange)?,
+                bytes: reader.u64().ok_or(EncodeError::Exchange)?,
+            });
             let count = reader.count().ok_or(EncodeError::Exchange)?;
             let mut theirs = HashMap::with_capacity(count);
             for _ in 0..count {
@@ -432,15 +477,35 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                 round.dropped.insert(admission);
             }
             if member == 0 {
+                // The intake rank already holds these decoded inputs.
+                if self.group.index() == 0 {
+                    continue;
+                }
                 round.stop = reader.flag().ok_or(EncodeError::Exchange)?;
                 let count = reader.count().ok_or(EncodeError::Exchange)?;
                 for _ in 0..count {
+                    if reader.flag().ok_or(EncodeError::Exchange)? {
+                        round.messages.push(Message::Overloaded(
+                            reader.u64().ok_or(EncodeError::Exchange)?,
+                        ));
+                        continue;
+                    }
+                    let bytes = if reader.flag().ok_or(EncodeError::Exchange)? {
+                        Some(reader.u64().ok_or(EncodeError::Exchange)?)
+                    } else {
+                        None
+                    };
                     let frames = reader.count().ok_or(EncodeError::Exchange)?;
                     let frames = (0..frames)
                         .map(|_| reader.bytes().map(Bytes::copy_from_slice))
                         .collect::<Option<Vec<_>>>()
                         .ok_or(EncodeError::Exchange)?;
-                    round.messages.push(frames);
+                    round.messages.push(Message::Input(Incoming {
+                        request: ts_wire::decode_frames(&frames),
+                        segments: Vec::new(),
+                        frames,
+                        bytes,
+                    }));
                 }
             }
             reader.finish(()).ok_or(EncodeError::Exchange)?;
@@ -450,17 +515,35 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
 
     /// Admit the round's requests. A request carries one item, which is one
     /// room; one that does not fails its room.
-    fn admit(&mut self, messages: Vec<Vec<Bytes>>) -> Result<(), EncodeError> {
+    fn admit(
+        &mut self,
+        messages: Vec<Message>,
+        mut available: InputLimits,
+    ) -> Result<(), EncodeError> {
         if messages.is_empty() {
             return Ok(());
         }
         let mut admitted = Vec::with_capacity(messages.len());
         let mut taken = Vec::with_capacity(messages.len());
-        for frames in messages {
+        let mut invalid_inputs = Vec::new();
+        let mut discarded = Vec::new();
+        for message in messages {
+            let Incoming {
+                frames,
+                request,
+                bytes,
+                segments,
+            } = match message {
+                Message::Input(input) => input,
+                Message::Overloaded(room) => {
+                    self.refuse_input(room, Refusal::Overloaded);
+                    continue;
+                }
+            };
             if let Some(metrics) = &self.metrics {
                 metrics.arrival();
             }
-            let request: EncodeRequest = match ts_wire::decode_frames(&frames) {
+            let request = match request {
                 Ok(request) => request,
                 Err(error) => {
                     if let Some(metrics) = &self.metrics {
@@ -479,6 +562,14 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                         .count(),
                 );
             }
+            let input = match self.inputs.reserve(&mut available, bytes, segments) {
+                Ok(input) => input,
+                Err((reason, segments)) => {
+                    self.refuse_input(request.bootstrap_room, reason);
+                    discarded.extend(segments);
+                    continue;
+                }
+            };
             self.next_admission += 1;
             let admission = self.next_admission;
             let room = request.bootstrap_room;
@@ -498,22 +589,24 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                         // offsets list).
                         (start >= 0 && count > 0).then(|| total.checked_add(count))?
                     })
-                    .map(|rows| Admitted {
-                        key: item.hash,
-                        cached: false,
-                        room,
-                        rows,
-                        duplicate: !self.sender.begin(room),
-                        received_at: Instant::now(),
-                        queued_at: Instant::now(),
-                        started: None,
-                    })
+                    .map(|rows| (rows, item.hash))
                     .ok_or("its token ranges are invalid or overflow their row count"),
                 _ => Err("an encode request carries one item"),
             };
             let item = match validated {
-                Ok(item) => Some(item),
+                Ok((rows, key)) => Some(Admitted {
+                    input,
+                    key,
+                    cached: false,
+                    room,
+                    rows,
+                    duplicate: !self.sender.begin(room),
+                    received_at: Instant::now(),
+                    queued_at: Instant::now(),
+                    started: None,
+                }),
                 Err(reason) => {
+                    invalid_inputs.push(input);
                     if let Some(metrics) = &self.metrics {
                         metrics.invalid();
                     }
@@ -545,6 +638,11 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             admitted.push((admission, frames));
             taken.push((admission, item));
         }
+        // Decide ownership across the entire batch before unlinking any
+        // segment. Another request in this batch may use the same name.
+        for segment in discarded {
+            self.inputs.discard(segment);
+        }
         if admitted.is_empty() {
             return Ok(());
         }
@@ -571,8 +669,30 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         }
         if !refused.is_empty() {
             self.data_plane.release(&refused)?;
+            self.data_plane.retire_inputs(invalid_inputs)?;
         }
         Ok(())
+    }
+
+    fn refuse_input(&mut self, room: u64, reason: Refusal) {
+        let message = match reason {
+            Refusal::Overloaded => {
+                if let Some(metrics) = &self.metrics {
+                    metrics.overloaded();
+                }
+                "encoder input limit exceeded"
+            }
+            Refusal::InvalidTensor => {
+                if let Some(metrics) = &self.metrics {
+                    metrics.invalid();
+                }
+                "invalid or unavailable encoder input"
+            }
+        };
+        // A retry never owns an existing room.
+        if self.sender.begin(room) {
+            self.sender.fail(room, message);
+        }
     }
 
     /// Split the queued admissions by what this rank's sender says about
@@ -628,11 +748,13 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         if dropped.is_empty() {
             return Ok(false);
         }
+        let mut inputs = Vec::with_capacity(dropped.len());
         for admission in &dropped {
             let request = self.requests.remove(admission).expect("queued admission");
             // A duplicate never owns its room: the admission that began the
             // room decides its outcome, so a duplicated request that timed out
             // only gives its data back and leaves that room alone.
+            inputs.push(request.input);
             if !request.duplicate {
                 // The sender leaves a cancelled room alone: it concluded when
                 // the cancel arrived.
@@ -640,6 +762,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             }
         }
         self.data_plane.release(&dropped)?;
+        self.data_plane.retire_inputs(inputs)?;
         Ok(true)
     }
 
@@ -721,6 +844,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
     fn hand_over(&mut self) -> Result<bool, EncodeError> {
         let encoded = self.data_plane.encoded()?;
         let moved = !encoded.is_empty();
+        let mut inputs = Vec::with_capacity(encoded.len());
         let ring = self.config.ring;
         for (admission, outcome) in encoded {
             self.encoding = self.encoding.saturating_sub(1);
@@ -746,6 +870,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                     );
                 }
             }
+            inputs.push(request.input);
             // The ring event also fences the tower output. Cache copies
             // may now run independently of the sender.
             if let (false, Some(key), Ok(rows)) = (request.cached, request.key, &outcome) {
@@ -799,6 +924,9 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                 }
             }
         }
+        if moved {
+            self.data_plane.retire_inputs(inputs)?;
+        }
         Ok(moved)
     }
 
@@ -834,7 +962,7 @@ mod tests {
     };
 
     use ts_collective::Listener;
-    use ts_wire::{Dict, Modality, MultimodalDataItem};
+    use ts_wire::{Dict, EncodeRequest, Modality, MultimodalDataItem};
 
     use super::*;
 
@@ -888,6 +1016,7 @@ mod tests {
         pending: Vec<(u64, usize)>,
         admit_delay: Duration,
         cached_room: u64,
+        retiring: Option<Vec<InputLease>>,
     }
 
     impl EncodeDataPlane for FakeDevice {
@@ -930,6 +1059,13 @@ mod tests {
                 .unwrap()
                 .released
                 .extend_from_slice(admissions);
+            Ok(())
+        }
+
+        fn retire_inputs(&mut self, leases: Vec<InputLease>) -> Result<(), DataPlaneError> {
+            if let Some(retiring) = &mut self.retiring {
+                retiring.extend(leases);
+            }
             Ok(())
         }
 
@@ -1112,6 +1248,7 @@ mod tests {
                             pending: Vec::new(),
                             admit_delay: Duration::ZERO,
                             cached_room: 1000,
+                            retiring: None,
                         },
                         FakeSender {
                             sends: sends.clone(),
@@ -1148,7 +1285,7 @@ mod tests {
                         if round.stop {
                             return true;
                         }
-                        rank.encode.admit(round.messages).unwrap();
+                        rank.encode.admit(round.messages, round.available).unwrap();
                         rank.encode.drop_queued(&round.dropped).unwrap();
                         rank.encode.batch(round.free, &round.ready).unwrap();
                         rank.encode.hand_over().unwrap();
@@ -1772,6 +1909,268 @@ mod tests {
     }
 
     #[test]
+    fn full_input_queue_preserves_the_owner_and_waits_for_the_slowest_rank() {
+        let item = |room| request("image", room, vec![vec![(0, 3)]]);
+        let mut ranks = ranks(
+            2,
+            &[0, 0],
+            vec![
+                vec![item(1), item(1), item(2)],
+                vec![],
+                vec![item(3)],
+                vec![item(4)],
+            ],
+        );
+        for rank in &mut ranks {
+            rank.encode.inputs = InputBudget::new(InputLimits {
+                items: 1,
+                bytes: 4096,
+            });
+            rank.sends.lock().unwrap().unready.insert(1);
+        }
+        assert!(run_round(&mut ranks, false));
+        for rank in &ranks {
+            let sends = rank.sends.lock().unwrap();
+            assert!(sends.begun.contains(&1));
+            assert_eq!(sends.failed, [2]);
+        }
+
+        // Cancellation is collective, but rank 1's forward thread still
+        // holds the pixels after the queue is empty on both ranks.
+        ranks[1].encode.data_plane.retiring = Some(Vec::new());
+        ranks[0].sends.lock().unwrap().cancelled.insert(1);
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        assert_eq!(ranks[0].encode.inputs.used().items, 0);
+        assert_eq!(ranks[1].encode.inputs.used().items, 1);
+        ranks[1].encode.data_plane.retiring = None;
+        run(&mut ranks, 3);
+        for rank in ranks {
+            assert_eq!(rank.log.lock().unwrap().admitted, [1, 2]);
+            let sends = rank.sends.lock().unwrap();
+            assert!(sends.failed.contains(&3));
+            assert_eq!(sends.sent.len(), 1);
+            assert_eq!(sends.sent[0].room, 4);
+            assert_eq!(rank.encode.inputs.used().bytes, 0);
+        }
+    }
+
+    #[test]
+    fn input_bytes_include_inline_frames_and_return_before_send_retirement() {
+        let video = |room, bytes| {
+            let mut item: EncodeRequest =
+                ts_wire::decode_frames(&request("video", room, vec![vec![(0, 2)]])).unwrap();
+            item.items[0].feature = Some(ts_wire::Tensor {
+                shape: vec![bytes],
+                dtype: "uint8".to_owned(),
+                data: Bytes::from(vec![0; bytes as usize]),
+            });
+            ts_wire::encode_frames(&item)
+        };
+        let full = video(2, 1 << 20);
+        let bytes = full.iter().map(|frame| frame.len() as u64).sum();
+        let mut ranks = ranks(
+            2,
+            &[20, 20],
+            vec![
+                vec![video(1, (1 << 20) + 1), full, video(3, 1)],
+                vec![],
+                vec![video(4, 1 << 20)],
+            ],
+        );
+        ranks[0].encode.inputs = InputBudget::new(InputLimits { items: 8, bytes });
+        assert!(run_round(&mut ranks, false));
+        assert_eq!(
+            ranks[0].encode.inputs.used(),
+            InputLimits { items: 1, bytes }
+        );
+        run(&mut ranks, 4);
+        for rank in &ranks {
+            let sends = rank.sends.lock().unwrap();
+            assert_eq!(sends.failed, [1, 3]);
+            assert_eq!(
+                sends.sent.iter().map(|c| c.room).collect::<Vec<_>>(),
+                [2, 4]
+            );
+            assert!(sends.concluded.is_empty());
+        }
+        assert_eq!(ranks[0].encode.inputs.used().bytes, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shm_input(prefix: &str) -> (tempfile::NamedTempFile, EncodeRequest) {
+        let file = tempfile::Builder::new()
+            .prefix(prefix)
+            .rand_bytes(8)
+            .tempfile_in("/dev/shm")
+            .unwrap();
+        file.as_file().set_len(8192).unwrap();
+        let mut req: EncodeRequest =
+            ts_wire::decode_frames(&request("video", 1, vec![vec![(0, 2)]])).unwrap();
+        req.items[0].feature_shm = Some(ts_wire::ShmTensorHandle {
+            shm_name: file
+                .path()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            shape: vec![4096],
+            dtype: "half".into(),
+        });
+        (file, req)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refusing_a_retry_preserves_pixels_until_the_forward_thread_opens_them() {
+        let (file, req) = shm_input("psm_");
+        let original = ts_wire::encode_frames(&req);
+        let mut ranks = ranks(
+            1,
+            &[0, 0],
+            vec![
+                vec![original.clone(), original.clone()],
+                vec![original.clone()],
+                vec![original],
+            ],
+        );
+        for rank in &mut ranks {
+            rank.encode.inputs = InputBudget::new(InputLimits {
+                items: 1,
+                bytes: 16384,
+            });
+            rank.sends.lock().unwrap().unready.insert(1);
+            rank.encode.data_plane.retiring = Some(vec![]);
+        }
+        assert!(run_round(&mut ranks, false));
+        assert!(file.path().exists());
+        for rank in &ranks {
+            assert!(rank.sends.lock().unwrap().failed.is_empty());
+            assert_eq!(rank.log.lock().unwrap().admitted, [1]);
+            assert!(rank.encode.inputs.used().bytes > 8192);
+        }
+        ranks[0].sends.lock().unwrap().cancelled.insert(1);
+        assert!(run_round(&mut ranks, false));
+        assert!(run_round(&mut ranks, false));
+        assert!(file.path().exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oversized_shm_input_is_unlinked_without_admission() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (file, req) = shm_input("psm_");
+        let (other, mut custom) = shm_input("tsimg_camera_");
+        other
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        custom.bootstrap_room = 2;
+        let (scheduler, mut shared) = shm_input("tsimg_v1_");
+        shared.bootstrap_room = 3;
+        let (link, mut attached) = shm_input("tsimg_attached_");
+        attached.bootstrap_room = 4;
+        let mut ranks = ranks(
+            1,
+            &[0, 0],
+            vec![vec![
+                ts_wire::encode_frames(&req),
+                ts_wire::encode_frames(&custom),
+                ts_wire::encode_frames(&shared),
+                ts_wire::encode_frames(&attached),
+            ]],
+        );
+        for rank in &mut ranks {
+            rank.encode.inputs = InputBudget::new(InputLimits {
+                items: 8,
+                bytes: 4096,
+            });
+        }
+        assert!(run_round(&mut ranks, false));
+        for rank in ranks {
+            assert_eq!(rank.sends.lock().unwrap().failed, [1, 2, 3, 4]);
+            assert!(rank.log.lock().unwrap().admitted.is_empty());
+            assert_eq!(rank.encode.inputs.used().items, 0);
+        }
+        assert!(!file.path().exists());
+        assert!(!other.path().exists());
+        assert!(scheduler.path().exists());
+        assert!(link.path().exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_pixels_can_reuse_a_consumed_name_while_prefill_waits() {
+        let (file, mut req) = shm_input("producer_");
+        let first = ts_wire::encode_frames(&req);
+        req.bootstrap_room = 2;
+        let mut ranks = ranks(
+            1,
+            &[0, 0],
+            vec![vec![first], vec![ts_wire::encode_frames(&req)]],
+        );
+        for rank in &mut ranks {
+            rank.sends.lock().unwrap().unready.insert(1);
+        }
+        assert!(run_round(&mut ranks, false));
+        // Simulate consume() unlinking the first publication.
+        std::fs::remove_file(file.path()).unwrap();
+        let replacement = std::fs::File::create_new(file.path()).unwrap();
+        replacement.set_len(8192).unwrap();
+        assert!(run_round(&mut ranks, false));
+        for rank in ranks {
+            assert_eq!(rank.encode.inputs.used().items, 2);
+            assert_eq!(rank.log.lock().unwrap().admitted, [1, 2]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalid_published_tensor_releases_its_segment() {
+        let name = format!("psm_{:08x}", std::process::id());
+        let file = tempfile::Builder::new()
+            .prefix(&name)
+            .rand_bytes(0)
+            .tempfile_in("/dev/shm")
+            .unwrap();
+        file.as_file().set_len(64).unwrap();
+        let mut req: EncodeRequest =
+            ts_wire::decode_frames(&request("invalid", 1, vec![vec![(0, 2)]])).unwrap();
+        req.items[0].feature_shm = Some(ts_wire::ShmTensorHandle {
+            shm_name: name,
+            dtype: "unknown".into(),
+            shape: vec![64],
+        });
+        let mut ranks = ranks(1, &[0], vec![vec![ts_wire::encode_frames(&req)]]);
+        assert!(run_round(&mut ranks, false));
+        assert_eq!(ranks[0].sends.lock().unwrap().failed, [1]);
+        assert!(!file.path().exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_late_retry_of_refused_pixels_never_reaches_the_data_plane() {
+        let (file, req) = shm_input("psm_");
+        let retry = ts_wire::encode_frames(&req);
+        let good = request("next", 2, vec![vec![(0, 3)]]);
+        let mut ranks = ranks(1, &[0, 0], vec![vec![retry.clone()], vec![retry, good]]);
+        ranks[1].encode.inputs = InputBudget::new(InputLimits {
+            items: 1,
+            bytes: 4096,
+        });
+        assert!(run_round(&mut ranks, false));
+        assert!(!file.path().exists());
+        ranks[1].encode.inputs = InputBudget::new(InputLimits::default());
+        run(&mut ranks, 4);
+        for rank in ranks {
+            assert_eq!(rank.log.lock().unwrap().admitted, [1]);
+            assert_eq!(rank.sends.lock().unwrap().sent[0].room, 2);
+        }
+    }
+
+    #[test]
     fn refused_and_failed_items_free_their_slots() {
         let rounds = vec![vec![
             // Two items in one request: refused, its room failed.
@@ -1804,7 +2203,9 @@ mod tests {
         );
         assert_eq!(ranks[0].encode.free.len(), 4);
         assert!(!ranks[0].encode.busy());
+        assert_eq!(ranks[0].encode.inputs.used().items, 0);
     }
+
     #[test]
     fn queue_time_excludes_data_plane_admission_but_request_time_includes_it() {
         use ts_metrics::{EncoderMetrics, EngineLabels, Exporter, MetricsConfig};
@@ -1881,7 +2282,15 @@ mod tests {
                 dp_rank: 0,
             },
         ));
+        let mut invalid: EncodeRequest =
+            ts_wire::decode_frames(&request("invalid-tensor", 14, vec![vec![(0, 1)]])).unwrap();
+        invalid.items[0].feature_shm = Some(ts_wire::ShmTensorHandle {
+            shm_name: String::new(),
+            shape: vec![8],
+            dtype: "unknown".into(),
+        });
         let rounds = vec![vec![
+            ts_wire::encode_frames(&invalid),
             // One image with two token spans is still one image item.
             request("one-image-two-spans", 1, vec![vec![(0, 1), (2, 3)]]),
             // A malformed multi-item room is rejected before any transfer.
@@ -1896,21 +2305,29 @@ mod tests {
             request("failed-item", 13, vec![vec![(0, 3)]]),
             // The fake device's only whole-item cache hit.
             request("cache-hit", 1000, vec![vec![(0, 3)]]),
+            request("over-limit", 15, vec![vec![(0, 1)]]),
             vec![Bytes::from_static(b"invalid msgpack")],
         ]];
         let mut ranks = ranks(8, &[0, 2], rounds);
         ranks[0].encode.metrics = Some(metrics);
+        ranks[0].encode.inputs = InputBudget::new(InputLimits {
+            items: 5,
+            bytes: 4096,
+        });
         run(&mut ranks, 30);
 
         let values = prometheus_test::values(&directory);
         for (name, expected) in [
-            ("requests_total", 6.0),
-            ("invalid_requests_total", 2.0),
+            ("requests_total", 8.0),
+            ("overloaded_requests_total", 1.0),
+            ("pending_items", 0.0),
+            ("pending_bytes", 0.0),
+            ("invalid_requests_total", 3.0),
             ("duplicate_requests_total", 1.0),
             ("encoded_requests_total", 2.0),
             ("failed_requests_total", 1.0),
-            ("image_count_count", 5.0),
-            ("image_count_sum", 6.0),
+            ("image_count_count", 7.0),
+            ("image_count_sum", 8.0),
             ("cache_lookups_total", 4.0),
             ("cache_hits_total", 1.0),
             ("execution_time_seconds_count", 3.0),
