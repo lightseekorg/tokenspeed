@@ -98,7 +98,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     def gluon_glm_loop_moe_ffn_prepare_gfx950(
         rows: int, device: torch.device
     ) -> tuple[Any, Any]:
-        plan = _moe_ffn.moe_ffn_plan(rows, poll_timeout_shift=None)
+        plan = _moe_ffn.moe_ffn_plan(rows, poll_timeout_shift=None, test_outputs=False)
         return plan, _moe_ffn.MoeFfnBuffers.allocate(plan, device)
 
     @register_kernel(
@@ -137,7 +137,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     def gluon_glm_loop_draft_moe_prepare_gfx950(
         rows: int, device: torch.device
     ) -> tuple[Any, Any]:
-        plan = _draft_moe.draft_moe_plan(rows, poll_timeout_shift=None)
+        plan = _draft_moe.draft_moe_plan(
+            rows, poll_timeout_shift=None, test_outputs=False
+        )
         return plan, _moe_ffn.MoeFfnBuffers.allocate(plan, device)
 
     @register_kernel(

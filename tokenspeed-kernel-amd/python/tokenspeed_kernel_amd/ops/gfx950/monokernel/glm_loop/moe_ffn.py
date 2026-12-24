@@ -70,8 +70,14 @@ _OUT = moe_mlp._OUT
 _COLUMNS = routed_mlp._COLUMNS
 
 
-def moe_ffn_plan(rows: int, *, poll_timeout_shift: int | None) -> Plan:
-    """Return the FFN plan for 1..16 rows. None uses the production timeout."""
+def moe_ffn_plan(
+    rows: int, *, poll_timeout_shift: int | None, test_outputs: bool
+) -> Plan:
+    """Return the FFN plan for 1..16 rows. None uses the production timeout.
+
+    With test_outputs the plan has the stage act, and the launch also writes the
+    outputs that only tests read. Without it, only partial is valid.
+    """
     if not 1 <= rows <= 16:
         raise ValueError(f"expected 1..16 rows, got {rows}")
     grid = 512
@@ -81,11 +87,16 @@ def moe_ffn_plan(rows: int, *, poll_timeout_shift: int | None) -> Plan:
     tiles = int(moe_mlp._TILES)
     splits = tiles * int(_SPLITS)
     # High CTA ids have the fewest routed tiles, so they take the other stages.
+    # The shared stages have CTAs of their own and run while topk waits for logits.
+    shared_down_base = grid - columns
+    shared_reduce_base = shared_down_base - tiles
     return Plan(
         grid=grid,
         stages=(
             Stage("router", dims.EXPERTS, 0, writes=("logits",)),
-            Stage("shared_up", splits, grid - splits, writes=("su_part",)),
+            Stage(
+                "shared_up", splits, shared_reduce_base - splits, writes=("su_part",)
+            ),
             Stage(
                 "topk",
                 (rows + NUM_WARPS - 1) // NUM_WARPS,
@@ -93,25 +104,26 @@ def moe_ffn_plan(rows: int, *, poll_timeout_shift: int | None) -> Plan:
                 reads=("logits",),
                 writes=("choice",),
             ),
-            Stage("routed_up", grid, 0, reads=("choice",), writes=("mid_ready",)),
-            Stage("act", chunks, grid - chunks),
             Stage(
                 "shared_reduce",
                 tiles,
-                grid - tiles,
+                shared_reduce_base,
                 reads=("su_part",),
                 writes=("su_ready",),
             ),
-            Stage("shared_down", columns, grid - columns, reads=("su_ready",)),
-            Stage("down", grid, 0, reads=("mid_ready",), writes=("down_ready",)),
-            Stage("fold", columns, grid - columns, reads=("down_ready",)),
+            Stage("shared_down", columns, shared_down_base, reads=("su_ready",)),
+            Stage("routed_up", grid, 0, reads=("choice",), writes=("mid_pairs",)),
+            *((Stage("act", chunks, grid - chunks),) if test_outputs else ()),
+            Stage("down", grid, 0, reads=("mid_pairs",), writes=("down_ready",)),
+            Stage("fold", columns, shared_down_base, reads=("down_ready",)),
         ),
-        # The flags describe whole expert tiles across all tokens. They use row
-        # zero's copy, sized for the case where every pick is another expert.
+        # The down flags describe whole expert tiles across all tokens. They use
+        # row zero's copy, sized for the case where every pick is another expert.
+        # mid_pairs holds BF16 pairs: by expert ordinal, and by its compact rows.
         regions=(
             ("logits", dims.EXPERTS),
             ("choice", 2 * dims.TOP_K),
-            ("mid_ready", picks * 8),
+            ("mid_pairs", picks * (dims.ROUTED_INTER // 2)),
             ("down_ready", columns * picks),
             ("su_part", splits),
             ("su_ready", tiles),
@@ -325,10 +337,27 @@ def _topk(mb, task, bias, results, R: gl.constexpr):
     mb.put("choice", pair, ids, live)
     mb.put("choice", pair + 1, gamma, live)
     at = row[:, None] * _TOP + slot[None, :]
-    gl.store(results[0] + row[:, None] * _E + expert[None, :], logits, live)
-    gl.store(results[1] + at, ids, live)
-    gl.store(results[2] + at, gamma, live)
+    if schedule.has_stage(mb.plan, "act"):
+        gl.store(results[0] + row[:, None] * _E + expert[None, :], logits, live)
+        gl.store(results[1] + at, ids, live)
+        gl.store(results[2] + at, gamma, live)
     mb.stamp("topk", trace.END)
+
+
+@gluon.jit
+def _count_routes(bits, R: gl.constexpr):
+    """Keep the interleaved id and gamma pairs in LDS and count each expert."""
+    lanes: gl.constexpr = bits.type.layout
+    choices = gl.allocate_shared_memory(
+        gl.int32, [_BM * 2 * _TOP], gl.SwizzledSharedLayout(1, 1, 1, [0]), bits
+    )
+    gl.barrier()
+    pick = gl.arange(0, _BM * _TOP, lanes)
+    flat = gl.where(pick < R * _TOP, choices.gather(2 * pick, 0), -1)
+    local = gl.reshape(flat, [_BM, _TOP])
+    counts = gl.histogram(flat, _E, mask=flat >= 0, layout=lanes)
+    live = (counts > 0).to(gl.int32)
+    return local, counts, gl.cumsum(live, 0), gl.sum(live, 0), choices
 
 
 @gluon.jit
@@ -341,16 +370,7 @@ def _route_table(mb, R: gl.constexpr):
     bits = mb.poll_waves("choice", mb.row_offset(token) + lane % (2 * _TOP), spin)
     # START records choice readiness. READY still marks the first tile.
     mb.stamp("routed_up", trace.START)
-    choices = gl.allocate_shared_memory(
-        gl.int32, [_BM * 2 * _TOP], gl.SwizzledSharedLayout(1, 1, 1, [0]), bits
-    )
-    gl.barrier()
-    pick = gl.arange(0, _BM * _TOP, lanes)
-    flat = gl.where(pick < R * _TOP, choices.gather(2 * pick, 0), -1)
-    local = gl.reshape(flat, [_BM, _TOP])
-    counts = gl.histogram(flat, _E, mask=flat >= 0, layout=lanes)
-    live = (counts > 0).to(gl.int32)
-    return local, counts, gl.cumsum(live, 0), gl.sum(live, 0), choices
+    return _count_routes(bits, R)
 
 
 def _launch_metadata(grid, kernel, args):
@@ -373,8 +393,8 @@ def gluon_glm_loop_moe_ffn_gfx950(
 ):
     outputs = moe_mlp._output_views(storage, offsets)
     ops = _Inputs(*inputs[:5])
-    out = routed_up._Outputs(*outputs[:9])
-    down = routed_mlp._Down(inputs[5], inputs[6], outputs[9], outputs[10])
+    out = routed_up._Outputs(*outputs[:6])
+    down = routed_mlp._Down(inputs[5], inputs[6], outputs[6], outputs[7])
     stamps = trace.allocate(ticks)
     R: gl.constexpr = schedule.rows(PLAN)
     tiles_n: gl.constexpr = 2 * _I // _BN
@@ -389,67 +409,13 @@ def gluon_glm_loop_moe_ffn_gfx950(
     # The write-through store drains VMEM. Publish logits before it.
     gl.store(counter, mailbox.next_count(step).to(gl.int32), cache_modifier=".wt")
     rings = routed_mlp._rings()
-    shared = moe_mlp._Shared(*weights, *outputs[11:], splits)
+    shared = moe_mlp._Shared(*weights, *outputs[8:], splits)
     part, projecting = schedule.stage_task(PLAN, "shared_up")
     if projecting:
         moe_mlp._shared_up(mb, part, shared, ops.hidden, rings[2], R)
     group, selecting = schedule.stage_task(PLAN, "topk")
     if selecting:
         _topk(mb, group, ops.router_bias, results, R)
-    task, _ = schedule.stage_task(PLAN, "routed_up")
-    local, counts, end, total, choices = _route_table(mb, R)
-    gl.static_assert(_I == 2 * 128 and _H == _SPLITS * 6 * 128)
-    gl.static_assert(_I == _BK and (_H // _BK) % 2 == 0)
-    start, stop = routed_mlp._chunk(task, total * _COLUMNS, schedule.grid(PLAN))
-    first_expert = routed_mlp._expert(end, start // _COLUMNS)
-    if task >= total * tiles_n:
-        routed_mlp._issue_down(rings, down, 0, first_expert, start % _COLUMNS)
-        gl.amd.cdna4.async_copy.commit_group()
-    # The grid is a multiple of tiles_n. Later rounds retain the column.
-    block = task % tiles_n
-    tile = task
-    mb.stamp("routed_up", trace.READY)
-    while tile < total * tiles_n:
-        expert = routed_mlp._expert(end, tile // tiles_n)
-        w_at, s_at = routed_mlp._issue_up(rings, ops, expert, block)
-        route = routed_up._routes(local, expert).to(gl.int64)
-        # Negative routes are padding. The epilogue masks their stores.
-        gamma = choices.gather(2 * gl.maximum(route, 0).to(gl.int32) + 1, 0).to(
-            gl.float32, bitcast=True
-        )
-        x_at, x_mask = routed_mlp._row_addresses(
-            ops.hidden, (route // _TOP) * _H, route >= 0
-        )
-        count = gl.sum((route >= 0).to(gl.int32), 0)
-        acc = routed_mlp._dot(
-            rings,
-            w_at,
-            s_at,
-            x_at,
-            x_mask,
-            count,
-            tile + schedule.grid(PLAN) >= total * tiles_n,
-            down,
-            first_expert,
-            start % _COLUMNS,
-        )
-        if block == 0:
-            slot = gl.arange(0, _BM, route.type.layout)
-            gl.store(
-                out.routes + expert.to(gl.int64) * (R * _TOP) + slot, route, route >= 0
-            )
-        routed_mlp._epilogue(out, route, gamma, acc, block)
-        mb.raise_flag("mid_ready", tile)
-        tile += schedule.grid(PLAN)
-    mb.stamp("routed_up", trace.COMPUTED)
-    if task == 0:
-        gl.store(out.counts + gl.arange(0, _E, counts.type.layout), counts)
-    mb.stamp("routed_up", trace.END)
-    chunk, active = schedule.stage_task(PLAN, "act")
-    if active:
-        mb.stamp("act", trace.START)
-        routed_up._activation_output(chunk, ops, out)
-        mb.stamp("act", trace.END)
     column, reducing = schedule.stage_task(PLAN, "shared_reduce")
     if reducing:
         moe_mlp._shared_reduce(mb, column, shared, R)
@@ -458,9 +424,75 @@ def gluon_glm_loop_moe_ffn_gfx950(
     sd = gl.zeros((_BM, _BN), gl.bfloat16, _OUT)
     if folding:
         sd = moe_mlp._shared_down(mb, n, shared, rings[2], R)
-    routed_mlp._down_chunk(
-        mb, rings, down, out.mid, local, end, start, stop, first_expert, R
-    )
+    task, _ = schedule.stage_task(PLAN, "routed_up")
+    local, counts, end, total, choices = _route_table(mb, R)
+    gl.static_assert(_I == 2 * 128 and _H == _SPLITS * 6 * 128)
+    gl.static_assert(_I == _BK and (_H // _BK) % 2 == 0)
+    grid: gl.constexpr = schedule.grid(PLAN)
+    # Up to eight rows no CTA has a second up tile, so a CTA keeps one expert.
+    single_pass: gl.constexpr = R * _TOP * tiles_n <= grid
+    u, rank, start, stop = routed_mlp._chunk(task, total, grid, single_pass)
+    down_expert = routed_mlp._expert(end, u)
+    if task >= total * tiles_n:
+        routed_mlp._issue_down(rings, down, 0, down_expert, start)
+        gl.amd.cdna4.async_copy.commit_group()
+    mb.stamp("routed_up", trace.READY)
+    if single_pass:
+        if rank < tiles_n:
+            tile = u * tiles_n + rank
+            down_route = routed_mlp._up_tile(
+                mb,
+                rings,
+                ops,
+                out,
+                local,
+                choices,
+                down_expert,
+                tile,
+                True,
+                down,
+                down_expert,
+                start,
+                R,
+            )
+        else:
+            down_route = routed_up._routes(local, down_expert).to(gl.int64)
+    else:
+        tile = task
+        while tile < total * tiles_n:
+            expert = routed_mlp._expert(end, tile // tiles_n)
+            last = tile + grid >= total * tiles_n
+            routed_mlp._up_tile(
+                mb,
+                rings,
+                ops,
+                out,
+                local,
+                choices,
+                expert,
+                tile,
+                last,
+                down,
+                down_expert,
+                start,
+                R,
+            )
+            tile += grid
+    mb.stamp("routed_up", trace.COMPUTED)
+    SAVE: gl.constexpr = schedule.has_stage(PLAN, "act")
+    if SAVE:
+        if task == 0:
+            gl.store(out.counts + gl.arange(0, _E, counts.type.layout), counts)
+    mb.stamp("routed_up", trace.END)
+    if SAVE:
+        chunk, active = schedule.stage_task(PLAN, "act")
+        if active:
+            mb.stamp("act", trace.START)
+            routed_up._activation_output(chunk, ops, out)
+            mb.stamp("act", trace.END)
+    if not single_pass:
+        down_route = routed_up._routes(local, down_expert).to(gl.int64)
+    routed_mlp._down_chunk(mb, rings, down, down_route, u, start, stop, down_expert, R)
     if folding:
         moe_mlp._fold(mb, down, n, total, sd, shared.partial, R)
     trace.flush(stamps, ticks)
@@ -476,7 +508,8 @@ def launch_gluon_glm_loop_moe_ffn_gfx950(
     ticks: torch.Tensor | None,
     stuck: torch.Tensor | None,
 ) -> dict:
-    """Launch one rank and return buffers' OUTPUT_KEYS in regular layouts.
+    """Launch one rank and return its outputs in regular layouts: all OUTPUT_KEYS
+    when the plan has test outputs, else only partial.
 
     Args:
         plan: moe_ffn_plan for this row count.
@@ -508,7 +541,10 @@ def launch_gluon_glm_loop_moe_ffn_gfx950(
         ((h, i), torch.float8_e4m3fn),
         ((h, i // 32), torch.uint8),
     )
-    if plan != moe_ffn_plan(r, poll_timeout_shift=plan.poll_timeout_shift):
+    test_outputs = plan.has_stage("act")
+    if plan != moe_ffn_plan(
+        r, poll_timeout_shift=plan.poll_timeout_shift, test_outputs=test_outputs
+    ):
         raise ValueError("expected a complete moe_ffn_plan")
     if inputs.keys() != set(INPUT_KEYS):
         raise ValueError(f"expected input keys {INPUT_KEYS}")
@@ -582,4 +618,4 @@ def launch_gluon_glm_loop_moe_ffn_gfx950(
         # The trace stamps and stuck records need the cap to fit.
         **({} if ticks is None and stuck is None else {"waves_per_eu": 2}),
     )
-    return buffers.outputs
+    return buffers.outputs if test_outputs else {"partial": buffers.outputs["partial"]}

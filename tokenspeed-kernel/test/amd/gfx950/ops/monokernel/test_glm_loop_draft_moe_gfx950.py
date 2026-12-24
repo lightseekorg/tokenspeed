@@ -38,8 +38,8 @@ from utils import assert_no_triton_compile, is_cdna4
 
 @pytest.mark.parametrize("rows", range(1, 17))
 def test_plan(rows):
-    plan = draft_moe.draft_moe_plan(rows, poll_timeout_shift=None)
-    ffn = moe_ffn.moe_ffn_plan(rows, poll_timeout_shift=None)
+    plan = draft_moe.draft_moe_plan(rows, poll_timeout_shift=None, test_outputs=True)
+    ffn = moe_ffn.moe_ffn_plan(rows, poll_timeout_shift=None, test_outputs=True)
     assert (plan.rows, plan.grid, plan.regions) == (rows, 512, ffn.regions[2:])
     assert {s.name for s in ffn.stages} - {s.name for s in plan.stages} == {
         "router",
@@ -56,7 +56,7 @@ def test_plan(rows):
 @pytest.mark.parametrize("rows", [0, 17])
 def test_invalid_rows(rows):
     with pytest.raises(ValueError, match="rows"):
-        draft_moe.draft_moe_plan(rows, poll_timeout_shift=27)
+        draft_moe.draft_moe_plan(rows, poll_timeout_shift=27, test_outputs=True)
 
 
 @pytest.mark.skipif(
@@ -72,7 +72,11 @@ def test_regular_parity(rows, diagnostic, routed_bank):
     hidden = torch.randn((rows, 6144), device="cuda", generator=g, dtype=torch.bfloat16)
     hidden[0, :32] = 0
     gamma = torch.rand((rows, 8), device="cuda", generator=g)
-    plan = draft_moe.draft_moe_plan(rows, poll_timeout_shift=27 if diagnostic else None)
+    plan = draft_moe.draft_moe_plan(
+        rows, poll_timeout_shift=27 if diagnostic else None, test_outputs=True
+    )
+    served = draft_moe.draft_moe_plan(rows, poll_timeout_shift=None, test_outputs=False)
+    served_buffers = moe_ffn.MoeFfnBuffers.allocate(served, "cuda")
     record = (
         stuck.stuck_buffer(plan.grid, draft_moe.NUM_WARPS, None, 0, 0)
         if diagnostic
@@ -128,6 +132,9 @@ def test_regular_parity(rows, diagnostic, routed_bank):
         inputs["ids"].copy_(_ids(rows, case))
         inputs["hidden"][0, 32:].neg_()
         expected = _regular(inputs)
+        # The launch keeps the intermediate in its mailbox, not in an output.
+        for key in ("mid_codes", "mid_scales", "mid"):
+            del expected[key]
         for t in buffers.outputs.values():
             t.view(torch.uint8).fill_(255)
         with assert_no_triton_compile(draft_moe.gluon_glm_loop_draft_moe_gfx950):
@@ -146,6 +153,14 @@ def test_regular_parity(rows, diagnostic, routed_bank):
         for name, count in (("su_part", 64), ("su_ready", 8)):
             start = plan.offset(name)
             assert (buffers.scratch[start : start + count] == raised).all()
+        # The runtime's form writes only the partial, with the same bits.
+        served_buffers.storage.fill_(255)
+        only = draft_moe.launch_gluon_glm_loop_draft_moe_gfx950(
+            served, served_buffers, stored, ticks=None, stuck=None
+        )
+        assert torch.equal(
+            only.view(torch.int16), first["partial"].view(torch.int16)
+        ), case
         for actual in (first, second):
             assert actual.keys() == expected.keys()
             for key, a in expected.items():
@@ -163,8 +178,11 @@ def test_regular_parity(rows, diagnostic, routed_bank):
     assert (buffers.steps == count_tag(first_count + 6)).all()
     if diagnostic:
         assert not stuck.records(record.tensor)
-        assert (ticks[:, :4] != 0).all()
-        for i, stage in enumerate(plan.stages[2:], start=2):
+        for i, stage in enumerate(plan.stages):
+            if stage.name == "act":
+                continue
             events = ticks[:, [4 * i, 4 * i + 1, 4 * i + 3]]
+            end = stage.base + stage.tasks
             assert (events[: stage.base] == 0).all()
-            assert (events[stage.base :] != 0).all()
+            assert (events[stage.base : end] != 0).all()
+            assert (events[end:] == 0).all()

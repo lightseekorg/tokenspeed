@@ -1244,7 +1244,9 @@ def test_draft_moe_launch_takes_the_regular_experts(
         return topk, None
 
     def launch(plan, buffers, inputs, *, ticks, stuck):
-        assert plan == draft_moe.draft_moe_plan(rows, poll_timeout_shift=None)
+        assert plan == draft_moe.draft_moe_plan(
+            rows, poll_timeout_shift=None, test_outputs=False
+        )
         assert buffers is layer.ffn_launches[rows].buffers
         assert inputs.keys() == set(draft_moe.INPUT_KEYS)
         assert inputs["ids"] is topk.topk_ids and inputs["gamma"] is topk.topk_weights

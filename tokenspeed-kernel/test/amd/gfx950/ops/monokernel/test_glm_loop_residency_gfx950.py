@@ -90,7 +90,7 @@ def _expert_inputs(rows):
 
 
 def _draft_moe(rows):
-    plan = draft_moe.draft_moe_plan(rows, poll_timeout_shift=None)
+    plan = draft_moe.draft_moe_plan(rows, poll_timeout_shift=None, test_outputs=False)
     inputs = dict(
         _expert_inputs(rows),
         ids=_empty((rows, 8), torch.int32),
@@ -103,7 +103,7 @@ def _draft_moe(rows):
 
 
 def _moe_ffn(rows):
-    plan = moe_ffn.moe_ffn_plan(rows, poll_timeout_shift=None)
+    plan = moe_ffn.moe_ffn_plan(rows, poll_timeout_shift=None, test_outputs=False)
     inputs = dict(
         _expert_inputs(rows),
         router_weight=_empty((256, 6144), torch.bfloat16),
