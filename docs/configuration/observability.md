@@ -94,6 +94,11 @@ does not start a Prometheus endpoint.
 
 ## Serving health
 
+Use this check for online inference readiness. Each data-parallel (DP)
+replica reports its own progress. The health result alone does not stop
+inference or remove a worker from rotation. The gateway or orchestrator
+decides how to route traffic.
+
 The native control call check_health takes no arguments and returns
 ControlReplySlim.success. Typed CheckHealthReqInput returns
 CheckHealthReqOutput.success, preserving rid and http_worker_ipc. The
@@ -188,10 +193,9 @@ requires a process restart.
 
 TOKENSPEED_HEALTH_TIMEOUT_MS is the single setting for business success
 freshness, busy no-progress age, control heartbeat age and the total shared
-probe budget. Its default is 10000 milliseconds. The allowed range remains
-1 through 45000 milliseconds to leave transport headroom within the
-matching gateway's 50-second control-call deadline. Invalid values fail
-before model bootstrap. For example, set a 20-second timeout before launch:
+probe budget. It defaults to 10000 milliseconds and accepts integers from
+1 through 45000. Invalid values fail before model bootstrap. To set a
+20-second timeout, run this command before launch.
 
 ```bash
 export TOKENSPEED_HEALTH_TIMEOUT_MS=20000
@@ -203,16 +207,37 @@ including all-member completion. For Plain and P it also covers scheduler
 admission and request release. Choose the timeout for the longest normal
 prefill chunk and scheduler delay.
 
-The gateway request deadline must allow the engine probe budget and
-transport overhead.
+### Limits during training and profiling
 
-The HTTP gateway is a separate package. The pinned tokenspeed-smg
-1.16.0.post20261121 provides gateway-only /health liveness; its stock
-TokenSpeed ZMQ route does not implement /health_generate. The matching
-adapter must check every expected DP in every worker, fail on empty
-membership, missing responses or timeout, and keep checking unavailable
-workers so they can recover. Changing the engine alone does not alter the
-stock gateway HTTP behavior. The check_health wire result stays boolean.
+A slow operation can block the scheduling loop even when the model is
+healthy. Examples include joining or leaving a trainer's weight-update
+group during reinforcement learning (RL) and exporting a profiler trace.
+These operations do not put the engine into maintenance automatically.
+If the heartbeat expires, the engine can record a fault even when no
+client polls health.
+
+On an idle decode replica, resuming the loop alone cannot clear that
+fault. If a controller waits for a healthy response before sending any
+more work, the replica can remain out of rotation indefinitely. After
+such an operation, allow a controlled business forward to demonstrate
+recovery or restart the replica.
+
+### SMG gateway requirements
+
+The HTTP endpoint depends on the gateway. Verify that the deployed
+tokenspeed-smg build maps GET /health_generate to the engine's
+check_health call on the TokenSpeed ZMQ route. A successful /health
+response establishes gateway liveness alone.
+
+The gateway must query every expected DP replica on every worker.
+It must return HTTP 200 only when the expected set is nonempty and
+every replica reports success. An empty set, a failed check, a missing
+reply or a timeout must yield HTTP 503.
+
+Allow enough time for the engine probe budget plus transport overhead.
+Keep checking workers after removing them from rotation. A confirmed
+decode stall still requires a later valid business forward or a restart
+before the worker can pass again.
 
 See [the event-loop contract](../design/event-loop.md#serving-health) for
 admission ownership, distributed scope and cleanup.

@@ -2390,10 +2390,16 @@ Pipeline peers use their own local completion times. Same-generation
 business, recovery and busy-progress times only move forward.
 
 Rejected and no-op management requests preserve the serving generation and
-busy deadline. Memory and weight requests enter maintenance when validation
-admits a real transition. A cache clear keeps that state while it yields.
-Attention-DP peers remain in maintenance until every rank's memory is
-resident.
+busy deadline. Admitted memory transitions and weight loads enter
+maintenance. A cache clear keeps that state while it yields. Attention-DP
+peers remain in maintenance until every rank's memory is resident.
+
+Creating or destroying a trainer's weight-update group and handling
+profile requests can synchronously block the scheduling thread while
+the replica remains in Serving. On the next heartbeat, the engine checks
+the previous heartbeat's age before updating it. A long wait can therefore
+record a heartbeat fault even without a health query. On D, that fault
+blocks idle probes until a later valid business forward or a restart.
 
 The frontend I/O runtime handles check_health and typed CheckHealth
 asynchronously, so a blocked scheduling loop cannot block the deadline or
@@ -2452,7 +2458,7 @@ the original deadline, epoch, lifecycle and current progress under the
 health state lock. An intervening unresolved fault also rejects a D
 liveness result. Late completion cannot change an expired caller's result.
 
-Pause, memory release, reload and weight operations invalidate evidence
+Pause, memory release, reload and weight loads invalidate evidence
 before potentially blocking work. Restoration starts a new serving
 generation and preserves any unresolved fault. During maintenance, D
 counts numerical results from the draining serving generation and from
