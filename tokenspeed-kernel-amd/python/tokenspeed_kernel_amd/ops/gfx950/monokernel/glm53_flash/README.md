@@ -63,12 +63,15 @@ the regular path keeps those steps.
 | `dih` | `dsa.py` | index heads | A head's index query through its Hadamard transform. |
 | `dabs` | `dsa.py` | heads x kv_lora / 32 | Two BF16 tiles of a head's absorbed query (`q_nope` times `w_kc`), as E4M3: the sparse core's query. |
 
-Every CTA builds the launch's units from the routes once (`pick_table`: the
-shared expert's units first, then the routed picks grouped by expert in pick
-order). The up and down tasks are tickets, all up tasks first: a CTA starts
-with ticket `program_id` and draws the next from a counter (`ExpertOps.queue`,
-reset by the CTA that draws the last ticket), so the expert phase ends
-together whatever the unit count.
+Every CTA builds the launch's units from the routes once (`pick_table`): the
+shared expert's units first, then the routed experts' in ascending expert
+order, an expert's picks in row order, 16 a unit. The table is three LDS
+passes (row masks by atomic OR, the units' prefix sum within each wave, each
+pick's place from its rank), and the routes' poll also waits for the rows' MoE
+input flags, so an up task issues its loads at once. The up and down tasks
+are tickets, all up tasks first: a CTA starts with ticket `program_id` and
+draws the next from a counter (`ExpertOps.queue`, reset by the CTA that draws
+the last ticket), so the expert phase ends together whatever the unit count.
 
 A DSA tail (`ffn_plan(..., dsa_dims)`, before a DSA layer) runs that
 layer's attention front: from ent2's codes to the sparse core's E4M3 query
