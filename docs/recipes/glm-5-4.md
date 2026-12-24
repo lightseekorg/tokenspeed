@@ -53,9 +53,10 @@ shared histories, select the sharded KV option. It splits the history over the G
 fits in memory, and it keeps shared prefixes in the KV cache. Each GPU keeps the
 whole window of the repeat visit. This option runs on AMD GPUs only. It does
 not use `--decode-monokernel`. The server refuses to start with both, because
-the fused launches read the whole history on each GPU. With sharded KV, a greedy
-answer can change with the number and the order of the other requests, because
-they change the rounding.
+the fused launches read the whole history on each GPU.
+
+With both options, a greedy answer can change with the number and the order of
+the other requests, because they change the rounding.
 
 The sharded option runs at most 16 of the clients' requests at the same time
 (`--max-num-seqs 16`). The other requests wait in the queue. The two
