@@ -276,7 +276,7 @@ fn input_limits() -> Result<InputLimits, HostError> {
 }
 
 /// Serve an encode rank built by `bootstrap` (an `EncodeBootstrap`) until
-/// `stop` is set on the group's first rank.
+/// `stop` is set on the group's first rank or its intake closes.
 pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
     let limits = input_limits()?;
     let (settings, data_plane) = Python::attach(|py| {

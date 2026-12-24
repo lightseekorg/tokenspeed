@@ -147,6 +147,11 @@ pub trait Intake {
             "intake does not support tracked inputs".into(),
         ))
     }
+
+    /// The frontend's input socket closed and no more messages can arrive.
+    fn closed(&self) -> bool {
+        false
+    }
 }
 
 /// The send ring: device buffers of equal slots the transfer engine reads.
@@ -317,14 +322,17 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         self
     }
 
-    /// Serve until `stop` is set on the group's first rank.
+    /// Serve until `stop` is set on the group's first rank or its intake closes.
     pub fn run(&mut self, stop: &AtomicBool) -> Result<(), EncodeError> {
         loop {
-            let received = match self.intake.as_mut() {
-                Some(intake) => intake.receive(self.wait),
-                None => Vec::new(),
+            let (received, intake_closed) = match self.intake.as_mut() {
+                Some(intake) => {
+                    let received = intake.receive(self.wait);
+                    (received, intake.closed())
+                }
+                None => (Vec::new(), false),
             };
-            let round = self.exchange(stop.load(Ordering::Relaxed), received)?;
+            let round = self.exchange(stop.load(Ordering::Relaxed) || intake_closed, received)?;
             if round.stop {
                 return Ok(());
             }
@@ -2639,5 +2647,49 @@ mod tests {
             .as_object()
             .unwrap()
             .contains_key("tokenspeed:encoder_transfer_failures_total"));
+    }
+
+    #[test]
+    fn a_closed_intake_stops_every_rank() {
+        struct ClosingIntake {
+            rounds: VecDeque<Vec<Vec<Bytes>>>,
+            closed: bool,
+        }
+
+        impl Intake for ClosingIntake {
+            fn receive(&mut self, _wait: Duration) -> Vec<Vec<Bytes>> {
+                match self.rounds.pop_front() {
+                    Some(batch) => batch,
+                    None => {
+                        self.closed = true;
+                        Vec::new()
+                    }
+                }
+            }
+
+            fn closed(&self) -> bool {
+                self.closed
+            }
+        }
+
+        let mut ranks = ranks(4, &[0, 0], vec![]);
+        ranks[0].encode.intake = Some(Box::new(ClosingIntake {
+            rounds: VecDeque::from(vec![vec![request("last", 1, vec![vec![(0, 2)]])]]),
+            closed: false,
+        }));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = ranks
+                .iter_mut()
+                .map(|rank| scope.spawn(|| rank.encode.run(&stop).unwrap()))
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        assert!(!stop.load(Ordering::Relaxed));
+        for rank in &ranks {
+            assert_eq!(rank.log.lock().unwrap().admitted, vec![1]);
+        }
     }
 }
