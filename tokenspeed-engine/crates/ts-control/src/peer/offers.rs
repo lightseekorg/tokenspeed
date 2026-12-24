@@ -166,6 +166,12 @@ impl Offers {
             .filter(|r| !matches!(r.phase, Phase::Soft | Phase::Closed(_)) || r.held)
             .count()
     }
+    pub fn clear_soft(&mut self) {
+        self.records.retain(|_, r| {
+            debug_assert!(r.phase != Phase::Soft || !r.held);
+            r.phase != Phase::Soft || r.held
+        });
+    }
     pub fn offer_id(&self, key: &Key) -> Option<u64> {
         self.records.get(key).map(|r| r.offer.id)
     }
