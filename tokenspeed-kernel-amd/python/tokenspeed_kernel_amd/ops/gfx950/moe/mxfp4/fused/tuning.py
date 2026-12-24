@@ -157,8 +157,8 @@ _GROUPED_MOE_CONFIGS = {
         ),
         # 64-row blocks on the wide tiles. Measured faster than the general
         # tiles from 3k to 24k rows (one EP rank, served facade) and checked
-        # at 192-2k and 32k-64k rows (see the MoE README). Deferred calls of
-        # at most 256 rows take the route tiles before this table. The upper
+        # at 192-2k and 32k-64k rows (see the MoE README). Through 256 rows
+        # most deferred plans take route tiles before this table. The upper
         # bound is the stage-1 launcher's: token-order E2M1 rows of 2,048
         # bytes must span less than 2^31 bytes.
         (
@@ -183,6 +183,11 @@ _GROUPED_MOE_CONFIGS = {
 # unmeasured schedule and other GEMM layouts on their existing sort.
 # Key: hidden, intermediate, local/global experts, top-k.
 _LOCAL_ROUTE_MAP_ROWS = {(4096, 4096, 64, 256, 8): range(257, 289)}
+
+# Muse Spark's concentrated routing reuses one expert across several 32-row
+# groups. From 192 rows the wide GEMMs can share each weight tile across 64
+# rows. Keep route tiles for generic plans where uniform traffic favors them.
+_MUSE_EP4_WIDE_ROWS = {(4096, 4096, 64, 256, 8): range(192, 257)}
 
 # SiTU package prefill, same key and entries; rows outside every range keep the
 # density-based fallback.

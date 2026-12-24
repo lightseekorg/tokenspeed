@@ -1212,16 +1212,20 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
         solution="gluon",
     )
 
-    def warmup(max_tokens):
+    def warmup(active_plan, max_tokens):
         previous_dtype = torch.get_default_dtype()
         try:
             # Weight loading invokes this lifecycle under the model's dtype.
             torch.set_default_dtype(torch.bfloat16)
-            moe_warmup(plan, module, max_num_tokens=max_tokens)
+            moe_warmup(active_plan, module, max_num_tokens=max_tokens)
         finally:
             torch.set_default_dtype(previous_dtype)
 
-    warmup(48)
+    generic = plan
+    if ep_size == 4:
+        plan = dict(plan, routing_profile="muse_spark")
+        packed_w2 = w2.gluon_package_prefill_weight
+    warmup(plan, 48)
     kernels = (
         gluon_mxfp4_moe_stage1_route_tiles_gfx950,
         gluon_mxfp4_moe_stage2_route_tiles_gfx950,
@@ -1264,12 +1268,41 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
         row_counts = (*row_counts[:-2], 263, 1031, 2055, 4103, *row_counts[-2:])
     if ep_size == 4:
         # Cover partial and full scatter tiles and the return to multiple chunks.
-        row_counts = (*row_counts[:-2], 258, 287, 288, 289, 291, *row_counts[-2:])
+        row_counts = (
+            *row_counts[:-2],
+            192,
+            194,
+            195,
+            258,
+            287,
+            288,
+            289,
+            291,
+            *row_counts[-2:],
+        )
     for rows in row_counts:
         if rows == 53:
-            warmup(128)
+            warmup(plan, 128)
         elif rows == 191:
-            warmup(8192)
+            if ep_size == 4:
+                # An earlier layer without aliases must not satisfy warmup
+                # for an identically shaped layer with wide tiles.
+                w2.gluon_package_prefill_weight = None
+                warmup(plan, 256)
+                w2.gluon_package_prefill_weight = packed_w2
+                warmup(generic, 256)
+            warmup(plan, 8192)
+        # A replacement scale invalidates the package alias. Compare against
+        # the supplied scale in the direct reference too.
+        live_s2 = torch.full_like(s2, 121) if rows == 194 else s2
+        module.w2_precision_config.b_mx_scale = live_s2
+        if ep_size == 4:
+            # Same shape and strides, different backing storage.
+            w2.gluon_package_prefill_weight = (
+                w13.gluon_package_prefill_weight[:32].view_as(packed_w2)
+                if rows == 195
+                else packed_w2
+            )
         hidden = _exact_mxfp4_activation(rows, 4096, generator)
         packed, scales = _quantize_mxfp4_activation(hidden)
         ids = (
@@ -1314,7 +1347,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 intermediate,
                 intermediate_scales,
                 w2,
-                s2,
+                live_s2,
                 ids,
                 weights,
                 reference,
@@ -1327,11 +1360,11 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 PIPELINE_K=False,
             )
 
-        def run_actual(output):
+        def run_actual(active_plan, output):
             # Exercise both forms of the same prequantized input at the boundary.
-            separate = ep_size == 4 and rows == 288 and output is not None
+            separate = ep_size == 4 and rows in (192, 194, 288) and output is not None
             return moe_apply(
-                plan,
+                active_plan,
                 hidden if separate else (packed, scales),
                 module,
                 None,
@@ -1345,10 +1378,30 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
 
         run_reference()
         with assert_no_triton_compile(*kernels):
+            if ep_size == 4 and rows == 192:
+                with recorded_triton_launches() as generic_launches:
+                    generic_result, _, generic_map = run_actual(generic, None)
+                assert (
+                    gluon_mxfp4_moe_stage1_route_tiles_gfx950.fn.__name__
+                    in generic_launches
+                )
             with recorded_triton_launches() as launches:
-                allocated, _, allocated_map = run_actual(None)
-                supplied, _, supplied_map = run_actual(destination)
-            if ep_size == 4 and 257 <= rows <= 291:
+                allocated, _, allocated_map = run_actual(plan, None)
+                supplied, _, supplied_map = run_actual(plan, destination)
+            if ep_size == 4 and rows == 192:
+                owned = allocated_map[allocated_map >= 0]
+                torch.testing.assert_close(
+                    generic_result[owned], allocated[owned], atol=0, rtol=0
+                )
+                torch.testing.assert_close(generic_map, allocated_map, atol=0, rtol=0)
+            if ep_size == 4 and rows in (191, 194, 195):
+                assert (
+                    launches.count(
+                        gluon_mxfp4_moe_stage1_route_tiles_gfx950.fn.__name__
+                    )
+                    == 2
+                )
+            elif ep_size == 4 and 192 <= rows <= 291:
                 fused = rows <= 288
                 for kernel, expected in (
                     (gluon_mxfp4_moe_sort_histogram_prefix_gfx950, fused),
@@ -1357,6 +1410,8 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                     (_moe_sorting_stage3_kernel, not fused),
                     (_moe_sorting_stage4_kernel, True),
                     (_local_route_map_kernel, not fused),
+                    (gluon_mxfp4_moe_stage1_e2m1_wide_gfx950, True),
+                    (gluon_mxfp4_moe_stage2_e2m1_wide_gfx950, True),
                 ):
                     count = launches.count(kernel.fn.__name__)
                     assert count == (2 if expected else 0), launches
@@ -1365,7 +1420,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 run_reference()
-                actual, _, actual_map = run_actual(destination)
+                actual, _, actual_map = run_actual(plan, destination)
         assert actual.data_ptr() == destination.data_ptr()
         for phase in range(3):
             hidden.copy_(_exact_mxfp4_activation(rows, 4096, generator))

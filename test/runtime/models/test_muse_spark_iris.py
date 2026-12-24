@@ -815,7 +815,13 @@ def _muse_tp_routes_worker(rank, world_size, device):
 
 
 def _muse_tp_owned_forward_worker(
-    rank, world_size, device, *, quantized: bool, down_columns: bool
+    rank,
+    world_size,
+    device,
+    *,
+    quantized: bool,
+    down_columns: bool,
+    expert_ep_size: int,
 ):
     """Exercise the real router/pool/gather/expert/unpool caller on uneven rows.
 
@@ -840,8 +846,8 @@ def _muse_tp_owned_forward_worker(
         world_size=world_size,
         attn_tp_size=world_size,
         dense_tp_size=world_size,
-        moe_tp_size=world_size,
-        moe_ep_size=1,
+        moe_tp_size=world_size // expert_ep_size,
+        moe_ep_size=expert_ep_size,
         vision_tp_size=world_size,
         linear_attn_tp_size=world_size,
         nprocs_per_node=world_size,
@@ -896,7 +902,9 @@ def _muse_tp_owned_forward_worker(
     )
     with torch.device(device):
         moe = MuseSparkMoE(config, mapping, quant_config, 0, "model.layers.0.mlp", None)
-    assert (moe.down_columns is not None) == quantized
+    if expert_ep_size == 4:
+        assert moe.experts.plan["routing_profile"] == "muse_spark"
+    assert (moe.down_columns is not None) == (quantized and expert_ep_size == 1)
     if not down_columns:
         moe.down_columns = None
     torch.manual_seed(117)
@@ -931,7 +939,9 @@ def _muse_tp_owned_forward_worker(
         moe.experts.w2_weight.normal_(0, 0.02)
     moe.experts.process_weights_after_loading(moe.experts)
     moe.gate.process_weights_after_loading(moe.gate)
-    _, state = _prepare_muse_backend(world_size, None, moe, expert_tp_size=world_size)
+    _, state = _prepare_muse_backend(
+        world_size, None, moe, expert_tp_size=world_size // expert_ep_size
+    )
     for rows in (192, 193, 1029):
         local_rows = (rows + world_size - 1) // world_size
         first = rank * local_rows
@@ -1903,7 +1913,12 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
         ),
         pytest.param(_muse_tp_routes_worker, "nccl", id="tp_routes"),
         pytest.param(
-            partial(_muse_tp_owned_forward_worker, quantized=False, down_columns=False),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=False,
+                down_columns=False,
+                expert_ep_size=1,
+            ),
             "nccl",
             id="tp_owned_forward",
         ),
@@ -1931,8 +1946,28 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
                 _muse_tp_owned_forward_worker,
                 quantized=True,
                 down_columns=down_columns,
+                expert_ep_size=1,
             ),
             "nccl",
         ),
         8,
+    )
+
+
+def test_muse_ep4_owned_a4w4_forward():
+    _skip_if_unsupported(4, "Muse EP4 A4W4 owned forward")
+    _spawn_and_collect(
+        _communication_worker,
+        (
+            4,
+            file_rendezvous(),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=True,
+                down_columns=False,
+                expert_ep_size=4,
+            ),
+            "nccl",
+        ),
+        4,
     )
