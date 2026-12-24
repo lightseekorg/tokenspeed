@@ -266,8 +266,9 @@ def test_weight_preparation_interleaves_gate_up_rows_with_their_scales(
     "tp_size,ep_size", [(1, 1), (2, 1), (1, 2), (2, 2)], ids=lambda v: str(v)
 )
 def test_rank_partials_match_the_dequantized_reference(
-    mi350_platform, tp_size, ep_size
+    mi350_platform, monkeypatch, tp_size, ep_size
 ):
+    monkeypatch.setattr(Platform, "_instance", mi350_platform)
     generator = torch.Generator().manual_seed(11)
     experts, hidden, intermediate, top_k, tokens = 4, 64, 64, 2, 5
     checkpoint = _checkpoint(experts, hidden, intermediate, "cpu", generator)
@@ -499,7 +500,10 @@ def test_gfx950_apply_route_count_does_not_recompile():
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gfx950)])
-def test_mxfp8_exact_projection_rounding_and_remote_routes(mi350_platform, device):
+def test_mxfp8_exact_projection_rounding_and_remote_routes(
+    mi350_platform, monkeypatch, device
+):
+    monkeypatch.setattr(Platform, "_instance", mi350_platform)
     x = torch.zeros((3, 64), device=device, dtype=torch.bfloat16)
     x[:, 0] = 1
     x[:, 32] = 2**-7
