@@ -33,6 +33,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.multiprocessing as mp
+from safetensors.torch import save_file
 from tokenspeed_kernel.numerics.torch.attention.mha import torch_merge_attention_states
 from tokenspeed_kernel.ops.attention import attn_merge_state
 from tokenspeed_kernel.ops.attention.dsa import dsa_decode
@@ -50,6 +51,7 @@ from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.traits import FLASHINFER_TIE_ORDER_FEATURE
 
 from tokenspeed.runtime.configs.glm_loop_config import GlmLoopConfig
+from tokenspeed.runtime.configs.load_config import LoadConfig
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -68,7 +70,9 @@ from tokenspeed.runtime.layers.attention.registry import (
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
+from tokenspeed.runtime.layers.quantization.utils import block_dequant
 from tokenspeed.runtime.layers.rotary_embedding import RotaryEmbedding
+from tokenspeed.runtime.model_loader import loader
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.models.glm5 import (
     GlmDsaDecodeTopK,
@@ -129,8 +133,8 @@ def _text_config(**overrides):
     return text | overrides
 
 
-def _check_glm_loop_mxfp8_scales():
-    config = GlmLoopConfig(
+def _one_layer_config():
+    return GlmLoopConfig(
         text_config=_text_config(
             hidden_size=128,
             intermediate_size=128,
@@ -149,6 +153,66 @@ def _check_glm_loop_mxfp8_scales():
             index_n_heads=1,
         )
     )
+
+
+@pytest.mark.parametrize("load_format", ["dummy", "sharded_state"])
+def test_loaders_derive_attention_weights(tmp_path, monkeypatch, load_format):
+    """Neither loader calls ``load_weights``, and sharded loading calls only
+    ``post_quant_warmup``."""
+    mapping = Mapping(rank=0, world_size=1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: None)
+    monkeypatch.setattr(
+        glm_loop, "prepare_fp8_linear_weight_scales", lambda model: None
+    )
+
+    def build(*_):
+        return glm_loop.GlmLoopForConditionalGeneration(
+            _one_layer_config(),
+            mapping,
+            Mxfp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[1, 32]),
+            is_multimodal_active=False,
+        )
+
+    if load_format == "sharded_state":
+        with set_default_torch_dtype(torch.bfloat16):
+            source = build()
+        generator = torch.Generator().manual_seed(7)
+        for param in source.parameters():
+            if param.dtype == torch.uint8:
+                param.data.fill_(127)
+            else:
+                param.data.copy_(torch.randn(param.shape, generator=generator))
+        state = loader.ShardedStateLoader._filter_subtensors(source.state_dict())
+        save_file(state, str(tmp_path / "model-rank-0-part-0.safetensors"))
+    monkeypatch.setattr(loader, "_initialize_model", build)
+    load_config = LoadConfig(load_format=load_format)
+    model = loader.get_model_loader(load_config).load_model(
+        model_config=SimpleNamespace(
+            model_path=str(tmp_path),
+            revision=None,
+            dtype=torch.bfloat16,
+            mapping=mapping,
+        ),
+        device_config=SimpleNamespace(device="cpu"),
+    )
+    attn = model.model.layers[0].self_attn
+    assert attn.w_kc is not None and attn.w_vc is not None
+    assert attn.indexer._wk_weights_proj_loaded
+    if load_format == "sharded_state":
+        source.post_load_weights()
+        reference = source.model.layers[0].self_attn
+        assert attn.w_kc.any() and torch.equal(attn.w_kc, reference.w_kc)
+        assert torch.equal(attn.w_vc, reference.w_vc)
+        indexer = attn.indexer
+        merged = indexer.wk_weights_proj.weight
+        wk = block_dequant(indexer.wk.weight, indexer.wk.weight_scale_inv, [1, 32])
+        assert wk.any() and torch.equal(merged[:128], wk.bfloat16())
+        assert torch.equal(merged[128:], indexer.weights_proj.weight)
+
+
+def _check_glm_loop_mxfp8_scales():
+    config = _one_layer_config()
     mapping = Mapping(rank=0, world_size=1)
     global_server_args_dict["mapping"] = mapping
     quant = Mxfp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[1, 32])
