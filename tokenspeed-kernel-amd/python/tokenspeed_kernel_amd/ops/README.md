@@ -489,6 +489,13 @@ tile's programs can run on different XCDs, so partials are stored and loaded
 at system scope, which bypasses the per-XCD L2. Weight loads are
 non-temporal.
 
+For the 8192-wide router over 256 experts, the split-K plan with a
+256-element K chunk loads in groups of 16 lanes. Each lane reads four
+adjacent FP32 values. A wave reads four rows of each operand per load.
+This layout also applies when the router shares a launch with the BF16
+projection. It leaves the K splits and the order of the MFMA operations
+unchanged.
+
 ### gfx950 FP32 router with a decode GEMM
 
 `gluon_fp32_router_gemv_mm_a16w16_gfx950` (`gemm/fp32/router_gemv.py`) runs
