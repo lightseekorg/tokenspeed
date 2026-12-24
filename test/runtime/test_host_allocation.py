@@ -264,13 +264,13 @@ class _FakeLibc:
         return -1
 
 
-def _collapse_with_errors(monkeypatch, tmp_path, errors) -> _FakeLibc:
+def _collapse_with_errors(monkeypatch, tmp_path, errors, huge=1 << 30) -> _FakeLibc:
     osrelease = tmp_path / "osrelease"
     osrelease.write_text("6.8.0-84-generic\n")
     monkeypatch.setattr(launcher, "KERNEL_OSRELEASE", str(osrelease))
     monkeypatch.setattr(host_allocation, "_COLLAPSE_RETRY_SECONDS", 0)
     monkeypatch.setattr(
-        host_allocation, "_mapping_huge_page_bytes", lambda _address: (4 << 30, 1 << 30)
+        host_allocation, "_mapping_huge_page_bytes", lambda _address: (4 << 30, huge)
     )
     libc = _FakeLibc(errors)
     monkeypatch.setattr(host_allocation.ctypes, "CDLL", lambda *_a, **_k: libc)
@@ -301,6 +301,13 @@ def test_collapse_warns_when_the_retries_run_out(monkeypatch, tmp_path, caplog, 
     assert libc.calls == attempts
     assert "1.0 of 4.0 GiB in huge pages" in caplog.text
     assert os.strerror(error) in caplog.text
+
+
+def test_collapse_raises_when_einval_leaves_no_huge_page(monkeypatch, tmp_path):
+    attempts = host_allocation._COLLAPSE_ATTEMPTS
+    with pytest.raises(OSError, match="MADV_COLLAPSE of test buffer failed") as raised:
+        _collapse_with_errors(monkeypatch, tmp_path, [errno.EINVAL] * attempts, huge=0)
+    assert raised.value.errno == errno.EINVAL
 
 
 def test_collapse_raises_any_other_error(monkeypatch, tmp_path):
@@ -341,7 +348,6 @@ def test_registered_rocm_host_buffer_is_backed_by_huge_pages():
     # which compaction does not migrate.
     code = """
 import json, torch
-from tokenspeed.runtime.cache import host_allocation
 from tokenspeed.runtime.cache.host_allocation import (
     _mapping_huge_page_bytes, allocate_host_buffer, pinned_pages_movable,
 )

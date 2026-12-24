@@ -375,9 +375,11 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
     registration gets here, and its 4 KiB pages stay movable.
 
     Raises:
-        OSError: ``MADV_COLLAPSE`` failed with an error that is not in
-            ``_RETRYABLE_COLLAPSE_ERRORS``. One of those that outlasts the
-            retries is logged instead, with the coverage reached.
+        OSError: ``MADV_COLLAPSE`` failed for a reason that a retry cannot
+            change, including an ``EINVAL`` that outlasts the retries in a
+            mapping with no huge page. The other errors in
+            ``_RETRYABLE_COLLAPSE_ERRORS`` that outlast them are logged
+            instead, with the coverage reached.
     """
     import time
 
@@ -413,7 +415,9 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
         f"{huge / (1 << 30):.1f} of {size / (1 << 30):.1f} GiB in huge pages "
         f"after {attempt} MADV_COLLAPSE calls in {time.monotonic() - began:.1f} s"
     )
-    if error in _RETRYABLE_COLLAPSE_ERRORS:
+    # The kernel also returns EINVAL for a mapping that cannot take huge pages.
+    # One that already holds some can, so there EINVAL only means pages left over.
+    if error in (errno.EAGAIN, errno.ENOMEM) or (error == errno.EINVAL and huge):
         logger.warning(
             f"{purpose}: {coverage}; MADV_COLLAPSE left the rest in 4 KiB pages "
             f"({os.strerror(error)}), whose migrations will stall this rank"
