@@ -26,7 +26,9 @@ import torch
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling.eagle_harness import (
     eagle_harness_residual_sample,
+    eagle_harness_residual_sample_compact,
     eagle_harness_tree_reject_sample,
+    eagle_harness_tree_reject_sample_compact,
 )
 
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
@@ -46,6 +48,10 @@ class TreeRejectionSampler:
     (``sampling_argmax``): its first child holding the argmax is accepted and
     its bonus is the argmax, so it skips the residual scan and its row of p'
     is never read.
+
+    With ``table_ids``, p' comes as a table of each row's kept tokens
+    (``target_probs_top_k_compact``): the same accept decisions, without
+    reading or rewriting dense rows.
     """
 
     def __init__(self, max_bs: int, device: torch.device | str) -> None:
@@ -68,6 +74,7 @@ class TreeRejectionSampler:
         path: torch.Tensor,
         predict: torch.Tensor,
         accept_length: torch.Tensor,
+        table_ids: torch.Tensor | None = None,
     ) -> None:
         """Verify ``candidates`` (``[bs, N]`` tree tokens) against the target
         ``probs`` (``[bs * N, V]`` fp32 p') of ``logits`` (``[bs * N, V]``),
@@ -75,14 +82,24 @@ class TreeRejectionSampler:
         per child in ``coins`` (``[bs, N]``) and per bonus in ``final_coins``
         (``[bs]``); writes ``path`` (``[bs, N]``), ``predict`` (``[bs * N]``)
         and ``accept_length`` (``[bs]``) as ``SamplingBackend.verify`` returns
-        them."""
+        them. With ``table_ids`` (int32 ``[bs * N, T]``), ``probs`` is the
+        compact p' (fp32 ``[bs * N, T]``) of ``target_probs_top_k_compact``."""
         bs, n = candidates.shape
         last_row = self.last_row[:bs]
         argmax = sampling_argmax(logits)
         draft_q = tree.draft_q
         q = draft_q if draft_q is not None else self.no_draft_q
-        eagle_harness_tree_reject_sample(
-            probs,
+        if table_ids is None:
+            reject = eagle_harness_tree_reject_sample
+            residual = eagle_harness_residual_sample
+            residual_rows = reject_rows = (probs,)
+        else:
+            reject = eagle_harness_tree_reject_sample_compact
+            residual = eagle_harness_residual_sample_compact
+            residual_rows = (probs, table_ids)
+            reject_rows = (probs, table_ids, logits.shape[1])
+        reject(
+            *reject_rows,
             candidates.to(torch.int32),
             tree.parents,
             req_pool_indices if draft_q is not None else None,
@@ -98,6 +115,13 @@ class TreeRejectionSampler:
             accept_length,
             last_row,
         )
-        eagle_harness_residual_sample(
-            probs, last_row, final_coins, top_ks, argmax, accept_length, predict, n
+        residual(
+            *residual_rows,
+            last_row,
+            final_coins,
+            top_ks,
+            argmax,
+            accept_length,
+            predict,
+            n,
         )

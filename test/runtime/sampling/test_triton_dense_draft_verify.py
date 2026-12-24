@@ -31,6 +31,9 @@ import sys
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_compact_tree_verify_available,
+)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from ci_system.ci_register import register_cuda_ci
@@ -313,6 +316,83 @@ def test_sampled_tree_emits_the_target_distribution(route):
         assert ((lengths >= 1) & (lengths <= 2)).all()
         first.append(predict.view(BS, n)[:, 0].cpu())
     _assert_follows(torch.cat(first), p_root, "first token")
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not eagle_harness_compact_tree_verify_available(),
+    reason="the platform has no compact tree verify ops",
+)
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize(
+    "params",
+    [
+        dict(temperature=0.7, top_k=20, top_p=1.0),
+        ROUTES["top_k_top_p"],
+        # Past 64: the 128-wide tables.
+        dict(temperature=1.0, top_k=100, top_p=0.9),
+    ],
+    ids=["top_k", "top_k_top_p", "wide_top_k"],
+)
+def test_sampled_tree_on_a_top_k_route_matches_the_dense_target(params, mixed):
+    """On the top-k routes a sampled tree verifies against the table of each
+    row's kept tokens: the dense p' rows' accept decisions, greedy requests
+    included, and their bonus up to fp32 rounding of its cumulative sums."""
+    k, nc, rounds = 3, 8, 8
+    n = k + 1
+    generator = torch.Generator().manual_seed(4)
+    greedy = dict(temperature=0.0, top_k=-1, top_p=1.0)
+    batch = [greedy if mixed and i % 2 else params for i in range(BS)]
+    compact, dense = (
+        _backend(n, batch, f"compact_{params['top_k']}", tree=True) for _ in range(2)
+    )
+    assert compact._tree_table_ids is not None
+    dense._tree_table_ids = dense._tree_table_probs = None
+    parents = torch.tensor([-1] + [0] * k, dtype=torch.int32).repeat(BS, 1).cuda()
+    depths = torch.tensor([0] + [1] * k, dtype=torch.int32).repeat(BS, 1).cuda()
+    rows = BS + 1
+    slot = torch.tensor([-1] + [0] * k, dtype=torch.int32).repeat(rows, 1)
+    flips = 0
+    for step in range(rounds):
+        logits = torch.randn(BS * n, VOCAB, generator=generator) * 2
+        # Each request's q: over its root's best 5 tokens and 3 others.
+        order = torch.sort(logits.view(BS, n, VOCAB)[:, 0], descending=True).indices
+        others = torch.stack(
+            [o[5:][torch.randperm(VOCAB - 5, generator=generator)[:3]] for o in order]
+        )
+        ids = torch.zeros(rows, nc, dtype=torch.int32)
+        ids[1:] = torch.cat([order[:, :5], others], 1).to(torch.int32)
+        q = torch.softmax(torch.randn(rows, nc, generator=generator) * 2, -1)
+        pos = torch.zeros(rows, n, dtype=torch.int32)
+        pos[:, 1:] = torch.multinomial(q, k, replacement=False, generator=generator)
+        candidates = torch.zeros(BS, n, dtype=torch.int32)
+        candidates[:, 1:] = ids[1:].gather(1, pos[1:, 1:].long())
+        q_tab = torch.zeros(rows, n, nc)
+        q_tab[:, 0] = q
+        draft_q = DraftTreeQ(
+            q=q_tab.cuda(),
+            q_ids=ids[:, None].repeat(1, n, 1).cuda(),
+            slot=slot.cuda(),
+            pos=pos.cuda(),
+        )
+        tree = TreeVerifyBatch(parents=parents, depths=depths, draft_q=draft_q)
+        outs = [
+            backend.verify(
+                LogitsProcessorOutput(next_token_logits=logits.cuda()),
+                _info(16 * step, None),
+                candidates.cuda(),
+                tree=tree,
+            )
+            for backend in (compact, dense)
+        ]
+        (predict, length), (want, want_length) = (
+            (p.view(BS, n).cpu().clone(), a.cpu().clone()) for p, a in outs
+        )
+        assert torch.equal(length, want_length)
+        bonus = (length - 1).long()[:, None]
+        accepted = torch.arange(n)[None, :] < bonus
+        assert torch.equal(predict[accepted], want[accepted])
+        flips += int((predict.gather(1, bonus) != want.gather(1, bonus)).sum())
+    assert flips <= 1
 
 
 if __name__ == "__main__":

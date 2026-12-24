@@ -37,6 +37,11 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import (
 from tokenspeed_kernel.ops.sampling.eagle_harness import triton as eh_triton
 from tokenspeed_kernel.ops.sampling.eagle_harness._triton import sampled as eh_sampled
 from tokenspeed_kernel.ops.sampling.eagle_harness._triton import tree as eh_tree
+from tokenspeed_kernel.ops.sampling.triton import (
+    draft_prob_verify,
+    target_probs_from_pools,
+    target_probs_top_k_compact,
+)
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
@@ -1017,3 +1022,278 @@ def test_tree_verify_reads_rows_past_int32_offsets() -> None:
         outs.append((*out, probas.clone()))
     for actual, expected in zip(outs[1], outs[0]):
         assert torch.equal(actual, expected)
+
+
+# The top-k routes' target rows as compact tables of their kept tokens.
+
+_INT32_MAX = 2**31 - 1
+
+
+def _target_tables(logits, req, pools, pad, n):
+    """The top-k routes' dense p' rows and their compact tables, from the
+    (temperature, top-k, top-p) ``pools`` at each request's slot ``req``."""
+    rows, vocab = logits.shape
+    width = -(-vocab // 1024) * pad
+
+    def scratch():
+        return (
+            torch.empty((rows, width), dtype=torch.int32, device=_DEVICE),
+            torch.empty((rows, width), device=_DEVICE),
+        )
+
+    dense = target_probs_from_pools(
+        logits, req, *pools, *scratch(), torch.empty((rows, vocab), device=_DEVICE),
+        top_k_filter=True, block_size=1024, top_k_pad=pad, num_tokens_per_req=n,
+    )  # fmt: skip
+    ids, probs = target_probs_top_k_compact(
+        logits, req, *pools, *scratch(),
+        torch.empty((rows, pad), dtype=torch.int32, device=_DEVICE),
+        torch.empty((rows, pad), device=_DEVICE),
+        block_size=1024, top_k_pad=pad, num_tokens_per_req=n,
+    )  # fmt: skip
+    return dense, ids, probs
+
+
+def _assert_table_holds_the_rows(ids, probs, dense, name):
+    """Compact tables list ascending ids, then int32 max with 0, and stand
+    for the dense rows bit for bit: their values at the ids, 0 elsewhere."""
+    listed = ids < _INT32_MAX
+    assert (listed[:, 1:] <= listed[:, :-1]).all(), name
+    assert ((ids[:, 1:] > ids[:, :-1]) | ~listed[:, 1:]).all(), name
+    assert (probs[~listed] == 0).all(), name
+    rows, vocab = dense.shape
+    rebuilt = torch.zeros((rows, vocab + 1), device=ids.device)
+    rebuilt.scatter_(1, torch.where(listed, ids, vocab).long(), probs)
+    _assert_bitwise_equal(rebuilt[:, :vocab], dense, name)
+
+
+def _compact_tree_problem(bs, n, vocab, pad, top_ps, generator):
+    """``bs`` requests of random ``n``-node trees over random logits. Every
+    third request is greedy (top-k 1) and the last one pads (pool slot 0).
+    A node's children are drawn without replacement from its q (over its
+    row's best tokens and random ones) or, at a no-q node (every node of
+    every fourth request), are its row's best or random tokens, a sibling's
+    token or -1. One node in eight has no parent (never on a path)."""
+
+    def randint(high):
+        return int(torch.randint(0, high, (), generator=generator))
+
+    rows, nc, pool = bs * n, 16, bs + 1
+    temperature = torch.tensor([0.6, 0.7, 1.0, 1.3])[
+        torch.randint(0, 4, (pool,), generator=generator)
+    ]
+    top_k = torch.tensor([5, 20, 50, pad, 4 * pad], dtype=torch.int32)[
+        torch.randint(0, 5, (pool,), generator=generator)
+    ]
+    top_p = torch.tensor(top_ps)[
+        torch.randint(0, len(top_ps), (pool,), generator=generator)
+    ]
+    req = torch.randperm(bs, generator=generator).to(torch.int32) + 1
+    req[-1] = 0
+    top_k[req[::3].long()] = 1
+    logits = torch.randn((rows, vocab), generator=generator) * 3
+    best = torch.topk(logits, 8, dim=-1).indices
+    parents = torch.full((bs, n), -1, dtype=torch.int32)
+    tokens = torch.randint(0, vocab, (bs, n), generator=generator).to(torch.int32)
+    q_slot = torch.full((bs, n), -1, dtype=torch.int32)
+    q_pos = torch.zeros((bs, n), dtype=torch.int32)
+    q_store = torch.zeros((bs, n, nc))
+    qid_store = torch.zeros((bs, n, nc), dtype=torch.int32)
+    for b in range(bs):
+        for i in range(1, n):
+            if randint(8):
+                parents[b, i] = randint(i)
+        for node in range(n):
+            children = (parents[b] == node).nonzero().flatten()
+            row = b * n + node
+            if children.numel() == 0:
+                continue
+            if b % 4 == 1 or randint(3) == 0:
+                for c in children.tolist():
+                    how = randint(4)
+                    if how == 0:
+                        tokens[b, c] = best[row, randint(8)]
+                    elif how == 1:
+                        tokens[b, c] = tokens[b, children[0]]
+                    elif how == 2:
+                        tokens[b, c] = -1
+                continue
+            others = torch.ones(vocab, dtype=torch.bool)
+            others[best[row]] = False
+            spare = others.nonzero().flatten()
+            spare = spare[torch.randperm(spare.numel(), generator=generator)]
+            ids = torch.cat([best[row], spare[: nc - 8]])
+            q = torch.softmax(torch.randn(nc, generator=generator) * 2, -1)
+            pos = torch.multinomial(
+                q, children.numel(), replacement=False, generator=generator
+            )
+            q_store[b, node], qid_store[b, node] = q, ids.to(torch.int32)
+            q_slot[b, children] = node
+            q_pos[b, children] = pos.to(torch.int32)
+            tokens[b, children] = ids[pos].to(torch.int32)
+    tokens[:, 0] = 0
+    top_ks = top_k[req.long()].repeat_interleave(n)
+    tree = (tokens, parents, q_slot, q_pos, q_store, qid_store)
+    return (
+        logits.to(_DEVICE),
+        req.to(_DEVICE),
+        tuple(t.to(_DEVICE) for t in (temperature, top_k, top_p)),
+        tuple(t.to(_DEVICE) for t in tree),
+        top_ks.to(_DEVICE),
+    )
+
+
+def _run_tree_verify(target, tables, tree, q_rows, coins, final_coins, top_ks, argmax):
+    """The Triton build's tree verify against dense ``target`` rows, or the
+    compact ``tables`` (ids, then ``target`` holds their probabilities):
+    path, predicts (``[bs, N]``), accept length and last row."""
+    tokens, parents, q_slot, q_pos, q_store, qid_store = tree
+    bs, n = tokens.shape
+    path = torch.empty((bs, n), dtype=torch.int32, device=_DEVICE)
+    predicts = torch.full((bs * n,), -1, dtype=torch.int32, device=_DEVICE)
+    length = torch.empty(bs, dtype=torch.int32, device=_DEVICE)
+    last_row = torch.empty(bs, dtype=torch.int64, device=_DEVICE)
+    tail = (
+        tokens, parents, q_rows, q_slot, q_pos, q_store, qid_store, coins, top_ks,
+        argmax, path, predicts, length, last_row,
+    )  # fmt: skip
+    if tables is None:
+        eh_triton.triton_eagle_harness_tree_reject_sample(target, *tail)
+        eh_triton.triton_eagle_harness_residual_sample(
+            target, last_row, final_coins, top_ks, argmax, length, predicts, n
+        )
+    else:
+        ids, vocab = tables
+        eh_triton.triton_eagle_harness_tree_reject_sample_compact(
+            target, ids, vocab, *tail
+        )
+        eh_triton.triton_eagle_harness_residual_sample_compact(
+            target, ids, last_row, final_coins, top_ks, argmax, length, predicts, n
+        )
+    return path, predicts.view(bs, n), length, last_row
+
+
+def _assert_rounding_flips(bonus, expected, rows, last_row):
+    """A bonus drawn from a compact row's sums (one block, in id order) may
+    differ from the dense row's (in vocabulary blocks) only where the coin
+    falls within fp32 rounding of a cumulative bound: the next positive
+    entry in id order, or past entries of rounding-level mass."""
+    flips = (bonus != expected).nonzero().flatten().tolist()
+    for b in flips:
+        row = rows[last_row[b]].double()
+        support = (row > 0).nonzero().flatten().tolist()
+        lo, hi = sorted(support.index(int(t)) for t in (bonus[b], expected[b]))
+        between = row[support[lo + 1 : hi]].sum()
+        assert between <= 1.0e-5 * row.sum(), f"request {b}: {lo} -> {hi}"
+    return len(flips)
+
+
+@pytest.mark.parametrize("n", [1, 8, 16])
+@pytest.mark.parametrize("pad", [64, 128])
+@pytest.mark.parametrize("route", ["top_k", "top_k_top_p"])
+def test_compact_tree_verify_matches_the_dense_rows(route, pad, n) -> None:
+    """Against compact tables the tree verify takes the dense rows' accept
+    decisions bit for bit, over mixed greedy and sampled requests, q and
+    no-q nodes, dead nodes and a padded request; the rewritten tables hold
+    the rewritten dense rows bit for bit. W0 rounds (N = 1) draw the bonus
+    from the root alone."""
+    bs, vocab = 48, 40001
+    top_ps = [1.0] if route == "top_k" else [0.3, 0.8, 0.95, 1.0]
+    generator = torch.Generator().manual_seed(100 * n + pad)
+    flips = 0
+    for trial in range(4):
+        logits, req, pools, tree, top_ks = _compact_tree_problem(
+            bs, n, vocab, pad, top_ps, generator
+        )
+        dense, ids, probs = _target_tables(logits, req, pools, pad, n)
+        _assert_table_holds_the_rows(ids, probs, dense, "p'")
+        argmax = logits.argmax(dim=-1)
+        coins = torch.rand((bs, n), generator=generator).to(_DEVICE)
+        final_coins = torch.rand(bs, generator=generator).to(_DEVICE)
+        # Every other trial verifies trees without any draft q.
+        q_rows = torch.arange(bs, device=_DEVICE) if trial % 2 == 0 else None
+        common = (tree, q_rows, coins, final_coins, top_ks, argmax)
+        path, predicts, length, last_row = _run_tree_verify(dense, None, *common)
+        out = _run_tree_verify(probs, (ids, vocab), *common)
+        assert torch.equal(out[0], path) and torch.equal(out[2], length)
+        assert torch.equal(out[3], last_row)
+        accepted = torch.arange(n, device=_DEVICE)[None, :] < (length - 1)[:, None]
+        assert torch.equal(out[1][accepted], predicts[accepted])
+        _assert_table_holds_the_rows(ids, probs, dense, "rewritten rows")
+        bonus_at = (length - 1).long()[:, None]
+        flips += _assert_rounding_flips(
+            out[1].gather(1, bonus_at).flatten().cpu(),
+            predicts.gather(1, bonus_at).flatten().cpu(),
+            dense.cpu(),
+            last_row.cpu(),
+        )
+        # Greedy requests (top-k 1) take the argmax chain.
+        greedy = top_ks.view(bs, n)[:, 0] == 1
+        assert bool(greedy.any()) and torch.equal(
+            out[1][greedy].gather(1, bonus_at[greedy]).flatten(),
+            argmax.view(bs, n)[greedy].gather(1, last_row[greedy, None] % n).flatten(),
+        )
+    assert flips <= 1
+
+
+def test_compact_vanished_residual_takes_the_rows_first_argmax() -> None:
+    """``test_vanished_residual_takes_the_rows_first_argmax`` against
+    compact rows: the same bonus, and the same rewritten rows."""
+    bs, vocab, nc = 64, 300, 16
+    ids = torch.arange(nc, dtype=torch.int32, device=_DEVICE)
+    ids[:4] = torch.tensor([50, 20, 80, 9], dtype=torch.int32)
+    q = torch.zeros(nc, device=_DEVICE)
+    q[:4] = torch.tensor([0.375, 0.375, 0.25 - 3.0e-8, 3.0e-8])
+
+    def rows(values: list[int]) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.int32, device=_DEVICE).repeat(bs, 1)
+
+    tree = (
+        rows([7, 9]), rows([-1, 0]), rows([-1, 0]), rows([0, 3]),
+        q.repeat(bs, 1, 1), ids.repeat(bs, 1, 1),
+    )  # fmt: skip
+    dense = torch.zeros((bs * 2, vocab), device=_DEVICE)
+    dense[:, [50, 20, 80]] = torch.tensor([0.375, 0.375, 0.25], device=_DEVICE)
+    table_ids = torch.full((bs * 2, 64), _INT32_MAX, dtype=torch.int32, device=_DEVICE)
+    table_ids[:, :3] = torch.tensor([20, 50, 80], dtype=torch.int32, device=_DEVICE)
+    table = torch.zeros((bs * 2, 64), device=_DEVICE)
+    table[:, :3] = torch.tensor([0.375, 0.375, 0.25], device=_DEVICE)
+    common = (
+        tree, torch.arange(bs, device=_DEVICE), torch.rand((bs, 2), device=_DEVICE),
+        torch.rand(bs, device=_DEVICE) * 0.99, _no_top_k(bs * 2),
+        torch.full((bs * 2,), -1, dtype=torch.int64, device=_DEVICE),
+    )  # fmt: skip
+    expected = _run_tree_verify(dense, None, *common)
+    out = _run_tree_verify(table, (table_ids, vocab), *common)
+    for actual, want in zip(out, expected):
+        assert torch.equal(actual, want)
+    assert (out[2] == 1).all() and (out[1][:, 0] == 20).all()
+    _assert_table_holds_the_rows(table_ids, table, dense, "rewritten rows")
+
+
+def test_triton_compact_tree_verify_does_not_recompile_across_rounds() -> None:
+    """Request counts are runtime arguments of the compact tables and the
+    compact tree verify: new batch sizes reuse the compiled kernels."""
+    n, vocab, pad = 8, 3000, 128
+    generator = torch.Generator().manual_seed(12)
+
+    def round_(bs: int) -> None:
+        logits, req, pools, tree, top_ks = _compact_tree_problem(
+            bs, n, vocab, pad, [0.9], generator
+        )
+        _, ids, probs = _target_tables(logits, req, pools, pad, n)
+        _run_tree_verify(
+            probs, (ids, vocab), tree, torch.arange(bs, device=_DEVICE),
+            torch.rand((bs, n), device=_DEVICE), torch.rand(bs, device=_DEVICE),
+            top_ks, logits.argmax(dim=-1),
+        )  # fmt: skip
+
+    round_(5)
+    with assert_no_triton_compile(
+        draft_prob_verify._target_probs_top_k_kernel,
+        eh_sampled._tree_reject_nodes_kernel,
+        eh_sampled._tree_reject_path_kernel,
+        eh_sampled._residual_sample_kernel,
+    ):
+        for bs in (1, 16, 17, 32):
+            round_(bs)
