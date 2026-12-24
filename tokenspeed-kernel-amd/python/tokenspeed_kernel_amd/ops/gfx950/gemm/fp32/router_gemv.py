@@ -258,9 +258,11 @@ def gluon_fp32_router_gemv_splitk_gfx950(
     dot_x: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=4)
     dot_w: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=4)
 
-    # Four 16-lane groups cover four rows at a time on the Muse router.
-    # Each lane still reads four adjacent FP32 values. The split and MFMA
-    # reduction order stay the same for standalone and shared launches.
+    # Load along K because the MFMA operand layouts scatter rows into short
+    # reads. With 16 lanes per row, one wave reads four rows of 64 FP32 values.
+    # On MI355X this beat 64 lanes per row with cold 8192 x 256 weights at
+    # 9, 17, 32, 40 and 64 rows standalone and 8 to 64 rows in steps of 8
+    # alongside the 512-column projection.
     LANES_K: gl.constexpr = (
         16 if N == 256 and K == 8192 and K_CHUNK == 256 else min(64, K_CHUNK // 4)
     )
@@ -291,9 +293,9 @@ def gluon_fp32_router_gemv_splitk_gfx950(
         + (split * WAVES + ww[:, None, None]) * K_WAVE
         + wk[None, :, None]
     )
-    # Issue every load before any MFMA, chunk by chunk, so the first MFMAs
-    # wait only for the first chunk. Stream the weights. Each row tile
-    # requests the same weights, once per tile.
+    # Issue loads in chunk order so the first MFMAs need only wait for
+    # the first chunk. Stream the weights because each program reads its
+    # slice once. Only other row tiles can reuse it. Column tiles share x.
     x0 = buffer.load(x_rows, x_offs, soffset=m0 * K)
     w0 = buffer.load(w_rows, w_offs, cache_policy=_STREAM)
     if CHUNKS > 1:
