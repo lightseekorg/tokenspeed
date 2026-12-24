@@ -77,6 +77,12 @@ def write_prefix_layout(qlens, layout):
             layout.live_rows, owner * layout.candidate_width + rows - starts[owner], 0
         )
     )
+    if layout.scatter_rows is not None:
+        columns = torch.arange(layout.candidate_width, device=starts.device)
+        inverse = starts[:-1, None] + columns[None, :]
+        layout.scatter_rows.copy_(
+            inverse.flatten().clamp_max(layout.query_capacity - 1)
+        )
 
 
 class OnlineVerifyCalibration:
@@ -101,6 +107,26 @@ class OnlineVerifyCalibration:
         self.pred_a = torch.zeros_like(self.features)
         self.logits = torch.zeros_like(self.features)
         self.has_q = torch.zeros(max_bs, dtype=torch.bool, device=device)
+
+    def observation_state(self):
+        """Tensors mutated by observe_step, including a possible refit."""
+        return (
+            self.params,
+            self.info,
+            self.grad,
+            self.counts,
+            self.surprise_counts,
+            self.steps_since_refit,
+        )
+
+    def discard_observations(self):
+        """Start a fresh fitting window without replacing captured buffers."""
+        self.has_q.zero_()
+        self.info.zero_()
+        self.grad.zero_()
+        self.counts.zero_()
+        self.surprise_counts.zero_()
+        self.steps_since_refit.zero_()
 
     def predict(self, feature, surprise, has_q):
         bs = feature.shape[0]

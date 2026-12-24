@@ -1605,7 +1605,7 @@ void Scheduler::publishCompletedPrefix(Request& victim, const StateCommitPages& 
         // exactly as publishCompletedPages registers before it caches.
         registerKvEventPublication(victim, cache_progress.prefix_hashes, *progress.completed_pages);
         coordinator_.CacheCompletedBlocks(victim.BlockTablesRef(), progress, cache_progress.access_epoch);
-        if (peer_exports_) {
+        if (config_.peer_config) {
             // The live blocks hold their state only once the runtime folds it
             // at the start of this plan (ExecutionPlan::state_folds); a peer
             // reads outside device order.

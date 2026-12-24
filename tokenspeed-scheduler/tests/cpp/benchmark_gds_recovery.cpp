@@ -80,9 +80,6 @@ int main(int argc, char** argv) {
     std::vector<CacheBlockRef> pins;
     while (device.NumEmptyLcmBlocks() > 0) pins.push_back(device.AcquireBlock(0));
     const auto& store = CacheCoordinatorTestAccess::Store(cache);
-#ifdef TOKENSPEED_PERSISTENT_RECOVERY_BENCHMARK
-    const auto before = store.RecoveryDependencies().GetStats();
-#endif
     std::uint64_t checksum = 0;
     std::vector<double> timings;
     for (int repeat = 0; repeat < iterations + 2; ++repeat) {
@@ -105,11 +102,6 @@ int main(int argc, char** argv) {
         << "points,demand,iterations,publication_us,plan_p50_us,plan_p95_us,ranges,pressure_route_updates,checksum\n";
     std::cout << points << ',' << demand_count << ',' << iterations << ',' << publication_us << ','
               << timings[timings.size() / 2] << ',' << timings[(timings.size() - 1) * 95 / 100] << ',';
-#ifdef TOKENSPEED_PERSISTENT_RECOVERY_BENCHMARK
-    const auto after = store.RecoveryDependencies().GetStats();
-    std::cout << after.ranges << ',' << after.route_updates - before.route_updates;
-#else
-    std::cout << "NA,NA";
-#endif
+    std::cout << store.GdsStats().dependency_ranges << ",NA";
     std::cout << ',' << checksum << '\n';
 }

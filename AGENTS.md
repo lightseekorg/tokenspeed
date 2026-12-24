@@ -182,6 +182,13 @@ change.
   same-repository branches receive repository secrets such as `HF_TOKEN`
   (higher Hugging Face rate limits), get the automated Claude code review, and
   run CI jobs that skip fork pull requests.
+* Open pull requests as drafts (`gh pr create --draft`) unless the change is
+  ready to merge: complete, self-reviewed, and passing the relevant tests you
+  can run locally. Per-commit GPU tests skip drafts, but every push to a ready
+  pull request starts them again.
+* Mark a draft ready (`gh pr ready`) only when no more changes are planned. If
+  it then needs more than a small fix, convert it back to a draft
+  (`gh pr ready --undo`) before pushing further iterations.
 
 ## Dependency boundaries
 

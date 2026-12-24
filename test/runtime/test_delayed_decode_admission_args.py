@@ -152,6 +152,8 @@ def test_a_prefill_rank_refuses_deferred_allocation_for_a_multimodal_model(
         "load_model_config",
         lambda *args, **kwargs: SimpleNamespace(is_multimodal_active=multimodal),
     )
+    monkeypatch.setattr(rust_host, "get_tokenizer_dir", lambda *args, **kwargs: "")
+    monkeypatch.setattr(rust_host, "SmgTokenizer", lambda path: None)
     server_args = ServerArgs(
         model="unused",
         disaggregation_mode="prefill",

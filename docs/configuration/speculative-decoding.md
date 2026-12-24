@@ -6,6 +6,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | --- | --- |
 | `--speculative-config` | JSON speculative decoding configuration. |
 | `--speculative-algorithm` | Speculative algorithm, such as `EAGLE3`, `EAGLE4`, `MTP`, `DFLASH`, `DSPARK`, or `DUMMY`. `DUMMY` generates deterministic candidates without a draft checkpoint; it tests target multi-token verification, not draft-model quality. Set `--speculative-num-draft-tokens` above 1 and do not pass a draft model path. |
+| `--enable-adaptive-verify` | Off by default. [Adaptive verification](../design/adaptive-verify.md) uses completed feedback and measured graph costs to choose how many target rows to verify. Requires chain decoding with graphs and no DP sampling. `DFLASH` supports Triton or FlashInfer (no bitwise mode with FlashInfer), with packed MHA limited to Hopper on CUDA. [Ascend DFlash](../design/npu-adaptive-verify.md) requires ACLGraph, `ascend_full` with dense proposals, and a packed-capable target model and attention backend. On Ascend, `--enable-output-logprobs` disables adaptive verification and falls back to full-width verification. DeepSeek-V4.1 `DSPARK` supports greedy, FlashInfer or Sonic on CUDA with `--disable-prefill-graph`. |
 | `--speculative-draft-model-path` | Draft model path or repo ID. |
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
 | `--speculative-draft-model-quantization` | Draft model quantization. Defaults to `unquant`. |
@@ -262,6 +263,19 @@ verifier reads the recorded dense distribution for every position.
   vocabulary logits to the request owners. Idle ranks participate in the
   exchange whenever another rank in the group has rows.
 
+### DeepSeek V4.1 DSpark with a sharded LM head
+
+For small decode batches on GB200 or GB300, try `--lm-head-tp-size 4` with
+attention DP and TP1 for attention and dense layers. The size sets how many
+consecutive ranks share one LM head. Decode can overlap projection with
+communication within a host or across hosts with NVLink fabric memory
+available on every rank in the group. The default replicated head can be
+faster at high concurrency because it avoids exchanging logits.
+
+Sharding a BF16 head across DP ranks changes draft base logits from FP32
+to BF16, which can affect acceptance length. Markov correction and recorded
+proposal probabilities remain FP32.
+
 ### Dense proposals across PD
 
 Match the model, draft, output vocabulary, numerical mode, sampling parameters
@@ -425,7 +439,10 @@ CUDA graphs. Adaptive DSpark uses token-wise verification. This drafter
 does not support `triton` or `triton_full`.
 
 Compare throughput at the same filter settings. Unfiltered block verification
-on both FlashInfer and Triton normalizes full target rows.
+on both FlashInfer and Triton normalizes full target rows. For dense
+FlashInfer verification with at least 65,536 tokens in the vocabulary and
+fused filtering, unfiltered requests can use the softmax output directly.
+Other requests in the batch still apply their own Top-K and Top-P limits.
 
 Sampled drafts follow the request temperature. Greedy drafts record one-hot
 proposals. Target filtering and grammar masks still apply before

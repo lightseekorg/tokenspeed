@@ -31,14 +31,15 @@ from __future__ import annotations
 
 import functools
 import inspect
-import sys
-import types
 import typing
 from pathlib import Path
 
 import cutlass
 import cutlass.cute as cute
-from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import source_error
+from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import (
+    _clone_function,
+    _require_audited,
+)
 
 
 def _merge_arguments(dynamic_args, constant_args, positions):
@@ -74,8 +75,7 @@ class _PdlLaunch:
 
 class _PdlKernel:
     def __init__(self, kernel):
-        original = inspect.unwrap(kernel)
-        raw = _clone_function(original, dict(original.__globals__))
+        raw = _clone_function(kernel)
         self.body = cute.jit(raw)
         self.signature = inspect.signature(raw)
         annotations = inspect.get_annotations(raw, eval_str=True)
@@ -108,30 +108,6 @@ class _PdlKernel:
                 self.body, dynamic_args, constant_args, self.constant_positions
             )
         )
-
-
-def _require_audited(module: types.ModuleType) -> None:
-    reason = source_error(module)
-    if reason is not None:
-        raise RuntimeError(f"FlashInfer GDN PDL: {reason}")
-
-
-def _clone_function(function, namespace):
-    raw = inspect.unwrap(function)
-    _require_audited(sys.modules[raw.__module__])
-    # CuTe replaces a decorated function's code during its first compilation.
-    # Rebind its saved Python code, never preprocess the transformed code twice.
-    clone = types.FunctionType(
-        getattr(raw, "_original_code", raw.__code__),
-        namespace,
-        raw.__name__,
-        raw.__defaults__,
-        raw.__closure__,
-    )
-    clone.__annotations__ = raw.__annotations__
-    clone.__kwdefaults__ = raw.__kwdefaults__
-    clone.__qualname__ = raw.__qualname__
-    return clone
 
 
 def _build_and_load_pdl_kernel(

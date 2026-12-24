@@ -244,7 +244,7 @@ Beam heading). Keep them when you edit this list. -->
 To adapt a command to your deployment, change its settings in the following
 order:
 
-1. Set the model ID, trust policy, tokenizer mode, and served model name.
+1. Set the model ID, trust policy, and served model name.
 2. Set the context length and KV cache dtype.
 3. Set tensor, data, and expert parallelism to match the node topology.
 4. Set the scheduler budgets: `--chunked-prefill-size`, `--max-num-seqs`, and

@@ -18,14 +18,23 @@ This design avoids splitting a decode batch solely because its configured
 history capacity is large. Each score tensor uses 2 bytes per query-by-history
 entry; paged native logits and their cleaned copy can coexist, so peak storage
 includes the score matrices, alignment, and selection scratch.
-Canonical replicated-cache prefill scores densely: the runtime batches request
-windows, and splits a request whose own logits exceed the budget, so one call's
-BF16 logits stay within `TOKENSPEED_PREFILL_INDEX_LOGITS_MB` (10 GiB by default,
-`index_logit_rows`); scoring only checks that bound. DeepSelect reads the MQA
-view's [0, end) using the padded row stride; dense Full, including
-candidate-source Full, does not copy a cleaned matrix and sets invalid pages
-inside [0, end) to -inf in place (`mask_invalid_pages`). The sparse candidate
-scorer already produces BF16 logits.
+
+On Blackwell and Ascend 950, replicated-cache Full prefill batches requests
+by their page-rounded history width. Consecutive tiles owned by one request
+can share a packed history. Each BF16 logits tile still fits
+`TOKENSPEED_PREFILL_INDEX_LOGITS_MB` (10 GiB by default).
+
+On Blackwell, DeepSelect reads only the visible prefix of each row, with
+invalid pages masked in place. The scorer releases each logits matrix before
+allocating the next tile. DeepGEMM distributes work by visible key ranges
+at 16,384 columns for multiple histories or 131,072 columns for one history.
+Shorter histories and shapes that exceed the scheduler's shared memory or
+32-bit cost limits use grid-stride scoring. Warmup compiles both paths.
+Within one forward, Full layers share the visible ranges and schedule
+for each query tile and SM count. Each layer still gathers its own keys.
+Graph capture records the range and schedule producers so replay uses the
+current page table and lengths.
+
 The AMD Gluon gfx950 scorer instead tiles each call's FP32 logits: the same
 `TOKENSPEED_PREFILL_INDEX_LOGITS_MB` bounds one live `[query rows, history]`
 tile (`tiled_index_logit_rows`), with a 512 MiB default when the variable is
@@ -102,6 +111,11 @@ boundary ties from an FP32-score Top-K. Correctness checks therefore compare
 selected score multisets against the same BF16 input, while model-quality
 checks must assess the precision change separately. The Hopper score producer
 retains FP32 output.
+
+The native DeepGEMM indexer and the DeepSelect selectors stay on SM100 and
+SM103: the pinned `tokenspeed-deepselect` wheel has no SM107 cubins, so raising
+their caps makes serving fail at startup. SM107 scores and selects with the
+portable Triton kernels until a wheel with that target is pinned.
 
 Blackwell with DeepGEMM and DeepSelect, and Ascend 950 with DeepGEMM, support
 batching MXFP4 prefill queries across requests. The dense scorer packs each
@@ -315,7 +329,7 @@ E2M1 pairs to FP16 in hardware before scaling and packing the BF16 output.
 ### Sixteen-head Blackwell decode
 
 Compressed layers with 16 local heads and two FP8 projection groups use
-CuTe DSL on SM100 and SM103 with PTX 9.2 or newer. The fast path budgets
+CuTe DSL on SM100, SM103 and SM107 with PTX 9.2 or newer. The fast path budgets
 two waves of CTAs at ten tiles per row (128 SWA and up to 512 global
 slots). This covers 30 rows on a 152-SM GB200 and 29 on a 148-SM B300.
 The count includes graph padding and never depends on live KV lengths.

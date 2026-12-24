@@ -2383,6 +2383,7 @@ def _build_v41_replay_harness(*, declared: bool, bucket: int) -> _V41ReplayHarne
         pool,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        host_l2_allocator=None,
         release_host_cache_on_sleep=False,
         release_snapshot_on_sleep=False,
         draft_pool=None,
@@ -4500,16 +4501,66 @@ def test_canonical_prefill_batches_full_requests_into_one_index_topk(monkeypatch
     assert query_chunk == 16
 
 
-def test_one_request_full_window_splits_when_logits_exceed_budget(monkeypatch):
+def test_full_prefill_packs_one_history_for_multiple_logits_tiles(monkeypatch):
     monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: True)
     backend = _backend("cpu", 1)
-    # 12000 rows over ~1M history columns is ~24GB of BF16 logits.
     span = V41PrefillSpan(0, 0, 2_000_000, 12_000, 0)
-    limit = dsv41.index_logit_rows(backend._index_columns(span, 2))
-    windows = backend._merge_index_windows([(0, 12_000, span)], ratio=2, reindex=False)
-    assert [w[1] - w[0] for w in windows] == [limit, limit, 12_000 - 2 * limit]
-    assert [w[0] for w in windows] == [0, limit, 2 * limit]
-    assert all(w[2] == ((span, w[1] - w[0]),) for w in windows)
+    width = backend._index_columns(span, 2)
+    monkeypatch.setattr(dsv41_metadata, "INDEX_LOGIT_BYTES", 5000 * width * 2)
+    windows = [(0, 12_000, span)]
+    assert backend._split_index_windows(windows, 2) == [
+        (0, 5000, span),
+        (5000, 10_000, span),
+        (10_000, 12_000, span),
+    ]
+    assert backend._merge_index_windows(windows, 2, False) == [
+        (0, 12_000, ((span, 12_000),))
+    ]
+
+
+def test_full_prefill_tiles_one_history_without_changing_a_mixed_tail(monkeypatch):
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: True)
+    backend = _backend("cpu", 2)
+    # Four queries fit at the rounded width of 64. The last two queries
+    # share the final window with the next request.
+    monkeypatch.setattr(dsv41_metadata, "INDEX_LOGIT_BYTES", 4 * 64 * 2)
+    first = V41PrefillSpan(0, 0, 32, 10, 0)
+    second = V41PrefillSpan(1, 10, 32, 2, 0)
+    windows = [(0, 10, first), (10, 12, second)]
+    assert backend._merge_index_windows(windows, 2, False) == [
+        (0, 8, ((first, 8),)),
+        (8, 12, ((first, 2), (second, 2))),
+    ]
+    assert backend._merge_index_windows(windows, 2, True) == [
+        (0, 12, ((first, 10), (second, 2)))
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_full_prefill_merged_window_respects_logits_budget(monkeypatch):
+    if not dsv41.prefill_indexer_batching_supported(68):
+        pytest.skip("requires native indexer dependencies")
+    backend = _backend("cuda", 2)
+    monkeypatch.setattr(dsv41_metadata, "INDEX_LOGIT_BYTES", 4 * 64 * 2)
+    # Exercise the actual query chunk passed to the scorer, which rejects
+    # an over-budget tile. Give layer 2 valid packed index keys on both pages.
+    meta = _extend(backend, _tables("cuda"), [10, 2], [32, 32], [0, 0], [42, 34])
+    cache = backend.cache_pool.index_k(2)
+    cache.zero_()
+    q = torch.ones((12, 32, 128), dtype=torch.bfloat16, device="cuda")
+    weights = torch.ones_like(q[..., 0])
+    slots, lengths = backend.select_global(
+        2,
+        q,
+        weights,
+        meta.positions,
+        meta.request_indices,
+        ForwardMode.EXTEND,
+        None,
+        query_shard=None,
+    )
+    assert (lengths == backend.spec.index_topk).all()
+    assert (slots >= 0).all()
 
 
 def test_split_index_windows_uses_page_table_columns(monkeypatch):

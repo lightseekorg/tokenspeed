@@ -19,7 +19,7 @@
 # SOFTWARE.
 
 
-"""Publish FlashInfer's private FP16 GDN history into the model's BF16 state pages."""
+"""Prepare and publish FlashInfer FP16 history with BF16 checkpoints."""
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
@@ -27,7 +27,7 @@ from tokenspeed_kernel.platform import current_platform
 
 
 @triton.jit(
-    do_not_specialize=["rows", "page_table_stride"],
+    do_not_specialize=["rows", "page_table_stride", "source_stride"],
     # A single-layer publish passes these tables from an odd 8-byte offset.
     do_not_specialize_on_alignment=["addresses", "page_strides", "group_indices"],
 )
@@ -50,6 +50,8 @@ def _publish_fp16_history(
     slot_capacity,
     layers,
     page_table_stride,
+    source_pages,
+    source_stride,
     H: tl.constexpr,
     HV: tl.constexpr,
     D: tl.constexpr,
@@ -69,9 +71,20 @@ def _publish_fp16_history(
         slot = tl.load(slots + row).to(tl.int64)
         group = tl.load(group_indices + layer).to(tl.int64)
         page = tl.load(pages + group * page_table_stride + row).to(tl.int64)
-        if (slot >= 0) & (page > 0):
+        src = page
+        if source_pages is not None:
+            src = tl.load(source_pages + group * source_stride + row).to(tl.int64)
+        if (slot >= 0) & (page > 0) & (src > 0):
             plane = (layer * slot_capacity + slot) * HV + head
-            private = state + plane * D * D
+            if state is None:
+                # On stop, the same CTA loads and publishes each strip in
+                # place. Prefill and retraction can name a different source.
+                private = tl.load(addresses + layer).to(tl.pointer_type(tl.float16))
+                private += (
+                    src * tl.load(page_strides + layer).to(tl.int64) + head * D * D
+                )
+            else:
+                private = state + plane * D * D
             if gathered is None:
                 dst = tl.load(addresses + layer).to(tl.pointer_type(tl.bfloat16))
                 dst += page * tl.load(page_strides + layer).to(tl.int64) + head * D * D
@@ -121,7 +134,7 @@ def _publish_fp16_history(
 
 
 def publish_fp16_history(
-    state: torch.Tensor,
+    state: torch.Tensor | None,
     keys: torch.Tensor,
     updates: torch.Tensor,
     gates: torch.Tensor,
@@ -135,6 +148,7 @@ def publish_fp16_history(
     group_indices: torch.Tensor,
     selected: torch.Tensor | None = None,
     gathered: torch.Tensor | None = None,
+    source_pages: torch.Tensor | None = None,
 ) -> None:
     """Fold the specified execution slots into their public BF16 pages in place.
 
@@ -147,6 +161,8 @@ def publish_fp16_history(
     IDs <= 0 are skipped. The private tensors and the cursors are read only.
 
     Args:
+        source_pages: With state=None, FP16 bases live in the exclusive
+            pages. Supply the previous page table if the destination changed.
         selected: Optional INT32 row list with its count at index
             ``slots.numel()``. Only the listed rows are published; None
             publishes every row.
@@ -155,14 +171,21 @@ def publish_fp16_history(
             state overwrites its row here and the public pages are not
             written.
     """
-    layers, capacity, hv, v, k = state.shape
-    h = keys.shape[2]
+    layers, capacity, hv, _, v = updates.shape
+    h, _, k = keys.shape[2:]
+    if source_pages is not None and (
+        state is not None
+        or source_pages.shape != pages.shape
+        or source_pages.stride(1) != 1
+        or source_pages.device != keys.device
+        or source_pages.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("expected a matching source page table for paged state")
     if k != 128 or v != 128 or not h or hv % h:
         raise ValueError(
             "FlashInfer Rubin history requires K=V=128 and grouped value heads"
         )
     expected = (
-        (state, (layers, capacity, hv, v, k), torch.float16),
         (keys, (layers, capacity, h, 32, k), torch.bfloat16),
         (updates, (layers, capacity, hv, 32, v), torch.float16),
         (gates, (layers, capacity, hv, 32), torch.float32),
@@ -172,14 +195,16 @@ def publish_fp16_history(
         (state_row_strides, (layers,), torch.int64),
         (group_indices, (layers,), torch.int64),
     )
+    if state is not None:
+        expected += ((state, (layers, capacity, hv, v, k), torch.float16),)
     for tensor, shape, dtype in expected:
         if (
             tensor.shape != shape
             or tensor.dtype != dtype
             or (tensor is not lengths and not tensor.is_contiguous())
-            or tensor.device != state.device
+            or tensor.device != keys.device
         ):
-            raise ValueError(f"expected dense {shape} {dtype} on {state.device}")
+            raise ValueError(f"expected dense {shape} {dtype} on {keys.device}")
     if (
         slots.ndim != 1
         or slots.dtype not in (torch.int32, torch.int64)
@@ -188,8 +213,8 @@ def publish_fp16_history(
         or pages.shape[1] != slots.numel()
         or pages.stride(1) != 1
         or pages.dtype != torch.int32
-        or slots.device != state.device
-        or pages.device != state.device
+        or slots.device != keys.device
+        or pages.device != keys.device
     ):
         raise ValueError(
             "expected device slots and a group-major int32 page table for those rows"
@@ -199,7 +224,7 @@ def publish_fp16_history(
         or gathered.shape != (slots.numel(), hv, v, k)
         or gathered.dtype != torch.float32
         or not gathered.is_contiguous()
-        or gathered.device != state.device
+        or gathered.device != keys.device
     ):
         raise ValueError("prefill requires a contiguous FP32 initial state per row")
     if slots.numel() and layers:
@@ -224,6 +249,8 @@ def publish_fp16_history(
             capacity,
             layers,
             pages.stride(0),
+            source_pages,
+            source_pages.stride(0) if source_pages is not None else 0,
             h,
             hv,
             k,
@@ -234,7 +261,7 @@ def publish_fp16_history(
         )
 
 
-@triton.jit(do_not_specialize=["batch", "live", "page_stride"])
+@triton.jit(do_not_specialize=["batch", "live", "page_stride", "read_stride"])
 def _prepare_rows(
     slots,
     slot_state,
@@ -245,10 +272,14 @@ def _prepare_rows(
     heads,
     selected,
     pages,
+    reads,
+    read_stride,
     batch,
     live,
     capacity,
     page_stride,
+    packed,
+    PAGE_BITS: tl.constexpr,
     GROUPS: tl.constexpr,
     TILE: tl.constexpr,
 ):
@@ -258,24 +289,35 @@ def _prepare_rows(
         slot = tl.load(slots + row, row < live, 0).to(tl.int64)
         owned = (row < live) & (slot > 0) & (slot < capacity - 1)
         valid = tl.full((TILE,), False, tl.int1)
+        moved = tl.full((TILE,), False, tl.int1)
         for group in tl.static_range(GROUPS):
-            valid |= tl.load(pages + group * page_stride + row, row < live, 0) > 0
+            dest = tl.load(pages + group * page_stride + row, row < live, 0)
+            valid |= dest > 0
+            if reads is not None:
+                moved |= dest != tl.load(
+                    reads + group * read_stride + row, row < live, 0
+                )
         owned &= valid
         head = tl.load(slot_state + slot * 2 + 1, owned, 0)
         active = owned & (head > 0)
         tl.store(fi_slots + row, tl.where(owned, slot, -1), row < batch)
+        if packed is not None:
+            tl.static_assert(GROUPS == 1)
+            page = tl.load(pages + row, owned, 0)
+            index = (slot.to(tl.int32) << PAGE_BITS) | page
+            tl.store(packed + row, tl.where(owned, index, -1), row < batch)
         tl.store(heads + row, head, row < batch)
         tl.store(lengths + row, tl.load(slot_state + slot * 2, active, 0), row < batch)
         tl.store(starts + row, tl.load(bases + slot, active, 0), row < batch)
-        fresh = owned & ~active
-        prefix = tl.cumsum(fresh.to(tl.int32))
-        tl.store(selected + (count + prefix - 1).to(tl.int64), row, fresh)
-        count += tl.sum(fresh.to(tl.int32), 0)
+        seed = owned & (~active | moved)
+        prefix = tl.cumsum(seed.to(tl.int32))
+        tl.store(selected + (count + prefix - 1).to(tl.int64), row, seed)
+        count += tl.sum(seed.to(tl.int32), 0)
     tl.store(selected + batch, count)
 
 
-@triton.jit(do_not_specialize=["batch", "page_stride"])
-def _seed_private(
+@triton.jit(do_not_specialize=["batch", "page_stride", "write_stride"])
+def _seed_base(
     selected,
     slots,
     pages,
@@ -283,6 +325,9 @@ def _seed_private(
     strides,
     groups,
     private,
+    heads,
+    writes,
+    write_stride,
     batch,
     capacity,
     page_stride,
@@ -305,7 +350,20 @@ def _seed_private(
         addr = tl.load(addresses + layer).to(tl.pointer_type(tl.bfloat16))
         off = work % tiles * TILE + tl.arange(0, TILE)
         value = tl.load(addr + page * tl.load(strides + layer) + off, page > 0, 0.0)
-        tl.store(private + (layer * capacity + slot) * HV * D * D + off, value)
+        if private is None:
+            dest = tl.load(writes + group * write_stride + row).to(tl.int64)
+            base = addr.to(tl.pointer_type(tl.float16)) + dest * tl.load(
+                strides + layer
+            )
+            # Fresh pages contain BF16 checkpoints. A moving active row
+            # already holds FP16 bits and must not round a second time.
+            active = tl.load(heads + row) > 0
+            seed = tl.where(
+                active, value.to(tl.float16, bitcast=True), value.to(tl.float16)
+            )
+            tl.store(base + off, seed, dest > 0)
+        else:
+            tl.store(private + (layer * capacity + slot) * HV * D * D + off, value)
 
 
 @triton.jit(
@@ -366,10 +424,13 @@ def prepare_fp16_history(
     addresses: torch.Tensor,
     strides: torch.Tensor,
     groups: torch.Tensor,
-    private: torch.Tensor,
+    private: torch.Tensor | None,
     live: int,
+    *,
+    paged_shape: tuple[int, int, int] | None = None,
+    packed_rows: tuple[torch.Tensor, int] | None = None,
 ) -> None:
-    """Prepare one verify round's rows and seed the private state of fresh slots.
+    """Prepare the rows of a verify round and seed fresh or moving bases.
 
     A row is live when it precedes ``live``, its execution slot is neither
     the null slot 0 nor the last, padding slot, and it has a positive write
@@ -389,7 +450,7 @@ def prepare_fp16_history(
         heads: INT32 ``[>= B]`` output: each row's encoded ring head, 0 for
             padding.
         selected: INT32 ``[>= B + 1]`` output: the live rows whose slot has no
-            ring head, with their count at index ``B``.
+            ring head or whose FP16 page moved, with their count at index ``B``.
         reads: INT32 group-major ``[groups, >= B]`` page table that holds
             each row's public checkpoint.
         writes: INT32 page table of the same layout with each row's live
@@ -401,10 +462,34 @@ def prepare_fp16_history(
         private: FP16 ``[L, S, HV, V, K]`` private state. The slots of the
             selected rows are overwritten with their read pages, or with
             zeros when a read page is not positive.
+        paged_shape: (HV, K, V) for page-backed bases when private is
+            absent. Active rows changing pages are also selected and copied.
+        packed_rows: Optional int32 row buffer and number of low page bits.
+            Single-group live rows receive (slot << page_bits) | page.
+            Padding receives -1. The caller bounds the page pool at startup.
         live: Number of leading rows that belong to requests.
     """
     batch = slots.numel()
-    layers, capacity, hv, _, dim = private.shape
+    if private is None:
+        if paged_shape is None or paged_shape[1:] != (128, 128):
+            raise ValueError("expected the paged FP16 state geometry")
+        layers, capacity = addresses.numel(), slot_state.shape[0]
+        hv, dim, _ = paged_shape
+    else:
+        layers, capacity, hv, _, dim = private.shape
+    packed, bits = (None, 0) if packed_rows is None else packed_rows
+    if packed_rows is not None and (
+        private is not None
+        or writes.size(0) != 1
+        or not 1 <= bits <= 30
+        or capacity - 2 >= 1 << (31 - bits)
+        or packed.ndim != 1
+        or packed.numel() < batch
+        or packed.dtype != torch.int32
+        or not packed.is_contiguous()
+        or packed.device != slots.device
+    ):
+        raise ValueError("invalid single-group packed GDN row buffer or slot width")
     _prepare_rows[(1,)](
         slots,
         slot_state,
@@ -415,15 +500,19 @@ def prepare_fp16_history(
         heads,
         selected,
         writes,
+        reads if private is None else None,
+        reads.stride(0),
         batch,
         live,
         capacity,
         writes.stride(0),
+        packed,
+        bits,
         writes.size(0),
         128,
     )
     # Copy 32 contiguous rows per tile to amortize the slot and page lookups.
-    _seed_private[(2 * current_platform().sm_count,)](
+    _seed_base[(2 * current_platform().sm_count,)](
         selected,
         fi_slots,
         reads,
@@ -431,6 +520,9 @@ def prepare_fp16_history(
         strides,
         groups,
         private,
+        heads,
+        writes,
+        writes.stride(0),
         batch,
         capacity,
         reads.stride(0),
