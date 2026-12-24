@@ -35,7 +35,7 @@ import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.moe import mxfp8_moe_rank_partial
 from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.platform import ArchVersion, Platform, current_platform
 
 from tokenspeed.runtime.layers.moe import utils as moe_utils
 from tokenspeed.runtime.layers.moe.expert import MoELayer
@@ -57,12 +57,11 @@ PREFIX = "model.layers.3.mlp"
 
 
 @pytest.fixture
-def gfx950():
+def gfx950(monkeypatch):
     amd = dataclasses.replace(
         current_platform(), vendor="amd", arch_version=ArchVersion(9, 5)
     )
-    with mock.patch("tokenspeed_kernel.selection.current_platform", return_value=amd):
-        yield
+    monkeypatch.setattr(Platform, "_instance", amd)
 
 
 @pytest.fixture
