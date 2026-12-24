@@ -57,6 +57,11 @@ pipeline over 128-wide tiles as at 4-7 rows. The CDNA4 swizzle puts the two
 loads. Activation scales and the order of the scaled matrix products are
 unchanged.
 
+For EP4 at 56-128 rows, the gate/up projection unrolls the K loop by
+two only when stage 1 packs route membership and pairs weight scales.
+It keeps a one-tile lookahead and accumulates in increasing K order.
+Without either optimization the rolled loop performed better on MI355X.
+
 The package prefill also runs as two calls split at the intermediate:
 `gluon_mxfp4_sorted_gate_up_gfx950` writes sorted E2M1 rows into a caller
 buffer and returns the sorted-route metadata, and

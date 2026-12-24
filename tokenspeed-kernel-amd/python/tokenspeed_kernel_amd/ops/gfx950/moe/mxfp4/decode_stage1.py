@@ -198,6 +198,7 @@ def _stage1_mxfp4_direct_mfma_gluon(
             PREFETCH_TILES,
             False,
             PAIR_SCALES=False,
+            PAIR_K=False,
         )
 
         out_tile = _direct_swiglu_reduce(
@@ -552,6 +553,19 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
             PREFETCH_TILES,
             True,
             PAIR_SCALES,
+            PAIR_K=(
+                PACK_MEMBERS
+                and PAIR_SCALES
+                and NUM_EXPERTS == 64
+                and BLOCK_M == 32
+                and BLOCK_N == 256
+                and BLOCK_K == 256
+                and HIDDEN == 4096
+                and INTERMEDIATE == 4096
+                and TOPK == 8
+                and PREFETCH_TILES == 1
+                and gl.num_warps() == 4
+            ),
         )
         tile = _direct_swiglu_reduce(acc, 1.0, 0.0, 0.0, BLOCK_N // 2)
         packed, scale = _mxfp4_quantize_tile(tile)

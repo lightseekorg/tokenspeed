@@ -1320,8 +1320,8 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 routing_staged=False,
             )
 
-        if rows == 15 and ep_size == 4:
-            # A byte offset changes both the scale loads and the K pipeline.
+        if rows in (15, 64) and ep_size == 4:
+            # A byte offset disables either the short pipeline or loop unrolling.
             # Reuse the same packed activations and compare every owned route.
             storage = s13.new_empty(s13.numel() + 1)
             offset = storage[1:].as_strided(s13.shape, s13.stride()).copy_(s13)
@@ -1329,7 +1329,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 aligned, _, active = run_actual(None)
                 aligned, active = aligned.clone(), active.clone()
             with patch.object(module.w13_precision_config, "b_mx_scale", offset):
-                warmup(48)
+                warmup(128 if rows == 64 else 48)
                 with assert_no_triton_compile(*kernels):
                     shifted, _, remapped = run_actual(None)
             assert torch.equal(active, remapped)

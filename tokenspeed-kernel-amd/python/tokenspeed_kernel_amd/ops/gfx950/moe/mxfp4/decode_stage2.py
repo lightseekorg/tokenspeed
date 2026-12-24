@@ -631,6 +631,7 @@ def gluon_mxfp4_moe_stage2_route_tiles_gfx950(
             PREFETCH_TILES,
             True,
             PAIR_SCALES,
+            PAIR_K=False,
         )
         sm = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, mfma))[:, None]
         sn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, mfma))[None, :]

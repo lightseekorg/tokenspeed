@@ -405,6 +405,7 @@ def _direct_mxfp4_k_loop(
     PREFETCH_TILES: gl.constexpr,
     STREAM_WEIGHTS: gl.constexpr,
     PAIR_SCALES: gl.constexpr,
+    PAIR_K: gl.constexpr,
 ):
     """Accumulate every K tile in order into ``acc``.
 
@@ -416,6 +417,7 @@ def _direct_mxfp4_k_loop(
     order is the same either way, so results are bitwise identical.
     """
     NUM_KT: gl.constexpr = K_PACKED // BLOCK_K_PACKED
+    gl.static_assert(not PAIR_K or (PREFETCH_TILES == 1 and NUM_KT == 16))
     if PREFETCH_TILES > 1 and NUM_KT > 1:
         DEPTH: gl.constexpr = min(PREFETCH_TILES, NUM_KT - 1)
         weights = ()
@@ -518,8 +520,7 @@ def _direct_mxfp4_k_loop(
                 weights[kt][1],
             )
     elif PREFETCH_TILES == 1 and NUM_KT > 1:
-        a, b, a_scale, b_scale = _direct_mxfp4_load_tile(
-            0,
+        tile_args = (
             ak,
             bk,
             ask,
@@ -544,48 +545,46 @@ def _direct_mxfp4_k_loop(
             N_PHYS,
             K_DIM,
             N_DIM,
+        )
+        tile = _direct_mxfp4_load_tile(
+            0,
+            *tile_args,
             K_PACKED,
             BLOCK_K_PACKED,
             BLOCK_K_SCALE,
             STREAM_WEIGHTS,
             PAIR_SCALES,
         )
-        for kt in range(0, NUM_KT - 1):
-            next_a, next_b, next_a_scale, next_b_scale = _direct_mxfp4_load_tile(
-                kt + 1,
-                ak,
-                bk,
-                ask,
-                bsk,
-                am,
-                asm,
-                x_ptr,
-                x_scale_ptr,
-                w_ptr,
-                w_scale_ptr,
-                x_row_off,
-                w_expert_off,
-                s_expert_off,
-                n_cols,
-                n_cols_s,
-                x_scale_row,
-                stride_xk,
-                stride_xslin,
-                stride_xsnb,
-                stride_slin,
-                stride_snb,
-                N_PHYS,
-                K_DIM,
-                N_DIM,
+        # With packed routes and paired scales, unrolling by two avoids
+        # copying the next tile into the same registers on every iteration.
+        step: gl.constexpr = 2 if PAIR_K else 1
+        for group in range((NUM_KT - 1) // step):
+            for sub in gl.static_range(step):
+                next_tile = _direct_mxfp4_load_tile(
+                    group * step + sub + 1,
+                    *tile_args,
+                    K_PACKED,
+                    BLOCK_K_PACKED,
+                    BLOCK_K_SCALE,
+                    STREAM_WEIGHTS,
+                    PAIR_SCALES,
+                )
+                acc = _direct_mxfp4_mfma(acc, *tile)
+                tile = next_tile
+        if PAIR_K:
+            # The seven pairs consumed tiles 0..13. Load 15 before computing 14.
+            last = _direct_mxfp4_load_tile(
+                NUM_KT - 1,
+                *tile_args,
                 K_PACKED,
                 BLOCK_K_PACKED,
                 BLOCK_K_SCALE,
                 STREAM_WEIGHTS,
                 PAIR_SCALES,
             )
-            acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
-            a, b, a_scale, b_scale = next_a, next_b, next_a_scale, next_b_scale
-        acc = _direct_mxfp4_mfma(acc, a, b, a_scale, b_scale)
+            acc = _direct_mxfp4_mfma(acc, *tile)
+            tile = last
+        acc = _direct_mxfp4_mfma(acc, *tile)
     else:
         for kt in range(NUM_KT):
             a, b, a_scale, b_scale = _direct_mxfp4_load_tile(
