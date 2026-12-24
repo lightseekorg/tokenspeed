@@ -1816,7 +1816,7 @@ def test_column_routes_lamport_codegen():
         types,
         {
             "RANK": 5,
-            "MAX_ROWS": 43,
+            "MAX_ROWS": 64,
             "EPS": 1e-6,
             "WEIGHT_OFFSET": 1.0,
             "PEER_SIGNAL_STORE_CACHE": iris_arch_policy(
@@ -3435,7 +3435,7 @@ def _muse_tp_column_routes_worker(rank, world_size, device):
     Every rank writes the same sums, within one BF16 unit of the Lamport
     two-shot all-reduce plus the portable routed norm, and bit for bit when
     each token weights a single route. One graph runs two layers back to back
-    at each of 1, 8, 9, 16, 32, and 43 tokens, interleaved with the generic
+    at counts spanning 1 through 64 tokens, interleaved with the generic
     Lamport one-shot and two-shot reductions; a zero route and negative zeros
     travel as data, one rank is delayed in each replay, and the stage counters
     start at the last stage so the replays wrap them.
@@ -3470,13 +3470,11 @@ def _muse_tp_column_routes_worker(rank, world_size, device):
     if world_size != 8:
         assert not state.can_reduce_column_routed_rmsnorm_sum(8)
         return
-    # It takes over every token count the two-shot route all-reduce served.
-    assert [
-        state.can_reduce_column_routed_rmsnorm_sum(rows) for rows in (0, 1, 43, 44)
-    ] == [False, True, True, False]
+    assert state.column_routes_max_rows == 64
+    assert not state.can_reduce_column_routed_rmsnorm_sum(65)
     assert state.route_scatter_min_rows == 44
     state.column_routes_epochs.fill_(2)
-    counts = (1, 8, 9, 16, 32, 43)
+    counts = (1, 8, 9, 16, 32, 43, 44, 49, 64)
     layers = 2
     norms = [
         (torch.randn(4096, generator=torch.Generator().manual_seed(layer)) * 0.1)
@@ -3606,6 +3604,18 @@ def _muse_tp_column_routes_worker(rank, world_size, device):
         graph.replay()
         torch.cuda.synchronize()
         check(captured, phase)
+    # Make the last route underflow to BF16 negative zero. Only the rows
+    # which previously gathered token sums must clear its sign bit.
+    norms[0].zero_()
+    for rows in (43, 44):
+        partial = routes[rows, 0].fill_(-1e-9)
+        scale = weights[rows, 0].zero_()
+        scale[:, -1] = 1e-37
+        output = state.reduce_column_routed_rmsnorm_sum(
+            partial, scale, norms[0], 1e-6, 1.0
+        )
+        expected_bits = -32768 if rows == 43 else 0
+        assert bool((output.view(torch.int16) == expected_bits).all())
     dist.barrier()
     assert bool((state.column_routes_region == -(2**31)).all())
     epochs = [torch.empty_like(state.column_routes_epochs) for _ in range(world_size)]

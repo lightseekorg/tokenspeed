@@ -127,6 +127,9 @@ MUSE_PAYLOADS = ("bf16", "int8-block16")
 _MUSE_ROW_GATHER_PROGRAMS = 128
 _MUSE_TOPK = 8
 _MUSE_ROUTE_WIDTH = 4096
+# TP8 column-owned completion beat token-owner scatter and gather through
+# 64 rows in MI355X graph replay. Each extra row costs 366 KiB per rank.
+_MUSE_COLUMN_ROUTES_MAX_ROWS = 64
 _MUSE_EXPERTS = 256
 _MUSE_INTERMEDIATE = 4096
 # In an 8-rank gather of an 8192-token prefill's intermediate, 48-64
@@ -360,15 +363,18 @@ class MuseIrisState:
     ) -> int:
         """Most tokens the column-owned expert TP8 route completion serves, or 0.
 
-        It replaces the Lamport two-shot all-reduce of the routes, so it
-        covers the same tokens.
+        Keep smaller heaps within their two-shot window. A full two-shot
+        heap also serves larger batches directly from route staging.
         """
         two_shot = ProducerAllReduce.lamport_two_shot_capacity(
             max_numel, world_size=world_size, enable_lamport=enable_lamport
         )
         if world_size != 8 or not owned_route_max_rows or not two_shot:
             return 0
-        return min(two_shot // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH), owned_route_max_rows)
+        rows = two_shot // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH)
+        if two_shot == ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS:
+            rows = max(rows, _MUSE_COLUMN_ROUTES_MAX_ROWS)
+        return min(rows, owned_route_max_rows)
 
     @staticmethod
     def _column_routes_words(max_rows: int, world_size: int) -> int:
@@ -490,12 +496,9 @@ class MuseIrisState:
         self.owned_gate: torch.Tensor | None = None
         # Expert TP stages raw routes separately from the producer buffer.
         self.owned_route_max_rows = owned_route_max_rows
-        # Expert TP8 completes routes on token owners, normalizes there and
-        # gathers the 8x smaller sums once the route all-reduce outgrows the
-        # Lamport two-shot (44 rows). Below that the all-reduce plus replicated
-        # norm stays faster (measured in 8-rank graph replay on MI350X). The
-        # start is tied to the two-shot capacity on purpose:
-        # retuning LAMPORT_TWO_SHOT_MAX_ELEMENTS means re-measuring it.
+        # Expert TP8 stages routes once they outgrow the Lamport two-shot.
+        # Both column and token owners can complete routes from this buffer.
+        # For the overlapping rows the model selects column owners first.
         self.route_scatter_min_rows: int | None = (
             self.reduction.lamport_two_shot_max_numel
             // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH)
@@ -555,8 +558,8 @@ class MuseIrisState:
             self.intermediate_gather_flags,
             self.column_norm_flags,
         ) = buffers
-        # Expert TP8 decode batches below the reduce-scatter window complete
-        # each route's 512-column slice on its owner rank (see
+        # Small expert TP8 decode batches complete each route's 512-column
+        # slice on its owner rank (see
         # reduce_column_routed_rmsnorm_sum).
         self.column_routes_max_rows = self._column_routes_max_rows(
             all_reduce.producer_direct_max_numel,
@@ -2907,7 +2910,7 @@ class MuseIrisState:
         return output
 
     def can_reduce_scatter_routed_rmsnorm_sum_all_gather(self, rows: int) -> bool:
-        """Whether expert TP8 completes ``rows`` tokens' routes on their owners.
+        """Whether expert TP8 can complete ``rows`` tokens' routes on their owners.
 
         Depends only on the row count and prepared capacity, so every rank
         decides alike; a producer may then write into

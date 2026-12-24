@@ -28,6 +28,7 @@ sum the normalized routes. The Lamport and write-through variants specialize
 
 from tokenspeed_kernel._triton import gl, gluon, libdevice, tl
 from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+    ProducerAllReduce,
     _iris_group_heap_base,
     _iris_sanitize_lamport_bf16,
     _iris_sanitize_lamport_bf16x2,
@@ -457,6 +458,7 @@ def iris_fused_routed_rmsnorm_sum_lamport_allgather(
 # Column-owned route completion. A route row holds 4096 BF16 features, 2048
 # 32-bit words in the mailboxes; each of the eight ranks owns a 512-feature
 # slice (256 words) of every route.
+_TWO_SHOT_ELEMENTS = gl.constexpr(ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS)
 _ROUTE_FEATURES = gl.constexpr(4096)
 _ROUTE_WORDS = gl.constexpr(2048)
 _SLICE_FEATURES = gl.constexpr(512)
@@ -657,6 +659,7 @@ def _iris_column_routes_finish(
     region,
     epochs,
     program,
+    rows,
     WORLD_SIZE: gl.constexpr,
     MAX_ROWS: gl.constexpr,
     STAGE_WORDS: gl.constexpr,
@@ -753,9 +756,14 @@ def _iris_column_routes_finish(
             combined = gl.zeros_like(selected)
         combined = gl.fma(selected, weight, combined)
     v_column = gl.arange(0, _SLICE_FEATURES, layout=combined.type.layout)
+    result = combined.to(gl.bfloat16)
+    # Beyond the two-shot window the token-owner gather sends negative
+    # zero as positive zero. Match that output, leaving smaller rows alone.
+    if rows > _TWO_SHOT_ELEMENTS // (8 * _ROUTE_FEATURES):
+        result = _iris_sanitize_lamport_bf16(result)
     gl.store(
         output + token * _ROUTE_FEATURES + owner * _SLICE_FEATURES + v_column,
-        combined.to(gl.bfloat16),
+        result,
     )
 
 
@@ -845,6 +853,7 @@ def iris_fused_lamport_column_routed_rmsnorm_sum(
             region,
             epochs,
             program - senders - rows * 8,
+            rows,
             WORLD_SIZE,
             MAX_ROWS,
             STAGE_WORDS,
