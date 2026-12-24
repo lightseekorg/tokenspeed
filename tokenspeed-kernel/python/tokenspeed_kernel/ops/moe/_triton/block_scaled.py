@@ -1071,7 +1071,7 @@ def _expert_mm_scaled(
             xv = tl.load(X + xrow[:, None] * KP + kp[None, :], xmask, other=0.0)
             xs = tl.load(XS + xrow[:, None] * (K // G) + ks[None, :], xsmask)
             if TMA:
-                row = expert * N + (local % tiles_n) * BW
+                row = expert * N + n0
                 wv = W.load([row, start * PK])
                 ws = WS.load([row, start * (BK // G)])
             else:
