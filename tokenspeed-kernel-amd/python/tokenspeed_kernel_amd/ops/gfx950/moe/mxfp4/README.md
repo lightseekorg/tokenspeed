@@ -49,10 +49,13 @@ package paths that serve the other rows, produce bitwise-identical results.
 With 256 experts and intermediate width 512 per rank, both route-tiled
 GEMMs load two weight scales per lane from one aligned word at 17-128
 rows. With 64 local experts and intermediate width 4096, the gate/up
-projection does this at 56-256 rows and the down projection at 56-128
-rows. The CDNA4 swizzle puts the two 128-element K steps two bytes
-apart. Misaligned scales keep individual byte loads. Activation scales
-and the order of the scaled matrix products are unchanged.
+projection does this at 8-16 and 56-256 rows and the down projection at
+56-128 rows. At 8-16 rows the gate/up projection prefetches one 256-wide
+K tile when it can pair scales. Otherwise it keeps the same eight-tile
+pipeline over 128-wide tiles as at 4-7 rows. The CDNA4 swizzle puts the two
+128-element K steps two bytes apart. Misaligned scales keep individual byte
+loads. Activation scales and the order of the scaled matrix products are
+unchanged.
 
 The package prefill also runs as two calls split at the intermediate:
 `gluon_mxfp4_sorted_gate_up_gfx950` writes sorted E2M1 rows into a caller

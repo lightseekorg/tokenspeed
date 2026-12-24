@@ -250,6 +250,12 @@ class _RouteTileConfig(NamedTuple):
     block_m: int
     pack_members: bool
 
+    def gate_up_stage(self, paired: bool) -> _RouteTileStage:
+        """Keep the deeper small-row pipeline when the two scales cannot pair."""
+        if not paired and self.stage1 == _EP4_SHORT_STAGE1:
+            return _ID_GROUPS_STAGE
+        return self.stage1
+
 
 _WIDE_STAGE1 = _RouteTileStage(128, 256, 1, 4, pair_scales=False)
 # At EP1, overlapping the next K tile's loads did not help at 17-128 rows,
@@ -281,16 +287,9 @@ _EP1_ID_STAGE2 = _RouteTileStage(128, 128, 8, 4, pair_scales=False)
 # and uniform routing, three samples each.
 #
 # EP8 (32 local experts), 4-16 rows: faster than the separate route grouping
-# kernels it replaced, with verify and with plain decode routing. The
-# EP4 4-16 row entries were not re-measured.
-_ID_ROUTE_TILES = (
-    (
-        4,
-        16,
-        _RouteTileConfig(
-            16, _ID_GROUPS_STAGE, _ID_GROUPS_STAGE, block_m=16, pack_members=False
-        ),
-    ),
+# kernels it replaced, with verify and with plain decode routing.
+_ID_ROUTE_TILE = _RouteTileConfig(
+    16, _ID_GROUPS_STAGE, _ID_GROUPS_STAGE, block_m=16, pack_members=False
 )
 # EP8 (32 local experts), 49-256 rows: faster than the staged package with
 # uniform and Zipf routing, except one very skewed 224-row sample. Zipf
@@ -298,7 +297,8 @@ _ID_ROUTE_TILES = (
 # faster than a 64-column stage 1 / 16-column stage 2 schedule over four
 # samples; in the down projection (stage 2), a 256-wide K tile is about as
 # fast as a 128-wide one at 49-64 rows.
-_EP_ROUTE_TILES = _ID_ROUTE_TILES + (
+_EP_ROUTE_TILES = (
+    (4, 16, _ID_ROUTE_TILE),
     (
         17,
         64,
@@ -344,8 +344,12 @@ _EP_ROUTE_TILES = _ID_ROUTE_TILES + (
 # were up to 3% slower per row count on average with just the tile changes.
 _EP4_WIDE_STAGE1 = _RouteTileStage(256, 256, 1, 4, pair_scales=True)
 _EP4_VERIFY_STAGE2 = _RouteTileStage(64, 256, 1, 1, pair_scales=True)
-# Only the 32-route tiles that group their own routes use packed lookup.
-_EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
+# At 8 and 16 rows the shorter gate/up pipeline wins with paired scales.
+# Keep the down projection and the unaligned gate/up schedule unchanged.
+_EP4_SHORT_STAGE1 = _RouteTileStage(64, 256, 1, 4, pair_scales=True)
+_EP4_ROUTE_TILES = (
+    (4, 7, _ID_ROUTE_TILE),
+    (8, 16, _ID_ROUTE_TILE._replace(stage1=_EP4_SHORT_STAGE1)),
     (
         17,
         55,
@@ -357,6 +361,7 @@ _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
             pack_members=False,
         ),
     ),
+    # Only the 32-route tiles that group their own routes use packed lookup.
     (
         56,
         64,

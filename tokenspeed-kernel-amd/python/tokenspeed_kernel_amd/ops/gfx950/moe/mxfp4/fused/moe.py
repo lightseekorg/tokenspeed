@@ -1478,6 +1478,8 @@ def _launch_mxfp4_route_tiles(
             BLOCK_M=block_m,
             num_warps=4,
         )
+    pair_scales = config.stage1.pair_scales and _can_load_scale_pairs(w13_scale)
+    gate_up = config.gate_up_stage(pair_scales)
     gluon_mxfp4_moe_stage1_route_tiles_gfx950[(2048,)](
         q_hidden,
         q_hidden_scale,
@@ -1503,17 +1505,17 @@ def _launch_mxfp4_route_tiles(
         SS1=w13_scale.stride(2),
         OS0=q_inter_scale.stride(0),
         OS1=q_inter_scale.stride(1),
-        BLOCK_N=config.stage1.block_n,
-        BLOCK_K=config.stage1.block_k,
+        BLOCK_N=gate_up.block_n,
+        BLOCK_K=gate_up.block_k,
         BLOCK_M=block_m,
-        PREFETCH_TILES=config.stage1.prefetch_tiles,
+        PREFETCH_TILES=gate_up.prefetch_tiles,
         EXPERT_START=expert_start,
         NUM_EXPERTS=num_local_experts,
         MAX_ROWS=max_rows,
         PREGROUPED=pregrouped,
         PACK_MEMBERS=config.pack_members,
-        PAIR_SCALES=config.stage1.pair_scales and _can_load_scale_pairs(w13_scale),
-        num_warps=config.stage1.num_warps,
+        PAIR_SCALES=pair_scales,
+        num_warps=gate_up.num_warps,
     )
     gluon_mxfp4_moe_stage2_route_tiles_gfx950[
         (max(stage2_programs, stage2_single_round_jobs),)

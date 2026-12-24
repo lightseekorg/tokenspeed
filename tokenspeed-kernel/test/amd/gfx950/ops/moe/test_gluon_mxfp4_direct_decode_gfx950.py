@@ -1244,7 +1244,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
         # Exercise every density-selected row tile with an unwarmed token tail.
         row_counts = (*row_counts[:-2], 263, 1031, 2055, 4103, *row_counts[-2:])
     if ep_size == 4:
-        row_counts = tuple(sorted((*row_counts, 55, 56)))
+        row_counts = tuple(sorted((*row_counts, 7, 8, 16, 55, 56)))
     for rows in row_counts:
         if rows == 53:
             warmup(128)
@@ -1318,6 +1318,25 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 do_finalize=False,
                 deferred_out=output,
                 routing_staged=False,
+            )
+
+        if rows == 15 and ep_size == 4:
+            # A byte offset changes both the scale loads and the K pipeline.
+            # Reuse the same packed activations and compare every owned route.
+            storage = s13.new_empty(s13.numel() + 1)
+            offset = storage[1:].as_strided(s13.shape, s13.stride()).copy_(s13)
+            with assert_no_triton_compile(*kernels):
+                aligned, _, active = run_actual(None)
+                aligned, active = aligned.clone(), active.clone()
+            with patch.object(module.w13_precision_config, "b_mx_scale", offset):
+                warmup(48)
+                with assert_no_triton_compile(*kernels):
+                    shifted, _, remapped = run_actual(None)
+            assert torch.equal(active, remapped)
+            owned = active >= 0
+            assert owned.any()
+            assert torch.equal(
+                aligned[owned].view(torch.int16), shifted[owned].view(torch.int16)
             )
 
         if rows == 64 and ep_size in (1, 4):
