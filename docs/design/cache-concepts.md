@@ -163,9 +163,13 @@ cancellation or shutdown. Before each RDMA WRITE, the write worker checks the
 job's cancellation flag and deadline, and fences both the sub-chunk lease and
 any reserved pack slot if a write returns `Unknown` retirement. A failed read,
 write error, cancellation, executor fault, or deadline expiry stops admitting
-new sub-chunks, drops pending read leases so shared cache entries release once
-unreferenced, waits for in-flight writes to retire, and evicts uncertain entries
-before replying. A final WRITE started before the deadline can finish after it
+new sub-chunks, discards completed reads waiting on write depth, waits for
+in-flight writes to retire before sending the terminal reply (`Done { ok: false }`
+or `Unknown`) and acknowledging `Cancel` (`Cancelled` or `Unknown`), keeps
+in-flight Disk reads draining so source Disk pins remain held until their
+executor callbacks retire (abandoning them only when the executor breaks
+permanently or during holder shutdown), and evicts uncertain entries before
+dropping the job. A final WRITE started before the deadline can finish after it
 and still land the push if all sub-chunks land and the job is still live.
 
 After all reader members have retired their reads (or finished quarantining an
@@ -682,11 +686,11 @@ again in it. Batch construction copies one owned window per row. A group's
 window width is the largest `pages - released` of its rows; each row starts
 at `max(pages - window_width, 0)`. Its `(released, pages)` span and absolute
 column count preserve logical indexing without writing long zero prefixes.
-No borrowed table escapes into an execution plan. The runtime uploads these
-windows and reconstructs absolute rows, including zero holes and `-1`
-padding, with the existing row-expansion kernel; a host mirror is built only
-when requested. CUDA and NPU use the same Triton row-expansion kernel through
-their respective vendor backends; other devices use the tensor fallback.
+No borrowed table escapes into an execution plan. When the windows for all
+groups requiring absolute rows already cover their full widths, the runtime
+uploads those rows directly. Otherwise it reconstructs the missing zero holes
+and `-1` padding. The upload policy determines whether expansion runs on the
+host or the device. A host mirror is kept only when requested.
 The legacy absolute-table accessors materialize a stable, thread-safe cached
 buffer on demand. Copies share the immutable snapshot,
 and NumPy views keep their owning batch alive. Pinned staging remains
