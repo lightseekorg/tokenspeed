@@ -84,9 +84,9 @@ waits in PrefillAwaitingResult until the local output processor returns
 ExtendResult followed by Finish. Cancellation drains in-flight forwards
 before retirement releases the pages and request row.
 
-The scheduler's business waiting and running counts filter local prefill
-probes by their actual request state. The P event loop uses the business
-waiting count when deciding whether a local forward is due. Completed
+The scheduler reports physical counts and the load of a specific request.
+The P event loop excludes its reserved row from waiting work only while
+that row is actually waiting. This avoids a second queue scan. Completed
 business prompts holding rows for transfer and a queued prefill probe alone
 therefore leave the business progress timer idle. Frontend load excludes the
 private row and its tokens. Physical KV, slot and device metrics include
@@ -101,9 +101,10 @@ requires no scheduler admission, decode permit or KV allocation.
 
 An idle D check cannot validate logits. Three successive business batches
 reporting numerical errors without a valid business row latch a fault on
-that DP. A valid row resets the streak, including in a mixed batch. Only a
-newer successful business forward clears the fault. Ordinary cancellations,
-idle checks, and queue drain provide no evidence of numerical recovery.
+that DP. A valid row resets the streak, including in a mixed batch.
+Draining batches still contribute to this count. A confirmed fault
+survives drain, pause, resume, cancellations and idle checks until a newer
+business forward succeeds while serving.
 
 The native transport alternates business and health replies under backlog.
 Per engine, 256 health slots cover outstanding checks and queued replies.

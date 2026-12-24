@@ -2947,7 +2947,7 @@ fn decode_liveness_after_peer_pause() {
 async fn draft_health_padding_neither_trips_nor_clears_decode_faults() {
     for depth in 0..=2 {
         let (mut setup, wire) = remote_wait_setup(Role::Decode, Duration::from_secs(2));
-        setup.row_flags = Some(|rid| match rid {
+        setup.row_flags = Some(|rid, _| match rid {
             "invalid" | "invalid-again" | "invalid-between" => 2,
             "padding-nan" | "padding-after-fault" => 3,
             "recovered" => 0,
@@ -2988,7 +2988,7 @@ async fn draft_health_padding_neither_trips_nor_clears_decode_faults() {
 async fn reliability_decode_repeated_nan_batches_need_real_recovery() {
     for depth in 0..=2 {
         let (mut setup, wire) = remote_wait_setup(Role::Decode, Duration::from_secs(2));
-        setup.row_flags = Some(|rid| i32::from(rid.starts_with("nan-")));
+        setup.row_flags = Some(|rid, _| i32::from(rid.starts_with("nan-")));
         let engine = start_ranks_with(Layout::Single, depth, Tiers::DeviceOnly, setup).await;
         for room in 1..=3 {
             let rid = format!("nan-{room}");
@@ -3107,7 +3107,7 @@ async fn reliability_idle_checks_do_not_consume_eplb_windows() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reliability_decode_success_resets_the_numerical_streak_per_dp() {
     let (mut setup, wire) = remote_wait_setup(Role::Decode, Duration::from_secs(3));
-    setup.row_flags = Some(|rid| i32::from(rid.starts_with("nan-")));
+    setup.row_flags = Some(|rid, _| i32::from(rid.starts_with("nan-")));
     let engine = start_ranks_with(Layout::Dp(2), 1, Tiers::DeviceOnly, setup).await;
     for (room, rid, dp) in [
         (1, "nan-1", 0),
@@ -3136,5 +3136,463 @@ async fn reliability_decode_success_resets_the_numerical_streak_per_dp() {
             usize::from(matches!(room, 7 | 8)),
             "{rid}: {health:?}"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_encoder_wait_keeps_plain_idle_until_embeddings_land() {
+    let timeout = Duration::from_millis(300);
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::L3,
+        Setup {
+            health_timeout: Some(timeout),
+            epd_receive_enabled: true,
+            l3_held_queries: true,
+            epd_hold_until_staged: Some(2),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let rank = &engine.ranks[0];
+    let health = rank.health.as_ref().unwrap();
+    let first = engine.client.generate(epd_request("img-0")).await.unwrap();
+    admission_on_every_rank(&engine).await;
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    for _ in 0..2 {
+        let plans = rank.plans.lock().unwrap().len();
+        assert_eq!(check_health(&engine).await, [true]);
+        assert!(rank.plans.lock().unwrap().len() > plans);
+        assert!(health.snapshot().no_progress_since.is_none());
+        assert!(health.snapshot().last_business_success.is_none());
+        assert!(rank.epd_admitted.lock().unwrap().is_empty());
+    }
+    // A local text request waiting for capacity must still time out even
+    // while another request waits solely for the encoder.
+    let text = engine
+        .client
+        .generate(request("text", 65, budget(3)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.storage_queries() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("text must reach local admission");
+    admission_on_every_rank(&engine).await;
+    assert!(health.snapshot().no_progress_since.is_some());
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    assert_eq!(check_health(&engine).await, [false]);
+    rank.storage_gate.open();
+    assert_eq!(tokens(&collect(text).await), [1000, 1001, 1002]);
+    let second = engine.client.generate(epd_request("img-1")).await.unwrap();
+    for stream in [first, second] {
+        assert_eq!(tokens(&collect(stream).await), [1000, 1001, 1002]);
+    }
+    admission_on_every_rank(&engine).await;
+    assert!(health.snapshot().last_business_success.is_some());
+    assert_eq!(check_health(&engine).await, [true]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_probe_retirement_preserves_later_business_recovery() {
+    for role in [Role::Plain, Role::Prefill] {
+        for depth in 0..=2 {
+            let (mut setup, wire) = remote_wait_setup(role, Duration::from_secs(3));
+            let business = if role == Role::Prefill {
+                wire.lock()
+                    .unwrap()
+                    .rooms
+                    .entry(1)
+                    .or_default()
+                    .preallocated = Some(1);
+                disaggregated("business", 1, 6, 4)
+            } else {
+                setup.pd = None;
+                request("business", 6, budget(4))
+            };
+            setup.row_flags = Some(|rid, _| i32::from(rid != "business"));
+            setup.held_replay_retirement_rank = Some(0);
+            let engine = start_ranks_with(Layout::Single, depth, Tiers::DeviceOnly, setup).await;
+            let rank = &engine.ranks[0];
+            let health = rank.health.as_ref().unwrap();
+            let check = start_idle_check(health.clone()).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while engine.released_on(0).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the failed probe must reach release");
+            assert!(!tokens(&run(&engine.client, business).await).is_empty());
+            admission_on_every_rank(&engine).await;
+            assert!(health.snapshot().last_business_success.is_some());
+            let joined = start_idle_check(health.clone()).await;
+            rank.replay_retirement_gate.as_ref().unwrap().open();
+            assert!(!check.await);
+            assert!(!joined.await);
+            let plans = rank.plans.lock().unwrap().len();
+            assert_eq!(
+                check_health(&engine).await,
+                [true],
+                "{role:?} depth {depth}"
+            );
+            assert_eq!(rank.plans.lock().unwrap().len(), plans);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_numerical_streak_survives_pause_without_valid_business() {
+    let (mut setup, wire) = remote_wait_setup(Role::Decode, Duration::from_secs(2));
+    setup.row_flags = Some(|rid, _| i32::from(rid.starts_with("nan-")));
+    let engine = start_ranks_with(Layout::Single, 1, Tiers::DeviceOnly, setup).await;
+    for room in 1..=3 {
+        let rid = format!("nan-{room}");
+        let chunks = run(&engine.client, ready_dp_decode(&wire, &rid, room, 0, 3)).await;
+        assert_eq!(
+            chunks.last().unwrap().finish_reason.as_deref(),
+            Some("abort")
+        );
+        if room == 2 {
+            control(&engine, pause("wait")).await;
+            control(&engine, resume()).await;
+        }
+        assert_eq!(check_health(&engine).await, [room < 3], "failure {room}");
+    }
+    for _ in 0..2 {
+        control(&engine, pause("wait")).await;
+        control(&engine, resume()).await;
+        assert_eq!(check_health(&engine).await, [false]);
+    }
+    let ok = run(&engine.client, ready_dp_decode(&wire, "recovered", 4, 0, 3)).await;
+    assert_eq!(ok.last().unwrap().finish_reason.as_deref(), Some("length"));
+    control(&engine, pause("wait")).await;
+    control(&engine, resume()).await;
+    assert_eq!(check_health(&engine).await, [true]);
+}
+
+/// Admit a D request before the pause, then deliver its KV only once draining.
+async fn decode_during_wait_pause(engine: &Engine, wire: &Arc<Mutex<Wire>>, rid: &str) {
+    let stream = engine
+        .client
+        .generate(disaggregated(rid, 3, 6, 3))
+        .await
+        .unwrap();
+    wait_for_room(wire, 3, |room| room.preallocated.is_some()).await;
+    let health = engine.ranks[0].health.as_ref().unwrap();
+    let release = async {
+        wait_until(|| health.snapshot().lifecycle == HealthLifecycle::Maintenance).await;
+        assert_eq!(check_health(engine).await, [false]);
+        let mut wire = wire.lock().unwrap();
+        let room = wire.rooms.get_mut(&3).unwrap();
+        room.sent = Some(1000);
+        room.sent_by.push(0);
+    };
+    let (paused, (), chunks) =
+        tokio::join!(control(engine, pause("wait")), release, collect(stream));
+    assert_eq!(paused, [("PauseSchedulerReqOutput", true)]);
+    let reason = if rid.starts_with("nan-") {
+        "abort"
+    } else {
+        "length"
+    };
+    assert_eq!(
+        chunks.last().unwrap().finish_reason.as_deref(),
+        Some(reason)
+    );
+    assert_eq!(
+        control(engine, resume()).await,
+        [("ResumeSchedulerReqOutput", true)]
+    );
+    assert!(health.snapshot().last_business_success.is_none());
+}
+
+async fn decode_after_two_nans(depth: usize) -> (Engine, Arc<Mutex<Wire>>) {
+    let (mut setup, wire) = remote_wait_setup(Role::Decode, Duration::from_secs(3));
+    setup.row_flags = Some(|rid, _| i32::from(rid.starts_with("nan-")));
+    let engine = start_ranks_with(Layout::Single, depth, Tiers::DeviceOnly, setup).await;
+    for room in 1..=2 {
+        let rid = format!("nan-{room}");
+        let chunks = run(&engine.client, ready_dp_decode(&wire, &rid, room, 0, 3)).await;
+        assert_eq!(
+            chunks.last().unwrap().finish_reason.as_deref(),
+            Some("abort")
+        );
+    }
+    assert_eq!(check_health(&engine).await, [true]);
+    (engine, wire)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_drain_success_breaks_partial_nan_streak() {
+    for depth in 0..=2 {
+        let (engine, wire) = decode_after_two_nans(depth).await;
+        decode_during_wait_pause(&engine, &wire, "valid").await;
+        for room in 4..=6 {
+            let rid = format!("nan-{room}");
+            run(&engine.client, ready_dp_decode(&wire, &rid, room, 0, 3)).await;
+            assert_eq!(
+                check_health(&engine).await,
+                [room < 6],
+                "depth {depth}, {rid}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decode_drain_nan_latches_until_serving_success() {
+    for depth in 0..=2 {
+        let (engine, wire) = decode_after_two_nans(depth).await;
+        decode_during_wait_pause(&engine, &wire, "nan-3").await;
+        for _ in 0..2 {
+            assert_eq!(check_health(&engine).await, [false], "depth {depth}");
+            control(&engine, pause("wait")).await;
+            control(&engine, resume()).await;
+        }
+        assert_eq!(check_health(&engine).await, [false]);
+        run(&engine.client, ready_dp_decode(&wire, "recovered", 4, 0, 3)).await;
+        assert_eq!(check_health(&engine).await, [true]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn follower_rejection_preserves_business_before_retirement() {
+    check_prefill_recovery(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn short_probe_chunks_preserve_business_before_retirement() {
+    check_prefill_recovery(false).await;
+}
+
+async fn check_prefill_recovery(reject_on_follower: bool) {
+    let (mut setup, wire) = remote_wait_setup(Role::Prefill, Duration::from_secs(3));
+    if reject_on_follower {
+        setup.small_cache_rank = Some(1);
+        setup.query_shard_size = Some(128);
+        setup.max_scheduled_tokens = Some(128);
+    } else {
+        setup.query_shard_size = Some(32);
+        setup.max_scheduled_tokens = Some(16);
+    }
+    setup.held_replay_retirement_rank = Some(1);
+    wire.lock()
+        .unwrap()
+        .rooms
+        .entry(1)
+        .or_default()
+        .preallocated = Some(1);
+    let engine = start_ranks_with(Layout::Tp(2), 1, Tiers::DeviceOnly, setup).await;
+    let health = engine.ranks[0].health.as_ref().unwrap();
+    let original = start_idle_check(health.clone()).await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_until(|| !engine.released_on(0).is_empty()),
+    )
+    .await
+    .unwrap();
+    let lengths = engine.ranks[0].prefill_lengths.lock().unwrap().clone();
+    if reject_on_follower {
+        assert!(lengths.is_empty());
+    } else {
+        assert_eq!(lengths.iter().map(|row| row.1).sum::<i32>(), 32);
+        assert!(lengths.iter().all(|row| row.1 < 32));
+    }
+    let chunks = run(&engine.client, disaggregated("business", 1, 6, 4)).await;
+    assert!(!tokens(&chunks).is_empty());
+    admission_on_every_rank(&engine).await;
+    assert!(health.snapshot().last_business_success.is_some());
+    let joined = start_idle_check(health.clone()).await;
+    engine.ranks[1]
+        .replay_retirement_gate
+        .as_ref()
+        .unwrap()
+        .open();
+    assert!(!original.await);
+    assert!(!joined.await);
+    for _ in 0..3 {
+        assert_eq!(check_health(&engine).await, [true]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_probe_ignores_only_already_finished_rows() {
+    for depth in 1..=2 {
+        // The fake device generates 1000 and 1001 for the two required steps.
+        let setup = Setup {
+            row_flags: Some(|_, token| i32::from(token >= 1002)),
+            ..health_setup()
+        };
+        let engine = start_ranks_with(Layout::Single, depth, Tiers::DeviceOnly, setup).await;
+        let result = check_health(&engine).await;
+        assert!(engine.released()[0].1 > 2);
+        assert_eq!(result, [true], "depth {depth}");
+        let setup = Setup {
+            row_flags: Some(|_, token| i32::from(token == 1001)),
+            ..health_setup()
+        };
+        let engine = start_ranks_with(Layout::Single, depth, Tiers::DeviceOnly, setup).await;
+        assert_eq!(check_health(&engine).await, [false]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_wait_keeps_the_original_busy_deadline() {
+    let timeout = Duration::from_secs(1);
+    let (setup, _) = remote_wait_setup(Role::Decode, timeout);
+    let engine = start_ranks_with(Layout::Single, 1, Tiers::DeviceOnly, setup).await;
+    let _streams = fill_remote_wait_rows(&engine, Role::Decode).await;
+    let _blocked = engine
+        .client
+        .generate(disaggregated("blocked", 99, 6, 4))
+        .await
+        .unwrap();
+    let health = engine.ranks[0].health.as_ref().unwrap();
+    tokio::time::timeout(
+        timeout,
+        wait_until(|| health.snapshot().no_progress_since.is_some()),
+    )
+    .await
+    .unwrap();
+    let start = health.snapshot().no_progress_since.unwrap();
+    for _ in 0..2 {
+        let (paused, resumed) = tokio::join!(control(&engine, pause("wait")), async {
+            tokio::time::timeout(
+                timeout,
+                wait_until(|| health.snapshot().lifecycle == HealthLifecycle::Maintenance),
+            )
+            .await
+            .unwrap();
+            control(&engine, resume()).await
+        });
+        assert_eq!(paused, [("PauseSchedulerReqOutput", false)]);
+        assert_eq!(resumed, [("ResumeSchedulerReqOutput", true)]);
+        assert_eq!(health.snapshot().no_progress_since, Some(start));
+    }
+    tokio::time::sleep_until((start + timeout).into()).await;
+    assert_eq!(check_health(&engine).await, [false]);
+}
+
+#[test]
+fn cancelled_wait_counts_inflight_decode_without_granting_recovery() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for depth in 1..=2 {
+        for (prior, late) in [(2, "nan-late"), (2, "valid"), (3, "valid")] {
+            let timeout = Duration::from_secs(5);
+            let (mut setup, wire) = remote_wait_setup(Role::Decode, timeout);
+            let health = Arc::new(Health::new(timeout, Instant::now()));
+            setup.health = vec![health.clone()];
+            setup.row_flags = Some(|rid, _| i32::from(rid.starts_with("nan-")));
+            setup.held_forward_rank = Some(0);
+            let (tx, input) = std::sync::mpsc::channel();
+            let ranks = run_scripted_live(
+                Layout::Single,
+                depth,
+                Tiers::DeviceOnly,
+                setup,
+                vec![vec![]],
+                no_reaction,
+                LiveRun {
+                    inputs: vec![input],
+                    drive: |ranks: &[LiveObservation], stop: &AtomicBool| {
+                        let rank = &ranks[0];
+                        let gate = rank.launch_gate.as_ref().unwrap();
+                        let _release = ReleaseStoreGate(gate.clone());
+                        gate.open();
+                        let enqueue = |request| {
+                            let (ack, delivered) = std::sync::mpsc::channel();
+                            tx.send((vec![request], ack)).unwrap();
+                            delivered
+                        };
+                        let wait = |ready: &dyn Fn() -> bool| {
+                            let deadline = Instant::now() + timeout;
+                            while !ready() {
+                                assert!(Instant::now() < deadline);
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                        };
+                        let issue = |id: u64, rid: &str| {
+                            let request = ready_dp_decode(&wire, rid, id, 0, 2);
+                            enqueue(EngineRequest::Add(Box::new(request)))
+                                .recv_timeout(timeout)
+                                .unwrap();
+                            wait(&|| {
+                                rank.released
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .any(|(row, _)| row == rid)
+                            });
+                        };
+                        for i in 1..=prior {
+                            issue(i, &format!("nan-{i}"));
+                        }
+                        *gate.open.lock().unwrap() = false;
+                        gate.entered.store(false, Ordering::Release);
+                        enqueue(EngineRequest::Add(Box::new(disaggregated(late, 10, 6, 2))))
+                            .recv_timeout(timeout)
+                            .unwrap();
+                        wait(&|| {
+                            wire.lock()
+                                .unwrap()
+                                .rooms
+                                .get(&10)
+                                .is_some_and(|r| r.preallocated.is_some())
+                        });
+                        enqueue(EngineRequest::Control(Box::new(pause("wait"))))
+                            .recv_timeout(timeout)
+                            .unwrap();
+                        wait(&|| health.snapshot().lifecycle == HealthLifecycle::Maintenance);
+                        {
+                            let mut wire = wire.lock().unwrap();
+                            let room = wire.rooms.get_mut(&10).unwrap();
+                            room.sent = Some(1000);
+                            room.sent_by.push(0);
+                        }
+                        // Resume after dispatch and before the first commit.
+                        wait(&|| gate.entered.load(Ordering::Acquire));
+                        let delivered = enqueue(EngineRequest::Control(Box::new(resume())));
+                        gate.open();
+                        delivered.recv_timeout(timeout).unwrap();
+                        wait(&|| {
+                            rank.released
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|(row, _)| row == late)
+                                && health.snapshot().no_progress_since.is_none()
+                        });
+                        assert!(health.snapshot().last_business_success.is_none());
+                        if prior == 2 && late == "valid" {
+                            issue(11, "nan-after");
+                        }
+                        for _ in 0..3 {
+                            assert_eq!(
+                                runtime.block_on(health.check_forward()),
+                                prior == 2 && late == "valid",
+                                "depth {depth}, prior {prior}, late {late}"
+                            );
+                        }
+                        issue(12, "new-valid");
+                        wait(&|| health.snapshot().last_business_success.is_some());
+                        assert!(runtime.block_on(health.check_forward()));
+                        stop.store(true, Ordering::Relaxed);
+                    },
+                },
+            );
+            assert!(ranks[0].outcome.is_ok());
+            assert_eq!(
+                outcome(ranks.into_iter().next().unwrap().replies),
+                [
+                    ("PauseSchedulerReqOutput", false),
+                    ("ResumeSchedulerReqOutput", true)
+                ]
+            );
+        }
     }
 }

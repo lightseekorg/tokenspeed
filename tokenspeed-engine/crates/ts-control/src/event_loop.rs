@@ -50,7 +50,7 @@
 //! in the same round.
 
 mod health;
-use self::health::{ForwardEvidence, HealthRelay, LivenessVote};
+use self::health::{DpHealth, ForwardEvidence, HealthRelay, LivenessVote, SchedulerWork};
 use std::{
     collections::{HashSet, VecDeque},
     io::Read,
@@ -82,11 +82,10 @@ use crate::{
     control::{self, ControlConfig, Controls, Drain, Effect},
     disk::{DiskError, DiskTier},
     eplb::{self, InternalOp, SlotMoves},
-    forward_health::{Command as HealthCommand, ForwardHealth},
+    forward_health::ForwardHealth,
     grammar::{
         self as grammar_cache, GrammarKey, Grammars, InvalidGrammar, Lookup, ThinkingBudgetTokens,
     },
-    health::{Health, HealthLifecycle},
     ingress::{self, Admission, Admitted, Constraint, IngressLimits},
     kv_events::KvEventPublisher,
     l3::{L3Error, Tier},
@@ -1364,9 +1363,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     ) -> Result<(bool, Option<RoundInputs>), LoopError> {
         let result = self.round_inner(source, read_ahead);
         if result.is_err() {
-            if let Some(health) = &self.health {
-                health.shared.mark_fatal();
-            }
+            self.mark_health_fatal();
         }
         result
     }
@@ -1379,19 +1376,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if self.mixed_peer_memory.is_none() {
             self.check_memory_participation()?;
         }
-        // Only the frontend owner publishes local stop state. Followers must
-        // wait for the relay so probe admission sees the same lifecycle.
-        if self.owns_frontend()
-            && matches!(
-                &source,
-                InputSource::Local {
-                    stop_requested: true,
-                    ..
-                }
-            )
-        {
-            self.stop_serving();
-        }
+        self.observe_local_stop(&source);
         // Hand off to a waiting peer servicer even in rounds with no device,
         // transfer, collective, or frontend wait. With no waiter this costs
         // one atomic read.
@@ -1407,13 +1392,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let mut stop = inputs.stop;
         let mut relayed_next_inputs = None;
         let mut busy = self.agree_replay_retirements(reports.replay_completed)?;
-        if stop {
-            self.stop_serving();
-        }
+        self.finish_relayed_probe(stop, reports.health);
         let command = inputs.health;
-        if let Some(coordinator) = self.health.as_mut() {
-            coordinator.finish(reports.health.all_retired, reports.health.any_failed);
-        }
         // First at the head: the holder's changes since the last round, as
         // its replica agreed on them, then the landings' progress.
         busy |= self.peer_round(&reports.peer_reports)?;
@@ -1493,29 +1473,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.copies_confirmed_at = Some(self.forwards_dispatched + 1);
             }
             let copies_clear = self.copies_confirmed_at.is_none();
-            let mut forwarded = false;
-            let mut probe_only = false;
             let vote = if memory_resident {
                 self.liveness_vote(false)
             } else {
                 LivenessVote::Blocked
             };
-            if let Some(dp) = self.dp_round(None, false, &mut stop, copies_clear, vote, false)? {
-                probe_only = dp.probe_only;
-                if dp.idle_forward && memory_resident {
-                    if !copies_clear {
-                        self.data_plane.idle_forward(&dp)?;
-                    } else {
-                        let data_plane = &mut self.data_plane;
-                        ArcMutexGuard::unlocked(&mut self.scheduler, || {
-                            data_plane.idle_forward(&dp)
-                        })?;
-                    }
-                    forwarded = true;
-                }
-            }
-            busy |= forwarded;
-            self.note_forward(forwarded, probe_only)?;
+            busy |= self.pad_round(&mut stop, vote, memory_resident, copies_clear)?;
             if !copies_clear {
                 std::thread::sleep(PAUSED_IDLE_SLEEP);
             } else {
@@ -1570,7 +1533,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         busy |= changed;
         // A deferred pause or release resolves once the scheduler drained.
         self.finish_drain(release_pending, nccl_release_pending)?;
-        self.finish_health_round(stop, memory_resident, reported_sizes.as_ref(), &events);
+        self.finish_health_round(stop, memory_resident, reported_sizes, &events);
         let replies = self.controls.take_replies();
         busy |= !replies.is_empty();
         for reply in replies {
@@ -1665,7 +1628,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         // A host-side finish can race an in-place update still in the replay
         // bank. Identify its sources while the request owns its live tables.
-        let retirement_id = self.release_retirement(released);
+        let (retirement_id, probe_released) = self.release_retirement(released);
         if let (Some(pool), Some(fence)) = (&mut self.shared_l2, retirement_id) {
             for rid in released.iter() {
                 pool.retire_state_pages(self.scheduler.live_decode_state_pages(rid), fence);
@@ -1679,8 +1642,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Enqueue release before handing off early writes or reusing a slot.
         if !released.is_empty() {
             self.data_plane.release(released, retirement_id)?;
-            if let Some(health) = self.health.as_mut() {
-                health.released(released, retirement_id);
+            if probe_released {
+                self.probe_released(retirement_id);
             }
             released.clear();
         }
@@ -1694,7 +1657,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     fn publish_progress(
         &mut self,
         outputs: &mut Vec<StreamedOutput>,
-    ) -> (bool, Option<SchedulerSizes>) {
+    ) -> (bool, Option<SchedulerWork>) {
         let changed = !outputs.is_empty();
         // One drain per publication boundary, after the last scheduler mutation.
         if self.config.kv_events {
@@ -1847,57 +1810,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
     }
 
-    fn release_retirement(&mut self, released: &[String]) -> Option<u64> {
-        if released.is_empty() {
-            return None;
-        }
-        let probe_released = self
-            .health
-            .as_ref()
-            .is_some_and(|health| health.requires_retirement(released));
-        if self.replay_fences_required || probe_released {
-            self.issue_replay_retirement()
-        } else {
-            None
-        }
-    }
-
-    fn send_outputs_and_load(&mut self, outputs: Vec<StreamedOutput>) -> Option<SchedulerSizes> {
+    fn send_outputs_and_load(&mut self, outputs: Vec<StreamedOutput>) -> Option<SchedulerWork> {
         if !self.owns_frontend() {
             return None;
         }
-        let sizes = self.scheduler.sizes();
-        let mut registered = self.outputs.num_running();
-        let mut waiting = sizes.waiting;
-        let mut pending = sizes.pending_prefill_tokens;
-        let mut resident = self.outputs.num_resident_tokens();
-        // Keep physical occupancy intact. Only the frontend workload omits
-        // the private row, including when business joins an in-flight probe.
-        if let Some(p) = self.health.as_ref().and_then(ForwardHealth::row) {
-            if let Some(state) = self
-                .outputs
-                .state(&p.rid)
-                .filter(|s| s.admission == p.admission)
-            {
-                let (queued, tokens) = self.scheduler.request_load(&p.rid);
-                registered -= 1;
-                waiting -= usize::from(queued);
-                pending -= tokens;
-                resident -= state.prompt_len + state.output_ids.len() as i64;
-            }
-        }
-        let load = Load {
-            num_running: registered
-                .checked_sub(waiting)
-                .expect("waiting requests must be registered") as i64,
-            num_waiting: waiting as i64,
-            kv_active_pages: i64::from(self.active_pages()),
-            kv_total_pages: self.config.kv_total_pages,
-            kv_used_pages: self.config.kv_total_pages - i64::from(sizes.empty_lcm_blocks),
-            num_resident_tokens: resident,
-            num_waiting_uncached_tokens: pending,
-            prefill_work: self.prefill_work_projection(),
-        };
+        let (load, work) = self.frontend_load();
         if !outputs.is_empty()
             || self.reported_load != Some(load)
             || self
@@ -1909,7 +1826,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.reported_load = Some(load);
             self.last_load_report = Some(Instant::now());
         }
-        Some(sizes)
+        Some(work)
     }
 
     fn prefill_work_projection(&self) -> Option<Projection> {
@@ -3786,9 +3703,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let agreed = self.converge(success)?;
             self.data_plane.commit_weight_update(agreed)?;
             if !agreed {
-                if let Some(health) = &self.health {
-                    health.shared.mark_fatal();
-                }
+                self.mark_health_fatal();
             }
             agreed
         } else {
@@ -4881,26 +4796,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             (false, false)
         };
-        let wants_liveness = vote == LivenessVote::Probe;
         let Some(world) = &self.ranks.dp else {
             self.dp_wants_prefill = vec![wants_prefill];
             self.dp_has_decode_work = vec![has_decode_work];
             self.note_prefill_round(num_extends, batch_size);
-            return Ok(
-                (wants_liveness && num_tokens == 0 && !*stop).then(|| DpRound {
-                    // Device consumers index these by global rank even when the
-                    // replica schedules independently and performs no DP gather.
-                    num_tokens: vec![0; self.ranks.mesh.world_size()],
-                    batch_sizes: vec![0; self.ranks.mesh.world_size()],
-                    num_extends: vec![0; self.ranks.mesh.world_size()],
-                    prompt_logprob_ranks: Vec::new(),
-                    idle_forward: true,
-                    liveness_probe: true,
-                    probe_only: true,
-                }),
-            );
+            return Ok(vote.independent(num_tokens, *stop, self.ranks.mesh.world_size()));
         };
         let _span = profile::span("EventLoop::dp_round");
+        let [request, can_pad, private] = vote.fields(local_probe);
         let row = [
             num_tokens,
             batch_size,
@@ -4909,9 +4812,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             i64::from(wants_prefill),
             i64::from(has_decode_work),
             i64::from(has_prompt_rows),
-            i64::from(wants_liveness),
-            i64::from(vote != LivenessVote::Blocked),
-            i64::from(local_probe),
+            request,
+            can_pad,
+            private,
         ];
         let rows = if allow_unlock
             && (self.in_flight.is_empty() || self.peer.as_ref().is_some_and(Peer::lends_scheduler))
@@ -4933,12 +4836,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             self.begin_health_maintenance();
         }
         let any_work = rows.iter().any(|row| row[0] > 0);
-        // A resident paused rank can pad a peer's probe just like a real batch.
-        // Padding neither requests nor completes a check for the paused rank.
-        let liveness_probe = !*stop
-            && !any_work
-            && rows.iter().any(|row| row[7] != 0)
-            && rows.iter().all(|row| row[8] != 0);
+        let DpHealth {
+            liveness_probe,
+            probe_only,
+        } = DpHealth::resolve(&rows, any_work, *stop);
         self.dp_idle = !any_work;
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
         self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
@@ -4961,8 +4862,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .collect(),
             idle_forward: num_tokens == 0 && (any_work || liveness_probe),
             liveness_probe,
-            probe_only: liveness_probe
-                || (any_work && rows.iter().all(|row| row[0] == 0 || row[9] != 0)),
+            probe_only,
         }))
     }
 
@@ -5282,10 +5182,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     .and_then(|p| {
                         p.cache_window(crate::peer::CacheWait::Complete, self.forwards_completed)
                     });
-                ArcMutexGuard::unlocked(&mut self.scheduler, || {
-                    // Keep the sync time across result processing and scheduler relocking.
-                    data_plane.complete(pending)
-                })?
+                ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete(pending))?
             };
             if let Some(estimator) = &mut self.prefill_estimator {
                 let completed_at = Instant::now();

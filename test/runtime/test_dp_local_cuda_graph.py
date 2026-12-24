@@ -327,7 +327,7 @@ def test_all_idle_liveness_replay_uses_only_dummy_rows_and_pages():
     runner.sampling_backend = SimpleNamespace(
         cuda_graph_replay_variant=lambda width: "verify"
     )
-    runner.drafter = Mock()
+    runner.drafter = Mock(select_layout_before_metadata=False)
     runner.drafter.draft_seq_lens_buf = torch.zeros(8, dtype=torch.int32)
     runner.drafter.prepare_decode_graph_token_layout.side_effect = (
         lambda ctx, actual_bs, padded_bs: padded_bs
@@ -388,6 +388,8 @@ def test_all_idle_liveness_replay_uses_only_dummy_rows_and_pages():
         need_idle_forward=True,
         prompt_logprob_ranks=frozenset(),
         liveness_probe=True,
+        # Replay uses captured collectives even when eager has a group to check.
+        liveness_groups=((0, 1, 2, 3),),
     )
     ModelExecutor.execute_idle_forward(executor, metadata)
     replay.replay.assert_called_once_with()

@@ -120,10 +120,10 @@ locally runnable, the DP has one timeout interval to complete a valid forward.
 Rejected and duplicate requests neither start this timer nor delay an idle
 check. Each valid business completion starts the next interval. New arrivals
 and health queries leave the deadline in place. Timing uses the native timestamp taken
-immediately after result synchronization. Work waiting solely for remote PD
-transfer or asynchronous grammar compilation leaves the DP eligible for an
-idle check. On P, an internal probe queued behind completed prompts waiting
-for transfer does not start the business progress timer.
+immediately after result synchronization. Work waiting solely for remote
+PD transfers, external encoder embeddings or asynchronous grammar compilation
+leaves the DP eligible for an idle check. On P, an internal probe queued behind
+completed prompts waiting for transfer does not start the business timer.
 
 With no unresolved fault, fresh business success answers a check without
 extra compute. When business evidence is stale or missing and the replica
@@ -139,20 +139,36 @@ determines what the check runs and how the replica recovers after a fault.
 D can run this check even when remote prefills hold every request row. In
 an all-idle round with graph padding enabled, every rank replays the
 smallest captured default decode graph on dummy rows and pages. Disabling
-padding or lacking that graph selects eager execution. After the zero-row
-forward, all participants reduce one device scalar on each shared device
-group within the round. When another attention-DP rank has work, D uses
-only the collectives of the idle forward already participating in that round. In each case, the probing member writes a
-device scalar on the execution stream before synchronization. This also
-checks the device when a zero-row forward submits no kernels. A successful
-retry clears only the idle timeout. It never advances business time.
+padding or lacking that graph selects eager execution. Graph replay checks
+the collectives captured in the graph. Only an all-idle eager check adds
+a scalar reduction on each shared device group within the round. When
+another attention-DP rank has work, D follows that batch's collectives.
+In each case, the probing member writes a device scalar on the execution
+stream before synchronization. This checks the device even when a zero-row
+forward submits no kernels. A successful retry clears only the idle timeout.
+It never advances business time.
 
-On D, three business batches reporting numerical failures without a valid
-business row in between mark that DP unhealthy. An invalid draft ends its
-request. Its padding row contributes neither a numerical failure nor a
-success, even if the padding also raises the NaN flag. A valid row in the
-same batch still counts as progress. Only a later valid business forward
-or a restart clears a confirmed numerical fault.
+### Numerical errors
+
+To detect NaN logits, start each engine worker with --enable-nan-detection.
+This option is off by default. Without it, a completed forward can pass the
+health check even if its logits contain NaNs. The health endpoint needs no
+extra arguments. D's idle check cannot validate logits with either setting.
+
+On D, three business batches reporting numerical errors without a valid
+business row in between mark that DP unhealthy. A valid row in the same
+batch breaks the streak. An invalid draft ends its request. Its padding
+row contributes neither failure nor success, even if it raises the NaN flag.
+
+Pause and resume alone preserve the count. During a wait pause, draining
+batches still count toward the threshold and a valid row breaks a partial
+streak. Once confirmed, a numerical fault requires a later valid business
+forward while serving or a restart. Draining work cannot restore health.
+If resume cancels a wait pause before it finishes, pending local work keeps
+its original timeout budget. Late batches still count toward the numerical
+streak but cannot restore health or supply fresh serving evidence.
+
+### Idle timeouts and recovery
 
 If an idle D probe times out, the next arrival alone cannot make the DP
 healthy. While local work is pending, checks keep failing until a valid

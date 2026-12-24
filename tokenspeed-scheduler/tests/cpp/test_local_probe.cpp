@@ -68,6 +68,21 @@ TEST_F(LocalPrefillProbeTest, CancellationDrainsForwardWithoutTransferAcknowledg
     EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
 }
 
+TEST_F(LocalPrefillProbeTest, WaitingAndTokenCountsTrackTheActualProbeState) {
+    scheduler_->SubmitLocalPrefillProbe(MakeRequestSpec("probe", 3));
+    EXPECT_EQ(scheduler_->RequestLoad("missing"), std::make_pair(false, std::int64_t{0}));
+    EXPECT_EQ(scheduler_->RequestLoad("probe"), std::make_pair(true, std::int64_t{6}));
+    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+    Submit(MakeRequestSpec("client", 1));
+    EXPECT_EQ(scheduler_->RequestLoad("probe"), std::make_pair(false, std::int64_t{2}));
+    EXPECT_EQ(scheduler_->RequestLoad("client"), std::make_pair(true, std::int64_t{2}));
+    SendAbortEvent("probe");
+    SendForwardDone("probe");
+    EXPECT_EQ(scheduler_->RequestLoad("probe"), std::make_pair(false, std::int64_t{0}));
+    EXPECT_EQ(scheduler_->WaitingSize(), 1u);
+    EXPECT_EQ(scheduler_->PendingPrefillTokens(), 2);
+}
+
 TEST_F(LocalPrefillProbeTest, QueuedProbeDoesNotCountAsWaitingBusiness) {
     Submit(MakeRequestSpec("client", 1));
     ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
@@ -76,12 +91,14 @@ TEST_F(LocalPrefillProbeTest, QueuedProbeDoesNotCountAsWaitingBusiness) {
 
     scheduler_->SubmitLocalPrefillProbe(MakeRequestSpec("probe", 3));
     EXPECT_EQ(scheduler_->WaitingSize(), 1u);
-    EXPECT_EQ(scheduler_->BusinessWaitingSize(), 0u);
+    EXPECT_TRUE(scheduler_->RequestLoad("probe").first);
     EXPECT_EQ(scheduler_->RunningSize(), 1u);
 
     Submit(MakeRequestSpec("next-client", 1));
     EXPECT_EQ(scheduler_->WaitingSize(), 2u);
-    EXPECT_EQ(scheduler_->BusinessWaitingSize(), 1u);
+    EXPECT_TRUE(scheduler_->RequestLoad("probe").first);
+    EXPECT_TRUE(scheduler_->RequestLoad("next-client").first);
+    EXPECT_EQ(scheduler_->PendingPrefillTokens(), 8);
 }
 
 TEST_F(LocalPrefillProbeTest, AbortingRunningProbePreservesWaitingBusiness) {
@@ -91,13 +108,15 @@ TEST_F(LocalPrefillProbeTest, AbortingRunningProbePreservesWaitingBusiness) {
 
     Submit(MakeRequestSpec("client", 1));
     EXPECT_EQ(scheduler_->WaitingSize(), 1u);
-    EXPECT_EQ(scheduler_->BusinessWaitingSize(), 1u);
+    EXPECT_FALSE(scheduler_->RequestLoad("probe").first);
+    EXPECT_TRUE(scheduler_->RequestLoad("client").first);
 
     SendAbortEvent("probe");
     EXPECT_EQ(scheduler_->AllocatedRequestSlots(), 1);
     EXPECT_EQ(scheduler_->RunningSize(), 0u);
     EXPECT_EQ(scheduler_->WaitingSize(), 1u);
-    EXPECT_EQ(scheduler_->BusinessWaitingSize(), 1u);
+    EXPECT_FALSE(scheduler_->RequestLoad("probe").first);
+    EXPECT_TRUE(scheduler_->RequestLoad("client").first);
     SendForwardDone("probe");
 }
 

@@ -2270,10 +2270,12 @@ in-flight queue. Only valid business completions, including middle prefill
 chunks, renew the budget. New arrivals, internal probes, cancelled or
 already-finished rows, numerically invalid results and DP padding cannot
 renew the budget.
-Remote-only PD waits and asynchronous grammar compilation leave a replica
-eligible for an idle check. Scheduler capacity pressure on a real local
-admission counts as busy. On P, business_work counts waiting requests by
-their scheduler state and excludes local prefill probes. A completed
+Waiting solely for remote PD transfers, external encoder embeddings or
+asynchronous grammar compilation leaves a replica eligible for an idle check.
+Scheduler capacity pressure on a real local admission counts as busy.
+The frontend and the P progress check share one
+scheduler snapshot. Each replica owns at most one private row. Its waiting
+state and pending tokens come from the scheduler's request index. A completed
 business prompt holding its row for transfer and a queued probe together
 leave the timer idle. A real request queued for local compute starts it.
 
@@ -2305,11 +2307,13 @@ Without an attention-DP round, the replica supplies zero counts
 for every global rank so TP and MoE consumers can index their own rows.
 With graph padding enabled, every rank replays the smallest captured
 default decode bucket using reserved slots and dummy pages. Disabling
-padding or lacking that graph selects eager execution. After the zero-row
-target and draft forwards, every participant issues a one-element device
-all-reduce on each shared accelerator process group wholly inside the
-round. Groups run once in global rank-tuple order. An independently
-scheduled DP can probe only groups within its own replica.
+padding or lacking that graph selects eager execution. Graph replay runs
+the collectives captured in the graph. Only the all-idle eager path adds
+a one-element device all-reduce after the zero-row target and draft
+forwards, since a model can skip collectives on empty input. Participants
+reduce once per shared accelerator group wholly inside the round, in
+global rank-tuple order. An independently scheduled DP can probe only
+groups within its own replica.
 
 When another DP has business tokens, the idle rank uses that batch's
 collective sequence and shape. A replica with its own batch runs the
@@ -2374,7 +2378,9 @@ submission, including retries.
 Every member participates in the normal DP/TP/PP planning sequence.
 Before an unstarted probe is planned,
 all replica members reach a readiness barrier and the owner authorizes
-that round against its original deadline.
+that round against its original deadline. If a peer rejects compute
+admission, the owner records the failure when it receives the vote,
+using its own clock.
 
 Only the frontend owner applies a local stop request or closed frontend
 before the replica relay. Followers enter stopping and maintenance from
@@ -2391,15 +2397,29 @@ callers retain their check's terminal result.
 For Plain and P, every replica member must confirm normal request release,
 absence from output and scheduler state, no dispatched rows and completion
 of the FIFO release fence. The private routing key stays reserved until
-retirement. D requires all-member synchronization and carries no request
-release or retirement fence. When publishing success, the owner rechecks
+retirement. An overlapping forward can still return rows after their
+probe has ended. Those rows must retire but cannot change the result.
+A failed live compute row records the fault at device completion.
+This includes a final P chunk that fails to cover every query shard.
+Retirement still fails the original check and its joiners, but cannot
+overwrite a newer business recovery. A failure first discovered at retirement
+uses the retirement time. D requires all-member synchronization and carries
+no request release or retirement fence. When publishing success, the owner rechecks
 the original deadline, epoch, lifecycle and current progress under the
 health state lock. An intervening unresolved fault also rejects a D
 liveness result. Late completion cannot change an expired caller's result.
 
 Pause, memory release, reload and weight operations invalidate evidence
 before potentially blocking work. Restoration starts a new serving
-generation and preserves any unresolved fault. The timeout and gateway
+generation and preserves any unresolved fault. During maintenance, D
+counts numerical results from the draining serving generation and from
+work dispatched during the drain. A valid drain row breaks the streak
+without publishing success or recovery. A completed pause isolates both
+generations. Cancelling a pending pause leaves local work running, so its
+original busy budget and in-flight numerical results survive the cancellation.
+A valid row can advance that budget but only a new serving batch can restore
+health. The first new serving commit or an empty local queue closes this
+exception because results commit in FIFO order. The timeout and gateway
 contract are described in the [serving health configuration](../configuration/observability.md#serving-health).
 
 ## Startup process ownership

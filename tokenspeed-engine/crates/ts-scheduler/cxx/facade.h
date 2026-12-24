@@ -110,7 +110,6 @@ SharedPrefixPublication shared_prefix_publication(const tokenspeed::Scheduler& s
                                                   std::int32_t max_prefix_tokens);
 RequestLoad request_load(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler);
-std::size_t business_waiting_size(const tokenspeed::Scheduler& scheduler);
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler);
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler);
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler);

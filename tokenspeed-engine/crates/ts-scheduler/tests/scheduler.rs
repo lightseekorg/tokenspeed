@@ -2677,7 +2677,8 @@ fn local_prefill_probe_counts_follow_business_queue_membership() {
     scheduler.submit_local_prefill_probe(&request).unwrap();
 
     assert_eq!(scheduler.sizes().waiting, 1);
-    assert_eq!(scheduler.business_waiting_size(), 0);
+    assert_eq!(scheduler.request_load("probe"), (true, 1));
+    assert_eq!(scheduler.request_load("missing"), (false, 0));
     let execution = scheduler.next_execution_plan(true, false);
     assert_eq!(execution.forward_batches()[0].request_ids, ["probe"]);
     assert_eq!(scheduler.sizes().running, 1);
@@ -2692,7 +2693,8 @@ fn local_prefill_probe_counts_follow_business_queue_membership() {
         .advance(&[event(ForwardEventKind::PdBootstrapped, client_rid, vec![])])
         .unwrap();
     assert_eq!(scheduler.sizes().waiting, 1);
-    assert_eq!(scheduler.business_waiting_size(), 1);
+    assert!(!scheduler.request_load("probe").0);
+    assert_eq!(scheduler.request_load(client_rid), (true, 1));
 }
 
 #[test]

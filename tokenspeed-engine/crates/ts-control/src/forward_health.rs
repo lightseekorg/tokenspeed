@@ -173,28 +173,12 @@ impl ForwardHealth {
         self.active.as_ref()?.row.as_ref()
     }
 
-    pub fn requires_retirement(&self, rids: &[String]) -> bool {
-        self.row().is_some_and(|row| rids.contains(&row.rid))
-    }
-
-    pub fn released(&mut self, rids: &[String], retirement: Option<u64>) {
-        if let Some(row) = self
-            .active
-            .as_mut()
-            .and_then(|p| p.row.as_mut())
-            .filter(|row| rids.contains(&row.rid))
-        {
-            row.retirement = retirement;
-            self.trace("release_requested");
-        }
-    }
-
-    pub fn fail(&mut self) {
+    pub fn fail(&mut self, at: Instant) {
         if let Some(p) = &mut self.active {
             p.failed = true;
         }
         if let Some(i) = self.intent {
-            self.shared.note_probe_failure(i);
+            self.shared.note_probe_failure_at(i, at);
         }
     }
 
@@ -289,7 +273,7 @@ mod tests {
         h.begin(Probe::new(1, 1));
         h.record_step(false, Instant::now());
         assert_eq!(h.active.as_ref().unwrap().phase, Phase::Prefilled);
-        h.fail();
+        h.fail(Instant::now());
         h.record_step(true, Instant::now());
         assert_ne!(h.active.as_ref().unwrap().phase, Phase::Complete);
         h.finish(true, false);

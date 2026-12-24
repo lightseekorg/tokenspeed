@@ -523,10 +523,6 @@ AdmissionSnapshot admission_snapshot(const tokenspeed::Scheduler& scheduler, std
     return snapshot;
 }
 
-std::size_t business_waiting_size(const tokenspeed::Scheduler& scheduler) {
-    return scheduler.BusinessWaitingSize();
-}
-
 RequestLoad request_load(const tokenspeed::Scheduler& scheduler, rust::Str request_id) {
     const auto [waiting, tokens] = scheduler.RequestLoad(std::string(request_id));
     return RequestLoad{.waiting = waiting, .pending_prefill_tokens = tokens};

@@ -1090,7 +1090,6 @@ mod ffi {
         ) -> Result<SharedPrefixPublication>;
         fn request_load(scheduler: &Scheduler, request_id: &str) -> RequestLoad;
         fn sizes(scheduler: &Scheduler) -> SchedulerSizes;
-        fn business_waiting_size(scheduler: &Scheduler) -> usize;
         fn host_pinned_entries(scheduler: &Scheduler) -> i32;
         fn active_lcm_blocks(scheduler: &Scheduler) -> i32;
         fn probe_prefill_gate(scheduler: &Scheduler) -> PrefillGateProbe;
@@ -1593,11 +1592,6 @@ impl Scheduler {
     pub fn request_load(&self, request_id: &str) -> (bool, i64) {
         let load = ffi::request_load(self.get(), request_id);
         (load.waiting, load.pending_prefill_tokens)
-    }
-
-    /// Waiting scheduler requests, excluding locally submitted P probes.
-    pub fn business_waiting_size(&self) -> usize {
-        ffi::business_waiting_size(self.get())
     }
 
     /// Pinned Host entries across all cache groups, summed in O(1) per group

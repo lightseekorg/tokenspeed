@@ -791,12 +791,6 @@ std::size_t Scheduler::WaitingSize() const {
         requests_, [](const std::unique_ptr<Request>& request) { return isWaitingRequest(*request); }));
 }
 
-std::size_t Scheduler::BusinessWaitingSize() const {
-    return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
-        return isWaitingRequest(*request) && !request->IsLocalPrefillProbe();
-    }));
-}
-
 std::size_t Scheduler::RetractedSize() const {
     return static_cast<std::size_t>(std::ranges::count_if(requests_, [](const std::unique_ptr<Request>& request) {
         return request->IsAnyOf<fsm::Retracted, fsm::Restoring>();

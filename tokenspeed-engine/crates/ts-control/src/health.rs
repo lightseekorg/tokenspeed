@@ -108,6 +108,8 @@ struct State {
     fault_at: Option<Instant>,
     recovery_success: Option<Instant>,
     decode_nan_batches: u8,
+    // Earliest FIFO batch generation spanning an unfinished or cancelled pause.
+    drain_from: Option<HealthEpoch>,
     idle_timeout_at: Option<Instant>,
     next_id: u64,
     check: Option<Check>,
@@ -124,6 +126,27 @@ impl State {
 
     fn can_probe(&self) -> bool {
         self.mode == ProbeMode::Compute || self.recovered()
+    }
+
+    // A cancelled pause leaves the same work in flight. Its numerical
+    // results still count, but only the new serving epoch can recover.
+    fn accept_business_batch(&mut self, epoch: HealthEpoch) -> bool {
+        let current = self.snapshot.epoch;
+        let draining = self
+            .drain_from
+            .is_some_and(|first| (first..current).contains(&epoch));
+        match self.snapshot.lifecycle {
+            HealthLifecycle::Serving if epoch == current => {
+                // Commits are FIFO. No interrupted batch can follow this one.
+                self.drain_from = None;
+                true
+            }
+            HealthLifecycle::Serving => draining,
+            HealthLifecycle::Maintenance => {
+                draining || epoch == current || epoch.checked_add(1) == Some(current)
+            }
+            HealthLifecycle::Starting | HealthLifecycle::Fatal => false,
+        }
     }
 
     fn invalidate(&mut self) {
@@ -148,12 +171,14 @@ impl State {
             self.fault_at = None;
         }
         self.recovery_success = None;
-        self.decode_nan_batches = 0;
+        // Changing generations supplies no valid decode row to break the NaN streak.
         let s = &mut self.snapshot;
         s.epoch = s.epoch.checked_add(1).expect("health epoch overflow");
         s.lifecycle = lifecycle;
         s.last_business_success = None;
-        s.no_progress_since = None;
+        if self.drain_from.is_none() {
+            s.no_progress_since = None;
+        }
     }
 }
 
@@ -185,6 +210,7 @@ impl Health {
                 fault_at: None,
                 recovery_success: None,
                 decode_nan_batches: 0,
+                drain_from: None,
                 idle_timeout_at: None,
                 next_id: 0,
                 check: None,
@@ -219,15 +245,34 @@ impl Health {
     pub fn mark_serving(&self, now: Instant) -> u64 {
         let mut s = self.state();
         if s.snapshot.lifecycle != HealthLifecycle::Fatal {
+            s.drain_from = None;
             s.transition(HealthLifecycle::Serving);
             s.snapshot.last_loop_progress = now;
         }
         s.snapshot.epoch
     }
 
+    /// Stop serving immediately, but keep the budget of work that can
+    /// continue running until the pause completes or is cancelled.
+    pub(crate) fn begin_pause_drain(&self) {
+        let mut s = self.state();
+        if s.snapshot.lifecycle == HealthLifecycle::Serving {
+            let epoch = s.snapshot.epoch;
+            s.drain_from.get_or_insert(epoch);
+            self.suspend(&mut s);
+        }
+    }
+
     /// Round observations cannot start the engine or revive a fatal rank.
     pub(crate) fn set_available(&self, available: bool) -> bool {
         let mut s = self.state();
+        if !available {
+            // A completed pause or another maintenance operation is a hard boundary.
+            s.drain_from = None;
+            if s.snapshot.lifecycle == HealthLifecycle::Maintenance {
+                s.snapshot.no_progress_since = None;
+            }
+        }
         match (s.snapshot.lifecycle, available) {
             (HealthLifecycle::Serving, false) => self.suspend(&mut s),
             (HealthLifecycle::Maintenance, true) => {
@@ -242,6 +287,7 @@ impl Health {
     /// Settle the preceding interval before losing its clocks.
     pub fn begin_maintenance(&self) {
         let mut s = self.state();
+        s.drain_from = None;
         if matches!(
             s.snapshot.lifecycle,
             HealthLifecycle::Serving | HealthLifecycle::Starting
@@ -325,10 +371,14 @@ impl Health {
     /// Only a transition from idle starts a new business budget.
     pub fn observe_work(&self, now: Instant, busy: bool) {
         let mut s = self.state();
-        if s.snapshot.lifecycle != HealthLifecycle::Serving {
+        if s.snapshot.lifecycle == HealthLifecycle::Serving {
+            self.observe(&mut s, now, !busy);
+            if !busy {
+                s.drain_from = None;
+            }
+        } else if s.snapshot.lifecycle != HealthLifecycle::Maintenance || s.drain_from.is_none() {
             return;
         }
-        self.observe(&mut s, now, !busy);
         let since = &mut s.snapshot.no_progress_since;
         if busy {
             since.get_or_insert(now);
@@ -341,10 +391,7 @@ impl Health {
     /// batches without a valid row in between require real decode recovery.
     pub(crate) fn record_decode_nan(&self, epoch: HealthEpoch, at: Instant) {
         let mut s = self.state();
-        if s.mode != ProbeMode::Liveness
-            || s.snapshot.lifecycle != HealthLifecycle::Serving
-            || s.snapshot.epoch != epoch
-        {
+        if s.mode != ProbeMode::Liveness || !s.accept_business_batch(epoch) {
             return;
         }
         s.decode_nan_batches = s.decode_nan_batches.saturating_add(1);
@@ -357,17 +404,22 @@ impl Health {
     /// decides whether a waiting caller can still receive success.
     pub fn record_business_success(&self, epoch: HealthEpoch, at: Instant) {
         let mut s = self.state();
-        if s.snapshot.lifecycle != HealthLifecycle::Serving || s.snapshot.epoch != epoch {
+        if !s.accept_business_batch(epoch) {
             return;
         }
-        let now = Instant::now();
-        self.observe(&mut s, at, true);
-        s.snapshot.last_business_success = s.snapshot.last_business_success.max(Some(at));
-        s.recovery_success = s.recovery_success.max(Some(at));
+        // Settle the old interval before advancing it. A draining batch
+        // can break a NaN streak but cannot recover even a newly found stall.
         s.decode_nan_batches = 0;
+        self.observe(&mut s, at, true);
         if let Some(t) = &mut s.snapshot.no_progress_since {
             *t = at.max(*t);
         }
+        if s.snapshot.lifecycle != HealthLifecycle::Serving || epoch != s.snapshot.epoch {
+            return;
+        }
+        let now = Instant::now();
+        s.snapshot.last_business_success = s.snapshot.last_business_success.max(Some(at));
+        s.recovery_success = s.recovery_success.max(Some(at));
         let current = self.observe(&mut s, now, false);
         if s.idle_timeout_at.is_some_and(|timeout| at > timeout) {
             s.idle_timeout_at = None;
@@ -529,13 +581,22 @@ impl Health {
 
     /// A failed row cannot be repaired by later release.
     pub fn note_probe_failure(&self, intent: ProbeIntent) {
-        if let Some(c) = self
-            .state()
+        self.note_probe_failure_at(intent, Instant::now());
+    }
+
+    pub(crate) fn note_probe_failure_at(&self, intent: ProbeIntent, at: Instant) {
+        let mut s = self.state();
+        if let Some(c) = s
             .check
             .as_mut()
-            .filter(|c| c.claimed && c.intent == intent)
+            .filter(|c| c.claimed && c.intent == intent && c.pending())
         {
             c.failed = true;
+            // The caller still waits for retirement. A later business completion
+            // may recover the replica without turning this failed check into a pass.
+            if s.mode == ProbeMode::Compute {
+                s.fault(at);
+            }
         }
     }
 
@@ -564,7 +625,10 @@ impl Health {
                 ProbeMode::Liveness => c.compute_finished.is_some() && s.recovered(),
             };
         if !ok {
-            s.fault(now);
+            // Only failures first discovered at retirement need a new fault time.
+            if !c.failed || s.mode != ProbeMode::Compute {
+                s.fault(now);
+            }
         } else if s.mode == ProbeMode::Compute {
             s.recovery_success = s.recovery_success.max(Some(computed));
         } else if s.idle_timeout_at.is_some() && s.snapshot.no_progress_since.is_some() {
@@ -644,6 +708,91 @@ mod tests {
         assert!(!health.check(failure));
         health.record_business_success(epoch, failure + Duration::from_nanos(1));
         assert!(health.check(failure + Duration::from_nanos(1)));
+    }
+
+    #[test]
+    fn in_flight_decode_failure_counts_but_drain_success_cannot_recover() {
+        let now = Instant::now();
+        let health = Health::new(TIMEOUT, now);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let serving = health.mark_serving(now);
+        health.record_decode_nan(serving, now);
+        health.record_decode_nan(serving, now);
+        health.begin_maintenance();
+        // The last row was dispatched before pause and committed during drain.
+        health.record_decode_nan(serving, Instant::now());
+        health.record_business_success(health.epoch(), Instant::now());
+        let resumed = health.mark_serving(Instant::now());
+        assert!(!health.liveness_available(resumed));
+        health.record_business_success(serving, Instant::now());
+        assert!(!health.liveness_available(resumed));
+        health.record_business_success(resumed, Instant::now());
+        assert!(health.liveness_available(resumed));
+    }
+
+    #[test]
+    fn cancelled_drain_rejects_old_rows_after_new_business() {
+        let health = Health::new(TIMEOUT, Instant::now());
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let old = health.mark_serving(Instant::now());
+        health.begin_pause_drain();
+        let draining = health.epoch();
+        assert!(health.set_available(true));
+        health.begin_pause_drain();
+        assert!(health.set_available(true));
+        let current = health.epoch();
+        health.record_decode_nan(old, Instant::now());
+        health.record_decode_nan(draining, Instant::now());
+        health.record_decode_nan(current, Instant::now());
+        assert!(!health.liveness_available(current));
+        health.record_business_success(current, Instant::now());
+        assert!(health.liveness_available(current));
+        for _ in 0..3 {
+            health.record_decode_nan(draining, Instant::now());
+        }
+        assert!(health.liveness_available(current));
+        health.record_decode_nan(current, Instant::now());
+        health.record_decode_nan(current, Instant::now());
+        health.record_business_success(old, Instant::now());
+        health.record_decode_nan(current, Instant::now());
+        assert!(!health.liveness_available(current));
+    }
+
+    #[test]
+    fn cancelled_drain_cannot_recover_a_stall_with_a_late_success() {
+        let start = Instant::now();
+        let health = Health::new(TIMEOUT, start);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        health.mark_serving(start);
+        health.observe_work(start, true);
+        health.begin_pause_drain();
+        let draining = health.epoch();
+        assert!(health.set_available(true));
+        health.heartbeat(start + TIMEOUT / 2);
+        let late = start + TIMEOUT + Duration::from_millis(1);
+        assert!(!health.check(late));
+        health.record_business_success(draining, late);
+        health.observe_work(late, false);
+        assert!(!health.liveness_available(health.epoch()));
+        health.record_business_success(health.epoch(), late + Duration::from_millis(1));
+        assert!(health.check(late + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn completed_pause_discards_the_interrupted_busy_interval() {
+        let now = Instant::now();
+        let health = Health::new(TIMEOUT, now);
+        health.set_probe_mode(super::ProbeMode::Liveness);
+        let old = health.mark_serving(now);
+        health.observe_work(now, true);
+        health.begin_pause_drain();
+        assert!(!health.set_available(false));
+        assert!(health.set_available(true));
+        for _ in 0..3 {
+            health.record_decode_nan(old, Instant::now());
+        }
+        assert_eq!(health.snapshot().no_progress_since, None);
+        assert!(health.liveness_available(health.epoch()));
     }
 
     #[test]
@@ -1737,6 +1886,7 @@ mod tests {
         let resumed_at = Instant::now();
         health.mark_serving(resumed_at);
         health.observe_work(resumed_at, true);
+        health.note_probe_failure(intent);
         assert_eq!(health.snapshot().last_business_success, None);
         assert!(health.check(Instant::now()));
         assert!(
@@ -1767,6 +1917,44 @@ mod tests {
             !joined.await,
             "current pending callers share the probe result"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_compute_requires_strictly_newer_business_even_after_retirement() {
+        for nanos in 0..=2 {
+            let health = active_health(TIMEOUT);
+            let mut first = Box::pin(health.check_forward());
+            poll_pending(first.as_mut()).await;
+            let intent = health.claim_probe().unwrap();
+            let start = Instant::now();
+            let failure = start + Duration::from_nanos(1);
+            let completed = start + Duration::from_nanos(nanos);
+            // The failure callback may arrive after business publication.
+            health.record_business_success(intent.epoch, completed);
+            health.note_probe_failure_at(intent, failure);
+            health.retire_probe(intent, false);
+            assert!(!first.await);
+            health.observe_work(Instant::now(), true);
+            for _ in 0..3 {
+                assert_eq!(health.check_forward().await, completed > failure);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_retirement_cannot_undo_a_later_deadline() {
+        let health = active_health(TIMEOUT);
+        let mut first = Box::pin(health.check_forward());
+        poll_pending(first.as_mut()).await;
+        let intent = health.claim_probe().unwrap();
+        health.note_probe_failure(intent);
+        health.record_business_success(intent.epoch, Instant::now());
+        health.expire(&mut health.state(), intent.deadline);
+        assert!(!first.await);
+        health.observe_work(Instant::now(), true);
+        assert!(!health.check_forward().await);
+        health.retire_probe(intent, false);
+        assert!(!health.check_forward().await);
     }
 
     #[test]

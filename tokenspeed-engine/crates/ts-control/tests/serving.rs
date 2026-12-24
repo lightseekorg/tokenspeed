@@ -394,7 +394,7 @@ struct FakeDevice {
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
     forward_gate: Arc<Gate>,
     finish_forward_on_admit: Option<&'static str>,
-    row_flags: Option<fn(&str) -> i32>,
+    row_flags: Option<fn(&str, i32) -> i32>,
     /// Every prefill row's request ID and matching prefix length.
     prefill_prefixes: Arc<Mutex<Vec<(String, i32)>>>,
     prefill_lengths: Arc<Mutex<Vec<(String, i32)>>>,
@@ -1244,7 +1244,14 @@ impl DataPlane for FakeDevice {
             result.output_lengths.push(1);
         }
         if let Some(flags) = self.row_flags {
-            result.nan_flags = Some(batch.request_ids.iter().map(|rid| flags(rid)).collect());
+            result.nan_flags = Some(
+                batch
+                    .request_ids
+                    .iter()
+                    .zip(&result.output_tokens)
+                    .map(|(rid, &token)| flags(rid, token))
+                    .collect(),
+            );
         }
         // Like the sampler, the device always reports each token's logprob:
         // here -token/1000.
@@ -2234,7 +2241,7 @@ struct Setup {
     release_gate: Option<Arc<Gate>>,
     /// Complete the in-flight forward while Control is admitting this request.
     finish_forward_on_admit: Option<&'static str>,
-    row_flags: Option<fn(&str) -> i32>,
+    row_flags: Option<fn(&str, i32) -> i32>,
     required_draft_width: Option<usize>,
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
@@ -3149,6 +3156,7 @@ fn run_scripted(
 }
 
 struct LiveObservation {
+    launch_gate: Option<Arc<Gate>>,
     replies: Arc<Mutex<Vec<ControlOutput>>>,
     outputs: Arc<Mutex<Vec<StreamedOutput>>>,
     device_ops: Arc<Mutex<Vec<String>>>,
@@ -3205,6 +3213,7 @@ fn run_scripted_live(
             let released = device.released.clone();
             let kv_events_progress = Arc::new(Mutex::new(None));
             observed.push(LiveObservation {
+                launch_gate: device.launch_gate.clone(),
                 replies: replies.clone(),
                 outputs: outputs.clone(),
                 device_ops: device_ops.clone(),
