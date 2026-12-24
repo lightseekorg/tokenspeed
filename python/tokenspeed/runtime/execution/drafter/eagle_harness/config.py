@@ -320,6 +320,11 @@ def load_run_config(path: str) -> dict:
     return data[0] if isinstance(data, list) else data
 
 
+# The most steps of a tree whose rounds a server decides on the device (exec
+# mode 2 runs up to 64, but a tree serves only cost data of its own step count).
+MAX_SERVING_TREE_STEPS = 32
+
+
 def check_chain_measure_shape(num_steps: int, num_draft_tokens: int) -> None:
     """Refuse a chain cost measurement narrower than 15 steps / 16 tokens: a
     chain's stop test reads the verify cost at widths 1, 2, 4, ..., 16 whatever
@@ -447,10 +452,10 @@ def validate_server_args(server_args: ServerArgs) -> None:
             "(steps - 1) * topk <= 128 lane slots and 1 + topk + (steps - 1) "
             f"* topk^2 <= 1024 drafted nodes: {topk=}, {steps=}"
         )
-    if mode != 2 and steps > 32:
+    if mode != 2 and steps > MAX_SERVING_TREE_STEPS:
         raise ValueError(
-            "EAGLE-Harness decides its rounds on the device for at most 32 "
-            f"steps (exec mode 2 measures up to 64): {steps=}"
+            "EAGLE-Harness decides its rounds on the device for at most "
+            f"{MAX_SERVING_TREE_STEPS} steps: {steps=}"
         )
 
 

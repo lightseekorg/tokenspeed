@@ -69,6 +69,7 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import (
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+    MAX_SERVING_TREE_STEPS,
     TREE_REJECTION_SAMPLING_BACKENDS,
     check_chain_measure_shape,
     load_run_config,
@@ -518,6 +519,12 @@ def main(argv: list[str] | None = None) -> None:
             check_chain_measure_shape(args.num_steps, args.num_draft_tokens)
         except ValueError as e:
             raise SystemExit(str(e)) from None
+    elif args.num_steps > MAX_SERVING_TREE_STEPS:
+        raise SystemExit(
+            f"--num-steps {args.num_steps}: servers decide tree rounds for at most "
+            f"{MAX_SERVING_TREE_STEPS} steps and serve only cost data of their own "
+            "step count"
+        )
     batch_sizes = [b for b in COST_BATCH_SIZES if args.start_bs <= b <= args.max_bs]
     if not batch_sizes:
         raise SystemExit(

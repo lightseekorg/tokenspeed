@@ -441,6 +441,23 @@ def test_measure_run_refuses_sampled_rows_past_the_limit_up_front(
     assert len(_measure_run_engines(monkeypatch, greedy)) == 1
 
 
+def test_measure_run_refuses_tree_steps_no_server_takes() -> None:
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+
+    # Exec mode 2 runs 33-64 steps, but no server decides such rounds, and a
+    # tree serves only cost data of its own step count.
+    argv = [
+        "--model", "target", "--draft-model", "draft", "--run-dir", "run",
+        "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",
+        "--compute-intensity", "high_intensity", "--topk", "2", "--num-steps", "33",
+        "--num-draft-tokens", "64", "--max-bs", "8", "--mamba-ssm-dtype", "float32",
+    ]  # fmt: skip
+    with pytest.raises(
+        SystemExit, match="--num-steps 33: servers decide tree rounds for at most 32"
+    ):
+        measure_run.main(argv)
+
+
 def test_measure_run_refuses_a_batch_range_without_cost_batch_sizes() -> None:
     from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
 

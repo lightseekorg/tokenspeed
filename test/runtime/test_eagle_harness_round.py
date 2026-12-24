@@ -1535,6 +1535,44 @@ def test_a_padded_batch_captures_the_depths_its_rounds_reach(tmp_path) -> None:
 
 
 @torch.inference_mode()
+def test_cost_data_serves_the_draft_shape_it_was_measured_at(tmp_path) -> None:
+    """The setup ``measure_run`` records at the cost root binds the server: a
+    chain of any budget up to 16 serves from the 15-step, 16-token chain data;
+    a tree only at the recorded step and draft-token counts."""
+
+    def record(root: str, **setup: int | str) -> None:
+        os.makedirs(os.path.join(root, "config"), exist_ok=True)
+        with open(os.path.join(root, "config", "measure_config.json"), "w") as f:
+            json.dump({"batch_size": MAX_BS, "tp_size": 1, **setup}, f)
+
+    chain = str(tmp_path / "chain")
+    _write_cost_data(chain, chain=True)
+    record(
+        chain, compute_intensity="chain_intensity", topk=1,
+        num_steps=CHAIN_STEPS, num_draft_tokens=CHAIN_NODES,
+    )  # fmt: skip
+    short = _Shape(1, 7, 8, "chain_intensity", (), ())
+    rounds = _rounds(chain, late=None, forward_cycles=0, shape=short)
+    assert rounds.drafter.policy.verify_num_limit == 8
+
+    tree = str(tmp_path / "tree")
+    _write_cost_data(tree)
+    setup = dict(
+        compute_intensity=_TREE.intensity, topk=K, num_steps=STEPS,
+        num_draft_tokens=NODES,
+    )  # fmt: skip
+    record(tree, **setup)
+    _rounds(tree, late=None, forward_cycles=0, shape=_TREE)
+    for flag, key, value in (
+        ("--num-steps", "num_steps", STEPS + 1),
+        ("--num-draft-tokens", "num_draft_tokens", NODES // 2),
+    ):
+        record(tree, **(setup | {key: value}))
+        with pytest.raises(ValueError, match=f"measured with {flag} {value}, not"):
+            _rounds(tree, late=None, forward_cycles=0, shape=_TREE)
+
+
+@torch.inference_mode()
 def test_rank_0_logs_its_round_counts(tmp_path, caplog) -> None:
     """With ``TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=N`` the drafter logs, every
     N rounds, the cumulative rounds and requests per batch size bucket, by the

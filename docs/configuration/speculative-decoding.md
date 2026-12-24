@@ -158,7 +158,7 @@ run on the draft-tree path and share its requirements, with these limits:
   range); `--speculative-chain-width-table` must cover larger rounds. To
   calibrate a table, `TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=N` logs rank 0's
   round counts per batch size every `N` rounds.
-- `--speculative-num-steps` 2 to 32 (64 when measuring), with
+- `--speculative-num-steps` 2 to 32 (`measure_run` too), with
   `(steps - 1) * topk` at most 128 and `1 + topk + (steps - 1) * topk^2` at
   most 1024.
 - Serving modes 0 and 1 need `--sampling-backend flashinfer` or
