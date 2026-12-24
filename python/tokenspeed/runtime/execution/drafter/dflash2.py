@@ -33,6 +33,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from tokenspeed_kernel.ops.gemm import mv_fp8_weight
 from tokenspeed_kernel.ops.sampling import (
     vocab_shard_topk,
@@ -66,6 +67,46 @@ from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
+
+
+class _Fp8ShardHeadMethod:
+    """Project hidden rows through a draft's FP8 head shard for ``LogitsProcessor``."""
+
+    def apply(
+        self,
+        layer: _Fp8ShardHeadView,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        flat_x = x.reshape(-1, x.shape[-1])
+        weight, scale = layer.fp8_head
+        cols = int(layer.num_embeddings_per_partition)
+        if flat_x.shape[0] == 0 or weight.shape[0] == 0:
+            out = flat_x.new_zeros((flat_x.shape[0], cols))
+        else:
+            out = mv_fp8_weight(flat_x, weight, scale)
+            if out.shape[1] < cols:
+                out = F.pad(out, (0, cols - out.shape[1]))
+        if bias is not None:
+            out = out + bias
+        return out.view(*x.shape[:-1], cols)
+
+
+class _Fp8ShardHeadView:
+    """Read-only head adapter exposing ``model.fp8_head`` to ``LogitsProcessor``."""
+
+    def __init__(
+        self,
+        head,
+        fp8_head: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        self.fp8_head = fp8_head
+        self.weight = fp8_head[0]
+        self.quant_method = _Fp8ShardHeadMethod()
+        self.shard_indices = head.shard_indices
+        self.num_embeddings_per_partition = head.num_embeddings_per_partition
+        self.org_vocab_size = head.org_vocab_size
+        self.num_added_embeddings = head.num_added_embeddings
 
 
 class DFlash2(DFlash):
@@ -425,9 +466,15 @@ class DFlash2(DFlash):
             all_decode_or_idle=True,
             global_num_tokens=[count * num_steps for count in global_bs],
         )
+        fp8_head = self.model.fp8_head
+        head = (
+            self.lm_head
+            if fp8_head is None
+            else _Fp8ShardHeadView(self.lm_head, fp8_head)
+        )
         logits = processor._get_logits(
             flat_hidden,
-            self.lm_head,
+            head,
             metadata,
             require_full_vocab=True,
         )

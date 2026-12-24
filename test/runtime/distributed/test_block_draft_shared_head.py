@@ -384,12 +384,184 @@ def _worker(rank, rendezvous, runtime_kind):
     dist.destroy_process_group()
 
 
+def _fp8_fallback_worker(rank, rendezvous):
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
+    from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
+    from tokenspeed.runtime.layers.dense.fp8_weight_only import (
+        quantize_fp8_weight_rows,
+    )
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        device_id=device,
+        timeout=timedelta(seconds=90),
+    )
+    group = (0, 1)
+    process_group_manager.register_process_group("nccl", group, dist.group.WORLD)
+    set_global_backend(NcclBackend())
+
+    # Padded target vocabulary (248 padded to 256 across TP=2: rank 0 has 128,
+    # rank 1 has 120 + 8 padding columns) forces the full-logits fallback path
+    # while fp8_head is configured.
+    vocab, hidden, top_k = 248, 64, 4
+    gen = torch.Generator(device="cpu").manual_seed(37)
+    weights = (torch.randn(vocab, hidden, generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    head = ParallelLMHead(
+        vocab,
+        hidden,
+        params_dtype=torch.bfloat16,
+        padding_size=64,
+        tp_rank=rank,
+        tp_size=2,
+        tp_group=group,
+    ).to(device)
+    head.requires_grad_(False)
+    head.weight_loader(head.weight, weights)
+    shard = head.shard_indices
+    num_org = int(shard.num_org_elements)
+    q, scale = quantize_fp8_weight_rows(head.weight[:num_org])
+    assert q.shape[0] == num_org
+    # Verify rank 1 actually exercises column padding (120 < 128).
+    if rank == 1:
+        assert num_org < int(head.num_embeddings_per_partition)
+
+    processor = LogitsProcessor(
+        PretrainedConfig(vocab_size=vocab),
+        skip_all_gather=True,
+        tp_rank=rank,
+        tp_size=2,
+        tp_group=group,
+        attn_tp_size=1,
+        dp_lm_head_tp=True,
+    )
+    drafter = DFlash2.__new__(DFlash2)
+    drafter.device = device
+    drafter.selector_top_k = top_k
+    drafter.draft_vocab_size = vocab
+    drafter.lm_head = head
+    drafter.logits_processor = processor
+    drafter.candidate_logits_processor = processor
+    drafter.model = SimpleNamespace(
+        config=PretrainedConfig(vocab_size=vocab),
+        fp8_head=(q, scale),
+        monokernel_state=None,
+    )
+    drafter._configure_target_head()
+    drafter._use_dp_shared_topk = drafter._plan_dp_shared_topk()
+    assert drafter._shares_dp_head is True
+    assert drafter._use_dp_shared_topk is False
+
+    # Build the exact full-vocab FP8 reference by dequantizing the two shards.
+    full_q, full_scale = quantize_fp8_weight_rows(weights)
+    from tokenspeed_kernel.ops.gemm import mv_fp8_weight
+
+    for counts in ([2, 1], [2, 0], [0, 2]):
+        rows = counts[rank]
+        hgen = torch.Generator(device="cpu").manual_seed(100 + rank)
+        proposal_hidden = torch.randn(
+            rows, 3, hidden, generator=hgen, dtype=torch.bfloat16
+        ).to(device)
+        cand_ids, cand_vals = drafter._dp_shared_candidates(
+            proposal_hidden, counts, counts
+        )
+        if rows:
+            flat_h = proposal_hidden.reshape(rows * 3, hidden)
+            ref_logits = mv_fp8_weight(flat_h, full_q, full_scale).float()
+            ref_vals, ref_ids = torch.topk(ref_logits, top_k, dim=-1, sorted=False)
+            # Sort both by descending score and ascending ID for exact comparison.
+            ref_order = torch.argsort(-ref_vals, dim=-1, stable=True)
+            cand_order = torch.argsort(-cand_vals, dim=-1, stable=True)
+            assert torch.equal(
+                cand_ids.gather(-1, cand_order), ref_ids.gather(-1, ref_order)
+            )
+            torch.testing.assert_close(
+                cand_vals.gather(-1, cand_order),
+                ref_vals.gather(-1, ref_order),
+                rtol=0,
+                atol=0,
+            )
+        # Poison the 16-bit target head and verify the fallback still uses fp8_head.
+        if counts == [2, 1]:
+            saved = head.weight.data.clone()
+            head.weight.data.zero_()
+            cand_ids_2, cand_vals_2 = drafter._dp_shared_candidates(
+                proposal_hidden, counts, counts
+            )
+            head.weight.data.copy_(saved)
+            assert torch.equal(cand_ids_2, cand_ids)
+            assert torch.equal(cand_vals_2, cand_vals)
+        dist.barrier()
+
+    # Also verify the attn_tp_size=2 (_row_replicas=2) full-logits fallback uses fp8_head.
+    replicated_processor = LogitsProcessor(
+        PretrainedConfig(vocab_size=vocab),
+        skip_all_gather=True,
+        tp_rank=rank,
+        tp_size=2,
+        tp_group=group,
+        attn_tp_size=2,
+        dp_lm_head_tp=True,
+    )
+    drafter.candidate_logits_processor = replicated_processor
+    drafter._use_dp_shared_topk = drafter._plan_dp_shared_topk()
+    assert drafter._use_dp_shared_topk is False
+    hgen = torch.Generator(device="cpu").manual_seed(200)
+    shared_hidden = torch.randn(2, 3, hidden, generator=hgen, dtype=torch.bfloat16).to(
+        device
+    )
+    saved = head.weight.data.clone()
+    head.weight.data.zero_()
+    cand_ids, cand_vals = drafter._dp_shared_candidates(shared_hidden, [2, 2], [2, 2])
+    head.weight.data.copy_(saved)
+    ref_logits = mv_fp8_weight(
+        shared_hidden.reshape(6, hidden), full_q, full_scale
+    ).float()
+    ref_vals, ref_ids = torch.topk(ref_logits, top_k, dim=-1, sorted=False)
+    ref_order = torch.argsort(-ref_vals, dim=-1, stable=True)
+    cand_order = torch.argsort(-cand_vals, dim=-1, stable=True)
+    assert torch.equal(cand_ids.gather(-1, cand_order), ref_ids.gather(-1, ref_order))
+    torch.testing.assert_close(
+        cand_vals.gather(-1, cand_order),
+        ref_vals.gather(-1, ref_order),
+        rtol=0,
+        atol=0,
+    )
+    dist.barrier()
+    torch.cuda.synchronize()
+    dist.destroy_process_group()
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
 @pytest.mark.parametrize("runtime_kind", ["dflash", "dflash2", "dspark"])
 def test_shared_head_proposals_with_idle_ranks(tmp_path, runtime_kind):
     mp.spawn(
         _worker,
         args=(f"file://{tmp_path / 'rendezvous'}", runtime_kind),
+        nprocs=2,
+        join=True,
+    )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+def test_dflash2_shared_head_full_logits_fallback_uses_fp8_head(tmp_path):
+    mp.spawn(
+        _fp8_fallback_worker,
+        args=(f"file://{tmp_path / 'rendezvous_fp8'}",),
         nprocs=2,
         join=True,
     )
