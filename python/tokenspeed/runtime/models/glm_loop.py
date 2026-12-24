@@ -669,6 +669,11 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
         self.image_encoder = None
         self.video_encoder = None
         if is_multimodal_active:
+            if config.vision_config is None:
+                raise ValueError(
+                    "The GLM-5.4 checkpoint has no vision_config; "
+                    "use --language-model-only"
+                )
             self.vision = Glm53FlashVision(
                 config.vision_config,
                 mapping,
@@ -710,6 +715,8 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
         )
 
     def get_multimodal_encoder_specs(self) -> dict[Modality, EncoderSpec]:
+        if self.vision is None:
+            return {}
         # Video runs the same kernels, so one warm image covers both.
         return {
             Modality.IMAGE: EncoderSpec(

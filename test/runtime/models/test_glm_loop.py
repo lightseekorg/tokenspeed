@@ -155,6 +155,14 @@ def _one_layer_config():
     )
 
 
+def test_model_without_vision(target):
+    assert target.get_multimodal_encoder_specs() == {}
+    with pytest.raises(ValueError, match="no vision_config"):
+        glm_loop.GlmLoopForConditionalGeneration(
+            _one_layer_config(), Mapping(rank=0, world_size=1), None
+        )
+
+
 @pytest.mark.parametrize("load_format", ["dummy", "sharded_state"])
 def test_loaders_derive_attention_weights(tmp_path, monkeypatch, load_format):
     """Neither loader calls ``load_weights``, and sharded loading calls only
