@@ -159,9 +159,9 @@ class SampledVocabShard:
                 dtype for :meth:`token_logprobs`, or None: it receives the
                 final logits of this shard's columns and of the next
                 shard's first ``halo``.
-            skip_nan: Whether NaNs are no candidates, as in the ``argmax``
-                kernels (a slot without a candidate gets id -1), instead of
-                ranking largest, as in ``torch.topk``.
+            skip_nan: Whether NaNs are no candidates, as ``argmax`` documents
+                (a slot without a candidate gets id -1), instead of ranking
+                largest, as in ``torch.topk``.
         """
         width = 2 * k
         halo = None

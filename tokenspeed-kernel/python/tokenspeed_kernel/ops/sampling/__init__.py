@@ -462,7 +462,7 @@ def vocab_shard_topk(
             logits of the shard's first ``H`` columns (the halo of
             :func:`vocab_shard_logprob_layout`), or None. Given with
             ``values_out``.
-        skip_nan: Select as :func:`argmax` does: NaNs (after the mask) are no
+        skip_nan: Select as :func:`argmax` documents: NaNs (after the mask) are no
             candidates and -0.0 ties with +0.0. A slot without a candidate
             gets value NaN and id -1. By default a NaN ranks largest, as in
             ``torch.topk``.
