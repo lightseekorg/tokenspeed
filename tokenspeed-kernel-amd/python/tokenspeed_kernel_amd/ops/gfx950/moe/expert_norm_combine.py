@@ -71,6 +71,9 @@ def gluon_expert_norm_combine_gfx950(
 
     Other slots contribute zero. Row starts advance the base pointers in int64;
     the columns within a row are 32-bit buffer offsets.
+
+    The output must match ``triton_expert_norm_combine`` bit for bit, so
+    ``layout`` must sum the mean square in the same order as that kernel.
     """
     NUM_WARPS: gl.constexpr = gl.num_warps()
     # One route row over the waves, VEC consecutive columns a lane; the layout
