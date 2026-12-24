@@ -2989,7 +2989,7 @@ def _check_sampled_drafting_on_cuda(layout: str):
         retained = [
             *(draft_q.q, draft_q.q_ids, draft_q.slot, draft_q.pos),
             *(pools.temperature, pools.top_k, pools.top_p, pools.seed),
-            *drafter._point_rows,
+            drafter._point_rows,
             *(states.draft_sample_ids, candidate_ids, scores, anchors, window),
         ]
     else:

@@ -89,9 +89,9 @@ class DFlash2(DFlash):
         self._walk_pools: SpeculativeSamplingPools | None = None
         self._walk_positions: torch.Tensor | None = None
         self._draft_q: DraftTreeQ | None = None
-        # The point-proposal walk's read rows (all row 0 of one greedy pool)
-        # and its private table rows, one per batch row.
-        self._point_rows: tuple[torch.Tensor, torch.Tensor] | None = None
+        # The point-proposal walk's row indices, all 0: every batch row reads
+        # the one greedy pool row and names the one placeholder table row.
+        self._point_rows: torch.Tensor | None = None
         # Each dense draw's logits over the whole vocabulary, -inf off the
         # step's candidates; allocated by bind_sampling_backend under block
         # verification.
@@ -170,10 +170,10 @@ class DFlash2(DFlash):
     def _bind_point_walk(self) -> None:
         """Best-edge walk for the greedy backend, whose q nothing reads.
 
-        The walk kernel takes chain tables but does not write them here.
+        The walk kernel takes chain tables but neither reads nor writes them
+        here, so one placeholder row satisfies its shape checks.
         ``publish_draft_window`` records the drawn ids.
         """
-        max_bs = self.input_buffers.max_bs
         self._walk_pools = SpeculativeSamplingPools(
             temperature=torch.ones(1, dtype=torch.float32, device=self.device),
             top_k=torch.ones(1, dtype=torch.int32, device=self.device),
@@ -181,15 +181,14 @@ class DFlash2(DFlash):
             seed=torch.zeros(1, dtype=torch.int64, device=self.device),
         )
         self._draft_q = DraftTreeQ.zeros(
-            max_bs,
+            1,
             self.spec_num_tokens - 1,
             self.selector_top_k,
             self.spec_num_tokens,
             self.device,
         )
-        self._point_rows = (
-            torch.zeros(max_bs, dtype=torch.int64, device=self.device),
-            torch.arange(max_bs, dtype=torch.int64, device=self.device),
+        self._point_rows = torch.zeros(
+            self.input_buffers.max_bs, dtype=torch.int64, device=self.device
         )
 
     @override
@@ -410,7 +409,7 @@ class DFlash2(DFlash):
             raise RuntimeError("The DFlash2 selector requires bound proposal tables")
         point_rows = self._point_rows
         if point_rows is not None:
-            pool_indices, table_rows = (rows[:bs] for rows in point_rows)
+            pool_indices = table_rows = point_rows[:bs]
         else:
             pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
             table_rows = self.input_buffers.state_write_req_pool_indices_buf[:bs]

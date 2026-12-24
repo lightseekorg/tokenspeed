@@ -741,8 +741,8 @@ def test_greedy_dflash2_publishes_ids_without_a_dense_q():
     assert states.draft_probs is None and states.future_draft_q is None
     assert states.draft_sample_ids.shape == (POOL + 1, STEPS)
     assert drafter.draft_sampler is None and drafter._pick_logits is None
-    # The walk's tables hold one row per batch row, not per request slot.
-    assert drafter._draft_q.q.shape == (MAX_BS, STEPS, K)
+    # The point walk writes no tables, so it binds one placeholder row.
+    assert drafter._draft_q.q.shape == (1, STEPS, K)
 
 
 def test_greedy_dflash2_keeps_dense_rows_for_adaptive_verify():
