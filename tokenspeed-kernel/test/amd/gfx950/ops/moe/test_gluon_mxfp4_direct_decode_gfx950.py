@@ -1355,6 +1355,10 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                     == _max_padded_route_capacity(rows * 8, local_experts, 32)
                     == (3488 if local_experts == 64 else 2496)
                 )
+            elif phase == 0 and ep_size == 4 and rows == 207:
+                # The only local group is full and has no neighbors.
+                ids.copy_(torch.arange(128, 136, device="cuda").expand(rows, 8))
+                ids[:32, 0] = expert_start
             elif phase == 0:
                 ids.copy_(
                     torch.arange(expert_start, expert_start + 8, device="cuda").expand(

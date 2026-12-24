@@ -26,9 +26,10 @@ activations. Package prefill reuses their packed data and gathers the existing
 CDNA4 scales into route order instead of quantizing the BF16 input again.
 
 Route-tiled GEMMs group each expert's routes into small tiles and preserve
-token/slot order for intermediates and outputs, so each expert's weights are
-read once however many tokens route to it. Matrix dimensions, top-k and expert
-counts are explicit kernel parameters. Up to a route capacity of 128 rows,
+token/slot order for intermediates and outputs. Each group reads its expert's
+weights once. For pregrouped EP4 tiles of 32 routes, stage 1 uses ordinary
+loads for experts with multiple groups and streams the rest. Matrix dimensions,
+top-k and expert counts are explicit kernel parameters. Up to a route capacity of 128 rows,
 each stage 1 program groups the routes itself from the top-k IDs, splitting
 each expert's routes in route order into tiles of at most `block_m` routes,
 so no separate launch builds them; above that, one grouping launch

@@ -514,7 +514,7 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
         ncols = n * BLOCK_N + bn
         nscols = n * BLOCK_N + bsn
         acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
-        acc = _direct_mxfp4_k_loop(
+        loop_args = (
             acc,
             ak,
             bk,
@@ -532,20 +532,54 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
             ncols,
             nscols,
             soff,
-            1,
-            XS0,
-            XS1,
-            SS0,
-            SS1,
-            TWO_I,
-            D,
-            TWO_I,
-            K_PACKED,
-            KP,
-            KS,
-            PREFETCH_TILES,
-            True,
         )
+        # Pregrouped EP4 descriptors are in expert order. Adjacent groups
+        # for the same expert read the same gate/up tiles, so let those
+        # loads stay in cache. A full group can still be the only group.
+        if PREGROUPED and NUM_EXPERTS == 64 and BLOCK_M == 32:
+            previous = gl.load(plan_descriptors + gl.maximum(0, group - 1) * 3 + 2)
+            following = gl.load(
+                plan_descriptors + gl.minimum(groups - 1, group + 1) * 3 + 2
+            )
+            reuse = ((group > 0) & (previous == expert)) | (
+                (group + 1 < groups) & (following == expert)
+            )
+        else:
+            reuse = False
+        if reuse:
+            acc = _direct_mxfp4_k_loop(
+                *loop_args,
+                1,
+                XS0,
+                XS1,
+                SS0,
+                SS1,
+                TWO_I,
+                D,
+                TWO_I,
+                K_PACKED,
+                KP,
+                KS,
+                PREFETCH_TILES,
+                False,
+            )
+        else:
+            acc = _direct_mxfp4_k_loop(
+                *loop_args,
+                1,
+                XS0,
+                XS1,
+                SS0,
+                SS1,
+                TWO_I,
+                D,
+                TWO_I,
+                K_PACKED,
+                KP,
+                KS,
+                PREFETCH_TILES,
+                True,
+            )
         tile = _direct_swiglu_reduce(acc, 1.0, 0.0, 0.0, BLOCK_N // 2)
         packed, scale = _mxfp4_quantize_tile(tile)
         pr = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, packed.type.layout))
