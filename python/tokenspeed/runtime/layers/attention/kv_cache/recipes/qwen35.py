@@ -66,10 +66,11 @@ logger = logging.getLogger(__name__)
 
 
 @cache
-def _log_width1_history_skip_once() -> None:
+def _log_history_skip_once(width: int) -> None:
     logger.info(
-        "GDN retained history is not auto-enabled for a verify width of 1; "
-        "set --linear-attn-history-capacity to opt in"
+        "GDN retained history is not auto-enabled for a verify width of %d on this "
+        "device; set --linear-attn-history-capacity to opt in",
+        width,
     )
 
 
@@ -126,7 +127,9 @@ class QwenGDNRecipe(CacheRecipe):
         (``--enable-deferred-gdn-state``), prefill-only disaggregation,
         verify width 1 (ordinary decode or MTP with
         ``--speculative-num-steps 0``, where no candidates are replayed),
-        verify widths wider than the default, or unsupported kernel/runtime
+        verify widths below ``GDN_RETAINED_REPLAY_DEFAULT_MIN_TOKENS`` with a
+        draft that has layers (single-round replay is faster there), verify
+        widths wider than the default, or unsupported kernel/runtime
         modes (draft tree, decode monokernel, pipeline parallelism > 1, or
         unsupported dtypes).
 
@@ -176,6 +179,7 @@ class QwenGDNRecipe(CacheRecipe):
             and device == "cuda"
         ):
             from tokenspeed_kernel.ops.attention.gdn import (
+                GDN_RETAINED_REPLAY_DEFAULT_MIN_TOKENS,
                 gdn_retained_replay_supported,
             )
 
@@ -190,11 +194,20 @@ class QwenGDNRecipe(CacheRecipe):
                 num_householder=linear_attn.num_householder,
                 decay_lower_bound=linear_attn.decay_lower_bound,
             ):
-                if configured is None and width == 1:
+                if configured is None and (
+                    width == 1
+                    or (
+                        width < GDN_RETAINED_REPLAY_DEFAULT_MIN_TOKENS
+                        and self.num_draft_layers
+                    )
+                ):
                     # A verify width of 1 (ordinary decode, or MTP with
                     # --speculative-num-steps 0) never replays rejected
                     # candidates, so the per-step ring upkeep is pure overhead.
-                    _log_width1_history_skip_once()
+                    # Wider windows skip it where single-round replay verifies
+                    # faster. A draft without layers (DUMMY) has no single-round
+                    # replay and would stage every state, so it keeps history.
+                    _log_history_skip_once(width)
                     return None
                 capacity = (
                     DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY

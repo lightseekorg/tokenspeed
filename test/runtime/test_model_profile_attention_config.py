@@ -320,6 +320,7 @@ def _history_recipe(
     model, base = model_and_args
     model.model_profile = _profile(_custom_attention, linear_attention="gdn")
     speculative = width > 1 if speculative is None else speculative
+    has_draft_layers = speculative and speculative_algorithm != "DUMMY"
     args = dataclasses.replace(
         base,
         device="cuda",
@@ -348,9 +349,11 @@ def _history_recipe(
         server_args=args,
         model_config=model,
         attn_config=config,
-        draft_model_config=model if speculative else None,
+        draft_model_config=model if has_draft_layers else None,
         draft_attn_config=(
-            _create_attn_config(args, model, is_draft=True) if speculative else None
+            _create_attn_config(args, model, is_draft=True)
+            if has_draft_layers
+            else None
         ),
         cache_budget_bytes=1 << 20,
         probe_batch_rows=None,
@@ -363,6 +366,7 @@ def _history_recipe(
 def test_qwen35_dflash_history_default(model_and_args, monkeypatch, adaptive, capacity):
     from tokenspeed_kernel.ops.attention import gdn
 
+    monkeypatch.setattr(gdn, "GDN_RETAINED_REPLAY_DEFAULT_MIN_TOKENS", 2)
     model, base = model_and_args
     base = dataclasses.replace(base, enforce_eager=False, sampling_backend="triton")
     if not gdn.gdn_retained_replay_supported(
@@ -418,9 +422,12 @@ def test_wide_gdn_verify_uses_retained_history_only_with_explicit_capacity(
     assert recipe.attn_config.component(LinearAttnConfig).history_capacity == capacity
 
 
-def _support_bf16_retained_history(monkeypatch, width):
+def _support_bf16_retained_history(monkeypatch, width, default_min_tokens=2):
     from tokenspeed_kernel.ops.attention import gdn
 
+    monkeypatch.setattr(
+        gdn, "GDN_RETAINED_REPLAY_DEFAULT_MIN_TOKENS", default_min_tokens
+    )
     # Exercise a supported retained-history kernel on hosts without one.
     if not gdn.gdn_retained_replay_supported(
         torch.bfloat16,
@@ -465,6 +472,39 @@ def test_gdn_history_auto_enables_only_for_verify_wider_than_one(
         speculative=speculative,
     )
     assert recipe.attn_config.component(LinearAttnConfig).history_capacity == expected
+
+
+@pytest.mark.parametrize(
+    ("width", "algorithm", "capacity", "expected"),
+    [
+        # Single-round replay verifies these windows faster.
+        (2, "MTP", None, None),
+        (8, "MTP", None, None),
+        (8, "DFLASH", None, None),
+        (9, "MTP", None, 16),
+        # An explicit capacity still opts in.
+        (8, "MTP", 16, 16),
+        # A draft without layers has no single-round replay to fall back to.
+        (8, "DUMMY", None, 16),
+    ],
+)
+def test_gdn_history_default_starts_at_the_gfx950_minimum(
+    model_and_args, monkeypatch, width, algorithm, capacity, expected
+):
+    _support_bf16_retained_history(monkeypatch, width, default_min_tokens=9)
+    model, base = model_and_args
+    recipe = _history_recipe(
+        (model, dataclasses.replace(base, sampling_backend="triton")),
+        QwenGDNRecipe,
+        width=width,
+        capacity=capacity,
+        layer_types=(FULL_ATTENTION, LINEAR_ATTENTION),
+        speculative_algorithm=algorithm,
+    )
+    linear = recipe.attn_config.component(LinearAttnConfig)
+    assert linear.history_capacity == expected
+    # Either way the verify replays accepted tokens instead of staging states.
+    assert linear.replay_ssm
 
 
 @pytest.mark.parametrize(
