@@ -1023,3 +1023,69 @@ if current_platform().is_amd:
     ) -> torch.Tensor:
         """Run the vectorized GFX1250 hc=4 post-mapping."""
         return launch_gluon_mhc_post_gfx1250(hidden_states, residual, post, comb)
+
+
+if current_platform().is_amd:
+    _GFX1151 = CapabilityRequirement(
+        min_arch_version=ArchVersion(11, 5),
+        max_arch_version=ArchVersion(11, 5),
+        vendors=frozenset({"amd"}),
+    )
+
+    @register_kernel(
+        "residual",
+        "hyperconnection_mix",
+        name="gluon_hyperconnection_mix_gfx1151",
+        solution="gluon",
+        capability=_GFX1151,
+        signatures=format_signatures(
+            ("normalized", "projection_weight", "up_weight"), "dense", {torch.bfloat16}
+        ),
+        traits={
+            "num_tokens": frozenset(range(1, 17)),
+            "hc_count": frozenset({4}),
+            "hidden_size": frozenset({2048}),
+            "lowrank": frozenset({256}),
+            "contiguous": frozenset({True}),
+            "fused_tma_aligned": frozenset({True}),
+            "deterministic": frozenset({False}),
+            "weights_independent": frozenset({False, True}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_hyperconnection_mix_gfx1151(
+        normalized: torch.Tensor,
+        projection_weight: torch.Tensor,
+        up_weight: torch.Tensor,
+        hc_count: int,
+        hidden_size: int,
+        lowrank: int,
+        projection_rows: int,
+        projection_scale: float,
+        weights_independent: bool,
+        packed_up_weight: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Preserve down and inject numerics and fuse the BF16 gate with mixing."""
+        if (
+            not _GFX1151.satisfied_by(current_platform())
+            or torch.are_deterministic_algorithms_enabled()
+            or (hc_count, hidden_size, lowrank) != (4, 2048, 256)
+            or not 1 <= normalized.shape[0] <= 16
+            or any(
+                not t.is_contiguous() or t.dtype != torch.bfloat16 or t.data_ptr() % 16
+                for t in (normalized, projection_weight, up_weight)
+            )
+        ):
+            raise ValueError("Unsupported gfx1151 hyperconnection mix")
+        from tokenspeed_kernel_amd.ops.gfx1151.residual import (
+            launch_gluon_hyperconnection_mix_gfx1151,
+        )
+
+        projected = F.linear(normalized, projection_weight)[:, :projection_rows]
+        activated, inject = _launch_projection_epilogue(
+            projected, lowrank, hc_count, projection_scale
+        )
+        return (
+            launch_gluon_hyperconnection_mix_gfx1151(activated, up_weight, normalized),
+            inject,
+        )
