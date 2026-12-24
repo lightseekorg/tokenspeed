@@ -53,7 +53,11 @@ launch. The up and down tasks are tickets of a counter
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._extern import wave_popcount_i64, wave_uniform_i32
+from tokenspeed_kernel_amd._extern import (
+    wave_inclusive_sum_i32,
+    wave_popcount_i64,
+    wave_uniform_i32,
+)
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp4_gemm import (
     _join_halves,
@@ -159,16 +163,51 @@ class ExpertOps:
 
 
 @gluon.jit
-def expert_tasks(mb, eops, xq, xs, H: gl.constexpr, INTER: gl.constexpr, table):
-    """Every up task, then every down task, as tickets in that order: a CTA
-    starts with ticket ``program_id`` and draws the next from a counter when
-    it finishes a task, so the CTAs stay busy to the end whatever the unit
-    count (static rounds left most CTAs idle behind the last round's few).
-    A down task waits only on up tasks of earlier tickets, which CTAs that
-    never wait on it run."""
+def _touch(ops, xq, xs):
+    """Load the operands' kernel arguments at this point."""
+    # An empty asm that reads them keeps the compiler from sinking their
+    # first loads to the ticket loop, past the routes' poll, where they wait
+    # out a scalar cache miss. asm: an empty template (no instruction); Gluon
+    # has no op that loads a value at a program point.
+    gl.inline_asm(
+        "",
+        "=s" + ",s" * 14,
+        [
+            ops.w13.to(gl.int64),
+            ops.w13_scale.to(gl.int64),
+            ops.w2.to(gl.int64),
+            ops.w2_scale.to(gl.int64),
+            ops.sw13.to(gl.int64),
+            ops.sw13_scale.to(gl.int64),
+            ops.sw2.to(gl.int64),
+            ops.sw2_scale.to(gl.int64),
+            ops.iq.to(gl.int64),
+            ops.is_.to(gl.int64),
+            ops.out.to(gl.int64),
+            ops.queue.to(gl.int64),
+            xq.to(gl.int64),
+            xs.to(gl.int64),
+        ],
+        gl.int32,
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def expert_tasks(mb, eops, xq, xs, H: gl.constexpr, INTER: gl.constexpr):
+    """The launch's units (:func:`pick_table`), then every up task and every
+    down task, as tickets in that order: a CTA starts with ticket
+    ``program_id`` and draws the next from a counter when it finishes a
+    task, so the CTAs stay busy to the end whatever the unit count (static
+    rounds left most CTAs idle behind the last round's few). A down task
+    waits only on up tasks of earlier tickets, which CTAs that never wait on
+    it run."""
     NBU: gl.constexpr = INTER // UP_N
     NBD: gl.constexpr = H // (DOWN_N * DOWN_SUB)
     G: gl.constexpr = schedule.grid(mb.plan)
+    # The operands load while the routes are awaited.
+    _touch(eops, xq, xs)
+    table = pick_table(mb)
     units = table[0]
     ups = units * NBU
     total = ups + units * NBD
@@ -209,9 +248,9 @@ def pick_table(mb):
 
     The table takes three passes over LDS, a barrier each: the picks OR
     their row bits into their experts' row masks; every wave counts the
-    experts' picks and numbers their units (a prefix sum within the wave);
-    every pick takes its rank from its expert's row mask and stores itself
-    at its place.
+    experts' picks and numbers their first units (a prefix sum within the
+    wave); every pick takes its rank from its expert's row mask and stores
+    itself at its place, and a unit's first pick stores the unit.
 
     Returns:
         ``(units, unit_smem, place_smem)``: the unit count; unit ``u``'s
@@ -225,10 +264,10 @@ def pick_table(mb):
     NW: gl.constexpr = gl.num_warps()
     T: gl.constexpr = 64 * NW
     EP: gl.constexpr = triton.next_power_of_2(EXPERTS)
+    EL: gl.constexpr = EP // 64  # experts a lane holds in the prefix sum
     # Row-mask words an expert: row r's bit r % 32 of word r // 32.
     MW: gl.constexpr = (R + 31) // 32
-    # Units: at most S + P, then a dump slot that masked-off stores go to.
-    U: gl.constexpr = triton.next_power_of_2(S + P + 1)
+    U: gl.constexpr = triton.next_power_of_2(S + P)  # units: at most S + P
     gl.static_assert(P <= T, "a pick a thread")
     sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
@@ -244,11 +283,11 @@ def pick_table(mb):
     unit_smem.store(
         gl.where(uu < S, EXPERTS | (gl.minimum(R - UNIT * uu, UNIT) << 16), 0)
     )
-    place_smem = gl.allocate_shared_memory(gl.int16, [U * UNIT], sl)
+    place_smem = gl.allocate_shared_memory(gl.int32, [U * UNIT], sl)
     pp = gl.arange(
         0, U * UNIT, gl.BlockedLayout([max(1, U * UNIT // T)], [64], [NW], [0])
     )
-    place_smem.store(gl.where(pp < S * UNIT, pp | (TOP_K << 8), 0).to(gl.int16))
+    place_smem.store(gl.where(pp < S * UNIT, pp | (TOP_K << 8), 0))
     # The routes' tagged pairs (topk's). Wave 0 spins on a pair a row first:
     # the CTAs without router tasks reach this poll at the launch's start,
     # and every wave of 256 CTAs polling floods the L2. Then every thread
@@ -268,37 +307,40 @@ def pick_table(mb):
         mask=pick,
     )
     gl.barrier()
-    # Every wave holds every expert: the units' prefix sum stays in the wave.
-    le: gl.constexpr = gl.BlockedLayout([EP // 64], [64], [NW], [0])
-    ex = gl.arange(0, EP, le)
-    count = gl.zeros([EP], gl.int32, le)
+    # Every wave holds every expert, EL a lane: the prefix sum of the units
+    # adds in the lane, then across the wave's lanes (DPP).
+    le: gl.constexpr = gl.BlockedLayout([EL], [64], [NW], [0])
+    l2: gl.constexpr = gl.BlockedLayout([1, EL], [64, 1], [NW, 1], [1, 0])
+    count = gl.zeros([64, EL], gl.int32, l2)
     for w in gl.static_range(MW):
-        count += _popcount(mask_smem.slice(w * EP, EP).load(le))
+        word = gl.reshape(mask_smem.slice(w * EP, EP).load(le), [64, EL])
+        count += _popcount(gl.convert_layout(word, l2, assert_trivial=True))
     n = (count + UNIT - 1) // UNIT
-    first = S + gl.cumsum(n, axis=0) - n
-    units = S + gl.sum(n, axis=0)
+    lane_n = gl.sum(n, axis=1)
+    lane_end = wave_inclusive_sum_i32(lane_n)
+    first = S + (lane_end - lane_n)[:, None] + gl.cumsum(n, axis=1) - n
+    units = S + gl.max(lane_end, axis=0)
     first_smem = gl.allocate_shared_memory(gl.int32, [EP], sl)
-    first_smem.store(first)
-    # An expert has at most S units (R picks).
-    for k in gl.static_range(S):
-        unit_smem.scatter(
-            ex | (gl.minimum(count - UNIT * k, UNIT) << 16),
-            gl.where(k < n, first + k, U - 1),
-            0,
-        )
+    first_smem.store(
+        gl.convert_layout(gl.reshape(first, [EP]), le, assert_trivial=True)
+    )
     gl.barrier()
     # A pick's rank: the rows before its row that route its expert.
-    rows_before = gl.zeros([T], gl.int64, lanes)
+    routes = gl.zeros([T], gl.int64, lanes)
     for w in gl.static_range(MW):
-        word = mask_smem.gather((w * EP + expert), 0)
-        rows_before |= word.to(gl.uint32).to(gl.int64) << (32 * w)
-    rows_before &= (gl.full([T], 1, gl.int64, lanes) << row.to(gl.int64)) - 1
-    rank = wave_popcount_i64(rows_before)
+        word = mask_smem.gather(w * EP + expert, 0)
+        routes |= word.to(gl.uint32).to(gl.int64) << (32 * w)
+    below = routes & ((gl.full([T], 1, gl.int64, lanes) << row.to(gl.int64)) - 1)
+    rank = wave_popcount_i64(below)
     unit = first_smem.gather(expert, 0) + rank // UNIT
-    place_smem.scatter(
-        (row | (slot << 8)).to(gl.int16),
-        gl.where(pick, unit * UNIT + rank % UNIT, U * UNIT - 1),
-        0,
+    # Exchanges as masked stores (a scatter has no mask): a pick at its place,
+    # a unit's first pick the unit's expert and live place count.
+    place_smem.atomic_scatter_xchg(
+        row | (slot << 8), unit * UNIT + rank % UNIT, 0, mask=pick
+    )
+    live = gl.minimum(wave_popcount_i64(routes) - rank, UNIT)
+    unit_smem.atomic_scatter_xchg(
+        expert | (live << 16), unit, 0, mask=pick & (rank % UNIT == 0)
     )
     gl.barrier()
     return units, unit_smem, place_smem
@@ -318,24 +360,19 @@ def _unit_places(table, u, layout: gl.constexpr):
     """Unit ``u``'s places ``0 .. UNIT - 1`` in ``layout``: ``(rows, slots,
     places)``; place ``j`` is live while ``j`` is below the unit's count."""
     j = gl.arange(0, UNIT, layout)
-    pick = table[2].gather(u * UNIT + j, 0).to(gl.int32)
+    pick = table[2].gather(u * UNIT + j, 0)
     return pick & 0xFF, pick >> 8, j
 
 
 @gluon.jit
 def _raise_pick_flags(mb, region: gl.constexpr, table, u, count, NB: gl.constexpr, nb):
     """A flag a live pick of unit ``u``: ``region`` at the pick's row,
-    ``slot * NB + nb``."""
+    ``slot * NB + nb``; thread ``j`` raises place ``j``'s."""
     fl: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-    rows, slots, jj = _unit_places(table, u, fl)
-    flag = mb.row_offset(rows) + slots * NB + nb
-    flive = jj < count
-    indices = ()
-    masks = ()
-    for i in gl.static_range(UNIT):
-        indices += (gl.sum(gl.where(jj == i, flag, 0), axis=0),)
-        masks += (gl.sum(gl.where((jj == i) & flive, 1, 0), axis=0) > 0,)
-    mb.raise_flags(region, indices, masks)
+    j = gl.arange(0, 64 * gl.num_warps(), fl)
+    pick = table[2].gather(u * UNIT + gl.minimum(j, UNIT - 1), 0)
+    flag = mb.row_offset(pick & 0xFF) + (pick >> 8) * NB + nb
+    mb.raise_flags_at(region, flag, j < count)
 
 
 @gluon.jit
