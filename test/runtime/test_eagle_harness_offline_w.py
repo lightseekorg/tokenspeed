@@ -87,20 +87,23 @@ _AL = {1: 1.0, 2: 1.7, 4: 2.6, 8: 3.6, 16: 4.0}
 def test_parse_accept_logs_reads_each_logs_last_line(tmp_path) -> None:
     a, b = tmp_path / "a.log", tmp_path / "b.log"
     a.write_text(
-        "x EAGLE-Harness accept curves: " + _curves(16, 16, 10, 99.0, _AL) + "\n"
+        "x EAGLE-Harness accept curves: window 16: "
+        + _curves(16, 16, 10, 99.0, _AL)
+        + "\n"
         "noise\n"
-        "x EAGLE-Harness accept curves: "
+        "x EAGLE-Harness accept curves: window 16: "
         + _curves(16, 16, 100, 30.0, _AL)
         + " | "
         + _curves(16, 8, 50, 24.0, {1: 1.0, 8: 3.5})
         + "\n"
     )
     b.write_text(
-        "x EAGLE-Harness accept curves: "
+        "x EAGLE-Harness accept curves: window 16: "
         + _curves(16, 16, 300, 34.0, {1: 1.0, 8: 4.0})
         + " | bs1 w16 5r\n"
     )
-    accept = parse_accept_logs([str(a), str(b)])
+    window, accept = parse_accept_logs([str(a), str(b)])
+    assert window == 16
     e = accept[16][16]
     assert e["rounds"] == 400 and e["requests"] == 16 * 400
     assert e["ms"] == pytest.approx((100 * 30.0 + 300 * 34.0) / 400)
@@ -110,7 +113,30 @@ def test_parse_accept_logs_reads_each_logs_last_line(tmp_path) -> None:
     assert accept[1][16] == {"rounds": 5, "ms": 0.0, "requests": 0, "al": {}}
     empty = tmp_path / "empty.log"
     empty.write_text("nothing\n")
-    assert parse_accept_logs([str(empty)]) == {}
+    assert parse_accept_logs([str(empty)]) == (None, {})
+    assert parse_accept_logs([str(empty), str(b)])[0] == 16
+
+
+def test_parse_accept_logs_refuses_another_verify_window(tmp_path) -> None:
+    a, b = tmp_path / "a.log", tmp_path / "b.log"
+    a.write_text(
+        "x EAGLE-Harness accept curves: window 16: "
+        + _curves(16, 16, 100, 30.0, _AL)
+        + "\n"
+    )
+    # Its last line counts: an earlier window-16 line does not make it one.
+    b.write_text(
+        "x EAGLE-Harness accept curves: window 16: "
+        + _curves(16, 16, 100, 30.0, _AL)
+        + "\nx EAGLE-Harness accept curves: window 32: "
+        + _curves(16, 32, 100, 40.0, _AL)
+        + "\n"
+    )
+    with pytest.raises(ValueError, match="verify window 32, an earlier log's of 16"):
+        parse_accept_logs([str(a), str(b)])
+    b.write_text("x EAGLE-Harness accept curves: " + _curves(16, 16, 9, 30.0, _AL))
+    with pytest.raises(ValueError, match="log no verify window"):
+        parse_accept_logs([str(b)])
 
 
 def test_build_takes_the_most_tokens_per_round_time() -> None:
@@ -309,7 +335,7 @@ def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> N
     monkeypatch.setattr(offline_w, "load_cost_data", load)
     log = tmp_path / "acc_c16.log"
     log.write_text(
-        "x EAGLE-Harness accept curves: "
+        "x EAGLE-Harness accept curves: window 16: "
         + _curves(1, 16, 100, 12.0, _AL)
         + " | "
         + _curves(16, 16, 100, 30.0, _AL)
@@ -331,7 +357,7 @@ def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> N
     assert table == WTable(step=1024, rows=((16, (8,)),), window=16)
     for name in ("W_TABLE", "ACCEPT_STATS"):
         monkeypatch.delenv(f"TOKENSPEED_EAGLE_HARNESS_{name}", raising=False)
-    assert resolve_verify_caps((), 16, "", str(run)) == VerifyCaps(table, "run_dir")
+    assert resolve_verify_caps((), 16, 1, "", str(run)) == VerifyCaps(table, "run_dir")
     assert "bs16" in capsys.readouterr().out
     # -: stdout only.
     (run / run_dir_w_table(16)).unlink()
@@ -340,6 +366,10 @@ def test_build_cli_writes_the_run_dirs_table(tmp_path, monkeypatch, capsys) -> N
     )
     assert not (run / run_dir_w_table(16)).exists()
     assert '"caps": {"16": [8]}' in capsys.readouterr().out
+    none = tmp_path / "none.log"
+    none.write_text("no curves\n")
+    with pytest.raises(SystemExit, match="no EAGLE-Harness accept curves"):
+        offline_w.main(["build", "--run-dir", str(run), "--accept-log", str(none)])
 
 
 def test_build_cli_follows_the_cost_datas_full_window_record(
@@ -350,7 +380,7 @@ def test_build_cli_follows_the_cost_datas_full_window_record(
     monkeypatch.setattr(offline_w, "load_cost_data", lambda path: data)
     log = tmp_path / "acc_c16.log"
     log.write_text(
-        "x EAGLE-Harness accept curves: "
+        "x EAGLE-Harness accept curves: window 16: "
         + _curves(1, 16, 100, 12.0, _AL)
         + " | "
         + _curves(16, 16, 100, 30.0, _AL)
@@ -387,7 +417,7 @@ def test_build_cli_keeps_an_unscored_full_window_row(tmp_path, monkeypatch) -> N
     monkeypatch.setattr(offline_w, "load_cost_data", lambda path: data)
     log = tmp_path / "acc.log"
     log.write_text(
-        "x EAGLE-Harness accept curves: "
+        "x EAGLE-Harness accept curves: window 16: "
         + _curves(64, 8, 100, 30.0, {1: 1.0, 8: 3.0, 16: 3.1})
         + " | "
         + _curves(96, 8, 100, 30.0, {1: 1.0, 8: 3.0})

@@ -48,6 +48,9 @@ class AcceptStats:
     ) -> None:
         self.window = window
         self.path = torch.full((max_bs, window), -1, dtype=torch.int32, device=device)
+        # Each request's committed tokens after stop trimming (0 once finished);
+        # the curves count delivered tokens, not the untrimmed path.
+        self.lengths = torch.full((max_bs,), window, dtype=torch.int32, device=device)
         self.cost_batch_size = cost_batch_size
         self.device = device
         # Rows: actual sums, predicted sums, [requests, flat rounds]. Allocated
@@ -111,8 +114,10 @@ class AcceptStats:
         path = self.path[:bs]
         valid = path >= 0
         slots = torch.where(valid, path % n, n)
-        # Accepted length at width w: the path's slots below w (root included).
-        actual = (slots[:, :, None] < self._widths[None, None, :]).sum(dim=(0, 1))
+        # Accepted length at width w: the path's slots below w (root included), a
+        # prefix of it, of which a stopped request commits its length at most.
+        per_request = (slots[:, :, None] < self._widths[None, None, :]).sum(dim=1)
+        actual = torch.minimum(per_request, self.lengths[:bs, None]).sum(dim=0)
         # A flat round ranks the flattened batch: counted only, unless bs == 1.
         keep = ((flat.reshape(()) == 0) | (bs == 1)).to(torch.float64)
         sums[0].add_(actual.to(torch.float64) * keep)
@@ -143,4 +148,5 @@ class AcceptStats:
                 if float(s[2, 1]) > 0:
                     text += f" flat {int(s[2, 1])}"
             parts.append(text)
-        return " | ".join(parts)
+        # The window first: offline_w refuses logs of another one.
+        return f"window {self.window}: " + " | ".join(parts)

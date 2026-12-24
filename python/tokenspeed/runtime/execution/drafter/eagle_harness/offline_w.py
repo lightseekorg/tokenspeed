@@ -58,16 +58,36 @@ MIN_ROUNDS = 20
 MONOTONE_SLACK = 0.1
 
 _ACCEPT = re.compile(r"bs(\d+) w(\d+) (\d+)r(?: ([\d.]+)ms)?(?: (\d+)q \[([^\]]*)\])?")
+_WINDOW = re.compile(r"\s*window (\d+):")
 
 
-def parse_accept_logs(paths: list[str]) -> dict[int, dict[int, dict]]:
-    merged: dict[int, dict[int, dict]] = {}
+def parse_accept_logs(
+    paths: list[str],
+) -> tuple[int | None, dict[int, dict[int, dict]]]:
+    """Each log's last acceptance curves, merged, and the verify window they share
+    (None without curves).
+
+    Raises:
+        ValueError: A log's curves name no verify window, or another log's.
+    """
+    window, merged = None, {}
     for path in paths:
         last = ""
         with open(path, errors="replace") as f:
             for line in f:
                 if "EAGLE-Harness accept curves:" in line:
                     last = line.split("accept curves:", 1)[1]
+        if not last:
+            continue
+        logged = _WINDOW.match(last)
+        if logged is None:
+            raise ValueError(f"{path}: its acceptance curves log no verify window")
+        if window not in (None, int(logged[1])):
+            raise ValueError(
+                f"{path}: acceptance curves of verify window {logged[1]}, an earlier "
+                f"log's of {window}: build a table from one verify window's logs"
+            )
+        window = int(logged[1])
         for m in map(_ACCEPT.search, last.split("|")):
             if m is None:
                 continue
@@ -87,7 +107,7 @@ def parse_accept_logs(paths: list[str]) -> dict[int, dict[int, dict]]:
         e["ms"] = e["ms"] / e["rounds"] if e["rounds"] else 0.0
         n = e["requests"]
         e["al"] = {w: s / n for w, s in e["al"].items()} if n else {}
-    return merged
+    return window, merged
 
 
 def _nonmonotone_round_times(
@@ -260,10 +280,6 @@ def main(argv: list[str] | None = None) -> None:
         help="the table's path (default <run-dir>/w_table_h<verify window>.json; "
         "-: stdout only)",
     )  # fmt: skip
-    b.add_argument(
-        "--verify-num", type=int, default=0,
-        help="the verify window (default: the cost data's widest width)",
-    )  # fmt: skip
     b.add_argument("--step", type=int, default=1024, help="context bucket tokens")
     b.add_argument(
         "--max-context", type=int, default=0,
@@ -272,9 +288,12 @@ def main(argv: list[str] | None = None) -> None:
     )  # fmt: skip
     b.add_argument("--min-rounds", type=int, default=MIN_ROUNDS)
     a = ap.parse_args(argv)
+    # The table serves the verify window its curves were logged at.
+    verify_num, accept = parse_accept_logs(a.accept_log)
+    if verify_num is None:
+        raise SystemExit("no EAGLE-Harness accept curves in the --accept-log files")
     cost_dir = os.path.join(a.run_dir, "cost")
     cost_data = load_cost_data(cost_dir)
-    verify_num = a.verify_num or max(max(_verify_ms(c, 0)) for c in cost_data.values())
     # Cost data without the record predates it: it timed every verify at the
     # full window.
     full_window = {
@@ -282,7 +301,6 @@ def main(argv: list[str] | None = None) -> None:
         for bs in cost_data
         if read_full_window(os.path.join(cost_dir, f"bs_{bs}")) is not False
     }
-    accept = parse_accept_logs(a.accept_log)
     suspect = _nonmonotone_round_times(accept, a.min_rounds)
     for line in suspect:
         print(

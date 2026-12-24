@@ -136,19 +136,21 @@ def run_dir_w_table(window: int) -> str:
     return f"w_table_h{window}.json"
 
 
-# (target model_type, hidden size, layers, verify window, "<vendor>:<arch>" of
-# tokenspeed_kernel's current_platform()) -> W table (offline_w build). The key
+# (target model_type, hidden size, layers, verify window, TP size, "<vendor>:<arch>"
+# of tokenspeed_kernel's current_platform()) -> W table (offline_w build). The key
 # names an architecture, not a SKU: one table serves all of its SKUs (MI350X and
-# MI355X are both amd:9.5). The TP size, backends and capture size noted are
-# provenance, not key fields. Batches within the --max-cudagraph-capture-size
-# noted were timed on decode graphs, the rest eagerly, as they serve.
-MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
-    # Qwen3.8-27B + EAGLE-4 at window 16, measured on MI355X at TP1 with mha
-    # attention (cost data under --sampling-backend greedy, curves under triton)
-    # and capture size 256 (every batch on decode graphs); chat c1-c256 and
+# MI355X are both amd:9.5). The backends and capture size noted are provenance,
+# not key fields: a server on others reads the table unless a run directory's
+# (or the environment's) comes first.
+# Batches within the --max-cudagraph-capture-size noted were timed on decode
+# graphs, the rest eagerly, as they serve.
+MEASURED_W_TABLES: dict[tuple[str, int, int, int, int, str], WTable] = {
+    # Qwen3.8-27B + EAGLE-4 at window 16, measured on MI355X with mha attention
+    # (cost data under --sampling-backend greedy, curves under triton) and
+    # capture size 256 (every batch on decode graphs); chat c1-c256 and
     # 8k-prefix c32/c64 curves: 16 below 12 requests (8 at some contexts for
     # 5-7), 8 from 12.
-    ("qwen3_5_text", 5120, 64, 16, "amd:9.5"): WTable.from_json(
+    ("qwen3_5_text", 5120, 64, 16, 1, "amd:9.5"): WTable.from_json(
         {
             "step": 1024,
             "caps": {
@@ -163,7 +165,7 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     ),
     # The same at window 32 and capture size 80 (256 runs out of memory capturing);
     # its logs also booked unsettled rounds, so its margins are less exact.
-    ("qwen3_5_text", 5120, 64, 32, "amd:9.5"): WTable.from_json(
+    ("qwen3_5_text", 5120, 64, 32, 1, "amd:9.5"): WTable.from_json(
         {
             "step": 1024,
             "caps": {
@@ -216,13 +218,15 @@ def _fit_window(table: WTable | None, window: int, where: str) -> WTable | None:
 def resolve_verify_caps(
     target: tuple[str, int, int] | tuple[()],
     window: int,
+    tp_size: int,
     arch: str,
     run_dir: str = "",
 ) -> VerifyCaps:
     """The first that applies: TOKENSPEED_EAGLE_HARNESS_W_TABLE, none while the
     acceptance curves are measured, the run directory's w_table_h<W>.json (W: the
-    verify window), the shipped table, else none. A table of another window is
-    clamped to the narrower."""
+    verify window), the shipped table of the target, window, TP size and
+    architecture, else none. A table of another window is clamped to the
+    narrower."""
     # Imported here: env -> server_args -> config imports this module.
     from tokenspeed.runtime.utils.env import envs
 
@@ -235,7 +239,7 @@ def resolve_verify_caps(
     path = os.path.join(run_dir, run_dir_w_table(window)) if run_dir else ""
     if path and os.path.isfile(path):
         return VerifyCaps(_fit_window(parse_w_table(path), window, path), "run_dir")
-    measured = MEASURED_W_TABLES.get((*target, window, arch))
+    measured = MEASURED_W_TABLES.get((*target, window, tp_size, arch))
     if measured is not None:
         return VerifyCaps(measured, "measured")
     return VerifyCaps(None, "none")

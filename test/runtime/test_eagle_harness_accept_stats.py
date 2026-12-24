@@ -68,9 +68,26 @@ def test_counterfactual_curve():
     assert stats._sums[(2, 8)].data_ptr() == stats._all_sums[1, 7].data_ptr()
     stats.open_round(2, extends=False)
     text = stats.summary()
-    assert text.startswith("bs2 w8 1r")
+    assert text.startswith("window 8: bs2 w8 1r")
     # Width 1: 1 + 1, width 2: 1 + 2, width 4: 2 + 2, width 8: 3 + 2 (per request / 2).
     assert "2q [1:1.000/1.000 2:1.500/2.000 4:2.000/4.000 8:2.500/8.000]" in text
+
+
+def test_curve_counts_what_stopped_requests_commit():
+    stats = _stats()
+    stats.open_round(3, extends=False)
+    stats.verify_width(8)
+    # Each request's path holds slots 0-3, but one commits 1 token (its budget),
+    # one 2 (an EOS) and one none (finished).
+    slots = torch.tensor([0, 1, 2, 3, -1, -1, -1, -1], dtype=torch.int32)
+    stats.path[:3] = torch.where(slots >= 0, slots + 8 * torch.arange(3)[:, None], -1)
+    stats.lengths[:3] = torch.tensor([1, 2, 0], dtype=torch.int32)
+    ranked = torch.arange(1, 9, dtype=torch.float32)
+    stats.accepted(3, 0, ranked, torch.zeros(1, dtype=torch.int32))
+    # Width 1: 1 + 1 + 0, then 1 + 2 + 0 from width 2 on (per request / 3).
+    assert stats.summary().endswith(
+        "3q [1:0.667/1.000 2:1.000/2.000 4:1.000/4.000 8:1.000/8.000]"
+    )
 
 
 def test_skips_unclean_rounds():
@@ -85,15 +102,15 @@ def test_skips_unclean_rounds():
     stats.open_round(3, extends=False)
     # The open consumed the width: nothing books.
     stats.accepted(3, 0, ranked, torch.ones(1, dtype=torch.int32))
-    assert stats.summary() == ""
+    assert stats.summary() == "window 8: "
     # A batch change, then a mixed round.
     stats.verify_width(4)
     stats.accepted(2, 0, ranked, flat)
     stats.accepted(3, 1, ranked, flat)
-    assert stats.summary() == ""
+    assert stats.summary() == "window 8: "
     # A flat round counts, but not in the curve.
     stats.accepted(3, 0, ranked, torch.ones(1, dtype=torch.int32))
-    assert stats.summary() == "bs4 w4 0r flat 1"
+    assert stats.summary() == "window 8: bs4 w4 0r flat 1"
 
 
 def test_a_single_request_calibration_builds_its_row(tmp_path, monkeypatch):
@@ -113,13 +130,13 @@ def test_a_single_request_calibration_builds_its_row(tmp_path, monkeypatch):
     stats.open_round(1, extends=False)
     text = stats.summary()
     assert text == (
-        f"bs1 w8 {MIN_ROUNDS}r 20.00ms {MIN_ROUNDS}q "
+        f"window 8: bs1 w8 {MIN_ROUNDS}r 20.00ms {MIN_ROUNDS}q "
         "[1:1.000/1.000 2:1.000/2.000 4:2.000/4.000 8:3.000/8.000]"
     )
     log = tmp_path / "acc_c1.log"
     log.write_text(f"x EAGLE-Harness accept curves: {text}\n")
-    accept = parse_accept_logs([str(log)])
-    assert accept[1][8]["al"] == {1: 1.0, 2: 1.0, 4: 2.0, 8: 3.0}
+    window, accept = parse_accept_logs([str(log)])
+    assert window == 8 and accept[1][8]["al"] == {1: 1.0, 2: 1.0, 4: 2.0, 8: 3.0}
     target = IntervalCost(value=[9000.0, 9000.0], ratio=[1.0, 1.0], index=[0, 7])
     draft = IntervalCost(value=[100.0], ratio=[1.0], index=[0])
     cost = BatchCost(
@@ -161,7 +178,7 @@ def test_a_calibrated_batch_reads_its_own_row(tmp_path, monkeypatch):
         stats.accepted(15, 0, ranked, torch.zeros(1, dtype=torch.int32))
     stats.open_round(15, extends=False)
     text = stats.summary()
-    assert text.startswith(f"bs12 w8 {MIN_ROUNDS}r 20.00ms")
+    assert text.startswith(f"window 8: bs12 w8 {MIN_ROUNDS}r 20.00ms")
     log = tmp_path / "acc_c15.log"
     log.write_text(f"x EAGLE-Harness accept curves: {text}\n")
     target = IntervalCost(value=[9000.0, 9000.0], ratio=[1.0, 1.0], index=[0, 7])
@@ -171,7 +188,7 @@ def test_a_calibrated_batch_reads_its_own_row(tmp_path, monkeypatch):
     )
     table, _ = build_w_table(
         {12: cost, 16: cost},
-        parse_accept_logs([str(log)]),
+        parse_accept_logs([str(log)])[1],
         verify_num=8,
         full_window=(),
     )
@@ -186,7 +203,7 @@ def test_a_batch_booked_nowhere_books_nothing():
     ranked = torch.arange(1, 9, dtype=torch.float32)
     stats.accepted(1, 0, ranked, torch.zeros(1, dtype=torch.int32))
     stats.open_round(1, extends=False)
-    assert stats.summary() == "" and stats._all_sums.numel() == 0
+    assert stats.summary() == "window 8: " and stats._all_sums.numel() == 0
 
 
 def test_curve_reaches_a_window_of_32():
@@ -224,10 +241,10 @@ def test_the_round_after_a_batch_change_books_no_time(monkeypatch):
     join = [(1, True, 12.0), (3, False, 6.0), (3, False, 40.0)]
     stats = _clocked(monkeypatch, steady + join + steady)
     # Only the settled 10 ms rounds book (3 requests: row 4).
-    assert stats.summary() == "bs4 w8 4r 10.00ms"
+    assert stats.summary() == "window 8: bs4 w8 4r 10.00ms"
     shrink = [(3, False, 10.0)] * 3 + [(2, False, 30.0), (2, False, 30.0)]
     stats = _clocked(monkeypatch, shrink + [(2, False, 10.0)] * 2)
-    assert stats.summary() == "bs2 w8 2r 10.00ms | bs4 w8 1r 10.00ms"
+    assert stats.summary() == "window 8: bs2 w8 2r 10.00ms | bs4 w8 1r 10.00ms"
 
 
 def test_the_round_after_a_width_change_books_no_time(monkeypatch):
@@ -240,7 +257,7 @@ def test_the_round_after_a_width_change_books_no_time(monkeypatch):
         stats.open_round(2, extends=False)
         stats.verify_width(width)
     # Neither the first round nor the first width 4 round books.
-    assert stats.summary() == "bs2 w4 1r 10.00ms | bs2 w8 2r 10.00ms"
+    assert stats.summary() == "window 8: bs2 w4 1r 10.00ms | bs2 w8 2r 10.00ms"
 
 
 def test_an_interrupted_round_books_no_time(monkeypatch):
@@ -259,4 +276,4 @@ def test_an_interrupted_round_books_no_time(monkeypatch):
             stats.interrupt()
     # Opens 0-6: the round opened at 2 is interrupted, the one at 3 unsettled.
     text = stats.summary()
-    assert text.startswith("bs2 w8 3r 10.00ms 12q "), text
+    assert text.startswith("window 8: bs2 w8 3r 10.00ms 12q "), text
