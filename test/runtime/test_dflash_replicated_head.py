@@ -18,10 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DFlash shares the target head. DFlash2's selector retains a replica.
+"""DFlash and regular DFlash2 share the target head across attention DP.
 
-The selector consumes rank-local full-vocabulary rows. Its head setup gathers
-the target's vocabulary shards once, before cache capacity is profiled.
+The regular DFlash2 path shares cross-DP head shards and exchanges per-shard
+top-k candidates (or full logits when shard geometry does not qualify). Only
+the monokernel fallback path retains a replicated head copy before cache
+capacity is profiled.
 
 The CPU tests use real heads, processor and shard geometry, substituting the
 process group and, for bitwise drafting, the GPU GEMM.
@@ -184,6 +186,7 @@ def _drafter(
     processor: LogitsProcessor,
     *,
     draft_vocab_size: int = _VOCAB,
+    monokernel: bool = True,
 ) -> DFlash2:
     """A drafter holding just the state the method under test reads.
 
@@ -194,9 +197,94 @@ def _drafter(
     drafter = DFlash2.__new__(DFlash2)
     drafter.input_buffers = SimpleNamespace(max_bs=4)
     drafter.model = _DraftModel(draft_vocab_size)
+    drafter.model.monokernel_state = object() if monokernel else None
     drafter.lm_head = head
     drafter.logits_processor = processor
     return drafter
+
+
+def test_dflash2_shares_cross_dp_target_head_without_monokernels(
+    gather_shards,
+) -> None:
+    """Without monokernels, DFlash2 shares the target's cross-DP head shards
+    instead of replicating a full-vocabulary copy on every DP rank."""
+    head, _ = _target_head(0, _TP)
+    processor = _processor(_TP, dp_lm_head_tp=True)
+    drafter = _drafter(head, processor, monokernel=False)
+
+    drafter._configure_target_head()
+
+    assert drafter._shares_dp_head is True
+    assert drafter.lm_head is head
+    assert drafter.logits_processor is processor
+    assert gather_shards["calls"] == 0
+
+
+def test_dflash2_shared_head_rejects_draft_vocab_wider_than_target(
+    gather_shards,
+) -> None:
+    """Every rank rejects a draft vocabulary wider than the shared target head."""
+    target_vocab = 248  # padded to 256 across TP=2 (rank 0: 128, rank 1: 120)
+    for rank in range(2):
+        head, _ = _target_head(rank, 2, vocab_size=target_vocab)
+        processor = LogitsProcessor(
+            PretrainedConfig(vocab_size=target_vocab),
+            skip_all_gather=True,
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=(0, 1),
+            attn_tp_size=1,
+            dp_lm_head_tp=True,
+        )
+        drafter = _drafter(head, processor, draft_vocab_size=256, monokernel=False)
+        with pytest.raises(ValueError, match="exceeds the shared target LM head"):
+            drafter._configure_target_head()
+    assert gather_shards["calls"] == 0
+
+
+@pytest.mark.parametrize(
+    ("target_vocab", "draft_vocab", "expected_fast_path"),
+    [
+        (256, 256, True),
+        (248, 248, False),  # padded target (rank 0 has 128, rank 1 has 120)
+        (256, 128, False),  # narrower draft vocabulary
+    ],
+)
+def test_dflash2_shared_topk_plan_agrees_across_ranks(
+    target_vocab: int,
+    draft_vocab: int,
+    expected_fast_path: bool,
+) -> None:
+    """Every rank in the LM-head TP group must choose the same collective path."""
+    decisions = []
+    for rank in range(2):
+        head, _ = _target_head(rank, 2, vocab_size=target_vocab)
+        processor = LogitsProcessor(
+            PretrainedConfig(vocab_size=target_vocab),
+            skip_all_gather=True,
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=(0, 1),
+            attn_tp_size=1,
+            dp_lm_head_tp=True,
+        )
+        drafter = _drafter(
+            head, processor, draft_vocab_size=draft_vocab, monokernel=False
+        )
+        drafter.selector_top_k = 4
+        drafter.draft_vocab_size = draft_vocab
+        drafter._configure_target_head()
+        drafter.candidate_logits_processor = LogitsProcessor(
+            PretrainedConfig(vocab_size=draft_vocab),
+            skip_all_gather=True,
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=(0, 1),
+            attn_tp_size=1,
+            dp_lm_head_tp=True,
+        )
+        decisions.append(drafter._plan_dp_shared_topk())
+    assert decisions == [expected_fast_path, expected_fast_path]
 
 
 @pytest.fixture
@@ -353,16 +441,26 @@ def test_a_padded_vocabulary_keeps_the_shards_row_geometry(gather_shards) -> Non
     )
 
 
-def test_an_added_vocabulary_head_is_refused(gather_shards) -> None:
+@pytest.mark.parametrize("monokernel", [True, False])
+def test_an_added_vocabulary_head_is_refused(gather_shards, monokernel: bool) -> None:
     """An added-vocabulary block sits after each rank's PADDED org block, so
     concatenating the shards does not yield one contiguous vocabulary. Refused
-    at setup rather than silently drafting shifted token ids."""
-    head, _ = _target_head(0, _TP, added_vocab=16)
-    assert head.shard_indices.num_added_elements
-    drafter = _drafter(head, _processor(_TP, dp_lm_head_tp=True))
-
-    with pytest.raises(ValueError, match="added-vocabulary"):
-        drafter._configure_target_head()
+    at setup on every rank rather than silently drafting shifted token ids."""
+    for rank in range(_TP):
+        head, _ = _target_head(rank, _TP, added_vocab=16)
+        assert head.num_added_embeddings == 16
+        processor = LogitsProcessor(
+            PretrainedConfig(vocab_size=_VOCAB),
+            skip_all_gather=True,
+            tp_rank=rank,
+            tp_size=_TP,
+            tp_group=tuple(range(_TP)),
+            attn_tp_size=1,
+            dp_lm_head_tp=True,
+        )
+        drafter = _drafter(head, processor, monokernel=monokernel)
+        with pytest.raises(ValueError, match="added-vocabulary"):
+            drafter._configure_target_head()
 
 
 def test_a_quantized_head_is_refused(gather_shards) -> None:

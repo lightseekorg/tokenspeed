@@ -43,6 +43,7 @@ def _worker(rank, rendezvous, runtime_kind):
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
     from tokenspeed.runtime.execution.drafter.dspark import DSpark
     from tokenspeed.runtime.execution.drafter.speculative_sampling import (
         DraftProposalSampler,
@@ -53,6 +54,7 @@ def _worker(rank, rendezvous, runtime_kind):
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
     from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+    from tokenspeed.runtime.models.dflash2 import CandidateSelector
     from tokenspeed.runtime.models.dspark import VanillaMarkov
     from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
@@ -74,10 +76,21 @@ def _worker(rank, rendezvous, runtime_kind):
     set_global_backend(NcclBackend())
     torch.manual_seed(17)
     vocab, hidden, width, max_bs, pool = 256, 16, 4, 4, 6
-    weights = (
-        (torch.arange(vocab * hidden, device=device).reshape(vocab, hidden) % 17 - 8)
-        / 32
-    ).bfloat16()
+    if runtime_kind == "dflash2":
+        # Non-periodic weights so top-k draws distinct values from both shards
+        # instead of tying inside rank 0's leading slice.
+        gen = torch.Generator(device="cpu").manual_seed(29)
+        weights = (torch.randn(vocab, hidden, generator=gen) * 0.25).to(
+            device=device, dtype=torch.bfloat16
+        )
+    else:
+        weights = (
+            (
+                torch.arange(vocab * hidden, device=device).reshape(vocab, hidden) % 17
+                - 8
+            )
+            / 32
+        ).bfloat16()
     head = ParallelLMHead(
         vocab,
         hidden,
@@ -118,7 +131,7 @@ def _worker(rank, rendezvous, runtime_kind):
     )
     states.valid_cache_lengths.fill_(8)
     states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
-    drafter_cls = DSpark if runtime_kind == "dspark" else DFlash
+    drafter_cls = {"dflash": DFlash, "dflash2": DFlash2, "dspark": DSpark}[runtime_kind]
     drafter = drafter_cls.__new__(drafter_cls)
     BaseDrafter.__init__(
         drafter, spec_num_tokens=width, input_buffers=buffers, runtime_states=states
@@ -134,6 +147,55 @@ def _worker(rank, rendezvous, runtime_kind):
     drafter.hidden_size = hidden
     drafter.draft_query_width = width - int(drafter.sample_from_anchor)
     drafter._shares_dp_head = False
+    if runtime_kind == "dflash2":
+        top_k = 4
+        drafter.device = device
+        drafter.selector_top_k = top_k
+        drafter.draft_vocab_size = vocab
+        drafter.output_multiplier = 1.0
+        drafter.final_logit_softcapping = 0.0
+        drafter.model = SimpleNamespace(
+            config=PretrainedConfig(vocab_size=vocab),
+            fp8_head=None,
+            monokernel_state=None,
+        )
+        selector = CandidateSelector(
+            hidden_size=hidden,
+            vocab_size=vocab,
+            rank=8,
+            top_k=top_k,
+            params_dtype=torch.bfloat16,
+        ).to(device)
+        with torch.no_grad():
+            selector.predecessor_codebook.copy_(
+                ((torch.arange(vocab * 8, device=device).view(vocab, 8) % 13) - 6) / 32
+            )
+            selector.successor_codebook.copy_(
+                ((torch.arange(vocab * 8, device=device).view(vocab, 8) % 11) - 5) / 32
+            )
+            selector.hidden_projection.weight.copy_(
+                ((torch.arange(8 * hidden, device=device).view(8, hidden) % 7) - 3) / 16
+            )
+        selector.requires_grad_(False)
+        drafter.candidate_selector = selector
+        drafter.candidate_logits_processor = LogitsProcessor(
+            PretrainedConfig(vocab_size=vocab),
+            skip_all_gather=processor.skip_all_gather,
+            logit_scale=drafter.output_multiplier,
+            tp_rank=processor.tp_rank,
+            tp_size=processor.tp_size,
+            tp_group=processor.tp_group,
+            attn_tp_size=processor.attn_tp_size,
+            dp_lm_head_tp=processor.dp_lm_head_tp,
+        )
+        drafter.candidate_logits_processor.final_logit_softcapping = None
+        drafter.candidate_topk = SimpleNamespace(enabled=False)
+        drafter._walk_pools = None
+        drafter._walk_positions = None
+        drafter._draft_q = None
+        drafter._pick_logits = torch.empty(
+            (max_bs, vocab), dtype=torch.float32, device=device
+        )
     if runtime_kind == "dspark":
         drafter._samples_vocab_shard = False
         drafter._greedy_workspace = None
@@ -152,6 +214,9 @@ def _worker(rank, rendezvous, runtime_kind):
     drafter._configure_target_head()
     assert drafter.lm_head is head and drafter.logits_processor is processor
     assert head.weight.numel() == vocab // 2 * hidden
+    if runtime_kind == "dflash2":
+        drafter._use_dp_shared_topk = drafter._plan_dp_shared_topk()
+        assert drafter._use_dp_shared_topk is True
     pools = SpeculativeSamplingPools(
         temperature=torch.ones(pool + 1, device=device),
         top_k=torch.full((pool + 1,), vocab, device=device, dtype=torch.int32),
@@ -167,6 +232,7 @@ def _worker(rank, rendezvous, runtime_kind):
         vocab_map=None,
         device=device,
     )
+    seen_dflash2_shards: set[int] = set()
     for sampled in (False, True):
         drafter.draft_sampler = sampler
         pools.top_k.fill_(vocab if sampled else 1)
@@ -199,6 +265,26 @@ def _worker(rank, rendezvous, runtime_kind):
                 global_num_tokens=counts,
                 all_decode_or_idle=True,
             )
+            if runtime_kind == "dflash2" and sum(counts) > 0 and not sampled:
+                # Directly verify exchanged (ids, unary) against the full-vocab top-k.
+                cand_ids, cand_vals = drafter._dp_shared_candidates(
+                    hidden_rows[:, 1:].contiguous(), counts, counts
+                )
+                if rows:
+                    ref_logits = (
+                        hidden_rows[:, 1:].reshape(-1, hidden) @ weights.T
+                    ).float()
+                    ref_ids = torch.argsort(
+                        ref_logits.cpu(), dim=-1, descending=True, stable=True
+                    )[:, : drafter.selector_top_k].to(device)
+                    ref_vals = ref_logits.gather(-1, ref_ids)
+                    assert torch.equal(cand_ids, ref_ids)
+                    assert torch.equal(cand_vals, ref_vals)
+                    assert (cand_vals[:, 0] > cand_vals[:, -1]).all()
+                    if (cand_ids < vocab // 2).any():
+                        seen_dflash2_shards.add(0)
+                    if (cand_ids >= vocab // 2).any():
+                        seen_dflash2_shards.add(1)
             if rows:
                 drafter._sample_native_block(
                     hidden_rows, block_ids, actual, base_ctx=ctx
@@ -226,7 +312,30 @@ def _worker(rank, rendezvous, runtime_kind):
                         .transpose(0, 1)
                         .contiguous()
                     )
-                    if sampled:
+                    if runtime_kind == "dflash2":
+                        full_logits = (
+                            hidden_rows[:, 1:].reshape(-1, hidden) @ weights.T
+                        ).float()
+                        # Reference top-k with deterministic tie-break (lowest id).
+                        ids = torch.argsort(
+                            full_logits.cpu(),
+                            dim=-1,
+                            descending=True,
+                            stable=True,
+                        )[:, : drafter.selector_top_k].to(device)
+                        vals = full_logits.gather(-1, ids)
+                        recorded = states.draft_probs.clone()
+                        sampler.prepare_round(accepted, num_extends=0)
+                        drafter._sample_block(
+                            hidden_rows,
+                            block_ids,
+                            expected,
+                            block_candidates=(ids, vals),
+                        )
+                        torch.testing.assert_close(
+                            states.draft_probs, recorded, rtol=0, atol=0
+                        )
+                    elif sampled:
                         recorded = states.draft_probs.clone()
                         sampler.prepare_round(accepted, num_extends=0)
                         drafter._sample_block(
@@ -269,12 +378,14 @@ def _worker(rank, rendezvous, runtime_kind):
                     graph.reset()
                     del graph
             dist.barrier()
+    if runtime_kind == "dflash2":
+        assert seen_dflash2_shards == {0, 1}
     torch.cuda.synchronize()
     dist.destroy_process_group()
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
-@pytest.mark.parametrize("runtime_kind", ["dflash", "dspark"])
+@pytest.mark.parametrize("runtime_kind", ["dflash", "dflash2", "dspark"])
 def test_shared_head_proposals_with_idle_ranks(tmp_path, runtime_kind):
     mp.spawn(
         _worker,
