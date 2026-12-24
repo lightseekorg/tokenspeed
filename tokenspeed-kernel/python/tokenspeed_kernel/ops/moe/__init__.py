@@ -2961,7 +2961,7 @@ def moe_plan(
         # (plan, w, num_tokens, top_k) -> buffers a fused router fills for
         # the kernel's routing launch (``routing_prepared``), or None.
         "prepare_routing": getattr(kernel.impl, "_tokenspeed_prepare_routing", None),
-        # MoEInputQuantizer whose quantize takes (plan, w, x, enable_pdl), or None.
+        # (plan, w) -> the MoEInputQuantizer of w's input, or None.
         "quantize_input": getattr(kernel.impl, "_tokenspeed_quantize_input", None),
         # (plan, w, num_tokens) -> MegaMoEStagingBuffers its producers write
         # (``x_quantized``, ``routing_staged``), or None.

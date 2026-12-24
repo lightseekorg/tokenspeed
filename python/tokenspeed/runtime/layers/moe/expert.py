@@ -19,7 +19,6 @@
 # SOFTWARE.
 
 
-import functools
 import logging
 import math
 from collections.abc import Callable
@@ -628,15 +627,6 @@ class MoELayer(torch.nn.Module):
         self.plan["cutlass_fused_finalize"] = global_server_args_dict[
             "moe_cutlass_fused_finalize"
         ]
-        quantize_input = self.plan.get("quantize_input")
-        # Its quantize takes (x, enable_pdl); the pair is what forward takes as x.
-        self.input_quantizer: MoEInputQuantizer | None = (
-            None
-            if quantize_input is None
-            else quantize_input._replace(
-                quantize=functools.partial(quantize_input.quantize, self.plan, self)
-            )
-        )
         if precision_policy == "bf16_route_accum_fp32":
             if self.plan["apply_kernel_name"] != "triton_bf16_precomputed_moe_apply":
                 raise ValueError(
@@ -715,6 +705,12 @@ class MoELayer(torch.nn.Module):
             self.quant_config,
             with_bias=with_bias,
             solution=self.plan["solution"],
+        )
+        resolve_input_quantizer = self.plan.get("quantize_input")
+        self.input_quantizer: MoEInputQuantizer | None = (
+            None
+            if resolve_input_quantizer is None
+            else resolve_input_quantizer(self.plan, self)
         )
         self._weights_processed = False
         self.cutedsl_fc1_alpha: torch.nn.Parameter | None = None

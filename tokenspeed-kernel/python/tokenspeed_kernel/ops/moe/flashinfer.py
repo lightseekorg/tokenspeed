@@ -3118,6 +3118,27 @@ if platform.is_nvidia:
             topk_ids, topk_weights, num_experts=num_experts, tile_n=tile
         )
 
+    # Warmup row counts reaching both of the cute-dsl quantize's small- and large-batch kernels.
+    _SITU_QUANTIZE_WARM_ROWS = (1, 8192)
+    _warmed_situ_quantize: set[tuple] = set()
+
+    def _warm_situ_quantize(
+        device: torch.device, hidden_padded: int, enable_pdl: bool
+    ) -> None:
+        """Compile the quantize for any row count serving may bring."""
+        key = (device, hidden_padded, enable_pdl)
+        if key in _warmed_situ_quantize:
+            return
+        for rows in _SITU_QUANTIZE_WARM_ROWS:
+            mxfp8_quantize(
+                torch.zeros(rows, hidden_padded, dtype=torch.bfloat16, device=device),
+                False,
+                enable_pdl=enable_pdl,
+                alignment=hidden_padded,
+                backend="cute-dsl",
+            )
+        _warmed_situ_quantize.add(key)
+
     def _mxfp8_quantize_situ_rows(
         x: torch.Tensor, hidden_padded: int, enable_pdl: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3127,6 +3148,8 @@ if platform.is_nvidia:
             E4M3 rows ``[rows, hidden_padded]`` and their linear E8M0 scale
             bytes ``[rows, hidden_padded // 32]``.
         """
+        if is_warming_up() and not torch.cuda.is_current_stream_capturing():
+            _warm_situ_quantize(x.device, hidden_padded, enable_pdl)
         # cute-dsl wins under CUDA-graph replay.
         x_fp8, x_scale = mxfp8_quantize(
             x, False, enable_pdl=enable_pdl, alignment=hidden_padded, backend="cute-dsl"
@@ -3159,7 +3182,7 @@ if platform.is_nvidia:
         return data, scales.view(torch.uint8)
 
     def _quantize_mxfp4_situ_input(
-        plan: dict, w: torch.nn.Module, x: torch.Tensor, enable_pdl: bool
+        w: torch.nn.Module, x: torch.Tensor, enable_pdl: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize BF16 rows as ``flashinfer_trtllm_mxfp4_situ_moe_apply`` would.
 
@@ -3169,30 +3192,40 @@ if platform.is_nvidia:
         the same bytes as when the apply quantizes the BF16 rows itself.
 
         Args:
-            plan: The MoE plan of the apply.
-            w: The expert weight module.
-            x: BF16 rows ``[rows, hidden]``, ``hidden`` at most the experts'
-                padded width.
+            w: The expert weight module, whose padded width is its input width.
+            x: BF16 rows ``[rows, hidden]``.
             enable_pdl: Launch the quantize with programmatic dependent launch.
 
         Returns:
-            E4M3 rows ``[rows, hidden_padded]`` and their linear E8M0 scale
-            bytes ``[rows, hidden_padded // 32]``.
+            E4M3 rows ``[rows, hidden]`` and their linear E8M0 scale bytes
+            ``[rows, hidden // 32]``.
         """
-        hidden_padded = getattr(w, "hidden_size_padded", w.w2_weight_scale.shape[1])
-        if x.dtype != torch.bfloat16 or x.ndim != 2 or x.shape[1] > hidden_padded:
+        hidden = w.hidden_size
+        if x.dtype != torch.bfloat16 or x.ndim != 2 or x.shape[1] != hidden:
             raise ValueError(
-                "MXFP4 SiTU input quantize takes BF16 rows of at most "
-                f"{hidden_padded} columns"
+                f"MXFP4 SiTU input quantize takes BF16 rows of {hidden} columns"
             )
         if x.shape[0] == 0:
             return (
-                x.new_empty((0, hidden_padded), dtype=torch.float8_e4m3fn),
-                x.new_empty((0, hidden_padded // 32), dtype=torch.uint8),
+                x.new_empty((0, hidden), dtype=torch.float8_e4m3fn),
+                x.new_empty((0, hidden // 32), dtype=torch.uint8),
             )
-        if x.shape[1] != hidden_padded:
-            x = F.pad(x, (0, hidden_padded - x.shape[1]))
-        return _mxfp8_quantize_situ_rows(x, hidden_padded, enable_pdl)
+        return _mxfp8_quantize_situ_rows(x, hidden, enable_pdl)
+
+    def _mxfp4_situ_input_quantizer(
+        plan: dict, w: torch.nn.Module
+    ) -> MoEInputQuantizer | None:
+        """The experts' input quantize, when their input needs no padding.
+
+        Padded experts keep taking BF16 rows: a quantized pair of the padded
+        width would no longer match the rows the caller moves.
+        """
+        hidden_padded = getattr(w, "hidden_size_padded", w.w2_weight_scale.shape[1])
+        if hidden_padded != w.hidden_size:
+            return None
+        return MoEInputQuantizer(
+            "MXFP8", functools.partial(_quantize_mxfp4_situ_input, w)
+        )
 
     def _quantize_routed_input(w, x, topk_ids, routing, enable_pdl):
         num_experts, local_experts, local_expert_offset = _local_expert_range(w)
@@ -3453,7 +3486,7 @@ if platform.is_nvidia:
         return result
 
     flashinfer_trtllm_mxfp4_situ_moe_apply._tokenspeed_quantize_input = (  # type: ignore[attr-defined]
-        MoEInputQuantizer("MXFP8", _quantize_mxfp4_situ_input)
+        _mxfp4_situ_input_quantizer
     )
 
 

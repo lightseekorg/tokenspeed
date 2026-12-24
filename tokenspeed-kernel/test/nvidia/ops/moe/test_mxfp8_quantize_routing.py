@@ -518,7 +518,7 @@ def test_situ_experts_read_the_same_bytes_from_a_dispatched_pair(
         topk_ids=ids,
         do_finalize=do_finalize,
     )
-    data, scales = flashinfer_moe._quantize_mxfp4_situ_input({}, w, sent, False)
+    data, scales = flashinfer_moe._quantize_mxfp4_situ_input(w, sent, False)
     actual = apply(
         {},
         (data[order], scales[order]),
@@ -534,10 +534,35 @@ def test_situ_experts_read_the_same_bytes_from_a_dispatched_pair(
     _assert_same_experts(actual, expected, do_finalize, rows * w.top_k)
 
 
+@pytest.mark.parametrize(("hidden", "padded"), [(256, 256), (384, 512)])
+def test_padded_experts_keep_taking_bf16_rows(hidden, padded):
+    """A quantized pair of the padded width would not match the moved rows."""
+    w = torch.nn.Module()
+    w.hidden_size, w.hidden_size_padded = hidden, padded
+    quantizer = flashinfer_moe._mxfp4_situ_input_quantizer({}, w)
+    if hidden == padded:
+        assert quantizer.format == "MXFP8"
+    else:
+        assert quantizer is None
+
+
+def test_situ_input_quantize_warmup_covers_every_row_count():
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from utils import assert_no_cute_compile
+
+    flashinfer_moe._warmed_situ_quantize.clear()
+    x = _activations(600, 3584, seed=11)
+    with kernel_warmup(enabled=True):
+        flashinfer_moe._mxfp8_quantize_situ_rows(x, 3584, False)
+    with assert_no_cute_compile():
+        for rows in (1, 7, 585, 586, 4096):
+            flashinfer_moe._mxfp8_quantize_situ_rows(x[:1].expand(rows, -1).contiguous(), 3584, False)
+
+
 def test_situ_input_quantize_of_no_rows_is_an_empty_pair(k3_experts):
     w = k3_experts
     data, scales = flashinfer_moe._quantize_mxfp4_situ_input(
-        {}, w, torch.empty(0, w.hidden_size, dtype=torch.bfloat16, device="cuda"), False
+        w, torch.empty(0, w.hidden_size, dtype=torch.bfloat16, device="cuda"), False
     )
     assert data.shape == (0, w.hidden_size) and data.dtype == torch.float8_e4m3fn
     assert scales.shape == (0, w.hidden_size // 32) and scales.dtype == torch.uint8
