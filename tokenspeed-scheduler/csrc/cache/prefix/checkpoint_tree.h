@@ -34,8 +34,8 @@
 #include <vector>
 
 #include "cache/core/cache_types.h"
-#include "cache/coordinator/gds_rank_worker.h"
 #include "cache/core/checkpoint_lifecycle.h"
+#include "cache/prefix/prefix_mutation.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -127,9 +127,9 @@ public:
             tails_by_prior_[prior(node)].insert(&node);
         }
         refresh(&node);
-        if (gds_ranker_) {
-            gds_ranker_->PushEvent(GdsMutationEvent{
-                .kind = GdsMutationKind::kCheckpointObserve,
+        if (mutation_sink_) {
+            mutation_sink_->Emit(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kCheckpointObserve,
                 .flag = node.fresh,
                 .hash = hash,
                 .parent = parent ? *parent->hash : ContentHash{},
@@ -139,8 +139,8 @@ public:
                 .value2 = node.host_stamp,
             });
             for (Node* child : node.children) {
-                gds_ranker_->PushEvent(GdsMutationEvent{
-                    .kind = GdsMutationKind::kCheckpointReparent,
+                mutation_sink_->Emit(PrefixMutationEvent{
+                    .kind = PrefixMutationKind::kCheckpointReparent,
                     .hash = *child->hash,
                     .parent = hash,
                 });
@@ -334,8 +334,8 @@ public:
     }
 
     void SetGdsEnabled(bool enabled) { gds_enabled_ = enabled; }
-    void SetGdsRanker(GdsRankWorker* ranker) { gds_ranker_ = ranker; }
-    GdsRankWorker* GdsRanker() const { return gds_ranker_; }
+    void SetMutationSink(PrefixMutationSink* sink) noexcept { mutation_sink_ = sink; }
+    PrefixMutationSink* MutationSink() const noexcept { return mutation_sink_; }
     ContentHash PrefixHashAt(const ContentHash& hash, std::int32_t page) const {
         return segmentAt(nodes_.at(hash), page + 1)->hash;
     }
@@ -344,9 +344,9 @@ public:
     double HostWatermark() const { return host_watermark_; }
     void CommitHostWatermark(double value) {
         host_watermark_ = std::max(host_watermark_, value);
-        if (gds_ranker_) {
-            gds_ranker_->PushEvent(GdsMutationEvent{
-                .kind = GdsMutationKind::kWatermarkUpdate,
+        if (mutation_sink_) {
+            mutation_sink_->Emit(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kWatermarkUpdate,
                 .value1 = watermark_,
                 .value2 = host_watermark_,
             });
@@ -354,9 +354,9 @@ public:
     }
     void CommitWatermark(double watermark) {
         watermark_ = std::max(watermark_, watermark);
-        if (gds_ranker_) {
-            gds_ranker_->PushEvent(GdsMutationEvent{
-                .kind = GdsMutationKind::kWatermarkUpdate,
+        if (mutation_sink_) {
+            mutation_sink_->Emit(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kWatermarkUpdate,
                 .value1 = watermark_,
                 .value2 = host_watermark_,
             });
@@ -375,9 +375,9 @@ public:
             it->second.stamp = watermark_;
             it->second.host_stamp = host_watermark_;
             if (event.cause != CheckpointUseEvent::Cause::kLastRelease) it->second.fresh = false;
-            if (gds_ranker_) {
-                gds_ranker_->PushEvent(GdsMutationEvent{
-                    .kind = GdsMutationKind::kCheckpointStamp,
+            if (mutation_sink_) {
+                mutation_sink_->Emit(PrefixMutationEvent{
+                    .kind = PrefixMutationKind::kCheckpointStamp,
                     .flag = it->second.fresh,
                     .hash = event.hash,
                     .value1 = it->second.stamp,
@@ -395,8 +395,8 @@ public:
         watermark_ = 0;
         host_watermark_ = 0;
         publication_sequence_ = 0;
-        if (gds_ranker_) {
-            gds_ranker_->PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kCheckpointClear});
+        if (mutation_sink_) {
+            mutation_sink_->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kCheckpointClear});
         }
         nodes_.clear();
         roots_.clear();
@@ -613,15 +613,15 @@ private:
 
     void remove(std::unordered_map<ContentHash, Node>::iterator it) {
         Node& node = it->second;
-        if (gds_ranker_) {
-            gds_ranker_->PushEvent(GdsMutationEvent{
-                .kind = GdsMutationKind::kCheckpointRemove,
+        if (mutation_sink_) {
+            mutation_sink_->Emit(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kCheckpointRemove,
                 .hash = *node.hash,
             });
             const ContentHash new_parent = node.parent ? *node.parent->hash : ContentHash{};
             for (Node* child : node.children) {
-                gds_ranker_->PushEvent(GdsMutationEvent{
-                    .kind = GdsMutationKind::kCheckpointReparent,
+                mutation_sink_->Emit(PrefixMutationEvent{
+                    .kind = PrefixMutationKind::kCheckpointReparent,
                     .hash = *child->hash,
                     .parent = new_parent,
                 });
@@ -776,7 +776,7 @@ private:
 
     std::uint64_t generation_{0};
     bool gds_enabled_{false};
-    GdsRankWorker* gds_ranker_{nullptr};
+    PrefixMutationSink* mutation_sink_{nullptr};
     double watermark_{0};
     double host_watermark_{0};
     std::uint64_t publication_sequence_{0};

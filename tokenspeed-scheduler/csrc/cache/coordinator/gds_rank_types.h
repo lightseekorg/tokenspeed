@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "cache/core/cache_types.h"
+#include "cache/prefix/prefix_mutation.h"
 
 namespace tokenspeed {
 
@@ -38,35 +39,6 @@ inline bool ContentHashLess(const ContentHash& a, const ContentHash& b) {
     if (da != db) return da != nullptr;
     return a.ToString() < b.ToString();
 }
-
-enum class GdsMutationKind : std::uint8_t {
-    kBoundaryLink,
-    kBoundaryErase,
-    kEntryRegister,
-    kEntryErase,
-    kEntryDemote,
-    kHostPromise,
-    kCheckpointObserve,
-    kCheckpointReparent,
-    kCheckpointRemove,
-    kCheckpointStamp,
-    kWatermarkUpdate,
-    kCheckpointClear,
-};
-
-struct GdsMutationEvent {
-    GdsMutationKind kind{GdsMutationKind::kBoundaryLink};
-    CacheTier tier{CacheTier::kDevice};
-    bool flag{false};      // demoted / reserved / fresh
-    CacheKey key{};        // for Entry* / HostPromise
-    ContentHash hash{};    // for BoundaryLink / Checkpoint*
-    ContentHash parent{};  // for BoundaryLink / CheckpointObserve / CheckpointReparent
-    std::int32_t tokens{0};
-    std::int32_t tail_tokens{0};
-    std::uint64_t sequence{0};
-    double value1{0.0};  // stamp / device_watermark
-    double value2{0.0};  // host_stamp / host_watermark
-};
 
 enum class GdsActionKind : std::uint8_t {
     kHostBacked,

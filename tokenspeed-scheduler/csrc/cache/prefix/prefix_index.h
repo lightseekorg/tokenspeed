@@ -42,6 +42,7 @@
 #include "cache/core/session_cache_tag.h"
 #include "cache/prefix/boundary_tree.h"
 #include "cache/prefix/flat_pointer_index.h"
+#include "cache/prefix/prefix_mutation.h"
 #include "cache/prefix/segmented_location_index.h"
 #include "utils.h"
 
@@ -530,10 +531,10 @@ public:
         entry.pin_binding.Bind(entry.block_ref, &cache_index.pinned_entries, entry.boundary.HostPinnedCounter(),
                                parent_pinned_counter);
         if (cache_index.boundary_tree) {
-            if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
+            if (auto* sink = cache_index.boundary_tree->MutationSink()) {
                 const bool is_dem = entry.demoted || (entry.session && entry.session->demoted);
-                ranker->PushEvent(GdsMutationEvent{
-                    .kind = GdsMutationKind::kEntryRegister,
+                sink->Emit(PrefixMutationEvent{
+                    .kind = PrefixMutationKind::kEntryRegister,
                     .tier = cache_index.boundary_entry_kind.tier,
                     .flag = is_dem,
                     .key = key,
@@ -1118,9 +1119,9 @@ public:
             }
             touchEntry(*cache_index, *it, 0);
             if (cache_index->boundary_tree) {
-                if (auto* ranker = cache_index->boundary_tree->GdsRanker()) {
-                    ranker->PushEvent(GdsMutationEvent{
-                        .kind = GdsMutationKind::kEntryDemote,
+                if (auto* sink = cache_index->boundary_tree->MutationSink()) {
+                    sink->Emit(PrefixMutationEvent{
+                        .kind = PrefixMutationKind::kEntryDemote,
                         .tier = cache_index->boundary_entry_kind.tier,
                         .flag = true,
                         .key = it->key,
@@ -1722,9 +1723,9 @@ private:
                 }
             }
             if (!(entry.session && entry.session->demoted) && cache_index.boundary_tree) {
-                if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
-                    ranker->PushEvent(GdsMutationEvent{
-                        .kind = GdsMutationKind::kEntryDemote,
+                if (auto* sink = cache_index.boundary_tree->MutationSink()) {
+                    sink->Emit(PrefixMutationEvent{
+                        .kind = PrefixMutationKind::kEntryDemote,
                         .tier = cache_index.boundary_entry_kind.tier,
                         .flag = false,
                         .key = entry.key,
@@ -1762,9 +1763,9 @@ private:
         touchEntry(cache_index, *entry_it, epoch);
         entry_it->demoted = true;
         if (cache_index.boundary_tree) {
-            if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
-                ranker->PushEvent(GdsMutationEvent{
-                    .kind = GdsMutationKind::kEntryDemote,
+            if (auto* sink = cache_index.boundary_tree->MutationSink()) {
+                sink->Emit(PrefixMutationEvent{
+                    .kind = PrefixMutationKind::kEntryDemote,
                     .tier = cache_index.boundary_entry_kind.tier,
                     .flag = true,
                     .key = entry_it->key,
@@ -1867,9 +1868,9 @@ private:
     }
     void eraseEntry(CacheEntries& cache_index, CacheEntryIterator entry_it) {
         if (cache_index.boundary_tree) {
-            if (auto* ranker = cache_index.boundary_tree->GdsRanker()) {
-                ranker->PushEvent(GdsMutationEvent{
-                    .kind = GdsMutationKind::kEntryErase,
+            if (auto* sink = cache_index.boundary_tree->MutationSink()) {
+                sink->Emit(PrefixMutationEvent{
+                    .kind = PrefixMutationKind::kEntryErase,
                     .tier = cache_index.boundary_entry_kind.tier,
                     .key = entry_it->key,
                 });
