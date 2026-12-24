@@ -241,7 +241,21 @@ FAR_PAGE = (1 << 31) // (PAGE * HEAD) + 1
 
 
 @pytest.mark.parametrize(
-    "prefix, page_base", [(52000, 0), (900, 0), (0, 0), (52000, FAR_PAGE)]
+    "prefix, page_base",
+    [
+        (52000, 0),
+        (900, 0),
+        # The last split always takes the block, even without cached keys.
+        (0, 0),
+        (1, 0),
+        (15, 0),
+        (16, 0),
+        (17, 0),
+        (2039, 0),
+        (2040, 0),
+        (2041, 0),
+        (52000, FAR_PAGE),
+    ],
 )
 def test_attention_takes_the_window_and_the_whole_block_for_every_row(
     prefix: int, page_base: int
