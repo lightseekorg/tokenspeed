@@ -30,6 +30,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod admission;
+use admission::Inputs;
+pub use admission::{EncodeSubmission, InputError, InputReservation};
+
 use bytes::Bytes;
 use tokio::{
     runtime::Handle,
@@ -331,6 +335,7 @@ struct ControlWaiter {
 }
 
 struct Shared {
+    inputs: Option<Inputs>,
     engines: Vec<Engine>,
     first_engine_index: u16,
     routing: Routing,
@@ -673,8 +678,35 @@ impl ClientListener {
     /// Must be called within a Tokio runtime; the client's background tasks
     /// run on it.
     pub async fn accept(self) -> Result<EngineClient> {
+        self.accept_with_window(None).await
+    }
+
+    /// Connect one encoder. Withdraw an overdue input after `release_timeout`
+    /// and close the connection if a second interval passes without a receipt.
+    pub async fn accept_encoder(self, release_timeout: Duration) -> Result<EngineClient> {
+        if self.config.num_engines != 1 || release_timeout.is_zero() {
+            return Err(Error::InvalidRequest(
+                "expected one encoder and a positive release timeout".into(),
+            ));
+        }
+        self.accept_with_window(Some(release_timeout)).await
+    }
+
+    async fn accept_with_window(self, release_timeout: Option<Duration>) -> Result<EngineClient> {
         let config = self.config;
-        let connected = handshake::accept(self.bound, &config).await?;
+        let connected = handshake::accept(self.bound, &config, release_timeout.is_some()).await?;
+        let inputs = if release_timeout.is_some() {
+            let ready = &connected.engines[0].ready;
+            let limit = connected
+                .encoder_capacity
+                .filter(|limit| ready.takes(REQUEST_ENCODE) && limit.items > 0 && limit.bytes > 0)
+                .ok_or_else(|| {
+                    Error::Handshake("encoder does not advertise encode_input_window_v1".into())
+                })?;
+            Some(Inputs::new(limit))
+        } else {
+            None
+        };
         let (input, input_recv) = connected.input.split();
         // One instant for the whole group: the no-report baseline is the
         // handshake's completion, not each map entry's own sampling.
@@ -692,6 +724,7 @@ impl ClientListener {
             .collect();
         let (closed_tx, _) = watch::channel(None);
         let shared = Arc::new(Shared {
+            inputs,
             engines,
             first_engine_index: config.first_engine_index,
             routing: config.routing,
@@ -704,10 +737,13 @@ impl ClientListener {
             round_robin: AtomicUsize::new(0),
             runtime: Handle::current(),
         });
-        let tasks = vec![
+        let mut tasks = vec![
             tokio::spawn(receive_outputs(shared.clone(), connected.output)),
             tokio::spawn(drain_input(input_recv)),
         ];
+        if let Some(limit) = release_timeout {
+            tasks.push(tokio::spawn(admission::watch_inputs(shared.clone(), limit)));
+        }
         Ok(EngineClient { shared, tasks })
     }
 }
@@ -1059,6 +1095,11 @@ impl EngineClient {
         if let Some(reason) = self.shared.closed() {
             return Err(Error::Unavailable(reason));
         }
+        if self.shared.inputs.is_some() {
+            return Err(Error::InvalidRequest(
+                "reserve inputs before bounded encode".into(),
+            ));
+        }
         self.shared.require(REQUEST_ENCODE)?;
         let engine =
             self.shared.round_robin.fetch_add(1, Ordering::Relaxed) % self.shared.engines.len();
@@ -1212,7 +1253,16 @@ async fn receive_outputs(shared: Arc<Shared>, mut output: PullSocket) {
                 return;
             }
         };
-        match EngineOutput::from_frames(&message.into_vec()) {
+        let frames = message.into_vec();
+        if let Some(inputs) = &shared.inputs {
+            if let Ok(ack) =
+                ts_wire::decode_frames::<ts_wire::frames::EncodeInputsReleased>(&frames)
+            {
+                inputs.release(ack, shared.first_engine_index);
+                continue;
+            }
+        }
+        match EngineOutput::from_frames(&frames) {
             Ok(EngineOutput::Batch(batch)) => {
                 if let Err(error) = shared.dispatch(*batch) {
                     warn!(%error, "invalid output batch closes the client");
@@ -1290,6 +1340,7 @@ mod tests {
         let (input, _input_recv) = socket.split();
         let (closed_tx, _) = watch::channel(None);
         let shared = Shared {
+            inputs: None,
             engines: vec![Engine {
                 info: EngineInfo {
                     index: 7,

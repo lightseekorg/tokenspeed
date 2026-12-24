@@ -237,6 +237,49 @@ memory for a copy on each rank while queued. Also allow for transport
 buffers and allocator rounding. For example, 170 video inputs of 96 MiB fit
 in the default budget and occupy 15.9 GiB of `/dev/shm` when shared.
 
+### Reserve encoder inputs at the frontend
+
+For one encoder worker, bind a `tokenspeed_engine.FrontendListener` with
+`num_engines=1` and call `listener.accept_encoder(release_timeout_s=300)`.
+Start the encoder and call `wait()` on the pending frontend. Registration
+requires an encoder advertising the [input limits](#encoder-input-limits).
+Existing frontends using `accept()` keep their one-way protocol.
+
+Pass one `EncodeRequest` per room with a prepared CPU tensor and token
+`offsets` covering the expected embedding rows. The frontend
+reserves the whole prompt before copying inline tensors, then charges the
+exact frame sizes before sending the first item. It can refuse at either
+step. Return a retryable error such as HTTP 429 for `EncoderOverloaded`.
+`EncoderInputTooLarge` means the prompt exceeds the worker's total limit.
+Budget separately for preprocessing and transport buffers.
+
+```python
+import asyncio
+
+from tokenspeed.runtime.epd.encode_worker import submit_encode_inputs
+
+rooms = [request.bootstrap_room for request in requests]
+submission = await submit_encode_inputs(frontend, requests)
+async def send_inputs():
+    await submission.wait_sent()
+
+try:
+    async with asyncio.TaskGroup() as group:
+        group.create_task(send_inputs())
+        await prefill(rooms)
+except BaseException:
+    submission.withdraw()
+    raise
+```
+
+Start prefill alongside the writes so it can publish destinations as items
+arrive. `wait_sent()` waits only for the writes. The frontend recovers space
+per item once all ranks have released its pixels. Choose a release timeout
+long enough for the upload, prefill rendezvous and forward queue. If an
+input exceeds that timeout, the frontend withdraws it. A second interval
+without a receipt closes the connection. `frontend.wait_closed()` reports
+the reason.
+
 ### Encoder embedding cache
 
 Each encode TP rank caches vision embeddings, including deepstack rows.

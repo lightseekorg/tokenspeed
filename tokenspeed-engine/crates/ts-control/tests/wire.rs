@@ -133,7 +133,18 @@ async fn an_encode_server_dials_its_frontend_and_takes_its_encode_requests() {
     let engine = thread::spawn(move || {
         let mut ready = ready();
         ready.declare_encoder();
-        EncodeIntake::connect(&handshake, 0, ready, Duration::from_secs(20)).unwrap()
+        let limit = ts_wire::handshake::EncoderCapacity {
+            items: 2,
+            bytes: 1024,
+        };
+        EncodeIntake::connect_with_capacity(
+            &handshake,
+            0,
+            ready,
+            Duration::from_secs(20),
+            Some(limit),
+        )
+        .unwrap()
     });
     let client = listener.accept().await.unwrap();
     let mut intake = engine.join().unwrap();
@@ -172,4 +183,235 @@ async fn an_encode_server_dials_its_frontend_and_takes_its_encode_requests() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+fn pixels(size: usize) -> EncodeRequest {
+    EncodeRequest {
+        rid: None,
+        http_worker_ipc: None,
+        request_id: "item".into(),
+        bootstrap_host: "localhost".into(),
+        bootstrap_port: 8998,
+        bootstrap_room: 41,
+        items: vec![ts_wire::MultimodalDataItem {
+            modality: ts_wire::Modality::Image,
+            hash: Some(5),
+            pad_value: None,
+            offsets: Some(vec![(0, 1)]),
+            feature: Some(ts_wire::Tensor {
+                dtype: "uint8".into(),
+                shape: vec![size as i64],
+                data: vec![1; size].into(),
+            }),
+            feature_shm: None,
+            model_specific_data: ts_wire::Dict::default(),
+            encoded: None,
+            encoded_deepstack: None,
+            encode_handshake: None,
+        }],
+    }
+}
+
+async fn encoder(timeout: Duration) -> (EngineClient, EncodeIntake) {
+    let listener = listener().await;
+    let handshake = listener.handshake_address().to_owned();
+    let engine = tokio::task::spawn_blocking(move || {
+        let mut ready = ready();
+        ready.declare_encoder();
+        let capacity = ts_wire::handshake::EncoderCapacity {
+            items: 2,
+            bytes: 1024,
+        };
+        EncodeIntake::connect_with_capacity(
+            &handshake,
+            0,
+            ready,
+            Duration::from_secs(20),
+            Some(capacity),
+        )
+        .unwrap()
+    });
+    let client = listener.accept_encoder(timeout).await.unwrap();
+    (client, engine.await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tracked_inputs_require_support_at_registration() {
+    let listener = listener().await;
+    let handshake = listener.handshake_address().to_owned();
+    let engine = thread::spawn(move || {
+        let mut ready = ready();
+        ready.declare_encoder();
+        let _intake = EncodeIntake::connect(&handshake, 0, ready, Duration::from_secs(20)).unwrap();
+    });
+    assert!(matches!(
+        listener.accept_encoder(Duration::from_secs(2)).await,
+        Err(ts_client::Error::Handshake(_))
+    ));
+    engine.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_prompts_share_one_encoder_limit() {
+    let (client, intake) = encoder(Duration::from_secs(10)).await;
+    let held = thread::scope(|scope| {
+        let threads: Vec<_> = (0..10)
+            .map(|_| scope.spawn(|| client.try_reserve_inputs(&[16, 16])))
+            .collect();
+        threads
+            .into_iter()
+            .filter_map(|task| match task.join().unwrap() {
+                Ok(held) => Some(held),
+                Err(ts_client::InputError::Overloaded) => None,
+                _ => panic!("unexpected admission error"),
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(held.len(), 1);
+    assert_eq!(client.pending_inputs(), Some((2, 32)));
+    drop(held);
+    assert_eq!(client.pending_inputs(), Some((0, 0)));
+    assert!(matches!(
+        client.try_reserve_inputs(&[u64::MAX, 1]),
+        Err(ts_client::InputError::InputTooLarge)
+    ));
+    assert!(client.encode(pixels(32)).await.is_err());
+    thread::spawn(move || drop(intake)).join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn encoder_credit_returns_on_receipt_even_if_the_send_waiter_is_dropped() {
+    let (client, mut intake) = encoder(Duration::from_secs(10)).await;
+    let request = pixels(600);
+    let bytes = ts_wire::encode_frames(&request)
+        .iter()
+        .map(|f| f.len() as u64)
+        .sum();
+    let mut submission = client
+        .try_reserve_inputs(&[600])
+        .unwrap()
+        .submit(std::slice::from_ref(&request))
+        .unwrap();
+    drop(submission.wait_sent());
+    let received = intake.receive(Duration::from_secs(3));
+    let ticket = u64::from_le_bytes(received[0][1].as_ref().try_into().unwrap());
+    assert_eq!(
+        ts_wire::decode_frames::<EncodeRequest>(&received[0][2..]).unwrap(),
+        request
+    );
+    assert_eq!(client.pending_inputs(), Some((1, bytes)));
+    submission.withdraw();
+    let cancel = intake.receive(Duration::from_secs(3));
+    assert_eq!(
+        &cancel[0][0][..],
+        &[ts_wire::frames::REQ_TYPE_ENCODE_WITHDRAW]
+    );
+    assert_eq!(cancel[0][1], received[0][1]);
+    assert!(matches!(
+        client.try_reserve_inputs(&[512]),
+        Err(ts_client::InputError::Overloaded)
+    ));
+    intake.inputs_released(vec![ticket, ticket]).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while client.pending_inputs() != Some((0, 0)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(client.try_reserve_inputs(&[512, 512]).is_ok());
+    thread::spawn(move || drop(intake)).join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn immediate_withdrawal_refunds_unsent_items_and_cancels_every_write() {
+    let (client, mut intake) = encoder(Duration::from_secs(10)).await;
+    for _ in 0..32 {
+        let mut second = pixels(16);
+        second.bootstrap_room = 42;
+        let mut submission = client
+            .try_reserve_inputs(&[16, 16])
+            .unwrap()
+            .submit(&[pixels(16), second])
+            .unwrap();
+        let sent = submission.wait_sent();
+        submission.withdraw();
+        let _ = sent.await;
+        let mut writes = std::collections::HashSet::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.pending_inputs() != Some((0, 0)) {
+            assert!(Instant::now() < deadline, "cancel left an input charged");
+            for frames in intake.receive(Duration::from_millis(5)) {
+                let ticket = u64::from_le_bytes(frames[1].as_ref().try_into().unwrap());
+                match frames[0][0] {
+                    ts_wire::frames::REQ_TYPE_ENCODE_TRACKED => assert!(writes.insert(ticket)),
+                    ts_wire::frames::REQ_TYPE_ENCODE_WITHDRAW => {
+                        assert!(writes.remove(&ticket));
+                        intake.inputs_released(vec![ticket]).unwrap();
+                    }
+                    kind => panic!("unexpected message {kind}"),
+                }
+            }
+        }
+        assert!(writes.is_empty());
+    }
+    thread::spawn(move || drop(intake)).join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_input_can_retire_after_automatic_withdrawal() {
+    let (client, mut intake) = encoder(Duration::from_millis(500)).await;
+    client
+        .try_reserve_inputs(&[16])
+        .unwrap()
+        .submit(&[pixels(16)])
+        .unwrap()
+        .wait_sent()
+        .await
+        .unwrap();
+    let mut messages = intake.receive(Duration::from_secs(3));
+    if messages.len() == 1 {
+        messages.extend(intake.receive(Duration::from_secs(3)));
+    }
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        &messages[1][0][..],
+        &[ts_wire::frames::REQ_TYPE_ENCODE_WITHDRAW]
+    );
+    assert_eq!(messages[0][1], messages[1][1]);
+    let ticket = u64::from_le_bytes(messages[0][1].as_ref().try_into().unwrap());
+    assert_eq!(client.pending_inputs().unwrap().0, 1);
+    intake.inputs_released(vec![ticket]).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while client.pending_inputs() != Some((0, 0)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(client.try_reserve_inputs(&[1, 1]).is_ok());
+    thread::spawn(move || drop(intake)).join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_receipt_closes_the_client_without_refunding_an_outstanding_input() {
+    let (client, intake) = encoder(Duration::from_millis(100)).await;
+    client
+        .try_reserve_inputs(&[70])
+        .unwrap()
+        .submit(&[pixels(70)])
+        .unwrap()
+        .wait_sent()
+        .await
+        .unwrap();
+    let reason = tokio::time::timeout(Duration::from_secs(5), client.wait_closed())
+        .await
+        .unwrap();
+    assert!(reason.to_string().contains("release timed out"));
+    assert_eq!(client.pending_inputs().unwrap().0, 1);
+    assert!(matches!(
+        client.try_reserve_inputs(&[8]),
+        Err(ts_client::InputError::Client(_))
+    ));
+    thread::spawn(move || drop(intake)).join().unwrap();
 }
