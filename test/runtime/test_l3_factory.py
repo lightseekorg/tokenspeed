@@ -277,6 +277,19 @@ def test_settings_separate_the_qsa_bf16_prefill_scratch(construction):
 
 
 @pytest.mark.parametrize("for_peer", [False, True], ids=["l3", "peer"])
+def test_cache_identity_rejects_model_override_of_numerics(construction, for_peer):
+    class ConflictingConfig(Qwen3Config):
+        def kv_producer_options(self, args, *, quantization):
+            return {"numerics": "auto"}
+
+    args, model, _, kwargs = construction
+    args.numerics = "rl-bitwise"
+    model.hf_config = ConflictingConfig()
+    with pytest.raises(ValueError, match="numerics"):
+        cache_deployment_id(args, model, None, for_peer=for_peer, **kwargs)
+
+
+@pytest.mark.parametrize("for_peer", [False, True], ids=["l3", "peer"])
 def test_muse_cache_identity_tracks_owned_prefill(construction, for_peer, request):
     from test.runtime.test_muse_spark_monokernel_seam import _config, _mapping
 
