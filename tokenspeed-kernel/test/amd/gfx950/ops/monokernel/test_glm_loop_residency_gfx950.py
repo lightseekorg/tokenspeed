@@ -28,9 +28,17 @@ import re
 
 import pytest
 import torch
-from test_glm_loop_attn_front_gfx950 import _index_inputs, _inputs
-from tokenspeed_kernel_amd._triton import gluon, triton
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import attn_layer, moe_ffn
+from utils import is_cdna4
+
+if not is_cdna4():
+    pytest.skip("AMD CDNA4 is required", allow_module_level=True)
+
+from test_glm_loop_attn_front_gfx950 import _index_inputs, _inputs  # noqa: E402
+from tokenspeed_kernel_amd._triton import gluon, triton  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (  # noqa: E402
+    attn_layer,
+    moe_ffn,
+)
 
 _COMPUTE_UNITS = 256
 _SIMDS = 4

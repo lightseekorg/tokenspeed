@@ -23,9 +23,16 @@ import re
 
 import pytest
 import torch
-from tokenspeed_kernel_amd._triton import gluon, triton
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import attn_layer as front
+from utils import assert_no_triton_compile, is_cdna4
+
+if not is_cdna4():
+    pytest.skip("AMD CDNA4 is required", allow_module_level=True)
+
+from tokenspeed_kernel_amd._triton import gluon, triton  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, trace  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (  # noqa: E402
+    attn_layer as front,
+)
 
 
 def _inputs(rows, init):
@@ -637,8 +644,6 @@ def _check_index_gemvs(inputs, weights, buffers, plan):
 @pytest.mark.parametrize("diagnostic", [False, True])
 @pytest.mark.parametrize("kind", ["S", "I", "Ib"])
 def test_regular_parity_on_dirty_scratch(rows, diagnostic, kind):
-    from utils import assert_no_triton_compile, is_cdna4
-
     if not torch.cuda.is_available() or not is_cdna4():
         pytest.skip("Requires gfx950")
     plan = front.attn_front_plan(
@@ -719,8 +724,6 @@ def test_regular_parity_on_dirty_scratch(rows, diagnostic, kind):
 
 @pytest.mark.parametrize("kind", ["S", "I"])
 def test_large_cache_offset(kind):
-    from utils import is_cdna4
-
     if not torch.cuda.is_available() or not is_cdna4():
         pytest.skip("Requires gfx950")
     inputs = _gpu_inputs(1, kind)

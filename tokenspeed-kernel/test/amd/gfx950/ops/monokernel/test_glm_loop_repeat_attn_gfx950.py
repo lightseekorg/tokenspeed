@@ -23,8 +23,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel_amd._triton import gluon, triton
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (
+from utils import is_cdna4
+
+if not is_cdna4():
+    pytest.skip("AMD CDNA4 is required", allow_module_level=True)
+
+from tokenspeed_kernel_amd._triton import gluon, triton  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (  # noqa: E402
     repeat_attn,
     repeat_value,
 )

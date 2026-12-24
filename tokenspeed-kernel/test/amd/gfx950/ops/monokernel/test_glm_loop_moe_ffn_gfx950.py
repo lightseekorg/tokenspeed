@@ -26,15 +26,19 @@ import re
 import pytest
 import torch
 from tokenspeed_kernel.ops.moe.gluon import tile_w13
-from tokenspeed_kernel_amd._triton import gluon, triton
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (
+from utils import assert_no_triton_compile, is_cdna4
+
+if not is_cdna4():
+    pytest.skip("AMD CDNA4 is required", allow_module_level=True)
+
+from tokenspeed_kernel_amd._triton import gluon, triton  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck, trace  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (  # noqa: E402
     moe_ffn,
     moe_mlp,
     routed_mlp,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag
-from utils import assert_no_triton_compile, is_cdna4
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
 
 
 @pytest.mark.parametrize("rows", [1, 4, 8, 16])
