@@ -34,6 +34,8 @@ import numpy as np
 import pytest
 import torch
 
+from tokenspeed.runtime.distributed.comm_backend.nccl import NcclBackend
+from tokenspeed.runtime.distributed.comm_backend.registry import set_global_backend
 from tokenspeed.runtime.utils import torch_memory_saver_adapter as adapter
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
@@ -3133,6 +3135,13 @@ def _check_packed_mha_lengths_on_cuda():
         indptr.copy_(torch.tensor(next_starts, dtype=torch.int64))
 
 
+class _MirroredPeerBackend(NcclBackend):
+    """The process group this test lacks: a peer whose rows equal this rank's."""
+
+    def all_gather_single(self, output, input, group):
+        output.view(len(group), *input.shape).copy_(input)
+
+
 def _check_shared_draft_workspace_on_cuda(runtime_kind):
     from test.runtime.block_draft_test_utils import make_greedy_block
 
@@ -3182,7 +3191,9 @@ def _check_shared_draft_workspace_on_cuda(runtime_kind):
             drafter.vocab_size = vocab
             drafter.logits_processor = model.logits_processor
             drafter.bind_memory_saver_adapter(saver)
-            states, slots = bind_greedy_block(drafter, rows, width, vocab, "cuda")
+            states, slots = bind_greedy_block(
+                drafter, rows, width, vocab, "cuda", point_proposals=False
+            )
             hidden = torch.randn(
                 rows, width, config.hidden_size, dtype=torch.bfloat16, device="cuda"
             )
@@ -3190,12 +3201,22 @@ def _check_shared_draft_workspace_on_cuda(runtime_kind):
         drafter.wire_target(model)
     else:
         vocab = 128
+        # The sharded point walk runs as rank 0 of two, its peer mirrored.
+        shards = 2 if runtime_kind == "dspark_point_shard" else 1
+        if shards > 1:
+            set_global_backend(_MirroredPeerBackend())
         with saver.named_region("runtime_states"):
             drafter, states, slots = make_greedy_block(
-                runtime_kind, rows, width, vocab, "cuda"
+                runtime_kind.split("_")[0],
+                rows,
+                width,
+                vocab,
+                "cuda",
+                point_proposals="_point" in runtime_kind,
+                vocab_shards=shards,
             )
             logits = torch.randn(
-                width - 1, rows, vocab, dtype=torch.bfloat16, device="cuda"
+                width - 1, rows, vocab // shards, dtype=torch.bfloat16, device="cuda"
             )
             hidden = logits.new_empty(rows, width, 0)
     with saver.named_region("runtime_states"):
@@ -3203,19 +3224,38 @@ def _check_shared_draft_workspace_on_cuda(runtime_kind):
             rows, width
         )
         out = torch.empty_like(anchors)
-    retained = [
-        states.draft_probs,
-        states.draft_sample_ids,
-        drafter.draft_sampler._gumbel_out,
-    ]
+    if "_point" in runtime_kind:
+        # Point proposals keep no q; the greedy walk's workspace is the scratch.
+        retained = [
+            states.draft_sample_ids,
+            drafter._greedy_workspace.keys,
+            drafter._greedy_workspace.arrivals,
+        ]
+        assert (drafter._greedy_keys is not None) == (runtime_kind != "dspark_point")
+        if drafter._greedy_keys is not None:
+            retained += [drafter._greedy_keys, drafter._greedy_gathered_keys]
+    else:
+        retained = [
+            states.draft_probs,
+            states.draft_sample_ids,
+            drafter.draft_sampler._gumbel_out,
+        ]
     if runtime_kind == "inkling2":
         retained.append(drafter._step_logits_buf)
 
     def propose(count):
-        states.reset_draft_probs(slots)
         kwargs = (
             {} if runtime_kind == "inkling2" else {"block_logits": logits[:, :count]}
         )
+        if "_point" in runtime_kind:
+            drafter._sample_block(
+                hidden[:count], anchors[:count], out[:count], **kwargs
+            )
+            # The executor records point proposals when it publishes the window.
+            states.record_draft_samples(slots[:count], out[:count, 1:], step=0)
+            assert not states.invalid_draft_rows(slots[:count], out[:count, 1:]).any()
+            return out[:count].cpu()
+        states.reset_draft_probs(slots)
         drafter._sample_block(hidden[:count], anchors[:count], out[:count], **kwargs)
         assert not states.invalid_draft_rows(slots[:count], out[:count, 1:]).any()
         q = torch.nn.functional.one_hot(out[:count, 1:].long(), vocab).float()
@@ -3260,7 +3300,10 @@ def test_packed_mha_graph_lengths_survive_repeated_release():
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-@pytest.mark.parametrize("runtime_kind", ["dflash", "dspark", "inkling2"])
+@pytest.mark.parametrize(
+    "runtime_kind",
+    ["dflash", "dspark", "dspark_point", "dspark_point_shard", "inkling2"],
+)
 def test_shared_draft_scratch_survives_sleep_with_zero_ordinary_bytes(runtime_kind):
     memory_saver = pytest.importorskip("torch_memory_saver")
     with memory_saver.configure_subprocess():
