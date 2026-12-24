@@ -69,10 +69,12 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (  # noqa: E4
     gluon_mxfp4_moe_sort_histogram_prefix_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (  # noqa: E402
+    gluon_mxfp4_moe_stage1_e2m1_wide_gfx950,
     gluon_mxfp4_moe_stage1_kernel,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (  # noqa: E402
     gluon_mxfp4_moe_stage2_1x2_kernel,
+    gluon_mxfp4_moe_stage2_e2m1_wide_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (  # noqa: E402
     _local_route_map_kernel,
@@ -1198,6 +1200,8 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
         _moe_sorting_stage2_kernel,
         _moe_sorting_stage3_kernel,
         _moe_sorting_stage4_kernel,
+        gluon_mxfp4_moe_stage1_e2m1_wide_gfx950,
+        gluon_mxfp4_moe_stage2_e2m1_wide_gfx950,
         gluon_mxfp4_moe_stage1_kernel,
         gluon_mxfp4_moe_stage2_1x2_kernel,
         _gather_package_cdna4_scale_kernel,
@@ -1226,6 +1230,9 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
     if ep_size == 1:
         # Exercise every density-selected row tile with an unwarmed token tail.
         row_counts = (*row_counts[:-2], 263, 1031, 2055, 4103, *row_counts[-2:])
+    if ep_size == 4:
+        # Cover partial and full scatter tiles and the return to multiple chunks.
+        row_counts = (*row_counts[:-2], 258, 287, 288, 289, 291, *row_counts[-2:])
     for rows in row_counts:
         if rows == 53:
             warmup(128)
