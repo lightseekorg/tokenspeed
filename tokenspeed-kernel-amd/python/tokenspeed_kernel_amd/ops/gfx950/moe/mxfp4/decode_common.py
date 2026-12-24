@@ -625,12 +625,70 @@ def _route_groups_from_ids(
 
 
 @gluon.jit
+def _packed_route_members(
+    route_expert,
+    expert,
+    part,
+    count,
+    BLOCK_M: gl.constexpr,
+    member_layout: gl.constexpr,
+):
+    """Find each member by searching at most 64 runs of 16 consecutive routes."""
+    ROUTE_BLOCK: gl.constexpr = route_expert.shape[0]
+    layout: gl.constexpr = _route_layout(gl.num_warps())
+    # Each run has at most sixteen slots. Add a high count per hit,
+    # keeping the hit mask in the low 16 bits. The scan is over runs.
+    RUN: gl.constexpr = 16
+    RUNS: gl.constexpr = ROUTE_BLOCK // RUN
+    gl.static_assert(ROUTE_BLOCK == 256 or ROUTE_BLOCK == 512 or ROUTE_BLOCK == 1024)
+    route = gl.arange(0, ROUTE_BLOCK, layout=layout)
+    tag = 65536 + (1 << (route % RUN))
+    hits = gl.where(route_expert == expert, tag, 0)
+    runs = gl.sum(hits.reshape((RUNS, RUN)), 1)
+    runs = gl.convert_layout(runs, layout)
+    number = runs >> 16
+    begin = gl.cumsum(number, 0) - number
+    cols: gl.constexpr = gl.SliceLayout(0, member_layout)
+    rows: gl.constexpr = gl.SliceLayout(1, member_layout)
+    member = gl.arange(0, BLOCK_M, layout=rows)
+    target = part * BLOCK_M + gl.where(member < count, member, 0)
+    begin = gl.convert_layout(begin, cols)
+    number = gl.convert_layout(number, cols)
+    run = gl.arange(0, RUNS, layout=cols)
+    bits = gl.convert_layout(runs & 65535, cols)
+    offset = target[:, None] - begin[None, :]
+    # One run contains the requested match. Its ordinal fits in 4 bits.
+    key = gl.sum(
+        gl.where(
+            (offset >= 0) & (offset < number[None, :]),
+            ((run << 20) | bits)[None, :] | ((offset & 15) << 16),
+            0,
+        ),
+        1,
+    )
+    key = gl.convert_layout(key, layout)
+    mask = key & 65535
+    nth = (key >> 16) & 15
+    chosen = (key >> 20) * RUN
+    # Binary selection preserves route order, including repeated IDs.
+    for i in gl.static_range(4):
+        low = RUN >> (i + 1)
+        nlow = gl.extra.libdevice.popc((mask & ((1 << low) - 1)).to(gl.int32))
+        right = nth >= nlow
+        chosen = gl.where(right, chosen + low, chosen)
+        mask = gl.where(right, mask >> low, mask)
+        nth = gl.where(right, nth - nlow, nth)
+    return chosen
+
+
+@gluon.jit
 def _group_routes(
     route_expert,
     counts,
     first_group,
     group,
     BLOCK_M: gl.constexpr,
+    PACK_MEMBERS: gl.constexpr,
 ):
     """Return one group's local expert, route count, and padded routes.
 
@@ -652,16 +710,24 @@ def _group_routes(
     count = gl.minimum(
         gl.sum(gl.where(in_group, counts, 0), 0) - part * BLOCK_M, BLOCK_M
     )
-    selected = (route_expert == expert).to(gl.int32)
-    # Each selected route's position in the group; routes of other experts
-    # and of the expert's other groups fall outside [0, BLOCK_M).
-    rank = gl.where(
-        selected != 0, gl.cumsum(selected, 0) - selected - part * BLOCK_M, BLOCK_M
-    )
-    route = gl.arange(0, ROUTE_BLOCK, layout=layout)
-    first = gl.min(gl.where(rank == 0, route, ROUTE_BLOCK), 0)
-    rank = gl.convert_layout(rank, gl.SliceLayout(0, member_layout))[None, :]
-    route = gl.arange(0, ROUTE_BLOCK, layout=gl.SliceLayout(0, member_layout))[None, :]
-    row = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, member_layout))
-    routes = gl.sum(gl.where(rank == row[:, None], route, 0), 1)
-    return expert, count, gl.where(row < count, routes, first)
+    if PACK_MEMBERS:
+        routes = _packed_route_members(
+            route_expert, expert, part, count, BLOCK_M, member_layout
+        )
+    else:
+        selected = (route_expert == expert).to(gl.int32)
+        # Each selected route's position in the group; routes of other experts
+        # and of the expert's other groups fall outside [0, BLOCK_M).
+        rank = gl.where(
+            selected != 0, gl.cumsum(selected, 0) - selected - part * BLOCK_M, BLOCK_M
+        )
+        route = gl.arange(0, ROUTE_BLOCK, layout=layout)
+        first = gl.min(gl.where(rank == 0, route, ROUTE_BLOCK), 0)
+        rank = gl.convert_layout(rank, gl.SliceLayout(0, member_layout))[None, :]
+        route = gl.arange(0, ROUTE_BLOCK, layout=gl.SliceLayout(0, member_layout))[
+            None, :
+        ]
+        row = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, member_layout))
+        routes = gl.sum(gl.where(rank == row[:, None], route, 0), 1)
+        routes = gl.where(row < count, routes, first)
+    return expert, count, routes

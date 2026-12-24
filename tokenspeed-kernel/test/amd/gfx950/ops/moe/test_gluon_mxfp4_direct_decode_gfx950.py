@@ -1226,6 +1226,8 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
     if ep_size == 1:
         # Exercise every density-selected row tile with an unwarmed token tail.
         row_counts = (*row_counts[:-2], 263, 1031, 2055, 4103, *row_counts[-2:])
+    if ep_size == 4:
+        row_counts = tuple(sorted((*row_counts, 95, 96)))
     for rows in row_counts:
         if rows == 53:
             warmup(128)
@@ -1355,6 +1357,12 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                     == _max_padded_route_capacity(rows * 8, local_experts, 32)
                     == (3488 if local_experts == 64 else 2496)
                 )
+            elif phase == 0 and (ep_size, rows) in ((1, 65), (4, 96)):
+                # One 16-slot run straddles a group boundary at hit 17 or 33.
+                # Hit 33 starts the final group alone.
+                ids.copy_(torch.arange(128, 136, device="cuda").expand(rows, 8))
+                ids[1:34:2, 0] = expert_start
+                ids[2:34:2, 7] = expert_start
             elif phase == 0:
                 ids.copy_(
                     torch.arange(expert_start, expert_start + 8, device="cuda").expand(

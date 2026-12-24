@@ -491,8 +491,25 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
                 plan_routes + group * BLOCK_M + gl.minimum(member, count - 1)
             )
         else:
+            # The scan fits in one subgroup. Packing slowed the EP4
+            # 16-row tiles at a route capacity of 64.
+            pack_members: gl.constexpr = (
+                TOPK == 8
+                and gl.num_warps() == 4
+                and (
+                    (
+                        NUM_EXPERTS == 64
+                        and BLOCK_M == 32
+                        and (MAX_ROWS == 64 or MAX_ROWS == 128)
+                    )
+                    or (
+                        NUM_EXPERTS == 256
+                        and (MAX_ROWS == 32 or MAX_ROWS == 64 or MAX_ROWS == 128)
+                    )
+                )
+            )
             expert, count, members = _group_routes(
-                route_expert, counts, first_group, group, BLOCK_M
+                route_expert, counts, first_group, group, BLOCK_M, pack_members
             )
             if n == 0:
                 # Stage 2 reads this grouping instead of rebuilding it.
@@ -610,7 +627,7 @@ def gluon_mxfp4_moe_route_groups_gfx950(
         _store_route_map(route_map, group_count, route_expert, groups, rows, TOPK)
     for group in range(gl.program_id(0), groups, gl.num_programs(0)):
         expert, count, members = _group_routes(
-            route_expert, counts, first_group, group, BLOCK_M
+            route_expert, counts, first_group, group, BLOCK_M, False
         )
         _store_group(
             plan_routes, plan_descriptors, group, expert, count, members, BLOCK_M
