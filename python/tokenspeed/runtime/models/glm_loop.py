@@ -617,6 +617,17 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
         is_multimodal_active: bool = True,
         mm_attention_backend: str | None = None,
     ) -> None:
+        # Layerwise transfer needs one step for each cache layer, in id order.
+        # A repeat visit records none, and the last layers run after it.
+        if (
+            get_hf_text_config(config).loop_cycles > 1
+            and global_server_args_dict["disaggregation_mode"] == "prefill"
+            and global_server_args_dict["disaggregation_layerwise_interval"] > 0
+        ):
+            raise NotImplementedError(
+                "GLM-5.4 does not support layerwise cache transfer; pass "
+                "--disaggregation-layerwise-interval 0"
+            )
         super().__init__(
             get_hf_text_config(config),
             mapping,

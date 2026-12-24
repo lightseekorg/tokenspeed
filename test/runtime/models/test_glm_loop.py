@@ -359,6 +359,7 @@ def test_eager_prefill_after_full_chunk_startup(tmp_path, monkeypatch):
         chunked_prefill_size=2048,
         comm_fusion_max_num_tokens=2048,
         disaggregation_mode="prefill",
+        disaggregation_layerwise_interval=0,
         enforce_eager=True,
         disable_autotune=True,
         disable_kvstore=True,
@@ -731,6 +732,43 @@ def test_loop_boundaries_reduce_pending_layer_outputs(monkeypatch, fused):
         expected = hidden_1 + beta(gates[1], hidden_1) * loop
     expected = expected + torch.tensor([5.0, 0.0, 0.0, 0.0])
     torch.testing.assert_close(hidden, expected.expand(3, -1))
+
+
+@pytest.mark.parametrize(
+    "mode,interval,cycles,rejects",
+    [
+        ("prefill", 1, 2, True),
+        ("prefill", 0, 2, False),
+        ("decode", 1, 2, False),
+        ("prefill", 1, 1, False),
+    ],
+)
+def test_layerwise_cache_transfer_is_refused(
+    monkeypatch, mode, interval, cycles, rejects
+):
+    monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", mode)
+    monkeypatch.setitem(
+        global_server_args_dict, "disaggregation_layerwise_interval", interval
+    )
+    monkeypatch.setattr(
+        glm_loop.GlmMoeDsaForCausalLM,
+        "__init__",
+        lambda self, *args, **kwargs: torch.nn.Module.__init__(self),
+    )
+
+    def build():
+        config = GlmLoopConfig(text_config=_text_config(loop_cycles=cycles))
+        return glm_loop.GlmLoopForConditionalGeneration(
+            config, None, None, is_multimodal_active=False
+        )
+
+    if rejects:
+        with pytest.raises(
+            NotImplementedError, match="--disaggregation-layerwise-interval 0"
+        ):
+            build()
+    else:
+        build()
 
 
 def test_monokernel_rejects_sharded_kv():
