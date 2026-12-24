@@ -1180,7 +1180,12 @@ if current_platform().is_amd:
         select_width = next(width for width in (512, 1024, 2048) if width >= topk)
         # Owned rows are a fraction of the table-wide scores buffer.
         offsets, _ = gluon_dsa_row_bounded_logical_topk_gfx950(
-            scores, None, lengths, topk=select_width, ascending=ascending
+            scores,
+            None,
+            lengths,
+            topk=select_width,
+            ascending=ascending,
+            warm_variants=is_warming_up(),
         )
         if select_width != topk:
             # Small generic/test top-k counts refine only this bounded

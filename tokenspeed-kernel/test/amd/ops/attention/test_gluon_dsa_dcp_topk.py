@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -171,6 +171,30 @@ def test_row_bounded_topk_reads_rows_past_int32_offsets():
     assert (counts[:-tail] == 0).all()
     for row in range(rows - tail, rows):
         _assert_row_topk(logits, offsets, counts, lengths, row, topk)
+
+
+@pytest.mark.parametrize("ascending", [False, True])
+def test_row_bounded_topk_warmup_covers_every_row_count(ascending):
+    topk, width = 2048, 8192
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+
+    def run(rows, warm_variants=False):
+        gluon_dsa_row_bounded_logical_topk_gfx950(
+            torch.zeros((rows, width), device="cuda"),
+            None,
+            torch.full((rows,), width, device="cuda", dtype=torch.int32),
+            topk=topk,
+            ascending=ascending,
+            warm_variants=warm_variants,
+        )
+
+    assert_warmup_covers(
+        (sparse_mla._dsa_oneblock_manual_radix_topk_kernel,)
+        + ((sparse_mla._dsa_sort_topk_kernel,) if ascending else ()),
+        lambda: run(1, warm_variants=True),
+        run,
+        (1, cus, cus + 1),
+    )
 
 
 # K3.1's cache geometry: 64-token index pages inside 128-token cache blocks,

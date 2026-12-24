@@ -6160,6 +6160,7 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
     out: torch.Tensor | None = None,
     lens_out: torch.Tensor | None = None,
     ascending: bool = False,
+    warm_variants: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """:func:`gluon_dsa_logical_topk_gfx950` for rows whose ranges are far
     narrower than ``logits``, such as KVP ranks' owned candidates in a
@@ -6175,7 +6176,9 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
     a launch filling zeros to say so. Without ``ascending`` the order of a
     row's columns and the choice among scores that tie at the cutoff can
     differ from launch to launch. With it the columns ascend and the tied ones
-    follow FlashInfer's order, for one more launch.
+    follow FlashInfer's order, for one more launch. ``warm_variants`` also
+    compiles, without launching, the selection at the residency another row
+    count picks.
     """
     topk = int(topk)
     out, lens_out = _check_logical_topk_args(
@@ -6199,7 +6202,8 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
             lens_out=lens_out,
             emit_positions=False,
         )
-    _dsa_oneblock_topk_indices(
+    select = partial(
+        _dsa_oneblock_topk_indices,
         logits,
         # No block table outside decode; any int32 pointer stands in.
         row_ends,
@@ -6215,8 +6219,11 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
         plan=_ROW_BOUNDED_ONEBLOCK_PLAN,
         out=out,
         lens_out=lens_out,
-        compile_only=False,
     )
+    if warm_variants:
+        for waves_per_eu in (0, _ONEBLOCK_SHARED_CU_WAVES_PER_EU):
+            select(compile_only=True, waves_per_eu=waves_per_eu)
+    select(compile_only=False)
     if ascending:
         _sort_topk_rows(
             out,

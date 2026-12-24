@@ -739,7 +739,12 @@ def _standard_cache_logits_body(
 # bounds at any row offset, and the slots may start anywhere in a history buffer.
 @gluon.jit(
     do_not_specialize=("logits_stride", "workspace_rows"),
-    do_not_specialize_on_alignment=("kv_workspace_slots", "row_starts", "row_ends"),
+    do_not_specialize_on_alignment=(
+        "kv_workspace_slots",
+        "row_starts",
+        "row_ends",
+        "block_table",
+    ),
 )
 def gluon_dsa_prefill_topk_standard_gfx950(
     q,
