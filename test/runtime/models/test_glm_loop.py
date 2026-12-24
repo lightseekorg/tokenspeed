@@ -64,7 +64,12 @@ from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
 from tokenspeed.runtime.layers.rotary_embedding import RotaryEmbedding
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
-from tokenspeed.runtime.models.glm5 import GlmDsaDecodeTopK, GlmDsaPrefillTopK
+from tokenspeed.runtime.models.glm5 import (
+    GlmDsaDecodeTopK,
+    GlmDsaIndexer,
+    GlmDsaIndexerOutput,
+    GlmDsaPrefillTopK,
+)
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.server_args import (
     PortArgs,
@@ -861,6 +866,34 @@ def test_router_logits_are_fp32_on_both_moe_routes(target, monkeypatch, mega_moe
     layer.resolve_mlp("")
     assert built["float32_router_logits"] is True
     assert ("mega_moe_capacity" in built) == mega_moe
+
+
+def test_prefill_topk_warmup_takes_the_indexer_weight_dtype(target, monkeypatch):
+    attn = target.model.layers[0].self_attn
+    rows = torch.zeros((1, 32, 128), dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        GlmDsaIndexer,
+        "forward",
+        lambda *args: GlmDsaIndexerOutput(query=rows, key=rows, weights=rows[..., 0]),
+    )
+    monkeypatch.setattr(glm_loop, "hadamard_transform", lambda x, scale: x)
+    monkeypatch.setattr(glm_loop, "mm", lambda x, weight, *, out_dtype: x.to(out_dtype))
+    served = attn.indexer(rows[0], None, None)
+    warmed = {}
+    monkeypatch.setattr(
+        attn, "_score_prefill_topk_rows", lambda **kwargs: warmed.update(kwargs)
+    )
+    attn.warmup_prefill_index_topk(
+        SimpleNamespace(
+            get_index_k_buffer=lambda layer_id: torch.zeros(1),
+            index_k_page_size=64,
+            index_k_format=None,
+        ),
+        activation_dtype=torch.bfloat16,
+        placement=None,
+    )
+    assert warmed["query"].dtype == served.query.dtype
+    assert warmed["weights"].dtype == served.weights.dtype == torch.float32
 
 
 def test_monokernel_switch(target, caplog):

@@ -267,6 +267,7 @@ class GlmLoopIndexer(GlmDsaIndexer):
 
 class GlmLoopAttention(GlmMoeDsaAttention):
     indexer_cls = GlmLoopIndexer
+    index_weights_dtype = torch.float32
     resolve_rotary_emb = staticmethod(_resolve_glm_loop_rotary_emb)
 
     def __init__(self, **kwargs) -> None:

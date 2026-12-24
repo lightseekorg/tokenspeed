@@ -577,6 +577,8 @@ class GlmDsaSparseAttentionMixin:
     group_value_streams: bool = False
     # Registry features the prefill top-k leaf must declare.
     indexer_topk_features: frozenset[str] = frozenset()
+    # The indexer's head-weight dtype, or None for the activation dtype.
+    index_weights_dtype: torch.dtype | None = None
 
     def _scorer_index_query(
         self,
@@ -1387,7 +1389,9 @@ class GlmDsaSparseAttentionMixin:
         query = torch.zeros((1, heads, head_dim), dtype=activation_dtype, device=device)
         # The indexer's head weights are a strided view of its key projection.
         weights = torch.zeros(
-            (1, head_dim + heads), dtype=activation_dtype, device=device
+            (1, head_dim + heads),
+            dtype=self.index_weights_dtype or activation_dtype,
+            device=device,
         )[:, head_dim:]
         candidate_lens_cpu = torch.full((1,), keys, dtype=torch.int32)
         self._score_prefill_topk_rows(
