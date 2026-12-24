@@ -528,6 +528,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     # The layer classes with --decode-monokernel.
     MONOKERNEL_ATTENTION_LAYER_CLS = Qwen4ExpMonokernelAttentionDecoderLayer
     MONOKERNEL_LINEAR_LAYER_CLS = Qwen4ExpMonokernelLinearDecoderLayer
+    # Its own forward has no final-norm tap, unlike the Qwen3.5 base loop.
+    taps_final_norm_residual = False
 
     def decoder_layer_cls(self, layer_type: str) -> type:
         if not self._decode_monokernel():
@@ -979,6 +981,8 @@ class _Qwen4ExpAuxCaptureMixin:
 
 class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
     """Text-only Qwen4-Exp entry class."""
+
+    supports_packed_verify = False
 
     bind_checkpoint_dir = bind_checkpoint_dir
     model_cls = Qwen4ExpModel

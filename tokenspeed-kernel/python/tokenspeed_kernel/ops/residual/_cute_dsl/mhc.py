@@ -52,7 +52,7 @@ def _supports_device(device: torch.device) -> bool:
     if not (
         device.type == "cuda"
         and current_platform().is_nvidia
-        and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
+        and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3), (10, 7))
         and has_optional_package("cutlass", "cutlass.cute", "tvm_ffi")
     ):
         return False
@@ -206,7 +206,7 @@ def try_mhc_decode_boundary(
     features={"cuda_graph"},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     signatures=frozenset({_FORMAT}),

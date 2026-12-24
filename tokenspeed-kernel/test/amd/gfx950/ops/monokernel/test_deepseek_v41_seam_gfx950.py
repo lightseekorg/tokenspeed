@@ -24,14 +24,13 @@ a launch from the attention output, fed by wob's tiled partials."""
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -88,11 +87,11 @@ def _partial(rows, launch, rank, device):
     return (torch.randn(rows, FLASH_TP4.hidden, generator=g) / 4).bfloat16().to(device)
 
 
-def _worker(rank, port, rows, chain):
+def _worker(rank, init_method, rows, chain):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=300),
@@ -170,13 +169,11 @@ def _worker(rank, port, rows, chain):
 def test_seam_folds_posts_and_mixes(rows, chain):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, rows, chain), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, rows, chain), nprocs=WORLD, join=True)
 
 
-def _proj_worker(rank, port, rows):
+def _proj_worker(rank, init_method, rows):
     """Run woa, wob and the seam past 16 rows.
 
     woa, wob and the seam past 16 rows: wob's tasks take a 16-row tile and
@@ -185,7 +182,7 @@ def _proj_worker(rank, port, rows):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=300),
@@ -276,7 +273,5 @@ def _proj_worker(rank, port, rows):
 def test_seam_folds_wob_tiles(rows):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_proj_worker, args=(port, rows), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_proj_worker, args=(init_method, rows), nprocs=WORLD, join=True)

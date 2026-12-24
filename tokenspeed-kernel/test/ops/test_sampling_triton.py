@@ -1019,23 +1019,69 @@ def _dspark_block_on_shards(base, anchors, embedding, projection, tp):
     return out
 
 
+@pytest.mark.parametrize("base_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
     ("rows", "block", "vocab", "tp", "rank"),
     ((10, 5, 8 * 2048, 8, 256), (3, 4, 1000, 1, 32), (17, 3, 4096, 4, 64)),
 )
 def test_dspark_block_greedy_matches_the_full_vocabulary_argmax(
-    rows: int, block: int, vocab: int, tp: int, rank: int, device: str
+    rows: int,
+    block: int,
+    vocab: int,
+    tp: int,
+    rank: int,
+    device: str,
+    base_dtype: torch.dtype,
 ) -> None:
     torch.manual_seed(rows)
     embedding = torch.randn(vocab, rank, device=device).to(torch.bfloat16)
     projection = torch.randn(vocab, rank, device=device).to(torch.bfloat16)
-    base = torch.randn(rows, block, vocab, device=device) * 4
+    base = (torch.randn(rows, block, vocab, device=device) * 4).to(base_dtype)
     anchors = torch.randint(0, vocab, (rows,), device=device, dtype=torch.int32)
 
     out = _dspark_block_on_shards(base, anchors, embedding, projection, tp)
 
     expected = torch_dspark_block_greedy(base, anchors, embedding, projection)
     assert torch.equal(out.long(), expected)
+
+
+def test_dspark_greedy_bf16_preserves_small_markov_bias_at_large_row_stride(
+    device: str,
+):
+    if (
+        torch.device(device).type != "cuda"
+        or torch.cuda.mem_get_info()[0] < 6 * 1024**3
+    ):
+        pytest.skip("needs space for a 4 GiB allocation")
+    vocab, rank = 512, 16
+    base = torch.empty_strided(
+        (2, 1, vocab), (1 << 31, vocab, 1), dtype=torch.bfloat16, device=device
+    )
+    base[0].zero_()
+    base[0, 0, 4] = 2.0
+    base[1].fill_(1.0)
+    embedding = torch.ones(vocab, rank, device=device, dtype=torch.bfloat16)
+    projection = torch.zeros_like(embedding)
+    # Rounding the corrected logits back to BF16 would tie this row at 1.
+    projection[7, 0] = 1.0 / 1024
+    anchors = torch.zeros(2, dtype=torch.int32, device=device)
+    tiles = dspark_block_candidate_tiles(vocab)
+    candidates = torch.empty(1, 2, tiles, dtype=torch.int64, device=device)
+    output = torch.empty(2, 1, dtype=torch.int32, device=device)
+    dspark_block_greedy_step(
+        base,
+        0,
+        anchors,
+        candidates,
+        embedding,
+        projection,
+        0,
+        vocab,
+        candidates[0],
+        output,
+    )
+    dspark_block_greedy_resolve(candidates, output, 0)
+    assert output[:, 0].tolist() == [4, 7]
 
 
 def test_dspark_block_greedy_reads_strided_anchors(device: str) -> None:

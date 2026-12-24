@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.utils.server_args import ServerArgs
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
@@ -130,6 +131,8 @@ class BaseDrafter:
     # Sampled proposals must record the distribution used for each draw.
     supports_speculative_sampling = False
     supports_dp_local_graph: bool = False
+    # One verify and one draft projection per graph, with separate logits processors.
+    supports_block_vocab_projection = False
 
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``
     # instead of the dense ``RuntimeStates.draft_probs`` rows.
@@ -195,6 +198,71 @@ class BaseDrafter:
         inside ``kernel_warmup``. The default has none.
         """
 
+    @classmethod
+    def decode_projection_capacities(cls, args: ServerArgs) -> tuple[int, int] | None:
+        """Return target and draft graph row capacities, zero for an unused head."""
+        if (
+            not cls.supports_block_vocab_projection
+            or not args.mapping.lm_head.has_tp
+            or args.mapping.attn.tp_size != 1
+            or args.enforce_eager
+            or args.enable_dp_local_cuda_graph
+            or args.disaggregation_mode == "prefill"
+            or args.emulate_rank_zero
+            or args.batch_invariant_collectives
+        ):
+            return None
+        from tokenspeed.runtime.execution.forward_step import (
+            DecodeLadderArgs,
+            get_batch_sizes_to_capture,
+        )
+        from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+        from tokenspeed.runtime.sampling.registry import get_sampling_backend_class
+
+        sizes = get_batch_sizes_to_capture(
+            DecodeLadderArgs(
+                cudagraph_capture_sizes=args.cudagraph_capture_sizes,
+                max_num_seqs=args.max_num_seqs,
+                data_parallel_size=args.mapping.attn.dp_size,
+                disable_cuda_graph_padding=args.disable_cuda_graph_padding,
+                max_cudagraph_capture_size=args.max_cudagraph_capture_size,
+            )
+        )
+        if not sizes:
+            return None
+        max_bs = sizes[-1]
+        # ModelExecutor fuses target argmax after KV sizing. Only the draft
+        # needs full rows for the Markov walk in this case.
+        target_argmax = (
+            args.grammar_backend == "none"
+            and not args.full_vocab_top_k
+            and not args.enable_output_logprobs
+            and issubclass(get_sampling_backend_class(args), GreedySamplingBackend)
+        )
+        return (
+            0 if target_argmax else max_bs * args.speculative_num_draft_tokens,
+            max_bs * args.speculative_num_steps,
+        )
+
+    @classmethod
+    def prepare_decode_projections(
+        cls, target: ModelRunner, draft: ModelRunner
+    ) -> None:
+        """Reserve independent TP workspaces before sizing the KV cache."""
+        capacities = cls.decode_projection_capacities(target.server_args)
+        if capacities is None:
+            return
+        if target.model.logits_processor is draft.model.logits_processor:
+            raise ValueError(
+                "Block projection requires separate target and draft logits processors"
+            )
+        for runner, max_rows in zip((target, draft), capacities, strict=True):
+            if max_rows == 0:
+                continue
+            runner.model.logits_processor.prepare_decode_projection(
+                runner.model.lm_head, max_rows
+            )
+
     def prepare_communication(self) -> None:
         """Resolve communication state on every sampling rank, after the heads
         and sampling configuration are wired and before any forward. The
@@ -227,14 +295,11 @@ class BaseDrafter:
                 f"one token per step from its own distribution; "
                 f"{type(self).__name__} proposes a whole block greedily"
             )
-        self.draft_sampler = DraftProposalSampler(
-            pools=sampling_backend.speculative_sampling_pools(),
+        self.draft_sampler = sampling_backend.create_draft_sampler(
             runtime_states=self.runtime_states,
             input_buffers=self.input_buffers,
             spec_num_tokens=self.spec_num_tokens,
-            sampling_stream=sampling_backend.config.sampling_stream,
             vocab_map=self.draft_vocab_map(),
-            device=self.runtime_states.draft_probs.device,
         )
         self.require_full_draft_logits()
 
@@ -353,6 +418,12 @@ class BaseDrafter:
             ctx: The target forward's context.
         """
 
+    def reset_verify_step_inputs(self, input_buffers) -> None:
+        """Clear optional per-step verification flags before loading round inputs."""
+
+    def prepare_verify_context_bounds(self, stop_criteria) -> None:
+        """Record safe host context bounds when partial-feedback verify is enabled."""
+
     def prepare_request_state(
         self,
         admission_ids: Sequence[int],
@@ -364,6 +435,10 @@ class BaseDrafter:
     def profile_startup(self, executor: ModelExecutor) -> None:
         """Calibrate final decode graphs before live requests are admitted."""
 
+    def decode_step_runner_type(self, base_cls: type) -> type:
+        """Return the decode graph runner class for this drafter; base_cls by default."""
+        return base_cls
+
     def configure_decode_graph_scope(self, *, local: bool) -> None:
         """Select local DP graph shapes only for a drafter declaring support."""
         if local and not self.supports_dp_local_graph:
@@ -372,9 +447,39 @@ class BaseDrafter:
             )
         self.dp_local_graph = local
 
+    def bind_target_verify_backend(
+        self, backend, sampling_backend: SamplingBackend
+    ) -> None:
+        """Bind target attention for drafters that select packed layouts."""
+
+    def pack_grammar_vocab_mask(self, mask, *, num_tokens):
+        raise ValueError("packed verification does not support grammar")
+
+    @property
+    def requires_full_target_logits(self) -> bool:
+        return False
+
+    @property
+    def select_layout_before_metadata(self) -> bool:
+        return False
+
+    def decode_verify_layout(self, *, batch_size: int, query_capacity: int):
+        """Borrow selected CSR storage for host metadata refresh, or native None."""
+        return None
+
     def decode_graph_query_capacities(self, bs: int) -> tuple[int, ...]:
         """Physical target row capacities for one request-capacity bucket."""
         return (bs * self.spec_num_tokens,)
+
+    def decode_graph_query_variant_supported(self, variant: str) -> bool:
+        """Whether reduced query capacities support this sampler replay variant."""
+        return True
+
+    def overlap_decode_graph_token_layout(
+        self, ctx: ForwardContext, *, actual_bs: int, padded_bs: int
+    ) -> AbstractContextManager:
+        """Optionally overlap CPU capacity selection with input staging."""
+        return nullcontext(None)
 
     def prepare_decode_graph_token_layout(
         self, ctx: ForwardContext, *, actual_bs: int, padded_bs: int
@@ -392,6 +497,8 @@ class BaseDrafter:
     def set_decode_graph_query_extent(self, num_tokens: int | None) -> None:
         """Select physical target extent for capture; None restores eager policy."""
 
+    publishes_verify_rows_in_graph = False
+
     def mark_packed_verify_rows(self, mask: torch.Tensor, *, bs: int) -> None:
         """Mark live target rows for ``bs`` requests in the packed graph."""
         raise ValueError(f"{type(self).__name__} does not support packed verification")
@@ -400,7 +507,7 @@ class BaseDrafter:
         """Lend temporary input storage; restore it before sampling and commit.
 
         Packed target output geometry remains on ``ctx`` for the sampler.
-        ``verify_candidates`` supplies the original fixed-width input window.
+        ``verify_candidates_for_context`` supplies the original fixed-width inputs.
         """
         return nullcontext()
 
@@ -410,6 +517,10 @@ class BaseDrafter:
         """The target forward's outputs as sampling reads them, after
         ``target_forward_context`` restored ``ctx``. Default: unchanged."""
         return logits_output
+
+    def verify_candidates_for_context(self, ctx: ForwardContext) -> torch.Tensor:
+        """Read candidates belonging to this capture; legacy drafters use their hook."""
+        return self.verify_candidates()
 
     def verify_candidates(self) -> torch.Tensor:
         """Return the live ``[num_decodes, spec_num_tokens]`` packed-verify inputs.
@@ -591,6 +702,15 @@ class BaseDrafter:
             graph.replay()
         else:
             self.decode_overlap.replay(graph, live_rows=bs)
+
+    def observe_round_outcomes(
+        self,
+        ctx: ForwardContext,
+        *,
+        output_lengths: torch.Tensor,
+        request_ends: torch.Tensor,
+    ) -> None:
+        """Observe final device outputs on the execution stream before host copies."""
 
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
         """Draft after the forward at its decode graph's padded batch (None: eager)."""

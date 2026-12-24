@@ -253,6 +253,11 @@ class DistributedInitializer:
         # under attention DP; both default to groups created above.
         pg_manager.init_process_group(config.mapping.attn.head_tp_group)
         pg_manager.init_process_group(config.mapping.lm_head.tp_group)
+        if config.mapping.lm_head.tp_size > config.mapping.attn.tp_size:
+            # Forward counts must not interleave with the scheduler's Gloo traffic.
+            pg_manager.init_process_group(
+                config.mapping.lm_head.tp_group, backend="gloo", name="lm_head_rows"
+            )
         pg_manager.init_process_group(config.mapping.dense.tp_group)
         pg_manager.init_process_group(config.mapping.moe.tp_ep_group)
         if config.mapping.has_pp:

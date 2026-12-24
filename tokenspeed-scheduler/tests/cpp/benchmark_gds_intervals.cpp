@@ -154,8 +154,8 @@ int main(int argc, char** argv) {
             if (repeat >= 2) times.push_back((CpuNs() - before) / 1e6);
         }
         std::ranges::sort(times);
-        const auto stats = store.RecoveryDependencies().GetStats();
-        std::cout << points << ',' << specs.size() << ',' << stats.leaves << ',' << cut << ',' << policy << ','
-                  << times[times.size() / 2] << ',' << times.back() << ',' << selected << '\n';
+        const auto stats = store.GdsStats();
+        std::cout << points << ',' << specs.size() << ',' << stats.dependency_leaves << ',' << cut << ',' << policy
+                  << ',' << times[times.size() / 2] << ',' << times.back() << ',' << selected << '\n';
     }
 }

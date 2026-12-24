@@ -54,12 +54,6 @@ struct DestinationReadyEvent : InvalidTransitionHandler<DestinationReadyEvent> {
     PrefillDone operator()(PrefillAwaitingDestination&& state);
 };
 
-struct SucceededEvent : InvalidTransitionHandler<SucceededEvent> {
-    using InvalidTransitionHandler<SucceededEvent>::operator();
-
-    Finished operator()(Decoding&& state);
-};
-
 struct RemotePrefillDoneEvent : InvalidTransitionHandler<RemotePrefillDoneEvent> {
     using InvalidTransitionHandler<RemotePrefillDoneEvent>::operator();
 
