@@ -6176,9 +6176,12 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
     a launch filling zeros to say so. Without ``ascending`` the order of a
     row's columns and the choice among scores that tie at the cutoff can
     differ from launch to launch. With it the columns ascend and the tied ones
-    follow FlashInfer's order, for one more launch. ``warm_variants`` also
-    compiles, without launching, what another row count or width picks.
+    follow FlashInfer's order, for one more launch; it needs ``row_starts``
+    None. ``warm_variants`` also compiles, without launching, what another row
+    count or width picks.
     """
+    if ascending and row_starts is not None:
+        raise ValueError("ascending row-bounded top-k needs rows from column 0")
     topk = int(topk)
     out, lens_out = _check_logical_topk_args(
         logits,

@@ -154,6 +154,16 @@ def test_row_bounded_topk_ascends_whatever_the_arrival_order(topk, monkeypatch):
         assert (picked[1:] > picked[:-1]).all(), f"row {row}"
 
 
+def test_row_bounded_topk_refuses_to_sort_rows_with_a_start():
+    # The sort and the tie order count columns from zero.
+    logits = torch.zeros((1, 4096), device="cuda")
+    bounds = torch.tensor([1000, 4096], device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="rows from column 0"):
+        gluon_dsa_row_bounded_logical_topk_gfx950(
+            logits, bounds[:1], bounds[1:], topk=512, ascending=True
+        )
+
+
 def test_row_bounded_topk_reads_rows_past_int32_offsets():
     # A max-model-len-wide buffer whose last rows start past 2**31 logits;
     # the rows before them are empty and never read.
