@@ -4572,13 +4572,10 @@ class FlashAttentionDecodeSm100Bias:
         ##############################
         if warp_idx == reduction_warp_id:
             if cutlass.const_expr(self.use_pdl):
-                if exit_early and kv_split_idx == 0:
-                    # Wait only in split 0: every row's split 0 waits either
-                    # here or in the Q/O warp, and reduction_kernel (which
-                    # loads gate/sink before its own wait) cannot launch until
-                    # every decode CTA has released it. Letting inactive splits
-                    # (kv_split_idx > 0) exit without waiting avoids holding
-                    # SMs while the upstream producer is still running.
+                if exit_early:
+                    # Inactive splits skip the Q/O warp's wait but still write
+                    # their max and sum. Each must wait for the previous
+                    # reduction to finish reading the shared workspace.
                     cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(do_kernel_red):
                 self.reduction_epilogue(

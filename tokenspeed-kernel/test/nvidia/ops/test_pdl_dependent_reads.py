@@ -18,19 +18,20 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Tests that PDL-enabled kernels wait for upstream writes before reading.
+"""Tests that PDL-enabled kernels wait for upstream reads and writes.
 
 Each must call ``gdc_wait()`` before it reads anything an upstream kernel
 wrote, since ``launch_pdl=True`` lets its CTAs be scheduled before that
 upstream kernel retires.
 
-Every case below races a synthetic slow producer against the kernel under
+Most cases below race a synthetic slow producer against the kernel under
 test on the same stream, with no host sync in between. Like the production
 kernels, the producer releases its dependents at its start, then spins before
 copying the real input over a poisoned buffer. The dependent therefore starts
 while the producer is still spinning; only its own ``gdc_wait()``, which returns
 after the producer has finished and its writes are visible, keeps it from
-reading the poison.
+reading the poison. The RMHA workspace test also covers the reverse hazard:
+a later decode can overwrite partials that the previous reduction still reads.
 """
 
 from __future__ import annotations
@@ -1683,17 +1684,8 @@ def test_pdl_kernel_waits_for_upstream_write_under_cuda_graph(case_name):
         _assert_tuples_close(actual, expected)
 
 
-@pytest.mark.parametrize("window_left", [-1, 127])
-@pytest.mark.parametrize("raced_input", ["gate", "sink"])
-def test_rmha_decode_exit_early_pdl_waits_for_gate_and_sink(window_left, raced_input):
-    """All-exit-early RMHA decode CTAs must wait on PDL before releasing reduction.
-
-    ``reduction_kernel`` loads ``gate`` and ``sink`` before its own
-    ``gdc_wait()``, relying on the preceding decode grid to have waited first.
-    When every CTA takes ``exit_early`` (``cache_seqlens == 0``), skipping
-    ``gdc_wait()`` lets ``reduction_kernel`` read NaN-poisoned ``gate``/``sink``
-    before the upstream producer publishes valid values.
-    """
+@pytest.fixture
+def rmha_decode_v2():
     from tokenspeed_kernel import platform as ts_platform
 
     if not (
@@ -1711,6 +1703,22 @@ def test_rmha_decode_exit_early_pdl_waits_for_gate_and_sink(window_left, raced_i
         rel_mha_decode_tsmha_v2,
     )
 
+    return rel_mha_decode_tsmha_v2
+
+
+@pytest.mark.parametrize("window_left", [-1, 127])
+@pytest.mark.parametrize("raced_input", ["gate", "sink"])
+def test_rmha_decode_exit_early_pdl_waits_for_gate_and_sink(
+    rmha_decode_v2, window_left, raced_input
+):
+    """All-exit-early RMHA decode CTAs must wait on PDL before releasing reduction.
+
+    ``reduction_kernel`` loads ``gate`` and ``sink`` before its own
+    ``gdc_wait()``, relying on the preceding decode grid to have waited first.
+    When every CTA takes ``exit_early`` (``cache_seqlens == 0``), skipping
+    ``gdc_wait()`` lets ``reduction_kernel`` read NaN-poisoned ``gate``/``sink``
+    before the upstream producer publishes valid values.
+    """
     torch.manual_seed(301)
     batch, heads_q, heads_kv, head_dim = 4, 12, 2, 128
     page_size, num_pages, extent = 128, 4, 128
@@ -1732,7 +1740,7 @@ def test_rmha_decode_exit_early_pdl_waits_for_gate_and_sink(window_left, raced_i
     real_sink = torch.zeros(batch, heads_q, dtype=torch.bfloat16, device=DEVICE)
 
     def run(gate_t, sink_t):
-        return rel_mha_decode_tsmha_v2(
+        return rmha_decode_v2(
             q=q,
             k_cache=k_cache,
             v_cache=v_cache,
@@ -1795,3 +1803,61 @@ def test_rmha_decode_exit_early_pdl_waits_for_gate_and_sink(window_left, raced_i
         graph.replay()
         torch.cuda.synchronize()
         _assert_tuples_close(captured, expected)
+
+
+@pytest.mark.parametrize("next_length", [0, 128])
+def test_rmha_decode_pdl_waits_before_reusing_split_workspace(
+    rmha_decode_v2, next_length
+):
+    """An inactive split must not overwrite the previous reduction's max or sum."""
+    torch.manual_seed(5088)
+    heads_q, heads_kv, head_dim = 12, 2, 128
+    page_size, num_pages = 128, 32
+
+    def rand(*shape):
+        return torch.empty(shape, device=DEVICE, dtype=torch.bfloat16).normal_(0, 0.45)
+
+    q = rand(1, heads_q, head_dim)
+    k_cache = rand(num_pages, page_size, heads_kv, head_dim)
+    v_cache = rand(num_pages, page_size, heads_kv, head_dim)
+    rel_logits = rand(1, heads_q, 128)
+    gate = rand(1, heads_q * head_dim)
+    sink = rand(1, heads_q)
+    page_table = torch.arange(num_pages, device=DEVICE, dtype=torch.int32)[None, :]
+    long = torch.tensor([num_pages * page_size], device=DEVICE, dtype=torch.int32)
+    short = torch.tensor([next_length], device=DEVICE, dtype=torch.int32)
+
+    def run(lengths, *, enable_pdl):
+        return rmha_decode_v2(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=page_table,
+            cache_seqlens=lengths,
+            rel_logits=rel_logits,
+            window_left=-1,
+            enable_pdl=enable_pdl,
+            prediction=1,
+            output_dtype=torch.bfloat16,
+            return_lse=False,
+            gate=gate,
+            sink=sink,
+        )
+
+    expected = run(long, enable_pdl=False), run(short, enable_pdl=False)
+    run(long, enable_pdl=True)  # Compile and allocate before capture.
+    torch.cuda.synchronize()
+
+    # Same shape and workspace. The first decode uses all splits, the next
+    # uses at most split 0. Nothing may serialize the two calls in the graph.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        first = run(long, enable_pdl=True)
+        second = run(short, enable_pdl=True)
+
+    # Scheduling varies across replays. Corruption can be finite and only
+    # affect the first output, so check both bit for bit on every replay.
+    for _ in range(128):
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_tuples_close((first, second), expected)
