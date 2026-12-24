@@ -283,11 +283,28 @@ def _ple_host_gather_rows(
 ):
     """Gather a tile of n-gram rows from device or mapped host storage.
 
-    A complete FP8 device table (``vocab_start is None``) clamps IDs to
-    its padded bounds, including during graph warmup. Shards and host tables
-    emit zeros outside their logical range. For mapped host storage the GPU
-    reads the page-locked rows directly. FP8 rows use a whole-table or
-    shard-local per-row scale before the caller combines shard contributions.
+    ``table_address`` is the table's base address as an integer, or with
+    ``SHARD_ROWS`` a pointer to one such address per shard. It is either a
+    device tensor's address or a page-locked host allocation's: under
+    unified addressing a page-locked host pointer is a valid device
+    address, so the load below is then a PCIe/C2C read issued by the GPU
+    itself.
+
+    A complete FP8 device table (``vocab_start is None``) clamps IDs to its
+    padded bounds, including during graph warmup. Shards and host tables
+    emit zeros for rows outside their logical range, matching the masked
+    lookup that :class:`VocabParallelEmbedding` performs before its
+    all-reduce.
+
+    The dequant scale mirrors how the table was quantized. An offline FP8
+    checkpoint publishes one whole-table factor, so ``ROW_SCALE`` is false
+    and the scalar ``scale_value`` is used. A table quantized online, one
+    row at a time, has ``ROW_SCALE`` true and each row's factor is read
+    from ``scale_ptr`` at its local id. A masked row reads the factor of
+    local row 0, which is harmless because its output is zero. Either
+    factor commutes with the all-reduce, so scaling here, before the
+    caller combines shard contributions, stays correct under tensor
+    parallelism.
     """
 
     global_id = tl.load(ids_ptr + row, mask=row < rows, other=0).to(tl.int64)
