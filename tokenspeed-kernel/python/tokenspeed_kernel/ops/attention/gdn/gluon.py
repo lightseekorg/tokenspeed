@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 if current_platform().is_amd:
     from tokenspeed_kernel.ops.attention.gdn import (
         GdnChunkPrefillResult,
+        GdnRetainedReplay,
         GdnStateCheckpoints,
     )
     from tokenspeed_kernel.ops.attention.gdn._triton.index import (
@@ -335,4 +336,153 @@ if current_platform().is_amd:
         )
         return GdnChunkPrefillResult(
             out=out, final_state=final_state if output_final_state else None
+        )
+
+    _GFX1151 = CapabilityRequirement(
+        min_arch_version=ArchVersion(11, 5),
+        max_arch_version=ArchVersion(11, 5),
+        vendors=frozenset({"amd"}),
+    )
+
+    @register_kernel(
+        "attention",
+        "gdn_chunk_prefill",
+        name="gluon_gdn_chunk_prefill_gfx1151",
+        solution="gluon",
+        capability=_GFX1151,
+        signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "head_dim": frozenset({128}),
+            "value_head_dim": frozenset({128}),
+            "num_v_gte_num_q": frozenset({True}),
+            "output_h": frozenset({False}),
+            "qk_l2norm": frozenset({False, True}),
+            "state_checkpoints": frozenset({False}),
+            "num_householder": frozenset({1}),
+            "decay_lower_bound": frozenset({False}),
+        },
+    )
+    def gluon_gdn_chunk_prefill_gfx1151(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        scale: float | None,
+        initial_state: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        num_householder: int,
+        decay_lower_bound: float | None,
+        qk_l2norm: bool,
+        output_final_state: bool,
+        output_h: bool,
+        state_checkpoints: GdnStateCheckpoints | None,
+    ) -> GdnChunkPrefillResult:
+        """BF16 GDN prefill with a K-last state and 64-token chunks."""
+        from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+            prepare_chunk_offsets,
+        )
+        from tokenspeed_kernel_amd.ops.gfx1151.gdn import (
+            launch_gluon_gdn_chunk_prefill_gfx1151,
+            validate_prefill_inputs,
+        )
+
+        if not _GFX1151.satisfied_by(current_platform()):
+            raise ValueError("Gluon GDN prefill requires AMD gfx1151")
+        if (
+            num_householder != 1
+            or decay_lower_bound is not None
+            or output_h
+            or state_checkpoints is not None
+        ):
+            raise ValueError(
+                "gfx1151 GDN prefill requires classic GDN without checkpoints"
+            )
+        if k.shape[1] == 0:
+            validate_prefill_inputs(q, k, v, g, beta, initial_state, cu_seqlens)
+            return GdnChunkPrefillResult(
+                out=torch.empty_like(v),
+                final_state=(
+                    initial_state.to(torch.float32, copy=True)
+                    if output_final_state
+                    else None
+                ),
+            )
+        out, final = launch_gluon_gdn_chunk_prefill_gfx1151(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=128**-0.5 if scale is None else scale,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens.contiguous(),
+            chunks=prepare_chunk_indices(cu_seqlens, 64),
+            subchunks=prepare_chunk_indices(cu_seqlens, 16),
+            offsets=prepare_chunk_offsets(cu_seqlens, 64),
+            qk_l2norm=qk_l2norm,
+        )
+        return GdnChunkPrefillResult(
+            out=out, final_state=final if output_final_state else None
+        )
+
+    @register_kernel(
+        "attention",
+        "gdn_decode_mtp_retained",
+        name="gluon_gdn_decode_mtp_retained_gfx1151",
+        solution="gluon",
+        capability=_GFX1151,
+        signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "state_dtype": frozenset({torch.float32}),
+            "verify_tokens": frozenset(range(1, 5)),
+            "head_dim": frozenset({128}),
+            "value_head_dim": frozenset({128}),
+            "dense_chain_rows": frozenset({True}),
+            "aligned_qk": frozenset({True}),
+            "supported_gate_params": frozenset({True}),
+        },
+    )
+    def gluon_gdn_decode_mtp_retained_gfx1151(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        dt_bias: torch.Tensor,
+        b: torch.Tensor,
+        initial_state: torch.Tensor,
+        initial_state_indices: torch.Tensor,
+        scale: float | None,
+        use_qk_l2norm: bool,
+        pending_replay: GdnRetainedReplay,
+    ) -> torch.Tensor:
+        """Verify up to four BF16 tokens against read-only FP32 GDN pages."""
+        from tokenspeed_kernel_amd.ops.gfx1151.retained import (
+            launch_gluon_gdn_decode_mtp_retained_gfx1151,
+        )
+
+        # An explicit override bypasses the registry's trait checks.
+        if not _GFX1151.satisfied_by(current_platform()):
+            raise ValueError("Gluon retained GDN verify requires AMD gfx1151")
+        return launch_gluon_gdn_decode_mtp_retained_gfx1151(
+            q,
+            k,
+            v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            records=pending_replay.records,
+            slots=pending_replay.slots,
+            previous_rows=pending_replay.previous_rows,
+            previous_lengths=pending_replay.previous_lengths,
+            scale=128**-0.5 if scale is None else scale,
+            use_qk_l2norm=use_qk_l2norm,
         )

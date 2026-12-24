@@ -3451,6 +3451,48 @@ Non-causal FP8 launches with prefixes of at most 16 tiles compile with
 so one block's latency bounds the launch. Longer prefixes keep the default
 scheduler, which is 3–5% faster there.
 
+### gfx1151 GDN verify with retained history
+
+`gluon_gdn_decode_mtp_retained_gfx1151` verifies chains of one to four
+tokens with BF16 queries, keys and values, 128-wide heads and a read-only
+FP32 K-last state. Request-major projections can have padding between
+tokens. Q and K row starts must be 8-byte aligned. The caller supplies
+contiguous FP32 history records and reserves room for the entire chain.
+
+One wave handles 32 value channels of a head. FP32 vector multiply-adds
+keep the four verification rows together without padding a matrix
+instruction to 16 rows. The wave projects the page in 16-column slices
+and applies accepted corrections to those projections in groups of 16.
+A four-row triangular solve produces the new corrections and BF16 outputs.
+The wave writes candidate corrections only to live slots. The first wave
+of a value head writes log decays, and the first value head of each group
+also writes the normalized keys. The launch owns no persistent buffers.
+
+### gfx1151 GDN chunked prefill
+
+`gluon_gdn_chunk_prefill_gfx1151` handles classic BF16 GDN with 128-wide
+key and value heads. Each key head serves an integer number of value heads.
+The public op supplies a dense K-last initial state and packed sequence
+offsets. The result includes a BF16 output and, when requested, an FP32
+K-last final state. GDP, decay clamps, intermediate states and checkpoint
+writes retain their existing providers.
+
+For each 64-token chunk, the kernel sequence normalizes Q/K when requested,
+scans the log gates and forms the strictly lower triangular key products.
+A 16-row diagonal solve and FP32 block products produce the inverse. Eight
+32-column WMMA tiles compute W and U per value head. Adjacent programs
+visit heads of the same chunk first to reuse the inverse in L2.
+
+Each state program carries two 64 by 32 FP32 tiles across the sequence.
+It saves BF16 copies for the output stage, which processes 32 queries at a
+time. The final multiply-add follows the portable path's rounding order,
+including the 16-row output tile used for short packed batches. The launch
+reuses the existing device chunk plans. Graph replay can mask surplus
+chunks when both the 16-row and 64-row chunk counts fit the captured
+plans. Arbitrary repartitioning at fixed token count can grow either plan,
+so this provider does not advertise device-only replay bounds. All other
+scratch storage belongs to one call.
+
 ### gfx950 GDN decode and MTP verify
 
 Two kernels run the sigmoid-gated delta-rule recurrence over the K-last
