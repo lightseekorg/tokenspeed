@@ -56,6 +56,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
+from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 from tokenspeed.runtime.grammar.inkling2_json import (
@@ -86,6 +89,252 @@ _DELIMITED_REASONING = {
     "ergo": ("<ctrl1>", "<ctrl2>"),
     "longcat_xml": ("<longcat_think>", "</longcat_think>"),
 }
+
+
+_HY4_THINK_OPEN_RE = re.compile(r"<think(:[^\s>]+)?>")
+_HY4_HYTK_RE = re.compile(r"\{%-?\s*set\s+HYTK\s*=\s*(['\"])([^'\"]*)\1\s*-?%\}")
+_HY4_PARSER_NAMES = frozenset({"hy_v4", "hy4"})
+
+
+def _is_inline_chat_template(chat_template: str) -> bool:
+    return (
+        "\n" in chat_template
+        or "{{" in chat_template
+        or "{%" in chat_template
+        or "{#" in chat_template
+    )
+
+
+def _decode_json_chat_template(raw: str, source: str) -> str:
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Failed to parse JSON chat template {source!r}: {exc}"
+        ) from exc
+    if isinstance(parsed, str) and parsed:
+        return parsed
+    if isinstance(parsed, dict):
+        template = parsed.get("chat_template")
+        if isinstance(template, str) and template:
+            return template
+    raise ValueError(
+        f"JSON chat template {source!r} must be a non-empty string or an object "
+        "with a non-empty string 'chat_template' field"
+    )
+
+
+def resolve_chat_template_text(chat_template: str | None) -> str | None:
+    """Resolve an inline Jinja template or file override to template text.
+
+    Explicit file paths are distinguished from inline templates so missing or
+    unreadable files fail startup instead of falling back to the filename
+    string. ``.json`` files follow SMG's string or ``{"chat_template": str}``
+    decoding rules so unrelated JSON keys (such as ``added_tokens_decoder``)
+    do not pollute marker matching.
+    """
+    if not chat_template:
+        return None
+    if _is_inline_chat_template(chat_template):
+        return chat_template
+    path = Path(chat_template)
+    if not path.exists():
+        raise FileNotFoundError(f"Chat template file not found: {chat_template}")
+    raw = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".json":
+        return _decode_json_chat_template(raw, chat_template)
+    return raw
+
+
+def _match_hy4_template_markers(
+    template: str,
+    suffixed: list[tuple[str, str]],
+    has_bare: bool,
+) -> tuple[str, str] | None:
+    suffixed_complete = [
+        pair for pair in suffixed if pair[0] in template and pair[1] in template
+    ]
+    bare_complete = has_bare and "<think>" in template and "</think>" in template
+    if suffixed_complete:
+        return min(suffixed_complete)
+    if bare_complete:
+        return ("<think>", "</think>")
+
+    all_pairs = [*suffixed, *([("<think>", "</think>")] if has_bare else [])]
+    opener_matches = [pair for pair in all_pairs if pair[0] in template]
+    if len(opener_matches) == 1:
+        return opener_matches[0]
+
+    hytk_values = {m.group(2) for m in _HY4_HYTK_RE.finditer(template)}
+    if len(hytk_values) == 1:
+        suffix = next(iter(hytk_values))
+        if not suffix and has_bare:
+            return ("<think>", "</think>")
+        candidate = (f"<think{suffix}>", f"</think{suffix}>")
+        if candidate in suffixed:
+            return candidate
+    return None
+
+
+def hy4_template_think_markers(template: str) -> tuple[str, str] | None:
+    """Extract unambiguous HY4 ``<think...>`` / ``</think...>`` markers from template text."""
+    openers = {m.group(0) for m in _HY4_THINK_OPEN_RE.finditer(template)}
+    suffixed = [
+        (tok, f"</think{tok[len('<think') : -1]}>")
+        for tok in openers
+        if tok != "<think>"
+    ]
+    has_bare = "<think>" in openers or "</think>" in template
+    matched = _match_hy4_template_markers(template, suffixed, has_bare)
+    if matched is not None:
+        return matched
+    hytk_values = {m.group(2) for m in _HY4_HYTK_RE.finditer(template)}
+    if len(hytk_values) == 1:
+        suffix = next(iter(hytk_values))
+        return (f"<think{suffix}>", f"</think{suffix}>")
+    return None
+
+
+def _resolve_template_against_vocab(
+    template: str,
+    suffixed: list[tuple[str, str]],
+    has_bare: bool,
+) -> tuple[str, str] | None:
+    if suffixed or has_bare:
+        matched = _match_hy4_template_markers(template, suffixed, has_bare)
+        if matched is not None:
+            return matched
+    return hy4_template_think_markers(template)
+
+
+def hy4_think_markers_from_vocab(
+    vocab: Iterable[str],
+    *,
+    override_template: str | None = None,
+    default_template: str | None = None,
+) -> tuple[str, str]:
+    """Resolve HY4 think markers from vocabulary tokens and optional templates."""
+    vocab_set = vocab if isinstance(vocab, (set, frozenset, dict)) else set(vocab)
+    suffixed: list[tuple[str, str]] = []
+    has_bare = False
+    for token in vocab_set:
+        if match := _HY4_THINK_OPEN_RE.fullmatch(token):
+            suffix = match.group(1) or ""
+            closer = f"</think{suffix}>"
+            if closer in vocab_set:
+                if suffix:
+                    suffixed.append((token, closer))
+                else:
+                    has_bare = True
+    if override_template is not None:
+        matched = _resolve_template_against_vocab(override_template, suffixed, has_bare)
+        if matched is not None:
+            return matched
+    if default_template is not None:
+        matched = _resolve_template_against_vocab(default_template, suffixed, has_bare)
+        if matched is not None:
+            return matched
+    if suffixed:
+        return min(suffixed)
+    if has_bare:
+        return ("<think>", "</think>")
+    return ("<think>", "</think>")
+
+
+def _single_token_ids(tokenizer, markers: tuple[str, ...]) -> tuple[int, ...] | None:
+    ids = [tokenizer.convert_tokens_to_ids(marker) for marker in markers]
+    if not all(isinstance(i, int) for i in ids):
+        return None
+    if list(tokenizer.convert_ids_to_tokens(ids)) != list(markers):
+        return None
+    return tuple(ids)
+
+
+def extract_tokenizer_default_template(tok_template: Any) -> str | None:
+    """Extract the recognized ``default`` (or ``tool_use``) template from ``tokenizer.chat_template``."""
+    if isinstance(tok_template, str) and tok_template:
+        return tok_template
+    if isinstance(tok_template, dict):
+        for key in ("default", "tool_use"):
+            val = tok_template.get(key)
+            if isinstance(val, str) and val:
+                return val
+        return None
+    if isinstance(tok_template, list):
+        tool_use: str | None = None
+        for entry in tok_template:
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("template"), str)
+                and entry["template"]
+            ):
+                name = entry.get("name")
+                if name == "default":
+                    return entry["template"]
+                if name == "tool_use" and tool_use is None:
+                    tool_use = entry["template"]
+        return tool_use
+    return None
+
+
+def _validate_hy4_single_token_markers(
+    tokenizer: Any | None,
+    markers: tuple[str, str],
+    *,
+    vocab: Any | None = None,
+) -> None:
+    if tokenizer is None:
+        return
+    if hasattr(tokenizer, "convert_tokens_to_ids") and hasattr(
+        tokenizer, "convert_ids_to_tokens"
+    ):
+        ok = _single_token_ids(tokenizer, markers) is not None
+    elif vocab is not None:
+        ok = markers[0] in vocab and markers[1] in vocab
+    else:
+        return
+    if not ok:
+        raise ValueError(
+            f"HY4 reasoning markers {markers!r} do not round-trip to single "
+            "token IDs in the tokenizer vocabulary"
+        )
+
+
+def _hy4_think_markers(
+    tokenizer: Any | None, *, chat_template: str | None = None
+) -> tuple[str, str]:
+    """Return HY4's ``<think...>`` / ``</think...>`` markers from ``tokenizer``.
+
+    Public HY4 / Hy4-flash checkpoints suffix structural tokens (such as
+    ``<think:opensource>`` / ``</think:opensource>``), while unsuffixed
+    checkpoints use ``<think>`` / ``</think>``. When both appear in the
+    vocabulary, prefer an explicit ``chat_template`` override, then
+    ``tokenizer.chat_template`` (matching complete pairs first, then a unique
+    opener), falling back to suffixed pairs deterministically.
+    """
+    override_text = resolve_chat_template_text(chat_template)
+    default_tpl = (
+        None
+        if override_text is not None
+        else extract_tokenizer_default_template(
+            getattr(tokenizer, "chat_template", None)
+        )
+    )
+    if hasattr(tokenizer, "get_vocab"):
+        vocab = tokenizer.get_vocab()
+        markers = hy4_think_markers_from_vocab(
+            vocab,
+            override_template=override_text,
+            default_template=default_tpl,
+        )
+        _validate_hy4_single_token_markers(tokenizer, markers, vocab=vocab)
+        return markers
+
+    active_tpl = override_text if override_text is not None else default_tpl
+    matched = hy4_template_think_markers(active_tpl) if active_tpl is not None else None
+    markers = matched or ("<think>", "</think>")
+    _validate_hy4_single_token_markers(tokenizer, markers)
+    return markers
 
 
 def _structural_tag_for_inkling(content_format: Any) -> str:
@@ -156,7 +405,12 @@ def _structural_tag_for_delimited_reasoning(
     return tag.model_dump_json(by_alias=True)
 
 
-def reasoning_block_markers(reasoning_parser: str) -> tuple[str, str] | None:
+def reasoning_block_markers(
+    reasoning_parser: str,
+    tokenizer: Any | None = None,
+    *,
+    chat_template: str | None = None,
+) -> tuple[str, str] | None:
     """Return the strings that open and close the reasoning block.
 
     For example ``("<think>", "</think>")``. They are read from xgrammar's
@@ -165,6 +419,8 @@ def reasoning_block_markers(reasoning_parser: str) -> tuple[str, str] | None:
     """
     if reasoning_parser in _DELIMITED_REASONING:
         return _DELIMITED_REASONING[reasoning_parser]
+    if reasoning_parser in _HY4_PARSER_NAMES:
+        return _hy4_think_markers(tokenizer, chat_template=chat_template)
     model = _REASONING_PARSER_TO_XGRAMMAR_MODEL.get(reasoning_parser)
     if model is None:
         return None
@@ -191,6 +447,9 @@ def structural_tag_for_reasoning_response(
     content_format: Any,
     *,
     prompt_opens_reasoning: bool,
+    tokenizer: Any | None = None,
+    block_markers: tuple[str, str] | None = None,
+    chat_template: str | None = None,
 ) -> str | None:
     """Build a JSON-serialized xgrammar tag for reasoning and response content.
 
@@ -216,6 +475,15 @@ def structural_tag_for_reasoning_response(
         return _structural_tag_for_delimited_reasoning(
             content_format,
             _DELIMITED_REASONING[reasoning_parser],
+            prompt_opens_reasoning=prompt_opens_reasoning,
+        )
+    if reasoning_parser in _HY4_PARSER_NAMES:
+        markers = block_markers or _hy4_think_markers(
+            tokenizer, chat_template=chat_template
+        )
+        return _structural_tag_for_delimited_reasoning(
+            content_format,
+            markers,
             prompt_opens_reasoning=prompt_opens_reasoning,
         )
     if reasoning_parser == "inkling":
@@ -390,17 +658,17 @@ class ReasoningGrammar:
     boundary: MessageBoundary | None
 
 
-def _single_token_ids(tokenizer, markers: tuple[str, ...]) -> tuple[int, ...] | None:
-    ids = [tokenizer.convert_tokens_to_ids(marker) for marker in markers]
-    if not all(isinstance(i, int) for i in ids):
-        return None
-    if list(tokenizer.convert_ids_to_tokens(ids)) != list(markers):
-        return None
-    return tuple(ids)
-
-
-def _reasoning_marker_ids(reasoning_parser: str, tokenizer) -> tuple[int, int] | None:
-    markers = reasoning_block_markers(reasoning_parser)
+def _reasoning_marker_ids(
+    reasoning_parser: str,
+    tokenizer,
+    *,
+    block_markers: tuple[str, str] | None = None,
+) -> tuple[int, int] | None:
+    markers = (
+        block_markers
+        if block_markers is not None
+        else reasoning_block_markers(reasoning_parser, tokenizer)
+    )
     if markers is None:
         return None
     ids = _single_token_ids(tokenizer, markers)
@@ -439,7 +707,12 @@ def _reasoning_implicit_closer(reasoning_parser: str, tokenizer) -> tuple[int, .
     return ids
 
 
-def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | None:
+def reasoning_grammar(
+    reasoning_parser: str,
+    tokenizer,
+    *,
+    chat_template: str | None = None,
+) -> ReasoningGrammar | None:
     """The engine's ``ReasoningGrammar`` for ``reasoning_parser``, or None
     when xgrammar has no template for it: a JSON schema then constrains the
     whole reply.
@@ -453,11 +726,17 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
     """
     from xgrammar.structural_tag import JSONSchemaFormat
 
+    block_markers = reasoning_block_markers(
+        reasoning_parser, tokenizer, chat_template=chat_template
+    )
     tags = [
         structural_tag_for_reasoning_response(
             reasoning_parser,
             JSONSchemaFormat(json_schema=_SCHEMA_SLOT),
             prompt_opens_reasoning=opens,
+            tokenizer=tokenizer,
+            block_markers=block_markers,
+            chat_template=chat_template,
         )
         for opens in (True, False)
     ]
@@ -476,11 +755,13 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
                 f"reasoning-parser={reasoning_parser}: the structural tag "
                 f"carries the schema slot {tag.count(schema_slot)} times"
             )
-    markers = _reasoning_marker_ids(reasoning_parser, tokenizer)
+    markers = _reasoning_marker_ids(
+        reasoning_parser, tokenizer, block_markers=block_markers
+    )
     bounded = None
     if markers is not None:
-        closer = reasoning_block_markers(reasoning_parser)[1]
-        bounded = _bound_reasoning_block(tags[0], closer, markers[1])
+        assert block_markers is not None
+        bounded = _bound_reasoning_block(tags[0], block_markers[1], markers[1])
         for slot in (schema_slot, str(_BUDGET_SLOT)):
             if bounded.count(slot) != 1:
                 raise RuntimeError(
