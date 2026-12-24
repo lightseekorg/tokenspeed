@@ -583,6 +583,46 @@ def _select_grouped_moe_config(
     )
 
 
+def _select_sorted_moe_config(
+    rows: int,
+    *,
+    hidden_dim: int,
+    inter_dim: int,
+    num_experts: int,
+    top_k: int,
+    swiglu_args: tuple[float, float, float],
+) -> _GroupedMoEConfig:
+    """Choose the shared sort and GEMM tiles for the two sorted calls."""
+    # TP8 gathers eight 512-column slices before the down GEMM. The ordinary
+    # deferred path has the same gate/up shape but only a 512-wide down K.
+    if (
+        (hidden_dim, inter_dim, num_experts, top_k) == (4096, 512, 256, 8)
+        and swiglu_args == (1.0, 0.0, 0.0)
+        and 2049 <= rows <= 8192
+    ):
+        return _GroupedMoEConfig(
+            64,
+            2,
+            use_minimum_route_chunks=False,
+            runtime_rows=False,
+            wide_tiles=True,
+        )
+    return _select_grouped_moe_config(
+        rows,
+        hidden_dim=hidden_dim,
+        inter_dim=inter_dim,
+        stage2_k=inter_dim,
+        num_local_experts=num_experts,
+        num_experts=num_experts,
+        top_k=top_k,
+        activation_format="e2m1",
+        do_finalize=False,
+        precomputed_routes=True,
+        swiglu_args=swiglu_args,
+        situ_linear_beta=None,
+    )
+
+
 def package_prefill_row_families(
     min_rows: int,
     max_rows: int,
@@ -605,19 +645,13 @@ def package_prefill_row_families(
 
     first_rows: dict[tuple, int] = {}
     for rows in range(min_rows, max_rows + 1):
-        config = _select_grouped_moe_config(
+        config = _select_sorted_moe_config(
             rows,
             hidden_dim=hidden_dim,
             inter_dim=inter_dim,
-            stage2_k=inter_dim,
-            num_local_experts=num_experts,
             num_experts=num_experts,
             top_k=top_k,
-            activation_format="e2m1",
-            do_finalize=False,
-            precomputed_routes=True,
             swiglu_args=swiglu_args,
-            situ_linear_beta=None,
         )
         _, _, route_tile = route_chunks(
             rows * top_k,

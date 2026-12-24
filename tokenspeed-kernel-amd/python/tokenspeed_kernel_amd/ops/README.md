@@ -4121,13 +4121,16 @@ and graph replay. Larger token counts retain the FP32 reduction path.
 
 ### Wide E2M1 prefill tiles
 
-A grouped configuration whose `wide_tiles` is set (in the gfx950 MXFP4
-`fused/tuning.py` table: 4096 x 4096 experts, 32 or 64 of 256 local, from 192 rows)
-runs
-E2M1 package prefill on 64-row sort blocks and both GEMMs on their wide tiles.
-Other shapes keep the general tiles. So does that shape under expert tensor
-parallelism, whose sorted gate/up holds every expert locally (no table row
-yet: the wide tiles are unmeasured there).
+The gfx950 MXFP4 `fused/tuning.py` grouped table sets `wide_tiles` for
+4096 x 4096 experts with 32 or 64 of 256 experts local from 192 rows.
+Both GEMMs then use wide tiles on 64-row sort blocks.
+
+Sorted SiLU prefill at TP8 (all 256 experts local, top-8) uses the same
+tiles at 2049–8192 rows. Each rank projects the 4096 input columns to 512
+intermediate columns. Down reads all 4096 gathered columns and writes 512 per
+rank. This halves the sort padding unit at 2049–4096 rows. Warmup and
+execution share this choice. The ordinary deferred down projection reads
+512 columns per rank and keeps its own schedule.
 
 The gate/up GEMM's wide tile is 64 rows by 256 interleaved gate/up weight rows
 (128 outputs) on four waves, each wave owning 64 weight rows for all 64 rows,
