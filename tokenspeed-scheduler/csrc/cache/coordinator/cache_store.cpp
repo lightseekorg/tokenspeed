@@ -521,7 +521,7 @@ std::vector<CacheKey> CacheStore::ExpandPrefixKeys(std::span<const std::string> 
 }
 
 void CacheStore::initGdsRanker() {
-    checkpoints_.SetMutationSink(nullptr);
+    checkpoints_.SetPrefixMutationSink(nullptr);
     if (gds_ranker_) {
         gds_ranker_->Shutdown();
         gds_ranker_.reset();
@@ -580,7 +580,7 @@ void CacheStore::initGdsRanker() {
     }
 
     gds_ranker_ = std::make_unique<GdsRankWorker>(std::move(cfg));
-    checkpoints_.SetMutationSink(gds_ranker_.get());
+    checkpoints_.SetPrefixMutationSink(gds_ranker_.get());
 }
 
 void CacheStore::SetMutationSink(CacheMutationSink sink) {

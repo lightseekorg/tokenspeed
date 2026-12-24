@@ -28,7 +28,6 @@
 #include <vector>
 
 #include "cache/core/cache_types.h"
-#include "cache/prefix/prefix_mutation.h"
 
 namespace tokenspeed {
 

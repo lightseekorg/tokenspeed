@@ -127,8 +127,8 @@ public:
             tails_by_prior_[prior(node)].insert(&node);
         }
         refresh(&node);
-        if (mutation_sink_) {
-            mutation_sink_->Emit(PrefixMutationEvent{
+        if (prefix_mutation_sink_) {
+            prefix_mutation_sink_->Emit(PrefixMutationEvent{
                 .kind = PrefixMutationKind::kCheckpointObserve,
                 .flag = node.fresh,
                 .hash = hash,
@@ -139,7 +139,7 @@ public:
                 .value2 = node.host_stamp,
             });
             for (Node* child : node.children) {
-                mutation_sink_->Emit(PrefixMutationEvent{
+                prefix_mutation_sink_->Emit(PrefixMutationEvent{
                     .kind = PrefixMutationKind::kCheckpointReparent,
                     .hash = *child->hash,
                     .parent = hash,
@@ -334,8 +334,8 @@ public:
     }
 
     void SetGdsEnabled(bool enabled) { gds_enabled_ = enabled; }
-    void SetMutationSink(PrefixMutationSink* sink) noexcept { mutation_sink_ = sink; }
-    PrefixMutationSink* MutationSink() const noexcept { return mutation_sink_; }
+    void SetPrefixMutationSink(PrefixMutationSink* sink) noexcept { prefix_mutation_sink_ = sink; }
+    PrefixMutationSink* PrefixMutations() const noexcept { return prefix_mutation_sink_; }
     ContentHash PrefixHashAt(const ContentHash& hash, std::int32_t page) const {
         return segmentAt(nodes_.at(hash), page + 1)->hash;
     }
@@ -344,8 +344,8 @@ public:
     double HostWatermark() const { return host_watermark_; }
     void CommitHostWatermark(double value) {
         host_watermark_ = std::max(host_watermark_, value);
-        if (mutation_sink_) {
-            mutation_sink_->Emit(PrefixMutationEvent{
+        if (prefix_mutation_sink_) {
+            prefix_mutation_sink_->Emit(PrefixMutationEvent{
                 .kind = PrefixMutationKind::kWatermarkUpdate,
                 .value1 = watermark_,
                 .value2 = host_watermark_,
@@ -354,8 +354,8 @@ public:
     }
     void CommitWatermark(double watermark) {
         watermark_ = std::max(watermark_, watermark);
-        if (mutation_sink_) {
-            mutation_sink_->Emit(PrefixMutationEvent{
+        if (prefix_mutation_sink_) {
+            prefix_mutation_sink_->Emit(PrefixMutationEvent{
                 .kind = PrefixMutationKind::kWatermarkUpdate,
                 .value1 = watermark_,
                 .value2 = host_watermark_,
@@ -375,8 +375,8 @@ public:
             it->second.stamp = watermark_;
             it->second.host_stamp = host_watermark_;
             if (event.cause != CheckpointUseEvent::Cause::kLastRelease) it->second.fresh = false;
-            if (mutation_sink_) {
-                mutation_sink_->Emit(PrefixMutationEvent{
+            if (prefix_mutation_sink_) {
+                prefix_mutation_sink_->Emit(PrefixMutationEvent{
                     .kind = PrefixMutationKind::kCheckpointStamp,
                     .flag = it->second.fresh,
                     .hash = event.hash,
@@ -395,8 +395,8 @@ public:
         watermark_ = 0;
         host_watermark_ = 0;
         publication_sequence_ = 0;
-        if (mutation_sink_) {
-            mutation_sink_->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kCheckpointClear});
+        if (prefix_mutation_sink_) {
+            prefix_mutation_sink_->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kCheckpointClear});
         }
         nodes_.clear();
         roots_.clear();
@@ -613,14 +613,14 @@ private:
 
     void remove(std::unordered_map<ContentHash, Node>::iterator it) {
         Node& node = it->second;
-        if (mutation_sink_) {
-            mutation_sink_->Emit(PrefixMutationEvent{
+        if (prefix_mutation_sink_) {
+            prefix_mutation_sink_->Emit(PrefixMutationEvent{
                 .kind = PrefixMutationKind::kCheckpointRemove,
                 .hash = *node.hash,
             });
             const ContentHash new_parent = node.parent ? *node.parent->hash : ContentHash{};
             for (Node* child : node.children) {
-                mutation_sink_->Emit(PrefixMutationEvent{
+                prefix_mutation_sink_->Emit(PrefixMutationEvent{
                     .kind = PrefixMutationKind::kCheckpointReparent,
                     .hash = *child->hash,
                     .parent = new_parent,
@@ -776,7 +776,7 @@ private:
 
     std::uint64_t generation_{0};
     bool gds_enabled_{false};
-    PrefixMutationSink* mutation_sink_{nullptr};
+    PrefixMutationSink* prefix_mutation_sink_{nullptr};
     double watermark_{0};
     double host_watermark_{0};
     std::uint64_t publication_sequence_{0};

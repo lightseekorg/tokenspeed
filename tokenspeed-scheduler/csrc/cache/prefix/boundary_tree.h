@@ -498,7 +498,9 @@ public:
     CheckpointTree* GdsCheckpoints() const {
         return checkpoints_ && checkpoints_->GdsEnabled() ? checkpoints_ : nullptr;
     }
-    PrefixMutationSink* MutationSink() const noexcept { return checkpoints_ ? checkpoints_->MutationSink() : nullptr; }
+    PrefixMutationSink* PrefixMutations() const noexcept {
+        return checkpoints_ ? checkpoints_->PrefixMutations() : nullptr;
+    }
 
     // Reports Host and Disk history rows and, with a Disk tier, auxiliary
     // rows on all three tiers. Ancestor checkpoint notifications carry only
@@ -1051,7 +1053,7 @@ private:
                 node.tail_tokens = tail_tokens;
                 refreshDeadFlag(node);
                 if (track_routes_) route_changes_.subtrees.insert(node.hash);
-                if (auto* sink = MutationSink()) {
+                if (auto* sink = PrefixMutations()) {
                     sink->Emit(PrefixMutationEvent{
                         .kind = PrefixMutationKind::kBoundaryLink,
                         .hash = node.hash,
@@ -1126,7 +1128,7 @@ private:
             last_root_ = &node;
         }
         refreshDeadFlag(node);
-        if (auto* sink = MutationSink()) {
+        if (auto* sink = PrefixMutations()) {
             sink->Emit(PrefixMutationEvent{
                 .kind = PrefixMutationKind::kBoundaryLink,
                 .hash = node.hash,
@@ -1241,7 +1243,7 @@ private:
             (node.prev_sibling != nullptr ? node.prev_sibling->next_sibling : first_root_) = node.next_sibling;
             (node.next_sibling != nullptr ? node.next_sibling->prev_sibling : last_root_) = node.prev_sibling;
         }
-        if (auto* sink = MutationSink()) {
+        if (auto* sink = PrefixMutations()) {
             sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kBoundaryErase, .hash = node.hash});
         }
         // Erase by iterator: the node's own key must not be read after the

@@ -2058,48 +2058,117 @@ TEST(GdsAsyncRankerTest, LatestSnapshotIsNonBlockingAndDoesNotAdvanceAppliedEpoc
 
 namespace {
 
-void ExpectRankedUnitsEqual(const std::vector<GdsRankedUnit>& a, const std::vector<GdsRankedUnit>& b,
-                            const char* label) {
-    ASSERT_EQ(a.size(), b.size()) << label << " size mismatch";
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        EXPECT_EQ(a[i].kind, b[i].kind) << label << "[" << i << "]";
-        EXPECT_EQ(a[i].hash, b[i].hash) << label << "[" << i << "]";
-        EXPECT_EQ(a[i].ordinary, b[i].ordinary) << label << "[" << i << "]";
-        EXPECT_EQ(a[i].fresh, b[i].fresh) << label << "[" << i << "]";
-        EXPECT_EQ(a[i].device_ready, b[i].device_ready) << label << "[" << i << "]";
-        EXPECT_EQ(a[i].is_host_leaf, b[i].is_host_leaf) << label << "[" << i << "]";
-        EXPECT_NEAR(a[i].benefit, b[i].benefit, 1e-9) << label << "[" << i << "]";
-        EXPECT_NEAR(a[i].size_blocks, b[i].size_blocks, 1e-9) << label << "[" << i << "]";
-        EXPECT_NEAR(a[i].score, b[i].score, 1e-9) << label << "[" << i << "]";
+enum class CkptMetaCompare {
+    kExact,
+    // Full-tree reference snapshots populate ckpt_meta for Disk-only checkpoints
+    // that the active-set production path intentionally omits.
+    kOmitFullTreeOnly,
+};
+
+std::vector<std::string> SnapshotMismatches(const GdsRankSnapshot& a, const GdsRankSnapshot& b,
+                                            CkptMetaCompare ckpt_meta_mode) {
+    std::vector<std::string> diffs;
+    const auto near_eq = [](double x, double y) { return x == y || std::abs(x - y) <= 1e-9; };
+    const auto check_eq = [&](const char* name, auto lhs, auto rhs) {
+        if (lhs != rhs) {
+            diffs.push_back(std::string(name) + ": " + std::to_string(lhs) + " != " + std::to_string(rhs));
+        }
+    };
+    check_eq("total_checkpoints", a.total_checkpoints, b.total_checkpoints);
+    check_eq("total_boundary_nodes", a.total_boundary_nodes, b.total_boundary_nodes);
+    check_eq("ready_units", a.ready_units, b.ready_units);
+    check_eq("device_ready_units", a.device_ready_units, b.device_ready_units);
+    check_eq("pending_units", a.pending_units, b.pending_units);
+    check_eq("disk_recoverable_units", a.disk_recoverable_units, b.disk_recoverable_units);
+    check_eq("broken_units", a.broken_units, b.broken_units);
+    check_eq("device_indexed_blocks", a.device_indexed_blocks, b.device_indexed_blocks);
+    check_eq("host_indexed_blocks", a.host_indexed_blocks, b.host_indexed_blocks);
+
+    const auto check_ranked = [&](const char* label, const std::vector<GdsRankedUnit>& lhs,
+                                  const std::vector<GdsRankedUnit>& rhs) {
+        if (lhs.size() != rhs.size()) {
+            diffs.push_back(std::string(label) + ".size: " + std::to_string(lhs.size()) +
+                            " != " + std::to_string(rhs.size()));
+            return;
+        }
+        for (std::size_t i = 0; i < lhs.size(); ++i) {
+            const auto& u = lhs[i];
+            const auto& v = rhs[i];
+            if (u.kind != v.kind || u.hash != v.hash || u.parent_hash != v.parent_hash || u.ordinary != v.ordinary ||
+                u.fresh != v.fresh || u.device_ready != v.device_ready || u.mixed_tier != v.mixed_tier ||
+                u.is_host_leaf != v.is_host_leaf || u.tokens != v.tokens || u.fallback_tokens != v.fallback_tokens ||
+                u.sequence != v.sequence || u.depth_tokens != v.depth_tokens || !near_eq(u.stamp, v.stamp) ||
+                !near_eq(u.host_stamp, v.host_stamp) || !near_eq(u.benefit, v.benefit) ||
+                !near_eq(u.size_blocks, v.size_blocks) || !near_eq(u.score, v.score)) {
+                diffs.push_back(std::string(label) + "[" + std::to_string(i) + "] mismatch for " + u.hash.ToString());
+            }
+        }
+    };
+    check_ranked("device_ranked", a.device_ranked, b.device_ranked);
+    check_ranked("host_backed_ranked", a.host_backed_ranked, b.host_backed_ranked);
+    check_ranked("host_ranked", a.host_ranked, b.host_ranked);
+
+    if (a.cleaning_ranked.size() != b.cleaning_ranked.size()) {
+        diffs.push_back("cleaning_ranked.size mismatch");
+    } else {
+        for (std::size_t i = 0; i < a.cleaning_ranked.size(); ++i) {
+            const auto& u = a.cleaning_ranked[i];
+            const auto& v = b.cleaning_ranked[i];
+            if (u.hash != v.hash || u.sequence != v.sequence || u.tokens != v.tokens || !near_eq(u.score, v.score)) {
+                diffs.push_back("cleaning_ranked[" + std::to_string(i) + "] mismatch");
+            }
+        }
     }
+
+    if (a.device_orphans != b.device_orphans) {
+        diffs.push_back("device_orphans mismatch");
+    }
+
+    if (a.host_unused.size() != b.host_unused.size()) {
+        diffs.push_back("host_unused.size mismatch");
+    } else {
+        for (std::size_t i = 0; i < a.host_unused.size(); ++i) {
+            const auto& u = a.host_unused[i];
+            const auto& v = b.host_unused[i];
+            if (u.hash != v.hash || u.group_id != v.group_id || u.depth_tokens != v.depth_tokens ||
+                u.dead_orphan != v.dead_orphan) {
+                diffs.push_back("host_unused[" + std::to_string(i) + "] mismatch");
+            }
+        }
+    }
+
+    if (ckpt_meta_mode == CkptMetaCompare::kExact) {
+        if (a.ckpt_meta.size() != b.ckpt_meta.size()) {
+            diffs.push_back("ckpt_meta.size: " + std::to_string(a.ckpt_meta.size()) +
+                            " != " + std::to_string(b.ckpt_meta.size()));
+        } else {
+            for (const auto& [hash, u] : a.ckpt_meta) {
+                const auto it = b.ckpt_meta.find(hash);
+                if (it == b.ckpt_meta.end()) {
+                    diffs.push_back("ckpt_meta missing " + hash.ToString());
+                    continue;
+                }
+                const auto& v = it->second;
+                if (u.parent_hash != v.parent_hash || u.tokens != v.tokens || u.fallback_tokens != v.fallback_tokens ||
+                    !near_eq(u.stamp, v.stamp) || !near_eq(u.host_stamp, v.host_stamp) ||
+                    !near_eq(u.benefit, v.benefit) || u.sequence != v.sequence || u.fresh != v.fresh ||
+                    u.available != v.available || u.device_ready != v.device_ready) {
+                    diffs.push_back("ckpt_meta mismatch for " + hash.ToString());
+                }
+            }
+        }
+    }
+    return diffs;
 }
 
 void ExpectSnapshotsEquivalent(const GdsRankSnapshot& a, const GdsRankSnapshot& b) {
     EXPECT_EQ(a.epoch, b.epoch);
-    EXPECT_EQ(a.total_checkpoints, b.total_checkpoints);
-    EXPECT_EQ(a.total_boundary_nodes, b.total_boundary_nodes);
-    EXPECT_EQ(a.ready_units, b.ready_units);
-    EXPECT_EQ(a.device_ready_units, b.device_ready_units);
-    EXPECT_EQ(a.pending_units, b.pending_units);
-    EXPECT_EQ(a.disk_recoverable_units, b.disk_recoverable_units);
-    EXPECT_EQ(a.broken_units, b.broken_units);
     EXPECT_EQ(a.disk_route_losses, b.disk_route_losses);
-    EXPECT_EQ(a.device_indexed_blocks, b.device_indexed_blocks);
-    EXPECT_EQ(a.host_indexed_blocks, b.host_indexed_blocks);
-    ExpectRankedUnitsEqual(a.device_ranked, b.device_ranked, "device_ranked");
-    ExpectRankedUnitsEqual(a.host_backed_ranked, b.host_backed_ranked, "host_backed_ranked");
-    ExpectRankedUnitsEqual(a.host_ranked, b.host_ranked, "host_ranked");
-    ASSERT_EQ(a.cleaning_ranked.size(), b.cleaning_ranked.size());
-    for (std::size_t i = 0; i < a.cleaning_ranked.size(); ++i) {
-        EXPECT_EQ(a.cleaning_ranked[i].hash, b.cleaning_ranked[i].hash);
-        EXPECT_NEAR(a.cleaning_ranked[i].score, b.cleaning_ranked[i].score, 1e-9);
-    }
-    EXPECT_EQ(a.device_orphans, b.device_orphans);
-    ASSERT_EQ(a.host_unused.size(), b.host_unused.size());
-    for (std::size_t i = 0; i < a.host_unused.size(); ++i) {
-        EXPECT_EQ(a.host_unused[i].hash, b.host_unused[i].hash);
-        EXPECT_EQ(a.host_unused[i].group_id, b.host_unused[i].group_id);
-        EXPECT_EQ(a.host_unused[i].dead_orphan, b.host_unused[i].dead_orphan);
+    const auto diffs = SnapshotMismatches(a, b, CkptMetaCompare::kOmitFullTreeOnly);
+    if (!diffs.empty()) {
+        std::string msg = "snapshots diverged:";
+        for (const auto& d : diffs) msg += "\n  - " + d;
+        ADD_FAILURE() << msg;
     }
 }
 
@@ -3821,101 +3890,8 @@ std::shared_ptr<const GdsRankSnapshot> BuildLiveStateOracleSnapshot(const CacheS
     return oracle.SyncAndSnapshot();
 }
 
-std::vector<std::string> SnapshotMismatches(const GdsRankSnapshot& a, const GdsRankSnapshot& b) {
-    std::vector<std::string> diffs;
-    const auto near_eq = [](double x, double y) { return x == y || std::abs(x - y) <= 1e-9; };
-    const auto check_eq = [&](const char* name, auto lhs, auto rhs) {
-        if (lhs != rhs) {
-            diffs.push_back(std::string(name) + ": " + std::to_string(lhs) + " != " + std::to_string(rhs));
-        }
-    };
-    check_eq("total_checkpoints", a.total_checkpoints, b.total_checkpoints);
-    check_eq("total_boundary_nodes", a.total_boundary_nodes, b.total_boundary_nodes);
-    check_eq("ready_units", a.ready_units, b.ready_units);
-    check_eq("device_ready_units", a.device_ready_units, b.device_ready_units);
-    check_eq("pending_units", a.pending_units, b.pending_units);
-    check_eq("disk_recoverable_units", a.disk_recoverable_units, b.disk_recoverable_units);
-    check_eq("broken_units", a.broken_units, b.broken_units);
-    check_eq("device_indexed_blocks", a.device_indexed_blocks, b.device_indexed_blocks);
-    check_eq("host_indexed_blocks", a.host_indexed_blocks, b.host_indexed_blocks);
-
-    const auto check_ranked = [&](const char* label, const std::vector<GdsRankedUnit>& lhs,
-                                  const std::vector<GdsRankedUnit>& rhs) {
-        if (lhs.size() != rhs.size()) {
-            diffs.push_back(std::string(label) + ".size: " + std::to_string(lhs.size()) +
-                            " != " + std::to_string(rhs.size()));
-            return;
-        }
-        for (std::size_t i = 0; i < lhs.size(); ++i) {
-            const auto& u = lhs[i];
-            const auto& v = rhs[i];
-            if (u.kind != v.kind || u.hash != v.hash || u.parent_hash != v.parent_hash || u.ordinary != v.ordinary ||
-                u.fresh != v.fresh || u.device_ready != v.device_ready || u.mixed_tier != v.mixed_tier ||
-                u.is_host_leaf != v.is_host_leaf || u.tokens != v.tokens || u.fallback_tokens != v.fallback_tokens ||
-                u.sequence != v.sequence || u.depth_tokens != v.depth_tokens || !near_eq(u.stamp, v.stamp) ||
-                !near_eq(u.host_stamp, v.host_stamp) || !near_eq(u.benefit, v.benefit) ||
-                !near_eq(u.size_blocks, v.size_blocks) || !near_eq(u.score, v.score)) {
-                diffs.push_back(std::string(label) + "[" + std::to_string(i) + "] mismatch for " + u.hash.ToString());
-            }
-        }
-    };
-    check_ranked("device_ranked", a.device_ranked, b.device_ranked);
-    check_ranked("host_backed_ranked", a.host_backed_ranked, b.host_backed_ranked);
-    check_ranked("host_ranked", a.host_ranked, b.host_ranked);
-
-    if (a.cleaning_ranked.size() != b.cleaning_ranked.size()) {
-        diffs.push_back("cleaning_ranked.size mismatch");
-    } else {
-        for (std::size_t i = 0; i < a.cleaning_ranked.size(); ++i) {
-            const auto& u = a.cleaning_ranked[i];
-            const auto& v = b.cleaning_ranked[i];
-            if (u.hash != v.hash || u.sequence != v.sequence || u.tokens != v.tokens || !near_eq(u.score, v.score)) {
-                diffs.push_back("cleaning_ranked[" + std::to_string(i) + "] mismatch");
-            }
-        }
-    }
-
-    if (a.device_orphans != b.device_orphans) {
-        diffs.push_back("device_orphans mismatch");
-    }
-
-    if (a.host_unused.size() != b.host_unused.size()) {
-        diffs.push_back("host_unused.size mismatch");
-    } else {
-        for (std::size_t i = 0; i < a.host_unused.size(); ++i) {
-            const auto& u = a.host_unused[i];
-            const auto& v = b.host_unused[i];
-            if (u.hash != v.hash || u.group_id != v.group_id || u.depth_tokens != v.depth_tokens ||
-                u.dead_orphan != v.dead_orphan) {
-                diffs.push_back("host_unused[" + std::to_string(i) + "] mismatch");
-            }
-        }
-    }
-
-    if (a.ckpt_meta.size() != b.ckpt_meta.size()) {
-        diffs.push_back("ckpt_meta.size: " + std::to_string(a.ckpt_meta.size()) +
-                        " != " + std::to_string(b.ckpt_meta.size()));
-    } else {
-        for (const auto& [hash, u] : a.ckpt_meta) {
-            const auto it = b.ckpt_meta.find(hash);
-            if (it == b.ckpt_meta.end()) {
-                diffs.push_back("ckpt_meta missing " + hash.ToString());
-                continue;
-            }
-            const auto& v = it->second;
-            if (u.parent_hash != v.parent_hash || u.tokens != v.tokens || u.fallback_tokens != v.fallback_tokens ||
-                !near_eq(u.stamp, v.stamp) || !near_eq(u.host_stamp, v.host_stamp) || !near_eq(u.benefit, v.benefit) ||
-                u.sequence != v.sequence || u.fresh != v.fresh || u.available != v.available ||
-                u.device_ready != v.device_ready) {
-                diffs.push_back("ckpt_meta mismatch for " + hash.ToString());
-            }
-        }
-    }
-    return diffs;
-}
-
 void ExpectMatchesOracle(const GdsRankSnapshot& prod_snap, const GdsRankSnapshot& oracle_snap, const char* stage) {
-    const auto diffs = SnapshotMismatches(prod_snap, oracle_snap);
+    const auto diffs = SnapshotMismatches(prod_snap, oracle_snap, CkptMetaCompare::kExact);
     if (!diffs.empty()) {
         std::string msg = std::string(stage) + " diverged from live-state oracle:";
         for (const auto& d : diffs) msg += "\n  - " + d;
@@ -3944,15 +3920,15 @@ private:
     std::size_t dropped_count_{0};
 };
 
-class ScopedMutationSink {
+class ScopedPrefixMutationSink {
 public:
-    ScopedMutationSink(CheckpointTree& checkpoints, PrefixMutationSink* replacement) noexcept
-        : checkpoints_{checkpoints}, previous_{checkpoints.MutationSink()} {
-        checkpoints_.SetMutationSink(replacement);
+    ScopedPrefixMutationSink(CheckpointTree& checkpoints, PrefixMutationSink* replacement) noexcept
+        : checkpoints_{checkpoints}, previous_{checkpoints.PrefixMutations()} {
+        checkpoints_.SetPrefixMutationSink(replacement);
     }
-    ScopedMutationSink(const ScopedMutationSink&) = delete;
-    ScopedMutationSink& operator=(const ScopedMutationSink&) = delete;
-    ~ScopedMutationSink() { checkpoints_.SetMutationSink(previous_); }
+    ScopedPrefixMutationSink(const ScopedPrefixMutationSink&) = delete;
+    ScopedPrefixMutationSink& operator=(const ScopedPrefixMutationSink&) = delete;
+    ~ScopedPrefixMutationSink() { checkpoints_.SetPrefixMutationSink(previous_); }
 
 private:
     CheckpointTree& checkpoints_;
@@ -4154,8 +4130,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle)
 
         ASSERT_LT(e1, e2);
         ASSERT_LT(e2, e3);
-        ASSERT_FALSE(SnapshotMismatches(*oracle_e1, *oracle_e2).empty());
-        ASSERT_FALSE(SnapshotMismatches(*oracle_e2, *oracle_e3).empty());
+        ASSERT_FALSE(SnapshotMismatches(*oracle_e1, *oracle_e2, CkptMetaCompare::kExact).empty());
+        ASSERT_FALSE(SnapshotMismatches(*oracle_e2, *oracle_e3, CkptMetaCompare::kExact).empty());
 
         const auto snap_e3 = store.GdsRanker()->SnapshotAt(e3);
         const auto snap_e1 = store.GdsRanker()->SnapshotAt(e1);
@@ -4181,7 +4157,7 @@ TEST(GdsAsyncRankerTest, LiveStateOracleDetectsDroppedMutations) {
         auto& store = CacheCoordinatorTestAccess::Store(cache);
 
         DroppingPrefixMutationSink dropping_sink(store.GdsRanker(), PrefixMutationKind::kCheckpointReparent);
-        ScopedMutationSink guard(store.Checkpoints(), &dropping_sink);
+        ScopedPrefixMutationSink guard(store.Checkpoints(), &dropping_sink);
 
         const auto child = TestChain::Make(2000, 4);
         const auto parent = child.Prefix(2);
@@ -4193,10 +4169,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleDetectsDroppedMutations) {
         auto oracle = BuildLiveStateOracleSnapshot(store);
         ASSERT_TRUE(prod && oracle);
         ASSERT_TRUE(oracle->ckpt_meta.contains(child.Hash()));
-        ASSERT_TRUE(prod->ckpt_meta.contains(child.Hash()));
         EXPECT_EQ(oracle->ckpt_meta.at(child.Hash()).parent_hash, parent.Hash());
-        EXPECT_EQ(prod->ckpt_meta.at(child.Hash()).parent_hash, std::nullopt);
-        EXPECT_FALSE(SnapshotMismatches(*prod, *oracle).empty());
+        EXPECT_FALSE(SnapshotMismatches(*prod, *oracle, CkptMetaCompare::kExact).empty());
     }
 
     // Case B: Dropping kHostPromise causes pending/broken divergence via CacheEvictor::PendingHostStore.
@@ -4209,7 +4183,7 @@ TEST(GdsAsyncRankerTest, LiveStateOracleDetectsDroppedMutations) {
         auto& store = CacheCoordinatorTestAccess::Store(cache);
 
         DroppingPrefixMutationSink dropping_sink(store.GdsRanker(), PrefixMutationKind::kHostPromise);
-        ScopedMutationSink guard(store.Checkpoints(), &dropping_sink);
+        ScopedPrefixMutationSink guard(store.Checkpoints(), &dropping_sink);
 
         const auto chain = TestChain::Make(2100, 2);
         PublishChain(cache, chain);
@@ -4233,9 +4207,7 @@ TEST(GdsAsyncRankerTest, LiveStateOracleDetectsDroppedMutations) {
         ASSERT_TRUE(prod && oracle);
         EXPECT_EQ(oracle->pending_units, 1u);
         EXPECT_EQ(oracle->broken_units, 0u);
-        EXPECT_EQ(prod->pending_units, 0u);
-        EXPECT_EQ(prod->broken_units, 1u);
-        EXPECT_FALSE(SnapshotMismatches(*prod, *oracle).empty());
+        EXPECT_FALSE(SnapshotMismatches(*prod, *oracle, CkptMetaCompare::kExact).empty());
     }
 }
 

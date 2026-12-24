@@ -531,7 +531,7 @@ public:
         entry.pin_binding.Bind(entry.block_ref, &cache_index.pinned_entries, entry.boundary.HostPinnedCounter(),
                                parent_pinned_counter);
         if (cache_index.boundary_tree) {
-            if (auto* sink = cache_index.boundary_tree->MutationSink()) {
+            if (auto* sink = cache_index.boundary_tree->PrefixMutations()) {
                 const bool is_dem = entry.demoted || (entry.session && entry.session->demoted);
                 sink->Emit(PrefixMutationEvent{
                     .kind = PrefixMutationKind::kEntryRegister,
@@ -1119,7 +1119,7 @@ public:
             }
             touchEntry(*cache_index, *it, 0);
             if (cache_index->boundary_tree) {
-                if (auto* sink = cache_index->boundary_tree->MutationSink()) {
+                if (auto* sink = cache_index->boundary_tree->PrefixMutations()) {
                     sink->Emit(PrefixMutationEvent{
                         .kind = PrefixMutationKind::kEntryDemote,
                         .tier = cache_index->boundary_entry_kind.tier,
@@ -1723,7 +1723,7 @@ private:
                 }
             }
             if (!(entry.session && entry.session->demoted) && cache_index.boundary_tree) {
-                if (auto* sink = cache_index.boundary_tree->MutationSink()) {
+                if (auto* sink = cache_index.boundary_tree->PrefixMutations()) {
                     sink->Emit(PrefixMutationEvent{
                         .kind = PrefixMutationKind::kEntryDemote,
                         .tier = cache_index.boundary_entry_kind.tier,
@@ -1763,7 +1763,7 @@ private:
         touchEntry(cache_index, *entry_it, epoch);
         entry_it->demoted = true;
         if (cache_index.boundary_tree) {
-            if (auto* sink = cache_index.boundary_tree->MutationSink()) {
+            if (auto* sink = cache_index.boundary_tree->PrefixMutations()) {
                 sink->Emit(PrefixMutationEvent{
                     .kind = PrefixMutationKind::kEntryDemote,
                     .tier = cache_index.boundary_entry_kind.tier,
@@ -1868,7 +1868,7 @@ private:
     }
     void eraseEntry(CacheEntries& cache_index, CacheEntryIterator entry_it) {
         if (cache_index.boundary_tree) {
-            if (auto* sink = cache_index.boundary_tree->MutationSink()) {
+            if (auto* sink = cache_index.boundary_tree->PrefixMutations()) {
                 sink->Emit(PrefixMutationEvent{
                     .kind = PrefixMutationKind::kEntryErase,
                     .tier = cache_index.boundary_entry_kind.tier,
