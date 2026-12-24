@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
+from tokenspeed_kernel.op_profile import current_op_metadata, record_selected_kernel
 from tokenspeed_kernel.ops.moe.types import RouterBiasSpace
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -3352,6 +3353,18 @@ def moe_apply(
         output_kwargs["out_addend"] = out_addend
     if defer_topk_reduce:
         output_kwargs["defer_topk_reduce"] = True
+    if current_op_metadata() is not None:
+        kernel_name = getattr(kernel, "name", None)
+        kernel_impl = getattr(kernel, "impl", None)
+        solution = plan.get("solution")
+        if (
+            isinstance(kernel_name, str)
+            and kernel_name
+            and isinstance(solution, str)
+            and solution
+            and callable(kernel_impl)
+        ):
+            record_selected_kernel(kernel_name, solution, implementation=kernel_impl)
     return kernel(
         plan=plan,
         x=x,

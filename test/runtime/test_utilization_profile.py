@@ -1,0 +1,1326 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Runtime utilization profiling integration tests for Torch and CUPTI backends."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+from tokenspeed_kernel.profile_utilization import GraphReplayCollector, ProfileStep
+
+from tokenspeed.runtime.execution.types import ModelExecutionResult
+from tokenspeed.runtime.execution.utilization_profile import (
+    RuntimeUtilizationProfile,
+    UtilizationProfileConfig,
+)
+
+
+def _from_env(model, model_id, device, *, eager):
+    return RuntimeUtilizationProfile.from_env(
+        model=model,
+        model_id=model_id,
+        rank=0,
+        device=device,
+        enforce_eager=eager,
+        disable_prefill_graph=True,
+        speculative=False,
+    )
+
+
+def _hardware(root, *, compute, hbm):
+    path = root / "hardware.json"
+    peaks = dict(
+        name="fixture",
+        compute_flops_per_second=compute,
+        hbm_bytes_per_second=hbm,
+        source="synthetic test peaks, not device specifications",
+    )
+    path.write_text(json.dumps(peaks))
+    return path
+
+
+def _profile_config(output, hardware, *, run_id, window, policy, backend="torch"):
+    start, steps, scopes = window
+    return dict(
+        run_id=run_id,
+        output_dir=str(output),
+        hardware=str(hardware),
+        layers="layers",
+        start_step=start,
+        num_steps=steps,
+        max_scopes=scopes,
+        hbm_policy=policy,
+        backend=backend,
+    )
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA CUDA timeline")
+def test_reject_non_cuda_execution(monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", "unused.json")
+    with pytest.raises(ValueError, match="NVIDIA CUDA"):
+        _from_env(torch.nn.Module(), "qwen", "cpu", eager=True)
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA CUDA timeline")
+def test_standalone_from_env_without_process_group(tmp_path, monkeypatch):
+    if torch.distributed.is_initialized():
+        pytest.skip("Requires a standalone process without an initialized group")
+    hardware = _hardware(tmp_path, compute={}, hbm=None)
+    config = _profile_config(
+        tmp_path,
+        hardware,
+        run_id="standalone",
+        window=(1, 1, 16),
+        policy="unavailable",
+        backend="torch",
+    )
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(path))
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+    # CUDA is the configured execution device; constructing its CPU-side
+    # observer must not allocate CUDA resources or initialize a process group.
+    initialized = torch.cuda.is_initialized()
+    profile = _from_env(model, "fixture", "cuda", eager=True)
+    assert isinstance(profile, RuntimeUtilizationProfile)
+    assert profile.model is model and profile.rank == 0
+    assert profile.graph_enabled is False
+    assert profile.output == tmp_path / "rank-0.metrics.json"
+    snapshot = json.loads((tmp_path / "rank-0.config.json").read_text())
+    assert snapshot["run_id"] == "standalone" and snapshot["rank"] == 0
+    assert snapshot["graph_enabled"] is False
+    assert not (tmp_path / "rank-0.communication.json").exists()
+    assert not torch.distributed.is_initialized()
+    assert torch.cuda.is_initialized() == initialized
+
+
+@pytest.fixture
+def cpu_gpu_allocations(monkeypatch):
+    # Only GPU/pinned allocation unavailable on CPU hosts is replaced.
+    def on_cpu(factory):
+        def allocate(*args, **kwargs):
+            kwargs.pop("device", None)
+            kwargs.pop("pin_memory", None)
+            return factory(*args, **kwargs)
+
+        return allocate
+
+    monkeypatch.setattr(torch, "empty", on_cpu(torch.empty))
+    monkeypatch.setattr(torch, "zeros", on_cpu(torch.zeros))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+
+def test_result_exact_sync_gate(cpu_gpu_allocations):
+    class ResultEvent:
+        def __init__(self):
+            self.waits = 0
+
+        def synchronize(self):
+            self.waits += 1
+
+    collector = GraphReplayCollector()
+    step = ProfileStep(
+        owner=collector,
+        run_id="late",
+        rank=0,
+        serving_step=20,
+        request_ids=("rid",),
+        pool_indices=(2,),
+    )
+    step.unavailable("prefill_graph_capture_not_observed")
+    event = ResultEvent()
+    step.bind_result_event(event)
+    result = ModelExecutionResult(
+        torch.tensor([1]), copy_event=event, profile_identity=step
+    )
+    result.sync()
+    with pytest.raises(RuntimeError, match="exactly once"):
+        result.sync()
+    state = collector.flush_ready()
+    assert (
+        event.waits == 1
+        and state["dropped_metadata"] == 1
+        and state["unresolved_result_metadata"] == 0
+    )
+    assert collector.records[0]["request_ids"] == ("rid",)
+    assert state["writer_error"] is None
+    collector.close()
+
+
+def test_runtime_window_stop_manifest_and_config_snapshot(
+    tmp_path, cpu_gpu_allocations
+):
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+    hardware = _hardware(tmp_path, compute={"fp32_simt": 1e12}, hbm=1e12)
+    config = UtilizationProfileConfig(
+        **_profile_config(
+            tmp_path / "profile",
+            hardware,
+            run_id="window",
+            window=(1, 1, 16),
+            policy="unavailable",
+            backend="torch",
+        )
+    )
+    profile = RuntimeUtilizationProfile(
+        config, model=model, model_id="fixture", rank=0, graph_enabled=True
+    )
+    assert (
+        profile.begin_step(step=1, request_ids=("warmup",), pool_indices=(1,)) is None
+    )
+    profile.start_window()
+    step = profile.begin_step(step=20, request_ids=("measured",), pool_indices=(2,))
+    event = object()
+    step.unavailable("prefill_graph_capture_not_observed")
+    step.bind_result_event(event)
+    step.device_results_ready(event)
+    state = profile.stop_window()
+    assert (
+        state["observed_serving_steps"] == 1
+        and state["selected_steps"] == 1
+        and state["dropped_metadata"] == 1
+    )
+    assert state["writer_flushed"] and state["unresolved_result_metadata"] == 0
+    assert any(
+        rec.get("event") == "device_results_ready"
+        and rec.get("request_ids") == ["measured"]
+        and rec.get("unavailable_reason") == "prefill_graph_capture_not_observed"
+        for rec in state["records"]
+    )
+    assert profile._collector().records == []
+    assert json.loads((tmp_path / "profile/rank-0.window.json").read_text()) == state
+    saved = json.loads((tmp_path / "profile/rank-0.config.json").read_text())
+    assert hashlib.sha256(saved["contents"].encode()).hexdigest() == saved["sha256"]
+    assert saved["config"]["hardware"] == str(hardware)
+    assert (
+        profile.begin_step(step=21, request_ids=("after",), pool_indices=(2,)) is None
+    )
+    profile.close()
+
+
+def test_capture_allocates_storage_inside_supplied_region_before_body(
+    tmp_path, monkeypatch, cpu_gpu_allocations
+):
+    from contextlib import contextmanager
+
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+    hardware = _hardware(tmp_path, compute={"fp32_simt": 1e12}, hbm=1e12)
+    config = UtilizationProfileConfig(
+        **_profile_config(
+            tmp_path / "capture-region",
+            hardware,
+            run_id="capture-region",
+            window=(1, 1, 16),
+            policy="unavailable",
+            backend="torch",
+        )
+    )
+    profile = RuntimeUtilizationProfile(
+        config, model=model, model_id="fixture", rank=0, graph_enabled=True
+    )
+    events: list[str] = []
+
+    class FakeNodes:
+        node_types = {}
+
+        def snapshot(self):
+            return 0, set()
+
+    profile._nodes = FakeNodes()
+    monkeypatch.setattr(
+        type(profile.hardware), "validate_cuda_device", lambda self, _dev: self
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    @contextmanager
+    def storage_region():
+        events.append("enter_region")
+        try:
+            yield
+        finally:
+            events.append("exit_region")
+
+    with profile.capture(
+        graph_key=("default", 1),
+        batch_size=1,
+        query_width=1,
+        storage_region=storage_region,
+    ):
+        events.append("capture_body")
+    # Region must wrap GraphCapture allocation and exit before entering the CUDA graph body.
+    assert events == ["enter_region", "exit_region", "capture_body"]
+    assert ("default", 1) in profile._captures
+    profile.release_graphs()
+    assert not profile._captures
+    profile.close()
+
+
+def test_torch_backend_validation_rejects_graph_mode_and_unknown_backend(
+    tmp_path, monkeypatch
+):
+    hardware = _hardware(tmp_path, compute={"fp32_simt": 1e12}, hbm=1e12)
+    for bad in ("invalid", "nvtx"):
+        with pytest.raises(ValueError, match="backend must be"):
+            UtilizationProfileConfig(
+                **_profile_config(
+                    tmp_path / f"bad-{bad}",
+                    hardware,
+                    run_id=f"bad-{bad}",
+                    window=(1, 1, 16),
+                    policy="logical_io_once",
+                    backend=bad,
+                )
+            )
+    cfg_path = tmp_path / "torch-config.json"
+    cfg_path.write_text(
+        json.dumps(
+            _profile_config(
+                tmp_path / "torch-graph",
+                hardware,
+                run_id="torch-graph",
+                window=(1, 1, 16),
+                policy="logical_io_once",
+                backend="torch",
+            )
+        )
+    )
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+    with pytest.raises(ValueError, match="require --enforce-eager"):
+        _from_env(model, "fixture", "cuda", eager=False)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_torch_backend_annotates_profiler_trace_with_op_and_layer_mfu_mbu(
+    tmp_path, monkeypatch
+):
+    import gzip
+
+    from tokenspeed_kernel.numerics.torch.gemm import torch_mm
+
+    class TwoLayerToy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w0 = torch.nn.Parameter(
+                torch.randn(16, 16, device="cuda", dtype=torch.bfloat16)
+            )
+            self.w1 = torch.nn.Parameter(
+                torch.randn(16, 16, device="cuda", dtype=torch.bfloat16)
+            )
+
+        def forward(self, x):
+            y = torch_mm(x, self.w0, None, None, torch.bfloat16)
+            return torch_mm(y, self.w1, None, None, torch.bfloat16)
+
+    class ToyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([TwoLayerToy()])
+
+        def forward(self, x):
+            return self.layers[0](x)
+
+    model = ToyModel()
+    hardware = _hardware(
+        tmp_path,
+        compute={"bf16_tensor": 1e15, "fp32_simt": 1e13},
+        hbm=1e12,
+    )
+    config = UtilizationProfileConfig(
+        **_profile_config(
+            tmp_path / "torch-run",
+            hardware,
+            run_id="torch-run",
+            window=(1, 1, 64),
+            policy="logical_io_once",
+            backend="torch",
+        )
+    )
+    profile = RuntimeUtilizationProfile(
+        config, model=model, model_id="toy", rank=0, graph_enabled=False
+    )
+    monkeypatch.setattr(
+        type(profile.hardware), "validate_cuda_device", lambda self, _dev: self
+    )
+    x = torch.randn(8, 16, device="cuda", dtype=torch.bfloat16)
+    profile.start_window()
+    step = profile.begin_step(step=1, request_ids=("req-1",), pool_indices=(0,))
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as prof:
+        with profile.iteration(step=1, identity=step):
+            model(x)
+    profile.stop_window()
+
+    raw_json = tmp_path / "raw.trace.json"
+    prof.export_chrome_trace(str(raw_json))
+    gz_trace = tmp_path / "served.trace.json.gz"
+    with gzip.open(gz_trace, "wb") as sink:
+        sink.write(raw_json.read_bytes())
+
+    summary_path = profile.annotate_torch_trace_file(gz_trace)
+    assert summary_path == tmp_path / "torch-run/rank-0.torch-utilization.json"
+    assert summary_path.is_file()
+
+    with gzip.open(gz_trace, "rt", encoding="utf-8") as source:
+        annotated = json.load(source)
+    ts_events = [e for e in annotated["traceEvents"] if e.get("cat") == "tokenspeed"]
+    tracks = {e["tid"] for e in ts_events}
+    assert {"Op", "Layer", "Model"} <= tracks
+    for event in ts_events:
+        assert "MFU=" in event["name"] and "Est.MBU(HBM)=" in event["name"]
+        assert event["args"]["mfu"] is not None and event["args"]["mfu"] > 0
+        assert event["args"]["estimated_mbu"] is not None
+        assert event["args"]["gpu_duration_ns"] > 0
+        assert event["args"]["useful_flops"] > 0
+        assert event["args"]["estimated_hbm_bytes"] > 0
+        assert event["args"]["arithmetic_intensity_flops_per_byte"] > 0
+        assert event["args"]["roofline"]
+        if event["args"]["kind"] == "layer":
+            assert event["args"]["model_name"] == "ToyModel"
+
+    summary = json.loads(summary_path.read_text())
+    assert summary["schema"] == "tokenspeed.torch_utilization/v1"
+    assert len(summary["scopes"]) == len(annotated["tokenspeed"]["scopes"])
+    profile.close()
+
+
+def test_profiler_rejects_torch_utilization_without_cpu_and_gpu_activities(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    class FakeDevice:
+        def utilization_backend(self):
+            return "torch"
+
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"backend": "torch"}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg))
+    for device in (FakeDevice(), SimpleNamespace(utilization_backend=lambda: None)):
+        profiler = Profiler(
+            server_args=SimpleNamespace(enable_eplb=False),
+            device=device,
+            attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
+            sync_size=1,
+            sync_group=None,
+            host_spans=None,
+        )
+        result = profiler.init_profile(
+            output_dir=str(tmp_path / "out"),
+            start_step=1,
+            num_steps=1,
+            activities=["CPU"],
+            with_stack=False,
+            record_shapes=False,
+            profile_by_stage=False,
+            profile_id="p1",
+        )
+        assert result is not None and result.success is False
+        assert "CPU and GPU" in result.message
+        assert profiler.profiler_start_forward_ct is None
+
+
+def test_profiler_stop_profile_syncs_and_cleans_up_on_annotation_error(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"backend": "torch"}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg))
+    sync_calls = []
+
+    class FakeTorchProfiler:
+        def stop(self):
+            pass
+
+        def export_chrome_trace(self, path):
+            Path(path).write_bytes(b"{}")
+
+    class FakeDevice:
+        def utilization_backend(self):
+            return "torch"
+
+        def stop_utilization_window(self):
+            return {}
+
+        def annotate_utilization_torch_trace(self, _path):
+            raise FileExistsError("already exists")
+
+    profiler = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=FakeDevice(),
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
+        sync_size=2,
+        sync_group=None,
+        host_spans=None,
+    )
+    profiler.torch_profiler = FakeTorchProfiler()
+    profiler.profile_in_progress = True
+    profiler.profiler_output_dir = str(tmp_path / "out")
+    profiler.profiler_activities = ["CPU", "GPU"]
+    profiler.profile_id = "p1"
+    monkeypatch.setattr(
+        profiler,
+        "_profile_sync",
+        lambda *, local_error=False: sync_calls.append(local_error) or local_error,
+    )
+    res = profiler.stop_profile()
+    assert res is not None and res.success is False
+    assert sync_calls == [True]
+    assert profiler.torch_profiler is None
+    assert profiler.profile_in_progress is False
+
+
+def test_torch_session_enforces_max_metadata_bytes_budget():
+    from tokenspeed_kernel.op_profile import ProfileSession
+
+    session = ProfileSession(
+        run_id="budget",
+        model_id="m",
+        rank=0,
+        backend="torch",
+        max_metadata_bytes=16,
+    )
+    with session.iteration(iter_id=0):
+        target = {}
+        session.snapshot_integer_values(torch.arange(8, dtype=torch.int32), target, "a")
+        assert target["a"] == tuple(range(8))
+        big = torch.arange(8, dtype=torch.int32)
+        if torch.cuda.is_available():
+            target2 = {}
+            session.snapshot_integer_values(big.cuda(), target2, "b")
+            assert target2["b"] is None
+            assert session._unavailable_snapshots
+
+
+def test_non_layer_submodules_and_draft_model_name_disambiguation(tmp_path):
+    class ToyBackbone(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList(
+                [torch.nn.Identity(), torch.nn.Identity()]
+            )
+            self.norm = torch.nn.Identity()
+
+        def forward(self, x):
+            for layer in self.layers:
+                x = layer(x)
+            return self.norm(x)
+
+    class TargetRoot(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = ToyBackbone()
+
+        def forward(self, x):
+            return self.model(x)
+
+    class DraftRoot(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList(
+                [torch.nn.Identity(), torch.nn.Identity()]
+            )
+
+        def forward(self, x):
+            for layer in self.layers:
+                x = layer(x)
+            return x
+
+    root = TargetRoot()
+    draft = DraftRoot()
+    hardware = _hardware(tmp_path, compute={"bf16_tensor": 1e12}, hbm=1e12)
+    config = UtilizationProfileConfig(
+        **{
+            **_profile_config(
+                tmp_path / "non-layer-scope",
+                hardware,
+                run_id="non-layer-scope",
+                window=(1, 1, 32),
+                policy="logical_io_once",
+                backend="torch",
+            ),
+            "layers": "model.layers",
+        }
+    )
+    profile = RuntimeUtilizationProfile(
+        config, model=root, model_id="toy", rank=0, graph_enabled=False
+    )
+    root_modules = [(m, lid, name) for m, lid, name in profile.modules if lid is None]
+    assert root_modules == [(root, None, "TargetRoot")]
+    assert [name for _, lid, name in profile.modules if lid is not None] == [
+        "model.layers.0",
+        "model.layers.1",
+    ]
+
+    profile.attach_draft_model(draft)
+    with_names = profile._modules_with_model_names()
+    target_layers = [
+        (lid, mname)
+        for _, lid, name, mname in with_names
+        if name.startswith("model.layers.")
+    ]
+    draft_layers = [
+        (lid, mname)
+        for _, lid, name, mname in with_names
+        if name.startswith("draft.layers.")
+    ]
+    assert target_layers == [(0, "TargetRoot"), (1, "TargetRoot")]
+    assert draft_layers == [(0, "DraftRoot"), (1, "DraftRoot")]
+    # Target layer 0..1 and Draft layer 0..1 share layer_id but never collide on (model_name, layer_id).
+    assert set(target_layers).isdisjoint(draft_layers)
+    profile.close()
+
+
+def test_non_profiler_mode_fast_path_skips_preparers():
+    from tokenspeed_kernel.op_profile import (
+        OpProfile,
+        observer_scope,
+        profile_function,
+        profile_session_active,
+    )
+
+    called = 0
+
+    def preparer(_args):
+        nonlocal called
+        called += 1
+
+    @profile_function(
+        "gemm", "noop", profile=OpProfile("none", metadata_preparer=preparer)
+    )
+    def fast_op(x):
+        return x + 1
+
+    assert not profile_session_active()
+    with observer_scope():
+        out = fast_op(41)
+    assert out == 42
+    assert called == 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Requires NVIDIA CUDA",
+)
+def test_moe_summarize_local_routes_triton_single_kernel_and_graph_safe():
+    from tokenspeed.runtime.layers.moe.expert import _summarize_local_routes_tensor
+
+    torch.manual_seed(0)
+    topk_ids = torch.randint(0, 128, (2048, 8), dtype=torch.int32, device="cuda")
+    first_local, num_local = 32, 32
+
+    # Reference count on CPU.
+    flat = topk_ids.cpu().view(-1)
+    local = flat[(flat >= first_local) & (flat < first_local + num_local)]
+    expected = [int(local.numel()), int(local.unique().numel())]
+
+    # Warmup compile, then verify exact output + CUDA Graph capture safety.
+    out = _summarize_local_routes_tensor(topk_ids, first_local, num_local)
+    assert out.tolist() == expected
+
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            g_out = _summarize_local_routes_tensor(topk_ids, first_local, num_local)
+        g.replay()
+    torch.cuda.synchronize()
+    assert g_out.tolist() == expected
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Requires NVIDIA CUDA",
+)
+def test_cupti_backend_profiles_multibatch_cuda_graph_and_eager_perfetto(tmp_path):
+    # Run in a fresh process because earlier torch.profiler tests retain Kineto's
+    # single process-wide CUPTI subscriber.
+    hardware = _hardware(
+        tmp_path, compute={"bf16_tensor": 989.5e12, "fp32_simt": 67e12}, hbm=4.8e12
+    )
+    out_dir = tmp_path / "cupti-e2e"
+    cfg = _profile_config(
+        out_dir,
+        hardware,
+        run_id="cupti-e2e",
+        window=(1, 3, 256),
+        policy="logical_io_once",
+        backend="cupti",
+    )
+    cfg_path = tmp_path / "cupti-config.json"
+    cfg_path.write_text(json.dumps(cfg))
+    script = f"""
+import gzip, json, torch
+from pathlib import Path
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    observer_scope,
+    prepare_torch_dense_gemm_metadata,
+    profile_function,
+    record_integer_selection,
+)
+from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed.runtime.execution.utilization_profile import (
+    RuntimeUtilizationProfile,
+    UtilizationProfileConfig,
+)
+
+def _prep_sel(args):
+    prepare_torch_dense_gemm_metadata(args)
+    x = args["x"]
+    def _prod():
+        with observer_scope():
+            return (x.sum(dim=-1) > 0).sum(dtype=torch.int64).view(1)
+    record_integer_selection("toy_sel", _prod)
+
+@profile_function(
+    "gemm",
+    "mm_with_sel",
+    profile=OpProfile("torch_mm.v1", metadata_preparer=_prep_sel),
+)
+def mm_with_sel(A, B, *, x):
+    return mm(A, B, out_dtype=torch.bfloat16)
+
+class ToyLayer(torch.nn.Module):
+    def __init__(self, width=512):
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            torch.randn(width, width, device="cuda", dtype=torch.bfloat16) * 0.02
+        )
+    def forward(self, x):
+        return mm_with_sel(x, self.weight, x=x)
+
+class ToyModel(torch.nn.Module):
+    def __init__(self, n_layers=2, width=512):
+        super().__init__()
+        self.layers = torch.nn.ModuleList([ToyLayer(width) for _ in range(n_layers)])
+    def forward(self, x):
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+model = ToyModel().eval()
+x_decode = torch.randn(16, 512, device="cuda", dtype=torch.bfloat16)
+x_prefill = torch.randn(64, 512, device="cuda", dtype=torch.bfloat16)
+
+s = torch.cuda.Stream()
+s.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(s):
+    for _ in range(3):
+        _ = model(x_decode)
+torch.cuda.current_stream().wait_stream(s)
+torch.cuda.synchronize()
+
+config = UtilizationProfileConfig(**json.loads(Path({str(cfg_path)!r}).read_text()))
+profile = RuntimeUtilizationProfile(
+    config, model=model, model_id="toy-cupti", rank=0, graph_enabled=True
+)
+try:
+    graph = torch.cuda.CUDAGraph()
+    with profile.capture(graph_key=("default", 16), batch_size=16, query_width=1):
+        with torch.cuda.graph(graph):
+            _ = model(x_decode)
+    assert ("default", 16) in profile._captures
+    cap_report = profile._captures[("default", 16)].report
+    assert cap_report is not None and len(cap_report["observer_graph_node_ids"]) > 0
+    graph.replay()
+    torch.cuda.synchronize()
+
+    profile.start_window()
+    step1 = profile.begin_step(step=1, request_ids=("prefill-0",), pool_indices=(0,))
+    with profile.iteration(step=1, identity=step1):
+        with profile.eager(
+            batch_size=1, input_tokens=64, decode_query_width=None, query_sharded=False
+        ):
+            _ = model(x_prefill)
+
+    for s_idx in (2, 3):
+        step = profile.begin_step(
+            step=s_idx,
+            request_ids=tuple(f"r{{i}}" for i in range(16)),
+            pool_indices=tuple(range(16)),
+        )
+        with profile.iteration(step=s_idx, identity=step):
+            with profile.replay(
+                graph_key=("default", 16),
+                batch_size=16,
+                padded_batch_size=16,
+                query_width=1,
+                query_shard=None,
+            ):
+                graph.replay()
+
+    window_report = profile.stop_window()
+    trace_path = Path(window_report["cupti_trace_path"])
+    assert trace_path.is_file()
+    summary = json.loads((Path({str(out_dir)!r}) / "rank-0.cupti-utilization.json").read_text())
+    assert summary["replays"] == 2
+    assert summary["gpu_events"] >= 6
+    # Observer kernels/copies must be classified as observer_overhead and excluded from uncovered kernels.
+    assert summary["observer_overhead_count"] > 0
+    assert summary["uncovered_kernel_count"] == 0
+    modes = {{r["execution_mode"] for r in summary["scopes"]}}
+    assert modes == {{"eager", "cuda_graph_replay"}}
+    for row in summary["scopes"]:
+        assert row["gpu_duration_ns"] > 0
+        if row["kind"] == "layer":
+            assert row["model_name"] == "ToyModel"
+        assert row["mfu_total"] is not None and row["mfu_total"] > 0
+        assert row["estimated_mbu"] is not None and row["estimated_mbu"] > 0
+    with gzip.open(trace_path, "rt") as f:
+        trace = json.load(f)
+    ts_evs = [e for e in trace["traceEvents"] if e.get("cat") == "tokenspeed"]
+    obs_evs = [e for e in trace["traceEvents"] if e.get("cat") == "observer_overhead"]
+    assert len(ts_evs) == len(summary["scopes"])
+    assert len(obs_evs) == summary["observer_overhead_count"]
+    assert all(e["args"].get("observer_overhead") is True for e in obs_evs)
+finally:
+    profile.close()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [("cupti", "cupti"), ("torch", "torch"), ("unknown", None)],
+)
+def test_configured_utilization_backend_json_fallback(
+    tmp_path, monkeypatch, backend, expected
+):
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "timeline-config.json"
+    cfg_path.write_text(json.dumps({"backend": backend}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    prof = object.__new__(Profiler)
+    prof._device = None
+    assert prof._configured_utilization_backend() == expected
+
+
+def test_stop_profile_catches_cupti_stop_window_error_and_cleans_up(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "timeline-config.json"
+    cfg_path.write_text(json.dumps({"backend": "cupti"}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+
+    sync_calls: list[bool] = []
+
+    class _FailingDevice:
+        def utilization_backend(self):
+            return "cupti"
+
+        def stop_utilization_window(self):
+            raise OSError("disk full during CUPTI export")
+
+    prof = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=_FailingDevice(),
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
+        sync_size=1,
+        sync_group=None,
+        host_spans=None,
+    )
+    prof.profiler_output_dir = str(tmp_path)
+    prof.profiler_activities = ["CPU", "GPU"]
+    prof.profile_id = "p0"
+    prof.profile_in_progress = True
+    prof.profiler_start_forward_ct = 1
+    monkeypatch.setattr(
+        prof,
+        "_profile_sync",
+        lambda *, local_error=False: (sync_calls.append(local_error), local_error)[1],
+    )
+    out = prof.stop_profile()
+    assert out is not None
+    assert out.success is False
+    assert "disk full during CUPTI export" in out.message
+    assert prof.profile_in_progress is False
+    assert prof.profiler_start_forward_ct is None
+    assert sync_calls == [True]
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "padded_batch_size", "query_shard", "expect_invalidated"),
+    [
+        (1, 8, None, True),
+        (8, 8, object(), True),
+        (8, 8, None, False),
+    ],
+)
+def test_runtime_replay_padded_and_query_sharded_bucket_invalidates_costs(
+    tmp_path,
+    monkeypatch,
+    batch_size,
+    padded_batch_size,
+    query_shard,
+    expect_invalidated,
+):
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel import profile_cupti
+    from tokenspeed_kernel.op_profile import OpRecord, TensorDescription
+
+    class _FakeExt:
+        def __init__(self):
+            self._ts = 1_000_000
+
+        def start_activity(self):
+            pass
+
+        def get_timestamp(self):
+            self._ts += 1000
+            return self._ts
+
+        def push_external_id(self, _eid):
+            pass
+
+        def pop_external_id(self):
+            return 0
+
+        def stop_and_flush(self):
+            return {
+                "kernels": [
+                    (
+                        "gemm_k",
+                        0,
+                        7,
+                        10_000,
+                        20_000,
+                        101,
+                        1,
+                        77,
+                        1,
+                        1,
+                        1,
+                        128,
+                        1,
+                        1,
+                        32,
+                        0,
+                        0,
+                    )
+                ],
+                "memcpys": [],
+                "memsets": [],
+                "external_corrs": {101: 1},
+                "clone_map": {},
+                "dropped_records": 0,
+                "parse_errors": 0,
+            }
+
+    monkeypatch.setattr(
+        profile_cupti,
+        "load_cupti_extension",
+        lambda: (_FakeExt(), "fake_cupti.so", "fake_cudart.so"),
+    )
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+    hardware = _hardware(tmp_path, compute={"bf16_tensor": 1e15}, hbm=1e12)
+    config = UtilizationProfileConfig(
+        **_profile_config(
+            tmp_path / "cupti-pad",
+            hardware,
+            run_id="pad-run",
+            window=(1, 1, 16),
+            policy="logical_io_once",
+            backend="cupti",
+        )
+    )
+    profile = RuntimeUtilizationProfile(
+        config, model=model, model_id="fixture", rank=0, graph_enabled=True
+    )
+    op_rec = OpRecord(
+        iter_id=0,
+        layer_id=0,
+        occurrence=0,
+        inner_id=0,
+        op_name="gemm.mm",
+        implementation="torch_mm",
+        cost_rule="torch_mm.v1",
+        trace_label="op0",
+        cpu_start_ns=0,
+        cpu_duration_ns=100,
+        error=None,
+        inputs={
+            "A": TensorDescription((8, 16), "torch.bfloat16", (16, 1), "cuda:0", 256),
+            "B": TensorDescription((16, 16), "torch.bfloat16", (16, 1), "cuda:0", 512),
+        },
+        outputs={
+            "return": TensorDescription(
+                (8, 16), "torch.bfloat16", (16, 1), "cuda:0", 256
+            )
+        },
+        scalar_args={"compute_type": "bf16_tensor"},
+        tensor_values={},
+        autocast_enabled=False,
+    )
+    cap_report = {
+        "run_id": "pad-run:r0:c1",
+        "model_id": "fixture",
+        "rank": 0,
+        "ops": [asdict(op_rec)],
+        "layers": [],
+        "graph_scopes": [
+            {
+                "scope_id": 0,
+                "parent_scope_id": None,
+                "trace_label": "op0",
+                "display_name": "op0",
+                "graph_id": 1,
+                "graph_node_ids": [77],
+            }
+        ],
+        "graph_node_types": [
+            {
+                "graph_node_id": 77,
+                "graph_id": 1,
+                "cuda_graph_node_type": 0,
+                "unavailable_reason": None,
+            }
+        ],
+        "observer_graph_node_ids": [],
+        "integer_snapshots": [],
+        "static_metadata": {"logical_batch": padded_batch_size},
+    }
+    graph_key = ("default", padded_batch_size)
+    profile._captures[graph_key] = SimpleNamespace(
+        capture_id="pad-run:r0:c1",
+        used=0,
+        storage=torch.empty(0, dtype=torch.uint8),
+        report=cap_report,
+    )
+    profile.start_window()
+    step = profile.begin_step(step=1, request_ids=("r0",), pool_indices=(0,))
+    with profile.iteration(step=1, identity=step):
+        with profile.replay(
+            graph_key=graph_key,
+            batch_size=batch_size,
+            padded_batch_size=padded_batch_size,
+            query_width=1,
+            query_shard=query_shard,
+        ):
+            pass
+    profile.stop_window()
+    summary = profile._cupti_summary
+    assert summary is not None and len(summary["scopes"]) == 1
+    row = summary["scopes"][0]
+    if expect_invalidated:
+        assert row["useful_flops"] is None
+        assert row["mfu_total"] is None
+        assert "padded or query-sharded" in (row["mfu_missing_reason"] or "")
+    else:
+        assert row["useful_flops"] == 2 * 8 * 16 * 16
+        assert row["mfu_total"] is not None
+    profile.close()
+
+
+@pytest.mark.parametrize("mutation", ["deleted", "mutated_to_cupti"])
+def test_profiler_stop_profile_uses_cached_backend_when_config_deleted_or_mutated(
+    tmp_path, monkeypatch, mutation
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine import profiler as profiler_mod
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "timeline-config.json"
+    cfg_path.write_text(json.dumps({"backend": "torch", "ranks": [0]}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    monkeypatch.setattr(profiler_mod, "_all_thread_profile_config", lambda: None)
+
+    class _FakeTorchProfiler:
+        def __init__(self, **_kwargs):
+            self.started = False
+            self.stopped = False
+            self.exported: list[str] = []
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
+        def export_chrome_trace(self, path):
+            self.exported.append(path)
+            Path(path).write_bytes(b"{}")
+
+    monkeypatch.setattr(torch.profiler, "profile", _FakeTorchProfiler)
+
+    class _Rank0Device:
+        def __init__(self):
+            self.started = 0
+            self.stopped = 0
+            self.annotated: list[str] = []
+
+        def utilization_backend(self):
+            return "torch"
+
+        def start_utilization_window(self):
+            self.started += 1
+
+        def stop_utilization_window(self):
+            self.stopped += 1
+            return {}
+
+        def annotate_utilization_torch_trace(self, trace_path):
+            self.annotated.append(trace_path)
+            return str(tmp_path / "rank-0.torch-utilization.json")
+
+    class _ExcludedPeerDevice:
+        def __init__(self):
+            self.started = 0
+            self.stopped = 0
+            self.annotated: list[str] = []
+
+        def utilization_backend(self):
+            return None
+
+        def start_utilization_window(self):
+            self.started += 1
+
+        def stop_utilization_window(self):
+            self.stopped += 1
+
+        def annotate_utilization_torch_trace(self, trace_path):
+            self.annotated.append(trace_path)
+            return None
+
+    dev0 = _Rank0Device()
+    dev1 = _ExcludedPeerDevice()
+    prof0 = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=dev0,
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
+        sync_size=2,
+        sync_group=None,
+        host_spans=None,
+    )
+    prof1 = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=dev1,
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=1, dp_rank=0),
+        sync_size=2,
+        sync_group=None,
+        host_spans=None,
+    )
+    syncs0: list[bool] = []
+    syncs1: list[bool] = []
+    monkeypatch.setattr(
+        prof0,
+        "_profile_sync",
+        lambda *, local_error=False: (syncs0.append(local_error), local_error)[1],
+    )
+    monkeypatch.setattr(
+        prof1,
+        "_profile_sync",
+        lambda *, local_error=False: (syncs1.append(local_error), local_error)[1],
+    )
+
+    for prof in (prof0, prof1):
+        init_out = prof.init_profile(
+            output_dir=str(tmp_path / "traces"),
+            start_step=None,
+            num_steps=None,
+            activities=["CPU", "GPU"],
+            with_stack=False,
+            record_shapes=False,
+            profile_by_stage=False,
+            profile_id="p-cached",
+        )
+        assert init_out.success is True
+        start_out = prof.start_profile()
+        assert start_out is not None and start_out.success is True
+        assert prof._active_utilization_backend == "torch"
+        assert prof._active_utilization_window is True
+
+    assert syncs0 == [False]
+    assert syncs1 == [False]
+    syncs0.clear()
+    syncs1.clear()
+
+    if mutation == "deleted":
+        cfg_path.unlink()
+    else:
+        cfg_path.write_text(json.dumps({"backend": "cupti", "ranks": [0]}))
+
+    stop0 = prof0.stop_profile()
+    stop1 = prof1.stop_profile()
+    assert stop0 is not None and stop0.success is True
+    assert stop1 is not None and stop1.success is True
+    # Both ranks must execute the exact same single _profile_sync collective.
+    assert syncs0 == [False]
+    assert syncs1 == [False]
+    assert dev0.started == 1 and dev0.stopped == 1 and len(dev0.annotated) == 1
+    assert dev1.started == 1 and dev1.stopped == 1 and len(dev1.annotated) == 1
+    assert prof0._active_utilization_backend is None
+    assert prof1._active_utilization_backend is None
+    assert prof0._active_utilization_window is False
+    assert prof1._active_utilization_window is False
+
+
+def test_profiler_stop_profile_clears_cached_backend_in_finally_on_exception(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine import profiler as profiler_mod
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "timeline-config.json"
+    cfg_path.write_text(json.dumps({"backend": "torch", "ranks": [0]}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    monkeypatch.setattr(profiler_mod, "_all_thread_profile_config", lambda: None)
+
+    class _ExplodingTorchProfiler:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def export_chrome_trace(self, _path):
+            raise RuntimeError("export boom")
+
+    monkeypatch.setattr(torch.profiler, "profile", _ExplodingTorchProfiler)
+    prof = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=None,
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=1, dp_rank=0),
+        sync_size=2,
+        sync_group=None,
+        host_spans=None,
+    )
+    syncs: list[bool] = []
+    monkeypatch.setattr(
+        prof,
+        "_profile_sync",
+        lambda *, local_error=False: (syncs.append(local_error), local_error)[1],
+    )
+    assert prof.init_profile(
+        output_dir=str(tmp_path / "traces"),
+        start_step=None,
+        num_steps=None,
+        activities=["CPU", "GPU"],
+        with_stack=False,
+        record_shapes=False,
+        profile_by_stage=False,
+        profile_id="p-err",
+    ).success
+    assert prof.start_profile().success
+    cfg_path.unlink()
+    syncs.clear()
+    with pytest.raises(RuntimeError, match="export boom"):
+        prof.stop_profile()
+    assert syncs == [False]
+    assert prof.profile_in_progress is False
+    assert prof.torch_profiler is None
+    assert prof._active_utilization_backend is None
+    assert prof._active_utilization_window is False
+
+
+def test_profiler_proton_failure_aborts_utilization_window(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine import profiler as profiler_mod
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "cupti.json"
+    cfg_path.write_text(json.dumps({"backend": "cupti", "ranks": [0]}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    monkeypatch.setattr(profiler_mod, "proton_available", lambda: True)
+    monkeypatch.setattr(
+        profiler_mod, "profile_config_from_env", lambda *, output: output
+    )
+    monkeypatch.setattr(
+        profiler_mod,
+        "start_profiling",
+        lambda _cfg: (_ for _ in ()).throw(RuntimeError("proton boom")),
+    )
+
+    events: list[str] = []
+
+    class _FakeDevice:
+        def utilization_backend(self):
+            return "cupti"
+
+        def start_utilization_window(self):
+            events.append("start")
+
+        def abort_utilization_window(self):
+            events.append("abort")
+
+    prof = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=_FakeDevice(),
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
+        sync_size=1,
+        sync_group=None,
+        host_spans=None,
+    )
+    assert prof.init_profile(
+        output_dir=str(tmp_path / "out"),
+        start_step=None,
+        num_steps=None,
+        activities=["PROTON"],
+        with_stack=False,
+        record_shapes=False,
+        profile_by_stage=False,
+        profile_id="p-proton",
+    ).success
+    res = prof.start_profile()
+    assert res is not None and res.success is False
+    assert events == ["start", "abort"]
+    assert prof._timeline_window_started is False

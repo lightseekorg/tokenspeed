@@ -396,6 +396,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
     executor.execution_stream = SimpleNamespace(wait_stream=lambda _s: None)
     executor.default_stream = object()
     executor.log_step = 0
+    executor.utilization_profile = None
     executor.config = SimpleNamespace(
         enable_adaptive_verify=False,
         output_length=1,

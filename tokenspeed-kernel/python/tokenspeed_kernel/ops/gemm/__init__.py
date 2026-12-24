@@ -31,6 +31,11 @@ from typing import Any, Literal
 
 import torch
 from tokenspeed_kernel.compile_monitor import is_serving
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    profile_session_active,
+    wrap_op_for_profiling,
+)
 from tokenspeed_kernel.ops.gemm._cute_dsl.nvfp4_gemm_swiglu_layout import (
     interleave_linear_and_gate,
     swizzle_blockscale_2d,
@@ -44,7 +49,10 @@ from tokenspeed_kernel.ops.gemm._triton.bf16x3 import (
     split_fp32_weight_bf16x3,
     triton_bf16x3_gemm_fp32,
 )
-from tokenspeed_kernel.ops.gemm._triton.gemv import rowcta_gemv_add3
+from tokenspeed_kernel.ops.gemm._triton.gemv import (
+    rowcta_gemv_add3,
+    triton_rowcta_gemm_fp32,
+)
 from tokenspeed_kernel.ops.gemm._triton.kimi3 import (
     kimi3_projection_gemv,
     kimi3_shared_situ_projection_gemv,
@@ -59,7 +67,7 @@ from tokenspeed_kernel.platform import (
     pdl_enabled,
 )
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
-from tokenspeed_kernel.registry import KernelRegistry, Priority
+from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, Priority
 from tokenspeed_kernel.selection import (
     KernelPlan,
     NoKernelFoundError,
@@ -2807,6 +2815,28 @@ def _use_mv(
     )
 
 
+_profiled_triton_bf16x3_gemm_fp32 = wrap_op_for_profiling(
+    triton_bf16x3_gemm_fp32,
+    spec=KernelSpec(
+        name="triton_bf16x3_gemm_fp32",
+        family="gemm",
+        mode="mv",
+        solution="triton",
+    ),
+    profile=OpProfile("dense_mv.v1"),
+)
+_profiled_triton_rowcta_gemm_fp32 = wrap_op_for_profiling(
+    triton_rowcta_gemm_fp32,
+    spec=KernelSpec(
+        name="triton_rowcta_gemm_fp32",
+        family="gemm",
+        mode="mv",
+        solution="triton",
+    ),
+    profile=OpProfile("dense_mv.v1"),
+)
+
+
 def mv(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -2875,7 +2905,11 @@ def mv(
     if row_strided and impl not in _row_strided_mv_impls():
         return torch_decode_gemv(x, weight, out)
     if impl is triton_bf16x3_gemm_fp32:
+        if profile_session_active():
+            return _profiled_triton_bf16x3_gemm_fp32(x, weight_split, out)
         return impl(x, weight_split, out)
+    if impl is triton_rowcta_gemm_fp32 and profile_session_active():
+        return _profiled_triton_rowcta_gemm_fp32(x, weight, out)
     return impl(x, weight, out)
 
 

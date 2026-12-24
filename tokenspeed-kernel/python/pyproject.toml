@@ -9,3 +9,6 @@ requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE", "THIRDPARTYNOTICES"]
 dynamic = ["version", "dependencies"]
+
+[project.optional-dependencies]
+profiling = ["PyYAML>=6", "nvidia-ml-py>=13.580.82"]

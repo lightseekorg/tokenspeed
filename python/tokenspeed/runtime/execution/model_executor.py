@@ -118,6 +118,7 @@ from tokenspeed.runtime.execution.types import (
     RequestHistorySeeds,
     StopCriteria,
 )
+from tokenspeed.runtime.execution.utilization_profile import RuntimeUtilizationProfile
 from tokenspeed.runtime.execution.workspace import workspace_pool
 from tokenspeed.runtime.grammar.capturable_grammar import (
     create_grammar_runtime,
@@ -702,6 +703,18 @@ class ModelExecutor:
             partial(self.memory_saver_adapter.named_region, "workspace")
         )
         self.model_runner = model_runner
+        self.utilization_profile: RuntimeUtilizationProfile | None = (
+            RuntimeUtilizationProfile.from_env(
+                model=model_runner.model,
+                model_id=model_runner.model_config.model_path,
+                rank=config.global_rank,
+                device=config.device,
+                enforce_eager=config.enforce_eager,
+                disable_prefill_graph=config.disable_prefill_graph,
+                speculative=config.spec_algo is not None,
+                mapping=model_runner.mapping,
+            )
+        )
         self.sampling_backend = sampling_backend
         from tokenspeed_kernel.ops.sampling import FullVocabTopK
 
@@ -853,6 +866,12 @@ class ModelExecutor:
                 )
                 self.drafter.bind_memory_saver_adapter(self.memory_saver_adapter)
             self.drafter.wire_target(self.model_runner.model)
+            if (
+                self.utilization_profile is not None
+                and draft_model_runner is not None
+                and getattr(draft_model_runner, "model", None) is not None
+            ):
+                self.utilization_profile.attach_draft_model(draft_model_runner.model)
             MultimodalRuntime.wire_drafter(
                 self.input_buffers, self.model_runner.model_config
             )
@@ -1194,6 +1213,7 @@ class ModelExecutor:
                 and isinstance(runner.model, MoESourceRowsModel)
                 and (rows := runner.model.moe_source_rows) is not None
             ),
+            utilization_profile=self.utilization_profile,
         )
         # Breakable prefill (extend) CUDA graphs, the extend-mode analogue of
         # the decode wrapper above; borrows the decode capture stream so all
@@ -1249,42 +1269,49 @@ class ModelExecutor:
         captures every graph.
         """
         workspace_pool(self.device).freeze()
-        # Eager and prefill-only boots still validate their managed weights and KV.
-        with (
-            contextlib.nullcontext()
-            if self.forward_step.disable and self.prefill_graph.disable
-            else freeze_gc(self.config.enable_cudagraph_gc)
-        ):
-            if not self.forward_step.disable:
-                with startup_phase("graph.capture.decode"):
-                    self.forward_step.capture(entries=entries, observer=observer)
-            if not self.prefill_graph.disable:
-                with startup_phase("graph.capture.prefill"):
-                    self.prefill_graph.capture(
-                        self.forward_step, entries=entries, observer=observer
-                    )
-                # Only a drafter that declared the ladder gets a window to fill.
-                if self.captures_drafter_prefill_graph:
-                    self.drafter.capture_prefill_graph(
-                        self.forward_step.stream, observer.measure("prefill:drafter")
-                    )
-                # The drafter's extend graphs: the entries the projection prices.
-                plan = self._drafter_extend_plan()
-                if plan:
-                    width, dtype = self.prefill_graph.captured_hidden_spec()
-                    self.drafter.capture_extend_graphs(
-                        DrafterExtendCapture(
-                            plan=plan,
-                            ladders=self.drafter_extend_ladders(entries),
-                            stream=self.forward_step.stream,
-                            memory_saver_adapter=self.memory_saver_adapter,
-                            num_warmup=self.prefill_graph.num_warmup,
-                            target_hidden_width=width,
-                            target_hidden_dtype=dtype,
-                            prepare_batch=self._prepare_drafter_capture_batch,
-                        ),
-                        observer=observer,
-                    )
+        if self.utilization_profile is not None:
+            self.utilization_profile.on_capture_begin()
+        try:
+            # Eager and prefill-only boots still validate their managed weights and KV.
+            with (
+                contextlib.nullcontext()
+                if self.forward_step.disable and self.prefill_graph.disable
+                else freeze_gc(self.config.enable_cudagraph_gc)
+            ):
+                if not self.forward_step.disable:
+                    with startup_phase("graph.capture.decode"):
+                        self.forward_step.capture(entries=entries, observer=observer)
+                if not self.prefill_graph.disable:
+                    with startup_phase("graph.capture.prefill"):
+                        self.prefill_graph.capture(
+                            self.forward_step, entries=entries, observer=observer
+                        )
+                    # Only a drafter that declared the ladder gets a window to fill.
+                    if self.captures_drafter_prefill_graph:
+                        self.drafter.capture_prefill_graph(
+                            self.forward_step.stream,
+                            observer.measure("prefill:drafter"),
+                        )
+                    # The drafter's extend graphs: the entries the projection prices.
+                    plan = self._drafter_extend_plan()
+                    if plan:
+                        width, dtype = self.prefill_graph.captured_hidden_spec()
+                        self.drafter.capture_extend_graphs(
+                            DrafterExtendCapture(
+                                plan=plan,
+                                ladders=self.drafter_extend_ladders(entries),
+                                stream=self.forward_step.stream,
+                                memory_saver_adapter=self.memory_saver_adapter,
+                                num_warmup=self.prefill_graph.num_warmup,
+                                target_hidden_width=width,
+                                target_hidden_dtype=dtype,
+                                prepare_batch=self._prepare_drafter_capture_batch,
+                            ),
+                            observer=observer,
+                        )
+        finally:
+            if self.utilization_profile is not None:
+                self.utilization_profile.on_capture_complete()
 
         if self.device == "npu" and self.config.enable_memory_saver:
             from tokenspeed.runtime.layers.moe.peer_weights import (
@@ -1957,6 +1984,13 @@ class ModelExecutor:
                 raise RuntimeError(
                     "a sharded extend cannot replay a prefill graph; query context "
                     "parallelism requires --disable-prefill-graph"
+                )
+            if (
+                self.utilization_profile is not None
+                and self.utilization_profile.current_step is not None
+            ):
+                self.utilization_profile.current_step.unavailable(
+                    "prefill_graph_capture_not_observed"
                 )
             return self.prefill_graph.replay(
                 ctx,
@@ -3206,6 +3240,15 @@ class ModelExecutor:
         if not packed_extend:
             self._reset_valid_cache_length(forward_op)
         self.log_step += 1
+        profile_identity = (
+            self.utilization_profile.begin_step(
+                step=self.log_step,
+                request_ids=forward_op.request_ids,
+                pool_indices=forward_op.request_pool_indices,
+            )
+            if self.utilization_profile is not None
+            else None
+        )
         total_tokens = sum(forward_op.input_lengths)
         self._active_multimodal_context = multimodal_context
         self._active_positions_override = None
@@ -3572,15 +3615,25 @@ class ModelExecutor:
                     num_extends > 0
                     and global_server_args_dict["enable_prefill_throwaway"]
                 )
-                with nvtx_range(
-                    f"forward_step ext={num_extends} dec={bs - num_extends}",
-                    color="blue",
-                ), dsa_prefill_workspaces(
-                    enabled=use_throwaway,
-                    scratch=(
-                        (workspace_pool(self.device), self.execution_stream)
-                        if use_throwaway
-                        else None
+                with (
+                    (
+                        self.utilization_profile.iteration(
+                            step=self.log_step, identity=profile_identity
+                        )
+                        if self.utilization_profile is not None
+                        else contextlib.nullcontext()
+                    ),
+                    nvtx_range(
+                        f"forward_step ext={num_extends} dec={bs - num_extends}",
+                        color="blue",
+                    ),
+                    dsa_prefill_workspaces(
+                        enabled=use_throwaway,
+                        scratch=(
+                            (workspace_pool(self.device), self.execution_stream)
+                            if use_throwaway
+                            else None
+                        ),
                     ),
                 ):
                     self._log_dp_sampling_route(bs, ctx)
@@ -3762,6 +3815,8 @@ class ModelExecutor:
                 copy_event.record()
             if self.forward_step.draft_overlap is not None:
                 copy_event = self.forward_step.draft_overlap.fence_outputs(copy_event)
+            if profile_identity is not None:
+                profile_identity.bind_result_event(copy_event)
 
             if timing_enabled and (
                 num_extends > 0 or self.log_step < 64 or self.log_step % 100 == 0
@@ -3785,6 +3840,7 @@ class ModelExecutor:
 
         return ModelExecutionResult(
             output_tokens=output_tokens,
+            profile_identity=profile_identity,
             output_lengths=output_lengths,
             output_logprobs=output_logprobs,
             copy_event=copy_event,

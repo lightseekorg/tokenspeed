@@ -24,8 +24,17 @@ import math
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
+from typing import Any
 
 import torch
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    count_unique_valid_gpu,
+    current_op_metadata,
+    observer_scope,
+    profile_function,
+    record_integer_selection,
+)
 from tokenspeed_kernel.ops.communication.peer_weights import (
     ExpertWeightStorage,
     PreparedExpertWeights,
@@ -112,6 +121,159 @@ def moe_expert_weight_dtype(quant_config, prefix: str) -> str:
     return moe_quant_config.moe_weight_dtype(prefix)
 
 
+_TRITON_ROUTE_SUMMARY_KERNEL: Any = None
+
+
+def _get_triton_route_summary_kernel():
+    global _TRITON_ROUTE_SUMMARY_KERNEL
+    if _TRITON_ROUTE_SUMMARY_KERNEL is not None:
+        return _TRITON_ROUTE_SUMMARY_KERNEL
+    import tokenspeed_triton as triton
+    import tokenspeed_triton.language as tl
+
+    @triton.jit
+    def _summarize_local_routes_kernel(
+        topk_ptr,
+        out_ptr,
+        n_elements,
+        first_local,
+        num_local,
+        NUM_BINS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        local_count = tl.zeros((), dtype=tl.int64)
+        seen = tl.zeros((NUM_BINS,), dtype=tl.int32)
+        for start in range(0, n_elements, BLOCK_N):
+            offs = start + tl.arange(0, BLOCK_N)
+            mask = offs < n_elements
+            ids = tl.load(topk_ptr + offs, mask=mask, other=-1).to(tl.int64)
+            local_idx = ids - first_local
+            in_range = mask & (local_idx >= 0) & (local_idx < num_local)
+            local_count += tl.sum(in_range.to(tl.int64), axis=0)
+            safe_idx = tl.where(in_range, local_idx, num_local).to(tl.int32)
+            seen += tl.histogram(safe_idx, NUM_BINS)
+        bins = tl.arange(0, NUM_BINS)
+        unique_local = tl.sum(((seen > 0) & (bins < num_local)).to(tl.int64), axis=0)
+        tl.store(out_ptr + 0, local_count)
+        tl.store(out_ptr + 1, unique_local)
+
+    _TRITON_ROUTE_SUMMARY_KERNEL = _summarize_local_routes_kernel
+    return _TRITON_ROUTE_SUMMARY_KERNEL
+
+
+def _summarize_local_routes_tensor(
+    topk_ids: torch.Tensor, first_local: int, num_local: int
+) -> torch.Tensor:
+    """Compute [local_count, unique_local] in 1 CUDA-Graph-safe Triton kernel when profiling."""
+    with observer_scope():
+        if topk_ids.is_cuda and 0 < num_local < 4096:
+            try:
+                import tokenspeed_triton as triton
+
+                kernel = _get_triton_route_summary_kernel()
+                num_bins = max(2, triton.next_power_of_2(num_local + 1))
+                out = torch.empty(2, dtype=torch.int64, device=topk_ids.device)
+                kernel[(1,)](
+                    topk_ids.view(-1),
+                    out,
+                    topk_ids.numel(),
+                    first_local,
+                    num_local,
+                    NUM_BINS=num_bins,
+                    BLOCK_N=1024,
+                )
+                return out
+            except Exception:
+                logger.debug(
+                    "Falling back to PyTorch route summary after Triton failure",
+                    exc_info=True,
+                )
+        local_idx = topk_ids - first_local
+        local_mask = (local_idx >= 0) & (local_idx < num_local)
+        local_count = local_mask.sum(dtype=torch.int64)
+        unique_local = count_unique_valid_gpu(
+            local_idx, local_mask, max_domain=num_local
+        )
+        return torch.stack((local_count, unique_local))
+
+
+def _prepare_moe_profile_metadata(arguments: dict[str, Any]) -> None:
+    """Record actual MoE routing and placement fields for grouped_experts.v2."""
+    metadata = current_op_metadata()
+    if metadata is None:
+        return
+    layer = arguments["self"]
+    topk_output = arguments["topk_output"]
+    enable_eplb = bool(global_server_args_dict["enable_eplb"])
+    moe_group_size = int(layer.routing_config.get("moe_group_size", 1))
+    metadata.setdefault("moe_group_count", moe_group_size)
+    metadata.setdefault("moe_enable_eplb", enable_eplb)
+    metadata.setdefault("moe_top_k", int(layer.top_k))
+    router_logits = getattr(topk_output, "router_logits", None)
+    if isinstance(router_logits, torch.Tensor):
+        metadata.setdefault("moe_router_logits_bytes", int(router_logits.numel() * router_logits.element_size()))
+    topk_ids = getattr(topk_output, "topk_ids", None)
+    if (
+        isinstance(topk_ids, torch.Tensor)
+        and topk_ids.ndim == 2
+        and topk_ids.dtype in (torch.int32, torch.int64)
+        and topk_ids.is_contiguous()
+        and topk_ids.numel() > 8192
+    ):
+        first_local = layer.ep_rank * layer.num_local_experts
+        num_local = layer.num_local_experts
+
+        def _summarize_local_routes() -> torch.Tensor:
+            return _summarize_local_routes_tensor(topk_ids, first_local, num_local)
+
+        record_integer_selection("local_route_summary", _summarize_local_routes)
+    if "moe_expert_placement" not in metadata:
+        if enable_eplb or layer.ep_num_redundant_experts != 0:
+            placement_kind = "non_trivial"
+        else:
+            from tokenspeed.runtime.moe.expert_location import (
+                get_global_expert_location_metadata,
+            )
+
+            placement = get_global_expert_location_metadata()
+            init_loc = global_server_args_dict["init_expert_location"]
+            if placement is None:
+                placement_kind = (
+                    "trivial" if init_loc in (None, "trivial") else "custom"
+                )
+            elif (
+                placement.num_physical_experts
+                == placement.num_logical_experts
+                == layer.num_experts
+                and 0 <= layer.layer_index < placement.num_layers
+            ):
+                row = placement.physical_to_logical_map_cpu[layer.layer_index]
+                expected = torch.arange(layer.num_experts, dtype=row.dtype)
+                placement_kind = (
+                    "trivial" if torch.equal(row, expected) else "non_trivial"
+                )
+            else:
+                placement_kind = "unknown"
+        metadata["moe_expert_placement"] = placement_kind
+    if "moe_route_policy" not in metadata:
+        use_kernel_routing = topk_output.format.is_bypassed() or (
+            layer.support_routing and not layer.supports_precomputed_topk
+        )
+        if use_kernel_routing:
+            route_policy = "kernel_routing"
+        elif (
+            arguments["routing_staged"]
+            or arguments.get("routing_prepared") is not None
+            or arguments.get("valid_token_mask") is not None
+        ):
+            route_policy = "custom_routing"
+        elif topk_output.format.is_standard() and topk_output.topk_ids is not None:
+            route_policy = "global_expert_id"
+        else:
+            route_policy = "unknown"
+        metadata["moe_route_policy"] = route_policy
+
+
 class MoELayer(torch.nn.Module):
     def __init__(
         self,
@@ -160,6 +322,7 @@ class MoELayer(torch.nn.Module):
         self.num_experts = num_experts
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
+        self.profile_useful_intermediate_size = intermediate_size
         self.quant_config = quant_config
         self.ep_num_redundant_experts = global_server_args_dict[
             "ep_num_redundant_experts"
@@ -300,6 +463,7 @@ class MoELayer(torch.nn.Module):
                 "FP8 block scales tile it",
                 every_backend=True,
             )
+        self.profile_scale_block_shape = fp8_scale_block_shape
         if self._quant_kind == "unquant":
             # The flashinfer_trtllm unquant kernels (SiLU/SwiGLU) declare
             # ispp_alignment={TRTLLM_UNQUANT_ISPP_ALIGNMENT}: 64, or 128 when
@@ -983,6 +1147,40 @@ class MoELayer(torch.nn.Module):
             self.plan, self, gate_up_weight, gate_up_scale, down_weight, down_scale
         )
 
+    @profile_function(
+        "moe",
+        "experts",
+        implementation="moe_experts_api",
+        profile=OpProfile(
+            "grouped_experts.v2",
+            scalar_args=(
+                "self.hidden_size",
+                "self.profile_useful_intermediate_size",
+                "self.num_experts",
+                "self.num_local_experts",
+                "self.top_k",
+                "self.ep_rank",
+                "self.ep_size",
+                "self.tp_size",
+                "self.zero_expert_num",
+                "self.ep_num_redundant_experts",
+                "self.profile_scale_block_shape",
+                "self._quant_kind",
+                "self.plan.supports_all_to_all_ep",
+                "do_finalize",
+            ),
+            tensor_args=(
+                "self.w13_weight",
+                "self.w2_weight",
+                "self.w13_weight_scale_inv",
+                "self.w2_weight_scale_inv",
+                "topk_output.topk_weights",
+            ),
+            integer_tensor_args=("topk_output.topk_ids",),
+            metadata_preparer=_prepare_moe_profile_metadata,
+            integer_tensor_max_elements=8192,
+        ),
+    )
     def forward(
         self,
         hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],

@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
+import functools
 import gc
+import inspect
 import os
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -486,10 +488,12 @@ class ForwardStepRunner:
         sampling_backend: SamplingBackend | None = None,
         runtime_states: RuntimeStates | None = None,
         decode_graph_supported: bool = True,
+        utilization_profile=None,
         moe_source_rows: tuple[MoESourceRows, ...] = (),
     ):
         self.config = config
         self.moe_source_rows: tuple[MoESourceRows, ...] = moe_source_rows
+        self.utilization_profile = utilization_profile
         self.attn_backend = attn_backend
         self.draft_attn_backend = draft_attn_backend
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
@@ -788,6 +792,8 @@ class ForwardStepRunner:
 
         if self.draft_overlap is not None:
             self.draft_overlap.release()
+        if self.utilization_profile is not None:
+            self.utilization_profile.release_graphs()
         self.graphs.clear()
         self._metadata_snapshots.clear()
         self._reported_query_graphs.clear()
@@ -1227,6 +1233,20 @@ class ForwardStepRunner:
                 stream=self.stream,
                 tag="cuda_graph",
             )
+        profile_capture = (
+            self.utilization_profile.capture(
+                graph_key=(variant, bs),
+                batch_size=bs,
+                query_width=self.max_tokens_per_req,
+                storage_region=functools.partial(
+                    self.memory_saver_adapter.region,
+                    tag="cuda_graph",
+                    enable_cpu_backup=False,
+                ),
+            )
+            if self.utilization_profile is not None
+            else nullcontext()
+        )
         with observer:
             # The kernel state captured launches need lives as long as the graph.
             overlap_capture = (
@@ -1234,7 +1254,9 @@ class ForwardStepRunner:
                 if self.draft_overlap is not None
                 else nullcontext()
             )
-            with overlap_capture, capture_session(graph), graph_capture:
+            with profile_capture, overlap_capture, capture_session(
+                graph
+            ), graph_capture:
                 out = run_once()
             # Attention-only variants reuse the sampler and drafter's default graphs.
             if (
@@ -1925,6 +1947,24 @@ class ForwardStepRunner:
             live_requests = (
                 self._mega_moe_live_requests if padded_bs != bs and not packed else None
             )
+            active_profile = (
+                self.utilization_profile
+                if self.utilization_profile is not None
+                and self.utilization_profile.current_step is not None
+                else None
+            )
+            profile_replay = (
+                active_profile.replay(
+                    graph_key=graph_key,
+                    batch_size=bs,
+                    padded_batch_size=padded_bs,
+                    query_width=self.max_tokens_per_req,
+                    query_shard=ctx.query_shard,
+                    seq_lens=seq_lens[:bs],
+                )
+                if active_profile is not None
+                else None
+            )
             if live_requests is not None:
                 live_requests[0].fill_(bs)
                 live_requests[1].fill_(padded_bs)
@@ -1936,11 +1976,51 @@ class ForwardStepRunner:
                     nvtx_range("graph_replay", color="red"),
                 ):
                     if self.drafter is not None:
-                        self.drafter.replay_decode_graph(
-                            graph, bs=bs, graph_bs=padded_bs
-                        )
-                    else:
+                        if profile_replay is None:
+                            self.drafter.replay_decode_graph(
+                                graph,
+                                bs=bs,
+                                graph_bs=padded_bs,
+                            )
+                        else:
+                            replay_fn = self.drafter.replay_decode_graph
+                            accepts_profile_replay = getattr(
+                                self, "_drafter_accepts_profile_replay", None
+                            )
+                            if accepts_profile_replay is None:
+                                try:
+                                    params = inspect.signature(replay_fn).parameters
+                                    accepts_profile_replay = (
+                                        "profile_replay" in params
+                                        or any(
+                                            p.kind is inspect.Parameter.VAR_KEYWORD
+                                            for p in params.values()
+                                        )
+                                    )
+                                except (TypeError, ValueError):
+                                    accepts_profile_replay = False
+                                self._drafter_accepts_profile_replay = (
+                                    accepts_profile_replay
+                                )
+                            if accepts_profile_replay:
+                                replay_fn(
+                                    graph,
+                                    bs=bs,
+                                    graph_bs=padded_bs,
+                                    profile_replay=profile_replay,
+                                )
+                            else:
+                                with profile_replay:
+                                    replay_fn(
+                                        graph,
+                                        bs=bs,
+                                        graph_bs=padded_bs,
+                                    )
+                    elif profile_replay is None:
                         graph.replay()
+                    else:
+                        with profile_replay:
+                            graph.replay()
             finally:
                 # Even after a failed replay: later eager forwards must not
                 # skip live rows, in MegaMoE or in the expert load counters.
@@ -1954,7 +2034,22 @@ class ForwardStepRunner:
 
             result = live_graph_outputs(captured.outputs, bs, self.max_tokens_per_req)
         else:
-            result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
+            profile_eager = (
+                self.utilization_profile.eager(
+                    batch_size=bs,
+                    input_tokens=ctx.input_num_tokens,
+                    decode_query_width=(
+                        self.max_tokens_per_req
+                        if ctx.forward_mode.is_decode()
+                        else None
+                    ),
+                    query_sharded=ctx.query_shard is not None,
+                )
+                if self.utilization_profile is not None
+                else nullcontext()
+            )
+            with profile_eager:
+                result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
 
         # Adaptive graphs can commit through their layout even without a
         # graph state writer. Ordinary forwards still publish acceptance here.

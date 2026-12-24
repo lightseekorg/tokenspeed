@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.ops.sampling import (
     sample_synthetic_targets,
     write_synthetic_verify_outputs,
@@ -74,6 +75,15 @@ def verify_outputs_words(max_rows: int, max_n: int) -> int:
 def padded_sampling_rows(max_bs: int, tp_size: int) -> int:
     """Rows a sampler pads ``max_bs`` to on a TP group of ``tp_size`` ranks."""
     return -(-max_bs // tp_size) * tp_size
+
+
+@profile_function(
+    family="sampling",
+    name="broadcast_verify",
+    profile=OpProfile("sampling_broadcast.v1", scalar_args=("src", "ranks")),
+)
+def _profiled_sampling_broadcast(tensor, *, src, group, ranks):
+    dist.broadcast(tensor, src=src, group=group)
 
 
 @dataclass(frozen=True)
@@ -705,7 +715,12 @@ class SamplingBackend(ABC):
                 )
             ):
                 continue
-            dist.broadcast(t, src=self._tp_src_global_rank, group=self._tp_pg)
+            _profiled_sampling_broadcast(
+                t,
+                src=self._tp_src_global_rank,
+                group=self._tp_pg,
+                ranks=tuple(self.config.tp_group),
+            )
 
     def set_prefill_chunks(
         self,

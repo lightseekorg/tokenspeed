@@ -37,6 +37,8 @@ from tokenspeed_kernel.ops.communication._cuda.symmetric_memory import (
 )
 from tokenspeed_kernel.ops.communication.fabric import group_has_fabric, host_identity
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
+from tokenspeed_kernel.profile_communication import record_communication_route
 from tokenspeed_kernel.registry import register_kernel
 from tokenspeed_kernel.signature import format_signatures
 from tokenspeed_kernel.workspace import persistent_workspace_region
@@ -95,6 +97,8 @@ class TokenSpeedA2ALamportState:
             raise ValueError("Grid must be positive and no larger than the SM count")
         self.group = group
         self.rank = group.rank()
+        self.ranks = tuple(dist.get_process_group_ranks(group))
+        self.group_name = f"lamport_a2a:tp={self.tp_size}"
         self.max_rows = max_rows
         self.channels = channels
         self.blocks = blocks
@@ -272,6 +276,15 @@ def _ranges_overlap(
     solution="cuda",
     signatures=format_signatures(("inputs",), "dense", {torch.bfloat16}),
 )
+@profile_function(
+    "communication",
+    "lamport_a2a",
+    implementation="cuda_tokenspeed_a2a_lamport",
+    profile=OpProfile(
+        "lamport_a2a.v1",
+        scalar_args=("state.tp_size", "state.channels", "inverse"),
+    ),
+)
 def tokenspeed_a2a_lamport(state, inputs, inverse, out: torch.Tensor | None):
     """Exchange BF16 channel shards while preserving every input bit.
 
@@ -287,6 +300,14 @@ def tokenspeed_a2a_lamport(state, inputs, inverse, out: torch.Tensor | None):
     """
     if inputs.ndim != 2:
         raise ValueError("A2A input must be a matrix")
+    record_communication_route(
+        ranks=state.ranks,
+        group_name=state.group_name,
+        backend="tokenspeed",
+        workspace="symm_mem",
+        algorithm="all_to_all",
+        protocol="lamport",
+    )
     buffers = _state_buffers(state)
     if _ranges_overlap(inputs, buffers):
         raise ValueError("Input must not alias A2A state storage")
@@ -372,6 +393,15 @@ def tokenspeed_a2a_lamport(state, inputs, inverse, out: torch.Tensor | None):
     solution="cuda",
     signatures=format_signatures(("inputs",), "dense", {torch.bfloat16}),
 )
+@profile_function(
+    "communication",
+    "lamport_a2a_fp8_quantize",
+    implementation="cuda_tokenspeed_a2a_lamport_fp8_quantize",
+    profile=OpProfile(
+        "lamport_a2a.v1",
+        scalar_args=("state.tp_size", "state.channels"),
+    ),
+)
 def tokenspeed_a2a_lamport_fp8_quantize(state, inputs):
     """Exchange BF16 shards and quantize ready 128-element groups in one kernel.
 
@@ -398,6 +428,14 @@ def tokenspeed_a2a_lamport_fp8_quantize(state, inputs):
         raise ValueError("Invalid fused A2A quantization input or unprepared state")
     if _ranges_overlap(inputs, _state_buffers(state)):
         raise ValueError("Fused A2A input must not alias state storage")
+    record_communication_route(
+        ranks=state.ranks,
+        group_name=state.group_name,
+        backend="tokenspeed",
+        workspace="symm_mem",
+        algorithm="all_to_all",
+        protocol="lamport",
+    )
     rows = inputs.shape[0]
     padded_rows = (state.tp_size * rows + 3) // 4 * 4
     values = state.fp8_output[:padded_rows]
@@ -448,6 +486,15 @@ def tokenspeed_a2a_lamport_fp8_quantize(state, inputs):
     solution="cuda",
     signatures=format_signatures(("inputs",), "dense", {torch.float8_e4m3fn}),
 )
+@profile_function(
+    "communication",
+    "lamport_a2a_fp8",
+    implementation="cuda_tokenspeed_a2a_lamport_fp8",
+    profile=OpProfile(
+        "lamport_a2a.v1",
+        scalar_args=("state.tp_size", "state.channels", "rows"),
+    ),
+)
 def tokenspeed_a2a_lamport_fp8(state, inputs, input_scales, rows):
     """Exchange prequantized row shards and per-128 scales in one kernel.
 
@@ -483,6 +530,14 @@ def tokenspeed_a2a_lamport_fp8(state, inputs, input_scales, rows):
     buffers = _state_buffers(state)
     if any(_ranges_overlap(t, buffers) for t in (inputs, input_scales)):
         raise ValueError("Prequantized A2A inputs must not alias state storage")
+    record_communication_route(
+        ranks=state.ranks,
+        group_name=state.group_name,
+        backend="tokenspeed",
+        workspace="symm_mem",
+        algorithm="all_to_all",
+        protocol="lamport",
+    )
     # Values and scales together need less space than the BF16 output. Views
     # share the existing lifetime without adding another persistent allocation.
     count = rows * state.channels

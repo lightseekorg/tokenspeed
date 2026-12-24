@@ -29,7 +29,16 @@ import math
 
 import torch
 import torch.distributed
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    current_op_metadata,
+    profile_function,
+)
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.profile_communication import (
+    profile_all_reduce,
+    record_communication_route,
+)
 
 from tokenspeed.runtime.distributed.comm_backend.base import (
     CommBackend,
@@ -122,8 +131,31 @@ class NcclBackend(CommBackend):
         }
         return self._resources[group]
 
+    def _record_reduction(self, metadata, group, op, res):
+        metadata.update(
+            ranks=group,
+            group_name=self._group_name,
+            is_sum=op is None or op == torch.distributed.ReduceOp.SUM,
+        )
+        if res["world_size"] == 1:
+            return
+        record_communication_route(
+            ranks=tuple(group),
+            group_name=self._group_name,
+            backend="nccl",
+            workspace=None,
+            algorithm=None,
+            protocol=None,
+        )
+        metadata["comm_api"] = (
+            "pynccl"
+            if res["pynccl_comm"] is not None and not res["pynccl_comm"].disabled
+            else "torch.distributed"
+        )
+
     # ---- Public CommBackend interface ----
 
+    @profile_all_reduce("nccl_all_reduce")
     def all_reduce(
         self,
         tensor: torch.Tensor | tuple[torch.Tensor, ...],
@@ -133,6 +165,8 @@ class NcclBackend(CommBackend):
         if not isinstance(tensor, torch.Tensor):
             return super().all_reduce(tensor, group, op=op)
         res = self._get_or_create_resources(group)
+        if (metadata := current_op_metadata()) is not None:
+            self._record_reduction(metadata, group, op, res)
         if res["world_size"] == 1:
             return tensor
         if op is None:
@@ -144,6 +178,7 @@ class NcclBackend(CommBackend):
             torch.distributed.all_reduce(tensor, op=op, group=res["device_group"])
         return tensor
 
+    @profile_all_reduce("nccl_all_reduce_two")
     def all_reduce_two(
         self,
         first: torch.Tensor,
@@ -161,6 +196,8 @@ class NcclBackend(CommBackend):
         groups, torch without ``_coalescing_manager``).
         """
         res = self._get_or_create_resources(group)
+        if (metadata := current_op_metadata()) is not None:
+            self._record_reduction(metadata, group, op, res)
         if res["world_size"] == 1:
             return first, second
         if op is None:
@@ -178,11 +215,19 @@ class NcclBackend(CommBackend):
             torch.distributed.all_reduce(second, op=op, group=device_group)
         return first, second
 
+    @profile_function(
+        "communication",
+        "all_gather",
+        implementation="nccl_all_gather",
+        profile=OpProfile("nccl_all_gather.v1", scalar_args=("dim",)),
+    )
     def all_gather(
         self, tensor: torch.Tensor, group: Group, dim: int = 0
     ) -> torch.Tensor:
         res = self._get_or_create_resources(group)
         ws = res["world_size"]
+        if (metadata := current_op_metadata()) is not None:
+            metadata.update(ranks=tuple(group), group_name=self._group_name)
         if ws == 1:
             return tensor
         if dim < 0:

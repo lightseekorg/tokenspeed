@@ -18,6 +18,7 @@
 """FlashInfer layernorm kernels."""
 
 import torch
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.platform import (
     CapabilityRequirement,
     current_platform,
@@ -43,10 +44,20 @@ if current_platform().is_nvidia:
         )
         from flashinfer import rmsnorm as _rmsnorm
 
-        fused_add_rmsnorm = with_pdl_default(_fused_add_rmsnorm)
+        fused_add_rmsnorm = profile_function(
+            "layernorm",
+            "fused_add_rmsnorm",
+            implementation="flashinfer_fused_add_rmsnorm",
+            profile=OpProfile("fused_add_rmsnorm.v1"),
+        )(with_pdl_default(_fused_add_rmsnorm))
         gemma_fused_add_rmsnorm = with_pdl_default(_gemma_fused_add_rmsnorm)
         gemma_rmsnorm = with_pdl_default(_gemma_rmsnorm)
-        rmsnorm = with_pdl_default(_rmsnorm)
+        rmsnorm = profile_function(
+            "layernorm",
+            "rmsnorm",
+            implementation="flashinfer_rmsnorm",
+            profile=OpProfile("rmsnorm.v1"),
+        )(with_pdl_default(_rmsnorm))
 
         @register_kernel(
             "layernorm",
