@@ -181,6 +181,7 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 
 if TYPE_CHECKING:
     from tokenspeed_engine import scheduler
+    from tokenspeed_kernel.graph_archive import GraphArchive
 
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -1235,6 +1236,7 @@ class ModelExecutor:
         *,
         entries: int | None,
         observer: MemoryDeltaObserver,
+        prefill_archive: GraphArchive | None = None,
     ) -> None:
         """Pin the workspace, then capture the graphs.
 
@@ -1248,6 +1250,8 @@ class ModelExecutor:
         ``entries`` samples each ladder at the probe's positions; ``None``
         captures every graph.
         """
+        if prefill_archive is not None and self.prefill_graph.disable:
+            raise ValueError("Graph archives require enabled target prefill graphs")
         workspace_pool(self.device).freeze()
         # Eager and prefill-only boots still validate their managed weights and KV.
         with (
@@ -1261,7 +1265,10 @@ class ModelExecutor:
             if not self.prefill_graph.disable:
                 with startup_phase("graph.capture.prefill"):
                     self.prefill_graph.capture(
-                        self.forward_step, entries=entries, observer=observer
+                        self.forward_step,
+                        entries=entries,
+                        observer=observer,
+                        prefill_archive=prefill_archive,
                     )
                 # Only a drafter that declared the ladder gets a window to fill.
                 if self.captures_drafter_prefill_graph:

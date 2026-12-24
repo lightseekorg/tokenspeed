@@ -9,3 +9,6 @@ requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE", "THIRDPARTYNOTICES"]
 dynamic = ["version", "dependencies"]
+
+[project.optional-dependencies]
+foundry = ["foundry-core==0.1.0"]

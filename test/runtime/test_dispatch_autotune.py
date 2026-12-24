@@ -839,7 +839,7 @@ class _PrefillCaptureDouble:
         self.disable = disable
         self._on_capture = on_capture
 
-    def capture(self, runner, *, entries, observer):
+    def capture(self, runner, *, entries, observer, prefill_archive):
         self._on_capture(runner)
 
     def captured_hidden_spec(self):
