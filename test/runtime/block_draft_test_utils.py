@@ -51,9 +51,12 @@ def make_v41_drafter(adapter, sampler: SamplingBackend, saver: TorchMemorySaverA
         buffers = InputBuffers(rows, rows * width, pool, device=device)
     with saver.named_region("runtime_states"):
         states = RuntimeStates(pool, vocab, vocab, width, device=device)
-        states.init_draft_probs(
-            spec_num_tokens=width, reject_threshold=DRAFT_REJECT_THRESHOLD
-        )
+        if isinstance(sampler, GreedySamplingBackend):
+            states.init_point_proposals(width)
+        else:
+            states.init_draft_probs(
+                spec_num_tokens=width, reject_threshold=DRAFT_REJECT_THRESHOLD
+            )
         drafter = DeepseekV41DSpark(
             spec_num_tokens=width,
             spec_num_steps=width - 1,
@@ -71,9 +74,15 @@ def make_v41_drafter(adapter, sampler: SamplingBackend, saver: TorchMemorySaverA
 
 
 def bind_greedy_block(
-    drafter: DFlash, rows: int, width: int, vocab: int, device: torch.device | str
+    drafter: DFlash,
+    rows: int,
+    width: int,
+    vocab: int,
+    device: torch.device | str,
+    *,
+    point_proposals: bool,
 ) -> tuple[RuntimeStates, torch.Tensor]:
-    """Bind dense q rows in reverse slot order, leaving slot zero reserved."""
+    """Bind dense q rows, or point proposals, in reverse slot order, leaving slot zero reserved."""
     drafter.spec_num_tokens = width
     drafter._shares_dp_head = False
     buffers = InputBuffers(rows, rows * width, rows + 1, device)
@@ -81,7 +90,10 @@ def bind_greedy_block(
     buffers.req_pool_indices_buf.copy_(slots)
     buffers.state_write_req_pool_indices_buf.copy_(slots)
     states = RuntimeStates(rows + 1, vocab, vocab, width, device)
-    states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
+    if point_proposals:
+        states.init_point_proposals(width)
+    else:
+        states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
     drafter.input_buffers, drafter.runtime_states = buffers, states
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
@@ -98,23 +110,61 @@ def bind_greedy_block(
     return states, slots
 
 
-def make_greedy_block(kind: str, rows: int, width: int, vocab: int, device: str):
-    """Use supplied logits to exercise the block sampler without a checkpoint."""
+def make_greedy_block(
+    kind: str,
+    rows: int,
+    width: int,
+    vocab: int,
+    device: str,
+    *,
+    point_proposals: bool,
+    vocab_shards: int,
+):
+    """Use supplied logits to exercise the block sampler without a checkpoint.
+
+    With ``vocab_shards`` above 1 the drafter is rank 0 of a head sharded that
+    many ways, whose block logits are its first shard; otherwise it has no head.
+    """
     from transformers import PretrainedConfig
 
     from tokenspeed.runtime.execution.drafter.dspark import DSpark
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
     from tokenspeed.runtime.models.dspark import VanillaMarkov
 
     cls = {"dflash": DFlash, "dspark": DSpark}[kind]
     drafter = cls.__new__(cls)
+    tp = (
+        {}
+        if vocab_shards == 1
+        else {
+            "tp_rank": 0,
+            "tp_size": vocab_shards,
+            "tp_group": tuple(range(vocab_shards)),
+        }
+    )
     drafter.logits_processor = LogitsProcessor(
-        PretrainedConfig(vocab_size=vocab), dp_lm_head_tp=False, attn_tp_size=1
+        PretrainedConfig(vocab_size=vocab),
+        dp_lm_head_tp=False,
+        attn_tp_size=vocab_shards,
+        **tp,
     )
     if kind == "dspark":
+        # Only the head's shard geometry is read: the block logits are supplied.
+        drafter.lm_head = (
+            None
+            if vocab_shards == 1
+            else ParallelLMHead(
+                vocab, 8, params_dtype=torch.bfloat16, padding_size=1, **tp
+            )
+        )
         drafter._samples_vocab_shard = False
+        drafter._greedy_workspace = None
+        drafter._greedy_keys = drafter._greedy_gathered_keys = None
         drafter.markov_head = VanillaMarkov(vocab_size=vocab, markov_rank=16).to(
             device=device, dtype=torch.bfloat16
         )
-    states, slots = bind_greedy_block(drafter, rows, width, vocab, device)
+    states, slots = bind_greedy_block(
+        drafter, rows, width, vocab, device, point_proposals=point_proposals
+    )
     return drafter, states, slots

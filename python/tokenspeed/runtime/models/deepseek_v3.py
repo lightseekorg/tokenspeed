@@ -142,7 +142,11 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     bind_or_copy,
     default_weight_loader,
 )
-from tokenspeed.runtime.models.base import BaseCausalLM, BaseTransformerModel
+from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
+    BaseCausalLM,
+    BaseTransformerModel,
+)
 from tokenspeed.runtime.models.base.decoder_layer import (
     BaseDecoderLayer,
     capture_layer_input,
@@ -455,6 +459,7 @@ class DeepseekV3MoE(MoEBlock):
             correction_bias=gate.e_score_correction_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=experts.topk_output_format,
+            router_bias_space="score",
         )
         super().__init__(
             gate,
@@ -579,6 +584,7 @@ class DeepseekV3AttentionMLA(nn.Module):
         skip_rope: bool = False,
         q_lora_scale: float | None = None,
         kv_lora_scale: float | None = None,
+        rope_cache_position_count: int | None = None,
     ) -> None:
         """
         Args:
@@ -588,6 +594,10 @@ class DeepseekV3AttentionMLA(nn.Module):
                 such scale or it is folded into ``q_a_layernorm``'s weight.
             kv_lora_scale: Runtime multiplier applied to the latent after
                 ``kv_a_layernorm``; None as above.
+            rope_cache_position_count: Exact row count for a YaRN RoPE table
+                when the caller needs a size other than the native table (for
+                example, a DFlash2 MLA draft covering speculative positions
+                past the target context); None keeps ``get_rope``'s default.
         """
         super().__init__()
         self.mapping = mapping
@@ -752,6 +762,7 @@ class DeepseekV3AttentionMLA(nn.Module):
                 base=rope_theta,
                 rope_scaling=rope_scaling,
                 is_neox_style=False,
+                cache_position_count=rope_cache_position_count,
             )
 
             if rope_scaling:
@@ -2192,9 +2203,8 @@ class DeepseekV3Model(BaseTransformerModel):
         )
 
 
-class DeepseekV3ForCausalLM(BaseCausalLM):
+class DeepseekV3ForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = DeepseekV3Model
-    supports_aux_capture = True
     # Whether the checkpoint carries routed experts for this model's MoE layers.
     has_routed_experts = True
 

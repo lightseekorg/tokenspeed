@@ -76,6 +76,9 @@ def configure_prefill(backend, heads=8):
     backend._scan_stores_checkpoints = False
     backend._state_checkpoint_interval = None
     backend._prefill_uses_state_pages = False
+    # As MambaAttnBackend.__init__ for KDA's LinearAttnConfig (no GDP).
+    backend._num_householder = 1
+    backend._decay_lower_bound = None
     backend.kda_backend = "cutedsl_kda"
     backend._prefill_metadata = {}
     backend._prefill_metadata_pool = None
@@ -1299,7 +1302,9 @@ def test_outer_capture_records_one_variant_per_configured_request_count():
         forward_mode=ForwardMode.EXTEND,
     )
 
-    def capture(bucket, wrapper, observer):
+    owner.num_warmup = 3
+
+    def capture(bucket, wrapper, observer, *, num_warmup):
         label = (owner._ctx.bs, active_count)
         return label, CapturedForward(torch.ones(bucket, 1), None)
 
@@ -1435,6 +1440,7 @@ def kimi_host_cache():
         pool,
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        host_l2_allocator=None,
         release_host_cache_on_sleep=False,
         release_snapshot_on_sleep=False,
         draft_pool=None,

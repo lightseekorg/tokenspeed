@@ -5,6 +5,12 @@ include dependencies, reproduce sanitizer builds, and run the custom
 `clang-tidy` checks. Run commands from the repository root unless the command
 specifies a different working directory.
 
+The route refresh and KV event tests count visited nodes using the same
+algorithms as the scheduler. Only builds with
+`TOKENSPEED_SCHEDULER_BUILD_TESTS=ON` instantiate the versions that collect
+these counters. The standalone wheel and embedded scheduler use the
+uninstrumented versions.
+
 ## Benchmark admission with a full prefix cache
 
 The `tokenspeed_scheduler_full_cache_benchmark` target measures a batch of
@@ -559,6 +565,20 @@ into the existing `clang-tidy` pass:
   diverge across mirrored ranks; iterate in a deterministic order or suppress
   with `NOLINTNEXTLINE(tokenspeed-pointer-unordered-iteration)` and an
   order-independence reason.
+- `tokenspeed-incremental-reserve`: in `tokenspeed-scheduler/csrc/` and
+  `tokenspeed-scheduler/bindings/`, the check flags additive self-reserves such
+  as `v.reserve(v.size() + n)` or `v.reserve(v.capacity() + n)` (including
+  `length()`, `std::size`, `std::ssize`, `std::ranges::size`, and single-value
+  `const` local aliases) on `std::vector` and `std::basic_string` (including
+  `std::pmr::` and type-aliased equivalents). Reserving exact `size() + n`
+  defeats geometric capacity growth and turns repeated appends into O(n^2)
+  reallocations. Omit `reserve` for incremental appends, or reserve
+  geometrically (`std::max(needed, 2 * v.capacity())`) when preallocating a
+  batch. Hash tables and custom containers with their own growth policy are not
+  flagged. `const` local alias tracing is flow-insensitive, so one-shot rebuild
+  patterns such as saving `v.size() + incoming`, clearing `v`, and then calling
+  `v.reserve(total)` should suppress with
+  `NOLINTNEXTLINE(tokenspeed-incremental-reserve)`.
 
 ### Build and run the plugin
 

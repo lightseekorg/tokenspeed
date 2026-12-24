@@ -325,6 +325,7 @@ def test_startup_profile_restores_real_decode_metadata(fail_measurement):
         enable=False, device="cpu"
     )
     runner.device = "cuda"
+    runner.device_module = torch.cuda
     runner.max_tokens_per_req = 4
     runner.input_buffers = InputBuffers(2, 8, 32, device="cuda")
     runner.input_buffers.req_pool_indices_buf[:2].copy_(
@@ -335,6 +336,7 @@ def test_startup_profile_restores_real_decode_metadata(fail_measurement):
     )
     runner.attn_backend = backend
     runner.draft_attn_backend = None
+    runner.drafter = None
     runner.sampling_backend = None
     runner.deepep_adapter = DeepEPCudaGraphRunnerAdapter()
     tables = _tables("cuda")

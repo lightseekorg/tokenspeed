@@ -70,7 +70,9 @@ pytestmark = [
         reason="the chain form is measured and selected on Blackwell",
     ),
     pytest.mark.skipif(
-        not gdn_replay_commit_supported(torch.bfloat16),
+        not gdn_replay_commit_supported(
+            torch.bfloat16, num_householder=1, decay_lower_bound=None
+        ),
         reason="GDN ReplaySSM kernel unavailable",
     ),
 ]
@@ -127,6 +129,8 @@ def _backend(state, *, width: int, max_bs: int, cls=GdnAttnBackend):
         tp_size=1,
         replay_ssm=True,
         draft_tree=False,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     config = AttnConfig(
         device=DEV,

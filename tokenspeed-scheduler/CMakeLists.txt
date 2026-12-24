@@ -73,7 +73,6 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/cache/coordinator/gds_rank_worker.cpp
     csrc/cache/coordinator/publication_preview.cpp
     csrc/cache/coordinator/gds_tiered.cpp
-    csrc/cache/coordinator/recovery_index.cpp
     csrc/cache/coordinator/cache_evictor.cpp
     csrc/cache/coordinator/admission_history.cpp
     csrc/cache/coordinator/host_cache.cpp
@@ -155,6 +154,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_PYTHON)
 endif()
 
 if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
+    target_compile_definitions(tokenspeed_scheduler_core PRIVATE TOKENSPEED_SCHEDULER_TESTING)
     enable_testing()
     FetchContent_Declare(
         googletest
@@ -252,7 +252,6 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     add_executable(tokenspeed_scheduler_gds_benchmark tests/cpp/benchmark_gds_recovery.cpp)
     target_link_libraries(tokenspeed_scheduler_gds_benchmark PRIVATE tokenspeed_scheduler_core)
     target_include_directories(tokenspeed_scheduler_gds_benchmark PRIVATE csrc tests/cpp)
-    target_compile_definitions(tokenspeed_scheduler_gds_benchmark PRIVATE TOKENSPEED_PERSISTENT_RECOVERY_BENCHMARK)
 
     add_executable(tokenspeed_scheduler_gds_intervals_benchmark tests/cpp/benchmark_gds_intervals.cpp)
     target_link_libraries(tokenspeed_scheduler_gds_intervals_benchmark PRIVATE tokenspeed_scheduler_core)

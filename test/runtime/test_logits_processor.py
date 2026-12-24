@@ -2291,11 +2291,6 @@ def test_dp_head_argmax_and_local_head_input(monkeypatch, attn_tp, head_tp, rank
         assert not fast and attn_tp == 1 and ranks == group
         return hidden[rank] @ weights.T * comm_scale
 
-    def gather_counts(tensor, ranks, dim):
-        assert head_tp > attn_tp and ranks == group
-        return tensor.new_tensor([counts[r] for r in group])
-
-    monkeypatch.setattr(logits_processor_module, "all_gather", gather_counts)
     monkeypatch.setattr(logits_processor_module, "all_reduce", reduce)
     monkeypatch.setattr(logits_processor_module, "token_all_gather", gather_rows)
     monkeypatch.setattr(logits_processor_module, "all_gather_single", gather_vocab)
@@ -2306,6 +2301,7 @@ def test_dp_head_argmax_and_local_head_input(monkeypatch, attn_tp, head_tp, rank
         global_num_tokens=counts,
         all_decode_or_idle=True,
         logits_rows_selected=True,
+        lm_head_row_counts=[counts[r] for r in group],
     )
     result = processor(None, hidden[rank], head, metadata)
     expected = (hidden[rank] @ weights[:vocab].T) * 2.0

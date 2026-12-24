@@ -424,14 +424,19 @@ cache store. PrimTS and portable Triton decode the stored bytes during prefill, 
 so quantization error is part of the attention numerics. FP4 writes to padding
 slot 0 are masked to keep the null page finite for grouped reads. The prologue
 derives the logical head width from the format so norm and RoPE keep their
-full-width contract. The QSA indexer's compressed keys and raw-key tail stay
-BF16. Checkpoint per-tensor KV scales are incompatible with FP4 KV.
+full-width contract. Checkpoint per-tensor KV scales are incompatible with FP4 KV.
 
 For aligned 256-channel Q/K with RMSNorm on Blackwell, batches above 256
 rows use a warp per token-head row. The warp reproduces the reference RMSNorm
 reduction across four 64-channel groups in registers, then applies RoPE and
 packs K/V with the native E2M1x2 conversion. Both FP4 scale layouts share the
 same byte contract and padding rules.
+
+The QSA indexer keeps raw keys in BF16. Compressed keys default to BF16
+independently of the KV format. With `TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX=1`,
+target and draft each store a single E4M3 index after normalization and RoPE.
+This experimental FlatKV option can change block selection and excludes
+bitwise numerics and monokernel decode.
 
 Ascend native DSA exposes BF16 KV cache storage in the runtime.
 

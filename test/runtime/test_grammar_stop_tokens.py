@@ -37,18 +37,20 @@ transformers = pytest.importorskip("transformers")
 tokenizers = pytest.importorskip("tokenizers")
 
 from tokenspeed.runtime.engine.rust_host import grammar_tokenizer_info  # noqa: E402
+from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer  # noqa: E402
 
 
 @pytest.fixture
-def tokenizer():
+def tokenizer(tmp_path):
     # Built in place: the vocabulary's content doesn't matter here, and loading
     # one from the Hub makes the test depend on the network.
     backend = tokenizers.Tokenizer(
         tokenizers.models.WordLevel({"<eos>": 0, "!": 1, "?": 2}, unk_token="<eos>")
     )
-    return transformers.PreTrainedTokenizerFast(
+    transformers.PreTrainedTokenizerFast(
         tokenizer_object=backend, eos_token="<eos>"
-    )
+    ).save_pretrained(tmp_path)
+    return SmgTokenizer(str(tmp_path))
 
 
 def _stop_ids(tokenizer, eos_token_ids) -> set[int]:

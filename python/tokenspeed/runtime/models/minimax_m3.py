@@ -75,6 +75,7 @@ from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
     BaseCausalLM,
     BaseDecoderLayer,
     BaseTransformerModel,
@@ -161,6 +162,7 @@ class MiniMaxM3SparseMoeBlock(MoEBlock):
             correction_bias=routing_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=experts.topk_output_format,
+            router_bias_space="score",
         )
         # The routed+shared sum is reduced once over the MoE tp_ep group.
         shared_experts = GatedMLP.tensor_parallel(
@@ -470,7 +472,9 @@ class MiniMaxM3Attention(nn.Module):
         self.head_dim = config.head_dim
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
-        self.is_sparse = config.layer_types[layer_id] == "minimax_m3_sparse"
+        self.is_sparse = (
+            config.layer_types[layer_id] in config.runtime_attention_layer_types
+        )
         if self.is_sparse:
             # Sparse layers fuse the indexer's index_q/index_k into the QKV GEMM:
             # a single projection emits [q | k | v | index_q | index_k].
@@ -676,11 +680,10 @@ class MiniMaxM3Model(BaseTransformerModel):
         return GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
 
-class MiniMaxM3SparseForCausalLM(BaseCausalLM):
+class MiniMaxM3SparseForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     """MiniMax-M3 text model with checkpoint-compatible weight loading."""
 
     model_cls = MiniMaxM3Model
-    supports_aux_capture = True
 
     # Ordered checkpoint->parameter-dict renames applied by load_weights.
     checkpoint_name_replacements = (

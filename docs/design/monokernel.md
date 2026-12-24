@@ -68,7 +68,17 @@ the attention core and the output projections first. Its compressor and
 indexer, when it has them, run between the launches with the regular code,
 and the attention backend hands the core the regular path's window slots
 and top-k selection. Every layer follows the same
-all-or-none rule for its parts.
+all-or-none rule for its parts. GLM-5.3-Flash launches the FFN half of each
+MoE layer (3-44) the same way, and a launch before another MoE layer also
+computes that layer's attention mixes and input; before a DSA layer it also
+runs that layer's attention front (the projections, norms and indexer
+projections, the absorbed query, and the layer's MLA cache and KPool
+writes), and the DSA layer runs its top-k selection, sparse core and
+`o_proj` with the regular code between the launches, as DeepSeek V4.1's
+indexer runs between its. Its three dense layers keep the regular code, so
+the first launch starts from layer 2's output and the regular attention
+pre-mapping. Its launches serve steps of up to 12 rows: past them the
+regular kernels' expert scheduling streams the weights faster.
 
 A model whose regular layers already hand over a complete boundary that is
 not a hidden state, such as a residual state of pending terms, may launch a
@@ -126,15 +136,24 @@ an earlier stage writes, and the plan checks this when it is constructed.
 Every CTA runs its tasks in plan order, and all CTAs are resident (at most one
 per compute unit). So a poll waits only on work that some CTA reaches without
 waiting on the poller. A task may issue loads for its own weights before it
-polls, but it never blocks on a later stage.
+polls, but it never blocks on a later stage. Consecutive stages may instead
+hand out their tasks as tickets in plan order from a counter (a CTA draws the
+next ticket when it finishes a task): a task then waits only on tickets drawn
+before it, which CTAs run without waiting on it. The counter is 0 between
+launches; the CTA that draws the last ticket resets it.
 
 **Tags make scratch reuse safe.** A mailbox pair is `(payload, tag)`, and the
 tag encodes the step and the layer. The kernel stores and loads each pair as
 one single-copy-atomic 64-bit access that no non-coherent cache serves. The
 step counter is a device tensor that changes once per forward, inside the
-CUDA graph, after the forward's last fused layer. So no write from an earlier
-layer or step can satisfy a poll. All layers share the scratch buffer, and
-nothing clears it.
+CUDA graph, after the forward's last fused layer. So a pair from an earlier
+layer or step does not satisfy a poll. This needs two things from the launches
+that share the buffer: they all use one region layout, and each region holds
+pairs in all of them or plain words in all of them, since two plain words can
+have the bits of a pair. A plan can declare which regions hold plain words
+(`Plan.words`); a kernel that uses a region in the other format then does not
+compile. All layers share the scratch buffer, and nothing
+clears it but the stages that zero zero-sentinel words (below).
 
 **A tensor-parallel group runs one plan.** In a plan of several ranks, every
 rank runs the same stages, and a stage can put into another rank's copy of a
@@ -158,6 +177,22 @@ caches. The tag still guards reuse: a word is read only after this launch's
 flag. The choice is a stage's: plain words halve the bytes a consumer
 reads, and the producer waits for its stores to land before the flag.
 
+**A word can be its own flag.** A zero-sentinel word holds its 32-bit
+value complemented, so a stored word is never 0 (all ones, a NaN, is
+stored as another NaN). So it carries floating-point data, or integers
+other than -1, which would read back as that NaN. The producer stores
+the words past the caches and moves on: no wait for its stores and no
+flag. The consumer polls the words themselves, in the same spin as its
+tagged pairs, until none is 0, so the data comes back with the poll
+instead of one round trip after a flag. Tags cannot guard these words,
+so zeros do: one stage, which the plan names, zeroes each word between two
+uses. It does so after the last reader in the same launch or, for words
+that peers write and several tasks read, before the writers of the next
+launch. The words live in a fixed region, at the same offset for every row
+count. The rules for the stages that write, read and zero them are in one
+place, "Zero-sentinel words" in the monokernel package's `README.md`, with
+what the plan checks and what a stage's author must make sure of.
+
 **A step starts and ends in the model.** One step is one forward. The model
 calls `start_step()` on its monokernel state before its layers and
 `finish_step()` after them. The values that cross layers within a step live in
@@ -177,9 +212,11 @@ poll sees its last pairs one round trip after they land.
 Flag polls wait in one atomic poll instruction, with the same time bound and
 fail-stop. They wait for the whole pair, `(tag << 32) | 1`, not the tag alone,
 so the plan names its peer flag regions, and a host that stands in for absent
-ranks (in a single-GPU bench) writes those pairs as raised flags. A stage that
-waits for a flag together with data pairs keeps one tagged poll for both: two
-polls in a row cost a round trip on its critical path.
+ranks (in a single-GPU bench) writes those pairs as raised flags. Such a host
+also writes the absent ranks' words of a fixed peer region, and the plan names
+those ranks, so that a stage that re-arms the region leaves their words. A
+stage that waits for a flag together with data pairs keeps one tagged poll for
+both: two polls in a row cost a round trip on its critical path.
 
 **A stuck poll stops the process.** A poll stops the kernel with an error
 after a bounded wait, which is far longer than a launch. A deadlock or a
@@ -230,6 +267,15 @@ alone does (tests compare them bit for bit):
   row's view and operands. Tasks past the grid run in rounds. Vector work that
   reads little weight also runs one task per (row, task). Spread over more
   CTAs, it finishes sooner than when batched in one task.
+
+One launch shape is an exception. In a launch of requests of 8 rows, Muse
+Spark's full layer gives each attention task two of a request's key splits,
+one a key group, so its attention runs in one round of the grid. Each
+request's attention sums there differ in order from those of a launch of
+fewer rows. They do not depend on the other request: a request keeps its 128
+splits when two share the launch. Its tests check those rows against the
+regular path's math, and against the request's own launch (the model's gfx950
+README).
 
 **A speculative verify is a chain of rows, not a mode.** The plan's chain
 length is the number of consecutive rows that are one request's tokens (1 in

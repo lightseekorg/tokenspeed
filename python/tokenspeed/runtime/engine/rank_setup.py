@@ -44,7 +44,7 @@ from tokenspeed.runtime.layers.moe.utils import (
     decode_tokens_per_rank,
     gluon_petit_model_capacity,
 )
-from tokenspeed.runtime.layers.rotary_embedding import deepseek_yarn_native_positions
+from tokenspeed.runtime.layers.rotary_embedding import yarn_native_positions
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict_update
 from tokenspeed.runtime.utils.hf_transformers_utils import normalize_ergo_dspark_mask
@@ -157,12 +157,12 @@ def load_model_config(
         is_draft_worker=draft_of is not None,
     )
     if dflash:
-        # A DeepSeek YaRN draft covers its native table, whatever it declares.
+        # A YaRN draft covers its native table, whatever it declares.
         hf_config = config.hf_config
         rope_scaling = getattr(hf_config, "rope_parameters", None)
         if rope_scaling is None:
             rope_scaling = getattr(hf_config, "rope_scaling", None)
-        capacity = deepseek_yarn_native_positions(rope_scaling) or config.context_len
+        capacity = yarn_native_positions(rope_scaling) or config.context_len
         if capacity < draft_of.context_len:
             raise ValueError(
                 f"DFlash draft covers {capacity} positions, but the target "
@@ -184,7 +184,7 @@ def load_model_config(
             list(getattr(config.hf_config, "architectures", None) or []),
         )
         # Declared on every draft's config as well; only a draft that
-        # ServerArgs admits for it (DRAFT_QUANTIZATION_ARCHITECTURES) reads it.
+        # ServerArgs admits for it (DRAFT_MOE_QUANTIZATION_ARCHITECTURES) reads it.
         config.hf_text_config.draft_moe_quantization = (
             server_args.speculative_draft_moe_quantization
         )

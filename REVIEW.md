@@ -5,7 +5,7 @@ the relevant TokenSpeed design documents below before reviewing.
 
 ## Severity
 
-Prefix **every inline comment** with one of these markers:
+Prefix **every inline comment you post directly** with one of these markers:
 
 | Marker | Severity | Meaning |
 | ------ | -------- | ------- |
@@ -157,7 +157,7 @@ deliberate deviations in the same change.
 reviews and `@claude` replies on the self-managed runner scale set
 `org-k8s-runner-cpu`. Grant this repository access to that runner set and install
 the [Claude GitHub App](https://github.com/apps/claude) for this repository.
-The workflow uses the app's short-lived token for reviews and replies.
+The workflow uses the app's short-lived token for replies.
 
 As in the SMG workflow, provide `ANTHROPIC_API_KEY` through the runner pod's
 environment, typically from a Kubernetes Secret. The workflow passes it to the
@@ -169,9 +169,16 @@ Linux AMD64 GitHub CLI (`gh`) if it is missing.
 Automatic reviews run for same-repository pull requests on `opened`,
 `synchronize` (new commits), and `reopened`, including drafts. The workflow
 skips fork PRs and runs triggered by `dependabot[bot]`. It also skips PR
-events when all changed paths match `*.md`, `docs/**`, or `*.lock`.
+events when all changed paths match `*.md`, `docs/**`, or `*.lock`. Automatic
+reviews are read-only: they write a structured review result to
+`.claude-review-result.json`, validate it, and record it on a `Claude review
+draft` check run without posting comments or reviews. The structured result
+uses `findings` entries with plain `issue` and `fix` text, optional `path` and
+`line` anchors, and an optional one-line `replacement`; omit severity prefixes
+and Markdown fences from that file.
 
 Mention `@claude` in a new issue/PR conversation comment or inline PR review
-comment to request a reply. Both jobs load the official `pr-review-toolkit`
+comment to request a direct reply. Direct replies keep the inline-comment and
+severity-marker format below. Both jobs load the official `pr-review-toolkit`
 plugin. This CPU runner reviews source and CI evidence. GPU tests remain in
 the repository's existing CI workflows.
