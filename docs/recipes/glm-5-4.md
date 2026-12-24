@@ -27,6 +27,10 @@ expert locally on each GPU. For FP8 KV, use `--kv-cache-dtype fp8_e4m3`.
 The KV cache keeps the full history of the physical layers and, separately, a
 128-token sliding window for the repeat visit. Prefix reuse requires both the
 full history and the repeat visit's retained window at the match boundary.
+
+GLM-5.4 doesn't support layerwise PD cache transfer. A PD prefill server must
+pass `--disaggregation-layerwise-interval 0`.
+
 MTP loads the single native draft layer from the same checkpoint and gives
 it a separate full-history KV layer. This recipe drafts three tokens in a
 chain and verifies them with the target in one pass. Each verification row
