@@ -681,6 +681,120 @@ def test_the_dense_walk_draws_each_step_from_the_edges_it_follows(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_dflash2_greedy_walk_matches_dense_sampler(monkeypatch):
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    drafter, states = _dense_dflash2(monkeypatch, "cuda")
+    drafter.bind_sampling_backend(GreedySamplingBackend(_sampling_config("cuda")))
+    slots = drafter.input_buffers.state_write_req_pool_indices_buf[:2]
+    slots.copy_(torch.tensor([4, 1], device="cuda"))
+    ids, scores, anchors = _lattice()
+    ids.copy_(torch.tensor([[31, 0, 2], [6, 4, 3], [9, 8, 7]], device="cuda"))
+    scores.fill_(1.0)
+    scores[0, 1, 1, 0] = float("inf")
+    scores[1, 0, :, 2] = float("nan")
+    scores[1, 1, 1] = float("-inf")
+    scores[:, 2, 0, 1] = 2.0
+
+    # A strided score table takes the original per-step dense path.
+    strided = scores.transpose(-1, -2).contiguous().transpose(-1, -2)
+    expected = torch.empty(2, N, dtype=torch.int32, device="cuda")
+    drafter._sample_dense(ids, strided, anchors, expected)
+    expected_q = states.draft_probs[slots]
+    expected_ids = states.draft_sample_ids[slots]
+    states.draft_probs[slots, :-1] = -1
+    states.draft_sample_ids[slots] = -1
+
+    actual = torch.empty_like(expected)
+    drafter._sample_dense(ids, scores, anchors, actual)
+    assert torch.equal(actual, expected)
+    assert torch.equal(states.draft_probs[slots], expected_q)
+    assert torch.equal(states.draft_sample_ids[slots], expected_ids)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_dflash2_greedy_walk_replays_token_ties_and_new_write_slots(monkeypatch):
+    from test.runtime.test_dflash_context_projection import _kernel_test_utils
+
+    from tokenspeed_kernel.ops.sampling.triton.spec_path import (
+        _dflash2_greedy_record,
+        _dflash2_greedy_walk,
+    )
+
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    drafter, states = _dense_dflash2(monkeypatch, "cuda")
+    backend = GreedySamplingBackend(_sampling_config("cuda"))
+    drafter.bind_sampling_backend(backend)
+    assert drafter._greedy_dense
+    slots = drafter.input_buffers.state_write_req_pool_indices_buf[:2]
+    slots.copy_(torch.tensor([1, 2], device="cuda"))
+    ids, scores, anchors = _lattice()
+    out = torch.empty(2, N, dtype=torch.int32, device="cuda")
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        drafter._sample_dense(ids, scores, anchors, out)
+    torch.cuda.current_stream().wait_stream(stream)
+    with _kernel_test_utils().assert_no_triton_compile(
+        _dflash2_greedy_walk, _dflash2_greedy_record
+    ):
+        drafter._sample_dense(ids[:1], scores[:1], anchors[:1], out[:1])
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            drafter._sample_dense(ids, scores, anchors, out)
+
+    # Lane 1 wins the token tie at step zero, then only its edges may choose
+    # the next predecessor. On the last step the maximum is one ULP apart.
+    slots.copy_(torch.tensor([5, 3], device="cuda"))
+    before_q = states.draft_probs.clone()
+    before_ids = states.draft_sample_ids.clone()
+    anchors.copy_(torch.tensor([0, VOCAB - 1], device="cuda"))
+    ids.copy_(torch.tensor([[31, 0, 2], [6, 4, 3], [9, 8, 7]], device="cuda"))
+    scores.fill_(1.0)
+    scores[:, 1, 1, 0] = 2.0
+    scores[:, 2, 0, 0] = 1.0 + 2**-23
+    scores[1, 0, :, 0] = 2.0
+    graph.replay()
+    assert out.tolist() == [[0, 0, 6, 9], [31, 31, 3, 7]]
+    before_q[slots, :-1] = F.one_hot(out[:, 1:].long(), VOCAB).float()
+    before_ids[slots] = out[:, 1:]
+    assert torch.equal(before_q, states.draft_probs)
+    assert torch.equal(before_ids, states.draft_sample_ids)
+
+    targets = torch.tensor(
+        [[0, 6, 9, 1], [31, 5, 7, 1]], dtype=torch.int64, device="cuda"
+    )
+    _, lengths = backend.verify(
+        LogitsProcessorOutput(next_token_logits=None, next_token_ids=targets.flatten()),
+        SamplingBatchInfo(
+            req_pool_indices=slots,
+            valid_cache_lengths=states.valid_cache_lengths,
+            draft_probs=states.draft_probs,
+            vocab_size=VOCAB,
+        ),
+        out,
+        tree=None,
+    )
+    assert lengths.tolist() == [N, 2]
+
+    # A padded request cannot overwrite a live slot. All -inf with a NaN at
+    # ID zero selects the first other vocabulary ID, absent from the lattice.
+    slots[1] = POOL
+    scores[1, 0] = float("-inf")
+    scores[1, 0, :, 1] = float("nan")
+    graph.replay()
+    assert out[1].tolist() == [31, 1, 3, 7]
+    assert states.invalid_draft_rows(slots, out[:, 1:]).tolist() == [False, True]
+    assert torch.equal(before_q[:POOL], states.draft_probs[:POOL])
+    assert torch.equal(before_ids[:POOL], states.draft_sample_ids[:POOL])
+
+    # Graph warmup pads every request into the same slot.
+    slots.fill_(POOL)
+    graph.replay()
+    assert torch.equal(states.draft_sample_ids[POOL], out[0, 1:])
+    assert torch.equal(states.draft_probs[POOL], before_q[5])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_the_dense_walk_replays_in_a_cuda_graph(monkeypatch):
     drafter, states = _bound_dense_dflash2(monkeypatch)
     candidate_ids, scores, anchors = _lattice()

@@ -92,6 +92,7 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
     verify_rows_no_filter_scratch_shape,
 )
 from tokenspeed_kernel.ops.sampling.triton.spec_path import (
+    dflash2_greedy_path,
     dflash2_sample_path,
     dflash2_sample_step,
 )
@@ -131,6 +132,7 @@ __all__ = [
     "TOP_K_DISABLED",
     "DRAFT_SAMPLE_OFFSET_SALT",
     "block_verify_coins_from_pools",
+    "dflash2_greedy_path",
     "dflash2_sample_path",
     "dflash2_sample_step",
     "domino_context_attention",
