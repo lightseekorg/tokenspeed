@@ -4025,9 +4025,13 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         )
         owned_rows = min(max_num_tokens, row_limit)
         capacity = owned_rows * self.config.hidden_size
-        # The layers with column-split weights exchange packed intermediates.
+        # Only TP8 can exchange packed intermediates past 8192 rows.
         # The BF16 layers still need route staging for the same rows.
-        route_limit = row_limit if down_columns else MUSE_OWNED_ROWS_MAX_TOKENS
+        route_limit = (
+            row_limit
+            if mapping.moe.tp_size == 8 and down_columns
+            else MUSE_OWNED_ROWS_MAX_TOKENS
+        )
         owned_route_max_rows = (
             min(max_num_tokens, route_limit)
             if mapping.moe.tp_size > 1
