@@ -4467,9 +4467,12 @@ performance choice by batch size and expert width.
   non-temporally (`.cg`): every touched expert's weights are read from memory
   once, all in flight together, and the activation loads are issued right
   behind them so nothing waits for a later weight load. Experts narrow enough
-  to keep their gate/up weights in registers (such as Qwen3.8) do so; wider
-  experts (such as GLM-5.3) stream them in 16-route blocks and move to the
-  block stages beyond five routes per expert.
+  to keep their gate/up weights in registers (such as Qwen3.8) do so.
+  Small grids use two waves per 32-column gate/up tile when all tiles,
+  including those of the shared expert, fit one per compute unit. This
+  distributes the same weight loads over twice as many workgroups. Wider
+  experts (such as GLM-5.3) stream their weights in 16-route blocks and
+  move to the block stages beyond five routes per expert.
 - **Block stages** (prefill). Routes run in blocks of 32 or 64 rows of one
   expert, taller when experts have more routes. Waves share activations
   staged through an LDS ring, and each block's programs stay on one XCD so L2
