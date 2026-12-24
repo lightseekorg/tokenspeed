@@ -5172,20 +5172,31 @@ def test_rope_capacity_warning_uses_the_speculative_table(monkeypatch, caplog):
     assert f"{context + 4 * 6} positions" in caplog.text
 
 
-def test_engram_publication_follows_final_dummy_fill(monkeypatch):
+@pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16", "mxfp8"])
+def test_engram_publication_follows_final_dummy_fill(monkeypatch, mxfp8):
     mapping = _mapping(0, 1, 1)
     monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
     monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 32)
+    monkeypatch.setitem(global_server_args_dict, "engram_host_table", True)
+    monkeypatch.setitem(global_server_args_dict, "engram_host_table_layout", "shared")
+    monkeypatch.setitem(global_server_args_dict, "engram_host_table_alloc", "mmap")
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     model = DeepseekV41ForCausalLM(
-        SimpleNamespace(text_config=_loader_config()), mapping, None, False, None
+        SimpleNamespace(text_config=_loader_config()),
+        mapping,
+        _quant() if mxfp8 else None,
+        False,
+        None,
     )
     # Snapshot the rows a peer may read at publication.
-    weight = model.model.layers[1].engram.embed.weight
+    engram = model.model.layers[1].engram
+    assert engram.embed.has_full_packed_table
+    weight = engram.embed.weight
     published = []
 
     def publish(*, mxfp8_tables):
-        assert not list(mxfp8_tables)  # BF16 WKV needs the original rows.
+        expected = [engram.embed] if mxfp8 and not current_platform().is_hopper else []
+        assert list(mxfp8_tables) == expected
         published.append(weight.view(torch.uint8).clone())
 
     model.model.engram_group = Mock(

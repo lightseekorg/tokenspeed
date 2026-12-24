@@ -831,7 +831,7 @@ class EngramGroup:
             raise
 
     def publish_loaded(
-        self, *, mxfp8_tables: Iterable[RowShardedEngramEmbedding] = ()
+        self, *, mxfp8_tables: Iterable[RowShardedEngramEmbedding]
     ) -> None:
         """Publish the final checkpoint rows once all owners have finished writing.
 
