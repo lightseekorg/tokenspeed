@@ -230,6 +230,10 @@ def _check(p, scratch, step, layer, host, rt, rank, rows, present) -> None:
         adl, (h.float() @ host["a_coef"].float().T).to(torch.bfloat16)
     )
     a_delta = adl.view(rows, 2, ref.TAPS, ref.GROUPS)
+    ref.assert_bf16_close(
+        bf("ahc", HIDDEN // 2),
+        ref.grouped_conv(h, a_delta[:, 0], host["a_base"][0]),
+    )
     ao = bf("ao", Q_HEADS * HALF).view(rows, -1)
     attn_part = ref.grouped_conv(
         (ao.float() @ host["o_w"].float().T).to(torch.bfloat16),

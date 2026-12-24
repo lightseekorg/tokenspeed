@@ -49,7 +49,7 @@ norm, as in ``attn_tail``:
   projection's 32 MiB): 16 groups of 16 output rows x 2 K parts of 4096,
   128 KiB of weight a task, FP32 partials into every rank's ``cpart``. The
   convolutions add a coefficient's two partials and round to BF16 themselves
-  (:func:`coefficient`): no reduce stage.
+  (:func:`coefficients`): no reduce stage.
 * conv0, 64 tasks of 128 channels: the convolution before the MLP,
   ``(base0 + delta0) h[t] + (base1 + delta1) h[t - 1]`` within each block of
   8 rows, rounded once to BF16, into ``hc``.
@@ -535,16 +535,17 @@ def kq_layout(KP, Q, num_warps):
 
 
 @gluon.jit
-def coefficient(mb, row, index, CPART: gl.constexpr):
-    """BF16-rounded convolution coefficient ``index`` (side x tap x group) of
-    row ``row``: the sum of coef's two K parts, rounded as the regular path's
-    GEMV output is. Polls ``CPART``."""
-    lo, hi = mb.poll_many(
-        (CPART, CPART),
-        (mb.row_offset(row) + index, mb.row_offset(row) + COEFS + index),
+def coefficients(mb, row, index, CPART: gl.constexpr):
+    """Read the two taps of a convolution group in one poll. Each tap
+    sums its two K parts before rounding to BF16, as in the regular GEMV."""
+    a = mb.row_offset(row) + index
+    b = a + GROUPS
+    a0, a1, b0, b1 = mb.poll_many(
+        (CPART, CPART, CPART, CPART), (a, a + COEFS, b, b + COEFS)
     )
-    total = lo.to(gl.float32, bitcast=True) + hi.to(gl.float32, bitcast=True)
-    return total.to(gl.bfloat16).to(gl.float32)
+    t0 = a0.to(gl.float32, bitcast=True) + a1.to(gl.float32, bitcast=True)
+    t1 = b0.to(gl.float32, bitcast=True) + b1.to(gl.float32, bitcast=True)
+    return t0.to(gl.bfloat16).to(gl.float32), t1.to(gl.bfloat16).to(gl.float32)
 
 
 @gluon.jit
@@ -580,8 +581,7 @@ def conv0_stage(
         (HIN, HIN), (mb.row_offset(rc) + c // 2, mb.row_offset(rp) + c // 2)
     )
     # Side 0's coefficients: tap 0 at g, tap 1 at GROUPS + g.
-    d0 = coefficient(mb, rc, g, CPART)
-    d1 = coefficient(mb, rc, GROUPS + g, CPART)
+    d0, d1 = coefficients(mb, rc, g, CPART)
     mb.stamp(STAGE, trace.READY)
     live = (rc % BLOCK) >= 1  # tap 1 stays within the row's block
     h_lo = mx.bf16_half(h_w, 0)
@@ -689,8 +689,7 @@ def _fin_values(
     rc2 = gl.minimum(r2, R - 1)
     g2 = c2 // GROUP_SIZE
     # Side 1's coefficients: tap 0 at 2 GROUPS + g, tap 1 at 3 GROUPS + g.
-    t0 = coefficient(mb, rc2, 2 * GROUPS + g2, CPART)
-    t1 = coefficient(mb, rc2, 3 * GROUPS + g2, CPART)
+    t0, t1 = coefficients(mb, rc2, 2 * GROUPS + g2, CPART)
     cur_w, prev_w = mb.poll_many(
         (SRC, SRC), (mb.row_offset(rc) + col, mb.row_offset(rp) + col)
     )
