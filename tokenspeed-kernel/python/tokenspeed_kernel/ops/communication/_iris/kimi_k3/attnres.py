@@ -32,7 +32,11 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_wait_lamport_slots,
     iris_arch_policy,
 )
+from tokenspeed_kernel.ops.communication.iris_support import k3_kernels_supported
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.workspace import persistent_workspace_region
+
+hip_utils = triton.language.extra.hip.utils
 
 if current_platform().is_cdna4:
     # The gated o-projection keeps the registered gated GEMV's tiles and bits.
@@ -77,7 +81,7 @@ def attnres_supported(
     rows = partial.shape[0] if partial.ndim == 2 else 0
     hidden = ATTNRES_HIDDEN_SIZE
     return (
-        current_platform().is_cdna4
+        k3_kernels_supported(current_platform())
         and world_size == ATTNRES_WORLD_SIZE
         and partial.is_cuda
         and 0 < rows <= max_rows
@@ -141,7 +145,10 @@ class IrisAttnResState:
         self.max_numel = max_numel
         self.max_rows = max_rows
         self.inbox = peers.ctx.zeros((2, self.world_size, max_numel), dtype=dtype)
-        self.epochs = torch.zeros((max_rows,), dtype=torch.int32, device=self.device)
+        with persistent_workspace_region():
+            self.epochs = torch.zeros(
+                (max_rows,), dtype=torch.int32, device=self.device
+            )
         self.ready_flags = peers.ctx.zeros(
             (2, max_rows, self.world_size), dtype=torch.int32
         )
@@ -158,9 +165,10 @@ class IrisAttnResState:
             )
             # Negative zero marks an empty word.
             self.lamport_mailbox.view(torch.int32).fill_(-2147483648)
-            self.lamport_epochs = torch.zeros(
-                (lamport_max_rows,), dtype=torch.int32, device=self.device
-            )
+            with persistent_workspace_region():
+                self.lamport_epochs = torch.zeros(
+                    (lamport_max_rows,), dtype=torch.int32, device=self.device
+                )
             offset = self.lamport_mailbox.data_ptr() - self.heap_bases[self.rank]
             self.peer_lamport_mailboxes = tuple(
                 base + offset for base in self.heap_bases
@@ -175,9 +183,10 @@ class IrisAttnResState:
                 _lamport_mailbox_shape(bank_max_rows, self.world_size), dtype=dtype
             )
             self.bank_mailbox.view(torch.int32).fill_(-2147483648)
-            self.bank_epochs = torch.zeros(
-                (bank_max_rows,), dtype=torch.int32, device=self.device
-            )
+            with persistent_workspace_region():
+                self.bank_epochs = torch.zeros(
+                    (bank_max_rows,), dtype=torch.int32, device=self.device
+                )
             offset = self.bank_mailbox.data_ptr() - self.heap_bases[self.rank]
             self.peer_bank_mailboxes = tuple(base + offset for base in self.heap_bases)
 
@@ -368,9 +377,8 @@ class IrisAttnResState:
             EPS=eps,
             ELEMENTS_PER_THREAD=_ELEMENTS_PER_THREAD,
             NUM_WARPS=_NUM_SUBGROUPS,
-            SUBGROUP_SIZE=64,
+            PEER_PAYLOAD_STORE_CACHE=self._arch.peer_payload_store,
             num_warps=_NUM_SUBGROUPS,
-            WAIT_STORES=self._arch.wait_stores,
             WAIT_VMEM=self._arch.wait_vmem,
         )
         return hidden, residual_out
@@ -425,7 +433,6 @@ class IrisAttnResState:
             EPS=eps,
             ELEMENTS_PER_THREAD=_ELEMENTS_PER_THREAD,
             NUM_WARPS=_NUM_SUBGROUPS,
-            SUBGROUP_SIZE=64,
             PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
             num_warps=_NUM_SUBGROUPS,
         )
@@ -606,7 +613,6 @@ class IrisAttnResState:
             EPS=eps,
             ELEMENTS_PER_THREAD=_ELEMENTS_PER_THREAD,
             NUM_WARPS=_NUM_SUBGROUPS,
-            SUBGROUP_SIZE=64,
             num_warps=_NUM_SUBGROUPS,
         )
         return hidden, residual_out
@@ -628,13 +634,13 @@ def iris_k3attn_attnres_rows(
     EPS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SUBGROUP_SIZE: gl.constexpr,
 ):
     """``iris_k3attn_push_oneshot``'s epilogue for one row of a BF16 reduction.
 
     The same operations as ``_iris_attnres_epilogue``, with every operand
     loaded up front: none depends on the reduction.
     """
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
     row = gl.program_id(0)
     layout: gl.constexpr = gl.BlockedLayout(
         [ELEMENTS_PER_THREAD], [SUBGROUP_SIZE], [NUM_WARPS], [0]
@@ -788,7 +794,6 @@ def iris_k3attn_lamport_twoshot(
     EPS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SUBGROUP_SIZE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
 ):
     """``iris_k3attn_push_oneshot`` as a Lamport two-shot over row column blocks.
@@ -834,7 +839,6 @@ def iris_k3attn_lamport_twoshot(
             MAX_SLOT_ELEMENTS,
             NUM_STAGES,
             NUM_WARPS,
-            SUBGROUP_SIZE,
             PEER_SIGNAL_STORE_CACHE,
         )
     else:
@@ -858,7 +862,6 @@ def iris_k3attn_lamport_twoshot(
             EPS,
             ELEMENTS_PER_THREAD,
             NUM_WARPS,
-            SUBGROUP_SIZE,
         )
 
 
@@ -876,13 +879,13 @@ def _iris_attnres_twoshot_exchange(
     MAX_SLOT_ELEMENTS: gl.constexpr,
     NUM_STAGES: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SUBGROUP_SIZE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
 ):
     """Exchange tile ``program`` of a row's column blocks.
 
     One subgroup carries the tile, as in ``iris_lamport_twoshot_bf16_allreduce``.
     """
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
     COLUMNS: gl.constexpr = HIDDEN // WORLD_SIZE
     VECTOR: gl.constexpr = TILE // SUBGROUP_SIZE
     TILES: gl.constexpr = COLUMNS // TILE
@@ -1002,9 +1005,9 @@ def _iris_attnres_twoshot_finish(
     EPS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SUBGROUP_SIZE: gl.constexpr,
 ):
     """Wait for ``row``'s gathered blocks, clear them, and finish the row."""
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
     COLUMNS: gl.constexpr = HIDDEN // WORLD_SIZE
     BLOCK_PACKS: gl.constexpr = COLUMNS // ELEMENTS_PER_THREAD
     gl.static_assert(COLUMNS % ELEMENTS_PER_THREAD == 0)
@@ -1634,7 +1637,6 @@ def iris_k3attn_gated_projection_twoshot(
             EPS,
             ELEMENTS_PER_THREAD,
             gl.num_warps(),
-            64,
         )
 
 
@@ -1887,8 +1889,7 @@ def iris_k3attn_push_oneshot(
     EPS: gl.constexpr,
     ELEMENTS_PER_THREAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
-    SUBGROUP_SIZE: gl.constexpr,
-    WAIT_STORES: gl.constexpr,
+    PEER_PAYLOAD_STORE_CACHE: gl.constexpr,
     WAIT_VMEM: gl.constexpr,
 ):
     """Push K3 attn rows into two alternating inboxes and reduce in rank order.
@@ -1896,6 +1897,8 @@ def iris_k3attn_push_oneshot(
     Add the residual to the BF16 reduction, merge historical AttnRes partials,
     and RMS-normalize the BF16 mixture. Per-row generations guard slot reuse.
     """
+    gl.static_assert(NUM_WARPS == gl.num_warps())
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
     row = gl.program_id(0)
     layout: gl.constexpr = gl.BlockedLayout(
         [ELEMENTS_PER_THREAD], [SUBGROUP_SIZE], [NUM_WARPS], [0]
@@ -1943,12 +1946,9 @@ def iris_k3attn_push_oneshot(
             destination_inbox + inbox_slot_offset + RANK * MAX_ELEMENTS,
             row_offsets,
             mask=mask,
-            cache=".wt",
+            cache=PEER_PAYLOAD_STORE_CACHE,
         )
-    WAIT_STORES()
-    # Wait for every subgroup's stores before signaling readiness to peers.
-    gl.barrier()
-
+    # The token's release covers the inbox stores of every subgroup.
     _iris_sync_rank_token(
         sync_ready_flags,
         row,

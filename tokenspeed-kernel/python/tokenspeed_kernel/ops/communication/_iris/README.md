@@ -7,6 +7,10 @@ prepared operation retains its buffers; execution never searches for a suitable
 state. Allocate in the same order on participating ranks before graph capture;
 prepared capacities and addresses stay fixed.
 
+World discovery checks that ranks agree on the K3 row-shard threshold
+and freezes it before sizing buffers. Peer bases and rank-local epochs use
+the persistent workspace region; Iris owns the symmetric allocations.
+
 The first preparation sizes the shared heap. Later states allocate from that
 same heap; the `torch` allocator enforces its capacity, while `vmem_chunked`
 rounds allocations up to powers of two and grows the heap on demand.
@@ -73,7 +77,8 @@ sized from the prepared capacities up to 2688 KiB, the measured crossover with
 RCCL. Staged and producer-direct payloads of whole 512-element tiles within it
 reduce through Lamport, and larger producer-direct payloads keep the pull. The
 choice depends only on the payload size, so every rank picks the same protocol.
-The wave32 Lamport poll uses one wave per workgroup. The pull
+On Wave32, a multi-wave readiness poll reduces across the workgroup, so
+every wave participates in every retry. The generic all-reduce pull
 reads peer memory, which is slow across trays, so for a group spanning trays
 `AutoBackend` hands out producer-direct outputs only while the mailbox serves
 the payload. Other payloads stay ordinary tensors and take the ordinary
@@ -94,7 +99,52 @@ two-shot followed by the Triton boundary, and uses its own region and
 per-sender / per-row stage words, so the plain two-shot's counters stay
 untouched.
 
-Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
+K3 on gfx1250 supports the 16-row AttnRes push and the fused Lamport finish
+through 32 rows. Its TP8 row scatter and gather use a replicated prefix,
+whole groups of eight rows and 3584/7168-wide BF16 producers. The last
+supported row count is 8192 (16384 on gfx950). The row scatter has its own
+flags and can consume producer outputs beyond the generic mailbox window.
+On gfx1250 the compiler drains stores from every wave before the workgroup
+barrier and system-release publication. The write-through flag on gfx950
+still requires an explicit drain and barrier. Join the gather before reusing
+its output or scratch.
+
+KVP pulls support groups of two to eight ranks. A larger mapped group
+keeps its all-reduce state but neither reserves nor claims a pull buffer.
+Only the first wave of program zero publishes readiness.
+Every wave waits for all peers. On gfx1250 each wave also performs a system
+acquire before loading peer payloads. The last program reports completion
+and waits for peers before the next producer can reuse the borrowed input.
+
+K3 and K3.1 prepare the shared heap before the multimodal encoder can
+create it. The attention TP group claims the largest live target/draft KVP
+reservation once, including eager decode above the capture ladder. On
+gfx1250 only a matching KVP group can borrow this input for a score/query
+gather or a separate query gather. A distinct group keeps ordinary
+collectives. Ordinary DSA partials pack outside the lent buffer and still
+use all-to-all. Neither this exchange nor the prefill top-k gather enables
+generic column gather across trays.
+
+Startup compiles the KVP pull grids and the gfx1250 MoE scatter and gather
+variants from their launch policies. A dummy extend can skip decode or
+fall outside the row-sharded window. In that case warmup uses the prepared
+buffers to compile without exchanging data or advancing epochs.
+
+At width 7168 BF16, 36 rows fit the 512 KiB staged window, 37 do not.
+For paired MoE outputs the generic gfx1250 producer mailbox holds 128
+rows. The row-tail minimum defaults to 129 (first whole group: 136) on
+gfx1250 and 40 on gfx950. `TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS`
+overrides the minimum on all ranks. A declined row-only producer must
+reduce ordinary storage, not fall through to generic peer pull.
+
+The gfx1250 SiTU producer writes finalized routed rows. K3 reduces the
+paired outputs with its own one-shot mailbox through seven rows and its
+two-shot mailbox for eligible even rows from eight. The sharded state on
+both targets holds the gathered rows and DSA prefill selections. Only
+gfx950 reserves packed MoE input views, next-layer MLA projection rows
+and their flags, and the counters for publishing projection tiles.
+
+On gfx950, Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
 output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the
 partials reduce into the bank's own Lamport mailbox, and per-row finishers
 wait for their row's reduced blocks, score the block snapshots, fold the mix
@@ -256,8 +306,9 @@ configure_iris(heap_size=None, allocator_type="torch")
 
 `heap_size=None` sizes the heap automatically. `allocator_type=None` picks
 `vmem_chunked` when the world spans hosts and Iris's `torch` default otherwise.
-Names pass through to Iris; `IRIS_ALLOCATOR` takes precedence. A live context
-cannot be reconfigured.
+`IRIS_ALLOCATOR` takes precedence. Immediately before heap creation, ranks
+must agree on the effective allocator and simulation mode. Across hosts only
+`vmem_chunked` can map the world. A live context cannot be reconfigured.
 
 The heap spans the world. `discover_iris_world()`, called once during
 distributed initialization, decides whether one heap can map every rank: a

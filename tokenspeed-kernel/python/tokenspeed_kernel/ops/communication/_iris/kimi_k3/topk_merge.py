@@ -25,6 +25,7 @@ import torch
 from tokenspeed_kernel.ops.communication._iris import IrisGroup, allocation_bytes
 from tokenspeed_kernel.ops.communication._iris.all_reduce import iris_arch_policy
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 
 class IrisTopkGatherMerge:
@@ -85,7 +86,8 @@ class IrisTopkGatherMerge:
             dtype=torch.int32,
         )
         # The call count, then the current call's finished programs.
-        self.calls = torch.zeros((2,), dtype=torch.int32, device=peers.device)
+        with persistent_workspace_region():
+            self.calls = torch.zeros((2,), dtype=torch.int32, device=peers.device)
         self._policy = iris_arch_policy()
 
     def serves(self, rows: int, topk: int, rider_bytes: int) -> bool:

@@ -2306,8 +2306,12 @@ def build_device_side(
             if server_args.disaggregation_mode in ("null", "prefill"):
                 target.prepare_multimodal_runtime()
 
-    # CDNA4 encoders share the fixed Iris heap with the language model.
-    communication_first = current_platform().is_cdna4
+    # The language model must size the shared Iris heap before an encoder
+    # collective can create it, including single-tray CDNA5's fixed heap.
+    platform = current_platform()
+    communication_first = platform.is_cdna4 or (
+        server_args.mapping.world_size > 1 and platform.is_cdna5
+    )
     if not communication_first:
         prepare_multimodal()
     max_forward_tokens = (
@@ -2315,10 +2319,9 @@ def build_device_side(
         if server_args.chunked_prefill_size > 0
         else server_args.max_prefill_tokens + server_args.max_model_len
     )
-    max_forward_tokens = max(
-        max_forward_tokens,
-        max_batch_size * decode_input_tokens,
-    )
+    # Eager decode can exceed the last capture bucket, including under speculation.
+    decode_rows = max_batch_size * decode_input_tokens
+    max_forward_tokens = max(max_forward_tokens, decode_rows)
     # The quantized fused all-reduce runs the target's fused norms and a
     # draft's, whose width may differ; each width gets its own state.
     quantized_allreduce_widths: set[int] = set()
@@ -2341,10 +2344,7 @@ def build_device_side(
         else []
     )
     kvp_pull_bytes = max(
-        (
-            attention.kvp_decode_exchange_bytes(max_batch_size * decode_input_tokens)
-            for attention in dsa_attentions
-        ),
+        (attn.kvp_decode_exchange_bytes(decode_rows) for attn in dsa_attentions),
         default=0,
     )
     with startup_phase("communication.prepare"):
@@ -2364,9 +2364,7 @@ def build_device_side(
         # Persistent head exchange buffers must reduce the KV allocation budget.
         for runner in (target, draft):
             if runner is not None:
-                prepare_logits_exchanges(
-                    runner.model, max_tokens=max_batch_size * decode_input_tokens
-                )
+                prepare_logits_exchanges(runner.model, max_tokens=decode_rows)
         prepare_prefix_history_transport(
             server_args,
             model_config,
@@ -2390,15 +2388,13 @@ def build_device_side(
                     else DistributedConfig.distributed_timeout_seconds
                 ),
                 value_heads=value_heads.pop() if len(value_heads) == 1 else None,
-                decode_rows=max_batch_size * decode_input_tokens,
+                decode_rows=decode_rows,
                 # The DSA attentions' owned decode top-k gathers float words.
                 float_words=bool(dsa_attentions),
                 pull_bytes=kvp_pull_bytes,
                 score_pull_bytes=max(
                     (
-                        attention.kvp_score_pull_bytes(
-                            max_batch_size * decode_input_tokens
-                        )
+                        attention.kvp_score_pull_bytes(decode_rows)
                         for attention in dsa_attentions
                     ),
                     default=0,
@@ -2434,7 +2430,7 @@ def build_device_side(
         # reduces one packed key per sampled row.
         prepare_word_max(
             server_args.mapping.lm_head.tp_group,
-            max_batch_size * decode_input_tokens,
+            decode_rows,
             backend=None,
         )
         # The sampler's packed verify outputs leave attention-TP rank 0 in one hop.

@@ -30,10 +30,12 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from iris_dist_utils import require_iris
+from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(
-    not current_platform().is_cdna4, reason="the word max targets gfx950"
+    not iris_kernels_supported(current_platform()), reason="requires an Iris target"
 )
 
 MAX_ROWS = 1024
@@ -175,7 +177,7 @@ def _check_word_max(rank, world_size, device):
 def test_lamport_word_max_matches_the_gathered_maximum(world_size):
     if world_size > torch.cuda.device_count():
         pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    pytest.importorskip("iris")
+    require_iris()
     error_dict = mp.Manager().dict()
     mp.spawn(
         _worker,

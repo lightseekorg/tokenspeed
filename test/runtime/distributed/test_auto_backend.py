@@ -315,6 +315,23 @@ def test_pull_exchange_word_max_serves_groups_without_lamport(numel):
     assert len(exchange.gathered) == 1
 
 
+def test_cdna5_pull_reservation_is_claimed_once_by_exact_group(monkeypatch):
+    platform = replace(
+        current_platform(), vendor="amd", arch_version=ArchVersion(12, 5)
+    )
+    monkeypatch.setattr(auto_module, "current_platform", lambda: platform)
+    backend = AutoBackend()
+    kvp, other = (0, 1), (0, 2)
+    backend.reserve_pull_exchange(kvp, 256)
+
+    assert backend.claim_model_pull_exchange(other, 0) == 0
+    assert backend.claim_model_pull_exchange(kvp, 128) == 256
+    assert backend.claim_model_pull_exchange(kvp, 0) == 0
+    # Without a model installation, neither group gets a standalone exchange.
+    assert not backend.prepare_pull_exchange(kvp, 128)
+    assert not backend.prepare_pull_exchange(other, 128)
+
+
 @needs_iris
 def test_public_preparation_preserves_capacities(backend, monkeypatch):
     from tokenspeed.runtime.distributed.comm_ops import prepare_all_reduce_buffers

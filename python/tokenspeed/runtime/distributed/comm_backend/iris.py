@@ -218,7 +218,7 @@ class IrisBackend(CommBackend):
     ) -> torch.Tensor:
         """Borrow the group's pull exchange input when it holds ``nbytes``."""
         state = self._pull_exchanges.get(group)
-        borrowed = None if state is None else state.input(nbytes)
+        borrowed = None if state is None or nbytes <= 0 else state.input(nbytes)
         if borrowed is None:
             return super().acquire_exchange_input(nbytes, like, group)
         return borrowed
@@ -658,13 +658,33 @@ class IrisBackend(CommBackend):
             )
         return tensor.numel() * len(group) <= capacity
 
+    @staticmethod
+    def _pull_target(
+        state: "IrisPullExchange", output: torch.Tensor, input: torch.Tensor
+    ) -> torch.Tensor:
+        # Only the producer's borrowed input selects the pull. A single rank
+        # with a strided, unaligned or overlapping destination must not switch
+        # to RCCL while its peers wait for it. Copy back after all pulls finish.
+        if input.data_ptr() == state.buffer.data_ptr() and (
+            not output.is_contiguous()
+            or output.data_ptr() % 16
+            or output.untyped_storage().data_ptr() == input.untyped_storage().data_ptr()
+        ):
+            return output.new_empty(output.shape)
+        return output
+
     def all_gather_single(
         self, output: torch.Tensor, input: torch.Tensor, group: Group
     ) -> None:
         # An input borrowed from the group's pull exchange is pulled in place.
         state = self._pull_exchanges.get(group)
-        if state is not None and state.can_all_gather(output, input):
-            return state.all_gather(output, input)
+        if state is not None:
+            target = self._pull_target(state, output, input)
+            if state.can_all_gather(target, input):
+                state.all_gather(target, input)
+                if target is not output:
+                    output.copy_(target)
+                return
         return self._fallback.all_gather_single(output, input, group)
 
     def reduce_scatter(self, tensor: torch.Tensor, group: Group) -> torch.Tensor:
@@ -683,9 +703,13 @@ class IrisBackend(CommBackend):
             output_split_sizes is None
             and input_split_sizes is None
             and state is not None
-            and state.can_all_to_all(output, input)
         ):
-            return state.all_to_all(output, input)
+            target = self._pull_target(state, output, input)
+            if state.can_all_to_all(target, input):
+                state.all_to_all(target, input)
+                if target is not output:
+                    output.copy_(target)
+                return
         return self._fallback.all_to_all_single(
             output,
             input,

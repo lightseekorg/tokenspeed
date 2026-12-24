@@ -107,6 +107,8 @@ def test_context_maps_hosts_with_vmem_chunked(monkeypatch):
     from tokenspeed_kernel.ops.communication import _iris
 
     created = []
+    monkeypatch.delenv("IRIS_ALLOCATOR", raising=False)
+    monkeypatch.delenv("IRIS_SIMULATION", raising=False)
     monkeypatch.setattr(_iris, "_context", None)
     monkeypatch.setattr(_iris, "_allocator_type", None)
     # A mapped world across hosts needs gfx1250 trays in one fabric domain.
@@ -122,6 +124,25 @@ def test_context_maps_hosts_with_vmem_chunked(monkeypatch):
 
     _iris.get_or_create_context(heap_size=1 << 20)
     assert created == ["vmem_chunked"]
+    assert "IRIS_ALLOCATOR" not in os.environ
+
+
+def test_context_restores_allocator_on_failure(monkeypatch):
+    from tokenspeed_kernel.ops.communication import _iris
+
+    def fail(heap_size, device, allocator_type):
+        assert allocator_type == os.environ["IRIS_ALLOCATOR"] == "vmem_chunked"
+        raise RuntimeError("heap creation failed")
+
+    monkeypatch.setenv("IRIS_ALLOCATOR", "VMEM_CHUNKED")
+    monkeypatch.delenv("IRIS_SIMULATION", raising=False)
+    monkeypatch.setattr(_iris, "_context", None)
+    monkeypatch.setattr(_iris, "_spans_hosts", False)
+    monkeypatch.setattr(_iris, "_unmapped_reason", None)
+    monkeypatch.setattr(_iris.iris, "iris", fail)
+    with pytest.raises(RuntimeError, match="heap creation failed"):
+        _iris.get_or_create_context(heap_size=1 << 20)
+    assert os.environ["IRIS_ALLOCATOR"] == "VMEM_CHUNKED"
 
 
 def test_context_refuses_a_world_it_cannot_map(monkeypatch):
@@ -167,6 +188,59 @@ def _distinct_open_ports(count: int) -> list[int]:
             sock.close()
 
 
+# (spans hosts, configured names, environment overrides, result or error)
+_ALLOCATOR_CASES = {
+    "local-default": (False, (None, None), (None, "TORCH"), "torch"),
+    "local-vmem": (False, ("VMEM", "torch"), (None, "vmem"), "vmem"),
+    "local-chunked": (False, ("vmem_chunked",) * 2, (None, None), "vmem_chunked"),
+    "fabric-default": (True, (None, "torch"), (None, "VMEM_CHUNKED"), "vmem_chunked"),
+    "different-config": (False, (None, "vmem"), (None, None), "disagrees"),
+    "different-env": (False, (None, None), ("vmem_chunked", "torch"), "disagrees"),
+    "fabric-mismatch": (True, (None, None), (None, "torch"), "disagrees"),
+    "fabric-torch": (True, ("torch",) * 2, (None, None), "same host"),
+    "fabric-vmem": (True, (None, None), ("vmem",) * 2, "same host"),
+    "empty-env": (False, (None, None), (None, ""), "Invalid IRIS_ALLOCATOR"),
+    "invalid": (False, ("unknown",) * 2, (None, None), "Invalid IRIS_ALLOCATOR"),
+    "hidden-peer": (False, ("vmem",) * 2, (None, None), "visible on rank 1"),
+    "simulation": (False, ("vmem", "torch"), (None, None), "torch"),
+    "mixed-simulation": (False, (None, None), (None, None), "IRIS_SIMULATION"),
+}
+
+
+def _check_allocator_cases(rank, results):
+    """Use the real world store, substituting only GPU visibility and the heap."""
+    from tokenspeed_kernel.ops.communication import _iris
+    from tokenspeed_kernel.ops.communication.iris import configure_iris
+
+    def create(heap_size, device, allocator_type):
+        return allocator_type, os.getenv("IRIS_ALLOCATOR")
+
+    for name, (spans, configured, overrides, _) in _ALLOCATOR_CASES.items():
+        with pytest.MonkeyPatch.context() as patch:
+            simulation = name == "simulation" or (
+                name == "mixed-simulation" and rank == 1
+            )
+            patch.setenv("IRIS_SIMULATION", "1" if simulation else "0")
+            if overrides[rank] is None:
+                patch.delenv("IRIS_ALLOCATOR", raising=False)
+            else:
+                patch.setenv("IRIS_ALLOCATOR", overrides[rank])
+            patch.setattr(_iris, "_spans_hosts", spans)
+            patch.setattr(_iris, "_context", None)
+            patch.setattr(_iris.iris, "iris", create)
+            patch.setattr(torch.cuda, "current_device", lambda: rank)
+            patch.setattr(torch.cuda, "device_count", lambda: 2)
+            peers = [None, 1] if name == "hidden-peer" and rank == 1 else [0, 1]
+            patch.setattr(_iris, "rank_gpu_ordinals", lambda device, size: peers)
+            configure_iris(heap_size=None, allocator_type=configured[rank])
+            try:
+                result = _iris.get_or_create_context(heap_size=1 << 20)
+            except (ValueError, RuntimeError) as error:
+                result = str(error)
+            assert os.getenv("IRIS_ALLOCATOR") == overrides[rank]
+            results[name, rank] = result
+
+
 def _discover_world_worker_fn(rank, world_size, worlds, results):
     """Discover each of ``worlds`` (name, port, hosts) in turn, each in its own
     process group. Both ranks run on this machine; each claims the host given
@@ -194,9 +268,20 @@ def _discover_world_worker_fn(rank, world_size, worlds, results):
             _iris.host_identity = lambda: identity
             _iris.socket.gethostname = lambda: hostname
             assert iris_maps_world() is None
+            if name == "one-host":
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setenv(
+                        "TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS", str(40 + rank)
+                    )
+                    with pytest.raises(RuntimeError) as error:
+                        discover_iris_world()
+                    results["row-mismatch", rank] = str(error.value)
+                    assert iris_maps_world() is None
             maps = discover_iris_world()
             assert iris_maps_world() is maps
             results[name, rank] = (maps, _iris._spans_hosts, _iris._unmapped_reason)
+            if name == "one-host":
+                _check_allocator_cases(rank, results)
         except Exception:
             results[name, rank] = traceback.format_exc()
         finally:
@@ -235,6 +320,24 @@ def test_discover_world_tells_hosts_apart_as_iris_does(name, discovered_worlds):
         assert maps is (reason is None)
         assert spans is spans_hosts
         assert (unmapped is None) if reason is None else (reason in unmapped)
+
+
+def test_discover_world_rejects_row_shard_mismatch(discovered_worlds):
+    error = discovered_worlds["row-mismatch", 0]
+    assert error == discovered_worlds["row-mismatch", 1]
+    assert "Iris settings disagree" in error
+    assert "TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS" in error
+
+
+@pytest.mark.parametrize("name", list(_ALLOCATOR_CASES))
+def test_iris_allocator_consensus(name, discovered_worlds):
+    expected = _ALLOCATOR_CASES[name][-1]
+    result = discovered_worlds[name, 0]
+    assert result == discovered_worlds[name, 1]
+    if expected in ("torch", "vmem", "vmem_chunked"):
+        assert result == (expected, expected)
+    else:
+        assert isinstance(result, str) and expected in result
 
 
 # ---------------------------------------------------------------------------

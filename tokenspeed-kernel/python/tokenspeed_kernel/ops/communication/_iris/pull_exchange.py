@@ -23,11 +23,22 @@
 import torch
 from tokenspeed_kernel._triton import gl, gluon, triton
 from tokenspeed_kernel.ops.communication._iris import IrisGroup, allocation_bytes
-from tokenspeed_kernel.ops.communication._iris.all_reduce import _iris_subgroup_any
+from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+    _iris_subgroup_any,
+    iris_arch_policy,
+)
+from tokenspeed_kernel.ops.communication.iris_support import (
+    iris_pull_group_size_supported,
+)
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.warmup import (
+    compile_registered_variants,
+    kernel_launcher,
+    register_triton_warmup,
+)
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
-# Words one subgroup moves per tile: 64 lanes of 16 bytes.
-_TILE_WORDS = 256
+hip_utils = triton.language.extra.hip.utils
 
 
 @gluon.jit
@@ -44,31 +55,40 @@ def _peer_rank_flags(flags, heaps, peers, RANK: gl.constexpr, WORLD: gl.constexp
 def _wait_rank_flags(flags, peers, epoch, RANK: gl.constexpr, WORLD: gl.constexpr):
     """Spin until every peer's entry of local ``flags`` reaches ``epoch``.
 
-    Accepts newer epochs across int32 wraparound. Subgroups poll on their
-    own, so callers must not hold a workgroup barrier inside.
+    Accepts newer epochs across int32 wraparound. Wave64 polls independently;
+    on Wave32 every subgroup participates in the workgroup-wide retry vote.
     """
     polled = (peers < WORLD) & (peers != RANK)
     waiting = _iris_subgroup_any(polled.to(gl.int32))
     while waiting:
         seen = gl.amd.cdna4.buffer_load(flags, peers, mask=polled, other=0, cache=".cv")
         waiting = _iris_subgroup_any((polled & ((seen - epoch) < 0)).to(gl.int32))
+    return polled
 
 
 @gluon.jit
 def _await_producers(
-    ready_ptr, heaps, peers, remote, epoch, pid, RANK: gl.constexpr, WORLD: gl.constexpr
+    ready_ptr, heaps, lane, epoch, pid, RANK: gl.constexpr, WORLD: gl.constexpr
 ):
-    """Program 0 publishes ``epoch`` in each peer's ``ready``; every subgroup
-    then waits for all peers' epochs."""
+    """Only program 0's first wave publishes; every wave waits for its peers."""
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // gl.num_warps()
+    # A full workgroup of distinct lanes, one set of peer indices per wave.
+    peers = lane % SUBGROUP_SIZE
+    publish = (peers < WORLD) & (peers != RANK) & (lane < SUBGROUP_SIZE)
     if pid == 0:
         gl.atomic_xchg(
             _peer_rank_flags(ready_ptr, heaps, peers, RANK, WORLD),
             epoch,
-            mask=remote,
+            mask=publish,
             sem="release",
             scope="sys",
         )
-    _wait_rank_flags(ready_ptr, peers, epoch, RANK, WORLD)
+    polled = _wait_rank_flags(ready_ptr, peers, epoch, RANK, WORLD)
+    if SUBGROUP_SIZE == 32:
+        # The retry vote does not invalidate cached payloads. Each wave must
+        # acquire every peer's release before its own ordinary payload loads.
+        gl.atomic_add(ready_ptr + peers, 0, mask=polled, sem="acquire", scope="sys")
+    return peers, publish
 
 
 @gluon.jit
@@ -77,7 +97,7 @@ def _await_pulls(
     done_ptr,
     heaps,
     peers,
-    remote,
+    publish,
     epoch,
     RANK: gl.constexpr,
     WORLD: gl.constexpr,
@@ -89,7 +109,7 @@ def _await_pulls(
         gl.atomic_xchg(
             _peer_rank_flags(done_ptr, heaps, peers, RANK, WORLD),
             epoch,
-            mask=remote,
+            mask=publish,
             sem="relaxed",
             scope="sys",
         )
@@ -112,6 +132,7 @@ def _iris_pull_exchange(
     WORLD: gl.constexpr,
     ITERS: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
 ):
     """``output[p * words + i] = buffer_p[source_offset + i]`` for every rank
     ``p`` and ``i < words``, over int32 words.
@@ -123,16 +144,17 @@ def _iris_pull_exchange(
     finish publishes the epoch in each peer's ``done`` and waits for every
     peer's, so no rank's next producer overwrites a buffer a peer still reads.
     """
-    layout: gl.constexpr = gl.BlockedLayout([1, 4], [64, 1], [NUM_WARPS, 1], [1, 0])
-    LANES: gl.constexpr = 64 * NUM_WARPS
+    gl.static_assert(NUM_WARPS == gl.num_warps())
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 4], [SUBGROUP_SIZE, 1], [NUM_WARPS, 1], [1, 0]
+    )
+    LANES: gl.constexpr = SUBGROUP_SIZE * NUM_WARPS
     lane = gl.arange(0, LANES, layout=gl.SliceLayout(1, layout))
     element = gl.arange(0, 4, layout=gl.SliceLayout(0, layout))
-    # Every subgroup polls the peers on its first lanes.
-    peers = lane % 64
-    remote = (peers < WORLD) & (peers != RANK) & (lane < 64)
     epoch = gl.load(state_ptr) + 1
     pid = gl.program_id(0)
-    _await_producers(ready_ptr, heaps, peers, remote, epoch, pid, RANK, WORLD)
+    peers, publish = _await_producers(ready_ptr, heaps, lane, epoch, pid, RANK, WORLD)
     offset = buffer_ptr.to(gl.uint64) - heaps[RANK]
     sources = ()
     for source in gl.static_range(WORLD):
@@ -158,7 +180,7 @@ def _iris_pull_exchange(
                             offsets,
                             mask=mask,
                             other=0,
-                            cache=".cg",
+                            cache=PEER_PAYLOAD_LOAD_CACHE,
                         ),
                     )
                 for step in gl.static_range(WORLD):
@@ -168,7 +190,7 @@ def _iris_pull_exchange(
                     )
     gl.barrier()
     # This program's loads returned before its stores of them could issue.
-    _await_pulls(state_ptr, done_ptr, heaps, peers, remote, epoch, RANK, WORLD)
+    _await_pulls(state_ptr, done_ptr, heaps, peers, publish, epoch, RANK, WORLD)
 
 
 @gluon.jit
@@ -199,6 +221,7 @@ def _iris_pull_combine_records(
     BLOCK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     MIN_NORMAL: gl.constexpr,
+    PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
 ):
     """``combine_dcp_attention_partials`` without a sink of the ``records``
     DCP records every rank's buffer holds for this rank (from word ``RANK *
@@ -209,16 +232,16 @@ def _iris_pull_combine_records(
     subgroup merges one record at a time, the ranks in order.
     """
     gl.static_assert((WORLD == 2) | (WORLD == 4) | (WORLD == 8))
-    flag_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    gl.static_assert(NUM_WARPS == gl.num_warps())
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    flag_layout: gl.constexpr = gl.BlockedLayout([1], [SUBGROUP_SIZE], [NUM_WARPS], [0])
     layout: gl.constexpr = gl.BlockedLayout(
-        [1, BLOCK // 64], [1, 64], [NUM_WARPS, 1], [1, 0]
+        [1, BLOCK // SUBGROUP_SIZE], [1, SUBGROUP_SIZE], [NUM_WARPS, 1], [1, 0]
     )
-    lane = gl.arange(0, 64 * NUM_WARPS, layout=flag_layout)
-    peers = lane % 64
-    remote = (peers < WORLD) & (peers != RANK) & (lane < 64)
+    lane = gl.arange(0, SUBGROUP_SIZE * NUM_WARPS, layout=flag_layout)
     epoch = gl.load(state_ptr) + 1
     pid = gl.program_id(0)
-    _await_producers(ready_ptr, heaps, peers, remote, epoch, pid, RANK, WORLD)
+    peers, publish = _await_producers(ready_ptr, heaps, lane, epoch, pid, RANK, WORLD)
     offset = buffer_ptr.to(gl.uint64) - heaps[RANK]
     sources = ()
     for source in gl.static_range(WORLD):
@@ -240,13 +263,17 @@ def _iris_pull_combine_records(
             record * (WORDS + 1) + WORDS,
             mask=live,
             other=0,
-            cache=".cg",
+            cache=PEER_PAYLOAD_LOAD_CACHE,
         )
         lse = bits.to(gl.float32, bitcast=True)
         lses += (gl.where(lse == float("inf"), -float("inf"), lse),)
         packed += (
             gl.amd.cdna4.buffer_load(
-                sources[source], words, mask=mask, other=0, cache=".cg"
+                sources[source],
+                words,
+                mask=mask,
+                other=0,
+                cache=PEER_PAYLOAD_LOAD_CACHE,
             ),
         )
     maximum = lses[0]
@@ -281,21 +308,41 @@ def _iris_pull_combine_records(
     gl.barrier()
     # Every merged word depends on its loads, which so returned before the
     # stores issued.
-    _await_pulls(state_ptr, done_ptr, heaps, peers, remote, epoch, RANK, WORLD)
+    _await_pulls(state_ptr, done_ptr, heaps, peers, publish, epoch, RANK, WORLD)
 
 
 def _words(nbytes: int) -> int:
     return (nbytes + 15) // 16 * 4
 
 
+_PULL_SMALL_WORDS = 16384
+_PULL_MEDIUM_WORDS = 65536
+
+
 def _launch_shape(words: int) -> tuple[int, int]:
     """Subgroups and tiles per program for a ``words``-word share: one-subgroup
     programs spread a small exchange over the most compute units."""
-    if words <= 16384:
+    if words <= _PULL_SMALL_WORDS:
         return 1, 1
-    if words <= 65536:
+    if words <= _PULL_MEDIUM_WORDS:
         return 2, 1
     return 2, 2
+
+
+def _pull_variants(args) -> tuple[dict, ...]:
+    """Compile each shape a 16-byte-aligned share can reach in this buffer."""
+    variants = []
+    for words in (4, _PULL_SMALL_WORDS + 4, _PULL_MEDIUM_WORDS + 4):
+        if words > args["buffer_ptr"].numel():
+            break
+        warps, iters = _launch_shape(words)
+        variants.append(
+            {"NUM_WARPS": (warps,), "num_warps": (warps,), "ITERS": (iters,)}
+        )
+    return tuple(variants)
+
+
+register_triton_warmup(_iris_pull_exchange, variants=_pull_variants)
 
 
 def _combine_warps(records: int) -> int:
@@ -322,9 +369,13 @@ class IrisPullExchange:
         ) + 2 * allocation_bytes((world_size,), torch.int32)
 
     def __init__(self, peers: IrisGroup, max_bytes: int) -> None:
-        if not current_platform().is_cdna4 or not 2 <= peers.world_size <= 8:
+        platform = current_platform()
+        if not (
+            (platform.is_cdna4 or platform.is_cdna5)
+            and iris_pull_group_size_supported(peers.world_size)
+        ):
             raise ValueError(
-                "Iris pull exchanges need two to eight CDNA4 ranks, got "
+                "Iris pull exchanges need two to eight CDNA4 or CDNA5 ranks, got "
                 f"{peers.world_size}"
             )
         # The kernels keep int32 offsets: buffer loads and stores reach 2**31
@@ -336,12 +387,18 @@ class IrisPullExchange:
                 f"an Iris pull exchange of {max_bytes} bytes over "
                 f"{peers.world_size} ranks exceeds its 32-bit offsets"
             )
+        self._arch = iris_arch_policy()
+        # One 16-byte pack per lane. Resolve the grid stride at preparation,
+        # not by querying the active Triton driver on every decode step.
+        subgroup_size = triton.runtime.driver.active.get_current_target().warp_size
+        self._tile_words = 4 * subgroup_size
         self.peers = peers
         self.buffer = peers.ctx.zeros((words,), dtype=torch.int32)
         self.ready = peers.ctx.zeros((peers.world_size,), dtype=torch.int32)
         self.done = peers.ctx.zeros((peers.world_size,), dtype=torch.int32)
         # The last call's epoch, then the current call's finished programs.
-        self.state = torch.zeros((2,), dtype=torch.int32, device=peers.device)
+        with persistent_workspace_region():
+            self.state = torch.zeros((2,), dtype=torch.int32, device=peers.device)
 
     @property
     def max_bytes(self) -> int:
@@ -443,14 +500,27 @@ class IrisPullExchange:
             BLOCK=max(64, triton.next_power_of_2(words)),
             NUM_WARPS=warps,
             MIN_NORMAL=torch.finfo(torch.float32).tiny,
+            PEER_PAYLOAD_LOAD_CACHE=self._arch.peer_payload_load,
             num_warps=warps,
             enable_fp_fusion=False,
         )
         return output
 
+    def warmup(self) -> None:
+        """Compile gather and all-to-all variants without sending a payload."""
+        _, args, options = self._pull_launch(self.buffer, self.buffer.numel(), 0)
+        compile_registered_variants(_iris_pull_exchange, *args, **options)
+
     def _pull(self, output: torch.Tensor, words: int, source_offset: int) -> None:
+        grid, args, options = self._pull_launch(output, words, source_offset)
+        kernel_launcher(_iris_pull_exchange, grid)(*args, **options)
+
+    def _pull_launch(
+        self, output: torch.Tensor, words: int, source_offset: int
+    ) -> tuple[tuple[int], tuple, dict]:
         warps, iters = _launch_shape(words)
-        _iris_pull_exchange[(triton.cdiv(words, _TILE_WORDS * warps * iters),)](
+        grid = (triton.cdiv(words, self._tile_words * warps * iters),)
+        args = (
             output.view(-1).view(torch.int32),
             self.buffer,
             self.ready,
@@ -459,9 +529,13 @@ class IrisPullExchange:
             self.peers.addresses,
             words,
             source_offset,
+        )
+        options = dict(
             RANK=self.peers.rank,
             WORLD=self.peers.world_size,
             ITERS=iters,
             NUM_WARPS=warps,
+            PEER_PAYLOAD_LOAD_CACHE=self._arch.peer_payload_load,
             num_warps=warps,
         )
+        return grid, args, options

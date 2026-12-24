@@ -21,7 +21,7 @@
 """Lamport all-reduce MAX of one int64 word per row, in one launch."""
 
 import torch
-from tokenspeed_kernel._triton import gl, gluon
+from tokenspeed_kernel._triton import gl, gluon, triton
 from tokenspeed_kernel.ops.communication._iris import IrisGroup, allocation_bytes
 from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_peer_pointers,
@@ -29,6 +29,9 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     iris_arch_policy,
 )
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.workspace import persistent_workspace_region
+
+hip_utils = triton.language.extra.hip.utils
 
 
 class LamportWordMax:
@@ -53,7 +56,8 @@ class LamportWordMax:
     @staticmethod
     def supported(world_size: int) -> bool:
         """Whether the kernel serves a group of ``world_size`` ranks."""
-        return current_platform().is_cdna4 and world_size in (4, 8)
+        platform = current_platform()
+        return (platform.is_cdna4 or platform.is_cdna5) and world_size in (4, 8)
 
     @staticmethod
     def heap_bytes(max_rows: int, world_size: int) -> int:
@@ -72,7 +76,8 @@ class LamportWordMax:
             (2, peers.world_size, max_rows, 4), dtype=torch.uint32
         )
         self.mailbox.fill_(0x80000000)
-        self.calls = torch.zeros((1,), dtype=torch.int32, device=peers.device)
+        with persistent_workspace_region():
+            self.calls = torch.zeros((1,), dtype=torch.int32, device=peers.device)
         self._policy = iris_arch_policy()
 
     def run(self, words: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
@@ -120,16 +125,21 @@ def iris_lamport_word_max(
     """All-reduce MAX of int64 words across TP4/TP8.
 
     One workgroup; each lane owns a row at a time. All of a rank's pushes are
-    issued before it waits, and its subgroups wait independently. ``out``
-    may alias ``words``: a row is stored only after every row was pushed.
+    issued before it waits. Wave64 polls independently; Wave32 retries as
+    a workgroup. ``out`` may alias ``words``: each lane pushes its input
+    before overwriting that row.
     Mailbox traffic uses buffer instructions: global loads and stores with
     these cache modifiers each wait for completion before the next issues.
     """
+    gl.static_assert(NUM_WARPS == gl.num_warps())
     WORLD_SIZE: gl.constexpr = len(heaps)
-    BLOCK: gl.constexpr = 64 * NUM_WARPS
+    SUBGROUP_SIZE: gl.constexpr = hip_utils.num_threads() // NUM_WARPS
+    BLOCK: gl.constexpr = SUBGROUP_SIZE * NUM_WARPS
     SLOT: gl.constexpr = MAX_ROWS * 4
     empty: gl.constexpr = 0x80000000
-    layout: gl.constexpr = gl.BlockedLayout([1, 4], [64, 1], [NUM_WARPS, 1], [1, 0])
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 4], [SUBGROUP_SIZE, 1], [NUM_WARPS, 1], [1, 0]
+    )
     lane = gl.arange(0, BLOCK, layout=gl.SliceLayout(1, layout))
     piece = gl.arange(0, 4, layout=gl.SliceLayout(0, layout))
     shift = (16 * piece).to(gl.int64)[None, :]

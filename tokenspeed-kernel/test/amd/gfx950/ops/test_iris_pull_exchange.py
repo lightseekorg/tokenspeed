@@ -30,7 +30,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from tokenspeed_kernel.platform import current_platform
-from utils import assert_no_triton_compile, is_amd
+from utils import assert_no_triton_compile, assert_warmup_covers, is_amd
 
 pytestmark = pytest.mark.skipif(not is_amd(), reason="Iris requires AMD ROCm")
 
@@ -360,6 +360,19 @@ def test_pull_exchange_refuses_buffers_past_its_32bit_offsets(world, largest):
         IrisPullExchange(peers, largest + 16)
 
 
+def _check_pull_grid(exchange, words):
+    """Check every peer's last pack, including a partially occupied final wave."""
+    peers = exchange.peers
+    send = exchange.input(words * 4).view(torch.int32)
+    send.copy_(torch.arange(words, device=peers.device, dtype=torch.int32) + peers.rank)
+    expected = send.new_empty((peers.world_size, words))
+    dist.all_gather_into_tensor(expected.view(-1), send, group=peers.group)
+    actual = torch.full_like(expected, -1)
+    assert exchange.can_all_gather(actual, send)
+    exchange.all_gather(actual, send)
+    assert torch.equal(actual, expected)
+
+
 def _small_group_combine_worker(rank: int, port: int, world: int) -> None:
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
@@ -381,11 +394,25 @@ def _small_group_combine_worker(rank: int, port: int, world: int) -> None:
     )
     from tokenspeed_kernel.ops.communication._iris.pull_exchange import (
         IrisPullExchange,
+        _iris_pull_exchange,
     )
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
 
     ctx = get_or_create_context(heap_size=1 << 28)
     exchange = IrisPullExchange(IrisGroup(ctx, group, rank, device), MAX_BYTES)
     exchange.peers.finish_prepare()
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            _check_pull_grid(exchange, 65540)
+
+    # One 16-byte pack beyond a wave and both launch thresholds.
+    assert_warmup_covers(
+        [_iris_pull_exchange],
+        warm,
+        lambda words: _check_pull_grid(exchange, words),
+        (260, 16384, 16388, 65536, 65540),
+    )
     dtypes = {"partial_dtype": torch.bfloat16, "output_dtype": torch.bfloat16}
     # GLM-5.3's KVP4 / KVP2 decode rows (a verify window of 4 per request),
     # through the one-subgroup and the wider programs.

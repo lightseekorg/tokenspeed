@@ -79,6 +79,11 @@ from tokenspeed_kernel.ops.attention.mla import (
 )
 from tokenspeed_kernel.ops.communication import allreduce_fusion_lane
 from tokenspeed_kernel.ops.communication.flashinfer import get_flashinfer_moe_alltoall
+from tokenspeed_kernel.ops.communication.iris_support import (
+    iris_pull_group_size_supported,
+    iris_settings,
+    k3_kernels_supported,
+)
 from tokenspeed_kernel.ops.communication.peer_weights import (
     ExpertPartition,
     create_peer_weight_store,
@@ -2341,8 +2346,16 @@ def _attnres_scratch(
 
 
 _IRIS_MAX_TOKENS = 16384
+
+
+def _k3_row_shard_min_tokens() -> int:
+    """Rows from which the TP8 MoE tail reduce-scatters its rows: the
+    variable when set, else 129 on gfx1250 (past the rows the Lamport window
+    all-reduces) and 40 elsewhere."""
+    return iris_settings(current_platform()).row_shard_min_tokens
+
+
 _IRIS_BASELINE_PRODUCER_DIRECT_MAX_TOKENS = 48
-_IRIS_MOE_ROW_SHARD_MIN_TOKENS = 40
 # Most rows the LM head group's greedy argmax and DSpark walk reduce through
 # its word MAX; more (a prefill's rows) keep the all-reduce.
 _IRIS_WORD_MAX_ROWS = 1024
@@ -2365,24 +2378,32 @@ def prepare_k3_all_reduce_buffers(
     topk_merge_max_rows: int = 0,
     topk_merge_rider_bytes: int = 0,
 ) -> bool:
-    """Prepare and retain each node-local group's Iris buffers before capture.
+    """Prepare and retain each Iris-reachable group's buffers before capture.
 
+    A group is reachable when it is node-local, or when it spans gfx1250 nodes
+    whose Iris heap maps each other in one fabric domain.
     ``pull_exchange_max_bytes`` sizes the attention group's pull exchange for
     the KVP decode's gathers and records exchange, ``word_max_rows`` its
     word MAX for the greedy argmax and DSpark walk, and
     ``topk_merge_max_rows`` its gather-merge of the KVP decode's owned top-k,
     with ``topk_merge_rider_bytes`` of query riding each row (zero omits
     any)."""
-    if not current_platform().is_cdna4:
+    platform = current_platform()
+    if not k3_kernels_supported(platform):
         return False
 
     max_num_tokens = min(max_num_tokens, _IRIS_MAX_TOKENS)
     if max_num_tokens <= 0:
         return False
 
+    # Iris prepares one workspace per group, not a registry-selected operation.
+    # Size it from the same launch limits that the row kernels use.
     from tokenspeed_kernel.ops.communication._iris.kimi_k3 import (
         allreduce_residual_attnres_max_tokens,
         prepare_k3_communication,
+    )
+    from tokenspeed_kernel.ops.communication._iris.kimi_k3.allreduce_sharded import (
+        k3_max_sharded_rows,
     )
     from tokenspeed_kernel.ops.communication.iris import (
         IRIS_ALL_REDUCE_MAX_BYTES,
@@ -2415,6 +2436,13 @@ def prepare_k3_all_reduce_buffers(
         staged_max_numel = min(
             staged_max_numel, IRIS_ALL_REDUCE_MAX_BYTES // torch.bfloat16.itemsize
         )
+        # A mapped group can reduce even when it is too large for KVP pulls.
+        # Apply the same limit when a draft revisits the target's state.
+        model_pull = group == mapping.attn.tp_group and iris_pull_group_size_supported(
+            len(group)
+        )
+        if not model_pull:
+            pull_exchange_max_bytes = 0
         state = states.get(group)
         if state is not None:
             all_reduce_too_small = (
@@ -2456,6 +2484,12 @@ def prepare_k3_all_reduce_buffers(
             ):
                 raise RuntimeError("Cannot grow a prepared K3 Iris state")
             return True
+        if model_pull:
+            # The device reserved the largest live target/draft KVP exchange.
+            # Fold that exact group's reservation into the model's first heap.
+            pull_exchange_max_bytes = backend.claim_model_pull_exchange(
+                group, pull_exchange_max_bytes
+            )
         state = prepare_k3_communication(
             group=_get_process_group(group),
             rank_in_group=group.index(torch.distributed.get_rank()),
@@ -2483,9 +2517,13 @@ def prepare_k3_all_reduce_buffers(
         states[group] = state
         return True
 
-    attnres_max_rows = min(
-        max_num_tokens,
-        allreduce_residual_attnres_max_tokens(mapping.attn.tp_size),
+    attnres_max_rows = (
+        min(
+            max_num_tokens,
+            allreduce_residual_attnres_max_tokens(mapping.attn.tp_size),
+        )
+        if hidden_size == 7168
+        else 0
     )
     groups_are_equal = mapping.attn.tp_group == mapping.moe.tp_ep_group
     # The Lamport crossover was measured with attention TP8 and MoE TP8.
@@ -2495,7 +2533,7 @@ def prepare_k3_all_reduce_buffers(
         and mapping.moe.tp_size == 8
         and mapping.moe.ep_size == 1
     )
-    enable_lamport = tp8_moe
+    enable_lamport = tp8_moe and (hidden_size, routed_hidden_size) == (7168, 3584)
     # Keep the full producer-direct window for equal TP8 groups. Its 50K/500
     # C16 gain survives content-sensitive EAGLE3 trajectories; retain 48 tokens
     # for other mappings.
@@ -2509,12 +2547,14 @@ def prepare_k3_all_reduce_buffers(
     )
     # The tail currently implements the measured TP8 Kimi-K3 dimensions.
     # Other widths retain the ordinary reduction and projection contract.
+    sharded_rows = (
+        min(max_num_tokens, k3_max_sharded_rows(platform.arch_version)) // 8 * 8
+    )
     moe_tail_max_rows = (
-        max_num_tokens // 8 * 8
-        if tp8_moe
+        sharded_rows
+        if enable_lamport
         and mapping.pp_size == 1
-        and (hidden_size, routed_hidden_size) == (7168, 3584)
-        and max_num_tokens >= _IRIS_MOE_ROW_SHARD_MIN_TOKENS
+        and sharded_rows >= _k3_row_shard_min_tokens()
         else 0
     )
     prepared = False
@@ -2688,6 +2728,7 @@ class KimiLinearMoE(nn.Module):
         self.mapping = mapping
         self.comm: K3MoeTailComm | None = None
         self.iris_state: K3IrisState | None = None
+        self.row_shard_min_tokens = _k3_row_shard_min_tokens()
         # Decoder layers inspect this even when attention DP skips native setup.
         self.native_latent_moe: LatentMoELayer | None = None
         if mapping.attn.dp_size > 1 and mapping.moe.tp_ep_size > 1:
@@ -3427,11 +3468,53 @@ class KimiLinearMoE(nn.Module):
         precompute_topk = routing_output_format.is_standard()
         group = self.mapping.moe.tp_ep_group
         shapes = ((num_tokens, self.routed_hidden), (num_tokens, hidden_size))
+        up_proj = self.routed_expert_up_proj
+        norm = self.routed_expert_norm
+        row_tail = (
+            self.iris_state is not None
+            and self.row_shard_min_tokens <= num_tokens <= _IRIS_MAX_TOKENS
+            and k3_kernels_supported(current_platform())
+            and self.mapping.pp_size == 1
+            and self.mapping.attn.tp_size == 8
+            and self.mapping.moe.tp_size == 8
+            and self.mapping.moe.ep_size == 1
+            and self.mapping.attn.tp_group == group
+            and not up_proj.narrowed
+            and up_proj.solution == "auto"
+        )
         outputs = None
         lane = None
-        if can_acquire_all_reduce_outputs(shapes, hidden_states, group):
+        generic = can_acquire_all_reduce_outputs(shapes, hidden_states, group)
+        if generic:
             outputs = acquire_all_reduce_outputs(shapes, hidden_states, group)
-        else:
+        elif (
+            row_tail
+            and current_platform().is_cdna5
+            and not prefix_is_sharded
+            and num_tokens % 8 == 0
+            and self.experts.supports_out
+        ):
+            # Cross-tray generic producers require a mailbox. The K3 row
+            # scatter instead consumes the two partials under its own flags.
+            from tokenspeed.runtime.distributed.comm_backend import get_global_backend
+            from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+            backend = get_global_backend()
+            if (
+                isinstance(backend, AutoBackend)
+                and backend.can_prepare_all_reduce_buffers(group, hidden_states.dtype)
+                and backend.iris.state(group, hidden_states.dtype)
+                is self.iris_state.all_reduce
+            ):
+                outputs = self.iris_state.acquire_sharded_moe_outputs(
+                    shapes,
+                    prefix_sum,
+                    up_proj.weight,
+                    norm_weight=norm.weight if norm is not None else None,
+                    eps=norm.variance_epsilon if norm is not None else None,
+                )
+        tail_only = not generic and outputs is not None
+        if outputs is None:
             lane = _amd_moe_join_lane(hidden_states, self.routed_hidden + hidden_size)
             if lane is not None:
                 outputs = (lane[:, : self.routed_hidden], lane[:, self.routed_hidden :])
@@ -3440,11 +3523,18 @@ class KimiLinearMoE(nn.Module):
         # The Lamport reduction sums the decode MoE's top-k slot rows itself.
         defer_topk_reduce = (
             self.experts.supports_defer_topk_reduce
-            and lane is None
+            and generic
             and outputs is not None
             and not prefix_is_sharded
             and self.iris_state is not None
             and self.iris_state.can_reduce_moe_topk_partials(shapes)
+            # The row scatter consumes reduced rows, not top-k slot rows.
+            and not (
+                current_platform().is_cdna5
+                and self.experts.supports_out
+                and row_tail
+                and num_tokens % 8 == 0
+            )
         )
         row_inputs = None
         shared_reduced = None
@@ -3532,12 +3622,19 @@ class KimiLinearMoE(nn.Module):
             )
         # Both producers have joined before the tail reads their symmetric outputs.
         # Its final gather completes before the next producer can reuse the input.
-        up_proj = self.routed_expert_up_proj
-        norm = self.routed_expert_norm
+        if tail_only:
+            # A producer may return a fresh tensor. Copy locally so all ranks
+            # still enter the same row scatter with the preflighted views.
+            if routed.data_ptr() != routed_out.data_ptr():
+                routed_out.copy_(routed)
+            if shared_partial.data_ptr() != shared_out.data_ptr():
+                shared_out.copy_(shared_partial)
+            routed, shared_partial = outputs
         # Top-k slot rows reduce into the routed output the tail decision reads.
         slot_rows = routed.shape[0] != num_tokens
         gather_tail = (
-            not prefix_is_sharded
+            not tail_only
+            and not prefix_is_sharded
             and num_tokens <= _IRIS_MOE_GATHER_TAIL_MAX_TOKENS
             and self.iris_state is not None
             and not up_proj.narrowed
@@ -3555,16 +3652,7 @@ class KimiLinearMoE(nn.Module):
             and lane is None
             and not gather_tail
             and not slot_rows
-            and current_platform().is_cdna4
-            and self.mapping.pp_size == 1
-            and _IRIS_MOE_ROW_SHARD_MIN_TOKENS <= num_tokens <= _IRIS_MAX_TOKENS
-            and self.mapping.attn.tp_size == 8
-            and self.mapping.moe.tp_size == 8
-            and self.mapping.moe.ep_size == 1
-            and self.mapping.attn.tp_group == self.mapping.moe.tp_ep_group
-            and self.iris_state is not None
-            and not up_proj.narrowed
-            and up_proj.solution == "auto"
+            and row_tail
         ):
             tail_args = (routed, shared_partial, prefix_sum, up_proj.weight)
             tail_kwargs = dict(
@@ -3613,6 +3701,10 @@ class KimiLinearMoE(nn.Module):
                 shared_owned_columns=shared_owned_columns,
             )
         # A producer may return its own tensor instead of filling its destination.
+        elif tail_only:
+            # A declined row tail must not expose its producer views to
+            # generic dispatch, which could otherwise select peer pull.
+            joined = torch.cat((routed, shared_partial), dim=-1)
         elif outputs is not None and all(
             partial.shape == output.shape and partial.data_ptr() == output.data_ptr()
             for partial, output in zip((routed, shared_partial), outputs, strict=True)
@@ -5704,6 +5796,8 @@ class KimiLinearModel(nn.Module):
     ) -> _ShardedResidualStream | None:
         """Let prefill MoE tails keep the residual row-sharded between layers."""
         rows = hidden_states.shape[0]
+        # The tails mix the next layer's input with gfx950's AttnRes row mix
+        # (``k3_row_mix_supported``), so the stream stays on CDNA4.
         if (
             rows < _K3_SHARDED_RESIDUAL_MIN_TOKENS
             or get_is_capture_mode()
@@ -5727,6 +5821,8 @@ class KimiLinearModel(nn.Module):
         Only the TP8 Iris row-sharded MoE tail (gfx950) fuses the next KDA
         projection, so elsewhere a prefill takes any row count.
         """
+        if not current_platform().is_cdna4:
+            return None
         state = self.iris_states.get(self.mapping.attn.tp_group)
         if (
             state is None
@@ -5783,6 +5879,11 @@ class KimiLinearModel(nn.Module):
             hidden_states = input_embeds
         else:
             hidden_states = self._embed(input_ids)
+
+        if is_warming_up():
+            state = self.iris_states.get(self.mapping.attn.tp_group)
+            if state is not None:
+                state.warmup_skipped_collectives(hidden_states.shape[0])
 
         if (
             self.decode_final is not None

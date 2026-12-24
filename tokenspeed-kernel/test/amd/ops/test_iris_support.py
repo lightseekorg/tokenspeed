@@ -44,8 +44,10 @@ def test_iris_support_set_matches_the_policy_table():
     require_iris()
     from tokenspeed_kernel.ops.communication import iris_support
     from tokenspeed_kernel.ops.communication._iris import all_reduce
+    from tokenspeed_kernel.ops.communication._iris.kimi_k3 import allreduce_sharded
 
     assert set(all_reduce._IRIS_ARCH_POLICIES) == iris_support.IRIS_ARCHES
+    assert set(allreduce_sharded._K3_LAUNCHES) == iris_support.K3_ARCHES
 
 
 @pytest.mark.parametrize(
@@ -68,3 +70,4 @@ def test_iris_support_follows_the_architecture_sets(vendor, arch, supported):
         current_platform(), vendor=vendor, arch_version=ArchVersion(*arch)
     )
     assert iris_support.iris_kernels_supported(platform) is supported
+    assert iris_support.k3_kernels_supported(platform) is supported

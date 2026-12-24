@@ -25,12 +25,14 @@ from __future__ import annotations
 import os
 import sys
 import time
+from dataclasses import replace
 from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
@@ -46,6 +48,10 @@ from tokenspeed.runtime.models.kimi_k3_comm import (  # noqa: E402
     ATTN_AR_MAX_TOKENS,
     attn_ar_eligible,
 )
+
+
+def _amd_platform(arch: tuple[int, int]):
+    return replace(current_platform(), vendor="amd", arch_version=ArchVersion(*arch))
 
 
 def _capture_iris_preparation(monkeypatch):
@@ -103,9 +109,7 @@ def test_nextn_reuses_target_iris_state(monkeypatch):
     from tokenspeed.runtime.models.kimi_k3_nextn import KimiK3NextNForCausalLM
 
     prepare = _capture_iris_preparation(monkeypatch)
-    monkeypatch.setattr(
-        kimi_k3, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
-    )
+    monkeypatch.setattr(kimi_k3, "current_platform", lambda: _amd_platform((9, 5)))
     monkeypatch.setattr(K3AttnComm, "iris_states", {})
     # Server args resolve max_num_seqs before the model prepares communication.
     monkeypatch.setitem(kimi_k3.global_server_args_dict, "max_num_seqs", 128)
@@ -195,7 +199,7 @@ def test_iris_preparation_caps_attnres_for_equal_tp8_groups(
     monkeypatch.setattr(
         kimi_k3,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=True),
+        lambda: _amd_platform((9, 5)),
     )
 
     from tokenspeed_kernel.ops.communication.iris import (
@@ -229,6 +233,21 @@ def test_iris_preparation_caps_attnres_for_equal_tp8_groups(
     )
 
 
+@pytest.mark.parametrize("arch,minimum", [((9, 5), 40), ((12, 5), 129)])
+def test_k3_sharded_minimum(monkeypatch, arch, minimum):
+    from tokenspeed_kernel.ops.communication import iris_support
+
+    from tokenspeed.runtime.models import kimi_k3
+
+    monkeypatch.setattr(iris_support, "_settings", None)
+    monkeypatch.setattr(kimi_k3, "current_platform", lambda: _amd_platform(arch))
+    knob = "TOKENSPEED_KIMI_K3_MOE_ROW_SHARD_MIN_TOKENS"
+    monkeypatch.delenv(knob, raising=False)
+    assert kimi_k3._k3_row_shard_min_tokens() == minimum
+    monkeypatch.setenv(knob, "80")
+    assert kimi_k3._k3_row_shard_min_tokens() == 80
+
+
 @needs_iris
 def test_iris_preparation_handles_distinct_groups(monkeypatch):
     from tokenspeed.runtime.models import kimi_k3
@@ -244,7 +263,7 @@ def test_iris_preparation_handles_distinct_groups(monkeypatch):
     monkeypatch.setattr(
         kimi_k3,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=True),
+        lambda: _amd_platform((9, 5)),
     )
 
     assert kimi_k3.prepare_k3_all_reduce_buffers(
@@ -307,7 +326,7 @@ def test_iris_preparation_handles_moe_only_group(monkeypatch):
     monkeypatch.setattr(
         kimi_k3,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=True),
+        lambda: _amd_platform((9, 5)),
     )
 
     assert kimi_k3.prepare_k3_all_reduce_buffers(
@@ -350,7 +369,7 @@ def test_iris_preparation_keeps_baseline_window_for_equal_tp4(monkeypatch):
     monkeypatch.setattr(
         kimi_k3,
         "current_platform",
-        lambda: SimpleNamespace(is_cdna4=True),
+        lambda: _amd_platform((9, 5)),
     )
 
     assert kimi_k3.prepare_k3_all_reduce_buffers(
@@ -399,9 +418,7 @@ def test_iris_lamport_requires_attention_and_moe_tp8(
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.models import kimi_k3
 
-    monkeypatch.setattr(
-        kimi_k3, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
-    )
+    monkeypatch.setattr(kimi_k3, "current_platform", lambda: _amd_platform((9, 5)))
     for rank in range(world):
         mapping = Mapping(
             rank=rank,
@@ -606,9 +623,7 @@ def test_attention_producer_window(monkeypatch, rows, eligible):
     destination = Mock()
     acquire = Mock(return_value=(destination,))
     capability = Mock(return_value=True)
-    monkeypatch.setattr(
-        module, "current_platform", lambda: SimpleNamespace(is_cdna4=True)
-    )
+    monkeypatch.setattr(module, "current_platform", lambda: _amd_platform((9, 5)))
     monkeypatch.setattr(module, "can_acquire_all_reduce_outputs", capability)
     monkeypatch.setattr(module, "acquire_all_reduce_outputs", acquire)
     out = comm.acquire_projection_output(like, projection)
@@ -746,7 +761,9 @@ def _staged_projection_comm(monkeypatch, staged):
     comm.mapping = SimpleNamespace(attn=SimpleNamespace(tp_size=8, tp_group=(0, 1)))
     monkeypatch.setattr(module.K3AttnComm, "staged_projection", staged)
     monkeypatch.setattr(
-        module, "current_platform", lambda: SimpleNamespace(is_cdna4=False)
+        module,
+        "current_platform",
+        lambda: SimpleNamespace(is_amd=False, is_cdna4=False, is_cdna5=False),
     )
     return module, comm
 

@@ -54,6 +54,7 @@ from tokenspeed.runtime.configs.model_config import (
     AttentionArch,
     ModelConfig,
 )
+from tokenspeed.runtime.distributed.comm_backend import CommBackend
 from tokenspeed.runtime.layers.attention.configs.dsa import dsa_index_k_row_bytes
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
 from tokenspeed.runtime.layers.attention.registry import (
@@ -1151,6 +1152,7 @@ def test_k31_layers_take_the_attention_iris_state(
     from types import SimpleNamespace
 
     from tokenspeed.runtime.models import kimi_k3, kimi_k31
+    from tokenspeed.runtime.utils.common import PPMissingLayer
 
     monkeypatch.setattr(
         kimi_k3.KimiK3ForConditionalGeneration,
@@ -1166,15 +1168,18 @@ def test_k31_layers_take_the_attention_iris_state(
     model.language_model = SimpleNamespace(
         model=SimpleNamespace(
             layers=[
+                PPMissingLayer(),
                 SimpleNamespace(
                     self_attn=attention, k3_comm=SimpleNamespace(iris_state=state)
                 ),
                 SimpleNamespace(
                     self_attn=other, k3_comm=SimpleNamespace(iris_state=state)
                 ),
+                PPMissingLayer(),
             ]
         )
     )
+    assert model._dsa_attentions() == [attention]
     assert model.prepare_communication_runtime(8192) is True
     assert attention.topk_iris_state is state
     assert not hasattr(other, "topk_iris_state")

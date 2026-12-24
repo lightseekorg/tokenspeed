@@ -28,6 +28,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from iris_dist_utils import require_iris
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile, is_amd
 
@@ -36,7 +37,7 @@ pytestmark = pytest.mark.skipif(not is_amd(), reason="Iris requires AMD ROCm")
 
 @pytest.fixture(autouse=True)
 def _require_iris():
-    pytest.importorskip("tokenspeed_kernel.ops.communication._iris")
+    require_iris()
 
 
 @pytest.mark.parametrize(
@@ -59,6 +60,7 @@ def test_moe_mix_gather_codegen(rank, prefix_is_sharded, tmp_path):
     )
 
     allreduce_sharded._attn_res_mix_gfx950 = _attn_res_mix_gfx950
+    policy = iris_arch_policy(ArchVersion(9, 5))
     fn = allreduce_sharded.iris_k3moe_mix_push_gather
     constants = {
         "RANK": rank,
@@ -69,7 +71,9 @@ def test_moe_mix_gather_codegen(rank, prefix_is_sharded, tmp_path):
         "PREFIX_IS_SHARDED": prefix_is_sharded,
         "NUM_PROGRAMS": 128,
         "NUM_WARPS": 4,
-        "WAIT_STORES": iris_arch_policy(ArchVersion(9, 5)).wait_stores,
+        "PEER_PAYLOAD_STORE_CACHE": policy.peer_payload_store,
+        "PUBLISH_WITH_RELEASE": policy.publish_with_release,
+        "WAIT_STORES": policy.wait_stores,
     }
     signature = {}
     for name in fn.arg_names:
