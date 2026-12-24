@@ -320,7 +320,9 @@ def test_measure_batch_times_each_verify_graph_per_its_full_window_record(
         topk=4, num_steps=12, num_draft_tokens=16, fast=True, context_step=1024,
         context_stop=4096, attention_backend="mha", kv_cache_dtype="auto",
     )  # fmt: skip
-    model = SimpleNamespace(num_attention_heads=8, num_key_value_heads=2, head_dim=128)
+    model = SimpleNamespace(
+        num_attention_heads=8, num_key_value_heads=2, head_dim=128, num_hidden_layers=2
+    )
     cost_dir = str(tmp_path / "cost" / "bs_16")
     setup = {"tp_size": 1, "topk": 4}
     with pytest.raises(RuntimeError, match="no full-window record"):
@@ -340,8 +342,23 @@ def test_measure_batch_times_each_verify_graph_per_its_full_window_record(
             measure_run.measure_batch(
                 args, Engine(full_window), [1, 2, 3], 16, model, model, setup
             )
-        assert read_full_window(cost_dir) is full_window
+        # No cost for a batch whose timing failed: serving loads none, and a
+        # retry may measure another setup.
+        assert not (tmp_path / "cost").exists()
         assert timed == graphs
+    # A measured batch keeps the engine's record with its cost.
+    monkeypatch.setattr(measure_run, "attention_samples", lambda **_: [])
+    for name, value in (
+        ("save_records", None),
+        ("process_cache", 0.0),
+        ("process_query", 0.0),
+        ("process_model", None),
+    ):
+        monkeypatch.setattr(measure_run, name, lambda *_, v=value, **__: v)
+    assert measure_run.measure_batch(
+        args, Engine(False), [1, 2, 3], 16, model, model, setup
+    )
+    assert read_full_window(cost_dir) is False
 
 
 def _measure_run_engines(

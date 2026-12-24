@@ -383,11 +383,9 @@ def measure_batch(
     repeat = 8 if args.fast else 16
     if args.context_stop >= 16384:
         repeat = max(repeat // 2, 1)
-    # The engine's full-window record, kept with the cost for offline_w.
     full_window = read_full_window(test)
     if full_window is None:
         raise RuntimeError(f"{test}: the engine wrote no full-window record")
-    write_full_window(cost, full_window)
     # Each verify graph's rows per request, timed once for the widths it serves.
     verify_rows: dict[int, list[int]] = {}
     for w in verifies:
@@ -432,6 +430,9 @@ def measure_batch(
             attention_layers=layers, batch_size=batch_size,
             window_layers=window_layers, window=sliding,
         )  # fmt: skip
+    # The engine's full-window record, kept with the cost for offline_w. Written
+    # last: a batch whose timing failed leaves no cost dir for serving to load.
+    write_full_window(cost, full_window)
     return all(rates)
 
 
