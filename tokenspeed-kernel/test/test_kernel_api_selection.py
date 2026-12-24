@@ -3703,6 +3703,8 @@ def test_omitted_scale_block_never_selects_mxfp8_experts(
     platform_fixture, capacity, request
 ) -> None:
     """Legacy FP8 plans can omit the scale block; [1, 32] kernels misread them."""
+    if not Platform.get().is_nvidia:
+        pytest.skip("Blackwell MoE kernels are registered only on NVIDIA")
     if capacity is None:
         pytest.importorskip("flashinfer")
         module = "tokenspeed_kernel.ops.moe._flashinfer.block_scaled"
