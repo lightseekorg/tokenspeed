@@ -565,7 +565,7 @@ def gluon_muse_spark_draft_layer_gfx950(
             fout_stage(mb, task, normed)
     elif CHAINED and active:
         cols: gl.constexpr = draft_mlp.FIN_COLS
-        r, c, y = draft_mlp._fin_values(
+        r, c, y = draft_mlp.fin_values(
             mb, task, m_base, "dpart", draft_mlp.DOWN_KPARTS, "cpart", cols, "fin"
         )
         # The layouts agree across layers, including the last. A put for
