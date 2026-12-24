@@ -277,12 +277,12 @@ def test_settings_separate_the_qsa_bf16_prefill_scratch(construction):
 
 
 @pytest.mark.parametrize("for_peer", [False, True], ids=["l3", "peer"])
-def test_muse_tp8_cache_identity_tracks_the_owned_row_limit(
-    construction, for_peer, request
-):
+def test_muse_cache_identity_tracks_owned_prefill(construction, for_peer, request):
     from test.runtime.test_muse_spark_monokernel_seam import _config, _mapping
 
     from tokenspeed_kernel.platform import ArchVersion, Platform, current_platform
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
 
     args, model, _, kwargs = construction
     args.mapping = _mapping(8, 1)
@@ -296,7 +296,10 @@ def test_muse_tp8_cache_identity_tracks_the_owned_row_limit(
 
     # At expert TP8 the larger owned-row limit requires column-split weights.
     assert identity(8192) == identity(24576)
+    # With default collectives, the 8192-row limit adds no producer options.
+    legacy = identity(8192)
     model.hf_config = _config()
+    assert identity(8192) == legacy
     assert identity(8192) == identity(24576)
     model.quantization = "mxfp4"
     args.moe_mxfp4_fp8_activation = True
@@ -309,11 +312,29 @@ def test_muse_tp8_cache_identity_tracks_the_owned_row_limit(
     large = identity(24576)
     assert len({identity(8192), identity(16384), large}) == 3
     assert identity(32768) == large
-    args.owned_attention_output = "all-to-all"
-    heads = identity(24576)
-    args.owned_attention_output = "reduce-scatter"
-    args.prefill_collective_payload = "int8-block16"
-    assert len({large, heads, identity(24576)}) == 3
+    for chunk in (8192, 24576):
+        default = identity(chunk)
+        args.owned_attention_output = "all-to-all"
+        heads = identity(chunk)
+        args.owned_attention_output = "reduce-scatter"
+        args.prefill_collective_payload = "int8-block16"
+        assert len({default, heads, identity(chunk)}) == 3
+        args.prefill_collective_payload = "bf16"
+
+    # Expert parallelism follows the chunk even without MXFP4 weights.
+    model.quantization = None
+    for tp in (4, 8):
+        args.mapping = Mapping(
+            rank=0,
+            world_size=tp,
+            attn_tp_size=tp,
+            moe_tp_size=1,
+            moe_ep_size=tp,
+            nprocs_per_node=tp,
+            nnodes=1,
+        )
+        assert identity(8192) != identity(24576)
+        assert identity(24576) == identity(32768)
 
 
 def test_settings_separate_plugin_execution_options(construction):

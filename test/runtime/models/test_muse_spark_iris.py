@@ -941,6 +941,22 @@ def _muse_tp_owned_forward_worker(
     if down_columns:
         # Exercise the wider sort and a partial last shard beyond 8192 rows.
         sizes += (capacity - 1,)
+
+        # BF16 layers share this state but reduce raw routes. Put a distinct
+        # sum on each owner's last live row and check the final padding row.
+        rows = capacity - 1
+        local_rows = (rows + world_size - 1) // world_size
+        routes = state.acquire_owned_route_input(rows)
+        routes.zero_()
+        for owner in range(world_size):
+            last = min(rows, (owner + 1) * local_rows) - 1
+            routes.view(rows, 8, 4096)[last].fill_(owner + rank + 1)
+        reduced = state.reduce_scatter_owned_routes(routes, None, rows, exit_wait=True)
+        expected = torch.zeros_like(reduced)
+        valid = min(local_rows, rows - rank * local_rows)
+        expected[valid - 1].fill_(sum(rank + peer + 1 for peer in range(world_size)))
+        torch.testing.assert_close(reduced, expected, atol=0, rtol=0)
+
     for rows in sizes:
         local_rows = (rows + world_size - 1) // world_size
         first = rank * local_rows
@@ -1136,19 +1152,20 @@ def _muse_owned_far_rows_worker(rank, world_size, device):
     assert producer.numel() == cap * 8192
     assert scratch.numel() == (cap * 8192 + world_size - 1) // world_size
     assert state.can_use_owned_rows(cap) and not state.can_use_owned_rows(cap + 1)
-    with pytest.raises(ValueError, match="32-bit buffer offsets"):
-        prepare_muse_communication(
-            group=dist.group.WORLD,
-            rank_in_group=rank,
-            staged_max_numel=0,
-            producer_direct_max_numel=2**30,
-            enable_lamport=False,
-            owned_route_max_rows=0,
-            intermediate_gather_max_rows=0,
-            all_reduce=None,
-            int8_payloads=False,
-            device=device,
-        )
+    for elements, route_rows in ((2**30, 0), (cap * 8192, 32768)):
+        with pytest.raises(ValueError, match="32-bit buffer offsets"):
+            prepare_muse_communication(
+                group=dist.group.WORLD,
+                rank_in_group=rank,
+                staged_max_numel=0,
+                producer_direct_max_numel=elements,
+                enable_lamport=False,
+                owned_route_max_rows=route_rows,
+                intermediate_gather_max_rows=0,
+                all_reduce=None,
+                int8_payloads=False,
+                device=device,
+            )
     # One-hot rows make the owned QKVG projection exact.
     columns = []
     for index, (name, width) in enumerate(

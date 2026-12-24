@@ -187,34 +187,44 @@ class MuseSparkConfig(PretrainedConfig):
     def owned_prefill_kv_options(
         self, args: ServerArgs, *, quantization: str | None
     ) -> dict[str, int | str]:
-        """Return the KV producer options for large column-split prefills.
+        """Return the owned-row choices that affect rounding of cached KV.
 
-        The route layout, attention reduction, and payload encoding affect
-        rounding. Keep the default cache identity outside this prefill range.
+        Keep the default deployment ID when the limit stays at 8192.
+        Larger limits include both collective settings, even at their defaults.
         """
         mapping = args.mapping
         assert mapping is not None
         limit = muse_owned_rows_limit(args.chunked_prefill_size, args.numerics)
-        if not (
-            limit > MUSE_OWNED_ROWS_MAX_TOKENS
-            and mapping.attn.tp_size == mapping.moe.tp_size == 8
-            and mapping.moe.ep_size == mapping.pp_size == mapping.nnodes == 1
+        column_split = (
+            mapping.moe.tp_size == 8
+            and mapping.moe.ep_size == 1
             and quantization == "mxfp4"
             and not args.moe_mxfp4_fp8_activation
+            and self.moe_intermediate_size == 4096
+        )
+        # Expert parallelism does not need the TP route staging buffer.
+        large_owned_rows = (
+            limit > MUSE_OWNED_ROWS_MAX_TOKENS
+            and mapping.attn.tp_size in (4, 8)
+            and mapping.attn.tp_size == mapping.moe.tp_ep_size
+            and (mapping.moe.tp_size == 1 or column_split)
+            and mapping.pp_size == mapping.nnodes == 1
             and not args.force_deterministic_rsag
             and not args.batch_invariant_collectives
             and self.hidden_size == 8192
-            and self.moe_hidden_size == self.moe_intermediate_size == 4096
+            and self.moe_hidden_size == 4096
             and self.num_local_experts == 256
             and self.num_experts_per_tok == 8
             and current_platform().is_cdna4
-        ):
-            return {}
-        return {
-            "muse_owned_rows_limit": limit,
-            "owned_attention_output": args.owned_attention_output,
-            "prefill_collective_payload": args.prefill_collective_payload,
-        }
+        )
+        options: dict[str, int | str] = {}
+        if large_owned_rows:
+            options["muse_owned_rows_limit"] = limit
+        if large_owned_rows or args.owned_attention_output != "reduce-scatter":
+            options["owned_attention_output"] = args.owned_attention_output
+        if large_owned_rows or args.prefill_collective_payload != "bf16":
+            options["prefill_collective_payload"] = args.prefill_collective_payload
+        return options
 
     def uses_rope(self, layer_id: int) -> bool:
         """Return whether zero-based decoder layer ``layer_id`` applies interleaved RoPE."""
