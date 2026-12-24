@@ -30,6 +30,8 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from tokenspeed_kernel.platform import ArchVersion  # noqa: E402
+
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # noqa: E402
     MEASURED_W_TABLES,
     VerifyCaps,
@@ -42,6 +44,8 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # 
 )
 
 QWEN = ("qwen3_5_text", 5120, 64)
+# The drafter's key on gfx950: f"{vendor}:{arch}" of current_platform().
+MI355X = f"amd:{ArchVersion(9, 5)}"
 _ENV = ("TOKENSPEED_EAGLE_HARNESS_W_TABLE", "TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS")
 _TABLE = '{"step": 1024, "caps": {"16": [8, 16], "4": [16, 4]}}'
 
@@ -116,34 +120,34 @@ def test_w_table_caps_per_context_bucket() -> None:
 
 
 def test_measured_target_runs_its_table() -> None:
-    table = MEASURED_W_TABLES[(*QWEN, 16, "amd:9.5")]
+    table = MEASURED_W_TABLES[(*QWEN, 16, MI355X)]
     caps = [table.cap(bs, 0, 16) for bs in (1, 4, 5, 11, 12, 256)]
     assert caps == [16, 16, 16, 16, 8, 8]
     assert table.cap(6, 2 * 1024 - 1, 16) == 16 and table.cap(6, 2 * 1024, 16) == 8
     assert table.cap(7, 7 * 1024 - 1, 16) == 16 and table.cap(7, 64 * 1024, 16) == 8
     assert table.cap(5, 8 * 1024, 16) == 8 and table.cap(5, 9 * 1024, 16) == 16
     assert table.cap(11, 64 * 1024, 16) == 16 and table.cap(256, 64 * 1024, 16) == 8
-    assert resolve_verify_caps(QWEN, 16, "amd:9.5") == VerifyCaps(table, "measured")
+    assert resolve_verify_caps(QWEN, 16, MI355X) == VerifyCaps(table, "measured")
 
 
 def test_measured_h32_table() -> None:
-    table = MEASURED_W_TABLES[(*QWEN, 32, "amd:9.5")]
+    table = MEASURED_W_TABLES[(*QWEN, 32, MI355X)]
     caps = [table.cap(bs, 0, 32) for bs in (1, 3, 4, 5, 6, 31, 32, 256)]
     assert caps == [32, 32, 16, 32, 16, 16, 8, 8]
     assert table.window == 32
-    assert resolve_verify_caps(QWEN, 32, "amd:9.5") == VerifyCaps(table, "measured")
+    assert resolve_verify_caps(QWEN, 32, MI355X) == VerifyCaps(table, "measured")
 
 
 def test_run_dir_table_overrides_the_measured(tmp_path) -> None:
-    assert resolve_verify_caps(QWEN, 16, "amd:9.5", str(tmp_path)).source == "measured"
+    assert resolve_verify_caps(QWEN, 16, MI355X, str(tmp_path)).source == "measured"
     (tmp_path / run_dir_w_table(16)).write_text(_TABLE)
     want = VerifyCaps(parse_w_table(_TABLE), "run_dir")
-    assert resolve_verify_caps(QWEN, 16, "amd:9.5", str(tmp_path)) == want
+    assert resolve_verify_caps(QWEN, 16, MI355X, str(tmp_path)) == want
     # Any target, measured or not.
     assert resolve_verify_caps(("llama", 1, 1), 16, "", str(tmp_path)) == want
     (tmp_path / run_dir_w_table(16)).write_text('{"step": 0}')
     with pytest.raises(ValueError):
-        resolve_verify_caps(QWEN, 16, "amd:9.5", str(tmp_path))
+        resolve_verify_caps(QWEN, 16, MI355X, str(tmp_path))
 
 
 def test_run_dir_table_of_the_verify_window(tmp_path) -> None:
@@ -154,15 +158,15 @@ def test_run_dir_table_of_the_verify_window(tmp_path) -> None:
     (tmp_path / run_dir_w_table(32)).write_text(h32)
     (tmp_path / "w_table.json").write_text(_TABLE)
     # Each window reads only its own table.
-    assert resolve_verify_caps(QWEN, 16, "amd:9.5", run).w_table == parse_w_table(h16)
-    assert resolve_verify_caps(QWEN, 32, "amd:9.5", run).w_table == parse_w_table(h32)
-    assert resolve_verify_caps(QWEN, 8, "amd:9.5", run) == VerifyCaps(None, "none")
+    assert resolve_verify_caps(QWEN, 16, MI355X, run).w_table == parse_w_table(h16)
+    assert resolve_verify_caps(QWEN, 32, MI355X, run).w_table == parse_w_table(h32)
+    assert resolve_verify_caps(QWEN, 8, MI355X, run) == VerifyCaps(None, "none")
     assert parse_w_table(h32).window == 32 and parse_w_table(_TABLE).window is None
     assert parse_w_table(h32).to_json()["window"] == 32
     assert "window" not in parse_w_table(_TABLE).to_json()
     # A table names another window: its caps limited to the narrower window.
     (tmp_path / run_dir_w_table(8)).write_text(h32)
-    caps = resolve_verify_caps(QWEN, 8, "amd:9.5", run)
+    caps = resolve_verify_caps(QWEN, 8, MI355X, run)
     assert caps.source == "run_dir"
     assert caps.w_table == WTable(1024, ((4, (8,)), (24, (8,))), window=8)
 
@@ -171,16 +175,14 @@ def test_wider_window_table_clamps_to_the_server_window(tmp_path) -> None:
     run = str(tmp_path)
     h32 = '{"step": 1024, "caps": {"1": [32, 16], "5": [16], "16": [8]}, "window": 32}'
     (tmp_path / run_dir_w_table(32)).write_text(h32)
-    assert resolve_verify_caps(QWEN, 32, "amd:9.5", run).w_table == parse_w_table(h32)
-    want = VerifyCaps(MEASURED_W_TABLES[(*QWEN, 16, "amd:9.5")], "measured")
-    assert resolve_verify_caps(QWEN, 16, "amd:9.5", run) == want
+    assert resolve_verify_caps(QWEN, 32, MI355X, run).w_table == parse_w_table(h32)
+    want = VerifyCaps(MEASURED_W_TABLES[(*QWEN, 16, MI355X)], "measured")
+    assert resolve_verify_caps(QWEN, 16, MI355X, run) == want
     unshipped = ("llama", 1, 1)
-    assert resolve_verify_caps(unshipped, 16, "amd:9.5", run) == VerifyCaps(
-        None, "none"
-    )
+    assert resolve_verify_caps(unshipped, 16, MI355X, run) == VerifyCaps(None, "none")
     # The window-32 table as the window-16 one: clamped.
     (tmp_path / run_dir_w_table(16)).write_text(h32)
-    caps = resolve_verify_caps(unshipped, 16, "amd:9.5", run)
+    caps = resolve_verify_caps(unshipped, 16, MI355X, run)
     assert caps.source == "run_dir"
     assert caps.w_table == WTable(
         1024, ((1, (16, 16)), (5, (16,)), (16, (8,))), window=16
@@ -192,7 +194,7 @@ def test_narrower_window_table_verifies_at_most_its_window(tmp_path) -> None:
     (tmp_path / run_dir_w_table(32)).write_text(
         '{"step": 1024, "caps": {"24": [8]}, "window": 16}'
     )
-    caps = resolve_verify_caps(("llama", 1, 1), 32, "amd:9.5", str(tmp_path))
+    caps = resolve_verify_caps(("llama", 1, 1), 32, MI355X, str(tmp_path))
     assert caps.w_table == WTable(1024, ((1, (16,)), (24, (8,))), window=32)
     assert [caps.w_table.cap(bs, 0, 32) for bs in (1, 23, 24)] == [16, 16, 8]
 
@@ -202,24 +204,24 @@ def test_environment_table_of_another_window_clamps(monkeypatch) -> None:
         "TOKENSPEED_EAGLE_HARNESS_W_TABLE",
         '{"step": 1, "caps": {"1": [32], "8": [8]}, "window": 32}',
     )
-    assert resolve_verify_caps(QWEN, 32, "amd:9.5").w_table.rows[0] == (1, (32,))
+    assert resolve_verify_caps(QWEN, 32, MI355X).w_table.rows[0] == (1, (32,))
     # The user limits the window to 16: the 32s clamp to 16, no error.
-    caps = resolve_verify_caps(QWEN, 16, "amd:9.5")
+    caps = resolve_verify_caps(QWEN, 16, MI355X)
     assert caps == VerifyCaps(WTable(1, ((1, (16,)), (8, (8,))), window=16), "env")
     monkeypatch.setenv(
         "TOKENSPEED_EAGLE_HARNESS_W_TABLE",
         '{"step": 1, "caps": {"1": [8]}, "window": 0}',
     )
     with pytest.raises(ValueError):
-        resolve_verify_caps(QWEN, 16, "amd:9.5")
+        resolve_verify_caps(QWEN, 16, MI355X)
 
 
 @pytest.mark.parametrize(
     "target, window, arch",
     [
-        (("llama", 4096, 32), 16, "amd:9.5"),
-        (QWEN, 8, "amd:9.5"),  # another verify window
-        (QWEN, 16, "gfx942"),  # another GPU
+        (("llama", 4096, 32), 16, MI355X),
+        (QWEN, 8, MI355X),  # another verify window
+        (QWEN, 16, f"amd:{ArchVersion(12, 5)}"),  # another GPU (gfx1250)
     ],
 )
 def test_unmeasured_target_runs_no_cap(target, window, arch) -> None:
@@ -227,7 +229,7 @@ def test_unmeasured_target_runs_no_cap(target, window, arch) -> None:
 
 
 def test_unknown_target_runs_no_cap() -> None:
-    assert resolve_verify_caps((), 16, "amd:9.5") == VerifyCaps(None, "none")
+    assert resolve_verify_caps((), 16, MI355X) == VerifyCaps(None, "none")
 
 
 def test_environment_table(monkeypatch, tmp_path) -> None:
@@ -235,7 +237,7 @@ def test_environment_table(monkeypatch, tmp_path) -> None:
     table = parse_w_table(_TABLE)
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", _TABLE)
     # The environment's table beats the run directory's and the measured one.
-    assert resolve_verify_caps(QWEN, 16, "amd:9.5", str(tmp_path)) == VerifyCaps(
+    assert resolve_verify_caps(QWEN, 16, MI355X, str(tmp_path)) == VerifyCaps(
         table, "env"
     )
     # A table file's path.
@@ -245,12 +247,12 @@ def test_environment_table(monkeypatch, tmp_path) -> None:
     assert resolve_verify_caps(("llama", 1, 1), 16, "") == VerifyCaps(table, "env")
     # W_TABLE="": no table at all.
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", "")
-    assert resolve_verify_caps(QWEN, 16, "amd:9.5", str(tmp_path)) == VerifyCaps(
+    assert resolve_verify_caps(QWEN, 16, MI355X, str(tmp_path)) == VerifyCaps(
         None, "env"
     )
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", "{bad")
     with pytest.raises(ValueError):
-        resolve_verify_caps(QWEN, 16, "amd:9.5")
+        resolve_verify_caps(QWEN, 16, MI355X)
 
 
 def test_accept_stats_calibration_runs_no_table(monkeypatch, tmp_path) -> None:
@@ -258,16 +260,16 @@ def test_accept_stats_calibration_runs_no_table(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS", "1")
     # The acceptance curves are measured uncapped.
     want = VerifyCaps(None, "accept_stats")
-    assert resolve_verify_caps(QWEN, 16, "amd:9.5", str(tmp_path)) == want
-    assert resolve_verify_caps(QWEN, 16, "amd:9.5") == want
+    assert resolve_verify_caps(QWEN, 16, MI355X, str(tmp_path)) == want
+    assert resolve_verify_caps(QWEN, 16, MI355X) == want
     # A table set in the environment still runs.
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE", _TABLE)
-    assert resolve_verify_caps(QWEN, 16, "amd:9.5", str(tmp_path)) == VerifyCaps(
+    assert resolve_verify_caps(QWEN, 16, MI355X, str(tmp_path)) == VerifyCaps(
         parse_w_table(_TABLE), "env"
     )
     monkeypatch.setenv("TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS", "0")
     monkeypatch.delenv("TOKENSPEED_EAGLE_HARNESS_W_TABLE")
-    assert resolve_verify_caps(QWEN, 16, "amd:9.5", str(tmp_path)).source == "run_dir"
+    assert resolve_verify_caps(QWEN, 16, MI355X, str(tmp_path)).source == "run_dir"
 
 
 def test_target_key() -> None:
