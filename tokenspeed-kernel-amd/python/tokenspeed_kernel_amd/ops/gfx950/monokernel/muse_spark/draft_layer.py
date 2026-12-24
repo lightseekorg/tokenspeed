@@ -484,41 +484,26 @@ def gluon_muse_spark_draft_layer_gfx950(
             "norm",
             True,
         )
-    # The CTAs that host no conv0 task start their first gate/up task (its
-    # weight loads) right after coef. vmcnt counts loads in order, so on the
-    # CTAs that do host one, conv0's polls run first, with no weight loads in
-    # flight.
-    gu_task, rounds = schedule.stage_rounds(PLAN, "gu")
-    _, has_conv0 = schedule.stage_task(PLAN, "conv0")
-    free = not has_conv0
-    if free:
-        draft_mlp.proj_task(
-            mb,
-            gu_task,
-            gu_w,
-            "hc",
-            "gpart",
-            draft_mlp.GU,
-            H,
-            draft_mlp.GU_ROWS,
-            draft_mlp.GU_KS,
-            "gu",
-        )
     task, active = schedule.stage_task(PLAN, "conv0")
     if active:
         draft_mlp.conv0_stage(mb, task, m_base, "hin", "cpart", "hc", "conv0")
-    for i in range(gl.where(free, 1, 0), rounds):
-        draft_mlp.proj_task(
-            mb,
-            gu_task + i * G,
-            gu_w,
-            "hc",
-            "gpart",
-            draft_mlp.GU,
-            H,
-            draft_mlp.GU_ROWS,
-            draft_mlp.GU_KS,
-            "gu",
+    # A CTA advances by G tasks each round, a multiple of the number of
+    # K parts. Only the output columns change. Keep the same input in LDS.
+    gl.static_assert(G % draft_mlp.GU_KPARTS == 0)
+    gl.static_assert(schedule.stage_tasks(PLAN, "gu") >= G)
+    gu_task, rounds = schedule.stage_rounds(PLAN, "gu")
+    nr: gl.constexpr = draft_mlp.GU_ROWS
+    ks: gl.constexpr = draft_mlp.GU_KS
+    tiles = draft_mlp.proj_issue(gu_task, gu_w, H, nr, ks)
+    gu_x = draft_mlp.proj_poll(mb, gu_task, "hc", H, ks, "gu")
+    draft_mlp.proj_compute(
+        mb, gu_task, tiles, gu_x, "gpart", draft_mlp.GU, H, nr, ks, "gu"
+    )
+    for i in range(1, rounds):
+        task = gu_task + i * G
+        tiles = draft_mlp.proj_issue(task, gu_w, H, nr, ks)
+        draft_mlp.proj_compute(
+            mb, task, tiles, gu_x, "gpart", draft_mlp.GU, H, nr, ks, "gu"
         )
     d_task, d_rounds = schedule.stage_rounds(PLAN, "down")
     a_task, has_act = schedule.stage_task(PLAN, "act")

@@ -259,6 +259,14 @@ def _check(p, scratch, step, layer, host, rt, rank, rows, present) -> None:
     m_delta = mdl.view(rows, 2, ref.TAPS, ref.GROUPS)
     hc = bf("hc", HIDDEN // 2)
     ref.assert_bf16_close(hc, ref.grouped_conv(hin, m_delta[:, 0], host["m_base"][0]))
+    # Check all K parts before their reduction, including the final
+    # gate/up round that only half of the CTAs execute.
+    width = 2 * ref.INTER_RANK
+    parts = words("gpart", 16 * width).view(torch.float32).view(rows, 16, width)
+    for k in range(16):
+        cols = slice(k * 512, (k + 1) * 512)
+        expected = hc[:, cols].float() @ host["gu_w"][:, cols].float().T
+        torch.testing.assert_close(parts[:, k], expected, atol=2e-5, rtol=2e-5)
     act = bf("act", ref.INTER_RANK // 2)
     gate, up = (
         (hc.float() @ host["gu_w"].float().T)
