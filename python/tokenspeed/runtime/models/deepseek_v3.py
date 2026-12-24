@@ -208,8 +208,8 @@ def absorb_mla_kv_b_proj(self_attn) -> None:
             )
         ):
             raise NotImplementedError(
-                f"MLA weight absorption needs block-FP8 or MXFP8 kv_b_proj, "
-                f"got {type(method).__name__}"
+                f"MLA weight absorption needs a block-FP8 kv_b_proj with float "
+                f"or MXFP8 scales, got {type(method).__name__}"
             )
         w = block_dequant(
             w, kv_b_proj.weight_scale_inv, method.quant_config.weight_block_size
