@@ -2639,6 +2639,7 @@ fn late_release_during_kv_sleep_does_not_panic_install_layout_on_resume() {
         HookedDevice {
             gen: HashMap::new(),
             acks: Vec::new(),
+            held_state_commits: Vec::new(),
             hooks: Arc::new(DeviceHooks {
                 peer_fence: Some(peer.fence()),
                 memory: Some(memory.clone()),
