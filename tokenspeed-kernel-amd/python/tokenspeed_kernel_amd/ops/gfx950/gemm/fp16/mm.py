@@ -1830,7 +1830,7 @@ DECODE_M_BUCKETS = (4, 8, 16, 32, 64, 128, 256, 512)
 # bucket below up to the smallest listed one covering them with that entry, and
 # the rest with the bucket's own. A row-tail entry is keyed by the rows its
 # tiles cover, as one more row adds a whole tile.
-DECODE_M_SUB_BUCKETS = (144, 160, 192, 288, 384)
+DECODE_M_SUB_BUCKETS = (48, 144, 160, 192, 288, 384)
 # A ninth config element is a row tail (TAIL_M of gluon_mm_a16w16_medium_gfx950).
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # GLM-5.3 indexer wk + weights_proj (128 + 32 rows) over the 6144 hidden
@@ -2175,6 +2175,18 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         32: (32, 32, 64, 2, 2, 8, 5, 8),
         64: (32, 32, 64, 2, 2, 8, 5, 1),
     },
+    # GLM-5.3-Flash TP4 KDA fused q|k|v|beta|f_a|g_a projection at 17-64
+    # rows (speculative verify of 3-10 requests of six rows); fewer rows take
+    # the GEMV. Per call in HIP-graph replay with cold weights on MI350X,
+    # against hipBLASLt: 14.4 / 15.3 / 16.4 us at 17 / 24 / 32 rows against
+    # 18.8 / 19.3 / 19.9, 17.0 / 16.3 / 18.0 at 33 / 40 / 48 rows (one 48-row
+    # tile: 32 rows and a 16-row tail) against 20.4 / 20.9 / 21.2, and
+    # 18.3 / 20.5 at 56 / 64 rows against 24.6 / 25.0.
+    (6416, 4096): {
+        32: (32, 32, 128, 2, 2, 4, 1, 8),
+        48: (32, 64, 128, 1, 4, 4, 2, 1, 16),
+        64: (64, 64, 128, 2, 2, 4, 2, 1),
+    },
 }
 DECODE_MIN_M = 2
 # int32 stride between a decode GEMM's split-K arrival counters: 64 bytes, one
@@ -2200,6 +2212,17 @@ _DERIVED_DECODE_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     # MoE router gate: 14-31% faster at 17-256 rows, and 22-25% faster at
     # 17-64 rows than the measured (16, 16, 512) config of the QSA indexer.
     (256, 2048): frozenset({32, 64, 128, 256}),
+    # GLM-5.3-Flash at 17-64 rows (MI350X, three interleaved rounds; per
+    # call against hipBLASLt): the MoE router gate (288 experts over the
+    # 4096 hidden size), 6.2-7.5 against 11.1-11.3 us at 17-32 rows and
+    # 7.7-8.1 against 10.2-10.3 at 40-64; the DSA indexer's fused
+    # [wk; weights_proj] (128 + 32 rows), 7.0-7.1 against 10.0-11.0 and
+    # 7.4-7.7 against 10.1-10.2; and its KPool compression gate (128 rows),
+    # 7.0 against 9.8-10.1 and 7.2-7.7 against 9.7-10.2. Measured configs
+    # were at most 0.1 us faster, except the router at 17-24 rows (0.1-0.3).
+    (288, 4096): frozenset({32, 64}),
+    (160, 4096): frozenset({32, 64}),
+    (128, 4096): frozenset({32, 64}),
 }
 _DecodeConfig = tuple[int, ...]
 # Derived configs: K elements each split reads at least, the deepest K tile,

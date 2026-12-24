@@ -163,14 +163,15 @@ Qwen3.8-Flash-Next decode batches.
   `_DECODE_CONFIGS`, or, for the buckets `_DERIVED_DECODE_BUCKETS` lists, one
   `_derived_decode_config` computes from the bucket, the weight shape and the
   CU count. A measured shape may also list finer bounds inside a bucket
-  (`144, 160, 192, 288`), each serving the rows from the bucket below up to it,
-  so a few rows past a power of two do not take the next bucket's tiles. Each
-  measured entry beat `torch.mm` (hipBLASLt) by at least 4%, at the row counts
-  its model sends, in cold-cache sweeps at Kimi K3 TP8, Muse Spark TP4/TP8,
-  Qwen3.8-Flash-Next TP1/TP2 and Qwen4-35B-A3B TP1 shapes; table comments
-  note the exceptions. Each derived bucket beat `torch.mm` at every row count
-  timed inside it (Qwen4-35B-A3B TP1 MoE router), in cold-cache graph replay
-  on MI350X.
+  (`48, 144, 160, 192, 288, 384`), each serving the rows from the bucket below
+  up to it, so a few rows past a power of two do not take the next bucket's
+  tiles. Each measured entry beat `torch.mm` (hipBLASLt) by at least 4%, at
+  the row counts its model sends, in cold-cache sweeps at Kimi K3 TP8, Muse
+  Spark TP4/TP8, Qwen3.8-Flash-Next TP1/TP2, Qwen4-35B-A3B TP1 and
+  GLM-5.3-Flash TP4 shapes; table comments note the exceptions. Each derived
+  bucket beat `torch.mm` at every row count timed inside it (the
+  Qwen4-35B-A3B TP1 MoE router; the GLM-5.3-Flash MoE router and DSA
+  indexer projections at 17-64 rows), in cold-cache graph replay on MI350X.
 - `launch_gluon_mm_a16w16_decode_add3_gfx950` computes `A @ B.T + X + Y` in
   one launch, adding both BF16 addends to the FP32 accumulator before the
   single rounding. It reuses the decode tile for `M` and accepts only buckets
@@ -334,9 +335,11 @@ counters or reduce kernel.
   inside a captured decode-like graph (cold weight, hot activation);
   `supports_gluon_mm_a16w16_pipelined_gfx950` answers for a problem.
 - M is a runtime argument and no pointer is specialized, so one binary per
-  weight shape serves every row count and every tensor location;
-  `compile_gluon_mm_a16w16_pipelined_gfx950(B)` compiles it without a launch.
-- A row's bits depend only on that row and the weight.
+  row range of a weight shape serves every row count of the range and every
+  tensor location; `compile_gluon_mm_a16w16_pipelined_gfx950(B)` compiles
+  them without a launch.
+- A row's bits depend only on that row and the weight, whichever row range
+  (and config) the launch takes.
 
 #### Algorithm
 
@@ -351,8 +354,12 @@ counters or reduce kernel.
   masks them. The last `NUM_STAGES - 1` iterations reload the last K tile
   into a buffer no MFMA reads, keeping the wait counts uniform.
 - It is selected where it beat hipBLASLt on MI350X: the Qwen3.8 MoE router
-  (512 x 2560) at 65-320 rows, where hipBLASLt splits K, and the Qwen3.8 LM
-  head (248320 x 2560) at 49-64 rows.
+  (512 x 2560) at 65-320 rows, where hipBLASLt splits K, the Qwen3.8 LM
+  head (248320 x 2560) at 49-64 rows, and the GLM-5.3-Flash TP4 KDA o_proj
+  (4096 x 2048) at 17-64 rows. A weight may list several row ranges, each
+  with its own config (the o_proj: 16-wide column tiles to 32 rows, 32-wide
+  ones in two row tiles above); every config sums an output's K values in
+  the same order, so a row's bits do not change at a range boundary.
 - Large-M tiles of this form (full-M rows, 64-wide columns) do not beat
   hipBLASLt on the GDN in_proj or attention QKV at 64-320 rows: with 40 KB of
   direct-to-LDS loads per 64-wide K step, the loads' cost adds to the MFMA
