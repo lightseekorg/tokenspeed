@@ -247,6 +247,7 @@ from tokenspeed.runtime.multimodal.inputs import (
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict
+from tokenspeed.runtime.utils.server_args import spec_rope_positions
 
 logger = logging.getLogger(__name__)
 _ROPE_TABLES = WeakValueDictionary()
@@ -712,7 +713,20 @@ class DeepseekV41RotaryEmbedding(nn.Module):
             smooth = 1 - ramp
             freqs = freqs / factor * (1 - smooth) + freqs * smooth
         self.register_buffer("inv_freq", freqs, persistent=False)
-        self.max_positions = config.max_position_embeddings
+        # The kernels index the table by raw position, so it covers the longer of
+        # the checkpoint's context and --max-model-len, plus the positions
+        # speculative decoding writes past it. The frequencies do not depend on
+        # the table length: the added rows continue the same schedule.
+        args = global_server_args_dict
+        context = max(
+            int(config.max_position_embeddings), int(args["max_model_len"] or 0)
+        )
+        verify_width = (
+            int(args["speculative_num_draft_tokens"])
+            if args["speculative_algorithm"] is not None
+            else 0
+        )
+        self.max_positions = spec_rope_positions(context, verify_width)
         self._table_key = (
             self.dim,
             base,

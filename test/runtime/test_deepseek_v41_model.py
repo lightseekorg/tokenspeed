@@ -3685,6 +3685,40 @@ def test_upstream_rope_and_hc_methods():
     )
 
 
+@pytest.mark.parametrize("ratio", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("max_model_len", "algorithm", "rows"),
+    [
+        (None, None, 64),
+        (64, "DSPARK", 64 + 4 * 6),
+        # A shorter service keeps the checkpoint's rows.
+        (32, "DSPARK", 64 + 4 * 6),
+        (96, "DSPARK", 96 + 4 * 6),
+    ],
+)
+def test_rope_tables_cover_speculation_at_the_context_limit(
+    monkeypatch, ratio, max_model_len, algorithm, rows
+):
+    monkeypatch.setitem(global_server_args_dict, "enable_memory_saver", False)
+    monkeypatch.setitem(global_server_args_dict, "max_model_len", max_model_len)
+    monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", algorithm)
+    monkeypatch.setitem(global_server_args_dict, "speculative_num_draft_tokens", 6)
+    config = _config()
+    config.max_position_embeddings = 64
+    rope = DeepseekV41RotaryEmbedding(config, ratio)
+    device = torch.device("cpu")
+    rope._prepare_cache(device)
+    angles = torch.arange(rows, dtype=torch.float32)[:, None] * rope.inv_freq
+    cosine, sine = angles.cos(), angles.sin()
+    forward = torch.cat((cosine, sine), dim=-1)
+    for table, expected in (
+        (rope.cos_sin_cache, forward),
+        (rope.inverse_cos_sin_cache, torch.cat((cosine, -sine), dim=-1)),
+        (rope.prepare_prefill_table(device), forward),
+    ):
+        torch.testing.assert_close(table, expected, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_exact_fp8_linear_and_engram_method(monkeypatch):
     config = _config()
