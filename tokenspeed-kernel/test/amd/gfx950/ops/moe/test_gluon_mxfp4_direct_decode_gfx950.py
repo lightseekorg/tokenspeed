@@ -629,6 +629,7 @@ def test_route_tiled_gemms_preserve_route_slots() -> None:
         BLOCK_K=128,
         BLOCK_M=16,
         PREFETCH_TILES=0,
+        CACHE_REPEATED=False,
         EXPERT_START=expert_start,
         NUM_EXPERTS=NUM_EXPERTS,
         MAX_ROWS=max_rows,
@@ -784,7 +785,7 @@ def test_route_tile_size_does_not_change_bits(
         return actual, mapping
 
     wide, wide_mapping = launch(config)
-    narrow, narrow_mapping = launch(config._replace(block_m=16))
+    narrow, narrow_mapping = launch(config._replace(block_m=16, cache_repeated=False))
     torch.testing.assert_close(wide_mapping, narrow_mapping, atol=0, rtol=0)
     owned = wide_mapping >= 0
     assert owned.any()
@@ -797,7 +798,7 @@ def test_route_tile_row_counts_share_their_entry_compile() -> None:
     """Every EP4 route-tile row count compiles nothing beyond its entry's.
 
     The row count is a runtime argument; only the entry's schedule (tile
-    widths, prefetch depth, waves, route capacity) is compile-time. Each
+    widths, prefetch depth, waves, route capacity and caching) is compile-time. Each
     entry's first row count warms its kernels, then every row count served by
     the 17-256 row entries launches without a new specialization.
     """

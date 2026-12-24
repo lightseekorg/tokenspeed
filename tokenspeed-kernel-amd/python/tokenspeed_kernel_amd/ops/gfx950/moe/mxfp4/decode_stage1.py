@@ -427,6 +427,7 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     BLOCK_K: gl.constexpr,
     BLOCK_M: gl.constexpr,
     PREFETCH_TILES: gl.constexpr,
+    CACHE_REPEATED: gl.constexpr,
     EXPERT_START: gl.constexpr,
     NUM_EXPERTS: gl.constexpr,
     MAX_ROWS: gl.constexpr,
@@ -442,7 +443,8 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     routes per group) and ``plan_descriptors`` (start, count, expert per
     group). With ``PREGROUPED``, ``gluon_mxfp4_moe_route_groups_gfx950``
     already wrote that grouping, route map and group count, and every program
-    reads its jobs' groups as stage 2 does.
+    reads its jobs' groups as stage 2 does. ``CACHE_REPEATED`` lets groups
+    of the same expert cache its gate and up weights.
     """
     gl.static_assert(HIDDEN % BLOCK_K == 0, "route tiles require complete K tiles")
     gl.static_assert(
@@ -533,10 +535,10 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
             nscols,
             soff,
         )
-        # Pregrouped EP4 descriptors are in expert order. Adjacent groups
+        # Pregrouped descriptors are in expert order. Adjacent groups
         # for the same expert read the same gate/up tiles, so let those
         # loads stay in cache. A full group can still be the only group.
-        if PREGROUPED and NUM_EXPERTS == 64 and BLOCK_M == 32:
+        if PREGROUPED and CACHE_REPEATED:
             previous = gl.load(plan_descriptors + gl.maximum(0, group - 1) * 3 + 2)
             following = gl.load(
                 plan_descriptors + gl.minimum(groups - 1, group + 1) * 3 + 2

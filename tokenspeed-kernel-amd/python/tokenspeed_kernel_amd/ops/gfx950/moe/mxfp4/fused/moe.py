@@ -1497,6 +1497,7 @@ def _launch_mxfp4_route_tiles(
         BLOCK_K=config.stage1.block_k,
         BLOCK_M=block_m,
         PREFETCH_TILES=config.stage1.prefetch_tiles,
+        CACHE_REPEATED=config.cache_repeated,
         EXPERT_START=expert_start,
         NUM_EXPERTS=num_local_experts,
         MAX_ROWS=max_rows,
