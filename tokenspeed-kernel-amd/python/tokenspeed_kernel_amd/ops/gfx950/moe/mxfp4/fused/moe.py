@@ -1511,6 +1511,7 @@ def _launch_mxfp4_route_tiles(
         NUM_EXPERTS=num_local_experts,
         MAX_ROWS=max_rows,
         PREGROUPED=pregrouped,
+        PACK_MEMBERS=config.pack_members,
         PAIR_SCALES=config.stage1.pair_scales and _can_load_scale_pairs(w13_scale),
         num_warps=config.stage1.num_warps,
     )
