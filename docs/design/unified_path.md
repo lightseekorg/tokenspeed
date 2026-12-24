@@ -2265,30 +2265,28 @@ these hidden states in shape, dtype and device. When the caller omits the
 residual, the draft clears its own buffer in the same precision.
 
 DFlash and DSpark retain the target's head shards across attention-DP ranks.
-Their shared head projection gathers the group's request rows; greedy
-proposals select across vocabulary shards, while sampled proposals return
-full logits to their owning ranks. DSpark adds its Markov walk after projection;
-DFlash selects each proposal independently. In the bitwise envelope, greedy
-DFlash uses the target's planned projection on each full padded shard, excludes
-padding from the local argmax and exchanges only the winners. This also applies
-to the initial candidates produced by a disaggregated prefill worker, which
-does not run speculative verification. Eager idle ranks join the same collectives.
+The logits processor exchanges input rows only when the head spans DP
+replicas. Within one attention TP group, every rank already holds the same
+rows. Both greedy and sampled proposals use the full logits for their own
+rows. `DSpark` adds its Markov walk after projection. `DFlash` selects each
+proposal independently. In the bitwise envelope, greedy `DFlash` uses the
+target's planned projection on each full padded shard and excludes padding
+before selection. Eager idle ranks participate in the same collectives.
 
-When a caller supplies `base_logits`, `_greedy_argmax_vocab_parallel` skips
-the planned projection. If the shard also contains added tokens, the helper
-projects them with a separate matrix multiply. The batch-invariance guarantee
-for greedy DFlash does not cover those added logits.
-
-The target and drafter keep the same head storage, so no additional full head
-is retained when cache capacity is profiled. Persistent head-group walk and
-gather scratch use the memory saver's workspace region.
 On Ascend 950, V4.1 DSpark and its target project the shared BF16 vocabulary
 weights directly into FP32 logits with the registered GEMM when the numerics
 envelope allows it. The draft Markov walk consumes those FP32 logits.
-DFlash2 retains a replicated head for its rank-local candidate selector.
 
-Draft heads with uniform, unpadded vocabulary shards select shard-local
-value/ID pairs through the shared `vocab_shard_topk` sampling entry before
+`DFlash2` retains a replicated head for its rank-local candidate selector when
+the head spans DP replicas. Within one attention TP group it keeps the
+target's shards. Its candidate processor gathers the vocabulary for each
+active block before either greedy or sampled selection. Requesting full
+candidate logits preserves the target's fused argmax. Under attention DP,
+the selector still rejects sharded heads with quantization or added vocabulary.
+
+Outside attention DP, eligible unpadded draft heads with equal shard
+widths select shard-local value/ID pairs through the shared
+`vocab_shard_topk` sampling entry before
 the existing packed all-gather and global merge. Selection preserves scaling in
 the logits dtype and exact global token IDs. The registry selects GVR on
 SM 10.0, 10.3 and 10.7 for uncapped, unmasked pair output with at least 8192

@@ -2406,11 +2406,12 @@ def nvidia_rsag_all_gather_kernel_inner(
     chunks_per_row: tl.constexpr = LOCAL_HIDDEN // NUMEL_PER_THREAD
     total_hidden_chunks: tl.constexpr = TOTAL_HIDDEN // NUMEL_PER_THREAD
     hidden_offset_chunks = hidden_offset // NUMEL_PER_THREAD
-    total_chunks = total_tokens * chunks_per_row
+    # A full vocabulary gather can exceed 2**32 eight-byte words.
+    total_chunks = tl.cast(total_tokens, tl.int64) * chunks_per_row
 
     pid = tl.program_id(axis=0)
     tid = get_flat_tid()
-    block_start = pid * BLOCK_SIZE
+    block_start = pid.to(tl.int64) * BLOCK_SIZE
 
     while block_start < total_chunks:
         chunk = block_start + tid

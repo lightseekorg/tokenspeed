@@ -925,10 +925,13 @@ class DFlash(BaseDrafter):
         )
 
     def _replicate_head_over_attention_dp(self) -> None:
-        """Replicate a DP-sharded head for candidate-selection runtimes.
+        """Replicate a head that spans DP replicas for candidate-selection runtimes.
 
         DFlash2's selector consumes rank-local full-vocabulary rows. Its head
         setup calls this before cache profiling, while every rank is running.
+        A head within one attention TP group stays the target's shards: its
+        ranks hold the same rows, so the candidate processor gathers the
+        vocabulary.
         """
         processor = self.logits_processor
         if not processor.dp_lm_head_tp:
@@ -940,7 +943,6 @@ class DFlash(BaseDrafter):
                 f"VocabParallelEmbedding to replicate; got {type(head).__name__}"
             )
         weight = head.weight
-        shard = head.shard_indices
         if weight.dtype not in _REPLICABLE_HEAD_DTYPES:
             # The draft matmuls the gathered rows directly: a packed or scaled
             # weight's bytes are not the vocabulary's values.
@@ -948,13 +950,14 @@ class DFlash(BaseDrafter):
                 "DFLASH replicates only an unquantized LM head for drafting; "
                 f"the target's head holds {weight.dtype} rows"
             )
-        if shard.num_added_elements:
-            # An added-vocabulary block sits after this rank's padded org block,
-            # so the gathered rows are not one contiguous vocabulary.
+        # All ranks must reject even if only one shard has added rows.
+        if head.num_added_embeddings:
             raise ValueError(
                 "DFLASH does not support an added-vocabulary LM head under "
                 "--lm-head-tp-size > 1 with attention DP"
             )
+        if processor.tp_size <= processor.attn_tp_size:
+            return
         vocab_size = int(head.num_embeddings)
         gathered = all_gather(weight.detach(), processor.tp_group, dim=0)
         if gathered.shape[0] < vocab_size:

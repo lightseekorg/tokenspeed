@@ -18,10 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DFlash shares the target head. DFlash2's selector retains a replica.
+"""The candidate selector replicates the head only across DP replicas.
 
-The selector consumes rank-local full-vocabulary rows. Its head setup gathers
-the target's vocabulary shards once, before cache capacity is profiled.
+Within one attention TP group the selector uses the target's shards.
+A head that spans DP replicas is gathered once before cache profiling.
 
 The CPU tests use real heads, processor and shard geometry, substituting the
 process group and, for bitwise drafting, the GPU GEMM.
@@ -377,6 +377,34 @@ def test_a_quantized_head_is_refused(gather_shards) -> None:
 
     with pytest.raises(ValueError, match="unquantized"):
         drafter._configure_target_head()
+
+
+@pytest.mark.parametrize("attn_tp_size", [1, 2, 4])
+def test_selector_rejects_unsupported_heads_on_every_rank(attn_tp_size):
+    for rank in range(2):
+        processor = LogitsProcessor(
+            PretrainedConfig(vocab_size=64),
+            skip_all_gather=True,
+            tp_rank=rank,
+            tp_size=2,
+            tp_group=(0, 1),
+            attn_tp_size=attn_tp_size,
+            dp_lm_head_tp=True,
+        )
+        # A single added token leaves one rank with no local added rows.
+        for added in (1, 64):
+            head, _ = _target_head(rank, 2, vocab_size=64 + added, added_vocab=added)
+            with pytest.raises(ValueError, match="added-vocabulary"):
+                _drafter(head, processor)._configure_target_head()
+
+        head, _ = _target_head(rank, 2)
+        head.weight = torch.nn.Parameter(
+            torch.zeros_like(head.weight, dtype=torch.uint8), requires_grad=False
+        )
+        with pytest.raises(ValueError, match="unquantized"):
+            _drafter(head, processor)._configure_target_head()
+        with pytest.raises(ValueError, match="VocabParallelEmbedding"):
+            _drafter(torch.nn.Linear(_HIDDEN, 64), processor)._configure_target_head()
 
 
 def test_a_short_gather_is_refused(gather_shards) -> None:
