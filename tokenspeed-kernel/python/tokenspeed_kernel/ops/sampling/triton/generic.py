@@ -269,7 +269,13 @@ def gumbel_sample_from_pools_generic(
     truncation_pool: torch.Tensor | None = None,
     num_tokens_per_req: int = 1,
 ) -> torch.Tensor:
-    """Graph-safe Gumbel sampler for mixed top-k/top-p rows."""
+    """Graph-safe Gumbel sampler for mixed top-k/top-p rows.
+
+    Optional truncation_pool contains contiguous FP32 [k, p] pairs indexed
+    by request slot on the logits device. A positive k marks a prefiltered
+    row: logits must already hold normalized log probabilities with -inf
+    outside the retained support. Ordinary and padding slots use k = 0.
+    """
     if logits.ndim != 2:
         raise ValueError(f"gumbel_sample_from_pools_generic expects 2D logits")
     if logits.device.type != "cuda":
@@ -307,6 +313,15 @@ def gumbel_sample_from_pools_generic(
         raise ValueError(f"out must be int32, got {out.dtype}")
     if out.shape[0] < rows:
         raise ValueError(f"out is too small: {out.shape[0]} < {rows}")
+    if truncation_pool is not None:
+        if truncation_pool.device != logits.device:
+            raise ValueError("truncation_pool must be on the logits device")
+        if truncation_pool.dtype != torch.float32:
+            raise ValueError("truncation_pool must be float32")
+        if truncation_pool.shape != (top_k_pool.shape[0], 2):
+            raise ValueError("truncation_pool must have shape [pool_size, 2]")
+        if not truncation_pool.is_contiguous():
+            raise ValueError("truncation_pool must be contiguous")
     if min_p_pool is not None:
         if min_p_pool.device.type != "cuda":
             raise ValueError("min_p_pool must be CUDA")

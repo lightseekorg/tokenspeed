@@ -204,14 +204,17 @@ def test_chain_rejection_and_bonus(backend):
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_mixed_batch_preserves_small_gumbel_winner(backend):
+@pytest.mark.parametrize("ordinary_k,ordinary_p", [(1, 1), (-1, 0.97)])
+def test_mixed_batch_preserves_small_gumbel_winner(backend, ordinary_k, ordinary_p):
     # exp(-17) is positive but adding it to 1 rounds back to 1 in FP32.
     def draw(mixed):
         slots = [2, 3] if mixed else [2]
         executor = _executor(backend, slots)
         sp = _sp(2, 1)
         sp.seed = 31103077
-        params = [sp, _sp(1, 1, mode="full_vocab")] if mixed else [sp]
+        params = [sp]
+        if mixed:
+            params.append(_sp(ordinary_k, ordinary_p, mode="full_vocab"))
         n = len(slots)
         executor.sampling_backend.prepare_step(list(range(1, n + 1)), slots, params)
         info, ctx = _inputs(executor, ForwardOutputLayout(0, 0, n, 1))
