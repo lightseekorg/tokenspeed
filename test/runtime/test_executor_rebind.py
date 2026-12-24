@@ -25,7 +25,6 @@ from __future__ import annotations
 import importlib
 import os
 import sys
-from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -349,38 +348,6 @@ def test_a_drafter_that_captures_a_prefill_graph_declares_and_releases_it():
     hooks = {"capture_prefill_graph", "captures_prefill_graph", "release_prefill_graph"}
     for cls in concrete:
         assert hooks & set(vars(cls)) in (set(), hooks), cls.__name__
-
-
-def test_draft_tree_state_is_allocated_in_the_runtime_states_region(monkeypatch):
-    """The draft-tree maps and the drafter's bind_tree buffers are allocated
-    in the memory saver's runtime_states region, as the drafter is."""
-    executor = ModelExecutor.__new__(ModelExecutor)
-    executor.device = "cpu"
-    executor.config = SimpleNamespace(spec_topk=2, spec_num_steps=3, spec_num_tokens=8)
-    executor.runtime_states = Mock(
-        has_request_token_history=False, ngram_accepted_tokens=None
-    )
-    executor.sampling_backend = SimpleNamespace(supports_tree_verify=True)
-    executor.attn_backend, executor.draft_attn_backend = Mock(), Mock()
-    executor.drafter = Mock()
-    monkeypatch.setattr(module, "resolve_tree_support", lambda target, draft: None)
-    regions, seen = [], []
-
-    @contextmanager
-    def named_region(name):
-        regions.append(name)
-        yield
-        regions.pop()
-
-    executor.memory_saver_adapter = SimpleNamespace(named_region=named_region)
-    executor.runtime_states.init_draft_trees.side_effect = lambda n: seen.append(
-        list(regions)
-    )
-    executor.drafter.bind_tree.side_effect = lambda spec: seen.append(list(regions))
-
-    executor._init_tree_spec(max_bs=4)
-
-    assert seen == [["runtime_states"], ["runtime_states"]]
 
 
 if __name__ == "__main__":
