@@ -142,6 +142,7 @@ jobs:
           ccache --show-stats
 
       - name: Check scheduler C++ header self-containment
+        if: matrix.name != 'tsan'
         run: |
           python -m unittest discover -s tokenspeed-scheduler/tests -p 'test_check_header_self_containment.py' -v
           python tokenspeed-scheduler/tests/check_header_self_containment.py \

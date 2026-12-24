@@ -426,8 +426,8 @@ python3 tokenspeed-scheduler/tests/check_header_self_containment.py \
   --build-dir tokenspeed-scheduler/build
 ```
 
-The checker is also registered as the `header_self_containment` CTest test and
-runs in `.github/workflows/scheduler-cpp-test.yml`.
+The checker runs in `.github/workflows/scheduler-cpp-test.yml` (on GCC and
+ASan/UBSan builds).
 
 ## Build with sanitizers
 
