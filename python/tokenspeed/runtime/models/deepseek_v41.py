@@ -134,6 +134,7 @@ from tokenspeed_kernel.ops.residual import (
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError
+from tokenspeed_kernel.workspace import persistent_workspace_region
 from torch import nn
 
 from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
@@ -6286,12 +6287,15 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
         # V4.1 has no logit softcap. Masking this rank's raw head shard covers
         # full-vocab gather, vocab-sharded sampling and distributed argmax alike.
         logits = super()._project_logits(hidden_states, lm_head, embedding_bias)
-        width = logits.shape[-1]
         start = (
             int(lm_head.shard_indices.org_vocab_start_index)
             if isinstance(lm_head, VocabParallelEmbedding)
             else 0
         )
+        return self._mask_logits(logits, start)
+
+    def _mask_logits(self, logits: torch.Tensor, start: int) -> torch.Tensor:
+        width = logits.shape[-1]
         key = (logits.device, width, start)
         if key not in self._blocked_token_indices:
             local_ids = [
@@ -6299,11 +6303,12 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
                 for token_id in self._blocked_token_ids
                 if start <= token_id < start + width
             ]
-            self._blocked_token_indices[key] = (
-                torch.tensor(local_ids, dtype=torch.int64, device=logits.device)
-                if local_ids
-                else None
-            )
+            with persistent_workspace_region():
+                self._blocked_token_indices[key] = (
+                    torch.tensor(local_ids, dtype=torch.int64, device=logits.device)
+                    if local_ids
+                    else None
+                )
         indices = self._blocked_token_indices[key]
         if indices is not None:
             if logits.device.type == "npu":

@@ -2307,6 +2307,19 @@ allocates its workspace in `runtime_states`. Sampled drafting gathers sharded
 LM head logits once per block. Each rank records full-vocabulary proposal
 probabilities even when Sonic verifies sharded target logits.
 
+Native V4.1 DSpark uses separate target and draft buffers for its
+[sharded LM head](../configuration/speculative-decoding.md#deepseek-v4-1-dspark-with-a-sharded-lm-head).
+Fused greedy argmax skips the target buffer. Idle ranks join the exchange.
+The Markov walk uses the unpadded vocabulary on each DP owner. Only the
+target masks control tokens.
+
+Uniform Blackwell decode graphs split each BF16 vocabulary shard into
+four equal tiles when the LM head group can map symmetric memory. Each
+rank writes its hidden rows to all peers, then overlaps tile GEMMs with
+returning logits to row owners. The input barrier protects reuse of the
+previous output. The final barrier publishes complete logits and protects
+input reuse. Other layouts use the standard TP exchange.
+
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
 mixer, before input-layer normalization or snapshot mutation; the final tap
@@ -2941,7 +2954,8 @@ The contract a model (in tree or a plugin) implements:
 * The existing DP batch exchange identifies ranks whose current chunk has
   prompt rows to score. Only LM-head groups spanning attention DP replicas
   with at least one such rank exchange prompt counts and chunk limits
-  alongside sampled row counts. All ranks derive each chunk's split sizes
+  alongside sampled row counts. A dedicated Gloo group exchanges these
+  counts without waiting for the GPU. All ranks derive each chunk's split sizes
   from that exchange using the smallest active limit. With attention TP1,
   the all-to-all returns only each owner's rows, so the limit applies per
   owner. With replicated rows, each rank gathers the full vocabulary for

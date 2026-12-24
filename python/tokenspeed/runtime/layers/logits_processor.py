@@ -26,9 +26,11 @@ from collections.abc import Callable, Iterator
 from itertools import accumulate, pairwise
 
 import torch
+from tokenspeed_kernel.ops.communication.fabric import symm_mem_reachable
 from tokenspeed_kernel.ops.communication.iris_support import iris_kernels_supported
 from tokenspeed_kernel.ops.communication.triton import (
     TritonRSAGState,
+    VocabProjection,
     all_gather_inner,
     create_state,
 )
@@ -62,7 +64,6 @@ from tokenspeed.runtime.distributed.comm_manager import (
     gather_sampled_rows,
 )
 from tokenspeed.runtime.distributed.comm_ops import (
-    all_gather,
     all_gather_single,
     all_reduce,
     all_to_all_transpose,
@@ -498,6 +499,7 @@ class LogitsProcessor(nn.Module):
 
         # Gate the fused lm_head GEMM to Kimi only. See ``_lm_head_matmul``.
         self._use_fused_lm_head = getattr(self.config, "model_type", None) == "kimi_k2"
+        self._vocab_projection: VocabProjection | None = None
         # Global token id of this rank's first vocabulary column when the
         # sampled rows stay vocab-sharded; see keep_sampled_logits_vocab_sharded.
         self._sampled_shard_start: int | None = None
@@ -505,6 +507,37 @@ class LogitsProcessor(nn.Module):
         # ``[rows, tp_size, vocab_shard]`` logits directly, decode
         # ``all_to_all_transpose`` skips the materializing transpose copy.
         self._allow_untransposed_decode_logits: bool = False
+
+    @torch.inference_mode()
+    def prepare_decode_projection(
+        self, lm_head: VocabParallelEmbedding, max_rows: int
+    ) -> None:
+        """Prepare the peer exchange for eligible uniform decode graphs."""
+        weight = lm_head.weight
+        channels = weight.shape[0] * self.tp_size
+        if (
+            not self._head_spans_dp
+            or self._row_replicas != 1
+            or not current_platform().is_blackwell
+            or not weight.is_cuda
+            or weight.dtype != torch.bfloat16
+            or channels != self.config.vocab_size
+            or lm_head.num_added_embeddings
+            or self._use_fused_lm_head
+            or should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
+            or _dist_argmax_vetoed()
+        ):
+            return
+        group = pg_manager.get_device_process_group(self.tp_group)
+        if not symm_mem_reachable(group):
+            return
+        self._vocab_projection = VocabProjection(group, weight, max_rows)
+        # Cache the full-vocabulary mask before capture, separately from the shard mask.
+        self._mask_logits(self._vocab_projection.output[:1], 0)
+
+    def _mask_logits(self, logits: torch.Tensor, start: int) -> torch.Tensor:
+        """Apply model-specific vocabulary exclusions starting at global column start."""
+        return logits
 
     def allow_untransposed_decode_logits(self, enabled: bool = True) -> None:
         """Allow decode LM-head all-to-all to return zero-copy 3-D logits."""
@@ -1263,12 +1296,7 @@ class LogitsProcessor(nn.Module):
                 else gather_ids.shape[0]
             )
             num_rows = plan.num_result_rows if plan is not None else 0
-            header = torch.tensor(
-                [[sampled, num_rows, chunk_tokens]],
-                dtype=torch.int64,
-                device=hidden_states.device,
-            )
-            headers = all_gather(header, self.tp_group, dim=0).tolist()
+            headers = self._gather_lm_head_counts(sampled, num_rows, chunk_tokens)
             logits_metadata.lm_head_row_counts = [n for n, _, _ in headers]
             prompt_counts = [n for _, n, _ in headers]
             if not any(prompt_counts):
@@ -1382,6 +1410,14 @@ class LogitsProcessor(nn.Module):
             del logits
         return (out, top) if local_plan else (None, None)
 
+    def _gather_lm_head_counts(self, *counts: int) -> list[list[int]]:
+        """Exchange host-known counts without synchronizing the forward stream."""
+        group = pg_manager.get_process_group("gloo", self.tp_group, name="lm_head_rows")
+        local = torch.tensor([counts], dtype=torch.int64, device="cpu")
+        gathered = local.new_empty((self.tp_size, len(counts)))
+        torch.distributed.all_gather_into_tensor(gathered, local, group=group)
+        return gathered.tolist()
+
     def _lm_head_tp_row_counts(
         self, hidden_states: torch.Tensor, logits_metadata: LogitsMetadata
     ) -> list[int]:
@@ -1393,9 +1429,8 @@ class LogitsProcessor(nn.Module):
         are read, not exchanged, and the step stays free of host syncs. The
         other shapes have no table: a prefill keeps one row per request or the
         logprob rows, a MIXED round mixes both, and a model selecting its own
-        rows is on its own; those exchange the counts (a device sync, off the
-        decode path). A graph capture records a uniform padded batch on every
-        rank, so its counts are uniform and no sync is recorded.
+        rows is on its own. Those forwards exchange counts on the host.
+        Graph capture records a uniform padded batch on every rank.
         """
         rows = hidden_states.shape[0]
         if logits_metadata.lm_head_row_counts is not None:
@@ -1414,8 +1449,7 @@ class LogitsProcessor(nn.Module):
             )
         if is_current_stream_capturing(hidden_states.device):
             return [rows] * self.tp_size
-        counts = torch.tensor([rows], dtype=torch.int64, device=hidden_states.device)
-        return all_gather(counts, self.tp_group, dim=0).tolist()
+        return [n for (n,) in self._gather_lm_head_counts(rows)]
 
     def _project_logits(
         self,
@@ -1552,6 +1586,22 @@ class LogitsProcessor(nn.Module):
                     hidden_states, logits_metadata
                 )
                 if self._row_replicas == 1:
+                    if (
+                        self._vocab_projection is not None
+                        and not self.do_argmax
+                        and embedding_bias is None
+                        and logits_metadata.forward_mode.is_decode()
+                        and logits_metadata.all_decode_or_idle
+                        and not logits_metadata.logits_rows_selected
+                        and is_current_stream_capturing(hidden_states.device)
+                    ):
+                        logits = self._vocab_projection.try_project(
+                            hidden_states,
+                            lm_head.weight,
+                            lm_head_tp_row_counts,
+                        )
+                        if logits is not None:
+                            return self._mask_logits(logits, 0), None, None
                     hidden_states = token_all_gather(
                         hidden_states, self.tp_group, lm_head_tp_row_counts
                     )

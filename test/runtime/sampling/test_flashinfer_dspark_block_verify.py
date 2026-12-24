@@ -279,8 +279,11 @@ def test_verify_target_law_on_filter_changes(
         assert torch.equal(actual, target())
 
 
+@pytest.mark.parametrize("base_dtype", [torch.float32, torch.bfloat16])
 @torch.inference_mode()
-def test_block_verified_markov_drafts_follow_the_target_joint_law(monkeypatch):
+def test_block_verified_markov_drafts_follow_the_target_joint_law(
+    monkeypatch, base_dtype: torch.dtype
+):
     """Two emitted tokens follow the target's joint law under block verify.
 
     Each round samples a two-step Markov chain per request and block-verifies
@@ -311,7 +314,7 @@ def test_block_verified_markov_drafts_follow_the_target_joint_law(monkeypatch):
     # Proposals: the first two target rows plus noise on the same support.
     base_logits = target[:BLOCK].repeat(rows, 1, 1)
     base_logits[..., :SUPPORT] += torch.randn(rows, BLOCK, SUPPORT) * 0.7
-    base_logits = base_logits.cuda()
+    base_logits = base_logits.to(device="cuda", dtype=base_dtype)
     markov = _markov_head()
     workspace = _workspace(backend, rows)
     draft_probs = _draft_probs()
