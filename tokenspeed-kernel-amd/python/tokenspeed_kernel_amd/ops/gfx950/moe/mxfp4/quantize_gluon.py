@@ -160,16 +160,12 @@ def _mxfp4_store_cdna4_scale(
 
 
 @gluon.jit
-def _rmsnorm_mxfp4_quantize_kernel(
+def _rmsnorm_mxfp4_row(
     x_ptr,
     weight_ptr,
-    out_ptr,
-    scale_ptr,
     width: gl.constexpr,
     eps: gl.constexpr,
     weight_offset: gl.constexpr,
-    stride_scale_linear,
-    stride_scale_mblock,
     BLOCK_K: gl.constexpr,
 ):
     row = gl.program_id(0)
@@ -199,6 +195,25 @@ def _rmsnorm_mxfp4_quantize_kernel(
         BLOCK_K // 2,
         layout=gl.SliceLayout(0, packed.type.layout),
     )
+    return row, packed, scale_byte, packed_rows, packed_offsets
+
+
+@gluon.jit
+def _rmsnorm_mxfp4_quantize_kernel(
+    x_ptr,
+    weight_ptr,
+    out_ptr,
+    scale_ptr,
+    width: gl.constexpr,
+    eps: gl.constexpr,
+    weight_offset: gl.constexpr,
+    stride_scale_linear,
+    stride_scale_mblock,
+    BLOCK_K: gl.constexpr,
+):
+    row, packed, scale_byte, packed_rows, packed_offsets = _rmsnorm_mxfp4_row(
+        x_ptr, weight_ptr, width, eps, weight_offset, BLOCK_K
+    )
     gl.store(
         out_ptr
         + (row + packed_rows[:, None]).to(gl.int64) * (width // 2)
@@ -224,6 +239,51 @@ def _rmsnorm_mxfp4_quantize_kernel(
         M_SWIZZLE=32,
         K_SWIZZLE=8,
     )
+
+
+def _packet_metadata(grid, kernel, args):
+    return {"name": f"{kernel.name} (rows={grid[0]})"}
+
+
+@gluon.jit(launch_metadata=_packet_metadata, do_not_specialize=["valid_rows"])
+def gluon_rmsnorm_mxfp4_packet_gfx950(
+    x_ptr,
+    weight_ptr,
+    ids,
+    scores,
+    packet,
+    valid_rows,
+    width: gl.constexpr,
+    eps: gl.constexpr,
+    weight_offset: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+):
+    """Write one Muse Spark packet per owner row, including zero padding."""
+    gl.static_assert(width == 4096 and BLOCK_K == 4096)
+    gl.static_assert(gl.num_warps() == 8)
+    row, packed, scale_byte, packed_rows, packed_offsets = _rmsnorm_mxfp4_row(
+        x_ptr, weight_ptr, width, eps, weight_offset, BLOCK_K
+    )
+    # 2048 packed bytes, 128 linear E8M0 bytes, 32 ID bytes, 32 score bytes.
+    # The gather restores the global swizzle from each rank's linear scale bytes.
+    base = row * 2240
+    live = row < valid_rows
+    byte = base + packed_rows[:, None] * 2240 + packed_offsets[None, :]
+    gl.amd.cdna4.buffer_store(
+        gl.where(live, packed, 0).to(gl.uint8), packet, byte, cache=".wt"
+    )
+    groups = gl.arange(0, 128, layout=gl.SliceLayout(0, scale_byte.type.layout))
+    srow = gl.arange(0, 1, layout=gl.SliceLayout(1, scale_byte.type.layout))
+    sb = base + 2048 + srow[:, None] * 128 + groups[None, :]
+    gl.amd.cdna4.buffer_store(
+        gl.where(live, scale_byte, 0).to(gl.uint8), packet, sb, cache=".wt"
+    )
+    # Half a subgroup copies the eight int32 IDs and eight FP32 weights.
+    i = gl.arange(0, 512, layout=gl.BlockedLayout([1], [64], [8], [0]))
+    a = gl.amd.cdna4.buffer_load(ids, row * 32 + i, (i < 32) & live, 0)
+    b = gl.amd.cdna4.buffer_load(scores, row * 32 + i, (i < 32) & live, 0)
+    gl.amd.cdna4.buffer_store(a, packet, base + 2176 + i, i < 32, cache=".wt")
+    gl.amd.cdna4.buffer_store(b, packet, base + 2208 + i, i < 32, cache=".wt")
 
 
 def rmsnorm_mxfp4_quantize(

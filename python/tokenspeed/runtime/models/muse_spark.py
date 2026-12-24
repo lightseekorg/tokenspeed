@@ -2590,6 +2590,7 @@ class MuseSparkMoE(nn.Module):
                 max_num_tokens_per_gpu,
                 owned_global_rows,
             )
+        packet_norm = None
         routed = (
             self._route_and_quantize_inputs(hidden_states, router_input)
             if owned_global_rows is None
@@ -2619,12 +2620,24 @@ class MuseSparkMoE(nn.Module):
                         self.expert_quant_kind == "mxfp4"
                         and self.experts.supports_prequantized_input
                     ):
-                        compressed_quantized = rmsnorm_mxfp4_quant(
-                            compressed,
+                        norm = (
                             norm_weight,
                             self.pre_expert_norm.eps,
                             self.pre_expert_norm.weight_offset,
                         )
+                        if (
+                            not exit_wait
+                            and self.ep_size == 4
+                            and self.iris_state.can_pack_owned_mxfp4(owned_global_rows)
+                        ):
+                            # Wait for the router so quantization can write the
+                            # complete packet, including IDs and scores.
+                            packet_norm = norm
+                            compressed_quantized = None
+                        else:
+                            compressed_quantized = rmsnorm_mxfp4_quant(
+                                compressed, *norm
+                            )
                     else:
                         compressed = self.pre_expert_norm(compressed, compressed.dtype)
                         compressed_quantized = None
@@ -2696,6 +2709,7 @@ class MuseSparkMoE(nn.Module):
                     ),
                 ),
                 exit_wait=exit_wait,
+                packet_norm=packet_norm,
             )
             compressed_quantized = None
             router_logits = None
@@ -4185,6 +4199,7 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         # few rows (MuseSparkMoE's gather, RMSNorm and top-k path); compile
         # that launch for every row count it serves, once a weight shape.
         router_mm_shapes = set()
+        packet_norm = None
         for layer in self.model.layers:
             mlp = layer.mlp
             projection = mlp.pre_expert_proj
@@ -4194,6 +4209,14 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 or projection.workspace is None
             ):
                 continue
+            if (
+                packet_norm is None
+                and mlp.ep_size == 4
+                and mlp.expert_quant_kind == "mxfp4"
+                and mlp.experts.supports_prequantized_input
+            ):
+                norm = mlp.pre_expert_norm
+                packet_norm = (norm.weight, norm.eps, norm.weight_offset)
             weight = projection._local_weight()
             shape = (tuple(mlp.gate.weight.shape), tuple(weight.shape))
             if shape not in router_mm_shapes:
@@ -4210,7 +4233,7 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         if state.can_skip_owned_exit_waits(MUSE_OWNED_ROWS_MIN_TOKENS):
             # Only decode layers in the owned-row window skip their exit
             # waits, and decode capture may not reach that window.
-            state.warmup_owned_exit_free()
+            state.warmup_owned_exit_free(packet_norm=packet_norm)
             layers = self.model.layers
             _warm_exit_free_boundaries(
                 [

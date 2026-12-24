@@ -101,6 +101,9 @@ if current_platform().is_cdna4:
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
         sorted_route_capacity,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
+        gluon_rmsnorm_mxfp4_packet_gfx950,
+    )
 
 _MUSE_BOUNDARY_MAX_ROWS = 26
 _MUSE_WEIGHTED_BOUNDARY_MAX_ROWS = 25
@@ -1699,6 +1702,47 @@ class MuseIrisState:
         staging.copy_(stream)
         return self.all_gather_owned_rows(staging, rows, False, exit_wait=True)
 
+    def can_pack_owned_mxfp4(self, rows: int) -> bool:
+        """Use the direct producer in the measured four-rank decode window."""
+        return (
+            self.world_size == 4
+            and _MUSE_OWNED_MIN_ROWS <= rows <= 288
+            and current_platform().is_cdna4
+        )
+
+    @staticmethod
+    def _pack_owned_mxfp4(
+        data: torch.Tensor,
+        norm: tuple[torch.Tensor, float, float],
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        packet: torch.Tensor,
+        valid_rows: int,
+        *,
+        compile_only: bool,
+    ) -> None:
+        weight, eps, offset = norm
+        rows, width = data.shape
+        # The CDNA4 buffer stores use int32 offsets within the packet.
+        assert width == 4096 and rows * 2240 == packet.numel() < 2**31
+        kernel = gluon_rmsnorm_mxfp4_packet_gfx950
+        args = (
+            data,
+            weight,
+            ids.view(torch.uint8),
+            weights.view(torch.uint8),
+            packet,
+            valid_rows,
+            width,
+            eps,
+            offset,
+            width,
+        )
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), num_warps=8)
+        else:
+            kernel[(rows,)](*args, num_warps=8)
+
     def gather_owned_moe_inputs(
         self,
         inputs: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -1708,11 +1752,14 @@ class MuseIrisState:
         valid_rows: int,
         *,
         exit_wait: bool,
+        packet_norm: tuple[torch.Tensor, float, float] | None = None,
     ) -> tuple[
         torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor
     ]:
         """Gather pre-expert activations, expert IDs, and weights in one packed buffer.
 
+        With a norm (weight, epsilon, offset), normalize BF16 inputs and
+        quantize directly into the packet. Otherwise pack the supplied rows.
         The packet is staged in the producer buffer's post-expert region.
         ``exit_wait`` finishes peers' reads of it before returning; without
         it see "Owned-row exit waits".
@@ -1722,12 +1769,23 @@ class MuseIrisState:
         assert valid_rows == min(
             local_rows, max(0, rows - self.all_reduce.rank_in_group * local_rows)
         )
-        quantized = isinstance(inputs, tuple)
-        if quantized:
+        quantized = isinstance(inputs, tuple) or packet_norm is not None
+        if isinstance(inputs, tuple):
+            assert packet_norm is None
             data, scales = inputs
             assert data.shape == (local_rows, 2048) and data.dtype == torch.uint8
             assert scales.shape == (4096, triton.cdiv(local_rows, 32))
             assert scales.dtype == torch.uint8 and scales.stride() == (1, 4096)
+        else:
+            data = inputs
+            assert data.shape == (local_rows, 4096) and data.dtype == torch.bfloat16
+            scales = data.view(torch.uint8)
+            if packet_norm is not None:
+                assert self.can_pack_owned_mxfp4(rows)
+                assert (
+                    packet_norm[0].shape == (4096,) and packet_norm[0].is_contiguous()
+                )
+        if quantized:
             output = torch.empty(
                 (rows, 2048), dtype=torch.uint8, device=self.all_reduce.device
             )
@@ -1738,9 +1796,6 @@ class MuseIrisState:
             ).T
             result = (output, output_scales)
         else:
-            data = inputs
-            assert data.shape == (local_rows, 4096) and data.dtype == torch.bfloat16
-            scales = data.view(torch.uint8)
             output = torch.empty(
                 (rows, 4096), dtype=torch.bfloat16, device=self.all_reduce.device
             )
@@ -1748,10 +1803,13 @@ class MuseIrisState:
             result = output
         assert ids.shape == weights.shape == (local_rows, 8)
         assert ids.dtype == torch.int32 and weights.dtype == torch.float32
-        assert all(
-            value.device == self.all_reduce.device
-            for value in (data, scales, ids, weights)
+        sources = (
+            data,
+            scales if packet_norm is None else packet_norm[0],
+            ids,
+            weights,
         )
+        assert all(value.device == self.all_reduce.device for value in sources)
         assert all(value.is_contiguous() for value in (data, ids, weights))
         packet_bytes = 2240 if quantized else 8256
         byte_count = local_rows * packet_bytes
@@ -1763,7 +1821,7 @@ class MuseIrisState:
         assert all(
             value.data_ptr() + value.numel() * value.element_size() <= packet_begin
             or value.data_ptr() >= packet_end
-            for value in (data, scales, ids, weights)
+            for value in sources
         ), "pre-expert inputs and routes must not alias the packet staging region"
         route_storage = torch.empty(
             (2, rows, 8), dtype=torch.int32, device=self.all_reduce.device
@@ -1772,19 +1830,24 @@ class MuseIrisState:
             route_storage[0],
             route_storage[1].view(torch.float32),
         )
-        iris_pack_moe_inputs[(triton.cdiv(byte_count, 2048),)](
-            data.view(torch.uint8),
-            scales,
-            ids.view(torch.uint8),
-            weights.view(torch.uint8),
-            packet,
-            local_rows,
-            valid_rows,
-            QUANTIZED=quantized,
-            BLOCK=2048,
-            NUM_WARPS=4,
-            num_warps=4,
-        )
+        if packet_norm is not None:
+            self._pack_owned_mxfp4(
+                data, packet_norm, ids, weights, packet, valid_rows, compile_only=False
+            )
+        else:
+            iris_pack_moe_inputs[(triton.cdiv(byte_count, 2048),)](
+                data.view(torch.uint8),
+                scales,
+                ids.view(torch.uint8),
+                weights.view(torch.uint8),
+                packet,
+                local_rows,
+                valid_rows,
+                QUANTIZED=quantized,
+                BLOCK=2048,
+                NUM_WARPS=4,
+                num_warps=4,
+            )
         self._record_peer_reads(packet, exit_wait)
         self._launch_moe_input_gather(
             packet,
@@ -1838,7 +1901,9 @@ class MuseIrisState:
         else:
             kernel[(_MUSE_ROW_GATHER_PROGRAMS,)](*args, **options)
 
-    def warmup_owned_exit_free(self) -> None:
+    def warmup_owned_exit_free(
+        self, *, packet_norm: tuple[torch.Tensor, float, float] | None = None
+    ) -> None:
         """Compile the owned-row collectives' exit-free variants without running them.
 
         Only decode (and verify) layers skip the exit waits, and startup's
@@ -1876,6 +1941,16 @@ class MuseIrisState:
             )
         packet = self.acquire_owned_post_expert_output(rows, 8192).view(torch.uint8)
         routes = torch.empty((2, rows, 8), dtype=torch.int32, device=device)
+        if packet_norm is not None and self.can_pack_owned_mxfp4(rows):
+            self._pack_owned_mxfp4(
+                scratch[: local_rows * 4096].view(local_rows, 4096),
+                packet_norm,
+                routes[0],
+                routes[1].view(torch.float32),
+                packet.reshape(-1)[: local_rows * 2240],
+                local_rows,
+                compile_only=True,
+            )
         for quantized in (False, True):
             output = torch.empty(
                 (rows, 2048 if quantized else 8192), dtype=torch.uint8, device=device
