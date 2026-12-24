@@ -586,9 +586,10 @@ def conv0_stage(
     rc = gl.minimum(r, R - 1)
     rp = gl.maximum(rc - 1, 0)
     g = c // GROUP_SIZE  # both halves share a group
-    h_w, hp_w = mb.poll_many(
-        (HIN, HIN), (mb.row_offset(rc) + c // 2, mb.row_offset(rp) + c // 2)
-    )
+    # Each task holds all rows for its channels. Reuse the previous
+    # row for tap 1, masked below at each request's first row.
+    h_w = mb.poll(HIN, mb.row_offset(rc) + c // 2)
+    hp_w = gl.gather(h_w, rp + 0 * c, axis=0)
     # Side 0's coefficients: tap 0 at g, tap 1 at GROUPS + g.
     d0, d1 = coefficients(mb, rc, g, CPART)
     mb.stamp(STAGE, trace.READY)

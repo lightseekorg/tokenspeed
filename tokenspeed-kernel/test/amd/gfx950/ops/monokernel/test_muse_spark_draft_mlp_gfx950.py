@@ -36,7 +36,7 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import payloads  # noqa: E402
+from monokernel_testing import fill, payloads  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -238,6 +238,46 @@ def _plan(rows: int) -> Plan:
         world=WORLD,
         peers=draft_mlp.PEERS,
     )
+
+
+@gluon.jit
+def _input_conv_kernel(scratch, step, base, PLAN: gl.constexpr):
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None)
+    task, active = schedule.stage_task(PLAN, "conv0")
+    if active:
+        draft_mlp.conv0_stage(mb, task, base, "hin", "cpart", "hc", "conv0")
+
+
+@pytest.mark.parametrize("rows", [8, 16])
+def test_input_conv_reuses_the_previous_row_only_within_a_block(rows: int):
+    """The last row of one request must never contribute to the next."""
+    plan = Plan(
+        grid=256,
+        stages=draft_mlp.stages(BASES, rows),
+        regions=draft_mlp.regions(),
+        rows=rows,
+        chain=8,
+        world=1,
+    ).only(("conv0",))
+    device = torch.device("cuda")
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device=device)
+    base = torch.ones(2, 2, HIDDEN, dtype=torch.bfloat16, device=device)
+    x = torch.arange(rows * HIDDEN, device=device).view(rows, HIDDEN)
+    x = (x % 47 + 1).to(torch.bfloat16)
+    x[7].fill_(float("nan"))
+    coeff = torch.zeros(2 * ref.COEFFICIENTS, dtype=torch.int32, device=device)
+    tag = launch_tag(1, 0)
+    for row in range(rows):
+        fill(scratch, plan, "hin", x[row].view(torch.int32), tag, row=row)
+        fill(scratch, plan, "cpart", coeff, tag, row=row)
+    step = torch.ones(1, dtype=torch.int32, device=device)
+    _input_conv_kernel[(plan.grid,)](scratch, step, base, plan.key, num_warps=8)
+    for row in range(rows):
+        got = payloads(scratch, plan, "hc", HIDDEN // 2, tag, row=row)
+        want = x[row] if row % 8 == 0 else x[row] + x[row - 1]
+        torch.testing.assert_close(
+            got.view(torch.bfloat16), want, rtol=0, atol=0, equal_nan=True
+        )
 
 
 def _worker(me: int, init_method: str, rows: int, present) -> None:
