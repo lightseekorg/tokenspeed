@@ -365,7 +365,7 @@ def prefill_attention_fwd(
     BLOCK_DV = triton.next_power_of_2(Lv)
 
     waves_per_eu = 1
-    if platform.is_rdna4 and has_kv_cache:
+    if platform.is_rdna and has_kv_cache:
         BLOCK_M, BLOCK_N = (128, 32)
         num_warps = 8
         waves_per_eu = 2

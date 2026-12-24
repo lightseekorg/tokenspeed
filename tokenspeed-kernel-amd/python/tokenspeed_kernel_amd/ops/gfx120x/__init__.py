@@ -18,4 +18,4 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Kernels specialized for AMD RDNA4 (gfx1201)."""
+"""Kernels for AMD RDNA4 (gfx1201) and RDNA3 (gfx1100)."""
