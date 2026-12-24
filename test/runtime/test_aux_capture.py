@@ -54,6 +54,9 @@ from tokenspeed.runtime.models.glm5 import (  # noqa: E402
     GlmMoeDsaDecoderLayer,
     GlmMoeDsaForCausalLM,
 )
+from tokenspeed.runtime.models.glm_loop import (  # noqa: E402
+    GlmLoopForConditionalGeneration,
+)
 from tokenspeed.runtime.models.gpt_oss import GptOssForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.llama import LlamaForCausalLM  # noqa: E402
 from tokenspeed.runtime.models.longcat_flash import (  # noqa: E402
@@ -525,6 +528,7 @@ def _bare(model_cls):
     [
         Qwen3ForCausalLM,
         DeepseekV41ForCausalLM,
+        GlmLoopForConditionalGeneration,
     ],
 )
 def test_capture_is_refused_where_forward_returns_no_taps(model_cls):

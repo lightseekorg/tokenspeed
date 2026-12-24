@@ -2439,6 +2439,11 @@ class DSABackend(PagedAttentionBackend):
         """
         if local_partial is not None and value_projection is not None:
             raise ValueError("a local partial merges before the value projection")
+        if local_partial is not None and (
+            self.query_shard_metadata is not None
+            or (self.history_prefill is not None and self._history_rows_sharded)
+        ):
+            raise ValueError("a row-sharded sparse prefill merges no local partial")
         heads = self._query_heads(q, layer)
         if layer.logit_cap and layer.logit_cap > 0:
             self._validate_logit_cap(layer.logit_cap)

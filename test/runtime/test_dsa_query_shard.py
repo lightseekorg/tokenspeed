@@ -532,7 +532,7 @@ def test_the_sharded_arm_refuses_a_query_carrying_the_tp_slice():
     """The gathered history is attended with every head: a query carrying the
     attention-TP slice (the head-sharded form without the exchange in front
     of it) is a layout bug, refused before any gather -- whatever head count
-    the layer declares."""
+    the layer declares. A local partial is refused too: this arm merges none."""
     backend = _backend(1, workspace_rows=11, index_k_format="fp8_scaled")
     plan = _plan(1)
     _init(backend, plan)
@@ -545,16 +545,20 @@ def test_the_sharded_arm_refuses_a_query_carrying_the_tp_slice():
         logit_cap=0.0,
     )
     rows = plan.local_rows
+    run = dict(
+        q=torch.randn(rows, KV_DIM, dtype=torch.bfloat16),
+        layer=layer,
+        token_to_kv_pool=SimpleNamespace(quant_method=None),
+        kv_seq_lens=None,
+        topk_slots=torch.full((rows, 4), -1, dtype=torch.int32),
+        topk_lens=torch.ones(rows, dtype=torch.int32),
+        max_seq_len=6,
+    )
     with pytest.raises(RuntimeError, match="every head"):
-        backend.forward_sparse_prefill(
-            q=torch.randn(rows, KV_DIM, dtype=torch.bfloat16),
-            layer=layer,
-            token_to_kv_pool=SimpleNamespace(quant_method=None),
-            kv_seq_lens=None,
-            topk_slots=torch.full((rows, 4), -1, dtype=torch.int32),
-            topk_lens=torch.ones(rows, dtype=torch.int32),
-            max_seq_len=6,
-        )
+        backend.forward_sparse_prefill(**run)
+    partial = (torch.zeros(rows, 1, KV_DIM - 2), torch.zeros(rows, 1))
+    with pytest.raises(ValueError, match="local partial"):
+        backend.forward_sparse_prefill(**run, local_partial=partial)
 
 
 @pytest.mark.parametrize("sharded", [True, False])
@@ -812,6 +816,11 @@ def test_the_row_sharded_arm_keeps_its_rows_of_a_selection_over_every_row(
     every_head = {**run, "q": torch.randn(rows, 2 * KV_DIM, dtype=torch.bfloat16)}
     with pytest.raises(RuntimeError, match="attention-TP head slice"):
         backend.forward_sparse_prefill(**every_head, topk_slots=topk, topk_lens=lens)
+    partial = (torch.zeros(rows, 1, KV_DIM - 2), torch.zeros(rows, 1))
+    with pytest.raises(ValueError, match="local partial"):
+        backend.forward_sparse_prefill(
+            **run, topk_slots=topk, topk_lens=lens, local_partial=partial
+        )
     assert len(calls) == 1
 
 

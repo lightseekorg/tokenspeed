@@ -605,6 +605,8 @@ class GlmLoopModel(GlmMoeDsaModel):
 
 class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
     model_cls = GlmLoopModel
+    # The loop forward collects no taps for EAGLE3 or DFLASH drafts.
+    supports_aux_capture = False
 
     def __init__(
         self,
