@@ -322,7 +322,7 @@ def comb_layout():
 def routes_in_threads(rows: int) -> bool:
     """Whether comb2 of ``rows`` token rows sums each column's routes in one
     thread (:func:`comb_stages`)."""
-    return 1 < int(rows) <= 8
+    return 1 < int(rows) <= 8 or int(rows) == 16
 
 
 @gluon.jit
@@ -442,9 +442,9 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
     # In L2 each of the two weighted route sums after the poll goes through
     # LDS, with barriers (the routes sit on a lane bit and two wave bits).
-    # From 2 to 8 rows the columns' routes move to one thread each before
-    # the poll instead, while the other comb tasks' sums arrive, and the sums
-    # after it stay in registers, in the same order and rounding.
+    # At 2–8 and 16 rows, move each column's routes to one thread before
+    # the poll, while the other comb tasks' sums arrive. The weighted sums
+    # then stay in registers with the same order and rounding.
     IN_THREADS: gl.constexpr = routes_in_threads(schedule.rows(mb.plan))
     if IN_THREADS:
         RT: gl.constexpr = gl.BlockedLayout([1, TOP_K], [64, 1], [nw, 1], [1, 0])
