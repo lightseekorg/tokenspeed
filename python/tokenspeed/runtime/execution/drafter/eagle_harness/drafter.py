@@ -60,6 +60,7 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import (
 )
 from tokenspeed_kernel.ops.sampling.triton import logprob_topk
 from tokenspeed_kernel.ops.tuning import kernel_warmup
+from tokenspeed_kernel.platform import current_platform
 from typing_extensions import override
 
 from tokenspeed.runtime.distributed.process_group_manager import (
@@ -101,7 +102,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
     VerifyCaps,
-    gpu_arch,
     resolve_verify_caps,
     run_dir_w_table,
 )
@@ -518,7 +518,9 @@ class EagleHarness(Eagle4):
                 harness.max_requests,
                 cost_dir,
             )
-        key = (harness.target, verify_num, gpu_arch(self.device), harness.data_path)
+        platform = current_platform()
+        arch = f"{platform.vendor}:{platform.arch}"
+        key = (harness.target, verify_num, arch, harness.data_path)
         caps = first_rank_value(lambda: resolve_verify_caps(*key), file_group)
         # Full-window verifies gain nothing from a table (its caps only shrink
         # trees): only an explicit one applies, to host-launched tree rounds.

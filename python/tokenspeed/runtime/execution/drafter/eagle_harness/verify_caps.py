@@ -28,13 +28,10 @@ import json
 import logging
 import os
 
-import torch
-
 __all__ = [
     "MEASURED_W_TABLES",
     "VerifyCaps",
     "WTable",
-    "gpu_arch",
     "parse_w_table",
     "resolve_verify_caps",
     "run_dir_w_table",
@@ -150,14 +147,15 @@ def run_dir_w_table(window: int) -> str:
     return f"w_table_h{window}.json"
 
 
-# (target model_type, hidden size, layers, verify window, GPU arch) -> W table
+# (target model_type, hidden size, layers, verify window, "<vendor>:<arch>" of
+# tokenspeed_kernel's current_platform()) -> W table
 # (offline_w build). Batches within the --max-cudagraph-capture-size noted were
 # timed on decode graphs, the rest eagerly, as they serve.
 MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     # Qwen3.8-27B + EAGLE-4 at window 16, MI355X, capture size 256 (every batch on
     # decode graphs); chat c1-c256 and 8k-prefix c32/c64 curves: 16 below 12
     # requests (8 at some contexts for 5-7), 8 from 12.
-    ("qwen3_5_text", 5120, 64, 16, "gfx950"): WTable.from_json(
+    ("qwen3_5_text", 5120, 64, 16, "amd:9.5"): WTable.from_json(
         {
             "step": 1024,
             "caps": {
@@ -172,7 +170,7 @@ MEASURED_W_TABLES: dict[tuple[str, int, int, int, str], WTable] = {
     ),
     # The same at window 32 and capture size 80 (256 runs out of memory capturing);
     # its logs also booked unsettled rounds, so its margins are less exact.
-    ("qwen3_5_text", 5120, 64, 32, "gfx950"): WTable.from_json(
+    ("qwen3_5_text", 5120, 64, 32, "amd:9.5"): WTable.from_json(
         {
             "step": 1024,
             "caps": {
@@ -203,15 +201,6 @@ def target_key(hf_text_config) -> tuple[str, int, int]:
         int(getattr(hf_text_config, "hidden_size", 0) or 0),
         int(getattr(hf_text_config, "num_hidden_layers", 0) or 0),
     )
-
-
-def gpu_arch(device: torch.device | str) -> str:
-    device = torch.device(device)
-    if device.type != "cuda" or not torch.cuda.is_available():
-        return ""
-    props = torch.cuda.get_device_properties(device)
-    arch = getattr(props, "gcnArchName", "") or ""
-    return arch.split(":")[0] if arch else f"sm_{props.major}{props.minor}"
 
 
 def _fit_window(table: WTable | None, window: int, where: str) -> WTable | None:
