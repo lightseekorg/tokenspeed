@@ -35,7 +35,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path
+from tokenspeed_kernel.ops.sampling.triton import (
+    dflash2_sample_path,
+    dflash2_sample_step,
+)
 from typing_extensions import override
 
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
@@ -93,8 +96,7 @@ class DFlash2(DFlash):
         # the one greedy pool row and names the one placeholder table row.
         self._point_rows: torch.Tensor | None = None
         # Each dense draw's logits over the whole vocabulary, -inf off the
-        # step's candidates; allocated by bind_sampling_backend under block
-        # verification.
+        # step's candidates. Dense verifiers get this scratch at binding.
         self._pick_logits: torch.Tensor | None = None
 
     @override
@@ -316,6 +318,18 @@ class DFlash2(DFlash):
         # FP32 even when the vocabulary-parallel head emits BF16 logits.
         return candidate_ids, unary_logits.float()
 
+    def _block_candidates(
+        self, hidden_states: torch.Tensor, block_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the candidate IDs, unary scores and anchor for each block."""
+        batch_size, num_steps, _ = hidden_states.shape
+        anchors = block_ids[:, 0].to(torch.int64).clamp(0, self.draft_vocab_size - 1)
+        ids, unary = self._compute_candidates(
+            hidden_states.reshape(-1, self.hidden_size)
+        )
+        ids = ids.view(batch_size, num_steps, self.selector_top_k)
+        return ids, unary.view_as(ids), anchors
+
     @nvtx_range("dflash2_sample_block", color="purple")
     def _sample_block(
         self,
@@ -339,14 +353,9 @@ class DFlash2(DFlash):
             candidate_ids = candidate_ids.view(batch_size, num_steps, top_k)
             scores = scores.view(batch_size, num_steps, top_k, top_k)
         else:
-            anchor_token_ids = (
-                block_ids[:, 0].to(torch.int64).clamp(0, self.draft_vocab_size - 1)
+            candidate_ids, unary_logits, anchor_token_ids = self._block_candidates(
+                hidden_states, block_ids
             )
-            candidate_ids, unary_logits = self._compute_candidates(
-                hidden_states.reshape(-1, self.hidden_size)
-            )
-            candidate_ids = candidate_ids.view(batch_size, num_steps, top_k)
-            unary_logits = unary_logits.view_as(candidate_ids)
             scores = self.candidate_selector(
                 candidate_ids,
                 unary_logits,
@@ -354,7 +363,7 @@ class DFlash2(DFlash):
                 anchor_token_ids,
             )
         if self.draft_sampler is None:
-            self._walk(candidate_ids, scores, anchor_token_ids, next_tokens)
+            self._walk(candidate_ids, scores, anchor_token_ids, next_tokens, step=None)
         else:
             self._sample_dense(candidate_ids, scores, anchor_token_ids, next_tokens)
         return next_tokens
@@ -376,15 +385,38 @@ class DFlash2(DFlash):
         rows = torch.arange(bs, device=candidate_ids.device)
         lanes = torch.zeros(bs, dtype=torch.int64, device=candidate_ids.device)
         ids = candidate_ids.to(torch.int64)
-        logits = self._pick_logits[:bs]
-        out[:, 0].copy_(anchor_token_ids)
         for step in range(num_steps):
-            logits.fill_(float("-inf"))
-            logits.scatter_(1, ids[:, step], scores[rows, step, lanes].float())
-            tokens = self.draft_sampler.propose(logits, step=step)
-            out[:, step + 1].copy_(tokens)
+            tokens = self._sample_candidate_step(
+                ids, scores[rows, step, lanes], anchor_token_ids, out, step=step
+            )
             # Candidate ids are distinct within a step, so the token's lane is.
             lanes = (ids[:, step] == tokens.view(-1, 1)).to(torch.int32).argmax(dim=1)
+
+    def _sample_candidate_step(
+        self,
+        candidate_ids: torch.Tensor,
+        scores: torch.Tensor,
+        anchor_token_ids: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        step: int,
+    ) -> torch.Tensor:
+        """Draw and record one [batch, K] row conditioned on the actual prefix.
+
+        Pass the same [batch, steps, K] ID table and output for successive
+        steps. Only the completed block can be consumed by verification.
+        """
+        if self.draft_sampler is None:
+            self._walk(candidate_ids, scores, anchor_token_ids, out, step=step)
+        else:
+            if step == 0:
+                out[:, 0].copy_(anchor_token_ids)
+            logits = self._pick_logits[: candidate_ids.shape[0]]
+            logits.fill_(float("-inf"))
+            logits.scatter_(1, candidate_ids[:, step].long(), scores.float())
+            tokens = self.draft_sampler.propose(logits, step=step)
+            out[:, step + 1].copy_(tokens)
+        return out[:, step + 1]
 
     def _walk(
         self,
@@ -392,6 +424,8 @@ class DFlash2(DFlash):
         scores: torch.Tensor,
         anchor_token_ids: torch.Tensor,
         out: torch.Tensor,
+        *,
+        step: int | None,
     ) -> None:
         """Sample conditional edges and publish probabilities at the write slots.
 
@@ -409,13 +443,17 @@ class DFlash2(DFlash):
             raise RuntimeError("The DFlash2 selector requires bound proposal tables")
         point_rows = self._point_rows
         if point_rows is not None:
+            if step is not None:
+                # Per-step launches carry chain validity in the tables, which
+                # the point walk shares across rows.
+                raise RuntimeError("The point walk takes the whole chain at once")
             pool_indices = table_rows = point_rows[:bs]
         else:
             pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
             table_rows = self.input_buffers.state_write_req_pool_indices_buf[:bs]
         # The batch stream retains its pre-round position. Per-request draws
         # use the same frontier as DraftProposalSampler.prepare_round.
-        dflash2_sample_path(
+        walk_args = (
             candidate_ids,
             scores,
             anchor_token_ids,
@@ -437,9 +475,14 @@ class DFlash2(DFlash):
             tables.q_ids,
             tables.pos,
             tables.slot,
-            point_ids=point_rows is not None,
         )
+        if step is None:
+            dflash2_sample_path(*walk_args, point_ids=point_rows is not None)
+        else:
+            dflash2_sample_step(*walk_args, step=step)
         if point_rows is not None:
+            return
+        if step is not None and step != self.spec_num_tokens - 2:
             return
         # A greedy selector reports -1 slots but does write one-hot q.
         # Preserve -1 for stochastic rows with non-finite proposal scores.

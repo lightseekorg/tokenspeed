@@ -2982,7 +2982,7 @@ def _check_sampled_drafting_on_cuda(layout: str):
             scores = torch.randn((max_bs, width - 1, top_k, top_k), device="cuda")
             anchors = torch.arange(max_bs, device="cuda")
             window = torch.full((max_bs, width), -1, dtype=torch.int32, device="cuda")
-        drafter._walk(candidate_ids, scores, anchors, window)
+        drafter._walk(candidate_ids, scores, anchors, window, step=None)
         proposed = window.cpu()
         assert (proposed >= 0).all()
         draft_q, pools = drafter._draft_q, drafter._walk_pools
@@ -3048,7 +3048,7 @@ def _check_sampled_drafting_on_cuda(layout: str):
             torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
         if point:
             window.fill_(-1)
-            drafter._walk(candidate_ids, scores, anchors, window)
+            drafter._walk(candidate_ids, scores, anchors, window, step=None)
             assert torch.equal(window.cpu(), proposed)
         if layout == "dense-q":
             torch.testing.assert_close(sampler.propose(logits, step=0).cpu(), sampled)

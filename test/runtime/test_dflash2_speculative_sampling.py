@@ -196,7 +196,7 @@ def test_the_sampled_walk_records_each_chain_at_its_state_write_slot():
     )
 
     out = torch.empty(bs, N, dtype=torch.int32, device=device)
-    drafter._walk(candidate_ids, scores, anchors, out)
+    drafter._walk(candidate_ids, scores, anchors, out, step=None)
 
     # The same walk on explicit arguments, into tables of its own.
     expected = DraftTreeQ.zeros(bs, STEPS, K, N, device)
@@ -240,7 +240,8 @@ def test_the_sampled_walk_records_each_chain_at_its_state_write_slot():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("filters", ["top_p", "mixed", "none", "top_k"])
-def test_sparse_pd_round_trip_preserves_verify(filters):
+@pytest.mark.parametrize("incremental", [False, True])
+def test_sparse_pd_round_trip_preserves_verify(filters, incremental):
     states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cuda")
     drafter = _dflash2(states)
     drafter.draft_vocab_size = VOCAB
@@ -267,7 +268,17 @@ def test_sparse_pd_round_trip_preserves_verify(filters):
     drafter.input_buffers.state_write_req_pool_indices_buf[:2].copy_(slots)
     out = torch.empty(2, N, device="cuda", dtype=torch.int32)
     ids, scores, anchors = _lattice()
-    drafter._walk(ids, scores, anchors, out)
+    if incremental:
+        batch = torch.arange(2, device="cuda")
+        lane = torch.zeros_like(batch)
+        for step in range(STEPS):
+            token = drafter._sample_candidate_step(
+                ids, scores[batch, step, lane], anchors, out, step=step
+            )
+            lane = (ids[:, step] == token[:, None]).int().argmax(dim=1)
+    else:
+        drafter._walk(ids, scores, anchors, out, step=None)
+    assert torch.equal(states.draft_sample_ids[slots], out[:, 1:])
     states.future_input_map[slots] = out
     states.mark_spec_candidates_drafted(slots)
     rows = states.bootstrap_draft_probs(slots)
@@ -617,7 +628,7 @@ def test_triton_walk_uses_the_same_frontier_across_roles_and_chunks(
             )
             out = torch.empty((2, N), dtype=torch.int32, device="cuda")
             if drafter.draft_sampler is None:
-                drafter._walk(*lattice, out)
+                drafter._walk(*lattice, out, step=None)
             else:
                 drafter._sample_dense(*lattice, out)
             states.future_input_map[slots] = out
@@ -702,6 +713,7 @@ def _dflash2(states: RuntimeStates) -> DFlash2:
     drafter = DFlash2.__new__(DFlash2)
     drafter._adaptive_enabled = False
     drafter.runtime_states = states
+    drafter.draft_sampler = None
     drafter.spec_num_tokens = N
     drafter.selector_top_k = K
     drafter._walk_pools = SpeculativeSamplingPools(
@@ -743,6 +755,15 @@ def test_greedy_dflash2_publishes_ids_without_a_dense_q():
     assert drafter.draft_sampler is None and drafter._pick_logits is None
     # The point walk writes no tables, so it binds one placeholder row.
     assert drafter._draft_q.q.shape == (1, STEPS, K)
+    # A per-step walk would carry chain validity in that shared row.
+    with pytest.raises(RuntimeError, match="whole chain"):
+        drafter._walk(
+            torch.empty(1, STEPS, K),
+            torch.empty(1, K),
+            torch.zeros(1),
+            torch.empty(1, N),
+            step=0,
+        )
 
 
 def test_greedy_dflash2_keeps_dense_rows_for_adaptive_verify():
@@ -779,7 +800,7 @@ def test_the_point_walk_proposes_the_dense_walks_ids(ties):
         if ties == "integer":
             scores = scores.round()  # Most steps tie.
         outs = [torch.zeros(2, N, dtype=torch.int32, device="cuda") for _ in range(2)]
-        point._walk(ids, scores, anchors, outs[0])
+        point._walk(ids, scores, anchors, outs[0], step=None)
         dense._sample_dense(ids, scores, anchors, outs[1])
         assert torch.equal(*outs)
         assert not states.invalid_draft_rows(slots, outs[1][:, 1:]).any()
@@ -795,7 +816,7 @@ def test_a_point_walk_window_survives_the_pd_handoff():
     # The third row is graph padding, written to the reserved slot.
     lattice = [torch.cat([t, t[:1]]) for t in _lattice(seed=3)]
     slots = torch.tensor([2, 1, POOL], device="cuda")
-    prefill._walk(*lattice, out)
+    prefill._walk(*lattice, out, step=None)
     source.publish_draft_window(slots, out, proposed=True)
     assert torch.equal(source.draft_sample_ids[slots], out[:, 1:])
     untouched = [0, *range(3, POOL)]
@@ -821,7 +842,7 @@ def test_a_non_finite_point_step_fails_only_its_request_at_handoff(bad):
     candidate_ids, scores, anchors = _lattice()
     scores[0, 1] = bad
     out = torch.zeros(2, N, dtype=torch.int32, device="cuda")
-    drafter._walk(candidate_ids, scores, anchors, out)
+    drafter._walk(candidate_ids, scores, anchors, out, step=None)
     assert out[0, 2] == -1 and (out[0, [1, 3]] >= 0).all() and (out[1] >= 0).all()
     slots = torch.tensor([2, 1], device="cuda")
     states.publish_draft_window(slots, out, proposed=True)
@@ -836,16 +857,16 @@ def test_the_point_walk_replays_in_a_cuda_graph():
     drafter, _ = _greedy_dflash2("cuda")
     candidate_ids, scores, anchors = _lattice()
     out = torch.zeros(2, N, dtype=torch.int32, device="cuda")
-    drafter._walk(candidate_ids, scores, anchors, out)
+    drafter._walk(candidate_ids, scores, anchors, out, step=None)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        drafter._walk(candidate_ids, scores, anchors, out)
+        drafter._walk(candidate_ids, scores, anchors, out, step=None)
     fresh_ids, fresh_scores, _ = _lattice(seed=1)
     candidate_ids.copy_(fresh_ids)
     scores.copy_(fresh_scores)
     graph.replay()
     expected = torch.zeros_like(out)
-    drafter._walk(fresh_ids, fresh_scores, anchors, expected)
+    drafter._walk(fresh_ids, fresh_scores, anchors, expected, step=None)
     assert torch.equal(out, expected)
 
 
@@ -887,6 +908,7 @@ def test_unbound_selector_refuses_to_publish_a_greedy_chain():
             torch.empty(1, STEPS, K, K),
             torch.zeros(1),
             torch.empty(1, N),
+            step=None,
         )
 
 
