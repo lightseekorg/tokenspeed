@@ -403,6 +403,7 @@ def test_stage1_rejects_rows_past_32_bit_offsets() -> None:
             b_layout=prefill_stage1.B_LAYOUT_GDOT128.value,
             num_warps=2,
             wide_tile=False,
+            stream_weights=False,
         )
 
 
@@ -461,6 +462,7 @@ def _stage1(
         output_k=INTER,
         source_tokens=tokens,
         **activation,
+        stream_weights=False,
     )
     return data, out_scales
 
@@ -703,6 +705,7 @@ def test_wide_stage1_tile_rejects_what_it_does_not_serve(
             ),
             num_warps=num_warps,
             wide_tile=True,
+            stream_weights=False,
         )
 
 
@@ -766,6 +769,7 @@ def _stage2(
         a_format="e2m1",
         wide_tile=wide_tile,
         out_initialized=False,
+        stream_weights=False,
     )
     return result.view(torch.int16)
 
@@ -1043,6 +1047,7 @@ def test_wide_stage2_tile_rejects_what_it_does_not_serve(
             a_format="e2m1",
             wide_tile=True,
             out_initialized=False,
+            stream_weights=False,
         )
 
 
