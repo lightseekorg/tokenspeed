@@ -21,27 +21,34 @@ Both direct decode and E2M1 package prefill accept token-ordered, prequantized
 activations. Package prefill reuses their packed data and gathers the existing
 CDNA4 scales into route order instead of quantizing the BF16 input again.
 
-Route-tiled GEMMs group each expert's routes into small tiles and preserve
-token/slot order for intermediates and outputs, so each expert's weights are
-read once however many tokens route to it. Matrix dimensions, top-k and expert
-counts are explicit kernel parameters. Up to a route capacity of 128 rows,
-each stage 1 program groups the routes itself from the top-k IDs, splitting
-each expert's routes in route order into tiles of at most `block_m` routes,
-so no separate launch builds them; above that, one grouping launch
-(`gluon_mxfp4_moe_route_groups_gfx950`) builds the groups and stage 1 reads
-them (`PREGROUPED`). `block_m` is 16, except on EP4 from 96 rows, where it is
-32 because popular experts outgrow one 16-route tile. Stage 1 writes the route map and the grouping as
-`(start, count, expert)` descriptors, which stage 2 reads. The grouping is sized by a power-of-two route capacity no
-smaller than the row count (a token's top-k expert IDs are distinct, so an
-expert gets at most one route per row); all row counts sharing a capacity reuse
-one compilation. The GEMMs run a fixed persistent grid over the device-side
-group count and have no row-dependent compile-time parameters.
+Route-tiled GEMMs read an expert's weights once per route tile and preserve
+token/slot order for intermediates and outputs. Each token has distinct top-k
+expert IDs, so an expert gets at most one route per token. A power-of-two
+route capacity bounds the token count. Up to capacity 128 each stage 1
+program groups the routes itself from the top-k IDs. For larger capacities,
+one grouping launch (`gluon_mxfp4_moe_route_groups_gfx950`) builds the
+groups and stage 1 reads them (`PREGROUPED`). The grouping step writes
+the route map and `(start, count, expert)` descriptors for stage 2.
+
+The tile height (`block_m`) is 16 routes, except on EP4 from 56 rows,
+where popular experts benefit from 32-route tiles. At capacity 64, EP4
+uses separate specializations for 17-55 and 56-64 rows. Stage 1 also
+specializes on capacity, while stage 2 shares one specialization across
+56-128 rows. The GEMMs run a fixed grid over the device-side group count.
 `fused/tuning.py:_ROUTE_TILE_CONFIGS` sets which shapes and rows take this path
 and each GEMM's tile widths, waves, and how many K tiles' loads it keeps in
 flight ahead of the MFMA (`PREFETCH_TILES`); the direct decode stage 1 takes
 its depth per shape from `_DIRECT_STAGE1_PREFETCH_TILES`. Neither changes the
 K accumulation order, so every schedule, and the direct decode and staged
 package paths that serve the other rows, produce bitwise-identical results.
+
+With 256 experts and intermediate width 512 per rank, both route-tiled
+GEMMs load two weight scales per lane from one aligned word at 17-128
+rows. With 64 local experts and intermediate width 4096, the gate/up
+projection does this at 56-256 rows and the down projection at 56-128
+rows. The CDNA4 swizzle puts the two 128-element K steps two bytes
+apart. Misaligned scales keep individual byte loads. Activation scales
+and the order of the scaled matrix products are unchanged.
 
 The package prefill also runs as two calls split at the intermediate:
 `gluon_mxfp4_sorted_gate_up_gfx950` writes sorted E2M1 rows into a caller
