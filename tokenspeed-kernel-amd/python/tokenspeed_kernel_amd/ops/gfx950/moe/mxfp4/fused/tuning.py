@@ -43,9 +43,9 @@ class _GroupedMoEConfig(NamedTuple):
     ``wide_tiles`` runs E2M1 package prefill on the wide tiles: stage 1's
     64- or 128-row x 128-output tile and, in reduce mode on 64-row sort
     blocks, stage 2's 64 x 256 x 256 tile. Both keep every output element's
-    K order, so they write the bits the general kernels write; only shapes
-    whose table rows set it take them (``_stage1_wide_tile``,
-    ``_stage2_wide_tile``).
+    K order, so they write the bits the general kernels write. The grouped
+    and sorted tables request wide tiles. Each launch also checks eligibility
+    with ``_stage1_wide_tile`` or ``_stage2_wide_tile``.
     """
 
     block_m: int
@@ -174,6 +174,29 @@ _GROUPED_MOE_CONFIGS = {
         ),
     )
     for local_experts in (32, 64)
+}
+
+# Sorted prefill keyed by hidden width, local intermediate width, experts, top-k.
+# TP8 gathers eight 512-column slices before down. The ordinary deferred
+# path has the same gate/up shape but only a 512-wide down K.
+_SORTED_MOE_CONFIGS = {
+    # On one MI355X the projection pair ran faster on recorded routes at
+    # 2049, 2062, 3072, 4096, 4097, 6144 and 8192 rows. Start where the
+    # density heuristic switches to 128-row sort blocks. Below that boundary
+    # the gains varied by layer, including a regression at 1536 rows.
+    (4096, 512, 256, 8): (
+        (
+            2049,
+            8192,
+            _GroupedMoEConfig(
+                64,
+                2,
+                use_minimum_route_chunks=False,
+                runtime_rows=False,
+                wide_tiles=True,
+            ),
+        ),
+    ),
 }
 
 # SiTU package prefill, same key and entries; rows outside every range keep the
@@ -593,20 +616,11 @@ def _select_sorted_moe_config(
     swiglu_args: tuple[float, float, float],
 ) -> _GroupedMoEConfig:
     """Choose the shared sort and GEMM tiles for the two sorted calls."""
-    # TP8 gathers eight 512-column slices before the down GEMM. The ordinary
-    # deferred path has the same gate/up shape but only a 512-wide down K.
-    if (
-        (hidden_dim, inter_dim, num_experts, top_k) == (4096, 512, 256, 8)
-        and swiglu_args == (1.0, 0.0, 0.0)
-        and 2049 <= rows <= 8192
-    ):
-        return _GroupedMoEConfig(
-            64,
-            2,
-            use_minimum_route_chunks=False,
-            runtime_rows=False,
-            wide_tiles=True,
-        )
+    if swiglu_args == (1.0, 0.0, 0.0):
+        shape = (hidden_dim, inter_dim, num_experts, top_k)
+        for min_rows, max_rows, config in _SORTED_MOE_CONFIGS.get(shape, ()):
+            if min_rows <= rows <= max_rows:
+                return config
     return _select_grouped_moe_config(
         rows,
         hidden_dim=hidden_dim,
