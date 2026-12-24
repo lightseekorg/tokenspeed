@@ -22,14 +22,13 @@
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -112,7 +111,7 @@ def _inputs(seed: int, rows: int, present):
     return (b, h, alpha, beta), hp, pre_gain, w, bias
 
 
-def _worker(me: int, port: int, rows: int, present) -> None:
+def _worker(me: int, init_method: str, rows: int, present) -> None:
     """Three routing launches against the reference. ``present``: None for
     the whole TP8 group; or the two rank programs that run (process ``me``
     runs ``present[me]``) with the zero-shard router of :func:`_inputs`,
@@ -121,7 +120,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=WORLD if present is None else len(present),
         timeout=timedelta(seconds=300),
@@ -234,15 +233,13 @@ def _worker(me: int, port: int, rows: int, present) -> None:
 
 
 def _spawn(rows: int, present) -> None:
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(
-        _worker,
-        args=(port, rows, present),
-        nprocs=WORLD if present is None else len(present),
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _worker,
+            args=(init_method, rows, present),
+            nprocs=WORLD if present is None else len(present),
+            join=True,
+        )
 
 
 @pytest.mark.parametrize("rows", [1, 8])

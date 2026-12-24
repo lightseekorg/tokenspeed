@@ -445,6 +445,11 @@ def _admit_on_rank(rank, rendezvous, metadata, cached):
             replacement.buf[:] = b"new"
             replacement.close()
         dist.barrier()
+        second, _ = plane._items[2]
+        assert torch.equal(
+            second.feature, torch.arange(12, dtype=torch.float32).reshape(3, HIDDEN)
+        )
+        del second
         plane.release([2])
         if cached:
             plane.apply_cache([], [(1, 0)], None, [], [])
