@@ -82,6 +82,8 @@ class DFlash2(DFlash):
 
     #: Built in wire_target from the wired head's shard geometry.
     candidate_topk: VocabParallelTopK | None = None
+    _shares_dp_head: bool = False
+    _use_dp_shared_topk: bool = False
     # The walk samples each step from the selector's q and records it.
     supports_speculative_sampling = True
 
@@ -110,6 +112,7 @@ class DFlash2(DFlash):
         self.final_logit_softcapping = self.model.final_logit_softcapping
         self.candidate_logits_processor: LogitsProcessor | None = None
         self.candidate_topk: VocabParallelTopK | None = None
+        self._use_dp_shared_topk = False
 
         # The walk's per-request sampling parameters. Until the flag binds the
         # verifier's pools (bind_sampling_backend), every row reads row 0 of
@@ -202,6 +205,20 @@ class DFlash2(DFlash):
             self._replicate_head_over_attention_dp()
             return
         super()._configure_target_head()
+        if self._shares_dp_head:
+            head = self.lm_head
+            if int(head.num_added_embeddings) != 0:
+                raise ValueError(
+                    "DFlash2 does not support an added-vocabulary LM head under "
+                    "--lm-head-tp-size > 1 with attention DP"
+                )
+            draft_vocab = int(self.model.config.vocab_size)
+            target_vocab = int(head.org_vocab_size)
+            if draft_vocab > target_vocab:
+                raise ValueError(
+                    f"DFlash2 draft vocabulary ({draft_vocab}) exceeds the "
+                    f"shared target LM head ({target_vocab})"
+                )
 
     @override
     def on_target_weights_updated(self) -> None:
@@ -241,6 +258,7 @@ class DFlash2(DFlash):
             dp_sampling_enabled=processor.dp_sampling_enabled,
             fp8_weight=self.model.fp8_head,
         )
+        self._use_dp_shared_topk = self._plan_dp_shared_topk()
         monokernels = self.model.monokernel_state
         if monokernels is not None:
             # --decode-monokernel: the top 16 and the selector of the blocks
@@ -280,33 +298,36 @@ class DFlash2(DFlash):
             target_hidden, target_positions, target_cache_locs, decode_only=decode_only
         )
 
-    def _can_use_dp_shared_topk(self) -> bool:
-        """Whether cross-DP shared drafting can select top-k per vocab shard."""
+    def _plan_dp_shared_topk(self) -> bool:
+        """Whether cross-DP shared drafting can select top-k per vocab shard.
+
+        Decided once at wiring from group-wide head totals so every rank in
+        ``tp_group`` always takes the same collective path.
+        """
         processor = self.candidate_logits_processor
         head = self.lm_head
-        shard = getattr(head, "shard_indices", None)
         if (
             not self._shares_dp_head
             or processor is None
             or processor._row_replicas != 1
             or processor.tp_size <= 1
             or processor.tp_group is None
-            or shard is None
             or not hasattr(head, "weight")
         ):
             return False
-        num_org = int(shard.num_org_elements)
         vocab_size = int(processor.config.vocab_size)
         if not vocab_topk_merge_supports(processor.tp_size, self.selector_top_k):
             return False
         if vocab_size > _MAX_EXACT_ID:
             return False
+        per_partition = int(head.num_embeddings_per_partition)
         return (
-            int(shard.num_added_elements) == 0
-            and int(shard.num_org_elements_padded) == num_org
-            and num_org >= self.selector_top_k
-            and num_org * processor.tp_size == vocab_size
-            and int(shard.org_vocab_start_index) == num_org * processor.tp_rank
+            int(head.num_added_embeddings) == 0
+            and int(head.org_vocab_size) == vocab_size
+            and int(head.num_embeddings) == vocab_size
+            and int(head.num_embeddings_padded) == vocab_size
+            and per_partition >= self.selector_top_k
+            and per_partition * processor.tp_size == vocab_size
         )
 
     def _project_shared_shard_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -338,7 +359,7 @@ class DFlash2(DFlash):
         flat_hidden = proposal_hidden.reshape(own_tokens, hidden)
         top_k = self.selector_top_k
 
-        if self._can_use_dp_shared_topk() and flat_hidden.is_cuda:
+        if self._use_dp_shared_topk and flat_hidden.is_cuda:
             token_counts = [count * num_steps for count in counts]
             total_tokens = sum(token_counts)
             group = processor.tp_group

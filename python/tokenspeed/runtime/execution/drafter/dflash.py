@@ -643,7 +643,6 @@ class DFlash(BaseDrafter):
                 f"VocabParallelEmbedding to replicate; got {type(head).__name__}"
             )
         weight = head.weight
-        shard = head.shard_indices
         if weight.dtype not in _REPLICABLE_HEAD_DTYPES:
             # The draft matmuls the gathered rows directly: a packed or scaled
             # weight's bytes are not the vocabulary's values.
@@ -651,7 +650,7 @@ class DFlash(BaseDrafter):
                 "DFLASH replicates only an unquantized LM head for drafting; "
                 f"the target's head holds {weight.dtype} rows"
             )
-        if shard.num_added_elements:
+        if head.num_added_embeddings:
             # An added-vocabulary block sits after this rank's padded org block,
             # so the gathered rows are not one contiguous vocabulary.
             raise ValueError(

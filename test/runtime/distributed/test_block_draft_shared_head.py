@@ -77,10 +77,21 @@ def _worker(rank, rendezvous, runtime_kind):
     set_global_backend(NcclBackend())
     torch.manual_seed(17)
     vocab, hidden, width, max_bs, pool = 256, 16, 4, 4, 6
-    weights = (
-        (torch.arange(vocab * hidden, device=device).reshape(vocab, hidden) % 17 - 8)
-        / 32
-    ).bfloat16()
+    if runtime_kind == "dflash2":
+        # Non-periodic weights so top-k draws distinct values from both shards
+        # instead of tying inside rank 0's leading slice.
+        gen = torch.Generator(device="cpu").manual_seed(29)
+        weights = (torch.randn(vocab, hidden, generator=gen) * 0.25).to(
+            device=device, dtype=torch.bfloat16
+        )
+    else:
+        weights = (
+            (
+                torch.arange(vocab * hidden, device=device).reshape(vocab, hidden) % 17
+                - 8
+            )
+            / 32
+        ).bfloat16()
     head = ParallelLMHead(
         vocab,
         hidden,
@@ -222,6 +233,9 @@ def _worker(rank, rendezvous, runtime_kind):
     drafter._configure_target_head()
     assert drafter.lm_head is head and drafter.logits_processor is processor
     assert head.weight.numel() == vocab // 2 * hidden
+    if runtime_kind == "dflash2":
+        drafter._use_dp_shared_topk = drafter._plan_dp_shared_topk()
+        assert drafter._use_dp_shared_topk is True
     pools = SpeculativeSamplingPools(
         temperature=torch.ones(pool + 1, device=device),
         top_k=torch.full((pool + 1,), vocab, device=device, dtype=torch.int32),
@@ -237,6 +251,7 @@ def _worker(rank, rendezvous, runtime_kind):
         vocab_map=None,
         device=device,
     )
+    seen_dflash2_shards: set[int] = set()
     for sampled in (False, True):
         drafter.draft_sampler = sampler if sampled else None
         for counts in ([2, 1], [2, 0], [0, 2], [0, 0], [2, 2]):
@@ -268,6 +283,26 @@ def _worker(rank, rendezvous, runtime_kind):
                 global_num_tokens=counts,
                 all_decode_or_idle=True,
             )
+            if runtime_kind == "dflash2" and sum(counts) > 0 and not sampled:
+                # Directly verify exchanged (ids, unary) against the full-vocab top-k.
+                cand_ids, cand_vals = drafter._dp_shared_candidates(
+                    hidden_rows[:, 1:].contiguous(), counts, counts
+                )
+                if rows:
+                    ref_logits = (
+                        hidden_rows[:, 1:].reshape(-1, hidden) @ weights.T
+                    ).float()
+                    ref_ids = torch.argsort(
+                        ref_logits.cpu(), dim=-1, descending=True, stable=True
+                    )[:, : drafter.selector_top_k].to(device)
+                    ref_vals = ref_logits.gather(-1, ref_ids)
+                    assert torch.equal(cand_ids, ref_ids)
+                    assert torch.equal(cand_vals, ref_vals)
+                    assert (cand_vals[:, 0] > cand_vals[:, -1]).all()
+                    if (cand_ids < vocab // 2).any():
+                        seen_dflash2_shards.add(0)
+                    if (cand_ids >= vocab // 2).any():
+                        seen_dflash2_shards.add(1)
             if rows:
                 drafter._sample_native_block(
                     hidden_rows, block_ids, actual, base_ctx=ctx
@@ -360,6 +395,8 @@ def _worker(rank, rendezvous, runtime_kind):
                     graph.reset()
                     del graph
             dist.barrier()
+    if runtime_kind == "dflash2":
+        assert seen_dflash2_shards == {0, 1}
     torch.cuda.synchronize()
     dist.destroy_process_group()
 
