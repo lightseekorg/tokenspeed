@@ -547,9 +547,14 @@ def _spawn(worker, nprocs: int, *args) -> None:
         (16, False, None, None, 8),
         (16, False, None, None, 13),
         (16, False, None, None, 56),
+        # A partial final lane below 64 and both sides of the tail handoff
+        # exercise the 16-row table with different sets of owner picks.
+        (16, False, None, None, 63),
         (16, False, None, None, 64),
         (16, False, None, None, 65),
         (16, False, None, None, 72),
+        (16, False, None, None, 76),
+        (16, False, None, None, 77),
         (16, False, None, None, 100),
         (16, False, None, None, 128),
     ],

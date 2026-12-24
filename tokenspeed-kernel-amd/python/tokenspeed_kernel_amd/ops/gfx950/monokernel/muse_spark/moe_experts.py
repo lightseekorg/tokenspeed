@@ -1244,7 +1244,13 @@ def ex1_poll_routes(mb, task, task2, active, STAGE: gl.constexpr):
     NP: gl.constexpr = RP * TOP_K
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
     pk = gl.arange(0, NP, lanes)
-    tl: gl.constexpr = _table_layout(RP, nw)
+    # At 16 rows, use all eight waves to load the 128 by 16 table once.
+    # Each thread reads four adjacent words. lane_slots gathers from LDS.
+    tl: gl.constexpr = (
+        gl.BlockedLayout([1, 4], [16, 4], [nw, 1], [1, 0])
+        if R == 16 and not schedule.has_stage(mb.plan, "exr")
+        else _table_layout(RP, nw)
+    )
     tp = gl.arange(0, NP, gl.SliceLayout(1, tl))[:, None]
     tr = gl.arange(0, RP, gl.SliceLayout(0, tl))[None, :]
     i = gl.arange(0, 2, lanes)
