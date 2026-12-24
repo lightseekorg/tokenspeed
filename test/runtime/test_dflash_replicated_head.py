@@ -164,6 +164,7 @@ def _drafter(
     processor: LogitsProcessor,
     *,
     draft_vocab_size: int = _VOCAB,
+    monokernel: bool = True,
 ) -> DFlash2:
     """A drafter holding just the state the method under test reads.
 
@@ -174,9 +175,28 @@ def _drafter(
     drafter = DFlash2.__new__(DFlash2)
     drafter.input_buffers = SimpleNamespace(max_bs=4)
     drafter.model = _DraftModel(draft_vocab_size)
+    drafter.model.monokernel_state = object() if monokernel else None
     drafter.lm_head = head
     drafter.logits_processor = processor
     return drafter
+
+
+def test_dflash2_shares_cross_dp_target_head_without_monokernels(
+    gather_shards,
+) -> None:
+    """Without monokernels, DFlash2 shares the target's cross-DP head shards
+    instead of replicating a full-vocabulary copy on every DP rank."""
+    head, _ = _target_head(0, _TP)
+    processor = _processor(_TP, dp_lm_head_tp=True)
+    drafter = _drafter(head, processor, monokernel=False)
+
+    drafter._configure_target_head()
+
+    assert drafter._shares_dp_head is True
+    assert drafter._head_max_bs == 4 * _TP
+    assert drafter.lm_head is head
+    assert drafter.logits_processor is processor
+    assert gather_shards["calls"] == 0
 
 
 @pytest.fixture

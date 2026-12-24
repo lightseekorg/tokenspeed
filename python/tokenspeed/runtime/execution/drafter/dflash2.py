@@ -44,13 +44,29 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.gemm import mv_fp8_weight
+from tokenspeed_kernel.ops.sampling import (
+    vocab_shard_topk,
+    vocab_shard_topk_supports,
+    vocab_topk_merge,
+    vocab_topk_merge_supports,
+)
 from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path
 from typing_extensions import override
 
+from tokenspeed.runtime.distributed.comm_manager import dp_group_row_counts
+from tokenspeed.runtime.distributed.comm_ops import (
+    all_to_all_single,
+    token_all_gather_rows,
+)
+from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
-from tokenspeed.runtime.layers.vocab_parallel_topk import VocabParallelTopK
+from tokenspeed.runtime.layers.vocab_parallel_topk import (
+    _MAX_EXACT_ID,
+    VocabParallelTopK,
+)
 from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import takes_head
 from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ
@@ -179,10 +195,13 @@ class DFlash2(DFlash):
 
     @override
     def _configure_target_head(self) -> None:
-        """The candidate selector consumes local full-vocabulary rows."""
-        self._shares_dp_head = False
-        self._head_max_bs = int(self.input_buffers.max_bs)
-        self._replicate_head_over_attention_dp()
+        """Share a cross-DP target head unless monokernels need a local replica."""
+        if getattr(self.model, "monokernel_state", None) is not None:
+            self._shares_dp_head = False
+            self._head_max_bs = int(self.input_buffers.max_bs)
+            self._replicate_head_over_attention_dp()
+            return
+        super()._configure_target_head()
 
     @override
     def on_target_weights_updated(self) -> None:
@@ -261,6 +280,184 @@ class DFlash2(DFlash):
             target_hidden, target_positions, target_cache_locs, decode_only=decode_only
         )
 
+    def _can_use_dp_shared_topk(self) -> bool:
+        """Whether cross-DP shared drafting can select top-k per vocab shard."""
+        processor = self.candidate_logits_processor
+        head = self.lm_head
+        shard = getattr(head, "shard_indices", None)
+        if (
+            not self._shares_dp_head
+            or processor is None
+            or processor._row_replicas != 1
+            or processor.tp_size <= 1
+            or processor.tp_group is None
+            or shard is None
+            or not hasattr(head, "weight")
+        ):
+            return False
+        num_org = int(shard.num_org_elements)
+        vocab_size = int(processor.config.vocab_size)
+        if not vocab_topk_merge_supports(processor.tp_size, self.selector_top_k):
+            return False
+        if vocab_size > _MAX_EXACT_ID:
+            return False
+        return (
+            int(shard.num_added_elements) == 0
+            and int(shard.num_org_elements_padded) == num_org
+            and num_org >= self.selector_top_k
+            and num_org * processor.tp_size == vocab_size
+            and int(shard.org_vocab_start_index) == num_org * processor.tp_rank
+        )
+
+    def _project_shared_shard_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project gathered draft rows onto this rank's LM-head shard."""
+        fp8_head = getattr(self.model, "fp8_head", None)
+        if fp8_head is not None:
+            weight, scale = fp8_head
+            return mv_fp8_weight(hidden_states, weight, scale)
+        return self.candidate_logits_processor._project_logits(
+            hidden_states, self.lm_head, None
+        )
+
+    def _dp_shared_candidates(
+        self,
+        proposal_hidden: torch.Tensor,
+        counts: list[int],
+        global_bs: list[int],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute this rank's top-k candidates over a cross-DP sharded head.
+
+        Every rank in the head's TP group (including idle ranks with 0 rows)
+        must enter this method together so the collectives complete.
+        """
+        processor = self.candidate_logits_processor
+        if processor is None:
+            raise RuntimeError("DFlash2 must be wired to the target before drafting.")
+        rows, num_steps, hidden = proposal_hidden.shape
+        own_tokens = rows * num_steps
+        flat_hidden = proposal_hidden.reshape(own_tokens, hidden)
+        top_k = self.selector_top_k
+
+        if self._can_use_dp_shared_topk() and flat_hidden.is_cuda:
+            token_counts = [count * num_steps for count in counts]
+            total_tokens = sum(token_counts)
+            group = processor.tp_group
+            tp_size = processor.tp_size
+            shard = self.lm_head.shard_indices
+            num_org = int(shard.num_org_elements)
+            vocab_start = int(shard.org_vocab_start_index)
+
+            gathered_hidden = token_all_gather_rows(flat_hidden, group, token_counts)
+            logits = self._project_shared_shard_logits(gathered_hidden)[:, :num_org]
+            staged = torch.empty(
+                (total_tokens, 2 * top_k), dtype=torch.float32, device=logits.device
+            )
+            logit_scale = (
+                None if processor.logit_scale == 1.0 else processor.logit_scale
+            )
+            if vocab_shard_topk_supports(logits.dtype, num_org, top_k):
+                vocab_shard_topk(
+                    logits,
+                    top_k,
+                    logit_scale,
+                    vocab_start,
+                    staged,
+                    softcap=None,
+                    softcap_form=None,
+                    vocab_mask=None,
+                    values_out=None,
+                    halo_out=None,
+                )
+            else:
+                scaled = logits if logit_scale is None else logits * logit_scale
+                values, ids = torch.topk(scaled, top_k, dim=-1, sorted=False)
+                staged[:, :top_k].copy_(values)
+                torch.add(ids, float(vocab_start), out=staged[:, top_k:])
+
+            received = staged.new_empty((tp_size * own_tokens, 2 * top_k))
+            even = all(count == own_tokens for count in token_counts)
+            all_to_all_single(
+                received,
+                staged,
+                group,
+                output_split_sizes=None if even else [own_tokens] * tp_size,
+                input_split_sizes=None if even else token_counts,
+            )
+            if own_tokens == 0:
+                return (
+                    torch.empty((0, top_k), dtype=torch.int64, device=logits.device),
+                    torch.empty((0, top_k), dtype=torch.float32, device=logits.device),
+                )
+            pairs = received.view(tp_size, own_tokens, 2 * top_k)
+            candidate_ids = torch.empty(
+                (own_tokens, top_k), dtype=torch.int64, device=logits.device
+            )
+            values = torch.empty(
+                (own_tokens, top_k), dtype=torch.float32, device=logits.device
+            )
+            vocab_topk_merge(
+                pairs, top_k, processor.final_logit_softcapping, candidate_ids, values
+            )
+            return candidate_ids, values
+
+        metadata = LogitsMetadata(
+            forward_mode=ForwardMode.DECODE,
+            query_shard=None,
+            all_decode_or_idle=True,
+            global_num_tokens=[count * num_steps for count in global_bs],
+        )
+        logits = processor._get_logits(
+            flat_hidden,
+            self.lm_head,
+            metadata,
+            require_full_vocab=True,
+        )
+        if own_tokens == 0:
+            return (
+                torch.empty((0, top_k), dtype=torch.int64, device=logits.device),
+                torch.empty((0, top_k), dtype=torch.float32, device=logits.device),
+            )
+        unary_logits, candidate_ids = torch.topk(logits, top_k, dim=-1, sorted=False)
+        return candidate_ids, unary_logits.float()
+
+    @override
+    def _sample_native_block(
+        self,
+        draft_hidden: torch.Tensor,
+        block_ids: torch.Tensor,
+        next_tokens: torch.Tensor,
+        *,
+        base_ctx: ForwardContext | None,
+    ) -> torch.Tensor:
+        if not self._shares_dp_head:
+            return self._sample_block(draft_hidden, block_ids, next_tokens)
+        if base_ctx is None:
+            raise ValueError(
+                "Shared drafting requires the target forward's batch counts"
+            )
+        processor = self.candidate_logits_processor
+        if processor is None:
+            raise RuntimeError("DFlash2 must be wired to the target before drafting.")
+        group = processor.tp_group
+        rows = draft_hidden.shape[0]
+        counts = dp_group_row_counts(
+            base_ctx.global_bs, group, group[processor.tp_rank], rows
+        )
+        if sum(counts) == 0:
+            return next_tokens
+        proposal_hidden = draft_hidden[:, 1:, :].contiguous()
+        block_candidates = self._dp_shared_candidates(
+            proposal_hidden, counts, base_ctx.global_bs
+        )
+        if rows == 0:
+            return next_tokens
+        return self._sample_block(
+            draft_hidden,
+            block_ids,
+            next_tokens,
+            block_candidates=block_candidates,
+        )
+
     def _compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -281,14 +478,21 @@ class DFlash2(DFlash):
         return candidate_ids, unary_logits.float()
 
     def _block_candidates(
-        self, hidden_states: torch.Tensor, block_ids: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        block_ids: torch.Tensor,
+        *,
+        block_candidates: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return the candidate IDs, unary scores and anchor for each block."""
         batch_size, num_steps, _ = hidden_states.shape
         anchors = block_ids[:, 0].to(torch.int64).clamp(0, self.draft_vocab_size - 1)
-        ids, unary = self._compute_candidates(
-            hidden_states.reshape(-1, self.hidden_size)
-        )
+        if block_candidates is None:
+            ids, unary = self._compute_candidates(
+                hidden_states.reshape(-1, self.hidden_size)
+            )
+        else:
+            ids, unary = block_candidates
         ids = ids.view(batch_size, num_steps, self.selector_top_k)
         return ids, unary.view_as(ids), anchors
 
@@ -298,6 +502,8 @@ class DFlash2(DFlash):
         draft_hidden: torch.Tensor,
         block_ids: torch.Tensor,
         next_tokens: torch.Tensor,
+        *,
+        block_candidates: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         hidden_states = draft_hidden[:, 1:, :]
         batch_size, num_steps, _ = hidden_states.shape
@@ -316,7 +522,7 @@ class DFlash2(DFlash):
             scores = scores.view(batch_size, num_steps, top_k, top_k)
         else:
             candidate_ids, unary_logits, anchor_token_ids = self._block_candidates(
-                hidden_states, block_ids
+                hidden_states, block_ids, block_candidates=block_candidates
             )
             scores = self.candidate_selector(
                 candidate_ids,
