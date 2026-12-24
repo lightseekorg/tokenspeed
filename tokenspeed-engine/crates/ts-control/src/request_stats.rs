@@ -219,9 +219,12 @@ fn ms(end: f64, start: f64) -> f64 {
 
 /// The accepted tokens per verify a finished request averaged
 /// (`accept_draft_tokens`): its tokens but the first over its verify rounds.
+/// Requests without a verify round have no average.
 pub fn accept_draft_tokens(state: &RequestState) -> Option<f64> {
-    (state.spec_verify_ct > 0)
-        .then(|| (state.output_ids.len() as f64 - 1.0) / state.spec_verify_ct as f64)
+    if state.spec_verify_ct <= 0 {
+        return None;
+    }
+    Some((state.output_ids.len() as f64 - 1.0) / state.spec_verify_ct as f64)
 }
 
 /// `Req: {rid} Finish! Accept_num_tokens_avg: {avg}`.
@@ -423,6 +426,13 @@ mod tests {
         );
         assert_eq!(zero.mark(PdMilestone::Bootstrapped, start), None);
         assert!(PdTimings::new(crate::output::Role::Plain, start).is_none());
+    }
+
+    #[test]
+    fn no_acceptance_average_without_a_verify_round() {
+        let mut state = RequestState::new(vec![1], 8, BTreeSet::new(), true, None, false);
+        state.output_ids.push(2);
+        assert_eq!(accept_draft_tokens(&state), None);
     }
 
     #[test]

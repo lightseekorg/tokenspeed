@@ -539,6 +539,12 @@ loads only its own rows from the checkpoint. With
 `--load-format runai_streamer`, it range-reads only those rows from a `gs://`
 or `s3://` checkpoint.
 
+For both HBM and host NUMA tables, each GPU converts its own rows in place
+to the MXFP8 activation format before publication when all instances use
+MXFP8 for that layer's WKV input. Lookups then copy the codes and scales
+directly. If any instance needs BF16 rows, the group keeps the original
+checkpoint representation for that layer.
+
 A store that has admitted a full group rejects later workers. To replace a
 worker or reload weights, restart the whole group with a fresh store.
 
