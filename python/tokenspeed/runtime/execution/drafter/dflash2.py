@@ -408,6 +408,11 @@ class DFlash2(DFlash):
         """
         if self.draft_sampler is None:
             self._walk(candidate_ids, scores, anchor_token_ids, out, step=step)
+            if self._point_rows is not None:
+                # A point step stores -1 for a non-finite score row. Keep it
+                # in out so the round is rejected, but return an ID the head
+                # can look up, as load_round_inputs does.
+                return out[:, step + 1].clamp_min(0)
         else:
             if step == 0:
                 out[:, 0].copy_(anchor_token_ids)

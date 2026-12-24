@@ -820,6 +820,20 @@ def test_the_per_step_point_walk_matches_the_whole_chain():
             lane = (ids[:, step] == token[:, None]).int().argmax(dim=1)
         assert torch.equal(stepped, whole)
 
+    # A non-finite last step keeps -1 in the block but returns a valid ID.
+    ids, scores, anchors = _lattice(0)
+    scores[1, STEPS - 1] = float("nan")
+    stepped = torch.zeros(2, N, dtype=torch.int32, device="cuda")
+    lane = torch.zeros_like(batch)
+    for step in range(STEPS):
+        token = drafter._sample_candidate_step(
+            ids, scores[batch, step, lane], anchors, stepped, step=step
+        )
+        lane = (ids[:, step] == token[:, None]).int().argmax(dim=1)
+    assert stepped[1, STEPS] == -1
+    assert token[1] == 0
+    assert token[0] == stepped[0, STEPS]
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_a_point_walk_window_survives_the_pd_handoff():
