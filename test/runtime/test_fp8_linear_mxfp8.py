@@ -196,6 +196,7 @@ def test_prepared_scales_match_the_canonical_path(prepacked_policy) -> None:
         assert torch.equal(shared, out)
 
 
+@pytest.mark.skipif(not current_platform().is_cdna4, reason="requires gfx950 dispatch")
 @pytest.mark.parametrize(
     ("n", "k", "rows"),
     [

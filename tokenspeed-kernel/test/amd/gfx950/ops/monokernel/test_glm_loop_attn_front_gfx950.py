@@ -29,7 +29,11 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from tokenspeed_kernel_amd._triton import gluon, triton  # noqa: E402
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, trace  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
+    mailbox,
+    stuck,
+    trace,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (  # noqa: E402
     attn_layer as front,
 )
@@ -664,15 +668,12 @@ def test_regular_parity_on_dirty_scratch(rows, diagnostic, kind):
         if diagnostic
         else None
     )
-    records = (
-        torch.zeros(
-            (plan.grid * front.NUM_WARPS + 1, mailbox.STUCK_WORDS),
-            dtype=torch.int64,
-            device="cuda",
-        )
+    record = (
+        stuck.stuck_buffer(plan.grid, front.NUM_WARPS, None, 0, 0)
         if diagnostic
         else None
     )
+    records = None if record is None else record.tensor
     for step in range(3):
         if step == 1:
             inputs["positions"] = inputs["positions"].T.contiguous().T
@@ -719,7 +720,7 @@ def test_regular_parity_on_dirty_scratch(rows, diagnostic, kind):
         for i, stage in enumerate(plan.stages):
             ct = (torch.arange(stage.tasks, device="cuda") + stage.base) % plan.grid
             assert torch.all(ticks[ct, i * 4 : i * 4 + 4] != 0)
-        assert torch.count_nonzero(records) == 0
+        assert torch.count_nonzero(records[:-1]) == 0
 
 
 @pytest.mark.parametrize("kind", ["S", "I"])

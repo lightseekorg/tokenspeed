@@ -1193,7 +1193,8 @@ def launch_gluon_glm_loop_attn_front_gfx950(
         if x is not None and (
             x.shape != shape
             or x.dtype != dtype
-            or x.device != device
+            # The stuck records are host memory (``stuck.stuck_buffer``).
+            or (x is not stuck and x.device != device)
             or not x.is_contiguous()
         ):
             raise ValueError(f"expected contiguous buffer {shape} {dtype} on {device}")
