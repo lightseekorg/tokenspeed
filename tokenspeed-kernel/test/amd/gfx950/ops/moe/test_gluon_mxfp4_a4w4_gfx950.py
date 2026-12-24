@@ -34,7 +34,7 @@ from tokenspeed_kernel.ops.activation.triton import (
     moe_finalize_add_shared,
     moe_finalize_gate_add,
 )
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -66,7 +66,7 @@ SHARED_INTER = 256
 
 
 def _weights(
-    seed: int = 0, inter: int = INTER, hidden: int = HIDDEN
+    seed: int = 0, inter: int = INTER, hidden: int = HIDDEN, experts: int = EXPERTS
 ) -> torch.nn.Module:
     g = torch.Generator(device="cuda").manual_seed(seed)
 
@@ -82,16 +82,16 @@ def _weights(
 
     w = torch.nn.Module()
     w.w13_weight = torch.nn.Parameter(
-        codes(EXPERTS, 2 * inter, hidden // 2), requires_grad=False
+        codes(experts, 2 * inter, hidden // 2), requires_grad=False
     )
     w.w13_weight_scale = torch.nn.Parameter(
-        scales(EXPERTS, 2 * inter, hidden // 32), requires_grad=False
+        scales(experts, 2 * inter, hidden // 32), requires_grad=False
     )
     w.w2_weight = torch.nn.Parameter(
-        codes(EXPERTS, hidden, inter // 2), requires_grad=False
+        codes(experts, hidden, inter // 2), requires_grad=False
     )
     w.w2_weight_scale = torch.nn.Parameter(
-        scales(EXPERTS, hidden, inter // 32), requires_grad=False
+        scales(experts, hidden, inter // 32), requires_grad=False
     )
     w.top_k = TOP_K
     w.w13_input_layout = "concatenated"
@@ -149,10 +149,10 @@ def _plan(solution: str | None, inter: int = INTER, hidden: int = HIDDEN) -> dic
     )
 
 
-def _routes(m: int, seed: int = 1, hidden: int = HIDDEN):
+def _routes(m: int, seed: int = 1, hidden: int = HIDDEN, experts: int = EXPERTS):
     g = torch.Generator(device="cuda").manual_seed(seed)
     x = torch.randn(m, hidden, device="cuda", dtype=torch.bfloat16, generator=g)
-    ids = torch.rand(m, EXPERTS, device="cuda", generator=g).topk(TOP_K, dim=-1)
+    ids = torch.rand(m, experts, device="cuda", generator=g).topk(TOP_K, dim=-1)
     weights = torch.softmax(torch.randn(m, TOP_K, device="cuda", generator=g), dim=-1)
     return x, weights, ids.indices.to(torch.int32)
 
@@ -201,6 +201,7 @@ def _launch(
     shared=None,
     swiglu_limit=0.0,
     out=None,
+    deferred_out=None,
 ):
     return mxfp4_gemm.launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
         x,
@@ -215,6 +216,7 @@ def _launch(
         shared=shared,
         prepared=None,
         out=out,
+        deferred_out=deferred_out,
     )
 
 
@@ -502,9 +504,7 @@ def test_block_heights_match(m: int, hot: int, with_shared: bool, monkeypatch) -
     topk_ids[1, 3] = -1
 
     def run(block_m: int):
-        monkeypatch.setattr(
-            mxfp4_gemm, "_select_config", lambda r, e, i: mxfp4_gemm._CONFIGS[block_m]
-        )
+        monkeypatch.setattr(mxfp4_gemm, "_block_m", lambda r, e, i: block_m)
         return _launch(w, x, topk_weights, topk_ids, False, shared)[0]
 
     decode = run(32)
@@ -672,8 +672,9 @@ def test_token_rows_past_int32_gather_offsets_are_rejected() -> None:
 # deferred rows are zero, so the shared-expert finalize needs no row map.
 @pytest.mark.parametrize("m", [6, 600, 1100])
 def test_deferred_routes_finalize_like_the_kernel(m: int) -> None:
+    plan = _plan(None)
     w = _weights()
-    moe_process_weights(_plan(None), w)
+    moe_process_weights(plan, w)
     x, topk_weights, topk_ids = _routes(m, seed=m)
     topk_ids[2] = -1
     topk_ids[4, -1] = EXPERTS
@@ -683,8 +684,21 @@ def test_deferred_routes_finalize_like_the_kernel(m: int) -> None:
 
     expected = _launch(w, x, topk_weights, topk_ids, True)
     fused_gate_sigmoid_mul_add(x, gate_weight, shared, expected)
-    route_out, route_weights, row_map = _launch(w, x, topk_weights, topk_ids, False)
-    assert row_map is None
+    routes, _, _ = _launch(w, x, topk_weights, topk_ids, False)
+    destination = torch.full_like(routes, torch.nan)
+    route_out, route_weights, row_map = moe_apply(
+        plan,
+        x,
+        w,
+        None,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        do_finalize=False,
+        routing_staged=False,
+        deferred_out=destination,
+    )
+    assert row_map is None and route_out is destination
+    assert torch.equal(route_out.view(torch.int16), routes.view(torch.int16))
     torch.testing.assert_close(
         route_out[2 * TOP_K : 3 * TOP_K].abs().max(),
         torch.zeros((), device="cuda", dtype=torch.bfloat16),
@@ -710,10 +724,11 @@ def test_deferred_shared_expert_rows_finalize_like_the_kernel(m: int) -> None:
     topk_ids[3, 1] = EXPERTS
 
     expected = _launch(w, x, topk_weights, topk_ids, True, bank)
+    destination = x.new_full((m * (TOP_K + 1), HIDDEN), torch.nan)
     route_out, route_weights, row_map = _launch(
-        w, x, topk_weights, topk_ids, False, bank
+        w, x, topk_weights, topk_ids, False, bank, deferred_out=destination
     )
-    assert row_map is None and route_out.shape == (m * (TOP_K + 1), HIDDEN)
+    assert row_map is None and route_out is destination
     actual = moe_finalize_add_shared(
         route_out[: m * TOP_K], None, route_weights, route_out[m * TOP_K :], HIDDEN
     )
@@ -812,6 +827,32 @@ def test_rejects_an_unfit_destination() -> None:
             _launch(w, x, topk_weights, topk_ids, out=bad)
     with pytest.raises(ValueError, match="destination"):
         _launch(w, x, topk_weights, topk_ids, do_finalize=False, out=out)
+
+
+def test_deferred_route_replay_replaces_dropped_slots() -> None:
+    w = _weights()
+    moe_process_weights(_plan(None), w)
+    tokens = 193
+    x, weights, ids = _routes(tokens)
+    # The activation and destination can share a heap, but no route may
+    # overwrite a live input, including the last row of a strided view.
+    heap = x.new_empty((tokens * (TOP_K + 2), HIDDEN))
+    inputs = heap[: 2 * tokens : 2]
+    inputs.copy_(x)
+    with pytest.raises(ValueError, match="overlap"):
+        _launch(w, inputs, weights, ids, False, deferred_out=heap[tokens:-tokens])
+    destination = heap[2 * tokens :]
+    _launch(w, inputs, weights, ids, False, deferred_out=destination)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _launch(w, inputs, weights, ids, False, deferred_out=destination)
+    for slot in (0, TOP_K - 1):
+        ids[:, slot] = -1
+        destination.fill_(torch.nan)
+        graph.replay()
+        expected, _, _ = _launch(w, inputs, weights, ids, False)
+        assert torch.equal(destination.view(torch.int16), expected.view(torch.int16))
 
 
 def test_out_of_range_expert_contributes_zero() -> None:
@@ -1091,6 +1132,28 @@ def test_persistent_stage2_matches_chunked_programs(
     )
 
 
+def test_quad_major_block_scales_match_streamed_decode(monkeypatch) -> None:
+    """Both block consumers must read the same scales as linear decode."""
+    inter = 1024
+    w = _weights(inter=inter)
+    moe_process_weights(_plan(None, inter=inter), w)
+    x, weights, ids = _skewed_routes(193, 2, seed=7)
+    ids[0, -1] = -1
+
+    def routes():
+        return _launch(w, x, weights, ids, do_finalize=False)[0].view(torch.int16)
+
+    # Streamed decode uses the same stage 1 with 16-row blocks but expects
+    # linear scale bytes. The hot experts span multiple chunks.
+    _stream_stage1(monkeypatch)
+    monkeypatch.setattr(mxfp4_gemm, "_DECODE_STREAM_MAX_ROUTES_PER_EXPERT", 32)
+    expected = routes()
+    monkeypatch.setattr(mxfp4_gemm, "_DECODE_MAX_ROUTES", 0)
+    assert torch.equal(routes(), expected)
+    monkeypatch.setattr(mxfp4_gemm, "_PERSISTENT_S2_ROUTES_PER_EXPERT", 0)
+    assert torch.equal(routes(), expected)
+
+
 # Past 128 routes an expert, a width without a persistent down-GEMM tile
 # (I = 320) takes 512-row chunks; the two hot experts' 1100 routes span
 # several chunks of either length, and both lengths give the same bits.
@@ -1150,6 +1213,29 @@ def test_persistent_stage2_batch_sizes_do_not_recompile() -> None:
     ):
         for m in (1030, 1500, 2100):
             run(m)
+    torch.cuda.synchronize()
+
+
+def test_muse_tp4_partial_prefills_reuse_full_prefill_kernels() -> None:
+    w = _weights(inter=1024, hidden=4096, experts=256)
+    moe_process_weights(_plan(None, inter=1024, hidden=4096), w)
+
+    def run(m: int) -> None:
+        x, weights, ids = _routes(m, hidden=4096, experts=256)
+        _launch(w, x, weights, ids, do_finalize=False)
+
+    # At 2081 tokens the padded block bound crosses 512. A chunked down
+    # GEMM would compile a new gate/up kernel to sort those chunks.
+    assert_warmup_covers(
+        (
+            mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_stage1_gfx950,
+            mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_stage2_gfx950,
+            mxfp4_gemm.gluon_mxfp4_a4w4_moe_apply_stage2_persistent_gfx950,
+        ),
+        warm=lambda: run(8192),
+        run=run,
+        sweep=(1537, 2080, 2081, 4095),
+    )
     torch.cuda.synchronize()
 
 

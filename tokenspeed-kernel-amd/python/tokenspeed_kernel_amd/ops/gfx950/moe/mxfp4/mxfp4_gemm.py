@@ -58,7 +58,7 @@ activations through LDS, and a down GEMM that holds 512 W2 columns in
 registers over chunks of up to 128 sorted rows of one expert (512 for the
 largest sets). When their BF16 route outputs outgrow the Infinity Cache,
 stage 2 and the combine alternate over column slices of the output so the
-combine reads them back from the cache. From 128 routes an expert, stage 2 is
+combine reads them back from the cache. For large route sets, stage 2 is
 ``..._stage2_persistent``: ranges of route blocks per program, an expert's
 W2 held in registers across them. The block stages stream W2 non-temporally
 (each program reads its W2 columns once), and W13 too while experts average
@@ -97,6 +97,7 @@ from tokenspeed_kernel_amd._extern import (
     shared_store_i32_masked,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.deferred import validate_deferred_out
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
     _n16_weight_offset,
     _n32_scale_offset,
@@ -112,6 +113,9 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
 )
 
 _MXFP4_BLOCK = gl.constexpr(32)
+# At I=1024 the block stages transfer eight E8M0 scales per lane in two
+# words. The 16-row decode stages keep linear scales.
+_QUAD_SCALE_INTER = gl.constexpr(1024)
 # gfx950 (MI350/MI355) dispatches workgroups round-robin over 8 XCDs.
 _NUM_XCDS = 8
 # Route sets up to this size are grouped by expert in one program of the
@@ -1361,7 +1365,7 @@ def gluon_mxfp4_a4w4_moe_apply_stage1_gfx950(
         num_valid,
         I // 2,
         I // _MXFP4_BLOCK,
-        False,
+        BLOCK_M != _DECODE_TILE and I == _QUAD_SCALE_INTER,
     )
 
 
@@ -1540,6 +1544,25 @@ def _chunk_blocks_one_program(
 
 
 @gluon.jit
+def _stage2_scale_words(is_ptr, offsets, I_SC: gl.constexpr):
+    """Read four consecutive 128-K steps per word from quad-major scales.
+
+    ``offsets`` addresses step zero of each lane in linear bytes. The
+    corresponding word starts at the same row and lane quad. Both callers
+    load whole tiles within the intermediate's padded rows.
+    """
+    gl.static_assert(I_SC % 16 == 0)
+    words = is_ptr.to(gl.pointer_type(gl.uint32))
+    row = offsets // I_SC
+    quad = offsets % I_SC
+    start = row * (I_SC // 4) + quad * (I_SC // 16)
+    scales = ()
+    for j in gl.static_range(I_SC // 16):
+        scales += (gl.amd.cdna4.buffer_load(words, start + j),)
+    return scales
+
+
+@gluon.jit
 def _stage2_load_chunk_tile(
     row0,
     iq_ptr,
@@ -1566,6 +1589,8 @@ def _stage2_load_chunk_tile(
     ask = gl.arange(0, 4, gl.SliceLayout(0, a_scale_l))
     asm = gl.arange(0, 16, gl.SliceLayout(1, a_scale_l))
     as_off = (row0 + asm)[:, None] * I_SC + ask[None, :]
+    if I == _QUAD_SCALE_INTER:
+        scale_words = _stage2_scale_words(is_ptr, as_off, I_SC)
     a_bufs = ()
     for kt in gl.static_range(gl.cdiv(I, 128)):
         a = gl.amd.cdna4.buffer_load(
@@ -1574,12 +1599,15 @@ def _stage2_load_chunk_tile(
             mask=(ak + kt * 64 < I_PK)[None, :] & (am >= 0)[:, None],
             other=0,
         )
-        a_s = gl.amd.cdna4.buffer_load(
-            is_ptr,
-            as_off + kt * 4,
-            mask=(ask + kt * 4 < I_SC)[None, :] & (asm >= 0)[:, None],
-            other=127,
-        )
+        if I == _QUAD_SCALE_INTER:
+            a_s = (scale_words[kt // 4] >> (8 * (kt % 4))).to(gl.uint8)
+        else:
+            a_s = gl.amd.cdna4.buffer_load(
+                is_ptr,
+                as_off + kt * 4,
+                mask=(ask + kt * 4 < I_SC)[None, :] & (asm >= 0)[:, None],
+                other=127,
+            )
         a_bufs += ((a, a_s),)
     cm = gl.arange(0, 16, gl.SliceLayout(1, mfma))
     ids = _block_route_ids(
@@ -1837,10 +1865,13 @@ def _block_expert_vec(
 
 @gluon.jit
 def _stage2_load_a_scales(is_ptr, as_off, row0, I_SC: gl.constexpr, NK: gl.constexpr):
-    """A block's activation scales for every 128-K step."""
-    a_ss = ()
-    for kt in gl.static_range(NK):
-        a_ss += (gl.amd.cdna4.buffer_load(is_ptr, as_off + (row0 * I_SC + kt * 4)),)
+    """A block's activation scales, packed for quad-major rows."""
+    if I_SC * _MXFP4_BLOCK == _QUAD_SCALE_INTER:
+        a_ss = _stage2_scale_words(is_ptr, as_off + row0 * I_SC, I_SC)
+    else:
+        a_ss = ()
+        for kt in gl.static_range(NK):
+            a_ss += (gl.amd.cdna4.buffer_load(is_ptr, as_off + (row0 * I_SC + kt * 4)),)
     return a_ss
 
 
@@ -1990,9 +2021,13 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_persistent_gfx950(
         for kt in gl.static_range(NK):
             a = stage.slice(kt * 64, 64, 1).load(dot_a)
             b0, b1, words = bs[kt]
+            if I == _QUAD_SCALE_INTER:
+                a_s = (a_ss[kt // 4] >> (8 * (kt % 4))).to(gl.uint8)
+            else:
+                a_s = a_ss[kt]
             acc0 = gl.amd.cdna4.mfma_scaled(
                 a,
-                a_ss[kt],
+                a_s,
                 "e2m1",
                 b0,
                 (words >> (kt % 2 * 16)).to(gl.uint8),
@@ -2001,7 +2036,7 @@ def gluon_mxfp4_a4w4_moe_apply_stage2_persistent_gfx950(
             )
             acc1 = gl.amd.cdna4.mfma_scaled(
                 a,
-                a_ss[kt],
+                a_s,
                 "e2m1",
                 b1,
                 (words >> (kt % 2 * 16 + 8)).to(gl.uint8),
@@ -2781,7 +2816,9 @@ def _block_m(num_routes: int, num_experts: int, inter: int) -> int:
     return 64
 
 
-def _select_config(num_routes: int, num_experts: int, inter: int) -> _A4W4Config:
+def _select_config(
+    num_routes: int, num_experts: int, inter: int, *, early_persistent: bool = False
+) -> _A4W4Config:
     """Pick the block-tiled launch shape for a route set and intermediate
     width ``I``: the route-block height (``_block_m``), the stage-1 tile
     width ``I`` allows and its weight stream, then for the largest sets the
@@ -2798,7 +2835,10 @@ def _select_config(num_routes: int, num_experts: int, inter: int) -> _A4W4Config
         cfg = dataclasses.replace(cfg, s1_weight_cache=".cg")
     if block_m == 32:
         return cfg
-    if num_routes < _PERSISTENT_S2_ROUTES_PER_EXPERT * num_experts:
+    if (
+        not early_persistent
+        and num_routes < _PERSISTENT_S2_ROUTES_PER_EXPERT * num_experts
+    ):
         return cfg
     s2_block_n = _persistent_s2_block_n(inter)
     if s2_block_n is None:
@@ -3221,12 +3261,13 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
     swiglu_limit: float,
     shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
     prepared: A4W4PreparedRouting | None,
+    deferred_out: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, None]:
     """Run the dynamic-MXFP4 A4W4 SiLU MoE on N16-bank weights.
 
     Args:
-        x: BF16 tokens ``[M, H]`` with unit stride along ``H``.
+        x: BF16 tokens ``[M, H]``. Rows with non-unit inner stride are copied.
         w13, w13_scale, w2, w2_scale: N16 banks from
             ``n16_weights.preprocess_n16_mxfp4_weights``; ``H`` must be a
             multiple of 512 and ``I`` of 64.
@@ -3251,6 +3292,8 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
             (``prepare_gluon_mxfp4_a4w4_moe_routing_gfx950``), filled by an
             earlier launch (a fused router, whose expert ids are all in
             ``[0, E)``), or None to run the prep launch.
+        deferred_out: Contiguous BF16 destination in token order, including any
+            appended shared expert rows. It must be disjoint from the inputs.
         out: Contiguous BF16 ``[M, H]`` destination of the finalized output
             (``do_finalize`` only), such as producer-direct all-reduce
             memory, or None for a new tensor.
@@ -3272,8 +3315,8 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
     num_tokens, hidden = x.shape
     num_experts, weight_hidden, inter = n16_mxfp4_shape(w13, w13_scale, w2, w2_scale)
     _check_routes(topk_weights, topk_ids, num_tokens)
-    if x.dtype != torch.bfloat16 or x.stride(1) != 1:
-        raise ValueError("A4W4 MoE requires BF16 activations with unit inner stride")
+    if x.dtype != torch.bfloat16:
+        raise ValueError("A4W4 MoE requires BF16 activations")
     # Quad-major activation scale words cover 512 K values.
     if weight_hidden != hidden or hidden % 512:
         raise ValueError("A4W4 MoE weights do not match the activation width")
@@ -3306,6 +3349,42 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
         inter=inter,
         has_shared=shared is not None,
     )
+    if deferred_out is not None:
+        if do_finalize:
+            raise ValueError("a deferred destination requires uncombined routes")
+        routing_inputs = (
+            (
+                prepared.xq,
+                prepared.xs,
+                prepared.sorted_ids,
+                prepared.panel_experts,
+                prepared.num_valid_ids,
+                prepared.groups,
+                prepared.num_groups,
+            )
+            if prepared is not None
+            else ()
+        )
+        validate_deferred_out(
+            deferred_out,
+            rows=shape.num_route_rows,
+            width=hidden,
+            device=device,
+            inputs=(
+                x,
+                w13,
+                w13_scale,
+                w2,
+                w2_scale,
+                topk_weights,
+                topk_ids,
+                *(shared or ()),
+                *routing_inputs,
+            ),
+        )
+    # Check for input overlap before materializing any contiguous copies.
+    if x.stride(1) != 1:
+        x = x.contiguous()
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.to(torch.float32).contiguous()
     decode = _use_decode_stages(shape.num_routes, num_experts, hidden)
@@ -3323,9 +3402,11 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
     n_chunk = (
         _route_column_chunk(shape.num_route_rows, hidden) if do_finalize else hidden
     )
-    route_out = torch.empty(
-        (shape.num_route_rows, n_chunk), dtype=x.dtype, device=device
-    )
+    route_out = deferred_out
+    if route_out is None:
+        route_out = torch.empty(
+            (shape.num_route_rows, n_chunk), dtype=x.dtype, device=device
+        )
     if do_finalize and out is None:
         out = torch.empty((num_tokens, hidden), dtype=x.dtype, device=device)
     if num_tokens == 0:
@@ -3372,6 +3453,7 @@ def launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
             shared_weights[1],
             shape,
             swiglu_limit,
+            deferred=not do_finalize,
         )
     stage2_weights = (w2, w2_scale, shared_weights[2], shared_weights[3])
     if not do_finalize:
@@ -3648,11 +3730,28 @@ def _run_block_stage1(
     shared_s13: torch.Tensor,
     shape: _MoEShape,
     swiglu_limit: float,
+    *,
+    deferred: bool,
 ) -> _BlockStage1Output:
     """The block-tiled stage 1 over sorted routes."""
     num_tokens, hidden = shape.num_tokens, shape.hidden
     device = routes.xq.device
-    cfg = _select_config(shape.num_routes, shape.num_experts, shape.inter)
+    # Above 48 routes per expert this shape runs faster without chunking.
+    # These partial prefills also reuse the full prefill's stage 1 instead
+    # of compiling a larger chunk sort when the block bound exceeds 512.
+    early_persistent = (
+        deferred
+        and not shape.has_shared
+        and (hidden, shape.inter) == (4096, 1024)
+        and (shape.num_experts, shape.top_k) == (256, 8)
+        and shape.num_routes > 48 * shape.num_experts
+    )
+    cfg = _select_config(
+        shape.num_routes,
+        shape.num_experts,
+        shape.inter,
+        early_persistent=early_persistent,
+    )
     # Rows of both stages: the shared expert's blocks, then the sorted ones.
     shared_rows = (
         triton.cdiv(num_tokens, cfg.block_m) * cfg.block_m if shape.has_shared else 0

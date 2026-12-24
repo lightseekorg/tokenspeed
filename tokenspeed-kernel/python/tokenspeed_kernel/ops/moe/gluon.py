@@ -3172,6 +3172,7 @@ if platform.is_amd:
             "routing_mode": frozenset({"precomputed_topk"}),
             "supports_deferred_finalize": frozenset({True}),
             "deferred_output_is_token_order": frozenset({True}),
+            "supports_deferred_out": frozenset({True}),
             "deferred_finalize_is_slot_sum": frozenset({True}),
             "supports_ep": frozenset({False}),
             "supports_all_to_all_ep": frozenset({False}),
@@ -3198,8 +3199,9 @@ if platform.is_amd:
         enable_pdl: bool = False,
         *,
         routing_prepared: object | None = None,
+        deferred_out: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, None]:
         """Apply SiLU experts with dynamic MXFP4 activations and MXFP4 weights.
 
         Both GEMMs are E2M1 x E2M1 scaled MFMAs; activations and the SiLU
@@ -3224,6 +3226,8 @@ if platform.is_amd:
                 these routes, already filled (MXFP4 tokens and the expert
                 grouping, by the fused gfx950 router); the prep launch is
                 then skipped. None runs it.
+            deferred_out: Contiguous BF16 destination for the uncombined
+                routes, including any appended shared expert rows.
             out: Contiguous BF16 ``[tokens, hidden]`` destination of the
                 finalized output, or None for a new tensor.
 
@@ -3247,8 +3251,7 @@ if platform.is_amd:
                 "optional clamp"
             )
         return launch_gluon_mxfp4_a4w4_moe_apply_gfx950(
-            # Quantization reads rows by stride; only the inner stride must be 1.
-            x if x.stride(1) == 1 else x.contiguous(),
+            x,
             w.w13_weight,
             w.w13_weight_scale,
             w.w2_weight,
@@ -3259,6 +3262,7 @@ if platform.is_amd:
             swiglu_limit=swiglu_limit,
             shared=_a4w4_shared_expert(w),
             prepared=_a4w4_prepared(routing_prepared),
+            deferred_out=deferred_out,
             out=out,
         )
 

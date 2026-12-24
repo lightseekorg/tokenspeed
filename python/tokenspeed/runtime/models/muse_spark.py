@@ -2260,6 +2260,13 @@ class MuseSparkMoE(nn.Module):
             and norm_weight.shape == (4096,)
             and self.experts.deferred_output_is_token_order
             and self.experts.supports_deferred_out
+            # MXFP4 experts taking BF16 rows keep the ordinary all-reduce
+            # on replicated rows. A producer view changes its pull protocol.
+            and (
+                owned_rows
+                or self.expert_quant_kind != "mxfp4"
+                or self.experts.supports_prequantized_input
+            )
         ):
             deferred_out = self._acquire_route_destination(
                 topk_ids.shape[0], owned_rows

@@ -896,7 +896,7 @@ def _muse_tp_owned_forward_worker(
     )
     with torch.device(device):
         moe = MuseSparkMoE(config, mapping, quant_config, 0, "model.layers.0.mlp", None)
-    assert (moe.down_columns is not None) == quantized
+    assert (moe.down_columns is not None) == (quantized and world_size == 8)
     if not down_columns:
         moe.down_columns = None
     torch.manual_seed(117)
@@ -932,6 +932,14 @@ def _muse_tp_owned_forward_worker(
     moe.experts.process_weights_after_loading(moe.experts)
     moe.gate.process_weights_after_loading(moe.gate)
     _, state = _prepare_muse_backend(world_size, None, moe, expert_tp_size=world_size)
+    route_addresses = []
+    if quantized and world_size == 4:
+        # Observe the actual expert output before the scatter can stage it.
+        def record_routes(module, args, result):
+            route_addresses.append(result[0].data_ptr())
+
+        moe.experts.register_forward_hook(record_routes)
+
     for rows in (192, 193, 1029):
         local_rows = (rows + world_size - 1) // world_size
         first = rank * local_rows
@@ -1006,7 +1014,12 @@ def _muse_tp_owned_forward_worker(
             torch.testing.assert_close(
                 actual[valid:], torch.zeros_like(actual[valid:]), atol=0, rtol=0
             )
-            if quantized and rows == 192:
+            if quantized and world_size == 4:
+                replicated, *owned = route_addresses
+                assert replicated != state.all_reduce.producer.data.data_ptr()
+                assert owned == [state.owned_route_input.data_ptr()] * 3
+                route_addresses.clear()
+            if quantized and world_size == 8 and rows == 192:
                 # Decode batches route and quantize in two launches; each row
                 # matches the same row of the 192-row batch, too large for them.
                 for small in (8, 16):
@@ -1919,13 +1932,13 @@ def test_muse_runtime_collective_replay(check, backend, world_size):
     )
 
 
-@pytest.mark.parametrize("down_columns", [False, True])
-def test_muse_tp8_owned_a4w4_forward(down_columns):
-    _skip_if_unsupported(8, "Muse A4W4 owned forward")
+@pytest.mark.parametrize("world_size,down_columns", [(4, False), (8, False), (8, True)])
+def test_muse_owned_a4w4_forward(world_size, down_columns):
+    _skip_if_unsupported(world_size, "Muse A4W4 owned forward")
     _spawn_and_collect(
         _communication_worker,
         (
-            8,
+            world_size,
             file_rendezvous(),
             partial(
                 _muse_tp_owned_forward_worker,
@@ -1934,5 +1947,5 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
             ),
             "nccl",
         ),
-        8,
+        world_size,
     )
