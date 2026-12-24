@@ -296,6 +296,7 @@ def plan(
             )
         )
     }
+    matrices = {}
     for stage in stages:
         enabled = run_tests.get(stage, False)
         matrix = {"include": []}
@@ -318,7 +319,6 @@ def plan(
                 for entry in matrix["include"]
                 if entry["runner"].startswith(slurm_prefix)
             ]
-        matrices = {stage.replace("-", "_"): matrix}
         if stage == "unit-test" and unit_test_routing is not None:
             local, packed = ut_gpu_routing.route_unit_tests(
                 matrix,
@@ -332,11 +332,41 @@ def plan(
                 unit_test_routing.gb300_dispatchers,
                 unit_test_routing.b200_fallback,
             )
-            matrices = {"unit_test": local, "gb200_unit_test": packed}
-        for key, matrix in matrices.items():
-            outputs[f"{key}_matrix"] = json.dumps(matrix, separators=(",", ":"))
-            outputs[f"{key}_has_tasks"] = str(bool(matrix["include"])).lower()
-            print(f"  {key}: {len(matrix['include'])} tasks", file=sys.stderr)
+            matrices["unit_test"] = local
+            matrices["gb200_unit_test"] = packed
+        else:
+            matrices[stage.replace("-", "_")] = matrix
+
+    # The MI350 model stage already waits for unit tests. Share only when both
+    # sides survived path filtering and runner exclusions.
+    if (
+        runner_group == "amd-mi350"
+        and (
+            event_name != "pull_request"
+            or (head_repository.get("full_name") and not fork)
+        )
+        and "unit_test" in matrices
+        and "model_test" in matrices
+    ):
+        producers = [
+            row
+            for row in matrices["unit_test"]["include"]
+            if row["name"] == "ut-runtime-1gpu-part-i"
+            and row["runner"] == "amd-mi350-1gpu"
+        ]
+        consumers = [
+            row
+            for row in matrices["model_test"]["include"]
+            if row["type"] == "eval" and row["runner"].startswith("amd-mi350-")
+        ]
+        if len(producers) == 1 and consumers:
+            for row in producers + consumers:
+                row["share_engine_wheel"] = True
+
+    for key, matrix in matrices.items():
+        outputs[f"{key}_matrix"] = json.dumps(matrix, separators=(",", ":"))
+        outputs[f"{key}_has_tasks"] = str(bool(matrix["include"])).lower()
+        print(f"  {key}: {len(matrix['include'])} tasks", file=sys.stderr)
     return outputs
 
 
