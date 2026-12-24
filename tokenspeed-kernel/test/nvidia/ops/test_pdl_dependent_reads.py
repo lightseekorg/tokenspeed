@@ -1698,11 +1698,15 @@ def test_rmha_decode_exit_early_pdl_waits_for_gate_and_sink(window_left, raced_i
 
     if not (
         ts_platform.current_platform().is_nvidia
-        and ts_platform.current_platform().arch_version
-        >= ts_platform.ArchVersion(10, 0)
+        and ts_platform.ArchVersion(10, 0)
+        <= ts_platform.current_platform().arch_version
+        <= ts_platform.ArchVersion(10, 7)
     ):
-        pytest.skip("rel_mha_decode_tsmha_v2 requires NVIDIA Blackwell (sm100+)")
+        pytest.skip("rel_mha_decode_tsmha_v2 requires NVIDIA Blackwell (sm100-sm107)")
 
+    pytest.importorskip(
+        "tokenspeed_kernel.ops.attention.rmha._cute_dsl.fmha_bias_helper"
+    )
     from tokenspeed_kernel.ops.attention.rmha._cute_dsl.rel_decode_v2 import (
         rel_mha_decode_tsmha_v2,
     )
