@@ -57,6 +57,7 @@ from functools import partial
 import torch
 from tokenspeed_kernel.ops.attention.dsa import (
     dsa_decode_topk,
+    dsa_index_candidates,
     dsa_prefill_topk,
 )
 from tokenspeed_kernel.ops.attention.dsa.triton import (
@@ -75,6 +76,7 @@ from tokenspeed.runtime.layers.attention.dcp.indexer import (
     DCPIndexMetadata,
     build_dcp_index_metadata,
     select_dsa_topk,
+    warmup_index_candidate_merge,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import (
     CachePlacement,
@@ -915,21 +917,17 @@ class Mistral5SparseMQAAttention(nn.Module):
             if geometry.selection is not None:
                 topk_slots, topk_lens = geometry.selection
             else:
-                positions, topk_lens = dsa_prefill_topk(
+                positions, topk_lens = self._score_prefill_topk_rows(
                     q_idx,
                     w_idx,
-                    geometry.kv_workspace_slots,
-                    row_starts,
-                    row_ends,
-                    logits_dtype=self.indexer_logits_dtype,
-                    topk=self.index_topk,
-                    softmax_scale=idx_scale,
-                    batch_invariant=self.batch_invariant,
+                    idx_scale,
+                    kv_workspace_slots=geometry.kv_workspace_slots,
+                    row_starts=row_starts,
+                    row_ends=row_ends,
+                    candidate_lens_cpu=geometry.candidate_lens_cpu,
                     index_k_cache=index_k_cache,
                     page_size=page_size,
-                    candidate_lens_cpu=geometry.candidate_lens_cpu,
                     max_logits_bytes=max_logits_bytes,
-                    slot_order=self.slot_order,
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
                 )
                 topk_slots = prefill_topk_to_global_slots(
@@ -949,4 +947,108 @@ class Mistral5SparseMQAAttention(nn.Module):
             topk_slots=topk_slots,
             topk_lens=topk_lens,
             max_seq_len=geometry.max_seq_len,
+        )
+
+    def _score_prefill_topk_rows(
+        self,
+        q_idx: torch.Tensor,
+        w_idx: torch.Tensor,
+        idx_scale: float,
+        *,
+        kv_workspace_slots: torch.Tensor,
+        row_starts: torch.Tensor,
+        row_ends: torch.Tensor,
+        candidate_lens_cpu: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        page_size: int,
+        max_logits_bytes: int | None,
+        index_k_format: str | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Score each projected index row against its workspace candidates
+        and select its top-k positions, on this rank alone."""
+        return dsa_prefill_topk(
+            q_idx,
+            w_idx,
+            kv_workspace_slots,
+            row_starts,
+            row_ends,
+            logits_dtype=self.indexer_logits_dtype,
+            topk=self.index_topk,
+            softmax_scale=idx_scale,
+            batch_invariant=self.batch_invariant,
+            index_k_cache=index_k_cache,
+            page_size=page_size,
+            candidate_lens_cpu=candidate_lens_cpu,
+            max_logits_bytes=max_logits_bytes,
+            slot_order=self.slot_order,
+            index_k_format=index_k_format,
+        )
+
+    def warmup_prefill_index_topk(
+        self,
+        pool,
+        *,
+        activation_dtype: torch.dtype,
+        placement: CachePlacement | None,
+    ) -> None:
+        """Compile, under kernel warmup, the index top-k of a prefill row with
+        more than ``index_topk`` candidates.
+
+        The startup's extends never give a row more than ``index_topk``
+        candidates, and such rows take every candidate without scoring, so
+        the prefill top-k (and under KVP the candidate scoring and merge)
+        would otherwise compile in the first longer served prompt. One zero
+        hidden row is projected through the indexer, so the query and weights
+        have the forward's dtypes and layout; its ``index_topk + 1``
+        candidates of the null page are scored as a served prefill scores
+        them. Under KVP the row scores the whole local table, as
+        ``build_dcp_index_metadata`` without an owned width plans it, and
+        ``placement``'s group merge runs without the exchange.
+        """
+        index_k_cache = pool.get_index_k_buffer(self.attn.layer_id)
+        page_size = pool.index_k_page_size
+        index_k_format = pool.index_k_format
+        device = index_k_cache.device
+        keys = self.index_topk + 1
+        hidden = torch.zeros(
+            (1, self.hidden_size), dtype=activation_dtype, device=device
+        )
+        q_idx, w_idx, _, idx_scale = self.indexer.project(hidden)
+        candidate_lens_cpu = torch.full((1,), keys, dtype=torch.int32)
+        causal_lens = candidate_lens_cpu.to(device)
+        if placement is None:
+            self._score_prefill_topk_rows(
+                q_idx,
+                w_idx,
+                idx_scale,
+                kv_workspace_slots=torch.zeros(keys, dtype=torch.int64, device=device),
+                row_starts=torch.zeros(1, dtype=torch.int32, device=device),
+                row_ends=causal_lens,
+                candidate_lens_cpu=candidate_lens_cpu,
+                index_k_cache=index_k_cache,
+                page_size=page_size,
+                max_logits_bytes=None,
+                index_k_format=index_k_format,
+            )
+            return
+        offsets, scores = dsa_index_candidates(
+            q_idx,
+            w_idx,
+            index_k_cache,
+            torch.zeros((1, -(-keys // page_size)), dtype=torch.int32, device=device),
+            torch.zeros(1, dtype=torch.int32, device=device),
+            causal_lens,
+            page_size=page_size,
+            topk=self.index_topk,
+            softmax_scale=idx_scale,
+            initial_tokens=0,
+            local_tokens=0,
+            solution=None,
+            pages=None,
+            q_scales=None,
+            index_k_format=index_k_format,
+            logits_dtype=self.indexer_logits_dtype,
+        )
+        warmup_index_candidate_merge(
+            offsets, scores, topk=self.index_topk, degree=len(placement.group)
         )

@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import math
 import subprocess
 import sys
@@ -1218,6 +1219,165 @@ def test_initialized_sparse_mqa_dsa_backend_has_no_undeclared_slot_state() -> No
 # ---------------------------------------------------------------------------
 # 3. Memory release / resume: 0 ordinary CUDA bytes after pause, bit-exact resume
 # ---------------------------------------------------------------------------
+
+
+def _kernel_test_utils():
+    """tokenspeed-kernel's test helpers, for ``assert_no_cute_compile``."""
+    path = (
+        Path(__file__).resolve().parents[2] / "tokenspeed-kernel" / "test" / "utils.py"
+    )
+    spec = importlib.util.spec_from_file_location("nemochonk_kernel_test_utils", path)
+    utils = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(utils)
+    return utils
+
+
+def _record_calls(monkeypatch, owner, name, record):
+    """Wrap ``owner.name`` so each call appends ``record(*args, **kwargs)``."""
+    calls, original = [], getattr(owner, name)
+
+    def recorded(*args, **kwargs):
+        calls.append(record(*args, **kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, recorded)
+    return calls
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+@pytest.mark.parametrize("index_n_heads", [4, 8])
+@pytest.mark.parametrize("kvp", [False, True])
+def test_sparse_mqa_prefill_index_topk_warmup_covers_a_long_prefill(
+    index_n_heads: int, kvp: bool
+) -> None:
+    """The executor's startup warmup finds the sparse MQA layer and prepares
+    the GVR prefill plans and, under KVP, the paged candidate scoring that a
+    prefill over a long cached prefix runs."""
+    from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa_deep_gemm
+    from tokenspeed_kernel.ops.attention.dsa import dsa_index_candidates, gvr_topk
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel.platform import pdl_enabled
+
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+    if not gvr_topk.has_gvr_topk():
+        pytest.skip("GVR top-k runs on SM 10.0, 10.3 and 10.7")
+    _, pool, router, mixer = _build_gpu_harness(
+        num_heads=16,
+        index_n_heads=index_n_heads,
+        fp8_kv_cache=True,
+        context_len=8192,
+    )
+    layer_id = mixer.attn.layer_id
+    plane = pool.get_index_k_buffer(layer_id)
+    page = pool.index_k_page_size
+    slots = 2 * mixer.index_topk
+    assert plane.numel() // 132 >= page + slots
+    kv_slots = torch.arange(page, page + slots, device="cuda", dtype=torch.int64)
+    placement = CachePlacement(1, slots // page + 2, (0, 1), 0) if kvp else None
+    backend = router
+    if kvp:
+        # A two-rank placement needs a second rank; only the layer's
+        # placement lookup is replaced.
+        backend = SimpleNamespace(
+            cache_placement=lambda layer: placement if layer is mixer.attn else None
+        )
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.model_runner = SimpleNamespace(
+        model=nn.ModuleList([mixer]),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+    )
+    executor.token_to_kv_pool = pool
+    executor.attn_backend = backend
+
+    def plans(monkeypatch):
+        host = gvr_topk._gvr_host
+        return (
+            _record_calls(
+                monkeypatch,
+                host,
+                "warmup_prefill",
+                lambda top_k, cols, *a, dtype=torch.float32, pdl, **k: (
+                    dtype,
+                    top_k,
+                    pdl,
+                ),
+            ),
+            _record_calls(
+                monkeypatch,
+                host,
+                "run_prefill",
+                lambda logits, starts, ends, out, *a, pdl, **k: (
+                    logits.dtype,
+                    out.shape[1],
+                    pdl,
+                ),
+            ),
+            _record_calls(
+                monkeypatch,
+                dsa_deep_gemm.deep_gemm,
+                "fp8_fp4_paged_mqa_logits",
+                lambda q, cache, weights, *a, **k: (
+                    q[0].dtype if isinstance(q, tuple) else q.dtype,
+                    tuple((q[0] if isinstance(q, tuple) else q).shape[1:]),
+                    weights.dtype,
+                    "indices" in k,
+                ),
+            ),
+        )
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        warmed_plans, _, warmed_scoring = plans(monkeypatch)
+        with kernel_warmup(enabled=True), torch.no_grad():
+            executor._warmup_prefill_index_topk()
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _, served_plans, served_scoring = plans(monkeypatch)
+        # 128 new rows over a cached prefix that fills the workspace.
+        rows = 128
+        ends_cpu = slots - rows + torch.arange(1, rows + 1, dtype=torch.int32)
+        hidden = torch.randn(rows, mixer.hidden_size, device="cuda").bfloat16()
+        with torch.no_grad():
+            q_idx, w_idx, _, idx_scale = mixer.indexer.project(hidden)
+        with torch.no_grad(), _kernel_test_utils().assert_no_cute_compile():
+            if kvp:
+                table = (kv_slots[::page] // page).to(torch.int32).view(1, -1)
+                dsa_index_candidates(
+                    q_idx,
+                    w_idx,
+                    plane,
+                    table,
+                    torch.zeros(rows, device="cuda", dtype=torch.int32),
+                    ends_cpu.cuda(),
+                    page_size=page,
+                    topk=mixer.index_topk,
+                    softmax_scale=idx_scale,
+                    initial_tokens=0,
+                    local_tokens=0,
+                    solution=None,
+                    pages=None,
+                    q_scales=None,
+                    index_k_format=pool.index_k_format,
+                    logits_dtype=mixer.indexer_logits_dtype,
+                )
+            else:
+                mixer._score_prefill_topk_rows(
+                    q_idx,
+                    w_idx,
+                    idx_scale,
+                    kv_workspace_slots=kv_slots,
+                    row_starts=torch.zeros(rows, device="cuda", dtype=torch.int32),
+                    row_ends=ends_cpu.cuda(),
+                    candidate_lens_cpu=ends_cpu,
+                    index_k_cache=plane,
+                    page_size=page,
+                    max_logits_bytes=1 << 30,
+                    index_k_format=pool.index_k_format,
+                )
+    # DeepGEMM's JIT is not traced by the CuTe check: its signatures must match.
+    assert set(served_scoring) <= set(warmed_scoring)
+    if not kvp:
+        assert served_plans and set(served_plans) <= set(warmed_plans)
+        assert all(pdl == pdl_enabled() for _, _, pdl in warmed_plans)
 
 
 def _ordinary_cuda_bytes() -> int:
