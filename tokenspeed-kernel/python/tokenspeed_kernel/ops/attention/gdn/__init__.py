@@ -1587,6 +1587,25 @@ def gdn_decode_mtp(
         validate = _validate_retained_replay if retained else _validate_pending_replay
         validate(pending_replay, q, k, v, a, b, initial_state, initial_state_indices)
         extra["pending_replay"] = pending_replay
+        if not retained and current_platform().is_ppu:
+            # Probe actual storage before caching a deferred kernel selection.
+            ready = ppu.probe_hgcc_verify(
+                q,
+                k,
+                v,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                initial_state,
+                initial_state_indices,
+                pending_replay,
+                use_qk_l2norm=use_qk_l2norm,
+                solution=solution,
+                override=override,
+            )
+            if ready is not None:
+                traits["hgcc_ready"] = ready
     if output_norm is not None:
         if output_norm.gate.shape != (
             q.shape[0] * q.shape[1],
@@ -2459,8 +2478,7 @@ def gdn_replay_commit(
             The first count entries contain unique row indices and the last
             entry contains the count. Specify at most one selection.
         request_workspace: Optional device int32 [B+1] compaction scratch.
-            Requires request_mask. If supplied, it holds selected row IDs and
-            the count at offset B after the call, for reuse by convolution.
+            Omission allocates scratch for this call. Requires request_mask.
         draft_token_num: Number of verify positions per request (``T``).
         geometry: ``(num_k_heads, num_v_heads, head_k_dim, head_v_dim)``.
         state_dtype: Element dtype shared by all recurrent-state pools.
@@ -2610,6 +2628,7 @@ def gdn_replay_commit_supported(
 import tokenspeed_kernel.ops.attention.gdn.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.packed_triton  # noqa: E402,F401
+from tokenspeed_kernel.ops.attention.gdn import ppu  # noqa: E402
 import tokenspeed_kernel.ops.attention.gdn.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.gdn.cute_dsl  # noqa: E402,F401
 

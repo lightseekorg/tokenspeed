@@ -410,11 +410,18 @@ per-tile kernel bitwise.
 
 ## Deferred accepted-prefix replay
 
-On supported NVIDIA BF16 K128/V128 four-token chains, the next verify
-can replay the previous accepted prefix while it reads the recurrent
-state. The kernel writes the accepted state as BF16 and uses its FP32
-value for the current outputs. This can differ from rounding the state
-before a separate WY call.
+For BF16 chains with equal key and value widths, verification can replay the
+previous accepted prefix while reading the recurrent state. The kernel
+registry determines which implementations are available on the device.
+
+- PPU Triton (`triton_gdn_deferred_mtp`) supports 64- and 128-wide heads and 2–8 tokens.
+- PPU HGCC (`ppu_hgcc_gdn_deferred_mtp`) supports both widths for normalized four-token chains.
+  Eligible grids use it when native residency saves enough waves.
+- CuTe DSL (`cute_dsl_gdn_deferred_mtp`) supports 128-wide heads and four tokens.
+
+Cache planning and allocation pass the configured verification width to
+`gdn_pending_replay_supported`. The original call without a width still
+checks four tokens. Convolution commits full windows at acceptance.
 
 Pass `pending_replay` explicitly to `gdn_decode_mtp`. The descriptor
 references two batch payload banks, their accepted counts and page
@@ -428,6 +435,17 @@ A scheduler-requested exit looks up the requested slot records directly.
 It verifies ownership before selecting the bank rows to write back or
 invalidating replay for a discarded request. The replay kernels use the
 selected row counts on device, so an empty selection does no State I/O.
+
+The Triton kernel reuses a triangular solve across value tiles in the
+same CTA. Each solve covers at most sixteen updates. For chains of up
+to five tokens, the old keys, new keys and queries share one product.
+Longer chains project queries separately on the same state tile. Small
+grids split each head across multiple CTAs. All layouts warm at startup
+and commit the accepted prefix in the same kernel launch.
+
+The CuTe DSL kernel writes the accepted state as BF16 and uses its FP32
+value for the current outputs. This can differ from rounding the state
+before a separate WY call.
 
 The banked WY kernel uses V32 tiles. It splits the tiles across CTAs for
 small batches and streams them through three shared-memory stages per CTA
