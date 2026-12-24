@@ -85,9 +85,14 @@ def _tile_offsets(tile, LAYOUT: gl.constexpr):
 
 
 @gluon.jit
-def _load_weights(b_desc, b_smem, K: gl.constexpr, BLOCK_K: gl.constexpr):
+def _load_weights(
+    b_desc, b_smem, K: gl.constexpr, BLOCK_K: gl.constexpr, STREAM: gl.constexpr
+):
+    hint: gl.constexpr = ".cs" if STREAM else ""
     for t in gl.static_range(K // BLOCK_K):
-        gl.amd.cdna5.tdm.async_load(b_desc, [0, t * BLOCK_K], b_smem.index(t))
+        gl.amd.cdna5.tdm.async_load(
+            b_desc, [0, t * BLOCK_K], b_smem.index(t), cache_modifier=hint
+        )
 
 
 @gluon.jit
@@ -131,6 +136,7 @@ def _wait_peer_tiles(
     K: gl.constexpr,
     BLOCK_K: gl.constexpr,
     TIMEOUT: gl.constexpr,
+    STREAM: gl.constexpr,
 ):
     """_iris_wait_lamport_slots for a whole tile: the peers' values, and
     whether the first look found one missing.
@@ -148,7 +154,7 @@ def _wait_peer_tiles(
     waiting = _any_missing(loaded)
     late = waiting.to(gl.int32)
     if late != 0:
-        _load_weights(b_desc, b_smem, K, BLOCK_K)
+        _load_weights(b_desc, b_smem, K, BLOCK_K, STREAM)
     start = _now()
     tries = 0
     while waiting:
@@ -299,6 +305,7 @@ def _k3moe_fused_reduce_tile(
             K,
             BLOCK_K,
             TIMEOUT,
+            M == 8 and K == 3584 and N == 7168,
         )
     # All ranks use the same FP32 addition order, then round once to BF16.
     for peer in gl.static_range(0, WORLD_SIZE):
@@ -339,7 +346,7 @@ def _k3moe_fused_reduce_tile(
         cache_modifier=".cg",
     )
     if late == 0:
-        _load_weights(b_desc, b_smem, K, BLOCK_K)
+        _load_weights(b_desc, b_smem, K, BLOCK_K, M == 8 and K == 3584 and N == 7168)
 
     # Retire the tile after its flag: the consumers do not wait for this.
     sentinel = (
@@ -476,7 +483,7 @@ def iris_k3moe_fused_tail(
             TIMEOUT,
         )
     else:
-        _load_weights(b_desc, b_smem, K, BLOCK_K)
+        _load_weights(b_desc, b_smem, K, BLOCK_K, M == 8 and K == 3584 and N == 7168)
 
     out8: gl.constexpr = gl.BlockedLayout([1, 4], [8, 4], [1, gl.num_warps()], [1, 0])
     tile_m = gl.arange(0, 8, gl.SliceLayout(1, out8))

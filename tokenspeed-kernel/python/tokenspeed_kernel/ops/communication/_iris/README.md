@@ -96,6 +96,11 @@ ascending rank order and BF16 reduction boundary as the fused path. The
 reduction advances the K3 mailbox counters independently of the generic
 mailbox used by the fused MoE tail.
 
+The fused MoE tail on gfx1250 streams the projection weights for eight
+rows with 3584 input and 7168 output channels. Each tile loads its weights
+once. The streaming hint limits cache pressure on the expert computation.
+Other shapes keep the default cache policy.
+
 Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
 output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the
 partials reduce into the bank's own Lamport mailbox, and per-row finishers

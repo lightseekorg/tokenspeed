@@ -262,6 +262,13 @@ def test_moe_fused_tail_weighted_slots():
             reference = run(8, False)
             graph.replay()
             assert torch.equal(result, reference)
+
+        # Replay with the same address and new projection weights. Only the
+        # prefix and shared expert should contribute when the weights are zero.
+        weight.zero_()
+        graph.replay()
+        shared = payload[8 * _LATENT :].view(8, _HIDDEN)
+        assert torch.equal(result, prefix + shared)
     torch.cuda.current_stream().wait_stream(stream)
     assert tail.failures.item() == 0
 
