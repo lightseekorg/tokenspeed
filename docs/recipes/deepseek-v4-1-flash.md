@@ -317,10 +317,8 @@ distributions with the existing slot state.
 
 Both full-width and packed execution use the same verifier. It accepts a
 proposal with probability `min(1, p(token)/q(token))`, samples a rejection from
-`max(p - exp(-5e-5)*q, 0)`, and samples the final bonus from `p`. The residual
-adjustment follows DeepInfer's numerical safeguard and is a small approximation
-to exact rejection sampling. A zero sampling mass falls back to the
-lowest-index target argmax. Probability preparation uses the existing
+`max(p - q, 0)`, and samples the final bonus from `p`. A zero residual mass
+fails closed to the lowest-index target argmax. Probability preparation uses the existing
 FlashInfer temperature and sequential top-k/top-p renormalization. The CuTe
 kernels consume packed probability rows without expanding them to the original
 fixed-width target tensor.

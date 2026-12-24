@@ -62,6 +62,7 @@ from tokenspeed_engine.scheduler import (  # noqa: E402
     SchedulerConfig,
 )
 
+from tokenspeed.runtime.engine import rank_setup  # noqa: E402
 from tokenspeed.runtime.engine import zmq_wire  # noqa: E402
 from tokenspeed.runtime.engine.io_struct import (  # noqa: E402
     MsgpackEncoder,
@@ -1034,6 +1035,42 @@ def test_a_failed_host_spawn_reaps_and_cleans_its_live_gauges(tmp_path, monkeypa
         start_rust_host(binary, args, ports, nullcontext(), None, False)
     assert list((metrics / "rust").glob("*/counter_*.db"))
     assert not list((metrics / "rust").glob("*/gauge_livemax_*.db"))
+
+
+def test_uses_draft_position_hash_only_for_flashinfer_packed_modes():
+    cases = {
+        ("DFLASH", "triton", True, False),
+        ("DFLASH", "flashinfer", False, False),
+        ("DSPARK", "greedy", False, False),
+        ("DFLASH", "flashinfer", True, True),
+        ("DSPARK", "flashinfer", False, True),
+    }
+    for algorithm, backend, adaptive, expected in cases:
+        assert (
+            rank_setup.uses_draft_position_hash(
+                speculative_algorithm=algorithm,
+                sampling_backend=backend,
+                enable_adaptive_verify=adaptive,
+                enable_dsv41_adaptive_dspark=(
+                    algorithm == "DSPARK" and backend == "flashinfer"
+                ),
+            )
+            is expected
+        )
+
+
+def test_request_length_limits_only_rejects_position_hashed_modes(monkeypatch):
+    monkeypatch.setattr(rank_setup, "_draft_pos_hash_limit", lambda: 10_000_019)
+    args = dict(
+        context_len=10_000_019,
+        max_single_request_tokens=10_000_019,
+        decode_input_tokens=1,
+        max_kv_page_num=0,
+        prefix_granularity=128,
+    )
+    assert request_length_limits(**args) == (10_000_019, 10_000_018)
+    with pytest.raises(ValueError, match="must be < DRAFT_POS_HASH_MUL"):
+        request_length_limits(**args, use_draft_position_hash=True)
 
 
 def test_request_length_limits_reserve_the_first_decode_window():

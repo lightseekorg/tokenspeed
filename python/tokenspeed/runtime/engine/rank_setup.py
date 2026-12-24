@@ -58,6 +58,29 @@ from tokenspeed.runtime.utils.startup_timing import startup_phase
 logger = get_colorful_logger(__name__)
 
 
+def _draft_pos_hash_limit() -> int | None:
+    """Return the kernel position span when the optional CUDA package is present."""
+    try:
+        from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
+    except (ImportError, RuntimeError):
+        return None
+    return int(DRAFT_POS_HASH_MUL)
+
+
+def uses_draft_position_hash(
+    *,
+    speculative_algorithm: str | None,
+    sampling_backend: str | None,
+    enable_adaptive_verify: bool,
+    enable_dsv41_adaptive_dspark: bool,
+) -> bool:
+    """Whether startup can route through the position-hashed CuTe verifier."""
+    return sampling_backend == "flashinfer" and (
+        enable_dsv41_adaptive_dspark
+        or (enable_adaptive_verify and speculative_algorithm == "DFLASH")
+    )
+
+
 def rank_process_title(mapping) -> str:
     """The name ``ps`` shows for an engine rank (``docs/serving/parallelism.md``):
     ``tokenspeed::scheduler_tp{rank}``, then the rank in each other parallel
@@ -283,6 +306,7 @@ def request_length_limits(
     decode_input_tokens: int,
     max_kv_page_num: int,
     prefix_granularity: int,
+    use_draft_position_hash: bool = False,
 ) -> tuple[int, int]:
     """The longest request and the longest prompt this rank admits.
 
@@ -304,6 +328,13 @@ def request_length_limits(
             maximum prompt length. The prompt limit is never reduced to fit it.
     """
     max_model_len = min(context_len, max_single_request_tokens)
+    if use_draft_position_hash:
+        limit = _draft_pos_hash_limit()
+        if limit is not None and max_model_len >= limit:
+            raise ValueError(
+                "max_model_len must be < DRAFT_POS_HASH_MUL "
+                f"({limit}) when position-keyed draft RNG is enabled"
+            )
     # Every role reserves the first decode/verify window behind the prompt:
     # a decoding role to verify into it, the prefill role to draft into it.
     input_reserve = max(decode_input_tokens, 1)
