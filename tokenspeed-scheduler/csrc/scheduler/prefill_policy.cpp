@@ -307,14 +307,61 @@ private:
 
 }  // namespace
 
+bool TryScheduleEarlyPrefill(PrefillSchedulingContext& context) {
+    constexpr std::int32_t kMaxEarlyTokens = 8192;
+    const auto budget = context.Budget();
+    if (budget.stopped || budget.request_slots < 2 || budget.batch_slots < 2 || budget.tokens < 2) return false;
+
+    const auto candidates = context.Candidates();
+    const auto ready = [](const Request* request) {
+        return request->Is<fsm::Submitted>() &&
+               request->PrefillDeferredRounds() >= SchedulerConfig::kEarlyPrefillRounds;
+    };
+    // A resident chunk always keeps its place. Avoid prefix probes until at
+    // least two prompts have waited long enough to justify a separate batch.
+    if (std::ranges::any_of(candidates, [](const Request* request) { return request->Is<fsm::Prefilling>(); }) ||
+        std::ranges::count_if(candidates, ready) < 2)
+        return false;
+
+    const auto limit = std::min(budget.tokens, kMaxEarlyTokens);
+    std::vector<WholePrompt> prompts;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        auto* request = candidates[i];
+        if (!ready(request) || !context.Eligible(*request) || !context.PrefillAllowed(*request)) continue;
+        const auto tokens = context.WholePromptTokens(*request, nullptr);
+        if (tokens && *tokens <= limit) {
+            prompts.push_back(
+                {i, request, *tokens, CeilDiv(request->PrefillSize(), context.Config().prefix_granularity)});
+        }
+    }
+    std::ranges::stable_sort(prompts, {}, &WholePrompt::tokens);
+    if (prompts.size() < 2 || prompts[1].tokens > limit - prompts[0].tokens) return false;
+
+    if (context.Config().max_kv_page_num > 0 && std::int64_t{prompts[0].pages} + prompts[1].pages > budget.kv_pages)
+        return false;
+
+    // The first admission can change the next prefix match. Recheck the
+    // remaining quota on every admission and never start a partial chunk.
+    auto left = limit;
+    for (const auto& prompt : prompts) {
+        if (prompt.tokens > left || context.Budget().request_slots == 0) break;
+        const auto result =
+            context.Admit({{prompt.index, prompt.request}, left, 0, PrefillCompletion::kRequireComplete});
+        if (result.status != PrefillAdmissionStatus::kScheduled) break;
+        left -= result.input_tokens;
+    }
+    return left < limit;
+}
+
 std::unique_ptr<PrefillPolicy> MakePrefillPolicy(PrefillSchedulingPolicyKind kind, ShortPrefillAging aging) {
     switch (kind) {
         case PrefillSchedulingPolicyKind::kFifo:
             return std::make_unique<FifoPrefillPolicy>();
         case PrefillSchedulingPolicyKind::kShortPrefillFirst:
+        case PrefillSchedulingPolicyKind::kShortPrefillFirstEarly:
             return std::make_unique<ShortPrefillFirstPolicy>(aging);
     }
-    throw std::invalid_argument("Scheduler: prefill_scheduling_policy must be fifo or short-prefill-first");
+    throw std::invalid_argument("Scheduler: unknown prefill_scheduling_policy");
 }
 
 }  // namespace tokenspeed

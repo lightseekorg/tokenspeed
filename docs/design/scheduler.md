@@ -2170,6 +2170,30 @@ never forces a round there. While few
 requests decode, this trades their token latency for first-token latency; at
 or above `T`, and with `T` unset, every plan is unchanged.
 
+**Early short prefills** (`short-prefill-first-early`, opt-in). A non-mixed
+fused engine can use one early batch between regular prefill batches. This
+policy requires shortest-first ordering with aging disabled, a decode threshold
+of at least one, a consecutive cap of one, an interval of at least 49, and no
+minimum interval or chunk yielding.
+
+While the threshold holds and the interval still owes decodes, at least one
+decode must already have run and no incomplete prompt may be waiting. The
+scheduler considers submitted requests held back through at least 48 decode
+rounds. It opens an early batch only when two whole prompts fit the available
+slots and the smaller of 8,192 tokens and the current forward budget, including
+prefix replay. It chooses the shortest eligible prompts first with stable
+ties. Normal admission rechecks each prefix and page allocation. If a later
+admission fails, already admitted prompts still run. If none fits, decode
+continues. An optional attempt cannot trigger retraction.
+
+After an early batch, one of every 16 decode rounds already served counts
+toward the next interval. For a 96-round interval interrupted after 48
+decodes, the next regular prefill therefore waits 93 decodes while the
+threshold holds. The next regular prefill restores the full interval and
+enables one more early batch. Only plan counters determine timing across
+ranks. The tradeoff is that a long prompt may have to wait through the
+additional batch and the restarted interval.
+
 **Retraction:** the shared victim rule (§2): incomplete prefills first, then
 decode work. The Host cache decides the image's split, not whether there is
 one: with L2 the published prefix — tail and state checkpoint included —

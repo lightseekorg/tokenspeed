@@ -95,6 +95,10 @@ public:
     virtual PrefillAdmission Admit(const PrefillAllocation& allocation) = 0;
 };
 
+// A decode interval may admit a small group of complete prompts before
+// its normal end. Returns true only if a forward was actually scheduled.
+bool TryScheduleEarlyPrefill(PrefillSchedulingContext& context);
+
 class PrefillPolicy {
 public:
     virtual ~PrefillPolicy() = default;

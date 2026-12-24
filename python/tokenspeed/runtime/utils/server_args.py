@@ -82,6 +82,11 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
 logger = get_colorful_logger(__name__)
 
 _SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none", "wait-time")
+_PREFILL_SCHEDULING_POLICIES = (
+    "fifo",
+    "short-prefill-first",
+    "short-prefill-first-early",
+)
 
 # Spec-decode overshoot spans the physical KV extent must absorb past the
 # logical context_len. The overlap scheduler steps a finished request at most
@@ -4226,7 +4231,7 @@ class ServerArgs:
             _require_choice(
                 "--prefill-scheduling-policy",
                 self.prefill_scheduling_policy,
-                ("fifo", "short-prefill-first"),
+                _PREFILL_SCHEDULING_POLICIES,
             )
             if self.enable_short_prefill_first:
                 raise ValueError(
@@ -4256,7 +4261,24 @@ class ServerArgs:
             raise ValueError(
                 f"Unknown --short-prefill-aging: {self.short_prefill_aging!r}"
             )
-        if (
+        if self.prefill_scheduling_policy == "short-prefill-first-early":
+            if (
+                self.disaggregation_mode != "null"
+                or self.enable_mixed_batch
+                or self.short_prefill_aging != "none"
+                or self.max_consecutive_prefill_rounds != 1
+                or self.prefill_decode_interval < 49
+                or self.prefill_decode_min_interval != 0
+                or self.prefill_interval_min_decoding < 1
+                or self.prefill_chunk_yield_tokens != 0
+            ):
+                raise ValueError(
+                    "short-prefill-first-early requires a non-mixed fused engine, "
+                    "--short-prefill-aging none, --max-consecutive-prefill-rounds 1, "
+                    "--prefill-decode-interval >= 49, --prefill-decode-min-interval 0, "
+                    "--prefill-interval-min-decoding >= 1 and no chunk yielding"
+                )
+        elif (
             self.short_prefill_aging != "bypass"
             and not self.enable_short_prefill_first
             and self.prefill_scheduling_policy != "short-prefill-first"
@@ -4732,14 +4754,18 @@ class ServerArgs:
         )
         parser.add_argument(
             "--prefill-scheduling-policy",
-            choices=("fifo", "short-prefill-first"),
+            choices=_PREFILL_SCHEDULING_POLICIES,
             default=ServerArgs.prefill_scheduling_policy,
             help="Local prefill scheduling policy: fifo preserves submission "
             "order; short-prefill-first ranks remaining work after Device/Host "
             "prefix reuse, including replay, with stable ties. By default, the oldest "
             "waiting request gains priority after eight successful bypasses; "
             "resident chunks retain priority. Applies to fused and prefill "
-            "roles. Omitted by default to preserve the legacy selector. "
+            "roles. On a non-mixed fused engine, short-prefill-first-early "
+            "attempts an early batch when at least two whole prompts fit in "
+            "8192 input tokens and each has waited 48 held decode rounds. "
+            "Page allocation can still limit the batch to one prompt. "
+            "Omitted by default to preserve the legacy selector. "
             "Cannot be combined with --enable-short-prefill-first.",
         )
         parser.add_argument(

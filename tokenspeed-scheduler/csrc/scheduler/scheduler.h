@@ -1153,6 +1153,8 @@ private:
     // candidates, identical on every rank, like the interval.
     std::int32_t consecutive_prefill_rounds_{0};
     bool prefill_interval_held_{false};
+    // Only a regular prefill can enable another early round.
+    bool last_prefill_was_early_{false};
 
     // Consecutive stalled rounds (trackStalledRounds); 0 after any round
     // that schedules work, leaves work in flight or aborts a request (the
