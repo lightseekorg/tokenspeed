@@ -359,9 +359,15 @@ def gluon_gdn_decode_mtp_retained_gfx950(
     V: gl.constexpr,
     NORMALIZE: gl.constexpr,
     MULTI_TILE: gl.constexpr,
-    products=None,
+    products,
 ):
-    """Project four query/key pairs against one tile of the checkpoint."""
+    """Project four query/key pairs against one tile of the checkpoint.
+
+    ``products`` selects the schedule: the buffer written by
+    ``gluon_gdn_decode_mtp_retained_products_gfx950`` for 16-channel tiles
+    that load the shared products, or None for 8-channel tiles that compute
+    them inline.
+    """
     SHARED: gl.constexpr = products is not None
     COLS: gl.constexpr = 16 if SHARED else 8
     WIDTH: gl.constexpr = H * 128 + HV * (V + 1)
