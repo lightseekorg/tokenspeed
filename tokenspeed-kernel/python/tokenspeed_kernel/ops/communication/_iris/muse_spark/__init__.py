@@ -103,8 +103,11 @@ if current_platform().is_cdna4:
     )
 
 _MUSE_BOUNDARY_MAX_ROWS = 26
-# TP8 projection through normalization was measured with 4–10 requests
-# of eight verification rows each. Leave larger batches on the plain two-shot.
+# The extra three-stage mailbox costs 96 KiB per row on every rank.
+# Keep TP8 at 7.5 MiB for up to ten 8-row verification requests. Extending
+# to all 168 whole-shard rows would reserve 15.75 MiB even on smaller runs.
+# Projection through normalization was faster at 32–80 rows on MI355X.
+# Larger batches use the plain two-shot and a separate boundary.
 _MUSE_TP8_TWOSHOT_BOUNDARY_MAX_ROWS = 80
 _MUSE_WEIGHTED_BOUNDARY_MAX_ROWS = 25
 _MUSE_BOUNDARY_WIDTH = 8192

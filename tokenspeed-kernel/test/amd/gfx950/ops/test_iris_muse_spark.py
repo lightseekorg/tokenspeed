@@ -644,11 +644,15 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
     """
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         ProducerAllReduce,
+        iris_lamport_twoshot_bf16_allreduce,
     )
     from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
         iris_fused_lamport_twoshot_muse_attntail,
     )
-    from utils import assert_no_triton_compile
+    from tokenspeed_kernel.ops.residual._triton.gated_boundary import (
+        _post_norm_residual_pre_norm_kernel,
+    )
+    from utils import assert_no_triton_compile, recorded_triton_launches
 
     state = _muse_state(rank, device, 8192, True)
     capacity = ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS // 8192
@@ -703,9 +707,7 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
         reduced = state.reduce_outputs((branch,))[0]
         return _boundary_reference(stream, reduced, None, alpha, beta, pre)
 
-    def check_rows(rows, stream):
-        got = [t.clone() for t in fused(rows, stream)]
-        want = unfused(rows, stream)
+    def check_outputs(rows, got, want):
         for index, (actual, expected) in enumerate(zip(got, want)):
             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), (
                 rows,
@@ -729,7 +731,8 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
             )
             stream = torch.randn((rows, 8192), device=device)
             dist.barrier()
-            check_rows(rows, stream)
+            got = [t.clone() for t in fused(rows, stream)]
+            check_outputs(rows, got, unfused(rows, stream))
             # The plain two-shot on the shared state, next to the fusion.
             plain = state.all_reduce.acquire_outputs(((rows, 4096),))[0]
             plain.fill_(rank + 1)
@@ -741,6 +744,41 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
             )
             torch.cuda.synchronize()
             dist.barrier()
+
+    if world_size == 8:
+        # Cross the mailbox limit on the same producer buffer. Only a fused
+        # launch should advance its sender and finisher slots.
+        def epochs():
+            return torch.cat(
+                (
+                    state.twoshot_boundary_sender_epochs,
+                    state.twoshot_boundary_finisher_epochs,
+                )
+            )
+
+        fused_kernel = iris_fused_lamport_twoshot_muse_attntail
+        fallback = (
+            iris_lamport_twoshot_bf16_allreduce,
+            _post_norm_residual_pre_norm_kernel,
+        )
+        expected_epochs = epochs()
+        with assert_no_triton_compile(fused_kernel, *fallback):
+            for rows in (last, last + world_size, last):
+                branch = state.all_reduce.acquire_outputs(((rows, 8192),))[0]
+                branch.fill_(rank + 1)
+                stream = torch.randn((rows, 8192), device=device)
+                with recorded_triton_launches() as launches:
+                    run = fused if admitted(rows, None) else unfused
+                    got = run(rows, stream)
+                expected_kernels = fallback
+                if rows == last:
+                    expected_kernels = (fused_kernel,)
+                    expected_epochs = (expected_epochs + 1) % 3
+                assert launches == [k.fn.__name__ for k in expected_kernels], launches
+                assert torch.equal(epochs(), expected_epochs)
+                reduced = torch.full_like(branch, world_size * (world_size + 1) // 2)
+                want = _boundary_reference(stream, reduced, None, alpha, beta, pre)
+                check_outputs(rows, got, want)
 
     graphs = []
     for rows in (sizes[0], sizes[2], last):
