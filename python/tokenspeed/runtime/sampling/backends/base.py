@@ -551,9 +551,9 @@ class SamplingBackend(ABC):
 
         Args:
             dtype: The shard logits' dtype, as the processor hands them over.
-            columns: Real vocabulary columns of the narrowest shard: every
-                shard's, or the last one's where the vocabulary ends inside
-                the padded head.
+            columns: Real vocabulary columns of a shard: the full partition
+                width, or the last shard's width where the vocabulary ends
+                inside the padded head.
             tp_size: Ranks the vocabulary is sharded over.
         """
         from tokenspeed_kernel.ops.sampling import (
