@@ -243,7 +243,9 @@ holds all 8,192 head features per owned row, so gating can read the
 projection's original gate columns. The QKVG transpose waits at entry and
 exit before senders can reuse the return region. After write-through stores,
 `iris_join_owner_heads` advances both epochs of the regular return exchange
-before consumption. The caller reads the result on the same stream and
+before consumption. Startup gates one local row from the producer because
+the Iris heap can select a different Triton specialization than the copied
+gate and exchange output. The caller reads the result on the same stream and
 consumes it before the next transpose. Unsupported schedules copy out the
 gate and use the regular exchange. This placement requires eager execution.
 

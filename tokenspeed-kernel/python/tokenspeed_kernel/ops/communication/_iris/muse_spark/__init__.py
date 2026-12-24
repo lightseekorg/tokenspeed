@@ -85,8 +85,9 @@ from tokenspeed_kernel.ops.communication._iris.reduce_scatter import (
     iris_pull_reduce_scatter,
 )
 from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
+from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed_kernel.ops.moe import gather_moe_routes
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 if current_platform().is_cdna4:
     from tokenspeed_kernel_amd._extern import extern_compile_options
@@ -937,6 +938,23 @@ class MuseIrisState:
             (triton.cdiv(max_rows, self.world_size), _MUSE_BOUNDARY_WIDTH),
             dtype=torch.bfloat16,
             device=self.all_reduce.device,
+        )
+
+    def warmup_owner_head_gate(self, eps: float) -> None:
+        """Warm the gate on one local row of the initialized producer.
+
+        Triton specializes both inputs on whether their storage fits in
+        2 GiB. Other reservations can take the shared heap past that limit
+        even when the ordinary exchange and copied gate fit.
+        """
+        rows = _MUSE_OWNED_MIN_ROWS
+        if not self.can_return_owner_heads(rows):
+            return
+        projection = self.acquire_owned_qkvg_output(rows).view(-1, 4608)
+        heads = self.acquire_owner_heads(rows).output.view(-1, 2048)
+        out = self.acquire_owned_gate(rows).view(-1, 2048)
+        weightless_rmsnorm_gated_sigmoid(
+            heads[:1], projection[:1, 2560:], 32, 64, eps, pdl_enabled(), out=out[:1]
         )
 
     def acquire_owned_gate(self, rows: int) -> torch.Tensor:

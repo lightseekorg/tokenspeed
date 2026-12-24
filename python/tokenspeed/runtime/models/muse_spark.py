@@ -4155,6 +4155,8 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         if heads_to_owners:
             # Before the KV cache is sized: the owners' gate rows reuse it.
             state.prepare_owned_gate()
+            if global_server_args_dict["prefill_collective_payload"] == "bf16":
+                state.warmup_owner_head_gate(self.config.rms_norm_eps)
             gate = state.owned_gate
             logger.info(
                 f"Muse owners' gate buffer for --owned-attention-output "

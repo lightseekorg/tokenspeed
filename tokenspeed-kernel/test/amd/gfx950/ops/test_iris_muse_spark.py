@@ -2970,6 +2970,7 @@ def _owner_heads_worker(rank, world_size, device):
     from tokenspeed_kernel.ops.communication._iris.muse_spark import (
         iris_join_owner_heads,
     )
+    from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
     from tokenspeed_kernel.ops.layernorm._triton.weightless import (
         _weightless_rmsnorm_gated_sigmoid_kernel,
     )
@@ -2982,9 +2983,13 @@ def _owner_heads_worker(rank, world_size, device):
     )
     from utils import assert_no_triton_compile
 
-    state = _muse_state(rank, device, 24576, False)
+    # The producer shares a large heap with other collectives. The copied
+    # gate and exchange output still have small, separate allocations.
+    reserve_iris_heap("other_collectives", 2 << 30)
+    state = _muse_state(rank, device, 24576, True)
     flags = state.row_gather_flags.clone()
     state.prepare_owned_gate()
+    state.warmup_owner_head_gate(1e-6)
     assert torch.equal(flags, state.row_gather_flags)
     rng = torch.Generator(device=device).manual_seed(17 + rank)
     fp8 = torch.float8_e4m3fn
@@ -3058,7 +3063,7 @@ def _owner_heads_worker(rank, world_size, device):
                 assert returned is target.output
                 # Compare the strided gate against the copy before the
                 # reference exchange reuses the projection.
-                reference = norm(returned, gate)
+                reference = norm(returned.clone(), gate)
                 alias = source.view(rows, 4608)[:, 2560:]
                 actual = norm(returned, alias, out=gate.view(rows, 2048))
                 assert torch.equal(
