@@ -39,6 +39,10 @@ import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
 from tokenspeed_kernel.ops.attention.prologue import KVCacheFormat, LatentKVCache
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+from tokenspeed_kernel.ops.gemm import (
+    mv_gate_rmsnorm_gated_sigmoid,
+    mv_gate_rmsnorm_gated_sigmoid_supported,
+)
 from tokenspeed_kernel.ops.model.glm53_flash.monokernel import (
     Glm53FlashDsaCaches,
     Glm53FlashDsaFront,
@@ -87,6 +91,7 @@ from tokenspeed.runtime.layers.dense.fp8 import (
     apply_on_rows,
     takes_group_fp8_rows,
 )
+from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.layernorm import FusedRMSNorm, LayerNorm, RMSNorm
 from tokenspeed.runtime.layers.linear import (
     ColumnParallelLinear,
@@ -736,7 +741,9 @@ class Glm53FlashKDA(nn.Module):
             self.fused_qkvbfg_a_split_sizes,
             dim=-1,
         )
-        output_gate = self.g_b_proj(g_a)[0]
+        # Decode rows project the output gate inside the gated norm's launch.
+        gate_in_norm = self._output_norm_projects_gate(g_a)
+        output_gate = None if gate_in_norm else self.g_b_proj(g_a)[0]
         # The KDA backend reads q, k and v as strided views of the projection
         # rows in every mode, so no packed copy is made.
         conv_versions = (
@@ -779,16 +786,40 @@ class Glm53FlashKDA(nn.Module):
         core_output = core_output.reshape(
             num_tokens, self.local_num_heads * self.head_dim
         )
-        core_output = rmsnorm_gated_sigmoid(
-            core_output.contiguous(),
-            output_gate.contiguous(),
-            self.o_norm.weight,
-            self.o_norm.variance_epsilon,
-            self.local_num_heads,
-            self.head_dim,
-            enable_pdl=pdl_enabled(),
-        )
+        if gate_in_norm:
+            # Bit for bit the g_b_proj GEMV and the gated norm below.
+            core_output = mv_gate_rmsnorm_gated_sigmoid(
+                core_output.contiguous(),
+                g_a,
+                self.g_b_proj.weight,
+                self.o_norm.weight,
+                self.o_norm.variance_epsilon,
+            )
+        else:
+            core_output = rmsnorm_gated_sigmoid(
+                core_output.contiguous(),
+                output_gate.contiguous(),
+                self.o_norm.weight,
+                self.o_norm.variance_epsilon,
+                self.local_num_heads,
+                self.head_dim,
+                enable_pdl=pdl_enabled(),
+            )
         return self.o_proj(core_output, out=out)[0]
+
+    def _output_norm_projects_gate(self, g_a: torch.Tensor) -> bool:
+        """Whether one launch can run ``g_b_proj`` on ``g_a`` and the gated
+        output norm: ``g_b_proj``'s own matmul must be the GEMV that launch
+        reproduces."""
+        method = self.g_b_proj.quant_method
+        return (
+            type(method) is UnquantizedLinearMethod
+            and not method.batch_invariant
+            and self.g_b_proj.bias is None
+            and mv_gate_rmsnorm_gated_sigmoid_supported(
+                g_a, self.g_b_proj.weight, self.o_norm.weight
+            )
+        )
 
 
 class Glm53FlashIndexer(GlmDsaIndexer):

@@ -39,6 +39,8 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     _select_mv,
     _use_mv,
     mm,
+    mv_gate_rmsnorm_gated_sigmoid,
+    mv_gate_rmsnorm_gated_sigmoid_supported,
     mv_rmsnorm,
     mv_rmsnorm_gated_sigmoid,
     mv_rmsnorm_gated_sigmoid_supported,
@@ -61,6 +63,7 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (  # noqa: E402
     _PREFERRED_LAST_M,
     _ROWS_PER_PROGRAM,
     _config,
+    gluon_gate_gemv_gated_norm_gfx950,
     gluon_gated_norm_gemv_a16w16_gfx950,
     gluon_gemv_a16w16_gfx950,
     gluon_rmsnorm_gemv_a16w16_gfx950,
@@ -554,6 +557,89 @@ def test_gated_norm_gemv_leaves_other_rows_and_heads_to_two_launches():
     # Heads narrower than the MFMA tile's K step are not ones it can serve.
     gate = torch.empty((8, k), dtype=torch.bfloat16, device="cuda")
     assert not mv_rmsnorm_gated_sigmoid_supported(gate, norm_weight[:64], weight)
+
+
+def _kda_output(m: int, generator: torch.Generator):
+    """GLM-5.3-Flash's TP4 KDA output norm inputs: core rows of 16 heads with
+    per-head scales, the output gate's up-projection input as the strided
+    last columns of the fused projection, its weight and the norm weight."""
+    heads, head_dim = _GATE_N // 128, 128
+    scale = torch.rand((m, heads, 1), device="cuda", generator=generator) * 4 + 0.05
+    x = torch.randn((m, heads, head_dim), device="cuda", generator=generator)
+    x = (x * scale).to(torch.bfloat16).reshape(m, _GATE_N)
+    projected = torch.randn(
+        (m, _PROJ), dtype=torch.bfloat16, device="cuda", generator=generator
+    )
+    g_a = projected[:, _PROJ - _GATE_K :]
+    weight = (
+        torch.randn(
+            (_GATE_N, _GATE_K), dtype=torch.bfloat16, device="cuda", generator=generator
+        )
+        / 8
+    )
+    norm_weight = torch.randn(head_dim, device="cuda", generator=generator) * 0.2 + 1
+    return x, g_a, weight, norm_weight.to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("m", [2, 3, 6, 8, 12, 16])
+def test_gate_gemv_gated_norm_matches_the_gemv_then_the_gated_norm(m):
+    """One launch reproduces ``mm`` on the gate input (the decode GEMV, with
+    the input a strided view as the KDA projection leaves it) and
+    ``rmsnorm_gated_sigmoid`` bit for bit."""
+    generator = torch.Generator(device="cuda").manual_seed(20261224 + m)
+    x, g_a, weight, norm_weight = _kda_output(m, generator)
+    assert not g_a.is_contiguous()
+    assert mv_gate_rmsnorm_gated_sigmoid_supported(g_a, weight, norm_weight)
+    expected = rmsnorm_gated_sigmoid(
+        x, mm(g_a, weight), norm_weight, 1e-6, _GATE_N // 128, 128, enable_pdl=False
+    )
+    actual = torch.full_like(expected, float("nan"))
+    mv_gate_rmsnorm_gated_sigmoid(x, g_a, weight, norm_weight, 1e-6, actual)
+    assert torch.equal(actual, expected)
+    # Without a destination it allocates one.
+    assert torch.equal(
+        mv_gate_rmsnorm_gated_sigmoid(x, g_a, weight, norm_weight, 1e-6), expected
+    )
+
+
+@pytest.mark.parametrize("m", [1, 17, 48, 64])
+def test_gate_gemv_gated_norm_leaves_other_rows_to_two_launches(m):
+    """A single row takes the GEMV's FMA tile and past 16 rows mm takes its own
+    GEMM: neither is the MFMA tile the launch reproduces."""
+    generator = torch.Generator(device="cuda").manual_seed(7 + m)
+    _, g_a, weight, norm_weight = _kda_output(m, generator)
+    assert not mv_gate_rmsnorm_gated_sigmoid_supported(g_a, weight, norm_weight)
+
+
+def test_gate_gemv_gated_norm_leaves_unsupported_heads_and_layouts():
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    _, g_a, weight, norm_weight = _kda_output(6, generator)
+    # Heads narrower than 128 values.
+    assert not mv_gate_rmsnorm_gated_sigmoid_supported(g_a, weight, norm_weight[:64])
+    # A gate input mm does not take the GEMV for (rows 6 elements past a
+    # multiple of 16 apart).
+    assert not mv_gate_rmsnorm_gated_sigmoid_supported(
+        _row_strided(6, _PROJ + 6, _GATE_K, 0), weight, norm_weight
+    )
+
+
+def test_gate_gemv_gated_norm_compiles_once_for_every_row_count():
+    """Rows and row strides are runtime arguments of one binary."""
+    generator = torch.Generator(device="cuda").manual_seed(3)
+
+    def run(m, width=_PROJ):
+        x, _, weight, norm_weight = _kda_output(m, generator)
+        g_a = _row_strided(m, width, _GATE_K, width - _GATE_K)
+        mv_gate_rmsnorm_gated_sigmoid(x, g_a, weight, norm_weight, 1e-6)
+
+    run(2)
+    torch.cuda.synchronize()
+    with assert_no_triton_compile(gluon_gate_gemv_gated_norm_gfx950):
+        for m in range(2, 17):
+            run(m)
+        run(6, 4096)
+        run(12, 8192)
+        torch.cuda.synchronize()
 
 
 # Both row buckets (2..4 and 5..8), each with and without the KV norm.
