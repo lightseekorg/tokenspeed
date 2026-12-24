@@ -250,11 +250,16 @@ def _prefill_inputs(heads: int, device: str):
     return table, *rows, cache
 
 
+@pytest.mark.parametrize("q_dtype", [torch.float8_e4m3fn, torch.bfloat16])
 @pytest.mark.parametrize("heads", [32, 64])
-def test_gluon_owned_page_prefill_rows_score_like_one_row_groups(heads, device):
+def test_gluon_owned_page_prefill_rows_score_like_one_row_groups(
+    heads, q_dtype, device
+):
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import index_candidates
 
     table, requests, lens, q, q_scales, weights, cache = _prefill_inputs(heads, device)
+    if q_dtype == torch.bfloat16:
+        q, q_scales = q.to(q_dtype), None
     pages = plan_dsa_index_candidates(
         q,
         weights,
@@ -523,27 +528,34 @@ def _bf16_rows(requests: int, group: int, columns: int, device: str):
     return table, request_ids, lens, q.to(torch.bfloat16), weights
 
 
-def _portable_scores(q, weights, cache, table, requests, lens, **windows):
-    """The portable leaf's score of every table column, by logical position;
-    -inf where the row sees no owned key."""
-    from tokenspeed_kernel.ops.attention.dsa.triton import triton_dsa_index_candidates
-
-    width = table.shape[1] * PAGE_SIZE
-    offsets, scores = triton_dsa_index_candidates(
-        q,
-        weights,
-        cache,
-        table,
-        requests,
-        lens,
-        page_size=PAGE_SIZE,
-        topk=width,
-        softmax_scale=0.1,
-        **windows,
+def _unsharded_scores(q, weights, cache, table, requests, lens, group, windows):
+    """The unsharded decode scorer's score of every table column, by logical
+    position; -inf where the row sees no owned key and +inf in its mandatory
+    ``windows``."""
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
+        _standard_decode_logits,
     )
-    dense = torch.full((q.shape[0], width + 1), float("-inf"), device=q.device)
-    dense.scatter_(1, torch.where(offsets >= 0, offsets, width).long(), scores)
-    return dense[:, :width]
+
+    scores = _standard_decode_logits(
+        q,
+        None,
+        cache,
+        weights,
+        lens[group - 1 :: group].contiguous(),
+        table[requests[::group].long()].clamp_min(0).contiguous(),
+        page_size=PAGE_SIZE,
+        page_stride_bytes=PAGE_SIZE * (HEAD_DIM + 4),
+        q_is_fp8=False,
+        softmax_scale=0.1,
+        q_len_per_req=group,
+    )
+    columns = torch.arange(table.shape[1] * PAGE_SIZE, device=q.device)
+    owned = table[requests.long()].repeat_interleave(PAGE_SIZE, dim=1) > 0
+    forced = (columns < windows["initial_tokens"]) | (
+        columns >= lens[:, None] - windows["local_tokens"]
+    )
+    scores = scores[:, : columns.numel()].masked_fill(forced, float("inf"))
+    return scores.masked_fill(~owned | (columns >= lens[:, None]), float("-inf"))
 
 
 def _assert_same_selection(got, want):
@@ -564,11 +576,13 @@ def _assert_same_selection(got, want):
     ("requests", "group", "columns", "initial", "local"),
     [(2, 1, 96, 0, 0), (16, 4, 96, 0, 0), (3, 4, 700, 0, 0), (3, 4, 96, 4, 64)],
 )
-def test_gluon_bf16_candidates_have_the_portable_score_bits(
-    requests, group, columns, initial, local, device
+def test_gluon_bf16_candidates_have_the_unsharded_score_bits(
+    requests, group, columns, initial, local, device, monkeypatch
 ):
-    """Every selected score has the portable scorer's bits, and the selected
-    keys are an exact top-k of the row's owned keys, each taken once."""
+    """Every selected score has the bits of the unsharded decode scorer, and the
+    selected keys are an exact top-k of the row's owned keys, each taken once.
+    The softmax scale is no power of two, so a different order of the scales would
+    show in the bits."""
     topk = 2048
     table, request_ids, lens, q, weights = _bf16_rows(requests, group, columns, device)
     cache, _ = _pack_index_k_cache(
@@ -588,7 +602,7 @@ def test_gluon_bf16_candidates_have_the_portable_score_bits(
     )
     assert pages is not None and pages.kernel == GLUON_BF16
 
-    def candidates(solution, pages):
+    def candidates():
         return dsa_index_candidates(
             q,
             weights,
@@ -600,15 +614,16 @@ def test_gluon_bf16_candidates_have_the_portable_score_bits(
             topk=topk,
             softmax_scale=0.1,
             **windows,
-            solution=solution,
+            solution=None,
             pages=pages,
             query_group_size=group,
             logits_dtype=torch.float32,
         )
 
-    offsets, scores = candidates(None, pages)
-    portable_offsets, portable_scores = candidates("triton", None)
-    dense = _portable_scores(q, weights, cache, table, request_ids, lens, **windows)
+    offsets, scores = candidates()
+    dense = _unsharded_scores(
+        q, weights, cache, table, request_ids, lens, group, windows
+    )
     ties = 0
     for row in range(q.shape[0]):
         visible = torch.arange(int(lens[row]), device=device)
@@ -629,20 +644,36 @@ def test_gluon_bf16_candidates_have_the_portable_score_bits(
     if columns == 700:
         assert ties, "no row ties at its cutoff"
 
-    _assert_same_selection((offsets, scores), (portable_offsets, portable_scores))
-    for _ in range(5):
-        again, again_scores = candidates(None, pages)
+    # The top-k stores a row's keys as its waves arrive. Shuffle them after the
+    # launch: the leaf must return the same keys in the same order.
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import sparse_mla
+
+    select = sparse_mla._dsa_oneblock_topk_indices
+    launches = []
+
+    def shuffled(*args, **kwargs):
+        out, counts = select(*args, **kwargs)
+        for row, count in enumerate(counts.tolist()):
+            out[row, :count] = out[row, torch.randperm(count, device=device)]
+        launches.append(counts)
+        return out, counts
+
+    monkeypatch.setattr(sparse_mla, "_dsa_oneblock_topk_indices", shuffled)
+    for _ in range(3):
+        again, again_scores = candidates()
         assert torch.equal(again, offsets) and torch.equal(again_scores, scores)
+    assert len(launches) == 3
 
 
 def test_gluon_bf16_candidates_replay_live_lengths(device):
     """A captured decode at max-model-len's static width follows the table and
-    the lengths of each replay, and other batches reuse its binary."""
+    the lengths of each replay, and other batches of its bucket reuse its
+    binary."""
     from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
         _gather_candidates,
     )
-    from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
-        _dsa_compact_logits_fp8_kernel,
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.standard_cache_logits import (
+        gluon_dsa_decode_topk_fp8_rows_gfx950,
     )
 
     requests, group, columns = 4, 4, 16385
@@ -696,9 +727,58 @@ def test_gluon_bf16_candidates_replay_live_lengths(device):
         query_group_size=None,
         logits_dtype=torch.float32,
     )
-    with assert_no_triton_compile(_dsa_compact_logits_fp8_kernel, _gather_candidates):
-        select(slice(group, 3 * group))
+    # One binary for each number of rows a request has and each bucket of
+    # request counts.
+    select(slice(0, 2), planned.rows(0, 2), group=1)
+    with assert_no_triton_compile(
+        gluon_dsa_decode_topk_fp8_rows_gfx950, _gather_candidates
+    ):
+        select(slice(group, 4 * group))
         select(slice(1, 3), planned.rows(1, 3), group=1)
-        table = table[:, :97].contiguous()
-        lens.clamp_(max=97 * PAGE_SIZE)
-        select()
+
+
+@pytest.mark.parametrize("scaled_query", [False, True])
+def test_kernel_warmup_covers_every_decode_batch(scaled_query, device):
+    """One row scored under kernel warmup compiles every binary that 1 to 64
+    requests of 1 to 8 rows pick, on short and long page lists."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.standard_cache_logits import (
+        gluon_dsa_decode_topk_fp8_rows_gfx950,
+    )
+
+    cache, _ = _pack_index_k_cache(
+        torch.randn(320 * PAGE_SIZE, HEAD_DIM, device=device), PAGE_SIZE
+    )
+
+    def select(requests, group, columns):
+        table, request_ids, lens, q, q_scales, weights = _owned_batch(
+            requests, group, columns, device
+        )
+        if not scaled_query:
+            q, q_scales, weights = q.to(torch.bfloat16), None, weights.bfloat16()
+        return dsa_index_candidates(
+            q,
+            weights,
+            cache,
+            table,
+            request_ids,
+            lens,
+            page_size=PAGE_SIZE,
+            topk=2048,
+            softmax_scale=0.1,
+            initial_tokens=0,
+            local_tokens=0,
+            solution=None,
+            q_scales=q_scales,
+            query_group_size=group,
+            logits_dtype=torch.float32,
+        )
+
+    gluon_dsa_decode_topk_fp8_rows_gfx950.device_caches.clear()
+    with kernel_warmup(enabled=True):
+        select(1, 1, 33)
+    with assert_no_triton_compile(gluon_dsa_decode_topk_fp8_rows_gfx950):
+        for columns in (33, 48, 4096):
+            for requests in (*range(1, 17), 24, 32, 64):
+                for group in (1, 2, 4, 8):
+                    select(requests, group, columns)

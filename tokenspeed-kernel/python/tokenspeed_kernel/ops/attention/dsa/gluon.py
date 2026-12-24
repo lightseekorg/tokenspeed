@@ -1260,14 +1260,12 @@ if current_platform().is_amd:
             launch_gluon_dsa_index_candidates_gfx950,
         )
 
-        if q_scales is None:
-            raise ValueError("gfx950 owned-page scorer requires query scales")
         physical, positions, lengths = _compact_candidate_pages(
             pages, local_page_table, query_requests, causal_lens, page_size
         )
         scores = launch_gluon_dsa_index_candidates_gfx950(
             q.contiguous(),
-            q_scales.contiguous(),
+            None if q_scales is None else q_scales.contiguous(),
             # The scorer takes strided rows, such as a slice of a fused
             # key and head-weight projection.
             weights if weights.stride(-1) == 1 else weights.contiguous(),
@@ -1280,6 +1278,7 @@ if current_platform().is_amd:
             query_requests=query_requests.to(torch.int32).contiguous(),
             request_count=local_page_table.shape[0],
             index_k_format=index_k_format,
+            warm_variants=is_warming_up(),
         )
         if initial_tokens or local_tokens:
             # Without mandatory windows the mask has nothing to add: the
@@ -1295,8 +1294,11 @@ if current_platform().is_amd:
                 local_tokens,
                 mask_tail=False,
             )
+        # Attention over BF16 queries sums a row's keys in this order. It must
+        # not depend on the time at which the top-k's waves arrive.
+        ascending = q_scales is None
         return _select_compact_candidates(
-            scores, positions, lengths, page_size, topk, scores_out
+            scores, positions, lengths, page_size, topk, scores_out, ascending=ascending
         )
 
     @register_kernel(
@@ -1328,54 +1330,13 @@ if current_platform().is_amd:
         priority=Priority.SPECIALIZED,
     )
     def gluon_dsa_index_candidates_bf16_gfx950(
-        q: torch.Tensor,
-        weights: torch.Tensor,
-        index_k_cache: torch.Tensor,
-        local_page_table: torch.Tensor,
-        query_requests: torch.Tensor,
-        causal_lens: torch.Tensor,
-        *,
-        logits_dtype: torch.dtype,
-        page_size: int,
-        topk: int,
-        softmax_scale: float,
-        initial_tokens: int,
-        local_tokens: int,
-        pages: DSAIndexCandidatePages | None = None,
-        q_scales: torch.Tensor | None = None,
-        query_group_size: int = 1,
-        scores_out: torch.Tensor | None = None,
+        *args, q_scales: torch.Tensor | None = None, **kwargs
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """BF16 queries with the portable leaf's score bits: its arithmetic
-        over the compact owned pages, then the row-bounded top-k, so the cost
-        follows the owned keys instead of the page table's width."""
-        from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
-            compact_page_logits,
-        )
-
+        """BF16 queries on the owned-page scorer, with the arithmetic of the
+        unsharded ``gluon_dsa_decode_topk_standard_gfx950``."""
         if q_scales is not None:
             raise ValueError("BF16 index queries take no query scales")
-        physical, positions, lengths = _compact_candidate_pages(
-            pages, local_page_table, query_requests, causal_lens, page_size
-        )
-        scores = compact_page_logits(
-            q,
-            weights,
-            index_k_cache,
-            physical,
-            positions,
-            lengths,
-            causal_lens,
-            page_size=page_size,
-            softmax_scale=softmax_scale,
-            initial_tokens=initial_tokens,
-            local_tokens=local_tokens,
-        )
-        # Attention sums a row's keys in this order. It must not depend on the
-        # time at which the top-k's waves arrive.
-        return _select_compact_candidates(
-            scores, positions, lengths, page_size, topk, scores_out, ascending=True
-        )
+        return gluon_dsa_index_candidates_gfx950(*args, **kwargs)
 
     # mxfp4 queries over mxfp4 pages take the same owned-page scorer.
     register_kernel(
