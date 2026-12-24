@@ -1689,24 +1689,27 @@ class ModelExecutor:
         """Warm the target's sparse prefill index top-k once, on its first
         indexer layer: its DSA layers share the indexer geometry, the index-K
         format and the cache placement."""
+        from tokenspeed.runtime.layers.attention.sparse_mqa import (
+            Mistral5SparseMQAAttention,
+        )
         from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
 
-        layer = next(
-            (
-                module
-                for module in self.model_runner.model.modules()
-                if isinstance(module, GlmDsaSparseAttentionMixin)
-                and module.indexer is not None
-            ),
-            None,
-        )
-        if layer is None:
+        for module in self.model_runner.model.modules():
+            if isinstance(module, GlmDsaSparseAttentionMixin):
+                if module.indexer is None:
+                    continue
+                paged = module.attn_mqa
+            elif isinstance(module, Mistral5SparseMQAAttention):
+                # Every sparse MQA layer carries its own indexer.
+                paged = module.attn
+            else:
+                continue
+            module.warmup_prefill_index_topk(
+                self.token_to_kv_pool,
+                activation_dtype=self.model_runner.model_config.dtype,
+                placement=self.attn_backend.cache_placement(paged),
+            )
             return
-        layer.warmup_prefill_index_topk(
-            self.token_to_kv_pool,
-            activation_dtype=self.model_runner.model_config.dtype,
-            placement=self.attn_backend.cache_placement(layer.attn_mqa),
-        )
 
     def _warmup_vocab_shard_sampling(self) -> None:
         """Compile the sampler's selection from vocabulary shards before serving.

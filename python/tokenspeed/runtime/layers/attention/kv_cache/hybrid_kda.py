@@ -191,9 +191,15 @@ class HybridKDADSATokenToKVPool(HybridKDATokenToKVPool, DSATokenToKVPool):
         *,
         write_mask: torch.Tensor | None,
         key_norm: LayerNorm | None = None,
+        scale_pow2: bool = False,
     ) -> None:
         if self.index_k_buffer[layer_id] is None:
             raise ValueError(f"layer {layer_id} has no DSA index-K plane")
         super().set_index_k_buffer(
-            layer_id, loc, index_k, write_mask=write_mask, key_norm=key_norm
+            layer_id,
+            loc,
+            index_k,
+            write_mask=write_mask,
+            key_norm=key_norm,
+            scale_pow2=scale_pow2,
         )

@@ -202,6 +202,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         *,
         write_mask: torch.Tensor | None,
         key_norm: LayerNorm | None = None,
+        scale_pow2: bool = False,
     ) -> None:
         """Write one layer's index keys into its plane, in the plane's format.
 
@@ -209,10 +210,22 @@ class DSATokenToKVPool(MLATokenToKVPool):
         a uint8 plane takes FP8 keys with per-128 fp32 scales, a bf16 plane
         takes the keys unquantized. Nothing is converted between formats.
         ``key_norm`` is a LayerNorm the keys still need; both planes apply it
-        inside their write (a uint8 plane before quantizing).
+        inside their write (a uint8 plane before quantizing). ``scale_pow2``
+        rounds a uint8 plane's scales up to powers of two on every device; it
+        needs the fused LayerNorm write.
         """
         # Wait for the layer's Host load: a tail hit loads these rows' whole page.
         buf = self.get_index_k_buffer(layer_id)
+        if scale_pow2 and (
+            key_norm is None
+            or buf.dtype != torch.uint8
+            or self.index_k_format != "fp8_scaled"
+            or index_k.dtype != self.model_dtype
+        ):
+            raise NotImplementedError(
+                "power-of-two index-K scales need an fp8_scaled plane and the "
+                "model-dtype pre-norm keys with their LayerNorm"
+            )
         if self.index_k_format == "mxfp4":
             # The fused LayerNorm write is mxfp4's only quantizer.
             if key_norm is None or index_k.dtype != self.model_dtype:
@@ -256,6 +269,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
                     page_size=self.index_k_page_size,
                     group_size=_INDEX_K_FP8_GROUP_SIZE,
                     write_mask=write_mask,
+                    scale_pow2=scale_pow2,
                 )
                 return
             index_k = key_norm(index_k)

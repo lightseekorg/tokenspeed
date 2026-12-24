@@ -20,7 +20,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import ClassVar
 
 import torch
@@ -203,7 +203,12 @@ def dsa_kvp_history_prefill(config: AttnConfig) -> bool:
     per-owner partials, so it rounds differently."""
     if config.qcp_size > 1 or config.kvp_size == 1:
         return False
-    if config.component(DSAConfig) is None or config.is_draft:
+    spec = config.component(DSAConfig)
+    if spec is None or config.is_draft:
+        return False
+    if spec.sparse_mqa:
+        # Sparse MQA's indexer selects over the sharded arm's placement only
+        # (Mistral5SparseMQAAttention), not over gathered history pages.
         return False
     if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
         return False
@@ -243,6 +248,7 @@ def _dsa_prefill_core_shards_rows(config: AttnConfig) -> bool:
         else config.dtype
     )
     signature = format_signature(q=dense_tensor_format(q_dtype))
+    uses_packed_fp8 = config.kv_cache_quant_method == "fp8_packed"
     traits = {
         "qk_nope_head_dim": spec.qk_nope_head_dim,
         "kv_lora_rank": spec.kv_lora_rank,
@@ -250,22 +256,31 @@ def _dsa_prefill_core_shards_rows(config: AttnConfig) -> bool:
         "page_size": dsa_kernel_page_size(config),
         "topk": spec.index_topk
         + (0 if spec.index_kpool is None else spec.index_kpool - 1),
-        "has_kv_cache": True,
-        "has_sparse_kv_cache": False,
+        "has_kv_cache": not uses_packed_fp8,
+        "has_sparse_kv_cache": uses_packed_fp8,
         "logit_cap": False,
         "topk_layout": "global_slots",
         "slot_order": global_server_args_dict["dsa_slot_order"],
         "q_len": 1,
         "return_lse": False,
+        "sparse_mqa": spec.sparse_mqa,
     }
+    base_features = frozenset({"sparse_mqa"}) if spec.sparse_mqa else None
+    shard_features = (
+        frozenset({"row_shard", "sparse_mqa"})
+        if spec.sparse_mqa
+        else frozenset({"row_shard"})
+    )
     try:
-        chosen = select_kernel("attention", "dsa_prefill", signature, traits=traits)
+        chosen = select_kernel(
+            "attention", "dsa_prefill", signature, traits=traits, features=base_features
+        )
         sharding = select_kernel(
             "attention",
             "dsa_prefill",
             signature,
             traits=traits,
-            features=frozenset({"row_shard"}),
+            features=shard_features,
         )
     except NoKernelFoundError:
         return False
@@ -330,6 +345,13 @@ class DSAConfig(MLAConfig):
     index_kpool: int | None = None
     # The DSA leaf admits breakable prefill graphs (dsa_padded_prefill_replay).
     padded_prefill_replay: bool = False
+    # NemoChonk sparse MQA: [K | V] latent rows with q of width kv_lora_rank // 2.
+    sparse_mqa: bool = False
+    # Floor on unrounded per-128 scale for packed FP8 rows (0.0 on NemoChonk).
+    fp8_kv_cache_scale_floor: float = 0.0
+    # The indexer quantizes its queries to E4M3 and folds their scales into
+    # FP32 weights (a checkpoint's dsa_fp8_indexer); decode plans for those.
+    index_query_fp8: bool = False
 
     def __post_init__(self) -> None:
         # None is a DSA configure-attention hook that named no plane.
@@ -341,6 +363,9 @@ class DSAConfig(MLAConfig):
     def _spec_kwargs(
         cls, server_args: ServerArgs, model_config: ModelConfig, is_draft: bool
     ) -> dict:
+        hf_text = getattr(model_config, "hf_text_config", None)
+        is_sparse_mqa = getattr(hf_text, "dsa_fp8_kv_cache", None) is not None
+        scale_floor = float(getattr(hf_text, "dsa_fp8_kv_cache_scale_floor", 0.0))
         return dict(
             **super()._spec_kwargs(server_args, model_config, is_draft),
             index_topk=model_config.index_topk,
@@ -357,6 +382,9 @@ class DSAConfig(MLAConfig):
             padded_prefill_replay=dsa_padded_prefill_replay(
                 server_args, model_config, is_draft
             ),
+            sparse_mqa=is_sparse_mqa,
+            fp8_kv_cache_scale_floor=scale_floor,
+            index_query_fp8=bool(getattr(hf_text, "dsa_fp8_indexer", False)),
         )
 
     @classmethod
@@ -367,6 +395,53 @@ class DSAConfig(MLAConfig):
         is_draft: bool = False,
     ) -> AttnConfig:
         config = super().generate(server_args, model_config, is_draft)
+        hf_text = getattr(model_config, "hf_text_config", None)
+        if getattr(hf_text, "dsa_fp8_kv_cache", None) is not None:
+            # Sparse MQA stores FP8 KV only as packed rows, and only where the
+            # checkpoint declares FP8 KV (its layers write packed rows); a BF16
+            # checkpoint (the MTP draft) keeps BF16 latent rows.
+            requested = server_args.kv_cache_dtype
+            if requested not in ("auto", "bfloat16", "fp8", "fp8_e4m3"):
+                raise ValueError(
+                    "sparse MQA supports --kv-cache-dtype auto, bfloat16, fp8 or "
+                    f"fp8_e4m3 (packed FP8 rows), got {requested}"
+                )
+            if config.qcp_size > 1:
+                # Its prefill attends whole query rows, and its recipe budgets
+                # no history gather workspace for the sharded write.
+                raise ValueError(
+                    "sparse MQA does not support query context parallelism; "
+                    "launch with --query-context-parallel-size 1"
+                )
+            if config.kv_cache_quant_method != "none":
+                # Packed rows carry their own scales; never swap a requested
+                # scale layout for them.
+                raise ValueError(
+                    "sparse MQA supports --kv-cache-quant-method none only, got "
+                    f"{config.kv_cache_quant_method}"
+                )
+            if (
+                getattr(hf_text, "dsa_fp8_indexer", False)
+                and server_args.indexer_logits_dtype != "float32"
+            ):
+                # The FP8 indexer folds its query scales into FP32 weights, and
+                # dsa_plan accepts folded E4M3 queries only with weights in
+                # the logits dtype.
+                raise ValueError(
+                    "sparse MQA with an FP8 indexer requires "
+                    "--indexer-logits-dtype float32, got "
+                    f"{server_args.indexer_logits_dtype}"
+                )
+            if hf_text.dsa_fp8_kv_cache and requested != "bfloat16":
+                config = replace(
+                    config,
+                    kv_cache_dtype=torch.uint8,
+                    kv_cache_quant_method="fp8_packed",
+                )
+            elif requested in ("fp8", "fp8_e4m3"):
+                config = replace(
+                    config, kv_cache_dtype=config.dtype, kv_cache_quant_method="none"
+                )
         if config.kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
             platform = current_platform()
             if not (platform.is_blackwell_plus or platform.is_cdna4_plus):

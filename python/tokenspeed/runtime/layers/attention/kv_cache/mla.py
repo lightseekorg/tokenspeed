@@ -26,6 +26,7 @@ import numpy as np
 import torch
 from tokenspeed_kernel.ops.attention.prologue import (
     LatentKVCache,
+    PackedFP8Rows,
     PerTokenHeadPlanes,
 )
 from tokenspeed_kernel.ops.kvcache.per_token_head import store_latent_per_token_head
@@ -61,6 +62,7 @@ class MLATokenToKVPool(CachePool):
         rank: int,
         *,
         field_layer_offset: int = 0,
+        fp8_packed_scale_floor: float = 0.0,
     ):
         super().__init__(
             arena,
@@ -70,6 +72,7 @@ class MLATokenToKVPool(CachePool):
         )
         self.model_dtype = model_dtype
         self.quant_method = quant_method
+        self.fp8_packed_scale_floor = float(fp8_packed_scale_floor)
 
         self.kv_lora_rank = kv_lora_rank
         self.qk_rope_head_dim = qk_rope_head_dim
@@ -137,6 +140,8 @@ class MLATokenToKVPool(CachePool):
         buffer = self.get_key_buffer(layer_id)
         if self.quant_method == "per_token_head":
             buffer = PerTokenHeadPlanes(*buffer)
+        elif self.quant_method == "fp8_packed":
+            buffer = PackedFP8Rows(buffer, scale_floor=self.fp8_packed_scale_floor)
         return LatentKVCache(
             kv_cache=buffer,
             sanitize=self.latent_write_sanitizes,

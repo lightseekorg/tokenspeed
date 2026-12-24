@@ -38,9 +38,11 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     LatentKVCache,
     MLAExpandedKV,
     MXFP8Scales,
+    PackedFP8Rows,
     PackedMXFP8Rows,
     RelativeHeadNorm,
     Rotary,
+    packed_fp8_row_bytes,
     packed_mxfp8_row_bytes,
 )
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
@@ -116,6 +118,8 @@ def _cache_key(cache: HeadKVCache | LatentKVCache) -> tuple:
     kv = cache.kv_cache
     if isinstance(kv, torch.Tensor):
         kv_key = _layout(kv)
+    elif isinstance(kv, PackedFP8Rows):
+        kv_key = (PackedFP8Rows, _layout(kv.rows))
     elif isinstance(kv, PackedMXFP8Rows):
         kv_key = (PackedMXFP8Rows, _layout(kv.rows))
     else:
@@ -664,9 +668,13 @@ def check_latent_store(latent: torch.Tensor, cache: LatentKVCache) -> None:
         )
     if latent.stride(-1) != 1 or _overlapping(latent) or _misaligned(latent):
         raise ValueError("latent rows must be dense, 16-byte aligned and non-aliasing")
-    if cache.format not in (KVCacheFormat.NATIVE, KVCacheFormat.MXFP8_PACKED):
+    if cache.format not in (
+        KVCacheFormat.NATIVE,
+        KVCacheFormat.MXFP8_PACKED,
+        KVCacheFormat.FP8_PACKED,
+    ):
         raise ValueError(
-            "latent_store writes native or packed MXFP8 latent caches only"
+            "latent_store writes native, packed FP8, or packed MXFP8 latent caches only"
         )
     _check_latent_cache(cache, latent, latent.shape[0], 0, latent.shape[-1])
 
@@ -680,6 +688,28 @@ def _check_latent_cache(
 ) -> None:
     _check_slots(cache, num_tokens)
     _check_write_mask(cache)
+    if cache.format is KVCacheFormat.FP8_PACKED:
+        width = kv_lora_rank + rope_dim
+        rows = cache.kv_cache.rows
+        record_bytes = packed_fp8_row_bytes(width)
+        aligned = (
+            rows.data_ptr() % 4 == 0
+            and rows.stride(0) % 4 == 0
+            and (rows.dim() == 3 or rows.stride(1) % 4 == 0)
+        )
+        if (
+            rows.dtype != torch.uint8
+            or rows.dim() not in (3, 4)
+            or rows.shape[-2:] != (1, record_bytes)
+            or rows.stride(-1) != 1
+            or not aligned
+            or _overlapping(rows)
+        ):
+            raise ValueError(
+                f"packed FP8 needs 4-byte aligned uint8 [slots, 1, {record_bytes}] "
+                f"or [pages, page_size, 1, {record_bytes}] cache rows"
+            )
+        return
     if cache.format is KVCacheFormat.MXFP8_PACKED:
         width = kv_lora_rank + rope_dim
         rows = cache.kv_cache.rows

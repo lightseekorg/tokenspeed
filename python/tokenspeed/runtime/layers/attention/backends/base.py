@@ -144,19 +144,20 @@ class DecodeKVView:
 class SparseTopKShare:
     """The sparse indexer's selection shared across one forward's layers.
 
-    Sparse attention (GLM DSA, Qwen4-Exp QSA) selects the KV positions each
-    query row attends to with an indexer; a model may declare layers that
-    carry no indexer and reuse the previous indexer layer's selection
-    (``indexer_types == "shared"``), and an MTP head may reuse the target's
-    selection for its draft steps. The indexer layer that computes a
+    Sparse attention (GLM DSA, Qwen4-Exp QSA, NemoChonk sparse MQA) selects the
+    KV positions each query row attends to with an indexer; a model may declare
+    layers that carry no indexer and reuse the previous indexer layer's
+    selection (``indexer_types == "shared"``), and an MTP head may reuse the
+    target's selection for its draft steps. The indexer layer that computes a
     selection publishes it here; the consumers read it. It is the sparse
-    kernels' per-forward metadata, so it lives on the backend like the rest
-    — as scratch outside the graph-guarded metadata slots — and the node
-    clears it when it builds the next forward's metadata; between draft
-    steps the drafter carries it across explicitly.
+    kernels' per-forward metadata, so it lives on the backend like the rest —
+    as scratch outside the graph-guarded metadata slots — and the node clears
+    it when it builds the next forward's metadata; between draft steps the
+    drafter carries it across explicitly.
 
     ``prefill`` covers the extend rows, ``decode`` the decode rows (or the
-    verify window); each family stores its own record type. ``qsa_metadata``
+    verify window); each family stores its own record type (sparse MQA: its
+    prefill row geometry and its KVP decode index metadata). ``qsa_metadata``
     holds QSA's layer-invariant row geometry so it is built once per forward;
     ``qsa_selection`` retains its logical candidates alongside physical slots.
     ``qsa_draft_rows`` memoizes the logical inputs for narrowed draft attention.

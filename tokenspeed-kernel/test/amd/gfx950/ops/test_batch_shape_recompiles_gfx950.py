@@ -876,6 +876,7 @@ def test_dsa_decode_scorer_table_width():
             row_bytes=132,
             page_stride_bytes=8448,
             max_seq_len=columns * 64,
+            block_base=0,
             num_heads=32,
             head_dim=128,
             UE8M0=False,
