@@ -39,6 +39,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _INV_LN2_VALUE,
     InputStrides,
+    kv_page_strides,
     select_kv_splits,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.mha.decode import (
@@ -195,6 +196,7 @@ def gluon_mha_tree_decode_gfx950(
     TREE_WORDS: gl.constexpr,
     NUM_STAGES: gl.constexpr,
     REGISTER_PREFETCH: gl.constexpr,
+    KV_STRIDES: gl.constexpr = None,
 ):
     cfg = AttentionConfig(
         SM_SCALE,
@@ -216,6 +218,7 @@ def gluon_mha_tree_decode_gfx950(
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
         TREE_WINDOW,
         TREE_WORDS,
+        KV_STRIDES=KV_STRIDES,
     )
     program = AttentionProgram.create(
         cfg,
@@ -386,6 +389,7 @@ def launch_gluon_mha_tree_decode_gfx950(
         triton.cdiv(window, _MASK_WORD_BITS),
         num_stages,
         register_prefetch,
+        KV_STRIDES=kv_page_strides(k_cache, v_cache),
         num_warps=num_warps,
         **extern_compile_options(),
     )

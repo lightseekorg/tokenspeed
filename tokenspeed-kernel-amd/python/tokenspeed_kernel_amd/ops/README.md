@@ -3054,6 +3054,10 @@ attention uses its own split kernels.
 
 #### Contract
 
+- Decode and extend take logical `[pages, tokens, heads, dim]` K and V.
+  Both caches can also be views of dense `[pages, heads, tokens, dim]`
+  storage with the middle axes transposed. Each head then reads a
+  contiguous tile within the page. Writers must use the same strides.
 - The KV cache is paged with 64-token pages, FP16, BF16 or FP8, and head dim
   64 or 128. FP8 queries produce a BF16 output. Sinks are supported;
   `logit_cap` and LSE output are not.

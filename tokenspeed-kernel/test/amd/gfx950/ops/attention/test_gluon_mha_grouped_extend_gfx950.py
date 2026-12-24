@@ -897,9 +897,7 @@ def test_xcd_head_order_keeps_every_bit(heads, kv_heads, queries, prefix):
 
 @pytest.mark.usefixtures("require_gfx950")
 def test_extend_rejects_head_slices_of_the_cache():
-    # The kernels read K / V pages as contiguous [pages, 64, kv_heads, dim];
-    # a head slice of a larger cache has other strides and must not be read
-    # as that layout.
+    # Slicing heads leaves gaps between pages in either layout.
     case = make_case(
         [256],
         [1000],

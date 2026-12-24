@@ -44,6 +44,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     attention_layouts,
     fp8_lse_shift,
     fp8_probability_shift,
+    kv_page_strides,
     kv_shared_layout,
     max,
     maximum,
@@ -100,6 +101,8 @@ class AttentionConfig:
     NUM_Q_HEADS: gl.constexpr
     NUM_KV_HEADS: gl.constexpr
     HEAD_DIM: gl.constexpr
+    KV_TOKEN_STRIDE: gl.constexpr
+    KV_HEAD_STRIDE: gl.constexpr
     BLOCK_M: gl.constexpr
     BLOCK_N: gl.constexpr
     NUM_WARPS: gl.constexpr
@@ -150,6 +153,7 @@ class AttentionConfig:
         q_strides,
         TREE_WINDOW=0,
         TREE_WORDS=0,
+        KV_STRIDES=None,
     ):
         assert NUM_Q_HEADS % NUM_KV_HEADS == 0
         if TREE_WINDOW:
@@ -210,6 +214,9 @@ class AttentionConfig:
         self.NUM_Q_HEADS = gl.constexpr(NUM_Q_HEADS)
         self.NUM_KV_HEADS = gl.constexpr(NUM_KV_HEADS)
         self.HEAD_DIM = gl.constexpr(HEAD_DIM)
+        token_stride, head_stride = KV_STRIDES or (NUM_KV_HEADS * HEAD_DIM, HEAD_DIM)
+        self.KV_TOKEN_STRIDE = gl.constexpr(token_stride)
+        self.KV_HEAD_STRIDE = gl.constexpr(head_stride)
         self.BLOCK_M = gl.constexpr(BLOCK_M)
         self.BLOCK_N = gl.constexpr(BLOCK_N)
         self.NUM_WARPS = gl.constexpr(NUM_WARPS)
@@ -561,7 +568,7 @@ class AttentionProgram:
         cfg = self.cfg
         offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(1, load_layout))
         offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, load_layout))
-        return offs_n[:, None] * (cfg.NUM_KV_HEADS * cfg.HEAD_DIM) + offs_d[None, :]
+        return offs_n[:, None] * cfg.KV_TOKEN_STRIDE + offs_d[None, :]
 
     @gluon.jit
     def load_page_to_shared(self, cache_ptr, physical_page, tile_offsets, smem):
@@ -577,7 +584,7 @@ class AttentionProgram:
             page_elems * elem_bytes,
         )
         buffer.load_to_shared(
-            smem, page, tile_offsets, soffset=self.kv_head * cfg.HEAD_DIM
+            smem, page, tile_offsets, soffset=self.kv_head * cfg.KV_HEAD_STRIDE
         )
 
     @gluon.jit
@@ -1330,6 +1337,7 @@ def gluon_mha_decode_gfx950(
     IS_FP8: gl.constexpr,
     UNIFORM_ROWS: gl.constexpr,
     NUM_STAGES: gl.constexpr,
+    KV_STRIDES: gl.constexpr = None,
 ):
     cfg = AttentionConfig(
         SM_SCALE,
@@ -1349,6 +1357,7 @@ def gluon_mha_decode_gfx950(
         UNIFORM_ROWS,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
+        KV_STRIDES=KV_STRIDES,
     )
     program = AttentionProgram.create(
         cfg,
@@ -1414,6 +1423,7 @@ def gluon_mha_decode_sliding_gfx950(
     UNIFORM_ROWS: gl.constexpr,
     GATE_EPS: gl.constexpr,
     HAS_GATE: gl.constexpr,
+    KV_STRIDES: gl.constexpr = None,
 ):
     cfg = AttentionConfig(
         SM_SCALE,
@@ -1433,6 +1443,7 @@ def gluon_mha_decode_sliding_gfx950(
         UNIFORM_ROWS,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
+        KV_STRIDES=KV_STRIDES,
     )
     program = AttentionProgram.create(
         cfg,
@@ -1514,6 +1525,7 @@ def _mha_decode_sliding_split_atomic(
     NUM_STAGES: gl.constexpr,
     GATE_EPS: gl.constexpr,
     HAS_GATE: gl.constexpr,
+    KV_STRIDES: gl.constexpr = None,
 ):
     cfg = AttentionConfig(
         SM_SCALE,
@@ -1533,6 +1545,7 @@ def _mha_decode_sliding_split_atomic(
         UNIFORM_ROWS,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
+        KV_STRIDES=KV_STRIDES,
     )
     program = AttentionProgram.create(
         cfg,
@@ -2047,6 +2060,7 @@ def launch_gluon_mha_decode_gfx950(
             uniform_rows,
             gate_eps,
             has_gate,
+            KV_STRIDES=kv_page_strides(k_cache, v_cache),
             num_warps=config.num_warps,
         )
     elif config.is_sliding:
@@ -2096,6 +2110,7 @@ def launch_gluon_mha_decode_gfx950(
             config.num_stages,
             gate_eps,
             has_gate,
+            KV_STRIDES=kv_page_strides(k_cache, v_cache),
             num_warps=config.num_warps,
             **extern_compile_options(),
         )
@@ -2140,6 +2155,7 @@ def launch_gluon_mha_decode_gfx950(
             is_fp8,
             uniform_rows,
             config.num_stages,
+            KV_STRIDES=kv_page_strides(k_cache, v_cache),
             num_warps=config.num_warps,
             **extern_compile_options(),
         )
@@ -2557,6 +2573,7 @@ def gluon_mha_decode_balanced_gfx950(
     NUM_WARPS: gl.constexpr,
     IS_FP8: gl.constexpr,
     NUM_STAGES: gl.constexpr,
+    KV_STRIDES: gl.constexpr = None,
 ):
     """Full-attention split of one work item of a balanced schedule; the grid
     has one program per possible item, and the ones past the last item
@@ -2579,6 +2596,7 @@ def gluon_mha_decode_balanced_gfx950(
         False,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_B, Q_STRIDE_H, Q_STRIDE_D),
+        KV_STRIDES=KV_STRIDES,
     )
     layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
     row_blocks: gl.constexpr = NUM_KV_HEADS * cfg.NUM_ROW_BLOCKS
@@ -2986,6 +3004,7 @@ def launch_gluon_mha_decode_balanced_gfx950(
         num_warps,
         is_fp8,
         _BALANCED_STAGES,
+        KV_STRIDES=kv_page_strides(k_cache, v_cache),
         num_warps=num_warps,
         **extern_compile_options(),
     )

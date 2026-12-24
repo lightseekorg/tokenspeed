@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import torch
 from tokenspeed_kernel_amd._extern import wave_all_equal
 from tokenspeed_kernel_amd._triton import gl, gluon, gluon_builtin, tl
 
@@ -63,6 +64,24 @@ def _mfma_unscaled_fp8(a, b, acc, *, _semantic):
         out_dtype=gl.float32,
     )
     return gl.tensor(output.handle, acc.type)
+
+
+def kv_page_strides(
+    k_cache: torch.Tensor, v_cache: torch.Tensor
+) -> tuple[int, int] | None:
+    """Return token and head strides for head-major pages, or None for dense rows."""
+    if k_cache.shape == v_cache.shape and k_cache.ndim == 4:
+        if k_cache.is_contiguous() and v_cache.is_contiguous():
+            return None
+        _, tokens, heads, dim = k_cache.shape
+        strides = (tokens * heads * dim, dim, tokens * dim, 1)
+        if k_cache.stride() == v_cache.stride() == strides:
+            return dim, tokens * dim
+    raise ValueError(
+        "gfx950 paged MHA needs matching contiguous token-major or head-major K/V pages, "
+        f"got {tuple(k_cache.shape)} with strides {k_cache.stride()} and "
+        f"{tuple(v_cache.shape)} with strides {v_cache.stride()}"
+    )
 
 
 def reject_block_scales(kernel: str, **scales) -> None:

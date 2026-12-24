@@ -108,6 +108,10 @@ def _paged(k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return to_pages(k), to_pages(v), page_table[None]
 
 
+def _head_major(cache: torch.Tensor) -> torch.Tensor:
+    return cache.transpose(1, 2).contiguous().transpose(1, 2)
+
+
 def _check(out: torch.Tensor, expected: torch.Tensor, has_sink: bool) -> None:
     # The others hold about half of the mass (a third with the sink); zeroed
     # probabilities give 0, an unscaled sink about 1/2, an overscaled one 0.004.
@@ -314,12 +318,17 @@ def _random_fp8(*shape: int, scale: float, seed: int) -> torch.Tensor:
         for prefix, rows in ((2048, 32), (long_prefix, 1024))
     ],
 )
-def test_extend_matches_reference_on_random_fp8(prefix, rows, window_left, head_dim):
+@pytest.mark.parametrize("head_major", [False, True])
+def test_extend_matches_reference_on_random_fp8(
+    prefix, rows, window_left, head_dim, head_major
+):
     num_keys = prefix + rows
     k = _random_fp8(num_keys, KV_HEADS, head_dim, scale=1.0, seed=1)
     v = _random_fp8(num_keys, KV_HEADS, head_dim, scale=1.0, seed=2)
     q = _random_fp8(rows, Q_HEADS, head_dim, scale=2.0, seed=3)
     k_cache, v_cache, page_table = _paged(k, v)
+    if head_major:
+        k_cache, v_cache = _head_major(k_cache), _head_major(v_cache)
     out = launch_gluon_mha_extend_gfx950(
         q=q,
         cu_seqlens_q=torch.tensor([0, rows], dtype=torch.int32, device="cuda"),
@@ -374,7 +383,8 @@ def test_prefill_matches_reference_on_random_fp8(window_left, head_dim):
 
 
 @pytest.mark.parametrize("max_seqlen_q", [1, 8], ids=["decode", "verify"])
-def test_balanced_decode_matches_reference_on_random_fp8(max_seqlen_q):
+@pytest.mark.parametrize("head_major", [False, True])
+def test_balanced_decode_matches_reference_on_random_fp8(max_seqlen_q, head_major):
     """The balanced-schedule decode on an FP8 cache with sinks: 9 long
     requests among 7 padding ones (one page each), as a padded graph batch
     holds them."""
@@ -383,6 +393,8 @@ def test_balanced_decode_matches_reference_on_random_fp8(max_seqlen_q):
     pages = [-(-length // PAGE_SIZE) for length in lengths]
     k_cache = _random_fp8(sum(pages), PAGE_SIZE, KV_HEADS, 64, scale=1.0, seed=1)
     v_cache = _random_fp8(sum(pages), PAGE_SIZE, KV_HEADS, 64, scale=1.0, seed=2)
+    if head_major:
+        k_cache, v_cache = _head_major(k_cache), _head_major(v_cache)
     q = _random_fp8(len(lengths) * max_seqlen_q, Q_HEADS, 64, scale=2.0, seed=3)
     sinks = torch.randn(
         Q_HEADS,

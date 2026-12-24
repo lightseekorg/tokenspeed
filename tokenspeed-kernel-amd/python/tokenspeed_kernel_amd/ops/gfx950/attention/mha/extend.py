@@ -53,6 +53,7 @@ from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     attention_layouts,
     fp8_lse_shift,
     fp8_probability_shift,
+    kv_page_strides,
     kv_shared_layout,
     max,
     maximum,
@@ -274,6 +275,8 @@ class ExtendConfig:
     GROUP_SIZE: gl.constexpr
     PADDED_GROUP_SIZE: gl.constexpr
     HEAD_DIM: gl.constexpr
+    KV_TOKEN_STRIDE: gl.constexpr
+    KV_HEAD_STRIDE: gl.constexpr
     SM_SCALE: gl.constexpr
     BLOCK_M: gl.constexpr
     BLOCK_Q: gl.constexpr
@@ -319,6 +322,7 @@ class ExtendConfig:
         KV_DTYPE,
         q_strides,
         KV_SPLIT,
+        KV_STRIDES=None,
     ):
         assert HEAD_DIM in (64, 128, 256)
         assert BLOCK_N == PAGE_SIZE
@@ -366,6 +370,9 @@ class ExtendConfig:
         self.GROUP_SIZE = gl.constexpr(N_HEADS // N_KV_HEADS)
         self.PADDED_GROUP_SIZE = gl.constexpr(padded_group_size)
         self.HEAD_DIM = gl.constexpr(HEAD_DIM)
+        token_stride, head_stride = KV_STRIDES or (N_KV_HEADS * HEAD_DIM, HEAD_DIM)
+        self.KV_TOKEN_STRIDE = gl.constexpr(token_stride)
+        self.KV_HEAD_STRIDE = gl.constexpr(head_stride)
         self.SM_SCALE = gl.constexpr(SM_SCALE)
         self.BLOCK_M = gl.constexpr(BLOCK_M)
         self.BLOCK_Q = gl.constexpr(BLOCK_Q)
@@ -586,7 +593,7 @@ class ExtendProgram:
         cfg = self.cfg
         offs_n = gl.arange(0, cfg.BLOCK_N, layout=gl.SliceLayout(1, cfg.load_layout))
         offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.load_layout))
-        return offs_n[:, None] * (cfg.N_KV_HEADS * cfg.HEAD_DIM) + offs_d[None, :]
+        return offs_n[:, None] * cfg.KV_TOKEN_STRIDE + offs_d[None, :]
 
     @gluon.jit
     def load_page_to_shared(self, cache_ptr, physical_page, tile_offsets, smem):
@@ -611,7 +618,7 @@ class ExtendProgram:
             page_elems * elem_bytes,
         )
         buffer.load_to_shared(
-            smem, page, tile_offsets, soffset=self.kv_head * cfg.HEAD_DIM
+            smem, page, tile_offsets, soffset=self.kv_head * cfg.KV_HEAD_STRIDE
         )
 
     @gluon.jit
@@ -1370,6 +1377,7 @@ def gluon_mha_extend_gfx950(
     IS_FP8: gl.constexpr,
     RAGGED: gl.constexpr,
     NUM_STAGES: gl.constexpr,
+    KV_STRIDES: gl.constexpr = None,
 ):
     cfg = ExtendConfig(
         N_HEADS,
@@ -1390,6 +1398,7 @@ def gluon_mha_extend_gfx950(
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_T, Q_STRIDE_H, Q_STRIDE_D),
         False,  # KV_SPLIT
+        KV_STRIDES=KV_STRIDES,
     )
     pid_q = gl.program_id(0)
     if RAGGED:
@@ -1508,6 +1517,7 @@ def gluon_mha_extend_split_gfx950(
     IS_FP8: gl.constexpr,
     RAGGED: gl.constexpr,
     NUM_STAGES: gl.constexpr,
+    KV_STRIDES: gl.constexpr = None,
 ):
     # Split-K compute pass. Two grids share the body:
     #   * ragged (total_num_q_blocks, n_kv_heads, NUM_KV_SPLITS): program_id(0)
@@ -1538,6 +1548,7 @@ def gluon_mha_extend_split_gfx950(
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_T, Q_STRIDE_H, Q_STRIDE_D),
         True,  # KV_SPLIT
+        KV_STRIDES=KV_STRIDES,
     )
     if RAGGED:
         kv_head = gl.program_id(1)
@@ -1876,15 +1887,7 @@ def _extend(
     compiles every variant any batch can select and returns None. Other
     arguments are as for ``launch_gluon_mha_extend_gfx950``.
     """
-    if not (k_cache.is_contiguous() and v_cache.is_contiguous()):
-        # The kernels address a page as base + page * page_size * kv_heads *
-        # head_dim and a head by its offset in that page; other strides would
-        # be read as this layout.
-        raise ValueError(
-            "gluon_mha_extend_gfx950 needs contiguous [pages, page_size, kv_heads, "
-            f"head_dim] K / V caches; got strides {k_cache.stride()} / "
-            f"{v_cache.stride()} for shape {tuple(k_cache.shape)}"
-        )
+    kv_strides = kv_page_strides(k_cache, v_cache)
     align = _CACHE_ALIGN_BYTES.value
     if k_cache.data_ptr() % align or v_cache.data_ptr() % align:
         # The kernels state the caches' alignment, which the direct-to-LDS
@@ -2051,6 +2054,7 @@ def _extend(
             is_fp8,
             ragged,
             num_stages,
+            kv_strides,
         )
 
     def reduce_args(num_kv_splits, mid_o, mid_lse):
@@ -2100,6 +2104,7 @@ def _extend(
             is_fp8,
             ragged,
             num_stages,
+            kv_strides,
         )
 
     def split_buffers(rows, num_kv_splits):
