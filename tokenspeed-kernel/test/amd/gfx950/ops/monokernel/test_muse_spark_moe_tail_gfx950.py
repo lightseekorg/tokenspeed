@@ -229,7 +229,8 @@ def _check_crafted(cmb, case, parts, w, pen):
 
 def _reference(parts, w, pen):
     """The combined row of one row's route partials in FP64, and a bound on
-    the kernel's BF16 row's difference from it."""
+    the kernel's BF16 row's difference from it, and the partial sums of
+    squares in rank, task, route order."""
     r = torch.zeros(TOP_K, POOLED)
     for s in range(WORLD):
         r = r + parts[s].float()
@@ -243,7 +244,8 @@ def _reference(parts, w, pen):
     terms = terms * w[:, None].double()
     exact = terms.sum(0)
     sums = 2**-16 * terms.abs().sum(0)
-    return exact, sums + 2**-8 * (exact.abs() + sums)
+    partials = p64.view(TOP_K, -1, int(moe_tail.COMB_COLS)).square().sum(-1)
+    return exact, sums + 2**-8 * (exact.abs() + sums), partials.T.contiguous()
 
 
 # Independent per-element errors move a norm's mean square by a sum of
@@ -505,7 +507,21 @@ def _worker(
             _check_fixed_regions(scratch, plan)
             for row in range(rows):
                 if not crafted:
-                    cmb_exact, cmb_bound = _reference(parts[row], w[row], pen)
+                    cmb_exact, cmb_bound, partials = _reference(parts[row], w[row], pen)
+                    if present is None:
+                        # Check every peer's tagged sum before route weighting
+                        # and BF16 rounding can hide a missing or swapped store.
+                        words = payloads(
+                            scratch,
+                            plan,
+                            "ss3",
+                            partials.numel(),
+                            tag,
+                            row=row,
+                            copy=step & 1,
+                        )
+                        got = words.view(torch.float32).cpu().double().view_as(partials)
+                        torch.testing.assert_close(got, partials, rtol=2**-20, atol=0)
                 if zs:
                     cmb = ~stored[row]  # mailbox.zs_dec
                 else:
