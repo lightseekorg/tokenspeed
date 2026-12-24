@@ -2849,11 +2849,20 @@ increasing order rather than by score.
   and one program per row fills more of the GPU (512 rows: two chunks a row
   measured 8% slower).
 - `launch_gluon_qsa_block_topk_stream_gfx950` (the `qsa_block_topk_stream`
-  registration) scores and selects row chunks whose FP32 scores fit
-  `max_partial_bytes`, reusing one scratch buffer, so it selects exactly what
-  the two kernels above select over all rows. A budget below one row of
-  scores is an error. Larger budgets mean fewer, fuller launches; the
-  `logits` path, which scores all rows at once, is the limiting case.
+  registration) scores and selects row chunks in one reusable buffer bounded
+  by `max_partial_bytes`. The budget must cover at least one FP32 row.
+  Large batches with long rows can store just the high 16 bits of each
+  nonnegative score's magnitude, giving zeros and invalid scores distinct
+  codes. This fits up to twice as many rows in the same budget.
+  - Each prefix covers a disjoint score interval. The group maxima and
+    radix passes find the interval containing the last selected score.
+    Only an interval taken in part needs the remaining 15 bits. The
+    selector recomputes those scores with the same MFMA and head reduction.
+  - If the shared candidate list overflows, the selector reuses the
+    score row for the low bits. The output IDs and tie order match full
+    FP32 selection in both cases. Many equal or nearly equal positive
+    scores at the cutoff can require rescoring the entire row and make
+    streaming slower. Zeros and infinities need no refinement.
 
 ### gfx1250 MLA decode
 
@@ -3493,6 +3502,25 @@ results are parked in LDS before the state MFMA, so the algebra overlaps the
 state's latency instead of following it. State writes (non-ReplaySSM
 verify) replay the tokens on the FP32 state in a blocked
 layout; the ReplaySSM verify writes none.
+
+### gfx950 retained GDN verification
+
+For request-major chains of one to four tokens with 128 keys per head,
+`gluon_gdn_decode_mtp_retained_gfx950` reads the K-last checkpoint and
+appends candidates to the FP32 record arena. It accepts packed projections,
+grouped value heads, and FP16, BF16 or FP32 checkpoints with a page stride.
+
+On small grids, each wave projects the queries and keys against eight
+checkpoint rows and the current keys together. The launcher widens the
+checkpoint tile to 16 rows when that grid has more than six waves per
+compute unit and each key head serves at least 64 value channels.
+`gluon_gdn_decode_mtp_retained_products_gfx950` then computes the Gram
+matrices and products with the first 16 accepted keys once per key head.
+Temporary storage is 1,312 FP32 words per request and key head, independent
+of history capacity. Both schedules apply history in tiles of 16 records
+and solve the same short causal system in registers.
+The checkpoint is read-only. A negative page index produces zero output.
+Neither a negative page index nor a reserved slot writes candidate records.
 
 ### gfx950 GDN chunked prefill
 

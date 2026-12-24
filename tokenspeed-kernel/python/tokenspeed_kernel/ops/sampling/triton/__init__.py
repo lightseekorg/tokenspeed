@@ -94,6 +94,7 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
 from tokenspeed_kernel.ops.sampling.triton.spec_path import (
     dflash2_greedy_path,
     dflash2_sample_path,
+    dflash2_sample_step,
 )
 from tokenspeed_kernel.ops.sampling.triton.topk_topp import (
     _QRITA_PERCENTILE_TO_STD_TABLE,
@@ -133,6 +134,7 @@ __all__ = [
     "block_verify_coins_from_pools",
     "dflash2_greedy_path",
     "dflash2_sample_path",
+    "dflash2_sample_step",
     "domino_context_attention",
     "domino_correction",
     "domino_merge_pool",
