@@ -235,6 +235,18 @@ the partials of columns [512q, 512q + 512) of every route and publishes them
 with their partial sums of squares, then every rank normalizes, weights,
 and sums all columns.
 
+For a full 24,576-row TP4/EP4 prefill chunk with BF16 exchanges and FP8
+attention, Muse can offer a return destination to the attention kernel.
+Each rank owns 6,144 rows. Its QKVG projection occupies the first 18,432
+elements per owned row of the producer buffer. The next contiguous region
+holds all 8,192 head features per owned row, so gating can read the
+projection's original gate columns. The QKVG transpose waits at entry and
+exit before senders can reuse the return region. After write-through stores,
+`iris_join_owner_heads` advances both epochs of the regular return exchange
+before consumption. The caller reads the result on the same stream and
+consumes it before the next transpose. Unsupported schedules copy out the
+gate and use the regular exchange. This placement requires eager execution.
+
 The owned-row prefill collectives (the QKVG all-to-all and the attention and
 expert reduce-scatters) take an explicit payload encoding. `bf16` pulls the
 producer's rows; `int8-block16` first encodes them into INT8 codes with an

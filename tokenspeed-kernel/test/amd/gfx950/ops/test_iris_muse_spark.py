@@ -2965,6 +2965,124 @@ def _int8_block16_round_trip(x):
     return (codes.float() * scale).to(torch.bfloat16).reshape(x.shape).to(x.device)
 
 
+def _owner_heads_worker(rank, world_size, device):
+    from tokenspeed_kernel.ops.attention.mha import mha_extend_with_kvcache
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import (
+        iris_join_owner_heads,
+    )
+    from tokenspeed_kernel.ops.layernorm._triton.weightless import (
+        _weightless_rmsnorm_gated_sigmoid_kernel,
+    )
+    from tokenspeed_kernel.ops.layernorm.fused_norm import (
+        weightless_rmsnorm_gated_sigmoid,
+    )
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel_amd.ops.gfx950.attention.mha.extend import (
+        gluon_mha_extend_gfx950,
+    )
+    from utils import assert_no_triton_compile
+
+    rows = 24576
+    state = _muse_state(rank, device, rows, False)
+    state.prepare_owned_gate()
+    source = state.acquire_owned_qkvg_output(rows)
+    rng = torch.Generator(device=device).manual_seed(17 + rank)
+    fp8 = torch.float8_e4m3fn
+    k = torch.randn(1024, 64, 4, 64, device=device, generator=rng).to(fp8)
+    v = torch.randn(1024, 64, 4, 64, device=device, generator=rng).to(fp8)
+    pages = torch.arange(1024, device=device, dtype=torch.int32).view(2, 512)
+
+    def norm(heads, gate, out=None):
+        return weightless_rmsnorm_gated_sigmoid(
+            heads.view(rows, 2048), gate.view(rows, 2048), 32, 64, 1e-6, False, out=out
+        )
+
+    def run(lengths, prefix, window):
+        # The transpose orders peer stores after previous reads and
+        # after this local poison.
+        state.acquire_owner_heads(rows).output.fill_(torch.nan)
+        source.normal_(generator=rng)
+        gate = state.owned_gate_columns(source, rows)
+        qkv = state.all_to_all_transpose_qkvg(source, rows, payload="bf16", gate=False)
+        q = qkv[:, :2048].contiguous().view(rows, 32, 64).to(fp8)
+        lens = torch.tensor(lengths, device=device, dtype=torch.int32)
+        zero = lens.new_zeros(1)
+        cu_q = torch.cat((zero, lens.cumsum(0, dtype=torch.int32)))
+        cu_kv = torch.cat((zero, (lens + prefix).cumsum(0, dtype=torch.int32)))
+        inputs = dict(
+            q=q,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_kv=cu_kv,
+            k_cache=k,
+            v_cache=v,
+            page_table=pages[: len(lengths)],
+            cache_seqlens=lens + prefix,
+            max_seqlen_q=max(lengths),
+            max_seqlen_k=max(lengths) + prefix,
+            is_causal=True,
+            window_left=window,
+            solution="gluon",
+        )
+        local = mha_extend_with_kvcache(**inputs)
+        target = state.acquire_owner_heads(rows)
+        returned = mha_extend_with_kvcache(**inputs, owner_heads=target)
+        if window < 0 and prefix == 8192 and len(lengths) == 1:
+            # A graph must not retain the eager peer addresses.
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = mha_extend_with_kvcache(**inputs, owner_heads=target)
+            assert captured is not target.output
+            graph.replay()
+            assert torch.equal(captured.view(torch.int16), local.view(torch.int16))
+        if window < 0 and prefix < 8192:
+            # The short full-attention tile keeps the local layout.
+            assert returned is not target.output
+            assert torch.equal(returned.view(torch.int16), local.view(torch.int16))
+            returned = state.all_to_all_heads_to_owners(returned.view(rows, -1), rows)
+        else:
+            assert returned is target.output
+            if prefix:
+                # Compare the strided gate against the copy before the
+                # reference exchange reuses the projection.
+                reference = norm(returned, gate)
+                alias = source.view(rows, 4608)[:, 2560:]
+                actual = norm(returned, alias, out=gate.view(rows, 2048))
+                assert torch.equal(
+                    actual.view(torch.int16), reference.view(torch.int16)
+                )
+        expected = state.all_to_all_heads_to_owners(local.view(rows, -1), rows)
+        assert torch.equal(returned.view(torch.int16), expected.view(torch.int16))
+        if not prefix:
+            # Fresh postwrite warmup discards extend's result and consumes
+            # local heads through the ordinary exchange and copied gate.
+            norm(expected, gate, out=gate.view(rows, 2048))
+
+    # The startup input has no prefix. A later hit must already have both
+    # long-prefix grids and both sliding grids, including a ragged request
+    # starting one row before an owner boundary.
+    with kernel_warmup(enabled=True):
+        for window in (-1, 2047):
+            run([rows], 0, window)
+    with assert_no_triton_compile(
+        gluon_mha_extend_gfx950,
+        iris_join_owner_heads,
+        _weightless_rmsnorm_gated_sigmoid_kernel,
+    ):
+        for window in (-1, 2047):
+            run([rows], 8192, window)
+            run([6143, rows - 6143], 8192, window)
+        run([rows], 8191, -1)
+
+
+def test_muse_attention_returns_heads_to_owners():
+    skip_if_unsupported(4, "Muse attention heads on token owners")
+    spawn_and_collect(
+        _communication_worker,
+        (4, get_open_port(), _owner_heads_worker, "nccl"),
+        4,
+    )
+
+
 def _muse_int8_block16_payload_worker(rank, world_size, device):
     """Each owned-row prefill collective with int8-block16 payloads equals the
     BF16 collective of the reference round trip of the same payload, bit for

@@ -24,6 +24,7 @@
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel.ops.attention.mha import OwnerHeads
 from tokenspeed_kernel.ops.communication._iris import (
     HEAP_HEADROOM_BYTES,
     MIN_HEAP_BYTES,
@@ -53,6 +54,7 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.all_to_all import (
     iris_a2a_heads_to_owners,
     iris_a2a_transpose_qkvg,
     iris_fused_a2a_transpose_qkvg_norm_rope,
+    iris_join_owner_heads,
 )
 from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
     iris_fused_lamport_allreduce_muse_attntail,
@@ -857,6 +859,47 @@ class MuseIrisState:
             WAIT_VMEM=self._arch.wait_vmem,
         )
         return output
+
+    def acquire_owner_heads(self, rows: int) -> OwnerHeads:
+        """Borrow a return destination after the QKVG transpose's exit wait.
+
+        On TP4 the QKVG projection and returned heads fit side by side in
+        the producer. Keep the projection's gate columns live until gating,
+        and consume the result before reusing the producer. The next
+        transpose must wait for every owner before the next peer store.
+        """
+        assert self.world_size == 4 and self.can_use_owned_rows(rows)
+        assert rows % self.world_size == 0
+        local_rows = rows // self.world_size
+        data = self.all_reduce.producer.data
+        start = local_rows * 18432
+        end = start + local_rows * _MUSE_BOUNDARY_WIDTH
+        assert end <= self.all_reduce.producer_direct_max_numel <= data.numel()
+        assert data.is_contiguous() and data.dtype == torch.bfloat16
+        heads = data[start:end].view(local_rows, _MUSE_BOUNDARY_WIDTH)
+        self._check_local_write(heads)
+        # Resolve from this invocation's live heap. Only the addresses,
+        # never the peer directory or a captured graph, travel to attention.
+        rank = self.all_reduce.rank_in_group
+        heaps = self.all_reduce.peers.addresses[: self.world_size]
+        column = rank * (_MUSE_BOUNDARY_WIDTH // self.world_size)
+        offset = heads.data_ptr() - heaps[rank] + column * heads.element_size()
+        addresses = tuple(base + offset for base in heaps)
+        assert len(set(addresses)) == self.world_size
+        assert all(p > 2**32 and p % 32 == 0 for p in addresses)
+        return OwnerHeads(addresses, heads, self._wait_owner_heads)
+
+    def _wait_owner_heads(self) -> None:
+        """Join the peer writes with the same two epochs as the return exchange."""
+        iris_join_owner_heads[(_MUSE_ROW_GATHER_PROGRAMS,)](
+            self.row_gather_flags,
+            self.all_reduce.peers.addresses[: self.world_size],
+            RANK=self.all_reduce.rank_in_group,
+            NUM_WARPS=4,
+            WAIT_VMEM=self._arch.wait_vmem,
+            num_warps=4,
+        )
+        self._record_peer_reads(self.all_reduce.producer.data, True)
 
     def prepare_owned_gate(self) -> None:
         """Allocate the token owners' gate buffer once, for every row count

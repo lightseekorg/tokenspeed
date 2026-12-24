@@ -263,6 +263,7 @@ if current_platform().is_amd:
         "attention",
         "mha_extend_with_kvcache",
         name="gluon_mha_extend_gfx950",
+        features={"owner_heads"},
         solution="gluon",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(9, 5),

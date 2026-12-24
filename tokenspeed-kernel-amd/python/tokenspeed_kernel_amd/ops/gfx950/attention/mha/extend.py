@@ -36,7 +36,7 @@ import itertools
 import math
 
 import torch
-from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._extern import extern_compile_options, release_wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _INV_LN2,
@@ -265,6 +265,15 @@ def _select_extend_tile(
         if max_seqlen_q <= block_m:
             break
     return _extend_tile(block_m, num_warps, group_size)
+
+
+@gluon.jit
+def _owner_head_pointer(owner, addresses):
+    # The sender's column offset is already included in every address.
+    address = addresses[0]
+    for peer in gl.static_range(1, len(addresses)):
+        address = gl.where(owner == peer, addresses[peer], address)
+    return gl.multiple_of(address.to(gl.pointer_type(gl.bfloat16)), 16)
 
 
 @gluon.aggregate
@@ -749,20 +758,51 @@ class ExtendProgram:
         return l_i
 
     @gluon.jit
-    def store_output(self, output):
+    def store_output(self, output, owner_addresses):
         cfg = self.cfg
         offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout))
         offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.store_layout))
         q_pos = self.row_qpos(offs_m)
         q_head = self.row_qhead(offs_m)
-        offsets = (
-            ((self.seq_base + q_pos[:, None]) * cfg.N_HEADS + q_head[:, None])
-            * cfg.HEAD_DIM
-            + offs_d[None, :]
-        ).to(gl.int32)
-        mask = (q_pos[:, None] < self.seq_len) & self.row_has_head(offs_m)[:, None]
-        output = output.to(self.output_ptr.dtype.element_ty)
-        cdna4.buffer_store(output, self.output_ptr, offsets, mask=mask)
+        if owner_addresses is not None:
+            # The 24K extent splits into four 6,144-row shards. A request's
+            # last tile can straddle one boundary. Each peer offset is below
+            # 6,144 * 8,192 BF16 elements, including this sender's columns.
+            gl.static_assert(len(owner_addresses) == 4)
+            gl.static_assert(
+                cfg.N_HEADS == 32 and cfg.N_KV_HEADS == 4 and cfg.HEAD_DIM == 64
+            )
+            gl.static_assert(cfg.IS_FP8 and (cfg.BLOCK_Q == 16 or cfg.BLOCK_Q == 32))
+            first = self.seq_base + self.q_pos_base
+            owner = first // 6144
+            boundary = (owner + 1) * 6144
+            rows = self.seq_base + q_pos
+            target = _owner_head_pointer(owner, owner_addresses)
+            offsets = (
+                (rows[:, None] - owner * 6144) * 8192
+                + q_head[:, None] * cfg.HEAD_DIM
+                + offs_d[None, :]
+            ).to(gl.int32)
+            valid = (q_pos[:, None] < self.seq_len) & self.row_has_head(offs_m)[:, None]
+            output = output.to(gl.bfloat16)
+            left = valid & (rows[:, None] < boundary)
+            cdna4.buffer_store(output, target, offsets, mask=left, cache=".wt")
+            if min(first + cfg.BLOCK_Q, self.seq_base + self.seq_len) > boundary:
+                other = _owner_head_pointer(owner + 1, owner_addresses)
+                right = valid & (rows[:, None] >= boundary)
+                cdna4.buffer_store(
+                    output, other, offsets - 6144 * 8192, mask=right, cache=".wt"
+                )
+            release_wait_vmem()
+        else:
+            offsets = (
+                ((self.seq_base + q_pos[:, None]) * cfg.N_HEADS + q_head[:, None])
+                * cfg.HEAD_DIM
+                + offs_d[None, :]
+            ).to(gl.int32)
+            mask = (q_pos[:, None] < self.seq_len) & self.row_has_head(offs_m)[:, None]
+            output = output.to(self.output_ptr.dtype.element_ty)
+            cdna4.buffer_store(output, self.output_ptr, offsets, mask=mask)
 
     @gluon.jit
     def store_lse(self, l_i, m_i):
@@ -1370,6 +1410,7 @@ def gluon_mha_extend_gfx950(
     IS_FP8: gl.constexpr,
     RAGGED: gl.constexpr,
     NUM_STAGES: gl.constexpr,
+    owner_addresses=None,
 ):
     cfg = ExtendConfig(
         N_HEADS,
@@ -1404,6 +1445,19 @@ def gluon_mha_extend_gfx950(
         pid_q, pid_batch, kv_head = _remap_extend_program(
             pid_q, pid_batch, kv_head, RAGGED, N_KV_HEADS
         )
+    if owner_addresses is not None and WINDOW_LEFT == 2047:
+        # Stripe pairs of sliding blocks across owners before the request
+        # lookup. Leave padding in place, including surplus ragged blocks.
+        gl.static_assert(BLOCK_Q == 16)
+        width = gl.num_programs(0)
+        flat = pid_q + pid_batch * width
+        mapped = flat // 8 * 2 + flat % 2 + (flat // 2 % 4) * 384
+        chosen = gl.where(flat < 1536, mapped, flat)
+        if RAGGED:
+            pid_q = chosen
+        else:
+            pid_q = chosen % width
+            pid_batch = chosen // width
     batch, q_pos_base = _resolve_grid(
         cu_seqlens_q_ptr,
         num_seqs,
@@ -1472,7 +1526,7 @@ def gluon_mha_extend_gfx950(
     denom = gl.where(l_i > 0.0, l_i, 1.0)
     output = acc * (1.0 / denom)[:, None]
     output = gl.convert_layout(output, cfg.store_layout)
-    program.store_output(output)
+    program.store_output(output, owner_addresses)
     program.store_lse(l_i, m_i)
 
 
@@ -1778,6 +1832,7 @@ def launch_gluon_mha_extend_gfx950(
     q_scale: torch.Tensor | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    owner_heads=None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     reject_block_scales(
         "gluon_mha_extend_gfx950", q_scale=q_scale, k_scale=k_scale, v_scale=v_scale
@@ -1797,6 +1852,7 @@ def launch_gluon_mha_extend_gfx950(
         max_seqlen_k=max_seqlen_k,
         softmax_scale=softmax_scale,
         compile_all_variants=False,
+        owner_heads=owner_heads,
     )
 
 
@@ -1819,6 +1875,7 @@ def warmup_gluon_mha_extend_gfx950(
     q_scale: torch.Tensor | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    owner_heads=None,
 ) -> None:
     """Compile every kernel variant the extend launcher can pick, without running.
 
@@ -1848,6 +1905,7 @@ def warmup_gluon_mha_extend_gfx950(
         max_seqlen_k=max_seqlen_k,
         softmax_scale=softmax_scale,
         compile_all_variants=True,
+        owner_heads=owner_heads,
     )
 
 
@@ -1867,6 +1925,7 @@ def _extend(
     max_seqlen_k: int,
     softmax_scale: float | None,
     compile_all_variants: bool,
+    owner_heads,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     """Launch the extend variant this batch selects, or compile them all.
 
@@ -1945,7 +2004,6 @@ def _extend(
 
     is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     out_dtype = torch.bfloat16 if is_fp8 else q.dtype
-    output = torch.empty(q.shape, device=q.device, dtype=out_dtype)
     if return_lse:
         lse = torch.empty((q.shape[0], n_heads), device=q.device, dtype=torch.float32)
         lse_arg = lse
@@ -2067,14 +2125,43 @@ def _extend(
             return_lse,
         )
 
-    def unsplit_args(tile, num_stages, ragged):
+    # A peer store replaces the return exchange only on the measured
+    # TP4 shapes. Never redirect a partial, an LSE or a short-prefix tile.
+    # Keep the candidate independent of the current prefix for warmup.
+    owner_tile = None
+    if (
+        owner_heads is not None
+        and total_q == 24576
+        and is_causal
+        and not has_sink
+        and not return_lse
+        and (page_size, n_heads, n_kv_heads, head_dim) == (64, 32, 4, 64)
+        and q.dtype == k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
+        and q.is_contiguous()
+    ):
+        if window_left == -1:
+            owner_tile = ((256, 32, 64, 8), 4)
+        elif window_left == 2047:
+            owner_tile = ((128, 16, 64, 4), 1)
+    if owner_tile is not None:
+        addresses, destination = owner_heads
+        assert len(addresses) == 4 and all(x > 0 and x % 32 == 0 for x in addresses)
+        assert destination.shape == (6144, 8192) and destination.dtype == out_dtype
+        assert destination.is_contiguous() and destination.device == q.device
+    direct = owner_tile == (tile, num_stages) and num_kv_splits == 1
+    if direct and not compile_all_variants:
+        output = destination
+    else:
+        output = torch.empty(q.shape, device=q.device, dtype=out_dtype)
+
+    def unsplit_args(tile, num_stages, ragged, *, to_owners):
         block_m, block_q, block_n, num_warps = tile
         return (
             q,
             k_cache,
             v_cache,
             page_table,
-            output,
+            destination if to_owners else output,
             lse_arg,
             sink_arg,
             cu_q_i32,
@@ -2100,6 +2187,7 @@ def _extend(
             is_fp8,
             ragged,
             num_stages,
+            addresses if to_owners else None,
         )
 
     def split_buffers(rows, num_kv_splits):
@@ -2116,6 +2204,16 @@ def _extend(
         return mid_o, mid_lse
 
     if compile_all_variants:
+        if owner_tile is not None:
+            owner_shape, depth = owner_tile
+            # Even with 32 query rows per block, 24K rows and four KV
+            # heads launch at least 3,072 workgroups, so _shares_cus holds.
+            for ragged in (False, True):
+                gluon_mha_extend_gfx950.warmup(
+                    *unsplit_args(owner_shape, depth, ragged, to_owners=True),
+                    grid=(1,),
+                    **_launch_options(owner_shape[3], element_size=1, share_cus=True),
+                )
         # Every tile _select_extend_tile can return, with every pipeline depth
         # _extend_stages can pick for it, on both grids. Triton also compiles
         # an integer argument separately when it is a multiple of 16, so the
@@ -2156,7 +2254,7 @@ def _extend(
             for ragged, options in itertools.product((False, True), option_sets):
                 for stages in stage_choices:
                     gluon_mha_extend_gfx950.warmup(
-                        *unsplit_args(tile, stages, ragged), **options
+                        *unsplit_args(tile, stages, ragged, to_owners=False), **options
                     )
                 if is_sliding:
                     continue
@@ -2202,7 +2300,7 @@ def _extend(
     else:
         grid = (blocks_per_req, batch, n_kv_heads)
     gluon_mha_extend_gfx950[grid](
-        *unsplit_args(tile, num_stages, use_ragged),
+        *unsplit_args(tile, num_stages, use_ragged, to_owners=direct),
         **launch_options,
     )
     if return_lse:

@@ -3221,6 +3221,15 @@ the partials by LSE.
   cache pointers are not specialized, so one binary serves startup's small
   probe arena and the full arena sized after it, whichever side of 2 GB
   each falls on; the kernels state the alignment instead.
+- With an optional `owner_heads` destination, a TP4 sender can store
+  BF16 heads directly into its columns on each token owner. This requires
+  causal, unsplit FP8 E4M3 queries and KV with 32 query heads, 4 KV heads,
+  head dim 64, 24,576 rows, no sinks and no LSE. It applies to the
+  eight-wave full-attention tile and the four-wave 2,048-key sliding
+  window. Other schedules return local heads for the ordinary exchange.
+  The sliding grid interleaves pairs of query blocks across row shards.
+  Both grids split a store crossing a shard boundary and drain write-through
+  stores before the caller joins the senders.
 
 #### Algorithm
 
