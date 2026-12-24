@@ -3285,8 +3285,10 @@ def _check_draft_tree_state_on_cuda():
     address table over a real KV pool) and an EAGLE-Harness drafter built as
     in test_eagle_harness_round (a weightless draft model) whose draft layer
     slides, so its lanes allocate per-row page tables on a lane forward. Every
-    buffer keeps its address and contents, and the rounds drafted after each
-    release write the trees of a twin that is never released.
+    buffer keeps its address and contents, the rounds drafted after each
+    release write the trees of a twin that is never released, and a lane
+    forward captured before the releases, which reads the per-row table,
+    replays to its output before them.
     """
     import random
     import shutil
@@ -3307,6 +3309,8 @@ def _check_draft_tree_state_on_cuda():
         _Rounds,
         _write_cost_data,
     )
+
+    from tokenspeed_kernel.ops.attention.mha import mha_decode_with_kvcache
 
     from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
         EagleHarnessConfig,
@@ -3455,6 +3459,7 @@ def _check_draft_tree_state_on_cuda():
             )
             drafter.bind_memory_saver_adapter(saver)
         executor.drafter = drafter
+        executor.input_buffers = buffers
 
         executor._init_tree_spec(MAX_BS)
         return executor, _Rounds(drafter, buffers, executor.runtime_states, NODES)
@@ -3491,12 +3496,94 @@ def _check_draft_tree_state_on_cuda():
     lanes = drafter.tree_lanes
     assert lanes.slides
     (draft_leaf,) = executor.draft_attn_backend.leaves.values()
-    row_tables = lanes.cascade_rows(draft_leaf, MAX_BS).row_page_table
+    assert draft_leaf.tree_draft is lanes
+
+    # A sliding-window lane forward of the draft layer, captured once: the
+    # leaf's lane cascade fills the per-row table, then each lane row decodes
+    # its prefix over that table and its frontier, as the trtllm leaf's lanes
+    # do (the MHA leaf decodes over the request table).
+    pool = executor.draft_attn_backend.cache_pool
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=8,
+        tp_k_head_num=kv_heads,
+        tp_v_head_num=kv_heads,
+        qk_head_dim=head_dim,
+        v_head_dim=head_dim,
+        scaling=head_dim**-0.5,
+        logit_cap=0.0,
+        sliding_window_size=63,
+        fp8_kv_scales=None,
+    )
+    gen = torch.Generator().manual_seed(0)
+    k_cache, v_cache = draft_leaf._get_kv_cache(layer, pool)
+    for cache in (k_cache, v_cache):
+        cache.copy_(torch.randn(cache.shape, generator=gen).to(cache.dtype))
+    # Prefixes past and inside the window, each followed by its lane window.
+    committed = [150, 40]
+    bs, lane_rows = len(committed), len(committed) * K
+    pages = [(c + lanes.num_slots + page - 1) // page for c in committed]
+    assert sum(pages) < k_cache.shape[0]
+    table = torch.zeros(bs, draft_leaf.max_num_pages, dtype=torch.int32)
+    table[0, : pages[0]], table[1, : pages[1]] = (
+        torch.randperm(sum(pages), generator=gen) + 1
+    ).split(pages)
+    bits = torch.randint(
+        0, 1 << lanes.num_slots, (lane_rows * lanes.mask_words,), generator=gen
+    )
+    with saver.named_region("runtime_states"):
+        q = torch.randn(lane_rows, 8, head_dim, generator=gen).bfloat16().cuda()
+        frontier = torch.tensor(committed, dtype=torch.int32).cuda()
+        table, bits = table.cuda(), bits.cuda()
+
+    def publish():
+        # The rounds rewrite the lanes' inputs between replays.
+        draft_leaf.refresh_decode_metadata(bs, bs, frontier, table)
+        lanes.set_frontier(bs, frontier)
+        lanes.lane_mask[: lane_rows * lanes.mask_words].copy_(bits)
+
+    def lane_forward():
+        with lanes.lane_forward():
+            out = draft_leaf.forward_decode(q, None, None, layer, None, pool, bs)
+        tree = lanes.cascade_rows(draft_leaf, bs)
+        prefix = mha_decode_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=tree.row_page_table,
+            cache_seqlens=tree.row_prefix_lens,
+            max_seqlen_k=draft_leaf.max_context_len,
+            max_seqlen_q=1,
+            window_left=layer.sliding_window_size,
+            softmax_scale=layer.scaling,
+            solution="triton",
+            block_draft=False,
+            batch_invariant=False,
+        )
+        return out, prefix
+
+    def replay():
+        publish()
+        graph.replay()
+        return [out.cpu() for out in graph_outputs]
+
+    publish()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        # Allocates the per-row table and compiles outside the capture.
+        lane_forward()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+        graph_outputs = lane_forward()
+    lane_reference = replay()
+
     rng = random.Random(0)
     assert_trees(rounds, rng, references[0])
     # Tree spec, draft-tree maps, the target's window table, the drafter's
-    # trees, lanes, node pool, round buffers and policy state (verify_num),
-    # once the first rounds have allocated what they allocate lazily.
+    # trees, lanes (their per-row tables), node pool, round buffers and policy
+    # state (verify_num), once allocated lazily.
     owners = [
         executor.tree_spec,
         executor.runtime_states,
@@ -3506,13 +3593,16 @@ def _check_draft_tree_state_on_cuda():
         drafter.policy,
         drafter._chain,
     ]
-    retained = [row_tables] + cuda_tensors(
+    retained = cuda_tensors(
         [list(vars(owner).values()) for owner in owners if owner is not None]
     )
     for reference in references[1:]:
         _check_weights_release_and_resume(
             saver, [(t, t.data_ptr(), t.cpu()) for t in retained]
         )
+        # The graph replays without recapture, as before any release.
+        for out, expected in zip(replay(), lane_reference, strict=True):
+            assert torch.equal(out, expected)
         assert_trees(rounds, rng, reference)
     shutil.rmtree(root)
     # The subprocess owns these pools (see _check_retained_gdn_on_cuda).
