@@ -409,8 +409,8 @@ class GreedySamplingBackend(SamplingBackend):
     ) -> torch.Tensor:
         """Each row's best token over the whole vocabulary: the argmax of the
         gathered, softcapped and masked rows, the lowest id among equal
-        logits. As in the ``argmax`` kernels, NaNs are skipped and a row of
-        only NaNs gets -1. Written to and returned as ``ids``, contiguous
+        logits. As ``argmax`` documents, NaNs are skipped and a row of only
+        NaNs gets -1. Written to and returned as ``ids``, contiguous
         int32 or int64 ``[rows]``."""
         assert self._vocab_shard_staged is not None
         assert self._vocab_shard_landing is not None
