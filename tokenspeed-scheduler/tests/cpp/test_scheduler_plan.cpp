@@ -2165,7 +2165,7 @@ protected:
 class EarlyPrefillSuite : public PrefillDecodeIntervalSuite {
 protected:
     SchedulerConfig MakeConfig() override {
-        auto cfg = SchedulerTestSuite::MakeConfig();
+        auto cfg = PrefillDecodeIntervalSuite::MakeConfig();
         cfg.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kShortPrefillFirstEarly;
         cfg.short_prefill_aging = ShortPrefillAging::kDisabled;
         cfg.prefill_decode_interval = 96;
@@ -2215,6 +2215,32 @@ TEST_F(EarlyPrefillSuite, OneExceptionThenRegularIntervalAndStableTies) {
     Submit({MakeRequestSpec("f", 2, 50000), MakeRequestSpec("g", 2, 60000)});
     Decode(48, "abcde");
     EXPECT_EQ(Round(), "P:fg");
+}
+
+TEST_F(EarlyPrefillSuite, ShortPromptsInSeparateProbeWindowsCanRunTogether) {
+    StartDecode();
+    Submit(MakeRequestSpec("b", 2048, 10000));
+    for (int i = 0; i < 96; ++i) {
+        if (i == 63) Submit(MakeRequestSpec("c", 2048, 20000));
+        // These prompts exceed the remaining budget by two tokens.
+        Submit(MakeRequestSpec("long" + std::to_string(i), 2049, 30000 + i * 5000));
+    }
+    // The first two bounded searches cannot reach c. The third rechecks b.
+    Decode(50, "a");
+    EXPECT_EQ(Round(), "P:bc");
+    EXPECT_EQ(Round(), "D:abc");
+}
+
+TEST_F(EarlyPrefillSuite, LateEarlyBatchCanDelayALongPromptBeyondOneInterval) {
+    StartDecode();
+    Submit(MakeRequestSpec("b", 4097, 10000));
+    Decode(47, "a");
+    Submit({MakeRequestSpec("c", 2, 20000), MakeRequestSpec("d", 2, 30000)});
+    Decode(48, "a");
+    ASSERT_EQ(Round(), "P:cd");
+    // The pair runs after 95 decodes. Five count toward the next 96.
+    Decode(91, "acd");
+    EXPECT_EQ(Round(), "P:b");
 }
 
 TEST_F(EarlyPrefillSuite, WholePromptsMayExactlyFillTheEarlyBudget) {

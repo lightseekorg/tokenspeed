@@ -2558,7 +2558,8 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
 // run back to back; the round that reaches K owes the decodes the whole
 // interval again, which no overdue prompt can suspend. In exchange the
 // held-back count restarts whenever a prompt's chunk runs, so the N-round
-// bound applies to each chunk, not to the prompt in total.
+// bound normally applies per chunk. An early batch can restart the
+// interval before it expires, extending the wait for other prompts.
 // With prefill_interval_min_decoding T (which requires K), N and M (held or
 // not) are owed only while at least T requests are ready to decode before
 // the round. With fewer, K still bounds the run: once K prefill rounds in a
@@ -2599,7 +2600,7 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
         PrefillContext context{*this,      optional_feedback,  build,
                                candidates, new_prompts_sealed, config_.decode_input_tokens};
         const auto budget_before = build.token_budget;
-        early_prefill = TryScheduleEarlyPrefill(context);
+        early_prefill = early_prefill_search_.TrySchedule(context);
         if (early_prefill) {
             spdlog::info("[Scheduler] early prefill: {} requests, {} input tokens, {} decodes served",
                          build.prefilled.size(), budget_before - build.token_budget,

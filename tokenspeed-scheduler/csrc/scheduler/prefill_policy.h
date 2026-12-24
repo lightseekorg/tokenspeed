@@ -95,9 +95,17 @@ public:
     virtual PrefillAdmission Admit(const PrefillAllocation& allocation) = 0;
 };
 
-// A decode interval may admit a small group of complete prompts before
-// its normal end. Returns true only if a forward was actually scheduled.
-bool TryScheduleEarlyPrefill(PrefillSchedulingContext& context);
+// Search a bounded part of the waiting queue on each held decode round.
+class EarlyPrefillSearch {
+public:
+    // Returns true only if at least one complete prompt was scheduled.
+    bool TrySchedule(PrefillSchedulingContext& context);
+
+private:
+    // Positions are hints only. No request or prefix match survives a plan.
+    std::size_t next_{0};
+    std::optional<std::size_t> previous_best_;
+};
 
 class PrefillPolicy {
 public:

@@ -307,7 +307,8 @@ private:
 
 }  // namespace
 
-bool TryScheduleEarlyPrefill(PrefillSchedulingContext& context) {
+bool EarlyPrefillSearch::TrySchedule(PrefillSchedulingContext& context) {
+    constexpr std::size_t kMaxProbes = 32;
     constexpr std::int32_t kMaxEarlyTokens = 8192;
     const auto budget = context.Budget();
     if (budget.stopped || budget.request_slots < 2 || budget.batch_slots < 2 || budget.tokens < 2) return false;
@@ -319,22 +320,42 @@ bool TryScheduleEarlyPrefill(PrefillSchedulingContext& context) {
     };
     // A resident chunk always keeps its place. Avoid prefix probes until at
     // least two prompts have waited long enough to justify a separate batch.
-    if (std::ranges::any_of(candidates, [](const Request* request) { return request->Is<fsm::Prefilling>(); }) ||
-        std::ranges::count_if(candidates, ready) < 2)
+    if (std::ranges::any_of(candidates, [](const Request* request) { return request->Is<fsm::Prefilling>(); }))
         return false;
+    const auto waiting = std::ranges::count_if(candidates, ready);
+    if (waiting < 2) return false;
 
     const auto limit = std::min(budget.tokens, kMaxEarlyTokens);
     std::vector<WholePrompt> prompts;
-    for (std::size_t i = 0; i < candidates.size(); ++i) {
+    std::size_t probes = 0;
+    const auto probe = [&](std::size_t i) {
         auto* request = candidates[i];
-        if (!ready(request) || !context.Eligible(*request) || !context.PrefillAllowed(*request)) continue;
+        if (!ready(request) || !context.Eligible(*request) || !context.PrefillAllowed(*request)) return;
+        ++probes;
         const auto tokens = context.WholePromptTokens(*request, nullptr);
         if (tokens && *tokens <= limit) {
             prompts.push_back(
                 {i, request, *tokens, CeilDiv(request->PrefillSize(), context.Config().prefix_granularity)});
         }
+    };
+    // Rotate through deep queues instead of walking every cached prefix on
+    // every decode. Recheck the previous shortest so two prompts in different
+    // windows can still run together. A changed queue can only move the hint.
+    const bool rotate = std::cmp_greater(waiting, kMaxProbes);
+    if (!rotate) {
+        next_ = 0;
+        previous_best_.reset();
     }
-    std::ranges::stable_sort(prompts, {}, &WholePrompt::tokens);
+    if (previous_best_ && *previous_best_ < candidates.size()) probe(*previous_best_);
+    if (next_ >= candidates.size()) next_ = 0;
+    for (std::size_t n = 0; n < candidates.size() && probes < kMaxProbes; ++n) {
+        const auto i = next_;
+        if (++next_ == candidates.size()) next_ = 0;
+        if (i != previous_best_) probe(i);
+    }
+    std::ranges::sort(prompts, {}, [](const WholePrompt& prompt) { return std::pair{prompt.tokens, prompt.index}; });
+    previous_best_.reset();
+    if (rotate && !prompts.empty()) previous_best_ = prompts.front().index;
     if (prompts.size() < 2 || prompts[1].tokens > limit - prompts[0].tokens) return false;
 
     if (context.Config().max_kv_page_num > 0 && std::int64_t{prompts[0].pages} + prompts[1].pages > budget.kv_pages)
