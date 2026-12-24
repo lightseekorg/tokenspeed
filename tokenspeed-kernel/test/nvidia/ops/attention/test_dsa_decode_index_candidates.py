@@ -24,7 +24,7 @@ Both score the same FP32 logits over a rank's compact owned pages, so every
 row's sorted candidate scores must match bit for bit, and so must the
 positions above the row's k-th score; ties at it may resolve differently, in
 equal number. A row that fits the top-k over every rank keeps all its local
-keys, scored 0. Rows of 1, 4, 6 and 8 per request, skewed ownership, short and
+keys, scored 0. Rows of 1, 4, 6, 7 and 8 per request, skewed ownership, short and
 empty rows, and a send buffer's rows as the scores' storage. The DeepGEMM
 candidates select with GVR's prefill plans, so after a warmup call other widths
 and row counts compile nothing.
@@ -68,7 +68,7 @@ PAGE, HEADS, DIM, TOPK = 64, 32, 128, 2048
 SOFTMAX_SCALE = DIM**-0.5 * HEADS**-0.5
 
 
-def _inputs(requests, group, lengths, degree, rank, seed):
+def _inputs(requests, group, lengths, degree, rank, seed, *, heads=HEADS):
     """Build a rank's plane, local page table and decode rows.
 
     ``requests`` requests' last rows see ``lengths`` tokens; page column ``v``
@@ -100,8 +100,8 @@ def _inputs(requests, group, lengths, degree, rank, seed):
         + torch.arange(rows, device="cuda", dtype=torch.int32) % group
     )
     causal = causal.clamp_min(0).int()
-    q = torch.randn((rows, HEADS, DIM), device="cuda", generator=generator)
-    weights = torch.randn((rows, HEADS), device="cuda", generator=generator)
+    q = torch.randn((rows, heads, DIM), device="cuda", generator=generator)
+    weights = torch.randn((rows, heads), device="cuda", generator=generator)
     return plane, table, row_requests, causal, q.bfloat16(), weights.bfloat16()
 
 
@@ -322,10 +322,12 @@ def test_kvp_decode_candidates_refuse_more_requests_than_the_scorer_holds():
         )
 
 
-@pytest.mark.parametrize("group", [1, 6, 8])
+@pytest.mark.parametrize(
+    "heads,group", [(32, 1), (32, 6), (32, 8), (64, 1), (64, 6), (64, 7)]
+)
 @pytest.mark.parametrize("fmt", ["fp8_scaled", "mxfp4"])
 @pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
-def test_sharded_decode_uses_each_rows_local_length(group, fmt, logits_dtype):
+def test_sharded_decode_uses_each_rows_local_length(heads, group, fmt, logits_dtype):
     """Verify compact page boundaries, including a rank missing the final page."""
     # Rank zero owns page 256 but not 257. Some windows end just after that
     # boundary, so multiple rows see the same local end. The first atom of an
@@ -338,6 +340,7 @@ def test_sharded_decode_uses_each_rows_local_length(group, fmt, logits_dtype):
         8,
         0,
         seed=group + 21,
+        heads=heads,
     )
     scales = None
     if fmt == "mxfp4":
@@ -353,30 +356,25 @@ def test_sharded_decode_uses_each_rows_local_length(group, fmt, logits_dtype):
         "page_size": PAGE,
         "logits_dtype": logits_dtype,
     }
-    pages = plan_dsa_index_candidates(
-        *inputs, solution="deep_gemm", query_group_size=group, **common
-    )
-    assert pages is not None
+
+    def compact(width):
+        return DSAIndexCandidatePages.for_decode(
+            table, requests, causal, page_size=PAGE, query_group_size=width
+        )
+
+    pages = compact(group)
     candidate_args = {
         "topk": TOPK,
-        "softmax_scale": SOFTMAX_SCALE,
+        "softmax_scale": DIM**-0.5 * heads**-0.5,
         "q_scales": scales,
         **common,
     }
-    ref = dsa_index_candidates(
-        *inputs,
-        initial_tokens=0,
-        local_tokens=0,
-        solution="deep_gemm",
-        pages=pages,
-        **candidate_args,
-    )
     storage = torch.full(
         (q.shape[0], TOPK + 4), 11.0, dtype=logits_dtype, device="cuda"
     )
     out = storage[:, 2:-2]
 
-    def select():
+    def select(pages, scores_out):
         plan = plan_dsa_decode_index_candidates(
             q,
             weights,
@@ -394,11 +392,29 @@ def test_sharded_decode_uses_each_rows_local_length(group, fmt, logits_dtype):
             initial_tokens=0,
             local_tokens=0,
             solution="trtllm_cutedsl",
-            scores_out=out,
+            scores_out=scores_out,
             **candidate_args,
         )
 
-    positions, scores = select()
+    def reference(pages):
+        # DeepGEMM has no MXFP4 candidate kernel on SM107. Score each
+        # query against its own compact table there, without sharing rows.
+        if (
+            fmt == "mxfp4"
+            and platform.current_platform().arch_version > platform.ArchVersion(10, 3)
+        ):
+            return select(compact(1), None)
+        return dsa_index_candidates(
+            *inputs,
+            initial_tokens=0,
+            local_tokens=0,
+            solution="deep_gemm",
+            pages=pages,
+            **candidate_args,
+        )
+
+    ref = reference(pages)
+    positions, scores = select(pages, out)
     assert scores is out
     _check_rows(positions, scores, *ref, causal.tolist())
     assert (storage[:, :2] == 11.0).all() and (storage[:, -2:] == 11.0).all()
@@ -407,25 +423,16 @@ def test_sharded_decode_uses_each_rows_local_length(group, fmt, logits_dtype):
     # Replay the same score and selection launches with new device lengths.
     graph = torch.cuda.CUDAGraph()
     with assert_no_cute_compile(), torch.cuda.graph(graph):
-        positions, scores = select()
+        positions, scores = select(pages, out)
     for length in (0, 16385, 16451):
         # A shorter last request uses prefixes of its original compact pages.
         causal[-group:] = (
             length + torch.arange(1 - group, 1, device="cuda")
         ).clamp_min(0)
-        fresh = plan_dsa_index_candidates(
-            *inputs, solution="deep_gemm", query_group_size=group, **common
-        )
+        fresh = compact(group)
         pages.pages.copy_(fresh.pages)
         pages.positions.copy_(fresh.positions)
         pages.lengths.copy_(fresh.lengths)
         graph.replay()
-        ref = dsa_index_candidates(
-            *inputs,
-            initial_tokens=0,
-            local_tokens=0,
-            solution="deep_gemm",
-            pages=fresh,
-            **candidate_args,
-        )
+        ref = reference(fresh)
         _check_rows(positions, scores, *ref, causal.tolist())

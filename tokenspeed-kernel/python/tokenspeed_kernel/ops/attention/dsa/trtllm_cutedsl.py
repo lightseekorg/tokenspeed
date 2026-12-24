@@ -71,10 +71,8 @@ _TRTLLM_CUTEDSL_CAPABILITY = CapabilityRequirement(
     max_arch_version=ArchVersion(10, 7),
     vendors=frozenset({"nvidia"}),
 )
-# TODO: Extend beyond 32 index heads once the plan and both scorers cover
-# every decode width, including H=64 with 5-8 rows per request.
 _TRTLLM_DECODE_GEOMETRY = {
-    "index_heads": frozenset({32}),
+    "index_heads": frozenset({32, 64}),
     "page_size": frozenset({64}),
     "q_len": frozenset(range(1, 9)),
 }
@@ -226,7 +224,7 @@ if _paged_mqa is not None:
     def _paged_schedule(
         seq_lens_2d: torch.Tensor, skip_scoring_up_to: int, out: torch.Tensor | None
     ) -> torch.Tensor:
-        """A complete 32-head window shares one KV pass, including Q=8."""
+        """Schedule whole requests. The scorer tiles wide queries within a launch."""
         return _paged_mqa.compute_paged_mqa_schedule(
             seq_lens_2d[:, -1],
             num_sms=current_platform().sm_count,

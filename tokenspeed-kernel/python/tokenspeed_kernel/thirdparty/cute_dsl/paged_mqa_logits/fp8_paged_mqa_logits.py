@@ -28,6 +28,7 @@
 # - Add compile-time enable_pdl (entry griddepcontrol_wait + launch use_pdl).
 # - Rank NaN and positive infinity as negative infinity in FP32 decode.
 # - Order TMEM handoffs and wait for both math groups before deallocation.
+# - Tile wide query windows on grid Y while sharing the request's KV schedule.
 
 """
 CuTe DSL FP8 paged MQA logits kernel for Blackwell (SM100/SM103) and Rubin (SM107).
@@ -54,8 +55,8 @@ Fused KV layout:
   - KV and Scale views are derived inside __call__ using CuTE pointer arithmetic
 
 Scheduler:
-  - schedule_meta[sm_idx] = (start_q_idx, start_kv_idx / kNumMathWarpGroups)
-  - schedule_meta[sm_idx+1] = end boundary for this CTA
+  - Each entry is (start_q_idx, start_kv_idx / kNumMathWarpGroups).
+  - Each CTA takes one schedule range per tile along grid Y.
   - fetch_next_task pattern: each warp role independently advances (q_idx, kv_idx)
   - kv_idx in units of KV blocks, advances by kNumMathWarpGroups=2 per step
 
@@ -97,7 +98,7 @@ from cutlass._mlir.dialects import llvm, nvvm, vector
 from cutlass.cute.arch import get_max_tmem_alloc_cols
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
-from cutlass.experimental.primitives import tcgen05_fence
+from cutlass.experimental.primitives import barrier_cta_sync, tcgen05_fence
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 # CuTe DSL CUDA 13 validates rounding modes as string literals. The string
@@ -458,6 +459,14 @@ def _is_rubin_arch(arch: str) -> bool:
     return major == 10 and minor >= 7
 
 
+def query_tile_shape(rows: int, max_rows: int) -> tuple[int, int]:
+    """Split a request into balanced tiles without splitting any query's heads."""
+    if rows < 1 or max_rows < 1:
+        raise ValueError("a query tile must fit at least one row")
+    tiles = (rows + max_rows - 1) // max_rows
+    return tiles, (rows + tiles - 1) // tiles
+
+
 class FP8MQALogitsKernel:
     """FP8 paged MQA logits kernel for Blackwell (SM100/SM103) and Rubin (SM107).
 
@@ -531,20 +540,25 @@ class FP8MQALogitsKernel:
         #   baseline loop is the best achievable there. Auto: on except
         #   Rubin nn=4 (both fall back together so nn=4 compiles to the
         #   baseline task-loop form).
+        self.next_n = next_n
+        # Two math warp groups share 512 accumulator columns.
+        self.query_tiles, self.tile_rows = query_tile_shape(next_n, 256 // num_heads)
+        self.last_tile_rows = next_n - (self.query_tiles - 1) * self.tile_rows
         is_rubin = _is_rubin_arch(arch)
         if use_flat_logits_view is None:
             use_flat_logits_view = not is_rubin
         if use_two_level_task_loop is None:
-            use_two_level_task_loop = not (is_rubin and next_n >= 4)
+            use_two_level_task_loop = not (is_rubin and self.tile_rows >= 4)
         if use_paired_pipeline_polls is None:
-            use_paired_pipeline_polls = not (is_rubin and next_n >= 4)
+            use_paired_pipeline_polls = not (is_rubin and self.tile_rows >= 4)
         self.use_flat_logits_view = use_flat_logits_view
         self.use_two_level_task_loop = use_two_level_task_loop
         self.use_paired_pipeline_polls = use_paired_pipeline_polls
+        # Finish reading the BF16 tile before issuing its output stores.
+        self.defer_stores = epi_dtype == cutlass.BFloat16
         self.num_heads = num_heads
         self.head_dim = head_dim
-        self.next_n = next_n
-        self.N = next_n * num_heads
+        self.N = self.tile_rows * num_heads
         self.num_sms = num_sms
         self.num_epi_subtiles = num_epi_subtiles
         self.epi_dtype = epi_dtype
@@ -696,8 +710,8 @@ class FP8MQALogitsKernel:
     def __call__(
         self,
         kv_fused: cute.Tensor,  # Fused KV: [num_phys_blocks, block_bytes] FP8
-        b: cute.Tensor,  # Q: [N, head_dim, batch_size]
-        weights: cute.Tensor,  # [N, batch_size] (transposed for TMA)
+        b: cute.Tensor,  # Q: [next_n * heads, head_dim, batch_size]
+        weights: cute.Tensor,  # [next_n * heads, batch_size]
         logits: cute.Tensor,  # [batch_size * next_n, max_context_len]
         block_table: cute.Tensor,  # [batch_size, max_blocks_per_seq]
         context_lens: cute.Tensor,  # [batch_size]
@@ -792,7 +806,7 @@ class FP8MQALogitsKernel:
             self.cluster_layout_vmnk.shape,
         )
 
-        # TMA for Weights — [N, batch_size], tile [N], L=batch_size
+        # Both TMA descriptors cover the full window and zero-fill any missing rows.
         self.w_smem_layout_staged = cute.make_layout(
             (self.N, self.num_q_stages),
             stride=(1, self.w_stage_stride),
@@ -831,7 +845,7 @@ class FP8MQALogitsKernel:
         # Q + Weights share barrier (like DeepGEMM)
         self.num_q_tma_bytes = b_copy_size * atom_thr_size + w_copy_size
 
-        num_ctas = self.num_sms
+        num_ctas = (self.num_sms + self.query_tiles - 1) // self.query_tiles
 
         @cute.struct
         class SharedStorage:
@@ -866,12 +880,27 @@ class FP8MQALogitsKernel:
             self.epi_tile,
             SharedStorage,
         ).launch(
-            grid=(1, 1, num_ctas),
+            grid=(1, self.query_tiles, num_ctas),
             block=[self.threads_per_cta, 1, 1],
             cluster=(*self.cluster_shape_mn, 1),
             stream=stream,
             use_pdl=self.enable_pdl,
         )
+
+    @cute.jit
+    def _store_logit(self, dst, t: cutlass.Constexpr, value):
+        output, stride, q_idx, query_tile, kv_pos = dst
+        if (
+            cutlass.const_expr(t < self.last_tile_rows)
+            or query_tile < self.query_tiles - 1
+        ):
+            if cutlass.const_expr(self.use_flat_logits_view):
+                output[t * stride + kv_pos] = self.output_dtype(value)
+            else:
+                row = (
+                    cutlass.Int64(q_idx) * self.next_n + query_tile * self.tile_rows + t
+                )
+                output[(row, kv_pos)] = self.output_dtype(value)
 
     @cute.kernel
     def kernel(
@@ -882,7 +911,7 @@ class FP8MQALogitsKernel:
         tma_atom_b: cute.CopyAtom,
         mB_nkl: cute.Tensor,  # Q (L dim = batch_size)
         tma_atom_w: cute.CopyAtom,
-        mW_tma: cute.Tensor,  # Weights TMA coord tensor [N, batch_size]
+        mW_tma: cute.Tensor,  # [next_n * heads, batch_size]
         tma_atom_s: cute.CopyAtom,
         mS_tma: cute.Tensor,  # Scales TMA coord tensor [block_kv, num_phys_blocks]
         mLogits: cute.Tensor,  # [batch_size * next_n, max_context_len]
@@ -929,7 +958,12 @@ class FP8MQALogitsKernel:
         NUM_MATH_WG = 2  # kNumMathWarpGroups
         NUM_BLOCKS_PER_MMA = self.num_blocks_per_mma
         PHYS_BLOCK_KV = self.phys_block_kv
-        sm_idx = bidz
+        # Split queries share a KV interval. Merge adjacent schedule ranges
+        # so all of the query tiles fit in one wave of persistent CTAs.
+        sm_idx = bidz * self.query_tiles
+        end_sm = sm_idx + self.query_tiles
+        if cutlass.const_expr(self.num_sms % self.query_tiles):
+            end_sm = cutlass.min(end_sm, self.num_sms)
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_wait()
         start_q = mScheduleMeta[(sm_idx, 0)]
@@ -937,8 +971,8 @@ class FP8MQALogitsKernel:
         if start_q == batch_size:
             nvvm.exit()
         start_kv_half = mScheduleMeta[(sm_idx, 1)]
-        end_q_idx = mScheduleMeta[(sm_idx + 1, 0)]
-        end_kv_half = mScheduleMeta[(sm_idx + 1, 1)]
+        end_q_idx = mScheduleMeta[(end_sm, 0)]
+        end_kv_half = mScheduleMeta[(end_sm, 1)]
 
         if is_tma_warp:
             cpasync.prefetch_descriptor(tma_atom_a)
@@ -951,7 +985,11 @@ class FP8MQALogitsKernel:
 
         block_kv_val = self.block_kv
         num_heads = self.num_heads
-        next_n = self.next_n
+        next_n = self.tile_rows
+        # Grid Y selects Q and weights. Every tile uses the same block table
+        # and the same CTA boundaries, including on compact KVP pages.
+        query_tile = bidy if cutlass.const_expr(self.query_tiles > 1) else 0
+        row_start = query_tile * next_n
         num_epi_subtiles = self.num_epi_subtiles
 
         # === Pipelines ===
@@ -1075,7 +1113,7 @@ class FP8MQALogitsKernel:
         )
 
         # TMEM — only Math warps (8×32=256) + UMMA warps (2×32=64) = 320 threads
-        # TMA warps do NOT participate, so they can start TMA loads earlier.
+        # TMA warps do not participate, so wait with a non-aligned barrier.
         # Math warp 0 is the allocator (like fp16_gemm_3's epilogue warp 0),
         # because math warps are the last TMEM consumers (epilogue reads).
         tmem_alloc_num_threads = 320  # 10 warps: warp 0-7 (math) + warp 10-11 (umma)
@@ -1184,9 +1222,11 @@ class FP8MQALogitsKernel:
             cute.group_modes(sQ, 0, 3),
             cute.group_modes(tCgB, 0, 3),
         )
-        tBgB = tBgB[(None, 0, None, None)]  # [tma, K, L]
+        tBgB = tBgB[(None, query_tile, None, None)]  # [tma, K, L]
 
-        # Partition Weights: standalone TMA, [N, batch_size] → [N] per stage
+        # Partition weights at the same row as Q.
+        if cutlass.const_expr(self.query_tiles > 1):
+            mW_tma = cute.local_tile(mW_tma, (self.N,), coord=(query_tile, None))
         w_cta_layout = cute.make_layout((1,))
         tWsW, tWgW = cpasync.tma_partition(
             tma_atom_w,
@@ -1279,10 +1319,13 @@ class FP8MQALogitsKernel:
 
         # ===== WARP-SPECIALIZED EXECUTION =====
 
+        # All four TMA/MMA warps must execute the same setmaxnreg instruction.
+        if not is_math_warp:
+            cute.arch.warpgroup_reg_dealloc(24)
+
         if is_tma_warp_0:
             # TMA warp 0: loads Q (prefetch) + KV for group 0
             # Matches DeepGEMM's TMA warp with kv_group_idx == 0
-            cute.arch.warpgroup_reg_dealloc(24)
 
             # Per-role scheduler state (see comment above the branch chain)
             end_kv_idx = end_kv_half * NUM_MATH_WG
@@ -1469,7 +1512,6 @@ class FP8MQALogitsKernel:
         elif is_tma_warp_1:
             # TMA warp 1: loads KV + Scale for group 1 only
             # Matches DeepGEMM's TMA warp with kv_group_idx == 1
-            cute.arch.warpgroup_reg_dealloc(24)
 
             # Per-role scheduler state (see comment above the branch chain)
             end_kv_idx = end_kv_half * NUM_MATH_WG
@@ -1571,7 +1613,6 @@ class FP8MQALogitsKernel:
             # barriers are NOT visibility-ordered even within the same
             # warp. KV0 barrier arriving does not guarantee Q SMEM
             # writes are visible.
-            cute.arch.warpgroup_reg_dealloc(24)
 
             # Per-role scheduler state (see comment above the branch chain)
             end_kv_idx = end_kv_half * NUM_MATH_WG
@@ -1582,7 +1623,10 @@ class FP8MQALogitsKernel:
             has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
             # TMEM: wait for math warp 0's allocation, retrieve pointer
-            tmem.wait_for_alloc()
+            barrier_cta_sync(
+                tmem_alloc_barrier.barrier_id,
+                thread_count=tmem_alloc_barrier.num_threads,
+            )
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             tCtAcc_base_1 = cute.make_tensor(
@@ -1668,7 +1712,6 @@ class FP8MQALogitsKernel:
             # Explicitly waits on Q pipeline — critical because TMA warp 1
             # only loads KV1, not Q. Without this wait, UMMA warp 1 can
             # start GEMM before TMA warp 0 finishes loading Q into SMEM.
-            cute.arch.warpgroup_reg_dealloc(24)
 
             # Per-role scheduler state (see comment above the branch chain)
             end_kv_idx = end_kv_half * NUM_MATH_WG
@@ -1679,7 +1722,10 @@ class FP8MQALogitsKernel:
             has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
             # TMEM: wait for umma_warp_0's allocation, retrieve pointer
-            tmem.wait_for_alloc()
+            barrier_cta_sync(
+                tmem_alloc_barrier.barrier_id,
+                thread_count=tmem_alloc_barrier.num_threads,
+            )
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             tCtAcc_base_1 = cute.make_tensor(
@@ -1773,7 +1819,10 @@ class FP8MQALogitsKernel:
 
             # TMEM: math warp 0 is the allocator; all math warps wait + retrieve
             tmem.allocate(num_tmem_alloc_cols_total)
-            tmem.wait_for_alloc()
+            barrier_cta_sync(
+                tmem_alloc_barrier.barrier_id,
+                thread_count=tmem_alloc_barrier.num_threads,
+            )
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             tCtAcc_base_1 = cute.make_tensor(
@@ -1855,7 +1904,8 @@ class FP8MQALogitsKernel:
                         cute.make_layout(cutlass.Int32(next_n) * logits_stride0),
                     )
                 else:
-                    mLogits_2d = mLogits
+                    mLogits_row = mLogits
+                    logits_stride0 = 0
 
                 while has_work:
                     # fetch_next_task: commit next → current
@@ -1874,10 +1924,10 @@ class FP8MQALogitsKernel:
                         q_stage_local = q_cons_state.index
                         if cutlass.const_expr(self.use_flat_logits_view):
                             row_base_i64 = (
-                                cutlass.Int64(q_idx * next_n) * logits_stride0_i64
+                                cutlass.Int64(q_idx) * self.next_n + row_start
                             )
                             mLogits_row = cute.make_tensor(
-                                mLogits.iterator + row_base_i64,
+                                mLogits.iterator + row_base_i64 * logits_stride0_i64,
                                 cute.make_layout(
                                     cutlass.Int32(next_n) * logits_stride0
                                 ),
@@ -2038,6 +2088,9 @@ class FP8MQALogitsKernel:
                             packed_zero = pack_f16x2(Float16(0.0), Float16(0.0))
                         elif cutlass.const_expr(self.epi_dtype == cutlass.BFloat16):
                             packed_zero = pack_bf16x2(BFloat16(0.0), BFloat16(0.0))
+                        dst = (mLogits_row, logits_stride0, q_idx, query_tile, kv_pos)
+                        if cutlass.const_expr(self.defer_stores):
+                            results = cute.make_rmem_tensor(next_n, self.output_dtype)
                         for t in cutlass.range_constexpr(next_n):
                             if cutlass.const_expr(self.epi_dtype != cutlass.Float32):
                                 ps0 = packed_zero
@@ -2238,14 +2291,13 @@ class FP8MQALogitsKernel:
                                 )
                                 if not (scaled_t < cutlass.Float32(float("inf"))):
                                     scaled_t = cutlass.Float32(-float("inf"))
-                            if cutlass.const_expr(self.use_flat_logits_view):
-                                out_off_t = t * logits_stride0 + kv_pos
-                                mLogits_row[out_off_t] = self.output_dtype(scaled_t)
+                            if cutlass.const_expr(self.defer_stores):
+                                results[t] = self.output_dtype(scaled_t)
                             else:
-                                out_row = q_idx * next_n + t
-                                mLogits_2d[(out_row, kv_pos)] = self.output_dtype(
-                                    scaled_t
-                                )
+                                self._store_logit(dst, t, scaled_t)
+                        if cutlass.const_expr(self.defer_stores):
+                            for t in cutlass.range_constexpr(next_n):
+                                self._store_logit(dst, t, results[t])
                         # Advance within this q
                         kv_idx = kv_idx + NUM_MATH_WG
                         kv_go = (kv_idx < num_kv) & (
@@ -2360,7 +2412,8 @@ class FP8MQALogitsKernel:
                         cute.make_layout(cutlass.Int32(next_n) * logits_stride0),
                     )
                 else:
-                    mLogits_2d = mLogits
+                    mLogits_row = mLogits
+                    logits_stride0 = 0
 
                 while has_work:
                     # fetch_next_task: commit next → current
@@ -2379,10 +2432,10 @@ class FP8MQALogitsKernel:
                         q_stage_local = q_cons_state.index
                         if cutlass.const_expr(self.use_flat_logits_view):
                             row_base_i64 = (
-                                cutlass.Int64(q_idx * next_n) * logits_stride0_i64
+                                cutlass.Int64(q_idx) * self.next_n + row_start
                             )
                             mLogits_row = cute.make_tensor(
-                                mLogits.iterator + row_base_i64,
+                                mLogits.iterator + row_base_i64 * logits_stride0_i64,
                                 cute.make_layout(
                                     cutlass.Int32(next_n) * logits_stride0
                                 ),
@@ -2531,6 +2584,9 @@ class FP8MQALogitsKernel:
                             packed_zero = pack_f16x2(Float16(0.0), Float16(0.0))
                         elif cutlass.const_expr(self.epi_dtype == cutlass.BFloat16):
                             packed_zero = pack_bf16x2(BFloat16(0.0), BFloat16(0.0))
+                        dst = (mLogits_row, logits_stride0, q_idx, query_tile, kv_pos)
+                        if cutlass.const_expr(self.defer_stores):
+                            results = cute.make_rmem_tensor(next_n, self.output_dtype)
                         for t in cutlass.range_constexpr(next_n):
                             if cutlass.const_expr(self.epi_dtype != cutlass.Float32):
                                 ps0 = packed_zero
@@ -2728,14 +2784,13 @@ class FP8MQALogitsKernel:
                                 )
                                 if not (scaled_t < cutlass.Float32(float("inf"))):
                                     scaled_t = cutlass.Float32(-float("inf"))
-                            if cutlass.const_expr(self.use_flat_logits_view):
-                                out_off_t = t * logits_stride0 + kv_pos
-                                mLogits_row[out_off_t] = self.output_dtype(scaled_t)
+                            if cutlass.const_expr(self.defer_stores):
+                                results[t] = self.output_dtype(scaled_t)
                             else:
-                                out_row = q_idx * next_n + t
-                                mLogits_2d[(out_row, kv_pos)] = self.output_dtype(
-                                    scaled_t
-                                )
+                                self._store_logit(dst, t, scaled_t)
+                        if cutlass.const_expr(self.defer_stores):
+                            for t in cutlass.range_constexpr(next_n):
+                                self._store_logit(dst, t, results[t])
                         # Advance within this q
                         kv_idx = kv_idx + NUM_MATH_WG
                         kv_go = (kv_idx < num_kv) & (
@@ -2788,12 +2843,7 @@ class FP8MQALogitsKernel:
 
             # Warp 0 frees the entire allocation, including the other group's
             # accumulators. All math warps must finish their final TMEM loads.
-            pipeline.NamedBarrier(
-                barrier_id=2, num_threads=self.num_math_threads
-            ).arrive_and_wait()
+            barrier_cta_sync(2, thread_count=self.num_math_threads)
             tmem.relinquish_alloc_permit()
             # Static column count, mirroring the fp4 kernel (DKG d9adb3cfa77).
             tmem.free(tmem_ptr, num_tmem_alloc_cols_total)
-
-        else:
-            cute.arch.warpgroup_reg_dealloc(24)

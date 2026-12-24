@@ -212,13 +212,21 @@ slots, counts = dsa_decode_topk(
 ```
 
 On SM100, SM103 and SM107 the TRT-LLM CuTe DSL paged scorer covers packed
-FP8 and MXFP4 planes with 32 index heads, head dimension 128, page size 64,
+FP8 and MXFP4 planes with 32 or 64 index heads, head dimension 128, page size 64,
 top-k 512/1024/2048 and 1–8 query rows per request. Its schedule stores CTA
-boundaries in a fixed-address buffer. Each supported request uses one
-atom, including MXFP4 width 8. The scheduler groups consecutive atoms to
+boundaries in a fixed-address buffer. Each request uses one scheduling
+atom at every supported query width. The scheduler groups consecutive atoms to
 fit its shared-memory prefix table, then locates each CTA boundary within
 its group. Batch size changes neither the compiled kernel nor the size
 of the output buffer.
+
+At 64 heads, FP8 handles up to four queries per tile and MXFP4 handles
+up to six. Wider windows use two tiles along grid Y in one launch. The
+tiles share the request's page table and KV schedule. Each CTA processes
+two adjacent schedule ranges to keep the grid close to one CTA per SM.
+Selection uses each query's own visible length even when consecutive
+KVP queries share the same local end. TMA zero-fills missing rows in an
+odd split and the scorer omits their stores.
 
 The two formats have separate registry entries and share one decode launcher.
 When the page table holds at most top-k keys, the launcher maps all visible
@@ -244,10 +252,11 @@ scales in FP32 and store the weights in the logits dtype. The scorer reuses
 the E4M3 bytes and folded weights directly.
 
 The MXFP4 scorer adapts the [TensorRT-LLM Kimi K3.1 kernel](https://github.com/NVIDIA/TensorRT-LLM/blob/a06f7f7d86547238a5f2c5da627146d6034a0f66/tensorrt_llm/_torch/modeling_v2/models/kimi_k31/kernels/attention/fp4_paged_mqa_logits.py)
-for both BF16 and FP32 logits. At 32 heads, widths 1–7 use a single MMA
-tile per KV block. Width 8 processes two four-query tiles on the same KV
-data and releases the KV stage after the second MMA pass. Both passes
-share one KV scale transpose and copy.
+for both BF16 and FP32 logits. Within a query tile, up to 224 columns use
+one MMA pass. Wider tiles use two passes over the same KV data, sharing
+one KV scale transpose and copy. For five or six queries with 64 heads,
+each pass handles three rows. The second pass masks the padded sixth
+row when only five are present.
 
 The schedule warp publishes its prefix sums before searching for CTA
 boundaries. MXFP4 prepares KV scales in shared memory before waiting for

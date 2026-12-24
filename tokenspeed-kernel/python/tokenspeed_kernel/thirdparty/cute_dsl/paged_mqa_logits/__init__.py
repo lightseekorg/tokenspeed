@@ -29,7 +29,6 @@ import torch
 from cutlass import cute
 from tokenspeed_kernel.thirdparty.cute_dsl.paged_mqa_logits.fp4_paged_mqa_logits import (
     K31FP4MQALogitsKernel,
-    fp4_mma_width,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl.paged_mqa_logits.fp8_paged_mqa_logits import (
     FP8MQALogitsKernel,
@@ -52,7 +51,6 @@ __all__ = [
 ]
 
 _COMPUTE_BLOCK_KV = 128
-_FP8_MAX_N = 256
 _TORCH_TO_CUTLASS = {
     torch.float32: cutlass.Float32,
     torch.bfloat16: cutlass.BFloat16,
@@ -70,12 +68,11 @@ def _fp8_epi_policy(
 ) -> tuple[int, int]:
     if num_heads == 32:
         if logits_dtype == torch.bfloat16:
-            return (1, 160)
+            return (1, 64)
         return (2, 96) if next_n >= 4 else (1, 96)
     if num_heads == 64:
-        if logits_dtype == torch.bfloat16:
-            return (1, 160)
-        return (2, 128) if next_n >= 3 else (1, 160)
+        # Limit cached weights to leave room for the 64-head accumulator.
+        return (1, 128)
     return (1, 96)
 
 
@@ -115,7 +112,7 @@ def compile_fp4_paged_mqa_logits(
         stride=(cute.sym_int64(), 1),
     )
     q_fake = cute.runtime.make_fake_compact_tensor(
-        cutlass.Uint8, (kernel.N_sub, half_d, cute.sym_int()), stride_order=(1, 0, 2)
+        cutlass.Uint8, (n_tile, half_d, cute.sym_int()), stride_order=(1, 0, 2)
     )
     sf_q_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32, (n_tile, cute.sym_int()), stride_order=(0, 1)
@@ -174,11 +171,6 @@ def compile_fp8_paged_mqa_logits(
     """Compile and cache the FP8 paged MQA logits CuTe DSL kernel."""
     cutlass_dtype = _TORCH_TO_CUTLASS[logits_dtype]
     n_tile = next_n * num_heads
-    if n_tile > _FP8_MAX_N:
-        raise ValueError(
-            f"FP8 paged MQA logits requires next_n * num_heads <= {_FP8_MAX_N}, "
-            f"got {next_n} * {num_heads} = {n_tile}"
-        )
     block_bytes = page_size * (head_dim + 4)
     num_epi_subtiles, w_cache_regs = _fp8_epi_policy(num_heads, next_n, logits_dtype)
 
@@ -299,7 +291,7 @@ def fp4_paged_mqa_logits(
     total_atoms = batch_size * num_atoms
     fn(
         kv_pages,
-        q.view(-1, fp4_mma_width(next_n_atom, num_heads), half_d).permute(1, 2, 0),
+        q.view(total_atoms, n_tile, half_d).permute(1, 2, 0),
         q_scales.view(total_atoms, n_tile).permute(1, 0),
         weights.view(total_atoms, n_tile).permute(1, 0),
         out,
