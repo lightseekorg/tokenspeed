@@ -748,6 +748,7 @@ def gluon_block_scaled_moe_routes_mm_gfx950(
     # Whole tiles of NVFP4 or MXFP8 weights and BF16 activations stream
     # through an LDS ring (``ring_dot``); other shapes take the masked loop.
     RING: gl.constexpr = BF16_X and N % BN == 0 and K % BK == 0
+    gl.static_assert(not W_TILED or RING or MX, "the masked loop reads rows, not tiles")
     DEPTH: gl.constexpr = _ring_depth(BM, BN, BK, NVFP4)
     if RING:
         rings = ring_stages(WS, BM, BN, BK, DEPTH, NVFP4)

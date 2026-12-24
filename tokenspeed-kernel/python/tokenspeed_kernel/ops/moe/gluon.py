@@ -310,9 +310,10 @@ def _prepare_gluon_mxfp8_moe(plan: dict, w: torch.nn.Module) -> None:
         device=w.w2_weight.device,
         solution=None,
     )
+    # The routes read the tiles in output blocks of up to 128 rows.
     tiled = (
         routes.kernel.name == "gluon_block_scaled_moe_routes_gfx950"
-        and w.w13_weight.shape[1] % 64 == 0
+        and w.w13_weight.shape[1] % 128 == 0
         and w.w13_weight.shape[2] % 256 == 0
     )
     for role, tensor in (

@@ -361,10 +361,11 @@ def _assert_matches_reference(actual, expected):
     "experts,local,ep_rank,hidden,ispp",
     [
         (16, 8, 1, 256, 256),
+        (16, 8, 1, 512, 96),
         (256, 256, 0, 6144, 256),
         (256, 32, 5, 6144, 2048),
     ],
-    ids=["h256-ep2", "h6144-tp8", "h6144-ep8"],
+    ids=["h256-ep2", "h512-i96", "h6144-tp8", "h6144-ep8"],
 )
 # Decode, MTP verify, a partial row tile, both sides of the prefill tile
 # switch at 1024 rows, and a 2048-token prefill chunk.
@@ -377,7 +378,9 @@ def test_gfx950_partials_match_triton_routes_and_reference(
     assert plan["block_scaled_routes"].kernel.name == (
         "gluon_block_scaled_moe_routes_gfx950"
     )
-    assert plan["block_scaled_routes"].w13_tiled
+    # 2 * 96 gate/up rows end inside a 128-row output block, so they stay untiled.
+    if ispp != 96:
+        assert plan["block_scaled_routes"].w13_tiled
     x = torch.randn((tokens, hidden), generator=generator, device="cuda").bfloat16()
     weights, ids = _routing(tokens, experts, 8, "cuda", generator)
     actual = _apply(plan, rank, x, weights, ids)
