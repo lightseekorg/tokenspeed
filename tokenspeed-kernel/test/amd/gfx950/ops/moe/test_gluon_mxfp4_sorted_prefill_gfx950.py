@@ -670,11 +670,16 @@ def test_wide_stage1_tile_compiles_once_per_sort_block() -> None:
 
 
 @pytest.mark.parametrize(
-    "block_m, num_warps, gdot128",
-    [(32, 1, True), (64, 4, True), (64, 2, False)],
+    "block_m, num_warps, gdot128, wide_tile, stream_weights",
+    [
+        (32, 1, True, True, False),
+        (64, 4, True, True, False),
+        (64, 2, False, True, False),
+        (64, 2, True, False, True),
+    ],
 )
 def test_wide_stage1_tile_rejects_what_it_does_not_serve(
-    block_m: int, num_warps: int, gdot128: bool
+    block_m: int, num_warps: int, gdot128: bool, wide_tile: bool, stream_weights: bool
 ) -> None:
     g = torch.Generator(device="cuda").manual_seed(5)
     rows = 256
@@ -704,8 +709,8 @@ def test_wide_stage1_tile_rejects_what_it_does_not_serve(
                 (rows, INTER // 32), device="cuda", dtype=torch.uint8
             ),
             num_warps=num_warps,
-            wide_tile=True,
-            stream_weights=False,
+            wide_tile=wide_tile,
+            stream_weights=stream_weights,
         )
 
 
@@ -1009,14 +1014,19 @@ def test_wide_stage2_tile_compiles_once_per_sort_block() -> None:
 
 
 @pytest.mark.parametrize(
-    "block_m, do_finalize, force_reduce",
+    "block_m, do_finalize, force_reduce, wide_tile, stream_weights",
     [
-        (128, False, True),  # the wide tile is 64 rows
-        (64, True, False),  # atomic combine, not reduce mode
+        (128, False, True, True, False),  # the wide tile is 64 rows
+        (64, True, False, True, False),  # atomic combine, not reduce mode
+        (64, False, True, False, True),
     ],
 )
 def test_wide_stage2_tile_rejects_what_it_does_not_serve(
-    block_m: int, do_finalize: bool, force_reduce: bool
+    block_m: int,
+    do_finalize: bool,
+    force_reduce: bool,
+    wide_tile: bool,
+    stream_weights: bool,
 ) -> None:
     g = torch.Generator(device="cuda").manual_seed(75)
     w2, w2_scale = _down_bank(g, INTER)
@@ -1045,9 +1055,9 @@ def test_wide_stage2_tile_rejects_what_it_does_not_serve(
             force_reduce=force_reduce,
             input_sorted=True,
             a_format="e2m1",
-            wide_tile=True,
+            wide_tile=wide_tile,
             out_initialized=False,
-            stream_weights=False,
+            stream_weights=stream_weights,
         )
 
 

@@ -25,6 +25,7 @@ import importlib.util
 import os
 import sys
 import traceback
+from contextlib import nullcontext
 from functools import partial
 from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
@@ -63,7 +64,8 @@ def _kernel_test_utils():
     return utils
 
 
-assert_no_triton_compile = _kernel_test_utils().assert_no_triton_compile
+_utils = _kernel_test_utils()
+assert_no_triton_compile = _utils.assert_no_triton_compile
 
 
 def _skip_if_unsupported(world_size: int, reason_prefix: str) -> None:
@@ -902,8 +904,6 @@ def _muse_tp_owned_forward_worker(
     )
     with torch.device(device):
         moe = MuseSparkMoE(config, mapping, quant_config, 0, "model.layers.0.mlp", None)
-    if expert_ep_size == 4:
-        assert moe.experts.plan["routing_profile"] == "muse_spark"
     assert (moe.down_columns is not None) == (quantized and expert_ep_size == 1)
     if not down_columns:
         moe.down_columns = None
@@ -980,16 +980,26 @@ def _muse_tp_owned_forward_worker(
             exit_free = exit_free.clone()
             # The waiting run's first collective also closes whatever source
             # the exit-free run left open.
-            actual, _ = moe(
-                local,
-                local.float(),
-                rows,
-                rows,
-                rows,
-                project=True,
-                payload="bf16",
-                exit_wait=True,
-            )
+            record = expert_ep_size == 4 and rows == 192 and step == 0
+            with (
+                _utils.recorded_triton_launches() if record else nullcontext()
+            ) as launches:
+                actual, _ = moe(
+                    local,
+                    local.float(),
+                    rows,
+                    rows,
+                    rows,
+                    project=True,
+                    payload="bf16",
+                    exit_wait=True,
+                )
+            if launches is not None:
+                for stage in (1, 2):
+                    wide = f"gluon_mxfp4_moe_stage{stage}_e2m1_wide_gfx950"
+                    direct = f"gluon_mxfp4_moe_stage{stage}_route_tiles_gfx950"
+                    assert launches.count(wide) == 1, launches
+                    assert direct not in launches, launches
             actual = actual.clone()
             repeat, _ = moe(
                 local,
