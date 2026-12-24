@@ -596,10 +596,21 @@ and in noticing a finished copy out, per item; that latency is the price of
 not running a round and its collectives per millisecond.
 `epd_released`, a completion query, reports the slots whose copies finished,
 so the receiver leases them again and the request's remaining items take
-them. A failed request cancels its items' rooms at the encode ranks through
-the resolution each room already went through; retries reuse that address
-from the status thread, so a cancel never resolves again and never waits on a
-connect attempt. The encode rank drops a chunk that is
+them.
+
+When a request fails, prefill cancels each unfinished item. An item still
+waiting for a receive slot has no destination lease. Prefill sends
+`DropPendingEmbedding` with its room and the sender instance ID advertised
+by the encode rank. If the lookup is in flight, the connect thread sends
+the notice when it resolves. The status thread retries once after a second.
+The encoder fences a late input for that room and drops a queued one on
+the next TP exchange. It ignores notices for another sender instance or a
+room with a published destination. Without a sender ID or if both notices
+are lost, the encoder's bootstrap timeout bounds the wait.
+
+For a published destination prefill cancels the exact lease. The status
+thread retries against the original address without another lookup.
+The encode rank drops a chunk that is
 not being written and frees its send slot at once, instead of parking it
 until the bootstrap timeout, and refuses the cancelled room to later asks for
 the rest of the sender's life (its tombstone has no TTL), so a retry must use
@@ -677,10 +688,32 @@ under TP and row sharding, with replica-wide agreement on request admission.
 The lease-aware E/P wire requires matching versions.
 
 An EPD encode rank runs its own loop with the same split. The first
-attention-TP rank relays requests to the others. The rank's forward thread
-opens every pixel-SHM segment behind a CPU-group barrier before any rank
-unlinks it. Each rank retains the pixels until the group decides which
-items need the TP-sharded vision tower.
+attention-TP rank relays requests to the others. Each rank maps the shared
+pixels and closes the file descriptor. After a CPU-group barrier, the
+first rank unlinks each name once. Queued mappings keep the pages in
+`/dev/shm` until dispatch or cancellation. Only cache misses copy pixels
+into pinned memory for the vision tower. Hits and cancellations release
+the mappings without reading the pixels.
+
+The socket thread limits each handoff to 1024 units of 64 KiB, rounding
+each message up to at least one unit. A larger message travels alone.
+The control thread holds the units until it has selected the whole relay
+batch. While the ranks exchange that batch, the socket thread can fill
+the next one and hold one more message while waiting for space.
+
+The intake rank checks each shared segment and relays the input size
+or a refusal for missing or invalid pixels. The TP exchange takes the
+minimum free input count and byte budget across ranks. If a single
+input already exceeds the intake rank's available space, only its room
+travels to the other ranks. All ranks spend the shared budget in arrival
+order. A refused input never reaches the data plane. The intake rank
+unlinks encoder segments unless another admission holds the same inode.
+Scheduler-owned names are separate.
+Each sender fails the room only if it acquired it. Each admitted input
+keeps its budget through copy completion or cancellation. The forward
+thread returns it in queue order after the last operation that can still
+hold the pixels. Transfer of the resulting embedding has a separate
+send-slot lifetime.
 
 The Rust `EncodeLoop` owns the embedding index, byte budgets, LRU order and
 Host page allocation. Each readiness exchange intersects cache hits for
@@ -689,7 +722,10 @@ on different ranks. One local miss makes every rank charge the item
 against the tower budget. Only items with leased send slots acquire
 cached tensors. Queued items keep their pixels and are checked again
 because residency can change between batches. The forward thread
-copies hits into their send slots before launching the tower on misses.
+copies hits into their send slots before pinning pixels for misses.
+For batches with shared-memory misses, TP ranks check over the CPU group
+that every rank pinned its inputs before entering the tower collectives.
+If any rank fails, all ranks fail the misses and keep the hits.
 The control thread polls completion events and gives ready rows to
 `ts-pd`'s sender. A completed tower output can enter the cache independently
 of its transfer to prefill.
@@ -1408,6 +1444,13 @@ Until all regions are restored on every rank, it withholds forward permission
 through the scheduler's storage tick and suppresses idle forwards. This covers
 staggered and partial resumes without building a batch that cannot execute;
 control operations and cache acknowledgments continue to progress.
+
+[Memory resume diagnostics](../configuration/observability.md#memory-resume-diagnostics)
+observe each rank without adding a device synchronization or changing control
+deadlines. Partial wakes stop timing between calls. Only coordinated wakes time
+the all-rank gate, since independent ranks can intentionally stay asleep.
+Both paths time the deferred rebuild. A stalled rank takes at most one
+nonblocking Python stack sample per wake, even across phase changes.
 
 **Coordinated memory transitions (protocol 3)** extend the same control gate
 from 12 columns under protocol 2 to 15. The three added values coordinate

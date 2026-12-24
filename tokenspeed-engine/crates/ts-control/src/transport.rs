@@ -43,7 +43,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use tokio::runtime::Runtime;
+use tokio::{
+    runtime::Runtime,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 use ts_wire::{
     control::{CheckHealthReqOutput, ControlReplySlim},
     decode_frames, encode_frames,
@@ -714,13 +717,24 @@ impl Drop for EngineTransport {
     }
 }
 
+// Limit the socket-to-loop backlog and the bytes put in one TP exchange.
+// One large inline video can travel alone. Small descriptors still take a
+// full unit so a burst cannot queue an unlimited number of them.
+const INTAKE_UNITS: usize = 1024;
+const INTAKE_UNIT_BYTES: usize = 64 << 10;
+
+fn intake_units(frames: &[Bytes]) -> u32 {
+    let bytes = frames.iter().map(Bytes::len).sum::<usize>();
+    bytes.div_ceil(INTAKE_UNIT_BYTES).clamp(1, INTAKE_UNITS) as u32
+}
+
 /// An EPD encode server's connection to its frontend: the first encode
 /// rank's. It takes encode requests, each as its frames without the type
 /// frame (`[payload, aux...]`), for the encode loop to decode and relay;
 /// a control call is answered as one this server does not take, and any
 /// other message is dropped.
 pub struct EncodeIntake {
-    messages: mpsc::Receiver<Vec<Bytes>>,
+    messages: mpsc::Receiver<(Vec<Bytes>, OwnedSemaphorePermit)>,
     outputs: OutgoingSender,
     runtime: Option<Runtime>,
 }
@@ -739,6 +753,7 @@ impl EncodeIntake {
             runtime.block_on(dial(handshake_address, engine_index, &ready, init_timeout))?;
         let (outputs, _) = spawn_output(&runtime, output, engine_index);
         let (incoming, messages) = mpsc::channel();
+        let capacity = std::sync::Arc::new(Semaphore::new(INTAKE_UNITS));
         let replies = outputs.clone();
         runtime.spawn(async move {
             loop {
@@ -752,7 +767,12 @@ impl EncodeIntake {
                 match frames.first().map(|frame| frame.as_ref()) {
                     Some([REQ_TYPE_ENCODE]) => {
                         frames.remove(0);
-                        if incoming.send(frames).is_err() {
+                        let permit = capacity
+                            .clone()
+                            .acquire_many_owned(intake_units(&frames))
+                            .await
+                            .expect("intake semaphore is never closed");
+                        if incoming.send((frames, permit)).is_err() {
                             return;
                         }
                     }
@@ -797,7 +817,9 @@ impl Intake for EncodeIntake {
         } else {
             self.messages.recv_timeout(wait).ok()
         };
-        first.into_iter().chain(self.messages.try_iter()).collect()
+        // Keep the permits until the entire batch has been selected.
+        let batch: Vec<_> = first.into_iter().chain(self.messages.try_iter()).collect();
+        batch.into_iter().map(|(frames, _)| frames).collect()
     }
 }
 
@@ -831,6 +853,34 @@ mod tests {
             runtime: None,
         };
         (transport, request_tx, sent)
+    }
+
+    #[test]
+    fn encode_intake_holds_capacity_until_handoff() {
+        let (incoming, messages) = mpsc::channel();
+        let (outputs, _sent) = tokio::sync::mpsc::unbounded_channel();
+        let mut intake = EncodeIntake {
+            messages,
+            outputs,
+            runtime: None,
+        };
+        let capacity = std::sync::Arc::new(Semaphore::new(3));
+        let header = Bytes::from_static(b"image");
+        let frames = vec![header.clone(), Bytes::from(vec![0; INTAKE_UNIT_BYTES])];
+        for message in [vec![header.clone()], frames.clone()] {
+            let permit = capacity
+                .clone()
+                .try_acquire_many_owned(intake_units(&message))
+                .unwrap();
+            incoming.send((message, permit)).unwrap();
+        }
+        assert!(capacity.try_acquire().is_err());
+        assert_eq!(intake.receive(Duration::ZERO), [vec![header], frames]);
+        assert_eq!(capacity.available_permits(), 3);
+
+        // Many references to one frame model a large multipart video.
+        let video = vec![Bytes::from(vec![0; INTAKE_UNIT_BYTES]); INTAKE_UNITS + 1];
+        assert_eq!(intake_units(&video) as usize, INTAKE_UNITS);
     }
 
     fn call(call_id: i64, method: &str, args: Vec<Value>) -> EngineRequest {

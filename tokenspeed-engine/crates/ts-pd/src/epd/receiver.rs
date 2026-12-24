@@ -36,7 +36,7 @@
 //! the next room must resolve it again from the bootstrap server.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex, MutexGuard,
@@ -120,9 +120,21 @@ struct Parallel {
 type EncodeRankKey = (String, i64, i64);
 
 /// An encode rank's cached control address, with when it was resolved.
+#[derive(Debug)]
 struct Resolution {
-    target: (String, u16),
+    address: (String, u16),
+    /// Only senders advertising an incarnation accept DropPendingEmbedding.
+    sender_id: Option<Bytes>,
     resolved_at: Instant,
+}
+
+impl Resolution {
+    fn notify_drop(&self, sockets: &net::Sockets, room: u64) {
+        if let Some(id) = &self.sender_id {
+            let (host, port) = &self.address;
+            let _ = sockets.send_coalesced(host, *port, super::drop_pending_frames(id, room));
+        }
+    }
 }
 
 /// One item's room as the threads see it.
@@ -131,7 +143,7 @@ struct Room {
     generation: u64,
     status: TransferPoll,
     /// The encode rank's control address, once connected.
-    target: Option<(String, u16)>,
+    target: Option<Arc<Resolution>>,
     /// The connections-cache key this room resolved through, for the
     /// failure eviction.
     key: Option<EncodeRankKey>,
@@ -166,7 +178,10 @@ struct State {
     parallel: HashMap<String, (Parallel, Instant)>,
     /// Encode rank -> its control address; re-resolved past
     /// RESOLUTION_TTL, and dropped when a room through it fails.
-    connections: HashMap<EncodeRankKey, Resolution>,
+    connections: HashMap<EncodeRankKey, Arc<Resolution>>,
+    /// No slot or write is outstanding. Retry once on the status thread,
+    /// then leave an unreachable encoder to its normal rendezvous timeout.
+    pending_drops: VecDeque<(Instant, Arc<Resolution>, u64)>,
 }
 
 impl State {
@@ -190,19 +205,26 @@ impl State {
 
     /// The cached control address of an encode rank when still fresh, None
     /// otherwise.
-    fn cached_connection(&self, key: &EncodeRankKey) -> Option<(String, u16)> {
-        let resolution = self.connections.get(key)?;
-        (resolution.resolved_at.elapsed() < RESOLUTION_TTL).then_some(resolution.target.clone())
+    fn cached_connection(&self, key: &EncodeRankKey) -> Option<Arc<Resolution>> {
+        self.connections
+            .get(key)
+            .filter(|resolution| resolution.resolved_at.elapsed() < RESOLUTION_TTL)
+            .cloned()
     }
 
-    fn cache_connection(&mut self, key: EncodeRankKey, target: (String, u16)) {
-        self.connections.insert(
-            key,
-            Resolution {
-                target,
-                resolved_at: Instant::now(),
-            },
-        );
+    fn cache_connection(
+        &mut self,
+        key: EncodeRankKey,
+        target: (String, u16),
+        sender_id: Option<Bytes>,
+    ) -> Arc<Resolution> {
+        let resolution = Arc::new(Resolution {
+            address: target,
+            sender_id,
+            resolved_at: Instant::now(),
+        });
+        self.connections.insert(key, resolution.clone());
+        resolution
     }
 
     /// The connections-cache key a room resolves through, so a failure can
@@ -306,7 +328,7 @@ impl Shared {
         room: u64,
         generation: u64,
         addr: &str,
-    ) -> Result<((String, u16), i64), String> {
+    ) -> Result<(Arc<Resolution>, i64), String> {
         let parallel = self.parallel(addr)?;
         if self.tp_size % parallel.tp_size != 0 {
             return Err(format!(
@@ -354,8 +376,37 @@ impl Shared {
                 ),
             )
             .map_err(|error| error.to_string())?;
-        self.state().cache_connection(key, (host.clone(), port));
-        Ok(((host, port), fanout))
+        let sender_id = info["epd_sender_id"]
+            .as_str()
+            .map(|id| Bytes::copy_from_slice(id.as_bytes()));
+        let target = self.state().cache_connection(key, (host, port), sender_id);
+        Ok((target, fanout))
+    }
+
+    fn connected(&self, room: u64, generation: u64, target: Arc<Resolution>, fanout: i64) {
+        let mut state = self.state();
+        if let Some(entry) = state.rooms.get_mut(&room) {
+            if entry.generation != generation {
+                return;
+            }
+            if entry.status == TransferPoll::Bootstrapping {
+                entry.status = TransferPoll::Bootstrapped;
+            }
+            entry.target = Some(target);
+            entry.fanout = fanout;
+        } else {
+            // Only a failed request can leave staging before connect finishes.
+            self.drop_pending(&mut state, target, room);
+        }
+    }
+
+    fn drop_pending(&self, state: &mut State, target: Arc<Resolution>, room: u64) {
+        if target.sender_id.is_some() {
+            target.notify_drop(&self.sockets, room);
+            state
+                .pending_drops
+                .push_back((Instant::now(), target, room));
+        }
     }
 
     /// Only the lease's expected encode rank can establish success or
@@ -443,6 +494,13 @@ impl Shared {
                 );
                 retiring.last_sent = Some(now);
             }
+        }
+        while let Some((at, target, room)) = state.pending_drops.front() {
+            if now.saturating_duration_since(*at) < CANCEL_RETRY {
+                break;
+            }
+            target.notify_drop(&self.sockets, *room);
+            state.pending_drops.pop_front();
         }
         if state
             .last_warning
@@ -611,18 +669,7 @@ impl Receiver {
                             Connect::Room(room, generation, addr) => {
                                 match shared.connect(room, generation, &addr) {
                                     Ok((target, fanout)) => {
-                                        let mut state = shared.state();
-                                        if let Some(entry) = state
-                                            .rooms
-                                            .get_mut(&room)
-                                            .filter(|entry| entry.generation == generation)
-                                        {
-                                            if entry.status == TransferPoll::Bootstrapping {
-                                                entry.status = TransferPoll::Bootstrapped;
-                                            }
-                                            entry.target = Some(target);
-                                            entry.fanout = fanout;
-                                        }
+                                        shared.connected(room, generation, target, fanout)
                                     }
                                     Err(reason) => {
                                         let mut state = shared.state();
@@ -777,7 +824,8 @@ impl Receiver {
             }
         }
         if item.preallocated.is_none() && room.status >= TransferPoll::Bootstrapped {
-            if let Some((host, port)) = &room.target {
+            if let Some(target) = &room.target {
+                let (host, port) = &target.address;
                 let pointer = |region: Option<PoolRegion>| {
                     region.map_or(0, |region| {
                         region.base + item.slot.unwrap_or(0) as u64 * region.slot_bytes
@@ -855,11 +903,12 @@ impl Receiver {
                     // Revoking the lease fences uncommitted bodies here. We can
                     // return the credit without a remote memory retirement ACK.
                     listener.inbox.take(info.room, info.generation);
-                    if let Some((host, port)) = entry.target {
+                    if let Some(target) = entry.target {
+                        let (host, port) = &target.address;
                         let _ =
                             self.shared
                                 .sockets
-                                .send_coalesced(&host, port, info.cancel_frames());
+                                .send_coalesced(host, *port, info.cancel_frames());
                     }
                     state.retired.extend(item.slot);
                 } else if entry.status == TransferPoll::Success {
@@ -871,7 +920,11 @@ impl Receiver {
                         item.generation,
                         Retiring {
                             info: info.clone(),
-                            target: entry.target.expect("published destination has a target"),
+                            target: entry
+                                .target
+                                .expect("published destination has a target")
+                                .address
+                                .clone(),
                             rank: entry.key.expect("published destination has a rank").2,
                             slot: item.slot,
                             since: now,
@@ -881,6 +934,9 @@ impl Receiver {
                 }
             } else {
                 state.retired.extend(item.slot);
+                if let Some(target) = entry.target {
+                    self.shared.drop_pending(&mut state, target, item.item.room);
+                }
             }
         }
         drop(state);
@@ -1284,19 +1340,20 @@ mod tests {
         assert_eq!(state.cached_parallel(addr), None);
 
         let rank = key(addr, 0, 0);
-        state.cache_connection(rank.clone(), ("10.0.0.9".to_owned(), 20001));
+        state.cache_connection(rank.clone(), ("10.0.0.9".to_owned(), 20001), None);
         assert_eq!(
-            state.cached_connection(&rank),
+            state.cached_connection(&rank).map(|r| r.address.clone()),
             Some(("10.0.0.9".to_owned(), 20001))
         );
         state.connections.insert(
             rank.clone(),
-            Resolution {
-                target: ("10.0.0.9".to_owned(), 20001),
+            Arc::new(Resolution {
+                address: ("10.0.0.9".to_owned(), 20001),
+                sender_id: None,
                 resolved_at: stale(),
-            },
+            }),
         );
-        assert_eq!(state.cached_connection(&rank), None);
+        assert!(state.cached_connection(&rank).is_none());
     }
 
     #[test]
@@ -1306,15 +1363,15 @@ mod tests {
         let node_b = key("10.0.0.8:8998", 1, 1);
         state.cache_parallel(&node_a.0, parallel(2, 1));
         state.cache_parallel(&node_b.0, parallel(4, 2));
-        state.cache_connection(node_a.clone(), ("10.0.0.9".to_owned(), 20001));
-        state.cache_connection(node_b.clone(), ("10.0.0.8".to_owned(), 20002));
+        state.cache_connection(node_a.clone(), ("10.0.0.9".to_owned(), 20001), None);
+        state.cache_connection(node_b.clone(), ("10.0.0.8".to_owned(), 20002), None);
 
         state.evict(&node_a);
-        assert_eq!(state.cached_connection(&node_a), None);
+        assert!(state.cached_connection(&node_a).is_none());
         assert_eq!(state.cached_parallel(&node_a.0), None);
         // Another node's resolution survives.
         assert_eq!(
-            state.cached_connection(&node_b),
+            state.cached_connection(&node_b).map(|r| r.address.clone()),
             Some(("10.0.0.8".to_owned(), 20002))
         );
         assert_eq!(state.cached_parallel(&node_b.0), Some(parallel(4, 2)));
@@ -1339,10 +1396,10 @@ mod tests {
         assert_eq!(state.rooms[&7].key, Some(room.clone()));
         // Evicting the key clears the caches but leaves the room alone; the
         // room's failure handler removed it already.
-        state.cache_connection(room.clone(), ("10.0.0.9".to_owned(), 20001));
+        state.cache_connection(room.clone(), ("10.0.0.9".to_owned(), 20001), None);
         state.cache_parallel(&room.0, parallel(2, 1));
         state.evict(&room);
-        assert_eq!(state.cached_connection(&room), None);
+        assert!(state.cached_connection(&room).is_none());
         assert_eq!(state.cached_parallel(&room.0), None);
         assert_eq!(state.rooms[&7].key, Some(room));
         // Recording for a room that settled before its connect completed is

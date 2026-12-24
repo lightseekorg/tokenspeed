@@ -145,6 +145,7 @@ from tokenspeed.runtime.execution.device import (
     arm_data_plane_sync_debug,
     build_device_side,
     maybe_control_plane_guard,
+    memory_resume_stage,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.types import (
@@ -1442,7 +1443,8 @@ class HostDataPlane:
 
     def resume_memory(self, tags: list[str]) -> None:
         """Restore memory regions, in order."""
-        self._transition_memory(tags, release=False)
+        with memory_resume_stage("apply_regions"):
+            self._transition_memory(tags, release=False)
 
     def _transition_memory(self, tags: list[str], *, release: bool) -> None:
         completion = (
@@ -1458,7 +1460,11 @@ class HostDataPlane:
         ):
             for tag in tags:
                 region = self._regions[tag]
-                (region.release if release else region.resume)()
+                if release:
+                    region.release()
+                else:
+                    with memory_resume_stage(f"region.{tag}"):
+                        region.resume()
             if release:
                 # Return eager cache before the replica reports release complete.
                 self._device.empty_cache()
@@ -1468,7 +1474,8 @@ class HostDataPlane:
 
     def finish_memory_resume(self) -> None:
         """Rebuild resources after the scheduler's all-rank wake gate."""
-        self._device.finish_memory_resume()
+        with memory_resume_stage("finish_memory_resume"):
+            self._device.finish_memory_resume()
 
     def set_grammar_entries(self, entries: list[tuple[str, int]]) -> None:
         """The host's matcher entries, before serving starts."""
