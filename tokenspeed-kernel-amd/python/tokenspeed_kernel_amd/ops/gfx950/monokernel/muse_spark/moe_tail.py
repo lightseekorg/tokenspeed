@@ -32,7 +32,7 @@ columns ``1024 r ..`` of the residual.
   exchange of partial sums of squares per route), and the weighted sum of
   the 8 routes (the tree ((0 + 1) + (4 + 5)) + ((2 + 3) + (6 + 7)), not
   the regular path's pick order), rounded to BF16, put into every rank's
-  ``cmb``.
+  ``cmbz`` at 8 or 16 rows, otherwise ``cmb``.
 * unpool, 64 tasks of 16 owned hidden columns (128 at 8 or 16 rows: each
   column block's rows in two groups, so a task reads half the combined rows
   for the same 128 KiB of weights): the post-expert projection (BF16
@@ -116,7 +116,7 @@ routes, whose topk waited for every rank's router logits (``lg``,
 and so its comb tasks, ended. The host writes the absent ranks' words
 before each launch that reads ``rz``, as for ``ffz``.
 
-``cmbz`` (comb2's words for unpool at 8 rows, zs_cmb) is a fixed peer
+``cmbz`` (comb2's words for unpool at 8 or 16 rows, zs_cmb) is a fixed peer
 region of the same kind, ``FFZ_ROWS`` rows of ``CMBZ_ROW_WORDS`` words,
 read by the row's unpool tasks of the rank: each puts its sums of the row
 into ``ffzs`` only after its loads of the row's words, and an out task
@@ -186,7 +186,7 @@ FIXED_PEERS = ("ffz", "ffzs")
 # moe_experts.RZ_ROWS rows (see the module docstring): rz,
 # moe_experts.RZ_ROW_WORDS words a row.
 RZ_PEERS = ("rz",)
-# And the fixed peer region that comb2 hands to unpool at 8 rows (zs_cmb):
+# And the fixed peer region that comb2 hands to unpool at 8 or 16 rows (zs_cmb):
 # cmbz, a word a BF16 pair of the combined row.
 CMBZ_ROW_WORDS = gl.constexpr(int(POOLED) // 2)
 CMBZ_PEERS = ("cmbz",)
@@ -195,8 +195,8 @@ CMBZ_PEERS = ("cmbz",)
 @gluon.constexpr_function
 def zs_cmb(rows) -> bool:
     """Whether comb2 -> unpool uses zero-sentinel words in fixed peer region
-    ``cmbz`` instead of tagged pairs in ``cmb``: at 8 rows only."""
-    return int(rows) == 8
+    ``cmbz`` instead of tagged pairs in ``cmb``: at 8 or 16 rows."""
+    return int(rows) in (8, 16)
 
 
 def fixed() -> tuple[tuple[str, int], ...]:

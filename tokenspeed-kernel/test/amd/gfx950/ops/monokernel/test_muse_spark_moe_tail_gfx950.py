@@ -351,9 +351,9 @@ def _leave_old_sums(scratch, plan) -> None:
 def _check_fixed_regions(scratch, plan) -> None:
     """After a launch: its out tasks zeroed every ``ffz`` word of its rows (p
     and ``alpha h'``, each word's one reader) and every ``cmbz`` word (comb2's
-    at 8 rows), and its comb tasks every ``rz`` word (the host's route
-    partials from 2 to 8 rows); at other widths no one writes cmbz or rz, the
-    stand-ins included. Its rows of ``ffzs`` hold every rank's sums, which
+    at 8 or 16 rows with all ranks). The comb tasks zeroed every ``rz`` word
+    (the host's route partials from 2 to 8 rows). Unused words stay zero.
+    Its rows of ``ffzs`` hold every rank's sums, which
     stay until the next launch's comb1; the rows past the launch's are
     untouched (zero)."""
     for region, _ in plan.fixed:
@@ -385,7 +385,7 @@ def _worker(
     ranks' puts (exactly zero) the host writes before each launch. With
     ``crafted`` the rows take the crafted routes of :func:`_crafted_inputs`
     instead, in as many launches as cover every case, and only their combined
-    rows are checked. At 8 rows the combined rows come from a launch of
+    rows are checked. At 8 or 16 rows the combined rows come from a launch of
     their own, without the out tasks, which zero them (``cmbz``). Every
     launch starts on an earlier launch's sums (:func:`_leave_old_sums`), and
     its comb tasks start late."""
