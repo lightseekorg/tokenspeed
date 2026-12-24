@@ -148,7 +148,7 @@ QKVG and attention tests need 8 GPUs.
 | `test_muse_spark_attn_tail_gfx950.py` | The output projection and attention tail. |
 | `test_muse_spark_route_gfx950.py` | The router and top 8. |
 | `test_muse_spark_pool_gfx950.py` | The pooler. |
-| `test_muse_spark_experts_gfx950.py` | The experts on the regular path's preprocessed weights, including ex2's per-row partials on both sides of the two-slot gather cutoff. |
+| `test_muse_spark_experts_gfx950.py` | The experts on the regular path's preprocessed weights, including ex2's per-row partials for sparse picks and both gather sizes. At 8 rows an unrouted row can read row 0's first intermediate because its pick stays masked at the store. |
 | `test_muse_spark_moe_tail_gfx950.py` | The combine, post-expert projection and boundary, and the words of `ffz` and `ffzs` after each launch. |
 | `test_muse_spark_draft_layer_gfx950.py` | The whole DFlash2 draft layer in one launch across the 8 ranks: the attention half's output, the handoff to the MLP half (its input is the ranks' sum of every rank's attention partial) and the MLP half's stages; the last layer's final norm. |
 | `test_muse_spark_draft_context_gfx950.py` | The context write in one launch across the 8 ranks: every layer's K and V at the rows' slots against fc, hidden_norm and the K/V projection with k RMSNorm and RoPE. |

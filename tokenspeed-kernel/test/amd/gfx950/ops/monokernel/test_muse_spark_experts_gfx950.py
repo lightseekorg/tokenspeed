@@ -523,11 +523,18 @@ def _spawn(worker, nprocs: int, *args) -> None:
         (6, False, None, None, None),
         (8, False, None, None, None),
         (8, False, None, None, 8),
+        # At 9 experts each row misses just one. At 32 each expert
+        # serves only two rows. Check that ex2 publishes only their
+        # own picks when other rows read row 0's first intermediate.
+        (8, False, None, None, 9),
+        (8, False, None, None, 32),
         # At 33 through 40 experts some lanes gather just two slots.
         # At 41 below every lane uses the larger gather.
         (8, False, None, None, 33),
         (8, False, None, None, 35),
         (8, False, None, None, 38),
+        # The last lone lane at 39 has one slot and one unused poll.
+        (8, False, None, None, 39),
         (8, False, None, None, 40),
         (8, False, None, None, 56),
         (8, False, None, None, 64),
@@ -538,6 +545,8 @@ def _spawn(worker, nprocs: int, *args) -> None:
         (5, False, None, None, 33),
         (8, False, None, None, 41),
         (8, False, None, None, 44),
+        # At 45 all lanes return to round robin.
+        (8, False, None, None, 45),
         (16, False, None, None, None),
         # Past 8 rows, by the lanes' slot counts: 1 each (the next tile's
         # experts are -1 from the first), 1 or 2, 7 each (2 tiles on both
