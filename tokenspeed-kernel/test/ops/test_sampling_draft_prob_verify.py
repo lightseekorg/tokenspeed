@@ -134,6 +134,65 @@ def test_softmax_matches_torch(dtype: torch.dtype, device: str) -> None:
     torch.testing.assert_close(got.double().cpu(), want, rtol=1e-5, atol=1e-7)
 
 
+@triton.jit
+def _softmax_value_kernel(
+    logits_ptr, stats_ptr, cols_ptr, out_ptr, vocab, BLOCK: tl.constexpr
+):
+    """Row ``r``'s entries at ``cols[r]`` (a gather, as the tree verify reads
+    them) recomputed with ``softmax_value`` from the row's stats."""
+    row = tl.program_id(0).to(tl.int64)
+    row_max = tl.load(stats_ptr + row * 3)
+    inv_sum = tl.load(stats_ptr + row * 3 + 1)
+    inv_temp = tl.load(stats_ptr + row * 3 + 2)
+    for start in range(0, vocab, BLOCK):
+        k = start + tl.arange(0, BLOCK)
+        cols = tl.load(cols_ptr + row * vocab + k, mask=k < vocab, other=0)
+        x = tl.load(logits_ptr + row * vocab + cols, mask=k < vocab, other=0.0)
+        value = triton_softmax_module.softmax_value(x, inv_temp, row_max, inv_sum)
+        tl.store(out_ptr + row * vocab + k, value, mask=k < vocab)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("vocab", [5000, 248320])
+def test_softmax_value_recomputes_softmax_rows_bit_for_bit(
+    dtype: torch.dtype, vocab: int, device: str
+) -> None:
+    """``softmax_value`` from ``softmax_row_stats`` recomputes every entry
+    ``softmax_rows`` writes, bit for bit: per-request temperatures (0
+    included) through the pool index, ties at the max, a row of one finite
+    logit."""
+    generator = torch.Generator().manual_seed(vocab)
+    n = 3
+    temperature = torch.tensor([1.0, 0.7, 0.0, 1.3, 0.25, 2.0, 0.6])
+    index = torch.tensor([5, 0, 2, 3, 1, 4, 6], dtype=torch.int32)
+    rows = index.numel() * n
+    logits = torch.randn(rows, vocab, generator=generator) * 4
+    logits[4, :] = float("-inf")  # temperature 1.0
+    logits[4, 17] = 2.0
+    logits[9, :64] = 30.0  # temperature 1.3
+    logits = logits.to(dtype).to(device)
+    temperature, index = temperature.to(device), index.to(device)
+    want = triton_softmax_module.softmax_rows(
+        logits, temperature, torch.empty(rows, vocab, device=device), index=index,
+        rows_per_index=n,
+    )  # fmt: skip
+    stats = triton_softmax_module.softmax_row_stats(
+        logits, temperature, torch.empty(rows, 3, device=device), index=index,
+        rows_per_index=n,
+    )  # fmt: skip
+    inv = torch.where(temperature == 0, 0.0, 1.0 / temperature)
+    assert torch.equal(stats[:, 2], inv[index.long()].repeat_interleave(n))
+    cols = torch.stack(
+        [torch.randperm(vocab, generator=generator) for _ in range(rows)]
+    )
+    cols = cols.to(torch.int32).to(device)
+    got = torch.empty(rows, vocab, device=device)
+    _softmax_value_kernel[(rows,)](logits, stats, cols, got, vocab, BLOCK=1024)
+    want = want.gather(1, cols.long())
+    assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+    assert float(want[4].max()) == 1.0
+
+
 @pytest.mark.parametrize("route", ["no_filter", "top_k", "top_k_top_p"])
 @pytest.mark.parametrize("pad", [64, 128])
 def test_target_probs_match_the_route_distribution(
@@ -465,6 +524,10 @@ def test_kernels_do_not_recompile_across_batches(device: str) -> None:
             logits, torch.ones(rows, device=device), torch.empty_like(probs),
             index=None, rows_per_index=1,
         )  # fmt: skip
+        triton_softmax_module.softmax_row_stats(
+            logits, temperature, torch.empty(rows, 3, device=device), index=req,
+            rows_per_index=n,
+        )  # fmt: skip
         candidates = torch.zeros(bs, n, dtype=torch.int32, device=device)
         predicts = torch.empty(rows, dtype=torch.int32, device=device)
         index = torch.empty(bs, n, dtype=torch.int32, device=device)
@@ -482,6 +545,7 @@ def test_kernels_do_not_recompile_across_batches(device: str) -> None:
     run(16, 8)
     with assert_no_triton_compile(
         triton_softmax_module._softmax_rows_kernel,
+        triton_softmax_module._softmax_row_stats_kernel,
         dpv._target_probs_top_k_kernel,
         dpv._chain_verify_draft_probs_kernel,
         dpv._tree_verify_coins_kernel,

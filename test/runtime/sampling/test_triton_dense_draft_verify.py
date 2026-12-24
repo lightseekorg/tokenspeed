@@ -37,7 +37,10 @@ from ci_system.ci_register import register_cuda_ci
 
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
+from tokenspeed.runtime.sampling.backends.triton import (
+    _SAMPLE_ROUTE_GUMBEL_NO_FILTER,
+    TritonSamplingBackend,
+)
 from tokenspeed.runtime.sampling.backends.triton_full import TritonFullSamplingBackend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
@@ -313,6 +316,87 @@ def test_sampled_tree_emits_the_target_distribution(route):
         assert ((lengths >= 1) & (lengths <= 2)).all()
         first.append(predict.view(BS, n)[:, 0].cpu())
     _assert_follows(torch.cat(first), p_root, "first token")
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_no_filter_tree_verify_from_logits_matches_the_dense_rows(mixed):
+    """The no-filter route verifies sampled trees from the logits (each
+    row's softmax_row_stats) exactly as from the dense p': the same paths,
+    tokens and bonus draws over random trees with drafted and free children
+    and dead nodes. A batch with greedy requests takes the dense rows."""
+    n, nc, rounds = 8, 6, 12
+    generator = torch.Generator().manual_seed(3)
+    params = [
+        dict(temperature=(0.5, 0.7, 1.0, 1.3)[i % 4], top_k=-1, top_p=1.0)
+        for i in range(BS)
+    ]
+    if mixed:
+        for row in params[1::3]:
+            row.update(temperature=0.0)
+    backend = _backend(n, params, f"tree_logit_rows_{mixed}", tree=True)
+    if backend._tree_row_stats is None:
+        pytest.skip("this platform's tree verify takes dense rows only")
+    stats = backend._tree_row_stats
+    assert (backend._sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER) != mixed
+    rows = BS + 1
+    accepted = rejected = 0
+    for step in range(rounds):
+        # Request b's first live[b] nodes form a random tree; the rest are dead.
+        live = torch.randint(1, n + 1, (BS,), generator=generator)
+        parents = torch.full((BS, n), -1, dtype=torch.int32)
+        candidates = torch.zeros(BS, n, dtype=torch.int32)
+        q = torch.zeros(rows, n, nc)
+        q_ids = torch.zeros(rows, n, nc, dtype=torch.int32)
+        slot = torch.full((rows, n), -1, dtype=torch.int32)
+        pos = torch.zeros(rows, n, dtype=torch.int32)
+        logits = torch.randn(BS, n, VOCAB, generator=generator) * 2
+        depths = torch.zeros(BS, n, dtype=torch.int32)
+        for b in range(BS):
+            for i in range(1, int(live[b])):
+                parents[b, i] = int(torch.randint(0, i, (1,), generator=generator))
+                depths[b, i] = depths[b, parents[b, i]] + 1
+            for node in range(int(live[b])):
+                kids = (parents[b] == node).nonzero().flatten()
+                if kids.numel() == 0:
+                    continue
+                r = b + 1  # the request's pool slot: its rows of the q tables
+                if float(torch.rand((), generator=generator)) < 0.25:
+                    # Free children (no q), siblings sharing a token.
+                    candidates[b, kids] = int(
+                        torch.randint(0, VOCAB, (1,), generator=generator)
+                    )
+                else:
+                    ids = torch.randperm(VOCAB, generator=generator)[:nc]
+                    q[r, node] = torch.softmax(torch.randn(nc, generator=generator), -1)
+                    q_ids[r, node] = ids.int()
+                    at = torch.randperm(nc, generator=generator)[: kids.numel()].int()
+                    slot[r, kids], pos[r, kids] = node, at
+                    candidates[b, kids] = q_ids[r, node, at.long()]
+                logits[b, node, candidates[b, kids].long()] += 3 * torch.rand(
+                    kids.numel(), generator=generator
+                )
+        draft_q = DraftTreeQ(
+            q=q.cuda(), q_ids=q_ids.cuda(), slot=slot.cuda(), pos=pos.cuda()
+        )
+        tree = TreeVerifyBatch(
+            parents=parents.cuda(), depths=depths.cuda(), draft_q=draft_q
+        )
+        out = []
+        for row_stats in (stats, None):  # logit rows, then main's dense p'
+            backend._tree_row_stats = row_stats
+            predict, accept_length = backend.verify(
+                LogitsProcessorOutput(next_token_logits=logits.flatten(0, 1).cuda()),
+                _info(16 * step, None),
+                candidates.cuda(),
+                tree=tree,
+            )
+            out.append((predict.clone(), accept_length.clone()))
+        backend._tree_row_stats = stats
+        assert torch.equal(out[0][0], out[1][0]) and torch.equal(out[0][1], out[1][1])
+        accepted += int(out[0][1].sum()) - BS
+        # Requests whose root's children were all rejected.
+        rejected += int(((out[0][1] == 1) & (live.cuda() > 1)).sum())
+    assert accepted > 0 and rejected > 0
 
 
 if __name__ == "__main__":

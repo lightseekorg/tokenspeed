@@ -37,6 +37,7 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import (
 from tokenspeed_kernel.ops.sampling.eagle_harness import triton as eh_triton
 from tokenspeed_kernel.ops.sampling.eagle_harness._triton import sampled as eh_sampled
 from tokenspeed_kernel.ops.sampling.eagle_harness._triton import tree as eh_tree
+from tokenspeed_kernel.ops.sampling.triton import softmax as triton_softmax
 from tokenspeed_kernel.platform import current_platform
 from utils import assert_no_triton_compile
 
@@ -909,10 +910,12 @@ def test_triton_tree_kernels_do_not_recompile_across_rounds() -> None:
             _triton_tree_round(rows=rows, depth=depth)
 
 
-def _triton_sampled_round(bs: int, slot_base: int, launch: int, width: int) -> None:
+def _triton_sampled_round(
+    bs: int, slot_base: int, launch: int, width: int, logit_rows: bool = False
+) -> None:
     """One sampled round of the Triton build's sampled-tree kernels at ``bs``
     requests: children of ``width`` expanded rows, the q publish, the tree
-    rejection and the bonus."""
+    rejection and the bonus, of dense rows or of logit rows."""
     k, nc, vocab, nodes, slots = 2, 32, 300, 7, 4
 
     def int32(*shape, fill=0):
@@ -938,6 +941,19 @@ def _triton_sampled_round(bs: int, slot_base: int, launch: int, width: int) -> N
         slot_tab, pos_tab, _count(bs), _count(nodes),
     )  # fmt: skip
     probas = torch.softmax(torch.randn((bs * nodes, vocab), device=_DEVICE), -1)
+    rows_kw = {}
+    if logit_rows:
+        logits = torch.randn((bs * nodes, vocab), device=_DEVICE)
+        stats = triton_softmax.softmax_row_stats(
+            logits, torch.ones(bs, device=_DEVICE), torch.empty((bs * nodes, 3), device=_DEVICE),
+            index=rows.to(torch.int32), rows_per_index=nodes,
+        )  # fmt: skip
+        overrides = (
+            int32(bs * nodes, nc + nodes + 1),
+            torch.empty((bs * nodes, nc + nodes + 1), device=_DEVICE),
+        )
+        rows_kw = dict(logits=logits, row_stats=stats, overrides=overrides)
+        probas = probas[:bs]
     tokens = int32(bs, nodes)
     parents = torch.tensor(
         [-1, 0, 0, 1, 1, 2, 2], dtype=torch.int32, device=_DEVICE
@@ -949,31 +965,35 @@ def _triton_sampled_round(bs: int, slot_base: int, launch: int, width: int) -> N
     eh_triton.triton_eagle_harness_tree_reject_sample(
         probas, tokens, parents, rows, slot_tab, pos_tab, q_store, qid_store,
         torch.rand((bs, nodes), device=_DEVICE), top_ks, argmax, path, predicts,
-        length, last_row,
+        length, last_row, **rows_kw,
     )  # fmt: skip
     eh_triton.triton_eagle_harness_residual_sample(
         probas, last_row, torch.rand(bs, device=_DEVICE), top_ks, argmax, length,
-        predicts, nodes,
+        predicts, nodes, **rows_kw,
     )  # fmt: skip
 
 
 def test_triton_sampled_tree_kernels_do_not_recompile_across_rounds() -> None:
     """Request counts, widths, slot bases and launches are runtime arguments
-    of the Triton build's sampled-tree kernels: new rounds reuse them."""
-    _triton_sampled_round(bs=5, slot_base=0, launch=0, width=2)
+    of the Triton build's sampled-tree kernels: new rounds reuse them, on
+    dense rows and on logit rows."""
+    for logit_rows in (False, True):
+        _triton_sampled_round(5, 0, 0, 2, logit_rows)
     with assert_no_triton_compile(
         eh_sampled._sample_children_kernel,
         eh_sampled._publish_draft_q_kernel,
         eh_sampled._tree_reject_nodes_kernel,
         eh_sampled._tree_reject_path_kernel,
         eh_sampled._residual_sample_kernel,
+        triton_softmax._softmax_row_stats_kernel,
     ):
         for bs, slot_base, launch, width in (
             (1, 1, 1, 1),
             (16, 2, 17, 2),
             (32, 1, 63, 1),
         ):
-            _triton_sampled_round(bs, slot_base, launch, width)
+            for logit_rows in (False, True):
+                _triton_sampled_round(bs, slot_base, launch, width, logit_rows)
 
 
 @_sampled_trees
@@ -1017,3 +1037,219 @@ def test_tree_verify_reads_rows_past_int32_offsets() -> None:
         outs.append((*out, probas.clone()))
     for actual, expected in zip(outs[1], outs[0]):
         assert torch.equal(actual, expected)
+
+
+def _random_trees(gen, bs, n, nc, vocab, live):
+    """Request ``b``'s first ``live[b]`` nodes form a random tree (each a
+    child of an earlier node), the rest are dead (parent -1, token 0). An
+    expanded node's children are drawn from its q slot (distinct positions,
+    q > 0; the q table keeps some zeros) or, for a quarter of the nodes, are
+    free tokens, siblings often repeating one. Returns tokens, parents and
+    the q tables (slot, position, q, ids)."""
+    tokens = torch.zeros((bs, n), dtype=torch.int32)
+    parents = torch.full((bs, n), -1, dtype=torch.int32)
+    q_slot = torch.full((bs, n), -1, dtype=torch.int32)
+    q_pos = torch.zeros((bs, n), dtype=torch.int32)
+    q_store = torch.zeros((bs, n, nc))
+    qid_store = torch.zeros((bs, n, nc), dtype=torch.int32)
+    for b in range(bs):
+        for i in range(1, live[b]):
+            parents[b, i] = int(torch.randint(0, i, (1,), generator=gen))
+        for node in range(live[b]):
+            kids = (parents[b] == node).nonzero().flatten().tolist()
+            if not kids:
+                continue
+            if float(torch.rand((), generator=gen)) < 0.25:
+                pool = torch.randint(0, vocab, (2,), generator=gen)
+                for c in kids:
+                    tokens[b, c] = pool[int(torch.randint(0, 2, (1,), generator=gen))]
+                continue
+            q = torch.softmax(torch.randn(nc, generator=gen) * 2, -1)
+            q[len(kids) :][torch.rand(nc - len(kids), generator=gen) < 0.2] = 0.0
+            perm = torch.randperm(nc, generator=gen)
+            q_store[b, node] = q[perm]
+            qid_store[b, node] = torch.randperm(vocab, generator=gen)[:nc].to(
+                torch.int32
+            )
+            # Children at the positions the first len(kids) entries of q moved to (q > 0).
+            pos = torch.argsort(perm)[: len(kids)]
+            for c, p in zip(kids, pos.tolist()):
+                q_slot[b, c], q_pos[b, c] = node, p
+                tokens[b, c] = qid_store[b, node, p]
+    return tokens, parents, (q_slot, q_pos, q_store, qid_store)
+
+
+def _verify_logit_rows(logits, temperature, tree, q_rows, q_tables, coins, final_coins,top_ks):  # fmt: skip
+    """``_verify`` of the target ``softmax(logits / T)`` (temperature per
+    request) from the dense p' (``softmax_rows``) and from logit rows: the
+    two outputs, the dense rows before and after, the logit rows' bonus
+    scratch and overrides."""
+    tokens, parents = tree
+    bs, n = tokens.shape
+    rows, vocab = logits.shape
+    index = torch.arange(bs, dtype=torch.int32, device=_DEVICE)
+    target = triton_softmax.softmax_rows(
+        logits, temperature, torch.empty((rows, vocab), device=_DEVICE), index=index,
+        rows_per_index=n,
+    )  # fmt: skip
+    argmax = logits.float().argmax(-1)
+    probas = target.clone()
+    dense = _verify(
+        probas, tokens, parents, q_rows, q_tables, coins, final_coins, top_ks, argmax
+    )
+    stats = triton_softmax.softmax_row_stats(
+        logits, temperature, torch.empty((rows, 3), device=_DEVICE), index=index,
+        rows_per_index=n,
+    )  # fmt: skip
+    width = q_tables[2].size(2) + n + 1
+    # Garbage in every column: the verify writes each id.
+    overrides = (
+        torch.full((rows, width), -7, dtype=torch.int32, device=_DEVICE),
+        torch.full((rows, width), float("nan"), device=_DEVICE),
+    )
+    scratch = torch.full((bs, vocab), float("nan"), device=_DEVICE)
+    path = torch.empty((bs, n), dtype=torch.int32, device=_DEVICE)
+    predicts = torch.full((bs * n,), -1, dtype=torch.int32, device=_DEVICE)
+    accept_length = torch.empty(bs, dtype=torch.int32, device=_DEVICE)
+    last_row = torch.empty(bs, dtype=torch.int64, device=_DEVICE)
+    logit_rows = dict(logits=logits, row_stats=stats, overrides=overrides)
+    eagle_harness_tree_reject_sample(
+        scratch, tokens, parents, q_rows, *q_tables, coins, top_ks, argmax, path,
+        predicts, accept_length, last_row, **logit_rows,
+    )  # fmt: skip
+    eagle_harness_residual_sample(
+        scratch, last_row, final_coins, top_ks, argmax, accept_length, predicts, n,
+        **logit_rows,
+    )  # fmt: skip
+    logit = (path, predicts.view(bs, n), accept_length, last_row)
+    return dense, logit, target, probas, scratch, overrides
+
+
+def _with_overrides(target, overrides):
+    """The rows of ``target`` with their override columns written, the
+    last column (the pinned argmax) after the others."""
+    ids, vals = (t.cpu() for t in overrides)
+    assert (ids >= -1).all(), "an override id left unwritten"
+    rows = target.cpu().clone()
+    r, c = (ids[:, :-1] >= 0).nonzero(as_tuple=True)
+    rows[r, ids[r, c].long()] = vals[r, c]
+    pinned = (ids[:, -1] >= 0).nonzero().flatten()
+    rows[pinned, ids[pinned, -1].long()] = vals[pinned, -1]
+    return rows
+
+
+def _assert_logit_rows_match(dense, logit, target, probas, scratch, overrides, greedy):
+    """Logit rows decide and draw what the dense rows do, rewrite the rows
+    the dense verify rewrote, and rebuild each sampled request's bonus row."""
+    for name, want, got in zip(
+        ("path", "predicts", "length", "last row"), dense, logit
+    ):
+        assert torch.equal(got, want), name
+    rows = _with_overrides(target, overrides)
+    assert torch.equal(rows.view(torch.int32), probas.cpu().view(torch.int32))
+    sampled = ~greedy.cpu()
+    last = dense[3].cpu()[sampled]
+    want = probas.cpu()[last]
+    assert torch.equal(scratch.cpu()[sampled].view(torch.int32), want.view(torch.int32))
+
+
+@_sampled_trees
+@pytest.mark.parametrize(
+    "vocab,dtype,widths,has_q",
+    [
+        (300, torch.float32, "random", True),
+        (40001, torch.bfloat16, "random", True),
+        (300, torch.bfloat16, "random", False),
+        (300, torch.float32, "w0", True),
+    ],
+)
+def test_logit_rows_verify_bit_for_bit_as_the_dense_rows(
+    vocab: int, dtype: torch.dtype, widths: str, has_q: bool
+) -> None:
+    """Logit rows (the target recomputed from ``softmax_row_stats``) accept,
+    emit and draw bit for bit what the dense p' does over random trees:
+    children drawn from q and free ones, greedy (top-k 1) requests among
+    sampled ones, dead nodes, W0 rounds (a lone root), temperatures down to
+    0. The overrides rewrite the rows the dense verify rewrote, and the
+    bonus scratch holds the dense last row."""
+    bs, n, nc = 48, 16, 24
+    gen = torch.Generator().manual_seed(vocab + 2 * has_q + (widths == "w0"))
+    if widths == "w0":
+        live = [1] * bs
+    else:
+        live = torch.randint(1, n + 1, (bs,), generator=gen).tolist()
+        live[:3] = [n, 2, 1]
+    tokens, parents, q_tables = _random_trees(gen, bs, n, nc, vocab, live)
+    logits = torch.randn((bs * n, vocab), generator=gen) * 3
+    # Children's tokens high in their parent's row: accepted and rejected both occur.
+    for b in range(bs):
+        for c in range(1, live[b]):
+            row = b * n + int(parents[b, c])
+            logits[row, int(tokens[b, c])] += float(torch.rand((), generator=gen)) * 12
+    logits[torch.tensor([i >= w for w in live for i in range(n)])] = 0.0  # dead rows
+    temperature = torch.tensor([0.0, 0.3, 0.7, 1.0, 1.5])[
+        torch.randint(0, 5, (bs,), generator=gen)
+    ]
+    greedy = torch.rand(bs, generator=gen) < 0.25
+    greedy[:3] = False
+    top_ks = torch.where(greedy, 1, 1 << 30).to(torch.int32).repeat_interleave(n)
+    if has_q:
+        q_rows = torch.arange(bs, device=_DEVICE)
+        q_tables = tuple(t.to(_DEVICE) for t in q_tables)
+    else:
+        q_rows = None
+        q_tables = (
+            torch.full((1, n), -1, dtype=torch.int32, device=_DEVICE),
+            torch.zeros((1, n), dtype=torch.int32, device=_DEVICE),
+            torch.zeros((1, 1, 1), device=_DEVICE),
+            torch.zeros((1, 1, 1), dtype=torch.int32, device=_DEVICE),
+        )
+    tree = (tokens.to(_DEVICE), parents.to(_DEVICE))
+    accepted = 0
+    for _ in range(4):
+        out = _verify_logit_rows(
+            logits.to(dtype).to(_DEVICE), temperature.to(_DEVICE), tree, q_rows,
+            q_tables, torch.rand((bs, n), generator=gen).to(_DEVICE),
+            torch.rand(bs, generator=gen).to(_DEVICE), top_ks.to(_DEVICE),
+        )  # fmt: skip
+        _assert_logit_rows_match(*out, greedy)
+        accepted += int(out[0][2].sum()) - bs
+    if widths != "w0":
+        assert 0 < accepted < 4 * (sum(live) - bs)
+
+
+@_sampled_trees
+def test_logit_rows_pin_the_vanished_residuals_argmax() -> None:
+    """A vanished residual (test_vanished_residual_takes_the_rows_first_argmax
+    with q equal to p' at the target's three tokens) pins the row's first
+    argmax through the override's last column, as the dense row is set."""
+    bs, vocab, nc = 64, 300, 16
+    logits = torch.full((2 * bs, vocab), float("-inf"), device=_DEVICE)
+    logits[:, [50, 20, 80]] = torch.tensor([1.5, 1.5, 1.0], device=_DEVICE)
+    temperature = torch.ones(bs, device=_DEVICE)
+    index = torch.arange(bs, dtype=torch.int32, device=_DEVICE)
+    p = triton_softmax.softmax_rows(
+        logits, temperature, torch.empty_like(logits), index=index, rows_per_index=2
+    )[0]
+    ids = torch.arange(nc, dtype=torch.int32, device=_DEVICE)
+    ids[:4] = torch.tensor([50, 20, 80, 9], dtype=torch.int32)
+    q = torch.zeros(nc, device=_DEVICE)
+    q[:4] = torch.stack(
+        [p[50], p[20], p[80] - 3.0e-8, torch.tensor(3.0e-8, device=_DEVICE)]
+    )
+
+    def rows(values: list[int]) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.int32, device=_DEVICE).repeat(bs, 1)
+
+    # A root (token 7) and one child (token 9, p' = 0) drawn from q (slot 0, position 3).
+    tree = (rows([7, 9]), rows([-1, 0]))
+    q_tables = (rows([-1, 0]), rows([0, 3]), q.repeat(bs, 1, 1), ids.repeat(bs, 1, 1))
+    out = _verify_logit_rows(
+        logits, temperature, tree, torch.arange(bs, device=_DEVICE), q_tables,
+        torch.rand((bs, 2), device=_DEVICE), torch.rand(bs, device=_DEVICE) * 0.99,
+        _no_top_k(2 * bs),
+    )  # fmt: skip
+    _assert_logit_rows_match(*out, torch.zeros(bs, dtype=torch.bool))
+    dense, _, _, probas, _, overrides = out
+    assert (dense[2] == 1).all() and (probas[0::2, 20] == 1.0).all()
+    assert (overrides[0][0::2, -1] == 20).all()
