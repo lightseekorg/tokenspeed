@@ -30,6 +30,7 @@
 #include <span>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -90,7 +91,7 @@ void PublishPages(CacheCoordinator& coordinator, KvEventReconciler* reconciler, 
         .tokens = request.TokenSlice(0, num_tokens),
         .prefix_hashes = hashes,
         .first_new_prefix_page = 0,
-        .tail = tail,
+        .tail = std::move(tail),
         .publish_state = false,
         .boundary_kind = CacheBoundaryKind::kEndpoint,
     };
