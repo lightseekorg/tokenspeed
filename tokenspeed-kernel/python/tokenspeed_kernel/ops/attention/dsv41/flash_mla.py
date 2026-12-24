@@ -64,7 +64,7 @@ if current_platform().is_ascend_950 and has_optional_package("flash_mla"):
 
 _FUSED_DECODE_CAPABILITY = CapabilityRequirement(
     min_arch_version=ArchVersion(10, 0),
-    max_arch_version=ArchVersion(10, 3),
+    max_arch_version=ArchVersion(10, 7),
     vendors=frozenset({"nvidia"}),
 )
 _FUSED_FLASH_MLA_API: ModuleType | None = None
@@ -540,7 +540,7 @@ def flashmla_selected_attention_fp8(
     # the floor is the two-reader feature set rather than any one layout.
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(9, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),

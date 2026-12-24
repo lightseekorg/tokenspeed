@@ -160,6 +160,8 @@ def _worker(rank: int, release_cycles: int) -> None:
     addresses = [head.weight.data_ptr(), head.weight_scale.data_ptr()]
     for cycle in range(release_cycles):
         torch.cuda.synchronize(device)
+        # Match DeviceHandle.empty_cache after eager GEMMs drain.
+        torch._C._cuda_clearCublasWorkspaces()
         saver.pause(tag="weights")
         torch.cuda.empty_cache()
         released = _ordinary_bytes(device)

@@ -25,6 +25,7 @@ from lib.moe.rocm.mega_moe_config_selector import (
     MegaMoEStage1M64W4Config,
     MegaMoEStage1M64W8Config,
 )
+from lib.moe.rocm.memory_ops import MakeBufferResource
 from lib.moe.rocm.ops.mega_moe.route_output import (
     Context,
     MegaMoETwoStage2Epilogue,
@@ -569,6 +570,22 @@ class MegaMoECombineKernel(DeviceTemplate):
 
 
 @g.jit
+def _live_rows(num_tokens, live_rows):
+    """Rows to route: num_tokens * live // padded of the int32 pair at live_rows.
+
+    A padded graph replay writes its (live, padded) counts there, so its
+    filler rows reach no expert; (1, 1) routes every row. The product is
+    64-bit: a narrowed DP prefill-graph replay writes token counts, and
+    num_tokens * live passes 2**32 once both reach 2**16.
+    """
+    pair = MakeBufferResource(live_rows, 8)
+    live = BufferResource.LoadU32(pair, 0, 0, 0).to(l.int64)
+    padded = BufferResource.LoadU32(pair, 4, 0, 0).to(l.int64)
+    rows = (l.full((), 0, l.int64) + num_tokens).to(l.int64)
+    return (rows * live // padded).to(l.int32)
+
+
+@g.jit
 def _stage1(
     Kernel: l.constexpr,
     w13,
@@ -667,6 +684,7 @@ def MegaMoEStage1(
     input_tokens,
     input_topk_ids,
     input_topk_weights,
+    live_rows,
     SOLUTION_ID: l.constexpr,
     SOURCES: l.constexpr,
     EXTERNAL: l.constexpr,
@@ -681,6 +699,8 @@ def MegaMoEStage1(
     The caller supplies initialized symmetric workspace in base and launches
     stage.kNumSMs CTAs on every rank, including ranks with num_tokens == 0.
     Results remain in the workspace; stage two must follow on the same stream.
+    Only the first num_tokens * live // padded rows are dispatched, with
+    (live, padded) the int32 pair at live_rows.
     """
     stage: l.constexpr = stage1_kernel(SOLUTION_ID, EXTERNAL, M64, W8)
     tid = l.arange(
@@ -696,7 +716,7 @@ def MegaMoEStage1(
         stage,
         w13,
         scales_w13,
-        num_tokens,
+        _live_rows(num_tokens, live_rows),
         w13_bias,
         base,
         rank,
@@ -759,11 +779,15 @@ def MegaMoECombine(
     output_row_stride,
     base,
     rank,
+    live_rows,
     SOLUTION_ID: l.constexpr,
     SOURCES: l.constexpr,
     REDUCE_ROUTES: l.constexpr,
 ):
     """Sum peer contributions in FP32 into num_tokens rank-local BF16 rows.
+
+    Only the rows stage one dispatched (num_tokens * live // padded, with
+    (live, padded) the int32 pair at live_rows) are written.
 
     Launch stage.kNumSMs CTAs after stage two on the same stream and workspace.
     All ranks join the completion handshake, including ranks with no tokens.
@@ -777,7 +801,7 @@ def MegaMoECombine(
     _combine(
         stage,
         out,
-        num_tokens,
+        _live_rows(num_tokens, live_rows),
         output_row_stride,
         base,
         rank,

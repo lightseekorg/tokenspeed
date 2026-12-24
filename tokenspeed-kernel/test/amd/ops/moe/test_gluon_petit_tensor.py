@@ -433,6 +433,7 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             uint8,
             int32,
             float32,
+            int32,  # live_rows: the launch's live-row pair
             SOLUTION_ID=solution_id,
             SOURCES=source_key(),
             EXTERNAL=True,
@@ -450,6 +451,7 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             config.compute_model_dim if reduce_routes else config.model_dim,
             uint8,
             0,
+            int32,  # live_rows
             SOLUTION_ID=solution_id,
             SOURCES=source_key(),
             REDUCE_ROUTES=reduce_routes,

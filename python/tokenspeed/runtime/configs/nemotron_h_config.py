@@ -39,17 +39,29 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 )
 
 _CACHE_LABELS = {"mamba": LINEAR_ATTENTION, "attention": FULL_ATTENTION}
+# transformers 5.13 renamed the block types it stores in the config.
+_BLOCK_TYPE_ALIASES = {"linear_attention": "mamba", "full_attention": "attention"}
 
 
 class NemotronHConfig(HFNemotronHConfig):
     """transformers' ``NemotronHConfig`` plus dense cache-layer numbering."""
 
     @property
+    def block_types(self) -> list[str]:
+        """Per block: "mamba", "attention", "moe" or "mlp" on every transformers release."""
+        return [_BLOCK_TYPE_ALIASES.get(t, t) for t in self.layers_block_type]
+
+    @property
+    def mtp_block_types(self) -> list[str]:
+        """The MTP head's blocks, spelled like ``block_types``."""
+        return [_BLOCK_TYPE_ALIASES.get(t, t) for t in self.mtp_layers_block_type]
+
+    @property
     def cache_layer_ids(self) -> list[int | None]:
         """Per block, its cache-layer id, or None for a block without cache state."""
         ids: list[int | None] = []
         next_id = 0
-        for block_type in self.layers_block_type:
+        for block_type in self.block_types:
             if block_type in _CACHE_LABELS:
                 ids.append(next_id)
                 next_id += 1
@@ -62,7 +74,7 @@ class NemotronHConfig(HFNemotronHConfig):
         """Cache-group label of each cache layer, in cache-layer id order."""
         return [
             _CACHE_LABELS[block_type]
-            for block_type in self.layers_block_type
+            for block_type in self.block_types
             if block_type in _CACHE_LABELS
         ]
 

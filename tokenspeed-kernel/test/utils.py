@@ -23,6 +23,7 @@ from __future__ import annotations
 import ctypes
 import math
 import re
+import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from typing import Any
@@ -232,6 +233,21 @@ def assert_no_cute_compile() -> Iterator[None]:
         f"traced CuTe DSL kernel(s) {', '.join(kernels)} {traces.call_count} "
         "time(s); a per-batch value likely keys the compile cache"
     )
+
+
+@contextmanager
+def file_rendezvous() -> Iterator[str]:
+    """Yield an ``init_method`` for the process group of the ranks a test
+    spawns: a file store in a new directory, removed when the block ends.
+
+    Use it in place of a probed TCP port. A probed port is free only while
+    the probe holds it: rank 0's store binds it later, and another process
+    can take it in between. On a shared host, another test's probe can also
+    return the same port. The ranks then fail in the rendezvous, before any
+    kernel launch. A file in a new directory has no such race.
+    """
+    with tempfile.TemporaryDirectory(prefix="rendezvous-") as directory:
+        yield f"file://{directory}/store"
 
 
 def assert_kpool_selections_match(

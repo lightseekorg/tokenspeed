@@ -124,7 +124,7 @@ def test_workspace_matches_separate_producers(batch, block, with_rope, strided):
 def test_workspace_runtime_geometry_does_not_compile():
     _workspace(_inputs(1, 1, 64, False), 1, True)
     with assert_no_triton_compile(_dspark_workspace_kernel):
-        for batch, block, history in [(2, 6, 128), (4, 1, 96), (32, 6, 64)]:
+        for batch, block, history in [(2, 6, 128), (4, 1, 96), (32, 6, 64), (3, 5, 7)]:
             args = _inputs(batch, block, history, True)
             torch.testing.assert_close(
                 _workspace(args, block, True),

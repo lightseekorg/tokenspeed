@@ -34,7 +34,10 @@ from typing import ClassVar
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.layers.attention.configs.base import AttnComponentSpec
-from tokenspeed.runtime.utils.server_args import ServerArgs
+from tokenspeed.runtime.utils.server_args import (
+    FLASHINFER_GDN_VERIFY_BACKENDS,
+    ServerArgs,
+)
 
 
 @dataclass(kw_only=True)
@@ -89,12 +92,12 @@ class LinearAttnConfig(AttnComponentSpec):
             raise ValueError(
                 f"num_householder must be positive, got {self.num_householder}"
             )
-        if self.gdn_verify_backend == "flashinfer" and (
+        if self.gdn_verify_backend in FLASHINFER_GDN_VERIFY_BACKENDS and (
             self.num_householder != 1 or self.decay_lower_bound is not None
         ):
             # The FlashInfer verify kernel implements the GDN recurrence only.
             raise ValueError(
-                "--gdn-verify-backend flashinfer requires a GDN model "
+                f"--gdn-verify-backend {self.gdn_verify_backend} requires a GDN model "
                 f"(num_householder={self.num_householder}, "
                 f"decay_lower_bound={self.decay_lower_bound})"
             )

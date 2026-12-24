@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING
 import torch
 from typing_extensions import override
 
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_PLE_CACHE_GROUP,
@@ -60,6 +61,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupSpec,
     apply_pd_transfer_policies,
 )
+from tokenspeed.runtime.utils.env import envs
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.qsa.bf16_scratch import (
@@ -291,6 +293,16 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         ):
             raise ValueError("QSA sparse attention does not support MXFP8 KV cache")
         ratio = self._qsa_compress_ratio
+        fp8_index = envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX.get()
+        if fp8_index and (
+            not self.uses_flat_kv
+            or self.server_args.decode_monokernel
+            or self.server_args.numerics in BITWISE_ENVELOPES
+        ):
+            raise ValueError(
+                "FP8 QSA indexing requires FlatKV, ordinary decode and non-bitwise numerics"
+            )
+        compressed_dtype = torch.float8_e4m3fn if fp8_index else torch.bfloat16
         compressed_fields = []
         recent_fields = []
         for unit, (layer_id, index_dim) in enumerate(self._qsa_layers):
@@ -320,7 +332,7 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
                     qsa_compressed_field(layer_id),
                     f"unit.{2 * unit}",
                     (QWEN4_EXP_QSA_COMPRESSED_ROWS_PER_PAGE, 1, index_dim),
-                    cache_dtype_name(torch.bfloat16),
+                    cache_dtype_name(compressed_dtype),
                 )
             )
         return tuple(compressed_fields), tuple(recent_fields)

@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from tokenspeed.runtime.engine.scheduler_utils import (
+    CompactWindowTable,
     packed_block_tables_from_forward_op,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
@@ -44,15 +45,19 @@ if TYPE_CHECKING:
 
 
 class BatchBlockTables(Mapping[str, torch.Tensor]):
-    """One forward's table views and the scheduler spans read while packing them."""
+    """One forward's table views, spans, and any unexpanded compact windows."""
 
     def __init__(
         self,
         tables: Mapping[str, torch.Tensor],
         spans: Mapping[str, np.ndarray],
+        compact_windows: Mapping[str, CompactWindowTable] | None = None,
     ) -> None:
         self._tables = tables
         self.spans = spans
+        self.compact_windows: Mapping[str, CompactWindowTable] = (
+            MappingProxyType({}) if compact_windows is None else compact_windows
+        )
 
     def __getitem__(self, group_id: str) -> torch.Tensor:
         return self._tables[group_id]
@@ -73,6 +78,7 @@ def build_managed_cache_metadata(
     num_requests: int,
     validate_page_ids: bool,
     host_tables: bool,
+    compact_group_ids: frozenset[str],
 ) -> CacheBatchMetadata:
     """Build forward tables in the pool that preserves them across weights sleep."""
     with memory_saver_adapter.named_region("attention_state"):
@@ -83,6 +89,7 @@ def build_managed_cache_metadata(
             num_requests=num_requests,
             validate_page_ids=validate_page_ids,
             host_tables=host_tables,
+            compact_group_ids=compact_group_ids,
         )
 
 
@@ -115,9 +122,9 @@ class CacheBatchMetadata:
         num_requests: int,
         validate_page_ids: bool,
         host_tables: bool,
+        compact_group_ids: frozenset[str] = frozenset(),
     ) -> CacheBatchMetadata:
-        """Check the tables against the contract, pack once, and retain
-        operation provenance.
+        """Validate tables against the contract, pack once, and keep provenance.
 
         The group set, dtype, shape and row count are always checked. With
         ``validate_page_ids`` every page ID is also scanned against its
@@ -125,7 +132,9 @@ class CacheBatchMetadata:
         (prefill-graph capture) always ask for it, scheduler-built ones under
         ``TOKENSPEED_VALIDATE_PAGE_IDS``. ``host_tables`` also keeps a host
         copy for ``tables_cpu``: a forward with extends plans from it, a pure
-        decode never reads it.
+        decode never reads it. ``compact_group_ids`` names groups whose decode
+        consumers update persistent tables directly from compact scheduler
+        windows instead of expanding them into dense tables.
         """
         if forward_op is None:
             raise ValueError("forward_op must not be None")
@@ -163,10 +172,15 @@ class CacheBatchMetadata:
             ),
             # The packer scans every page ID against bounds it is given.
             max_page_ids=max_page_ids if validate_page_ids else None,
+            compact_group_ids=compact_group_ids,
         )
         return cls._from_validated_tables(
             group_ids=group_ids,
-            group_tables={group_id: tables.tables[group_id] for group_id in group_ids},
+            group_tables={
+                group_id: tables.tables[group_id]
+                for group_id in group_ids
+                if group_id in tables.tables
+            },
             group_tables_cpu=(
                 {group_id: tables.tables_cpu[group_id] for group_id in group_ids}
                 if host_tables
@@ -174,6 +188,11 @@ class CacheBatchMetadata:
             ),
             group_table_spans={
                 group_id: tables.spans[group_id] for group_id in group_ids
+            },
+            compact_windows={
+                group_id: tables.compact_windows[group_id]
+                for group_id in group_ids
+                if group_id in tables.compact_windows
             },
             num_requests=num_requests,
             forward_op=forward_op,
@@ -187,12 +206,23 @@ class CacheBatchMetadata:
         group_tables: Mapping[str, torch.Tensor],
         group_tables_cpu: Mapping[str, torch.Tensor] | None,
         group_table_spans: Mapping[str, np.ndarray],
+        compact_windows: Mapping[str, CompactWindowTable],
         num_requests: int,
         forward_op: Any,
     ) -> CacheBatchMetadata:
-        if tuple(group_tables) != group_ids or (
-            group_tables_cpu is not None and tuple(group_tables_cpu) != group_ids
+        if compact_windows and group_tables_cpu is not None:
+            raise ValueError("compact_windows cannot be combined with host tables")
+        if set(group_tables) & set(compact_windows):
+            raise ValueError("cache group cannot be both dense and compact")
+        expected_dense = tuple(gid for gid in group_ids if gid not in compact_windows)
+        expected_compact = tuple(gid for gid in group_ids if gid in compact_windows)
+        if tuple(group_tables) != expected_dense or (
+            tuple(compact_windows) != expected_compact
         ):
+            raise ValueError(
+                "cache group table mapping must exactly match contract order"
+            )
+        if group_tables_cpu is not None and tuple(group_tables_cpu) != group_ids:
             raise ValueError(
                 "cache group table mapping must exactly match contract order"
             )
@@ -216,9 +246,37 @@ class CacheBatchMetadata:
             elif table.device != table_device:
                 raise ValueError("cache group tables must use one CPU/CUDA/NPU device")
         nonempty = [table for table in ordered.values() if table.numel()]
-        pointers = {table.untyped_storage().data_ptr() for table in nonempty}
-        if len(pointers) != 1:
-            raise ValueError("cache group tables must share packed storage")
+        if nonempty:
+            pointers = {table.untyped_storage().data_ptr() for table in nonempty}
+            if len(pointers) != 1:
+                raise ValueError("cache group tables must share packed storage")
+
+        ordered_compact = dict(compact_windows)
+        for group_id, cw in ordered_compact.items():
+            if not isinstance(cw, CompactWindowTable):
+                raise ValueError(
+                    f"compact group {group_id!r} must be a CompactWindowTable"
+                )
+            if cw.windows.dtype != torch.int32 or cw.first_cols.dtype != torch.int32:
+                raise ValueError(f"compact group {group_id!r} must use int32")
+            if (
+                cw.windows.ndim != 2
+                or cw.windows.shape[0] != num_requests
+                or cw.first_cols.shape != (num_requests,)
+            ):
+                raise ValueError(f"compact group {group_id!r} has invalid shape")
+            if cw.columns <= 0 or cw.windows.shape[1] > cw.columns:
+                raise ValueError(f"compact group {group_id!r} has invalid width")
+            if cw.windows.device.type not in ("cpu", "cuda", "npu"):
+                raise ValueError(
+                    f"compact group {group_id!r} must be on CPU, CUDA, or NPU"
+                )
+            if cw.first_cols.device != cw.windows.device:
+                raise ValueError("cache group tables must use one CPU/CUDA/NPU device")
+            if table_device is None:
+                table_device = cw.windows.device
+            elif cw.windows.device != table_device:
+                raise ValueError("cache group tables must use one CPU/CUDA/NPU device")
 
         for group_id, table in (group_tables_cpu or {}).items():
             if not isinstance(table, torch.Tensor) or table.device.type != "cpu":
@@ -236,6 +294,7 @@ class CacheBatchMetadata:
             BatchBlockTables(
                 MappingProxyType(ordered),
                 MappingProxyType(dict(group_table_spans)),
+                MappingProxyType(ordered_compact),
             ),
         )
         object.__setattr__(
