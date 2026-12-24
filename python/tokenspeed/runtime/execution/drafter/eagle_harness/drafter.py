@@ -118,7 +118,7 @@ from tokenspeed.runtime.utils.host_sync import allow_host_sync
 if TYPE_CHECKING:
     from tokenspeed.runtime.models.llama_eagle4 import Eagle4LogitsOutput
 
-__all__ = ["Eagle4", "EagleHarness", "RoundCaps"]
+__all__ = ["Eagle4", "EagleHarness", "RootVerifyCaps", "RoundCaps"]
 
 # Depth-0 weight of the root, above every child's path probability.
 _ROOT_SCORE = 1.001
@@ -141,6 +141,7 @@ class _PendingRound:
     graph_bs: int | None  # the replayed decode graph's padded batch (None: eager)
     sampled: bool  # the round draws its children (planned depth)
     chained: bool  # the GPU launches its depths and finalize (DeviceChain)
+    skip: bool  # a W=0 round: no depth, each request's root alone verified next
     depth: int = 1  # last launched depth (host-launched rounds)
 
 
@@ -162,7 +163,32 @@ class RoundCaps(Protocol):
         replayed the decode graph of padded batch ``graph_bs`` (None: it ran
         eagerly). ``batch`` requests read the trees in the next verify:
         ``bs``, or a prefill-only round's together with the decode batch it
-        joins. None: uncapped."""
+        joins. None: uncapped; 0: a W=0 round, which drafts no tree (each
+        request's next verify tree is its root alone)."""
+        ...
+
+
+class RootVerifyCaps(RoundCaps, Protocol):
+    """Round caps whose W=0 rounds' roots verify one row per request, on
+    the decode graphs that capture it (``EagleHarness.use_round_caps`` with
+    ``root_verify``). That verify's draft step keeps only its K/V, so its
+    round is W=0 too."""
+
+    def captures_root_verify(self, graph_bs: int) -> bool:
+        """Whether rounds replaying padded batch ``graph_bs``'s decode graph
+        may be W=0, so that it captures a one-row verify per request too."""
+        ...
+
+    def next_round_w0(self, *, bs: int, ctx_len: int, graph_bs: int) -> bool:
+        """Whether the decode round after a verify of ``bs`` requests' roots
+        on padded batch ``graph_bs`` at mean cached length ``ctx_len`` is W=0
+        (``round_cap``'s 0), committing nothing: where it is not, the roots
+        verify at the next width, whose draft step drafts that round."""
+        ...
+
+    def book_w0_round(self, *, bs: int) -> None:
+        """A decode round of ``bs`` requests is W=0 by its one-row verify
+        (``round_cap`` is not asked)."""
         ...
 
 
@@ -219,6 +245,12 @@ class EagleHarness(Eagle4):
     one or the finalize on the GPU. Otherwise (eager rounds, exec mode 2)
     ``finish_round`` launches depth 1, the host each next depth once its
     decision lands, and the finalize in ``complete_round``.
+
+    A W=0 round (round caps' cap 0: ``use_round_caps``) drafts no depth:
+    ``complete_round`` writes each request's root alone as its verify tree.
+    Under root-verifying caps the next forward verifies those roots one row
+    each, and its ``draft`` step keeps the draft cache current and drops its
+    outputs.
     """
 
     def __init__(self, *args, harness: EagleHarnessConfig, **kwargs) -> None:
@@ -249,8 +281,15 @@ class EagleHarness(Eagle4):
         # (``_forget_round_slots``), which published a verify_num.
         self._round_published = False
         # The per-round verify caps (use_round_caps; None: none, every batch
-        # of several requests verifies the full window).
+        # of several requests verifies the full window), and whether their
+        # W=0 rounds' roots verify one row each.
         self._round_caps: RoundCaps | None = None
+        self._root_verify = False
+        # The next forward's inputs are a W=0 round's root-only trees.
+        self._skip_inputs = False
+        # The forward verifies one row per request: its draft step drops its
+        # outputs, so its round is W=0.
+        self._kv_only_round = False
         # Recorded behind each depth the host launches (index 0: before depth 1).
         self._depth_done: list[torch.cuda.Event] = []
         # Runs a depth's decision beside its forward, which reads none of its outputs.
@@ -529,10 +568,12 @@ class EagleHarness(Eagle4):
             file_group=file_group,
         )
 
-    def use_round_caps(self, caps: RoundCaps) -> bool:
+    def use_round_caps(self, caps: RoundCaps, *, root_verify: bool = False) -> bool:
         """Cap each later tree round's verify at ``caps``' and let a batch
         verify packed at the narrower widths too. Returns whether it took
         them; where it cannot, it logs why and rounds keep the full window.
+        With ``root_verify`` (``caps`` a ``RootVerifyCaps``) the decode graphs
+        whose rounds may be W=0 also capture a one-row verify per request.
 
         Raises:
             RuntimeError: The decode graphs, which capture the widths, are
@@ -552,12 +593,15 @@ class EagleHarness(Eagle4):
             missing = "the policy kernels do not read a verify cap"
         elif not self.tree_spec.packed_tree_verify_supported:
             missing = "the target's attention does not pack a batch's verify"
+        elif root_verify and not self.tree_spec.root_verify_supported:
+            missing = "the target's attention does not verify a root alone"
         if missing is not None:
             logger.warning(
                 f"EAGLE-Harness round verify caps: {missing}; running without them"
             )
             return False
         self._round_caps = caps
+        self._root_verify = root_verify
         # The executor copies reads_mean_context_len once, after bind_tree.
         self.input_buffers.reads_mean_context_len = True
         return True
@@ -622,6 +666,8 @@ class EagleHarness(Eagle4):
                 (max_bs, self.policy.verify_num_limit), **float32
             ),
             "top_index": torch.zeros((max_bs, self.policy.verify_num_limit), **int64),
+            # A W=0 round's verify_num: the root alone.
+            "root_verify_num": torch.ones((1,), dtype=torch.int32, device=device),
         }
         # Depth 1's frontier: the root's children, pool nodes 1..K.
         self._root_children = (torch.arange(topk, device=device) + 1).repeat(max_bs, 1)
@@ -637,7 +683,8 @@ class EagleHarness(Eagle4):
     def draft(self, draft_input: EagleDraftInput) -> torch.Tensor:
         """The round's first step, the root's children and depth 1's lanes; the
         next round's inputs are the root alone until ``finish_round`` writes
-        the tree."""
+        the tree. After a one-row verify (W=0 rounds' roots) the step only
+        keeps its K/V."""
         bs = draft_input.accept_lengths.shape[0]
         k = self.lanes_per_request
         pool, state = self._pool, self._round
@@ -647,6 +694,14 @@ class EagleHarness(Eagle4):
 
         frontier = self._accepted_frontier(bs, draft_input)
         narrowing = AcceptedPrefixPublisher(self.attn_backend, frontier)
+        if self._root_verify and self._graph_query_tokens == bs:
+            # Its round is W=0 (_kv_only_round), whose tree is the root alone.
+            self._run_first_step(bs, draft_input, narrowing)
+            pool["tokens"][:bs, 0] = next_tokens[:, 0]
+            state["rows"][:bs].copy_(
+                self.input_buffers.state_write_req_pool_indices_buf[:bs]
+            )
+            return next_tokens
         logits_output, _ = self._run_first_step(bs, draft_input, narrowing)
 
         # Depth 1: the root's K best children (head softmax, best first).
@@ -720,7 +775,7 @@ class EagleHarness(Eagle4):
                 "EAGLE-Harness decode graph replayed before finish_round took "
                 "the round the last replay launched"
             )
-        self._open_round(bs, graph_bs, num_extends=0)
+        self._open_round(bs, graph_bs, num_extends=0, kv_only=False)
         stream, round_stream = torch.cuda.current_stream(), self._round_stream
         round_stream.wait_stream(stream)
         with torch.cuda.stream(round_stream):
@@ -743,13 +798,18 @@ class EagleHarness(Eagle4):
         graphs then replay too (None: the forward ran eagerly, and so do the
         depths). Batch statistics (work deltas, the verify ranking) read only
         the live rows. The round draws its children when a request samples.
+        A W=0 round launches nothing (``complete_round`` writes its roots).
         """
         bs = ctx.bs
         launched, self._launched_rows = self._launched_rows, None
+        kv_only, self._kv_only_round = self._kv_only_round, False
         if bs == 0 or self.input_buffers.all_extends_mid_chunk:
             return
+        skip = False
         if launched is None:
-            self._open_round(bs, graph_bs, num_extends=ctx.num_extends)
+            skip = self._open_round(
+                bs, graph_bs, num_extends=ctx.num_extends, kv_only=kv_only
+            )
         elif launched != graph_bs:
             raise RuntimeError(
                 f"EAGLE-Harness decode graph at {launched} rows launched a round "
@@ -763,8 +823,10 @@ class EagleHarness(Eagle4):
             graph_bs=graph_bs,
             sampled=self._round_sampled,
             chained=chained,
+            skip=skip,
         )
-        if launched is not None:
+        self._skip_inputs = skip
+        if launched is not None or skip:
             return
         self._round_stream.wait_stream(pending.stream)
         with torch.cuda.stream(self._round_stream):
@@ -778,13 +840,17 @@ class EagleHarness(Eagle4):
                 self._launch_depth(pending, 1)
                 self._advance(pending, pause_before_wait=True)
 
-    def _open_round(self, bs: int, graph_bs: int | None, *, num_extends: int) -> None:
+    def _open_round(
+        self, bs: int, graph_bs: int | None, *, num_extends: int, kv_only: bool
+    ) -> bool:
         """Before a round's depth 1, on the forward's stream: refuse it when it
         could reach a depth its padded batch did not capture, count it (exec
         mode 2: book its measurement), and write its live requests and sampled
         flag (on change). Under round caps a prefill-only round joins the
         decode batch an earlier round drafted, whose verify reads both rounds'
-        trees: the ``verify_num`` its publish overwrites is carried."""
+        trees: the ``verify_num`` its publish overwrites is carried. Returns
+        whether the round is W=0 (cap 0, or ``kv_only``: its forward's one-row
+        verify drafted nothing); the policy never sees those rounds."""
         if graph_bs is not None:
             self._check_round_graphs(bs, graph_bs)
         slots = frozenset(self.input_buffers.req_pool_indices_host[:bs])
@@ -793,13 +859,14 @@ class EagleHarness(Eagle4):
         if joins:
             if self._round_published:
                 self._carried_verify_num = max(
-                    self._carried_verify_num, self._wait_verify_num()
+                    self._carried_verify_num, self._last_verify_num()
                 )
             self._round_slots |= slots
         else:
             self._round_slots = slots
             self._carried_verify_num = 0
         measurement = self.measurement
+        skip = False
         if measurement is not None:
             if num_extends > 0:
                 measurement.on_extend()
@@ -808,19 +875,28 @@ class EagleHarness(Eagle4):
         else:
             verify_cap = None
             if caps is not None:
-                # A joined batch may still count a request that finished since
-                # its decode round: slots leave only when rewritten or reset.
-                verify_cap = caps.round_cap(
-                    bs=bs,
-                    batch=len(self._round_slots),
-                    ctx_len=self.input_buffers.mean_context_len,
-                    graph_bs=graph_bs,
-                    num_extends=num_extends,
-                )
-            self.policy.next_round(bs, verify_cap=verify_cap)
-            self._round_published = True
+                if kv_only:
+                    caps.book_w0_round(bs=bs)
+                    verify_cap = 0
+                else:
+                    # A joined batch may still count a request that finished
+                    # since its decode round: slots leave only when rewritten
+                    # or reset.
+                    verify_cap = caps.round_cap(
+                        bs=bs,
+                        batch=len(self._round_slots),
+                        ctx_len=self.input_buffers.mean_context_len,
+                        graph_bs=graph_bs,
+                        num_extends=num_extends,
+                    )
+            skip = verify_cap == 0
+            if not skip:
+                self.policy.next_round(bs, verify_cap=verify_cap)
+                self._round_published = True
             if self._round_stats is not None:
-                width = chain_table_width(self.harness.chain_width_table, bs)
+                width = (
+                    0 if skip else chain_table_width(self.harness.chain_width_table, bs)
+                )
                 line = self._round_stats.record(bs, width, num_extends > 0)
                 if line is not None:
                     logger.info(line)
@@ -831,6 +907,7 @@ class EagleHarness(Eagle4):
         if self._round_sampled != self._live_sampled:
             state["sampled"].fill_(self._round_sampled)
             self._live_sampled = self._round_sampled
+        return skip
 
     def _check_round_graphs(self, bs: int, graph_bs: int) -> None:
         """Refuse a round of ``bs`` requests on padded batch ``graph_bs`` that
@@ -870,6 +947,7 @@ class EagleHarness(Eagle4):
         """Draft the rest of the pending round, then rank its pool and write
         its verify tree into the next round's inputs (a device-chained round
         does all this on the GPU), and order the forward's stream after it.
+        A W=0 round writes its roots instead (``_write_root_tree``).
 
         The rest runs on the round stream, so the inputs and attention
         metadata the next forward queued on the forward's stream since
@@ -879,8 +957,13 @@ class EagleHarness(Eagle4):
         if pending is None:
             return
         self._pending = None
+        if pending.skip:
+            # No depth ordered the round stream after draft's pool writes.
+            self._round_stream.wait_stream(pending.stream)
         with torch.cuda.stream(self._round_stream):
-            if not pending.chained:
+            if pending.skip:
+                self._write_root_tree(pending.bs)
+            elif not pending.chained:
                 self._advance(pending, pause_before_wait=False)
                 if pending.graph_bs is not None:
                     self._finalize_graphs[(pending.graph_bs, pending.sampled)].replay()
@@ -907,11 +990,14 @@ class EagleHarness(Eagle4):
         tree's nodes come first, so the rows past them are never accepted
         and need no forward. A batch verifies at those widths per request,
         packed, under round caps alone (``use_round_caps``), else at the full
-        window, as do the rounds ``_verify_full_only`` names."""
+        window, as do the rounds ``_verify_full_only`` names. Root-verifying
+        caps add one row per request where the batch's rounds may be W=0."""
         full = bs * self.spec_num_tokens
         if (bs != 1 and self._round_caps is None) or self._verify_full_only():
             return (full,)
         widths = []
+        if self._root_verify and self._round_caps.captures_root_verify(bs):
+            widths.append(bs)
         width = bs * _MIN_VERIFY_WIDTH
         while width < full:
             widths.append(width)
@@ -960,8 +1046,10 @@ class EagleHarness(Eagle4):
         the last round's alone: a request whose tree that round did not draft
         (another request's round ran since, or an admission, a retraction
         restore or a recapture reset its slot: ``_forget_round_slots``)
-        verifies the full window, and so does its batch."""
+        verifies the full window, and so does its batch. W=0 rounds' roots
+        verify one row each while the next round stays W=0 (``next_round_w0``)."""
         capacities = self.decode_graph_query_capacities(padded_bs)
+        self._kv_only_round = False
         if len(capacities) == 1:
             return capacities[0]
         # An idle replay (no request) reads no tree, and no round may have
@@ -969,20 +1057,37 @@ class EagleHarness(Eagle4):
         if actual_bs > 0 and self._round_slots.issuperset(
             self.input_buffers.req_pool_indices_host[:actual_bs]
         ):
-            verify_num = max(self._carried_verify_num, self._wait_verify_num())
+            verify_num = max(self._carried_verify_num, self._last_verify_num())
             rows = next(c for c in capacities if c >= padded_bs * verify_num)
+            if rows == padded_bs and not self._round_caps.next_round_w0(
+                bs=actual_bs,
+                ctx_len=self.input_buffers.mean_context_len,
+                graph_bs=padded_bs,
+            ):
+                # The next round drafts, from this forward's draft step,
+                # which a one-row verify drops.
+                rows = capacities[1]
             if self._round_stats is not None:
                 self._round_stats.record_verify(verify_num, rows // padded_bs)
         else:
             rows = capacities[-1]
         width = rows // padded_bs
+        self._kv_only_round = width == 1
         self._verify_query_width = width
         # One request's rows sit where the window's do: its commit reads them
-        # as the full window's.
+        # as the full window's. One row is the backends' root verify
+        # (root_verify_decode_supported), which reads its width.
         ctx.attn_backend.set_verify_query_width(
-            None if width == self.spec_num_tokens or padded_bs == 1 else width
+            None
+            if width == self.spec_num_tokens or (padded_bs == 1 and width > 1)
+            else width
         )
         return rows
+
+    def _last_verify_num(self) -> int:
+        """The last round's ``verify_num``: 1 for a W=0 round (its trees are
+        the roots alone; it published none)."""
+        return 1 if self._skip_inputs else self._wait_verify_num()
 
     def _wait_verify_num(self) -> int:
         """The pending inputs' tree's ``verify_num``, which its finalize
@@ -1431,6 +1536,24 @@ class EagleHarness(Eagle4):
                 live_rows,
                 policy.verify_num,
             )
+
+    def _write_root_tree(self, bs: int) -> None:
+        """A W=0 round's finalize: each live request's verify tree is its
+        root (pool node 0) alone. It publishes no draft q: a sampled root
+        without children verifies from p' alone, as a plain decode samples."""
+        pool, state = self._pool, self._round
+        top_index = state["top_index"][:bs]
+        top_index[:, 0].zero_()
+        eagle_harness_write_verify_tree(
+            top_index,
+            pool["tokens"][:bs],
+            pool["prev"][:bs],
+            state["rows"][:bs],
+            self.runtime_states.future_input_map,
+            self.runtime_states.future_parent_map,
+            state["live_rows"],
+            state["root_verify_num"],
+        )
 
 
 def pad_verify_rows(

@@ -1066,6 +1066,9 @@ class ModelExecutor:
         self.tree_spec.packed_tree_verify_supported = (
             self.attn_backend.packed_tree_verify_supported()
         )
+        self.tree_spec.root_verify_supported = (
+            self.attn_backend.root_verify_decode_supported()
+        )
         self.drafter.bind_tree(self.tree_spec)
         self.input_buffers.reads_mean_context_len = self.drafter.reads_mean_context_len
 
