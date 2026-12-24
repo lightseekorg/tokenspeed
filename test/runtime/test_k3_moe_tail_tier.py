@@ -389,19 +389,20 @@ def test_owned_rows_inject_the_decode_junction_columns(monkeypatch):
     assert torch.all(shared[:, :4] == 1) and torch.all(shared[:, 6:] == 1)
 
 
+@pytest.mark.parametrize("m", [512, 2048])
 @pytest.mark.parametrize("served", [False, True])
 @pytest.mark.parametrize("block_write_idx", [-1, 3])
 def test_up_proj_inject_ar_keeps_owned_rows_in_the_decode_junction(
-    monkeypatch, served, block_write_idx
+    monkeypatch, served, block_write_idx, m
 ):
     comm = _shared_output_comm()
     comm.up_proj = SimpleNamespace(
         shard_slice=(4, 2), weight=torch.full((2, 3), 2, dtype=torch.bfloat16)
     )
     monkeypatch.setattr(
-        mod.K3AttnComm, "attnres_junction", SimpleNamespace(max_rows=1024)
+        mod.K3AttnComm, "attnres_junction", SimpleNamespace(max_rows=2048)
     )
-    m = 512
+    monkeypatch.setattr(mod.K3MoeTailComm, "_multimem_group_name", "moe_tp8")
     latent = torch.ones(m, 3, dtype=torch.bfloat16)
     shared = torch.ones(m, 16, dtype=torch.bfloat16)
     rows, hidden, reduced = torch.zeros(64, 16), torch.zeros(m, 16), torch.zeros(m, 16)
@@ -419,9 +420,11 @@ def test_up_proj_inject_ar_keeps_owned_rows_in_the_decode_junction(
     )
     owned_mix = Mock(return_value=(rows, hidden) if served else None)
     all_reduce = Mock(return_value=reduced)
+    multimem = Mock(return_value=reduced)
     monkeypatch.setattr(mod.K3AttnComm, "mix_owned_rows", owned_mix)
     monkeypatch.setattr(mod.K3AttnComm, "mix_rows", Mock(side_effect=AssertionError))
     monkeypatch.setattr(mod, "all_reduce", all_reduce)
+    monkeypatch.setattr(mod, "multimem_all_reduce_staged", multimem)
     output = comm.up_proj_inject_ar(
         latent, shared, None, attention_mix=None, next_mix=next_mix
     )
@@ -438,9 +441,17 @@ def test_up_proj_inject_ar_keeps_owned_rows_in_the_decode_junction(
     if served:
         assert output == (rows, hidden, None)
         all_reduce.assert_not_called()
+        multimem.assert_not_called()
+    elif m > 1024:
+        # The staged reduce's output is copied out of the reused staging buffer.
+        all_reduce.assert_not_called()
+        assert multimem.call_args.args == (shared, "moe_tp8")
+        torch.testing.assert_close(output, reduced, rtol=0, atol=0)
+        assert output.data_ptr() != reduced.data_ptr()
     else:
         assert output is reduced
         assert all_reduce.call_args.args[0].data_ptr() == shared.data_ptr()
+        multimem.assert_not_called()
 
 
 @pytest.mark.parametrize("served", [False, True])

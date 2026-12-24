@@ -1587,6 +1587,11 @@ class K3MoeTailComm:
             )
             if mixed is not None:
                 return (*mixed, None)
+            if num_tokens > _MULTIMEM_AR_MIN_TOKENS:
+                # The next layer reuses the symmetric staging buffer.
+                return multimem_all_reduce_staged(
+                    shared_partial, self._multimem_group_name
+                ).clone()
             return all_reduce(shared_partial, self.mapping.moe.tp_ep_group)
         if num_tokens > _MULTIMEM_AR_MIN_TOKENS and next_mix is not None:
             windows = K3AttnComm.row_windows(
