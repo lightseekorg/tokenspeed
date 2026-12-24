@@ -490,19 +490,19 @@ class MuseIrisState:
         self.owned_gate: torch.Tensor | None = None
         # Expert TP stages raw routes separately from the producer buffer.
         self.owned_route_max_rows = owned_route_max_rows
-        # Expert TP8 completes routes on token owners, normalizes there and
-        # gathers the 8x smaller sums once the route all-reduce outgrows the
-        # Lamport two-shot (44 rows). Below that the all-reduce plus replicated
-        # norm stays faster (measured in 8-rank graph replay on MI350X). The
-        # start is tied to the two-shot capacity on purpose:
-        # retuning LAMPORT_TWO_SHOT_MAX_ELEMENTS means re-measuring it.
-        self.route_scatter_min_rows: int | None = (
-            self.reduction.lamport_two_shot_max_numel
-            // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH)
-            + 1
-            if self.world_size == 8 and self.reduction.lamport_two_shot_max_numel
-            else None
-        )
+        # The TP4 owner path beat the ordinary all-reduce in MI355X graph
+        # replay from 44 rows through the one-shot gather limit (172).
+        # At TP8, switch when the routes outgrow the Lamport two-shot.
+        # Retuning that capacity means remeasuring the TP8 crossover.
+        self.route_scatter_min_rows: int | None = None
+        if self.world_size == 4 and enable_lamport:
+            self.route_scatter_min_rows = 44
+        elif self.world_size == 8 and self.reduction.lamport_two_shot_max_numel:
+            self.route_scatter_min_rows = (
+                self.reduction.lamport_two_shot_max_numel
+                // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH)
+                + 1
+            )
         self.owned_route_input = (
             peers.ctx.empty(
                 (owned_route_max_rows, _MUSE_TOPK, _MUSE_ROUTE_WIDTH),
@@ -2907,15 +2907,14 @@ class MuseIrisState:
         return output
 
     def can_reduce_scatter_routed_rmsnorm_sum_all_gather(self, rows: int) -> bool:
-        """Whether expert TP8 completes ``rows`` tokens' routes on their owners.
+        """Whether expert TP completes ``rows`` tokens' routes on their owners.
 
         Depends only on the row count and prepared capacity, so every rank
         decides alike; a producer may then write into
         ``acquire_owned_route_input`` before the reduction.
         """
         return (
-            self.world_size == 8
-            and self.reduction.lamport_region is not None
+            self.reduction.lamport_region is not None
             and self.route_scatter_min_rows is not None
             and self.route_scatter_min_rows <= rows < _MUSE_OWNED_MIN_ROWS
             and rows <= self.owned_route_max_rows
@@ -2937,7 +2936,7 @@ class MuseIrisState:
         ``routes`` holds this rank's canonical partial routes
         ``[rows * 8, 4096]``, ideally written into ``acquire_owned_route_input``.
         ``reduce_scatter_owned_routes`` completes each owner's
-        ceil(rows / 8) tokens; the owner applies the routed RMSNorm and
+        ceil(rows / world_size) tokens. The owner applies the routed RMSNorm and
         weighted sum in the portable path's order (equal up to BF16
         rounding) and the BF16 ``[rows, 4096]`` sums are gathered through
         the Lamport one-shot mailbox into independent storage.
@@ -2979,10 +2978,9 @@ class MuseIrisState:
     def warmup_reduce_scatter_routed_rmsnorm_sum_all_gather(
         self, norm_weight: torch.Tensor, eps: float, weight_offset: float
     ) -> None:
-        """Compile the owner-side route norm and gather without running it.
+        """Compile both kernels for owner-side route completion.
 
-        Startup's warmup prefill takes owned rows, and decode capture may not
-        reach the row window, so the first such batch would compile it.
+        A small startup prefill and decode capture can both miss this window.
         """
         rows = self.route_scatter_min_rows
         if rows is None or not self.can_reduce_scatter_routed_rmsnorm_sum_all_gather(
@@ -2990,8 +2988,16 @@ class MuseIrisState:
         ):
             return
         device = self.all_reduce.device
+        owned = self.owned_route_output[: triton.cdiv(rows, self.world_size)]
+        self._launch_route_scatter(
+            self.owned_route_input[:rows],
+            owned,
+            rows,
+            exit_wait=True,
+            compile_only=True,
+        )
         self._launch_route_sum_gather(
-            self.owned_route_output[: triton.cdiv(rows, self.world_size)],
+            owned,
             torch.empty((rows, _MUSE_TOPK), dtype=torch.float32, device=device),
             norm_weight,
             torch.empty((rows, _MUSE_ROUTE_WIDTH), dtype=torch.bfloat16, device=device),

@@ -207,11 +207,14 @@ The attention output returns to the token owners either as per-rank partial
 projections reduce-scattered by row, or, with `all_to_all_heads_to_owners`, as
 each rank's heads of the owner's rows, which the owner projects through the
 whole output weight.
-With expert TP8 (EP1), batches whose routes outgrow the Lamport two-shot
-all-reduce (44 rows) and stay below the owned-row cutoff reduce-scatter each
-token's raw routes onto its owner through the owned-row route staging,
-normalize them there, and gather the 8x smaller sums through the Lamport
-one-shot mailbox. With Muse's output-column-split down copy, owned-row batches
+
+With EP1, batches of 44–172 rows at expert TP4 and 44–191 rows at expert TP8
+reduce-scatter each token's eight routes onto its owner. Each owner normalizes
+and weights its routes. The ranks gather the sums through the Lamport one-shot
+mailbox. At TP4 the one-shot limit is 43 sums per owner, so batches of 173–191
+rows keep the route all-reduce. Fusing the weighted sum can change BF16 rounding.
+
+With Muse's output-column-split down copy, owned-row batches
 instead gather the sorted MXFP4 intermediate slices, and ranks add their FP32
 partial sums of squares in rank order for the routed RMSNorm. Per-program flags
 pair the same tokens on every rank in each phase. Each kernel's entry wait
@@ -229,8 +232,8 @@ window. Prefill, the QKVG all-to-all rows, INT8 payloads, draft taps, the
 column-split intermediate exchange and each forward's last gather keep their
 exit waits.
 
-Batches below the reduce-scatter range complete their routes column-owned in
-one launch, with its own mailboxes and per-(token, owner) stages: rank q sums
+At TP8, batches below the reduce-scatter range complete their routes by column
+in one launch with its own mailboxes and per-(token, owner) stages. Rank q sums
 the partials of columns [512q, 512q + 512) of every route and publishes them
 with their partial sums of squares, then every rank normalizes, weights,
 and sums all columns.

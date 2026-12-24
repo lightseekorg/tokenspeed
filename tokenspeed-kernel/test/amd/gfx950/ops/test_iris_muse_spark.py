@@ -3230,16 +3230,13 @@ def _muse_lamport_two_shot_order_worker(rank, world_size, device):
 
 
 def _muse_tp_route_scatter_worker(rank, world_size, device):
-    """Expert TP8 completes decode routes on token owners and gathers the sums.
+    """Expert TP completes decode routes on token owners and gathers the sums.
 
-    Owners sum routes in rank order, as the TP8 Lamport two-shot does, so the
-    completed routes match that all-reduce bit for bit; the owner's fused
-    weighted accumulation keeps the sums within BF16 rounding of the portable
-    routed norm. One graph interleaves row counts with and without padding
-    owners, a route source already in the staging buffer and one that is
-    copied there, an owned prefill reduce-scatter that shares the staging
-    buffer and flags, and a Lamport one-shot all-reduce that shares the
-    gather's mailbox; one rank is delayed in each replay.
+    Owners sum routes in rank order, then fuse normalization and weighting.
+    The sums agree with the portable routed norm within BF16 rounding.
+    One graph interleaves direct and staged routes, a prefill reduce-scatter
+    that shares the staging buffer and flags, and a Lamport one-shot
+    all-reduce that shares the gather's mailbox. Delay one rank per replay.
     """
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         iris_arch_policy,
@@ -3250,6 +3247,9 @@ def _muse_tp_route_scatter_worker(rank, world_size, device):
     )
     from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
         iris_fused_routed_rmsnorm_sum_lamport_allgather,
+    )
+    from tokenspeed_kernel.ops.communication._iris.reduce_scatter import (
+        iris_pull_reduce_scatter,
     )
     from tokenspeed_kernel.ops.moe import routed_input_scale_rmsnorm_sum
     from utils import assert_no_triton_compile
@@ -3268,14 +3268,12 @@ def _muse_tp_route_scatter_worker(rank, world_size, device):
         all_reduce=None,
         device=device,
     )
-    if world_size != 8:
-        # Only the TP8 crossover was measured.
-        return
-    # The window ends where owned rows take over.
+    # At TP4 the one-shot gather limit comes before the owned-row cutoff.
+    last = 172 if world_size == 4 else 191
     assert [
         state.can_reduce_scatter_routed_rmsnorm_sum_all_gather(rows)
-        for rows in (43, 44, 49, 191, 192)
-    ] == [False, True, True, True, False]
+        for rows in (43, 44, last, last + 1)
+    ] == [False, True, True, False]
     norm = torch.linspace(-0.25, 0.25, 4096, device=device).bfloat16()
     state.warmup_reduce_scatter_routed_rmsnorm_sum_all_gather(norm, 1e-5, 1.0)
 
@@ -3336,8 +3334,8 @@ def _muse_tp_route_scatter_worker(rank, world_size, device):
     plain = torch.empty(capacity * 8, 4096, dtype=torch.bfloat16, device=device)
     weights = [torch.empty(capacity, 8, device=device) for _ in range(2)]
     # The first call reads the staging buffer in place, the second copies in.
-    # At 49 rows the last owner has no token; two such calls run back to back.
-    for index, counts in enumerate(((64, 44), (128, 191), (49, 49))):
+    # At 49 rows the last owner is padded at TP4 and empty at TP8.
+    for index, counts in enumerate(((64, 44), (128, last), (49, 49))):
         staged_rows, copied_rows = counts
 
         def update(phase):
@@ -3406,13 +3404,9 @@ def _muse_tp_route_scatter_worker(rank, world_size, device):
             )
 
         update(0)
-        if index == 0:
-            # Startup's compile-only warmup covers the gather.
-            with assert_no_triton_compile(
-                iris_fused_routed_rmsnorm_sum_lamport_allgather
-            ):
-                check(run(), 0)
-        else:
+        with assert_no_triton_compile(
+            iris_pull_reduce_scatter, iris_fused_routed_rmsnorm_sum_lamport_allgather
+        ):
             check(run(), 0)
         torch.cuda.synchronize()
         dist.barrier()
@@ -4384,10 +4378,8 @@ _MUSE_REPLAY_CHECKS = (
         _muse_intermediate_exchange_worker, "nccl", id="intermediate_exchange"
     ),
 )
-# At TP4 these checks only build the state, as every other TP4 check does: the
-# route scatter returns, and the sliding tail's one TP4 assertion (no tail
-# region) does not depend on its first epoch.
-_MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"}
+# TP4 has no sliding tail region, so there is no first epoch to vary.
+_MUSE_TP8_ONLY_CHECKS = {"sliding_attention_tail_epoch_wrap"}
 
 
 @pytest.mark.parametrize(

@@ -262,6 +262,39 @@ def test_settings_include_the_draft_checkpoint_identity(construction, tmp_path):
     assert target_only.deployment_id != with_draft.deployment_id
 
 
+@pytest.mark.parametrize("for_peer", [False, True], ids=["l3", "peer"])
+def test_muse_tp4_cache_identity_separates_route_owners(
+    construction, for_peer, request
+):
+    from test.runtime.test_muse_spark_monokernel_seam import _config
+
+    from tokenspeed_kernel.platform import ArchVersion, Platform, current_platform
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+
+    args, model, _, kwargs = construction
+    original = current_platform()
+    request.addfinalizer(lambda: Platform.override(original))
+
+    def identities():
+        # On CDNA3 these same launch options keep the route all-reduce.
+        for minor in (4, 5):
+            Platform.override(
+                replace(original, vendor="amd", arch_version=ArchVersion(9, minor))
+            )
+            yield cache_deployment_id(args, model, None, for_peer=for_peer, **kwargs)
+
+    args.mapping = Mapping(rank=0, world_size=4, moe_tp_size=4, moe_ep_size=1)
+    assert len(set(identities())) == 1
+    model.hf_config = _config()
+    assert len(set(identities())) == 2
+    args.batch_invariant_collectives = True
+    assert len(set(identities())) == 1
+    args.batch_invariant_collectives = False
+    args.mapping = Mapping(rank=0, world_size=4, moe_tp_size=1, moe_ep_size=4)
+    assert len(set(identities())) == 1
+
+
 def test_settings_separate_the_qsa_bf16_prefill_scratch(construction):
     args, model, _, factory_kwargs = construction
     # Off, the producer facts are those of a build without the option, so

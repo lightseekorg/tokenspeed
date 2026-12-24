@@ -22,7 +22,13 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+from tokenspeed_kernel.platform import current_platform
 from transformers.configuration_utils import PretrainedConfig
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.utils.server_args import ServerArgs
 
 FULL_ATTENTION = "full_attention"
 SLIDING_ATTENTION = "sliding_attention"
@@ -158,6 +164,20 @@ class MuseSparkConfig(PretrainedConfig):
         kwargs["architectures"] = ["MuseSparkForConditionalGeneration"]
         kwargs["tie_word_embeddings"] = False
         super().__init__(**kwargs)
+
+    def uses_tp4_route_owners(self, args: ServerArgs) -> bool:
+        """Whether this deployment can produce KV with TP4 route owners."""
+        mapping = args.mapping
+        assert mapping is not None
+        return (
+            mapping.attn.tp_size == mapping.moe.tp_size == 4
+            and mapping.moe.ep_size == 1
+            and self.moe_hidden_size == 4096
+            and self.num_experts_per_tok == 8
+            and not args.force_deterministic_rsag
+            and not args.batch_invariant_collectives
+            and current_platform().is_cdna4
+        )
 
     def uses_rope(self, layer_id: int) -> bool:
         """Return whether zero-based decoder layer ``layer_id`` applies interleaved RoPE."""

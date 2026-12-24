@@ -4221,8 +4221,8 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 state.all_reduce.device,
             )
         if owned_route_max_rows:
-            # Startup may never run a batch in the expert TP8 owner-side
-            # window; every layer shares the routed norm's eps and center.
+            # Startup may skip the owner-side route window. Every layer
+            # shares the routed norm's eps and center.
             norm = self.model.layers[0].mlp.post_expert_norm
             state.warmup_reduce_scatter_routed_rmsnorm_sum_all_gather(
                 norm.weight, norm.eps, norm.weight_offset
