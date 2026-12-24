@@ -1250,11 +1250,13 @@ if platform.is_amd:
         signatures=_DENSE16_SIGNATURES,
         priority=Priority.SPECIALIZED,
         traits={
-            # Absorbed MLA q/v projections, K-major w_kc / w_vc; others use torch.bmm.
-            "batch": frozenset({12}),
+            # Absorbed MLA q/v projections, K-major w_kc / w_vc; others use
+            # torch.bmm: 12 heads of 128-wide q_nope (Kimi K3) and 16 heads
+            # of 256-wide q_nope (GLM-5.3-Flash TP4) against a 512 latent.
+            "batch": frozenset({12, 16}),
             "m": frozenset(range(1, 65)),
             "n": frozenset({128, 512}),
-            "k": frozenset({128, 512}),
+            "k": frozenset({128, 256, 512}),
             "a_inner_stride_one": frozenset({True}),
             "b_n_stride_one": frozenset({False}),
             "out_dtype": frozenset({torch.bfloat16}),

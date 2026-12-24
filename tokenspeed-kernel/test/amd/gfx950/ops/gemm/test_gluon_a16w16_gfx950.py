@@ -31,6 +31,7 @@ from utils import (
     assert_warmup_covers,
     compiled_kernels,
     is_cdna4,
+    recorded_triton_launches,
 )
 
 if not is_cdna4():
@@ -954,6 +955,74 @@ def test_absorbed_query_bmm_row_count_does_not_recompile() -> None:
         run(rows)
     with assert_no_triton_compile(gluon_mm_a16w16_medium_gfx950):
         for rows in (3, 5, 8, 9, 15, 24, 33, 48, 61, 64):
+            run(rows)
+
+
+def _glm53_absorbed_query_operands(rows: int, integer: bool = False):
+    """GLM-5.3-Flash TP4's absorption: q_nope [16, rows, 256] (a view of q's
+    rows), the K-major w_kc operand [16, 512, 256] and the query buffer
+    [rows, 16, 576] whose 512 latent channels it fills."""
+    heads, nope, rope, latent = 16, 256, 64, 512
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+
+    def values(shape, scale):
+        if integer:
+            return torch.randint(-8, 9, shape, device="cuda", generator=generator)
+        return scale * torch.randn(shape, device="cuda", generator=generator)
+
+    q = values((rows, heads, nope + rope), 1.0).to(torch.bfloat16)
+    w_kc_t = values((heads, latent, nope), 0.05).to(torch.bfloat16)
+    query = torch.full(
+        (rows, heads, latent + rope), 7.0, device="cuda", dtype=torch.bfloat16
+    )
+    return q[..., :nope].transpose(0, 1), w_kc_t, query
+
+
+_GLM53_ABSORB_ROWS = (17, 24, 32, 33, 48, 64)
+
+
+def test_glm53_flash_absorbed_query_bmm_takes_the_grouped_decode_gemm() -> None:
+    """17-64 rows launch the grouped decode GEMM, which fills only the latent
+    channels with the BF16-rounded FP64 product of integer inputs (every FP32
+    partial sum is exact); 16 rows have no config and keep torch.bmm."""
+    for rows in _GLM53_ABSORB_ROWS:
+        q_nope, w_kc_t, query = _glm53_absorbed_query_operands(rows, integer=True)
+        with recorded_triton_launches() as launched:
+            bmm(q_nope, w_kc_t, out=query[..., :512].transpose(0, 1))
+        assert launched == ["gluon_mm_a16w16_medium_gfx950"], (rows, launched)
+        exact = torch.bmm(q_nope.double(), w_kc_t.double().transpose(1, 2))
+        actual = query[..., :512].transpose(0, 1)
+        assert torch.equal(
+            actual.view(torch.int16), exact.to(torch.bfloat16).view(torch.int16)
+        ), rows
+        assert torch.all(query[..., 512:] == 7.0)
+    q_nope, w_kc_t, query = _glm53_absorbed_query_operands(16)
+    with recorded_triton_launches() as launched:
+        bmm(q_nope, w_kc_t, out=query[..., :512].transpose(0, 1))
+    assert not launched
+
+
+@pytest.mark.parametrize("rows", _GLM53_ABSORB_ROWS)
+def test_glm53_flash_absorbed_query_bmm_matches_fp64_reference(rows: int) -> None:
+    q_nope, w_kc_t, query = _glm53_absorbed_query_operands(rows)
+    bmm(q_nope, w_kc_t, out=query[..., :512].transpose(0, 1))
+    expected = torch.bmm(q_nope.double(), w_kc_t.double().transpose(1, 2))
+    # One BF16 rounding of the FP32 sum: half a BF16 step.
+    torch.testing.assert_close(
+        query[..., :512].transpose(0, 1).double(), expected, atol=_ATOL, rtol=2**-8
+    )
+
+
+def test_glm53_flash_absorbed_query_bmm_row_count_does_not_recompile() -> None:
+    q_nope, w_kc_t, query = _glm53_absorbed_query_operands(64)
+
+    def run(rows):
+        bmm(q_nope[:, :rows], w_kc_t, out=query[:rows, :, :512].transpose(0, 1))
+
+    for rows in (17, 32, 33, 64):
+        run(rows)
+    with assert_no_triton_compile(gluon_mm_a16w16_medium_gfx950):
+        for rows in range(17, 65):
             run(rows)
 
 

@@ -2178,10 +2178,10 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # GLM-5.3-Flash TP4 KDA fused q|k|v|beta|f_a|g_a projection at 17-64
     # rows (speculative verify of 3-10 requests of six rows); fewer rows take
     # the GEMV. Per call in HIP-graph replay with cold weights on MI350X,
-    # against hipBLASLt: 14.4 / 15.3 / 16.4 us at 17 / 24 / 32 rows against
-    # 18.8 / 19.3 / 19.9, 17.0 / 16.3 / 18.0 at 33 / 40 / 48 rows (one 48-row
-    # tile: 32 rows and a 16-row tail) against 20.4 / 20.9 / 21.2, and
-    # 18.3 / 20.5 at 56 / 64 rows against 24.6 / 25.0.
+    # against hipBLASLt: 14.4 / 15.3 / 16.3 us at 17 / 24 / 32 rows against
+    # 18.4 / 19.1 / 19.6, 17.5 / 18.2 at 40 / 48 rows (one 48-row tile: 32
+    # rows and a 16-row tail) against 21.0 / 21.3, and 19.7 / 20.5 at 56 / 64
+    # rows against 24.5 / 25.2.
     (6416, 4096): {
         32: (32, 32, 128, 2, 2, 4, 1, 8),
         48: (32, 64, 128, 1, 4, 4, 2, 1, 16),
@@ -2709,6 +2709,15 @@ _GROUPED_DECODE_CONFIGS: dict[
         16: (16, 16, 256, 2, 2, 2, 1, 8),
         32: (16, 16, 256, 2, 2, 2, 1, 8),
         64: (32, 16, 256, 2, 2, 2, 1, 8),
+    },
+    # GLM-5.3-Flash TP4 absorbed MLA query: q_nope [M, 16, 256] against
+    # K-major w_kc, at 17-64 rows (speculative verify of 3-10 requests of
+    # six). Per call against torch.bmm (hipBLASLt) in HIP-graph replay with
+    # cold weights on MI350X: 6.1-6.5 against 7.9 us at 17-32 rows, 6.5-6.8
+    # against 8.3-8.6 at 33-64 (two 32-row tiles).
+    (16, 512, 256): {
+        32: (32, 32, 64, 2, 2, 4, 1, 8),
+        64: (32, 32, 64, 2, 2, 4, 1, 8),
     },
 }
 
