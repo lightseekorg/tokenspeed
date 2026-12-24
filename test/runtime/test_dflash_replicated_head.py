@@ -287,6 +287,142 @@ def test_dflash2_shared_topk_plan_agrees_across_ranks(
     assert decisions == [expected_fast_path, expected_fast_path]
 
 
+def test_dflash2_shared_head_fp8_fallback_with_replicated_attention_tp_rows(
+    monkeypatch,
+) -> None:
+    """When 1 < attn_tp_size < lm_head_tp_size, the full-logits fallback exchanges
+    replicated DP rows via all_reduce and still projects through model.fp8_head."""
+    from tokenspeed_kernel.ops.gemm import mv_fp8_weight
+
+    from tokenspeed.runtime.layers import logits_processor
+    from tokenspeed.runtime.layers.dense.fp8_weight_only import (
+        quantize_fp8_weight_rows,
+    )
+
+    tp_size, attn_tp_size, vocab, top_k, num_steps = 4, 2, 248, 4, 3
+    group = tuple(range(tp_size))
+    gen = torch.Generator().manual_seed(41)
+    weights = (torch.randn(vocab, _HIDDEN, generator=gen) * 0.25).bfloat16()
+    full_q, full_scale = quantize_fp8_weight_rows(weights)
+
+    heads = []
+    drafters = []
+    for rank in group:
+        head = ParallelLMHead(
+            vocab,
+            _HIDDEN,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            padding_size=64,
+            tp_rank=rank,
+            tp_size=tp_size,
+            tp_group=group,
+        )
+        head.requires_grad_(False)
+        head.weight_loader(head.weight, weights)
+        num_org = int(head.shard_indices.num_org_elements)
+        q, scale = quantize_fp8_weight_rows(head.weight[:num_org])
+        # Zero the 16-bit target head to ensure the fallback reads fp8_head.
+        head.weight.data.zero_()
+        processor = LogitsProcessor(
+            PretrainedConfig(vocab_size=vocab),
+            skip_all_gather=True,
+            tp_rank=rank,
+            tp_size=tp_size,
+            tp_group=group,
+            attn_tp_size=attn_tp_size,
+            dp_lm_head_tp=True,
+        )
+        assert processor._row_replicas == attn_tp_size
+        assert processor._row_replicas < processor.tp_size
+        drafter = _drafter(head, processor, draft_vocab_size=vocab, monokernel=False)
+        drafter.selector_top_k = top_k
+        drafter.draft_vocab_size = vocab
+        drafter.model.fp8_head = (q, scale)
+        drafter._configure_target_head()
+        drafter.candidate_logits_processor = processor
+        drafter._use_dp_shared_topk = drafter._plan_dp_shared_topk()
+        assert drafter._shares_dp_head is True
+        assert drafter._use_dp_shared_topk is False
+        heads.append((head, q, scale))
+        drafters.append(drafter)
+
+    for global_bs in ([2, 2, 1, 1], [2, 2, 0, 0]):
+        dp_hiddens = [
+            torch.randn(
+                global_bs[dp * attn_tp_size],
+                num_steps,
+                _HIDDEN,
+                generator=torch.Generator().manual_seed(300 + dp),
+                dtype=torch.bfloat16,
+            )
+            for dp in range(tp_size // attn_tp_size)
+        ]
+        # Reconstruct the all_reduced [sum(dp_counts) * num_steps, hidden] table.
+        reduced_rows = torch.cat([h.reshape(-1, _HIDDEN) for h in dp_hiddens], dim=0)
+        # Precompute each rank's padded FP8 shard logits for all_gather_single.
+        shard_logits = []
+        for head, q, scale in heads:
+            cols = int(head.num_embeddings_per_partition)
+            out = mv_fp8_weight(reduced_rows, q, scale)
+            if out.shape[1] < cols:
+                out = torch.nn.functional.pad(out, (0, cols - out.shape[1]))
+            shard_logits.append(out)
+        gathered_table = torch.cat(shard_logits, dim=0)
+
+        current_rank = 0
+        all_reduced_inputs: list[torch.Tensor] = []
+
+        def fake_all_reduce(tensor, pg):
+            assert pg == group
+            assert tensor.shape == reduced_rows.shape
+            all_reduced_inputs.append(tensor.clone())
+            return reduced_rows.clone()
+
+        def fake_all_gather_single(out, local, pg):
+            assert pg == group
+            assert out.shape == gathered_table.shape
+            torch.testing.assert_close(
+                local, shard_logits[current_rank], rtol=0, atol=0
+            )
+            out.copy_(gathered_table)
+
+        monkeypatch.setattr(logits_processor, "all_reduce", fake_all_reduce)
+        monkeypatch.setattr(
+            logits_processor, "all_gather_single", fake_all_gather_single
+        )
+
+        for rank in group:
+            current_rank = rank
+            dp = rank // attn_tp_size
+            proposal_hidden = dp_hiddens[dp]
+            cand_ids, cand_vals = drafters[rank]._dp_shared_candidates(
+                proposal_hidden, global_bs, global_bs
+            )
+            rows = global_bs[rank]
+            if rows == 0:
+                assert cand_ids.shape == (0, top_k)
+                assert cand_vals.shape == (0, top_k)
+                continue
+            ref_logits = mv_fp8_weight(
+                proposal_hidden.reshape(-1, _HIDDEN), full_q, full_scale
+            ).float()
+            expected_vals = torch.topk(ref_logits, top_k, dim=-1, sorted=True).values
+            actual_vals = cand_vals.sort(dim=-1, descending=True).values
+            torch.testing.assert_close(actual_vals, expected_vals, rtol=0, atol=0)
+            torch.testing.assert_close(
+                ref_logits.gather(-1, cand_ids), cand_vals, rtol=0, atol=0
+            )
+            assert (cand_ids.sort(dim=-1).values.diff(dim=-1) > 0).all()
+        assert len(all_reduced_inputs) == tp_size
+        torch.testing.assert_close(
+            torch.stack(all_reduced_inputs, dim=0).sum(dim=0),
+            reduced_rows,
+            rtol=0,
+            atol=0,
+        )
+
+
 @pytest.fixture
 def gather_shards(monkeypatch):
     """Substitute the one missing piece: the group collective.

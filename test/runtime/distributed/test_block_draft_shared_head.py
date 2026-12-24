@@ -470,6 +470,19 @@ def _fp8_fallback_worker(rank, rendezvous):
     full_q, full_scale = quantize_fp8_weight_rows(weights)
     from tokenspeed_kernel.ops.gemm import mv_fp8_weight
 
+    def assert_topk_matches_reference(
+        cand_ids: torch.Tensor,
+        cand_vals: torch.Tensor,
+        ref_logits: torch.Tensor,
+    ) -> None:
+        expected_vals = torch.topk(ref_logits, top_k, dim=-1, sorted=True).values
+        actual_vals = cand_vals.sort(dim=-1, descending=True).values
+        torch.testing.assert_close(actual_vals, expected_vals, rtol=0, atol=0)
+        torch.testing.assert_close(
+            ref_logits.gather(-1, cand_ids), cand_vals, rtol=0, atol=0
+        )
+        assert (cand_ids.sort(dim=-1).values.diff(dim=-1) > 0).all()
+
     for counts in ([2, 1], [2, 0], [0, 2]):
         rows = counts[rank]
         hgen = torch.Generator(device="cpu").manual_seed(100 + rank)
@@ -482,19 +495,7 @@ def _fp8_fallback_worker(rank, rendezvous):
         if rows:
             flat_h = proposal_hidden.reshape(rows * 3, hidden)
             ref_logits = mv_fp8_weight(flat_h, full_q, full_scale).float()
-            ref_vals, ref_ids = torch.topk(ref_logits, top_k, dim=-1, sorted=False)
-            # Sort both by descending score and ascending ID for exact comparison.
-            ref_order = torch.argsort(-ref_vals, dim=-1, stable=True)
-            cand_order = torch.argsort(-cand_vals, dim=-1, stable=True)
-            assert torch.equal(
-                cand_ids.gather(-1, cand_order), ref_ids.gather(-1, ref_order)
-            )
-            torch.testing.assert_close(
-                cand_vals.gather(-1, cand_order),
-                ref_vals.gather(-1, ref_order),
-                rtol=0,
-                atol=0,
-            )
+            assert_topk_matches_reference(cand_ids, cand_vals, ref_logits)
         # Poison the 16-bit target head and verify the fallback still uses fp8_head.
         if counts == [2, 1]:
             saved = head.weight.data.clone()
@@ -507,7 +508,8 @@ def _fp8_fallback_worker(rank, rendezvous):
             assert torch.equal(cand_vals_2, cand_vals)
         dist.barrier()
 
-    # Also verify the attn_tp_size=2 (_row_replicas=2) full-logits fallback uses fp8_head.
+    # Also verify the in-group attn_tp_size == tp_size (_row_replicas == tp_size)
+    # full-logits fallback uses fp8_head without row exchange.
     replicated_processor = LogitsProcessor(
         PretrainedConfig(vocab_size=vocab),
         skip_all_gather=True,
@@ -517,6 +519,7 @@ def _fp8_fallback_worker(rank, rendezvous):
         attn_tp_size=2,
         dp_lm_head_tp=True,
     )
+    assert replicated_processor._row_replicas == replicated_processor.tp_size
     drafter.candidate_logits_processor = replicated_processor
     drafter._use_dp_shared_topk = drafter._plan_dp_shared_topk()
     assert drafter._use_dp_shared_topk is False
@@ -531,16 +534,7 @@ def _fp8_fallback_worker(rank, rendezvous):
     ref_logits = mv_fp8_weight(
         shared_hidden.reshape(6, hidden), full_q, full_scale
     ).float()
-    ref_vals, ref_ids = torch.topk(ref_logits, top_k, dim=-1, sorted=False)
-    ref_order = torch.argsort(-ref_vals, dim=-1, stable=True)
-    cand_order = torch.argsort(-cand_vals, dim=-1, stable=True)
-    assert torch.equal(cand_ids.gather(-1, cand_order), ref_ids.gather(-1, ref_order))
-    torch.testing.assert_close(
-        cand_vals.gather(-1, cand_order),
-        ref_vals.gather(-1, ref_order),
-        rtol=0,
-        atol=0,
-    )
+    assert_topk_matches_reference(cand_ids, cand_vals, ref_logits)
     dist.barrier()
     torch.cuda.synchronize()
     dist.destroy_process_group()
