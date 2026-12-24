@@ -746,7 +746,11 @@ def test_dsa_prefill_topk_warmup_covers_long_histories() -> None:
     cache = torch.zeros((1600, _PAGE * 132), device=_DEVICE, dtype=torch.uint8)
     slots = torch.arange(1600 * _PAGE + 1, device=_DEVICE) % (1600 * _PAGE)
 
-    def run(shape: tuple[int, int, int], warm_variants: bool = False) -> None:
+    def run(
+        shape: tuple[int, int, int],
+        warm_variants: bool = False,
+        max_logits_bytes: int | None = None,
+    ) -> None:
         rows, keys, offset = shape
         flashinfer_topk.launch_gluon_dsa_prefill_topk_flashinfer_gfx950(
             torch.ones((rows, heads, 128), device=_DEVICE, dtype=torch.bfloat16),
@@ -758,29 +762,153 @@ def test_dsa_prefill_topk_warmup_covers_long_histories() -> None:
             softmax_scale=0.1,
             index_k_cache=cache,
             page_size=_PAGE,
+            max_logits_bytes=max_logits_bytes,
             warm_variants=warm_variants,
             slot_order="selection",
         )
 
+    def serve(shape: tuple[int, int, int]) -> None:
+        run(shape)
+        # Tiles of three rows slice the row bounds at unaligned rows.
+        run(shape, max_logits_bytes=3 * shape[1] * 4)
+
     cus = torch.cuda.get_device_properties(0).multi_processor_count
     assert_warmup_covers(
         (
-            standard_cache_logits.gluon_dsa_prefill_topk_standard_gfx950,
+            standard_cache_logits.gluon_dsa_prefill_topk_fp8_rows_gfx950,
             sparse_mla._dsa_sampled_topk_kernel,
             sparse_mla._dsa_persistent_radix_topk_kernel,
             sparse_mla._dsa_oneblock_manual_radix_topk_kernel,
             sparse_mla._dsa_sort_topk_kernel,
         ),
         lambda: run((16, 4096, 0), warm_variants=True),
-        run,
+        serve,
         (
             (40, 98304, 1),
             (cus + 8, 4096, 0),
             (cus + 8, 65536, 0),
             (4, 102400, 0),
             (37, 60011, 1),
+            (1, 1, 1),
+            (5, 4097, 3),
         ),
     )
+
+
+def _scaled_plane(pages: int, page_pad: int, generator: torch.Generator):
+    """An fp8_scaled plane of random keys whose row scales are not powers of two."""
+    slots = pages * _PAGE
+    codes = torch.randn((slots, 128), device=_DEVICE, generator=generator) * 100
+    scales = torch.rand((slots,), device=_DEVICE, generator=generator) + 0.01
+    plane = torch.zeros(
+        (pages, _PAGE * 132 + page_pad), device=_DEVICE, dtype=torch.uint8
+    )
+    plane[:, : _PAGE * 128] = (
+        codes.to(torch.float8_e4m3fn).view(torch.uint8).reshape(pages, -1)
+    )
+    plane[:, _PAGE * 128 : _PAGE * 132] = scales.view(torch.uint8).reshape(pages, -1)
+    return plane.reshape(slots, 132) if page_pad == 0 else plane[:, : _PAGE * 132]
+
+
+# (history, chunk) tokens of each request.
+_PREFILL_REQUESTS = {
+    "one_key": ((0, 1),),
+    "short_rows": ((0, 40), (3, 5)),
+    "chunk_edge": ((4095, 3), (4090, 9)),
+    "two_histories": ((9000, 21), (70001, 30)),
+    "sixteen": tuple((257 * i, 3 + i % 5) for i in range(16)),
+    "long": ((409_600, 13),),
+    "million": ((1_048_576, 9),),
+}
+
+
+@pytest.mark.parametrize("requests", _PREFILL_REQUESTS)
+@pytest.mark.parametrize(
+    ("heads", "weight_dtype", "page_pad"),
+    ((32, torch.float32, 0), (32, torch.bfloat16, 512), (64, torch.float32, 0)),
+)
+def test_prefill_scores_and_picks_equal_the_one_row_scorer(
+    requests: str, heads: int, weight_dtype: torch.dtype, page_pad: int
+) -> None:
+    """With a power-of-two softmax scale, each row has the score bits of the
+    ``standard`` prefill scorer and its FlashInfer-order top-k, for rows that
+    start inside a key chunk, evicted pages that share page 0, and tied keys."""
+    generator = torch.Generator(device=_DEVICE).manual_seed(len(requests) + heads)
+    plane = _scaled_plane(512, page_pad, generator)
+    slots, starts, ends = [], [], []
+    base = 0
+    for history, chunk in _PREFILL_REQUESTS[requests]:
+        tokens = history + chunk
+        # 512 pages repeat over a long history, so equal keys tie at the cutoff.
+        pages = torch.randint(
+            0, 512, (tokens // _PAGE + 1,), device=_DEVICE, generator=generator
+        )
+        pages[1 : pages.numel() // 4] = 0
+        slots.append(
+            (pages[:, None] * _PAGE + torch.arange(_PAGE, device=_DEVICE)).flatten()[
+                :tokens
+            ]
+        )
+        starts += [base] * chunk
+        ends += range(base + history + 1, base + tokens + 1)
+        base += tokens
+    # A row without a candidate.
+    starts.append(base)
+    ends.append(base)
+    workspace = torch.cat(slots)
+    row_starts = torch.tensor(starts, dtype=torch.int32, device=_DEVICE)
+    row_ends = torch.tensor(ends, dtype=torch.int32, device=_DEVICE)
+    rows = len(starts)
+    q = torch.randn((rows, heads, 128), device=_DEVICE, generator=generator).to(
+        torch.bfloat16
+    )
+    weights = torch.randn((rows, heads), device=_DEVICE, generator=generator).to(
+        weight_dtype
+    )
+    scorer_inputs = (q, None, plane, weights, workspace, row_starts, row_ends)
+    page_stride_bytes = _PAGE * 132 + page_pad
+    expected = sparse_mla._standard_prefill_logits(
+        *scorer_inputs,
+        page_size=_PAGE,
+        page_stride_bytes=page_stride_bytes,
+        q_is_fp8=False,
+        softmax_scale=2.0**-6,
+    )
+    actual = sparse_mla._fp8_rows_prefill_logits(
+        *scorer_inputs,
+        index_k_format="fp8_scaled",
+        page_size=_PAGE,
+        page_stride_bytes=page_stride_bytes,
+        softmax_scale=2.0**-6,
+        logits_width=base,
+        warm_relative=(),
+    )
+    for row, (start, end) in enumerate(zip(starts, ends)):
+        assert torch.equal(
+            actual[row, start:end].view(torch.int32),
+            expected[row, start:end].view(torch.int32),
+        ), f"row {row}"
+
+    # One launch, and tiles of three rows.
+    for max_logits_bytes in (None, 3 * base * 4):
+        positions, lens = (
+            flashinfer_topk.launch_gluon_dsa_prefill_topk_flashinfer_gfx950(
+                q,
+                weights,
+                workspace,
+                row_starts,
+                row_ends,
+                topk=_TOPK,
+                softmax_scale=2.0**-6,
+                index_k_cache=plane,
+                page_size=_PAGE,
+                max_logits_bytes=max_logits_bytes,
+                slot_order="selection",
+            )
+        )
+        assert torch.equal(lens, (row_ends - row_starts).clamp(max=_TOPK))
+        picks = _reference_positions(expected, row_starts, row_ends - row_starts)
+        assert torch.equal(positions.long(), picks.long())
 
 
 def _tied_index_inputs(rows: int, tokens: int) -> tuple[torch.Tensor, ...]:
