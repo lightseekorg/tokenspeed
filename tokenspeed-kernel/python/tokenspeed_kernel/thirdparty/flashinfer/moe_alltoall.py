@@ -33,7 +33,9 @@ class FlashInferMoeAlltoAll:
         top_k: int,
         num_experts: int,
         dtype: torch.dtype,
+        dispatch_format: str | None,
     ) -> None:
+        from flashinfer.fused_moe import QuantFormat
         from flashinfer.moe_ep import (
             BootstrapConfig,
             MoEEpCommParams,
@@ -46,9 +48,9 @@ class FlashInferMoeAlltoAll:
             raise ValueError(
                 "MoE all-to-all requires an even contiguous expert partition"
             )
-        # Rows are sized for unquantized activations, which also covers packed
-        # NVFP4 plus its block scales. FlashInfer builds its host-side layout
-        # tensors on the default device, which a model loader may set to CUDA.
+        # Rows are sized for the dispatch format; unquantized rows also hold
+        # packed NVFP4 plus its block scales. FlashInfer builds its host-side
+        # layout tensors on the default device, which a model loader may set to CUDA.
         with torch.device("cpu"):
             self.communication = create_communication(
                 BootstrapConfig(
@@ -63,6 +65,11 @@ class FlashInferMoeAlltoAll:
                     max_tokens_per_rank=max_tokens,
                     hidden_size=hidden_size,
                     dtype=dtype,
+                    dispatch_format=(
+                        None
+                        if dispatch_format is None
+                        else QuantFormat[dispatch_format]
+                    ),
                 ),
                 NVLinkOneSidedConfig(enable_pdl=pdl_enabled()),
             )
@@ -81,8 +88,8 @@ class FlashInferMoeAlltoAll:
         """Send local tokens to the ranks owning their experts.
 
         Args:
-            hidden_states: ``[local_tokens, width]`` activations, or an NVFP4
-                ``(packed, scales)`` pair.
+            hidden_states: ``[local_tokens, width]`` activations, or a
+                quantized ``(values, scales)`` pair such as NVFP4 or MXFP8.
             topk_ids: ``[local_tokens, top_k]`` global expert ids.
             topk_weights: ``[local_tokens, top_k]`` routing weights.
             max_tokens: Largest local token count over all ranks this step;

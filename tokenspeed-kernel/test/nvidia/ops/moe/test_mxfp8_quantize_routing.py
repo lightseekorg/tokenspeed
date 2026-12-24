@@ -444,6 +444,105 @@ def test_pdl_expert_gemm_reads_the_planned_slot_after_its_stores(
         _assert_same_experts(actual, expected, do_finalize, rows * w.top_k)
 
 
+@pytest.mark.parametrize("rows", [1, 128, 512])
+def test_quantized_pair_only_has_its_routes_planned(rows):
+    x = _activations(rows, 256, seed=rows + 5)
+    ref_fp8, ref_scale = mxfp8_quantize(x, False, alignment=256)
+    data = ref_fp8.reshape(rows, 256)
+    scales = ref_scale.view(torch.uint8).reshape(rows, -1)
+    ids, weights = _routes(rows, 16, 896, seed=rows)
+    ids[0, -1] = -1
+    slot = _slot(rows, 16, 896, 8, weights)
+    planned = triton_mxfp8_quantize_routing(
+        (data, scales),
+        ids,
+        num_experts=896,
+        local_expert_offset=0,
+        num_local_experts=896,
+        routing=slot,
+        enable_pdl=False,
+    )
+    assert planned[0] is data and planned[1].data_ptr() == scales.data_ptr()
+    _assert_slot_matches(slot, _reference_plan(ids, 896, 0, 896, 8))
+
+
+def _record_expert_inputs(monkeypatch):
+    """The MXFP8 row and scale bytes each SiTU expert call reads."""
+    seen = []
+    call = flashinfer_moe._call_mxfp4_situ_moe
+
+    def recording(**kwargs):
+        rows = kwargs["x"].shape[0]
+        seen.append(
+            (
+                kwargs["x"].view(torch.uint8).reshape(rows, -1).clone(),
+                kwargs["hidden_states_scale"]
+                .view(torch.uint8)
+                .reshape(rows, -1)
+                .clone(),
+            )
+        )
+        return call(**kwargs)
+
+    monkeypatch.setattr(flashinfer_moe, "_call_mxfp4_situ_moe", recording)
+    return seen
+
+
+# Planned routes up to MAX_ROUTES (rows * 16 <= 8192), FlashInfer's routing past them.
+@pytest.mark.parametrize(
+    ("rows", "repeated"), [(7, False), (128, False), (448, True), (1024, False)]
+)
+@pytest.mark.parametrize("do_finalize", [True, False])
+def test_situ_experts_read_the_same_bytes_from_a_dispatched_pair(
+    k3_experts, rows, repeated, do_finalize, monkeypatch
+):
+    """Quantizing rows before an expert-parallel dispatch is invisible to the experts.
+
+    A receiver's rows are the senders' rows in another order. Quantizing them
+    where they are sent and moving the pair gives the experts the bytes, and
+    the outputs, of the apply quantizing the received BF16 rows itself.
+    """
+    w = k3_experts
+    sent = _activations(rows, w.hidden_size, seed=rows) * 4
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+    order = torch.randperm(rows, device="cuda", generator=generator)
+    ids, weights = _k3_routes(w, rows, repeated, seed=rows + 3)
+    seen = _record_expert_inputs(monkeypatch)
+    apply = flashinfer_moe.flashinfer_trtllm_mxfp4_situ_moe_apply
+    expected = apply(
+        {},
+        sent[order],
+        w,
+        None,
+        topk_weights=weights,
+        topk_ids=ids,
+        do_finalize=do_finalize,
+    )
+    data, scales = flashinfer_moe._quantize_mxfp4_situ_input({}, w, sent, False)
+    actual = apply(
+        {},
+        (data[order], scales[order]),
+        w,
+        None,
+        topk_weights=weights,
+        topk_ids=ids,
+        do_finalize=do_finalize,
+    )
+    (ref_x, ref_scale), (x, scale) = seen
+    assert torch.equal(x, ref_x)
+    assert torch.equal(scale, ref_scale)
+    _assert_same_experts(actual, expected, do_finalize, rows * w.top_k)
+
+
+def test_situ_input_quantize_of_no_rows_is_an_empty_pair(k3_experts):
+    w = k3_experts
+    data, scales = flashinfer_moe._quantize_mxfp4_situ_input(
+        {}, w, torch.empty(0, w.hidden_size, dtype=torch.bfloat16, device="cuda"), False
+    )
+    assert data.shape == (0, w.hidden_size) and data.dtype == torch.float8_e4m3fn
+    assert scales.shape == (0, w.hidden_size // 32) and scales.dtype == torch.uint8
+
+
 @pytest.mark.parametrize(("rows", "live"), [(128, 96), (192, 168), (512, 504)])
 @pytest.mark.parametrize("do_finalize", [True, False])
 def test_padding_rows_without_experts_leave_the_live_rows_unchanged(

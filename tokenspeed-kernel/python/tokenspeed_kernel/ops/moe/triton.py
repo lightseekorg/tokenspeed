@@ -1123,7 +1123,10 @@ register_kernel(
     name="triton_mxfp8_quantize_routing",
     solution="triton",
     capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
-    signatures=format_signatures("x", "dense", {torch.float16, torch.bfloat16}),
+    # E4M3: an already-quantized pair, whose routes alone are planned.
+    signatures=format_signatures(
+        "x", "dense", {torch.float16, torch.bfloat16, torch.float8_e4m3fn}
+    ),
     priority=Priority.PERFORMANT,
 )(
     ImportRef(

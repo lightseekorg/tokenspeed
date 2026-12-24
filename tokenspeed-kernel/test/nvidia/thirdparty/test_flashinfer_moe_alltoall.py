@@ -45,6 +45,7 @@ def main() -> None:
         top_k=top_k,
         num_experts=experts,
         dtype=torch.bfloat16,
+        dispatch_format=None,
     )
     print(f"rank={rank} transport initialized", flush=True)
 

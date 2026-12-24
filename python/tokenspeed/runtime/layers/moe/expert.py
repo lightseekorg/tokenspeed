@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 
+import functools
 import logging
 import math
 from collections.abc import Callable
@@ -48,6 +49,7 @@ from tokenspeed_kernel.ops.moe.flashinfer import (
     TRTLLM_UNQUANT_ISPP_ALIGNMENT,
 )
 from tokenspeed_kernel.ops.moe.gluon import GLUON_PETIT_WORLD_SIZES
+from tokenspeed_kernel.ops.moe.types import MoEInputQuantizer
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -626,6 +628,15 @@ class MoELayer(torch.nn.Module):
         self.plan["cutlass_fused_finalize"] = global_server_args_dict[
             "moe_cutlass_fused_finalize"
         ]
+        quantize_input = self.plan.get("quantize_input")
+        # Its quantize takes (x, enable_pdl); the pair is what forward takes as x.
+        self.input_quantizer: MoEInputQuantizer | None = (
+            None
+            if quantize_input is None
+            else quantize_input._replace(
+                quantize=functools.partial(quantize_input.quantize, self.plan, self)
+            )
+        )
         if precision_policy == "bf16_route_accum_fp32":
             if self.plan["apply_kernel_name"] != "triton_bf16_precomputed_moe_apply":
                 raise ValueError(

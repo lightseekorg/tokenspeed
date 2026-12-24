@@ -32,6 +32,7 @@ from torch import nn
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
+from tokenspeed_kernel.ops.moe.types import MoEInputQuantizer
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
@@ -103,6 +104,7 @@ def test_attn_dp_replicates_dense_weights_and_selects_transport(
             self.plan = {"a2a_backend": expected_a2a}
             self.topk_weights_dtype = weights_dtype
             self.sorted_route_rows = frozenset()
+            self.input_quantizer = None
 
     monkeypatch.setattr(
         kimi_k3,
@@ -382,8 +384,9 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
             torch.testing.assert_close(local_hidden, latent[rank, :rows])
             received = latent.reshape(-1, width)
         torch.testing.assert_close(local_ids, ids[rank, :rows])
-        torch.testing.assert_close(local_weights, weights[rank, :rows])
-        return received, ids.reshape(-1, 2), weights.reshape(-1, 2)
+        # The weights travel in FP32, which the sentinel protocol takes.
+        assert torch.equal(local_weights, weights[rank, :rows].float())
+        return received, ids.reshape(-1, 2), weights.reshape(-1, 2).float()
 
     def combine(partial):
         events.append("combine")
@@ -431,6 +434,7 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         experts=SimpleNamespace(
             plan={"weight_dtype": "nvfp4" if nvfp4 else "unquant"},
             w13_input_scale_quant=quant_scale,
+            input_quantizer=None,
         ),
         gate=mock.Mock(return_value=torch.empty(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
@@ -518,6 +522,146 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
             layer.shared_experts.assert_called_once_with(hidden, down_out=None)
         else:
             layer.shared_experts.assert_not_called()
+
+
+@pytest.mark.parametrize("counts", [(1, 1), (0, 1), (1, 3)])
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("use_alltoall", [False, True])
+def test_attn_dp_dispatches_the_experts_quantized_input(
+    monkeypatch, counts: tuple[int, int], rank: int, use_alltoall: bool
+) -> None:
+    """The all-to-all moves the experts' own quantized pair, which reaches
+    the experts as received; the all-gather fallback still moves BF16 rows."""
+    rows, capacity = counts[rank], max(counts)
+    width = 4
+    events = []
+
+    @contextmanager
+    def scope(*, enable, overlap):
+        yield fork
+
+    @contextmanager
+    def branch():
+        yield
+
+    fork = SimpleNamespace(scope=scope, branch=branch, branch_after_main=branch)
+    monkeypatch.setattr(kimi_k3, "get_is_cuda_graph_phase", lambda: False)
+    monkeypatch.setattr(kimi_k3, "get_is_capture_mode", lambda: False)
+    latent = torch.zeros(2, capacity, width, dtype=torch.bfloat16)
+    data = torch.zeros(2, capacity, width, dtype=torch.uint8)
+    scales = torch.zeros(2, capacity, 1, dtype=torch.uint8)
+    ids = torch.zeros(2, capacity, 2, dtype=torch.int32)
+    weights = torch.zeros(2, capacity, 2, dtype=torch.bfloat16)
+    # Subnormal, smallest-normal and one-ulp weights reach the experts bit for bit.
+    stored = torch.tensor([9.2e-41, 1.1755e-38, 0.50390625, 0.99609375]).bfloat16()
+    for owner, count in enumerate(counts):
+        latent[owner, :count] = owner + 1
+        data[owner, :count] = owner + 3
+        scales[owner, :count] = owner + 7
+        ids[owner, :count] = torch.tensor([1, 0], dtype=torch.int32)
+        weights[owner, :count] = stored[2 * owner : 2 * owner + 2]
+    hidden = torch.cat((latent[rank, :rows], latent[rank, :rows]), dim=-1)
+    prefix = hidden + 10
+    received_pair = (data.reshape(-1, width), scales.reshape(-1, 1))
+
+    def quantize_input(value, enable_pdl):
+        events.append("quantize")
+        torch.testing.assert_close(value, latent[rank, :rows])
+        return data[rank, :rows], scales[rank, :rows]
+
+    def dispatch(local_hidden, local_ids, local_weights, max_tokens):
+        events.append("dispatch")
+        assert max_tokens == capacity
+        torch.testing.assert_close(local_hidden[0], data[rank, :rows])
+        torch.testing.assert_close(local_hidden[1], scales[rank, :rows])
+        assert local_weights.dtype == torch.float32
+        return received_pair, ids.reshape(-1, 2), weights.reshape(-1, 2).float()
+
+    gathers = iter([latent, ids, weights])
+
+    def gather(tensor, group, *, dim):
+        events.append("AG")
+        expected = next(gathers)
+        torch.testing.assert_close(tensor, expected[rank])
+        return expected.reshape(2 * capacity, expected.shape[-1])
+
+    def experts(routed, routing, **_):
+        events.append("experts")
+        if use_alltoall:
+            assert routed is received_pair
+        else:
+            torch.testing.assert_close(routed, latent.reshape(-1, width))
+        assert routing.topk_weights.dtype == torch.bfloat16
+        assert torch.equal(
+            routing.topk_weights.view(torch.int16),
+            weights.reshape(-1, 2).view(torch.int16),
+        )
+        return latent.reshape(-1, width)
+
+    def scatter(partial, *, group):
+        events.append("RS")
+        return latent[rank] * 3
+
+    def combine(partial):
+        events.append("combine")
+        return latent[rank, :rows] * 3
+
+    def up(value, residual, shared, *, norm_weight, eps):
+        return residual + torch.cat((value, value), dim=-1) + shared
+
+    topk = mock.Mock(
+        return_value=StandardTopKOutput(weights[rank, :rows], ids[rank, :rows], None)
+    )
+    topk.topk_config = SimpleNamespace(
+        topk_weights_dtype=torch.bfloat16, topk_indices_dtype=torch.int32
+    )
+    layer = SimpleNamespace(
+        mapping=SimpleNamespace(
+            world_size=2,
+            attn=SimpleNamespace(
+                dp_rank=rank, dp_size=2, tp_rank=0, tp_size=1, tp_group=(rank,)
+            ),
+            moe=SimpleNamespace(ep_group=(0, 1)),
+        ),
+        execution_plan=SimpleNamespace(use_mega_moe=False, owns_ep_communication=False),
+        moe_alltoall=(
+            SimpleNamespace(dispatch=dispatch, combine=combine)
+            if use_alltoall
+            else None
+        ),
+        stream_fork=fork,
+        routed_hidden=width,
+        top_k=2,
+        topk=topk,
+        expert_dispatch_info=None,
+        experts=SimpleNamespace(
+            plan={"weight_dtype": "mxfp4"},
+            input_quantizer=MoEInputQuantizer("MXFP8", quantize_input),
+        ),
+        gate=mock.Mock(return_value=torch.empty(rows, 2)),
+        routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
+        shared_experts=mock.Mock(side_effect=lambda value, *, down_out: value * 3),
+        _routed_experts=experts,
+        routed_expert_norm=None,
+        routed_expert_up_proj=SimpleNamespace(forward_add3=up),
+    )
+    layer.shared_experts.shared_parallel = None
+    monkeypatch.setattr(kimi_k3, "all_gather", gather)
+    monkeypatch.setattr(kimi_k3, "reduce_scatter", scatter)
+    ctx = SimpleNamespace(
+        collective_global_num_tokens=list(counts), global_num_tokens=[99, 99]
+    )
+    result = KimiLinearMoE._forward_attn_dp(layer, hidden, prefix, ctx)
+
+    expected_latent = latent[rank, :rows] * 3
+    torch.testing.assert_close(
+        result,
+        prefix + torch.cat((expected_latent, expected_latent), dim=-1) + hidden * 3,
+    )
+    if use_alltoall:
+        assert events == ["quantize", "dispatch", "experts", "combine"]
+    else:
+        assert events == ["AG", "AG", "AG", "experts", "RS"]
 
 
 def test_attn_dp_all_idle_skips_collectives(monkeypatch) -> None:
@@ -675,6 +819,7 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             expert_dispatch_info=None,
             experts=SimpleNamespace(
                 plan={"weight_dtype": "unquant"},
+                input_quantizer=None,
                 prepare_mega_moe_inputs=lambda *args: None,
                 input_buffers=lambda rows, max_rows: (
                     torch.empty(rows, 2),

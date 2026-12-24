@@ -3028,6 +3028,11 @@ class KimiLinearMoE(nn.Module):
                     top_k=self.top_k,
                     num_experts=self.num_physical_experts,
                     dtype=self.gate.weight.dtype,
+                    dispatch_format=(
+                        None
+                        if self.experts.input_quantizer is None
+                        else self.experts.input_quantizer.format
+                    ),
                 )
                 if (
                     self.moe_alltoall is None
@@ -4006,6 +4011,12 @@ class KimiLinearMoE(nn.Module):
                             (0, self.routed_hidden // 16), dtype=torch.uint8
                         ),
                     )
+            elif (
+                self.moe_alltoall is not None
+                and (quantizer := self.experts.input_quantizer) is not None
+            ):
+                # Send the experts' quantized input: fewer bytes, one quantize per row.
+                routed_input = quantizer.quantize(routed_input, pdl_enabled())
 
             if shared_communication is not None:
                 # Never overlap shared AG with routed communication, including
@@ -4015,9 +4026,11 @@ class KimiLinearMoE(nn.Module):
             if self.execution_plan.owns_ep_communication:
                 pass
             elif self.moe_alltoall is not None:
-                routed_input, topk_ids, topk_weights = self.moe_alltoall.dispatch(
-                    routed_input, topk_ids, topk_weights, max_tokens
+                # FP32 weights take the sentinel protocol; BF16 round-trips exactly.
+                routed_input, topk_ids, received_weights = self.moe_alltoall.dispatch(
+                    routed_input, topk_ids, topk_weights.float(), max_tokens
                 )
+                topk_weights = received_weights.to(topk_weights.dtype)
             else:
                 prequantized = isinstance(routed_input, tuple)
                 payloads = (
