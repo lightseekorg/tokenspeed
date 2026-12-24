@@ -40,6 +40,7 @@ import math
 import torch
 from tokenspeed_kernel._triton import triton as _triton
 from tokenspeed_kernel.ops.ple.triton import (
+    _gather_tile,
     _ngram_ids_kernel,
     _ple_conv_state_kernel,
     _ple_gate_norm_kernel,
@@ -188,8 +189,8 @@ def ple_host_gather(
             num_warps=8,
         )
         return out
-    block_rows = 4 if rows >= 256 else 1
-    _ple_host_gather_kernel[(_triton.cdiv(rows, block_rows),)](
+    block_rows, num_warps = _gather_tile(rows)
+    kernel_launcher(_ple_host_gather_kernel, (_triton.cdiv(rows, block_rows),))(
         (
             current_platform().device_visible_data_ptr(table)
             if shard_ptrs is None
@@ -209,7 +210,7 @@ def ple_host_gather(
         ROW_SCALE=row_scale is not None,
         BLOCK_D=_triton.next_power_of_2(head_dim),
         BLOCK_R=block_rows,
-        num_warps=block_rows,
+        num_warps=num_warps,
     )
     return out
 

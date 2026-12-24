@@ -49,7 +49,7 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
-from tokenspeed_kernel.warmup import register_triton_warmup
+from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 
 @triton.jit(
@@ -382,6 +382,35 @@ def _ple_host_gather_kernel(
     )
 
 
+# (BLOCK_R, num_warps) row tiles of _ple_host_gather_kernel, one warp per row.
+# Short decode gathers launch one single-warp program per row; from
+# _GATHER_TILE_MIN_ROWS rows on, four-row tiles cut the program count of
+# prefill gathers.
+_GATHER_ROW_TILE = (1, 1)
+_GATHER_PREFILL_TILE = (4, 4)
+_GATHER_TILE_MIN_ROWS = 256
+
+
+def _gather_tile(rows: int) -> tuple[int, int]:
+    """Return the ``(BLOCK_R, num_warps)`` tile for a ``rows``-row gather.
+
+    The choice depends only on the host-known row count, so launchers can
+    make it inside CUDA-graph capture, and warmup prepares both tiles.
+    """
+    if rows >= _GATHER_TILE_MIN_ROWS:
+        return _GATHER_PREFILL_TILE
+    return _GATHER_ROW_TILE
+
+
+register_triton_warmup(
+    _ple_host_gather_kernel,
+    variants=tuple(
+        {"BLOCK_R": (block_rows,), "num_warps": (num_warps,)}
+        for block_rows, num_warps in (_GATHER_ROW_TILE, _GATHER_PREFILL_TILE)
+    ),
+)
+
+
 @register_kernel(
     "ple",
     "device_gather",
@@ -396,7 +425,8 @@ def triton_ple_device_gather(table, ids, out, scale, shard_range):
     if rows:
         start, end = (None, table.shape[0]) if shard_range is None else shard_range
         head_dim = table.shape[1]
-        _ple_host_gather_kernel[(rows,)](
+        block_rows, num_warps = _gather_tile(rows)
+        kernel_launcher(_ple_host_gather_kernel, (triton.cdiv(rows, block_rows),))(
             table,
             ids,
             scale,
@@ -410,8 +440,8 @@ def triton_ple_device_gather(table, ids, out, scale, shard_range):
             HAS_SCALE=True,
             ROW_SCALE=False,
             BLOCK_D=triton.next_power_of_2(head_dim),
-            BLOCK_R=1,
-            num_warps=1,
+            BLOCK_R=block_rows,
+            num_warps=num_warps,
         )
     return out
 
