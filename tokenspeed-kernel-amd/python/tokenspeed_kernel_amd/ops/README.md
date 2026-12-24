@@ -2664,6 +2664,29 @@ that register-heavy kernel 7 us at 129 and 192 rows. That pass covers 16
 heads per program and loads even and odd dims separately, so the rotation
 needs no lane swap; it costs no more than `rope_inplace` over the real heads.
 
+### gfx1151 QSA sparse attention
+
+`gluon_qsa_sparse_attention_gfx1151` serves BF16 Q, K and V with 256 channels
+per head and 1 to 16 query heads per KV head. Head dimensions and each row
+of physical slots must be contiguous. The head and row strides can otherwise
+vary. The registration leaves FP8 and FP4 caches on the portable path.
+
+Four waves process a row, KV head and split. They stage Q in LDS and read it
+128 channels at a time to limit register pressure. Pairs of waves compute
+the two 16-slot halves of each score tile with RDNA 3 WMMA. The kernel
+redistributes the scores before softmax to match the portable reduction
+order, then partitions the value channels across the four waves.
+
+A tile without a positive slot contributes no probability mass or values.
+Skipping it saves both KV gathers and both matrix products. Each tile is
+checked independently, since the causal suffix may follow an empty tile.
+In a partially valid tile, masked lanes read finite slot 1. Slot 0 may hold
+NaNs. Empty rows return zeros. The split boundaries, 32-slot tile order,
+BF16 probability rounding and FP32 split merge follow the Triton path.
+For split rows, one wave per query head finds the maximum log-sum-exp
+across splits in parallel. It then accumulates the partials in split
+order before writing the contiguous BF16 result.
+
 ### gfx950 QSA sparse attention
 
 `gluon_qsa_sparse_attention_gfx950` serves `qsa_sparse_attention`: each query
