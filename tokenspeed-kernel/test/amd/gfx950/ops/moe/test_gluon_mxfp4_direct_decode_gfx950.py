@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -633,6 +634,7 @@ def test_route_tiled_gemms_preserve_route_slots() -> None:
         NUM_EXPERTS=NUM_EXPERTS,
         MAX_ROWS=max_rows,
         PREGROUPED=False,
+        PAIR_SCALES=False,
         num_warps=4,
     )
     gluon_mxfp4_moe_stage2_route_tiles_gfx950[(64,)](
@@ -659,6 +661,7 @@ def test_route_tiled_gemms_preserve_route_slots() -> None:
         PREFETCH_TILES=1,
         PERSISTENT_PROGRAMS=64,
         SINGLE_ROUND_JOBS=0,
+        PAIR_SCALES=False,
         num_warps=1,
     )
     owned = (ids.flatten() >= expert_start) & (
@@ -740,7 +743,7 @@ def test_wide_route_tiles_match_direct_reference_at_sampled_row_counts(
 
 @pytest.mark.parametrize(
     ("rows", "config"),
-    [case for case in _EP4_WIDE_CASES if case[0] in (96, 128, 137, 193, 256)],
+    [case for case in _EP4_WIDE_CASES if case[0] in (56, 97, 128, 137, 193, 256)],
 )
 def test_route_tile_size_does_not_change_bits(
     rows: int, config: _RouteTileConfig
@@ -884,6 +887,19 @@ def _check_route_tiles_match_direct_reference(
 ) -> None:
     generator = torch.Generator(device="cuda").manual_seed(rows)
     _, _, _, _, w13, s13, w2, s2 = _make_runtime_weights(generator, scale=120)
+    if config.stage1.pair_scales or config.stage2.pair_scales:
+        # Distinguish the K steps that share a swizzled scale word.
+        s13.random_(118, 123, generator=generator)
+        s2.random_(118, 123, generator=generator)
+        if rows == config.route_capacity:
+            # A byte offset forces the unaligned load path on full lists.
+            scale = s2 if config.stage2.pair_scales else s13
+            storage = scale.new_empty(scale.numel() + 1)
+            view = storage[1:].as_strided(scale.shape, scale.stride())
+            if config.stage2.pair_scales:
+                s2 = view.copy_(s2)
+            else:
+                s13 = view.copy_(s13)
     packed, scales = _quantize_mxfp4_activation(
         _exact_mxfp4_activation(rows, HIDDEN, generator)
     )
@@ -1300,6 +1316,33 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 deferred_out=output,
                 routing_staged=False,
             )
+
+        if rows == 64 and ep_size in (1, 4):
+            # Observe both real launches. Equal outputs alone cannot tell
+            # paired loads from byte loads on the same expert schedule.
+            up = gluon_mxfp4_moe_stage1_route_tiles_gfx950
+            down = gluon_mxfp4_moe_stage2_route_tiles_gfx950
+            storage = s2.new_empty(s2.numel() + 1)
+            offset = storage[1:].as_strided(s2.shape, s2.stride()).copy_(s2)
+            for panel, paired in ((s2, True), (offset, False)):
+                with patch.object(module.w2_precision_config, "b_mx_scale", panel):
+                    warmup(128)
+                    with (
+                        assert_no_triton_compile(*kernels),
+                        patch.object(up, "run", wraps=up.run) as gate,
+                        patch.object(down, "run", wraps=down.run) as proj,
+                    ):
+                        output, _, mapping = run_actual(destination)
+                    if paired:
+                        baseline = output.clone(), mapping.clone()
+                    else:
+                        assert torch.equal(
+                            output.view(torch.int16), baseline[0].view(torch.int16)
+                        )
+                        assert torch.equal(mapping, baseline[1])
+                    assert gate.call_count == proj.call_count == 1
+                    assert gate.call_args.kwargs["PAIR_SCALES"] is True
+                    assert proj.call_args.kwargs["PAIR_SCALES"] is paired
 
         run_reference()
         with assert_no_triton_compile(*kernels):
