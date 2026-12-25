@@ -117,6 +117,7 @@ public:
                 "GDS requires at least one State cache group");
         eviction_config_ = std::move(config);
         checkpoints_.SetGdsEnabled(UsesGds());
+        boundary_tree_.SetGdsEnabled(UsesGds());
         initGdsRanker();
     }
     GdsEvictionStats GdsStats() const { return gdsStatsFrom(gds_ranker_ ? gds_ranker_->CurrentSnapshot() : nullptr); }

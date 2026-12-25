@@ -28,6 +28,8 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -661,6 +663,268 @@ TEST(BoundaryTreeTest, AClearedCacheLeavesNoNodeAndDropsTheHintsLeft) {
     tree.ClearAfterCacheClear();
     EXPECT_EQ(tree.Tails().Size(), 0u);
     EXPECT_EQ(tree.Size(), 0u);
+}
+
+void VerifyGdsOracle(const BoundaryTree& tree) {
+    std::vector<std::pair<const Node*, bool>> stack;
+    for (const Node* root = tree.FirstRoot(); root != nullptr; root = root->next_sibling) {
+        stack.emplace_back(root, false);
+    }
+    std::size_t visited_count = 0;
+    if (!tree.GdsEnabled()) {
+        EXPECT_EQ(tree.FirstDiskOrphan(), nullptr);
+        while (!stack.empty()) {
+            const Node* node = stack.back().first;
+            stack.pop_back();
+            ++visited_count;
+            EXPECT_EQ(node->AnyTierCheckpointsInSubtree(), 0) << node->hash.ToString();
+            EXPECT_EQ(node->LowerTierCheckpointsInSubtree(), 0) << node->hash.ToString();
+            EXPECT_EQ(node->ChildrenWithDevCkpt(), 0) << node->hash.ToString();
+            EXPECT_EQ(node->prev_disk_orphan, nullptr) << node->hash.ToString();
+            EXPECT_EQ(node->next_disk_orphan, nullptr) << node->hash.ToString();
+            for (const Node* child = node->first_child; child != nullptr; child = child->next_sibling) {
+                stack.emplace_back(child, false);
+            }
+        }
+        EXPECT_EQ(visited_count, tree.Size());
+        return;
+    }
+
+    std::unordered_map<const Node*, std::int32_t> exp_any;
+    std::unordered_map<const Node*, std::int32_t> exp_lower;
+    std::unordered_map<const Node*, bool> exp_has_dev;
+    std::unordered_set<const Node*> exp_orphans;
+    while (!stack.empty()) {
+        const auto [node, expanded] = stack.back();
+        stack.pop_back();
+        if (!expanded) {
+            stack.emplace_back(node, true);
+            for (const Node* child = node->first_child; child != nullptr; child = child->next_sibling) {
+                stack.emplace_back(child, false);
+            }
+            continue;
+        }
+        ++visited_count;
+        std::int32_t any = (node->HasCheckpoint(BoundaryTree::kDevice) || node->HasCheckpoint(BoundaryTree::kHost) ||
+                            node->HasCheckpoint(BoundaryTree::kDisk))
+                               ? 1
+                               : 0;
+        std::int32_t lower =
+            (node->HasCheckpoint(BoundaryTree::kHost) || node->HasCheckpoint(BoundaryTree::kDisk)) ? 1 : 0;
+        std::int32_t children_dev = 0;
+        for (const Node* child = node->first_child; child != nullptr; child = child->next_sibling) {
+            any += exp_any.at(child);
+            lower += exp_lower.at(child);
+            if (exp_has_dev.at(child)) ++children_dev;
+        }
+        const bool has_dev = (node->OnDevice() && any > 0) || children_dev > 0;
+        exp_any.emplace(node, any);
+        exp_lower.emplace(node, lower);
+        exp_has_dev.emplace(node, has_dev);
+        if (node->OnDisk() && any == 0) {
+            exp_orphans.insert(node);
+        }
+        EXPECT_EQ(node->AnyTierCheckpointsInSubtree(), any) << node->hash.ToString();
+        EXPECT_EQ(node->LowerTierCheckpointsInSubtree(), lower) << node->hash.ToString();
+        EXPECT_EQ(node->ChildrenWithDevCkpt(), children_dev) << node->hash.ToString();
+        EXPECT_EQ(node->IsDeviceCheckpointNode(), node->OnDevice() && any > 0) << node->hash.ToString();
+        EXPECT_EQ(node->HasDevCkptInSubtree(), has_dev) << node->hash.ToString();
+    }
+    EXPECT_EQ(visited_count, tree.Size());
+
+    std::unordered_set<const Node*> actual_orphans;
+    const Node* prev = nullptr;
+    for (const Node* cur = tree.FirstDiskOrphan(); cur != nullptr; cur = cur->next_disk_orphan) {
+        ASSERT_EQ(cur->prev_disk_orphan, prev);
+        ASSERT_TRUE(actual_orphans.insert(cur).second);
+        ASSERT_LE(actual_orphans.size(), tree.Size());
+        prev = cur;
+    }
+    EXPECT_EQ(actual_orphans, exp_orphans);
+    for (const auto& [node, _] : exp_any) {
+        if (!exp_orphans.contains(node)) {
+            EXPECT_EQ(node->prev_disk_orphan, nullptr) << node->hash.ToString();
+            EXPECT_EQ(node->next_disk_orphan, nullptr) << node->hash.ToString();
+        }
+    }
+}
+
+TEST(BoundaryTreeTest, GdsSubtreeFieldsMatchBruteForceOracleAcrossAllTransitions) {
+    BoundaryTree::Config config = TreeConfig(/*closed_blocks_per_page=*/2, /*queue_dead_candidates=*/true);
+    config.num_state_groups = 2;
+    config.has_disk_tier = true;
+    BoundaryTree tree{config, /*checkpoints=*/nullptr};
+    ASSERT_FALSE(tree.GdsEnabled());
+
+    constexpr BoundaryTree::EntryKind kDiskKv{.tier = CacheTier::kDisk, .state = false, .closed = true};
+    constexpr BoundaryTree::EntryKind kDiskCheckpoint{.tier = CacheTier::kDisk, .state = true, .closed = false};
+
+    // Deterministic stress of out-of-order parent linking, paired/unpaired Device paths,
+    // Disk orphans, InvalidateDiskEntries, and runtime SetGdsEnabled(false -> true -> false -> true).
+    {
+        std::vector<BoundaryTree::Hold> disk_holds;
+        BoundaryTree::Hold detached_ckpt = tree.HoldEntry(ContentHash{"d1"}, kDiskCheckpoint);
+        BoundaryTree::Hold parent_dev = tree.HoldEntry(ContentHash{"p0"}, kDeviceKv);
+        BoundaryTree::Hold parent_disk = tree.HoldEntry(ContentHash{"p0"}, kDiskKv);
+        VerifyGdsOracle(tree);  // GDS off: all GDS fields remain zero/null.
+
+        tree.SetGdsEnabled(true);
+        ASSERT_TRUE(tree.GdsEnabled());
+        VerifyGdsOracle(tree);  // p0 is a Disk orphan; d1 is detached with Disk checkpoint.
+
+        // Link d1 under p0: p0 leaves Disk orphan list and becomes a DeviceCheckpointNode.
+        {
+            BoundaryTree::Hold pub = Publish(tree, {"p0", "d1"}, 0, std::nullopt);
+            VerifyGdsOracle(tree);
+        }
+        VerifyGdsOracle(tree);
+
+        // Toggle GDS off -> on -> off -> on on the live tree.
+        tree.SetGdsEnabled(false);
+        VerifyGdsOracle(tree);
+        tree.SetGdsEnabled(true);
+        VerifyGdsOracle(tree);
+
+        // Bulk Disk invalidation drops Disk holds cleanly.
+        disk_holds.push_back(std::move(detached_ckpt));
+        disk_holds.push_back(std::move(parent_disk));
+        tree.InvalidateDiskEntries([&] { disk_holds.clear(); });
+        VerifyGdsOracle(tree);
+
+        parent_dev.reset();
+        VerifyGdsOracle(tree);
+        EXPECT_EQ(tree.Size(), 0u);
+    }
+
+    // Randomized brute-force oracle fuzzing across a multi-root branching forest with tails.
+    struct NodePlan {
+        std::vector<std::string> full_pages;
+        std::optional<TailPublication> tail;
+        std::string hash;
+    };
+    std::vector<NodePlan> catalog;
+    // Two roots, each branching into a 4-level tree plus partial tails.
+    for (int r = 0; r < 2; ++r) {
+        const std::string r_hash = "r" + std::to_string(r);
+        catalog.push_back({{r_hash}, std::nullopt, r_hash});
+        for (int a = 0; a < 2; ++a) {
+            const std::string a_hash = r_hash + "_a" + std::to_string(a);
+            catalog.push_back({{r_hash, a_hash}, std::nullopt, a_hash});
+            for (int b = 0; b < 2; ++b) {
+                const std::string b_hash = a_hash + "_b" + std::to_string(b);
+                catalog.push_back({{r_hash, a_hash, b_hash}, std::nullopt, b_hash});
+                for (int c = 0; c < 2; ++c) {
+                    const std::string c_hash = b_hash + "_c" + std::to_string(c);
+                    catalog.push_back({{r_hash, a_hash, b_hash, c_hash}, std::nullopt, c_hash});
+                }
+                const std::string t_hash = b_hash + "_tail";
+                catalog.push_back(
+                    {{r_hash, a_hash, b_hash}, TailPublication{.tail_tokens = 2, .hash = ContentHash{t_hash}}, t_hash});
+            }
+        }
+    }
+
+    // Per-node hold buckets by kind so we can exercise fast-path Device, slow-path paired Device,
+    // Host/Disk KV, multi-group State checkpoints on all 3 tiers, PendingStore, and Disk invalidation.
+    enum class Slot : std::size_t {
+        kDevKv0 = 0,
+        kDevKv1Paired,
+        kHostKv,
+        kDiskKv,
+        kDevState0,
+        kDevState1,
+        kHostState0,
+        kDiskState0,
+        kPendingKv,
+        kPendingState,
+        kCount,
+    };
+    std::vector<std::array<BoundaryTree::Hold, static_cast<std::size_t>(Slot::kCount)>> holds(catalog.size());
+
+    std::mt19937 rng(20260401);
+    std::uniform_int_distribution<std::size_t> pick_node(0, catalog.size() - 1);
+    std::uniform_int_distribution<int> pick_action(0, 99);
+    std::uniform_int_distribution<std::size_t> pick_slot(0, static_cast<std::size_t>(Slot::kCount) - 1);
+
+    tree.SetGdsEnabled(true);
+    for (int step = 0; step < 3000; ++step) {
+        const int action = pick_action(rng);
+        if (action < 4) {
+            tree.SetGdsEnabled(!tree.GdsEnabled());
+        } else if (action < 8) {
+            tree.InvalidateDiskEntries([&] {
+                for (auto& slots : holds) {
+                    slots[static_cast<std::size_t>(Slot::kDiskKv)].reset();
+                    slots[static_cast<std::size_t>(Slot::kDiskState0)].reset();
+                }
+            });
+        } else if (action < 22) {
+            const std::size_t idx = pick_node(rng);
+            const auto& plan = catalog[idx];
+            BoundaryTree::Hold pub = Publish(tree, plan.full_pages, 0, plan.tail);
+            // Attach a hold on the published node half the time so the linked structure persists.
+            if (action % 2 == 0) {
+                auto& h = holds[idx][static_cast<std::size_t>(Slot::kDevKv0)];
+                if (!h) h = tree.HoldEntry(ContentHash{plan.hash}, kDeviceKv);
+            }
+            pub.reset();
+        } else {
+            const std::size_t idx = pick_node(rng);
+            const auto slot = static_cast<Slot>(pick_slot(rng));
+            auto& hold = holds[idx][static_cast<std::size_t>(slot)];
+            const ContentHash hash{catalog[idx].hash};
+            if (hold) {
+                hold.reset();
+            } else {
+                switch (slot) {
+                    case Slot::kDevKv0:
+                        hold = tree.HoldEntry(hash, kDeviceKv);
+                        break;
+                    case Slot::kDevKv1Paired:
+                        hold = tree.HoldEntry(hash, kDeviceKv);
+                        hold.SetPaired(true);
+                        break;
+                    case Slot::kHostKv:
+                        hold = tree.HoldEntry(hash, kHostKv);
+                        break;
+                    case Slot::kDiskKv:
+                        hold = tree.HoldEntry(hash, kDiskKv);
+                        break;
+                    case Slot::kDevState0:
+                    case Slot::kDevState1:
+                        hold = tree.HoldEntry(hash, kDeviceCheckpoint);
+                        break;
+                    case Slot::kHostState0:
+                        hold = tree.HoldEntry(hash, kHostCheckpoint);
+                        break;
+                    case Slot::kDiskState0:
+                        hold = tree.HoldEntry(hash, kDiskCheckpoint);
+                        break;
+                    case Slot::kPendingKv:
+                    case Slot::kPendingState: {
+                        if (Node* existing = tree.Find(hash)) {
+                            hold = tree.HoldPendingStore(*existing, slot == Slot::kPendingState);
+                        }
+                        break;
+                    }
+                    case Slot::kCount:
+                        break;
+                }
+            }
+        }
+        VerifyGdsOracle(tree);
+    }
+
+    // Drain everything under GDS enabled, verifying clean teardown and erase() invariants.
+    tree.SetGdsEnabled(true);
+    VerifyGdsOracle(tree);
+    for (auto& slots : holds) {
+        for (auto& hold : slots) {
+            hold.reset();
+        }
+    }
+    EXPECT_EQ(tree.Size(), 0u);
+    EXPECT_EQ(tree.FirstDiskOrphan(), nullptr);
 }
 
 }  // namespace

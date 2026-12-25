@@ -206,12 +206,14 @@ public:
         bool HasCheckpointBoundaryInSubtree() const noexcept {
             return std::ranges::any_of(checkpoint_boundaries_in_subtree, [](std::int32_t count) { return count > 0; });
         }
-        // Distinct boundary nodes in this subtree holding a checkpoint on any tier (or lower tiers),
-        // and boundary nodes in this subtree holding a live Device entry under at least one checkpoint.
+        // GDS-only subtree trackers (zeroed and unmaintained when BoundaryTree::GdsEnabled() is false):
+        // distinct checkpoint boundaries on any tier / lower tiers, direct children with a live
+        // Device entry under at least one checkpoint, and whether this subtree has any such node.
         std::int32_t AnyTierCheckpointsInSubtree() const noexcept { return any_tier_checkpoints_in_subtree; }
         std::int32_t LowerTierCheckpointsInSubtree() const noexcept { return lower_tier_checkpoints_in_subtree; }
-        std::int32_t DeviceCheckpointNodesInSubtree() const noexcept { return device_checkpoint_nodes_in_subtree; }
+        std::int32_t ChildrenWithDevCkpt() const noexcept { return children_with_dev_ckpt; }
         bool IsDeviceCheckpointNode() const noexcept { return OnDevice() && any_tier_checkpoints_in_subtree > 0; }
+        bool HasDevCkptInSubtree() const noexcept { return IsDeviceCheckpointNode() || children_with_dev_ckpt > 0; }
         // Whether every State checkpoint in this node's subtree lives only on
         // Disk (none left on Device or Host). Any resume at or under this node
         // therefore requires Disk I/O even if History blocks remain on RAM.
@@ -334,7 +336,7 @@ public:
         std::array<std::int32_t, kNumCacheTiers> checkpoint_boundaries_in_subtree{};
         std::int32_t any_tier_checkpoints_in_subtree{0};
         std::int32_t lower_tier_checkpoints_in_subtree{0};
-        std::int32_t device_checkpoint_nodes_in_subtree{0};
+        std::int32_t children_with_dev_ckpt{0};
         // Host leaf list pointers (OnHost && children_on_host == 0).
         std::int32_t children_on_host{0};
         Node* prev_host_leaf{nullptr};
@@ -494,6 +496,19 @@ public:
     // checkpoint's residency; it must outlive every hold.
     BoundaryTree(Config config, CheckpointTree* checkpoints) : config_{config}, checkpoints_{checkpoints} {}
 
+    void SetGdsEnabled(bool enabled) noexcept {
+        _assert(!invalidating_disk_entries_, "cannot toggle GDS tracking during bulk Disk invalidation");
+        if (gds_enabled_ == enabled) {
+            return;
+        }
+        gds_enabled_ = enabled;
+        if (gds_enabled_) {
+            rebuildGdsSubtreeState();
+        } else {
+            clearGdsSubtreeState();
+        }
+    }
+    bool GdsEnabled() const noexcept { return gds_enabled_; }
     CheckpointTree* GdsCheckpoints() const {
         return checkpoints_ && checkpoints_->GdsEnabled() ? checkpoints_ : nullptr;
     }
@@ -515,6 +530,7 @@ public:
     // or gains/loses a Device/Host State copy.
     using DiskGdsObserver = std::function<void(const Node&, bool state_removed)>;
     void SetDiskGdsObserver(DiskGdsObserver observer) { disk_gds_observer_ = std::move(observer); }
+    bool HasDiskGdsObserver() const noexcept { return static_cast<bool>(disk_gds_observer_); }
     const Node* FirstDiskOrphan() const noexcept { return first_disk_orphan_; }
     // Nodes and holds point at the tree, and nodes and the index at each
     // other's storage: a copy or a move would leave them pointing at the
@@ -751,33 +767,8 @@ public:
             const RestoreCounting restore{invalidating_disk_entries_};
             invalidate();
         }
-        // Recompute distinct any-tier, lower-tier, and device-checkpoint subtree counts after bulk Disk invalidation.
-        first_disk_orphan_ = nullptr;
-        last_disk_orphan_ = nullptr;
-        for (auto& node : node_storage_) {
-            node.any_tier_checkpoints_in_subtree = 0;
-            node.lower_tier_checkpoints_in_subtree = 0;
-            node.device_checkpoint_nodes_in_subtree = 0;
-            node.prev_disk_orphan = nullptr;
-            node.next_disk_orphan = nullptr;
-        }
-        for (auto& node : node_storage_) {
-            const bool any_ckpt = node.HasCheckpoint(kDevice) || node.HasCheckpoint(kHost) || node.HasCheckpoint(kDisk);
-            const bool lower_ckpt = node.HasCheckpoint(kHost) || node.HasCheckpoint(kDisk);
-            if (!any_ckpt && !lower_ckpt) continue;
-            for (Node* anc = &node; anc != nullptr; anc = anc->parent) {
-                if (any_ckpt) ++anc->any_tier_checkpoints_in_subtree;
-                if (lower_ckpt) ++anc->lower_tier_checkpoints_in_subtree;
-            }
-        }
-        for (auto& node : node_storage_) {
-            if (isDiskOrphan(node)) {
-                updateDiskOrphanList(node, /*was_disk_orphan=*/false);
-            }
-            if (!node.IsDeviceCheckpointNode()) continue;
-            for (Node* anc = &node; anc != nullptr; anc = anc->parent) {
-                ++anc->device_checkpoint_nodes_in_subtree;
-            }
+        if (gds_enabled_) {
+            rebuildGdsSubtreeState();
         }
     }
 
@@ -787,6 +778,8 @@ public:
     void ClearAfterCacheClear() {
         _assert(nodes_.empty(), "a cleared cache leaves no boundary node behind");
         _assert(locally_dead_or_gap_nodes_ == 0, "a cleared cache leaves no dead/gap boundary count");
+        _assert(first_disk_orphan_ == nullptr && last_disk_orphan_ == nullptr,
+                "a cleared cache leaves no disk orphan behind");
         tails_.Clear();
         dead_candidates_.clear();
         if (!route_changes_.subtrees.empty()) route_changes_.subtrees.clear();
@@ -828,20 +821,15 @@ private:
         if (hold.kind_ == Hold::Kind::kEntry && hold.tier_ == kDevice && !hold.state_ && !hold.paired_) {
             // A Device entry that is no State checkpoint and pairs with no
             // Host copy counts in no checkpoint, Host or duplicate mark: none
-            // flips, and only its own counts (and live-Device subtree flag if
-            // OnDevice() flips under a checkpoint) change.
-            const bool was_dev_ckpt_node = node.IsDeviceCheckpointNode();
+            // flips, and only its own counts (and live-Device child tracking
+            // when GDS is enabled) change.
+            const bool had_dev_ckpt = gds_enabled_ && node.HasDevCkptInSubtree();
             node.entries_[kDevice] += delta;
             node.closed_entries_[kDevice] += hold.closed_ ? delta : 0;
             FatalCheck(node.entries_[kDevice] >= 0 && node.closed_entries_[kDevice] >= 0,
                        "a boundary node lost a holder it did not have");
-            if (node.IsDeviceCheckpointNode() != was_dev_ckpt_node) {
-                const std::int32_t dev_delta = node.IsDeviceCheckpointNode() ? 1 : -1;
-                for (Node* anc = &node; anc != nullptr; anc = anc->parent) {
-                    anc->device_checkpoint_nodes_in_subtree += dev_delta;
-                    FatalCheck(anc->device_checkpoint_nodes_in_subtree >= 0,
-                               "a subtree holds a negative device checkpoint node count");
-                }
+            if (gds_enabled_) {
+                propagateDevCkptChange(node, had_dev_ckpt);
             }
             refreshDeadFlag(node);
             if (config_.has_disk_tier && !hold.closed_ && lower_tier_entries_observer_) {
@@ -857,9 +845,10 @@ private:
         const std::array<bool, kNumCacheTiers> had_checkpoint{node.HasCheckpoint(kDevice), node.HasCheckpoint(kHost),
                                                               node.HasCheckpoint(kDisk)};
         const bool was_on_device = node.OnDevice();
+        const bool had_dev_ckpt = gds_enabled_ && node.HasDevCkptInSubtree();
         const bool was_on_host = node.OnHost();
         const bool was_host_leaf = isHostLeaf(node);
-        const bool was_disk_orphan = isDiskOrphan(node);
+        const bool was_disk_orphan = gds_enabled_ && isDiskOrphan(node);
         const bool had_duplicate = node.HasHostKvDuplicate();
         switch (hold.kind_) {
             case Hold::Kind::kEntry:
@@ -890,13 +879,8 @@ private:
                        node.pinned_host_entries_ >= 0 && node.pending_stores_ >= 0 &&
                        node.pending_checkpoint_stores_ >= 0 && node.publications_ >= 0,
                    "a boundary node lost a holder it did not have");
-        if (node.OnDevice() != was_on_device && node.any_tier_checkpoints_in_subtree > 0) {
-            const std::int32_t dev_delta = node.OnDevice() ? 1 : -1;
-            for (Node* anc = &node; anc != nullptr; anc = anc->parent) {
-                anc->device_checkpoint_nodes_in_subtree += dev_delta;
-                FatalCheck(anc->device_checkpoint_nodes_in_subtree >= 0,
-                           "a subtree holds a negative device checkpoint node count");
-            }
+        if (gds_enabled_ && node.OnDevice() != was_on_device) {
+            propagateDevCkptChange(node, had_dev_ckpt);
         }
         bool checkpoint_flipped = false;
         const bool had_any_ckpt = had_checkpoint[kDevice] || had_checkpoint[kHost] || had_checkpoint[kDisk];
@@ -907,45 +891,48 @@ private:
                 checkpoint_flipped = true;
             }
         }
-        bool node_disk_orphan_updated = false;
-        if (checkpoint_flipped && !invalidating_disk_entries_) {
-            const bool has_any_ckpt =
-                node.HasCheckpoint(kDevice) || node.HasCheckpoint(kHost) || node.HasCheckpoint(kDisk);
-            const bool has_lower_ckpt = node.HasCheckpoint(kHost) || node.HasCheckpoint(kDisk);
-            const std::int32_t any_delta = (has_any_ckpt ? 1 : 0) - (had_any_ckpt ? 1 : 0);
-            const std::int32_t lower_delta = (has_lower_ckpt ? 1 : 0) - (had_lower_ckpt ? 1 : 0);
-            if (any_delta != 0 || lower_delta != 0) {
-                std::int32_t carry_dev_nodes = 0;
-                std::vector<Node*> disk_observer_nodes;
-                for (Node* ancestor = &node; ancestor != nullptr; ancestor = ancestor->parent) {
-                    const bool was_dev_node = ancestor->IsDeviceCheckpointNode();
-                    const bool anc_was_disk_orphan = (ancestor == &node) ? was_disk_orphan : isDiskOrphan(*ancestor);
-                    const std::int32_t prev_any = ancestor->any_tier_checkpoints_in_subtree;
-                    ancestor->any_tier_checkpoints_in_subtree += any_delta;
-                    ancestor->lower_tier_checkpoints_in_subtree += lower_delta;
-                    FatalCheck(ancestor->any_tier_checkpoints_in_subtree >= 0 &&
-                                   ancestor->lower_tier_checkpoints_in_subtree >= 0,
-                               "a subtree holds a negative distinct checkpoint count");
-                    updateDiskOrphanList(*ancestor, anc_was_disk_orphan);
-                    if (ancestor == &node) node_disk_orphan_updated = true;
-                    const bool now_dev_node = ancestor->IsDeviceCheckpointNode();
-                    if (now_dev_node != was_dev_node) {
-                        carry_dev_nodes += now_dev_node ? 1 : -1;
+        if (gds_enabled_) {
+            bool node_disk_orphan_updated = false;
+            if (checkpoint_flipped && !invalidating_disk_entries_) {
+                const bool has_any_ckpt =
+                    node.HasCheckpoint(kDevice) || node.HasCheckpoint(kHost) || node.HasCheckpoint(kDisk);
+                const bool has_lower_ckpt = node.HasCheckpoint(kHost) || node.HasCheckpoint(kDisk);
+                const std::int32_t any_delta = (has_any_ckpt ? 1 : 0) - (had_any_ckpt ? 1 : 0);
+                const std::int32_t lower_delta = (has_lower_ckpt ? 1 : 0) - (had_lower_ckpt ? 1 : 0);
+                if (any_delta != 0 || lower_delta != 0) {
+                    std::int32_t child_dev_delta = 0;
+                    std::vector<Node*> disk_observer_nodes;
+                    for (Node* ancestor = &node; ancestor != nullptr; ancestor = ancestor->parent) {
+                        const bool anc_had_dev_ckpt = ancestor->HasDevCkptInSubtree();
+                        const bool anc_was_disk_orphan =
+                            (ancestor == &node) ? was_disk_orphan : isDiskOrphan(*ancestor);
+                        const std::int32_t prev_any = ancestor->any_tier_checkpoints_in_subtree;
+                        ancestor->any_tier_checkpoints_in_subtree += any_delta;
+                        ancestor->lower_tier_checkpoints_in_subtree += lower_delta;
+                        FatalCheck(ancestor->any_tier_checkpoints_in_subtree >= 0 &&
+                                       ancestor->lower_tier_checkpoints_in_subtree >= 0,
+                                   "a subtree holds a negative distinct checkpoint count");
+                        updateDiskOrphanList(*ancestor, anc_was_disk_orphan);
+                        if (ancestor == &node) node_disk_orphan_updated = true;
+                        if (child_dev_delta != 0) {
+                            ancestor->children_with_dev_ckpt += child_dev_delta;
+                            FatalCheck(ancestor->children_with_dev_ckpt >= 0,
+                                       "a boundary node has a negative count of children with device checkpoints");
+                        }
+                        const bool anc_now_dev_ckpt = ancestor->HasDevCkptInSubtree();
+                        child_dev_delta = (anc_now_dev_ckpt ? 1 : 0) - (anc_had_dev_ckpt ? 1 : 0);
+                        if (disk_gds_observer_ && prev_any > 1 && ancestor->any_tier_checkpoints_in_subtree == 1 &&
+                            ancestor->state_entries_[kDisk] > 0)
+                            disk_observer_nodes.push_back(ancestor);
                     }
-                    ancestor->device_checkpoint_nodes_in_subtree += carry_dev_nodes;
-                    FatalCheck(ancestor->device_checkpoint_nodes_in_subtree >= 0,
-                               "a subtree holds a negative device checkpoint node count");
-                    if (disk_gds_observer_ && prev_any > 1 && ancestor->any_tier_checkpoints_in_subtree == 1 &&
-                        ancestor->state_entries_[kDisk] > 0)
-                        disk_observer_nodes.push_back(ancestor);
-                }
-                for (Node* affected : disk_observer_nodes) {
-                    disk_gds_observer_(*affected, /*state_removed=*/false);
+                    for (Node* affected : disk_observer_nodes) {
+                        disk_gds_observer_(*affected, /*state_removed=*/false);
+                    }
                 }
             }
-        }
-        if (!node_disk_orphan_updated) {
-            updateDiskOrphanList(node, was_disk_orphan);
+            if (!node_disk_orphan_updated) {
+                updateDiskOrphanList(node, was_disk_orphan);
+            }
         }
         if (node.OnHost() != was_on_host) {
             carryHostPresence(node, was_host_leaf);
@@ -961,7 +948,7 @@ private:
                 checkpoints_->Update(node.hash, residency);
             }
         }
-        if (disk_gds_observer_ && !invalidating_disk_entries_) {
+        if (gds_enabled_ && disk_gds_observer_ && !invalidating_disk_entries_) {
             if (had_checkpoint[kDisk] && !node.HasCheckpoint(kDisk)) {
                 disk_gds_observer_(node, /*state_removed=*/true);
             } else if (node.HasCheckpoint(kDisk) && (had_checkpoint[kDevice] != node.HasCheckpoint(kDevice) ||
@@ -1093,23 +1080,29 @@ private:
             if (!inserted) {
                 const bool notify = config_.num_state_groups > 0 && config_.has_disk_tier &&
                                     static_cast<bool>(lower_tier_entries_observer_);
-                std::int32_t carry_dev_nodes = node.device_checkpoint_nodes_in_subtree;
-                for (Node* ancestor = (node.HasCheckpointBoundaryInSubtree() || carry_dev_nodes > 0) ? parent : nullptr;
-                     ancestor != nullptr; ancestor = ancestor->parent) {
+                const bool walk_ancestors =
+                    node.HasCheckpointBoundaryInSubtree() || (gds_enabled_ && node.HasDevCkptInSubtree());
+                std::int32_t child_dev_delta = (gds_enabled_ && node.HasDevCkptInSubtree()) ? 1 : 0;
+                for (Node* ancestor = walk_ancestors ? parent : nullptr; ancestor != nullptr;
+                     ancestor = ancestor->parent) {
                     const bool was_maybe_disk_only = notify && ancestor->MaybeStateDiskOnly();
-                    const bool was_dev_node = ancestor->IsDeviceCheckpointNode();
-                    const bool anc_was_disk_orphan = isDiskOrphan(*ancestor);
+                    const bool anc_had_dev_ckpt = gds_enabled_ && ancestor->HasDevCkptInSubtree();
+                    const bool anc_was_disk_orphan = gds_enabled_ && isDiskOrphan(*ancestor);
                     for (const std::size_t tier : kTiers) {
                         ancestor->checkpoint_boundaries_in_subtree[tier] += node.checkpoint_boundaries_in_subtree[tier];
                     }
-                    ancestor->any_tier_checkpoints_in_subtree += node.any_tier_checkpoints_in_subtree;
-                    ancestor->lower_tier_checkpoints_in_subtree += node.lower_tier_checkpoints_in_subtree;
-                    updateDiskOrphanList(*ancestor, anc_was_disk_orphan);
-                    const bool now_dev_node = ancestor->IsDeviceCheckpointNode();
-                    if (now_dev_node != was_dev_node) {
-                        carry_dev_nodes += now_dev_node ? 1 : -1;
+                    if (gds_enabled_) {
+                        ancestor->any_tier_checkpoints_in_subtree += node.any_tier_checkpoints_in_subtree;
+                        ancestor->lower_tier_checkpoints_in_subtree += node.lower_tier_checkpoints_in_subtree;
+                        updateDiskOrphanList(*ancestor, anc_was_disk_orphan);
+                        if (child_dev_delta != 0) {
+                            ancestor->children_with_dev_ckpt += child_dev_delta;
+                            FatalCheck(ancestor->children_with_dev_ckpt >= 0,
+                                       "a boundary node has a negative count of children with device checkpoints");
+                        }
+                        const bool anc_now_dev_ckpt = ancestor->HasDevCkptInSubtree();
+                        child_dev_delta = (anc_now_dev_ckpt ? 1 : 0) - (anc_had_dev_ckpt ? 1 : 0);
                     }
-                    ancestor->device_checkpoint_nodes_in_subtree += carry_dev_nodes;
                     refreshDeadFlag(*ancestor);
                     if (notify && ancestor->MaybeStateDiskOnly() != was_maybe_disk_only) {
                         lower_tier_entries_observer_(ancestor->hash);
@@ -1210,11 +1203,68 @@ private:
         node.next_disk_orphan = nullptr;
     }
 
+    void clearGdsSubtreeState() noexcept {
+        first_disk_orphan_ = nullptr;
+        last_disk_orphan_ = nullptr;
+        for (auto& node : node_storage_) {
+            node.any_tier_checkpoints_in_subtree = 0;
+            node.lower_tier_checkpoints_in_subtree = 0;
+            node.children_with_dev_ckpt = 0;
+            node.prev_disk_orphan = nullptr;
+            node.next_disk_orphan = nullptr;
+        }
+    }
+
+    void rebuildGdsSubtreeState() noexcept {
+        clearGdsSubtreeState();
+        for (auto& node : node_storage_) {
+            const bool any_ckpt = node.HasCheckpoint(kDevice) || node.HasCheckpoint(kHost) || node.HasCheckpoint(kDisk);
+            const bool lower_ckpt = node.HasCheckpoint(kHost) || node.HasCheckpoint(kDisk);
+            if (!any_ckpt && !lower_ckpt) continue;
+            for (Node* anc = &node; anc != nullptr; anc = anc->parent) {
+                if (any_ckpt) ++anc->any_tier_checkpoints_in_subtree;
+                if (lower_ckpt) ++anc->lower_tier_checkpoints_in_subtree;
+            }
+        }
+        for (auto& node : node_storage_) {
+            if (isDiskOrphan(node)) {
+                updateDiskOrphanList(node, /*was_disk_orphan=*/false);
+            }
+            if (!node.IsDeviceCheckpointNode()) continue;
+            // Each node with HasDevCkptInSubtree() increments its parent once:
+            // nodes with IsDeviceCheckpointNode() start here, and non-Device
+            // ancestors continue only on their 0 -> 1 children_with_dev_ckpt flip.
+            for (Node* cur = &node; cur->parent != nullptr; cur = cur->parent) {
+                Node& parent = *cur->parent;
+                const bool parent_already_had = parent.HasDevCkptInSubtree();
+                ++parent.children_with_dev_ckpt;
+                if (parent_already_had) break;
+            }
+        }
+    }
+
+    void propagateDevCkptChange(Node& node, bool old_has_dev) noexcept {
+        bool prev_has = old_has_dev;
+        bool cur_has = node.HasDevCkptInSubtree();
+        for (Node* cur = &node; cur_has != prev_has && cur->parent != nullptr; cur = cur->parent) {
+            Node& parent = *cur->parent;
+            prev_has = parent.HasDevCkptInSubtree();
+            parent.children_with_dev_ckpt += cur_has ? 1 : -1;
+            FatalCheck(parent.children_with_dev_ckpt >= 0,
+                       "a boundary node has a negative count of children with device checkpoints");
+            cur_has = parent.HasDevCkptInSubtree();
+        }
+    }
+
     // Takes a childless node nothing holds out of the tree, with its tail hint.
     void erase(Node& node) noexcept {
         FatalCheck(unheld(node) && node.first_child == nullptr && node.closed_pairs_ == 0 &&
                        node.disk_host_pairs_ == 0 && node.pinned_host_entries_ == 0 &&
-                       !node.HasCheckpointBoundaryInSubtree() && node.device_checkpoint_nodes_in_subtree == 0,
+                       !node.HasCheckpointBoundaryInSubtree() && node.children_with_dev_ckpt == 0 &&
+                       (invalidating_disk_entries_ ||
+                        (node.any_tier_checkpoints_in_subtree == 0 && node.lower_tier_checkpoints_in_subtree == 0)) &&
+                       node.prev_disk_orphan == nullptr && node.next_disk_orphan == nullptr &&
+                       first_disk_orphan_ != &node && last_disk_orphan_ != &node,
                    "only a childless node nothing holds leaves the tree");
         if (node.locally_dead_or_gap_) {
             node.locally_dead_or_gap_ = false;
@@ -1287,6 +1337,7 @@ private:
     CheckpointTree* checkpoints_;
     LowerTierEntriesObserver lower_tier_entries_observer_;
     DiskGdsObserver disk_gds_observer_;
+    bool gds_enabled_{false};
     bool invalidating_disk_entries_{false};
     bool track_routes_{false};
     RouteChanges route_changes_;
