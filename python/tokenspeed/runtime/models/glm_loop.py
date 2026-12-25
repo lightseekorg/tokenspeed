@@ -870,7 +870,14 @@ class GlmLoopForConditionalGenerationNextN(GlmMoeDsaForCausalLMNextN):
     ) -> None:
         super().__init__(get_hf_text_config(config), mapping, quant_config)
 
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        self.model.decoder.self_attn.indexer.merge_wk_weights_proj()
+
     def post_quant_warmup(self) -> None:
+        # As in the target: sharded loading never calls post_load_weights.
+        if self.model.decoder.self_attn.w_kc is None:
+            self.post_load_weights()
         _warmup_mega_moe(self.model)
         if self.config.decode_monokernel:
             from tokenspeed.runtime.models.glm_loop_monokernel import (

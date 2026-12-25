@@ -131,23 +131,26 @@ def _text_config(**overrides):
     return text | overrides
 
 
-def _small_config():
+def _small_config(**overrides):
     return GlmLoopConfig(
         text_config=_text_config(
-            hidden_size=128,
-            intermediate_size=128,
-            hidden_act="silu",
-            first_k_dense_replace=1,
-            n_routed_experts=None,
-            rms_norm_eps=1e-6,
-            num_attention_heads=1,
-            num_key_value_heads=1,
-            loop_prelude_layers=1,
-            q_lora_rank=128,
-            kv_lora_rank=128,
-            qk_nope_head_dim=128,
-            v_head_dim=128,
-            index_n_heads=1,
+            **dict(
+                hidden_size=128,
+                intermediate_size=128,
+                hidden_act="silu",
+                first_k_dense_replace=1,
+                n_routed_experts=None,
+                rms_norm_eps=1e-6,
+                num_attention_heads=1,
+                num_key_value_heads=1,
+                loop_prelude_layers=1,
+                q_lora_rank=128,
+                kv_lora_rank=128,
+                qk_nope_head_dim=128,
+                v_head_dim=128,
+                index_n_heads=1,
+            )
+            | overrides
         )
     )
 
@@ -160,8 +163,9 @@ def test_model_without_vision(target):
         )
 
 
+@pytest.mark.parametrize("is_draft", [False, True])
 @pytest.mark.parametrize("load_format", ["dummy", "sharded_state"])
-def test_loaders_derive_attention_weights(tmp_path, monkeypatch, load_format):
+def test_loaders_derive_attention_weights(tmp_path, monkeypatch, load_format, is_draft):
     """Neither loader calls ``load_weights``, and sharded loading calls only
     ``post_quant_warmup``."""
     mapping = Mapping(rank=0, world_size=1)
@@ -172,12 +176,32 @@ def test_loaders_derive_attention_weights(tmp_path, monkeypatch, load_format):
     )
 
     def build(*_):
-        return glm_loop.GlmLoopForConditionalGeneration(
-            _small_config(),
-            mapping,
-            Mxfp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[1, 32]),
-            is_multimodal_active=False,
+        quant = Mxfp8Config(
+            is_checkpoint_fp8_serialized=True, weight_block_size=[1, 32]
         )
+        if is_draft:
+            # The draft layer always has experts.
+            experts = dict(
+                n_routed_experts=2,
+                num_experts_per_tok=1,
+                n_shared_experts=1,
+                moe_intermediate_size=32,
+                topk_method="noaux_tc",
+                n_group=1,
+                topk_group=1,
+                norm_topk_prob=True,
+                routed_scaling_factor=2.5,
+            )
+            return glm_loop.GlmLoopForConditionalGenerationNextN(
+                _small_config(**experts), mapping, quant
+            )
+        return glm_loop.GlmLoopForConditionalGeneration(
+            _small_config(), mapping, quant, is_multimodal_active=False
+        )
+
+    def attention(model):
+        layer = model.model.decoder if is_draft else model.model.layers[0]
+        return layer.self_attn
 
     if load_format == "sharded_state":
         with set_default_torch_dtype(torch.bfloat16):
@@ -201,12 +225,12 @@ def test_loaders_derive_attention_weights(tmp_path, monkeypatch, load_format):
         ),
         device_config=SimpleNamespace(device="cpu"),
     )
-    attn = model.model.layers[0].self_attn
+    attn = attention(model)
     assert attn.w_kc is not None and attn.w_vc is not None
     assert attn.indexer._wk_weights_proj_loaded
     if load_format == "sharded_state":
         source.post_load_weights()
-        reference = source.model.layers[0].self_attn
+        reference = attention(source)
         assert attn.w_kc.any() and torch.equal(attn.w_kc, reference.w_kc)
         assert torch.equal(attn.w_vc, reference.w_vc)
         indexer = attn.indexer
