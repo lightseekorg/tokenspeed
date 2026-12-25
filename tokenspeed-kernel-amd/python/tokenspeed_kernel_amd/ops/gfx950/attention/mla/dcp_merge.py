@@ -348,6 +348,10 @@ class GluonDcpPartialsMerge:
             raise ValueError(
                 f"the DCP partials merge runs on {WORLD} ranks, got {group.size()}"
             )
+        if not dcp_partials_merge_supported(heads, LATENT, max_rows):
+            raise ValueError(
+                f"the DCP partials merge cannot serve {heads} heads x {max_rows} rows"
+            )
         self.heads = heads
         self.max_rows = max_rows
         self.timeout_ns = timeout_ns
