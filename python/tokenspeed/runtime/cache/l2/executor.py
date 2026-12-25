@@ -336,6 +336,19 @@ class DuplexPlan(NamedTuple):
     load_ids: list[int]
 
 
+def _dense_enough_for_duplex(groups, rows: DuplexRows) -> bool:
+    """Bound batch submission cost relative to the bytes sent through DMA."""
+    payload = descriptors = 0
+    for group, loads, stores in zip(
+        groups, rows.loads.group_counts, rows.write_hosts, strict=True
+    ):
+        # Every load and only matched stores use one descriptor per field.
+        copies = loads + len(stores)
+        payload += copies * sum(field.payload_bytes for field in group.fields)
+        descriptors += copies * len(group.fields)
+    return payload >= descriptors * (40 << 10)
+
+
 class HostCacheExecutor:
     """Execute group-aware D2H/H2D operations against the two compact Host tiers."""
 
@@ -1222,6 +1235,12 @@ class HostCacheExecutor:
             < threshold
         ):
             return None
+        # Direct IO already dispatches copies per field. Only mapped-Host
+        # kernels can avoid the per-descriptor cost on fragmented layouts.
+        if self.transfer_backend != "dma" and not _dense_enough_for_duplex(
+            self.layout.groups, rows
+        ):
+            return None
         return DuplexPlan(rows, _ordered_unique(write_ids), _ordered_unique(load_ids))
 
     def fence_unpaired(self, plan: DuplexPlan, *, prerequisite_stream, fence_stream):
@@ -1326,7 +1345,7 @@ class HostCacheExecutor:
                 ):
                     try:
                         stream.synchronize()
-                    except BaseException as drain_error:
+                    except Exception as drain_error:
                         # Still try the other stream and retire the trackers.
                         error.add_note(
                             f"Duplex {name} stream drain failed: {drain_error!r}"

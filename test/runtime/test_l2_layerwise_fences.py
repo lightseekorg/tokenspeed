@@ -1056,15 +1056,18 @@ def test_duplex_guards_and_failed_submission(host_cache, fail_drain):
                 "synchronize",
                 drain("load", executor.load_stream.synchronize),
             ),
-            patch.object(
-                executor, "_retire_failed_load", wraps=executor._retire_failed_load
-            ) as retire,
             pytest.raises(RuntimeError, match="injected H2D failure") as failure,
         ):
             with executor.duplex_load(plan, prerequisite_stream=stream):
                 cache.pool.layerwise_load_tracker.wait_for_all_layers()
         assert drained == ["write", "load"]
-        retire.assert_called_once()
+        for tracker, _ in executor._load_trackers:
+            events = tracker.event_sets[tracker.current_load_index]
+            assert not events.submissions
+            assert all(
+                event is events.last_layer_done_event
+                for event in events.layer_done_events
+            )
         if fail_drain:
             for name in drained:
                 assert any(
@@ -1079,6 +1082,33 @@ def test_duplex_guards_and_failed_submission(host_cache, fail_drain):
     with pytest.raises(RuntimeError, match="failed retirement"):
         with executor.duplex_load(plan, prerequisite_stream=stream):
             pytest.fail("reused a partially overwritten cache")
+
+
+def test_duplex_density_counts_transferred_fields_in_both_directions():
+    from tokenspeed.runtime.cache.l2.executor import _dense_enough_for_duplex
+    from tokenspeed.runtime.cache.transfer.layout import CacheField, CacheGroupLayout
+
+    duplex = pytest.importorskip("tokenspeed_kernel.ops.kvcache.duplex")
+    from tokenspeed_kernel.ops.kvcache.host_transfer import BlockTransferBatch
+
+    small = CacheField("k", 0, 0, 16 << 10, 16 << 10)
+    large = CacheField("x", 2, 0, 64 << 10, 64 << 10)
+    groups = (
+        CacheGroupLayout(
+            "a", 1, (small, replace(small, field_id="v", device_buffer_index=1))
+        ),
+        CacheGroupLayout("b", 1, (large,)),
+    )
+    make = BlockTransferBatch.from_group_pairs
+    empty = make(([], []), ([], []))
+    loads = make(([1], [1, 2]), ([1], [1, 2]))
+    rows = duplex.DuplexRows(loads, empty.host_groups, empty)
+    # Two small and two large fields average exactly 40 KiB.
+    assert _dense_enough_for_duplex(groups, rows)
+    rows = rows._replace(write_hosts=(np.array([3]), np.array([4])))
+    assert not _dense_enough_for_duplex(groups, rows)
+    rows = rows._replace(loads=make(([1], [1, 2, 3]), ([1], [1, 2, 3])))
+    assert _dense_enough_for_duplex(groups, rows)
 
 
 if __name__ == "__main__":

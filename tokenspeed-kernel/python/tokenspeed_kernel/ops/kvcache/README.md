@@ -314,3 +314,20 @@ memory before each tile is overwritten. CUDA batch copies within a single
 call have no ordering guarantee, so the two directions use distinct calls
 and a stream event between them. The worker records the consumer event
 after the last field, including any additional unpaired loads.
+
+The runtime applies two empirical launch heuristics. The minimum matched
+volume per direction is 4 MiB for direct IO and 96 MiB for mapped-Host
+kernels. These are small-batch crossover estimates from H200 sweeps:
+direct IO already dispatches per field, whereas the mapped kernel can
+move many small fields in one launch. The latter also requires an average
+of at least 40 KiB of payload per DMA descriptor, counting every incoming
+field and each matched outgoing field. Unmatched stores use the ordinary
+lane and do not contribute. This accounts for the CPU submission work
+that the forward thread must join before returning.
+
+For example, in a transfer-only probe with 256 matched blocks of roughly
+1 MiB each and one aligned field per layer, moving from 24 to 26 layers
+increased the descriptor count from 12,288 to 13,312. Median time through
+GPU completion rose from 10.3 to 11.1 ms for duplex, crossing the mapped
+kernel's 10.6 ms. These thresholds are tuning choices, not correctness
+requirements or portable bandwidth guarantees.
