@@ -179,13 +179,15 @@ request records a point mass. When both the target and the draft are point
 masses, rejection sampling reduces to matching their deterministic picks.
 The greedy backend uses this specialization after proposal validation.
 
-For Eagle, MTP, and DeepSeek V4.1 DSpark chains on the `greedy` backend,
-each request slot stores one int32 token ID per proposal step. This
-identifies the entire point mass and lets the draft head keep its fused
-argmax where available. When Prefill sends proposals across PD, it still
-exports full FP32 one-hot rows. Decode checks that each row has unit mass
-only at the transmitted candidate before publishing its window.
-Greedy requests on a mixed sampling backend retain that backend's q storage.
+For Eagle, MTP, DeepSeek V4.1 DSpark, and DFlash2 selector chains on the
+`greedy` backend, each request slot stores one int32 token ID per proposal step.
+This identifies the entire point mass and lets the draft head keep its fused
+argmax where available. When Prefill sends proposals across PD, it still exports
+full FP32 one-hot rows. Decode checks that each row has unit mass only at the
+transmitted candidate before publishing its window. DFlash2 with
+`--enable-adaptive-verify` keeps dense rows, because the verification budget
+reads each proposal's probabilities. Greedy requests on a mixed sampling backend
+retain that backend's q storage.
 
 | Backend | Verification scope |
 | --- | --- |
@@ -320,7 +322,9 @@ For the DFlash2 selector with standard rejection, Triton stores `K` FP32
 probabilities and `K` token IDs per step. It expands only the active batch
 for filters requiring a dense target. Dense verifiers
 and block verification use the shared proposal sampler with scores of
-negative infinity outside the candidate set. Across PD, omitted vocabulary
+negative infinity outside the candidate set. The `greedy` backend walks the
+best edges and stores token IDs only; an exact score tie goes to the lowest
+token ID, as on dense rows. Across PD, omitted vocabulary
 columns are zero. Decode reconstructs all nonzero entries or invalidates a
 row whose support exceeds the selector width.
 
