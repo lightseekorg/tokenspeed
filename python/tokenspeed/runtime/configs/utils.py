@@ -47,4 +47,18 @@ def get_rope_parameters(config):
 def rope_config_validation(config: PretrainedConfig, ignore_keys: set | None = None):
     """Validate the RoPE config arguments on a config object."""
     config.standardize_rope_params()
-    config.validate_rope()
+    if not ignore_keys:
+        config.validate_rope()
+        return
+
+    had_instance_attr = "ignore_keys_at_rope_validation" in config.__dict__
+    prior_instance_value = config.__dict__.get("ignore_keys_at_rope_validation")
+    existing = getattr(config, "ignore_keys_at_rope_validation", None) or set()
+    config.ignore_keys_at_rope_validation = set(existing) | set(ignore_keys)
+    try:
+        config.validate_rope()
+    finally:
+        if had_instance_attr:
+            config.ignore_keys_at_rope_validation = prior_instance_value
+        else:
+            del config.ignore_keys_at_rope_validation

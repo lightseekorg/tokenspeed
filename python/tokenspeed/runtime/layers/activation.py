@@ -46,14 +46,13 @@ logger = get_colorful_logger(__name__)
 
 
 class _GELUActivation(torch.nn.Module):
-    def __init__(self, *, use_python: bool = False) -> None:
-        super().__init__()
-        self.use_python = use_python
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.use_python:
-            return x * 0.5 * (1.0 + torch.erf(x / math.sqrt(2.0)))
         return torch.nn.functional.gelu(x)
+
+
+class _PythonGELUActivation(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * 0.5 * (1.0 + torch.erf(x / math.sqrt(2.0)))
 
 
 class _TanhGELUActivation(torch.nn.Module):
@@ -120,7 +119,7 @@ _ACTIVATION_FACTORIES: dict[str, Callable[[], torch.nn.Module]] = {
     "gelu_10": lambda: _ClippedGELUActivation(-10, 10),
     "gelu_fast": _FastGELUActivation,
     "gelu_new": _TanhGELUActivation,
-    "gelu_python": lambda: _GELUActivation(use_python=True),
+    "gelu_python": _PythonGELUActivation,
     "gelu_pytorch_tanh": _PytorchGELUTanh,
     "gelu_python_tanh": _TanhGELUActivation,
     "gelu_accurate": _TanhGELUActivation,

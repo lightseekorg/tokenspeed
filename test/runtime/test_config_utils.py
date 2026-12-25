@@ -20,6 +20,7 @@
 
 """Config utility behavior kept in-tree without Transformers helpers."""
 
+import logging
 import math
 import os
 import sys
@@ -32,7 +33,9 @@ register_cuda_ci(est_time=5, suite="runtime-1gpu")
 import pytest
 import torch
 
+from tokenspeed.runtime.configs.qwen3_5_config import Qwen3_5TextConfig
 from tokenspeed.runtime.configs.qwen3_config import Qwen3Config
+from tokenspeed.runtime.configs.utils import rope_config_validation
 from tokenspeed.runtime.layers.activation import get_activation
 
 
@@ -48,10 +51,43 @@ def test_rope_config_validation_rejects_missing_required_keys():
         Qwen3Config(rope_scaling={"rope_type": "linear"})
 
 
+def test_rope_config_validation_applies_and_restores_ignore_keys(caplog, monkeypatch):
+    monkeypatch.setattr(logging.getLogger("transformers"), "propagate", True)
+    config = Qwen3_5TextConfig()
+    config.rope_parameters = {
+        "rope_type": "linear",
+        "factor": 2.0,
+        "rope_theta": 10000.0,
+        "mrope_section": [11, 11, 10],
+        "custom_extra": True,
+    }
+    caplog.set_level(logging.WARNING, logger="transformers")
+
+    rope_config_validation(config)
+    assert "custom_extra" in caplog.text
+    assert "mrope_section" not in caplog.text
+
+    caplog.clear()
+    rope_config_validation(config, ignore_keys={"custom_extra"})
+    assert "Unrecognized keys" not in caplog.text
+    assert "ignore_keys_at_rope_validation" not in config.__dict__
+    assert config.ignore_keys_at_rope_validation == {
+        "mrope_section",
+        "mrope_interleaved",
+    }
+
+    config.ignore_keys_at_rope_validation = {"existing_key"}
+    config.rope_parameters = {"rope_type": "linear"}
+    with pytest.raises(KeyError, match="factor"):
+        rope_config_validation(config, ignore_keys={"custom_extra"})
+    assert config.ignore_keys_at_rope_validation == {"existing_key"}
+
+
 def test_get_activation_matches_torch_activations():
     x = torch.linspace(-3.0, 3.0, 17)
     expected = {
         "gelu": torch.nn.functional.gelu(x),
+        "gelu_python": x * 0.5 * (1.0 + torch.erf(x / math.sqrt(2.0))),
         "gelu_pytorch_tanh": torch.nn.functional.gelu(x, approximate="tanh"),
         "gelu_new": 0.5
         * x
