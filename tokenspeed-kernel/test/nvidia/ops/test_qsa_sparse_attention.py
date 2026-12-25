@@ -1967,7 +1967,80 @@ def test_qsa_sparse_attention_blackwell_fp8_prefix_ends_at_last_valid_tile(
     assert torch.count_nonzero(output[:, -1]) == 0
 
 
-@pytest.mark.parametrize(("q_heads", "kv_heads"), [(1, 1), (8, 1), (16, 2), (24, 8)])
+def test_sm107_fp8_eight_heads_per_kv_limits_small_grid_splits():
+    if current_platform().arch_version != ArchVersion(10, 7):
+        pytest.skip("requires SM107")
+    from tokenspeed_kernel.thirdparty.cute_dsl.qsa_sparse import _configuration
+
+    for kv_heads in (1, 2):
+        config = _configuration(
+            8 // kv_heads,
+            8 * kv_heads,
+            kv_heads,
+            4,
+            False,
+            212,
+            torch.cuda.current_device(),
+            prefill=False,
+        )
+        assert config[2] == 4
+
+
+@pytest.mark.parametrize("kv_heads", [1, 2])
+@pytest.mark.parametrize("cache_dtype", [torch.float8_e4m3fn, torch.bfloat16])
+def test_sm107_qsa_eight_heads_per_kv_decode(device, kv_heads, cache_dtype):
+    if current_platform().arch_version != ArchVersion(10, 7):
+        pytest.skip("requires SM107")
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from utils import assert_no_cute_compile
+
+    torch.manual_seed(107)
+    q = torch.randn(128, 8 * kv_heads, 256, device=device, dtype=torch.bfloat16)
+    k, v = [
+        (torch.randn(4096, kv_heads, 256, device=device) * 0.25).to(cache_dtype)
+        for _ in range(2)
+    ]
+    slots = torch.randint(2, 4096, (128, 2051), device=device, dtype=torch.int32)
+    unit = 1.0 if cache_dtype == torch.float8_e4m3fn else None
+    kwargs = dict(
+        k_scale=unit, v_scale=unit, sparse_metadata=None, override=None, solution=None
+    )
+
+    def run(rows, width):
+        args = q[:rows], k, v, slots[:rows]
+        selected = select_qsa_sparse_attention_kernel(
+            *args, max_seqlen_q=width, **kwargs
+        )
+        assert selected.name == "cute_dsl_blackwell_qsa_sparse_attention"
+        return qsa_sparse_attention(
+            *args,
+            max_seqlen_q=width,
+            scale=1 / 16,
+            metadata_capacity_rows=None,
+            **kwargs,
+        )
+
+    with kernel_warmup(enabled=True):
+        run(1, 1)
+    with assert_no_cute_compile():
+        for rows in (8 // kv_heads, 128):
+            graph = torch.cuda.CUDAGraph()
+            with capture_session(graph), torch.cuda.graph(graph):
+                actual = run(rows, 4)
+            for prefix in (128, 2048):
+                slots[:, :prefix].random_(2, 4096)
+                slots[:, prefix:2048] = -1
+                slots[rows - 1] = -1
+                graph.replay()
+                expected = _reference(q[:rows], k, v, slots[:rows], 1 / 16)
+                torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-2)
+                assert torch.count_nonzero(actual[-1]) == 0
+
+
+@pytest.mark.parametrize(
+    ("q_heads", "kv_heads"),
+    [(1, 1), (8, 1), (16, 2), (24, 8), (8, 2), (16, 1), (16, 4)],
+)
 @pytest.mark.parametrize("cache_dtype", [torch.float8_e4m3fn, torch.bfloat16])
 def test_qsa_sparse_attention_blackwell_preserves_other_decode_head_dispatch(
     q_heads: int,
@@ -1975,8 +2048,8 @@ def test_qsa_sparse_attention_blackwell_preserves_other_decode_head_dispatch(
     cache_dtype: torch.dtype,
 ) -> None:
     platform = current_platform()
-    if platform.arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
-        pytest.skip("cluster QSA sparse attention requires NVIDIA SM100 or SM103")
+    if not platform.is_blackwell:
+        pytest.skip("requires Blackwell QSA")
     selected_kernel = select_kernel(
         "attention",
         "qsa_sparse_attention",
@@ -1995,9 +2068,13 @@ def test_qsa_sparse_attention_blackwell_preserves_other_decode_head_dispatch(
             "value_head_dim": 256,
             "num_q_heads": q_heads,
             "num_kv_heads": kv_heads,
+            "q_heads_per_kv": q_heads // kv_heads,
             "selected_width": 2051,
         },
     )
+    if platform.arch_version == ArchVersion(10, 7) and q_heads == 8 * kv_heads:
+        assert selected_kernel.name == "cute_dsl_blackwell_qsa_sparse_attention"
+        return
     assert selected_kernel.name == (
         "flashinfer_fa2_fp8_qsa_sparse_attention"
         if cache_dtype is torch.float8_e4m3fn
@@ -2489,7 +2566,10 @@ def test_qsa_sparse_attention_blackwell_output_tiling(
         pytest.skip("CTA tiling requires NVIDIA SM100, SM103 or SM107")
     from tokenspeed_kernel.thirdparty.cute_dsl.qsa_sparse import _select_launch_config
 
-    assert _select_launch_config(rows, head_tiles, bf16, sm_count, 7) == expected
+    assert (
+        _select_launch_config(rows, head_tiles, bf16, sm_count, 7, heads_per_kv=12)
+        == expected
+    )
 
 
 @pytest.mark.parametrize(

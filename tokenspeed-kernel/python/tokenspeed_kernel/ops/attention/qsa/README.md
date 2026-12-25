@@ -462,6 +462,15 @@ Later query-count, request-count, and table-width changes reuse these binaries
 while refreshing the launch grid. Grouping and occupancy policies are the same
 during prefill, decode, and CUDA graphs.
 
+## Eight query heads per KV head on SM107
+
+Uniform BF16-query decode and verification use direct-slot
+CuTe attention for 16 Q / 2 KV and 8 Q / 1 KV heads at D256 with 2,051 slots.
+Eight query heads fill one tile per KV head. BF16 caches use the ordinary
+split policy. FP8 caches use the wave model even on small grids because wide
+clusters slow down short prefixes when most splits see only padding.
+Warmup uses the same head combinations as dispatch.
+
 ## FP8 decode head tile and grid
 
 FP8 prefix operands advance as `K0,V0,K1,V1,...`, with QK and PV using their
@@ -506,8 +515,9 @@ An FP8 grid of at least `3 * SM_count / 16` output tiles picks its query rows
 per CTA and KV splits from 1x1, 2x1, 1x2 and 1x4. With one resident CTA per
 SM, the choice minimizes the wave count times the per-CTA work: each of its
 query rows gathers the 2048-entry prefix slots within one KV split and adds a
-fixed per-row cost fitted on SM103. Smaller grids keep the split rule with one
-query per CTA. SM100, SM103 and SM107 share both rules.
+fixed per-row cost fitted on SM103. Smaller grids keep one query per CTA
+and the cluster-based split rule, except for eight heads per KV head on
+SM107 where the same wave model applies at all sizes.
 
 Within its KV split, each FP8 query row ends the prefix loop after the last
 128-entry tile holding a positive id, and runs at least one tile. The CTA

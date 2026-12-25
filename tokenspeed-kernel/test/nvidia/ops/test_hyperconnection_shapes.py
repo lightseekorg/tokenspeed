@@ -222,6 +222,30 @@ def test_sm107_streaming_needs_two_token_tiles_in_one_round(
     assert (*chosen[:3], chosen[9]) == tactic
 
 
+@pytest.mark.parametrize(
+    "projection_rows,rows,tactic",
+    [
+        (260, 33, (16, 64, 64, 1)),
+        (260, 65, (4, 64, 16, 1)),
+        (260, 96, (4, 64, 16, 1)),
+        (260, 97, (1, 64, 64, 16)),
+        (260, 320, (1, 64, 64, 16)),
+        (260, 321, (4, 64, 64, 1)),
+        (256, 384, (1, 64, 64, 16)),
+        (256, 385, (4, 64, 64, 1)),
+    ],
+)
+def test_sm107_h2048_tile_boundaries(monkeypatch, projection_rows, rows, tactic):
+    _on_architecture(monkeypatch, ArchVersion(10, 7))
+    monkeypatch.setattr(
+        cute_fused,
+        "_cluster_capacity_hint",
+        lambda index, stream, split_k: {1: 212, 8: 22}[split_k],
+    )
+    chosen = cute_fused._model_tactic(rows, 4, 2048, 256, projection_rows)
+    assert (*chosen[:3], chosen[9]) == tactic
+
+
 @pytest.mark.parametrize("version", [ArchVersion(10, 0), ArchVersion(10, 3)])
 def test_sm100_and_sm103_never_stream_qwen_dimensions(monkeypatch, version):
     _on_architecture(monkeypatch, version)
@@ -298,6 +322,8 @@ def test_interleaved_supported_model_dimensions():
     "g,h,r,rows,capture_rows,inject,dtype",
     [
         (4, 2048, 256, 1, 3, True, torch.bfloat16),
+        (4, 2048, 256, 33, 35, True, torch.bfloat16),
+        (4, 2048, 256, 129, 131, False, torch.bfloat16),
         (4, 2048, 8, 1, 3, True, torch.bfloat16),
         (4, 768, 72, 9, 11, False, torch.float16),
         (4, 1024, 512, 17, 19, True, torch.bfloat16),

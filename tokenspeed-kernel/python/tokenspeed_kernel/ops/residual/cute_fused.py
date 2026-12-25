@@ -56,8 +56,8 @@ _WORKSPACE_LOCK = threading.Lock()
 _WORKSPACE_REGION: Callable[[], AbstractContextManager[object]] = nullcontext
 _PROBE_SPLIT_K = 16
 _MAX_AUTO_TOKENS = 256
-# Paired SM107 measurements regressed from 449 through 512 rows with injection.
-_SM107_MAX_AUTO_TOKENS = 448
+# Automatic fused limits from paired SM107 runs with and without injection.
+_SM107_AUTO_TOKENS = {(4, 2560, 320): 448, (4, 2048, 256): 576}
 _MAX_OVERRIDE_TOKENS = 1024
 _MAX_LAYOUT_BYTES = (1 << 31) - 1
 _PLANS = {}
@@ -816,22 +816,27 @@ def _model_tactic(
         hc_count == 4 and hidden_size == 8192 and lowrank == 1024 and 65 <= rows <= 256
     )
     split_k, m, n, lp, lb, stages, f = _tactic(rows, projection_rows)
+    dims = (hc_count, hidden_size, lowrank)
+    sm107_tiles = (
+        dims in _SM107_AUTO_TOKENS
+        and current_platform().arch_version == ArchVersion(10, 7)
+    )
     if (
-        (hc_count, hidden_size, lowrank) == (4, 2560, 320)
+        (dims == (4, 2560, 320) or sm107_tiles)
         and 32 < rows <= 64
         and (split_k, m, n, lp, lb, stages, f) == (4, 64, 16, 1, 1, 5, 32)
     ):
         # S8/N32 keeps this model's token groups in one resident round.
         split_k, n = 8, 32
-    measured_dims = (hc_count, hidden_size, lowrank) == (4, 2560, 320)
     streams = False
-    if measured_dims and current_platform().arch_version == ArchVersion(10, 7):
+    # For H2048, two streaming tiles cost more than the generic N16 at 65 to 96 rows.
+    if sm107_tiles and not (hidden_size == 2048 and 65 <= rows <= 96):
         # Only the generic tactic of a range is replaced, not a forced one.
         generic_tactic = (
             16 < rows <= 64 and (split_k, m, n, lp, lb, stages, f) == _SM107_S16_GENERIC
         )
         if generic_tactic:
-            # Fused HC needs six resident 16-CTA clusters: one S16 round holds 64 rows.
+            # Both projections fit in the six resident 16-CTA clusters.
             split_k, n = 16, 32 if rows <= 32 else 64
         for first, last, generic, otherwise in _SM107_HC_ROW_TILES:
             if (
@@ -1017,12 +1022,10 @@ def _down_tactic(
 
 
 def _automatic_token_limit(hc_count: int, hidden_size: int, lowrank: int) -> int:
-    if current_platform().arch_version == ArchVersion(10, 7) and (
-        hc_count,
-        hidden_size,
-        lowrank,
-    ) == (4, 2560, 320):
-        return _SM107_MAX_AUTO_TOKENS
+    if current_platform().arch_version == ArchVersion(10, 7):
+        return _SM107_AUTO_TOKENS.get(
+            (hc_count, hidden_size, lowrank), _MAX_AUTO_TOKENS
+        )
     return _MAX_AUTO_TOKENS
 
 
@@ -1046,11 +1049,12 @@ def prefers_fused_hc(
     Returns:
         Whether automatic selection supports this row count and geometry.
     """
-    if not 1 <= rows <= _automatic_token_limit(
+    limit = _automatic_token_limit(hc_count, hidden_size, lowrank)
+    if not 1 <= rows <= limit or not supports_fused_hc_shape(
         hc_count, hidden_size, lowrank
-    ) or not supports_fused_hc_shape(hc_count, hidden_size, lowrank):
+    ):
         return False
-    if (hc_count, hidden_size, lowrank) == (4, 2560, 320):
+    if limit > _MAX_AUTO_TOKENS or (hc_count, hidden_size, lowrank) == (4, 2560, 320):
         # Use this geometry's measured tactics throughout the automatic range.
         return True
     projection_rows = lowrank + hc_count
@@ -1203,7 +1207,7 @@ if _AVAILABLE:
         traits={
             # Batch size selects a CTA tactic, not a separate implementation.
             # Larger batches use the GEMM/Triton path to avoid fused regressions.
-            "num_tokens": frozenset(range(1, _SM107_MAX_AUTO_TOKENS + 1)),
+            "num_tokens": frozenset(range(1, max(_SM107_AUTO_TOKENS.values()) + 1)),
             "fused_shape_supported": frozenset({True}),
             "fused_workload_supported": frozenset({True}),
             "contiguous": frozenset({True}),
