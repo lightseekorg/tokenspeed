@@ -232,7 +232,9 @@ class GlmLoopRotaryEmbedding(nn.Module):
 class GlmLoopRopeRows:
     """What the layers of one forward take as ``positions``: the RoPE tables
     gathered once from the forward's T/H/W positions, and the table row of
-    each token. Slicing the tokens slices ``rows`` only.
+    each token. Slicing the tokens launches nothing: it slices the tables, and
+    ``rows`` counts from 0 again. A slice of ``rows`` that starts elsewhere has
+    another alignment, for which the kernels compile again.
 
     A frozen dataclass: the breakable graph rebinds its tensors. Its breaks index
     with ``rows``, so a capture must run its segments
@@ -261,8 +263,16 @@ class GlmLoopRopeRows:
             index_table=table if index_rope is rope else index_rope.gather(positions),
         )
 
-    def __getitem__(self, tokens) -> "GlmLoopRopeRows":
-        return replace(self, rows=self.rows[tokens])
+    def __getitem__(self, tokens: tuple) -> "GlmLoopRopeRows":
+        """The rows of ``tokens``, ``[..., start:stop]`` as for the positions."""
+        _, tokens = tokens
+        table = self.table[tokens]
+        return replace(
+            self,
+            rows=self.rows[: table.shape[0]],
+            table=table,
+            index_table=self.index_table[tokens],
+        )
 
     def table_of(self, rope: GlmLoopRotaryEmbedding) -> torch.Tensor:
         if rope is self.rope:

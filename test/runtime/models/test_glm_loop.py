@@ -861,6 +861,8 @@ def test_a_forward_gathers_each_rope_once(rope_model):
                 rotary.cos_sin_cache[rotary.positions], own.cos_sin_cache
             )
             assert (rotary.style, rotary.mrope) == (own.style, None)
+            # Kernels compile again for a pointer of another alignment.
+            assert rotary.positions.data_ptr() % 16 == 0
 
 
 @torch.no_grad()
