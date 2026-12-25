@@ -169,7 +169,10 @@ from tokenspeed.runtime.sampling.sampling_batch_info import (
     request_vocab_mask,
 )
 from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch, accepted_path_rows
-from tokenspeed.runtime.sampling.utils import top_token_logprobs
+from tokenspeed.runtime.sampling.utils import (
+    gather_token_logprobs_torch,
+    top_token_logprobs,
+)
 from tokenspeed.runtime.utils import get_colorful_logger, is_pin_memory_available
 from tokenspeed.runtime.utils.common import maybe_inference_mode
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict
@@ -181,6 +184,7 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 
 if TYPE_CHECKING:
     from tokenspeed_engine import scheduler
+    from tokenspeed_kernel.graph_archive import GraphArchive
 
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -225,22 +229,41 @@ def _sampling_info_for_requests(
 
 
 def _set_sampled_top_logprobs(
-    logits_output: LogitsProcessorOutput, prefill_logits: torch.Tensor, top_k: int
+    logits_output: LogitsProcessorOutput,
+    sampled_rows: LogitsProcessorOutput,
+    sampled: torch.Tensor,
+    top_k: int,
 ) -> None:
     """Report each prefill row's ``top_k`` most likely tokens beside its sample.
 
-    ``prefill_logits`` are the rows the sampler drew from (any grammar mask
-    already applied in place), so the alternatives are of the distribution
-    the sampled token's own logprob is read from: ``top_token_logprobs``, the
-    prompt rows' top-k arithmetic too, most likely first. Only eager
-    prefills ask (``ForwardContext.sampled_top_k`` is 0 in every captured
-    graph), so no graph records this.
+    ``sampled_rows`` is what the sampler drew from: its ``next_token_logits``
+    (any grammar mask already applied in place) and the ``sampled`` tokens'
+    ``next_token_logprobs`` the backend wrote. The alternatives are
+    ``top_token_logprobs`` of those rows, the prompt rows' top-k arithmetic
+    too, most likely first; they go to ``logits_output``. Only eager prefills
+    ask (``ForwardContext.sampled_top_k`` is 0 in every captured graph), so no
+    graph records this.
+
+    The sampled tokens' logprobs are then replaced in place by the same fp32
+    log-softmax gathered at the sampled ids (``gather_token_logprobs_torch``),
+    so a position reports one logprob per token from one source: the sampled
+    value is its top-k entry bit for bit, exact ties stay ties, and a greedy
+    token is the top-k maximum. A backend's own gather (the triton fused
+    kernel) can round the last bits differently, which under an exact tie
+    put the sampled token below its tied alternative. Rows of a forward
+    without a top-k keep the backend's value: no log-softmax is computed for
+    them.
     """
-    if top_k <= 0 or prefill_logits.shape[0] == 0:
+    logits = sampled_rows.next_token_logits
+    if top_k <= 0 or logits.shape[0] == 0:
         return
-    values, ids = top_token_logprobs(prefill_logits, top_k)
+    values, ids = top_token_logprobs(logits, top_k)
     logits_output.sampled_top_logprobs_val = values
     logits_output.sampled_top_logprobs_idx = ids
+    if sampled_rows.next_token_logprobs is not None:
+        sampled_rows.next_token_logprobs.copy_(
+            gather_token_logprobs_torch(logits, sampled.long())
+        )
 
 
 PREFILL_GRAPH_DEFAULT_MAX_TOKENS = 8192
@@ -371,6 +394,15 @@ def select_dspark_context_producer(
 class MoESourceRowsModel(Protocol):
     @property
     def moe_source_rows(self) -> MoESourceRows | None: ...
+
+
+@runtime_checkable
+class EagerPrefillRowsModel(Protocol):
+    """A model that names the eager extend row counts startup must warm."""
+
+    def eager_prefill_warmup_rows(
+        self, max_num_tokens: int, max_graph_rows: int
+    ) -> tuple[int, ...]: ...
 
 
 @runtime_checkable
@@ -1000,6 +1032,7 @@ class ModelExecutor:
             model_is_mrope=config.model_is_mrope,
             input_buffers=self.input_buffers,
             device=self.device,
+            draft_uses_mrope=self.drafter is not None and self.drafter.draft_uses_mrope,
         )
 
         logger.info("ModelExecutor initialized")
@@ -1235,6 +1268,7 @@ class ModelExecutor:
         *,
         entries: int | None,
         observer: MemoryDeltaObserver,
+        prefill_archive: GraphArchive | None = None,
     ) -> None:
         """Pin the workspace, then capture the graphs.
 
@@ -1248,6 +1282,8 @@ class ModelExecutor:
         ``entries`` samples each ladder at the probe's positions; ``None``
         captures every graph.
         """
+        if prefill_archive is not None and self.prefill_graph.disable:
+            raise ValueError("Graph archives require enabled target prefill graphs")
         workspace_pool(self.device).freeze()
         # Eager and prefill-only boots still validate their managed weights and KV.
         with (
@@ -1261,7 +1297,10 @@ class ModelExecutor:
             if not self.prefill_graph.disable:
                 with startup_phase("graph.capture.prefill"):
                     self.prefill_graph.capture(
-                        self.forward_step, entries=entries, observer=observer
+                        self.forward_step,
+                        entries=entries,
+                        observer=observer,
+                        prefill_archive=prefill_archive,
                     )
                 # Only a drafter that declared the ladder gets a window to fill.
                 if self.captures_drafter_prefill_graph:
@@ -1458,7 +1497,13 @@ class ModelExecutor:
                     else contextlib.nullcontext()
                 ),
                 torch.no_grad(),
-                kernel_warmup(enabled=True),
+                kernel_warmup(
+                    enabled=True,
+                    decode_bounds=(
+                        self.forward_step.max_decode_bs,
+                        self.config.physical_context_len,
+                    ),
+                ),
                 gdn_projection_warmup(
                     self.forward_step.capture_query_sizes() if tune_mode else ()
                 ),
@@ -1484,9 +1529,20 @@ class ModelExecutor:
                         self._autotune_draft_experts(num_tokens)
                     # Elsewhere a missing prefill graph mostly means DeepEP,
                     # whose normal dispatch times out on these extends.
-                    for short in _extra_eager_extend_warmup_tokens(
+                    eager_rows = _extra_eager_extend_warmup_tokens(
                         self.config, num_tokens
-                    ):
+                    )
+                    model = self.model_runner.model
+                    if isinstance(model, EagerPrefillRowsModel) and not eager_rows:
+                        max_graph_rows = (
+                            0
+                            if self.prefill_graph.disable
+                            else self.prefill_graph.capture_buckets[-1]
+                        )
+                        eager_rows = model.eager_prefill_warmup_rows(
+                            num_tokens, max_graph_rows
+                        )
+                    for short in eager_rows:
                         self._warm_extend(short)
                     if self.drafter is not None and not self.config.prefill_only:
                         # Prefill-only roles do not allocate decode/verify scratch.
@@ -1507,6 +1563,19 @@ class ModelExecutor:
                             ),
                             graph_phase=False,
                         )
+                    elif not self.config.prefill_only:
+                        # Without a drafter, no other step warms decode before
+                        # serving. Under kernel warmup, a decode at the maximum
+                        # batch also compiles the variants that smaller batches
+                        # select. Lookup only: an attention TP peer can receive
+                        # no rows, so no peer may enter lockstep tuning here.
+                        with autotune(
+                            tune_mode=False, tuning_buckets=None, round_up=None
+                        ):
+                            self.forward_step.warmup_decode_path(
+                                batch_sizes=(self.forward_step.max_decode_bs,),
+                                graph_phase=False,
+                            )
                 if (
                     tune
                     and hipblaslt_autotune_enabled()
@@ -2236,7 +2305,7 @@ class ModelExecutor:
             sampled = self.sampling_backend.sample(logits_output, sampling_info)
             if sampled_top_k:
                 _set_sampled_top_logprobs(
-                    logits_output, logits_output.next_token_logits, sampled_top_k
+                    logits_output, logits_output, sampled[0], sampled_top_k
                 )
             return sampled
         if num_extends == 0:
@@ -2298,7 +2367,7 @@ class ModelExecutor:
             )
             if sampled_top_k:
                 _set_sampled_top_logprobs(
-                    logits_output, prefill_out.next_token_logits, sampled_top_k
+                    logits_output, prefill_out, tokens, sampled_top_k
                 )
             # verify writes the same backend buffers; snapshot the prefix.
             token_parts.append(tokens.clone() if num_decodes else tokens)

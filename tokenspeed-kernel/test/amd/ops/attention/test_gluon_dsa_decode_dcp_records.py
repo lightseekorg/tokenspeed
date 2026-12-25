@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.attention.dsa import (  # isort: skip
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import (  # isort: skip
     dispatch_dcp_attention_partials,
 )
+from tokenspeed_kernel.ops.tuning import kernel_warmup  # isort: skip
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # isort: skip
     attention as gfx950_attention,
 )
@@ -56,7 +57,7 @@ TOPK = 2048
 SCALE = 192**-0.5
 
 
-def _inputs(tokens, degree, local_heads, *, seed):
+def _inputs(tokens, degree, local_heads, *, seed, topk=TOPK):
     """Every rank's FP8 query heads ``[degree, tokens, local_heads, 576]``, a
     paged FP8 cache and one rank's compacted selection: an empty row, an
     all-invalid live row, a full-width row, a NaN query head, ``-1`` holes
@@ -74,7 +75,7 @@ def _inputs(tokens, degree, local_heads, *, seed):
     slots = torch.randint(
         0,
         PAGES * 64,
-        (tokens, TOPK),
+        (tokens, topk),
         device="cuda",
         dtype=torch.int32,
         generator=generator,
@@ -82,7 +83,7 @@ def _inputs(tokens, degree, local_heads, *, seed):
     lengths = torch.randint(
         0, 320, (tokens,), device="cuda", dtype=torch.int32, generator=generator
     )
-    special = torch.tensor([0, 5, TOPK, 64], device="cuda", dtype=torch.int32)
+    special = torch.tensor([0, 5, topk, 64], device="cuda", dtype=torch.int32)
     lengths[: min(tokens, 4)] = special[: min(tokens, 4)]
     if tokens > 1:
         slots[1, :5] = -1
@@ -169,8 +170,12 @@ def _assert_records_attend(records, q, cache, slots, lengths):
             out[:, row] = torch.softmax(scores, dim=-1) @ row_keys[:, :512]
     kept = ~lse.isnan()
     error = (records[..., :256].contiguous().view(torch.bfloat16).float() - out)[kept]
-    assert error.abs().max() < 0.15
-    assert error.square().mean().sqrt() <= 0.02 * out[kept].square().mean().sqrt()
+    if q.dtype == torch.bfloat16:
+        assert error.abs().max() <= 2**-7 * out[kept].abs().max()
+        assert error.norm() <= 2**-8 * out[kept].norm()
+    else:
+        assert error.abs().max() < 0.15
+        assert error.square().mean().sqrt() <= 0.02 * out[kept].square().mean().sqrt()
     torch.testing.assert_close(
         records[..., 256].contiguous().view(torch.float32)[kept],
         lse[kept],
@@ -362,11 +367,10 @@ def test_decode_records_lead_a_given_workspace(tokens):
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
 def test_decode_records_serve_unsplit_launches(dtype, monkeypatch):
-    # Past 512 programs (two waves of 256 CUs), and for a BF16 query and
-    # cache at any size, the core runs one split and writes the records
-    # itself, as the token-major decode writes its output.
+    # Past 512 programs (two waves of 256 CUs), the core writes the records
+    # in one split, as the token-major decode writes its output.
     _dense_core_only(monkeypatch)
-    tokens = 86 if dtype == torch.float8_e4m3fn else 16
+    tokens = 86
     q, cache, slots, lengths = _inputs(tokens, 8, 12, seed=5)
     q, cache = q.to(dtype), cache.to(dtype)
     assert dsa_decode_dcp_records_supported(
@@ -380,6 +384,41 @@ def test_decode_records_serve_unsplit_launches(dtype, monkeypatch):
     )
     kwargs = _kwargs(cache, slots, lengths)
     assert torch.equal(dsa_decode_dcp_records(q=q, **kwargs), _dispatched(q, kwargs))
+
+
+@pytest.mark.parametrize("topk", (2048, 2051))
+def test_bf16_decode_records_warmup_covers_unsplit_rows(topk) -> None:
+    max_rows = 512
+    q, cache, slots, lengths = _inputs(max_rows, 2, 4, seed=53, topk=topk)
+    q, cache = q.bfloat16(), cache.bfloat16()
+
+    def run(rows: int, *, warm: bool) -> torch.Tensor:
+        kwargs = _kwargs(cache, slots[:rows], lengths[:rows])
+        with kernel_warmup(enabled=warm):
+            return dsa_decode_dcp_records(q=q[:, :rows].contiguous(), **kwargs)
+
+    assert_warmup_covers(
+        (
+            gfx950_attention._dsa_dense_mfma_kv_kernel,
+            gfx950_attention._dsa_dense_mfma_records_reduce_kernel,
+        ),
+        warm=lambda: run(max_rows, warm=True),
+        run=lambda rows: run(rows, warm=False),
+        sweep=range(1, max_rows + 1),
+    )
+    records = run(16, warm=False)
+    assert torch.equal(records, run(16, warm=False))
+    _assert_records_attend(records, q[:, :16], cache, slots[:16], lengths[:16])
+
+
+@pytest.mark.parametrize("kv_dtype", (torch.float8_e4m3fn, torch.float8_e5m2))
+def test_bf16_query_fp8_cache_records_match_unsplit_decode(kv_dtype) -> None:
+    q, cache, slots, lengths = _inputs(4, 2, 4, seed=51, topk=2051)
+    q, cache = q.bfloat16(), cache.to(kv_dtype)
+    kwargs = _kwargs(cache, slots, lengths)
+    records = dsa_decode_dcp_records(q=q, **kwargs)
+    assert records.untyped_storage().nbytes() == records.nbytes
+    assert torch.equal(records, _dispatched(q, kwargs))
 
 
 def test_decode_records_refuse_sizes_past_their_32bit_offsets():

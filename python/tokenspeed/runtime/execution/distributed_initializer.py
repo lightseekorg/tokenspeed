@@ -181,11 +181,15 @@ class DistributedInitializer:
     def initialize(
         config: DistributedConfig,
         *,
+        before_process_group: Callable[[], None] | None = None,
         before_memory_profile: Callable[[], None] | None = None,
     ) -> float:
         # Bind memory first: the context set_device creates keeps its driver memory where it was made.
         maybe_bind_worker_memory(config.gpu_id)
         torch.get_device_module(config.device).set_device(config.gpu_id)
+        # Establish the address range before even the process group allocates.
+        if before_process_group is not None:
+            before_process_group()
         logger.info(
             "Init torch distributed begin. Avail mem="
             f"{get_available_gpu_memory(config.device, config.gpu_id):.4f} GB",
@@ -253,6 +257,11 @@ class DistributedInitializer:
         # under attention DP; both default to groups created above.
         pg_manager.init_process_group(config.mapping.attn.head_tp_group)
         pg_manager.init_process_group(config.mapping.lm_head.tp_group)
+        if config.mapping.lm_head.tp_size > config.mapping.attn.tp_size:
+            # Forward counts must not interleave with the scheduler's Gloo traffic.
+            pg_manager.init_process_group(
+                config.mapping.lm_head.tp_group, backend="gloo", name="lm_head_rows"
+            )
         pg_manager.init_process_group(config.mapping.dense.tp_group)
         pg_manager.init_process_group(config.mapping.moe.tp_ep_group)
         if config.mapping.has_pp:

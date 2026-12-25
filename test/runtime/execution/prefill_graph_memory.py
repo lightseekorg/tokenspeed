@@ -209,7 +209,13 @@ def dflash(saver):
     for bs, dtype in ((2, torch.int32), (4, torch.int64)):
         with saver.named_region("runtime_states"):
             drafter, states, slots = make_greedy_block(
-                "dflash", bs, width, vocab, "cuda"
+                "dflash",
+                bs,
+                width,
+                vocab,
+                "cuda",
+                point_proposals=False,
+                vocab_shards=1,
             )
             logits = torch.zeros(
                 width - 1, bs, vocab, dtype=torch.bfloat16, device="cuda"

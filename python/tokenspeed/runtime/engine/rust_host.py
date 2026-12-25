@@ -113,7 +113,9 @@ from tokenspeed.runtime.engine.logprobs import LogprobServability
 from tokenspeed.runtime.engine.memory_occupation import memory_regions
 from tokenspeed.runtime.engine.profiler import Profiler
 from tokenspeed.runtime.engine.rank_setup import (
+    configured_archive,
     init_distributed,
+    initialize_archive,
     load_model_config,
     maybe_warm_cupti_for_graph_capture,
     rank_process_title,
@@ -143,6 +145,7 @@ from tokenspeed.runtime.execution.device import (
     arm_data_plane_sync_debug,
     build_device_side,
     maybe_control_plane_guard,
+    memory_resume_stage,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.types import (
@@ -1406,7 +1409,8 @@ class HostDataPlane:
 
     def resume_memory(self, tags: list[str]) -> None:
         """Restore memory regions, in order."""
-        self._transition_memory(tags, release=False)
+        with memory_resume_stage("apply_regions"):
+            self._transition_memory(tags, release=False)
 
     def _transition_memory(self, tags: list[str], *, release: bool) -> None:
         completion = (
@@ -1422,7 +1426,11 @@ class HostDataPlane:
         ):
             for tag in tags:
                 region = self._regions[tag]
-                (region.release if release else region.resume)()
+                if release:
+                    region.release()
+                else:
+                    with memory_resume_stage(f"region.{tag}"):
+                        region.resume()
             if release:
                 # Return eager cache before the replica reports release complete.
                 self._device.empty_cache()
@@ -1432,7 +1440,8 @@ class HostDataPlane:
 
     def finish_memory_resume(self) -> None:
         """Rebuild resources after the scheduler's all-rank wake gate."""
-        self._device.finish_memory_resume()
+        with memory_resume_stage("finish_memory_resume"):
+            self._device.finish_memory_resume()
 
     def set_grammar_entries(self, entries: list[tuple[str, int]]) -> None:
         """The host's matcher entries, before serving starts."""
@@ -1809,12 +1818,21 @@ class HostBootstrap:
                         )
 
                 before_memory_profile = prepare_npu_memory
+            # Only this boot owns the archive. A forward reload records fresh graphs.
+            prefill_archive = configured_archive(
+                rank=global_rank if mapping.world_size > 1 else None
+            )
             min_per_gpu_mem = init_distributed(
                 server_args,
                 port_args,
                 gpu_id=gpu_id,
                 global_rank=global_rank,
                 hidden_size=model_config.hidden_size,
+                before_process_group=(
+                    functools.partial(initialize_archive, prefill_archive, server_args)
+                    if prefill_archive is not None
+                    else None
+                ),
                 before_memory_profile=before_memory_profile,
             )
             overlap_schedule_depth = int(
@@ -1843,6 +1861,7 @@ class HostBootstrap:
             )
             device = build_device_side(
                 server_args=server_args,
+                prefill_archive=prefill_archive,
                 model_config=model_config,
                 draft_model_config=draft_model_config,
                 gpu_id=gpu_id,

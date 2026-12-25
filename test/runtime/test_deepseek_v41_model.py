@@ -3685,6 +3685,40 @@ def test_upstream_rope_and_hc_methods():
     )
 
 
+@pytest.mark.parametrize("ratio", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("max_model_len", "algorithm", "rows"),
+    [
+        (None, None, 64),
+        (64, "DSPARK", 64 + 4 * 6),
+        # A shorter service keeps the checkpoint's rows.
+        (32, "DSPARK", 64 + 4 * 6),
+        (96, "DSPARK", 96 + 4 * 6),
+    ],
+)
+def test_rope_tables_cover_speculation_at_the_context_limit(
+    monkeypatch, ratio, max_model_len, algorithm, rows
+):
+    monkeypatch.setitem(global_server_args_dict, "enable_memory_saver", False)
+    monkeypatch.setitem(global_server_args_dict, "max_model_len", max_model_len)
+    monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", algorithm)
+    monkeypatch.setitem(global_server_args_dict, "speculative_num_draft_tokens", 6)
+    config = _config()
+    config.max_position_embeddings = 64
+    rope = DeepseekV41RotaryEmbedding(config, ratio)
+    device = torch.device("cpu")
+    rope._prepare_cache(device)
+    angles = torch.arange(rows, dtype=torch.float32)[:, None] * rope.inv_freq
+    cosine, sine = angles.cos(), angles.sin()
+    forward = torch.cat((cosine, sine), dim=-1)
+    for table, expected in (
+        (rope.cos_sin_cache, forward),
+        (rope.inverse_cos_sin_cache, torch.cat((cosine, -sine), dim=-1)),
+        (rope.prepare_prefill_table(device), forward),
+    ):
+        torch.testing.assert_close(table, expected, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_exact_fp8_linear_and_engram_method(monkeypatch):
     config = _config()
@@ -5113,20 +5147,61 @@ def _loader_model(monkeypatch, config, rank, device, *, mapping=None):
         )
 
 
-def test_engram_publication_follows_final_dummy_fill(monkeypatch):
+def test_rope_capacity_warning_uses_the_speculative_table(monkeypatch, caplog):
+    import tokenspeed.runtime.execution.model_executor as executor
+
     mapping = _mapping(0, 1, 1)
     monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
     monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 32)
+    monkeypatch.setitem(global_server_args_dict, "max_model_len", None)
+    monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", "DSPARK")
+    monkeypatch.setitem(global_server_args_dict, "speculative_num_draft_tokens", 6)
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    config = _loader_config()
+    context = config.max_position_embeddings
+    model = DeepseekV41ForCausalLM(
+        SimpleNamespace(text_config=config), mapping, None, False, None
+    )
+    model_config = SimpleNamespace(hf_text_config=config, is_draft_worker=False)
+    monkeypatch.setattr(executor.logger, "propagate", True)
+    with caplog.at_level("WARNING"):
+        # The three verify widths speculation can write past the context fit.
+        executor.warn_past_rope_table(model, model_config, context, context + 3 * 6)
+        assert caplog.text == ""
+        executor.warn_past_rope_table(model, model_config, context, context + 4 * 6 + 1)
+    assert f"{context + 4 * 6} positions" in caplog.text
+
+
+@pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16", "mxfp8"])
+def test_engram_publication_follows_final_dummy_fill(monkeypatch, mxfp8):
+    mapping = _mapping(0, 1, 1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 32)
+    monkeypatch.setitem(global_server_args_dict, "engram_host_table", True)
+    monkeypatch.setitem(global_server_args_dict, "engram_host_table_layout", "shared")
+    monkeypatch.setitem(global_server_args_dict, "engram_host_table_alloc", "mmap")
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     model = DeepseekV41ForCausalLM(
-        SimpleNamespace(text_config=_loader_config()), mapping, None, False, None
+        SimpleNamespace(text_config=_loader_config()),
+        mapping,
+        _quant() if mxfp8 else None,
+        False,
+        None,
     )
     # Snapshot the rows a peer may read at publication.
-    weight = model.model.layers[1].engram.embed.weight
+    engram = model.model.layers[1].engram
+    assert engram.embed.has_full_packed_table
+    weight = engram.embed.weight
     published = []
+
+    def publish(*, mxfp8_tables):
+        expected = [engram.embed] if mxfp8 and not current_platform().is_hopper else []
+        assert list(mxfp8_tables) == expected
+        published.append(weight.view(torch.uint8).clone())
+
     model.model.engram_group = Mock(
         spec=v41.EngramGroup,
-        publish_loaded=lambda: published.append(weight.view(torch.uint8).clone()),
+        publish_loaded=publish,
     )
     monkeypatch.setattr(loader_module, "_initialize_model", lambda *_: model)
     loader = loader_module.DummyModelLoader(LoadConfig(load_format="dummy"))

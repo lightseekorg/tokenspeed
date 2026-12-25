@@ -43,6 +43,7 @@
 #include "cache/core/prefetch.h"
 #include "cache/prefix/checkpoint_tree.h"
 #include "cache/prefix/flat_pointer_index.h"
+#include "cache/prefix/prefix_mutation.h"
 #include "cache/prefix/tail_table.h"
 #include "utils.h"
 
@@ -497,7 +498,9 @@ public:
     CheckpointTree* GdsCheckpoints() const {
         return checkpoints_ && checkpoints_->GdsEnabled() ? checkpoints_ : nullptr;
     }
-    GdsRankWorker* GdsRanker() const { return checkpoints_ ? checkpoints_->GdsRanker() : nullptr; }
+    PrefixMutationSink* PrefixMutations() const noexcept {
+        return checkpoints_ ? checkpoints_->PrefixMutations() : nullptr;
+    }
 
     // Reports Host and Disk history rows and, with a Disk tier, auxiliary
     // rows on all three tiers. Ancestor checkpoint notifications carry only
@@ -1050,9 +1053,9 @@ private:
                 node.tail_tokens = tail_tokens;
                 refreshDeadFlag(node);
                 if (track_routes_) route_changes_.subtrees.insert(node.hash);
-                if (auto* ranker = GdsRanker()) {
-                    ranker->PushEvent(GdsMutationEvent{
-                        .kind = GdsMutationKind::kBoundaryLink,
+                if (auto* sink = PrefixMutations()) {
+                    sink->Emit(PrefixMutationEvent{
+                        .kind = PrefixMutationKind::kBoundaryLink,
                         .hash = node.hash,
                         .parent = node.parent ? node.parent->hash : ContentHash{},
                         .tokens = node.boundary_tokens,
@@ -1125,9 +1128,9 @@ private:
             last_root_ = &node;
         }
         refreshDeadFlag(node);
-        if (auto* ranker = GdsRanker()) {
-            ranker->PushEvent(GdsMutationEvent{
-                .kind = GdsMutationKind::kBoundaryLink,
+        if (auto* sink = PrefixMutations()) {
+            sink->Emit(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kBoundaryLink,
                 .hash = node.hash,
                 .parent = parent ? parent->hash : ContentHash{},
                 .tokens = node.boundary_tokens,
@@ -1240,8 +1243,8 @@ private:
             (node.prev_sibling != nullptr ? node.prev_sibling->next_sibling : first_root_) = node.next_sibling;
             (node.next_sibling != nullptr ? node.next_sibling->prev_sibling : last_root_) = node.prev_sibling;
         }
-        if (auto* ranker = GdsRanker()) {
-            ranker->PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kBoundaryErase, .hash = node.hash});
+        if (auto* sink = PrefixMutations()) {
+            sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kBoundaryErase, .hash = node.hash});
         }
         // Erase by iterator: the node's own key must not be read after the
         // node is gone.

@@ -145,7 +145,7 @@ class BaseDecoderLayer(nn.Module, Generic[_C]):
     ) -> tuple[torch.Tensor, torch.Tensor]:
 
         hidden_states, residual = self.comm_manager.input_reduce_norm(
-            hidden_states, residual
+            hidden_states, residual, ctx=None
         )
 
         capture_layer_input(self.comm_manager, residual, ctx, aux_hidden_states)

@@ -355,7 +355,14 @@ def block_dequant(
     x_q_block: torch.Tensor,
     x_s: torch.Tensor,
     block_size: list[int],
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> torch.Tensor:
+    if tuple(block_size) == (1, 32) and x_s.dtype in (
+        torch.uint8,
+        torch.float8_e8m0fnu,
+    ):
+        scales = x_s.view(torch.float8_e8m0fnu).float().unsqueeze(-1)
+        return (x_q_block.float().unflatten(-1, (-1, 32)) * scales).flatten(-2)
+
     block_n, block_k = block_size[0], block_size[1]
     n, k = x_q_block.shape
     n_tiles = (n + block_n - 1) // block_n

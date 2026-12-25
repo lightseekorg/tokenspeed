@@ -26,7 +26,6 @@ import fnmatch
 import glob
 import hashlib
 import importlib.metadata
-import importlib.util
 import json
 import mmap
 import os
@@ -40,16 +39,15 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any
 
 import filelock
-import huggingface_hub.constants
 import numpy as np
 import psutil
 import safetensors.torch
 import torch
-from huggingface_hub import HfFileSystem, hf_hub_download, snapshot_download
 from packaging.version import InvalidVersion, Version
 from safetensors import safe_open
 from tqdm.auto import tqdm
 
+from tokenspeed.runtime import model_hub
 from tokenspeed.runtime.configs.load_config import LoadConfig
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.hf_hub_retry import call_with_hf_rate_limit_retry
@@ -63,6 +61,12 @@ from tokenspeed.runtime.layers.quantization.inkling2 import (
 )
 from tokenspeed.runtime.layers.quantization.modelopt_mixed import normalize_quant_algo
 from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import W8A16Fp8BlockConfig
+from tokenspeed.runtime.model_hub import (
+    EntryNotFoundError,
+    LocalEntryNotFoundError,
+    hf_hub_download,
+    snapshot_download,
+)
 from tokenspeed.runtime.utils import get_colorful_logger
 
 logger = get_colorful_logger(__name__)
@@ -87,9 +91,7 @@ temp_dir = tempfile.gettempdir()
 
 def enable_hf_transfer():
     """automatically activates hf_transfer"""
-    if "HF_HUB_ENABLE_HF_TRANSFER" not in os.environ:
-        if importlib.util.find_spec("hf_transfer") is not None:
-            huggingface_hub.constants.HF_HUB_ENABLE_HF_TRANSFER = True
+    model_hub.enable_hf_transfer()
 
 
 enable_hf_transfer()
@@ -135,7 +137,7 @@ def _json_folder(model_config: ModelConfig, load_config: LoadConfig) -> str:
             revision=model_config.revision,
             allow_patterns="*.json",
             cache_dir=load_config.download_dir,
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=model_hub.is_offline(),
             tqdm_class=DisabledTqdm,
         )
 
@@ -286,12 +288,13 @@ def download_weights_from_hf(
     Returns:
         str: The path to the downloaded model weights.
     """
-    if not huggingface_hub.constants.HF_HUB_OFFLINE:
+    if not model_hub.is_offline():
         # Before we download we look at that is available:
-        fs = HfFileSystem()
         file_list = call_with_hf_rate_limit_retry(
             f"listing weight files of {model_name_or_path}",
-            lambda: fs.ls(model_name_or_path, detail=False, revision=revision),
+            lambda: model_hub.list_repo_root_entries(
+                model_name_or_path, revision=revision
+            ),
         )
 
         # depending on what is available we download different things
@@ -311,7 +314,7 @@ def download_weights_from_hf(
             cache_dir=cache_dir,
             tqdm_class=DisabledTqdm,
             revision=revision,
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=model_hub.is_offline(),
         )
 
     # Use file lock to prevent multiple processes from
@@ -345,7 +348,7 @@ def download_safetensors_index_file_from_hf(
             filename=index_file,
             cache_dir=cache_dir,
             revision=revision,
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=model_hub.is_offline(),
         )
 
     # Use file lock to prevent multiple processes from
@@ -359,9 +362,9 @@ def download_safetensors_index_file_from_hf(
             )
         # If file not found on remote or locally, we should not fail since
         # only some models will have index_file.
-        except huggingface_hub.utils.EntryNotFoundError:
+        except EntryNotFoundError:
             logger.info(f"No {index_file!s} found in remote.")
-        except huggingface_hub.utils.LocalEntryNotFoundError:
+        except LocalEntryNotFoundError:
             logger.info(f"No {index_file!s} found in local cache.")
 
 

@@ -199,6 +199,85 @@ the model context.
 `--max-num-batched-tokens`: in TokenSpeed it is the scheduler's per-iteration
 issue budget, while `--max-total-tokens` controls the global token pool.
 
+### Prefill graph warmup
+
+Set `TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP=1` on every node to run one
+eager forward instead of the default three before capturing each ordinary
+and inline target prefill graph. All ranks must use the same setting because
+warmup forwards can issue collectives.
+
+Before enabling this option in production, verify that one forward completes
+lazy initialization for each shape on your model and backend. Check graph
+replay, first-request latency and serving throughput. See
+[Graded CUDA-graph support](../design/unified_path.md#graded-cuda-graph-support)
+for the capture and rank agreement rules.
+
+### Experimental prefill graph archives
+
+NVIDIA workers can save ordinary and inline target prefill graphs and
+restore them in fresh processes. Leave both environment variables unset
+for normal capture. On AMD and Ascend, leave both unset. Requesting an
+archive on an unsupported device stops startup. Decode and draft graphs
+always use their usual capture.
+The archive includes executable CUDA code. Use a private, trusted directory
+and keep it immutable while loading. Checksums detect file damage but do
+not authenticate the writer.
+
+Install the matching `tokenspeed-kernel[foundry]` package in the worker
+environment. Standard images omit the extra. For SM107 workloads with
+oversized shared memory, follow the [Foundry build instructions](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/thirdparty/foundry/README.md).
+
+Use Linux, the same GPU type, driver, software build, model snapshot, kernel
+settings and launch arguments for both runs. Use a fixed KV budget and disable
+the graph memory probe and autotuning. Memory saver, layerwise load waits
+and narrowing prefill graphs are unsupported.
+
+For an existing single-rank launch, set `MODEL` and `MAX_TOTAL_TOKENS` to
+the model and its tested token budget. Choose a new archive directory.
+
+```bash
+hook=$(python -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("foundry").origin).with_name("libcuda_hook.so"))')
+archive="$HOME/.cache/prefill-graphs/my-run"
+args=(--model "$MODEL" --max-total-tokens "$MAX_TOTAL_TOKENS"
+      --disable-cudagraph-memory-reserve --disable-autotune)
+
+LD_PRELOAD="$hook${LD_PRELOAD:+:$LD_PRELOAD}" TOKENSPEED_PREFILL_GRAPH_SAVE="$archive" \
+    python -m tokenspeed.cli serve "${args[@]}"
+
+# Stop the first server before starting a new worker.
+LD_PRELOAD="$hook${LD_PRELOAD:+:$LD_PRELOAD}" TOKENSPEED_PREFILL_GRAPH_LOAD="$archive" \
+    python -m tokenspeed.cli serve "${args[@]}"
+```
+
+Check the restored and recaptured counts in the startup log. Every variant
+still runs warmup and a smoke replay. A missing archive or incompatible
+layout stops startup. The worker checks selected settings and addresses
+but does not hash weights. Save to a new directory after changing code,
+weights or configuration. Forward reloads recapture in memory and leave
+the archive untouched.
+
+#### Tensor-parallel workers
+
+Use the same commands with your TP arguments. Each rank writes a
+`rank-<global rank>` subdirectory. Load the parent on every rank, using
+the same mode, rank mapping and capture plan. All shards must come from
+one save. Only a single TP group is supported.
+
+Use verified MNNVL one-shot or two-shot all-reduce kernels or shared-group
+NCCL sums. New archives run those sums eagerly with the live communicator,
+which adds CPU work during replay. Save again to benefit from this on
+older archives. All ranks recapture through the last incompatible variant.
+If none can be restored, startup fails.
+
+#### Multiple single-rank layouts
+
+Temporary allocations during warmup can change later addresses. To cover
+multiple layouts, save each to a separate child directory under a trusted
+parent. Keep one published archive per `layout_key` in the child manifests.
+Point `TOKENSPEED_PREFILL_GRAPH_LOAD` at the parent to select the one
+matching child. Zero or multiple matches stop startup. Point directly at
+a child to select it explicitly or to load an older archive without a key.
+
 ### KDA prefill graphs
 
 KDA prefill graphs capture the KDA scan together with the surrounding

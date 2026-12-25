@@ -453,6 +453,53 @@ if is_cdna4():
             # Every word the launch stored is zero again, and so is the rest.
             assert not words[z - 64 : z + 2 * 1536].any()
 
+    @gluon.jit
+    def _flags_kernel(scratch, step_ptr, out, PLAN: gl.constexpr):
+        # CTA 1 stores words and raises the flags of all rows but row 2 at
+        # once. CTA 0 polls those flags and copies the words.
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 3), PLAN, None)
+        lanes = gl.arange(0, 64 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
+        rows = lanes % 4
+        if gl.program_id(0) == 1:
+            mb.store_words("words", lanes, lanes * 7 + mb.tag)
+            flags = gl.arange(0, 8, mailbox.lane_layout(gl.num_warps()))
+            mb.raise_flags_at(
+                "ready", mb.row_offset(flags) + 1, (flags < 4) & (flags != 2)
+            )
+        else:
+            mb.poll_flags("ready", mb.row_offset(gl.where(rows == 2, 0, rows)) + 1)
+            gl.barrier()
+            gl.store(out + lanes, mb.load_words("words", lanes))
+
+    def test_raise_flags_at_publishes_the_masked_rows():
+        plan = Plan(
+            grid=2,
+            stages=(
+                Stage("produce", 1, 1, writes=("words", "ready")),
+                Stage("consume", 1, 0, reads=("words", "ready")),
+            ),
+            regions=(("words", 128), ("ready", 2)),
+            rows=4,
+            chain=1,
+        )
+        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        out = torch.zeros(256, dtype=torch.int32, device="cuda")
+        step = torch.zeros(1, dtype=torch.int32, device="cuda")
+        for value in (5, 6):
+            step.fill_(value)
+            _flags_kernel[(2,)](
+                scratch, step, out, plan.key, num_warps=4, **extern_compile_options()
+            )
+            torch.cuda.synchronize()
+            tag = launch_tag(value, 3)
+            assert out.tolist() == (torch.arange(256) * 7 + tag).tolist()
+            first = plan.offset("ready")
+            flags = [
+                scratch[first + row * plan.row_pairs :][:2].tolist() for row in range(4)
+            ]
+            raised, missing = [0, (tag << 32) | 1], [0, 0]
+            assert flags == [raised, raised, missing, raised]
+
     # A poll whose pair never arrives, with a short timeout (11 << 10 ticks
     # of the 100 MHz clock: about 0.1 ms, checked every 64 retries) so that
     # the test is quick. It runs in its own process: the trap ends the
@@ -1171,6 +1218,97 @@ if is_cdna4():
         )
         _does_not_compile("not a row view", _row_view_kernel, *args, True, plan)
         _row_view_kernel.warmup(*args, False, plan.key, grid=(1,), num_warps=4)
+
+    @gluon.jit
+    def _format_kernel(
+        scratch,
+        step_ptr,
+        bases,
+        OP: gl.constexpr,
+        LOCAL: gl.constexpr,
+        PEER: gl.constexpr,
+        PLAN: gl.constexpr,
+    ):
+        peers = mailbox.load_peers(bases, 0, gl.load(step_ptr) & 1, 2)
+        mb = mailbox.Mailbox(
+            scratch, mailbox.launch_tag(step_ptr, 0), PLAN, None, peers
+        )
+        i = gl.arange(0, 256, mailbox.lane_layout(gl.num_warps()))
+        if OP == "store_words":
+            mb.store_words(LOCAL, i, i)
+        elif OP == "store_words_peer":
+            mb.store_words_peer(PEER, 1, i, i)
+        elif OP == "load_words":
+            mb.store_words("w", i, mb.load_words(LOCAL, i))
+        elif OP == "put":
+            mb.put(LOCAL, i, i)
+        elif OP == "put_peer":
+            mb.put_peer(PEER, 1, i, i)
+        elif OP == "put_branch_free":
+            mailbox.put_branch_free(mb, LOCAL, i, i)
+        elif OP == "put_peer_branch_free":
+            mailbox.put_peer_branch_free(mb, PEER, 1, i, i)
+        elif OP == "poll":
+            mb.store_words("w", i, mb.poll(LOCAL, i))
+        elif OP == "poll_many":
+            mb.store_words("w", i, mb.poll_many(("p", LOCAL), (i, i))[1])
+        elif OP == "poll_mixed":
+            mb.store_words("w", i, mb.poll_mixed((LOCAL, "z"), (i, i))[0])
+        elif OP == "pre_poll":
+            mb.pre_poll(LOCAL, i)
+        else:
+            gl.static_assert(OP == "raise_flag", "an unknown OP")
+            mb.raise_flag(LOCAL, 0)
+
+    _WORD_OPS = ("store_words", "store_words_peer", "load_words")
+    _PAIR_OPS = (
+        "put",
+        "put_peer",
+        "put_branch_free",
+        "put_peer_branch_free",
+        "poll",
+        "poll_many",
+        "poll_mixed",
+        "pre_poll",
+        "raise_flag",
+    )
+
+    @pytest.mark.parametrize("op", _WORD_OPS + _PAIR_OPS)
+    def test_a_region_in_another_format_does_not_compile(op):
+        """With Plan.words set, plain words go only to the regions that it
+        names and tagged pairs only to the others: the same call on a region
+        of its own format compiles, and without the declaration (None) both
+        do."""
+        plan = Plan(
+            grid=1,
+            stages=(Stage("all", 1, 0, writes=("w", "p", "wp", "pp")),),
+            regions=(("w", 128), ("p", 256), ("wp", 128), ("pp", 256)),
+            rows=1,
+            chain=1,
+            world=2,
+            peers=("wp", "pp"),
+            external=("z",),
+            fixed=(("z", 128),),
+            fixed_base=4096,
+            words=("w", "wp"),
+        )
+        args = (
+            torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda"),
+            torch.full((1,), 5, dtype=torch.int32, device="cuda"),
+            torch.zeros(2, dtype=torch.int64, device="cuda"),
+            op,
+        )
+        words, pairs = ("w", "wp"), ("p", "pp")
+        right, wrong, match = (
+            (words, pairs, "does not hold plain words")
+            if op in _WORD_OPS
+            else (pairs, words, "does not hold tagged pairs")
+        )
+        _does_not_compile(match, _format_kernel, *args, *wrong, plan)
+        options = dict(grid=(1,), num_warps=4, **extern_compile_options())
+        _format_kernel.warmup(*args, *right, plan.key, **options)
+        unchecked = replace(plan, words=None)
+        _format_kernel.warmup(*args, *wrong, unchecked.key, **options)
 
     @gluon.jit
     def _rearmed_poll_kernel(

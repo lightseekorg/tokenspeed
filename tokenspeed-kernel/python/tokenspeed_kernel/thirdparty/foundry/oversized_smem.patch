@@ -1,0 +1,55 @@
+--- a/csrc/CUDAGraph.cpp
++++ b/csrc/CUDAGraph.cpp
+@@ -2736,4 +2736,4 @@
+ // the next node with the same need retries.
+-template <typename SetFn>
+-void raise_smem_cap_locked(const void* key, int need, SetFn&& set, const char* where) {
++template <typename Handle, typename SetFn>
++void raise_smem_cap_locked(Handle key, CUdevice dev, int need, SetFn&& set, const char* where) {
+   int& cap = g_smem_cap_high_water[key];
+@@ -2742,2 +2742,30 @@
+   }
++#if CUDA_VERSION >= 13040
++  // MAX_DYNAMIC_SHARED_SIZE_BYTES cannot represent oversized launches. Opt in
++  // through the handle's shared memory mode, keeping the node size unchanged.
++  int optin = 0, fixed = 0;
++  FOUNDRY_CU_CHECK(cuDeviceGetAttribute(
++      &optin, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dev));
++  if constexpr (std::is_same_v<Handle, CUkernel>) {
++    FOUNDRY_CU_CHECK(cuKernelGetAttribute(&fixed, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, key, dev));
++  } else {
++    FOUNDRY_CU_CHECK(cuFuncGetAttribute(&fixed, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, key));
++  }
++  if (need > optin - fixed) {
++    int limit = 0;
++    FOUNDRY_CU_CHECK(cuDeviceGetAttribute(
++        &limit, CU_DEVICE_ATTRIBUTE_MAX_OVERSIZED_SHARED_MEMORY_PER_BLOCK, dev));
++    if (need > limit - fixed) {
++      throw std::runtime_error("Graph node exceeds device shared memory capacity");
++    }
++    constexpr int mode = CU_SHARED_MEMORY_MODE_ALLOW_OVERSIZED_SHARED_MEMORY;
++    if constexpr (std::is_same_v<Handle, CUkernel>) {
++      FOUNDRY_CU_CHECK(cuKernelSetAttribute(CU_FUNC_ATTRIBUTE_SHARED_MEMORY_MODE, mode, key, dev));
++    } else {
++      FOUNDRY_CU_CHECK(cuFuncSetAttribute(key, CU_FUNC_ATTRIBUTE_SHARED_MEMORY_MODE, mode));
++    }
++    cap = need;
++    return;
++  }
++#endif
+   CUresult r = set();
+@@ -2759,3 +2787,3 @@
+     raise_smem_cap_locked(
+-        kern, need,
++        kern, dev, need,
+         [&] {
+@@ -2774,3 +2802,3 @@
+       raise_smem_cap_locked(
+-          ctx_func, need,
++          ctx_func, dev, need,
+           [&] {
+@@ -2784,3 +2812,3 @@
+     raise_smem_cap_locked(
+-        func, need,
++        func, dev, need,
+         [&] {

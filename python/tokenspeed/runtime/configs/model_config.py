@@ -82,6 +82,8 @@ _MLA_ARCHITECTURES = frozenset(
 )
 _DSA_ARCHITECTURES = frozenset(
     {
+        "GlmLoopForConditionalGeneration",
+        "GlmLoopForConditionalGenerationNextN",
         "GlmMoeDsaForCausalLM",
         "GlmMoeDsaForCausalLMNextN",
         "Glm53FlashForConditionalGeneration",
@@ -110,6 +112,7 @@ _DOUBLE_ATTENTION_LAYER_ARCHITECTURES = frozenset(
 # per visit.
 _CACHE_LAYER_VIEW_ARCHITECTURES = frozenset(
     {
+        "GlmLoopForConditionalGeneration",
         "Inkling2ForConditionalGeneration",
         "Inkling2LoopForConditionalGeneration",
         "NemotronHForCausalLM",
@@ -1239,7 +1242,7 @@ class ModelConfig:
             )
             if model_dir is None:
                 try:
-                    from huggingface_hub import snapshot_download
+                    from tokenspeed.runtime.model_hub import snapshot_download
 
                     model_dir = snapshot_download(
                         self.model_path,
@@ -1449,6 +1452,7 @@ def is_multimodal_model(model_architectures: list[str] | None):
         "KimiK25ForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
         "Glm53FlashForConditionalGeneration",
         "InklingForConditionalGeneration",
         "Inkling2ForConditionalGeneration",

@@ -32,6 +32,7 @@ See also:
 | --- | --- |
 | [`deepseek_v41/`](deepseek_v41/README.md) | DeepSeek V4.1 Flash: the FFN half of every decoder layer, TP2 or TP4 with MXFP4 routed experts. |
 | [`glm53_flash/`](glm53_flash/README.md) | GLM-5.3-Flash: the FFN half of every MoE layer, TP2 or TP4 with MXFP4 routed and shared experts (A4W4). |
+| [`glm_loop/`](glm_loop/README.md) | GLM-5.4: TP8 decode plans and MXFP8 FFN stages. |
 | [`inkling2/`](inkling2/README.md) | Inkling2: TP4 decoder layers with expert EP4 and NVFP4 or MXFP8 experts. |
 | [`muse_spark/`](muse_spark/README.md) | Muse Spark Open: TP8 decoder layers with MXFP4 routed experts. |
 | [`qwen4_exp/`](qwen4_exp/README.md) | Qwen4-Exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B): Gated DeltaNet and QSA attention layers, their dimensions a plan parameter. |
@@ -88,8 +89,12 @@ read the outputs with `payloads`.
   `PLAN`. A kernel compiles once for each plan, thus once for each row count
   and chain length.
 - The launch has `Plan.grid` CTAs, and all of them must be resident at the
-  same time. Thus each CU holds one CTA, the kernel has no spills, and no
-  other kernel runs on the GPU during the launch.
+  same time. Thus the kernel has no spills, and no other kernel runs on the
+  GPU during the launch. Use one CTA per CU, unless the waves, LDS and
+  registers of the compiled kernel let more CTAs share a CU. The GLM-5.4
+  launches put two CTAs of four waves on each CU:
+  `test_glm_loop_residency_gfx950.py` checks the compiled occupancy for every
+  row count and launch kind.
 - `scratch` is int64, at least `Plan.scratch_pairs` pairs, zero when it is
   made. Every launch uses the same buffer, and nothing clears it but the
   stages that zero their zero-sentinel words (below). Launches that share a
@@ -99,7 +104,9 @@ read the outputs with `payloads`.
   keep a rank that is a launch ahead off the copy that a slower rank reads.
 - `step` is an int32 `[1]` device counter. The caller changes it before each
   step, inside the CUDA graph. The launch tag is
-  `step * LAYER_SLOTS + layer + 1`, so `layer < LAYER_SLOTS` (64).
+  `step * LAYER_SLOTS + layer + 1`, so `layer < LAYER_SLOTS` (64). The
+  GLM-5.4 launches take one counter per CTA instead (`steps`, int32 `[grid]`)
+  and use layer slot 0: each CTA advances its own counter in every launch.
 - `trace_buf` is `None`, or int64 `[grid, trace.EVENTS, num_warps]`. When it
   is `None`, the trace points compile to nothing.
 - Values that change per step are runtime arguments: positions, sequence
@@ -173,12 +180,23 @@ the pair again until the tag is the launch's tag. Thus the pair is its own
 ready flag. The protocol needs no flag, no fence, and no clear.
 
 This is safe because an old value at the pair's address never carries this
-launch's tag. That holds under two conditions, which no code checks:
+launch's tag. That holds under two conditions:
 
-- Every launch that shares the buffer uses one region layout.
+- Every launch that shares the buffer uses one region layout. No code checks
+  this; a model's plan tests should.
 - A region holds tagged pairs in all of those launches, or plain words in all
   of them. Two neighbouring plain words can have the bits of a tagged pair, so
   a word that is stored in both formats needs two regions.
+
+`Plan(words=(...))` declares the second condition: the named regions hold
+plain words, a fixed region holds zero-sentinel words, and every other region
+holds tagged pairs. A `Mailbox` method that uses a region in another format
+then does not compile. A plan that mixes plain words and tagged pairs in a
+buffer that several launches share should set it, to the same names in every
+one of those launches; a plan test can compare them (`Plan.word_format`). An
+empty tuple says that no region holds plain words. None, the default, means
+"not checked": nothing refuses a mix then. The key holds `words` only when it
+is set.
 
 A tag comes back only after 2^26 steps.
 

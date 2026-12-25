@@ -161,7 +161,8 @@ def triton_vocab_shard_logprob_blocks(
     )
 
 
-@triton.jit(do_not_specialize=["shard_columns", "n_blocks"])
+# The rank stride follows the row count.
+@triton.jit(do_not_specialize=["stride_rank", "shard_columns", "n_blocks"])
 def _vocab_shard_logprobs_kernel(
     partials_ptr,
     rows_ptr,

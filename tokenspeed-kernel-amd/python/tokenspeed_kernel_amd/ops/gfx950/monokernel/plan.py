@@ -20,7 +20,7 @@
 
 """Static work plan of a persistent decode monokernel.
 
-A monokernel launch keeps ``grid`` CTAs resident (one per CU) and runs a
+A monokernel launch keeps ``grid`` CTAs resident and runs a
 fixed list of stages. Stage ``X`` has ``tasks`` independent tasks. Task ``t``
 runs on CTA ``(base + t) % grid``. Every CTA walks the stages in plan order
 and runs its tasks of each stage, if it has any. A stage with more tasks than
@@ -31,7 +31,9 @@ buffer (``mailbox.py``).
 Deadlock freedom rests on one rule, which :class:`Plan` checks: a stage reads
 only regions that an earlier stage writes. A CTA then never waits on a task
 that it, or a CTA still behind it, has not reached yet. The rule needs every
-CTA to be resident at once, so a launch must not exceed one CTA per CU.
+CTA to be resident at once. One CTA per CU always is. A launch with more needs
+a compiled kernel whose waves, LDS and registers let them share a CU, and a
+test of that for every plan it serves.
 
 A kernel takes its plan as the compile-time string :attr:`Plan.key` (the
 plan's canonical JSON), not as the object. Triton's compile hooks serialize
@@ -161,6 +163,14 @@ class Plan:
             checks.
         fixed_base: Pair offset of the first fixed region: past
             ``rows * row_pairs`` of every plan that shares the buffer.
+        words: The regions that hold plain words (``Mailbox.store_words``).
+            With it set, an empty tuple included, every region has one
+            format (:meth:`word_format`), and a mailbox access in another
+            format does not compile. None: not checked. Set it on a plan
+            whose launches mix plain words and tagged pairs in a scratch
+            buffer that several launches share: a plain word can have the
+            bits of a later launch's tag, so a place must keep its format in
+            all of them. The key holds it only when set.
     """
 
     grid: int
@@ -179,6 +189,7 @@ class Plan:
     standins: tuple[int, ...] = ()
     fixed: tuple[tuple[str, int], ...] = ()
     fixed_base: int = 0
+    words: tuple[str, ...] | None = None
     # __post_init__ derives these fields: the pairs of one row of every
     # region, and the pair offset of each region in row 0.
     row_pairs: int = field(init=False)
@@ -265,6 +276,16 @@ class Plan:
         if fixed_flags:
             raise ValueError(
                 f"fixed regions {fixed_flags} hold zero-sentinel words, not flags"
+            )
+        not_words = [
+            r
+            for r in self.words or ()
+            if r not in self._offsets or r in fixed or r in self.flags
+        ]
+        if not_words:
+            raise ValueError(
+                f"word regions {not_words} are unknown, fixed (zero-sentinel "
+                "words) or flags"
             )
         written = set(self.external)
         names = set()
@@ -474,6 +495,7 @@ class Plan:
             dims=self.dims,
             flag_poll_loop=self.flag_poll_loop,
             standins=self.standins,
+            words=self.words,
         )
 
     def with_rows(self, rows: int) -> Plan:
@@ -512,6 +534,17 @@ class Plan:
         """Whether ``region`` is a fixed region (``fixed``): one copy that
         does not move with the rows."""
         return region in dict(self.fixed)
+
+    def word_format(self, region: str) -> str | None:
+        """What ``region`` holds: ``"zero-sentinel"`` words in a fixed
+        region; in the others, for a plan that sets ``words``, plain
+        ``"words"`` or tagged ``"pairs"``, and None (not declared) for one
+        that does not."""
+        if self.is_fixed(region):
+            return "zero-sentinel"
+        if self.words is None:
+            return None
+        return "words" if region in self.words else "pairs"
 
     def is_rearmed(self, region: str) -> bool:
         """Whether a stage of the plan re-arms ``region`` (``Stage.rearms``)."""
@@ -597,6 +630,8 @@ class Plan:
             fields["flag_poll_loop"] = True
         if self.standins:
             fields["standins"] = self.standins
+        if self.words is not None:
+            fields["words"] = self.words
         return PlanKey(json.dumps(fields, separators=(",", ":")), self)
 
 

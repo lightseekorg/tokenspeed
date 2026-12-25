@@ -26,6 +26,7 @@ per launch (:func:`launch_tag`), so a pair is its own ready flag: the consumer
 re-loads it until the tag matches. The protocol needs no flag, fence or
 clearing, as long as all launches that share the buffer use one region layout
 and each region holds pairs in all of them or plain words in all of them
+(``Plan.words`` declares which)
 ("Mailboxes" in ``README.md``).
 
 Memory rules on gfx950 (coarse-grained VRAM):
@@ -1172,10 +1173,28 @@ class Mailbox:
             return schedule.region(self.plan, region)
 
     @gluon.jit
+    def _pair_base(self, region: gl.constexpr):
+        """:meth:`_base` for an access to ``region``'s tagged pairs (flags
+        too): it does not compile on a region of another format."""
+        gl.static_assert(
+            schedule.may_hold(self.plan, region, "pairs"),
+            "the region does not hold tagged pairs (Plan.words, Plan.fixed)",
+        )
+        return self._base(region)
+
+    @gluon.jit
+    def _check_words(self, region: gl.constexpr):
+        """``region`` holds plain words, if the plan declares its format."""
+        gl.static_assert(
+            schedule.may_hold(self.plan, region, "words"),
+            "the region does not hold plain words: name it in Plan.words",
+        )
+
+    @gluon.jit
     def put(self, region: gl.constexpr, index, payload, mask=None):
         """Publish ``payload`` at ``index`` of this rank's copy of ``region``."""
         _put(
-            self.scratch + self._base(region) + index,
+            self.scratch + self._pair_base(region) + index,
             payload,
             self.tag,
             mask,
@@ -1203,7 +1222,9 @@ class Mailbox:
             "a fixed peer region has one copy: use store_zs_peer",
         )
         self._check_world()
-        ptrs = self.peers.translate(self.scratch + self._base(region) + index, peer)
+        ptrs = self.peers.translate(
+            self.scratch + self._pair_base(region) + index, peer
+        )
         _put(ptrs, payload, self.tag, mask, "sys")
 
     @gluon.jit
@@ -1229,6 +1250,7 @@ class Mailbox:
             not schedule.is_peer(self.plan, region),
             "store_words is local: use store_words_peer",
         )
+        self._check_words(region)
         gl.amd.cdna4.buffer_store(
             values.to(gl.int32, bitcast=True),
             self._words(region),
@@ -1253,7 +1275,7 @@ class Mailbox:
         gl.barrier()
         lanes = gl.arange(0, 64 * gl.num_warps(), lane_layout(gl.num_warps()))
         _put(
-            self.scratch + self._base(region) + index + lanes * 0,
+            self.scratch + self._pair_base(region) + index + lanes * 0,
             gl.full(lanes.shape, 1, gl.int32, lanes.type.layout),
             self.tag,
             lanes == 0,
@@ -1273,12 +1295,21 @@ class Mailbox:
         lanes = gl.arange(0, 64 * gl.num_warps(), lane_layout(gl.num_warps()))
         for i in gl.static_range(len(indices)):
             _put(
-                self.scratch + self._base(region) + indices[i] + lanes * 0,
+                self.scratch + self._pair_base(region) + indices[i] + lanes * 0,
                 gl.full(lanes.shape, 1, gl.int32, lanes.type.layout),
                 self.tag,
                 (lanes == 0) & mask[i],
                 "gpu",
             )
+
+    @gluon.jit
+    def raise_flags_at(self, region: gl.constexpr, indices, mask):
+        """Publish a tensor of local flags after this CTA's bulk stores."""
+        gl.static_assert(not schedule.is_peer(self.plan, region))
+        _extern.release_wait_vmem()
+        gl.barrier()
+        values = gl.full(indices.shape, 1, gl.int32, indices.type.layout)
+        self.put(region, indices, values, mask)
 
     @gluon.jit
     def store_words_peer(self, region: gl.constexpr, peer, index, values, mask=None):
@@ -1293,6 +1324,7 @@ class Mailbox:
             not schedule.is_fixed(self.plan, region),
             "a fixed peer region has one copy: use store_zs_peer",
         )
+        self._check_words(region)
         self._check_world()
         base = self.peers.translate(self._words(region), peer)
         gl.amd.cdna4.buffer_store(
@@ -1318,7 +1350,7 @@ class Mailbox:
         W: gl.constexpr = schedule.world(self.plan)
         lanes = gl.arange(0, 64 * gl.num_warps(), lane_layout(gl.num_warps()))
         ptrs = self.peers.translate_lanes(
-            self.scratch + self._base(region) + index + lanes * 0, lanes
+            self.scratch + self._pair_base(region) + index + lanes * 0, lanes
         )
         _put(
             ptrs,
@@ -1341,7 +1373,7 @@ class Mailbox:
         gl.barrier()
         lanes = gl.arange(0, 64 * gl.num_warps(), lane_layout(gl.num_warps()))
         ptrs = self.peers.translate(
-            self.scratch + self._base(region) + index + lanes * 0, peer
+            self.scratch + self._pair_base(region) + index + lanes * 0, peer
         )
         _put(
             ptrs,
@@ -1357,6 +1389,7 @@ class Mailbox:
         producer published with :meth:`raise_flag`, past the caches
         (``sc0 sc1``). Call it after the CTA polled the flags and met at a
         barrier, so no load issues before the poll returns."""
+        self._check_words(region)
         return gl.amd.cdna4.buffer_load(self._words(region), index, cache=".cv")
 
     @gluon.jit
@@ -1390,7 +1423,7 @@ class Mailbox:
                 lanes = gl.arange(0, 64 * gl.num_warps(), lane_layout(gl.num_warps()))
                 index = indices + lanes * 0
             _poll_n(
-                self.scratch + self._base(region),
+                self.scratch + self._pair_base(region),
                 (index,),
                 self.tag,
                 None,
@@ -1400,7 +1433,7 @@ class Mailbox:
                 True,
             )
         else:
-            ptrs = self.scratch + self._base(region) + indices
+            ptrs = self.scratch + self._pair_base(region) + indices
             expected = (self.tag.to(gl.int64) << 32) | 1
             # The clock reads serve only the stuck record: a mailbox without a
             # stuck buffer skips them.
@@ -1426,7 +1459,7 @@ class Mailbox:
     def poll(self, region: gl.constexpr, index):
         return _payload(
             _poll_n(
-                self.scratch + self._base(region),
+                self.scratch + self._pair_base(region),
                 (index,),
                 self.tag,
                 _spin_all(),
@@ -1441,7 +1474,7 @@ class Mailbox:
     def poll_waves(self, region: gl.constexpr, index, spin):
         return _payload(
             _poll_n(
-                self.scratch + self._base(region),
+                self.scratch + self._pair_base(region),
                 (index,),
                 self.tag,
                 spin,
@@ -1490,7 +1523,7 @@ class Mailbox:
     def pairs(self, region: gl.constexpr, index):
         """Mailbox pair offsets of pairs ``index`` of ``region``, for
         :meth:`poll_pairs` (one index tensor may then mix local regions)."""
-        return index + self._base(region)
+        return index + self._pair_base(region)
 
     @gluon.jit
     def poll_pairs(self, offsets):
@@ -1531,7 +1564,7 @@ class Mailbox:
     @gluon.jit
     def pre_poll(self, region: gl.constexpr, hints):
         _pre_poll(
-            self.scratch + self._base(region),
+            self.scratch + self._pair_base(region),
             hints,
             self.tag,
             _scope(self.plan, region),
@@ -1704,7 +1737,7 @@ def put_branch_free(mb, region: gl.constexpr, index, payload, mask=None):
     """:meth:`Mailbox.put` with no branch around its store."""
     _check_put_reach(mb, region)
     _put_branch_free(
-        mb.scratch + mb._base(region),
+        mb.scratch + mb._pair_base(region),
         index,
         payload,
         mb.tag,
@@ -1723,7 +1756,7 @@ def put_peer_branch_free(mb, region: gl.constexpr, peer, index, payload, mask=No
     )
     _check_put_reach(mb, region)
     mb._check_world()
-    base = mb.peers.translate(mb.scratch + mb._base(region), peer)
+    base = mb.peers.translate(mb.scratch + mb._pair_base(region), peer)
     _put_branch_free(base, index, payload, mb.tag, mask, "sys")
 
 
@@ -1740,7 +1773,7 @@ def raise_flag_branch_free(mb, region: gl.constexpr, index):
     gl.barrier()
     lanes = gl.arange(0, 64 * gl.num_warps(), lane_layout(gl.num_warps()))
     _put_branch_free(
-        mb.scratch + mb._base(region),
+        mb.scratch + mb._pair_base(region),
         index + lanes * 0,
         gl.full(lanes.shape, 1, gl.int32, lanes.type.layout),
         mb.tag,
@@ -1762,7 +1795,7 @@ def raise_flags_branch_free(mb, region: gl.constexpr, indices, mask):
     lanes = gl.arange(0, 64 * gl.num_warps(), lane_layout(gl.num_warps()))
     for i in gl.static_range(len(indices)):
         _put_branch_free(
-            mb.scratch + mb._base(region),
+            mb.scratch + mb._pair_base(region),
             indices[i] + lanes * 0,
             gl.full(lanes.shape, 1, gl.int32, lanes.type.layout),
             mb.tag,
