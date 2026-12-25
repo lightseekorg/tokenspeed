@@ -171,7 +171,7 @@ def _wait_words(desc, first, count, seq, timeout_ticks, NUM_WARPS: gl.constexpr)
                 polls += 1
                 if polls % 64 == 0:
                     now = realtime_clock()
-                    start = gl.where(polls == 64, now, start)
+                    start = gl.where(start == 0, now, start)
                     if now - start > timeout_ticks:
                         stop_on_fault()
 
