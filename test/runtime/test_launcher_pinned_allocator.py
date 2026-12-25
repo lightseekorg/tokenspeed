@@ -266,6 +266,19 @@ def test_numa_balancing_warns_when_memory_policies_are_denied(
     assert ("--cap-add SYS_NICE" in caplog.text) is warns
 
 
+@pytest.mark.parametrize("value, warns", [("0", False), ("1", True)])
+def test_gtt_host_memory_needs_no_numa_balancing_warning(
+    monkeypatch, tmp_path, caplog, value, warns
+):
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    monkeypatch.setattr(host_allocation, "_load_libnuma", lambda: _Libnuma(-1))
+    _set_numa_balancing(monkeypatch, tmp_path, 1)
+    monkeypatch.setenv(launcher.ROCM_GTT_HOST_MEMORY[0], value)
+    with caplog.at_level("WARNING", logger=launcher.__name__):
+        launcher.warn_rocm_numa_balancing()
+    assert ("--cap-add SYS_NICE" in caplog.text) is warns
+
+
 @pytest.mark.parametrize("value, registers", [("0", False), ("1", True)])
 def test_gtt_host_memory_keeps_rocm_default_allocation(
     monkeypatch,

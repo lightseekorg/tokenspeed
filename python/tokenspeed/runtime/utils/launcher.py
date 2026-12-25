@@ -121,9 +121,10 @@ ROCM_GTT_HOST_MEMORY = ("HSA_USERPTR_FOR_PAGED_MEM", "0")
 # revalidates the whole registered range, stalling the forward pass. Two kernel
 # mechanisms move such pages:
 #
-# * Kernel NUMA balancing migrates them between NUMA nodes. hipHostMalloc
-#   memory is a shared mapping that NUMA balancing skips, so ROCm keeps it while
-#   balancing is on.
+# * Kernel NUMA balancing migrates them between NUMA nodes. ROCm binds
+#   hipHostMalloc memory to the GPU's node with mbind, and NUMA balancing skips
+#   bound pages, so ROCm keeps it while balancing is on. ROCm ignores a denied
+#   mbind (warn_rocm_numa_balancing).
 # * Compaction migrates movable 4 KiB pages whenever an allocation needs
 #   contiguous memory the host lacks, routinely on a host whose memory the page
 #   cache fills. Revalidating a 4 KiB-page range took 20-300 ms per GiB on
@@ -334,12 +335,10 @@ def set_pinned_allocator_default() -> None:
 
 
 def warn_rocm_numa_balancing() -> None:
-    """Warn when NUMA balancing can stall ROCm workers.
-
-    The kernel leaves pages with a fixed memory policy in place. Where the
-    policy calls are denied, as in a container without ``CAP_SYS_NICE``, it
-    may move host pages the GPU uses, and each move suspends the process's GPU
-    queues (see ``NUMA_BALANCING_SYSCTL``).
+    """Warn when NUMA balancing can move hipHostMalloc memory (see
+    ``NUMA_BALANCING_SYSCTL``): it is on, and the ``mbind`` that holds the
+    pages is denied, as in a container without ``CAP_SYS_NICE``. GTT memory
+    (``ROCM_GTT_HOST_MEMORY``) needs no ``mbind``.
     """
     import torch
 
@@ -347,6 +346,7 @@ def warn_rocm_numa_balancing() -> None:
 
     if (
         torch.version.hip
+        and os.environ.get(ROCM_GTT_HOST_MEMORY[0]) != ROCM_GTT_HOST_MEMORY[1]
         and numa_balancing_enabled(NUMA_BALANCING_SYSCTL)
         and memory_policy_denied()
     ):
