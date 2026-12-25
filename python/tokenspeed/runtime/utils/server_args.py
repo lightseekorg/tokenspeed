@@ -4079,9 +4079,13 @@ class ServerArgs:
         if self.engram_group_store is not None:
             # Reject malformed tcp://HOST:PORT before the model starts loading.
             tcp_store_address(self.engram_group_store)
-        if self.engram_group_size < self.mapping.world_size:
+        if (
+            self.engram_group_size < self.mapping.world_size
+            and self.mapping.world_size % self.engram_group_size != 0
+        ):
             raise ValueError(
-                "Engram group size must include all GPUs of the participating engines"
+                "Engram group size must either divide the engine world size "
+                "or include all GPUs of the participating engines"
             )
         if self.disaggregation_mode == "encode":
             raise ValueError("An encoder-only engine has no Engram tables to share")
@@ -5974,6 +5978,8 @@ class ServerArgs:
             type=int,
             default=ServerArgs.engram_group_size,
             help="Workers sharing V4.1 Engram tables in one NVLink or Ascend scale-up domain. "
+            "On CUDA, a value dividing the engine world size partitions the engine into "
+            "disjoint contiguous shard groups (for example, one group per node). "
             "NVLink workers require a shared IMEX channel and --engram-group-store.",
         )
         parser.add_argument(
