@@ -1829,7 +1829,7 @@ if platform.is_amd:
 
 
 # ===-----------------------------------------------------------------------===#
-# MXFP4 experts (AMD gfx950, gfx1250)
+# MXFP4 experts (AMD gfx950, gfx120x, gfx1250)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -1872,6 +1872,7 @@ def _use_gfx1250_moe_decode(num_routed_rows: int, num_experts: int) -> bool:
 
 if platform.is_amd:
     from tokenspeed_kernel_amd._scratch import set_scratch_region
+    from tokenspeed_kernel_amd.ops.gfx120x.moe import mxfp4 as _rdna4_moe
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp4 import (
         preshuffle_mxfp4_weight as _preshuffle_dense_mxfp4_weight,
     )
@@ -1970,6 +1971,105 @@ if platform.is_amd:
         expected = int(getattr(w, "num_local_experts", tensors[0].shape[0]))
         if tensors[0].shape[0] != expected:
             raise ValueError("linear MXFP4 weights have the wrong local expert count")
+
+    @register_kernel(
+        "moe",
+        "apply",
+        name="gluon_mxfp4_moe_gfx120x",
+        solution="gluon",
+        weight_preprocessor=validate_linear_mxfp4_moe_weights,
+        capability=CapabilityRequirement(
+            vendors=frozenset({"amd"}),
+            min_arch_version=ArchVersion(12, 0),
+            max_arch_version=ArchVersion(12, 0),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={
+            "weight_dtype": frozenset({"mxfp4"}),
+            "internal_activation_dtype": frozenset({"mxfp4"}),
+            "activation": frozenset({"silu", "swiglu"}),
+            "swiglu_form": frozenset({"standard"}),
+            "activation_clamped": frozenset({False}),
+            "routing_mode": frozenset({"precomputed_topk"}),
+            "combine_order": frozenset({"rank"}),
+            "supports_deferred_finalize": frozenset({False}),
+            "supports_ep": frozenset({False}),
+            "supports_all_to_all_ep": frozenset({False}),
+            "supports_bias": frozenset({False}),
+            "hidden": _rdna4_moe.HIDDEN_SIZES,
+            "ispp": _rdna4_moe.INTERMEDIATE_SIZES,
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_mxfp4_moe_gfx120x(
+        plan: dict,
+        x: torch.Tensor,
+        w: torch.nn.Module,
+        router_logits: torch.Tensor | None,
+        topk_weights: torch.Tensor | None,
+        topk_ids: torch.Tensor | None,
+        num_tokens_global: int | None,
+        max_num_tokens_per_gpu: int | None,
+        do_finalize: bool,
+        enable_pdl: bool,
+    ) -> torch.Tensor:
+        """Apply linear A4W4 experts to precomputed routes on RDNA4.
+
+        Args:
+            plan: Rank-local dynamic MXFP4 plan.
+            x: BF16 rows [tokens, hidden].
+            w: Concatenated gate/up and down banks with linear E8M0 scales.
+            router_logits: Unused for precomputed routes.
+            topk_weights: Route weights [tokens, top_k].
+            topk_ids: Expert IDs [tokens, top_k].
+            num_tokens_global: Unused for local experts.
+            max_num_tokens_per_gpu: Unused capacity hint.
+            do_finalize: Must be true; deferred finalization is unsupported.
+            enable_pdl: PDL is not available on RDNA4.
+
+        Returns:
+            BF16 sums of the weighted routes [tokens, hidden].
+        """
+        from tokenspeed_kernel.ops.moe._triton.common import _combine, _routing
+        from tokenspeed_kernel.ops.moe._triton.mxfp4 import _validate
+
+        del router_logits, num_tokens_global, max_num_tokens_per_gpu
+        if enable_pdl:
+            raise ValueError("RDNA4 MXFP4 experts do not support PDL")
+        weights, ids, activation, expert_start = _validate(
+            plan, x, w, topk_weights, topk_ids, do_finalize, upcast_weights=False
+        )
+        experts = w.w13_weight.shape[0]
+        # An explicit kernel override bypasses signature and trait matching.
+        if (
+            x.dtype != torch.bfloat16
+            or plan.get("internal_activation_dtype") != "mxfp4"
+            or plan.get("combine_order", "rank") != "rank"
+            or activation == "situ"
+            or expert_start != 0
+            or not do_finalize
+        ):
+            raise ValueError(
+                "RDNA4 MXFP4 experts require BF16 input, dynamic MXFP4 with SiLU "
+                "or SwiGLU, an immediate rank-order combine and one local bank"
+            )
+        if x.shape[0] == 0:
+            return torch.empty_like(x)
+        expert_route_ids, expert_counts = _routing(ids, experts, 0)
+        routes = _rdna4_moe.launch_gluon_mxfp4_moe_gfx120x(
+            x,
+            w.w13_weight,
+            w.w13_weight_scale,
+            w.w2_weight,
+            w.w2_weight_scale,
+            expert_route_ids,
+            expert_counts,
+            ids.shape[1],
+        )
+        output = torch.empty_like(x)
+        # Routes with ids outside the bank have no output row: skip them here.
+        _combine(routes, weights, output, ids, experts)
+        return output
 
     def _swiglu_args(w: torch.nn.Module) -> tuple[float, float, float]:
         swiglu_arg = getattr(w, "swiglu_arg", None)
