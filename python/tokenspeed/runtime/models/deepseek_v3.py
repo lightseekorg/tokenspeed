@@ -51,7 +51,7 @@ from typing_extensions import override
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.configs.utils import get_rope_theta
-from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows, takes_group32_fp8_rows
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
     build_moe_checkpoint_loader,
@@ -329,8 +329,10 @@ class DeepseekV3MLP(GatedMLP):
         self.batch_invariant = batch_invariant
         self.tp_group = tp_group
 
-    def forward(self, x):
+    def forward(self, x, x_fp8: GroupFp8Rows | None = None):
         if self.batch_invariant:
+            if x_fp8 is not None:
+                raise ValueError("the batch-invariant dense layout takes BF16 rows")
             if x.size(0) == 0:
                 # Keep the [T_full, H / W] shape the transposing tail expects.
                 return x.new_empty(0, self.down_proj.output_size_per_partition)
@@ -341,7 +343,7 @@ class DeepseekV3MLP(GatedMLP):
             x = all_gather(x, self.tp_group, dim=-1)
             x, _ = self.down_proj(x)
             return x
-        return super().forward(x)
+        return super().forward(x, x_fp8=x_fp8)
 
 
 class MoEGate(nn.Module):
@@ -1976,7 +1978,7 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer["PretrainedConfig"]):
             return True
         return False
 
-    def forward_attn(
+    def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
@@ -1984,6 +1986,25 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer["PretrainedConfig"]):
         residual: torch.Tensor | None,
         aux_hidden_states: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if ctx.forward_mode.is_idle():
+            return super().forward(
+                positions, hidden_states, ctx, residual, aux_hidden_states
+            )
+        hidden_states, residual = self.attend(
+            positions, hidden_states, ctx, residual, aux_hidden_states
+        )
+        return self.norm_and_mlp(hidden_states, residual, ctx)
+
+    def attend(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        ctx: ForwardContext,
+        residual: torch.Tensor | None,
+        aux_hidden_states: list[torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The input norm and the attention: this rank's attention output, not
+        yet reduced, and the residual."""
         attn_inputs = {}
         rows = (
             hidden_states.num_tokens
@@ -2014,9 +2035,28 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer["PretrainedConfig"]):
             comm_manager=self.comm_manager,
             **attn_inputs,
         )
-        residual = self.narrow_residual(residual, ctx)
-        hidden_states, residual = self.comm_manager.post_attn_reduce_norm(
-            hidden_states, residual, ctx
+        return hidden_states, self.narrow_residual(residual, ctx)
+
+    def norm_and_mlp(
+        self, hidden_states: torch.Tensor, residual: torch.Tensor, ctx: ForwardContext
+    ) -> tuple[torch.Tensor | DeferredMoECombine, torch.Tensor]:
+        """The rest of the layer after ``attend``: the reduction and norm,
+        which also quantize the rows for an MLP that takes them so, and the
+        MLP."""
+        comm = self.comm_manager
+        mlp_inputs = {}
+        if self.mlp_takes_group32_fp8_rows(hidden_states.shape[0], ctx):
+            hidden_states, residual, fp8 = comm.post_attn_reduce_norm_group32_fp8(
+                hidden_states, residual, ctx
+            )
+            if fp8 is not None:
+                mlp_inputs["input_fp8"] = GroupFp8Rows(*fp8)
+        else:
+            hidden_states, residual = comm.post_attn_reduce_norm(
+                hidden_states, residual, ctx
+            )
+        hidden_states = self.forward_mlp(
+            hidden_states, residual, ctx, *comm.get_num_tokens(ctx), **mlp_inputs
         )
         return hidden_states, residual
 
@@ -2026,6 +2066,22 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer["PretrainedConfig"]):
         argument, ``GroupFp8Rows``). The attention's GEMM quantizes them
         otherwise; GLM DSA layers override this."""
         return False
+
+    def mlp_takes_group32_fp8_rows(self, rows: int, ctx: ForwardContext) -> bool:
+        """Whether the gate/up projection of the MLP or shared expert takes the
+        norm's ``rows`` rows quantized per 32 columns, the ``input_fp8`` of
+        ``forward_mlp``. Its GEMM quantizes them otherwise."""
+        mlp = self.mlp
+        if isinstance(mlp, MoEBlock):
+            mlp = mlp.shared_experts
+        return (
+            rows > 0
+            and isinstance(mlp, DeepseekV3MLP)
+            and not mlp.batch_invariant
+            and mlp.fusion == GatedMLPFusion.NONE
+            and self.comm_manager.pre_mlp_comm_keeps_rows(ctx)
+            and takes_group32_fp8_rows(mlp.gate_up_proj)
+        )
 
     def forward_idle_attn(
         self,
@@ -2058,6 +2114,7 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer["PretrainedConfig"]):
         ctx: ForwardContext,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        input_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor | DeferredMoECombine:
         if self.defers_moe_combine(hidden_states.shape[0], ctx):
             hidden_states = self.comm_manager.pre_mlp_comm(hidden_states, ctx)
@@ -2065,7 +2122,12 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer["PretrainedConfig"]):
                 hidden_states, num_global_tokens, max_num_tokens_per_gpu
             )
         return super().forward_mlp(
-            hidden_states, residual, ctx, num_global_tokens, max_num_tokens_per_gpu
+            hidden_states,
+            residual,
+            ctx,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            input_fp8,
         )
 
     def defers_moe_combine(self, num_tokens: int, ctx: ForwardContext) -> bool:

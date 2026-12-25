@@ -2552,6 +2552,128 @@ def test_draft_attention_matches_the_regular_block(
         )
 
 
+class _Group32Comm:
+    """Norms whose fused form also hands over quantized rows."""
+
+    def __init__(self, fused: bool, keeps_rows: bool = True):
+        self.fused = fused
+        self.keeps_rows = keeps_rows
+
+    def input_reduce_norm(self, hidden, residual, *, ctx):
+        return hidden + 1, hidden
+
+    def post_attn_reduce_norm(self, hidden, residual, ctx):
+        return hidden + 1, residual
+
+    def post_attn_reduce_norm_group32_fp8(self, hidden, residual, ctx):
+        hidden = hidden + 1
+        fp8 = (hidden.clone(), hidden.new_ones(len(hidden), 1))
+        return hidden, residual, fp8 if self.fused else None
+
+    def pre_mlp_comm_keeps_rows(self, ctx):
+        return self.keeps_rows
+
+    def pre_mlp_comm(self, hidden, ctx):
+        return hidden
+
+    def post_mlp_fused(self, hidden, residual, ctx):
+        return hidden, residual
+
+    def final_norm(self, hidden, residual, ctx, norm):
+        return hidden, residual
+
+    def get_num_tokens(self, ctx):
+        return 1, 1
+
+
+@pytest.mark.skipif(not current_platform().is_cdna4, reason="selected on gfx950")
+@pytest.mark.parametrize("fused", [True, False])
+@pytest.mark.parametrize("monokernel", [True, False])
+@torch.no_grad()
+def test_gate_up_takes_the_norms_rows_on_every_visit(
+    target, monkeypatch, monokernel, fused
+):
+    """A step of 1 to 32 requests, 4 rows each, through the real loop, layers
+    and MLPs. Every visit's (shared expert's) gate/up projection reads the rows
+    its norm quantized, unless a monokernel launch runs the MoE block or no
+    fused norm ran."""
+    from tokenspeed.runtime.models import glm_loop_monokernel as mk
+
+    target.post_quant_warmup()
+    model = target.model
+    reads, launches = [], []
+
+    def gate_up(rows, block_scale=None, output_dtype=None):
+        reads.append((rows, block_scale))
+        return rows, None
+
+    def attend(attn, positions=None, hidden_states=None, *_, **__):
+        return hidden_states * 2
+
+    layer_cls = mk.GlmLoopMonokernelDecoderLayer
+    if not monokernel:
+        monkeypatch.setattr(layer_cls, "ffn_serves", lambda *args: False)
+    monkeypatch.setattr(
+        layer_cls, "launch_ffn", lambda self, rows: launches.append(1) or rows
+    )
+    attn_cls = mk.GlmLoopMonokernelAttention
+    monkeypatch.setattr(attn_cls, "forward", attend)
+    monkeypatch.setattr(attn_cls, "forward_repeat", attend)
+    monkeypatch.setattr(
+        glm_loop.GlmLoopModel,
+        "_cross_loop_boundary",
+        lambda self, producer, consumer, hidden, *_: (hidden, hidden, hidden),
+    )
+    monkeypatch.setattr(glm_loop, "_loop_window", lambda *args: None)
+    model.loop_gates = torch.nn.ModuleList(
+        torch.nn.Linear(2, 1, bias=False) for _ in range(3)
+    )
+    for layer in model.layers:
+        layer.comm_manager = _Group32Comm(fused)
+        mlp = layer.mlp
+        if layer.is_moe_layer:
+            monkeypatch.setattr(mlp, "route", lambda rows: (None, None))
+            monkeypatch.setattr(mlp.experts, "forward", lambda hidden_states, **_: 0)
+            mlp = mlp.shared_experts
+        monkeypatch.setattr(mlp.gate_up_proj, "forward", gate_up)
+        monkeypatch.setattr(
+            mlp.down_proj, "forward_with_activation", lambda x, act: (x, None)
+        )
+
+    dense, moe = 1, 3 + 1  # the prelude; three passes of the core and the coda
+    for requests in range(1, 33):
+        rows = 4 * requests
+        ctx = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            attn_backend=SimpleNamespace(
+                sparse_topk=SimpleNamespace(prefill=None, decode=None)
+            ),
+            draft_narrowing=None,
+        )
+        reads.clear()
+        launches.clear()
+        hidden = torch.randn(rows, 2)
+        model(None, torch.zeros(rows), ctx, input_embeds=hidden)
+        launched = moe if monokernel and rows <= 16 else 0
+        assert len(launches) == launched
+        assert len(reads) == dense + moe - launched
+        assert all((scale is not None) == fused for _, scale in reads)
+
+
+@pytest.mark.skipif(not current_platform().is_cdna4, reason="selected on gfx950")
+@pytest.mark.parametrize("rows", [0, 1, 16, 17, 64])
+def test_layers_take_group32_rows_where_no_launch_quantizes(target, rows):
+    target.post_quant_warmup()
+    ctx = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+    for layer in target.model.layers:
+        layer.comm_manager = _Group32Comm(True)
+        regular = rows > 16 or (rows > 0 and not layer.is_moe_layer)
+        assert layer.mlp_takes_group32_fp8_rows(rows, ctx) == regular
+        # Gathered rows are not the ones that the norm quantized.
+        layer.comm_manager = _Group32Comm(True, keeps_rows=False)
+        assert not layer.mlp_takes_group32_fp8_rows(rows, ctx)
+
+
 class CpuComm:
     def get_num_tokens(self, ctx):
         return ctx.input_num_tokens, ctx.input_num_tokens
@@ -2561,6 +2683,9 @@ class CpuComm:
 
     def post_attn_reduce_norm(self, x, residual, ctx):
         return x, residual
+
+    def pre_mlp_comm_keeps_rows(self, ctx):
+        return False
 
     def pre_mlp_comm(self, x, ctx):
         return x + 1
