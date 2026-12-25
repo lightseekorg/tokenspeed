@@ -69,7 +69,8 @@ def test_rope_config_validation_applies_and_restores_ignore_keys(caplog, monkeyp
 
     caplog.clear()
     rope_config_validation(config, ignore_keys={"custom_extra"})
-    assert "Unrecognized keys" not in caplog.text
+    assert "custom_extra" not in caplog.text
+    assert "mrope_section" not in caplog.text
     assert "ignore_keys_at_rope_validation" not in config.__dict__
     assert config.ignore_keys_at_rope_validation == {
         "mrope_section",
