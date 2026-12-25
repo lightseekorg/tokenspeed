@@ -3139,6 +3139,10 @@ if platform.is_nvidia:
             )
         _warmed_situ_quantize.add(key)
 
+    def _mxfp8_scale_bytes(hidden: int) -> int:
+        """Linear E8M0 scale bytes per row: one per 32 elements, rounded up."""
+        return -(-hidden // 32)
+
     def _mxfp8_quantize_situ_rows(
         x: torch.Tensor, hidden_padded: int, enable_pdl: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3146,7 +3150,7 @@ if platform.is_nvidia:
 
         Returns:
             E4M3 rows ``[rows, hidden_padded]`` and their linear E8M0 scale
-            bytes ``[rows, hidden_padded // 32]``.
+            bytes ``[rows, _mxfp8_scale_bytes(hidden_padded)]``.
         """
         if is_warming_up() and not torch.cuda.is_current_stream_capturing():
             _warm_situ_quantize(x.device, hidden_padded, enable_pdl)
@@ -3154,11 +3158,8 @@ if platform.is_nvidia:
         x_fp8, x_scale = mxfp8_quantize(
             x, False, enable_pdl=enable_pdl, alignment=hidden_padded, backend="cute-dsl"
         )
-        rows = x.shape[0]
-        return (
-            x_fp8.reshape(rows, hidden_padded),
-            x_scale.view(torch.uint8).reshape(rows, hidden_padded // 32),
-        )
+        scale_bytes = _mxfp8_scale_bytes(hidden_padded)
+        return x_fp8, x_scale.view(torch.uint8).reshape(x.shape[0], scale_bytes)
 
     def _mxfp4_situ_prequantized_input(
         pair: tuple[torch.Tensor, torch.Tensor], hidden_padded: int
@@ -3166,18 +3167,19 @@ if platform.is_nvidia:
         """Validate a quantized input pair; return its rows and scale bytes."""
         data, scales = pair
         rows = data.shape[0]
+        scale_bytes = _mxfp8_scale_bytes(hidden_padded)
         if (
             data.dtype != torch.float8_e4m3fn
             or scales.dtype not in (torch.uint8, torch.float8_e4m3fn)
             or data.shape != (rows, hidden_padded)
-            or scales.shape != (rows, hidden_padded // 32)
+            or scales.shape != (rows, scale_bytes)
             or not data.is_contiguous()
             or not scales.is_contiguous()
         ):
             raise ValueError(
                 "Prequantized MXFP4 SiTU input requires contiguous E4M3 rows "
                 f"[rows, {hidden_padded}] and linear E8M0 scale bytes "
-                f"[rows, {hidden_padded // 32}]"
+                f"[rows, {scale_bytes}]"
             )
         return data, scales.view(torch.uint8)
 
@@ -3198,7 +3200,7 @@ if platform.is_nvidia:
 
         Returns:
             E4M3 rows ``[rows, hidden]`` and their linear E8M0 scale bytes
-            ``[rows, hidden // 32]``.
+            ``[rows, _mxfp8_scale_bytes(hidden)]``.
         """
         hidden = w.hidden_size
         if x.dtype != torch.bfloat16 or x.ndim != 2 or x.shape[1] != hidden:
@@ -3208,7 +3210,7 @@ if platform.is_nvidia:
         if x.shape[0] == 0:
             return (
                 x.new_empty((0, hidden), dtype=torch.float8_e4m3fn),
-                x.new_empty((0, hidden // 32), dtype=torch.uint8),
+                x.new_empty((0, _mxfp8_scale_bytes(hidden)), dtype=torch.uint8),
             )
         return _mxfp8_quantize_situ_rows(x, hidden, enable_pdl)
 
