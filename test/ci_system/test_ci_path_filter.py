@@ -337,6 +337,7 @@ def test_added_and_renamed_import_tasks_reach_the_matrix(
         "tokenspeed-mla/src/kernel.cu",
         "tokenspeed-kernel/python/requirements/cuda-thirdparty.txt",
         "test/ci_system/flashinfer_jit_cache_installer.py",
+        "test/ci_system/install_cuda_deps.sh",
         f"{KERNEL}/ops/attention/mha/cuda.py",
         f"{KERNEL}/ops/attention/mha/flashinfer.py",
         f"{KERNEL}/ops/attention/qsa/flashinfer_prims.py",
