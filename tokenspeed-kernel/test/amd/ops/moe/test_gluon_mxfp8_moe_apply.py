@@ -447,6 +447,117 @@ def test_gfx950_partials_match_triton_routes_and_reference(
     _assert_matches_reference(actual, expected)
 
 
+def _served_matmuls(rows, mm, matmul_type):
+    """The GEMMs of ``_block_scaled_route_matmuls`` for a bank that has not
+    been timed."""
+    tiles = (64, 128, 128) if rows >= 1024 else (16, 64, 256)
+    if 512 <= rows < 1024:
+        tiles = (32, 128, 128)
+    kernel = mm.gluon_block_scaled_moe_routes_mm_gfx950
+    options = mm.GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS
+    return (
+        matmul_type(kernel, tiles, {**options, "W_TILED": True}),
+        matmul_type(kernel, tiles, {**options, "W_TILED": False}),
+        rows < 1024,
+    )
+
+
+@gfx950
+@pytest.mark.parametrize("routing", ["uniform", "one-expert"])
+def test_gfx950_timed_bank_kernels_keep_the_bits(monkeypatch, routing):
+    from tokenspeed_kernel.ops.moe import gluon
+    from tokenspeed_kernel_amd.ops.gfx950.moe import block_scaled as mm
+
+    generator = torch.Generator(device="cuda").manual_seed(31)
+    _, rank, plan = _gpu_rank(256, 256, 6144, 256, 0, generator)
+    select = gluon._block_scaled_route_matmuls
+    kernels = set()
+    # Every decode row count and one on each side, both sides of the prefill
+    # switches, and chunks with and without a partial tail.
+    chunks = (2047, 2048, 2049, 2560, 4095, 4096, 4097, 5376, 7192, 8192)
+    for rows in (*range(31, 130), *chunks):
+        x = torch.randn((rows, 6144), generator=generator, device="cuda").bfloat16()
+        weights, ids = _routing(rows, 256, 8, "cuda", generator)
+        if routing == "one-expert":
+            # One full expert, seven that fill in part, 248 empty.
+            ids = torch.arange(8, device="cuda", dtype=torch.int32).repeat(rows, 1)
+            ids[rows // 2 :, 1:] = 0
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                gluon,
+                "_block_scaled_route_matmuls",
+                lambda rows, *_: _served_matmuls(rows, mm, gluon.ExpertMatmul),
+            )
+            expected = _apply(plan, rank, x, weights, ids)
+        actual = _apply(plan, rank, x, weights, ids)
+        assert actual.view(torch.int16).equal(expected.view(torch.int16)), rows
+        w13, w2, _ = select(rows, ("mxfp8", "mxfp8"), True, True)
+        kernels |= {("w13", w13.kernel), ("w2", w2.kernel)}
+    assert kernels == {
+        (projection, kernel)
+        for projection in ("w13", "w2")
+        for kernel in (
+            mm.gluon_block_scaled_moe_routes_mm_gfx950,
+            mm.gluon_mxfp8_moe_routes_decode_mm_gfx950,
+            mm.gluon_mxfp8_moe_routes_prefill_mm_gfx950,
+        )
+    }
+
+
+@gfx950
+@pytest.mark.parametrize(
+    ("experts", "local", "hidden", "ispp", "top_k"),
+    [
+        pytest.param(16, 16, 768, 512, 2, id="two-routes"),
+        pytest.param(256, 256, 6144, 256, 8, id="timed"),
+        pytest.param(16, 16, 512, 512, 8, id="tiled"),
+        pytest.param(16, 4, 160, 64, 8, id="ep-untiled"),
+    ],
+)
+def test_gfx950_startup_compiles_every_row_class(experts, local, hidden, ispp, top_k):
+    from tokenspeed_kernel.ops.moe._triton.block_scaled import (
+        _route_and_block_quantize,
+        _swiglu_quantize,
+    )
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel_amd.ops.gfx950.moe import block_scaled as mm
+
+    generator = torch.Generator(device="cuda").manual_seed(32)
+    _, rank, plan = _gpu_rank(experts, local, hidden, ispp, 0, generator)
+    x = torch.randn((8192, hidden), generator=generator, device="cuda").bfloat16()
+    weights, ids = _routing(8192, experts, top_k, "cuda", generator)
+
+    def run(rows):
+        _apply(plan, rank, x[:rows], weights[:rows], ids[:rows])
+
+    # A small forward first must not hide the classes above it.
+    with kernel_warmup(enabled=True, decode_bounds=None):
+        run(24)
+        run(8192)
+    edges = (16, 32, 64, 128, 512, 1024, 2048, 4096)
+    with assert_no_triton_compile(
+        _route_and_block_quantize,
+        _swiglu_quantize,
+        mm.gluon_block_scaled_moe_routes_mm_gfx950,
+        mm.gluon_mxfp8_moe_routes_decode_mm_gfx950,
+        mm.gluon_mxfp8_moe_routes_prefill_mm_gfx950,
+    ):
+        for rows in (1, *(edge + step for edge in edges for step in (-1, 0, 1))):
+            run(rows)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the rule loads with the AMD kernels")
+def test_untimed_banks_keep_the_shared_gemm():
+    from tokenspeed_kernel.ops.moe import gluon
+    from tokenspeed_kernel_amd.ops.gfx950.moe import block_scaled as mm
+
+    for formats in (("mxfp8", "mxfp8"), ("nvfp4", "nvfp4")):
+        for rows in (1, 64, 128, 512, 2048, 4096, 65536):
+            w13, w2, _ = gluon._block_scaled_route_matmuls(rows, formats, False, False)
+            assert w13 == w2
+            assert w13.kernel is mm.gluon_block_scaled_moe_routes_mm_gfx950
+
+
 @gfx950
 def test_gfx950_graph_replay_reads_new_tokens_and_routes():
     generator = torch.Generator(device="cuda").manual_seed(9)
@@ -573,6 +684,8 @@ def test_route_table_access_beyond_int32_elements():
     from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (
         GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
         gluon_block_scaled_moe_routes_mm_gfx950,
+        gluon_mxfp8_moe_routes_decode_mm_gfx950,
+        gluon_mxfp8_moe_routes_prefill_mm_gfx950,
     )
 
     experts = 256
@@ -585,24 +698,41 @@ def test_route_table_access_beyond_int32_elements():
     assert routes[last_expert, 0].item() == 1
     assert counts[-1].item() == counts.sum().item() == 1
 
-    width = 32
-    x = torch.ones((2, width), device="cuda", dtype=torch.bfloat16)
-    x[0] = 0
-    weights = torch.ones((experts, width, width), device="cuda").to(torch.float8_e4m3fn)
-    x_scales = torch.full((2, 1), 127, device="cuda", dtype=torch.uint8)
-    weight_scales = torch.full(
-        (experts, width, 1), 127, device="cuda", dtype=torch.uint8
-    )
-    for kernel, bf16_x in (
-        (gluon_block_scaled_moe_routes_mm_gfx950, True),
-        (gluon_block_scaled_moe_routes_mm_gfx950, False),
-        (_expert_mm, False),
+    served = GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS
+    untiled = {**served, "W_TILED": False}
+    for kernel, tiles, n, k, bf16_x, options in (
+        (gluon_block_scaled_moe_routes_mm_gfx950, (16, 64, 128), 32, 32, True, served),
+        (gluon_block_scaled_moe_routes_mm_gfx950, (16, 64, 128), 32, 32, False, served),
+        (_expert_mm, (16, 64, 128), 32, 32, False, {}),
+        (
+            gluon_mxfp8_moe_routes_decode_mm_gfx950,
+            (16, 64, 256),
+            128,
+            256,
+            True,
+            untiled,
+        ),
+        (
+            gluon_mxfp8_moe_routes_prefill_mm_gfx950,
+            (128, 128, 128),
+            128,
+            128,
+            False,
+            untiled,
+        ),
     ):
+        x = torch.ones((2, k), device="cuda", dtype=torch.bfloat16)
+        x[0] = 0
+        weights = torch.ones((experts, n, k), device="cuda").to(torch.float8_e4m3fn)
+        x_scales = torch.full((2, k // 32), 127, device="cuda", dtype=torch.uint8)
+        weight_scales = torch.full(
+            (experts, n, k // 32), 127, device="cuda", dtype=torch.uint8
+        )
         for input_per_token in (True, False):
-            output = torch.full_like(x, -1)
+            output = torch.full((2, n), -1, device="cuda", dtype=torch.bfloat16)
             _launch_expert_mm(
                 kernel,
-                (16, 64, 128),
+                tiles,
                 x if bf16_x else x.to(torch.float8_e4m3fn),
                 x_scales,
                 None,
@@ -615,14 +745,14 @@ def test_route_table_access_beyond_int32_elements():
                 counts,
                 route_count,
                 1,
-                width,
-                width,
+                n,
+                k,
                 1,
                 input_per_token,
                 "mxfp8",
                 False,
                 bf16_x,
-                {} if kernel is _expert_mm else GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
+                options,
             )
             assert output[0].eq(-1).all()
-            assert output[1].eq(width).all()
+            assert output[1].eq(k).all()

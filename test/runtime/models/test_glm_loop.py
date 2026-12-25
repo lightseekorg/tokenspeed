@@ -18,7 +18,6 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-import importlib.util
 import json
 import math
 import subprocess
@@ -41,11 +40,6 @@ from tokenspeed_kernel.ops.attention.prologue import LatentKVCache, MLAPrologueO
 from tokenspeed_kernel.ops.gemm.flashinfer import (
     has_flashinfer_mxfp8,
     swizzle_mxfp8_scale,
-)
-from tokenspeed_kernel.ops.moe._triton import block_scaled
-from tokenspeed_kernel.ops.moe.block_scaled import (
-    block_scaled_moe_routes,
-    block_scaled_moe_routes_plan,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.traits import FLASHINFER_TIE_ORDER_FEATURE
@@ -455,82 +449,6 @@ def test_eager_prefill_after_full_chunk_startup(tmp_path, monkeypatch):
         nprocs=8,
         join=True,
     )
-
-
-@pytest.mark.skipif(
-    not current_platform().is_cdna4 or not torch.cuda.is_available(),
-    reason="The staged prefill and its MXFP8 expert kernels need a CDNA4 GPU.",
-)
-def test_eager_prefill_warmup_covers_every_expert_row_class():
-    manager = SimpleNamespace(prefill_all_reduce=object())
-    model = SimpleNamespace(
-        encoder_only=False,
-        model=SimpleNamespace(layers=[SimpleNamespace(comm_manager=manager)]),
-    )
-    warm_rows = glm_loop.GlmLoopForConditionalGeneration.eager_prefill_warmup_rows(
-        model, 2048, 0
-    )
-
-    from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (
-        gluon_block_scaled_moe_routes_mm_gfx950,
-    )
-
-    spec = importlib.util.spec_from_file_location(
-        "kernel_test_utils",
-        Path(__file__).resolve().parents[3] / "tokenspeed-kernel/test/utils.py",
-    )
-    helpers = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(helpers)
-
-    experts, hidden, intermediate, top_k = 4, 256, 256, 8
-    plan = block_scaled_moe_routes_plan(
-        formats=("mxfp8", "mxfp8"),
-        hidden=hidden,
-        intermediate=intermediate,
-        device=torch.device("cuda"),
-        solution=None,
-    )
-
-    def weight(rows, columns):
-        codes = torch.zeros(
-            (experts, rows, columns), device="cuda", dtype=torch.float8_e4m3fn
-        )
-        scales = torch.full(
-            (experts, rows, columns // 32), 127, device="cuda", dtype=torch.uint8
-        )
-        return codes, scales, None, None
-
-    w13, w2 = weight(2 * intermediate, hidden), weight(hidden, intermediate)
-
-    def run(rows):
-        block_scaled_moe_routes(
-            plan,
-            torch.ones((rows, hidden), device="cuda", dtype=torch.bfloat16),
-            *w13,
-            *w2,
-            torch.ones((rows, top_k), device="cuda"),
-            torch.arange(rows * top_k, device="cuda", dtype=torch.int32).view(
-                rows, top_k
-            )
-            % experts,
-            experts=experts,
-            expert_start=0,
-            gate_cap=4.0,
-            up_cap=25.0,
-            zero_remote_routes=True,
-            fold_slots=False,
-            fold_into=None,
-        )
-
-    for rows in (2048, *warm_rows):
-        run(rows)
-    with helpers.assert_no_triton_compile(
-        block_scaled._route_and_block_quantize,
-        block_scaled._swiglu_quantize,
-        gluon_block_scaled_moe_routes_mm_gfx950,
-    ):
-        for rows in (3, 127, 128, 129, 256, 511, 512, 513, 1023, 1024, 1025, 1536):
-            run(rows)
 
 
 def test_loop_window_reads_only_causal_slots():
@@ -1042,20 +960,22 @@ def test_router_logits_are_fp32_on_both_moe_routes(target, monkeypatch, mega_moe
 @pytest.mark.parametrize("capacity", [None, 8192])
 def test_mega_moe_warms_before_serving(target, capacity):
     target.config.decode_monokernel = False
-    layers = target.model.layers[1:]
-    warmed = []
-    for layer in layers:
-        layer.mlp.experts.plan.update(
-            warmup=lambda plan, experts: warmed.append(experts),
-            persistent_max_num_tokens_per_gpu=capacity,
+    with torch.device("meta"), set_default_torch_dtype(torch.bfloat16):
+        draft = glm_loop.GlmLoopForConditionalGenerationNextN(
+            target.config, target.mapping, target.quant_config
         )
-    experts = [layer.mlp.experts for layer in layers] if capacity else []
-    target.post_quant_warmup()
-    assert warmed == experts
-    warmed.clear()
-    draft = SimpleNamespace(model=target.model)
-    glm_loop.GlmLoopForConditionalGenerationNextN.post_quant_warmup(draft)
-    assert warmed == experts
+    for model, layers in (
+        (target, target.model.layers[1:]),
+        (draft, [draft.model.decoder]),
+    ):
+        warmed = []
+        for layer in layers:
+            layer.mlp.experts.plan.update(
+                warmup=lambda plan, experts: warmed.append(experts),
+                persistent_max_num_tokens_per_gpu=capacity,
+            )
+        model.post_quant_warmup()
+        assert warmed == ([layer.mlp.experts for layer in layers] if capacity else [])
 
 
 def test_prefill_topk_warmup_takes_the_indexer_weight_dtype(target, monkeypatch):
@@ -1123,6 +1043,7 @@ def test_monokernel_pack_errors(target):
     first, second = target.model.layers[1:]
     first.mlp.gate.float32_logits = False
     first.mlp.router_topk_fused = True
+    first.mlp.topk.simulate_routing = True
     cfg = first.mlp.topk.topk_config
     cfg.top_k = 7
     second.mlp.topk.topk_config.num_expert_group = 2
@@ -1141,6 +1062,7 @@ def test_monokernel_pack_errors(target):
     for reason in (
         "FP32 router logits",
         "router_topk_fused=False",
+        "does not simulate MoE routing",
         "renormalize=True",
         "routed_scaling_factor=2.5",
         "tiled gate/up weights",

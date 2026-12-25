@@ -655,7 +655,9 @@ def test_regular_parity_on_dirty_scratch(rows, diagnostic, kind):
     )
     buffers = front.AttnFrontBuffers.allocate(plan, "cuda")
     buffers.scratch.fill_(-1)
-    buffers.steps.fill_(41)
+    # The diagnostic run passes the count that comes back to zero.
+    counts = [-3, -2, 0, 1] if diagnostic else [41, 42, 43, 44]
+    buffers.steps.fill_(counts[0])
     inputs = _gpu_inputs(rows, kind)
     reference_cache = inputs["kv_cache"].clone()
     index_reference = inputs["index_cache"].clone() if kind != "S" else None
@@ -715,7 +717,7 @@ def test_regular_parity_on_dirty_scratch(rows, diagnostic, kind):
         elif step == 1:
             for name, value in out.items():
                 assert torch.equal(value, first[name]), name
-        assert torch.all(buffers.steps == 42 + step)
+        assert torch.all(buffers.steps == counts[step + 1])
     if diagnostic:
         for i, stage in enumerate(plan.stages):
             ct = (torch.arange(stage.tasks, device="cuda") + stage.base) % plan.grid

@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from tokenspeed_kernel._triton import TensorDescriptor, libdevice, tl, triton
@@ -1117,6 +1117,17 @@ def _scaled_tile_config(
     return (32 if decode else 64, 128, 256, 4, 4, 3 if decode else 2, True)
 
 
+class ExpertMatmul(NamedTuple):
+    """An expert GEMM of ``_block_scaled_moe_routes``: ``_expert_mm_scaled``,
+    which picks its own tiles (``tiles`` is None), or a kernel with
+    ``_expert_mm``'s arguments run with ``tiles = (BM, BN, BK)``. ``options``
+    are further compile options for its launch."""
+
+    kernel: triton.JITFunction
+    tiles: tuple[int, int, int] | None
+    options: Mapping[str, object]
+
+
 def _launch_expert_mm(
     matmul: triton.JITFunction,
     tiles: tuple[int, int, int] | None,
@@ -1492,22 +1503,16 @@ def _block_scaled_moe_routes(
     zero_remote_routes: bool,
     fold_slots: bool,
     fold_into: MailboxTarget | torch.Tensor | None,
-    matmul: triton.JITFunction,
-    tiles: tuple[int, int, int] | None,
+    w13_matmul: ExpertMatmul,
+    w2_matmul: ExpertMatmul,
     bf16_activations: bool,
-    matmul_options: Mapping[str, object],
-    w13_options: Mapping[str, object],
 ) -> torch.Tensor | None:
     """Share quantization and BF16 boundaries across expert GEMM solutions.
 
-    ``matmul`` is ``_expert_mm_scaled``, which picks its own tiles (``tiles``
-    is None), or a kernel with ``_expert_mm``'s arguments run with
-    ``tiles = (BM, BN, BK)``. With ``bf16_activations`` (a kernel that takes
-    ``BF16_X``) the quantizers also store the exact BF16 values of both
-    quantized inputs, and ``matmul`` reads those instead of decoding the
-    codes for every output tile. ``matmul_options`` are further compile
-    options for ``matmul``'s launches, ``w13_options`` further constants of
-    its first one.
+    ``w13_matmul`` applies gate/up, ``w2_matmul`` down. With
+    ``bf16_activations`` (kernels that take ``BF16_X``) the quantizers also
+    store the exact BF16 values of both quantized inputs, and both GEMMs read
+    those instead of decoding the codes for every output tile.
     """
     if not x.is_cuda:
         raise ValueError("Triton block-scaled experts require GPU tensors")
@@ -1528,8 +1533,8 @@ def _block_scaled_moe_routes(
     output = torch.empty((route_count, hidden), device=x.device, dtype=torch.bfloat16)
     programs = torch.cuda.get_device_properties(x.device).multi_processor_count * 2
     _launch_expert_mm(
-        matmul,
-        tiles,
+        w13_matmul.kernel,
+        w13_matmul.tiles,
         first if first_dequant is None else first_dequant,
         first_scale,
         first_amax,
@@ -1549,7 +1554,7 @@ def _block_scaled_moe_routes(
         formats[0],
         False,
         bf16_activations,
-        {**matmul_options, **w13_options},
+        w13_matmul.options,
     )
     second, second_scale, second_amax = _quantized_buffers(
         route_count, intermediate, formats[1] == "nvfp4", x.device
@@ -1580,8 +1585,8 @@ def _block_scaled_moe_routes(
         layout=0,
     )
     _launch_expert_mm(
-        matmul,
-        tiles,
+        w2_matmul.kernel,
+        w2_matmul.tiles,
         second if second_dequant is None else second_dequant,
         second_scale,
         second_amax,
@@ -1602,7 +1607,7 @@ def _block_scaled_moe_routes(
         # The first projection waits before it releases the SwiGLU kernels.
         True,
         bf16_activations,
-        matmul_options,
+        w2_matmul.options,
     )
     if fold_slots:
         return _fold_routes(
@@ -1655,6 +1660,7 @@ def triton_block_scaled_moe_routes(
     fold_into: MailboxTarget | torch.Tensor | None,
 ) -> torch.Tensor | None:
     del experts  # per-expert tiles need no global count
+    matmul = ExpertMatmul(_expert_mm, (16, 64, 64), {})
     return _block_scaled_moe_routes(
         x,
         w13,
@@ -1674,11 +1680,9 @@ def triton_block_scaled_moe_routes(
         zero_remote_routes=zero_remote_routes,
         fold_slots=fold_slots,
         fold_into=fold_into,
-        matmul=_expert_mm,
-        tiles=(16, 64, 64),
+        w13_matmul=matmul,
+        w2_matmul=matmul,
         bf16_activations=False,
-        matmul_options={},
-        w13_options={},
     )
 
 
@@ -1720,6 +1724,7 @@ def triton_scaled_dot_block_scaled_moe_routes(
 ) -> torch.Tensor | None:
     """The same contract on Blackwell block-scaled tensor cores."""
     del experts  # per-expert tiles need no global count
+    matmul = ExpertMatmul(_expert_mm_scaled, None, {})
     return _block_scaled_moe_routes(
         x,
         w13,
@@ -1739,11 +1744,9 @@ def triton_scaled_dot_block_scaled_moe_routes(
         zero_remote_routes=zero_remote_routes,
         fold_slots=fold_slots,
         fold_into=fold_into,
-        matmul=_expert_mm_scaled,
-        tiles=None,
+        w13_matmul=matmul,
+        w2_matmul=matmul,
         bf16_activations=False,
-        matmul_options={},
-        w13_options={},
     )
 
 

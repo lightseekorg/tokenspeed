@@ -1069,14 +1069,18 @@ offsets, masking padding and handling partial tails and empty shards. Query
 quantization and head padding match the unsharded path; portable Triton provides
 the same interface. On gfx950, BF16 queries with 32 or 64 heads of width 128 and
 an `fp8_scaled` index take `gluon_dsa_index_candidates_bf16_gfx950`, for every
-model. It scores the compact owned pages with the portable scorer's arithmetic,
-so each score has the same bits. Among keys that tie at the cutoff, it can keep
-other keys than the portable leaf. The order of a row's keys and the choice
-among tied keys are fixed: keys ascend by position. So a sum over them does not
-depend on the order in which they arrive. It still depends on which ranks hold
-the pages. The leaf selects with the row-bounded gfx950 top-k and one launch
-that orders the rows, so its cost follows the owned keys of a row and not the
-width of the page table.
+model. It scores the compact owned pages with the arithmetic of the unsharded
+`gluon_dsa_decode_topk_standard_gfx950`, so each decode score has the same bits
+as without KV parallelism. Prefill rows apply the softmax scale before the key
+scale, and the unsharded prefill scorer applies it after. Their last bits can
+differ unless the softmax scale is a power of two, as in GLM-5.4. On AMD these
+are the draft layer's rows by default, because the target's prefill scores
+gathered histories. The portable leaf rounds differently. The order of a row's
+keys and the choice among tied keys are fixed: keys ascend by position. So a sum
+over them does not depend on the order in which they arrive. It still depends on
+which ranks hold the pages. The leaf selects with the row-bounded gfx950 top-k
+and one launch that orders the rows, so its cost follows the owned keys of a row
+and not the width of the page table.
 
 Query tiling bounds scratch memory, and fixed-shape GPU
 metadata supports CUDA graph replay without host reads. The runtime bounds
