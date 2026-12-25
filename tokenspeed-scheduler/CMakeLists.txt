@@ -42,6 +42,7 @@ find_package(nanobind CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
 
 add_library(tokenspeed_scheduler_core STATIC
+    csrc/core/link_report_probe.cpp
     csrc/core/token_container.cpp
 
     csrc/resource/allocator/req_pool_allocator.cpp
