@@ -109,7 +109,10 @@ public:
     ~CacheCoordinator();
     bool UsesGds() const { return store_.UsesGds(); }
     std::size_t NumStateGroups() const { return store_.NumStateGroups(); }
-    void ConfigureEviction(PrefixCacheEvictionConfig config) { store_.ConfigureEviction(std::move(config)); }
+    void ConfigureEviction(PrefixCacheEvictionConfig config) {
+        store_.ConfigureEviction(std::move(config));
+        disk_.ConfigureEviction();
+    }
     // The reference is one concurrent working set, in child blocks per group.
     // Maintenance grants no pages and leaves request shortfall reporting alone.
     void ConfigureEvictionWatermark(std::span<const std::int64_t> reference, double watermark, double fraction);
