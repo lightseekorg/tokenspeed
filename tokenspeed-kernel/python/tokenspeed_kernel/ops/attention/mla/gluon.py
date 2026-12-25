@@ -1246,6 +1246,7 @@ def create_dcp_partials_merge(
     heads: int,
     latent: int,
     rows: int,
+    timeout_ns: int,
 ) -> GluonDcpPartialsMerge | None:
     """Collectively build a KVP group's one-launch partials merge, or None.
 
@@ -1262,28 +1263,26 @@ def create_dcp_partials_merge(
         heads: Local query heads per rank, equal on every rank.
         latent: Width of a head's partial, equal on every rank.
         rows: Most rows of one call, equal on every rank.
+        timeout_ns: Bound of a call's wait for its peers, in nanoseconds.
 
     Returns:
-        The merge, or None on every rank where the platform, the group's size
-        or the width has none.
+        The merge, or None on every rank where the platform, the group's size,
+        the width or the peer buffer's size has none.
     """
-    if (
-        not current_platform().is_cdna4
-        or group.size() != 8
-        or latent != 512
-        or heads <= 0
-        or rows <= 0
-    ):
+    if not current_platform().is_cdna4 or group.size() != 8:
         return None
-    local_ok = True
+    local_ok = device.type == "cuda"
     # Imported before the vote: a rank failing after it would strand its peers.
     try:
         from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_merge import (
             GluonDcpPartialsMerge,
+            dcp_partials_merge_supported,
         )
     except Exception as exc:  # noqa: BLE001 - local failure is voted on
         logger.warning(f"dcp partials merge: kernel module import failed: {exc!r}")
         local_ok = False
+    else:
+        local_ok = local_ok and dcp_partials_merge_supported(heads, latent, rows)
     if not _agree_on_shape("dcp partials merge", group, local_ok, heads, rows):
         return None
     return GluonDcpPartialsMerge(
@@ -1292,4 +1291,5 @@ def create_dcp_partials_merge(
         device,
         heads=heads,
         max_rows=rows,
+        timeout_ns=timeout_ns,
     )

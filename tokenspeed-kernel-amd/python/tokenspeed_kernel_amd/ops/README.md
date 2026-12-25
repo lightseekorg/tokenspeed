@@ -2115,7 +2115,12 @@ the all-to-all and `combine_dcp_attention_partials`, bit for bit.
   seven peers only, and merges from its own slot.
 - Its flag on its own rank gives the next call's number, whose parity picks the
   slot, so graphs replay with no host state and the row count may change.
-- The wait has no deadline, as in the value tail.
+- A peer rewrites a slot two calls later, after its call in between ended. That
+  call waited for this rank's flag, written only after this rank's previous
+  call ended, so nobody reads the slot any more.
+- A program that waits longer than `timeout_ns` stores to the null page: the
+  rank's next runtime call raises an illegal memory access instead of hanging.
+  It reads the clock at every 64th poll only.
 
 ### gfx950 DSA decode top-k across workgroups
 

@@ -29,6 +29,8 @@ payload is free.
 
 import math
 import socket
+import time
+from datetime import timedelta
 
 import pytest
 import torch
@@ -43,6 +45,7 @@ MAX_ROWS = 128
 # Up and down, so that the program count changes between calls.
 ROWS = (1, 4, 61, 64, 96, 128, 127, 64, 5, 1)
 LATE_RANK = 3
+TIMEOUT_S = 6
 
 
 def _free_port() -> int:
@@ -115,34 +118,55 @@ def _same(got, want):
 
 
 def _padded(x, lse):
-    """The operands as a decode core with padded heads returns them."""
+    """The operands as a decode core with padded heads returns them, the LSEs
+    from an odd word on."""
     rows = x.shape[0]
     wide = x.new_full((rows, WORLD * HEADS + 16, LATENT), math.nan)
     wide[:, : WORLD * HEADS] = x
-    wide_lse = lse.new_full((rows, WORLD * HEADS + 16), math.nan)
-    wide_lse[:, : WORLD * HEADS] = lse
-    return wide[:, : WORLD * HEADS], wide_lse[:, : WORLD * HEADS]
+    return wide[:, : WORLD * HEADS], _odd(lse)
+
+
+def _odd(lse):
+    """``lse`` one word past a 16-byte run, which must not compile again."""
+    wide = lse.new_full((lse.shape[0], lse.shape[1] + 16), math.nan)
+    wide[:, 1 : 1 + lse.shape[1]] = lse
+    return wide[:, 1 : 1 + lse.shape[1]]
 
 
 def _worker(rank, port, errors):
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=WORLD,
+        timeout=timedelta(seconds=90),
+    )
     try:
-        torch.cuda.set_device(rank)
-        device = torch.device("cuda", rank)
-        dist.init_process_group(
-            "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=WORLD
-        )
         from tokenspeed_kernel.ops.attention.mla.gluon import create_dcp_partials_merge
         from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_merge import (
             _control_bytes,
+            gluon_mla_dcp_merge_gfx950,
         )
 
         merges = [
             create_dcp_partials_merge(
-                dist.group.WORLD, device, heads=HEADS, latent=LATENT, rows=MAX_ROWS
+                dist.group.WORLD,
+                device,
+                heads=HEADS,
+                latent=LATENT,
+                rows=MAX_ROWS,
+                timeout_ns=TIMEOUT_S * 10**9,
             )
             for _ in range(2)
         ]
-        assert create_dcp_partials_merge(dist.group.WORLD, device, heads=HEADS, latent=256, rows=1) is None  # fmt: skip
+        # Another width, or a slot that int32 offsets do not span.
+        for latent, rows in ((256, 1), (LATENT, 2**15)):
+            assert create_dcp_partials_merge(dist.group.WORLD, device, heads=HEADS, latent=latent, rows=rows, timeout_ns=1) is None  # fmt: skip
+        # One binary without and one with a local partial, and no more at the end.
+        binaries = gluon_mla_dcp_merge_gfx950.device_caches[rank][0]
+        assert len(binaries) == 2, len(binaries)
 
         def check(tag, got, want):
             if not _same(got, want):
@@ -160,8 +184,20 @@ def _worker(rank, port, errors):
                         torch.cuda._sleep(2_000_000)
                     got = merge.merge(x, lse, local_partial)
                     check(f"rows {rows} ninth {ninth} call {turn}", got, want)
+                if ninth:
+                    local_partial = (local_partial[0], _odd(local_partial[1]))
                 got = merges[0].merge(*_padded(x, lse), local_partial)
                 check(f"rows {rows} ninth {ninth} padded", got, want)
+
+        # A rank that comes late, but within the limit, changes no bit.
+        xs, lses = _inputs(64, 4000, device)
+        want = _three_launches(xs, lses, rank, True)
+        torch.cuda.synchronize()
+        dist.barrier()
+        if rank == LATE_RANK:
+            time.sleep(TIMEOUT_S / 2)
+        got = merges[0].merge(*_operands(xs, lses, rank, True))
+        check("half the limit late", got, want)
 
         # Two graphs of other row counts share one buffer, replayed in turn on
         # new inputs: back-to-back calls, no host work between them. Every
@@ -227,10 +263,10 @@ def _worker(rank, port, errors):
             gots.append(merges[1].merge(*_operands(*batch, rank, ninth)))
         for i, (got, want) in enumerate(zip(gots, wants)):
             check(f"wrap call {i}", got, want)
+        assert len(binaries) == 2, len(binaries)
         dist.barrier()
+    finally:
         dist.destroy_process_group()
-    except Exception as exc:  # noqa: BLE001
-        errors[rank] = repr(exc)
 
 
 def test_dcp_partials_merge_eight_ranks():
@@ -241,3 +277,65 @@ def test_dcp_partials_merge_eight_ranks():
     assert not errors, "\n".join(
         f"{k}: {v}" for k, v in sorted(errors.items(), key=str)
     )
+
+
+def _lonely_worker(rank, port, started, done):
+    """One call that ``LATE_RANK`` never makes."""
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=WORLD
+    )
+    from tokenspeed_kernel.ops.attention.mla.gluon import create_dcp_partials_merge
+
+    merge = create_dcp_partials_merge(
+        dist.group.WORLD,
+        device,
+        heads=HEADS,
+        latent=LATENT,
+        rows=4,
+        timeout_ns=TIMEOUT_S * 10**9,
+    )
+    xs, lses = _inputs(4, 1, device)
+    torch.cuda.synchronize()
+    dist.barrier()
+    if rank == LATE_RANK:
+        done.wait()
+        return
+    started[rank] = time.monotonic()
+    merge.merge(*_operands(xs, lses, rank, False))
+    torch.cuda.synchronize()
+
+
+def test_a_missing_rank_ends_its_peers_in_time():
+    """The peers of a rank that never calls stop at the limit; none hangs."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"needs {WORLD} GPUs")
+    context = mp.get_context("spawn")
+    port, started, done = _free_port(), context.Array("d", WORLD), context.Event()
+    ranks = [
+        context.Process(target=_lonely_worker, args=(rank, port, started, done))
+        for rank in range(WORLD)
+    ]
+    ended = {}
+    try:
+        for process in ranks:
+            process.start()
+        limit = time.monotonic() + 240
+        while len(ended) < WORLD - 1 and time.monotonic() < limit:
+            for rank, process in enumerate(ranks):
+                if rank not in ended and process.exitcode is not None:
+                    ended[rank] = time.monotonic()
+            time.sleep(0.05)
+        codes = [process.exitcode for process in ranks]
+    finally:
+        done.set()
+        for process in ranks:
+            process.join(30)
+            if process.is_alive():
+                process.kill()
+    peers = [rank for rank in range(WORLD) if rank != LATE_RANK]
+    # The illegal memory access raises in the next runtime call.
+    assert all(codes[rank] for rank in peers), codes
+    waited = [ended[rank] - started[rank] for rank in peers]
+    assert all(TIMEOUT_S <= wait < TIMEOUT_S + 20 for wait in waited), waited

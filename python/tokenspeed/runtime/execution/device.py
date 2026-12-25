@@ -2319,6 +2319,7 @@ def build_device_side(
     )
     from tokenspeed.runtime.execution.prefill_graph import narrowing_prefill_model
     from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
+    from tokenspeed.runtime.layers.attention.configs.base import resolve_dtype
     from tokenspeed.runtime.layers.attention.dcp.cache import (
         prepare_prefix_history_transport,
     )
@@ -2441,7 +2442,9 @@ def build_device_side(
                     else DistributedConfig.distributed_timeout_seconds
                 ),
                 value_heads=value_heads.pop() if len(value_heads) == 1 else None,
-                merge_shape=partials_merge_shape(dsa_attentions),
+                merge_shape=partials_merge_shape(
+                    dsa_attentions, resolve_dtype(server_args.kv_cache_dtype)
+                ),
                 decode_rows=max_batch_size * decode_input_tokens,
                 # The DSA attentions' owned decode top-k gathers float words.
                 float_words=bool(dsa_attentions),

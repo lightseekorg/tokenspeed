@@ -152,18 +152,24 @@ def project_values(latent: torch.Tensor, projection: ValueProjection) -> torch.T
     return out
 
 
-def partials_merge_shape(attentions) -> tuple[int, int] | None:
+def partials_merge_shape(
+    attentions, kv_cache_dtype: torch.dtype
+) -> tuple[int, int] | None:
     """:func:`prepare_decode_exchange`'s ``merge_shape`` for a KVP group.
 
     Args:
         attentions: The DSA attentions (``GlmDsaSparseAttentionMixin``) that
             decode over the group, with their weights loaded.
+        kv_cache_dtype: The KV cache's dtype. Over an FP8 cache the attention
+            core writes the exchange's records itself, so nothing is merged.
 
     Returns:
         ``(local heads, latent width)`` of the attentions whose partials merge
         before they project, or None if there are none or their shapes differ.
         Values of the value tail's width go to that tail instead.
     """
+    if kv_cache_dtype != torch.bfloat16:
+        return None
     shapes = set()
     for attention in attentions:
         weight = attention.owned_decode_value_weight()
@@ -275,6 +281,7 @@ def prepare_decode_exchange(
                 heads=heads,
                 latent=latent,
                 rows=decode_rows,
+                timeout_ns=timeout_ns,
             )
         if merge is not None:
             _PARTIALS_MERGES[group] = merge

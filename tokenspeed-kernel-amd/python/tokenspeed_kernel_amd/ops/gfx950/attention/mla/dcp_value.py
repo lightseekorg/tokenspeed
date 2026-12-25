@@ -59,8 +59,10 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._extern import (
     extern_compile_options,
+    realtime_clock,
     release_wait_vmem,
     sleep_one,
+    stop_on_fault,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail.peer_memory import PeerBuffer
@@ -142,9 +144,15 @@ def _put_word(desc, index, value, NUM_WARPS: gl.constexpr):
 
 
 @gluon.jit
-def _wait_words(desc, first, count, seq, NUM_WARPS: gl.constexpr):
+def _wait_words(desc, first, count, seq, timeout_ticks, NUM_WARPS: gl.constexpr):
     """Spin until words ``first .. first + count`` of ``desc`` reach ``seq``
-    (newer values across int32 wraparound count as reached)."""
+    (newer values across int32 wraparound count as reached).
+
+    A wait that takes ``timeout_ticks`` of the 100 MHz clock stops the launch
+    with an illegal memory access, which the next runtime call raises; None
+    waits without a limit. Only every 64th poll reads the clock, and the 64th
+    starts it.
+    """
     tid = _thread_ids(NUM_WARPS)
     for base in range(0, count, 64 * NUM_WARPS):
         live = base + tid < count
@@ -152,12 +160,20 @@ def _wait_words(desc, first, count, seq, NUM_WARPS: gl.constexpr):
             desc, first + base + tid, mask=live, sem="relaxed", scope="sys"
         )
         pending = gl.max(gl.where(live & ((seen - seq) < 0), 1, 0), axis=0)
+        polls, start = 0, gl.full((), 0, gl.int64)
         while pending != 0:
             sleep_one()
             seen = cdna4.buffer.atomic_load(
                 desc, first + base + tid, mask=live, sem="relaxed", scope="sys"
             )
             pending = gl.max(gl.where(live & ((seen - seq) < 0), 1, 0), axis=0)
+            if timeout_ticks is not None:
+                polls += 1
+                if polls % 64 == 0:
+                    now = realtime_clock()
+                    start = gl.where(polls == 64, now, start)
+                    if now - start > timeout_ticks:
+                        stop_on_fault()
 
 
 @gluon.jit
@@ -459,7 +475,7 @@ def gluon_mla_dcp_value_gfx950(
                 mask=live[:, None],
                 other=0.0,
             ).to(gl.float32)
-        _wait_words(own_ctl_desc, 0, UNITS, seq, NUM_WARPS)
+        _wait_words(own_ctl_desc, 0, UNITS, seq, None, NUM_WARPS)
 
         slot_base = own + _CTL_BYTES + slot * SLOT_BYTES
         v_desc = cdna4.buffer.make_buffer_descriptor(
@@ -498,7 +514,7 @@ def gluon_mla_dcp_value_gfx950(
             )
         gl.store(out_ptr + out_offsets, result, mask=live[:, None])
     else:
-        _wait_words(own_ctl_desc, _START_WORD, last, seq, NUM_WARPS)
+        _wait_words(own_ctl_desc, _START_WORD, last, seq, None, NUM_WARPS)
         _put_word(own_ctl_desc, _SEQ_WORD, seq, NUM_WARPS)
 
 

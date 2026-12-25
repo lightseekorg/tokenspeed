@@ -361,7 +361,7 @@ def _check_prepared_exchange(stack, expected) -> None:
         group,
         600,
         value_heads=attention.num_local_heads,
-        merge_shape=comm.partials_merge_shape([attention]),
+        merge_shape=comm.partials_merge_shape([attention], torch.bfloat16),
         decode_rows=8 * _WIDTH,
         float_words=False,
         pull_bytes=0,

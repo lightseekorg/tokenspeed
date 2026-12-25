@@ -187,4 +187,5 @@ README.
 For a model whose values project after the merge, `create_dcp_partials_merge`
 builds a merge of the latents alone (gfx950 `GluonDcpPartialsMerge`, eight ranks
 and 512-wide partials), with the bits of the all-to-all and
-`combine_dcp_attention_partials`. Calls past its prepared rows keep those.
+`combine_dcp_attention_partials`. Calls past its prepared rows keep those. Its
+protocol is in the `tokenspeed_kernel_amd` ops README too.

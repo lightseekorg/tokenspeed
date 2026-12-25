@@ -27,23 +27,7 @@ eight sources, and over a ninth partial of its own when it gives one, with the
 bits of ``dispatch_dcp_attention_partials``, an all-to-all and
 ``combine_dcp_attention_partials``.
 
-Hand-off protocol: each rank owns one uncached peer buffer (a control block,
-then two slots), which the peers map.
-
-* A program serves four records (one row and head each, one a subgroup). It
-  stores its four records of every peer's heads into that peer's slot, waits
-  until the stores are done, then writes the call number into its own flag at
-  every peer.
-* It then waits for the flags of the same program on the seven peers, reads
-  their records from its own slot and merges them. It waits for no other
-  program.
-* A program also sets its flag on its own rank, from which its next call takes
-  the call number; call ``n`` uses slot ``n & 1``. A CUDA graph so replays
-  without host state, and the row count may change between calls, since a
-  program's records never move.
-* A peer rewrites a slot two calls later, after its call in between ended. That
-  call waited for our flag, which we write only after our own previous call
-  ended, so the slot is no longer read.
+The hand-off protocol is in the ops README (gfx950 DCP partials merge).
 """
 
 from __future__ import annotations
@@ -66,6 +50,8 @@ cdna4 = gl.amd.cdna4
 
 # One record a wave: 256 words of BF16 pairs, 16 bytes a lane and access.
 _NUM_WARPS = 4
+# Period of the realtime clock, which the wait for the peers reads.
+_TICK_NS = 10
 _WORDS = gl.constexpr(LATENT // 2)
 
 
@@ -77,6 +63,16 @@ def _control_bytes(max_records: int) -> int:
 def _slot_bytes(max_records: int) -> int:
     """Every source's records: their latents, then their LSEs."""
     return WORLD * max_records * (_WORDS.value + 1) * 4
+
+
+def dcp_partials_merge_supported(heads: int, latent: int, rows: int) -> bool:
+    """Whether the merge has this width and its int32 offsets span a slot."""
+    return (
+        latent == LATENT
+        and heads > 0
+        and rows > 0
+        and _slot_bytes(heads * rows) < 2**31
+    )
 
 
 def _launch_metadata(grid, kernel, args):
@@ -114,7 +110,10 @@ def _box(base, SLOT_BYTES: gl.constexpr):
         "local_row_stride",
         "local_head_stride",
         "local_lse_row_stride",
+        "timeout_ticks",
     ],
+    # Single-word loads: rows of a few heads may start at any word.
+    do_not_specialize_on_alignment=["lse_ptr", "local_lse_ptr"],
 )
 def gluon_mla_dcp_merge_gfx950(
     x_ptr,
@@ -130,6 +129,7 @@ def gluon_mla_dcp_merge_gfx950(
     local_row_stride,
     local_head_stride,
     local_lse_row_stride,
+    timeout_ticks,
     RANK: gl.constexpr,
     WORLD_SIZE: gl.constexpr,
     HEADS: gl.constexpr,
@@ -147,6 +147,7 @@ def gluon_mla_dcp_merge_gfx950(
     records of BF16 pairs. ``peers`` are the ranks' buffer addresses.
     ``local_ptr`` and ``local_lse_ptr``, or None, hold one more partial of this
     rank's heads, ``[rows, HEADS]``, which merges last and is not exchanged.
+    ``timeout_ticks`` limits the wait for the peers (``_wait_words``).
     """
     LSES: gl.constexpr = WORLD_SIZE * MAX_RECORDS * _WORDS
     pid = gl.program_id(0)
@@ -232,7 +233,9 @@ def gluon_mla_dcp_merge_gfx950(
             ctl.to(gl.pointer_type(gl.int32)), CONTROL_BYTES
         )
         _put_word(ctl_desc, pid * WORLD_SIZE + RANK, seq, NUM_WARPS)
-    _wait_words(own_ctl_desc, pid * WORLD_SIZE, WORLD_SIZE, seq, NUM_WARPS)
+    _wait_words(
+        own_ctl_desc, pid * WORLD_SIZE, WORLD_SIZE, seq, timeout_ticks, NUM_WARPS
+    )
 
     box = _box(own + slot_offset, SLOT_BYTES)
     lses, words = (), ()
@@ -292,25 +295,44 @@ def _mergeable(partials: torch.Tensor, lse: torch.Tensor, heads: int) -> bool:
     )
 
 
+def _addressable(tensor: torch.Tensor, align: int, device: torch.device) -> bool:
+    """Whether the kernel's loads reach ``tensor`` with int32 byte offsets."""
+    last = sum((n - 1) * s for n, s in zip(tensor.shape, tensor.stride()))
+    return (
+        tensor.device == device
+        and tensor.data_ptr() % align == 0
+        and (last + 1) * tensor.element_size() < 2**31
+    )
+
+
 class GluonDcpPartialsMerge:
     """An eight-rank KVP group's exchange and merge of attention partials.
 
     Holds this rank's uncached peer buffer (a control block and two slots) and
     every rank's buffer address. Construction is collective over ``group``, a
     CPU (gloo) group of the eight ranks, before graph capture. Every rank then
-    makes the same calls in the same order on one stream. A call waits for its
-    peers without a deadline.
+    makes the same calls in the same order on one stream. A call whose peers do
+    not come within the timeout makes the rank's next runtime call raise an
+    illegal memory access.
 
     Attributes:
         heads: Local query heads per rank.
         max_rows: Maximum rows accepted by one call.
+        timeout_ns: Longest wait of a call for its peers.
         rank: This rank's index in the eight-rank group.
         peers: Owner of this rank's peer-visible control block and slots.
         addresses: Device addresses of every rank's peer allocation.
     """
 
     def __init__(
-        self, group, rank: int, device: torch.device, *, heads: int, max_rows: int
+        self,
+        group,
+        rank: int,
+        device: torch.device,
+        *,
+        heads: int,
+        max_rows: int,
+        timeout_ns: int,
     ):
         """Collectively allocate the group's peer buffers.
 
@@ -320,6 +342,7 @@ class GluonDcpPartialsMerge:
             device: Device on which this rank allocates its peer buffer.
             heads: Local query heads on every rank.
             max_rows: Row capacity imposed on every call.
+            timeout_ns: Longest wait of a call for its peers, in nanoseconds.
         """
         if group.size() != WORLD:
             raise ValueError(
@@ -327,6 +350,7 @@ class GluonDcpPartialsMerge:
             )
         self.heads = heads
         self.max_rows = max_rows
+        self.timeout_ns = timeout_ns
         self.rank = rank
         records = heads * max_rows
         self.peers = PeerBuffer(
@@ -400,6 +424,12 @@ class GluonDcpPartialsMerge:
         """
         if not self.serves(partials, lse, local_partial):
             raise ValueError("the DCP partials merge does not serve these operands")
+        # Not in serves(): an address is this rank's own, and the ranks' answers
+        # must be equal.
+        for x, x_lse in ((partials, lse), local_partial or (partials, lse)):
+            device = self.peers.bytes.device
+            if not (_addressable(x, 16, device) and _addressable(x_lse, 4, device)):
+                raise ValueError("the DCP partials merge cannot address these operands")
         out = partials.new_empty((partials.shape[0], self.heads, LATENT))
         grid, args, options = self._launch(partials, lse, local_partial, out)
         gluon_mla_dcp_merge_gfx950[(grid,)](*args, **options)
@@ -435,6 +465,7 @@ class GluonDcpPartialsMerge:
             partials.stride(1) // 2,
             lse.stride(0),
             *local_args,
+            self.timeout_ns // _TICK_NS,
         )
         options = {
             "RANK": self.rank,
@@ -452,4 +483,4 @@ class GluonDcpPartialsMerge:
         return triton.cdiv(records, _NUM_WARPS), args, options
 
 
-__all__ = ["GluonDcpPartialsMerge"]
+__all__ = ["GluonDcpPartialsMerge", "dcp_partials_merge_supported"]
