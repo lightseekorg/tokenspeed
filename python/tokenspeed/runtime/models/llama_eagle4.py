@@ -65,7 +65,7 @@ from tokenspeed.runtime.models.llama_eagle3 import (
 from tokenspeed.runtime.utils import add_prefix
 
 if TYPE_CHECKING:
-    from transformers import LlamaConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as LlamaConfig
 
 
 # The one MoE an EAGLE-4 draft layer may carry: Nemotron-H's latent squared-ReLU block.

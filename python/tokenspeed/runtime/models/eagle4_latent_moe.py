@@ -40,7 +40,7 @@ from tokenspeed.runtime.models.nemotron_h import (
 )
 
 if TYPE_CHECKING:
-    from transformers import LlamaConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as LlamaConfig
 
 
 __all__ = [
