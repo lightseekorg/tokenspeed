@@ -1355,9 +1355,9 @@ TEST(BlockTableAccounting, RestoreRebindsTheRebuiltTablesToTheActiveParentsGauge
 
     std::vector<BlockTable> restored(1);
     std::vector<GroupDemand> demands{{.table = &restored[0], .extent = DenseGrowth{0}, .reserve_tokens = 0}};
-    const auto restore = coordinator.Restore(image->image, demands, /*copy_in_point=*/std::nullopt,
-                                             CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
-    ASSERT_TRUE(restore);
+    const AdmissionOutcome restore = coordinator.Restore(image->image, demands, /*copy_in_point=*/std::nullopt,
+                                                         CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(restore));
     ASSERT_EQ(restored[0].NumBlocks(), 3);
 
     const std::vector<std::span<const BlockTable>> live{restored};

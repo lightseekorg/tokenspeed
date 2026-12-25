@@ -31,6 +31,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cache/coordinator/admission_planner.h"
@@ -165,23 +166,23 @@ protected:
 
 }  // namespace
 
-std::optional<AdmissionResult> LoneRequestAdmission::Admit(PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-                                                           const RequestProgress& progress,
-                                                           std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-                                                           std::optional<CopyInPoint> copy_in_point,
-                                                           std::optional<std::uint64_t> request_access_epoch,
-                                                           const std::string& session_id,
-                                                           const std::string& cache_group_id) {
+AdmissionOutcome LoneRequestAdmission::Admit(PrefixProbe&& prefix, std::span<const GroupDemand> demands,
+                                             const RequestProgress& progress,
+                                             std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                                             std::optional<CopyInPoint> copy_in_point,
+                                             std::optional<std::uint64_t> request_access_epoch,
+                                             const std::string& session_id, const std::string& cache_group_id) {
     ProfileSpan profile_span{"LoneRequestAdmission::Admit"};
-    return coordinator_.AdmitWith<LoneRequestEvictionPlanner>(std::move(prefix), demands, progress, copy_in_blocks,
-                                                              copy_in_point, request_access_epoch, session_id,
-                                                              cache_group_id);
+    const LoneRequestEvictionPlanner evictions{coordinator_.Store(),
+                                               coordinator_.History().CheckpointAgingFor(CacheTier::kDevice),
+                                               coordinator_.WritesBackEvictions()};
+    return coordinator_.AdmitWith(evictions, std::move(prefix), demands, progress, copy_in_blocks, copy_in_point,
+                                  request_access_epoch, session_id, cache_group_id);
 }
 
-std::optional<AdmissionResult> LoneRequestAdmission::Restore(const RetractionImage& image,
-                                                             std::span<const GroupDemand> demands,
-                                                             std::optional<CopyInPoint> copy_in_point,
-                                                             std::uint64_t request_access_epoch) {
+AdmissionOutcome LoneRequestAdmission::Restore(const RetractionImage& image, std::span<const GroupDemand> demands,
+                                               std::optional<CopyInPoint> copy_in_point,
+                                               std::uint64_t request_access_epoch) {
     // Claimed blocks one per parent beside cached pages can bind more parents
     // than a dense layout of the image needs, and no release will come.
     return coordinator_.RestoreWithoutClaimsIfUnfit(image, demands, copy_in_point, request_access_epoch);
@@ -210,12 +211,12 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
     const auto admission_fits = [&] {
         // The aging read for each plan, as an admission reads it: the
         // compaction's evictions can empty the checkpoint tree.
-        return planAdmissionWith<LoneRequestEvictionPlanner>(
-                   store, coordinator_.History().CheckpointAgingFor(CacheTier::kDevice), PrefixProbe{prefix}, demands,
-                   progress.num_computed_tokens, reserve_point, /*shapes=*/{},
-                   /*planned_claim_locations=*/{}, write_back,
-                   progress.completed_pages ? &*progress.completed_pages : nullptr)
-            .has_value();
+        const LoneRequestEvictionPlanner retry_evictions{
+            store, coordinator_.History().CheckpointAgingFor(CacheTier::kDevice), write_back};
+        return std::holds_alternative<AdmissionPlan>(planAdmissionWith(
+            store, retry_evictions, PrefixProbe{prefix}, demands, progress.num_computed_tokens, reserve_point,
+            /*shapes=*/{}, /*planned_claim_locations=*/{},
+            progress.completed_pages ? &*progress.completed_pages : nullptr));
     };
 
     // The blocks of the request in each packed, token-spanned group -- the

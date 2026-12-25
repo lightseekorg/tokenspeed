@@ -30,6 +30,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
@@ -280,11 +281,11 @@ inline void CacheCompletedBlocksForTest(CacheCoordinator& coordinator, std::span
 // holds for the point its progress publishes (OwnerTail::kCopiedIn), and
 // reserves those of `copy_in_point` for the slots whose blocks it allocates
 // (AdmissionResult::copy_in_blocks).
-inline std::optional<AdmissionResult> AdmitForTest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables,
-                                                   PrefixProbe&& prefix, GroupDemand prototype,
-                                                   const RequestProgress& progress, StateStep state_step,
-                                                   std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-                                                   std::optional<CopyInPoint> copy_in_point) {
+inline AdmissionOutcome AdmitOutcomeForTest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables,
+                                            PrefixProbe&& prefix, GroupDemand prototype,
+                                            const RequestProgress& progress, StateStep state_step,
+                                            std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                                            std::optional<CopyInPoint> copy_in_point) {
     std::vector<GroupDemand> demands;
     demands.reserve(tables.size());
     for (std::size_t i = 0; i < tables.size(); ++i) {
@@ -298,6 +299,27 @@ inline std::optional<AdmissionResult> AdmitForTest(CacheCoordinator& coordinator
     }
     return coordinator.Admit(std::move(prefix), demands, progress, copy_in_blocks, copy_in_point,
                              /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
+}
+
+inline AdmissionOutcome AdmitOutcomeForTest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables,
+                                            std::int32_t num_tokens) {
+    return AdmitOutcomeForTest(coordinator, tables, coordinator.Prober().ProbePrefix({}),
+                               GroupDemand{.extent = DenseGrowth{num_tokens}}, RequestProgress{},
+                               StateStep{StateStep::Kind::kRotate}, /*copy_in_blocks=*/{},
+                               /*copy_in_point=*/std::nullopt);
+}
+
+inline std::optional<AdmissionResult> AdmitForTest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables,
+                                                   PrefixProbe&& prefix, GroupDemand prototype,
+                                                   const RequestProgress& progress, StateStep state_step,
+                                                   std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                                                   std::optional<CopyInPoint> copy_in_point) {
+    AdmissionOutcome outcome = AdmitOutcomeForTest(coordinator, tables, std::move(prefix), prototype, progress,
+                                                   state_step, copy_in_blocks, copy_in_point);
+    if (auto* result = std::get_if<AdmissionResult>(&outcome)) {
+        return std::move(*result);
+    }
+    return std::nullopt;
 }
 
 inline std::optional<AdmissionResult> AdmitForTest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables,

@@ -32,15 +32,22 @@
 #include <ranges>
 #include <span>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "cache/cache_group.h"
 #include "cache/coordinator/admission_candidates.h"
-#include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/admission_types.h"
+#include "cache/coordinator/cache_store.h"
 #include "cache/coordinator/device_eviction_planner.h"
 #include "cache/coordinator/group_geometry.h"
 #include "cache/coordinator/planned_eviction.h"
 #include "cache/coordinator/shadow_occupancy.h"
 #include "cache/core/block_placement_demand.h"
+#include "cache/core/block_pool.h"
+#include "cache/core/cache_types.h"
+#include "cache/prefix/boundary_tree.h"
+#include "cache/prefix/checkpoint_tree.h"
 #include "core/profile_span.h"
 #include "utils.h"
 
@@ -136,7 +143,7 @@ public:
 
     // The returned victim members use result_resource, which outlives the result.
     AdmissionAttempt Plan(const DeviceEvictionPlanner& evictions, std::pmr::memory_resource* result_resource,
-                          CacheCoordinator::AdmissionShortfall* admission_shortfall = nullptr) const {
+                          AdmissionShortfall* admission_shortfall = nullptr) const {
         AdmissionCapacity capacity = buildCapacity();
         DeviceEvictionSelection selection{store_, result_resource};
         if (!fitWithEviction(capacity.block_demands, evictions, selection, admission_shortfall)) {
@@ -160,8 +167,7 @@ public:
 
 protected:
     bool fitWithEviction(std::span<const BlockPlacementDemand> block_demands, const DeviceEvictionPlanner& evictions,
-                         DeviceEvictionSelection& selection,
-                         CacheCoordinator::AdmissionShortfall* admission_shortfall = nullptr) const {
+                         DeviceEvictionSelection& selection, AdmissionShortfall* admission_shortfall = nullptr) const {
         ProfileSpan profile_span{"AdmissionPlanner::fitWithEviction"};
         // Existing local holes plus empty parents are the zero-eviction
         // capacity. Do not discard cache merely to make placement denser: a
@@ -479,71 +485,25 @@ protected:
     const CheckpointPublication* const publication_;
 };
 
+using AdmissionPlanOutcome = std::variant<AdmissionPlan, AdmissionShortfall>;
+
 // Ordinary admission and lone-request recovery share the request planner.
-// The eviction policy determines which victims can fund a shortfall.
-template <typename EvictionPlanner>
-std::optional<AdmissionPlan> planAdmissionWith(
+// The eviction planner supplies the victim selection rules for a shortfall.
+AdmissionPlanOutcome planAdmissionWith(
+    CacheStore& store, const DeviceEvictionPlanner& evictions, PrefixProbe&& prefix,
+    std::span<const GroupDemand> demands, std::optional<std::int32_t> num_computed_tokens,
+    std::optional<std::int32_t> copy_in_point, std::span<const PlannedShape> shapes,
+    std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations,
+    const CheckpointPublication* publication);
+
+inline AdmissionPlanOutcome planAdmission(
     CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
     std::optional<std::int32_t> num_computed_tokens, std::optional<std::int32_t> copy_in_point,
     std::span<const PlannedShape> shapes,
-    std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments,
-    const CheckpointPublication* publication, CacheCoordinator::AdmissionShortfall* shortfall = nullptr) {
-    ProfileSpan profile_span{"planAdmission"};
-    _assert(demands.size() == store.Groups().size(), "demands/groups size mismatch");
-
-    auto member_resource = std::make_unique<std::pmr::monotonic_buffer_resource>();
-    const AdmissionPlanner planner{store,  demands, num_computed_tokens,     copy_in_point,
-                                   prefix, shapes,  planned_claim_locations, publication};
-    const EvictionPlanner evictions{store, device_aging, evicts_segments};
-    auto [decisions, discovered_pins] = planner.Plan(evictions, member_resource.get(), shortfall);
-    // Failed attempts can discover the very pins that will block the next retry.
-    for (const auto& pin : discovered_pins) store.Boundaries().RememberDevicePin(pin);
-    if (!decisions) return std::nullopt;
-    return AdmissionPlan{.prefix = std::move(prefix),
-                         .member_resource = std::move(member_resource),
-                         .eviction = std::move(decisions->eviction),
-                         .copy_ins = std::move(decisions->copy_ins)};
-}
-
-inline std::optional<AdmissionPlan> planAdmission(
-    CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-    std::optional<std::int32_t> num_computed_tokens, std::optional<std::int32_t> copy_in_point,
-    std::span<const PlannedShape> shapes,
-    std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments,
-    CacheCoordinator::AdmissionShortfall* shortfall = nullptr) {
-    return planAdmissionWith<DeviceEvictionPlanner>(store, device_aging, std::move(prefix), demands,
-                                                    num_computed_tokens, copy_in_point, shapes, planned_claim_locations,
-                                                    evicts_segments, nullptr, shortfall);
-}
-
-template <typename EvictionPlanner>
-std::optional<AdmissionResult> CacheCoordinator::AdmitWith(PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-                                                           const RequestProgress& progress,
-                                                           std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-                                                           std::optional<CopyInPoint> copy_in_point,
-                                                           std::optional<std::uint64_t> request_access_epoch,
-                                                           const std::string& session_id,
-                                                           const std::string& cache_group_id) {
-    last_admission_shortfall_ = {};
-    const std::vector<GroupDemand> replayed =
-        prepareAdmission(prefix, demands, progress, copy_in_blocks, copy_in_point);
-    if (!replayed.empty()) {
-        demands = replayed;
-    }
-    // The publication this admission carries needs no block beyond the plan's:
-    // an owner that keeps writing past a tail copies into the blocks it holds
-    // for it (copy_in_blocks).
-    std::optional<AdmissionPlan> plan = planAdmissionWith<EvictionPlanner>(
-        store_, history_.CheckpointAgingFor(CacheTier::kDevice), std::move(prefix), demands,
-        progress.num_computed_tokens, copy_in_point ? std::optional<std::int32_t>{copy_in_point->tokens} : std::nullopt,
-        /*shapes=*/{},
-        /*planned_claim_locations=*/{}, write_back_evictions_,
-        progress.completed_pages ? &*progress.completed_pages : nullptr, &last_admission_shortfall_);
-    if (!plan) {
-        return std::nullopt;
-    }
-    return commitAdmission(std::move(*plan), demands, progress, copy_in_blocks, copy_in_point, request_access_epoch,
-                           session_id, cache_group_id);
+    std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments) {
+    const DeviceEvictionPlanner evictions{store, device_aging, evicts_segments};
+    return planAdmissionWith(store, evictions, std::move(prefix), demands, num_computed_tokens, copy_in_point, shapes,
+                             planned_claim_locations, nullptr);
 }
 
 }  // namespace tokenspeed

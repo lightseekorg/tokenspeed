@@ -30,6 +30,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cache/coordinator/session_registry.h"
@@ -178,5 +179,17 @@ struct AdmissionResult {
     // the request lives. Empty otherwise.
     SessionAccess session_access;
 };
+
+// Which physical pools lacked capacity on a failed admission or restore
+// attempt (both false for a non-capacity failure).
+struct AdmissionShortfall {
+    bool shared{false};
+    bool l1_mapped_host{false};
+
+    bool L1MappedHostOnly() const noexcept { return l1_mapped_host && !shared; }
+    bool operator==(const AdmissionShortfall&) const = default;
+};
+
+using AdmissionOutcome = std::variant<AdmissionResult, AdmissionShortfall>;
 
 }  // namespace tokenspeed

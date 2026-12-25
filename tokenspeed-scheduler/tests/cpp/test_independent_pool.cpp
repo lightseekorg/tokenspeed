@@ -32,6 +32,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cache/coordinator/admission_planner.h"
@@ -588,14 +589,18 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
         }
     }
     CountingIndependentPlanner::shortcuts = 0;
-    const auto shortcut = planAdmissionWith<CountingIndependentPlanner>(
-        store, CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
-        /*evicts_segments=*/false, nullptr);
-    const auto walk = planAdmissionWith<WalkIndependentPlanner>(
-        store, CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
-        /*evicts_segments=*/false, nullptr);
-    ASSERT_TRUE(shortcut.has_value());
-    ASSERT_TRUE(walk.has_value());
+    const CountingIndependentPlanner counting_evictions{store, CheckpointAging{}, /*evicts_segments=*/false};
+    const WalkIndependentPlanner walk_evictions{store, CheckpointAging{}, /*evicts_segments=*/false};
+    const AdmissionPlanOutcome shortcut_outcome =
+        planAdmissionWith(store, counting_evictions, coordinator.Prober().ProbePrefix({}), demands, std::nullopt,
+                          std::nullopt, {}, {}, nullptr);
+    const AdmissionPlanOutcome walk_outcome =
+        planAdmissionWith(store, walk_evictions, coordinator.Prober().ProbePrefix({}), demands, std::nullopt,
+                          std::nullopt, {}, {}, nullptr);
+    const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
+    const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
+    ASSERT_NE(shortcut, nullptr);
+    ASSERT_NE(walk, nullptr);
     EXPECT_EQ(CountingIndependentPlanner::shortcuts, 1u);
     EXPECT_EQ(IndependentVictimsOf(*shortcut), IndependentVictimsOf(*walk));
     for (const VictimSet& set : shortcut->eviction.victims) {
@@ -604,9 +609,9 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
         }
     }
 
-    const auto admitted = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
-                                            std::nullopt, std::nullopt, {}, {});
-    ASSERT_TRUE(admitted.has_value());
+    const AdmissionOutcome admitted = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                        RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(admitted));
     EXPECT_EQ(coordinator.GroupPrefixIndex(kHostGroup).NumEntries(pool), static_cast<std::size_t>(kCachedHostPages));
     EXPECT_LT(coordinator.GroupPrefixIndex(kIndexGroup).NumEntries(pool), 128u);
 }
@@ -739,14 +744,18 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
         }
     }
     CountingIndependentPlanner::shortcuts = 0;
-    const auto shortcut = planAdmissionWith<CountingIndependentPlanner>(
-        store, CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
-        /*evicts_segments=*/false, nullptr);
-    const auto walk = planAdmissionWith<WalkIndependentPlanner>(
-        store, CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
-        /*evicts_segments=*/false, nullptr);
-    ASSERT_TRUE(shortcut.has_value());
-    ASSERT_TRUE(walk.has_value());
+    const CountingIndependentPlanner counting_evictions{store, CheckpointAging{}, /*evicts_segments=*/false};
+    const WalkIndependentPlanner walk_evictions{store, CheckpointAging{}, /*evicts_segments=*/false};
+    const AdmissionPlanOutcome shortcut_outcome =
+        planAdmissionWith(store, counting_evictions, coordinator.Prober().ProbePrefix({}), demands, std::nullopt,
+                          std::nullopt, {}, {}, nullptr);
+    const AdmissionPlanOutcome walk_outcome =
+        planAdmissionWith(store, walk_evictions, coordinator.Prober().ProbePrefix({}), demands, std::nullopt,
+                          std::nullopt, {}, {}, nullptr);
+    const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
+    const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
+    ASSERT_NE(shortcut, nullptr);
+    ASSERT_NE(walk, nullptr);
     EXPECT_EQ(CountingIndependentPlanner::shortcuts, 1u);
     EXPECT_EQ(IndependentVictimsOf(*shortcut), IndependentVictimsOf(*walk));
     ASSERT_EQ(shortcut->eviction.victims.size(), 4u);
@@ -756,9 +765,9 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
         }
     }
 
-    const auto admitted = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
-                                            std::nullopt, std::nullopt, {}, {});
-    ASSERT_TRUE(admitted.has_value());
+    const AdmissionOutcome admitted = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                        RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(admitted));
     EXPECT_EQ(coordinator.GroupPrefixIndex(kIndexGroup).NumEntries(pool), 16u);
     EXPECT_EQ(coordinator.GroupPrefixIndex(kSwaGroup).NumEntries(pool), 8u);
     EXPECT_EQ(coordinator.GroupPrefixIndex(kFirstStateGroup).NumEntries(pool), 2u);
@@ -900,14 +909,18 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
         }
     }
     CountingIndependentPlanner::shortcuts = 0;
-    const auto shortcut = planAdmissionWith<CountingIndependentPlanner>(
-        store, CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
-        /*evicts_segments=*/false, nullptr);
-    const auto walk = planAdmissionWith<WalkIndependentPlanner>(
-        store, CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
-        /*evicts_segments=*/false, nullptr);
-    ASSERT_TRUE(shortcut.has_value());
-    ASSERT_TRUE(walk.has_value());
+    const CountingIndependentPlanner counting_evictions{store, CheckpointAging{}, /*evicts_segments=*/false};
+    const WalkIndependentPlanner walk_evictions{store, CheckpointAging{}, /*evicts_segments=*/false};
+    const AdmissionPlanOutcome shortcut_outcome =
+        planAdmissionWith(store, counting_evictions, coordinator.Prober().ProbePrefix({}), demands, std::nullopt,
+                          std::nullopt, {}, {}, nullptr);
+    const AdmissionPlanOutcome walk_outcome =
+        planAdmissionWith(store, walk_evictions, coordinator.Prober().ProbePrefix({}), demands, std::nullopt,
+                          std::nullopt, {}, {}, nullptr);
+    const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
+    const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
+    ASSERT_NE(shortcut, nullptr);
+    ASSERT_NE(walk, nullptr);
     EXPECT_EQ(CountingIndependentPlanner::shortcuts, 1u);
     EXPECT_EQ(IndependentVictimsOf(*shortcut), IndependentVictimsOf(*walk));
 
@@ -993,16 +1006,22 @@ TEST(IndependentPoolTest, RandomizedMixedPoolParentFitMatchesWalkWithStateAgingA
             const std::optional<std::int32_t> computed =
                 first_chunk ? std::nullopt : std::optional<std::int32_t>{req.computed};
             const auto plan = [&]<typename Planner>(std::optional<std::int32_t> copy_in_point) {
-                return planAdmissionWith<Planner>(
-                    coordinator.Store(), coordinator.History().CheckpointAgingFor(CacheTier::kDevice),
-                    coordinator.Prober().ProbePrefix(probed), demands, computed, copy_in_point, /*shapes=*/{},
-                    /*planned_claim_locations=*/{}, /*evicts_segments=*/false, nullptr);
+                const Planner evictions{coordinator.Store(),
+                                        coordinator.History().CheckpointAgingFor(CacheTier::kDevice),
+                                        /*evicts_segments=*/false};
+                return planAdmissionWith(coordinator.Store(), evictions, coordinator.Prober().ProbePrefix(probed),
+                                         demands, computed, copy_in_point, /*shapes=*/{},
+                                         /*planned_claim_locations=*/{}, nullptr);
             };
             const auto expect_same_plan = [&](std::optional<std::int32_t> copy_in_point) {
-                const auto shortcut = plan.template operator()<CountingIndependentPlanner>(copy_in_point);
-                const auto walk = plan.template operator()<WalkIndependentPlanner>(copy_in_point);
-                EXPECT_EQ(shortcut.has_value(), walk.has_value());
-                if (shortcut && walk) {
+                const AdmissionPlanOutcome shortcut_outcome =
+                    plan.template operator()<CountingIndependentPlanner>(copy_in_point);
+                const AdmissionPlanOutcome walk_outcome =
+                    plan.template operator()<WalkIndependentPlanner>(copy_in_point);
+                const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
+                const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
+                EXPECT_EQ(shortcut != nullptr, walk != nullptr);
+                if (shortcut != nullptr && walk != nullptr) {
                     EXPECT_EQ(IndependentVictimsOf(*shortcut), IndependentVictimsOf(*walk));
                     EXPECT_EQ(IndependentCopyInsOf(*shortcut), IndependentCopyInsOf(*walk));
                     if (!copy_in_point) {
@@ -1023,19 +1042,20 @@ TEST(IndependentPoolTest, RandomizedMixedPoolParentFitMatchesWalkWithStateAgingA
                         }
                     }
                 }
-                return walk.has_value();
+                return walk != nullptr;
             };
             const bool fits = expect_same_plan(std::nullopt);
             const auto prompt_tokens = static_cast<std::int32_t>(req.tokens.size());
             if (prompt_tokens % kPage != 0) {
                 expect_same_plan(prompt_tokens);
             }
-            const auto result = coordinator.Admit(
+            const AdmissionOutcome outcome = coordinator.Admit(
                 coordinator.Prober().ProbePrefix(probed), demands,
                 first_chunk ? RequestProgress{} : RequestProgress{.num_computed_tokens = req.computed}, {},
                 std::nullopt, first_chunk ? std::nullopt : std::optional<std::uint64_t>{req.access_epoch}, {}, {});
-            EXPECT_EQ(result.has_value(), fits);
-            if (!result) {
+            const auto* result = std::get_if<AdmissionResult>(&outcome);
+            EXPECT_EQ(result != nullptr, fits);
+            if (result == nullptr) {
                 return false;
             }
             if (first_chunk) {
@@ -1699,6 +1719,139 @@ TEST(IndependentPoolTest, PrefixCacheIndexTracksPinnedEntryCountAcrossPinLifecyc
         held.reset();
         EXPECT_EQ(pinned(), 0);
         index.Invalidate(pool);
+    }
+}
+
+TEST(IndependentPoolTest, AdmissionOutcomeReportsSharedMappedMixedAndZeroShortfalls) {
+    SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/10);
+    config.max_batch_size = 1;
+    config.max_resident_requests = 1;
+    Scheduler scheduler{config};
+    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
+    BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
+
+    const auto make_demands = [&](std::vector<BlockTable>& tables, std::int32_t tokens, StateStep::Kind state_kind) {
+        std::vector<GroupDemand> demands;
+        demands.reserve(tables.size());
+        for (std::size_t i = 0; i < tables.size(); ++i) {
+            if (coordinator.GroupIsState(i)) {
+                demands.push_back(GroupDemand{.table = &tables[i], .extent = StateStep{state_kind}});
+            } else {
+                demands.push_back(GroupDemand{.table = &tables[i], .extent = DenseGrowth{tokens}});
+            }
+        }
+        return demands;
+    };
+
+    // 1) Shared-only shortfall: shared GPU parents exhausted, L1-mapped Host pool free.
+    {
+        std::vector<CacheBlockRef> shared_pins =
+            pool.AcquireBlocks(kIndexGroup, pool.NumEmptyLcmBlocks() * pool.Packing(kIndexGroup));
+        ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+        ASSERT_EQ(pool.NumFreeSlots(kHostGroup), 10);
+
+        std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
+        const auto demands = make_demands(tables, /*tokens=*/4, StateStep::Kind::kRotate);
+        const AdmissionOutcome outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                           RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
+        const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
+        ASSERT_NE(shortfall, nullptr);
+        EXPECT_TRUE(shortfall->shared);
+        EXPECT_FALSE(shortfall->l1_mapped_host);
+        EXPECT_FALSE(shortfall->L1MappedHostOnly());
+    }
+
+    // 2) L1-mapped-Host-only shortfall: Host pool exhausted, shared GPU parents free.
+    {
+        std::vector<CacheBlockRef> host_pins = pool.AcquireBlocks(kHostGroup, 10);
+        ASSERT_EQ(pool.NumFreeSlots(kHostGroup), 0);
+        ASSERT_GT(pool.NumEmptyLcmBlocks(), 0);
+
+        std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
+        const auto demands = make_demands(tables, /*tokens=*/4, StateStep::Kind::kRotate);
+        const AdmissionOutcome outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                           RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
+        const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
+        ASSERT_NE(shortfall, nullptr);
+        EXPECT_FALSE(shortfall->shared);
+        EXPECT_TRUE(shortfall->l1_mapped_host);
+        EXPECT_TRUE(shortfall->L1MappedHostOnly());
+    }
+
+    // 3) Mixed shortfall: both shared GPU parents and L1-mapped Host blocks exhausted.
+    {
+        std::vector<CacheBlockRef> shared_pins =
+            pool.AcquireBlocks(kIndexGroup, pool.NumEmptyLcmBlocks() * pool.Packing(kIndexGroup));
+        std::vector<CacheBlockRef> host_pins = pool.AcquireBlocks(kHostGroup, 10);
+        ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+        ASSERT_EQ(pool.NumFreeSlots(kHostGroup), 0);
+
+        std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
+        const auto demands = make_demands(tables, /*tokens=*/4, StateStep::Kind::kRotate);
+        const AdmissionOutcome outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                           RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
+        const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
+        ASSERT_NE(shortfall, nullptr);
+        EXPECT_TRUE(shortfall->shared);
+        EXPECT_TRUE(shortfall->l1_mapped_host);
+        EXPECT_FALSE(shortfall->L1MappedHostOnly());
+    }
+
+    // 4) After a failed growth reports a shared shortfall, a subsequent zero-growth
+    // publication still succeeds and registers the page.
+    {
+        std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
+        const auto initial_demands = make_demands(tables, /*tokens=*/4, StateStep::Kind::kRotate);
+        const AdmissionOutcome first = coordinator.Admit(coordinator.Prober().ProbePrefix({}), initial_demands,
+                                                         RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
+        const auto* admitted = std::get_if<AdmissionResult>(&first);
+        ASSERT_NE(admitted, nullptr);
+
+        std::vector<CacheBlockRef> shared_pins =
+            pool.AcquireBlocks(kIndexGroup, pool.NumEmptyLcmBlocks() * pool.Packing(kIndexGroup));
+        const auto growth_demands = make_demands(tables, /*tokens=*/16, StateStep::Kind::kRelease);
+        const AdmissionOutcome failed_growth =
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), growth_demands, RequestProgress{}, {}, std::nullopt,
+                              admitted->access_epoch, {}, {});
+        const auto* failed_shortfall = std::get_if<AdmissionShortfall>(&failed_growth);
+        ASSERT_NE(failed_shortfall, nullptr);
+        EXPECT_EQ(*failed_shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+
+        const std::vector<std::int32_t> tokens = MakeAlignedTokens(/*num_pages=*/2, /*granularity=*/2, /*start=*/1);
+        const std::vector<std::string> hashes = scheduler.PrefixHashesForTokens(tokens);
+        const auto publish_only = make_demands(tables, /*tokens=*/0, StateStep::Kind::kKeep);
+        const RequestProgress publish_progress{
+            .completed_pages = CompletedPages{.tokens = tokens,
+                                              .prefix_hashes = hashes,
+                                              .first_new_prefix_page = 0,
+                                              .publish_state = false,
+                                              .boundary_kind = CacheBoundaryKind::kChunk},
+            .num_computed_tokens = 4,
+        };
+        const AdmissionOutcome published =
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), publish_only, publish_progress, {}, std::nullopt,
+                              admitted->access_epoch, {}, {});
+        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(published));
+        EXPECT_TRUE(coordinator.GroupPrefixIndex(kHostGroup)
+                        .Contains(pool, CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{hashes.front()}}));
+        coordinator.Free(tables);
+    }
+
+    // 5) Non-capacity wait (resident request-pool slots full while KV capacity is ample)
+    // does not trigger capacity retraction or abort.
+    {
+        const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
+        scheduler.SubmitRequests({
+            RequestSpec{.request_id = "resident", .tokens = MakeAlignedTokens(2, 2, 100), .max_new_tokens = 4},
+            RequestSpec{.request_id = "slot-wait", .tokens = MakeAlignedTokens(2, 2, 200), .max_new_tokens = 4},
+        });
+        const ExecutionPlan plan = scheduler.NextExecutionPlan(options);
+        const ForwardBatch* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"resident"}));
+        EXPECT_TRUE(plan.aborts.empty());
+        EXPECT_EQ(plan.Operations().size(), 1u);
+        EXPECT_EQ(scheduler.WaitingSize(), 1u);
     }
 }
 

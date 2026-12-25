@@ -306,10 +306,11 @@ protected:
             GroupDemand{.table = &tables[kState], .extent = StateStep{StateStep::Kind::kRotate}},
         };
         // Held until the publication: it registers the session.
-        const std::optional<AdmissionResult> admitted = coordinator_.Admit(
+        const AdmissionOutcome outcome = coordinator_.Admit(
             coordinator_.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
             /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt, session_id, /*cache_group_id=*/{});
-        if (!admitted) {
+        const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+        if (admitted == nullptr) {
             ADD_FAILURE() << "the admission failed";
             return {};
         }
