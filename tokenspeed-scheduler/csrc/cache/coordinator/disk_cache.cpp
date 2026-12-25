@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 #include "cache/coordinator/gds_disk_eviction.h"
@@ -193,10 +194,49 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(std::span<cons
         // kDiskMemBacked -> kDiskUnbacked) produced no victims and were not declined by
         // clean-reserve avoidance (e.g., Disk 100% full of partial cleaning KV writes with no
         // complete Disk State yet), and strictly forbid evicting any shared ancestor
-        // (AnyTierCheckpointsInSubtree() > 1).
+        // (>1 distinct checkpoint in its subtree).
         if (!use_gds_disk || (accepted.empty() && !skipped_any)) {
             TierEvictionPlanner planner{store_, history_, pool, CacheTier::kDisk};
             std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store_);
+            std::unordered_map<const BoundaryTree::Node*, bool> multi_ckpt_memo;
+            const auto has_multiple_any_ckpts = [&](const BoundaryTree::Node* start) -> bool {
+                std::vector<const BoundaryTree::Node*> path;
+                const BoundaryTree::Node* cur = start;
+                bool result = false;
+                while (cur != nullptr) {
+                    if (const auto it = multi_ckpt_memo.find(cur); it != multi_ckpt_memo.end()) {
+                        result = it->second;
+                        break;
+                    }
+                    const std::int32_t ch = cur->ChildrenWithAnyCkpt();
+                    if (cur->HasAnyCheckpoint()) {
+                        result = (ch > 0);
+                        break;
+                    }
+                    if (ch != 1) {
+                        result = (ch >= 2);
+                        break;
+                    }
+                    // Only blind spot of pure {0, 1} OR reachability: non-checkpoint node with
+                    // one active child branch. Follow the unique active child and memoize.
+                    path.push_back(cur);
+                    const BoundaryTree::Node* next = nullptr;
+                    for (const BoundaryTree::Node* c = cur->first_child; c != nullptr; c = c->next_sibling) {
+                        if (c->HasAnyCkptInSubtree()) {
+                            next = c;
+                            break;
+                        }
+                    }
+                    cur = next;
+                }
+                for (const BoundaryTree::Node* n : path) {
+                    multi_ckpt_memo.emplace(n, result);
+                }
+                if (cur != nullptr) {
+                    multi_ckpt_memo.emplace(cur, result);
+                }
+                return result;
+            };
             TierEvictionPlanner::VictimSkipPredicate wrapped;
             if (avoid_victim || use_gds_disk) {
                 wrapped = [&](std::uint32_t gid, CacheBlockLocation loc) {
@@ -208,7 +248,7 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(std::span<cons
                         const auto key_opt = store_.Groups()[gid].Index().KeyOf(pool, loc);
                         if (key_opt) {
                             const auto* node = store_.Boundaries().Find(key_opt->content_hash);
-                            if (node != nullptr && node->AnyTierCheckpointsInSubtree() > 1) {
+                            if (node != nullptr && has_multiple_any_ckpts(node)) {
                                 return true;
                             }
                         }

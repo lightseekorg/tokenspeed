@@ -29,6 +29,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "cache/prefix/subtree_reachability.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -115,7 +116,8 @@ struct BNodeCold {
     std::uint32_t next_sibling_bnode{kInvalidId};
     std::int32_t child_count{0};
     std::int32_t disk_only_broken_in_subtree{0};
-    std::int32_t disk_state_broken_in_subtree{0};
+    // Direct children whose subtree contains at least one alive checkpoint with disk_state_broken.
+    std::int32_t children_with_disk_state_broken{0};
     std::int64_t dev_state_units{0};
     std::int64_t host_state_units{0};
     std::int16_t disk_kv_blocks{0};
@@ -472,16 +474,31 @@ struct GdsRankWorker::MirrorState {
         }
     }
 
-    void addSubtreeDiskStateBroken(std::uint32_t start_bnode, std::int32_t delta) noexcept {
-        if (delta == 0) return;
-        std::uint32_t cur = start_bnode;
-        std::size_t guard = 0;
-        while (cur != kInvalidId && guard++ < bnodes.size()) {
-            BNodeCold& nc = bnode_cold[cur];
-            nc.disk_state_broken_in_subtree += delta;
-            if (nc.disk_state_broken_in_subtree < 0) nc.disk_state_broken_in_subtree = 0;
-            cur = bnodes[cur].parent_id;
+    // Index-based OR reachability trait for `children_with_disk_state_broken`.
+    struct DiskStateBrokenTrait {
+        MirrorState* self;
+
+        std::uint32_t Parent(std::uint32_t id) const noexcept { return self->bnodes[id].parent_id; }
+        bool Valid(std::uint32_t id) const noexcept { return id != kInvalidId && id < self->bnodes.size(); }
+        bool Self(std::uint32_t id) const noexcept {
+            const std::uint32_t cid = self->bnodes[id].ckpt_id;
+            return cid != kInvalidId && self->ckpts[cid].alive && self->ckpts[cid].disk_state_broken;
         }
+        std::int32_t ChildCount(std::uint32_t id) const noexcept {
+            return self->bnode_cold[id].children_with_disk_state_broken;
+        }
+        subtree_or::ChildCountChange AddChildDelta(std::uint32_t id, std::int32_t delta) const noexcept {
+            std::int32_t& count = self->bnode_cold[id].children_with_disk_state_broken;
+            const std::int32_t old_count = count;
+            count = std::max<std::int32_t>(0, count + delta);
+            return {old_count, count};
+        }
+    };
+
+    bool hasDiskStateBrokenInSubtree(std::uint32_t id) const noexcept {
+        if (id == kInvalidId || id >= bnodes.size()) return false;
+        const DiskStateBrokenTrait trait{const_cast<MirrorState*>(this)};
+        return subtree_or::HasInSubtree(trait, id);
     }
 
     void syncCkptDiskStateBroken(std::uint32_t cid) noexcept {
@@ -490,9 +507,11 @@ struct GdsRankWorker::MirrorState {
         const bool want = cfg.has_disk_tier && c.alive && !c.disk_only_ok && c.bnode_id != kInvalidId &&
                           bnode_cold[c.bnode_id].disk_state_blocks >= cfg.num_state_groups;
         if (c.disk_state_broken == want) return;
+        const bool old_has = c.bnode_id != kInvalidId && hasDiskStateBrokenInSubtree(c.bnode_id);
         c.disk_state_broken = want;
         if (c.bnode_id != kInvalidId) {
-            addSubtreeDiskStateBroken(c.bnode_id, want ? 1 : -1);
+            DiskStateBrokenTrait trait{this};
+            subtree_or::PropagateFlip(trait, c.bnode_id, old_has, bnodes.size());
         }
     }
 
@@ -556,7 +575,7 @@ struct GdsRankWorker::MirrorState {
         out.clear();
         if (root_bnode == kInvalidId || root_bnode >= bnodes.size()) return;
         if (!bnodes[root_bnode].alive || bnodes[root_bnode].ckpts_in_subtree <= 0) return;
-        if (only_disk_state_broken && bnode_cold[root_bnode].disk_state_broken_in_subtree <= 0) return;
+        if (only_disk_state_broken && !hasDiskStateBrokenInSubtree(root_bnode)) return;
         if (only_disk_ok && bnodes[root_bnode].ckpts_in_subtree <= bnode_cold[root_bnode].disk_only_broken_in_subtree) {
             return;
         }
@@ -569,7 +588,7 @@ struct GdsRankWorker::MirrorState {
             stack.pop_back();
             const BNode& un = bnodes[u];
             if (!un.alive || un.ckpts_in_subtree <= 0) continue;
-            if (only_disk_state_broken && bnode_cold[u].disk_state_broken_in_subtree <= 0) continue;
+            if (only_disk_state_broken && !hasDiskStateBrokenInSubtree(u)) continue;
             if (only_disk_ok && un.ckpts_in_subtree <= bnode_cold[u].disk_only_broken_in_subtree) continue;
             if (un.ckpt_id != kInvalidId) {
                 const CkptNode& c = ckpts[un.ckpt_id];
@@ -901,18 +920,24 @@ struct GdsRankWorker::MirrorState {
             if (!creates_cycle) {
                 const std::int32_t sub_ckpts = node.ckpts_in_subtree;
                 const std::int32_t sub_broken = bnode_cold[id].disk_only_broken_in_subtree;
-                const std::int32_t sub_state_broken = bnode_cold[id].disk_state_broken_in_subtree;
+                const bool sub_has_state_broken = hasDiskStateBrokenInSubtree(id);
                 if (old_parent != kInvalidId) {
                     addSubtreeCkpts(old_parent, -sub_ckpts);
                     addSubtreeDiskBroken(old_parent, -sub_broken);
-                    addSubtreeDiskStateBroken(old_parent, -sub_state_broken);
+                    if (sub_has_state_broken) {
+                        DiskStateBrokenTrait trait{this};
+                        subtree_or::PropagateChildLinkChange(trait, old_parent, -1, bnodes.size());
+                    }
                     detachBNodeParent(id);
                 }
                 if (new_parent != kInvalidId) {
                     attachBNodeParent(id, new_parent);
                     addSubtreeCkpts(new_parent, sub_ckpts);
                     addSubtreeDiskBroken(new_parent, sub_broken);
-                    addSubtreeDiskStateBroken(new_parent, sub_state_broken);
+                    if (sub_has_state_broken) {
+                        DiskStateBrokenTrait trait{this};
+                        subtree_or::PropagateChildLinkChange(trait, new_parent, 1, bnodes.size());
+                    }
                 }
                 if (sub_ckpts > 0 && cfg.has_disk_tier) {
                     std::vector<std::uint32_t> sub_list;
@@ -1354,8 +1379,12 @@ struct GdsRankWorker::MirrorState {
             if (disk_only_broken_count > 0) --disk_only_broken_count;
             if (bnode_id != kInvalidId) addSubtreeDiskBroken(bnode_id, -1);
         }
-        if (c.disk_state_broken) {
-            if (bnode_id != kInvalidId) addSubtreeDiskStateBroken(bnode_id, -1);
+        const bool had_state_broken_sub =
+            c.disk_state_broken && bnode_id != kInvalidId && hasDiskStateBrokenInSubtree(bnode_id);
+        c.disk_state_broken = false;
+        if (had_state_broken_sub) {
+            DiskStateBrokenTrait trait{this};
+            subtree_or::PropagateFlip(trait, bnode_id, /*old_has=*/true, bnodes.size());
         }
         if (bnode_id != kInvalidId && bnodes[bnode_id].ckpt_id == cid) {
             BNode& bn = bnodes[bnode_id];
@@ -1364,7 +1393,6 @@ struct GdsRankWorker::MirrorState {
         }
         c.alive = false;
         c.disk_only_ok = false;
-        c.disk_state_broken = false;
         ckpt_by_hash.erase(it);
         free_ckpts.push_back(cid);
     }
@@ -2733,7 +2761,7 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
         repair_stack.reserve(pending_disk_repair_bnodes.size());
         for (const std::uint32_t root : pending_disk_repair_bnodes) {
             if (root == kInvalidId || root >= m.bnodes.size()) continue;
-            if (!m.bnodes[root].alive || m.bnode_cold[root].disk_state_broken_in_subtree <= 0) continue;
+            if (!m.bnodes[root].alive || !m.hasDiskStateBrokenInSubtree(root)) continue;
             if (repair_visited.insert(root).second) repair_stack.push_back(root);
         }
         pending_disk_repair_bnodes.clear();
@@ -2744,14 +2772,13 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
             const std::uint32_t u = repair_stack.back();
             repair_stack.pop_back();
             const BNode& un = m.bnodes[u];
-            if (!un.alive || m.bnode_cold[u].disk_state_broken_in_subtree <= 0) continue;
+            if (!un.alive || !m.hasDiskStateBrokenInSubtree(u)) continue;
             if (un.ckpt_id != kInvalidId && m.ckpts[un.ckpt_id].disk_state_broken) {
                 affected_ckpts.push_back(un.ckpt_id);
             }
             for (std::uint32_t ch = m.bnode_cold[u].first_child_bnode; ch != kInvalidId;
                  ch = m.bnode_cold[ch].next_sibling_bnode) {
-                if (m.bnodes[ch].alive && m.bnode_cold[ch].disk_state_broken_in_subtree > 0 &&
-                    repair_visited.insert(ch).second) {
+                if (m.bnodes[ch].alive && m.hasDiskStateBrokenInSubtree(ch) && repair_visited.insert(ch).second) {
                     repair_stack.push_back(ch);
                 }
             }
@@ -2805,7 +2832,7 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
                                 m.syncCkptDiskStateBroken(cid);
                             }
                         } else if ((m.cfg.group_is_prefix_closed[g] || m.group_to_swa_slot[g] >= 0) &&
-                                   m.bnode_cold[bnode_id].disk_state_broken_in_subtree > 0) {
+                                   m.hasDiskStateBrokenInSubtree(bnode_id)) {
                             const BNode& bn = m.bnodes[bnode_id];
                             const bool closed_ready =
                                 !m.cfg.group_is_prefix_closed[g] ||
