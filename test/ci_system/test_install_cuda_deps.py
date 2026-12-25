@@ -30,7 +30,8 @@ SCRIPT = Path(__file__).with_name("install_cuda_deps.sh")
 
 def run_helper(command: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["bash", "-ec", f'source "$0"\n{command}', str(SCRIPT), *args],
+        ["bash", "-ec", f'source "$0"\n{command}', f"./{SCRIPT.name}", *args],
+        cwd=SCRIPT.parent,
         check=False,
         capture_output=True,
         text=True,
@@ -67,10 +68,12 @@ def test_explicit_runtime_must_match_imported_torch(runtime, expected):
 
 def test_requirements_leave_index_for_source_builds(tmp_path: Path):
     requirements = tmp_path / "cuda requirements.txt"
-    requirements.write_text("# no downloads\n")
+    requirements.write_text("pip\n")
     report = tmp_path / "pip report.json"
     result = run_helper(
         """
+        # Exercise real pip without sleeping between failed attempts.
+        sleep() { :; }
         install_cuda_requirements "$1" 140 --dry-run --no-cache-dir --report "$2"
         bash -c 'echo "$PIP_EXTRA_INDEX_URL"'
         """,
@@ -82,9 +85,15 @@ def test_requirements_leave_index_for_source_builds(tmp_path: Path):
     assert result.stdout.strip().endswith("https://download.pytorch.org/whl/cu140")
 
 
-def test_jit_cache_rejects_missing_pin(tmp_path: Path):
+def test_jit_cache_rejects_missing_pin_after_chdir(tmp_path: Path):
     requirements = tmp_path / "cuda.txt"
     requirements.write_text("torch==2.14.0\n")
-    result = run_helper('install_flashinfer_jit_cache "$1" 130', str(requirements))
+    result = run_helper(
+        """
+        cd "$1"
+        install_flashinfer_jit_cache cuda.txt 130
+        """,
+        str(tmp_path),
+    )
     assert result.returncode != 0
     assert "flashinfer-python exact pin not found" in result.stderr

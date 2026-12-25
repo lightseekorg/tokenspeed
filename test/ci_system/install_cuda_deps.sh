@@ -21,6 +21,8 @@
 
 # Sourced by install_deps.sh and by CPU image builds. The caller selects
 # the platform and decides whether it needs a FlashInfer JIT cache.
+INSTALL_CUDA_DEPS_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+
 cuda_wheel_index() {
     local torch_cuda="$1" toolkit="$2" expected="$3"
     if [ -n "${expected}" ]; then
@@ -73,9 +75,8 @@ pip_install_with_retry() {
 
 install_flashinfer_jit_cache() {
     local requirements="$1" cuda_index="$2"
-    local script_dir wheel_url
-    script_dir="$(dirname "${BASH_SOURCE[0]}")"
-    wheel_url="$(python3 "${script_dir}/flashinfer_jit_cache_installer.py" \
+    local wheel_url
+    wheel_url="$(python3 "${INSTALL_CUDA_DEPS_DIR}/flashinfer_jit_cache_installer.py" \
         --requirements "${requirements}" \
         --cuda-index "${cuda_index}")" || return
     if [ -z "${wheel_url}" ]; then

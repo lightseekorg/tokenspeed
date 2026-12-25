@@ -620,6 +620,10 @@ Keep `bash test/ci_system/install_deps.sh` as the job entry point. A CPU
 image build can source `test/ci_system/install_cuda_deps.sh` to reuse the
 build tools, FlashInfer JIT cache sync and `cuda.txt` install. Keep
 `flashinfer_jit_cache_installer.py` beside the helper for JIT cache targets.
+The helper resolves that directory when sourced, so callers can change
+directories before installing. The `cuda.txt` install respects the image's
+pip configuration for externally managed Python environments.
+
 Platform dispatch, nightly wheel staging, source builds and final verification
 stay in the job. A preinstalled image never skips those checks.
 
