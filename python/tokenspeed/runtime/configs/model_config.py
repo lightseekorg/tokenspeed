@@ -1242,7 +1242,7 @@ class ModelConfig:
             )
             if model_dir is None:
                 try:
-                    from huggingface_hub import snapshot_download
+                    from tokenspeed.runtime.model_hub import snapshot_download
 
                     model_dir = snapshot_download(
                         self.model_path,

@@ -1540,6 +1540,10 @@ class BeamLogitsProcessor(LogitsProcessor):
     def _get_logits(self, *args, **kwargs):
         return self._capped(super()._get_logits(*args, **kwargs))
 
+    def gathers_shard_projections(self, lm_head: Any) -> bool:
+        # The cap runs on the gathered logits, after the projection.
+        return self.beam_softcap is None and super().gathers_shard_projections(lm_head)
+
     def sampled_shard_dtype(self, lm_head: Any) -> torch.dtype:
         # The cap turns a shard fp32, as it turns whole rows.
         if self.beam_softcap is None:

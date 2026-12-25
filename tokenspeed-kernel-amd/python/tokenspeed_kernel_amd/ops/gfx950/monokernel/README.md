@@ -180,12 +180,23 @@ the pair again until the tag is the launch's tag. Thus the pair is its own
 ready flag. The protocol needs no flag, no fence, and no clear.
 
 This is safe because an old value at the pair's address never carries this
-launch's tag. That holds under two conditions, which no code checks:
+launch's tag. That holds under two conditions:
 
-- Every launch that shares the buffer uses one region layout.
+- Every launch that shares the buffer uses one region layout. No code checks
+  this; a model's plan tests should.
 - A region holds tagged pairs in all of those launches, or plain words in all
   of them. Two neighbouring plain words can have the bits of a tagged pair, so
   a word that is stored in both formats needs two regions.
+
+`Plan(words=(...))` declares the second condition: the named regions hold
+plain words, a fixed region holds zero-sentinel words, and every other region
+holds tagged pairs. A `Mailbox` method that uses a region in another format
+then does not compile. A plan that mixes plain words and tagged pairs in a
+buffer that several launches share should set it, to the same names in every
+one of those launches; a plan test can compare them (`Plan.word_format`). An
+empty tuple says that no region holds plain words. None, the default, means
+"not checked": nothing refuses a mix then. The key holds `words` only when it
+is set.
 
 A tag comes back only after 2^26 steps. A kernel that counts its own launches
 (`mailbox.count_tag`) has no layer in its tag, which comes back only after

@@ -112,11 +112,6 @@ selected score multisets against the same BF16 input, while model-quality
 checks must assess the precision change separately. The Hopper score producer
 retains FP32 output.
 
-The native DeepGEMM indexer and the DeepSelect selectors stay on SM100 and
-SM103: the pinned `tokenspeed-deepselect` wheel has no SM107 cubins, so raising
-their caps makes serving fail at startup. SM107 scores and selects with the
-portable Triton kernels until a wheel with that target is pinned.
-
 Blackwell with DeepGEMM and DeepSelect, and Ascend 950 with DeepGEMM, support
 batching MXFP4 prefill queries across requests. The dense scorer packs each
 request's keys once per batch and passes its own K range for each query.

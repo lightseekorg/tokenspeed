@@ -963,6 +963,16 @@ INLINE_ASM = {
         "the picks' slots by lane reads and ballots (128 picks)",
         "compiler lowering matching the measured asm code size",
     ),
+    "_ballot_slots_bits": (
+        _MONO + "muse_spark.moe_experts:_ballot_slots_bits",
+        "the picks' slots by id-bit ballots and lane masks (8 rows, 64 picks)",
+        "compiler lowering matching the measured asm code size",
+    ),
+    "_slot_expert_ballot": (
+        _MONO + "muse_spark.moe_experts:_slot_expert_ballot",
+        "a slot's expert by a ballot, s_ff1 and v_readlane (8 rows)",
+        "a Gluon ballot (wave vote) op and a lane read at a scalar lane",
+    ),
     # The Kimi-K3 MoE tail's two empty type bridges (no instruction).
     "wave_pending": (
         _AMD + "kimi_k3.moe_tail._stages.common:wave_pending",

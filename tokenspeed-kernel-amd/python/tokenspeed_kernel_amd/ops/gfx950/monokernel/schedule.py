@@ -121,6 +121,14 @@ def is_fixed(plan, name):
 
 
 @gluon.constexpr_function
+def may_hold(plan, name, word_format):
+    """Whether an access to region ``name`` in ``word_format`` agrees with
+    the plan (``Plan.word_format``): so does any on a region whose format
+    the plan does not declare."""
+    return plan.plan.word_format(name) in (None, word_format)
+
+
+@gluon.constexpr_function
 def is_zeroed(plan, name):
     """Whether a stage of the plan zeroes fixed region ``name``'s words
     (``Plan.is_zeroed``)."""
@@ -240,6 +248,7 @@ __all__ = [
     "is_flag",
     "is_peer",
     "is_zeroed",
+    "may_hold",
     "peer_copy",
     "poll_check",
     "poll_timeout_shift",

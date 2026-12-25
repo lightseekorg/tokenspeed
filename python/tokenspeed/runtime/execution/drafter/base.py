@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.utils.server_args import ServerArgs
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
@@ -133,6 +134,8 @@ class BaseDrafter:
     # Sampled proposals must record the distribution used for each draw.
     supports_speculative_sampling = False
     supports_dp_local_graph: bool = False
+    # One verify and one draft projection per graph, with separate logits processors.
+    supports_block_vocab_projection = False
 
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``
     # instead of the dense ``RuntimeStates.draft_probs`` rows.
@@ -197,6 +200,71 @@ class BaseDrafter:
         whose extend runs draft kernels runs them here, on every rank alike,
         inside ``kernel_warmup``. The default has none.
         """
+
+    @classmethod
+    def decode_projection_capacities(cls, args: ServerArgs) -> tuple[int, int] | None:
+        """Return target and draft graph row capacities, zero for an unused head."""
+        if (
+            not cls.supports_block_vocab_projection
+            or not args.mapping.lm_head.has_tp
+            or args.mapping.attn.tp_size != 1
+            or args.enforce_eager
+            or args.enable_dp_local_cuda_graph
+            or args.disaggregation_mode == "prefill"
+            or args.emulate_rank_zero
+            or args.batch_invariant_collectives
+        ):
+            return None
+        from tokenspeed.runtime.execution.forward_step import (
+            DecodeLadderArgs,
+            get_batch_sizes_to_capture,
+        )
+        from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+        from tokenspeed.runtime.sampling.registry import get_sampling_backend_class
+
+        sizes = get_batch_sizes_to_capture(
+            DecodeLadderArgs(
+                cudagraph_capture_sizes=args.cudagraph_capture_sizes,
+                max_num_seqs=args.max_num_seqs,
+                data_parallel_size=args.mapping.attn.dp_size,
+                disable_cuda_graph_padding=args.disable_cuda_graph_padding,
+                max_cudagraph_capture_size=args.max_cudagraph_capture_size,
+            )
+        )
+        if not sizes:
+            return None
+        max_bs = sizes[-1]
+        # ModelExecutor fuses target argmax after KV sizing. Only the draft
+        # needs full rows for the Markov walk in this case.
+        target_argmax = (
+            args.grammar_backend == "none"
+            and not args.full_vocab_top_k
+            and not args.enable_output_logprobs
+            and issubclass(get_sampling_backend_class(args), GreedySamplingBackend)
+        )
+        return (
+            0 if target_argmax else max_bs * args.speculative_num_draft_tokens,
+            max_bs * args.speculative_num_steps,
+        )
+
+    @classmethod
+    def prepare_decode_projections(
+        cls, target: ModelRunner, draft: ModelRunner
+    ) -> None:
+        """Reserve independent TP workspaces before sizing the KV cache."""
+        capacities = cls.decode_projection_capacities(target.server_args)
+        if capacities is None:
+            return
+        if target.model.logits_processor is draft.model.logits_processor:
+            raise ValueError(
+                "Block projection requires separate target and draft logits processors"
+            )
+        for runner, max_rows in zip((target, draft), capacities, strict=True):
+            if max_rows == 0:
+                continue
+            runner.model.logits_processor.prepare_decode_projection(
+                runner.model.lm_head, max_rows
+            )
 
     def prepare_communication(self) -> None:
         """Resolve communication state on every sampling rank, after the heads

@@ -193,11 +193,96 @@ configuration as in the PD example.
    gateway, which sends each image as an encode request. The embeddings then
    travel to the prefill engine over Mooncake.
 
+   If the gateway sends pixels through shared memory, size `/dev/shm` for
+   the [pending input limit](#encoder-input-limits) plus inputs being
+   published. Queued pixels occupy space until dispatch or cancellation,
+   even after the encoder unlinks the segment names. A full mount can cause
+   `SIGBUS` in the process writing the next input.
+
 3. On the prefill and decode hosts, start the engines from steps 2 and 3 in
    [Deploy prefill/decode disaggregation](#prefilldecode).
 
 4. [Check worker registration](#check-worker-registration), and then
    [verify the EPD request path](#verify-encode-prefill-and-decode).
+
+### Encoder input limits
+
+The encode worker holds each media item until prefill supplies a destination
+and the encoder finishes reading its input. Set these limits on the encode
+worker, with the same values on every attention-TP rank.
+
+| Environment variable | Default | Limit |
+| --- | ---: | --- |
+| `TOKENSPEED_EPD_ENCODE_MAX_PENDING_ITEMS` | 1024 | Pending media items |
+| `TOKENSPEED_EPD_ENCODE_MAX_PENDING_MB` | 16384 | Input frames and shared tensor data in MiB |
+
+Both settings take positive integers. A prompt with several images uses one
+entry per image. If an item exceeds either remaining limit, the encoder
+fails its transfer to prefill. The gateway can already have sent the input
+by then. An overload does not produce a direct HTTP response from the encoder.
+If one image fails, prefill cancels the other pending images in the request,
+including those still waiting for a receive slot. With older peers these
+inputs can wait until `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT`.
+Use a fresh room for each item on every attempt.
+
+Publish each SHM input once. The producer can reuse a name after the
+encoder unlinks it. On refusal the encoder removes single-link tensor
+segments with owner read/write access and optional group or public read
+access, including custom names. The prefixes `tsimg_v1_`, `tsimg_attached_`
+and `sem.` are reserved. For a retry, publish fresh pixels.
+
+Queued shared-memory inputs stay in `/dev/shm`. Each rank copies them into
+pinned memory only when it dispatches a cache miss. Inline inputs need
+memory for a copy on each rank while queued. Also allow for transport
+buffers and allocator rounding. For example, 170 video inputs of 96 MiB fit
+in the default budget and occupy 15.9 GiB of `/dev/shm` when shared.
+
+### Reserve encoder inputs at the frontend
+
+For one encoder worker, bind a `tokenspeed_engine.FrontendListener` with
+`num_engines=1` and call `listener.accept_encoder(release_timeout_s=300)`.
+Start the encoder and call `wait()` on the pending frontend. Registration
+requires an encoder advertising the [input limits](#encoder-input-limits).
+Existing frontends using `accept()` keep their one-way protocol.
+
+Pass one `EncodeRequest` per room with a prepared CPU tensor and token
+`offsets` covering the expected embedding rows. The frontend
+reserves the whole prompt before copying inline tensors, then charges the
+exact frame sizes before sending the first item. It can refuse at either
+step. Return a retryable error such as HTTP 429 for `EncoderOverloaded`.
+`EncoderInputTooLarge` means the prompt exceeds the worker's total limit.
+Budget separately for preprocessing and transport buffers.
+
+```python
+import asyncio
+
+from tokenspeed.runtime.epd.encode_worker import submit_encode_inputs
+
+rooms = [request.bootstrap_room for request in requests]
+submission = await submit_encode_inputs(frontend, requests)
+async def send_inputs():
+    await submission.wait_sent()
+
+try:
+    async with asyncio.TaskGroup() as group:
+        group.create_task(send_inputs())
+        await prefill(rooms)
+except BaseException:
+    submission.withdraw()
+    raise
+```
+
+Start prefill alongside the writes so it can publish destinations as items
+arrive. `wait_sent()` waits only for the writes. Set `send_timeout_s` long
+enough for the largest input. A failed or timed-out write closes the
+connection.
+
+The frontend recovers space per item once all ranks have released its
+pixels. Choose `release_timeout_s` to cover the upload, prefill rendezvous
+and forward queue. If an input exceeds that timeout, the frontend queues
+a withdrawal. Once the withdrawal is sent, the frontend waits another
+`release_timeout_s` for a receipt before closing the connection.
+`frontend.wait_closed()` reports the reason.
 
 ### Encoder embedding cache
 

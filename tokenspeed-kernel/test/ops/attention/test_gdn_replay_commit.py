@@ -425,7 +425,7 @@ def test_retained_verify_takes_explicit_singleton_householder_axes():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 def test_retained_round_reuses_kernels_for_different_batch_sizes():
     def round_state(batch, *, far_pages):
-        width, capacity, taps, dim, channels = 4, 9, 3, 32, 96
+        width, capacity, taps, dim, channels = 4, 9, 3, 96, 288
         slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int64)
         slot_state = torch.zeros((batch + 2, 2), device="cuda", dtype=torch.int32)
         slot_state[1 : batch + 1, 0] = 3
@@ -461,6 +461,9 @@ def test_retained_round_reuses_kernels_for_different_batch_sizes():
         states[1].fill_(3)
         conv.zero_()
         records = torch.zeros(1, batch + 2, capacity, 2 * dim + 1, device="cuda")
+        # A zero log decay and keys and corrections of 1/8 give exact sums
+        # even in the partial tiles at the edges of the page.
+        records[..., :-1] = 0.125
         ring = torch.ones(
             1, batch + 2, width + taps, channels, device="cuda", dtype=torch.bfloat16
         )
@@ -498,7 +501,10 @@ def test_retained_round_reuses_kernels_for_different_batch_sizes():
         lengths, slot_state, states, conv = round_state(3, far_pages=True)
     assert lengths.tolist() == [3, 0, 3]
     assert slot_state[1:4].tolist() == [[5, 2], [2, 5], [0, 0]]
-    torch.testing.assert_close(states[2:], torch.full_like(states[2:], 3))
+    # Copy, fold six records on overflow, and fold five on acceptance.
+    for page, folded in ((2, 0), (3, 6), (4, 5)):
+        expected = torch.full_like(states[page], 3 + folded / 64)
+        torch.testing.assert_close(states[page], expected, atol=0, rtol=0)
     torch.testing.assert_close(conv[:4], torch.zeros_like(conv[:4]))
     torch.testing.assert_close(conv[4], torch.ones_like(conv[4]))
 
