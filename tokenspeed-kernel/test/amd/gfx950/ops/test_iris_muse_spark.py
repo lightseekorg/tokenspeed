@@ -2378,8 +2378,8 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                 bad_rows, 8, 4096, 1.0, bad_routes.stride(0)
             )
 
-        # Warmup compiles both REDUCE_SCATTER_ONLY variants at startup.
-        state.warmup_owned_exit_free()
+        # Startup warmup_reduce_outputs() compiles both REDUCE_SCATTER_ONLY variants.
+        state.warmup_reduce_outputs()
 
         # Regression: real TP4 decode layer order with exit_wait=False:
         # gather_owned_moe_inputs(exit_wait=False) ->
@@ -2526,6 +2526,32 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                     actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
                 )
             dist.barrier()
+
+
+def _muse_routed_lamport_small_heap_worker(rank, world_size, device):
+    """Verify warmup_reduce_outputs() warms the TP4 routed two-shot on a small
+    heap (max_rows=256) where can_skip_owned_exit_waits(192) is False."""
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
+        iris_fused_lamport_twoshot_routed_rmsnorm_sum,
+    )
+    from utils import assert_no_triton_compile
+
+    small_state = _muse_state(rank, device, 256, True)
+    assert not small_state.can_skip_owned_exit_waits(192)
+    assert small_state.routed_twoshot_max_rows == 256
+    small_state.warmup_reduce_outputs()
+    warm_rows = 48
+    w_routes = torch.randn((warm_rows * 8, 4096), dtype=torch.bfloat16, device=device)
+    w_map = torch.arange(warm_rows * 8, dtype=torch.int32, device=device)
+    w_weights = torch.full((warm_rows, 8), 0.125, dtype=torch.float32, device=device)
+    w_norm = torch.ones(4096, dtype=torch.bfloat16, device=device)
+    with assert_no_triton_compile(iris_fused_lamport_twoshot_routed_rmsnorm_sum):
+        w_out = small_state.all_reduce_routed_rmsnorm_sum(
+            w_routes, w_map, warm_rows, 8, w_weights, w_norm, 1e-5, 1.0
+        )
+    assert w_out.shape == (warm_rows, 4096)
+    torch.cuda.synchronize()
+    dist.barrier()
 
 
 def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
@@ -4563,11 +4589,17 @@ _MUSE_REPLAY_CHECKS = (
     pytest.param(
         _muse_intermediate_exchange_worker, "nccl", id="intermediate_exchange"
     ),
+    pytest.param(
+        _muse_routed_lamport_small_heap_worker,
+        "nccl",
+        id="routed_lamport_small_heap",
+    ),
 )
 # At TP4 these checks only build the state, as every other TP4 check does: the
 # route scatter returns, and the sliding tail's one TP4 assertion (no tail
 # region) does not depend on its first epoch.
 _MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"}
+_MUSE_TP4_ONLY_CHECKS = {"routed_lamport_small_heap"}
 
 
 @pytest.mark.parametrize(
@@ -4576,7 +4608,8 @@ _MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"
         pytest.param(world_size, *case.values, id=f"{world_size}-{case.id}")
         for world_size in (4, 8)
         for case in _MUSE_REPLAY_CHECKS
-        if world_size == 8 or case.id not in _MUSE_TP8_ONLY_CHECKS
+        if (world_size == 8 or case.id not in _MUSE_TP8_ONLY_CHECKS)
+        and (world_size == 4 or case.id not in _MUSE_TP4_ONLY_CHECKS)
     ],
 )
 def test_muse_collective_replay(check, backend, world_size):

@@ -2019,57 +2019,14 @@ class MuseIrisState:
         the owned-row window, so the first such batch would compile them while
         peers wait at entry. Covers each launch ``exit_wait=False`` reaches:
         the attention (8192) and expert (4096) reduce-scatters, the routed-sum
-        one with its write-through producer, both TP4 fused Lamport two-shot
-        routed-sum variants (all-reduce and owned reduce-scatter, compiled when
-        ``routed_twoshot_region`` is prepared; served TP4 heaps also pass
-        ``can_skip_owned_exit_waits(192)``), the expert TP route
+        one with its write-through producer, the expert TP route
         reduce-scatter, the BF16 and MXFP4 MoE-input gathers, and the row
         gather with and without a write-through source.
         """
         rows = _MUSE_OWNED_MIN_ROWS
-        device = self.all_reduce.device
-        if self.routed_twoshot_region is not None:
-            routed_rows = min(rows, self.routed_twoshot_max_rows)
-            routed_rows -= routed_rows % self.world_size
-            if routed_rows > 0:
-                dummy_routes = torch.empty(
-                    (routed_rows * _MUSE_TOPK, _MUSE_ROUTE_WIDTH),
-                    dtype=torch.bfloat16,
-                    device=device,
-                )
-                dummy_map = torch.empty(
-                    (routed_rows * _MUSE_TOPK,), dtype=torch.int32, device=device
-                )
-                dummy_weights = torch.empty(
-                    (routed_rows, _MUSE_TOPK), dtype=torch.float32, device=device
-                )
-                dummy_norm = torch.empty(
-                    (_MUSE_ROUTE_WIDTH,), dtype=torch.bfloat16, device=device
-                )
-                for reduce_scatter_only in (False, True):
-                    out_rows = (
-                        routed_rows // self.world_size
-                        if reduce_scatter_only
-                        else routed_rows
-                    )
-                    self._launch_routed_twoshot(
-                        dummy_routes,
-                        dummy_map,
-                        dummy_weights,
-                        dummy_norm,
-                        torch.empty(
-                            (out_rows, _MUSE_ROUTE_WIDTH),
-                            dtype=torch.bfloat16,
-                            device=device,
-                        ),
-                        routed_rows,
-                        1e-6,
-                        1.0,
-                        reduce_scatter_only=reduce_scatter_only,
-                        compile_only=True,
-                    )
         if not self.can_skip_owned_exit_waits(rows):
             return
+        device = self.all_reduce.device
         local_rows = triton.cdiv(rows, self.world_size)
         scratch = self.all_reduce.producer_pull.scratch
         for width, writes_through in ((8192, False), (4096, False), (4096, True)):
@@ -3215,10 +3172,51 @@ class MuseIrisState:
         )
         return output
 
+    def _warmup_routed_twoshot(self) -> None:
+        """Compile both TP4 fused Lamport two-shot routed-sum variants at startup."""
+        if self.routed_twoshot_region is None:
+            return
+        device = self.all_reduce.device
+        routed_rows = self.routed_twoshot_max_rows
+        dummy_routes = torch.empty(
+            (routed_rows * _MUSE_TOPK, _MUSE_ROUTE_WIDTH),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        dummy_map = torch.empty(
+            (routed_rows * _MUSE_TOPK,), dtype=torch.int32, device=device
+        )
+        dummy_weights = torch.empty(
+            (routed_rows, _MUSE_TOPK), dtype=torch.float32, device=device
+        )
+        dummy_norm = torch.empty(
+            (_MUSE_ROUTE_WIDTH,), dtype=torch.bfloat16, device=device
+        )
+        for reduce_scatter_only in (False, True):
+            out_rows = (
+                routed_rows // self.world_size if reduce_scatter_only else routed_rows
+            )
+            self._launch_routed_twoshot(
+                dummy_routes,
+                dummy_map,
+                dummy_weights,
+                dummy_norm,
+                torch.empty(
+                    (out_rows, _MUSE_ROUTE_WIDTH), dtype=torch.bfloat16, device=device
+                ),
+                routed_rows,
+                1e-6,
+                1.0,
+                reduce_scatter_only=reduce_scatter_only,
+                compile_only=True,
+            )
+
     def warmup_reduce_outputs(self) -> None:
         """Compile the two-shot pull that ``reduce_outputs`` takes between
-        the Lamport two-shot and owned-row windows, without running it."""
+        the Lamport two-shot and owned-row windows, and any prepared TP4 fused
+        routed two-shot variants, without running them."""
         self.reduction.warmup_pull_two_shot(self.gather.output)
+        self._warmup_routed_twoshot()
 
     def warmup_reduce_scatter_routed_rmsnorm_sum_all_gather(
         self, norm_weight: torch.Tensor, eps: float, weight_offset: float
