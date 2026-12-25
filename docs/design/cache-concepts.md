@@ -1023,13 +1023,34 @@ runs on the executor's write stream, ordered after the model executor's
 execution stream, where the forwards wrote the source pages. (Page zeroing
 likewise orders itself behind that stream inside `zero_cache_pages`; there is
 no caller-side fence to remember.)
+
+<a id="matched-prefix-exchange"></a>
+
+**Matched prefix exchange.** In an ordinary prefill with raw Host L2,
+a large eviction and a load can name the same local Device block in the
+same group. That block is already protected by the load: the scheduler
+never zeroes a load destination, and consumers wait for its layer. The
+executor fences unmatched stores before zeroing. After zeroing, a worker
+submits matched copies in layer order on the write and load streams.
+Each load tile waits for its own store event before overwriting those
+bytes. Different tiles can make progress in both directions. The worker
+publishes a layer event only after it has recorded the event, including
+for empty layers. The forward thread joins submission before another
+plan can reuse the streams. The two original ACKs still follow completion
+of their respective streams, including any unmatched rows.
+
+The exchange requires CUDA batch copy support and disjoint Host input and
+output blocks. Siblings may share a parent only within one group. Small transfers, plans with block copies, snapshots or
+restores, pinned writes, cooperative forwards, peer transfers and observed
+cache operations retain the ordinary ordering below.
+
 Each op says how the scheduler guards its Device sources
 (`source_pinned`, see `scheduler.md` §2). A pinned op's sources stay cached
 and unevictable until the ACK, so its copy overlaps page zeroing and ordinary
 forwards without fencing them (cooperative all-SM forwards fence pending
 kernel-IO writes before launch below). An unpinned op's sources (a retraction image's
 pages, or what an admission or a restore evicted under the write-back policy)
-may be re-granted in the same plan, so it is launched first and the fence
+may be re-granted in the same plan. Except for the matched prefix exchange above, it is launched first and the fence
 stream the caller names --
 the default stream, where the plan's page zeroing runs -- waits on its
 completion event before the zeroing is enqueued — the zeroing, load-backs,
@@ -3052,9 +3073,9 @@ victim table's, plus whatever such a skew left in it.
 **No rank reads or writes another rank's Device KV.** A page an eviction
 write-back copies may be granted again in the same plan -- zeroed, loaded
 into, written by the forward -- and each rank orders its own copies ahead of
-all of that with one store fence on its default stream
+all of that with a store fence on its default stream or, for a matched prefix exchange, the load wait on every consumer
 (`HostCacheExecutor.submit_write_backs`); a rank holding no row of an op
-still records the fence and acknowledges the op. One fence per rank is enough
+still records the fence and acknowledges the op. Rank-local ordering is enough
 because every path keeps three invariants:
 
 1. Every KV write is the owner's: the attention prologue's owner-masked

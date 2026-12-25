@@ -629,7 +629,7 @@ class DeviceHandle:
         (``state_folds``: the pages a retraction publishes and, unless its
         image is refused, images; with peers, ``state_commit_fence`` is
         acknowledged behind the folds, so a peer pins those pages only then),
-        then the Host-bound stores
+        then the Host-bound stores (except matched tiles described below)
         (``WriteBackOp`` and ``SnapshotOp``: the
         stream-ordered ones -- a retraction image's two legs (the L2
         write-back of the victim's hash-complete pages, the snapshot store of
@@ -658,7 +658,16 @@ class DeviceHandle:
         publish on the control thread off the forward queue.) The loop hands
         the round over and does not branch on it.
 
-        A store's ``request_pool_index`` names the victim's slot, which the
+        In a matched prefix exchange, only unmatched evictions fence the
+        default stream before zeroing. Matched destinations are never
+        zeroed. After zeroing, each load tile waits for its own store before
+        overwriting the old bytes. The forward waits at the layer consumers.
+        The l2-duplex worker submits CUDA copies and records events while
+        the forward runs. The forward thread joins the submission task
+        before returning so the next plan can reuse both streams safely.
+        Snapshot stores always keep the original fence.
+
+        A snapshot store's ``request_pool_index`` names the victim's slot, which the
         scheduler frees in the same plan build: the slot's next owner first
         writes it in a forward, and every forward of this plan is enqueued
         behind the store fence, so the slot-state export reads the victim's
@@ -758,6 +767,42 @@ class DeviceHandle:
             done = Cache.StateCommitDoneEvent()
             done.op_id = fence
             self._state_commits.push(committed, done)
+        if (
+            l2 is not None
+            and cache_ops
+            and planned is not None
+            and self._role is DeviceRole.PLAIN
+            and self._peer_outbox is None
+            and remote_prefill is None
+            and not copies
+            and not folds
+            and fence is None
+            and not self._fence_l2_transfers_before_forward
+        ):
+            from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+
+            if (
+                isinstance(l2, HostCacheExecutor)
+                and planned.forward_op is not None
+                and planned.forward_op.num_extends()
+            ):
+                duplex = l2.plan_duplex(cache_ops)
+                if duplex is not None:
+                    # A load destination is never zeroed. Only its old bytes
+                    # can be saved behind the layer's existing load wait.
+                    executor.default_stream.wait_stream(executor.execution_stream)
+                    l2.fence_unpaired(
+                        duplex,
+                        prerequisite_stream=executor.execution_stream,
+                        fence_stream=executor.default_stream,
+                    )
+                    if pages:
+                        executor.zero_cache_pages(pages)
+                    with l2.duplex_load(
+                        duplex, prerequisite_stream=executor.default_stream
+                    ):
+                        return self._launch_forward(planned)
+
         if l2 is not None and cache_ops:
             # Ahead of the zeroing: a stream-ordered store's sources may be
             # this very plan's pages_to_zero, and its fence lands on the
