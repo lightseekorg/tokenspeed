@@ -8,6 +8,14 @@ Portable Triton implements QK normalization together with RoPE for complete
 cross-vendor coverage. More specialized solutions may replace that kernel when
 their shape and backend traits match.
 
+## Vocabulary-shard gather (`vocab_shard_embedding`)
+
+One gather resolves a vocabulary shard's mask, local index and the zero rows
+of other shards' ids; the caller owns the collective that sums the shards.
+With `out` (a contiguous `[*ids.shape, D]` tensor of the weight's dtype) the
+rows land in caller memory, such as an all-reduce's producer-direct buffer
+(`VocabParallelEmbedding`), so the reduction reads them in place.
+
 ## Host-table row gathers (`host_gather.py`)
 
 `uint8_row_gather` and `mxfp8_row_gather` read rows of a table kept in pinned,
