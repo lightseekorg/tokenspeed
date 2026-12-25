@@ -42,6 +42,7 @@ from tokenspeed_kernel.ops.gemm import (
 from tokenspeed_kernel.ops.gemm.deepgemm import prepare_deepgemm_fp8_weight
 from tokenspeed_kernel.ops.quantization import (
     quantize_fp8,
+    silu_and_mul_quantize_fp8_group32,
     silu_and_mul_quantize_fp8_group128,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
@@ -423,8 +424,9 @@ class Fp8LinearMethod(LinearMethodBase):
         Where a [128, 128] FP32 block-scale GEMM quantizes the BF16 rows
         itself (``has_swiglu_mm_fp8_blockscale``), it applies the SwiGLU to
         them too, one kernel in all. Otherwise, where the layer takes
-        producer-quantized rows (``takes_group_fp8_rows``), one kernel
-        computes the activation and its group-128 codes."""
+        producer-quantized rows (``takes_group_fp8_rows`` or
+        ``takes_group32_fp8_rows``), one kernel computes the activation and
+        its codes."""
         if (
             isinstance(activation, SiluAndMul)
             and bias is None
@@ -440,12 +442,15 @@ class Fp8LinearMethod(LinearMethodBase):
             and x.ndim == 2
             and x.dtype == torch.bfloat16
             and x.stride(-1) == 1
-            and takes_group_fp8_rows(layer, x.shape[0])
         ):
-            codes, scales = silu_and_mul_quantize_fp8_group128(
-                x, activation.swiglu_limit
-            )
-            return self._apply_block(layer, codes, bias, scales, x.dtype, None)
+            quantize = None
+            if takes_group_fp8_rows(layer, x.shape[0]):
+                quantize = silu_and_mul_quantize_fp8_group128
+            elif takes_group32_fp8_rows(layer):
+                quantize = silu_and_mul_quantize_fp8_group32
+            if quantize is not None:
+                codes, scales = quantize(x, activation.swiglu_limit)
+                return self._apply_block(layer, codes, bias, scales, x.dtype, None)
         return self.apply(layer, activation(x), bias)
 
     def apply(
@@ -675,6 +680,20 @@ def takes_group_fp8_rows(layer: torch.nn.Module, rows: int) -> bool:
     return (
         rows >= _PRODUCER_FP8_MIN_ROWS
         and _has_fp32_block_scales(layer)
+        and current_platform().is_cdna4
+    )
+
+
+def takes_group32_fp8_rows(layer: torch.nn.Module) -> bool:
+    """Whether ``layer`` reads E4M3 rows with canonical group-32 UE8M0 scales:
+    a [1, 32] block-FP8 linear on gfx950 without prepacked weight scales."""
+    method = layer.quant_method
+    return (
+        isinstance(method, Fp8LinearMethod)
+        and method.block_quant
+        and method.prepared_weight_scales is None
+        and list(method.quant_config.weight_block_size) == [1, 32]
+        and layer.weight_scale_inv.dtype == torch.uint8
         and current_platform().is_cdna4
     )
 

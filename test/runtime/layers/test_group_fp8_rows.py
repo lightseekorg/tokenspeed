@@ -43,25 +43,27 @@ def gfx950():
         pytest.skip("producer-quantized block-FP8 rows are selected on gfx950")
 
 
-def _linear(monkeypatch, n: int, k: int):
+def _linear(monkeypatch, n: int, k: int, ue8m0: bool = False):
     from tokenspeed.runtime.layers.linear import ReplicatedLinear
-    from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
+    from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config, Mxfp8Config
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     monkeypatch.setitem(global_server_args_dict, "dense_gemm_backend", "auto")
     torch.manual_seed(0)
-    config = Fp8Config(
+    config = (Mxfp8Config if ue8m0 else Fp8Config)(
         is_checkpoint_fp8_serialized=True,
         activation_scheme="dynamic",
-        weight_block_size=[128, 128],
+        weight_block_size=[1, 32] if ue8m0 else [128, 128],
     )
     layer = ReplicatedLinear(k, n, bias=False, quant_config=config).cuda()
     layer.weight.data.copy_(
         (torch.randn(n, k, device="cuda") * 0.02).to(torch.float8_e4m3fn)
     )
-    layer.weight_scale_inv.data.copy_(
-        torch.rand(layer.weight_scale_inv.shape, device="cuda") * 0.02 + 0.001
-    )
+    scales = layer.weight_scale_inv.data
+    if ue8m0:
+        scales.random_(118, 124)
+    else:
+        scales.copy_(torch.rand(scales.shape, device="cuda") * 0.02 + 0.001)
     layer.quant_method.process_weights_after_loading(layer)
     return layer
 
@@ -166,6 +168,25 @@ def test_swiglu_rows_feed_the_down_projection_in_one_launch(monkeypatch, m):
         assert torch.equal(actual, apply_on_rows(layer, activated, None))
     expected = apply_on_rows(layer, activated, _group_rows(activated))
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("m", [1, 4, 64, 128])
+def test_swiglu_group32_rows_equal_the_two_launches(monkeypatch, m):
+    from tokenspeed.runtime.layers.activation import SiluAndMul
+
+    # GLM-5.4's shared expert down projection at TP8.
+    layer = _linear(monkeypatch, 6144, 256, ue8m0=True)
+    activation = SiluAndMul(None)
+    gate_up = (torch.randn(m, 512, device="cuda") * 3).bfloat16()
+    gate_up[0, :32] = 0
+    layer.forward_with_activation(gate_up, activation)
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        actual, _ = layer.forward_with_activation(gate_up, activation)
+        torch.cuda.synchronize()
+    launched = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    assert any("silu_and_mul_fp8_group32" in name for name in launched), launched
+    assert not any("quantize" in name for name in launched), launched
+    assert torch.equal(actual, layer(activation(gate_up))[0])
 
 
 def test_only_float32_block_scaled_linears_take_producer_rows(monkeypatch):
