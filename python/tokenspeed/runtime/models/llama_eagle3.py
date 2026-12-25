@@ -27,10 +27,10 @@ path from the original implementation.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
-from transformers import LlamaConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import (
@@ -61,6 +61,10 @@ from tokenspeed.runtime.models.base import (
 )
 from tokenspeed.runtime.models.llama import LlamaAttention as BaseLlamaAttention
 from tokenspeed.runtime.utils import add_prefix, get_colorful_logger
+
+if TYPE_CHECKING:
+    from transformers import LlamaConfig
+
 
 logger = get_colorful_logger(__name__)
 

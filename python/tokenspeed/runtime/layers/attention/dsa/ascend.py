@@ -23,12 +23,12 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention.prologue import latent_store
 from torch import nn
 from torch.nn import functional as F
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_ops import all_gather
@@ -49,6 +49,9 @@ from tokenspeed.runtime.models.deepseek_v3 import (
 )
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
 
 
 class AscendDSAIndexer(nn.Module):

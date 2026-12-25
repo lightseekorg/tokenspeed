@@ -24,6 +24,8 @@
 
 """Fused operators for activation layers."""
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -41,6 +43,114 @@ from tokenspeed.runtime.utils.triton import tl, triton
 _is_amd = current_platform().is_amd
 
 logger = get_colorful_logger(__name__)
+
+
+class _GELUActivation(torch.nn.Module):
+    def __init__(self, *, use_python: bool = False) -> None:
+        super().__init__()
+        self.use_python = use_python
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_python:
+            return x * 0.5 * (1.0 + torch.erf(x / math.sqrt(2.0)))
+        return torch.nn.functional.gelu(x)
+
+
+class _TanhGELUActivation(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (
+            0.5
+            * x
+            * (
+                1.0
+                + torch.tanh(
+                    math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))
+                )
+            )
+        )
+
+
+class _PytorchGELUTanh(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.gelu(x, approximate="tanh")
+
+
+class _FastGELUActivation(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return 0.5 * x * (1.0 + torch.tanh(x * 0.7978845608 * (1.0 + 0.044715 * x * x)))
+
+
+class _ClippedGELUActivation(torch.nn.Module):
+    def __init__(self, min_value: float, max_value: float) -> None:
+        super().__init__()
+        if min_value > max_value:
+            raise ValueError(
+                f"min should be < max (got min: {min_value}, max: {max_value})"
+            )
+        self.min_value = min_value
+        self.max_value = max_value
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.clip(torch.nn.functional.gelu(x), self.min_value, self.max_value)
+
+
+class _QuickGELUActivation(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.sigmoid(1.702 * x)
+
+
+class _ReluSquaredActivation(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.square(torch.nn.functional.relu(x))
+
+
+class _SqrtSoftplusActivation(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.softplus(x).sqrt()
+
+
+class _LaplaceActivation(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        normalized = (x - 0.707107) / (0.282095 * math.sqrt(2.0))
+        return 0.5 * (1.0 + torch.erf(normalized))
+
+
+_ACTIVATION_FACTORIES: dict[str, Callable[[], torch.nn.Module]] = {
+    "gelu": _GELUActivation,
+    "gelu_10": lambda: _ClippedGELUActivation(-10, 10),
+    "gelu_fast": _FastGELUActivation,
+    "gelu_new": _TanhGELUActivation,
+    "gelu_python": lambda: _GELUActivation(use_python=True),
+    "gelu_pytorch_tanh": _PytorchGELUTanh,
+    "gelu_python_tanh": _TanhGELUActivation,
+    "gelu_accurate": _TanhGELUActivation,
+    "hardswish": torch.nn.Hardswish,
+    "laplace": _LaplaceActivation,
+    "leaky_relu": torch.nn.LeakyReLU,
+    "linear": torch.nn.Identity,
+    "mish": torch.nn.Mish,
+    "quick_gelu": _QuickGELUActivation,
+    "relu": torch.nn.ReLU,
+    "relu2": _ReluSquaredActivation,
+    "relu6": torch.nn.ReLU6,
+    "sigmoid": torch.nn.Sigmoid,
+    "silu": torch.nn.SiLU,
+    "sqrtsoftplus": _SqrtSoftplusActivation,
+    "swish": torch.nn.SiLU,
+    "tanh": torch.nn.Tanh,
+    "prelu": torch.nn.PReLU,
+}
+
+
+def get_activation(name: str) -> torch.nn.Module:
+    """Instantiate an activation module by its config name."""
+    factory = _ACTIVATION_FACTORIES.get(name)
+    if factory is None:
+        raise KeyError(
+            f"function {name} not found in activation mapping "
+            f"{sorted(_ACTIVATION_FACTORIES)}"
+        )
+    return factory()
 
 
 class SiluAndMul(torch.nn.Module):

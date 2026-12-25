@@ -23,10 +23,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import (
@@ -55,6 +55,9 @@ from tokenspeed.runtime.models.glm5 import (
     load_fused_indexer_projection,
     pad_fused_qkv_a_proj_weight_for_fp8_blockscale,
 )
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
 
 
 class GlmMoeDsaModelNextN(DeepseekModelNextN):
