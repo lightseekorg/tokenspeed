@@ -42,6 +42,8 @@ for pat in "${AMD_RUNNER_LABEL_PATTERNS[@]}"; do
     fi
 done
 
+source "${SCRIPT_DIR}/install_cuda_deps.sh"
+
 # ============================================================
 # Configuration
 # ============================================================
@@ -58,30 +60,6 @@ CUDA_REQ="${WORKSPACE}/tokenspeed-kernel/python/requirements/cuda.txt"
 configure_package_cache
 configure_nvcc_cache
 show_nvcc_cache_stats before
-
-# Wrap pip install in a retry loop. PyPI's CDN occasionally returns a
-# bad Content-Type for /simple/<pkg>/ pages (most recently observed for
-# starlette on 2026-04-30); pip silently skips those pages, fails to
-# find any version, and the resolver gives up. pip's own --retries flag
-# does not retry past that warning, so we wrap the whole invocation.
-pip_install_with_retry() {
-    local max_attempts=5
-    local attempt=1
-    local delay=10
-    while [ "${attempt}" -le "${max_attempts}" ]; do
-        if "$@"; then
-            return 0
-        fi
-        if [ "${attempt}" -eq "${max_attempts}" ]; then
-            echo "pip install failed after ${max_attempts} attempts: $*" >&2
-            return 1
-        fi
-        echo "pip install attempt ${attempt}/${max_attempts} failed; retrying in ${delay}s..." >&2
-        sleep "${delay}"
-        attempt=$((attempt + 1))
-        delay=$((delay * 2))
-    done
-}
 
 run_as_root() {
     if [ "$(id -u)" -eq 0 ]; then
@@ -118,21 +96,7 @@ ensure_flashinfer_jit_cache() {
         return 0
     fi
 
-    local wheel_url
-    wheel_url="$(python3 "${SCRIPT_DIR}/flashinfer_jit_cache_installer.py" \
-        --requirements "${CUDA_REQ}" \
-        --cuda-index "${CUINDEX}")"
-    if [ -z "${wheel_url}" ]; then
-        return 0
-    fi
-
-    # Since 0.7.0 the pinned wheel depends on separate architecture providers.
-    local index_url="https://flashinfer.ai/whl/cu${CUINDEX}"
-    if [[ "${wheel_url}" == */nightly-v* ]]; then
-        index_url="https://flashinfer.ai/whl/nightly/cu${CUINDEX}"
-    fi
-    pip_install_with_retry pip3 install --break-system-packages \
-        --force-reinstall --index-url "${index_url}" "${wheel_url}"
+    install_flashinfer_jit_cache "${CUDA_REQ}" "${CUINDEX}"
 }
 
 echo "=========================================="
@@ -146,17 +110,7 @@ echo "=========================================="
 echo "=== Step 1: Determine CUDA index and architecture ==="
 TORCH_CUDA_VERSION="$(python3 -c \
     'import torch; print(torch.version.cuda or "")' 2>/dev/null || true)"
-case "${TORCH_CUDA_VERSION}" in
-    12.9*) CUINDEX=129 ;;
-    13.0*) CUINDEX=130 ;;
-    *)
-        case "${CUDA_VERSION}" in
-            12.9*) CUINDEX=129 ;;
-            13.0*) CUINDEX=130 ;;
-            *)     CUINDEX=130 ;;
-        esac
-        ;;
-esac
+CUINDEX="$(cuda_wheel_index "${TORCH_CUDA_VERSION}" "${CUDA_VERSION}" "${TOKENSPEED_CI_TORCH_CUDA:-}")"
 echo "PyTorch CUDA version: ${TORCH_CUDA_VERSION:-unknown}"
 echo "PyTorch wheel index: cu${CUINDEX}"
 
@@ -177,8 +131,7 @@ else
     echo "apt packages already installed, skipping apt"
 fi
 echo "=== Step 2: Upgrade pip/setuptools/wheel ==="
-python3 -m pip install --upgrade --ignore-installed --break-system-packages \
-    pip setuptools wheel
+upgrade_cuda_build_tools
 
 # ============================================================
 # Step 3: Sync FlashInfer JIT cache on Blackwell runners
@@ -206,8 +159,7 @@ if [[ "${FLASHINFER_PIN_VERSION}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.dev([0-9]{8})$ ]
         "${NIGHTLY_WHEEL}" "${NIGHTLY_CUBIN_WHEEL}"
 fi
 cd ${WORKSPACE}
-export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cu${CUINDEX}"
-pip_install_with_retry pip3 install -r "${CUDA_REQ}" --no-build-isolation
+install_cuda_requirements "${CUDA_REQ}" "${CUINDEX}"
 TOKENSPEED_KERNEL_BACKEND=cuda FLASHINFER_CUDA_ARCH_LIST="${FI_ARCH}" \
 pip_install_with_retry pip3 install tokenspeed-kernel/python/ --no-build-isolation -v
 show_nvcc_cache_stats after

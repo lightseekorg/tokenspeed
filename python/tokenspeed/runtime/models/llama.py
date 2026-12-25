@@ -52,7 +52,7 @@ from tokenspeed.runtime.models.utils import (
 from tokenspeed.runtime.utils import add_prefix
 
 if TYPE_CHECKING:
-    from transformers import LlamaConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as LlamaConfig
 
 
 class LlamaAttention(nn.Module):
