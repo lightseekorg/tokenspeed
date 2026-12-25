@@ -22,6 +22,7 @@
 model config, the process groups, the request length limits and the C++
 scheduler's config. The native host runs these steps during rank startup."""
 
+import importlib.metadata
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -216,6 +217,13 @@ def configured_archive(*, rank: int | None = None) -> "GraphArchive | None":
     )
 
 
+def _package_version(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 def initialize_archive(archive: "GraphArchive", args: ServerArgs) -> None:
     if args.enable_memory_saver:
         raise ValueError("Prefill graph archives do not support memory saver")
@@ -256,6 +264,7 @@ def initialize_archive(archive: "GraphArchive", args: ServerArgs) -> None:
         )
     archive.initialize(
         {
+            "tokenspeed": _package_version("tokenspeed"),
             "model": args.model,
             "revision": args.revision,
             "dtype": args.dtype,

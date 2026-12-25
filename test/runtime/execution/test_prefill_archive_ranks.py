@@ -23,6 +23,7 @@
 import importlib.util
 import os
 import sys
+import time
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -81,6 +82,109 @@ def _rank(rank, rendezvous):
 
 def test_prefill_archive_rank_agreement(tmp_path):
     mp.spawn(_rank, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
+
+
+class _StubBackend:
+    def __init__(self, root: Path):
+        self.root = root
+
+    def offset(self) -> int:
+        return 0
+
+    def save(self, graphs: list, variant_index: int) -> list[str | None]:
+        return [None]
+
+
+class _StubCapture:
+    def __init__(self, *, has_waits: bool):
+        self.graphs = []
+        self.segment_waits = [(("wait", 0),)] if has_waits else []
+
+    def recording(self, _backend):
+        return nullcontext()
+
+    def eager_calls(self, _module_paths: dict[int, str]) -> list[dict]:
+        return []
+
+
+class _StubWarmup:
+    segments: list = []
+
+
+def _capture_failure_rank(rank: int, root: Path):
+    from tokenspeed_kernel.graph_archive import GraphArchive
+
+    from tokenspeed.runtime.execution.prefill_graph_archive import (
+        PrefillArchive,
+        _Variant,
+    )
+
+    dist.init_process_group(
+        "gloo",
+        init_method=(root / "gloo").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=10),
+    )
+    group = dist.group.WORLD
+    try:
+        x = torch.zeros(4)
+        out = torch.zeros(4)
+        archive = PrefillArchive(
+            GraphArchive(root / "graphs", rank=rank, loading=False),
+            torch.nn.Identity(),
+            x,
+            [(4, None)],
+            1,
+            group=group,
+        )
+        archive.backend = _StubBackend(root)
+        variant = _Variant(tokens=4, bs=1, begin=0)
+
+        # A failure inside record() must propagate locally without waiting in
+        # check_archive_ranks for a peer that may be blocked in a device collective.
+        done = root / "mid_capture_raised"
+        if rank == 1:
+
+            def fail_mid_capture():
+                raise RuntimeError("mid-capture failure")
+
+            with pytest.raises(RuntimeError, match="mid-capture failure"):
+                archive.capture_or_restore(
+                    _StubCapture(has_waits=False),
+                    _StubWarmup(),
+                    variant,
+                    [out],
+                    fail_mid_capture,
+                    nullcontext(),
+                )
+            done.write_text("ok")
+        else:
+            deadline = time.monotonic() + 5.0
+            while not done.exists():
+                assert time.monotonic() < deadline, "peer blocked in rank check"
+                time.sleep(0.01)
+        dist.barrier(group=group)
+
+        # Post-capture local validation errors must still be reported to peers.
+        with pytest.raises(
+            ValueError,
+            match="layerwise waits" if rank == 1 else "rejected on rank 1 at capture",
+        ):
+            archive.capture_or_restore(
+                _StubCapture(has_waits=rank == 1),
+                _StubWarmup(),
+                variant,
+                [out],
+                lambda: (out, None),
+                nullcontext(),
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_capture_failure_does_not_block_in_rank_check(tmp_path):
+    mp.spawn(_capture_failure_rank, args=(tmp_path,), nprocs=2)
 
 
 def _run_sum(rank, root, mode):

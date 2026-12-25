@@ -246,14 +246,15 @@ class PrefillArchive:
                     views = [buf[: step["tokens"]] for buf in outputs]
                     return (views[0], views[1:] or None), step
 
-        with check_archive_ranks(self.group, "capture"), cap.recording(self.backend):
+        with cap.recording(self.backend):
             with observer:
                 output = record()
-            if step is not None:
-                self.backend.release_snapshots(cap.graphs)
-                check_match(self.backend.offset(), step["recorded"], "recapture")
-                return output, step
-            return output, self._save(cap, variant, prepared)
+            with check_archive_ranks(self.group, "capture"):
+                if step is not None:
+                    self.backend.release_snapshots(cap.graphs)
+                    check_match(self.backend.offset(), step["recorded"], "recapture")
+                    return output, step
+                return output, self._save(cap, variant, prepared)
 
     def _save(
         self, cap: _ArchiveCapture, variant: _Variant, prepared: dict

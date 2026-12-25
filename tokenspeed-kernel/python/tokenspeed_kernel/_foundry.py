@@ -27,8 +27,17 @@ import os
 from pathlib import Path
 
 import torch
-from tokenspeed_kernel._foundry_communication import capture_prefix, captured_workspace
-from tokenspeed_kernel.graph_archive import GraphArchive
+from tokenspeed_kernel._foundry_communication import (
+    capture_prefix,
+    captured_workspace,
+    peer_memory_ranges,
+    track_peer_memory,
+)
+from tokenspeed_kernel.graph_archive import (
+    GraphArchive,
+    build_package_versions,
+    cuda_driver_version,
+)
 
 _BASE = 0x3F0000000000
 
@@ -60,11 +69,15 @@ def initialize(archive: GraphArchive, launch: dict) -> None:
             "version": 2,
             "torch": torch.__version__,
             "cuda": torch.version.cuda,
+            "driver": cuda_driver_version(),
             "device": torch.cuda.get_device_name(),
             "foundry": foundry.__version__,
+            "packages": build_package_versions(),
             "launch": launch,
         }
     )
+    if archive.rank is not None and not archive.loading:
+        track_peer_memory()
     if archive.loading:
         foundry.set_skip_fatbin_processing(True)
         if not archive.needs_layout_selection:
@@ -118,7 +131,9 @@ class FoundrySegments:
             _release_capture_snapshots(graph)
             paths.append(path)
         if self.archive.rank is not None:
-            self._workspaces.append(captured_workspace(self.root, paths))
+            self._workspaces.append(
+                captured_workspace(self.root, paths, peer_ranges=peer_memory_ranges())
+            )
         return paths
 
     def restore_start(self, variants: int, *, eager_indices: set[int]) -> int:

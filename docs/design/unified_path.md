@@ -1006,7 +1006,8 @@ the loader releases its build state.
 TP ranks agree on the save ID, plan, warmup count and restore boundary
 before starting collective forwards. All ranks recapture through the last
 incompatible variant to preserve allocation order. Captured NCCL kernels,
-events and mismatched MNNVL workspace addresses require recapture. Restored
+events, unverified peer or symmetric-memory accesses and mismatched MNNVL
+workspace addresses require recapture. Restored
 MNNVL kernels use the current peer table at the recorded address. A shared
 NCCL sum can instead run between segments using the live communicator and
 the same tensor address. Restoring a variant without a captured collective

@@ -23,7 +23,11 @@
 from dataclasses import replace
 
 import pytest
-from tokenspeed_kernel.graph_archive import GraphArchive
+from tokenspeed_kernel.graph_archive import (
+    GraphArchive,
+    build_package_versions,
+    cuda_driver_version,
+)
 from tokenspeed_kernel.platform import Platform
 
 
@@ -96,3 +100,40 @@ def test_collection_selects_exact_layout_before_reading_segments(tmp_path):
     reader.open(launch)
     with pytest.raises(ValueError, match="found 2"):
         reader.select_layout(layout, offset=80, ranges=ranges)
+
+
+def test_archive_rejects_changed_build_or_driver(tmp_path):
+    root = tmp_path / "graphs"
+    driver = cuda_driver_version()
+    packages = build_package_versions()
+    assert driver is None or isinstance(driver, str)
+    assert all(isinstance(k, str) and isinstance(v, str) for k, v in packages.items())
+
+    launch = {
+        "version": 2,
+        "driver": driver or "580.0.0",
+        "packages": {**packages, "tokenspeed-kernel": "0.1.0"},
+        "launch": {"tokenspeed": "0.1.1", "model": "small"},
+    }
+    writer = GraphArchive(root, loading=False)
+    writer.open(launch)
+    writer.publish()
+
+    reader = GraphArchive(root, loading=True)
+    reader.open(launch)
+    with pytest.raises(ValueError, match="configuration"):
+        reader.open({**launch, "driver": "580.99.99"})
+    with pytest.raises(ValueError, match="configuration"):
+        reader.open(
+            {
+                **launch,
+                "packages": {**launch["packages"], "tokenspeed-kernel": "0.1.1"},
+            }
+        )
+    with pytest.raises(ValueError, match="configuration"):
+        reader.open(
+            {
+                **launch,
+                "launch": {**launch["launch"], "tokenspeed": "0.1.2"},
+            }
+        )

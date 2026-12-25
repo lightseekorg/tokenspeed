@@ -22,7 +22,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
+import importlib.metadata
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,6 +34,54 @@ from tokenspeed_kernel.platform import current_platform
 
 if TYPE_CHECKING:
     from tokenspeed_kernel._foundry import FoundrySegments
+
+_BUILD_PACKAGES = (
+    "tokenspeed-kernel",
+    "tokenspeed-mla",
+    "flashinfer-python",
+    "flashinfer-cubin",
+    "flashinfer-jit-cache",
+    "tokenspeed-triton",
+    "triton",
+    "nvidia-cutlass-dsl",
+    "nvidia-cutlass-dsl-libs-cu13",
+)
+
+
+def cuda_driver_version() -> str | None:
+    """Return the active NVIDIA driver version string, or None when unavailable."""
+    for path, prefix in (
+        (Path("/sys/module/nvidia/version"), ""),
+        (Path("/proc/driver/nvidia/version"), "NVRM version:"),
+    ):
+        try:
+            for line in path.read_text().splitlines():
+                if not prefix:
+                    version = line.strip()
+                    if version:
+                        return version
+                elif line.startswith(prefix):
+                    return line.strip()
+        except OSError:
+            continue
+    try:
+        version = ctypes.c_int()
+        if ctypes.CDLL("libcuda.so.1").cuDriverGetVersion(ctypes.byref(version)) == 0:
+            return str(version.value)
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def build_package_versions() -> dict[str, str]:
+    """Return installed versions of kernel and compiler packages that emit device code."""
+    versions: dict[str, str] = {}
+    for name in _BUILD_PACKAGES:
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return versions
 
 
 def _checksums(root: Path) -> dict[str, str]:
