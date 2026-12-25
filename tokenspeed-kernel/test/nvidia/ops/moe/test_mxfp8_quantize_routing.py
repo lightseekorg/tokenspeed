@@ -188,6 +188,9 @@ def test_quantize_matches_flashinfer_byte_for_byte(rows, hidden, strided):
         (1024, 16, 896, 0, 896, 32),
         (2048, 16, 896, 0, 896, 64),
         (2048, 16, 896, 448, 448, 32),
+        # A route tile that is not a power of two, in one pass and in two.
+        (512, 16, 896, 0, 896, 192),
+        (1024, 16, 896, 0, 896, 192),
         (64, 8, 256, 64, 64, 16),
         (33, 6, 128, 0, 128, 8),
     ],
@@ -220,6 +223,7 @@ def test_routing_slot_matches_reference_plan(
         (512, 896, 0, 896, 32),
         (512, 896, 0, 896, 8),
         (1024, 896, 0, 896, 32),
+        (1024, 896, 0, 896, 192),
         (448, 256, 64, 64, 8),
     ],
 )

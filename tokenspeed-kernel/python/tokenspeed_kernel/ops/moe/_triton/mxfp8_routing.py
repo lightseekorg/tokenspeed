@@ -108,6 +108,7 @@ def _route_plan_block(
     NUM_LOCAL: tl.constexpr,
     BLOCK_LOCAL: tl.constexpr,
     TILE: tl.constexpr,
+    BLOCK_TILE: tl.constexpr,
     BLOCK_TOKENS: tl.constexpr,
     BLOCK_ROUTES: tl.constexpr,
     OWN_ROUTES: tl.constexpr,
@@ -173,12 +174,12 @@ def _route_plan_block(
     expert_ctas = (expert_count + TILE - 1) // TILE
     expert_first_cta = tl.gather(first_cta, index, 0)
     # The padding rows of each live tile read -1, as flashinfer's routing writes them.
-    pad = tl.arange(0, TILE)
+    pad = tl.arange(0, BLOCK_TILE)
     tl.store(
         permuted_to_token
         + (expert_first_cta * TILE + expert_count)[:, None]
         + pad[None, :],
-        tl.full([EXPERTS_PER_PROGRAM, TILE], -1, tl.int32),
+        tl.full([EXPERTS_PER_PROGRAM, BLOCK_TILE], -1, tl.int32),
         mask=is_local[:, None]
         & (pad[None, :] < (expert_ctas * TILE - expert_count)[:, None]),
     )
@@ -233,6 +234,7 @@ def _mxfp8_quantize_routing_kernel(
     NUM_LOCAL: tl.constexpr,
     BLOCK_LOCAL: tl.constexpr,
     TILE: tl.constexpr,
+    BLOCK_TILE: tl.constexpr,
     BLOCK_TOKENS: tl.constexpr,
     BLOCK_ROUTES: tl.constexpr,
     OWN_ROUTES: tl.constexpr,
@@ -265,6 +267,7 @@ def _mxfp8_quantize_routing_kernel(
             NUM_LOCAL,
             BLOCK_LOCAL,
             TILE,
+            BLOCK_TILE,
             BLOCK_TOKENS,
             BLOCK_ROUTES,
             OWN_ROUTES,
@@ -395,6 +398,8 @@ def triton_mxfp8_quantize_routing(
         NUM_LOCAL=num_local_experts,
         BLOCK_LOCAL=triton.next_power_of_2(num_local_experts),
         TILE=tile,
+        # Route tiles need not be powers of two (FlashInfer tunes 192-row ones).
+        BLOCK_TILE=triton.next_power_of_2(tile),
         BLOCK_TOKENS=block_tokens,
         BLOCK_ROUTES=min(route_bucket, _ROUTE_PASS),
         OWN_ROUTES=triton.next_power_of_2(block_tokens * top_k),
