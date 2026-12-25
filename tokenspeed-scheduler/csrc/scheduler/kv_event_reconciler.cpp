@@ -284,6 +284,10 @@ void KvEventReconciler::registerTail(Request& request, std::span<const std::stri
                               .block_size = prefix_granularity_});
         return acquireBoundarySlot(tail.hash, std::move(descriptor), full_pages);
     });
+    // Deliberate fast path (skipping FNV-1a rehashing on already-registered
+    // tail boundaries): verify chain depth, tail length, and parent block hash
+    // rather than recomputing the block hash over tail tokens, relying on cache
+    // content-hash uniqueness.
     FatalCheck(boundary->depth == full_pages &&
                    boundary->stored->token_ids.size() == static_cast<std::size_t>(tail.tail_tokens) &&
                    (!have_parent_hash || boundary->stored->parent_block_hash == parent_hash),
