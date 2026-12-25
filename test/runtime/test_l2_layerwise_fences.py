@@ -900,17 +900,37 @@ def test_cooperative_forward_fences_kernel_l2_load_and_leaves_direct_dma_overlap
     [("mha", "full_attention", 1600), ("dsa", "full_attention", 1600)],
     indirect=True,
 )
-def test_duplex_preserves_the_evicted_page_and_loads_its_replacement(host_cache):
+@pytest.mark.parametrize("pd_prefill", [False, True], ids=["plain", "pd-prefill"])
+def test_duplex_preserves_the_evicted_page_and_loads_its_replacement(
+    host_cache, pd_prefill
+):
     """Read the replacement layer by layer, then reload the saved page elsewhere."""
     supports_duplex = pytest.importorskip(
         "tokenspeed_kernel.ops.kvcache.duplex"
     ).supports_duplex
 
+    from tokenspeed.runtime.execution.device import DeviceHandle
     from tokenspeed.runtime.execution.types import PlannedForward
+    from tokenspeed.runtime.pd.utils import StepCounter
 
     cache = host_cache
     if not supports_duplex(cache.arena.buffer.device):
         pytest.skip("requires CUDA batch copy")
+
+    class PrefillPeer:
+        mode = "prefill"
+
+    handle = cache.handle
+    counter = None
+    if pd_prefill:
+        handle = DeviceHandle(
+            cache.model_executor,
+            kv_transfer=PrefillPeer(),
+            host_cache_executor=cache.executor,
+            fence_l2_transfers_before_forward=False,
+        )
+        handle.bind_device_thread()
+        counter = StepCounter("cuda", torch.cuda.current_device())
 
     class Extend:
         def num_extends(self):
@@ -952,14 +972,17 @@ def test_duplex_preserves_the_evicted_page_and_loads_its_replacement(host_cache)
             old.extend(v.clone() for v in page(i, block))
     torch.cuda.synchronize()
 
-    def run(*args, **kwargs):
+    def run(*args, capture_next_input_ids, **kwargs):
         with torch.cuda.stream(cache.execution_stream):
             layer = 0
             for tracker, count in cache.executor._load_trackers:
                 for i in range(count):
                     tracker.wait_for_layer(i)
                     seen.extend(v.clone() for v in page(layer, 2))
+                    if counter is not None:
+                        counter.record_cache()
                     layer += 1
+        return capture_next_input_ids
 
     cache.model_executor.execute_forward_op = run
     store = cache.WriteBackOp(10, [cache.group], 2, 2)
@@ -972,15 +995,20 @@ def test_duplex_preserves_the_evicted_page_and_loads_its_replacement(host_cache)
     load.dst_pages = [list(range(2, n + 2))]
     load.src_pages = [list(range(1, n + 1))]
     load.group_ids = [[cache.group] * n]
-    cache.handle.execute(cache.ts.ExecutionPlan(), planned, cache_ops=[store, load])
+    captured = handle.execute(
+        cache.ts.ExecutionPlan(), planned, cache_ops=[store, load]
+    )
+    assert captured is pd_prefill
     torch.cuda.synchronize()
+    if counter is not None:
+        assert counter.h_ready_cache_step.item() == len(geometry.layer_slices)
     assert cache.executor._duplex_worker is not None
-    assert sorted(a.op_id for a in cache.handle.poll_cache_results()) == [10, 11]
+    assert sorted(a.op_id for a in handle.poll_cache_results()) == [10, 11]
     assert seen and all(torch.equal(a, b) for a, b in zip(seen, incoming, strict=True))
     check = cache.LoadBackOp(12, [cache.group] * 3, n + 1, 3)
     check.src_pages = [[n + 1, 2 * n, 2 * n + 1]]
     check.dst_pages = [[3, 4, 5]]
-    cache.handle.execute(cache.ts.ExecutionPlan(), None, cache_ops=[check])
+    handle.execute(cache.ts.ExecutionPlan(), None, cache_ops=[check])
     torch.cuda.synchronize()
     saved = [
         v
@@ -989,7 +1017,7 @@ def test_duplex_preserves_the_evicted_page_and_loads_its_replacement(host_cache)
         for v in page(i, block)
     ]
     assert all(torch.equal(a, b) for a, b in zip(saved, old, strict=True))
-    assert [a.op_id for a in cache.handle.poll_cache_results()] == [12]
+    assert [a.op_id for a in handle.poll_cache_results()] == [12]
 
 
 @pytest.mark.parametrize("io_backend", ["direct"])
