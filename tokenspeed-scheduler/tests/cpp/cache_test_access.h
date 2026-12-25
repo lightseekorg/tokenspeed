@@ -297,6 +297,8 @@ struct CacheCoordinatorTestAccess {
                 exp_has_dev.emplace(node, has_dev);
                 if (node->OnDisk() && any == 0) {
                     exp_orphans.insert(node);
+                } else if (node->prev_disk_orphan != nullptr || node->next_disk_orphan != nullptr) {
+                    mismatches.push_back("non-orphan retains disk_orphan pointers on " + node->hash.ToString());
                 }
                 if (node->AnyTierCheckpointsInSubtree() != any) {
                     mismatches.push_back("any_tier_checkpoints_in_subtree mismatch on " + node->hash.ToString());
@@ -326,12 +328,6 @@ struct CacheCoordinatorTestAccess {
             }
             if (seen_orphans != exp_orphans) {
                 mismatches.push_back("disk_orphan list disagrees with brute-force set");
-            }
-            for (const auto& [node, _] : exp_any) {
-                if (!exp_orphans.contains(node) &&
-                    (node->prev_disk_orphan != nullptr || node->next_disk_orphan != nullptr)) {
-                    mismatches.push_back("non-orphan retains disk_orphan pointers on " + node->hash.ToString());
-                }
             }
         }
         return mismatches;

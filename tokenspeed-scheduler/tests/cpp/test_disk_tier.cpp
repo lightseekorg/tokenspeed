@@ -5846,7 +5846,7 @@ TEST(DiskTierTest, LruModeHasZeroGdsSideEffectsAndSwitchesCleanlyToGds) {
     expect_lru_isolated();
 
     // Evict State from Host and Disk to leave Disk KV orphans while staying in LRU.
-    const CacheKey state_key = keys.back();
+    const CacheKey& state_key = keys.back();
     ASSERT_TRUE(coordinator.Disk().DropUnreadableEntry(state_key));
     ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, state_key));
     expect_lru_isolated();

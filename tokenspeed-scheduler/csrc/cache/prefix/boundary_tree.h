@@ -496,7 +496,7 @@ public:
     // checkpoint's residency; it must outlive every hold.
     BoundaryTree(Config config, CheckpointTree* checkpoints) : config_{config}, checkpoints_{checkpoints} {}
 
-    void SetGdsEnabled(bool enabled) noexcept {
+    void SetGdsEnabled(bool enabled) {
         _assert(!invalidating_disk_entries_, "cannot toggle GDS tracking during bulk Disk invalidation");
         if (gds_enabled_ == enabled) {
             return;

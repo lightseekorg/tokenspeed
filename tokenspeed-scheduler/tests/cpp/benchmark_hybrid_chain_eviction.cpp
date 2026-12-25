@@ -217,20 +217,19 @@ void Run(ChainEvictionMode mode, std::string_view mode_name, std::int32_t chain_
         const auto admit = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
                                              std::nullopt, std::nullopt, {}, {});
         Require(admit.has_value(), "suffix restore admission must fit without eviction");
-        coordinator.CacheCompletedBlocks(
-            suffix_tables,
-            RequestProgress{
-                .completed_pages =
-                    CompletedPages{
-                        .tokens = std::span{tokens},
-                        .prefix_hashes = std::span{hashes},
-                        .first_new_prefix_page = prefix_pages,
-                        .publish_state = has_state,
-                        .boundary_kind = CacheBoundaryKind::kEndpoint,
-                    },
-                .num_computed_tokens = chain_tokens,
-            },
-            older_epoch);
+        coordinator.CacheCompletedBlocks(suffix_tables,
+                                         RequestProgress{
+                                             .completed_pages =
+                                                 CompletedPages{
+                                                     .tokens = std::span{tokens},
+                                                     .prefix_hashes = std::span{hashes},
+                                                     .first_new_prefix_page = prefix_pages,
+                                                     .publish_state = has_state,
+                                                     .boundary_kind = CacheBoundaryKind::kEndpoint,
+                                                 },
+                                             .num_computed_tokens = chain_tokens,
+                                         },
+                                         older_epoch);
         coordinator.Free(suffix_tables);
         if (auto* ranker = coordinator.Store().GdsRanker()) {
             (void)ranker->SyncAndSnapshot();
@@ -251,8 +250,8 @@ void Run(ChainEvictionMode mode, std::string_view mode_name, std::int32_t chain_
             demands.push_back(GroupDemand{.table = &hit_tables[1], .extent = StateStep{StateStep::Kind::kKeep}});
         }
         auto probe = coordinator.Prober().ProbePrefix(std::span{hashes}.first(static_cast<std::size_t>(prefix_pages)));
-        const auto hit = coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt, std::nullopt,
-                                           {}, {});
+        const auto hit =
+            coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
         Require(hit.has_value() && hit->device_prefix_tokens == prefix_tokens,
                 "prefix touch must hit every leading page");
         coordinator.Free(hit_tables);

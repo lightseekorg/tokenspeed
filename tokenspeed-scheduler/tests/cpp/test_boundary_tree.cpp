@@ -723,6 +723,9 @@ void VerifyGdsOracle(const BoundaryTree& tree) {
         exp_has_dev.emplace(node, has_dev);
         if (node->OnDisk() && any == 0) {
             exp_orphans.insert(node);
+        } else {
+            EXPECT_EQ(node->prev_disk_orphan, nullptr) << node->hash.ToString();
+            EXPECT_EQ(node->next_disk_orphan, nullptr) << node->hash.ToString();
         }
         EXPECT_EQ(node->AnyTierCheckpointsInSubtree(), any) << node->hash.ToString();
         EXPECT_EQ(node->LowerTierCheckpointsInSubtree(), lower) << node->hash.ToString();
@@ -741,12 +744,6 @@ void VerifyGdsOracle(const BoundaryTree& tree) {
         prev = cur;
     }
     EXPECT_EQ(actual_orphans, exp_orphans);
-    for (const auto& [node, _] : exp_any) {
-        if (!exp_orphans.contains(node)) {
-            EXPECT_EQ(node->prev_disk_orphan, nullptr) << node->hash.ToString();
-            EXPECT_EQ(node->next_disk_orphan, nullptr) << node->hash.ToString();
-        }
-    }
 }
 
 TEST(BoundaryTreeTest, GdsSubtreeFieldsMatchBruteForceOracleAcrossAllTransitions) {
