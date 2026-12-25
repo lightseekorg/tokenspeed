@@ -1880,8 +1880,11 @@ def test_qsa_sparse_attention_blackwell_fp8_prefix_ends_at_last_valid_tile(
             bf16_kv: bool,
             sm_count: int,
             wide_cluster_capacity: int,
+            *,
+            heads_per_kv: int,
         ) -> tuple[int, int, int, bool]:
-            del num_rows, head_tiles_per_row, bf16_kv, sm_count, wide_cluster_capacity
+            del num_rows, head_tiles_per_row, bf16_kv
+            del sm_count, wide_cluster_capacity, heads_per_kv
             return launch[0], launch[1], 1, False
 
         monkeypatch.setattr(sparse_module, "_select_launch_config", select_config)
@@ -2344,8 +2347,11 @@ def test_qsa_sparse_attention_blackwell_changed_kv_replay(
         bf16_kv: bool,
         sm_count: int,
         wide_cluster_capacity: int,
+        *,
+        heads_per_kv: int,
     ) -> tuple[int, int, int, bool]:
-        del num_rows, head_tiles_per_row, bf16_kv, sm_count, wide_cluster_capacity
+        del num_rows, head_tiles_per_row, bf16_kv
+        del sm_count, wide_cluster_capacity, heads_per_kv
         return query_rows_per_cta, splits, bf16_smem_slots, bf16_async_ready
 
     monkeypatch.setattr(sparse_module, "_select_launch_config", select_config)
@@ -2444,8 +2450,11 @@ def test_qsa_sparse_attention_blackwell_large_kv_offsets(
         bf16_kv: bool,
         sm_count: int,
         wide_cluster_capacity: int,
+        *,
+        heads_per_kv: int,
     ) -> tuple[int, int, int, bool]:
-        del num_rows, head_tiles_per_row, bf16_kv, sm_count, wide_cluster_capacity
+        del num_rows, head_tiles_per_row, bf16_kv
+        del sm_count, wide_cluster_capacity, heads_per_kv
         # Two BF16 buffers keep lookahead prefetch active at the large addresses.
         slots = 2 if cache_dtype is torch.bfloat16 else 3
         return 1, splits, slots, cache_dtype is torch.bfloat16
