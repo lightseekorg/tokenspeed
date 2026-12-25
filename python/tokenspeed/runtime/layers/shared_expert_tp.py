@@ -32,7 +32,6 @@ from tokenspeed_kernel.ops.communication.trtllm import (
     trtllm_allgather,
     trtllm_reduce_scatter,
 )
-from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather_single, reduce_scatter
 from tokenspeed.runtime.distributed.mapping import DenseLayerMapping
@@ -109,7 +108,7 @@ class SharedExpertCommunication:
 
     def __init__(self, parallel, capacity, hidden, device, fused_rows):
         self.parallel, self.capacity, self.hidden = parallel, capacity, hidden
-        self.fused_rows = 0
+        self.fused_rows = fused_rows
         self.send = torch.empty(capacity, hidden, dtype=torch.bfloat16, device=device)
         self.received = torch.empty(
             parallel.tp_size * capacity, hidden, dtype=torch.bfloat16, device=device
@@ -120,19 +119,15 @@ class SharedExpertCommunication:
         host_span = group_host_span(parallel.tp_group)
         peer_access = host_span in (None, 1) or group_has_fabric(parallel.tp_group)
         if (
-            current_platform().is_nvidia
-            and parallel.tp_size in (2, 4, 8, 16)
+            parallel.tp_size in (2, 4, 8, 16)
             and hidden > 0
             and hidden % 128 == 0
             and peer_access
         ):
             # Rows past the Lamport kernel's int32 slot bound stay on NCCL.
-            self.fused_rows = max(
-                0,
-                min(
-                    fused_rows,
-                    TrtllmReduceScatterState.max_rows_for(parallel.tp_size, hidden),
-                ),
+            self.fused_rows = min(
+                fused_rows,
+                TrtllmReduceScatterState.max_rows_for(parallel.tp_size, hidden),
             )
             if self.fused_rows > 0:
                 group = pg_manager.get_process_group("nccl", parallel.tp_group)
