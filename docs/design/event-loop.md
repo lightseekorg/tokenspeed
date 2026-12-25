@@ -1022,18 +1022,24 @@ scheduler's state advances, and why:
   the agreed order.
 
 An abort only marks the request's output state when it arrives. On the fused
-and decode roles, a dispatched forward that computes the prompt's end or
-decodes the request ends it at its commit, whose `Finish` publishes its final
-cache state and stores the generated pages to the Host tiers. On the prefill
-role, the abort waits for that commit, then ends the request. After the round's
-commits and transfer events, `OutputProcessor::end_aborted` ends every other
-aborted request the scheduler holds, with an `Abort` event and its release in
-the same tail. A waiting request, or one whose retraction image or restore
-still waits for its ACK, therefore needs no further forward. Requests end in
-admission order, so mirrored schedulers free resources alike. Requests not
-yet submitted stay with the grammar, embedding or withheld-admission owner
-that reaps them. An abort received while a forward runs waits for that round's
-tail: nothing can be planned into the freed resources earlier.
+and decode roles, the cancellation waits for a commit in two cases: a
+dispatched forward computes the prompt's end or decodes the request, or the
+scheduler will still decode it (`Scheduler::AbortAwaitsDecode`). That commit
+ends the request. A publishable result ends it with `Finish`, which publishes
+its final cache state and stores the generated pages to the Host tiers. A
+numerically corrupted result, or a deferred decode state the device did not
+end with `REQUEST_ENDED`, ends it with `Abort`, which publishes nothing. On
+the prefill role the commit leaves completion to the transfer, so the abort
+waits for a dispatched forward's commit, then ends the request. After the
+round's commits and transfer events, `OutputProcessor::end_aborted` ends every
+other aborted request the scheduler holds, with an `Abort` event and its
+release in the same tail. A waiting request, one between prompt chunks, or one
+whose retraction image or restore still waits for its ACK, therefore needs no
+further forward. Requests end in admission order, so mirrored schedulers free
+resources alike. Requests not yet submitted stay with the grammar, embedding
+or withheld-admission owner that reaps them. An abort received while a forward
+runs waits for that round's tail: nothing can be planned into the freed
+resources earlier.
 
 The release does not retire cache or PD transfers: their tickets keep the
 copy pins, pages and restore row until the replica-agreed ACK or stop.

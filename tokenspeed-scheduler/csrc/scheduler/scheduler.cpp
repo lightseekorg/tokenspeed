@@ -701,6 +701,12 @@ bool Scheduler::CanAbortBeforeAdmission(const std::string& id) const {
            it->second->IsAnyOf<fsm::Submitted, fsm::Prefetching, fsm::PeerLooking>();
 }
 
+bool Scheduler::AbortAwaitsDecode(const std::string& id) const {
+    const auto it = requests_by_id_.find(id);
+    return config_.role != Role::kP && it != requests_by_id_.end() &&
+           it->second->IsAnyOf<fsm::PrefillDone, fsm::Decoding>();
+}
+
 std::vector<std::int64_t> Scheduler::AdmissionCapacityCurve(std::int32_t token_step) const {
     _assert(token_step > 0, "capacity curve step must be positive");
     CapacityModel model(config_);

@@ -635,6 +635,10 @@ bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::St
     return scheduler.CanAbortBeforeAdmission(std::string(request_id));
 }
 
+bool abort_awaits_decode(const tokenspeed::Scheduler& scheduler, rust::Str request_id) {
+    return scheduler.AbortAwaitsDecode(std::string(request_id));
+}
+
 bool defers_decode_state(const tokenspeed::Scheduler& scheduler) { return scheduler.DefersDecodeState(); }
 
 bool disk_has_quarantined(const tokenspeed::Scheduler& scheduler) { return scheduler.DiskHasQuarantined(); }

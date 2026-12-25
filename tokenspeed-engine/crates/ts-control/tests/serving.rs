@@ -3652,6 +3652,49 @@ fn a_client_abort_stores_the_prefix_its_dispatched_forward_computed() {
 }
 
 #[test]
+fn a_client_abort_in_a_prefill_only_round_keeps_the_computed_prompt() {
+    // A round that prefills decodes nothing, so the aborted request has no
+    // forward in flight after two of them. It still ends at its next decode
+    // commit, whose finish publishes the prompt a later request reuses.
+    for depth in [0, 1] {
+        let mut script = vec![Vec::new(); 30];
+        script[0].push(EngineRequest::Add(Box::new(request(
+            "stopped",
+            200,
+            budget(100),
+        ))));
+        script[1].push(EngineRequest::Add(Box::new(request("first", 5, budget(1)))));
+        script[2] = vec![
+            EngineRequest::Add(Box::new(request("second", 6, budget(1)))),
+            EngineRequest::Abort(vec!["stopped".to_owned()]),
+        ];
+        script[15].push(EngineRequest::Add(Box::new(request(
+            "repeat",
+            200,
+            budget(1),
+        ))));
+        let ranks = run_scripted(
+            Layout::Single,
+            depth,
+            Tiers::HostL2,
+            Setup::default(),
+            vec![script],
+            no_reaction,
+        );
+        assert_eq!(ranks[0].outcome, Ok(()));
+        assert_eq!(ranks[0].released.len(), 4);
+        let reused = ranks[0].prefill_prefixes.iter();
+        assert_eq!(
+            reused
+                .filter(|(rid, _)| rid == "repeat")
+                .collect::<Vec<_>>(),
+            [&("repeat".to_owned(), 192)],
+            "depth {depth}"
+        );
+    }
+}
+
+#[test]
 fn a_client_abort_while_withheld_stays_with_its_admission_owner() {
     let mut script = vec![Vec::new(); 20];
     script[0].push(EngineRequest::Control(Box::new(pause("keep"))));

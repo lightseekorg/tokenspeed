@@ -1102,6 +1102,7 @@ mod ffi {
         fn request_token_size(scheduler: &Scheduler, request_id: &str) -> i32;
         fn live_decode_state_pages(scheduler: &Scheduler, request_id: &str) -> Vec<i32>;
         fn can_abort_before_admission(scheduler: &Scheduler, request_id: &str) -> bool;
+        fn abort_awaits_decode(scheduler: &Scheduler, request_id: &str) -> bool;
         fn defers_decode_state(scheduler: &Scheduler) -> bool;
         fn disk_has_quarantined(scheduler: &Scheduler) -> bool;
         fn storage_pending(scheduler: &Scheduler) -> bool;
@@ -1615,6 +1616,13 @@ impl Scheduler {
     /// without the forward or PD completion fence.
     pub fn can_abort_before_admission(&self, request_id: &str) -> bool {
         ffi::can_abort_before_admission(self.get(), request_id)
+    }
+
+    /// Whether the fused or decode role will still decode the request. An
+    /// aborted one then ends at that decode's commit, whose finish publishes
+    /// the pages it computed; an abort event would free them unpublished.
+    pub fn abort_awaits_decode(&self, request_id: &str) -> bool {
+        ffi::abort_awaits_decode(self.get(), request_id)
     }
 
     /// Whether a cache group defers its decode state to a request's end

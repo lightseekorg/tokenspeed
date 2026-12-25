@@ -530,9 +530,10 @@ fn is_mid_chunk(batch: &ForwardBatchView, row: usize) -> bool {
 }
 
 /// Whether an aborted `rid` must wait for `batch` to commit. On the fused and
-/// decode roles that commit ends it: its finish publishes the request's final
-/// cache state and stores the generated pages to the Host, which an abort event
-/// would not. On the prefill role the abort event follows the commit.
+/// decode roles that commit ends it: a publishable result's finish publishes
+/// the request's final cache state and stores the generated pages to the Host,
+/// which an abort event would not. On the prefill role the abort event follows
+/// the commit.
 pub(crate) fn abort_awaits_commit(batch: &ForwardBatchView, rid: &str) -> bool {
     batch
         .request_ids
@@ -1488,7 +1489,7 @@ impl OutputProcessor {
     }
 
     /// End the aborted requests `endable` names: the scheduler holds them and
-    /// no forward in flight will. The others stay queued for the commit, the
+    /// no commit will end them. The others stay queued for the commit, the
     /// transfer or the admission owner that ends them.
     pub(crate) fn end_aborted(&mut self, endable: impl Fn(&str) -> bool) -> Committed {
         let mut committed = Committed::default();
