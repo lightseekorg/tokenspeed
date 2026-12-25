@@ -46,6 +46,7 @@ from tokenspeed.runtime.layers.moe.topk import (
     TopKOutputFormat,
 )
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
 class MoEBlockFusion(enum.Enum):
@@ -63,6 +64,11 @@ class MoEBlockFusion(enum.Enum):
     # routed experts' deferred per-route outputs as it reads them
     # (``MoEBlock.forward_deferred_combine``).
     COMBINE_IN_ALLREDUCE = "combine_in_allreduce"
+    # The fused all-reduce + residual + RMSNorm after the block adds the
+    # separate shared expert's rows to the routed experts' finalized output,
+    # read as one route of weight 1 (``MoEBlock.forward_deferred_combine``):
+    # bitwise the block's own add.
+    SHARED_ADD_IN_ALLREDUCE = "shared_add_in_allreduce"
 
 
 class MoEBlock(nn.Module):
@@ -115,6 +121,21 @@ class MoEBlock(nn.Module):
         # which also drops ``shared_experts``.
         self.shared_expert_fused = False
         self.combine_in_allreduce = MoEBlockFusion.COMBINE_IN_ALLREDUCE in fusions
+        # The unit weights of the one-route combine that adds a separate
+        # shared expert in the fused all-reduce, for the rows that fusion
+        # takes (``--comm-fusion-max-num-tokens``); None without it.
+        shared_add_rows = global_server_args_dict["comm_fusion_max_num_tokens"]
+        self.register_buffer(
+            "unit_route_weights",
+            (
+                torch.ones((shared_add_rows, 1), dtype=torch.float32)
+                if MoEBlockFusion.SHARED_ADD_IN_ALLREDUCE in fusions
+                and shared_experts is not None
+                and shared_add_rows > 0
+                else None
+            ),
+            persistent=False,
+        )
 
     def router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The ``[tokens, experts]`` router logits for ``hidden_states``."""
@@ -188,6 +209,8 @@ class MoEBlock(nn.Module):
         )
         if self.shared_expert_fused:
             self.shared_experts = None
+            # No separate shared expert left to add in the all-reduce.
+            self.unit_route_weights = None
 
     def get_moe_routed_weights(self) -> list[torch.Tensor]:
         """The routed experts' slot tensors, ``[num_local, ...]`` each."""
@@ -226,14 +249,31 @@ class MoEBlock(nn.Module):
         The fused all-reduce computes the experts' own finalize only for
         token-order deferred routes whose finalize is the slot-order sum
         (``MoELayer.deferred_finalize_is_slot_sum``), and needs the shared
-        expert, if any, inside the routed launch.
+        expert, if any, inside the routed launch. A separate shared expert's
+        add runs there instead (``SHARED_ADD_IN_ALLREDUCE``) where the block
+        adds it to the routed output itself, not in a fused finalize.
         """
+        if num_tokens <= 0:
+            return False
+        if self.shared_experts is not None:
+            return (
+                self.unit_route_weights is not None
+                and num_tokens <= self.unit_route_weights.shape[0]
+                and not self._finalize_adds_shared()
+            )
         return (
             self.combine_in_allreduce
-            and num_tokens > 0
             and self.experts.deferred_finalize_is_slot_sum
             and self.experts.deferred_output_is_token_order
-            and self.shared_experts is None
+        )
+
+    def _finalize_adds_shared(self) -> bool:
+        """Whether ``forward`` defers the routed finalize to the fused
+        finalize that adds the shared expert (``FINALIZE_ADD_SHARED``)."""
+        return (
+            self.finalize_add_shared
+            and self.experts.supports_deferred_cuda_finalize
+            and not self.shared_expert_fused
         )
 
     def forward_deferred_combine(
@@ -249,6 +289,10 @@ class MoEBlock(nn.Module):
         finalizes the experts' deferred routes as it reads them. Requires
         ``defers_combine``.
         """
+        if self.shared_experts is not None:
+            return self._deferred_shared_add(
+                hidden_states, num_global_tokens, max_num_tokens_per_gpu
+            )
         topk_output, routing_prepared = self.route(hidden_states)
         route_outputs, route_weights, row_map = self.experts(
             hidden_states=hidden_states,
@@ -274,6 +318,38 @@ class MoEBlock(nn.Module):
             ),
         )
 
+    def _deferred_shared_add(
+        self,
+        hidden_states: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+    ) -> DeferredMoECombine:
+        """The routed experts' finalized output and the separate shared
+        expert's, for the fused all-reduce to add as one route of weight 1:
+        ``BF16(routed * 1)`` is the routed row, and adding the shared row in
+        FP32 and rounding once is the block's own BF16 add."""
+        with self.stream_fork.scope(
+            enable=get_is_cuda_graph_phase(), overlap=get_is_capture_mode()
+        ) as fork:
+            topk_output, routing_prepared = self.route(hidden_states)
+            routed_output = self.experts(
+                hidden_states=hidden_states,
+                topk_output=topk_output,
+                num_global_tokens=num_global_tokens,
+                max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+                do_finalize=True,
+                routing_prepared=routing_prepared,
+                out=None,
+                routing_staged=False,
+            )
+            with fork.branch():
+                shared_output = self.shared_experts(hidden_states)
+        return DeferredMoECombine(
+            route_outputs=routed_output,
+            route_weights=self.unit_route_weights[: hidden_states.shape[0]],
+            shared_outputs=shared_output,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -296,11 +372,7 @@ class MoEBlock(nn.Module):
             )
         # Checked per call: a model may disable deferral after construction.
         # A routed launch that took the shared expert finalizes its rows itself.
-        deferred = (
-            self.finalize_add_shared
-            and self.experts.supports_deferred_cuda_finalize
-            and not self.shared_expert_fused
-        )
+        deferred = self._finalize_adds_shared()
         # Without a separate shared expert to add, the routed launch's output
         # is the block's: a kernel that takes a destination writes it there.
         routed_out = (
