@@ -20,7 +20,7 @@
 
 """Short GDN chain verification against a checkpoint and accepted FP32 records."""
 
-from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.prefill import _num_cus
 
 cdna4 = gl.amd.cdna4
@@ -359,9 +359,15 @@ def gluon_gdn_decode_mtp_retained_gfx950(
     V: gl.constexpr,
     NORMALIZE: gl.constexpr,
     MULTI_TILE: gl.constexpr,
-    products=None,
+    products,
 ):
-    """Project four query/key pairs against one tile of the checkpoint."""
+    """Project four query/key pairs against one tile of the checkpoint.
+
+    ``products`` selects the schedule: the buffer written by
+    ``gluon_gdn_decode_mtp_retained_products_gfx950`` for 16-channel tiles
+    that load the shared products, or None for 8-channel tiles that compute
+    them inline.
+    """
     SHARED: gl.constexpr = products is not None
     COLS: gl.constexpr = 16 if SHARED else 8
     WIDTH: gl.constexpr = H * 128 + HV * (V + 1)
@@ -469,11 +475,17 @@ def gluon_gdn_decode_mtp_retained_gfx950(
     gl.store(out + (token * HV + hv) * V + vc, gl.where(page >= 0, result, 0.0), write)
 
 
+def _can_share_products(heads, value_heads, dim):
+    # Require at least four tiles of useful channels per key head.
+    return value_heads * dim >= heads * 64
+
+
 def _use_shared_products(batch, heads, value_heads, dim, device_index):
     # The extra launch pays off above six 16-channel waves per CU.
-    # Require at least four tiles of useful channels per key head.
     tiles = batch * value_heads * triton.cdiv(dim, 16)
-    return value_heads * dim >= heads * 64 and tiles > 6 * _num_cus(device_index)
+    return _can_share_products(heads, value_heads, dim) and tiles > 6 * _num_cus(
+        device_index
+    )
 
 
 def launch_gluon_gdn_decode_mtp_retained_gfx950(
@@ -493,20 +505,25 @@ def launch_gluon_gdn_decode_mtp_retained_gfx950(
     previous_lengths,
     scale,
     use_qk_l2norm,
+    warm_variants,
 ):
     """Read checkpoint pages and accepted history, then append the candidate rows.
 
     Each live slot needs room after its accepted prefix for all candidate tokens.
     Return the verify output in query dtype and value shape. State pages are read-only.
+    ``warm_variants`` also compiles, without launching, the schedule that
+    request counts on the other side of the sharing threshold take, for
+    startup warmup.
     """
     batch, tokens, heads, _ = q.shape
     value_heads, dim = v.shape[2:]
     out = q.new_empty(v.shape)
     if batch == 0:
         return out
-    if _use_shared_products(batch, heads, value_heads, dim, q.device.index):
-        products = records.new_empty((batch, heads, _WORDS.value))
-        gluon_gdn_decode_mtp_retained_products_gfx950[(heads, batch)](
+    options = dict(num_warps=1, enable_fp_fusion=False)
+
+    def products_args(products):
+        return (
             q,
             k,
             initial_state_indices,
@@ -525,46 +542,73 @@ def launch_gluon_gdn_decode_mtp_retained_gfx950(
             heads,
             heads * 128 + value_heads * (dim + 1),
             use_qk_l2norm,
-            num_warps=1,
-            enable_fp_fusion=False,
+        )
+
+    def verify_args(products):
+        return (
+            q,
+            k,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            out,
+            initial_state,
+            initial_state_indices,
+            records,
+            slots,
+            previous_rows,
+            previous_lengths,
+            records.stride(0),
+            records.shape[0],
+            initial_state.stride(0),
+            initial_state_indices.stride(0),
+            q.stride(1),
+            k.stride(1),
+            v.stride(1),
+            a.stride(1),
+            b.stride(1),
+            scale,
+            tokens,
+            heads,
+            value_heads,
+            dim,
+            use_qk_l2norm,
+            records.shape[1] > 16,
+            products,
+        )
+
+    shared = _use_shared_products(batch, heads, value_heads, dim, q.device.index)
+    if warm_variants:
+        # Startup warmup runs few requests, and decode graphs may not reach
+        # the sharing threshold. Compile the other schedule now so the first
+        # batch across the threshold does not compile on the forward thread.
+        if shared:
+            compile_ahead(
+                gluon_gdn_decode_mtp_retained_gfx950, *verify_args(None), **options
+            )
+        elif _can_share_products(heads, value_heads, dim):
+            # Only the buffer's dtype and alignment reach the compile key.
+            warm_products = records.new_empty((1, heads, _WORDS.value))
+            compile_ahead(
+                gluon_gdn_decode_mtp_retained_products_gfx950,
+                *products_args(warm_products),
+                **options,
+            )
+            compile_ahead(
+                gluon_gdn_decode_mtp_retained_gfx950,
+                *verify_args(warm_products),
+                **options,
+            )
+    if shared:
+        products = records.new_empty((batch, heads, _WORDS.value))
+        gluon_gdn_decode_mtp_retained_products_gfx950[(heads, batch)](
+            *products_args(products), **options
         )
         grid = (heads, value_heads // heads * triton.cdiv(dim, 16), batch)
     else:
         products = None
         grid = (triton.cdiv(dim, 8), value_heads, batch)
-    gluon_gdn_decode_mtp_retained_gfx950[grid](
-        q,
-        k,
-        v,
-        a,
-        b,
-        A_log,
-        dt_bias,
-        out,
-        initial_state,
-        initial_state_indices,
-        records,
-        slots,
-        previous_rows,
-        previous_lengths,
-        records.stride(0),
-        records.shape[0],
-        initial_state.stride(0),
-        initial_state_indices.stride(0),
-        q.stride(1),
-        k.stride(1),
-        v.stride(1),
-        a.stride(1),
-        b.stride(1),
-        scale,
-        tokens,
-        heads,
-        value_heads,
-        dim,
-        use_qk_l2norm,
-        records.shape[1] > 16,
-        products,
-        num_warps=1,
-        enable_fp_fusion=False,
-    )
+    gluon_gdn_decode_mtp_retained_gfx950[grid](*verify_args(products), **options)
     return out

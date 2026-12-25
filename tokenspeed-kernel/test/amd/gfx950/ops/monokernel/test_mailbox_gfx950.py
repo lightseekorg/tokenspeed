@@ -1173,6 +1173,97 @@ if is_cdna4():
         _row_view_kernel.warmup(*args, False, plan.key, grid=(1,), num_warps=4)
 
     @gluon.jit
+    def _format_kernel(
+        scratch,
+        step_ptr,
+        bases,
+        OP: gl.constexpr,
+        LOCAL: gl.constexpr,
+        PEER: gl.constexpr,
+        PLAN: gl.constexpr,
+    ):
+        peers = mailbox.load_peers(bases, 0, gl.load(step_ptr) & 1, 2)
+        mb = mailbox.Mailbox(
+            scratch, mailbox.launch_tag(step_ptr, 0), PLAN, None, peers
+        )
+        i = gl.arange(0, 256, mailbox.lane_layout(gl.num_warps()))
+        if OP == "store_words":
+            mb.store_words(LOCAL, i, i)
+        elif OP == "store_words_peer":
+            mb.store_words_peer(PEER, 1, i, i)
+        elif OP == "load_words":
+            mb.store_words("w", i, mb.load_words(LOCAL, i))
+        elif OP == "put":
+            mb.put(LOCAL, i, i)
+        elif OP == "put_peer":
+            mb.put_peer(PEER, 1, i, i)
+        elif OP == "put_branch_free":
+            mailbox.put_branch_free(mb, LOCAL, i, i)
+        elif OP == "put_peer_branch_free":
+            mailbox.put_peer_branch_free(mb, PEER, 1, i, i)
+        elif OP == "poll":
+            mb.store_words("w", i, mb.poll(LOCAL, i))
+        elif OP == "poll_many":
+            mb.store_words("w", i, mb.poll_many(("p", LOCAL), (i, i))[1])
+        elif OP == "poll_mixed":
+            mb.store_words("w", i, mb.poll_mixed((LOCAL, "z"), (i, i))[0])
+        elif OP == "pre_poll":
+            mb.pre_poll(LOCAL, i)
+        else:
+            gl.static_assert(OP == "raise_flag", "an unknown OP")
+            mb.raise_flag(LOCAL, 0)
+
+    _WORD_OPS = ("store_words", "store_words_peer", "load_words")
+    _PAIR_OPS = (
+        "put",
+        "put_peer",
+        "put_branch_free",
+        "put_peer_branch_free",
+        "poll",
+        "poll_many",
+        "poll_mixed",
+        "pre_poll",
+        "raise_flag",
+    )
+
+    @pytest.mark.parametrize("op", _WORD_OPS + _PAIR_OPS)
+    def test_a_region_in_another_format_does_not_compile(op):
+        """With Plan.words set, plain words go only to the regions that it
+        names and tagged pairs only to the others: the same call on a region
+        of its own format compiles, and without the declaration (None) both
+        do."""
+        plan = Plan(
+            grid=1,
+            stages=(Stage("all", 1, 0, writes=("w", "p", "wp", "pp")),),
+            regions=(("w", 128), ("p", 256), ("wp", 128), ("pp", 256)),
+            rows=1,
+            chain=1,
+            world=2,
+            peers=("wp", "pp"),
+            external=("z",),
+            fixed=(("z", 128),),
+            fixed_base=4096,
+            words=("w", "wp"),
+        )
+        args = (
+            torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda"),
+            torch.full((1,), 5, dtype=torch.int32, device="cuda"),
+            torch.zeros(2, dtype=torch.int64, device="cuda"),
+            op,
+        )
+        words, pairs = ("w", "wp"), ("p", "pp")
+        right, wrong, match = (
+            (words, pairs, "does not hold plain words")
+            if op in _WORD_OPS
+            else (pairs, words, "does not hold tagged pairs")
+        )
+        _does_not_compile(match, _format_kernel, *args, *wrong, plan)
+        options = dict(grid=(1,), num_warps=4, **extern_compile_options())
+        _format_kernel.warmup(*args, *right, plan.key, **options)
+        unchecked = replace(plan, words=None)
+        _format_kernel.warmup(*args, *wrong, unchecked.key, **options)
+
+    @gluon.jit
     def _rearmed_poll_kernel(
         scratch, step_ptr, out, MIXED: gl.constexpr, PLAN: gl.constexpr
     ):

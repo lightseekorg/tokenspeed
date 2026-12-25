@@ -345,6 +345,9 @@ class Envs:
     TOKENSPEED_PREFETCH_RUN_DIR = EnvStr(None)
     TOKENSPEED_USE_MODELSCOPE = EnvBool(False)
 
+    # Breakable prefill capture
+    TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP = EnvBool(False)
+
     # Test and debug
     TOKENSPEED_CUDA_COREDUMP = EnvBool(False)
     TOKENSPEED_CUDA_COREDUMP_DIR = EnvStr("/tmp/tokenspeed_cuda_coredumps")

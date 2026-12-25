@@ -311,6 +311,7 @@ if current_platform().is_amd:
             previous_lengths=pending_replay.previous_lengths,
             scale=q.shape[-1] ** -0.5 if scale is None else scale,
             use_qk_l2norm=use_qk_l2norm,
+            warm_variants=is_warming_up(),
         )
 
     @register_kernel(

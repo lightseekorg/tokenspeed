@@ -182,32 +182,50 @@ jobs:
             echo "::error::Claude review result exceeds the check-run output limit."
             exit 1
           fi
-          jq -e --arg head "$HEAD_SHA" '
-            def prose($limit):
-              type == "string"
-              and length > 0
-              and length <= $limit
-              and (contains("<!--") | not)
-              and (contains("```") | not)
-              and (contains("~~~") | not);
-            type == "object"
-            and .head_sha == $head
-            and (.summary | prose(1200))
-            and (((.validation // null) == null) or (.validation | prose(1200)))
-            and (.findings | type == "array" and length <= 20)
-            and all(.findings[];
-              type == "object"
-              and (.issue | prose(1200))
-              and (.fix | prose(1200))
-              and ((((.path // null) == null) and ((.line // null) == null))
-                   or ((.path | type == "string" and length > 0 and (test("[\\r\\n]") | not))
-                       and (.line | type == "number" and . > 0 and floor == .)))
-              and (((.replacement // null) == null)
-                   or (.replacement | type == "string" and length > 0 and length <= 3000
-                       and (contains("<!--") | not)
-                       and (contains("```") | not)))
-            )
-          ' "$FILE" >/dev/null
+          ERRORS=$(jq -r --arg head "$HEAD_SHA" '
+            def text($limit; $banned):
+              . as $s
+              | if type != "string" then "is not a string"
+                elif length == 0 then "is empty"
+                elif length > $limit then "exceeds \($limit) characters"
+                else first($banned[] | select(. as $b | $s | contains($b)) | "contains \(.)")
+                end;
+            def prose: text(1200; ["<!--", "```", "~~~"]);
+            if type != "object" then "is not a JSON object"
+            else
+              (if .head_sha != $head then "head_sha does not match the PR head" else empty end),
+              (.summary | prose | "summary \(.)"),
+              (.validation // null | select(. != null) | prose | "validation \(.)"),
+              (if (.findings | type) != "array" then "findings is not an array"
+               elif (.findings | length) > 20 then "findings has more than 20 entries"
+               else
+                 .findings | to_entries[] | "findings[\(.key)]" as $p | .value
+                 | if type != "object" then "\($p) is not an object"
+                   else
+                     (.issue | prose | "\($p).issue \(.)"),
+                     (.fix | prose | "\($p).fix \(.)"),
+                     (if ((.path // null) == null) and ((.line // null) == null) then empty
+                      elif (.path | type != "string" or length == 0 or test("[\\r\\n]"))
+                      then "\($p).path is not a non-empty single-line string"
+                      elif (.line | type != "number" or . <= 0 or floor != .)
+                      then "\($p).line is not a positive integer"
+                      else empty
+                      end),
+                     (.replacement // null | select(. != null)
+                      | text(3000; ["<!--", "```"]) | "\($p).replacement \(.)")
+                   end
+               end)
+            end
+          ' "$FILE") || {
+            echo "::error::Claude review result could not be parsed as JSON."
+            exit 1
+          }
+          if [ -n "$ERRORS" ]; then
+            while IFS= read -r ERROR; do
+              echo "::error::Claude review result: $ERROR"
+            done <<< "$ERRORS"
+            exit 1
+          fi
           echo "produced=true" >> "$GITHUB_OUTPUT"
 
       - name: Record review result

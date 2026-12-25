@@ -1051,7 +1051,7 @@ def prepare_worker_cpu_affinity(
 ) -> Callable[[int], contextlib.AbstractContextManager[int | None]] | None:
     """Return a spawn context factory for the local visible device IDs, or None to inherit.
 
-    A shutdown request interrupts the NVIDIA topology probe before rank creation.
+    A shutdown request interrupts the GPU topology probe before rank creation.
     The context yields the device's host NUMA node as the worker's device order
     sees it, or None where the platform reports none.
     """
@@ -1065,4 +1065,8 @@ def prepare_worker_cpu_affinity(
         )
 
         return prepare_nvidia_worker_affinity(device_ids, stop_requested=stop_requested)
+    if device == "cuda" and torch.version.hip:
+        from tokenspeed_kernel._amd_worker_affinity import prepare_amd_worker_affinity
+
+        return prepare_amd_worker_affinity(device_ids, stop_requested=stop_requested)
     return None

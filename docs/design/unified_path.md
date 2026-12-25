@@ -980,6 +980,15 @@ before capture begins. This applies to ordinary, encoder, and decoder captures.
 Graph-memory observation wraps only capture; eager warmups, decoder rearming
 and smoke-test replay stay outside the measured region.
 
+Only full captures of ordinary and inline target variants can use a
+[single warmup](../configuration/scheduler-memory.md#prefill-graph-warmup).
+Each variant still checks the shared output layout and runs a smoke replay.
+The sampled memory probe, narrowing stages, drafter and decode keep their
+own warmup counts. Eager warmups can issue collectives, so prefill and
+fused workers compare the effective count across ranks before capture.
+The full plan check includes this count. Other fused workers compare only
+the count, with zero for a disabled prefill graph.
+
 An eager break returns a tensor or a fixed plain-tuple structure of tensors
 and optional `None` leaves. Each tensor lands in stable handoff storage before
 the next segment runs; same-shaped leaves that are live together have separate
@@ -2020,7 +2029,7 @@ summarizes what each layer can and cannot access:
 | Layer | Sees | Never sees |
 | --- | --- | --- |
 | C++ scheduler | per-group `BlockTable`s: rows in `block_granularity` logical index, entries are `CacheBlock` ids | kernel pages, backends |
-| bridge (`CacheBatchMetadata`) | contract-ordered group ids; `{gid: [bs, W_g]}` views over one packed int32 table, uploaded once as each row's span from the scheduler (its released prefix's null holes and its padding stay behind) and rebuilt on the device | pages, backends |
+| bridge (`CacheBatchMetadata`) | contract-ordered group IDs, dense views over one packed int32 table and any explicitly requested compact windows, delivered in one upload | pages, backends |
 | **`CacheGroupRouter`** | attention group geometry (`CacheGroupGeometry`), each leaf's `kernel_page_size`, expansion, padding, and KV write-location slot math | kernel calls |
 | `QSAIndexerBackend` | its raw compressed/recent group tables, query lengths, full-KV address view, and private verify workspace | MHA leaf metadata, persistent cache allocation |
 | `Qwen4ExpPLEBackend` | its PLE state table, input/output state blocks, and verify workspace | Mamba metadata and verify context, persistent cache allocation |
@@ -2276,7 +2285,13 @@ gather scratch use the memory saver's workspace region.
 On Ascend 950, V4.1 DSpark and its target project the shared BF16 vocabulary
 weights directly into FP32 logits with the registered GEMM when the numerics
 envelope allows it. The draft Markov walk consumes those FP32 logits.
-DFlash2 retains a replicated head for its rank-local candidate selector.
+The regular DFlash2 path also shares cross-DP head shards: it gathers proposal
+hidden rows across the head's TP group (with eager idle ranks participating),
+selects per-shard top-k pairs (or exchanges full logits when the shard geometry
+does not qualify), exchanges those pairs back to owning DP ranks, and merges
+them locally. The monokernel drafter path does not use this cross-DP exchange
+and keeps the existing replication fallback branch when `monokernel_state` is
+present.
 
 Draft heads with uniform, unpadded vocabulary shards select shard-local
 value/ID pairs through the shared `vocab_shard_topk` sampling entry before

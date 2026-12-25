@@ -32,7 +32,12 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
     gdn_gate,
     torch_gdn_recurrence,
 )
-from utils import assert_no_triton_compile, is_cdna4, recorded_triton_launches
+from utils import (
+    assert_no_triton_compile,
+    assert_warmup_covers,
+    is_cdna4,
+    recorded_triton_launches,
+)
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -47,6 +52,7 @@ from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
     gdn_verify_fuses_output_norm,
 )
 from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm  # noqa: E402
+from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel.selection import select_kernel  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.attention.gdn.decode_mtp import (  # noqa: E402
     gluon_gdn_decode_mtp_gfx950,
@@ -475,6 +481,49 @@ def test_retained_verify_matches_chunked_outputs_and_records(
         check(first_batch + 3, 3)
         check(first_batch + 1, 2)
         check(first_batch, 1)
+
+
+@pytest.mark.parametrize(
+    "warm_batch,later_batch,normalize", [(1, 96, False), (96, 1, True)]
+)
+def test_retained_warmup_compiles_the_other_schedule(
+    warm_batch, later_batch, normalize
+):
+    # BF16 keeps both schedules bitwise equal to the Triton verifier; with
+    # FP16 inputs a few outputs round one unit apart on either schedule.
+    products = "gluon_gdn_decode_mtp_retained_products_gfx950"
+
+    def warm():
+        inputs = _retained_inputs(warm_batch, 4, torch.bfloat16, D, 40, normalize)
+        with kernel_warmup(enabled=True), recorded_triton_launches() as launches:
+            gdn_decode_mtp(**inputs)
+        # Warmup compiles the other schedule without launching it.
+        assert (products in launches) == (warm_batch > later_batch)
+
+    def run(batch):
+        inputs = _retained_inputs(batch, 4, torch.bfloat16, D, 40, normalize)
+        replay = inputs["pending_replay"]
+        reference = replace(replay, records=replay.records.clone())
+        with recorded_triton_launches() as launches:
+            actual = gdn_decode_mtp(**inputs)
+        assert (products in launches) == (batch > warm_batch)
+        inputs["initial_state_indices"] = inputs["initial_state_indices"].contiguous()
+        inputs["pending_replay"] = reference
+        expected = gdn_decode_mtp(**inputs, solution="triton")
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(
+            replay.records, reference.records, atol=0, rtol=0, equal_nan=True
+        )
+
+    assert_warmup_covers(
+        (
+            gluon_gdn_decode_mtp_retained_gfx950,
+            gluon_gdn_decode_mtp_retained_products_gfx950,
+        ),
+        warm,
+        run,
+        (later_batch,),
+    )
 
 
 def test_retained_products_far_slot():
