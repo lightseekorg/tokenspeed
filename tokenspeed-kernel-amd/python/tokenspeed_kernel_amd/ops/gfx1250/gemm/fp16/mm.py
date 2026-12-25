@@ -3761,13 +3761,27 @@ def _wmma_tdm_dense_largem_warp_pipeline_kernel(
     SHARED_B: gl.constexpr = layouts[1]
     SHARED_OUT: gl.constexpr = layouts[2]
     WMMA_LAYOUT: gl.constexpr = layouts[3]
+    pid = gl.program_id(0)
+    grid_m = gl.cdiv(M, BLOCK_M)
+    grid_n = gl.cdiv(N, BLOCK_N)
     pid_m, pid_n = _largem_warp_pipeline_xcd_tile(
-        gl.program_id(0),
-        gl.cdiv(M, BLOCK_M),
-        gl.cdiv(N, BLOCK_N),
-        NUM_XCDS,
-        GROUP_M,
+        pid, grid_m, grid_n, NUM_XCDS, GROUP_M
     )
+    if (
+        BLOCK_M == 512
+        and BLOCK_N == 512
+        and NUM_XCDS == 8
+        and a_ptr.dtype.element_ty == gl.bfloat16
+        and out_ptr.dtype.element_ty == gl.bfloat16
+    ):
+        # For the short K projection, let each XCD pair finish one row of
+        # clusters before moving on. Each XCD reuses one A panel across
+        # seven columns. Keep the row count out of the compilation key.
+        if (grid_m == 16) & (N == 7168) & (K == 1536):
+            xcd = pid % NUM_XCDS
+            local = pid // NUM_XCDS
+            pid_m = (local // 7) * 4 + xcd // 2
+            pid_n = (xcd % 2) * 7 + local % 7
     off_m = pid_m * BLOCK_M
     off_n = pid_n * BLOCK_N
     dot_a: gl.constexpr = gl.DotOperandLayout(0, WMMA_LAYOUT, 8)
