@@ -221,8 +221,9 @@ Later reports update that comment and mark it cleared when the candidates
 are gone. An empty first report stays silent. Failed scans leave the comment
 alone. On a cache miss, previously reported definitions still absent from
 the host remain listed. A separate workflow publishes from the default
-branch after the engine job succeeds. It reads only a JSON report from
-the PR build.
+branch after the engine job succeeds. It tests the trusted publisher before
+writing and reads only a JSON report from the PR build. Publishing failures
+are visible in that workflow without blocking the PR.
 
 ## Migrating the legacy peer holder
 

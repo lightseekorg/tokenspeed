@@ -179,9 +179,12 @@ jobs:
       - name: Test scheduler link report
         id: link-tests
         continue-on-error: true
-        run: |
-          time python -m pytest -q ../test/ci_system/test_scheduler_link_report.py \
-            ../test/ci_system/test_scheduler_link_comment.py
+        run: time python -m pytest -q ../test/ci_system/test_scheduler_link_report.py
+
+      - name: Test proposed scheduler link publisher
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: time python ../test/ci_system/test_scheduler_link_comment.py
 
       - name: Upload scheduler link comment data
         if: github.event_name == 'pull_request' && steps.link-report.outcome == 'success' && steps.link-tests.outcome == 'success'

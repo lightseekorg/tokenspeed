@@ -20,9 +20,9 @@
 
 import io
 import json
+import unittest
 import zipfile
 
-import pytest
 from scheduler_link_comment import publish, read_report
 
 REPO = "lightseekorg/tokenspeed"
@@ -89,70 +89,6 @@ class FakeGitHub:
         self.updates += 1
 
 
-def test_silent_then_one_comment_across_pushes_and_cleanup():
-    client = FakeGitHub()
-    publish(client, event(11), report())
-    assert not client.comments
-    publish(client, event(), report("ffi::first"))
-    assert "ffi::first" in client.comments[0]["body"]
-    client.pr["head"]["sha"] = "b" * 40
-    publish(client, event(13, "b" * 40), report("ffi::second"))
-    body = client.comments[0]["body"]
-    assert "ffi::second" in body and "ffi::first" not in body
-    publish(client, event(14, "b" * 40), report())
-    publish(client, event(15, "b" * 40), report())
-    assert "Cleared" in client.comments[0]["body"]
-    assert len(client.comments) == 1 and client.updates == 2
-
-
-def test_cold_comparison_keeps_unverified_findings_across_partial_updates():
-    client = FakeGitHub()
-    publish(client, event(), report("ffi::old"))
-    publish(
-        client, event(13), report("ffi::new", snapshot=False, previous=["ffi::old"])
-    )
-    assert "ffi::old" in client.comments[0]["body"]
-    assert "ffi::new" in client.comments[0]["body"]
-    publish(client, event(14), report(snapshot=False, previous=["ffi::old"]))
-    assert "Cleared" not in client.comments[0]["body"]
-    publish(client, event(15), report(snapshot=False))
-    assert "Cleared" in client.comments[0]["body"]
-
-
-def test_foreign_comment_is_untouched_and_older_runs_cannot_overwrite():
-    client = FakeGitHub()
-    publish(client, event(), report("ffi::old"))
-    original = client.comments[0]["body"]
-    client.comments[0]["user"] = {"login": "alice", "type": "User"}
-    client.comments.extend([client.comments[0]] * 99)
-    publish(client, event(13, attempt=2), report("ffi::next"))
-    publish(client, event(13), report())
-    publish(client, event(13, attempt=2), report())
-    assert client.updates == 0
-    publish(client, event(14), report())
-    assert len(client.comments) == 101
-    assert client.comments[0]["body"] == original
-    assert "Cleared" in client.comments[-1]["body"]
-
-
-def test_only_the_current_open_pr_for_the_triggering_head_is_eligible():
-    client = FakeGitHub()
-    publish(client, event(12, "c" * 40), report("ffi::wrong_sha"))
-    trigger = event()
-    trigger["workflow_run"]["pull_requests"] = [{"number": 8}]
-    publish(client, trigger, report("ffi::wrong_pr"))
-    trigger["workflow_run"]["pull_requests"] = []
-    client.pr["head"]["repo"]["full_name"] = "other/tokenspeed"
-    publish(client, trigger, report("ffi::wrong_fork"))
-    assert not client.comments
-    client.pr["head"]["repo"]["full_name"] = "owner/tokenspeed"
-    publish(client, trigger, report("ffi::valid_fork"))
-    assert "ffi::valid_fork" in client.comments[0]["body"]
-    client.pr["state"] = "closed"
-    publish(client, event(13), report())
-    assert not client.updates
-
-
 def archive(data):
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w") as z:
@@ -160,14 +96,79 @@ def archive(data):
     return stream.getvalue()
 
 
-def test_untrusted_report_is_bounded_and_cannot_add_comment_markup():
-    client = FakeGitHub()
-    names = [f"ffi::name{i}" for i in range(14)]
-    names[0] = "ffi::a`\n@someone"
-    publish(client, event(), read_report(archive(report(*names))))
-    body = client.comments[0]["body"]
-    assert "@someone" not in body and body.count("\n- ") == 10
-    with pytest.raises(ValueError):
-        read_report(archive({**report("ffi::x"), "current": []}))
-    with pytest.raises(ValueError):
-        read_report(archive(report("x" * 600000)))
+class SchedulerLinkCommentTest(unittest.TestCase):
+    def test_silent_then_one_comment_across_pushes_and_cleanup(self):
+        client = FakeGitHub()
+        publish(client, event(11), report())
+        assert not client.comments
+        publish(client, event(), report("ffi::first"))
+        assert "ffi::first" in client.comments[0]["body"]
+        client.pr["head"]["sha"] = "b" * 40
+        publish(client, event(13, "b" * 40), report("ffi::second"))
+        body = client.comments[0]["body"]
+        assert "ffi::second" in body and "ffi::first" not in body
+        publish(client, event(14, "b" * 40), report())
+        publish(client, event(15, "b" * 40), report())
+        assert "Cleared" in client.comments[0]["body"]
+        assert len(client.comments) == 1 and client.updates == 2
+
+    def test_cold_comparison_keeps_unverified_findings_across_partial_updates(self):
+        client = FakeGitHub()
+        publish(client, event(), report("ffi::old"))
+        publish(
+            client, event(13), report("ffi::new", snapshot=False, previous=["ffi::old"])
+        )
+        assert "ffi::old" in client.comments[0]["body"]
+        assert "ffi::new" in client.comments[0]["body"]
+        publish(client, event(14), report(snapshot=False, previous=["ffi::old"]))
+        assert "Cleared" not in client.comments[0]["body"]
+        publish(client, event(15), report(snapshot=False))
+        assert "Cleared" in client.comments[0]["body"]
+
+    def test_foreign_comment_is_untouched_and_older_runs_cannot_overwrite(self):
+        client = FakeGitHub()
+        publish(client, event(), report("ffi::old"))
+        original = client.comments[0]["body"]
+        client.comments[0]["user"] = {"login": "alice", "type": "User"}
+        client.comments.extend([client.comments[0]] * 99)
+        publish(client, event(13, attempt=2), report("ffi::next"))
+        publish(client, event(13), report())
+        publish(client, event(13, attempt=2), report())
+        assert client.updates == 0
+        publish(client, event(14), report())
+        assert len(client.comments) == 101
+        assert client.comments[0]["body"] == original
+        assert "Cleared" in client.comments[-1]["body"]
+
+    def test_only_the_current_open_pr_for_the_triggering_head_is_eligible(self):
+        client = FakeGitHub()
+        publish(client, event(12, "c" * 40), report("ffi::wrong_sha"))
+        trigger = event()
+        trigger["workflow_run"]["pull_requests"] = [{"number": 8}]
+        publish(client, trigger, report("ffi::wrong_pr"))
+        trigger["workflow_run"]["pull_requests"] = []
+        client.pr["head"]["repo"]["full_name"] = "other/tokenspeed"
+        publish(client, trigger, report("ffi::wrong_fork"))
+        assert not client.comments
+        client.pr["head"]["repo"]["full_name"] = "owner/tokenspeed"
+        publish(client, trigger, report("ffi::valid_fork"))
+        assert "ffi::valid_fork" in client.comments[0]["body"]
+        client.pr["state"] = "closed"
+        publish(client, event(13), report())
+        assert not client.updates
+
+    def test_untrusted_report_is_bounded_and_cannot_add_comment_markup(self):
+        client = FakeGitHub()
+        names = [f"ffi::name{i}" for i in range(14)]
+        names[0] = "ffi::a`\n@someone"
+        publish(client, event(), read_report(archive(report(*names))))
+        body = client.comments[0]["body"]
+        assert "@someone" not in body and body.count("\n- ") == 10
+        with self.assertRaises(ValueError):
+            read_report(archive({**report("ffi::x"), "current": []}))
+        with self.assertRaises(ValueError):
+            read_report(archive(report("x" * 600000)))
+
+
+if __name__ == "__main__":
+    unittest.main()
