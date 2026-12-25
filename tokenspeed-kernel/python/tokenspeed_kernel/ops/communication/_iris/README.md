@@ -78,6 +78,29 @@ reads peer memory, which is slow across trays, so for a group spanning trays
 `AutoBackend` hands out producer-direct outputs only while the mailbox serves
 the payload. Other payloads stay ordinary tensors and take the ordinary
 all-reduce route, which is RCCL past the staged limit.
+
+On gfx950, a TP4 group's BF16 state can also own a Lamport two-shot
+(`IrisAllReduce.enable_lamport_two_shot`): each rank's shard of whole
+128-element tiles is reduce-scattered and all-gathered through three-stage
+mailboxes and summed in FP32 as `(r0 + r1) + (r2 + r3)`, as the two-shot pull
+sums. It reads its input locally, so a partial in ordinary memory needs no
+staging copy, and it can add a second partial and apply the hc=4 mHC post in
+the same launch, bit for bit `gluon_mhc_post_gfx950` of the reduced rows.
+Producer-direct reductions it serves (`all_reduce_symmetric`,
+`all_reduce_symmetric_mhc_post`) take it, and `all_reduce_mhc_post_local`
+runs it on ordinary partials; larger payloads keep the pull. It beat the
+producer pull at every measured size: [6, 768] rows of 5120 on MI355X, and
+with the mHC post fused [6, 2048] rows of 4096 on MI350X (5.4 against 7.7 us
+at 6 rows, 157 against 207 us at 2048, CUDA graph replay). Its mailboxes take
+12 bytes of heap per element of capacity, reserved before the heap exists,
+so models enable it for decode-sized payloads only: DeepSeek-V4.1 with its
+own all-reduce buffers (`prepare_v41_all_reduce_buffers`), and models that
+declare `lamport_two_shot_capacities` (GLM-5.3-Flash: its TP groups, a decode
+forward's rows) through the runtime's `reserve_lamport_two_shot` and
+`prepare_lamport_two_shot`, which startup calls around the ordinary
+reductions' preparation. Its mailboxes and stage counters keep the
+communication lifecycle, as the state's other buffers do.
+
 The TP8 two-shot's phases are device functions taking the stage, so a fused
 kernel that produces the partials itself reuses its mailbox layout and
 reduction. Muse's sliding attention tail does this: in one launch, attention

@@ -1499,8 +1499,10 @@ def _reduce_mhc_post(
     all-reduced over ``group``.
 
     A sublayer output in producer-direct memory (``_all_reduce_output``)
-    reduces and post-maps in one kernel where the backend has it; any other
-    output takes the all-reduce, then the post-mapping.
+    reduces and post-maps in one kernel where the backend has it, and so
+    does one in ordinary memory (the dense MLPs') within the group's Lamport
+    two-shot (``glm53_flash_lamport_two_shot_capacities``); any other output
+    takes the all-reduce, then the post-mapping.
     """
     fused = all_reduce_mhc_post(
         hidden_states,
@@ -1512,6 +1514,40 @@ def _reduce_mhc_post(
     if fused is not None:
         return fused
     return mhc_post(all_reduce(hidden_states, group), residual_streams, post, comb)
+
+
+def glm53_flash_lamport_two_shot_capacities(
+    mapping: Mapping, hidden_size: int, max_decode_tokens: int
+) -> dict[Group, int]:
+    """The groups whose decode all-reduces take the Lamport two-shot, with
+    the most elements one carries: every rank of a decode or verify forward,
+    ``max_decode_tokens`` rows of ``hidden_size``.
+
+    Every attention and MLP output reduces with the mHC post
+    (``_reduce_mhc_post``), on the attention TP, dense TP and MoE TP-EP
+    groups. Where the backend prepares the two-shot (gfx950 TP4), those
+    reduce and post-map in one launch whether the output is producer-direct
+    (attention, MoE) or ordinary (the dense MLPs, which then skip the staging
+    copy). On MI350X TP4 at 6-48 rows of 4096 it took 5.4-8.0 us, against
+    7.7-12.5 us for the fused pull and 13.8-17.4 us for the staged reduce
+    and a separate post (CUDA graph replay). Larger payloads (prefill
+    chunks) keep the pull.
+
+    Args:
+        mapping: The model's parallel mapping.
+        hidden_size: Width of the reduced rows.
+        max_decode_tokens: Most token rows of a decode or verify forward.
+
+    Returns:
+        Each group of more than one rank, in the mapping's role order, with
+        its capacity in elements.
+    """
+    groups = (mapping.attn.tp_group, mapping.dense.tp_group, mapping.moe.tp_ep_group)
+    return {
+        group: max_decode_tokens * hidden_size
+        for group in dict.fromkeys(groups)
+        if len(group) > 1
+    }
 
 
 class Glm53FlashDecoderLayer(nn.Module):
@@ -2310,6 +2346,16 @@ class Glm53FlashForConditionalGeneration(nn.Module):
                 model, self.mapping, tokens_per_request()
             )
         self.monokernel.pack()
+
+    def lamport_two_shot_capacities(self, max_decode_tokens: int) -> dict[Group, int]:
+        """The groups whose decode all-reduces take the Lamport two-shot
+        (``glm53_flash_lamport_two_shot_capacities``); startup reserves and
+        prepares them. None in encoder-only mode."""
+        if self.language_model is None:
+            return {}
+        return glm53_flash_lamport_two_shot_capacities(
+            self.mapping, self.language_model.config.hidden_size, max_decode_tokens
+        )
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Allocate the launches' mailbox on the Iris heap (which must happen
