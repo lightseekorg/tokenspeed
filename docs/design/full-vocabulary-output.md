@@ -15,12 +15,65 @@ DSPARK with full-vocabulary output disabled retain their existing behavior.
 
 The request sets `return_full_vocab_topk=true`, `return_logprob=true`, and
 `top_logprobs_num=K`. Binary rows follow the selected token streaming cadence,
-including a non-streaming request's forced refresh. Admission requires the
-configured width and an unmodified temperature-one, full-vocabulary distribution.
-Grammar, penalties, and sampling truncation are rejected. The ordinary top-logprob
-path keeps its existing limits and semantics.
+including a non-streaming request's forced refresh. The launch width must match the request. The
+ordinary top-logprob path keeps its existing limits and semantics.
 
-## One execution path
+## Choosing the distribution
+
+The default `SamplingParams.logprob_mode="full_vocab"` exports the original
+temperature-one distribution. This requires disabled sampling filters.
+To sample and export a bounded distribution, set `--enable-truncated-logprobs`
+on the engine in addition to the existing output flags. Set
+`logprob_mode="truncated"` in the request's sampling parameters. Binary requests
+must match the engine mode on both P/D roles. A cutoff alone never switches
+modes. Ordinary requests without binary output can share either deployment.
+
+For example, start both roles with `--enable-output-logprobs --logprob-order
+blockwise-direct --full-vocab-top-k 128 --enable-truncated-logprobs`.
+Use the following fields in the native request.
+
+```python
+sampling_params = SamplingParams(
+    temperature=1.0, top_k=127, top_p=0.97, logprob_mode="truncated"
+)
+# TokenizedGenerateReqInput fields
+return_logprob = True
+return_full_vocab_topk = True
+top_logprobs_num = 128
+```
+
+The bounded path requires `1 <= top_k <= K <= 128`, `0 < top_p <= 1`, and
+`temperature=1`. It rejects extra distribution processors, including penalties,
+grammar constraints, bias and min-p. It supports a single target draw or
+fixed-width DFlash with standard rejection sampling. Both FlashInfer and Triton
+samplers, including their full variants, can draw single tokens.
+On this branch DFlash requires `--enable-speculative-sampling` and
+`flashinfer` or `flashinfer_full` to record and consume dense draft probabilities.
+
+Select exactly the best `K` logits, breaking ties by ascending token ID. Keep
+the first `top_k`, normalize in FP32 over those candidates, then keep through
+the first cumulative probability greater than or equal to `top_p`. A threshold
+of 1 keeps all finite candidates in the first `top_k`, even if a prefix rounds
+to 1. Renormalize once over this prefix. The draw, the rejection sampler's
+target probabilities, the binary scores and the sampled scalar share these
+log weights. The draft proposal probabilities retain their original meaning.
+
+The bounded path skips the vocabulary tail reduction. It writes negative
+infinity for the tail and the unused suffix of the logprobs, and -1 for
+the corresponding IDs. At least one candidate must survive. Each sampled
+ID occurs once in the valid prefix and its scalar must have the exact FP32
+bits of the corresponding head entry. The request mode selects these checks.
+An empty tail by itself is also possible in the original mode.
+
+Cutoffs are request-slot state, restored with the sampler on retraction.
+Ordinary rows have zero cutoffs. Per-request FlashInfer deployments capture
+an additional graph for all-truncated batches, avoiding dense single-token
+draws and redundant target normalization. The general graph preserves
+ordinary rows in mixed batches. Both read cutoffs at replay time and use
+the same static output width. Stop trimming and P/D use the existing row
+layout, including 1,032 bytes per token for `K=128`.
+
+## Full-vocabulary execution
 
 ### Numerical contract
 
@@ -189,7 +242,7 @@ including partial aborts; an older engine silently omitting the column is reject
 
 ### Packing and host ownership
 
-One device packing kernel gathers the tree prediction row, reads its sampled
+In full-vocabulary mode a packing kernel gathers the tree prediction row, reads its sampled
 score, converts IDs, and writes the binary columns. It performs the configured
 subtraction followed by an explicit sign-bit flip for non-NaN negative
 cross-entropy scores; head and tail values are copied as bits, without another

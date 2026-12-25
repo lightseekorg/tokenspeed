@@ -89,6 +89,8 @@ pub struct LogprobServability {
     pub blockwise_logprob_order: bool,
     /// Fixed graph width of the optional binary full-vocabulary output.
     pub full_vocab_top_k: usize,
+    /// The graph scores the bounded nucleus instead of a full-vocabulary head.
+    pub enable_truncated_logprobs: bool,
     /// The engine runs pipeline stages.
     pub pipeline_parallel: bool,
     /// The engine is one role of a disaggregated deployment.
@@ -276,6 +278,8 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         ts_wire::EngineRequest::Add(Box::new(carrier)).to_frames()
     });
     let mut params = request.sampling_params;
+    // Check before resolve turns a near-zero temperature into greedy T=1.
+    let bad_temperature = params.logprob_mode == "truncated" && params.temperature != 1.0;
     sampling::resolve(&mut params, &rid);
     let prompt = request.input_ids.as_deref().unwrap_or_default();
     let thinking_budget = thinking_budget_of(&params, prompt, limits);
@@ -332,6 +336,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
                 boundary <= 0 || boundary as usize >= request.input_ids.as_ref().map_or(0, Vec::len)))
                 .then(|| "shared_prefix_tokens requires at most 64 positive boundaries shorter than the input".to_owned())
         })
+        .or_else(|| bad_temperature.then(|| "truncated logprobs require temperature=1".to_owned()))
         .or(budget_refusal)
         .or_else(|| {
             refusal(
@@ -396,6 +401,8 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         });
         if view.full_vocab_topk {
             state.full_vocab_top_k = limits.logprobs.full_vocab_top_k;
+            state.truncated_top_k =
+                (params.logprob_mode == "truncated").then_some(params.top_k as usize);
             state.full_vocab_topk_vocab_size = limits.vocab_size;
             state.output_top_logprobs = None;
         }
@@ -683,8 +690,20 @@ fn refusal(
             limits.max_req_input_len
         ));
     }
+    let truncated = match params.logprob_mode.as_str() {
+        "full_vocab" => false,
+        "truncated" if request.full_vocab_topk => true,
+        "truncated" => return Some("truncated logprobs require binary top-k output".to_owned()),
+        _ => return Some("logprob_mode must be full_vocab or truncated".to_owned()),
+    };
     if request.full_vocab_topk {
         let k = limits.logprobs.full_vocab_top_k;
+        if truncated != limits.logprobs.enable_truncated_logprobs {
+            return Some("logprob_mode does not match the engine's binary output mode".to_owned());
+        }
+        if truncated && !(1..=k as i64).contains(&params.top_k) {
+            return Some("truncated logprobs require top_k in 1..=full_vocab_top_k".to_owned());
+        }
         if !request.return_logprob
             || !(1..=128).contains(&k)
             || !limits.logprobs.blockwise_logprob_order
@@ -698,9 +717,10 @@ fn refusal(
             return Some("binary full-vocabulary top-k reports output positions only".to_owned());
         }
         if params.temperature != 1.0
-            || params.top_p != 1.0
+            || (!truncated
+                && (params.top_p != 1.0
+                    || (params.top_k != -1 && params.top_k < limits.vocab_size)))
             || params.min_p != 0.0
-            || (params.top_k != -1 && params.top_k < limits.vocab_size)
             || params.frequency_penalty != 0.0
             || params.presence_penalty != 0.0
             || params.repetition_penalty != 1.0
@@ -716,6 +736,9 @@ fn refusal(
                 .as_ref()
                 .is_some_and(|v| !v.0.is_empty())
         {
+            if truncated {
+                return Some("truncated logprobs require temperature=1 without other processors or constraints".to_owned());
+            }
             return Some("binary full-vocabulary top-k requires the original temperature-1 model distribution without truncation, penalties, constraints or processors".to_owned());
         }
     }
@@ -797,7 +820,14 @@ fn refusal(
             limits.vocab_size - 1
         ));
     }
-    sampling::verify_with_top_k_limit(params, limits.vocab_size, limits.top_k_exclusive_max).err()
+    // The bounded selector above owns the inclusive limit. The legacy
+    // fused filter (exclusive bound) only sees ordinary requests.
+    let bound = if truncated {
+        None
+    } else {
+        limits.top_k_exclusive_max
+    };
+    sampling::verify_with_top_k_limit(params, limits.vocab_size, bound).err()
 }
 
 /// More stop tokens than the sampler's stop table holds.
@@ -842,6 +872,7 @@ mod tests {
             reasoning_usage: None,
             logprobs: LogprobServability {
                 full_vocab_top_k: 0,
+                enable_truncated_logprobs: false,
                 supports_prompt_logprobs: true,
                 logprob_order: "torch".to_owned(),
                 blockwise_logprob_order: false,
@@ -1381,6 +1412,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn truncated_admission_is_explicit_and_bounded() {
+        let mut limits = limits();
+        limits.enable_output_logprobs = true;
+        limits.logprobs.full_vocab_top_k = 128;
+        limits.logprobs.blockwise_logprob_order = true;
+        let req = |mode: &str, top_k, top_p| TokenizedGenerateReqInput {
+            return_full_vocab_topk: true,
+            return_logprob: true,
+            top_logprobs_num: 128,
+            ..request(
+                "bounded",
+                vec![1, 2],
+                SamplingParams {
+                    logprob_mode: mode.to_owned(),
+                    top_k,
+                    top_p,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(matches!(
+            admit(req("truncated", 127, 0.97), &limits),
+            Some(Admitted::Refused { .. })
+        ));
+        limits.logprobs.enable_truncated_logprobs = true;
+        for k in [1, 127, 128] {
+            assert!(matches!(
+                admit(req("truncated", k, 0.97), &limits),
+                Some(Admitted::Run(_))
+            ));
+        }
+        let good = || req("truncated", 128, 1.0);
+        let mut greedy = good();
+        greedy.sampling_params.temperature = 0.0;
+        let mut penalty = good();
+        penalty.sampling_params.frequency_penalty = 0.1;
+        for invalid in [
+            greedy,
+            penalty,
+            req("full_vocab", -1, 1.0),
+            req("other", 1, 1.0),
+            req("truncated", -1, 0.97),
+            req("truncated", 129, 0.97),
+            req("truncated", 1, 0.0),
+            req("truncated", 2, 1.1),
+            TokenizedGenerateReqInput {
+                return_full_vocab_topk: false,
+                ..good()
+            },
+            TokenizedGenerateReqInput {
+                return_logprob: false,
+                ..good()
+            },
+        ] {
+            assert!(matches!(
+                admit(invalid, &limits),
+                Some(Admitted::Refused { .. })
+            ));
+        }
+        assert!(matches!(
+            admit(
+                request("plain", vec![1], SamplingParams::default()),
+                &limits
+            ),
+            Some(Admitted::Run(_))
+        ));
     }
 
     #[test]

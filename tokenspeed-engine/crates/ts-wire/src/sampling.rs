@@ -92,5 +92,7 @@ wire_struct! {
         pub stop_str_max_len: i64 = 0,
         /// Whether normalization already ran on the sender.
         pub is_normalized: bool = false,
+        /// Normalization domain for binary head and selected scores.
+        pub logprob_mode: String = "full_vocab".to_owned(),
     }
 }

@@ -263,3 +263,61 @@ def test_uncut_graph_producer_and_verifier(
             )
         )
     assert not torch.stack(failures).any().item()
+
+
+@pytest.mark.parametrize("bonus", [False, True])
+def test_sparse_chain_final_coin_never_selects_zero_mass(bonus):
+    # The largest FP32 coin below 1 can expose a one-ulp discrepancy
+    # between the total-mass reduction and the prefix scan.
+    n, vocab = 64, 16384
+    generator = torch.Generator(device="cuda").manual_seed(425)
+    target = torch.zeros(n, 2, vocab, device="cuda")
+    target[:, :, :128] = torch.rand(n, 2, 128, device="cuda", generator=generator)
+    target /= target.sum(-1, keepdim=True)
+    draft = torch.zeros_like(target)
+    draft[:, 0, -1] = 1
+    if bonus:
+        target[:, 0] = draft[:, 0]
+    candidates = torch.full((n, 2), vocab - 1, device="cuda", dtype=torch.int32)
+    pred = torch.full_like(candidates, -1)
+    lengths = candidates.new_empty(n)
+    chain_speculative_sampling_target_only(
+        predicts=pred.flatten(),
+        accept_index=torch.full_like(pred, -1),
+        accept_token_num=lengths,
+        candidates=candidates,
+        uniform_samples=target.new_full((n, 2), 0.5),
+        uniform_samples_for_final_sampling=target.new_full((n,), 1 - 2**-24),
+        target_probs=target,
+        draft_probs=draft,
+        use_draft_prob=True,
+        reject_draft_prob_threshold=1.0,
+    )
+    assert (lengths == int(bonus)).all()
+    tokens = pred[:, int(bonus)]
+    assert ((tokens >= 0) & (tokens < 128)).all()
+    assert (target[torch.arange(n, device="cuda"), int(bonus), tokens] > 0).all()
+
+
+@pytest.mark.parametrize("k", [117, 127, 128])
+def test_truncated_logq_matches_fixed_fp32_tree(k):
+    from tokenspeed_kernel.ops.sampling.triton.truncated import triton_truncate
+
+    # Use the emitted mask, as a trainer would. No dependency on the
+    # production selector, the sumexp kernel or its Triton layout.
+    generator = torch.Generator().manual_seed(123)
+    logits = torch.randn(64, k, generator=generator).cuda()
+    ids = torch.arange(k, device="cuda", dtype=torch.int32).repeat(64, 1)
+    limits = logits.new_tensor([[k, 1.0], [k, 0.97], [k, 1e-5], [k, 0.5]]).repeat(16, 1)
+    head, actual = triton_truncate(logits, ids, limits, k=k)
+    selected = logits.gather(1, head.clamp_min(0).long()).masked_fill(
+        head < 0, -torch.inf
+    )
+    shifted = selected - selected.amax(1, keepdim=True)
+    weights = torch.nn.functional.pad(shifted.exp(), (0, 128 - k))
+    a, b, c, d = weights.view(-1, 32, 4).unbind(-1)
+    partial = (a + b) + (c + d)
+    for delta in (16, 8, 4, 2, 1):
+        partial = partial[:, :delta] + partial[:, delta:]
+    expected = shifted - partial.log()
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))

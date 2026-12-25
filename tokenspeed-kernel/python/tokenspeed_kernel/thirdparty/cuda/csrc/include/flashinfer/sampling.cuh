@@ -652,7 +652,6 @@ __device__ __forceinline__ void DeviceSamplingFromProb(
     __syncthreads();
   }
 
-  // Target-only chain sampling never reads this fallback index.
   if constexpr (TRACK_LAST_VALID) {
     int valid_index[VEC_SIZE];
 #pragma unroll
@@ -2259,6 +2258,9 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
       (draft_probs != nullptr) && (num_accepted_tokens != num_speculative_steps);
 
   // sample from relu(target_probs - draft_probs)
+  // Keep a thread-local fallback during the mass pass. Only a rounded
+  // CDF miss needs a block reduction, including for a bonus draw.
+  int last_positive = -1;
   DType sum_relu_q_minus_p(0);
   vec_t<DType, VEC_SIZE> q_vec, p_vec;
   DType relu_q_minus_p[VEC_SIZE];
@@ -2296,6 +2298,9 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
       relu_q_minus_p[j] = max(q_vec[j] - p_vec[j], DType(0));
+      if (relu_q_minus_p[j] > 0) {
+        last_positive = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;
+      }
     }
     sum_relu_q_minus_p += BlockReduce<DType, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
                               .Sum<VEC_SIZE>(relu_q_minus_p);
@@ -2303,12 +2308,14 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
   }
   if (tx == 0) {
     temp_storage.block_aggregate.value = sum_relu_q_minus_p;
+    temp_storage.sampled_id = d;
   }
-  // init the first rejected token to (d - 1)
-  temp_storage.sampled_id = d - 1;
   __syncthreads();
   sum_relu_q_minus_p = temp_storage.block_aggregate.value;
-  DType u = coin * sum_relu_q_minus_p;
+  // FP32 rounding can reject even a matching draft with no positive
+  // residual. In that case draw from the target with the same final coin.
+  const bool empty_residual = sum_relu_q_minus_p == DType(0);
+  DType u = empty_residual ? coin : coin * sum_relu_q_minus_p;
 
   DType aggregate_relu_q_minus_p(0);
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
@@ -2316,7 +2323,7 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
     p_vec.fill(DType(0));
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
       q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-      if (use_draft_probs) {
+      if (use_draft_probs && !empty_residual) {
         // there is no draft_probs for the bonus token
         p_vec.load(draft_probs + draft_base + (cur_prob_offset - target_base) + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
@@ -2327,7 +2334,7 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
         p_vec[j] = (p_vec[j] > reject_draft_prob_threshold) ? DType(0) : p_vec[j];
       }
     } else {
-      if (rejected_id != IdType(-1)) {
+      if (!empty_residual && rejected_id != IdType(-1)) {
 #pragma unroll
         for (uint32_t j = 0; j < VEC_SIZE; ++j) {
           uint32_t global_idx = i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE + j;
@@ -2342,6 +2349,9 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
       relu_q_minus_p_vec[j] = max(q_vec[j] - p_vec[j], DType(0));
+      if (empty_residual && q_vec[j] > 0) {
+        last_positive = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;
+      }
     }
 
     DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
@@ -2353,8 +2363,17 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
   }
   __syncthreads();
 
-  // set the first rejected token
-  predicts[uint64_t(bx) * num_draft_tokens + pos] = temp_storage.sampled_id;
+  // The mass reduction and the prefix scan can round differently.
+  int sampled_id = temp_storage.sampled_id;
+  if (sampled_id == d) {
+    int fallback = BlockReduce<int, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce_int)
+                       .Reduce(last_positive, MaxReduceOp{});
+    // Only an invalid target with no positive probability has no fallback.
+    sampled_id = fallback >= 0 ? fallback : int(d - 1);
+  }
+  if (tx == 0) {
+    predicts[uint64_t(bx) * num_draft_tokens + pos] = sampled_id;
+  }
 
   if constexpr (!USE_DRAFT_PROB) {
     // Preserve the observable line-2181 effect for callers that provide a real

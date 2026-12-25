@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import runpy
 import shutil
 import subprocess
@@ -437,6 +438,58 @@ def test_cuda_include_dirs_fall_back_from_partial_toolkit(
 
     assert str(cuda_include) not in include_dirs
     assert str(wheel_include) in include_dirs
+
+
+def test_cuda_sampling_header_invalidates_only_its_consumers(monkeypatch, tmp_path):
+    monkeypatch.setenv("TOKENSPEED_KERNEL_BACKEND", "cuda")
+    monkeypatch.delenv("TOKENSPEED_KERNEL_CUDA_VARIANT", raising=False)
+    monkeypatch.setattr(setuptools, "setup", lambda **_kwargs: None)
+    setup = runpy.run_path(str(SETUP_PY))
+    header = tmp_path / "include" / "flashinfer" / "sampling.cuh"
+    header.parent.mkdir(parents=True)
+    header.write_text("version one")
+    consumers = {"sampling_chain", "flashinfer_softmax"}
+    groups = []
+    for name in (*sorted(consumers), "rope"):
+        source = tmp_path / f"{name}.cu"
+        source.touch()
+        os.utime(source, (1, 1))
+        groups.append((name, [source], []))
+
+    builder = setup["CudaKernelBuilder"](groups, verbose=False)
+    globals_ = builder.run.__globals__
+    monkeypatch.setitem(globals_, "CUDA_CSRC_DIR", tmp_path)
+    monkeypatch.setitem(globals_, "CUDA_OBJS_DIR", tmp_path / "objs")
+    monkeypatch.setattr(builder, "_prepare_cuda_toolchain_env", lambda: None)
+    monkeypatch.setattr(builder, "_detect_cuda_archs", lambda: ["90"])
+    monkeypatch.setattr(builder, "_resolve_include_dirs", lambda: [])
+    monkeypatch.setattr(builder, "_resolve_cuda_lib_flags", lambda: [])
+    monkeypatch.setattr(builder, "_nvcc_toolkit_version", lambda: (13, 0))
+
+    linked = set()
+
+    def fake_build(cmd):
+        output = Path(cmd[cmd.index("-o") + 1])
+        output.touch()
+        if output.suffix == ".so":
+            linked.add(output.stem)
+
+    monkeypatch.setattr(subprocess, "check_call", fake_build)
+    builder.run()
+    assert linked == consumers | {"rope"}
+    linked.clear()
+    header.touch()
+    builder.run()
+    assert not linked
+
+    # A restored header can have an older mtime than the cached binary.
+    header.write_text("version two")
+    os.utime(header, (1, 1))
+    builder.run()
+    assert linked == consumers
+    linked.clear()
+    builder.run()
+    assert not linked
 
 
 @pytest.mark.parametrize(

@@ -127,6 +127,7 @@ class SamplingBackendConfig:
     # start / graph capture time so the fast path has zero extra compute.
     # Enabling any of these enlarges the captured graph footprint.
     enable_output_logprobs: bool = False
+    enable_truncated_logprobs: bool = False
     # Consumed by the common Engine sampling boundary. Backends keep their
     # existing token and logprob computation and need no diagnostic hooks;
     # they only declare _SUPPORTS_OUTPUT_CUMULATIVE_PROBS.
@@ -186,6 +187,7 @@ class SamplingBackendConfig:
             npu_sampling_top_p_top_k_cap=npu_sampling_top_p_top_k_cap,
             enable_nan_detection=server_args.enable_nan_detection,
             enable_output_logprobs=server_args.enable_output_logprobs,
+            enable_truncated_logprobs=server_args.enable_truncated_logprobs,
             enable_output_cumulative_probs=server_args.enable_output_cumulative_probs,
             # Trees verify against their draft q tables, not recorded draft probs.
             enable_speculative_sampling=(
@@ -235,6 +237,9 @@ class SamplingBackend(ABC):
     # Admission checks this exclusive bound. None means the backend handles
     # every positive finite top_k itself, before writing device scalars.
     top_k_exclusive_max: int | None = 128
+    supports_truncated_logprobs: bool = False
+    # True only for a graph whose live requests all consume the bounded head.
+    truncated_only: bool = False
     # Backends whose verify() takes draft trees (tree=TreeVerifyBatch).
     supports_tree_verify: bool = False
     # Packed target rows use query_start_loc CSR offsets; candidates and
@@ -268,6 +273,19 @@ class SamplingBackend(ABC):
     def __init__(self, config: SamplingBackendConfig) -> None:
 
         self.config = config
+        # Only the opt-in graph owns these two per-slot cutoffs. A zero k
+        # identifies ordinary and padding rows without a device-to-host read.
+        self.truncation_pool: torch.Tensor | None = None
+        if config.enable_truncated_logprobs:
+            if not self.supports_truncated_logprobs:
+                raise ValueError(
+                    "truncated logprobs require a supported sampling backend"
+                )
+            self.truncation_pool = torch.zeros(
+                (config.max_req_pool_size + 1, 2),
+                dtype=torch.float32,
+                device=config.device,
+            )
         self._prefill_state: PrefillSamplingState | None = None
         if (
             config.enable_output_cumulative_probs
@@ -673,6 +691,16 @@ class SamplingBackend(ABC):
                 0 <= pool_idx < pool_rows
             ), f"pool_idx {pool_idx} out of range [0, {pool_rows}) for admission_id={admission_id}"
             if self._last_admission_per_slot[pool_idx] != admission_id:
+                if sp.logprob_mode == "truncated":
+                    if self.truncation_pool is None:
+                        raise ValueError(
+                            "truncated logprobs are not enabled on this backend"
+                        )
+                    limits = self.truncation_pool[pool_idx]
+                    limits[0].fill_(sp.top_k)
+                    limits[1].fill_(sp.top_p)
+                elif self.truncation_pool is not None:
+                    self.truncation_pool[pool_idx].zero_()
                 self._reset_slot(pool_idx, sp)
                 self._last_admission_per_slot[pool_idx] = admission_id
                 membership_changed = True
@@ -835,8 +863,7 @@ class SamplingBackend(ABC):
         restore suppresses that reset for the restored slot. A stateless
         backend keeps the empty default.
         """
-        del slot
-        return []
+        return [] if self.truncation_pool is None else [self.truncation_pool[slot]]
 
     def slot_state_bytes(self) -> int:
         # A pool-stateful backend images the prepared marker ahead of its
