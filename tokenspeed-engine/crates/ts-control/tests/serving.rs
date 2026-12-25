@@ -3655,42 +3655,59 @@ fn a_client_abort_stores_the_prefix_its_dispatched_forward_computed() {
 fn a_client_abort_in_a_prefill_only_round_keeps_the_computed_prompt() {
     // A round that prefills decodes nothing, so the aborted request has no
     // forward in flight after two of them. It still ends at its next decode
-    // commit, whose finish publishes the prompt a later request reuses.
+    // commit, whether aborted right after prefill (PrefillDone, publishing the
+    // prompt a later request reuses) or after decoding past a page boundary
+    // (Decoding, publishing its generated pages and issuing their Host
+    // write-back).
     for depth in [0, 1] {
-        let mut script = vec![Vec::new(); 30];
-        script[0].push(EngineRequest::Add(Box::new(request(
-            "stopped",
-            200,
-            budget(100),
-        ))));
-        script[1].push(EngineRequest::Add(Box::new(request("first", 5, budget(1)))));
-        script[2] = vec![
-            EngineRequest::Add(Box::new(request("second", 6, budget(1)))),
-            EngineRequest::Abort(vec!["stopped".to_owned()]),
-        ];
-        script[15].push(EngineRequest::Add(Box::new(request(
-            "repeat",
-            200,
-            budget(1),
-        ))));
-        let ranks = run_scripted(
-            Layout::Single,
-            depth,
-            Tiers::HostL2,
-            Setup::default(),
-            vec![script],
-            no_reaction,
-        );
-        assert_eq!(ranks[0].outcome, Ok(()));
-        assert_eq!(ranks[0].released.len(), 4);
-        let reused = ranks[0].prefill_prefixes.iter();
-        assert_eq!(
-            reused
-                .filter(|(rid, _)| rid == "repeat")
-                .collect::<Vec<_>>(),
-            [&("repeat".to_owned(), 192)],
-            "depth {depth}"
-        );
+        for (first_round, repeat_generated, expected_reuse, expected_write_backs) in [
+            (1, 0, 192, if depth == 0 { 4 } else { 5 }),
+            (28, 25, 224, if depth == 0 { 5 } else { 7 }),
+        ] {
+            let abort_round = first_round + 1;
+            let repeat_round = abort_round + 13;
+            let mut script = vec![Vec::new(); repeat_round + 15];
+            script[0].push(EngineRequest::Add(Box::new(request(
+                "stopped",
+                200,
+                budget(100),
+            ))));
+            script[first_round].push(EngineRequest::Add(Box::new(request("first", 5, budget(1)))));
+            script[abort_round] = vec![
+                EngineRequest::Add(Box::new(request("second", 6, budget(1)))),
+                EngineRequest::Abort(vec!["stopped".to_owned()]),
+            ];
+            let mut repeat = request("repeat", 200, budget(1));
+            repeat
+                .input_ids
+                .as_mut()
+                .unwrap()
+                .extend(1000..1000 + repeat_generated);
+            script[repeat_round].push(EngineRequest::Add(Box::new(repeat)));
+            let ranks = run_scripted(
+                Layout::Single,
+                depth,
+                Tiers::HostL2,
+                Setup::default(),
+                vec![script],
+                no_reaction,
+            );
+            assert_eq!(ranks[0].outcome, Ok(()));
+            assert_eq!(ranks[0].released.len(), 4);
+            assert_eq!(
+                ranks[0].cache_ops,
+                vec![CacheOpKind::WriteBack; expected_write_backs],
+                "first_round {first_round} at depth {depth}"
+            );
+            let reused = ranks[0].prefill_prefixes.iter();
+            assert_eq!(
+                reused
+                    .filter(|(rid, _)| rid == "repeat")
+                    .collect::<Vec<_>>(),
+                [&("repeat".to_owned(), expected_reuse)],
+                "first_round {first_round} at depth {depth}"
+            );
+        }
     }
 }
 
