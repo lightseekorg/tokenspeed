@@ -58,15 +58,11 @@ def test_download_wrappers_forward_arguments_and_resolve_dynamically(
         == "/snapshot"
     )
     assert (
-        model_hub.snapshot_download(
-            repo_id="org/model", allow_patterns=["*.json"]
-        )
+        model_hub.snapshot_download(repo_id="org/model", allow_patterns=["*.json"])
         == "/snapshot"
     )
     assert (
-        model_hub.hf_hub_download(
-            "org/model", "config.json", revision="main"
-        )
+        model_hub.hf_hub_download("org/model", "config.json", revision="main")
         == "/snapshot/config.json"
     )
     assert calls == [
@@ -88,10 +84,7 @@ def test_cache_lookup_normalizes_missing_sentinel(monkeypatch) -> None:
     monkeypatch.setattr(
         huggingface_hub, "try_to_load_from_cache", lambda *a, **k: "/cache/file"
     )
-    assert (
-        model_hub.try_to_load_from_cache("org/model", "config.json")
-        == "/cache/file"
-    )
+    assert model_hub.try_to_load_from_cache("org/model", "config.json") == "/cache/file"
 
 
 def test_list_repo_files_uses_the_backend_filesystem(monkeypatch) -> None:
@@ -140,7 +133,9 @@ def test_error_classification_supports_hub_and_httpx_errors() -> None:
     hub_error = HfHubHTTPError("429", response=response)
     assert model_hub.http_response(hub_error) is response
     assert (
-        model_hub.http_response(httpx.HTTPStatusError("429", request=request, response=response))
+        model_hub.http_response(
+            httpx.HTTPStatusError("429", request=request, response=response)
+        )
         is response
     )
     assert model_hub.http_response(RuntimeError("other")) is None
