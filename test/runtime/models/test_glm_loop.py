@@ -177,10 +177,13 @@ def test_loaders_derive_attention_weights(tmp_path, monkeypatch, load_format, is
 
     def build(*_):
         quant = Mxfp8Config(
-            is_checkpoint_fp8_serialized=True, weight_block_size=[1, 32]
+            is_checkpoint_fp8_serialized=True,
+            weight_block_size=[1, 32],
+            ignored_layers=[r"re:.*\.mlp$"],
         )
         if is_draft:
-            # The draft layer always has experts.
+            # The draft layer always has experts. They stay unquantized, because
+            # not every platform has an MXFP8 expert kernel for this size.
             experts = dict(
                 n_routed_experts=2,
                 num_experts_per_tok=1,
