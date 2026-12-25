@@ -1058,8 +1058,10 @@ def _front_part(
     # Without a compressor (its pool goes in past wqb) a CTA with an iqb task
     # runs its isc tasks past it, before wqb: the attention core's selection
     # waits on every isc task of a row, wqb's query lands before it anyway.
+    INDEX_ON: gl.constexpr = index.selects(PLAN, RANK)
     ISC_EARLY: gl.constexpr = (
-        schedule.has_stage(PLAN, "iqb")
+        INDEX_ON
+        and schedule.has_stage(PLAN, "iqb")
         and schedule.has_stage(PLAN, "isc")
         and not schedule.has_stage(PLAN, "cwr")
     )
@@ -1108,11 +1110,12 @@ def _front_part(
                 if active:
                     compress.ctl_stage(mb, task, cmp_ops, "ctl")
             gl.amd.hint.sched_barrier()
-            task, rounds = schedule.stage_rounds(PLAN, "isc")
-            for i in range(rounds):
-                index.isc_stage(
-                    mb, task + i * schedule.grid(PLAN), sops, True, RANK, "isc"
-                )
+            if INDEX_ON:
+                task, rounds = schedule.stage_rounds(PLAN, "isc")
+                for i in range(rounds):
+                    index.isc_stage(
+                        mb, task + i * schedule.grid(PLAN), sops, True, RANK, "isc"
+                    )
         gl.amd.hint.sched_barrier()
     if WQB_ON:
         if wqb_rounds > 0:
@@ -1157,7 +1160,7 @@ def _front_part(
             task, active = schedule.stage_task(PLAN, "ctl")
             if active:
                 compress.ctl_stage(mb, task, cmp_ops, "ctl")
-    if schedule.has_stage(PLAN, "isc"):
+    if INDEX_ON and schedule.has_stage(PLAN, "isc"):
         gl.amd.hint.sched_barrier()
         # Past 32 rows of one-row groups isc takes two rounds (8 tasks a row).
         if not ((ISC_EARLY and iqb_active) or (CWR_EARLY and cwr_here)):

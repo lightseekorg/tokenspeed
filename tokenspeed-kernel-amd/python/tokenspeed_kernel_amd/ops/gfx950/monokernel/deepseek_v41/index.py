@@ -91,18 +91,24 @@ def chunks(rows: int) -> int:
 
 @gluon.constexpr_function
 def split_owners(rows: int, chain: int, world: int) -> int:
-    """Ranks that split a selection: every rank selects the runs ``q`` of
-    ``q % world == rank`` (:func:`split_run`) and writes their outputs to
-    every rank. All ranks from as many requests as ranks, when they divide
-    the requests, or past 8 rows (the small launches' mailbox addresses no
-    peer's selection) from fewer requests than ranks whose rows split into
-    a run a rank; else 1 (each rank selects every row)."""
+    """Ranks that split a selection: every rank below the count selects the
+    runs ``q`` of ``q % owners == rank`` (:func:`split_run`) and writes their
+    outputs to every rank. All ranks from as many requests as ranks, when
+    they divide the requests, or past 8 rows from fewer requests than ranks
+    whose rows split into a run a rank; up to 8 rows from fewer requests
+    than ranks the most ranks whose runs split the rows and a request (6
+    rows at TP4: 3 ranks of 2 rows; the rest select nothing); else 1 (each
+    rank selects every row)."""
     requests = rows // chain
     if world > 1 and requests >= world and requests % world == 0:
         return world
     if world > 1 and 8 < rows and requests < world and rows % world == 0:
         if chain % (rows // world) == 0:
             return world
+    if world > 1 and rows <= 8 and requests < world:
+        for owners in range(world, 1, -1):
+            if rows % owners == 0 and chain % (rows // owners) == 0:
+                return owners
     return 1
 
 
@@ -111,6 +117,14 @@ def split_run(rows: int, chain: int, owners: int) -> int:
     """Rows of a run of a split selection: a request's (its chain), or with
     fewer requests than owners an owner's share of them."""
     return min(chain, rows // owners)
+
+
+@gluon.constexpr_function
+def selects(plan, rank):
+    p = plan.plan
+    if not p.has_stage("imr"):
+        return True
+    return int(rank) < p.rows // p.stage("imr").tasks
 
 
 @gluon.constexpr_function

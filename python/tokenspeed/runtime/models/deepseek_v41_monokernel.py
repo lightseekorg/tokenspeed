@@ -202,6 +202,7 @@ class DeepseekV41Monokernel:
         # symmetric heap, by layer: the ranks split a selection's requests
         # (IndexSelection.split).
         self.selections: dict[int, tuple[torch.Tensor, ...]] = {}
+        self.small_selections: dict[int, tuple[torch.Tensor, ...]] = {}
 
     def pack(self) -> None:
         """Pack every layer from the loaded weights."""
@@ -479,9 +480,9 @@ class DeepseekV41Monokernel:
 
     def _small(self, rows: int) -> bool:
         """Whether a launch of ``rows`` rows uses :attr:`small_mailbox`: up
-        to 8 rows and fewer requests than ranks, so it splits no selection
-        and runs no token-parallel boundary (on the peers it addresses the
-        mailbox alone)."""
+        to 8 rows and fewer requests than ranks, so it runs no token-parallel
+        boundary (on the peers it addresses the mailbox and its selections
+        alone)."""
         return rows <= 8 and rows // self.rows[0] < self.world
 
     def _mailbox(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -561,17 +562,31 @@ class DeepseekV41Monokernel:
             exit_ = 1
         return True, self._token(layer_id - 1, rows), exit_
 
-    def _selection_shape(self) -> tuple[int, int]:
+    def _selection_shape(self, rows: int | None = None) -> tuple[int, int]:
         """An index source's selection outputs a row: its rows, its length and
         its slots."""
-        return len(self._indexed), max(self.rows) * (2 * self.index_topk + 1)
+        return len(self._indexed), (rows or max(self.rows)) * (2 * self.index_topk + 1)
+
+    def _selection_views(
+        self, buf: torch.Tensor, rows: int
+    ) -> dict[int, tuple[torch.Tensor, ...]]:
+        k = self.index_topk
+        return {
+            i: (
+                b[: rows * k].view(rows, k),
+                b[rows * k : rows * k + rows],
+                b[rows * k + rows :].view(rows, k),
+            )
+            for i, b in zip(sorted(self._indexed), buf)
+        }
 
     def selection_outputs(
         self, layer_id: int, rows: int
     ) -> tuple[torch.Tensor, ...] | None:
         """Index source ``layer_id``'s selection outputs on the symmetric heap
         for ``rows`` rows (its rows, lengths and slots), or None."""
-        out = self.selections.get(layer_id)
+        small = self.small_mailbox is not None and self._small(rows)
+        out = (self.small_selections if small else self.selections).get(layer_id)
         return None if out is None else tuple(t[:rows] for t in out)
 
     def _heap_owner(self) -> str:
@@ -660,16 +675,8 @@ class DeepseekV41Monokernel:
             )
             self.entry_pre[:, 0] = 1
         if self._split_selections():
-            m, k = max(self.rows), self.index_topk
             buf = context.zeros(self._selection_shape(), dtype=torch.int32)
-            self.selections = {
-                i: (
-                    b[: m * k].view(m, k),
-                    b[m * k : m * k + m],
-                    b[m * k + m :].view(m, k),
-                )
-                for i, b in zip(sorted(self._indexed), buf)
-            }
+            self.selections = self._selection_views(buf, max(self.rows))
         self.walk_scratch = self.state.scratch[layer_pairs:]
         self.walk_counter = torch.zeros(1, dtype=torch.int32, device=device)
         if self.context is not None:
@@ -681,9 +688,18 @@ class DeepseekV41Monokernel:
         if any(self._small(rows) for rows in self.rows):
             # In uncached memory: a peer's stores and a poll skip the L2,
             # which shortens every hand-off of these latency-bound launches.
-            self.small_mailbox = uncached_symmetric_zeros(
-                pairs, torch.int64, group, self.rank, device
+            small = max(rows for rows in self.rows if self._small(rows))
+            shape = self._selection_shape(small) if self._split_selections() else (0, 0)
+            words = -(-shape[0] * shape[1] // 2)
+            buf, bases = uncached_symmetric_zeros(
+                pairs + words, torch.int64, group, self.rank, device
             )
+            self.small_mailbox = (buf[:pairs], bases)
+            if words:
+                selections = buf[pairs:].view(torch.int32)
+                self.small_selections = self._selection_views(
+                    selections[: shape[0] * shape[1]].view(shape), small
+                )
         iris_group.finish_prepare()
         self.bases = iris_group.bases
         hidden = self.model.config.hidden_size
