@@ -36,6 +36,7 @@ import torch
 from flashinfer import block_scale_interleave
 from flashinfer.fused_moe.core import get_w2_permute_indices_with_cache
 from tokenspeed_kernel.ops.communication.mailbox import MailboxTarget
+from tokenspeed_kernel.ops.moe import require_ue8m0_expert_scales
 from tokenspeed_kernel.ops.moe._flashinfer import route_tiles
 from tokenspeed_kernel.ops.moe._triton import block_scaled as _block_scaled
 from tokenspeed_kernel.ops.moe.block_scaled import (
@@ -58,6 +59,7 @@ from tokenspeed_kernel.workspace import persistent_workspace_region
 
 
 def _prepare_mxfp8_moe(plan: dict, w: torch.nn.Module) -> None:
+    require_ue8m0_expert_scales(w)
     routes = block_scaled_moe_routes_plan(
         formats=("mxfp8", "mxfp8"),
         hidden=w.w2_weight.shape[1],

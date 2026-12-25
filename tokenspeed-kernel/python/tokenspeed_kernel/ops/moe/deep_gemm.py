@@ -28,7 +28,11 @@ from typing import Any
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel._optional import has_optional_package
-from tokenspeed_kernel.ops.moe import EplbDispatch, MegaMoEStagingBuffers
+from tokenspeed_kernel.ops.moe import (
+    EplbDispatch,
+    MegaMoEStagingBuffers,
+    require_ue8m0_expert_scales,
+)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -249,6 +253,7 @@ def deep_gemm_mxfp8_mega_moe_process_weights(
 ) -> _DeepGemmMegaMoEState:
     if w.tp_size != 1:
         raise ValueError("DeepGEMM MXFP8 MegaMoE requires MoE TP=1")
+    require_ue8m0_expert_scales(w)
     return _prepare_mega_moe_weights(
         w,
         w.w13_weight.data,

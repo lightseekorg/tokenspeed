@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.moe import (
     _bf16_routes_moe_apply,
     _bf16_routes_moe_warmup,
     packed_projection_weight_view,
+    require_ue8m0_expert_scales,
 )
 from tokenspeed_kernel.ops.quantization import quantize_fp8_with_scale
 from tokenspeed_kernel.ops.tuning import is_warming_up
@@ -303,6 +304,7 @@ def _prepare_gluon_mxfp8_moe(plan: dict, w: torch.nn.Module) -> None:
         block_scaled_moe_routes_process_tensor,
     )
 
+    require_ue8m0_expert_scales(w)
     routes = block_scaled_moe_routes_plan(
         formats=("mxfp8", "mxfp8"),
         hidden=w.w2_weight.shape[1],

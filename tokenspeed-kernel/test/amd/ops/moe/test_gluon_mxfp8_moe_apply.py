@@ -263,6 +263,20 @@ def test_weight_preparation_interleaves_gate_up_rows_with_their_scales(
     assert experts.w2_weight_scale_inv.equal(down[1])
 
 
+def test_weight_preparation_refuses_fp32_scales(mi350_platform):
+    generator = torch.Generator().manual_seed(3)
+    shard = _rank_shard(
+        _checkpoint(2, 64, 64, "cpu", generator),
+        experts=slice(0, 2),
+        columns=slice(0, 64),
+    )
+    fp32 = tuple((w, s.view(torch.float8_e8m0fnu).float()) for w, s in shard)
+    experts = _rank_experts(fp32, num_experts=2, ep_rank=0)
+    plan = _plan(mi350_platform, ep_size=1, ispp=64, hidden=64, num_experts=2, top_k=1)
+    with pytest.raises(ValueError, match="UE8M0"):
+        moe_process_weights(plan, experts)
+
+
 # (MoE TP size, EP size): every rank's partial of a 4-expert, 64-wide set.
 @pytest.mark.parametrize(
     "tp_size,ep_size", [(1, 1), (2, 1), (1, 2), (2, 2)], ids=lambda v: str(v)
