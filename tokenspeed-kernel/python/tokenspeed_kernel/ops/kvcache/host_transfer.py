@@ -113,7 +113,7 @@ class StagingBuffer:
         *,
         ring_size: int,
         allocator: Callable[[int, torch.device], torch.Tensor] | None = None,
-        default_bytes: int = DEFAULT_NPU_STAGING_BYTES,
+        default_bytes: int = DEFAULT_NPU_RING_STAGING_BYTES,
         stream_factory: Callable[[], object] | None = None,
     ) -> StagingBuffer:
         """Create a staging buffer backed by an explicit private stream ring.
@@ -123,8 +123,7 @@ class StagingBuffer:
             allocator: Optional ``(nbytes, device) -> Tensor`` callback for the
                 backing HBM staging tensor.
             default_bytes: Floor capacity in bytes for the staging tensor
-                (defaults to ``DEFAULT_NPU_STAGING_BYTES``, 32 MiB; runtime
-                staging rings pass ``DEFAULT_NPU_RING_STAGING_BYTES``, 64 MiB).
+                (defaults to ``DEFAULT_NPU_RING_STAGING_BYTES``, 64 MiB).
             stream_factory: Optional zero-argument callable invoked lazily
                 ``ring_size`` times inside ``device``'s device context on the
                 first :meth:`acquire_ring` call to create ring streams (e.g.,

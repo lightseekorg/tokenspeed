@@ -1065,14 +1065,13 @@ has completed. The same geometry and completion protocol serve both cases.
 Every L2 copy is ordered after the prerequisite stream the caller names per
 submission: the stream whose completed work the copy must observe. Writeback
 is ordered on the executor's write stream after the model executor's
-execution stream, where the forwards wrote the source pages; on the Ascend NPU
+execution stream, where the forwards wrote the source pages. On the Ascend NPU
 staged path, payload gather kernels and SDMA copies execute across the staging
 buffer's private event-chained ring streams while `transfer_cache_blocks`
 orders `write_stream` behind the ring tail (`fence_ring_tail`) before returning
 and before recording the completion event, preserving the write fence and ACK
-ordering. (Page zeroing
-likewise orders itself behind that stream inside `zero_cache_pages`; there is
-no caller-side fence to remember.)
+ordering. (Page zeroing likewise orders itself behind the execution stream
+inside `zero_cache_pages`; there is no caller-side fence to remember.)
 Each op says how the scheduler guards its Device sources
 (`source_pinned`, see `scheduler.md` §2). A pinned op's sources stay cached
 and unevictable until the ACK, so its copy overlaps page zeroing and ordinary

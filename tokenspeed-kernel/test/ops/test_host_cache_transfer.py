@@ -87,6 +87,7 @@ def host_transfer_contract():
     module = _load_host_transfer_contract_module()
     return SimpleNamespace(
         BlockTransferBatch=module.BlockTransferBatch,
+        DEFAULT_NPU_RING_STAGING_BYTES=module.DEFAULT_NPU_RING_STAGING_BYTES,
         HostTransferGeometry=module.HostTransferGeometry,
         HostTransferMode=module.HostTransferMode,
         HostTransferWorkspace=module.HostTransferWorkspace,
@@ -1597,6 +1598,19 @@ def test_staging_buffer_reuses_and_grows_through_custom_allocator(
     )
     with pytest.raises(ValueError, match="only supported on npu"):
         ring_staging.acquire_ring(torch.device("cpu"))
+
+    ring_alloc_calls = []
+    default_ring_staging = host_transfer_contract.StagingBuffer.with_stream_ring(
+        ring_size=2,
+        allocator=lambda nbytes, dev: (
+            ring_alloc_calls.append((nbytes, dev))
+            or torch.empty(nbytes, dtype=torch.uint8, device=dev)
+        ),
+    )
+    default_ring_staging.acquire(1, torch.device("cpu"))
+    assert ring_alloc_calls == [
+        (host_transfer_contract.DEFAULT_NPU_RING_STAGING_BYTES, torch.device("cpu"))
+    ]
 
 
 def test_staged_dma_round_trip_chunks_multi_group_and_preserves_gaps(monkeypatch):
