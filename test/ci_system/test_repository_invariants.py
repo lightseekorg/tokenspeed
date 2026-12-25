@@ -240,6 +240,11 @@ def test_amd_rejects_kernel_manifest_and_requirements_dependencies(tmp_path):
         ("tokenspeed-kernel/test/ops/test_ascend_example.py", "npu"),
         ("tokenspeed-kernel/test/nvidia/ops/test_gluon_example.py", "amd"),
         ("tokenspeed-kernel/test/amd/ops/test_gluon_example.py", None),
+        (
+            "tokenspeed-kernel/test/amd/gfx950/ops/attention/"
+            "test_gluon_dsa_flashinfer_topk_gfx950.py",
+            None,
+        ),
         ("tokenspeed-kernel/test/ops/test_triton_example.py", None),
         ("tokenspeed-kernel/test/test_rocm_platform.py", None),
     ],

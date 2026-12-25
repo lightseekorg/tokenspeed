@@ -106,8 +106,9 @@ CacheStore::GroupMetadata CacheStore::buildGroupMetadata(std::span<const CacheGr
 
 CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool,
                        BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
-                       std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins)
+                       std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound)
     : write_back_evictions_{write_back_evictions},
+      use_pinned_entry_bound_{use_pinned_entry_bound},
       pool_{pool},
       host_pool_{host_pool},
       disk_pool_{disk_pool},
@@ -136,7 +137,7 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
             if (!group.Spec().replayable) blocks += BlocksPerBoundary(group.Id());
         }
         if (blocks > 0 && blocks <= kMaxRankedBlocksPerPage) {
-            boundary_tree_.EnableDeviceSegmentRanking(reuse_device_pins);
+            boundary_tree_.EnableDeviceSegmentRanking();
         }
     }
     for (CacheGroup& group : groups_) {
@@ -521,7 +522,7 @@ std::vector<CacheKey> CacheStore::ExpandPrefixKeys(std::span<const std::string> 
 }
 
 void CacheStore::initGdsRanker() {
-    checkpoints_.SetGdsRanker(nullptr);
+    checkpoints_.SetPrefixMutationSink(nullptr);
     if (gds_ranker_) {
         gds_ranker_->Shutdown();
         gds_ranker_.reset();
@@ -580,7 +581,7 @@ void CacheStore::initGdsRanker() {
     }
 
     gds_ranker_ = std::make_unique<GdsRankWorker>(std::move(cfg));
-    checkpoints_.SetGdsRanker(gds_ranker_.get());
+    checkpoints_.SetPrefixMutationSink(gds_ranker_.get());
 }
 
 void CacheStore::SetMutationSink(CacheMutationSink sink) {

@@ -33,7 +33,9 @@ from typing import NamedTuple
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
-from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import _get_partial_scratch
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+    gluon_mm_mxfp8_decode_partial_scratch_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.gemm.splitk import check_splitk_counters
 
 cdna4 = gl.amd.cdna4
@@ -613,7 +615,7 @@ def launch_gluon_mm_fp8_blockscale_midm_gfx950(
         check_splitk_counters(
             counters, num_tiles, A.device, "gfx950 FP8 moderate-M GEMM"
         )
-        partial = _get_partial_scratch(
+        partial = gluon_mm_mxfp8_decode_partial_scratch_gfx950(
             A.device, config.split_k * num_tiles * config.block_m * config.block_n
         )
     else:

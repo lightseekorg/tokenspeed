@@ -431,7 +431,7 @@ TEST(CacheCoordinatorTest, RejectsManagerGeometryThatDiffersFromDomainOrSpec) {
                                   /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
                                   /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
                                   /*checkpoint_retention_requests=*/0, /*checkpoint_retention_leaf_distance=*/0,
-                                  /*reuse_device_pins=*/false),
+                                  /*use_pinned_entry_bound=*/false),
                  std::runtime_error);
 
     std::vector<CacheGroup> wrong_k;
@@ -446,7 +446,7 @@ TEST(CacheCoordinatorTest, RejectsManagerGeometryThatDiffersFromDomainOrSpec) {
                                   /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
                                   /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
                                   /*checkpoint_retention_requests=*/0, /*checkpoint_retention_leaf_distance=*/0,
-                                  /*reuse_device_pins=*/false),
+                                  /*use_pinned_entry_bound=*/false),
                  std::runtime_error);
 
     // A spec sharded across two owners while its allocator balances nothing
@@ -466,7 +466,7 @@ TEST(CacheCoordinatorTest, RejectsManagerGeometryThatDiffersFromDomainOrSpec) {
                                   /*snapshot_pool=*/nullptr,
                                   /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
                                   /*checkpoint_retention_requests=*/0, /*checkpoint_retention_leaf_distance=*/0,
-                                  /*reuse_device_pins=*/false),
+                                  /*use_pinned_entry_bound=*/false),
                  std::runtime_error);
 }
 
@@ -485,7 +485,7 @@ TEST(CacheCoordinatorTest, RejectsManagerGroupIdThatDiffersFromItsIndex) {
                                   /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
                                   /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
                                   /*checkpoint_retention_requests=*/0, /*checkpoint_retention_leaf_distance=*/0,
-                                  /*reuse_device_pins=*/false),
+                                  /*use_pinned_entry_bound=*/false),
                  std::runtime_error);
 }
 

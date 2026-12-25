@@ -25,12 +25,16 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.configs.beam_config import BeamConfig as BeamConfig
+    from tokenspeed.runtime.configs.deepseek_v3_config import (
+        DeepseekV3Config as DeepseekV3Config,
+    )
     from tokenspeed.runtime.configs.deepseek_v41_config import (
         DeepseekV41Config as DeepseekV41Config,
     )
     from tokenspeed.runtime.configs.deepseek_v41_config import (
         DeepseekV41TextConfig as DeepseekV41TextConfig,
     )
+    from tokenspeed.runtime.configs.gpt_oss_config import GptOssConfig as GptOssConfig
     from tokenspeed.runtime.configs.inkling2 import (
         Inkling2LoopMMConfig as Inkling2LoopMMConfig,
     )
@@ -99,6 +103,7 @@ if TYPE_CHECKING:
 # every model family in each worker.
 _CONFIG_MODULES = {
     "BeamConfig": "beam_config",
+    "DeepseekV3Config": "deepseek_v3_config",
     "DeepseekV41Config": "deepseek_v41_config",
     "DeepseekV41TextConfig": "deepseek_v41_config",
     "Qwen3Config": "qwen3_config",
@@ -108,6 +113,7 @@ _CONFIG_MODULES = {
     "Qwen4ExpConfig": "qwen4_exp_config",
     "Qwen4ExpTextConfig": "qwen4_exp_config",
     "Qwen4ExpVisionConfig": "qwen4_exp_config",
+    "GptOssConfig": "gpt_oss_config",
     "MiniMaxM3Config": "minimax_m3_config",
     "KimiK2Config": "kimi_k2_config",
     "KimiK25Config": "kimi_k25_config",

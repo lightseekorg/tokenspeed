@@ -421,6 +421,27 @@ the ordinary reductions, sized by the largest forward.
 Pipeline, weight-sharing and named groups keep their separate communication
 lifecycles.
 
+On gfx950, GLM Loop TP8 without expert parallelism prepares a staged Iris
+pull two-shot before the KV memory profile. It serves eager prefill from
+384 rows through the configured chunk limit, inclusive. The backend must
+permit Iris. Selected quantized payloads take precedence. Staging, partition
+scratch and epochs use the existing communication heap. The target and draft
+share this state when they use the same group and width.
+The two-shot uses the row-owned kernel's FP32 rank order and BF16 rounding.
+Each rank must use the same tensor shape and collective order.
+Use the same stream for the staging copy and reduction on each rank.
+Keep calls that share staging buffers in stream order.
+Startup warms the draft boundaries with the draft's norm and expert geometry.
+Startup also warms the eager row classes outside the available prefill
+graph range when a staged full-chunk forward can skip the row-owned kernels.
+The next norm or loop gate completes any pending layer reduction.
+The loop gate adds the residual before its own norm.
+The norm uses the standard residual add and RMSNorm, then quantizes the BF16
+result if the first projection consumes group FP8.
+A value of 0 for `--comm-fusion-max-num-tokens` also disables the staged
+prefill reduction. The same option limits row-owned fusion, which serves
+eligible batches outside the staged path, including decode and graph capture.
+
 The transfer itself is the host's (`ts-pd`): the routes between unequal rank
 sets, the block manifests read off each plan's block tables, the layerwise
 chunks and the copies are planned there, over the cache transfer contract the
@@ -714,6 +735,14 @@ keeps its budget through copy completion or cancellation. The forward
 thread returns it in queue order after the last operation that can still
 hold the pixels. Transfer of the resulting embedding has a separate
 send-slot lifetime.
+
+The encoder advertises the minimum input limits across TP ranks at
+registration. A frontend using [input reservations](../serving/disaggregation.md#reserve-encoder-inputs-at-the-frontend)
+attaches a ticket to each item. Once the forward thread releases its
+input lease, the next TP exchange carries the ticket. The intake rank
+acknowledges the item when every rank has released it. A withdrawal
+can remove a queued item. Work already dispatched retires normally.
+Ordinary encode requests carry no ticket and produce no receipt.
 
 The Rust `EncodeLoop` owns the embedding index, byte budgets, LRU order and
 Host page allocation. Each readiness exchange intersects cache hits for
@@ -2199,7 +2228,7 @@ For orientation, one `EventLoop::round`:
    `dispatch_prefetch` (advancing L3/Disk/Peer Host-tier prefetching through
    the same single policy without planning a forward or device cache ops) and
    poll transfers, yielding briefly in `wait_for_head_forward` (opening a peer
-   progress window when copies are clear) when the round produced no other
+   progress window) when the round produced no other
    work. Otherwise plan
    (`next_execution_plan`), count its cache ops, finish the
    requests the plan aborted (`plan.aborts`: a capacity retraction whose
@@ -2238,7 +2267,9 @@ For orientation, one `EventLoop::round`:
    a source may be re-granted and zeroed by this very plan -- or re-granted
    as another group's copy destination, which the arena writes only after
    every pair reading those byte ranges; a destination is never zeroed;
-   no op id, no ACK), then
+   no op id or ACK for private copies, while with peers lone-request
+   compaction destinations are acknowledged by the plan's
+   `state_commit_fence`), then
    page zeroing (the new owner's sanitization of the fresh pages nothing
    fills whole: a copy destination and a block a remote landing fills are
    left out), then the Device-bound copies
@@ -2582,8 +2613,10 @@ KV arrival is measured separately.
 ## Recurrent-state materialization feedback
 
 Retained KDA and GDN histories use scheduler cache operations for retraction
-folds. The data plane records `StateCommitDone` after the fold, and peer
-exports wait on this acknowledgment for the affected State pages.
+folds, and lone-request compaction attaches its relocated Device copy
+destinations to the same plan `state_commit_fence`. The data plane records
+`StateCommitDone` on the execution stream behind the folds and device
+copies, and peer exports wait on this acknowledgment for the affected pages.
 
 For single-round GDN replay, the data plane retires snapshot and abort slots
 before running the corresponding plan. Releases use the same forward queue
@@ -2599,7 +2632,7 @@ the latest issued fence.
 
 A registered TP8/KVP8 replica has a private CPU mesh for peer progress. While the
 control thread waits in forward execution, completion, or attention-DP agreement,
-it can lend the scheduler to the peer worker when device copies are clear. Each
+it can lend the scheduler to the peer worker. Each
 member reports its scheduler round, wait site and forward sequence on that mesh.
 Only a matching window on every member permits a protocol step. The ordinary
 replica round also advances the same state machine and delivers its events to

@@ -148,11 +148,15 @@ def _stage1_kernel(
             local_rows = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
             row_mask = local_rows < group_m
             route_ids = tl.load(
-                expert_route_ids_ptr + expert_id * route_count + local_rows,
+                expert_route_ids_ptr
+                + expert_id.to(tl.int64) * route_count
+                + local_rows,
                 mask=row_mask,
                 other=-1,
             ).to(tl.int32)
             token_ids = tl.where(row_mask, route_ids // top_k, 0).to(tl.int32)
+            x_rows = x_ptr + token_ids.to(tl.int64) * hidden_size
+            inter_rows = inter_ptr + route_ids.to(tl.int64) * intermediate_size
             n_offset = tile_n * BLOCK_N
             gate_rows = n_offset + tl.arange(0, BLOCK_N)
             up_rows = intermediate_size + gate_rows
@@ -164,7 +168,7 @@ def _stage1_kernel(
             for k_offset in range(0, hidden_size, BLOCK_K):
                 k_cols = k_offset + tl.arange(0, BLOCK_K)
                 x = tl.load(
-                    x_ptr + token_ids[:, None] * hidden_size + k_cols[None, :],
+                    x_rows[:, None] + k_cols[None, :],
                     mask=row_mask[:, None],
                     other=0.0,
                 )
@@ -186,8 +190,11 @@ def _stage1_kernel(
                 swiglu_beta,
                 HAS_LIMIT,
             ).to(tl.bfloat16)
-            inter_offsets = route_ids[:, None] * intermediate_size + gate_rows[None, :]
-            tl.store(inter_ptr + inter_offsets, activated, mask=row_mask[:, None])
+            tl.store(
+                inter_rows[:, None] + gate_rows[None, :],
+                activated,
+                mask=row_mask[:, None],
+            )
             tile_idx += num_programs
 
         problem_start += problem_tiles
@@ -236,11 +243,15 @@ def _stage2_kernel(
             local_rows = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
             row_mask = local_rows < group_m
             route_ids = tl.load(
-                expert_route_ids_ptr + expert_id * route_count + local_rows,
+                expert_route_ids_ptr
+                + expert_id.to(tl.int64) * route_count
+                + local_rows,
                 mask=row_mask,
                 other=-1,
             ).to(tl.int32)
             route_ids = tl.where(row_mask, route_ids, -1).to(tl.int32)
+            inter_rows = inter_ptr + route_ids.to(tl.int64) * intermediate_size
+            output_rows = route_output_ptr + route_ids.to(tl.int64) * hidden_size
             n_offset = tile_n * BLOCK_N
             weight_rows = n_offset + tl.arange(0, BLOCK_N)
             weight_scale = expert_scale + n_offset // SCALE_BLOCK * scale_k
@@ -249,9 +260,7 @@ def _stage2_kernel(
             for k_offset in range(0, intermediate_size, BLOCK_K):
                 k_cols = k_offset + tl.arange(0, BLOCK_K)
                 intermediate = tl.load(
-                    inter_ptr
-                    + route_ids[:, None] * intermediate_size
-                    + k_cols[None, :],
+                    inter_rows[:, None] + k_cols[None, :],
                     mask=row_mask[:, None],
                     other=0.0,
                 )
@@ -264,8 +273,9 @@ def _stage2_kernel(
                     weight_scale + k_offset // SCALE_BLOCK
                 )
 
-            output_offsets = route_ids[:, None] * hidden_size + weight_rows[None, :]
-            tl.store(route_output_ptr + output_offsets, acc, mask=row_mask[:, None])
+            tl.store(
+                output_rows[:, None] + weight_rows[None, :], acc, mask=row_mask[:, None]
+            )
             tile_idx += num_programs
 
         problem_start += problem_tiles

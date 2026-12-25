@@ -99,7 +99,7 @@ def _expert_matmul_kernel(
         rows = local_tile // num_n_tiles * BLOCK_M + tl.arange(0, BLOCK_M)
         cols = local_tile % num_n_tiles * BLOCK_N + tl.arange(0, BLOCK_N)
         route_ids = tl.load(
-            route_ids_ptr + expert * routes + rows, rows < count, other=0
+            route_ids_ptr + expert.to(tl.int64) * routes + rows, rows < count, other=0
         ).to(tl.int64)
         input_rows = route_ids // top_k if FC1 else route_ids
         ks = tl.arange(0, BLOCK_K)

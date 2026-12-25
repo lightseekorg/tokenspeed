@@ -20,17 +20,19 @@
 
 """Model configuration helpers and derived runtime metadata."""
 
+from __future__ import annotations
+
 import copy
 import json
 import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import yaml
 from tokenspeed_kernel.platform import ArchVersion, current_platform
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.configs.attention import AttentionArch
 from tokenspeed.runtime.configs.inkling2 import Inkling2ModelConfig
@@ -64,6 +66,9 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
     validate_block_widths,
 )
 
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
+
 logger = get_colorful_logger(__name__)
 
 _MLA_ARCHITECTURES = frozenset(
@@ -82,6 +87,8 @@ _MLA_ARCHITECTURES = frozenset(
 )
 _DSA_ARCHITECTURES = frozenset(
     {
+        "GlmLoopForConditionalGeneration",
+        "GlmLoopForConditionalGenerationNextN",
         "GlmMoeDsaForCausalLM",
         "GlmMoeDsaForCausalLMNextN",
         "Glm53FlashForConditionalGeneration",
@@ -110,6 +117,7 @@ _DOUBLE_ATTENTION_LAYER_ARCHITECTURES = frozenset(
 # per visit.
 _CACHE_LAYER_VIEW_ARCHITECTURES = frozenset(
     {
+        "GlmLoopForConditionalGeneration",
         "Inkling2ForConditionalGeneration",
         "Inkling2LoopForConditionalGeneration",
         "NemotronHForCausalLM",
@@ -1239,7 +1247,7 @@ class ModelConfig:
             )
             if model_dir is None:
                 try:
-                    from huggingface_hub import snapshot_download
+                    from tokenspeed.runtime.model_hub import snapshot_download
 
                     model_dir = snapshot_download(
                         self.model_path,
@@ -1449,6 +1457,7 @@ def is_multimodal_model(model_architectures: list[str] | None):
         "KimiK25ForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
         "Glm53FlashForConditionalGeneration",
         "InklingForConditionalGeneration",
         "Inkling2ForConditionalGeneration",

@@ -44,6 +44,15 @@ def _hf_error(status: int, retry_after: str | None = None) -> HfHubHTTPError:
     return HfHubHTTPError(f"{status} error", response=response)
 
 
+def _httpx_status_error(
+    status: int, retry_after: str | None = None
+) -> httpx.HTTPStatusError:
+    headers = {} if retry_after is None else {"Retry-After": retry_after}
+    request = httpx.Request("GET", "https://huggingface.co/api/models/acme/model")
+    response = httpx.Response(status, headers=headers, request=request)
+    return httpx.HTTPStatusError(f"{status} error", request=request, response=response)
+
+
 def _cache_miss(cause: Exception | None) -> LocalEntryNotFoundError:
     error = LocalEntryNotFoundError("not found in the local cache")
     error.__cause__ = cause
@@ -95,8 +104,16 @@ def test_transient_server_errors_are_retried(recorded_sleeps) -> None:
         httpx.ConnectTimeout("TLS handshake timed out"),
         _cache_miss(httpx.ConnectTimeout("TLS handshake timed out")),
         _cache_miss(_hf_error(503)),
+        _httpx_status_error(503),
+        _cache_miss(_httpx_status_error(503)),
     ],
-    ids=["timeout", "wrapped-timeout", "wrapped-503"],
+    ids=[
+        "timeout",
+        "wrapped-timeout",
+        "wrapped-503",
+        "httpx-503",
+        "wrapped-httpx-503",
+    ],
 )
 def test_transient_failure_backs_off_then_succeeds(recorded_sleeps, error) -> None:
     assert call_with_hf_rate_limit_retry("listing weights", _flaky([error])) == "ok"
@@ -105,7 +122,14 @@ def test_transient_failure_backs_off_then_succeeds(recorded_sleeps, error) -> No
 
 
 @pytest.mark.parametrize(
-    "error", [_hf_error(404), _cache_miss(None)], ids=["404", "cache-miss"]
+    "error",
+    [
+        _hf_error(404),
+        _cache_miss(None),
+        OSError("local filesystem error"),
+        _httpx_status_error(404),
+    ],
+    ids=["404", "cache-miss", "os-error", "httpx-404"],
 )
 def test_non_retryable_error_propagates_immediately(recorded_sleeps, error) -> None:
     with pytest.raises(type(error)) as caught:

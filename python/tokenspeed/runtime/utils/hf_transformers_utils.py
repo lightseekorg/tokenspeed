@@ -31,9 +31,7 @@ import warnings
 from collections.abc import Callable
 from typing import Any
 
-import huggingface_hub
 import torch
-from huggingface_hub import snapshot_download
 from transformers import (
     AutoConfig,
     AutoTokenizer,
@@ -44,6 +42,7 @@ from transformers import (
 )
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
+from tokenspeed.runtime import model_hub
 from tokenspeed.runtime.configs import (
     DeepseekV41Config,
     DeepseekV41TextConfig,
@@ -71,6 +70,7 @@ from tokenspeed.runtime.configs import (
 from tokenspeed.runtime.configs.beam_config import BeamConfig
 from tokenspeed.runtime.configs.ergo_config import ErgoConfig
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashConfig
+from tokenspeed.runtime.configs.glm_loop_config import GlmLoopConfig
 from tokenspeed.runtime.configs.nemotron_h_config import NemotronHConfig
 from tokenspeed.runtime.configs.qwen4_exp_config import (
     QWEN4_ARCHITECTURES,
@@ -79,6 +79,7 @@ from tokenspeed.runtime.configs.qwen4_exp_config import (
     qwen4_moe_runtime_config,
 )
 from tokenspeed.runtime.hf_hub_retry import call_with_hf_rate_limit_retry
+from tokenspeed.runtime.model_hub import snapshot_download
 from tokenspeed.runtime.utils import lru_cache_frozenset
 from tokenspeed.runtime.utils.smg_tokenizer import _TURN_FINAL_STOP_TOKEN_TEXTS
 
@@ -110,6 +111,7 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
     Inkling2MTPConfig.model_type: Inkling2MTPConfig,
     Inkling2VisionConfig.model_type: Inkling2VisionConfig,
     Glm53FlashConfig.model_type: Glm53FlashConfig,
+    GlmLoopConfig.model_type: GlmLoopConfig,
     NemotronHConfig.model_type: NemotronHConfig,
     MuseSparkConfig.model_type: MuseSparkConfig,
     "glm5_next": Glm53FlashConfig,
@@ -529,7 +531,7 @@ def get_config(
                 model,
                 revision=revision,
                 ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
-                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                local_files_only=model_hub.is_offline(),
             )
 
         with get_lock(model):
@@ -705,6 +707,8 @@ def get_config(
         "Glm53FlashForConditionalGeneration",
         "Glm53FlashForConditionalGenerationNextN",
         "Glm53FlashConfig",
+        "GlmLoopForConditionalGeneration",
+        "GlmLoopForConditionalGenerationNextN",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeForConditionalGenerationNextN",
         "Qwen3_5MoeConfig",
@@ -767,7 +771,7 @@ def get_generation_config(
                     model,
                     revision=revision,
                     ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
-                    local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                    local_files_only=model_hub.is_offline(),
                 )
 
             with get_lock(model):
@@ -944,7 +948,7 @@ def _download_tokenizer_files(tokenizer_name: str, revision: str | None) -> str:
             tokenizer_name,
             revision=revision,
             ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=model_hub.is_offline(),
         ),
     )
 

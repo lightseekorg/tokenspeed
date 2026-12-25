@@ -181,13 +181,13 @@ def _checkpoint_architectures(
     elif is_object_store_uri(model):
         return None
     else:
-        import huggingface_hub.constants
-        from huggingface_hub import hf_hub_download, try_to_load_from_cache
-
+        from tokenspeed.runtime import model_hub
         from tokenspeed.runtime.utils.env import envs
 
         try:
-            path = try_to_load_from_cache(model, "config.json", revision=revision)
+            path = model_hub.try_to_load_from_cache(
+                model, "config.json", revision=revision
+            )
             if (
                 not isinstance(path, str)
                 and download
@@ -196,11 +196,11 @@ def _checkpoint_architectures(
                 from tokenspeed.runtime.model_loader.weight_utils import get_lock
 
                 with get_lock(model):
-                    path = hf_hub_download(
+                    path = model_hub.hf_hub_download(
                         model,
                         "config.json",
                         revision=revision,
-                        local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                        local_files_only=model_hub.is_offline(),
                     )
         except Exception:  # not a repo id, offline and not cached, unreachable
             return None
@@ -222,6 +222,7 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
     # GLM-5.3-Flash, under its own name and its checkpoints' legacy one.
     "Glm53FlashForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
+    "GlmLoopForConditionalGeneration",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
@@ -7163,7 +7164,10 @@ class ServerArgs:
             "--comm-fusion-max-num-tokens",
             type=int,
             default=ServerArgs.comm_fusion_max_num_tokens,
-            help="Max num tokens for communication fusion workspace",
+            help=(
+                "Maximum tokens for the communication fusion workspace. "
+                "A value of 0 also disables the staged Iris prefill reduction."
+            ),
         )
         parser.add_argument(
             "--allreduce-quantization",

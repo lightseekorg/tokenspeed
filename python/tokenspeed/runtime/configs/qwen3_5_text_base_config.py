@@ -28,14 +28,11 @@
 import enum
 
 from transformers.configuration_utils import PretrainedConfig
-from transformers.modeling_rope_utils import rope_config_validation
-from transformers.utils import logging
 
+from tokenspeed.runtime.configs.utils import rope_config_validation
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     FULL_ATTENTION,
 )
-
-logger = logging.get_logger(__name__)
 
 
 #  HybridLayerType

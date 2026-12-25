@@ -56,6 +56,7 @@ add_library(tokenspeed_scheduler_core STATIC
 
     csrc/scheduler/capacity_model.cpp
     csrc/scheduler/kv_cache_events.cpp
+    csrc/scheduler/kv_event_reconciler.cpp
     csrc/scheduler/lone_request_recovery.cpp
     csrc/scheduler/request.cpp
     csrc/scheduler/types.cpp
@@ -165,6 +166,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
 
     add_executable(tokenspeed_scheduler_tests
         tests/cpp/test_kv_event_prefix_view.cpp
+        tests/cpp/test_kv_event_reconciler.cpp
         tests/cpp/test_prefix_hasher.cpp
         tests/cpp/test_profile_span.cpp
         tests/cpp/test_prefix_index.cpp
@@ -381,7 +383,13 @@ endif()
 # leave members at their defaults are idiomatic here, hence
 # -Wno-missing-field-initializers.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set(tokenspeed_scheduler_warning_flags -Wall -Wextra -Wno-missing-field-initializers)
+    set(tokenspeed_scheduler_warning_flags
+        -Wall
+        -Wextra
+        -Wno-missing-field-initializers
+        -Wnon-virtual-dtor
+        -Woverloaded-virtual
+    )
     if(TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS)
         list(APPEND tokenspeed_scheduler_warning_flags -Werror)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

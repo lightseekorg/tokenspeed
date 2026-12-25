@@ -27,10 +27,10 @@ path from the original implementation.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
-from transformers import LlamaConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import (
@@ -61,6 +61,10 @@ from tokenspeed.runtime.models.base import (
 )
 from tokenspeed.runtime.models.llama import LlamaAttention as BaseLlamaAttention
 from tokenspeed.runtime.utils import add_prefix, get_colorful_logger
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as LlamaConfig
+
 
 logger = get_colorful_logger(__name__)
 
@@ -355,7 +359,7 @@ class Eagle3DecoderLayer(BaseDecoderLayer):
         fuse_embed_reduce: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
 
-        if self.comm_manager.should_fuse(hidden_states.shape[0]):
+        if self.comm_manager.should_fuse(hidden_states.shape[0], ctx=None):
             return self.forward_low_latency(
                 positions,
                 embeds,
@@ -508,7 +512,7 @@ class Eagle3LlamaModel(BaseTransformerModel):
             num_tokens = input_ids.shape[0]
             fuse_embed_reduce = (
                 self.embed_tokens.tp_size > 1
-                and midlayer.comm_manager.should_fuse(num_tokens)
+                and midlayer.comm_manager.should_fuse(num_tokens, ctx=None)
             )
             embeds = self.embed_tokens(input_ids, reduce_results=not fuse_embed_reduce)
         else:
@@ -554,7 +558,7 @@ class Eagle3LlamaModel(BaseTransformerModel):
 
         # Decide on pre-slice token count so this matches the path midlayer
         # actually took; under draft reduce, hidden_states.shape[0] shrinks.
-        if midlayer.comm_manager.should_fuse(input_ids.shape[0]):
+        if midlayer.comm_manager.should_fuse(input_ids.shape[0], ctx=None):
             hidden_states_to_logits, hidden_states_to_aux = hidden_states, residual
         else:
             hidden_states_to_logits, hidden_states_to_aux = self.norm(

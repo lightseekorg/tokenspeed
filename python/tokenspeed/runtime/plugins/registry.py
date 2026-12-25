@@ -57,10 +57,10 @@ from tokenspeed.runtime.utils import get_colorful_logger
 if TYPE_CHECKING:
     from torch import device, nn
     from torch.distributed import ProcessGroup
-    from transformers import PretrainedConfig
 
     from tokenspeed.runtime.cache.host_storage import HostL2Allocator
     from tokenspeed.runtime.configs.model_config import AttentionArch, ModelConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.utils.server_args import ServerArgs

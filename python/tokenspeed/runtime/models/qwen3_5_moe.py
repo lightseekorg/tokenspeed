@@ -53,6 +53,7 @@ from tokenspeed.runtime.layers.moe.utils import (
     RoutingMethodType,
     get_all2all_backend,
     get_moe_backend,
+    mega_moe_capacity,
     use_deepep_low_latency,
 )
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -192,31 +193,6 @@ class Qwen3_5MoeMLP(GatedMLP):
         )
 
 
-def _mxfp4_mega_moe_capacity(mapping: Mapping) -> int:
-    """Bound prefill and speculative verify rows before allocating workspace."""
-    args = global_server_args_dict
-    prefill = int(args.get("chunked_prefill_size") or 0)
-    if prefill <= 0:
-        max_model_len = args["max_model_len"]
-        if max_model_len is None or max_model_len <= 0:
-            raise ValueError(
-                "MXFP4 MegaMoE requires a positive --max-model-len "
-                "when chunked prefill is disabled"
-            )
-        prefill = args["max_prefill_tokens"] + max_model_len
-    verify_tokens = max(int(args.get("speculative_num_draft_tokens") or 1), 1)
-    per_dp_requests = int(args.get("max_num_seqs") or 0) // mapping.attn.dp_size
-    decode_batch = max(
-        per_dp_requests, int(args.get("max_cudagraph_capture_size") or 0)
-    )
-    return max(
-        prefill,
-        int(args.get("prefill_graph_max_tokens") or 0),
-        decode_batch * verify_tokens,
-        1,
-    )
-
-
 class Qwen3_5MoeSparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -306,7 +282,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             },
             routing_mode="precomputed_topk" if self.use_mega_moe else None,
             persistent_max_num_tokens_per_gpu=(
-                _mxfp4_mega_moe_capacity(mapping)
+                mega_moe_capacity(mapping.attn.dp_size)
                 if self.use_mega_moe and isinstance(quant_config, Mxfp4Config)
                 else None
             ),

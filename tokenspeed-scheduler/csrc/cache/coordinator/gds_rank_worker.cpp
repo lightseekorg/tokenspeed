@@ -1270,7 +1270,7 @@ struct GdsRankWorker::MirrorState {
         syncMemActive(bnode_id);
     }
 
-    void applyCheckpointObserve(const GdsMutationEvent& ev) {
+    void applyCheckpointObserve(const PrefixMutationEvent& ev) {
         if (ckpt_by_hash.contains(ev.hash)) return;
         const std::uint32_t bnode_id = findOrCreateBNode(ev.hash);
         std::uint32_t cid = kInvalidId;
@@ -1369,7 +1369,7 @@ struct GdsRankWorker::MirrorState {
         free_ckpts.push_back(cid);
     }
 
-    void applyCheckpointStamp(const GdsMutationEvent& ev) {
+    void applyCheckpointStamp(const PrefixMutationEvent& ev) {
         auto it = ckpt_by_hash.find(ev.hash);
         if (it == ckpt_by_hash.end()) return;
         CkptNode& c = ckpts[it->second];
@@ -2765,15 +2765,15 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
 
     for (const auto& ev : batch.events) {
         switch (ev.kind) {
-            case GdsMutationKind::kBoundaryLink:
+            case PrefixMutationKind::kBoundaryLink:
                 flush_pending_disk_repairs();
                 m.applyBoundaryLink(ev.hash, ev.parent, ev.tokens, ev.tail_tokens);
                 break;
-            case GdsMutationKind::kBoundaryErase:
+            case PrefixMutationKind::kBoundaryErase:
                 flush_pending_disk_repairs();
                 m.applyBoundaryErase(ev.hash);
                 break;
-            case GdsMutationKind::kEntryRegister: {
+            case PrefixMutationKind::kEntryRegister: {
                 std::uint8_t set_bits = 0;
                 std::uint8_t clear_bits = 0;
                 if (ev.tier == CacheTier::kDevice) {
@@ -2818,7 +2818,7 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
                 }
                 break;
             }
-            case GdsMutationKind::kEntryErase: {
+            case PrefixMutationKind::kEntryErase: {
                 if (ev.tier == CacheTier::kDevice) {
                     m.updateBlockMask(ev.key, 0, kBitDevice | kBitDevDemoted);
                 } else if (ev.tier == CacheTier::kHost) {
@@ -2880,7 +2880,7 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
                 }
                 break;
             }
-            case GdsMutationKind::kEntryDemote: {
+            case PrefixMutationKind::kEntryDemote: {
                 if (ev.tier == CacheTier::kDevice) {
                     m.updateBlockMask(ev.key, ev.flag ? kBitDevDemoted : 0, ev.flag ? 0 : kBitDevDemoted);
                 } else if (ev.tier == CacheTier::kHost) {
@@ -2888,28 +2888,28 @@ void GdsRankWorker::applyBatch(const PendingBatch& batch) {
                 }
                 break;
             }
-            case GdsMutationKind::kHostPromise:
+            case PrefixMutationKind::kHostPromise:
                 m.updateBlockMask(ev.key, ev.flag ? kBitPromise : 0, ev.flag ? 0 : kBitPromise);
                 break;
-            case GdsMutationKind::kCheckpointObserve:
+            case PrefixMutationKind::kCheckpointObserve:
                 flush_pending_disk_repairs();
                 m.applyCheckpointObserve(ev);
                 break;
-            case GdsMutationKind::kCheckpointReparent:
+            case PrefixMutationKind::kCheckpointReparent:
                 m.applyCheckpointReparent(ev.hash, ev.parent);
                 break;
-            case GdsMutationKind::kCheckpointRemove:
+            case PrefixMutationKind::kCheckpointRemove:
                 flush_pending_disk_repairs();
                 m.applyCheckpointRemove(ev.hash);
                 break;
-            case GdsMutationKind::kCheckpointStamp:
+            case PrefixMutationKind::kCheckpointStamp:
                 m.applyCheckpointStamp(ev);
                 break;
-            case GdsMutationKind::kWatermarkUpdate:
+            case PrefixMutationKind::kWatermarkUpdate:
                 m.device_watermark = std::max(m.device_watermark, ev.value1);
                 m.host_watermark = std::max(m.host_watermark, ev.value2);
                 break;
-            case GdsMutationKind::kCheckpointClear:
+            case PrefixMutationKind::kCheckpointClear:
                 pending_disk_repair_bnodes.clear();
                 m.applyClear();
                 break;

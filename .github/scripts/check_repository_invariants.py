@@ -530,6 +530,8 @@ def _check_vendor_test_path(path):
     if not path.startswith(prefix) or path in VENDOR_TEST_PATH_EXCEPTIONS:
         return []
     owner = path[len(prefix) :].split("/", 1)[0]
+    if owner in VENDOR_TEST_MARKERS and VENDOR_TEST_MARKERS[owner].search(filename):
+        return []
     for vendor, marker in VENDOR_TEST_MARKERS.items():
         if marker.search(filename) and owner != vendor:
             return [
