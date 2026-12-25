@@ -38,6 +38,7 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
 from tokenspeed_kernel.ops.attention.prologue import KVCacheFormat, LatentKVCache
+from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.model.glm53_flash.monokernel import (
     Glm53FlashDsaCaches,
     Glm53FlashDsaFront,
@@ -900,7 +901,8 @@ class Glm53FlashIndexer(GlmDsaIndexer):
             query.contiguous(),
             scale=self.index_head_dim**-0.5,
         )
-        gate = F.linear(hidden_states, self.index_kpool_compress_gate)
+        # Through the gemm registry: the decode GEMV at decode rows.
+        gate = kernel_mm(hidden_states, self.index_kpool_compress_gate)
         return Glm53FlashIndexerOutput(
             query=query,
             key=key,

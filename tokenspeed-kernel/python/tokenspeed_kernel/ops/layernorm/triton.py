@@ -860,6 +860,7 @@ def _nextn_input_rmsnorm_kernel(
     eps: tl.constexpr,
     BLOCK: tl.constexpr,
     HAS_POSITIONS: tl.constexpr,
+    HAS_IDS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK)
@@ -867,10 +868,14 @@ def _nextn_input_rmsnorm_kernel(
     out_row_ptr = out_ptr + row * out_row_stride
     # Columns [0, hidden_size) of the concatenation: the embedding's norm.
     if column_start < hidden_size:
-        # Graph-capture warmup may feed out-of-range ids; clamp as the
-        # unsharded embedding lookup does.
-        token = tl.load(ids_ptr + row).to(tl.int64)
-        token = tl.minimum(tl.maximum(token, 0), vocab_rows - 1)
+        if HAS_IDS:
+            # Graph-capture warmup may feed out-of-range ids; clamp as the
+            # unsharded embedding lookup does.
+            token = tl.load(ids_ptr + row).to(tl.int64)
+            token = tl.minimum(tl.maximum(token, 0), vocab_rows - 1)
+        else:
+            # The rows' embeddings already (a vocab-parallel lookup's sum).
+            token = row
         x = tl.load(
             embed_ptr + token * embed_row_stride + offsets, mask=mask, other=0.0
         ).to(tl.float32)
@@ -907,7 +912,7 @@ def _nextn_input_rmsnorm_kernel(
 
 def nextn_input_rmsnorm(
     embed_weight: torch.Tensor,
-    input_ids: torch.Tensor,
+    input_ids: torch.Tensor | None,
     positions: torch.Tensor | None,
     hidden_states: torch.Tensor,
     enorm_weight: torch.Tensor,
@@ -920,8 +925,8 @@ def nextn_input_rmsnorm(
     """A column window of a NextN (MTP) layer's ``eh_proj`` input.
 
     Row ``t`` of the full input is ``[enorm(e_t) | hnorm(hidden_t)]`` with
-    ``e_t = embed_weight[input_ids[t]]``, zeroed where ``positions[t] == 0``
-    when ``positions`` is given. Each norm runs in ``_rmsnorm_kernel``'s
+    ``e_t = embed_weight[input_ids[t]]`` (``embed_weight[t]`` without ids),
+    zeroed where ``positions[t] == 0`` when ``positions`` is given. Each norm runs in ``_rmsnorm_kernel``'s
     arithmetic (FP32 mean of squares, ``rsqrt(mean + eps)``, the weight
     multiply, one rounding to the output dtype), so the columns equal what
     the two ``rmsnorm`` calls and their concatenation produce. One launch
@@ -929,9 +934,11 @@ def nextn_input_rmsnorm(
     concatenation, and computes only the norms whose columns it stores.
 
     Args:
-        embed_weight: The whole ``[vocab, hidden]`` embedding table, unit
-            column stride.
-        input_ids: ``[rows]`` integer token ids.
+        embed_weight: The whole ``[vocab, hidden]`` embedding table, or
+            with ``input_ids`` None the rows' ``[rows, hidden]`` embeddings
+            (such as a vocab-parallel lookup's reduced rows); unit column
+            stride.
+        input_ids: ``[rows]`` integer token ids, or None.
         positions: ``[rows]`` integer positions, or None for no mask.
         hidden_states: ``[rows, hidden]`` target hidden states, unit column
             stride.
@@ -952,10 +959,12 @@ def nextn_input_rmsnorm(
         )
     if embed_weight.stride(1) != 1 or hidden_states.stride(1) != 1:
         raise ValueError("embed_weight and hidden_states need unit column stride")
-    if input_ids.shape != (rows,) or (
+    if (input_ids is not None and input_ids.shape != (rows,)) or (
         positions is not None and positions.shape != (rows,)
     ):
         raise ValueError(f"input_ids and positions must be [{rows}]")
+    if input_ids is None and embed_weight.shape[0] != rows:
+        raise ValueError(f"without input_ids, embed_weight holds the {rows} rows")
     if enorm_weight.shape != (hidden_size,) or hnorm_weight.shape != (hidden_size,):
         raise ValueError(f"the norm weights must be [{hidden_size}]")
     if not (
@@ -974,8 +983,13 @@ def nextn_input_rmsnorm(
         embed_weight,
         embed_weight.stride(0),
         embed_weight.shape[0],
-        input_ids.contiguous(),
-        positions.contiguous() if positions is not None else input_ids,
+        # Unread without ids (or positions): any tensor stands in.
+        input_ids.contiguous() if input_ids is not None else hidden_states,
+        (
+            positions.contiguous()
+            if positions is not None
+            else (input_ids if input_ids is not None else hidden_states)
+        ),
         hidden_states,
         hidden_states.stride(0),
         enorm_weight.contiguous(),
@@ -988,6 +1002,7 @@ def nextn_input_rmsnorm(
         eps=eps,
         BLOCK=triton.next_power_of_2(hidden_size),
         HAS_POSITIONS=positions is not None,
+        HAS_IDS=input_ids is not None,
     )
     return out
 
