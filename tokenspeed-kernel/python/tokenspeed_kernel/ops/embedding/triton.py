@@ -321,8 +321,12 @@ def _mla_rope_set_kv_buffer_token(
         tl.store(kv_base + nope_dim + pair_hi, k2_out, mask=half_store)
 
 
-# num_tokens is unspecialized so counts of 1 or multiples of 16 share one binary.
-@triton.jit(do_not_specialize=["num_tokens"])
+# num_tokens is unspecialized so counts of 1 or multiples of 16 share one binary;
+# positions_ptr because a mixed round's decode rows start at any token.
+@triton.jit(
+    do_not_specialize=["num_tokens"],
+    do_not_specialize_on_alignment=["positions_ptr"],
+)
 def _mla_rope_set_kv_buffer_kernel(
     q_rope_ptr,
     k_nope_ptr,
