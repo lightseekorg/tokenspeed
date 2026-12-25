@@ -264,6 +264,273 @@ def iris_fused_lamport_allreduce_routed_rmsnorm_sum(
     gl.store(epochs + program, ((stage + 1) % 3).to(gl.int32))
 
 
+@gluon.jit
+def _unpack_bf16_lo_f32(word):
+    return (word & 0xFFFF).to(gl.uint16).to(gl.bfloat16, bitcast=True).to(gl.float32)
+
+
+@gluon.jit
+def _unpack_bf16_hi_f32(word):
+    return (word >> 16).to(gl.uint16).to(gl.bfloat16, bitcast=True).to(gl.float32)
+
+
+@gluon.jit(do_not_specialize=["row_stride", "num_tokens"])
+def iris_fused_lamport_twoshot_routed_rmsnorm_sum(
+    routes,
+    route_map,
+    route_weights,
+    norm_weight,
+    output,
+    region,
+    epochs,
+    regions,
+    num_tokens,
+    row_stride,
+    RANK: gl.constexpr,
+    WORLD_SIZE: gl.constexpr,
+    WIDTH: gl.constexpr,
+    MAX_SHARD_ROWS: gl.constexpr,
+    EPS: gl.constexpr,
+    WEIGHT_OFFSET: gl.constexpr,
+    REDUCE_SCATTER_ONLY: gl.constexpr,
+    PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+    WAIT_STORES: gl.constexpr,
+):
+    """Normalize local routes and reduce across TP4 in one fused Lamport launch.
+
+    Launch one eight-subgroup program per token ``t`` (``num_tokens`` divisible
+    by ``WORLD_SIZE == 4``, ``WIDTH == 4096``, ``topk == 8``). Each program
+    normalizes and sums its local routes in the same FP32 order as
+    ``iris_routed_rmsnorm_weighted_sum_write_through``, then runs a Lamport
+    two-shot over ``region`` (``[3, 2, 4, MAX_SHARD_ROWS * 4096]`` BF16, empty
+    marker ``0x80000000``). Epochs are keyed by ``(owner, local_row)`` so
+    changing ``num_tokens`` between launches keeps every rank's stage in
+    lockstep. With ``REDUCE_SCATTER_ONLY=True``, only each rank's owned rows
+    are written to ``output`` (``[num_tokens // 4, 4096]``) and phase 2 is
+    skipped. Addition order is ``(r0 + r1) + (r2 + r3)``, matching the TP4
+    two-shot all-reduce and pull reduce-scatter bit for bit.
+    """
+    gl.static_assert(WIDTH == 4096)
+    gl.static_assert(WORLD_SIZE == 4)
+    gl.static_assert(gl.num_warps() == 8)
+
+    MAX_SHARD_ELEMENTS: gl.constexpr = MAX_SHARD_ROWS * WIDTH
+    token = gl.program_id(0)
+    local_rows = num_tokens // WORLD_SIZE
+    owner = token // local_rows
+    local_row = token % local_rows
+    epoch_index = owner * MAX_SHARD_ROWS + local_row
+    stage = gl.load(epochs + epoch_index).to(gl.uint32).to(gl.uint64) % 3
+
+    layout: gl.constexpr = gl.BlockedLayout([8], [64], [8], [0])
+    columns = gl.arange(0, 4096, layout=layout)
+    weight = gl.load(norm_weight + columns).to(gl.float32)
+    weight = (weight + WEIGHT_OFFSET).to(gl.bfloat16).to(gl.float32)
+    combined = gl.zeros((4096,), gl.float32, layout=layout)
+    for slot in gl.static_range(8):
+        route = token * 8 + slot
+        source_row = gl.load(route_map + route)
+        if source_row >= 0:
+            offset = source_row.to(gl.int64) * gl.multiple_of(row_stride, 8)
+            values = gl.load(routes + offset + columns).to(gl.float32)
+            values *= weight
+            variance = gl.sum(values * values, 0) / 4096
+            inverse = gl.rsqrt(variance + EPS)
+            route_weight = gl.load(route_weights + route).to(gl.float32)
+            combined = gl.fma(values * inverse, route_weight, combined)
+
+    local_bf16 = _iris_sanitize_lamport_bf16(combined.to(gl.bfloat16))
+    row_offsets = local_row * WIDTH + columns
+    rs_base = (stage * (2 * WORLD_SIZE * MAX_SHARD_ELEMENTS)).to(gl.int64)
+    ag_base = rs_base + (WORLD_SIZE * MAX_SHARD_ELEMENTS)
+
+    u32_layout: gl.constexpr = gl.BlockedLayout([1, 4], [64, 1], [8, 1], [0, 1])
+    u32_pack = gl.arange(0, 512, layout=gl.SliceLayout(1, u32_layout))
+    u32_elem = gl.arange(0, 4, layout=gl.SliceLayout(0, u32_layout))
+    u32_offsets = local_row * 2048 + u32_pack[:, None] * 4 + u32_elem[None, :]
+    region_u32 = region.to(gl.pointer_type(gl.uint32))
+    out_u32 = output.to(gl.pointer_type(gl.uint32))
+    sent_u32 = gl.full([512, 4], 0x80000000, gl.uint32, layout=u32_layout)
+
+    if owner != RANK:
+        owner_addr = _iris_group_heap_base(owner, regions)
+        owner_ptr = gl.multiple_of(owner_addr.to(gl.pointer_type(gl.bfloat16)), 16)
+        gl.amd.cdna4.buffer_store(
+            local_bf16,
+            owner_ptr + rs_base + RANK * MAX_SHARD_ELEMENTS,
+            row_offsets,
+            cache=PEER_SIGNAL_STORE_CACHE,
+        )
+        if not REDUCE_SCATTER_ONLY:
+            ag_u32_ptr = region_u32 + (ag_base + owner * MAX_SHARD_ELEMENTS) // 2
+            word = gl.amd.cdna4.buffer_load(ag_u32_ptr, u32_offsets, cache=".cg")
+            waiting = _iris_subgroup_any(
+                gl.max((word == 0x80000000).to(gl.int32), axis=1)
+            )
+            while waiting:
+                word = gl.amd.cdna4.buffer_load(ag_u32_ptr, u32_offsets, cache=".cg")
+                waiting = _iris_subgroup_any(
+                    gl.max((word == 0x80000000).to(gl.int32), axis=1)
+                )
+            gl.amd.cdna4.buffer_store(
+                word,
+                out_u32,
+                token * 2048 + u32_pack[:, None] * 4 + u32_elem[None, :],
+            )
+            gl.amd.cdna4.buffer_store(sent_u32, ag_u32_ptr, u32_offsets, cache=".wt")
+    else:
+        p1: gl.constexpr = (RANK + 1) % WORLD_SIZE
+        p2: gl.constexpr = (RANK + 2) % WORLD_SIZE
+        p3: gl.constexpr = (RANK + 3) % WORLD_SIZE
+        ptr1 = region_u32 + (rs_base + p1 * MAX_SHARD_ELEMENTS) // 2
+        ptr2 = region_u32 + (rs_base + p2 * MAX_SHARD_ELEMENTS) // 2
+        ptr3 = region_u32 + (rs_base + p3 * MAX_SHARD_ELEMENTS) // 2
+        w1 = gl.amd.cdna4.buffer_load(ptr1, u32_offsets, cache=".cg")
+        w2 = gl.amd.cdna4.buffer_load(ptr2, u32_offsets, cache=".cg")
+        w3 = gl.amd.cdna4.buffer_load(ptr3, u32_offsets, cache=".cg")
+        waiting = _iris_subgroup_any(
+            gl.max(
+                ((w1 == 0x80000000) | (w2 == 0x80000000) | (w3 == 0x80000000)).to(
+                    gl.int32
+                ),
+                axis=1,
+            )
+        )
+        while waiting:
+            w1 = gl.amd.cdna4.buffer_load(ptr1, u32_offsets, cache=".cg")
+            w2 = gl.amd.cdna4.buffer_load(ptr2, u32_offsets, cache=".cg")
+            w3 = gl.amd.cdna4.buffer_load(ptr3, u32_offsets, cache=".cg")
+            waiting = _iris_subgroup_any(
+                gl.max(
+                    ((w1 == 0x80000000) | (w2 == 0x80000000) | (w3 == 0x80000000)).to(
+                        gl.int32
+                    ),
+                    axis=1,
+                )
+            )
+
+        loc_lo_bf16, loc_hi_bf16 = gl.split(gl.reshape(local_bf16, [512, 4, 2]))
+        loc_lo = gl.convert_layout(loc_lo_bf16, u32_layout).to(gl.float32)
+        loc_hi = gl.convert_layout(loc_hi_bf16, u32_layout).to(gl.float32)
+
+        r0_lo = (
+            loc_lo
+            if RANK == 0
+            else (
+                _unpack_bf16_lo_f32(w1)
+                if p1 == 0
+                else (_unpack_bf16_lo_f32(w2) if p2 == 0 else _unpack_bf16_lo_f32(w3))
+            )
+        )
+        r1_lo = (
+            loc_lo
+            if RANK == 1
+            else (
+                _unpack_bf16_lo_f32(w1)
+                if p1 == 1
+                else (_unpack_bf16_lo_f32(w2) if p2 == 1 else _unpack_bf16_lo_f32(w3))
+            )
+        )
+        r2_lo = (
+            loc_lo
+            if RANK == 2
+            else (
+                _unpack_bf16_lo_f32(w1)
+                if p1 == 2
+                else (_unpack_bf16_lo_f32(w2) if p2 == 2 else _unpack_bf16_lo_f32(w3))
+            )
+        )
+        r3_lo = (
+            loc_lo
+            if RANK == 3
+            else (
+                _unpack_bf16_lo_f32(w1)
+                if p1 == 3
+                else (_unpack_bf16_lo_f32(w2) if p2 == 3 else _unpack_bf16_lo_f32(w3))
+            )
+        )
+
+        r0_hi = (
+            loc_hi
+            if RANK == 0
+            else (
+                _unpack_bf16_hi_f32(w1)
+                if p1 == 0
+                else (_unpack_bf16_hi_f32(w2) if p2 == 0 else _unpack_bf16_hi_f32(w3))
+            )
+        )
+        r1_hi = (
+            loc_hi
+            if RANK == 1
+            else (
+                _unpack_bf16_hi_f32(w1)
+                if p1 == 1
+                else (_unpack_bf16_hi_f32(w2) if p2 == 1 else _unpack_bf16_hi_f32(w3))
+            )
+        )
+        r2_hi = (
+            loc_hi
+            if RANK == 2
+            else (
+                _unpack_bf16_hi_f32(w1)
+                if p1 == 2
+                else (_unpack_bf16_hi_f32(w2) if p2 == 2 else _unpack_bf16_hi_f32(w3))
+            )
+        )
+        r3_hi = (
+            loc_hi
+            if RANK == 3
+            else (
+                _unpack_bf16_hi_f32(w1)
+                if p1 == 3
+                else (_unpack_bf16_hi_f32(w2) if p2 == 3 else _unpack_bf16_hi_f32(w3))
+            )
+        )
+
+        s_lo = (
+            _iris_sanitize_lamport_bf16(
+                ((r0_lo + r1_lo) + (r2_lo + r3_lo)).to(gl.bfloat16)
+            )
+            .to(gl.uint16, bitcast=True)
+            .to(gl.uint32)
+        )
+        s_hi = (
+            _iris_sanitize_lamport_bf16(
+                ((r0_hi + r1_hi) + (r2_hi + r3_hi)).to(gl.bfloat16)
+            )
+            .to(gl.uint16, bitcast=True)
+            .to(gl.uint32)
+        )
+        red_u32 = s_lo | (s_hi << 16)
+
+        if REDUCE_SCATTER_ONLY:
+            gl.amd.cdna4.buffer_store(red_u32, out_u32, u32_offsets)
+        else:
+            for delta in gl.static_range(1, WORLD_SIZE):
+                peer = (RANK + delta) % WORLD_SIZE
+                peer_addr = _iris_group_heap_base(peer, regions)
+                peer_u32 = gl.multiple_of(peer_addr.to(gl.pointer_type(gl.uint32)), 16)
+                gl.amd.cdna4.buffer_store(
+                    red_u32,
+                    peer_u32 + (ag_base + RANK * MAX_SHARD_ELEMENTS) // 2,
+                    u32_offsets,
+                    cache=PEER_SIGNAL_STORE_CACHE,
+                )
+            gl.amd.cdna4.buffer_store(
+                red_u32,
+                out_u32,
+                token * 2048 + u32_pack[:, None] * 4 + u32_elem[None, :],
+            )
+
+        gl.amd.cdna4.buffer_store(sent_u32, ptr1, u32_offsets, cache=".wt")
+        gl.amd.cdna4.buffer_store(sent_u32, ptr2, u32_offsets, cache=".wt")
+        gl.amd.cdna4.buffer_store(sent_u32, ptr3, u32_offsets, cache=".wt")
+
+    WAIT_STORES()
+    gl.barrier()
+    gl.store(epochs + epoch_index, ((stage + 1) % 3).to(gl.int32))
+
+
 @gluon.jit(do_not_specialize=["row_stride"])
 def iris_routed_rmsnorm_weighted_sum_write_through(
     routes,

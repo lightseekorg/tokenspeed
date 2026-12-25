@@ -71,6 +71,7 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (
 from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
     iris_fused_lamport_allreduce_routed_rmsnorm_sum,
     iris_fused_lamport_column_routed_rmsnorm_sum,
+    iris_fused_lamport_twoshot_routed_rmsnorm_sum,
     iris_fused_pull_oneshot_allreduce_routed_rmsnorm_sum,
     iris_fused_routed_rmsnorm_sum_lamport_allgather,
     iris_routed_rmsnorm_weighted_sum_write_through,
@@ -285,7 +286,35 @@ class MuseIrisState:
                 MuseIrisState._twoshot_boundary_region_shape(twoshot_rows, world_size),
                 torch.bfloat16,
             )
+        routed_ts_rows = MuseIrisState._routed_twoshot_max_rows(
+            max_numel, world_size=world_size, enable_lamport=enable_lamport
+        )
+        if routed_ts_rows:
+            size += allocation_bytes(
+                MuseIrisState._routed_twoshot_region_shape(routed_ts_rows, world_size),
+                torch.bfloat16,
+            )
         return size
+
+    @staticmethod
+    def _routed_twoshot_max_rows(
+        max_numel: int, *, world_size: int, enable_lamport: bool
+    ) -> int:
+        """Most rows the fused TP4 routed Lamport two-shot serves, or 0."""
+        if not (current_platform().is_cdna4 and world_size == 4 and enable_lamport):
+            return 0
+        two_shot = ProducerAllReduce.lamport_two_shot_capacity(
+            max_numel, world_size=world_size, enable_lamport=enable_lamport
+        )
+        rows = min(256, two_shot // _MUSE_ROUTE_WIDTH // world_size * world_size)
+        return rows if rows >= 48 else 0
+
+    @staticmethod
+    def _routed_twoshot_region_shape(
+        max_rows: int, world_size: int
+    ) -> tuple[int, int, int, int]:
+        """Shape of the fused TP4 routed two-shot mailbox region."""
+        return (3, 2, world_size, max_rows // world_size * _MUSE_ROUTE_WIDTH)
 
     @staticmethod
     def _twoshot_boundary_max_rows(
@@ -667,6 +696,30 @@ class MuseIrisState:
             # [owner][row slot], row slot < max rows / world size.
             self.twoshot_boundary_finisher_epochs = torch.zeros(
                 self.world_size * (self.twoshot_boundary_max_rows // self.world_size),
+                dtype=torch.int32,
+                device=peers.device,
+            )
+        self.routed_twoshot_max_rows = self._routed_twoshot_max_rows(
+            capacity, world_size=self.world_size, enable_lamport=enable_lamport
+        )
+        self.routed_twoshot_region: torch.Tensor | None = None
+        self.routed_twoshot_peers: tuple[int, ...] | None = None
+        self.routed_twoshot_epochs: torch.Tensor | None = None
+        if self.routed_twoshot_max_rows:
+            self.routed_twoshot_region = peers.ctx.empty(
+                self._routed_twoshot_region_shape(
+                    self.routed_twoshot_max_rows, self.world_size
+                ),
+                dtype=torch.bfloat16,
+            )
+            self.routed_twoshot_region.view(torch.int32).fill_(-(2**31))
+            base = peers.addresses[peers.rank]
+            self.routed_twoshot_peers = tuple(
+                address + self.routed_twoshot_region.data_ptr() - base
+                for address in peers.addresses[: self.world_size]
+            )
+            self.routed_twoshot_epochs = torch.zeros(
+                self.routed_twoshot_max_rows,
                 dtype=torch.int32,
                 device=peers.device,
             )
@@ -1297,6 +1350,43 @@ class MuseIrisState:
             for value in (routes, route_map, route_weights, norm_weight)
         ), "expert inputs must not alias the owned routed-sum prefix"
         int8_block16 = self._int8_block16(payload)
+        if (
+            not int8_block16
+            and self.world_size == 4
+            and self.routed_twoshot_region is not None
+            and self.routed_twoshot_epochs is not None
+            and self.routed_twoshot_peers is not None
+            and num_tokens <= self.routed_twoshot_max_rows
+            and num_tokens % self.world_size == 0
+            and weight_offset == 1.0
+        ):
+            local_rows = num_tokens // self.world_size
+            output = self.all_reduce.producer_pull.scratch[: local_rows * 4096].view(
+                local_rows, 4096
+            )
+            iris_fused_lamport_twoshot_routed_rmsnorm_sum[(num_tokens,)](
+                routes,
+                route_map,
+                route_weights,
+                norm_weight,
+                output,
+                self.routed_twoshot_region,
+                self.routed_twoshot_epochs,
+                self.routed_twoshot_peers,
+                num_tokens,
+                routes.stride(0),
+                RANK=self.all_reduce.rank_in_group,
+                WORLD_SIZE=self.world_size,
+                WIDTH=4096,
+                MAX_SHARD_ROWS=self.routed_twoshot_max_rows // self.world_size,
+                EPS=eps,
+                WEIGHT_OFFSET=weight_offset,
+                REDUCE_SCATTER_ONLY=True,
+                PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
+                WAIT_STORES=self._arch.wait_stores,
+                num_warps=8,
+            )
+            return output
         if not int8_block16:
             self._check_local_write(self.all_reduce.producer.data[: num_tokens * 4096])
         # With int8-block16 the sum writes the payload codes and scales itself
@@ -2736,6 +2826,17 @@ class MuseIrisState:
                     and self.reduction.lamport_epochs is not None
                     and num_tokens * width <= self.reduction.lamport_max_numel
                 )
+                or (
+                    self.world_size == 4
+                    and self.routed_twoshot_region is not None
+                    and self.routed_twoshot_epochs is not None
+                    and self.routed_twoshot_peers is not None
+                    and num_tokens <= self.routed_twoshot_max_rows
+                    and num_tokens % self.world_size == 0
+                    and topk == 8
+                    and width == 4096
+                    and weight_offset == 1.0
+                )
             )
             and topk > 0
             and routes.ndim == 2
@@ -2761,7 +2862,18 @@ class MuseIrisState:
             and self.gather.output is not None
             and self.all_reduce.producer_pull.ready_flags is not None
             and num_tokens * width <= self.all_reduce.producer_direct_max_numel
-            and num_tokens <= self.all_reduce.producer_pull.ready_flags.shape[0]
+            and (
+                num_tokens <= self.all_reduce.producer_pull.ready_flags.shape[0]
+                or (
+                    self.world_size == 4
+                    and self.routed_twoshot_region is not None
+                    and num_tokens <= self.routed_twoshot_max_rows
+                    and num_tokens % self.world_size == 0
+                    and topk == 8
+                    and width == 4096
+                    and weight_offset == 1.0
+                )
+            )
         )
 
     def all_reduce_routed_rmsnorm_sum(
@@ -2786,6 +2898,43 @@ class MuseIrisState:
             weight_offset,
         ):
             raise RuntimeError("unsupported Iris routed-normalization collective")
+        if (
+            self.world_size == 4
+            and num_tokens > self.routed_lamport_max_rows
+            and self.routed_twoshot_region is not None
+            and self.routed_twoshot_epochs is not None
+            and self.routed_twoshot_peers is not None
+            and num_tokens <= self.routed_twoshot_max_rows
+            and num_tokens % self.world_size == 0
+            and topk == 8
+            and norm_weight.shape[0] == 4096
+            and weight_offset == 1.0
+        ):
+            assert self.gather.output is not None
+            output = self.gather.output[: num_tokens * 4096].view(num_tokens, 4096)
+            iris_fused_lamport_twoshot_routed_rmsnorm_sum[(num_tokens,)](
+                routes,
+                route_map,
+                route_weights,
+                norm_weight,
+                output,
+                self.routed_twoshot_region,
+                self.routed_twoshot_epochs,
+                self.routed_twoshot_peers,
+                num_tokens,
+                routes.stride(0),
+                RANK=self.all_reduce.rank_in_group,
+                WORLD_SIZE=self.world_size,
+                WIDTH=4096,
+                MAX_SHARD_ROWS=self.routed_twoshot_max_rows // self.world_size,
+                EPS=eps,
+                WEIGHT_OFFSET=weight_offset,
+                REDUCE_SCATTER_ONLY=False,
+                PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
+                WAIT_STORES=self._arch.wait_stores,
+                num_warps=8,
+            )
+            return output
         if (
             topk == 8
             and norm_weight.shape[0] == 4096
