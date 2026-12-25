@@ -2514,7 +2514,10 @@ class DSABackend(PagedAttentionBackend):
             and len(self.kvp_group) == 1
             and heads == self.num_local_heads
             and self._can_shard_prefill(
-                q, layer, topk_slots, token_to_kv_pool.get_key_buffer(layer.layer_id)
+                q,
+                layer,
+                topk_slots,
+                kv_cache := token_to_kv_pool.get_key_buffer(layer.layer_id),
             )
         ):
             if topk_slots.dim() != 2 or topk_slots.shape[1] <= 0:
@@ -2531,7 +2534,7 @@ class DSABackend(PagedAttentionBackend):
             out = self._forward_row_shard_sparse_prefill(
                 q_view=q.view(q.shape[0], heads, layer.head_dim),
                 layer=layer,
-                kv_cache=token_to_kv_pool.get_key_buffer(layer.layer_id),
+                kv_cache=kv_cache,
                 kv_seq_lens=kv_seq_lens,
                 topk_slots=topk_slots,
                 topk_lens=topk_lens,

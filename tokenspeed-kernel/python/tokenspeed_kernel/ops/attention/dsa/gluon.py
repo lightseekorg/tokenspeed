@@ -1296,12 +1296,14 @@ if current_platform().is_amd:
             )
         # Attention over BF16 queries sums a row's keys in this order. It must
         # not depend on the time at which the top-k's waves arrive.
-        ascending = q_scales is None
+        ascending = q.dtype == torch.bfloat16
         return _select_compact_candidates(
             scores, positions, lengths, page_size, topk, scores_out, ascending=ascending
         )
 
-    @register_kernel(
+    # BF16 queries take it too, with the arithmetic of the unsharded
+    # ``gluon_dsa_decode_topk_standard_gfx950``.
+    register_kernel(
         "attention",
         "dsa_index_candidates",
         name="gluon_dsa_index_candidates_bf16_gfx950",
@@ -1328,15 +1330,7 @@ if current_platform().is_amd:
             "index_k_layout": frozenset({"packed", "page_planar"}),
         },
         priority=Priority.SPECIALIZED,
-    )
-    def gluon_dsa_index_candidates_bf16_gfx950(
-        *args, q_scales: torch.Tensor | None = None, **kwargs
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """BF16 queries on the owned-page scorer, with the arithmetic of the
-        unsharded ``gluon_dsa_decode_topk_standard_gfx950``."""
-        if q_scales is not None:
-            raise ValueError("BF16 index queries take no query scales")
-        return gluon_dsa_index_candidates_gfx950(*args, **kwargs)
+    )(gluon_dsa_index_candidates_gfx950)
 
     # mxfp4 queries over mxfp4 pages take the same owned-page scorer.
     register_kernel(

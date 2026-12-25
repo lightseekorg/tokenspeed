@@ -346,8 +346,12 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
         return self.o_proj(output)[0]
 
     def front_kind(self, shared: SparseTopKShare) -> str:
-        """The front launch of a decode step. A draft step that selects its own
-        top-k takes kind I, whose index GEMVs sum in the library's order."""
+        """The front launch of a decode step.
+
+        S reuses a selected top-k and computes no index. I and Ib compute the
+        index for a new top-k: Ib in the target layers, I in a draft step,
+        where the index GEMVs sum in the library's order.
+        """
         if not self.skip_indexer_topk:
             return "Ib"
         if self.is_nextn and shared.decode is None:
