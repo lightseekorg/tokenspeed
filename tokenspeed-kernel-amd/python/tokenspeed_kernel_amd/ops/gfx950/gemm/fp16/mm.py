@@ -2177,11 +2177,9 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     },
     # GLM-5.3-Flash TP4 KDA fused q|k|v|beta|f_a|g_a projection at 17-64
     # rows (speculative verify of 3-10 requests of six rows); fewer rows take
-    # the GEMV. Per call in HIP-graph replay with cold weights on MI350X,
-    # against hipBLASLt: 14.4 / 15.3 / 16.3 us at 17 / 24 / 32 rows against
-    # 18.4 / 19.1 / 19.6, 17.5 / 18.2 at 40 / 48 rows (one 48-row tile: 32
-    # rows and a 16-row tail) against 21.0 / 21.3, and 19.7 / 20.5 at 56 / 64
-    # rows against 24.5 / 25.2.
+    # the GEMV. Each bucket measured faster than hipBLASLt per call in
+    # HIP-graph replay with cold weights on MI350X. The 48-row bucket serves
+    # 33-48 rows with one 48-row tile: 32 rows and a 16-row tail.
     (6416, 4096): {
         32: (32, 32, 128, 2, 2, 4, 1, 8),
         48: (32, 64, 128, 1, 4, 4, 2, 1, 16),
@@ -2212,14 +2210,11 @@ _DERIVED_DECODE_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     # MoE router gate: 14-31% faster at 17-256 rows, and 22-25% faster at
     # 17-64 rows than the measured (16, 16, 512) config of the QSA indexer.
     (256, 2048): frozenset({32, 64, 128, 256}),
-    # GLM-5.3-Flash at 17-64 rows (MI350X, three interleaved rounds; per
-    # call against hipBLASLt): the MoE router gate (288 experts over the
-    # 4096 hidden size), 6.2-7.5 against 11.1-11.3 us at 17-32 rows and
-    # 7.7-8.1 against 10.2-10.3 at 40-64; the DSA indexer's fused
-    # [wk; weights_proj] (128 + 32 rows), 7.0-7.1 against 10.0-11.0 and
-    # 7.4-7.7 against 10.1-10.2; and its KPool compression gate (128 rows),
-    # 7.0 against 9.8-10.1 and 7.2-7.7 against 9.7-10.2. Measured configs
-    # were at most 0.1 us faster, except the router at 17-24 rows (0.1-0.3).
+    # GLM-5.3-Flash at 17-64 rows, faster than hipBLASLt per call on MI350X:
+    # the MoE router gate (288 experts over the 4096 hidden size), the DSA
+    # indexer's fused [wk; weights_proj] (128 + 32 rows) and its KPool
+    # compression gate (128 rows). Measured configs were only marginally
+    # faster than the derived ones (most for the router at 17-24 rows).
     (288, 4096): frozenset({32, 64}),
     (160, 4096): frozenset({32, 64}),
     (128, 4096): frozenset({32, 64}),
@@ -2712,9 +2707,9 @@ _GROUPED_DECODE_CONFIGS: dict[
     },
     # GLM-5.3-Flash TP4 absorbed MLA query: q_nope [M, 16, 256] against
     # K-major w_kc, at 17-64 rows (speculative verify of 3-10 requests of
-    # six). Per call against torch.bmm (hipBLASLt) in HIP-graph replay with
-    # cold weights on MI350X: 6.1-6.5 against 7.9 us at 17-32 rows, 6.5-6.8
-    # against 8.3-8.6 at 33-64 (two 32-row tiles).
+    # six), where it measured faster than torch.bmm (hipBLASLt) per call in
+    # HIP-graph replay with cold weights on MI350X. 33-64 rows run two 32-row
+    # tiles.
     (16, 512, 256): {
         32: (32, 32, 64, 2, 2, 4, 1, 8),
         64: (32, 32, 64, 2, 2, 4, 1, 8),

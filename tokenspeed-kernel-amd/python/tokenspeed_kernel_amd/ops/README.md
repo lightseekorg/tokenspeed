@@ -589,9 +589,9 @@ output's MFMA chain is fixed by the constexprs alone.
   keep the activation tile within 128 bytes a lane (as in the FP8-weight
   GEMV) and to K over the waves for a short K (32 a wave at K = 128, where
   the 16-row tile's 64 idles two waves).
-  On weight-bound shapes the activation re-reads make it slower than the
-  decode and pipelined GEMMs (the 6416 x 4096 KDA projection: 17.0 against
-  14.4 us at 17 rows, MI350X), so selection lists only short-K shapes.
+  On weight-bound shapes such as the 6416 x 4096 KDA projection, the
+  activation re-reads make it slower than the decode and pipelined GEMMs on
+  MI350X, so selection lists only short-K shapes.
 - Weight loads are streaming (`.cg`). K loops are unrolled: a loop-carried
   register copy of a pending load waits for the load and serializes the chunks.
 

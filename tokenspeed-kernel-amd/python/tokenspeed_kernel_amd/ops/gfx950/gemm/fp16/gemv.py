@@ -1037,11 +1037,12 @@ def _tall_config(
     Every program reads all ``m`` activation rows, so a program takes at
     least one MFMA width of columns (16; at most ``_MFMA_MAX_BLOCK_N``): a
     half-empty 16-column block would double the activation reads, and 8
-    columns a program of the 2048-wide KDA gate ran 0.3-0.4 us slower than 16
-    at 17-64 rows (MI350X). The per-wave K step keeps the wave's activation
+    columns a program measured slower than 16 on the 2048-wide KDA gate at
+    17-64 rows (MI350X). The per-wave K step keeps the wave's activation
     tile within ``_A16W8_TILE_BYTES_PER_LANE`` a lane, as in the FP8-weight
     GEMV, and no wave steps past K: a 128-long K over four waves takes 32 a
-    wave, where the 16-row tile's 64 leaves two waves idle (3-5% slower).
+    wave, where the 16-row tile's 64 leaves two waves idle and measured
+    slower.
     """
     block_m = triton.next_power_of_2(m)
     rows = min(max(triton.cdiv(n, cus), _MFMA_MIN_BLOCK_N), _MFMA_MAX_BLOCK_N)
@@ -1197,9 +1198,8 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (4096, 2048): frozenset({1, 4, 16}),
     (6416, 4096): frozenset({1, 4, 16}),
     # The gate's input is a column slice of the fused projection's rows, which
-    # only this GEMV takes as it is: at 17-64 rows its tall tiles beat
-    # hipBLASLt on that slice, 5.4-5.5 against 6.9-7.1 us a call at 17-32
-    # rows and 6.0-6.1 against 6.9-7.0 at 40-64 (graph replay).
+    # only this GEMV takes as it is: at 17-64 rows its tall tiles measured
+    # faster than hipBLASLt on that slice in graph replay.
     (2048, 128): frozenset({1, 4, 16, 32, 64}),
     # DeepSeek V4.1 Flash TP4.
     (32, 5120): frozenset({1, 4, 16}),

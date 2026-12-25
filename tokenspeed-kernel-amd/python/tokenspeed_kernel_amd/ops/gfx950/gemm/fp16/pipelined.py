@@ -247,13 +247,10 @@ _PIPELINED_CONFIGS: dict[tuple[int, int], tuple[_PipelinedConfig, ...]] = {
     # hipBLASLt; at 48 rows and below hipBLASLt is faster.
     (248320, 2560): (_PipelinedConfig(64, 256, 64, 2, 4, 3, 8, first_m=49, last_m=64),),
     # GLM-5.3-Flash TP4 KDA o_proj at 17-64 rows (speculative verify of 3-10
-    # requests of six rows); fewer rows take the GEMV. Per call, three
-    # interleaved rounds: 8.7 / 8.8 / 9.2 us at 17 / 24 / 32 rows against
-    # hipBLASLt's 11.0 / 11.1 / 12.1 (16-wide column tiles: 256 programs),
-    # and 9.5 / 9.7 / 9.9 / 10.2 at 40 / 48 / 56 / 64 rows against 13.6 /
-    # 13.6 / 14.2 / 14.4 (two 32-row tiles of 32-wide columns, 128-deep K
-    # tiles four stages deep). The decode GEMM's best configs measured
-    # 0.4-1.2 us slower.
+    # requests of six rows); fewer rows take the GEMV. Both ranges measured
+    # faster than hipBLASLt and the decode GEMM's best configs: 16-wide
+    # column tiles (256 programs) at 17-32 rows, and two 32-row tiles of
+    # 32-wide columns with 128-deep K tiles four stages deep at 33-64.
     (4096, 2048): (
         _PipelinedConfig(32, 16, 256, 2, 1, 3, 8, first_m=17, last_m=32),
         _PipelinedConfig(32, 32, 128, 2, 2, 4, 8, first_m=33, last_m=64),
