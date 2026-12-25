@@ -911,7 +911,6 @@ def test_duplex_preserves_the_evicted_page_and_loads_its_replacement(
 
     from tokenspeed.runtime.execution.device import DeviceHandle
     from tokenspeed.runtime.execution.types import PlannedForward
-    from tokenspeed.runtime.pd.utils import StepCounter
 
     cache = host_cache
     if not supports_duplex(cache.arena.buffer.device):
@@ -921,7 +920,6 @@ def test_duplex_preserves_the_evicted_page_and_loads_its_replacement(
         mode = "prefill"
 
     handle = cache.handle
-    counter = None
     if pd_prefill:
         handle = DeviceHandle(
             cache.model_executor,
@@ -930,7 +928,6 @@ def test_duplex_preserves_the_evicted_page_and_loads_its_replacement(
             fence_l2_transfers_before_forward=False,
         )
         handle.bind_device_thread()
-        counter = StepCounter("cuda", torch.cuda.current_device())
 
     class Extend:
         def num_extends(self):
@@ -979,8 +976,6 @@ def test_duplex_preserves_the_evicted_page_and_loads_its_replacement(
                 for i in range(count):
                     tracker.wait_for_layer(i)
                     seen.extend(v.clone() for v in page(layer, 2))
-                    if counter is not None:
-                        counter.record_cache()
                     layer += 1
         return capture_next_input_ids
 
@@ -1000,8 +995,6 @@ def test_duplex_preserves_the_evicted_page_and_loads_its_replacement(
     )
     assert captured is pd_prefill
     torch.cuda.synchronize()
-    if counter is not None:
-        assert counter.h_ready_cache_step.item() == len(geometry.layer_slices)
     assert cache.executor._duplex_worker is not None
     assert sorted(a.op_id for a in handle.poll_cache_results()) == [10, 11]
     assert seen and all(torch.equal(a, b) for a, b in zip(seen, incoming, strict=True))

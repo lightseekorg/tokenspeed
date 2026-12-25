@@ -336,6 +336,9 @@ class DuplexPlan(NamedTuple):
     load_ids: list[int]
 
 
+_MIN_DUPLEX_BYTES_PER_FIELD = 40 << 10
+
+
 def _dense_enough_for_duplex(groups, rows: DuplexRows) -> bool:
     """Bound batch submission cost relative to the bytes sent through DMA."""
     payload = descriptors = 0
@@ -346,7 +349,7 @@ def _dense_enough_for_duplex(groups, rows: DuplexRows) -> bool:
         copies = loads + len(stores)
         payload += copies * sum(field.payload_bytes for field in group.fields)
         descriptors += copies * len(group.fields)
-    return payload >= descriptors * (40 << 10)
+    return payload >= descriptors * _MIN_DUPLEX_BYTES_PER_FIELD
 
 
 class HostCacheExecutor:
@@ -475,6 +478,12 @@ class HostCacheExecutor:
                 block_alignment=block_alignment,
             )
         self.layout = host_plan.layout
+        self._dense_duplex_groups = frozenset(
+            index
+            for index, group in enumerate(self.layout.groups)
+            if sum(field.payload_bytes for field in group.fields)
+            >= len(group.fields) * _MIN_DUPLEX_BYTES_PER_FIELD
+        )
         host_lcm_block_bytes = host_plan.parent_bytes
         self.host_group_packing = host_plan.virtual_packing
 
@@ -1177,6 +1186,21 @@ class HostCacheExecutor:
             for kind in (Cache.WriteBackOp, Cache.LoadBackOp)
         ):
             return None
+        # Every matched store belongs to a loaded group. If none of the
+        # loads can reach the field average, translating and splitting the
+        # rows cannot rescue it. Keep the exact weighted check for mixed plans.
+        if self._l2_uses_kernel_transfers:
+            dense = self._dense_duplex_groups
+            if not dense or (
+                len(dense) < len(self.layout.groups)
+                and all(
+                    dense.isdisjoint(row)
+                    for op in cache_ops
+                    if isinstance(op, Cache.LoadBackOp)
+                    for row in op.group_ids
+                )
+            ):
+                return None
         try:
             from tokenspeed_kernel.ops.kvcache.duplex import (
                 split_duplex,

@@ -846,10 +846,7 @@ class DeviceHandle:
             l2 is not None
             and cache_ops
             and planned is not None
-            and (
-                self._role is DeviceRole.PLAIN
-                or (pd_prefill and self._forward_device.type == "cuda")
-            )
+            and (self._role is DeviceRole.PLAIN or pd_prefill)
             and self._peer_outbox is None
             and remote_prefill is None
             and not copies

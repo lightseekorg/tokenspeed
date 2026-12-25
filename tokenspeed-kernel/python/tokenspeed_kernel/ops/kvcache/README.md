@@ -322,8 +322,9 @@ direct IO already dispatches per field, whereas the mapped kernel can
 move many small fields in one launch. The latter also requires an average
 of at least 40 KiB of payload per DMA descriptor, counting every incoming
 field and each matched outgoing field. Unmatched stores use the ordinary
-lane and do not contribute. This accounts for the CPU submission work
-that the forward thread must join before returning.
+lane and do not contribute. If no incoming group reaches that average,
+the planner skips ownership translation and matching for the exchange.
+Mixed plans still use the exact average after matching.
 
 For example, in a transfer-only probe with 256 matched blocks of roughly
 1 MiB each and one aligned field per layer, moving from 24 to 26 layers
