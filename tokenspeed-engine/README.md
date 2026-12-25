@@ -212,9 +212,9 @@ entirely or discarded by linker garbage collection. Check other consumers,
 including the standalone Python module, before removing an API.
 
 Only main publishes a reference snapshot. Pull requests compare against the
-same build environment and base engine and scheduler trees. On a cache miss,
-the report only flags names absent from the base sources, so it can miss a
-removed last caller or a new overload. The report is advisory.
+same reporter, build environment, and base engine and scheduler trees. On a
+cache miss, the report only flags names absent from the base sources, so it
+can miss a removed last caller or a new overload. The report is advisory.
 
 ## Migrating the legacy peer holder
 

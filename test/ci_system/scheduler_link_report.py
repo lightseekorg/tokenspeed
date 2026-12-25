@@ -34,7 +34,7 @@ import subprocess
 from pathlib import Path
 
 BRIDGE = re.compile(r"ts_scheduler\$cxxbridge\d+\$\d+\$(\w+)")
-CPP = re.compile(r"tokenspeed::(?:\w+::)*\w+\(")
+CPP = re.compile(r"tokenspeed::(?:\w+::)*(\w+)(?:\[abi:\w+\])*\(")
 ROOTS = {
     "PyInit__host",
     "PyInit_tokenspeed_scheduler_ext",
@@ -95,7 +95,9 @@ def scan(release: Path) -> set[str]:
 
 
 def source_name(symbol: str) -> str:
-    return symbol.partition("(")[0].split("::")[-1]
+    if match := CPP.match(symbol):
+        return match[1]
+    return symbol.removeprefix("ffi::")
 
 
 def additions(current: set[str], base: str, snapshot: Path) -> set[str]:
@@ -135,7 +137,7 @@ def source_hints(root: Path, symbols: set[str]) -> dict[str, list[str]]:
     if not symbols:
         return hints
     crates = root / "tokenspeed-engine/crates"
-    names = {s: source_name(s) for s in symbols}
+    names = {s: {source_name(s)} for s in symbols}
     # Look for function values as well as calls, e.g. map_or(0, ffi::foo).
     for path in (crates / "ts-scheduler/src").rglob("*.rs"):
         for block in re.finditer(
@@ -144,7 +146,7 @@ def source_hints(root: Path, symbols: set[str]) -> dict[str, list[str]]:
             re.M | re.S,
         ):
             for symbol in set(re.findall(r"\bffi::\w+", block[4])) & symbols:
-                names[symbol] = block[3]
+                names[symbol].add(block[3])
                 hints[symbol].append(f"{block[2] or ''}fn {block[3]}")
     tests = set()
     for path in crates.rglob("*.rs"):
@@ -157,8 +159,8 @@ def source_hints(root: Path, symbols: set[str]) -> dict[str, list[str]]:
     cpp_tests = set()
     for path in (root / "tokenspeed-scheduler/tests/cpp").glob("*.cpp"):
         cpp_tests.update(re.findall(r"\b\w+(?=\s*\()", path.read_text()))
-    for symbol, name in names.items():
-        if name in (tests if symbol.startswith("ffi::") else cpp_tests):
+    for symbol, aliases in names.items():
+        if aliases & (tests if symbol.startswith("ffi::") else cpp_tests):
             hints[symbol].append("test name match")
     return hints
 

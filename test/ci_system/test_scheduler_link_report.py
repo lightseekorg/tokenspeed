@@ -68,6 +68,33 @@ def test_candidates_reject_missing_roots_or_missing_matches(host):
         )
 
 
+def test_abi_tag_is_part_of_the_symbol_but_not_the_test_name(tmp_path: Path):
+    bridge = "ts_scheduler$cxxbridge1$7$bound"
+    tagged = "tokenspeed::Scheduler::summary[abi:cxx11]() const"
+    untagged = "tokenspeed::Scheduler::summary() const"
+    absent = candidates({bridge}, {tagged, untagged}, roots() | {bridge, untagged})
+    assert absent == {tagged}
+    tests = tmp_path / "tokenspeed-scheduler/tests/cpp"
+    tests.mkdir(parents=True)
+    (tests / "summary.cpp").write_text(
+        "TEST(Scheduler, summary_format) { scheduler.summary(); }"
+    )
+    assert source_hints(tmp_path, absent) == {tagged: ["test name match"]}
+
+
+@pytest.mark.parametrize("called", ["first", "lookup"])
+def test_hints_match_any_wrapper_or_direct_call(tmp_path: Path, called: str):
+    crate = tmp_path / "tokenspeed-engine/crates/ts-scheduler"
+    (crate / "src").mkdir(parents=True)
+    (crate / "tests").mkdir()
+    (crate / "src/lib.rs").write_text(
+        "pub fn first() { ffi::lookup(); }\n" "pub fn second() { ffi::lookup(); }\n"
+    )
+    (crate / "tests/lookup.rs").write_text(f"fn run() {{ api::{called}(); }}\n")
+    hints = source_hints(tmp_path, {"ffi::lookup"})
+    assert hints["ffi::lookup"] == ["pub fn first", "pub fn second", "test name match"]
+
+
 def test_source_hints_find_public_wrapper_function_pointer_and_test_name(
     tmp_path: Path,
 ):

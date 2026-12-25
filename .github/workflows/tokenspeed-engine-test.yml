@@ -148,7 +148,8 @@ jobs:
             git fetch --no-tags --depth=1 origin "$BASE"
           fi
           trees=$(git rev-parse "$BASE:tokenspeed-engine" "$BASE:tokenspeed-scheduler" | paste -sd- -)
-          echo "key=scheduler-link-v1-$ENV_KEY-$trees" >> "$GITHUB_OUTPUT"
+          reporter=$(git hash-object ../test/ci_system/scheduler_link_report.py)
+          echo "key=scheduler-link-$reporter-$ENV_KEY-$trees" >> "$GITHUB_OUTPUT"
 
       - name: Restore main scheduler link baseline
         if: github.event_name == 'pull_request' && steps.link-base.outcome == 'success'
