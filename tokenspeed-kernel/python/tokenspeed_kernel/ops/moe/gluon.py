@@ -179,11 +179,69 @@ def gluon_fp8_channel_bf16_precomputed_moe_apply(
 
 
 if platform.is_amd:
-    from tokenspeed_kernel.ops.moe._triton.block_scaled import _block_scaled_moe_routes
+    from tokenspeed_kernel.ops.moe._triton.block_scaled import (
+        ExpertMatmul,
+        _block_scaled_moe_routes,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (
         GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
         gluon_block_scaled_moe_routes_mm_gfx950,
+        gluon_mxfp8_moe_routes_decode_mm_gfx950,
+        gluon_mxfp8_moe_routes_prefill_mm_gfx950,
     )
+
+    # Experts, gate/up rows, hidden width, intermediate width and routes per
+    # token of the bank on which the prefill and decode GEMMs were timed.
+    _TIMED_MXFP8_BANK = (256, 512, 6144, 256, 8)
+    # Together these row counts compile every GEMM that _block_scaled_route_matmuls
+    # selects and every variant of the quantizers around it, for any bank. 513, not
+    # 512: at two routes per token, 1024 routes do not yet take row programs.
+    _ROUTE_WARMUP_ROWS = (1, 64, 128, 513, 1024, 2048, 4096)
+    # The largest row count that startup ran, by device and compiled bank.
+    _warmed_route_rows: dict[tuple, int] = {}
+
+    def _block_scaled_route_matmuls(
+        rows: int, formats: tuple[str, str], timed_bank: bool, w13_tiled: bool
+    ) -> tuple[ExpertMatmul, ExpertMatmul, bool]:
+        """The gate/up and down GEMMs for ``rows`` tokens, and whether both read
+        BF16 activations instead of MXFP8 codes. ``timed_bank``: the experts are
+        a tiled MXFP8 bank of the shape ``_TIMED_MXFP8_BANK``.
+
+        Small batches keep narrow row tiles; prefill reuses each weight tile
+        across more rows. At decode, 64-wide output tiles give more tiles than
+        the 2-per-CU persistent programs. Prefill MXFP8 feeds the codes and
+        scales to scaled MFMA instead of upcasting each weight tile once per 64
+        rows. From 512 MXFP8 rows, 32x128 output tiles beat the decode tile with
+        the same bits.
+        """
+        options = GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS
+        mxfp8 = formats == ("mxfp8", "mxfp8")
+        if rows >= 1024:
+            tiles = (64, 128, 128)
+        elif mxfp8 and rows >= 512:
+            tiles = (32, 128, 128)
+        else:
+            tiles = (16, 64, 256)
+        w13_kernel = w2_kernel = gluon_block_scaled_moe_routes_mm_gfx950
+        w13_tiles = w2_tiles = tiles
+        if timed_bank:
+            # Each range was timed on this bank. Row counts outside the ranges keep
+            # the kernel above.
+            prefill = gluon_mxfp8_moe_routes_prefill_mm_gfx950, (128, 128, 128)
+            decode = gluon_mxfp8_moe_routes_decode_mm_gfx950, (16, 64, 256)
+            if rows >= 4096:
+                w13_kernel, w13_tiles = prefill
+            elif 64 <= rows <= 128:
+                w13_kernel, w13_tiles = decode
+            if rows >= 2048:
+                w2_kernel, w2_tiles = prefill
+            elif 32 <= rows <= 128:
+                w2_kernel, w2_tiles = decode
+        return (
+            ExpertMatmul(w13_kernel, w13_tiles, {**options, "W_TILED": w13_tiled}),
+            ExpertMatmul(w2_kernel, w2_tiles, {**options, "W_TILED": False}),
+            not (mxfp8 and rows >= 1024),
+        )
 
     @register_kernel(
         "moe",
@@ -230,50 +288,67 @@ if platform.is_amd:
         Triton GEMM for both formats at decode sizes, and its LDS ring
         shortens the w13 stage further."""
         del experts  # per-expert tiles need no global count
-        # Keep small batches narrow. Prefill reuses each weight tile across more
-        # rows. At decode, 64-wide output tiles give more tiles than the 2-per-CU
-        # persistent programs. Prefill MXFP8 feeds the codes and scales to
-        # scaled MFMA instead of upcasting each weight tile once per 64 rows.
-        # From 512 MXFP8 rows, 32x128 output tiles are faster than the decode
-        # tile and give the same bits.
-        rows = x.shape[0]
-        prefill = rows >= 1024
-        mxfp8 = formats == ("mxfp8", "mxfp8")
-        mx = prefill and mxfp8
-        if prefill:
-            tiles = (64, 128, 128)
-        elif mxfp8 and rows >= 512:
-            tiles = (32, 128, 128)
-        else:
-            tiles = (16, 64, 256)
-        return _block_scaled_moe_routes(
-            x,
-            w13,
-            s13,
-            a13,
-            d13,
-            w2,
-            s2,
-            a2,
-            d2,
-            weights,
-            ids,
-            formats=formats,
-            expert_start=expert_start,
-            gate_cap=gate_cap,
-            up_cap=up_cap,
-            zero_remote_routes=zero_remote_routes,
-            fold_slots=fold_slots,
-            fold_into=fold_into,
-            matmul=gluon_block_scaled_moe_routes_mm_gfx950,
-            tiles=tiles,
-            # Other calls read BF16 activations instead of decoding the codes
-            # for every output tile, and stream whole tiles of either format
-            # through the kernel's LDS ring.
-            bf16_activations=not mx,
-            matmul_options=GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
-            w13_options={"W_TILED": w13_tiled},
+        timed_bank = (
+            formats == ("mxfp8", "mxfp8")
+            and w13_tiled
+            and (*w13.shape, w2.shape[2], ids.shape[1]) == _TIMED_MXFP8_BANK
         )
+
+        def apply(x, weights, ids, fold_into):
+            w13_matmul, w2_matmul, bf16_activations = _block_scaled_route_matmuls(
+                x.shape[0], formats, timed_bank, w13_tiled
+            )
+            return _block_scaled_moe_routes(
+                x,
+                w13,
+                s13,
+                a13,
+                d13,
+                w2,
+                s2,
+                a2,
+                d2,
+                weights,
+                ids,
+                formats=formats,
+                expert_start=expert_start,
+                gate_cap=gate_cap,
+                up_cap=up_cap,
+                zero_remote_routes=zero_remote_routes,
+                fold_slots=fold_slots,
+                fold_into=fold_into,
+                w13_matmul=w13_matmul,
+                w2_matmul=w2_matmul,
+                bf16_activations=bf16_activations,
+            )
+
+        if is_warming_up() and not torch.cuda.is_current_stream_capturing():
+            # Startup runs few row counts, but its largest one bounds serving.
+            bank = (
+                x.device,
+                formats,
+                w13.shape,
+                w2.shape,
+                ids.shape[1],
+                ids.dtype,
+                weights.dtype,
+                w13_tiled,
+                gate_cap,
+                up_cap,
+                zero_remote_routes,
+                fold_slots,
+            )
+            warmed = _warmed_route_rows.get(bank, 0)
+            for rows in _ROUTE_WARMUP_ROWS:
+                if warmed < rows <= x.shape[0]:
+                    apply(
+                        x.new_zeros((rows, x.shape[1])),
+                        weights.new_zeros((rows, ids.shape[1])),
+                        ids.new_zeros((rows, ids.shape[1])),
+                        None,
+                    )
+            _warmed_route_rows[bank] = max(warmed, x.shape[0])
+        return apply(x, weights, ids, fold_into)
 
 
 def tile_w13(tensor: torch.Tensor) -> None:

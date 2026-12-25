@@ -198,7 +198,9 @@ empty tuple says that no region holds plain words. None, the default, means
 "not checked": nothing refuses a mix then. The key holds `words` only when it
 is set.
 
-A tag comes back only after 2^26 steps.
+A tag comes back only after 2^26 steps. A kernel that counts its own launches
+(`mailbox.count_tag`) has no layer in its tag, which comes back only after
+2^32 - 1 launches.
 
 The launch's tag is `launch_tag(step, layer) = step * 64 + layer + 1`, modulo 2^32
 (`plan.py`), from a device step counter. The counter moves on once per

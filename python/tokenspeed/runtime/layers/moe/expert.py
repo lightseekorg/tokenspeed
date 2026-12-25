@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.moe.flashinfer import (
     TRTLLM_UNQUANT_ISPP_ALIGNMENT,
 )
 from tokenspeed_kernel.ops.moe.gluon import GLUON_PETIT_WORLD_SIZES
+from tokenspeed_kernel.ops.moe.types import MoEInputQuantizer
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -706,6 +707,12 @@ class MoELayer(torch.nn.Module):
             self.quant_config,
             with_bias=with_bias,
             solution=self.plan["solution"],
+        )
+        resolve_input_quantizer = self.plan.get("quantize_input")
+        self.input_quantizer: MoEInputQuantizer | None = (
+            None
+            if resolve_input_quantizer is None
+            else resolve_input_quantizer(self.plan, self)
         )
         self._weights_processed = False
         self.cutedsl_fc1_alpha: torch.nn.Parameter | None = None

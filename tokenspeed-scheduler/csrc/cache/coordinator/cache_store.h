@@ -411,6 +411,7 @@ private:
                 "GDS requires at least one State cache group");
         eviction_config_ = std::move(config);
         checkpoints_.SetGdsEnabled(UsesGds());
+        boundary_tree_.SetGdsEnabled(UsesGds());
     }
     std::unordered_set<CacheKey, CacheKeyHash> pending_host_keys_;
     std::uint64_t pending_host_key_settlements_{0};

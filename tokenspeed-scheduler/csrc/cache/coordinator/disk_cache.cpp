@@ -35,7 +35,11 @@
 namespace tokenspeed {
 
 DiskCache::DiskCache(CacheStore& store, CacheEvictor& evictor, AdmissionHistory& history, const PrefixProber& prober)
-    : store_{store}, evictor_{evictor}, history_{history}, prober_{prober} {}
+    : store_{store}, evictor_{evictor}, history_{history}, prober_{prober} {
+    if (store_.UsesGds()) {
+        ConfigureEviction();
+    }
+}
 
 DiskCache::~DiskCache() {
     store_.Boundaries().SetDiskGdsObserver({});
@@ -55,6 +59,23 @@ void DiskCache::ConfigureEviction() {
             gds_eviction_->ObserveDiskCheckpoint(node);
         }
     });
+    if (store_.NumStateGroups() == 0) {
+        return;
+    }
+    std::vector<const BoundaryTree::Node*> stack;
+    for (const BoundaryTree::Node* root = store_.Boundaries().FirstRoot(); root != nullptr; root = root->next_sibling) {
+        stack.push_back(root);
+    }
+    while (!stack.empty()) {
+        const BoundaryTree::Node* node = stack.back();
+        stack.pop_back();
+        if (node->StateEntries(BoundaryTree::kDisk) > 0) {
+            gds_eviction_->ObserveDiskCheckpoint(*node);
+        }
+        for (const BoundaryTree::Node* child = node->first_child; child != nullptr; child = child->next_sibling) {
+            stack.push_back(child);
+        }
+    }
 }
 
 std::size_t DiskCache::GdsTrackedLeaves() const noexcept {

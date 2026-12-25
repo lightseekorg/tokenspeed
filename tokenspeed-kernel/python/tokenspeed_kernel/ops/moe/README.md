@@ -344,6 +344,14 @@ expert call (896 experts, top-16, 3,584-wide latent) takes 4.2 us less at
 128 rows and 5.3 us less at 512 rows under graph replay: one 3.0 or 4.9 us
 launch replaces 8.0 or 9.6 us of quantize and routing kernels.
 
+The SiTU kernel also takes its MXFP8 input prequantized: E4M3 rows of the
+padded width and their linear E8M0 scale bytes, from the plan's
+`quantize_input` (`MoELayer.input_quantizer`), which quantizes as the kernel
+would. An expert-parallel all-to-all then moves that pair, half the BF16
+bytes, and each row is quantized once by its sender instead of once per
+receiver. The quantization is row-local, so the experts read the same bytes in
+any row order; with planned routes the launch only plans them.
+
 ### Opt-in SM90 block-FP8 grouped MoE
 
 `prepare_sm90_fp8_moe(mode=...)` prepares a callable before warmup and graph

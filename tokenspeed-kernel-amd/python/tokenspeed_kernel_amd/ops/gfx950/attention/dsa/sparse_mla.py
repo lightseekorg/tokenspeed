@@ -5746,14 +5746,16 @@ def _warm_prefill_topk(
             compile_only=True,
             waves_per_eu=waves_per_eu,
         )
+    # The tie order takes no table, and None has its own type in the compile key.
+    block_table, block_table_cols = (None, None) if flashinfer_ties else (row_starts, 0)
     for plan in _ONEBLOCK_PREFILL_PLANS:
         for waves_per_eu in (0, _ONEBLOCK_SHARED_CU_WAVES_PER_EU):
             _dsa_oneblock_topk_indices(
                 logits,
-                row_starts,
+                block_table,
                 row_starts,
                 row_ends,
-                block_table_cols=0,
+                block_table_cols=block_table_cols,
                 page_size=page_size,
                 topk=topk,
                 q_len_per_req=q_len_per_req,

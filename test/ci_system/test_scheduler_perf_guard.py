@@ -93,6 +93,7 @@ def _results(
     gds_intervals_wb_256_plan: float = 105.0,
     gds_intervals_wt_256_plan: float = 105.0,
     hybrid_gds_partial_512_step: float = 205.0,
+    hybrid_chain_eviction_lru_150k_admit: float = 115.0,
     forward_batch_16k_build: float = 102.0,
     block_pool_6144_acquire: float = 110.0,
     block_pool_6144_release: float = 110.0,
@@ -125,6 +126,9 @@ def _results(
     results["gds_intervals_wb_256"]["plan"] = gds_intervals_wb_256_plan
     results["gds_intervals_wt_256"]["plan"] = gds_intervals_wt_256_plan
     results["hybrid_gds_partial_512"]["step"] = hybrid_gds_partial_512_step
+    results["hybrid_chain_eviction_lru_150k"][
+        "admit"
+    ] = hybrid_chain_eviction_lru_150k_admit
     results["forward_batch_16k"]["build"] = forward_batch_16k_build
     results["block_pool_frag_6144"]["acquire"] = block_pool_6144_acquire
     results["block_pool_frag_6144"]["release"] = block_pool_6144_release
@@ -280,6 +284,7 @@ def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
         guard.GDS_RECOVERY,
         guard.GDS_INTERVALS,
         guard.HYBRID_POLICY,
+        guard.HYBRID_CHAIN_EVICTION,
         guard.FORWARD_BATCH,
         guard.BLOCK_POOL,
         guard.GROUP_ALLOCATOR,
@@ -296,6 +301,7 @@ def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
         "gds_intervals_wb_vs_checkpoints",
         "gds_intervals_wt_vs_checkpoints",
         "hybrid_gds_partial_vs_checkpoints",
+        "hybrid_chain_eviction_lru_vs_depth",
         "forward_batch_vs_released_prefix",
         "block_pool_acquire_vs_parents",
         "block_pool_release_vs_parents",
@@ -308,6 +314,10 @@ def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
         ("gds_intervals_wb_vs_checkpoints", {"gds_intervals_wb_256_plan": 350.0}),
         ("gds_intervals_wt_vs_checkpoints", {"gds_intervals_wt_256_plan": 350.0}),
         ("hybrid_gds_partial_vs_checkpoints", {"hybrid_gds_partial_512_step": 350.0}),
+        (
+            "hybrid_chain_eviction_lru_vs_depth",
+            {"hybrid_chain_eviction_lru_150k_admit": 450.0},
+        ),
         ("forward_batch_vs_released_prefix", {"forward_batch_16k_build": 350.0}),
         ("block_pool_acquire_vs_parents", {"block_pool_6144_acquire": 350.0}),
         ("block_pool_release_vs_parents", {"block_pool_6144_release": 350.0}),
@@ -342,6 +352,14 @@ def test_instruction_case_commands_place_samples_in_cli_positions(tmp_path):
         "128",
         "12",
         "4",
+    ]
+    assert cases_by_name["hybrid_chain_eviction_lru_15k"].command(tmp_path, 6) == [
+        str(tmp_path / guard.HYBRID_CHAIN_EVICTION),
+        "hybrid_lru",
+        "240",
+        "200",
+        "0",
+        "6",
     ]
     assert cases_by_name["forward_batch_4k"].command(tmp_path, 12) == [
         str(tmp_path / guard.FORWARD_BATCH),
@@ -493,6 +511,9 @@ if [ "$name" = "tokenspeed_scheduler_hybrid_policy_benchmark" ]; then
     echo "0000000000005040 T tokenspeed::benchmark::RunHybridPolicyStep(int)"
   fi
 fi
+if [ "$name" = "tokenspeed_scheduler_hybrid_chain_eviction_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "0000000000005048 T tokenspeed::benchmark::RunHybridChainEvictionStep(int)"
+fi
 if [ "$name" = "tokenspeed_scheduler_forward_batch_benchmark" ] && [ "$side" = "candidate" ]; then
   echo "0000000000005050 T tokenspeed::benchmark::BuildForwardBatchStep(int)"
 fi
@@ -600,6 +621,7 @@ printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolReleaseStep(int) 
     for prefix in (
         "gds_intervals_",
         "hybrid_gds_",
+        "hybrid_chain_eviction_",
         "forward_batch_",
         "block_pool_",
         "group_allocator_",
@@ -712,6 +734,9 @@ fi
 if [ "$name" = "tokenspeed_scheduler_hybrid_policy_benchmark" ]; then
   echo "0000000000005030 T tokenspeed::PlanGdsEviction(int)"
   echo "0000000000005040 T tokenspeed::benchmark::RunHybridPolicyStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_hybrid_chain_eviction_benchmark" ]; then
+  echo "0000000000005048 T tokenspeed::benchmark::RunHybridChainEvictionStep(int)"
 fi
 if [ "$name" = "tokenspeed_scheduler_forward_batch_benchmark" ]; then
   echo "0000000000005050 T tokenspeed::benchmark::BuildForwardBatchStep(int)"

@@ -4452,5 +4452,91 @@ TEST(GdsAsyncRankerTest, GdsPlannersFailExplicitlyOnNullRanker) {
                  std::runtime_error);
 }
 
+TEST(GdsAsyncRankerTest, BranchingTreePartialClearPreservesSharedDeviceAncestorUntilAllBranchesClear) {
+    const auto specs = HybridSpecs();
+    BlockPool device{32, {1, 1}};
+    BlockPool host{32, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false,
+                                 /*write_back_evictions=*/true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    // Build shared prefix p0 -> p1 with checkpoint at p0, branching into:
+    //   Branch A: p0 -> p1 -> a0 -> a1 (checkpoint at a1, older)
+    //   Branch B: p0 -> p1 -> b0 -> b1 (checkpoint at b1, newer)
+    // All pages mirrored to Host so backed Device eviction walks bottom-up through live children.
+    const auto branch_a = TestChain::Make(5000, 4);
+    TestChain branch_b = branch_a.Prefix(2);
+    for (int i = 0; i < 2 * kPage; ++i) branch_b.tokens.push_back(9000 + i);
+    ContentHash prior{branch_b.hashes.back()};
+    for (int p = 2; p < 4; ++p) {
+        prior = HashPrefixPage(std::span{branch_b.tokens}.subspan(static_cast<std::size_t>(p) * kPage, kPage), prior);
+        branch_b.hashes.push_back(prior.ToString());
+    }
+    const auto root_ckpt = branch_a.Prefix(1);
+
+    PublishChain(cache, root_ckpt);
+    PublishChain(cache, branch_a);
+    PublishChain(cache, branch_b);
+    CopyChainToHost(cache, host, root_ckpt);
+    CopyChainToHost(cache, host, branch_a);
+    CopyChainToHost(cache, host, branch_b);
+    const auto pins = DrainEmptyBlocks(device);
+
+    // Keep root_ckpt hottest and branch_b hotter than branch_a so eviction order is
+    // strictly branch_a -> branch_b -> shared fork p1 -> root_ckpt.
+    store.Checkpoints().CommitWatermark(10.0);
+    store.Checkpoints().RecordUse(branch_b.Hash());
+    store.Checkpoints().CommitWatermark(20.0);
+    store.Checkpoints().RecordUse(root_ckpt.Hash());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
+
+    const auto* p0 = store.Boundaries().Find(ContentHash{branch_a.hashes[0]});
+    const auto* p1 = store.Boundaries().Find(ContentHash{branch_a.hashes[1]});
+    ASSERT_NE(p0, nullptr);
+    ASSERT_NE(p1, nullptr);
+    EXPECT_EQ(p1->ChildrenWithDevCkpt(), 2);
+    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(cache).empty());
+
+    // Case 1: Pin a0 so branch_a is only partially clearable. Evicting enough blocks to clear
+    // branch_b must still STOP below shared fork p1 because a0 keeps p1's other child live.
+    {
+        const CacheKey a0_key{.group_id = 0, .content_hash = ContentHash{branch_a.hashes[2]}};
+        const CacheBlockRef pin_a0 = store.Groups()[0].Index().Find(device, a0_key);
+        ASSERT_TRUE(pin_a0);
+
+        std::pmr::monotonic_buffer_resource arena;
+        AdmissionCandidateConstraints constraints{&arena};
+        auto demands = EmptyBlockDemands(store);
+        // Demand 5 blocks: a1(State+KV)=2 + b1(State+KV)+b0(KV)=3 = 5 blocks, without touching p1.
+        demands[0].any_bucket_blocks = 5;
+        auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
+        ASSERT_TRUE(plan.has_value());
+        ASSERT_TRUE(plan->gds && plan->gds->tiered);
+        const auto p1_loc = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = p1->hash});
+        ASSERT_TRUE(p1_loc.has_value());
+        for (const auto& m : plan->gds->tiered->device_removals) {
+            EXPECT_NE(m.location, *p1_loc) << "shared fork p1 must not be evicted while branch A has pinned a0";
+        }
+    }
+
+    // Case 2: Unpinned — demand 7 blocks forces clearing branch_a (3 blocks), branch_b (3 blocks),
+    // AND climbing into shared fork p1 (1 block) once both child branches are cleared in the same plan!
+    {
+        std::pmr::monotonic_buffer_resource arena;
+        AdmissionCandidateConstraints constraints{&arena};
+        auto demands = EmptyBlockDemands(store);
+        demands[0].any_bucket_blocks = 7;
+        auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
+        ASSERT_TRUE(plan.has_value());
+        ASSERT_TRUE(plan->gds && plan->gds->tiered);
+        const auto p1_loc = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = p1->hash});
+        ASSERT_TRUE(p1_loc.has_value());
+        const bool evicted_p1 = std::ranges::any_of(plan->gds->tiered->device_removals,
+                                                    [&](const auto& m) { return m.location == *p1_loc; });
+        EXPECT_TRUE(evicted_p1) << "shared fork p1 must be evicted once both child branches clear";
+    }
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

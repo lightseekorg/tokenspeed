@@ -101,6 +101,11 @@ jobs:
       - name: Lint Python with ruff
         run: python -m ruff check .
 
+      - name: Type-check Python
+        run: |
+          python -m pip install "mypy==1.19.0"
+          python -m mypy
+
       - name: Check release orchestration
         run: |
           python -m pip install "pytest>=9" packaging cryptography pyyaml

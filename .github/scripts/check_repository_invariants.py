@@ -28,6 +28,25 @@ from collections import Counter
 from pathlib import Path
 
 KERNEL_SOURCE_ROOT = "tokenspeed-kernel/python/tokenspeed_kernel/"
+RUNTIME_SOURCE_ROOT = "python/tokenspeed/"
+KERNEL_RUNTIME_PACKAGES = frozenset(
+    {"tokenspeed", "tokenspeed_engine", "tokenspeed_scheduler"}
+)
+RUNTIME_FORBIDDEN_KERNEL_IMPORTS = frozenset(
+    {
+        "cutlass",
+        "cute",
+        "deep_gemm",
+        "flash_mla",
+        "flashinfer",
+        "tokenspeed_kernel_amd",
+        "tokenspeed_kernel_npu",
+        "tokenspeed_mla",
+        "tokenspeed_triton",
+        "torch_npu",
+        "triton",
+    }
+)
 KERNEL_TRITON_ADAPTER = KERNEL_SOURCE_ROOT + "_triton.py"
 KERNEL_STOCK_TRITON_INTEROP = frozenset(
     {
@@ -87,6 +106,11 @@ AMD_IMPORT_BASELINE = {
     },
     "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/dsv41/selected.py": {
         "tokenspeed_kernel.ops.attention.dsv41": 1,
+    },
+}
+RUNTIME_KERNEL_IMPORT_BASELINE = {
+    "python/tokenspeed/runtime/layers/attention/dcp/comm.py": {
+        "tokenspeed_kernel_amd": 1,
     },
 }
 SCHEDULER_IDENTIFIER_BASELINE = {
@@ -338,7 +362,7 @@ def _check_amd_imports(path, tree):
     if not path.startswith("tokenspeed-kernel-amd/"):
         return []
     errors = []
-    seen = Counter()
+    seen: Counter[str] = Counter()
     for node, module in _imported_modules(tree):
         if module != "tokenspeed_kernel" and not module.startswith(
             "tokenspeed_kernel."
@@ -441,6 +465,47 @@ def _check_vendor_test_path(path):
     return []
 
 
+def _check_runtime_kernel_boundary(path, tree):
+    if not path.startswith(RUNTIME_SOURCE_ROOT):
+        return []
+    errors = []
+    seen: Counter[str] = Counter()
+    for node, module in _imported_modules(tree):
+        root_module = module.split(".", 1)[0]
+        if root_module not in RUNTIME_FORBIDDEN_KERNEL_IMPORTS:
+            continue
+        seen[root_module] += 1
+        allowed = RUNTIME_KERNEL_IMPORT_BASELINE.get(path, {}).get(root_module, 0)
+        if seen[root_module] > allowed:
+            errors.append(
+                _error(
+                    path,
+                    node.lineno,
+                    "runtime-kernel-boundary",
+                    f"runtime must use the tokenspeed-kernel API instead of "
+                    f"importing {root_module}",
+                )
+            )
+    return errors
+
+
+def _check_kernel_runtime_boundary(path, tree):
+    is_kernel_source = path.startswith(KERNEL_SOURCE_ROOT) and not _is_vendored(path)
+    is_kernel_test = path.startswith("tokenspeed-kernel/test/")
+    if not (is_kernel_source or is_kernel_test):
+        return []
+    return [
+        _error(
+            path,
+            node.lineno,
+            "kernel-runtime-boundary",
+            f"kernel code must not import runtime package {module.split('.', 1)[0]}",
+        )
+        for node, module in _imported_modules(tree)
+        if module.split(".", 1)[0] in KERNEL_RUNTIME_PACKAGES
+    ]
+
+
 def check_repository(root):
     root = Path(root).resolve()
     errors = []
@@ -483,6 +548,8 @@ def check_repository(root):
             errors.extend(_check_mit_header(relative_path, text))
             errors.extend(_check_kernel_boundaries(relative_path, tree))
             errors.extend(_check_amd_imports(relative_path, tree))
+            errors.extend(_check_runtime_kernel_boundary(relative_path, tree))
+            errors.extend(_check_kernel_runtime_boundary(relative_path, tree))
     return sorted(errors)
 
 

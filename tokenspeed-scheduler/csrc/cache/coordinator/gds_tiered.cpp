@@ -554,60 +554,38 @@ private:
         return node.IsDeviceCheckpointNode() && !dev_cleared_nodes_.contains(&node);
     }
 
-    std::int32_t liveDevNodesInSubtree(const BoundaryTree::Node& node) const noexcept {
-        const auto it = dev_cleared_subtree_delta_.find(&node);
-        const std::int32_t cleared = it == dev_cleared_subtree_delta_.end() ? 0 : it->second;
-        return std::max<std::int32_t>(0, node.DeviceCheckpointNodesInSubtree() - cleared);
+    std::int32_t liveChildrenWithDevCkpt(const BoundaryTree::Node& node) const noexcept {
+        const auto it = dev_cleared_children_delta_.find(&node);
+        const std::int32_t cleared = it == dev_cleared_children_delta_.end() ? 0 : it->second;
+        return std::max<std::int32_t>(0, node.ChildrenWithDevCkpt() - cleared);
+    }
+
+    bool hasLiveDevInSubtree(const BoundaryTree::Node& node) const noexcept {
+        return isLiveDevNode(node) || liveChildrenWithDevCkpt(node) > 0;
     }
 
     // True iff no strict descendant of `node` still holds any live Device entry needed by any checkpoint.
-    bool isDeviceLeaf(const BoundaryTree::Node& node) const noexcept {
-        return (liveDevNodesInSubtree(node) - (isLiveDevNode(node) ? 1 : 0)) == 0;
-    }
+    bool isDeviceLeaf(const BoundaryTree::Node& node) const noexcept { return liveChildrenWithDevCkpt(node) == 0; }
 
     // True iff walking upward from `prev_child` to `parent` stays within this checkpoint's exclusive
     // Device segment (stops at any ancestor checkpoint boundary or sibling branch still holding Device blocks).
     bool canWalkDeviceParent(const BoundaryTree::Node& parent, const BoundaryTree::Node& prev_child) const noexcept {
         if (hasLiveCheckpointAt(parent)) return false;
-        const std::int32_t other_dev =
-            liveDevNodesInSubtree(parent) - (isLiveDevNode(parent) ? 1 : 0) - liveDevNodesInSubtree(prev_child);
-        return other_dev <= 0;
+        const std::int32_t other_children = liveChildrenWithDevCkpt(parent) - (hasLiveDevInSubtree(prev_child) ? 1 : 0);
+        return other_children <= 0;
     }
 
     void markDevNodeCleared(const BoundaryTree::Node& node) {
         if (!node.IsDeviceCheckpointNode()) return;
-        if (!dev_cleared_nodes_.insert(&node).second) return;
-        for (const auto* anc = &node; anc != nullptr; anc = anc->parent) {
-            ++dev_cleared_subtree_delta_[anc];
-        }
-    }
-
-    // Propagates a bottom-up chain of newly cleared Device boundary nodes to all ancestors
-    // in ONE O(depth) walk instead of O(cleared_pages * depth).
-    void flushClearedDevChain(const std::vector<const BoundaryTree::Node*>& cleared_bottom_up) {
-        if (cleared_bottom_up.empty()) return;
-        if (dev_cleared_subtree_delta_.empty()) {
-            dev_cleared_subtree_delta_.reserve(4096);
-        }
-        std::int32_t acc = 0;
-        const BoundaryTree::Node* cur = cleared_bottom_up.front();
-        std::size_t idx = 0;
-        while (cur != nullptr && idx < cleared_bottom_up.size()) {
-            if (cur == cleared_bottom_up[idx]) {
-                ++acc;
-                ++idx;
-            }
-            dev_cleared_subtree_delta_[cur] += acc;
-            cur = cur->parent;
-        }
-        for (; cur != nullptr; cur = cur->parent) {
-            dev_cleared_subtree_delta_[cur] += acc;
-        }
-        // Defensive fallback for any cleared node not lying on the first bottom-up chain.
-        for (; idx < cleared_bottom_up.size(); ++idx) {
-            for (const auto* anc = cleared_bottom_up[idx]; anc != nullptr; anc = anc->parent) {
-                ++dev_cleared_subtree_delta_[anc];
-            }
+        if (dev_cleared_nodes_.contains(&node)) return;
+        const bool had_live = hasLiveDevInSubtree(node);
+        dev_cleared_nodes_.insert(&node);
+        if (hasLiveDevInSubtree(node) == had_live) return;
+        for (const BoundaryTree::Node* cur = &node; cur->parent != nullptr; cur = cur->parent) {
+            const BoundaryTree::Node& parent = *cur->parent;
+            const bool parent_had_live = hasLiveDevInSubtree(parent);
+            ++dev_cleared_children_delta_[&parent];
+            if (hasLiveDevInSubtree(parent) == parent_had_live) break;
         }
     }
 
@@ -726,8 +704,7 @@ private:
     }
 
     bool addDeviceRemoval(std::uint32_t group, CacheBlockLocation loc, std::optional<CacheKey> key,
-                          std::int32_t depth_tokens, const BoundaryTree::Node* known_node = nullptr,
-                          std::vector<const BoundaryTree::Node*>* deferred_cleared = nullptr) {
+                          std::int32_t depth_tokens, const BoundaryTree::Node* known_node = nullptr) {
         if (dev_removals_.empty()) {
             dev_removed_locs_.reserve(4096);
             dev_removals_.reserve(4096);
@@ -747,13 +724,7 @@ private:
         if (node) {
             const std::int32_t removed = ++dev_removed_count_by_node_[node];
             if (removed >= node->Entries(BoundaryTree::kDevice)) {
-                if (deferred_cleared != nullptr) {
-                    if (node->IsDeviceCheckpointNode() && dev_cleared_nodes_.insert(node).second) {
-                        deferred_cleared->push_back(node);
-                    }
-                } else {
-                    markDevNodeCleared(*node);
-                }
+                markDevNodeCleared(*node);
             }
         }
         return true;
@@ -996,23 +967,20 @@ private:
         if (!state_backed) return false;
 
         std::size_t removed_now = 0;
-        std::vector<const BoundaryTree::Node*> deferred_cleared;
         // 1. Release backed Device State blocks first.
         bool dev_state_remains = false;
-        visitBoundaryBlocks(
-            node, store_.DevicePool(), dev_removed_locs_, /*only_state=*/true, /*include_state=*/true,
-            [&](std::uint32_t g, const CacheKey& key, const auto& entry, bool) {
-                if (entry.pinned || isDevProtected(entry.location)) {
-                    dev_state_remains = true;
-                } else if (addDeviceRemoval(g, entry.location, key, node.boundary_tokens, &node, &deferred_cleared)) {
-                    ++removed_now;
-                }
-                return true;
-            });
+        visitBoundaryBlocks(node, store_.DevicePool(), dev_removed_locs_, /*only_state=*/true, /*include_state=*/true,
+                            [&](std::uint32_t g, const CacheKey& key, const auto& entry, bool) {
+                                if (entry.pinned || isDevProtected(entry.location)) {
+                                    dev_state_remains = true;
+                                } else if (addDeviceRemoval(g, entry.location, key, node.boundary_tokens, &node)) {
+                                    ++removed_now;
+                                }
+                                return true;
+                            });
 
         // Stop immediately if releasing the State block(s) already satisfied demand!
         if (removed_now > 0 && dev_plan_.Fits(dev_demand_)) {
-            flushClearedDevChain(deferred_cleared);
             if (unit.ordinary)
                 ++stats_.evicted_units;
             else
@@ -1047,8 +1015,7 @@ private:
                     break;
                 }
                 for (auto& blk : page_blocks) {
-                    if (addDeviceRemoval(blk.group, blk.loc, std::move(blk.key), p->boundary_tokens, p,
-                                         &deferred_cleared)) {
+                    if (addDeviceRemoval(blk.group, blk.loc, std::move(blk.key), p->boundary_tokens, p)) {
                         ++removed_now;
                     }
                 }
@@ -1069,7 +1036,6 @@ private:
             }
         }
 
-        flushClearedDevChain(deferred_cleared);
         if (removed_now == 0) return false;
         if (unit.ordinary)
             ++stats_.evicted_units;
@@ -1308,12 +1274,9 @@ private:
         }
 
         if (migrated_to_host) {
-            std::vector<const BoundaryTree::Node*> deferred_cleared;
             for (std::size_t k = 0; k < wb_count; ++k) {
-                addDeviceRemoval(items[k].group, items[k].loc, std::move(items[k].key), items[k].depth, items[k].bnode,
-                                 &deferred_cleared);
+                addDeviceRemoval(items[k].group, items[k].loc, std::move(items[k].key), items[k].depth, items[k].bnode);
             }
-            flushClearedDevChain(deferred_cleared);
             if (any_undemoted)
                 ++stats_.evicted_units;
             else
@@ -1344,14 +1307,12 @@ private:
         // Check whether dropping `drop_items` actually breaks the checkpoint's route (any removed block
         // lacking a live Host/Disk replica breaks the route even if its State was on Host!).
         bool route_broken = !hasCompleteLowerState(node);
-        std::vector<const BoundaryTree::Node*> deferred_cleared;
         for (auto& item : drop_items) {
             if (!route_broken && !hasLiveHostOrDisk(item.key)) {
                 route_broken = true;
             }
-            addDeviceRemoval(item.group, item.loc, std::move(item.key), item.depth, item.bnode, &deferred_cleared);
+            addDeviceRemoval(item.group, item.loc, std::move(item.key), item.depth, item.bnode);
         }
-        flushClearedDevChain(deferred_cleared);
 
         if (route_broken) {
             markCheckpointDropped(node);
@@ -1931,7 +1892,6 @@ private:
 
         const std::size_t pre_fallback_removals = dev_removals_.size();
         std::unordered_set<const BoundaryTree::Node*> fallback_nodes;
-        std::vector<const BoundaryTree::Node*> deferred_cleared;
 
         std::int64_t shortfall = dev_plan_.ParentShortfall(dev_demand_);
         std::size_t removals_at_check = dev_removals_.size();
@@ -1947,7 +1907,7 @@ private:
                 node = store_.Boundaries().Find(key->content_hash);
                 if (node) depth = node->boundary_tokens;
             }
-            if (addDeviceRemoval(cand->group_id, cand->location, std::move(key), depth, node, &deferred_cleared)) {
+            if (addDeviceRemoval(cand->group_id, cand->location, std::move(key), depth, node)) {
                 ++stats_.fallback_blocks;
                 if (node && node->AnyTierCheckpointsInSubtree() > 0) {
                     fallback_nodes.insert(node);
@@ -1958,7 +1918,6 @@ private:
                 }
             }
         }
-        flushClearedDevChain(deferred_cleared);
         if (!dev_plan_.Fits(dev_demand_)) return false;
         if (fallback_nodes.empty()) return true;
 
@@ -2109,7 +2068,7 @@ private:
     std::vector<CkptStateUndoEntry> ckpt_state_undo_log_;
     std::unordered_map<const BoundaryTree::Node*, std::int32_t> dev_removed_count_by_node_;
     std::unordered_set<const BoundaryTree::Node*> dev_cleared_nodes_;
-    std::unordered_map<const BoundaryTree::Node*, std::int32_t> dev_cleared_subtree_delta_;
+    std::unordered_map<const BoundaryTree::Node*, std::int32_t> dev_cleared_children_delta_;
 
     std::vector<ContentHash> losses_;
     std::unordered_set<ContentHash> fresh_rejection_set_;

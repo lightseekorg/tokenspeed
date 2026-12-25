@@ -38,7 +38,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (  # noqa: E402
     moe_mlp,
     routed_mlp,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import count_tag  # noqa: E402
 
 
 @pytest.mark.parametrize("rows", [1, 4, 8, 16])
@@ -807,6 +807,9 @@ def test_regular_parity(rows, diagnostic, routed_bank):
         else None
     )
     buffers = moe_ffn.MoeFfnBuffers.allocate(plan, "cuda")
+    # The diagnostic run passes the count that comes back to zero.
+    first_count = 2**32 - 4 if diagnostic else 0
+    buffers.steps.fill_(first_count - 2**32 if diagnostic else 0)
 
     stored = _tiled(inputs)
 
@@ -859,14 +862,15 @@ def test_regular_parity(rows, diagnostic, routed_bank):
             gamma=gamma,
             **_regular(dict(inputs, ids=ids, gamma=gamma)),
         )
-        # The second launch of each pair uses steps 2, 4 and so on after
+        # The second launch of each pair is launch 2, 4 and so on after
         # warmup. A batched release must leave unused expert slots stale.
         picks = rows * 8
         base = plan.offset("down_ready")
         flags = buffers.scratch[base : base + 96 * picks].view(96, picks)
         live = (expected["counts"] > 0).sum()
         active = torch.arange(picks, device=flags.device) < live
-        raised = (launch_tag(2 * pair, 0) << 32) | 1
+        tag = count_tag(first_count + 2 * pair)
+        raised = ((tag - 2**32 if tag >= 2**31 else tag) << 32) | 1
         assert torch.equal(flags == raised, active.expand_as(flags))
         for name, count in (("su_part", 64), ("su_ready", 8)):
             start = plan.offset(name)
@@ -885,7 +889,7 @@ def test_regular_parity(rows, diagnostic, routed_bank):
                 if a.dtype == torch.float8_e4m3fn:
                     a, b = a.view(torch.uint8), b.view(torch.uint8)
                 assert torch.equal(a, b), (case, key)
-    assert (buffers.steps == 1 + 2 * len(cases)).all()
+    assert (buffers.steps == count_tag(first_count + 2 * len(cases))).all()
     if diagnostic:
         assert not stuck.records(record.tensor)
         assert (ticks[:256, :4] != 0).all() and (ticks[256:, :4] == 0).all()
