@@ -27,10 +27,10 @@ import socket
 import time
 from abc import ABC
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from threading import RLock
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 
@@ -305,7 +305,7 @@ class TorchMemorySaverAdapter(ABC):
         if not has_device_regions:
             yield
             return
-        guard = nullcontext()
+        guard: AbstractContextManager[Any] = nullcontext()
         if torch.device(device).type == "cuda" and torch.cuda.is_available():
             guard = _non_expandable_allocation(empty_cache=True)
         with guard, self.region(tag="kv_cache", enable_cpu_backup=enable_cpu_backup):

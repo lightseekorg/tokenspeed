@@ -127,6 +127,7 @@ def _normalize(
     i = 0
     while i < len(tokens):
         raw = tokens[i]
+        value: list[str] | str | None
         if not raw.startswith("--"):
             raise ValueError(f"unexpected positional arg: {raw!r}")
         if "=" in raw:
@@ -142,7 +143,7 @@ def _normalize(
             elif name in engine_multi_value_flags or name not in scalar_flags:
                 # Fixed-arity flags take at most nargs values; argparse checks arity.
                 max_values = engine_multi_value_flags.get(name)
-                values = []
+                values: list[str] = []
                 i += 1
                 while (
                     i < len(tokens)
@@ -250,7 +251,7 @@ def split_argv(argv: list[str]) -> SplitResult:
 
     for name, value in items:
         if name in _ORCH_FLAGS:
-            if value is None or value == "":
+            if value is None or not isinstance(value, str) or value == "":
                 raise ValueError(f"{name} requires a positive integer (seconds)")
             try:
                 seconds = int(value)
