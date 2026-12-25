@@ -185,6 +185,7 @@ class Inkling2ModelConfig(InklingModelConfig):
 
     def _validate_loop_config(self) -> None:
         loop = self.loop_config
+        assert loop is not None
         int_fields = {"core_start", "core_end", "num_passes", "gate_rank"}
         # is_varloop=True marks a checkpoint trained to also serve other pass
         # counts or one shared cache per core layer (configure_loop). Without
