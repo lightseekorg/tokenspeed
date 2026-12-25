@@ -2361,10 +2361,69 @@ def _muse_routed_lamport_worker(rank, world_size, device):
         dist.barrier()
 
     if world_size == 4:
+        # Boundary fallbacks of the TP4 routed two-shot predicate:
+        # - 260 rows exceeds the 256-row cap -> falls back to unfused path.
+        # - routes.stride(0) % 8 != 0 -> rejected by can_all_reduce_routed_rmsnorm_sum.
+        for bad_rows, stride in ((260, 4096), (48, 4097)):
+            bad_routes = torch.empty(
+                (bad_rows * 8, stride), dtype=torch.bfloat16, device=device
+            )[:, :4096]
+            bad_map = torch.zeros(bad_rows * 8, dtype=torch.int32, device=device)
+            bad_w = torch.ones((bad_rows, 8), dtype=torch.float32, device=device)
+            bad_norm = torch.ones(4096, dtype=torch.bfloat16, device=device)
+            assert not state.can_all_reduce_routed_rmsnorm_sum(
+                bad_routes, bad_map, bad_rows, 8, bad_w, bad_norm, 1.0
+            )
+            assert not state._routed_twoshot_serves(
+                bad_rows, 8, 4096, 1.0, bad_routes.stride(0)
+            )
+
+        # Warmup compiles both REDUCE_SCATTER_ONLY variants at startup.
+        state.warmup_owned_exit_free()
+
+        # Regression: real TP4 decode layer order with exit_wait=False:
+        # gather_owned_moe_inputs(exit_wait=False) ->
+        # reduce_scatter_owned_routed_rmsnorm_sum(payload="bf16", exit_wait=False) ->
+        # acquire_owned_post_expert_output(rows, 8192)
+        # Must close the MoE packet and allow post-expert producer reuse at 192 & 256.
+        for reg_rows in (192, 256):
+            local_reg = reg_rows // world_size
+            x_in = torch.randn((local_reg, 4096), dtype=torch.bfloat16, device=device)
+            ids_in = torch.zeros((local_reg, 8), dtype=torch.int32, device=device)
+            w_in = torch.full((local_reg, 8), 0.125, dtype=torch.float32, device=device)
+            state.gather_owned_moe_inputs(
+                x_in, ids_in, w_in, reg_rows, local_reg, exit_wait=False
+            )
+            reg_routes = torch.randn(
+                (reg_rows * 8, 4096), dtype=torch.bfloat16, device=device
+            )
+            reg_map = torch.arange(reg_rows * 8, dtype=torch.int32, device=device)
+            reg_w = torch.full((reg_rows, 8), 0.125, dtype=torch.float32, device=device)
+            reg_norm = torch.ones(4096, dtype=torch.bfloat16, device=device)
+            with assert_no_triton_compile(
+                iris_fused_lamport_twoshot_routed_rmsnorm_sum
+            ):
+                reduced_reg = state.reduce_scatter_owned_routed_rmsnorm_sum(
+                    reg_routes,
+                    reg_map,
+                    reg_rows,
+                    8,
+                    reg_w,
+                    reg_norm,
+                    1e-5,
+                    1.0,
+                    payload="bf16",
+                    exit_wait=False,
+                )
+            assert reduced_reg is not None and reduced_reg.shape == (local_reg, 4096)
+            post_buf = state.acquire_owned_post_expert_output(reg_rows, 8192)
+            assert post_buf.shape == (local_reg, 8192)
+            torch.cuda.synchronize()
+            dist.barrier()
+
         # TP4 fused Lamport two-shot all-reduce (44..256) and phase-1 owned
         # reduce-scatter (192..256) with CUDA-graph replay, sleep skew,
         # no-recompile check, and dynamic row-count switching.
-        seen_modes: set[bool] = set()
         for idx, (rows, owned_rs) in enumerate(
             (
                 (44, False),
@@ -2374,6 +2433,7 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                 (192, False),
                 (192, True),
                 (240, True),
+                (256, True),
             )
         ):
             torch.manual_seed(2300 + idx * 300 + rows)
@@ -2446,14 +2506,10 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                 return actual, expected
 
             update_ts(0)
-            if owned_rs not in seen_modes:
-                seen_modes.add(owned_rs)
+            with assert_no_triton_compile(
+                iris_fused_lamport_twoshot_routed_rmsnorm_sum
+            ):
                 run_ts()
-            else:
-                with assert_no_triton_compile(
-                    iris_fused_lamport_twoshot_routed_rmsnorm_sum
-                ):
-                    run_ts()
             torch.cuda.synchronize()
             dist.barrier()
             graph = torch.cuda.CUDAGraph()
