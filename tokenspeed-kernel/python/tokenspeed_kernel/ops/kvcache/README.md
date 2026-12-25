@@ -303,3 +303,32 @@ The Host block ID is one-based and the tail index is zero-based. The pool
 owner validates and pins the mappings for the lifetime of the transfer.
 Do not read the marker as a completion flag. Wait for stream completion
 before consuming a slot or recycling its tail.
+
+## CUDA duplex Host transfers
+
+For raw prefix exchange, `duplex.split_duplex` pairs local Device IDs
+within each group. It excludes overlapping Host parents across groups.
+The submitter uses the same layer slices, block strides, Host packing and
+payload lengths as `host_transfer`. It copies the old bytes to pinned
+memory before each tile is overwritten. CUDA batch copies within a single
+call have no ordering guarantee, so the two directions use distinct calls
+and a stream event between them. The worker records the consumer event
+after the last field, including any additional unpaired loads.
+
+The runtime applies two empirical launch heuristics. The minimum matched
+volume per direction is 4 MiB for direct IO and 96 MiB for mapped-Host
+kernels. These are small-batch crossover estimates from H200 sweeps:
+direct IO already dispatches per field, whereas the mapped kernel can
+move many small fields in one launch. The latter also requires an average
+of at least 40 KiB of payload per DMA descriptor, counting every incoming
+field and each matched outgoing field. Unmatched stores use the ordinary
+lane and do not contribute. If no incoming group reaches that average,
+the planner skips ownership translation and matching for the exchange.
+Mixed plans still use the exact average after matching.
+
+For example, in a transfer-only probe with 256 matched blocks of roughly
+1 MiB each and one aligned field per layer, moving from 24 to 26 layers
+increased the descriptor count from 12,288 to 13,312. Median time through
+GPU completion rose from 10.3 to 11.1 ms for duplex, crossing the mapped
+kernel's 10.6 ms. These thresholds are tuning choices, not correctness
+requirements or portable bandwidth guarantees.

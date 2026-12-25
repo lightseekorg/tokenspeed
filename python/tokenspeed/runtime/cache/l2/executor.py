@@ -55,6 +55,8 @@ import os
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -85,7 +87,12 @@ from tokenspeed.runtime.cache.host_storage import (
     validate_host_group_packing,
 )
 from tokenspeed.runtime.cache.l2.layerwise_load import LayerwiseLoadTracker
-from tokenspeed.runtime.cache.l2.prefix import PrefixLoad, PrefixTransfer, RawPrefix
+from tokenspeed.runtime.cache.l2.prefix import (
+    PrefixLoad,
+    PrefixTransfer,
+    PrefixWrite,
+    RawPrefix,
+)
 from tokenspeed.runtime.cache.l2.sizing import (
     RetractionPoolRequest,
     gigabytes_to_lcm_blocks,
@@ -122,11 +129,14 @@ from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
 from tokenspeed.runtime.execution.forward_step import get_is_capture_mode
 from tokenspeed.runtime.execution.slot_state import SlotStateExporter, SlotStateLayout
 from tokenspeed.runtime.utils import get_colorful_logger, get_device_module
+from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.pinned_host_observation import (
     trace_pinned_host_allocation,
 )
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.kvcache.duplex import DuplexRows
+
     from tokenspeed.runtime.cache.host_storage import HostL2Allocator
     from tokenspeed.runtime.cache.l2.huffman.config import HuffmanConfig
     from tokenspeed.runtime.cache.l2.huffman.storage import HostTailBinding
@@ -320,10 +330,33 @@ def allocate_blob_arena(
         return torch.empty((rows, nbytes), dtype=torch.uint8, pin_memory=nbytes > 0)
 
 
+class DuplexPlan(NamedTuple):
+    rows: DuplexRows
+    write_ids: list[int]
+    load_ids: list[int]
+
+
+_MIN_DUPLEX_BYTES_PER_FIELD = 40 << 10
+
+
+def _dense_enough_for_duplex(groups, rows: DuplexRows) -> bool:
+    """Bound batch submission cost relative to the bytes sent through DMA."""
+    payload = descriptors = 0
+    for group, loads, stores in zip(
+        groups, rows.loads.group_counts, rows.write_hosts, strict=True
+    ):
+        # Every load and only matched stores use one descriptor per field.
+        copies = loads + len(stores)
+        payload += copies * sum(field.payload_bytes for field in group.fields)
+        descriptors += copies * len(group.fields)
+    return payload >= descriptors * _MIN_DUPLEX_BYTES_PER_FIELD
+
+
 class HostCacheExecutor:
     """Execute group-aware D2H/H2D operations against the two compact Host tiers."""
 
     _signal_emitter: Any = None
+    _duplex_worker: ThreadPoolExecutor | None = None
 
     def __init__(
         self,
@@ -445,6 +478,12 @@ class HostCacheExecutor:
                 block_alignment=block_alignment,
             )
         self.layout = host_plan.layout
+        self._dense_duplex_groups = frozenset(
+            index
+            for index, group in enumerate(self.layout.groups)
+            if sum(field.payload_bytes for field in group.fields)
+            >= len(group.fields) * _MIN_DUPLEX_BYTES_PER_FIELD
+        )
         host_lcm_block_bytes = host_plan.parent_bytes
         self.host_group_packing = host_plan.virtual_packing
 
@@ -1116,6 +1155,232 @@ class HostCacheExecutor:
                     wait_layer_ready(flags[1:], 0)
                 device_module.current_stream().synchronize()
 
+    def plan_duplex(self, cache_ops: Sequence) -> DuplexPlan | None:
+        """Select ordinary raw evictions whose destinations are protected by load waits."""
+        if not isinstance(self._prefix, RawPrefix) or self._cache_observations.enabled:
+            return None
+        if not any(isinstance(op, Cache.WriteBackOp) for op in cache_ops) or not any(
+            isinstance(op, Cache.LoadBackOp) for op in cache_ops
+        ):
+            return None
+        if not all(
+            isinstance(op, (Cache.WriteBackOp, Cache.LoadBackOp)) for op in cache_ops
+        ):
+            return None
+        # A small mapped-Host kernel beats Python address preparation and
+        # thread handoff. Direct IO instead pays one dispatch per field.
+        # Use the resolved mode because auto can fall back to per-field DMA.
+        threshold = (96 if self._l2_uses_kernel_transfers else 4) << 20
+        block_bytes = self.host_storage.host_cache_block_bytes
+        # Reject small batches before translating their ownership twice.
+        max_bytes = max(block_bytes, default=0)
+        if any(
+            sum(
+                len(row)
+                for op in cache_ops
+                if isinstance(op, kind)
+                for row in op.group_ids
+            )
+            * max_bytes
+            < threshold
+            for kind in (Cache.WriteBackOp, Cache.LoadBackOp)
+        ):
+            return None
+        # Every matched store belongs to a loaded group. If none of the
+        # loads can reach the field average, translating and splitting the
+        # rows cannot rescue it. Keep the exact weighted check for mixed plans.
+        if self._l2_uses_kernel_transfers:
+            dense = self._dense_duplex_groups
+            if not dense or (
+                len(dense) < len(self.layout.groups)
+                and all(
+                    dense.isdisjoint(row)
+                    for op in cache_ops
+                    if isinstance(op, Cache.LoadBackOp)
+                    for row in op.group_ids
+                )
+            ):
+                return None
+        try:
+            from tokenspeed_kernel.ops.kvcache.duplex import (
+                split_duplex,
+                supports_duplex,
+            )
+        except ModuleNotFoundError as exc:
+            # Older supported kernel wheels predate batched prefix exchange.
+            if exc.name != "tokenspeed_kernel.ops.kvcache.duplex":
+                raise
+            return None
+        if not supports_duplex(self.layout.buffers[0].device):
+            return None
+        groups = len(self.layout.groups)
+        writes = _BlockTransferAccumulator(groups)
+        loads = _BlockTransferAccumulator(groups)
+        write_ids, load_ids, pinned_ids = [], [], []
+        for op in cache_ops:
+            if isinstance(op, Cache.WriteBackOp):
+                self._append_write_backs(
+                    op,
+                    ordered_op_ids=write_ids,
+                    ordered_transfers=writes,
+                    pinned_op_ids=pinned_ids,
+                    pinned_transfers=_BlockTransferAccumulator(groups),
+                )
+                if pinned_ids:
+                    return None
+            else:
+                self._append_columnar_batch(
+                    op.op_ids,
+                    op.group_ids,
+                    op.src_pages,
+                    op.dst_pages,
+                    collected_op_ids=load_ids,
+                    accumulator=loads,
+                    source_is_device=False,
+                    tier=HostTier.L2,
+                )
+        writes, loads = writes.build(), loads.build()
+        if (
+            sum(
+                min(w, l) * size
+                for w, l, size in zip(
+                    writes.group_counts, loads.group_counts, block_bytes, strict=True
+                )
+            )
+            < threshold
+        ):
+            return None
+        rows = split_duplex(writes, loads, self._transfer_geometry)
+        if (
+            rows is None
+            or sum(
+                len(ids) * size
+                for ids, size in zip(rows.write_hosts, block_bytes, strict=True)
+            )
+            < threshold
+        ):
+            return None
+        # Direct IO already dispatches copies per field. Only mapped-Host
+        # kernels can avoid the per-descriptor cost on fragmented layouts.
+        if self._l2_uses_kernel_transfers and not _dense_enough_for_duplex(
+            self.layout.groups, rows
+        ):
+            return None
+        return DuplexPlan(rows, _ordered_unique(write_ids), _ordered_unique(load_ids))
+
+    def fence_unpaired(self, plan: DuplexPlan, *, prerequisite_stream, fence_stream):
+        """Unmatched sources may be zeroed or written immediately by this admission."""
+        if plan.rows.ordered:
+            try:
+                write = self._prefix.write_back(
+                    plan.rows.ordered,
+                    self._ordered_write_lane,
+                    self.write_stream,
+                    prerequisite_stream=prerequisite_stream,
+                )
+                fence_stream.wait_event(write.finish)
+            except BaseException:
+                self._fence_failed_store(fence_stream)
+                raise
+
+    def _fence_failed_store(self, fence_stream):
+        tail = device_module.Event()
+        tail.record(self.write_stream)
+        fence_stream.wait_event(tail)
+        self._unretired_write_event = None
+
+    @contextmanager
+    def duplex_load(self, plan: DuplexPlan, *, prerequisite_stream):
+        """Overlap submission with forward, joining before another plan can reuse either stream."""
+        from tokenspeed_kernel.ops.kvcache.duplex import submit_duplex
+
+        if self._load_poisoned or get_is_capture_mode():
+            raise RuntimeError(
+                "cannot start duplex transfer after failed retirement or during capture"
+            )
+        rows, write_ids, load_ids = plan
+        if self.attn_tp_rank == 0:
+            matched = sum(map(len, rows.write_hosts))
+            logger.info(
+                f"[L2] duplex started: write_operations={len(write_ids)} "
+                f"write_blocks={matched + len(rows.ordered)} "
+                f"load_operations={len(load_ids)} load_blocks={len(rows.loads)} "
+                f"matched_blocks={matched}"
+            )
+        if self._duplex_worker is None:
+            self._duplex_worker = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="l2-duplex"
+            )
+        self.write_stream.wait_stream(prerequisite_stream)
+        self.load_stream.wait_stream(prerequisite_stream)
+        active = []
+        events, submitted = [], []
+        try:
+            for tracker, count in self._load_trackers:
+                index = tracker.begin_load()
+                current = tracker.event_sets[index]
+                active.append((current, count))
+                current.layer_ready_flags = None
+                current.wait_layer_ready = None
+                current.layer_done_events = [
+                    device_module.Event() for _ in range(count)
+                ]
+                current.submissions = [Future() for _ in range(count)]
+                tracker.set_consumers(index)
+                events.extend(current.layer_done_events)
+                submitted.extend(current.submissions)
+            if not events or len(events) != len(self.layout.consumers):
+                raise RuntimeError("incomplete duplex load tracker coverage")
+            task = self._duplex_worker.submit(
+                submit_duplex,
+                rows,
+                self._transfer_geometry,
+                self.layout.buffers,
+                self.host_storage.host_buffer,
+                self.write_stream,
+                self.load_stream,
+                events,
+                submitted,
+            )
+
+            def propagate_failure(done):
+                error = done.exception()
+                if error is not None:
+                    for pending in submitted:
+                        if not pending.done():
+                            pending.set_exception(error)
+
+            task.add_done_callback(propagate_failure)
+            try:
+                yield
+            finally:
+                task.result()
+            finish = device_module.Event()
+            finish.record(self.write_stream)
+            self._ack_write(write_ids, PrefixWrite(finish, None), None)
+            self._ack_load(load_ids, events[-1], ObservationBatch(), None, None)
+        except BaseException as error:
+            # No successful ACK for a partially overwritten plan. A failed
+            # submission can leave D2H reads beyond the last recorded tile.
+            self._load_poisoned = True
+            with allow_host_sync("drain both streams after a failed duplex exchange"):
+                for name, stream in (
+                    ("write", self.write_stream),
+                    ("load", self.load_stream),
+                ):
+                    try:
+                        stream.synchronize()
+                    except Exception as drain_error:
+                        # Still try the other stream and retire the trackers.
+                        error.add_note(
+                            f"Duplex {name} stream drain failed: {drain_error!r}"
+                        )
+                self._retire_failed_load(active, None, error, fence_load_stream=False)
+            raise
+        finally:
+            for current, _ in active:
+                current.submissions = []
+
     def submit_write_backs(
         self, cache_ops: Sequence, *, prerequisite_stream, fence_stream
     ) -> None:
@@ -1194,10 +1459,7 @@ class HostCacheExecutor:
             # stream without its event (an exporter raised mid-export, a lane
             # failed); fence the stream's tail anyway, or the plan's zeroing
             # could run over copy sources still being read.
-            tail = device_module.Event()
-            tail.record(self.write_stream)
-            fence_stream.wait_event(tail)
-            self._unretired_write_event = None
+            self._fence_failed_store(fence_stream)
             raise
         if fence is not None:
             fence_stream.wait_event(fence)
@@ -1894,6 +2156,10 @@ class HostCacheExecutor:
         write = self._prefix.write_back(
             transfers, lane, self.write_stream, prerequisite_stream=prerequisite_stream
         )
+        self._ack_write(op_ids, write, transfer_timing)
+        return write.finish
+
+    def _ack_write(self, op_ids, write, transfer_timing):
         if self._use_host_signal_poller():
             from tokenspeed.runtime.engine.host_signal_emitter import LANE_L2_WRITE
 
@@ -1913,7 +2179,6 @@ class HostCacheExecutor:
                     transfer_timing=transfer_timing,
                 ),
             )
-        return write.finish
 
     def _start_loading(
         self,
@@ -2027,28 +2292,7 @@ class HostCacheExecutor:
             if timing is not None and timing.finish is not None:
                 timing.finish.record(self.load_stream)
                 finish = timing.finish
-            if self._use_host_signal_poller():
-                from tokenspeed.runtime.engine.host_signal_emitter import (
-                    LANE_L2_LOAD,
-                )
-
-                self._signal_emitter.emit_cache_op(
-                    LANE_L2_LOAD,
-                    "LoadBackDoneEvent",
-                    op_ids,
-                    stream=self.load_stream,
-                )
-            else:
-                self._completions.push(
-                    finish,
-                    _Ack(
-                        kind=_AckKind.LOAD_BACK,
-                        op_ids=op_ids,
-                        observations=observations,
-                        transfer_timing=transfer_timing,
-                        timing=timing,
-                    ),
-                )
+            self._ack_load(op_ids, finish, observations, transfer_timing, timing)
             if used_kernel:
                 self._unretired_load_event = finish
             return load_index
@@ -2060,6 +2304,30 @@ class HostCacheExecutor:
                 fence_load_stream=used_kernel or flags is not None,
             )
             raise
+
+    def _ack_load(self, op_ids, finish, observations, transfer_timing, timing):
+        if self._use_host_signal_poller():
+            from tokenspeed.runtime.engine.host_signal_emitter import (
+                LANE_L2_LOAD,
+            )
+
+            self._signal_emitter.emit_cache_op(
+                LANE_L2_LOAD,
+                "LoadBackDoneEvent",
+                op_ids,
+                stream=self.load_stream,
+            )
+        else:
+            self._completions.push(
+                finish,
+                _Ack(
+                    kind=_AckKind.LOAD_BACK,
+                    op_ids=op_ids,
+                    observations=observations,
+                    transfer_timing=transfer_timing,
+                    timing=timing,
+                ),
+            )
 
     def _submit_prefix_load(self, load: PrefixLoad, active_trackers):
         """Bind target and draft consumers before launching the whole batch."""
@@ -2204,6 +2472,9 @@ class HostCacheExecutor:
         return event
 
     def shutdown(self) -> None:
+        if self._duplex_worker is not None:
+            self._duplex_worker.shutdown()
+            self._duplex_worker = None
         # The fences and start events live on streams the callers named per
         # submission; the whole device covers them and the transfer streams.
         device_module.synchronize()

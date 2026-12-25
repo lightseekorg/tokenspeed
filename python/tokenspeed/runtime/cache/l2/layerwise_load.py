@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from concurrent.futures import Future
 
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
@@ -38,10 +39,15 @@ class _LayerwiseLoadEvents:
         self.layer_done_events = [device_module.Event() for _ in range(num_layers)]
         self.start_event = device_module.Event()
         self.layer_ready_init_event = device_module.Event()
+        self.submissions: list[Future] = []
         self.layer_ready_flags = None
         self.wait_layer_ready = None
 
     def wait_for_layer(self, layer_index: int) -> None:
+        # CUDA treats a wait on an unrecorded event as already satisfied.
+        # Wait only for its submission, never for DMA completion on the CPU.
+        if self.submissions:
+            self.submissions[layer_index].result()
         if self.layer_ready_flags is not None:
             waiter = self.wait_layer_ready
             if waiter is None:
@@ -113,6 +119,7 @@ class LayerwiseLoadTracker:
         replay, whose captured segments write and read loaded pages.
         """
         for consumer_index in self.consumer_indices:
-            device_module.current_stream().wait_event(
-                self.event_sets[consumer_index].last_layer_done_event
-            )
+            events = self.event_sets[consumer_index]
+            if events.submissions:
+                events.submissions[-1].result()
+            device_module.current_stream().wait_event(events.last_layer_done_event)

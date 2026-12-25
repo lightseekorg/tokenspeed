@@ -1576,9 +1576,11 @@ granted remote prefill's RDMA trigger (see `DeviceHandle.execute` and
 `event-loop.md`) — so the copies read the old bytes whatever the scheduler
 does with the pages. The Host write-back policy's eviction stores (§3.1) are
 the third stream-ordered kind, for the same reason: the pages an admission or
-a restore evicts fund the admissions and restores of the same plan. These are
-the only stores that pay for their ordering on the forward's critical path,
-and they have to: the pages are gone in the same round.
+a restore evicts fund the admissions and restores of the same plan. In a
+[matched prefix exchange](./cache-concepts.md#matched-prefix-exchange),
+only unmatched eviction stores fence the default stream before zeroing.
+Matched pages are never zeroed. Each load tile waits for its own store
+before overwriting the page, and layer waits protect the forward.
 
 **Every other store pins its Device sources until the ack.** Boundary
 publications of a live request and the finish-time flush (write-through only)
