@@ -57,9 +57,7 @@ def test_get_activation_matches_torch_activations():
         * x
         * (
             1.0
-            + torch.tanh(
-                math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))
-            )
+            + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0)))
         ),
         "silu": torch.nn.functional.silu(x),
         "relu2": torch.square(torch.nn.functional.relu(x)),
