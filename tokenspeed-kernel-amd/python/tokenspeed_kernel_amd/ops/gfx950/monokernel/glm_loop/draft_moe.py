@@ -32,7 +32,7 @@ from dataclasses import replace
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
-from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
+from tokenspeed_kernel_amd._triton import aggregate, compile_ahead, gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (
     dims,
@@ -238,6 +238,21 @@ def launch_gluon_glm_loop_draft_moe_gfx950(
         ticks: Optional int64 trace [grid, trace.EVENTS, NUM_WARPS].
         stuck: Optional framework stuck-poll record buffer.
     """
+    args, options = _draft_moe_call(plan, buffers, inputs, ticks, stuck)
+    gluon_glm_loop_draft_moe_gfx950[(plan.grid,)](*args, **options)
+    return buffers.outputs["partial"]
+
+
+def compile_gluon_glm_loop_draft_moe_gfx950(
+    plan: Plan, buffers: moe_ffn.MoeFfnBuffers, inputs: dict
+) -> None:
+    """Compile and load the binary of the launch with these arguments."""
+    args, options = _draft_moe_call(plan, buffers, inputs, None, None)
+    compile_ahead(gluon_glm_loop_draft_moe_gfx950, *args, **options)
+
+
+def _draft_moe_call(plan, buffers, inputs, ticks, stuck):
+    """Check a launch. Return its arguments and compile options."""
     r, h, i, e = plan.rows, dims.HIDDEN, dims.ROUTED_INTER, dims.EXPERTS
     if plan != draft_moe_plan(
         r,
@@ -282,7 +297,7 @@ def launch_gluon_glm_loop_draft_moe_gfx950(
             or not value.is_contiguous()
         ):
             raise ValueError(f"expected contiguous {name} {shape} {dtype} on {device}")
-    gluon_glm_loop_draft_moe_gfx950[(plan.grid,)](
+    args = (
         buffers.scratch,
         buffers.steps,
         tuple(inputs[k] for k in _ROUTED_KEYS),
@@ -293,9 +308,11 @@ def launch_gluon_glm_loop_draft_moe_gfx950(
         buffers.storage,
         buffers.splits,
         plan.key,
+    )
+    options = dict(
         num_warps=NUM_WARPS,
         num_stages=2,
         enable_fp_fusion=False,
         **extern_compile_options(),
     )
-    return buffers.outputs["partial"]
+    return args, options

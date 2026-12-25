@@ -27,6 +27,8 @@ import logging
 import torch
 from tokenspeed_kernel.ops.model.glm_loop.monokernel import (
     GlmLoopLaunch,
+    compile_glm_loop_attn_front,
+    compile_glm_loop_draft_moe,
     glm_loop_attn_front_decode,
     glm_loop_draft_moe_decode,
     glm_loop_moe_ffn_decode,
@@ -532,7 +534,48 @@ def pack_draft_monokernels(layer: GlmLoopMonokernelDraftDecoderLayer) -> None:
         if not name.startswith("router_")
     }
     layer.ffn_launches, attn.front_launches = _prepare_draft_launches(device)
+    _compile_draft_launches(layer, device)
     logger.info("GLM Loop decode monokernel: packed the draft layer")
+
+
+def _compile_draft_launches(
+    layer: GlmLoopMonokernelDraftDecoderLayer, device: torch.device
+) -> None:
+    """Compile the draft's launch of every row count.
+
+    The steps after a prefill run eagerly at the number of requests that start
+    together, which startup does not otherwise reach.
+    """
+    for rows, launch in layer.ffn_launches.items():
+        inputs = dict(
+            layer.ffn_weights,
+            hidden=torch.zeros(rows, 6144, dtype=torch.bfloat16, device=device),
+            ids=torch.zeros(rows, 8, dtype=torch.int32, device=device),
+            gamma=torch.zeros(rows, 8, dtype=torch.float32, device=device),
+        )
+        compile_glm_loop_draft_moe(launch, inputs)
+    attn = layer.self_attn
+    for kind, launches in attn.front_launches.items():
+        for rows, launch in launches.items():
+            slots = torch.zeros(rows, dtype=torch.int64, device=device)
+            inputs = dict(
+                attn._weights_of(kind),
+                hidden=torch.zeros(rows, 6144, dtype=torch.bfloat16, device=device),
+                positions=slots,
+                write_slots=slots,
+                kv_cache=torch.zeros(1, 64, 576, dtype=torch.bfloat16, device=device),
+            )
+            if kind == "I":
+                inputs.update(
+                    index_write_slots=slots,
+                    index_cache=torch.zeros(
+                        1, 64 * 132, dtype=torch.uint8, device=device
+                    ),
+                    index_head_weights=torch.zeros(
+                        rows, 32, dtype=torch.float32, device=device
+                    ),
+                )
+            compile_glm_loop_attn_front(launch, inputs)
 
 
 def _workspace(device: torch.device):

@@ -1087,8 +1087,12 @@ def test_prefill_topk_warmup_takes_the_indexer_weight_dtype(target, monkeypatch)
 
 
 @pytest.fixture
-def draft(target):
-    """The draft of ``target``, and its regular build."""
+def draft(target, monkeypatch):
+    """The draft of ``target``, and its regular build. The models have no
+    memory, so packing the draft compiles nothing."""
+    from tokenspeed.runtime.models import glm_loop_monokernel as mk
+
+    monkeypatch.setattr(mk, "_compile_draft_launches", lambda layer, device: None)
     models = []
     for switch in (True, False):
         target.config.decode_monokernel = switch
@@ -1135,7 +1139,7 @@ def test_monokernel_switch(target, caplog):
     assert type(regular.layers[1]) is glm_loop.GlmLoopDecoderLayer
 
 
-def test_draft_monokernel_switch(draft, caplog):
+def test_draft_monokernel_switch(draft, caplog, monkeypatch):
     from tokenspeed.runtime.models import glm_loop_monokernel as mk
 
     draft, regular = draft
@@ -1143,9 +1147,14 @@ def test_draft_monokernel_switch(draft, caplog):
     regular.post_quant_warmup()
     assert type(regular.model.decoder) is glm_loop.GlmLoopDecoderLayer
     draft.config.decode_monokernel = True
+    compiled = []
+    monkeypatch.setattr(
+        mk, "_compile_draft_launches", lambda layer, device: compiled.append(layer)
+    )
     with caplog.at_level("INFO"):
         draft.post_quant_warmup()
     layer = draft.model.decoder
+    assert compiled == [layer]
     assert type(layer) is mk.GlmLoopMonokernelDraftDecoderLayer
     assert "GLM Loop decode monokernel: packed the draft layer" in caplog.messages
     assert layer.ffn_launches.keys() == set(range(1, 17))
@@ -1285,6 +1294,13 @@ def test_draft_moe_launch_takes_the_regular_experts(
     assert launches == [rows] * launched
 
 
+def _set_unmoved_references(layer):
+    """Set the two references that to_empty does not move off the meta device."""
+    layer.mlp.topk.topk_config.correction_bias = layer.mlp.gate.e_score_correction_bias
+    w_kc = torch.empty(8, 512, 192, device="cuda", dtype=torch.bfloat16)
+    layer.self_attn.w_kc = w_kc.transpose(1, 2)
+
+
 @pytest.mark.skipif(
     not current_platform().is_cdna4 or not torch.cuda.is_available(),
     reason="requires a visible gfx950 GPU",
@@ -1305,10 +1321,7 @@ def test_draft_moe_launch_matches_the_regular_block(draft, monkeypatch):
             for part in param.data.split(8):
                 values = torch.randn(part.shape, device="cuda", generator=generator)
                 part.copy_(values * scale)
-    # Two references that to_empty does not move off the meta device.
-    layer.mlp.topk.topk_config.correction_bias = layer.mlp.gate.e_score_correction_bias
-    w_kc = torch.empty(8, 512, 192, device="cuda", dtype=torch.bfloat16)
-    layer.self_attn.w_kc = w_kc.transpose(1, 2)
+    _set_unmoved_references(layer)
     # The loader interleaves and tiles the gate and up rows of a bank.
     layer.mlp.experts.process_weights_after_loading(layer.mlp.experts)
     mk.pack_draft_monokernels(layer)
@@ -1319,6 +1332,128 @@ def test_draft_moe_launch_matches_the_regular_block(draft, monkeypatch):
             regular = layer.mlp(hidden, rows, rows).view(torch.int16).clone()
             partial = layer.launch_ffn(hidden)
             assert torch.equal(partial.view(torch.int16), regular)
+
+
+@pytest.fixture
+def compiled_draft(target, monkeypatch):
+    """The draft layer with memory on the GPU, packed as the loader does, and the
+    kernels of its launches, which held no binary before that."""
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import (
+        attn_layer,
+        draft_moe,
+    )
+
+    device = torch.device("cuda", 0)
+    # The fixture replaces streams to build the model. The kernels need real ones.
+    monkeypatch.setattr(torch.cuda, "Stream", torch.cuda.streams.Stream)
+    # get_rope shares its tables, which the fixture built on the meta device.
+    monkeypatch.setattr(rotary_embedding, "_ROPE_DICT", {})
+    with torch.device("meta"), set_default_torch_dtype(torch.bfloat16):
+        model = glm_loop.GlmLoopForConditionalGenerationNextN(
+            target.config, target.mapping, target.quant_config
+        )
+    layer = model.model.decoder
+    _plan_routes(layer)
+    layer.to_empty(device=device)
+    with torch.device(device), set_default_torch_dtype(torch.bfloat16):
+        layer.self_attn = layer.attention_cls(**layer.attention_kwargs("decoder"))
+    _set_unmoved_references(layer)
+    layer.self_attn.indexer.set_wk_weights_proj_loaded()
+    layer.mlp.experts.process_weights_after_loading(layer.mlp.experts)
+    kernels = (
+        attn_layer.gluon_glm_loop_attn_front_gfx950,
+        draft_moe.gluon_glm_loop_draft_moe_gfx950,
+    )
+    for kernel in kernels:
+        # Earlier tests in this process may have compiled the same launches.
+        kernel.device_caches.clear()
+    # The loader calls the hook with the model's dtype as the default.
+    with set_default_torch_dtype(torch.bfloat16):
+        model.post_quant_warmup()
+    return layer, kernels
+
+
+@pytest.mark.skipif(
+    not current_platform().is_cdna4 or not torch.cuda.is_available(),
+    reason="requires a visible gfx950 GPU",
+)
+def test_draft_launches_do_not_compile_while_serving(compiled_draft):
+    """Any number of requests can start in one prefill, and the draft steps
+    after it run at that number, on caches that did not exist at the compile."""
+    from tokenspeed_kernel.ops.model.glm_loop.monokernel import (
+        glm_loop_attn_front_decode,
+        glm_loop_draft_moe_decode,
+    )
+
+    layer, (front, experts) = compiled_draft
+    attn = layer.self_attn
+    missing = []
+
+    def launch(name, rows, kernel, decode, plan, inputs):
+        # A second launch of a missing binary would find it.
+        known = set(kernel.device_caches[0][0])
+        decode(plan, inputs)
+        added = kernel.device_caches[0][0].keys() - known
+        for key in added:
+            del kernel.device_caches[0][0][key]
+        if added:
+            missing.append((name, rows))
+
+    for rows in range(1, 17):
+        launch(
+            "experts",
+            rows,
+            experts,
+            glm_loop_draft_moe_decode,
+            layer.ffn_launches[rows],
+            dict(
+                layer.ffn_weights,
+                hidden=torch.zeros(rows, 6144, dtype=torch.bfloat16, device="cuda"),
+                ids=torch.arange(8, dtype=torch.int32, device="cuda").repeat(rows, 1),
+                gamma=torch.ones(rows, 8, dtype=torch.float32, device="cuda"),
+            ),
+        )
+
+    # A page of the arena holds the layer's latent rows, then its index rows.
+    latent, index = 64 * 576 * 2, 64 * 132
+    for case, arena_bytes, first in (
+        ("small arena", 2 * (latent + index), 0),
+        ("serving arena", 2**31 + latent + index, 0),
+        ("unaligned slots", 2 * (latent + index), 1),
+    ):
+        arena = torch.empty(arena_bytes, dtype=torch.uint8, device="cuda")
+        kv_cache = arena.view(torch.bfloat16).as_strided(
+            (2, 64, 576), ((latent + index) // 2, 576, 1)
+        )
+        index_cache = arena.as_strided((2, index), (latent + index, 1), latent)
+        for kind, launches in attn.front_launches.items():
+            for rows, plan in launches.items():
+                slots = torch.arange(first + rows, device="cuda")[first:]
+                inputs = dict(
+                    attn._weights_of(kind),
+                    hidden=torch.zeros(rows, 6144, dtype=torch.bfloat16, device="cuda"),
+                    positions=slots.expand(3, -1),
+                    write_slots=slots,
+                    kv_cache=kv_cache,
+                )
+                if kind == "I":
+                    inputs.update(
+                        index_write_slots=slots,
+                        index_cache=index_cache,
+                        index_head_weights=torch.zeros(
+                            rows, 32, dtype=torch.float32, device="cuda"
+                        ),
+                    )
+                launch(
+                    f"{case}, kind {kind}",
+                    rows,
+                    front,
+                    glm_loop_attn_front_decode,
+                    plan,
+                    inputs,
+                )
+    torch.cuda.synchronize()
+    assert missing == []
 
 
 def test_monokernel_pack_errors(target):

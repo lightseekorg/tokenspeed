@@ -21,6 +21,7 @@
 
 """Single-rank attention front for ordinary GLM Loop visits."""
 
+from collections import namedtuple
 from dataclasses import dataclass, replace
 from functools import cache
 
@@ -31,7 +32,7 @@ from tokenspeed_kernel_amd._extern import (
     hw_rcp,
     wait_vmem,
 )
-from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
+from tokenspeed_kernel_amd._triton import aggregate, compile_ahead, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
     _copy_layout,
     _operand_shared_layout,
@@ -85,6 +86,28 @@ OUTPUT_KEYS["I"] = OUTPUT_KEYS["S"] + (
     "index_cache",
 )
 OUTPUT_KEYS["Ib"] = OUTPUT_KEYS["I"]
+
+# Triton specializes a pointer on its alignment and on whether its storage exceeds
+# 2 GiB. The launches compile before the caches exist, whose storage exceeds it in
+# serving, so the caches and the rows' places in them must not select the binary.
+_CACHE_INPUTS = (
+    "positions",
+    "write_slots",
+    "kv_cache",
+    "index_write_slots",
+    "index_cache",
+)
+
+
+def _operands_type(kind):
+    operands = namedtuple("_Operands", INPUT_KEYS[kind])
+    operands.__triton_do_not_specialize__ = tuple(
+        name for name in INPUT_KEYS[kind] if name in _CACHE_INPUTS
+    )
+    return operands
+
+
+_OPERANDS = {kind: _operands_type(kind) for kind in ("S", "I")}
 INDEX_WEIGHTS_FP32_DEPTH = 24 + 6 + 2
 MERGED_WK_FP32_DEPTH = 24 + 6 + 2
 NUM_WARPS = 4
@@ -1136,6 +1159,21 @@ def launch_gluon_glm_loop_attn_front_gfx950(
     Returns:
         The query and aliased cache. Kinds I and Ib add index query, weights and cache.
     """
+    args, options, outputs = _front_call(plan, buffers, inputs, ticks, stuck)
+    gluon_glm_loop_attn_front_gfx950[(plan.grid,)](*args, **options)
+    return outputs
+
+
+def compile_gluon_glm_loop_attn_front_gfx950(
+    plan: Plan, buffers: AttnFrontBuffers, inputs: dict[str, torch.Tensor]
+) -> None:
+    """Compile and load the binary of the launch with these arguments."""
+    args, options, _ = _front_call(plan, buffers, inputs, None, None)
+    compile_ahead(gluon_glm_loop_attn_front_gfx950, *args, **options)
+
+
+def _front_call(plan, buffers, inputs, ticks, stuck):
+    """Check a launch. Return its arguments, compile options and outputs."""
     r = plan.rows
     kind = "I" if plan.has_stage("index_q") else "S"
     if plan.has_stage("index_weights"):
@@ -1215,16 +1253,15 @@ def launch_gluon_glm_loop_attn_front_gfx950(
             raise ValueError(f"expected contiguous buffer {shape} {dtype} on {device}")
 
     index_page_stride = 0
-    operands = tuple(inputs[k] for k in INPUT_KEYS[kind])
+    operands = inputs
     if kind in ("I", "Ib"):
         index_page_stride, weights = _check_index_inputs(inputs, buffers, r, kind)
-        if kind == "Ib":
-            operands += (weights,)
+        operands = dict(inputs, index_head_weights=weights)
 
-    gluon_glm_loop_attn_front_gfx950[(plan.grid,)](
+    args = (
         buffers.scratch,
         buffers.steps,
-        operands,
+        _OPERANDS["S" if kind == "S" else "I"](**operands),
         buffers.query,
         buffers.index_query,
         index_page_stride,
@@ -1235,6 +1272,8 @@ def launch_gluon_glm_loop_attn_front_gfx950(
         stuck,
         *w.stride(),
         plan.key,
+    )
+    options = dict(
         num_warps=NUM_WARPS,
         **extern_compile_options(),
         llvm_cl_opts="vectorize-slp=false",
@@ -1246,4 +1285,4 @@ def launch_gluon_glm_loop_attn_front_gfx950(
             weights,
             inputs["index_cache"],
         )
-    return dict(zip(OUTPUT_KEYS[kind], outputs, strict=True))
+    return args, options, dict(zip(OUTPUT_KEYS[kind], outputs, strict=True))

@@ -25,7 +25,10 @@ Four launches serve decode steps of 1 to 16 token rows: the attention front
 the experts of the MTP draft, which keeps the regular router, and the attention
 of a repeat visit, which reads the history and the loop window. The runtime
 prepares the first three once a row count after loading, and the layers of a
-model share the prepared buffers.
+model share the prepared buffers. Each row count has its own binary. With decode
+graphs, the target runs only the row counts of its captured graphs. The draft's
+first steps after a prefill run at any count, so the runtime compiles all of its
+launches ahead.
 """
 
 from __future__ import annotations
@@ -39,6 +42,8 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
     "GlmLoopLaunch",
+    "compile_glm_loop_attn_front",
+    "compile_glm_loop_draft_moe",
     "glm_loop_attn_front_decode",
     "glm_loop_draft_moe_decode",
     "glm_loop_moe_ffn_decode",
@@ -105,6 +110,26 @@ def prepare_glm_loop_draft_moe(rows: int, device: torch.device) -> GlmLoopLaunch
     """Plan the draft's experts for ``rows`` token rows and allocate the buffers."""
     plan, buffers = _select("glm_loop_draft_moe_prepare", rows)(rows, device)
     return GlmLoopLaunch(_select("glm_loop_draft_moe_decode", rows), plan, buffers)
+
+
+def compile_glm_loop_attn_front(
+    launch: GlmLoopLaunch, inputs: dict[str, torch.Tensor]
+) -> None:
+    """Compile the kernel of :func:`glm_loop_attn_front_decode` for the same
+    arguments, without a launch. The caches need one page and no contents."""
+    _select("glm_loop_attn_front_compile", inputs["hidden"].shape[0])(
+        launch.plan, launch.buffers, inputs
+    )
+
+
+def compile_glm_loop_draft_moe(
+    launch: GlmLoopLaunch, inputs: dict[str, torch.Tensor]
+) -> None:
+    """Compile the kernel of :func:`glm_loop_draft_moe_decode` for the same
+    arguments, without a launch."""
+    _select("glm_loop_draft_moe_compile", inputs["hidden"].shape[0])(
+        launch.plan, launch.buffers, inputs
+    )
 
 
 def glm_loop_attn_front_decode(
