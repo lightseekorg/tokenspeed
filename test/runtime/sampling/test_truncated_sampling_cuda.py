@@ -251,6 +251,28 @@ def test_sparse_chain_high_coin_stays_on_support(backend):
     _check_emitted(result, 0, head[head >= 0].tolist())
 
 
+@pytest.mark.parametrize(
+    "backend", [FlashInferSamplingBackend, FlashInferFullSamplingBackend]
+)
+def test_sparse_chain_empty_residual_draws_from_target(backend):
+    executor = _executor(backend, [2], 2)
+    sp = _sp(k=8, p=1.0)
+    sp.seed = 23803013  # At position 10 the accept coin is 1 - 2**-24.
+    executor.sampling_backend.prepare_step([1], [2], [sp], 2)
+    # The exact draft mass times the coin equals exp(logq), so rejection
+    # leaves no positive residual even though both heads are uniform.
+    draft = torch.zeros(POOL + 1, 2, VOCAB, device="cuda")
+    draft[:, 0, :8] = 0.125
+    info, ctx = _inputs(executor, ForwardOutputLayout(0, 0, 1, 2), draft_probs=draft)
+    info.valid_cache_lengths.fill_(10)
+    logits = torch.full((2, VOCAB), -1000.0, device="cuda")
+    logits[:, :8] = 0
+    candidates = torch.tensor([[0, 1]], device="cuda", dtype=torch.int32)
+    result = _run(executor, logits, info, ctx, candidates)
+    assert result[1].item() == 1
+    _check_emitted(result, 0, list(range(8)))
+
+
 def test_mixed_open_prefill_and_decode_layout():
     slots = [5, 2, 3]
     executor = _executor(FlashInferSamplingBackend, slots, 3)
