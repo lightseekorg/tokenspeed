@@ -1024,6 +1024,8 @@ execution stream, where the forwards wrote the source pages. (Page zeroing
 likewise orders itself behind that stream inside `zero_cache_pages`; there is
 no caller-side fence to remember.)
 
+<a id="matched-prefix-exchange"></a>
+
 **Matched prefix exchange.** In an ordinary prefill with raw Host L2,
 a large eviction and a load can name the same local Device block in the
 same group. That block is already protected by the load: the scheduler

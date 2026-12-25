@@ -1217,8 +1217,17 @@ class HostCacheExecutor:
             # submission can leave D2H reads beyond the last recorded tile.
             self._load_poisoned = True
             with allow_host_sync("drain both streams after a failed duplex exchange"):
-                self.write_stream.synchronize()
-                self.load_stream.synchronize()
+                for name, stream in (
+                    ("write", self.write_stream),
+                    ("load", self.load_stream),
+                ):
+                    try:
+                        stream.synchronize()
+                    except BaseException as drain_error:
+                        # Still try the other stream and retire the trackers.
+                        error.add_note(
+                            f"Duplex {name} stream drain failed: {drain_error!r}"
+                        )
                 self._retire_failed_load(active, None, error, fence_load_stream=False)
             raise
         finally:

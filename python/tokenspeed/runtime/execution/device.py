@@ -658,10 +658,13 @@ class DeviceHandle:
         publish on the control thread off the forward queue.) The loop hands
         the round over and does not branch on it.
 
-        In a duplex prefix exchange, only unmatched evictions fence the
+        In a matched prefix exchange, only unmatched evictions fence the
         default stream before zeroing. Matched destinations are never
         zeroed. After zeroing, each load tile waits for its own store before
         overwriting the old bytes. The forward waits at the layer consumers.
+        The l2-duplex worker submits CUDA copies and records events while
+        the forward runs. The forward thread joins the submission task
+        before returning so the next plan can reuse both streams safely.
         Snapshot stores always keep the original fence.
 
         A snapshot store's ``request_pool_index`` names the victim's slot, which the
