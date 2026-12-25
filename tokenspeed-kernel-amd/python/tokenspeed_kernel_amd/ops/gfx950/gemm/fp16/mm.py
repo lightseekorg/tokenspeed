@@ -1830,7 +1830,7 @@ DECODE_M_BUCKETS = (4, 8, 16, 32, 64, 128, 256, 512)
 # bucket below up to the smallest listed one covering them with that entry, and
 # the rest with the bucket's own. A row-tail entry is keyed by the rows its
 # tiles cover, as one more row adds a whole tile.
-DECODE_M_SUB_BUCKETS = (144, 160, 192, 288, 384)
+DECODE_M_SUB_BUCKETS = (48, 144, 160, 192, 288, 384)
 # A ninth config element is a row tail (TAIL_M of gluon_mm_a16w16_medium_gfx950).
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # GLM-5.3 indexer wk + weights_proj (128 + 32 rows) over the 6144 hidden
@@ -2175,6 +2175,16 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         32: (32, 32, 64, 2, 2, 8, 5, 8),
         64: (32, 32, 64, 2, 2, 8, 5, 1),
     },
+    # GLM-5.3-Flash TP4 KDA fused q|k|v|beta|f_a|g_a projection at 17-64
+    # rows (speculative verify of 3-10 requests of six rows); fewer rows take
+    # the GEMV. Each bucket measured faster than hipBLASLt per call in
+    # HIP-graph replay with cold weights on MI350X. The 48-row bucket serves
+    # 33-48 rows with one 48-row tile: 32 rows and a 16-row tail.
+    (6416, 4096): {
+        32: (32, 32, 128, 2, 2, 4, 1, 8),
+        48: (32, 64, 128, 1, 4, 4, 2, 1, 16),
+        64: (64, 64, 128, 2, 2, 4, 2, 1),
+    },
 }
 DECODE_MIN_M = 2
 # int32 stride between a decode GEMM's split-K arrival counters: 64 bytes, one
@@ -2200,6 +2210,14 @@ _DERIVED_DECODE_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     # MoE router gate: 14-31% faster at 17-256 rows, and 22-25% faster at
     # 17-64 rows than the measured (16, 16, 512) config of the QSA indexer.
     (256, 2048): frozenset({32, 64, 128, 256}),
+    # GLM-5.3-Flash at 17-64 rows, faster than hipBLASLt per call on MI350X:
+    # the MoE router gate (288 experts over the 4096 hidden size), the DSA
+    # indexer's fused [wk; weights_proj] (128 + 32 rows) and its KPool
+    # compression gate (128 rows). Measured configs were only marginally
+    # faster than the derived ones (most for the router at 17-24 rows).
+    (288, 4096): frozenset({32, 64}),
+    (160, 4096): frozenset({32, 64}),
+    (128, 4096): frozenset({32, 64}),
 }
 _DecodeConfig = tuple[int, ...]
 # Derived configs: K elements each split reads at least, the deepest K tile,
@@ -2686,6 +2704,15 @@ _GROUPED_DECODE_CONFIGS: dict[
         16: (16, 16, 256, 2, 2, 2, 1, 8),
         32: (16, 16, 256, 2, 2, 2, 1, 8),
         64: (32, 16, 256, 2, 2, 2, 1, 8),
+    },
+    # GLM-5.3-Flash TP4 absorbed MLA query: q_nope [M, 16, 256] against
+    # K-major w_kc, at 17-64 rows (speculative verify of 3-10 requests of
+    # six), where it measured faster than torch.bmm (hipBLASLt) per call in
+    # HIP-graph replay with cold weights on MI350X. 33-64 rows run two 32-row
+    # tiles.
+    (16, 512, 256): {
+        32: (32, 32, 64, 2, 2, 4, 1, 8),
+        64: (32, 32, 64, 2, 2, 4, 1, 8),
     },
 }
 
