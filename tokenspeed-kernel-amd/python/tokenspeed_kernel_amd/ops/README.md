@@ -2798,6 +2798,11 @@ increasing order rather than by score.
      increasing column order (ties keep the smaller id, like the portable
      selection).
 
+  When the live prefix fits in `topk`, a single prefix sum compacts eligible
+  column ids and pads the tail with `-1`, skipping the histogram and ranking.
+  Longer prefixes that fit in the ranking tile (`max(4096, 2 * topk)`
+  columns) start at step 3 with the scores in registers and their column
+  offsets as ids. The first radix pass counts eligible scores for padding.
   Rows whose candidates overflow the list (many equal scores) take four
   8-bit radix passes over the whole row instead. `-inf` and NaN scores are
   never selected. Supplied per-row lengths bound every load; columns beyond
@@ -2829,7 +2834,7 @@ increasing order rather than by score.
   - The one-program kernel then takes, for rows longer than 32768 columns,
     the chunks' candidates concatenated in chunk order as its list (the same
     list step 2 builds), and continues with steps 3 and 4 or the recovery;
-    shorter rows of the same call run steps 1 and 2 themselves. The selected
+    shorter rows of the same call run the one-program selection. The selected
     ids, their order and ties are those of the one-program selection (bit
     for bit on every dumped decode selection and the test rows).
   No atomics and no zero-filled buffer: per call, the bands (8 KB per chunk),

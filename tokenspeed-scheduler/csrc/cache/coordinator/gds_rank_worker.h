@@ -32,6 +32,7 @@
 
 #include "cache/coordinator/eviction_policy.h"
 #include "cache/coordinator/gds_rank_types.h"
+#include "cache/prefix/prefix_mutation.h"
 
 namespace tokenspeed {
 
@@ -65,7 +66,7 @@ struct GdsRankConfig {
 // Never dereferences live CacheStore/BlockPool/PrefixCacheIndex memory.
 // Guarantees 100% deterministic TP8 snapshots by tagging every batch with a monotonic
 // commit_epoch and serving exact target_epoch snapshots.
-class GdsRankWorker {
+class GdsRankWorker final : public PrefixMutationSink {
 public:
     explicit GdsRankWorker(GdsRankConfig config);
     ~GdsRankWorker();
@@ -75,8 +76,10 @@ public:
     // Must be called on the main scheduler thread before CacheStore tears down groups/trees.
     void Shutdown() noexcept;
 
-    // Main-thread O(1) mutation ingestion. Ignored after Shutdown().
-    void PushEvent(GdsMutationEvent event) noexcept {
+    void Emit(PrefixMutationEvent event) noexcept override { PushEvent(std::move(event)); }
+
+    // Main-thread O(1) mutation ingestion without taking the queue lock. Ignored after Shutdown().
+    void PushEvent(PrefixMutationEvent event) noexcept {
         if (!accepting_) return;
         pending_events_.push_back(std::move(event));
     }
@@ -122,7 +125,7 @@ public:
 private:
     struct PendingBatch {
         std::uint64_t epoch{0};
-        std::vector<GdsMutationEvent> events;
+        std::vector<PrefixMutationEvent> events;
     };
 
     struct MirrorState;
@@ -134,8 +137,8 @@ private:
     GdsRankConfig config_;
     bool accepting_{true};
 
-    // Main-thread-only event staging and round state (zero lock on PushEvent!).
-    std::vector<GdsMutationEvent> pending_events_;
+    // Main-thread-only event staging and round state (no queue lock on Emit/PushEvent).
+    std::vector<PrefixMutationEvent> pending_events_;
     std::uint64_t submitted_epoch_{0};
     std::optional<std::uint64_t> round_target_epoch_;
     std::size_t round_depth_{0};

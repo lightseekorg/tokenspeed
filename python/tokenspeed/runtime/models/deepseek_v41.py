@@ -5456,7 +5456,17 @@ class DeepseekV41Model(nn.Module):
             self.engram_hash = EngramHashState(
                 self.config, tokenizer, self.embed_tokens.weight.device
             )
-        if self.engram_group is not None:
+        if isinstance(self.engram_group, EngramGroup):
+            # Some loaders fill parameters again after post_load_weights.
+            # Only convert immutable shards once those writes are final.
+            self.engram_group.publish_loaded(
+                mxfp8_tables=(
+                    layer.engram.embed
+                    for layer in self.layers
+                    if layer.engram is not None and layer.engram.uses_mxfp8_rows
+                )
+            )
+        elif self.engram_group is not None:
             self.engram_group.publish_loaded()
 
     def forward(

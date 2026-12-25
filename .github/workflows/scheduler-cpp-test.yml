@@ -141,6 +141,14 @@ jobs:
           cmake --build tokenspeed-scheduler/build --target tokenspeed_scheduler_tests --parallel "${{ steps.build-env.outputs.jobs }}"
           ccache --show-stats
 
+      - name: Check scheduler C++ header self-containment
+        if: matrix.name != 'tsan'
+        run: |
+          python -m unittest discover -s tokenspeed-scheduler/tests -p 'test_check_header_self_containment.py' -v
+          python tokenspeed-scheduler/tests/check_header_self_containment.py \
+            --build-dir tokenspeed-scheduler/build \
+            -j "${{ steps.build-env.outputs.jobs }}"
+
       - name: Run scheduler C++ tests
         working-directory: tokenspeed-scheduler/build
         env:

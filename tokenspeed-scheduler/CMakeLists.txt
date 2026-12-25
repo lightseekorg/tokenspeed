@@ -381,7 +381,13 @@ endif()
 # leave members at their defaults are idiomatic here, hence
 # -Wno-missing-field-initializers.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set(tokenspeed_scheduler_warning_flags -Wall -Wextra -Wno-missing-field-initializers)
+    set(tokenspeed_scheduler_warning_flags
+        -Wall
+        -Wextra
+        -Wno-missing-field-initializers
+        -Wnon-virtual-dtor
+        -Woverloaded-virtual
+    )
     if(TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS)
         list(APPEND tokenspeed_scheduler_warning_flags -Werror)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
