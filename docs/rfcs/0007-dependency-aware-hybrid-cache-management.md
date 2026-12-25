@@ -303,7 +303,7 @@ background thread scheduling jitter, `GdsRankWorker` enforces a **Pure-Function
 + Logical Epoch Contract**:
 
 - **Deterministic event stream only**: `MirrorState` evolves solely from the
-  main thread's lockstep `GdsMutationEvent` sequence (`applyBatch()`), including
+  main thread's lockstep `PrefixMutationEvent` sequence (`applyBatch()`), including
   incremental `disk_only_ok` and `disk_route_losses` maintenance at any tree
   size; wall-clock time, worker latency, and hash iteration order never affect
   mirror state or rankings.

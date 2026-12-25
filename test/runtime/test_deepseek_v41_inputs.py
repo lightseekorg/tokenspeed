@@ -1193,7 +1193,12 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     @contextmanager
     def tuner(*, tune_mode, tuning_buckets, round_up):
         nonlocal tuning
-        assert (tune_mode, tuning_buckets, round_up) == (True, None, None)
+        assert (tuning_buckets, round_up) == (None, None)
+        if not tune_mode:
+            # The decode warmup inside the tuning block only looks up.
+            assert tuning
+            yield
+            return
         events.append("tuner-enter")
         tuning = True
         yield
@@ -1297,7 +1302,11 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         warmup_sampling_offsets=lambda valid_cache_lengths: None
     )
     executor.prefill_graph = pg
-    executor.forward_step = SimpleNamespace(capture_query_sizes=lambda: ())
+    executor.forward_step = SimpleNamespace(
+        capture_query_sizes=lambda: (),
+        max_decode_bs=2,
+        warmup_decode_path=lambda **kwargs: events.append(("decode", kwargs)),
+    )
     monkeypatch.setattr(model_executor, "autotune", tuner)
     monkeypatch.setattr(
         model_executor,
@@ -1332,6 +1341,7 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         "tuner-enter",
         "metadata",
         "forward",
+        ("decode", {"batch_sizes": (2,), "graph_phase": False}),
         "tuner-exit",
         ("group", None),
         ("save", None, None, 0),
@@ -1539,7 +1549,9 @@ def test_weight_loader_initializes_engram_once_in_weight_region(
         assert value is tokenizer
         events.append("initialize")
 
-    model = SimpleNamespace(initialize_engram=initialize) if has_engram else object()
+    model = nn.Module()
+    if has_engram:
+        model.initialize_engram = initialize
 
     @contextmanager
     def region(tag, enable_cpu_backup):

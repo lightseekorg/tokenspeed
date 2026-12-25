@@ -50,8 +50,11 @@ use tokio::{
 use ts_wire::{
     control::{CheckHealthReqOutput, ControlReplySlim},
     decode_frames, encode_frames,
-    frames::{REQ_TYPE_CONTROL, REQ_TYPE_ENCODE},
-    handshake::{STATUS_HELLO, STATUS_READY},
+    frames::{
+        EncodeInputsReleased, REQ_TYPE_CONTROL, REQ_TYPE_ENCODE, REQ_TYPE_ENCODE_TRACKED,
+        REQ_TYPE_ENCODE_WITHDRAW,
+    },
+    handshake::{EncoderCapacity, EncoderInit, EncoderReady, STATUS_HELLO, STATUS_READY},
     BatchTokenIDOutSlim, ControlOutput, ControlRequest, EngineCoreReadyResponse, EngineOutput,
     EngineRequest, HandshakeInitMessage, ReadyMessage,
 };
@@ -113,7 +116,8 @@ async fn dial(
     engine_index: u16,
     ready: &EngineCoreReadyResponse,
     init_timeout: Duration,
-) -> Result<(DealerSocket, PushSocket), TransportError> {
+    capacity: Option<EncoderCapacity>,
+) -> Result<(DealerSocket, PushSocket, bool), TransportError> {
     let identity = ts_wire::engine_identity(engine_index);
     let mut handshake = DealerSocket::with_options(options(identity));
     handshake.connect(handshake_address).await?;
@@ -129,18 +133,31 @@ async fn dial(
         .await
         .map_err(|_| TransportError::InitTimeout(init_timeout))??
         .into_vec();
-    let init: HandshakeInitMessage = decode_frames(&init[init.len() - 1..])?;
-    let ready_status = ReadyMessage {
-        status: Some(STATUS_READY.to_owned()),
-        ..hello
+    let payload = &init[init.len() - 1..];
+    let (addresses, tracked) = if capacity.is_some() {
+        let init: EncoderInit = decode_frames(payload)?;
+        (init.addresses, init.encode_input_window_v1)
+    } else {
+        (
+            decode_frames::<HandshakeInitMessage>(payload)?.addresses,
+            false,
+        )
     };
-    handshake
-        .send(message(encode_frames(&ready_status)))
-        .await?;
-    let (Some(input_address), Some(output_address)) = (
-        init.addresses.inputs.first(),
-        init.addresses.outputs.first(),
-    ) else {
+    let status = if tracked {
+        encode_frames(&EncoderReady {
+            status: STATUS_READY.to_owned(),
+            encode_input_window_v1: capacity,
+        })
+    } else {
+        encode_frames(&ReadyMessage {
+            status: Some(STATUS_READY.to_owned()),
+            ..hello
+        })
+    };
+    handshake.send(message(status)).await?;
+    let (Some(input_address), Some(output_address)) =
+        (addresses.inputs.first(), addresses.outputs.first())
+    else {
         return Err(TransportError::NoAddresses);
     };
 
@@ -155,7 +172,7 @@ async fn dial(
         output_address,
         "connected to the frontend"
     );
-    Ok((input, output))
+    Ok((input, output, tracked))
 }
 
 /// A message for the output socket.
@@ -388,8 +405,13 @@ impl EngineTransport {
         health: Option<Arc<Health>>,
     ) -> Result<Self, TransportError> {
         let runtime = runtime("ts-transport")?;
-        let (mut input, output) =
-            runtime.block_on(dial(handshake_address, engine_index, &ready, init_timeout))?;
+        let (mut input, output, _) = runtime.block_on(dial(
+            handshake_address,
+            engine_index,
+            &ready,
+            init_timeout,
+            None,
+        ))?;
 
         let (request_tx, requests) = mpsc::channel();
         let (outputs, health_outputs) = spawn_output(&runtime, output, engine_index);
@@ -729,11 +751,12 @@ fn intake_units(frames: &[Bytes]) -> u32 {
 }
 
 /// An EPD encode server's connection to its frontend: the first encode
-/// rank's. It takes encode requests, each as its frames without the type
-/// frame (`[payload, aux...]`), for the encode loop to decode and relay;
+/// rank's. Legacy requests carry just their payload frames for the
+/// loop to decode. Tracked inputs retain their ticket envelope;
 /// a control call is answered as one this server does not take, and any
 /// other message is dropped.
 pub struct EncodeIntake {
+    engine_index: u16,
     messages: mpsc::Receiver<(Vec<Bytes>, OwnedSemaphorePermit)>,
     outputs: OutgoingSender,
     runtime: Option<Runtime>,
@@ -748,9 +771,25 @@ impl EncodeIntake {
         ready: EngineCoreReadyResponse,
         init_timeout: Duration,
     ) -> Result<Self, TransportError> {
+        Self::connect_with_capacity(handshake_address, engine_index, ready, init_timeout, None)
+    }
+
+    /// Offer the common input limits to frontends requesting admission.
+    pub fn connect_with_capacity(
+        handshake_address: &str,
+        engine_index: u16,
+        ready: EngineCoreReadyResponse,
+        init_timeout: Duration,
+        capacity: Option<EncoderCapacity>,
+    ) -> Result<Self, TransportError> {
         let runtime = runtime("ts-encode-intake")?;
-        let (mut input, output) =
-            runtime.block_on(dial(handshake_address, engine_index, &ready, init_timeout))?;
+        let (mut input, output, tracked) = runtime.block_on(dial(
+            handshake_address,
+            engine_index,
+            &ready,
+            init_timeout,
+            capacity,
+        ))?;
         let (outputs, _) = spawn_output(&runtime, output, engine_index);
         let (incoming, messages) = mpsc::channel();
         let capacity = std::sync::Arc::new(Semaphore::new(INTAKE_UNITS));
@@ -765,8 +804,22 @@ impl EncodeIntake {
                     }
                 };
                 match frames.first().map(|frame| frame.as_ref()) {
-                    Some([REQ_TYPE_ENCODE]) => {
-                        frames.remove(0);
+                    Some(
+                        [kind @ (REQ_TYPE_ENCODE
+                        | REQ_TYPE_ENCODE_TRACKED
+                        | REQ_TYPE_ENCODE_WITHDRAW)],
+                    ) => {
+                        if *kind == REQ_TYPE_ENCODE && !tracked {
+                            frames.remove(0);
+                        } else if !tracked
+                            || *kind == REQ_TYPE_ENCODE
+                            || !frames.get(1).is_some_and(|ticket| ticket.len() == 8)
+                            || (*kind == REQ_TYPE_ENCODE_WITHDRAW && frames.len() != 2)
+                            || (*kind == REQ_TYPE_ENCODE_TRACKED && frames.len() < 3)
+                        {
+                            tracing::warn!("dropping an invalid encoder ticket");
+                            continue;
+                        }
                         let permit = capacity
                             .clone()
                             .acquire_many_owned(intake_units(&frames))
@@ -803,6 +856,7 @@ impl EncodeIntake {
             }
         });
         Ok(Self {
+            engine_index,
             messages,
             outputs,
             runtime: Some(runtime),
@@ -811,6 +865,19 @@ impl EncodeIntake {
 }
 
 impl Intake for EncodeIntake {
+    fn inputs_released(
+        &mut self,
+        tickets: Vec<u64>,
+    ) -> Result<(), crate::event_loop::DataPlaneError> {
+        let reply = EncodeInputsReleased {
+            engine_index: self.engine_index,
+            tickets,
+        };
+        self.outputs
+            .send(Outgoing::Frames(encode_frames(&reply)))
+            .map_err(|_| crate::event_loop::DataPlaneError("encoder output channel closed".into()))
+    }
+
     fn receive(&mut self, wait: Duration) -> Vec<Vec<Bytes>> {
         let first = if wait.is_zero() {
             self.messages.try_recv().ok()
@@ -860,6 +927,7 @@ mod tests {
         let (incoming, messages) = mpsc::channel();
         let (outputs, _sent) = tokio::sync::mpsc::unbounded_channel();
         let mut intake = EncodeIntake {
+            engine_index: 0,
             messages,
             outputs,
             runtime: None,

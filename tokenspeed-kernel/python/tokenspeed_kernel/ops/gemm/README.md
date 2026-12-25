@@ -64,9 +64,9 @@ measured faster. For more information, see the
 [AMD operations documentation](../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
 
 Output and scale constraints differ by backend. CuTe DSL and DeepGEMM require
-a contiguous output; CuTe DSL also requires 16-byte alignment. Triton writes
-using output strides; FlashInfer can copy a temporary result into a strided or
-unaligned output. The common `mm` API still requires
+a contiguous output. CuTe DSL also requires 16-byte alignment. Triton writes
+with 64-bit output row offsets. FlashInfer can copy a temporary result into a
+strided or unaligned output. The common `mm` API still requires
 the output's innermost stride to be one. DeepGEMM also requires contiguous
 weight scales; FlashInfer normalizes its scale layouts internally.
 For 128x128 block FP8, both CuTe DSL and FlashInfer require 16-byte-aligned A/B
@@ -75,6 +75,9 @@ Triton. CuTe DSL selection also requires aligned scale pointers; an unaligned
 scale view falls back to FlashInfer where its M range permits, or Triton.
 This scale check is conservative even when a layout copy would align the view.
 Online quantization supplies freshly allocated, aligned activations and scales.
+
+The portable Triton block-scale GEMM and the gfx950 skinny MXFP8 GEMM require
+`alpha` to be absent. The Torch block-scale reference supports `alpha`.
 
 Activation-scale storage is part of selection. CuTe DSL reads MN-major scales
 (`stride(0) == 1`) in place and FlashInfer reads K-major ones; each registration
@@ -142,6 +145,13 @@ unless it runs a row count that selects them. For the kernel's contract, see the
 [AMD operations documentation](../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
 Callers that publish directly into a collective buffer pass that buffer as
 `out` to the same `mv` operation.
+
+After weight loading, the runtime warms the gfx950 MXFP8 decode GEMM for
+each canonical dense linear layout. It runs the linear's normal dispatch at
+one row count per configuration in each decode bucket, including split-K
+changes within a bucket. BF16 and FP16 calls also warm activation quantization.
+The warmup also covers prequantized row slices when they can change scale
+alignment. It uses temporary split-K scratch outside the weights region.
 
 `mv_fp8_weight` projects 16-bit rows through a weight-only FP8 weight: E4M3
 with one FP32 scale per output channel, as a 16-bit checkpoint quantizes at

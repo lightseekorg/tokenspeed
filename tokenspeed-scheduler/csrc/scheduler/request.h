@@ -313,8 +313,9 @@ public:
     // Looks up a previously cached or remembered KV-event block hash for `page`
     // without forcing FNV-1a hashing of earlier cached prefix pages.
     std::optional<std::uint64_t> CachedKvEventBlockHash(std::size_t page) const noexcept;
-    // Records an already-known KV-event block hash (from `kv_event_boundaries_`
-    // or newly computed) when extending this request's contiguous cached window.
+    // Records an already-known KV-event block hash (from KvEventReconciler's
+    // boundary index or newly computed) when extending this request's
+    // contiguous cached window.
     void RememberKvEventBlockHash(std::size_t page, std::uint64_t hash);
     std::span<const std::int32_t> TokenSlice(std::int32_t begin, std::int32_t size) const {
         return token_container_.TokenSlice(TokenContainer::Window{.begin = begin, .size = size});

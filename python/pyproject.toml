@@ -44,20 +44,17 @@ dependencies = [
     "compressed-tensors",
     "dill",
     "einops",
-    "fastapi",
+    "fastapi>=0.165.2",
     "hf_transfer",
     "httpx",
     "huggingface_hub",
-    "modelscope",
     "msgspec",
     "ninja",
     "numpy",
-    "opentelemetry-api<1.46",
     "packaging",
-    "peft",
     "pillow",
     # Weighted histogram updates use internals covered by the reporter tests.
-    "prometheus-client>=0.26.0,<0.27",
+    "prometheus-client>=0.27.0",
     "psutil",
     "pydantic",
     "py-spy",
@@ -71,7 +68,7 @@ dependencies = [
     "torchvision",
     "tokenspeed-kernel>=0.1.5.dev0",
     "tokenspeed-engine>=0.1.1.dev0",
-    "tokenspeed-smg==1.18.0.post20261223",
+    "tokenspeed-smg==1.18.0.post20261224",
     "tokenspeed-xgrammar==0.2.9.post20261125",
     "tqdm",
     "transformers>=5.12.0",
@@ -89,11 +86,13 @@ ts = "tokenspeed.cli:main"
 
 [project.optional-dependencies]
 ascend-memory-saver = ["tokenspeed-torch-memory-saver-npu==0.1.7.post20261203"]
+modelscope = ["modelscope"]
 runai = ["runai-model-streamer>=0.16.1"]
 
 [tool.setuptools.packages.find]
 include = ["tokenspeed*"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
+"huggingface_hub" = { msg = "Use tokenspeed.runtime.model_hub instead." }
 "triton" = { msg = "Use tokenspeed_triton instead." }
 "torch.compile" = { msg = "Write the fused kernel directly in Triton instead." }

@@ -38,6 +38,7 @@
 //! same way.
 
 mod bootstrap;
+mod encode;
 mod l3;
 mod transfer_engine;
 
@@ -114,6 +115,16 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 struct FrontendListener {
     listener: Mutex<Option<ClientListener>>,
     handshake_address: String,
+}
+
+impl FrontendListener {
+    fn take(&self) -> PyResult<ClientListener> {
+        self.listener
+            .lock()
+            .expect("listener lock")
+            .take()
+            .ok_or_else(|| engine_error("the listener was already accepted"))
+    }
 }
 
 #[pymethods]
@@ -199,14 +210,18 @@ impl FrontendListener {
     /// returns the connected frontend. The wait runs in the background, so
     /// a launcher can start the engines and watch them meanwhile.
     fn accept(&self) -> PyResult<PendingFrontend> {
-        let listener = self
-            .listener
-            .lock()
-            .expect("listener lock")
-            .take()
-            .ok_or_else(|| engine_error("the listener was already accepted"))?;
+        let listener = self.take()?;
         Ok(PendingFrontend {
             accept: Mutex::new(Some(runtime().spawn(listener.accept()))),
+        })
+    }
+
+    /// Require one encoder with input admission and release receipts.
+    fn accept_encoder(&self, release_timeout_s: f64) -> PyResult<PendingFrontend> {
+        let timeout = Duration::try_from_secs_f64(release_timeout_s).map_err(engine_error)?;
+        let listener = self.take()?;
+        Ok(PendingFrontend {
+            accept: Mutex::new(Some(runtime().spawn(listener.accept_encoder(timeout)))),
         })
     }
 }
@@ -340,6 +355,25 @@ impl Frontend {
     /// `abort` and `cancel` decrease this count when they detach a stream.
     fn in_flight(&self) -> Vec<usize> {
         self.client.in_flight()
+    }
+
+    /// Reserve a prompt before taking an owned copy of its tensors.
+    fn try_reserve_inputs(&self, sizes: Vec<u64>) -> PyResult<encode::InputReservation> {
+        self.client
+            .try_reserve_inputs(&sizes)
+            .map(encode::InputReservation::new)
+            .map_err(encode::input_error)
+    }
+
+    /// Outstanding items and bytes on an encoder connection.
+    fn pending_inputs(&self) -> Option<(usize, u64)> {
+        self.client.pending_inputs()
+    }
+
+    /// Observe release timeouts even when no further request is submitted.
+    fn wait_closed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let closed = self.client.wait_closed();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(closed.await.to_string()) })
     }
 
     /// Submit a generate request, given as its wire frames (the payload
@@ -629,6 +663,16 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<transfer_engine::TransferEngine>()?;
     module.add_class::<FrontendListener>()?;
     module.add_class::<PendingFrontend>()?;
+    module.add_class::<encode::InputReservation>()?;
+    module.add_class::<encode::EncodeSubmission>()?;
+    module.add(
+        "EncoderOverloaded",
+        module.py().get_type::<encode::EncoderOverloaded>(),
+    )?;
+    module.add(
+        "EncoderInputTooLarge",
+        module.py().get_type::<encode::EncoderInputTooLarge>(),
+    )?;
     module.add_class::<Frontend>()?;
     module.add("EngineError", module.py().get_type::<EngineError>())?;
     module.add(

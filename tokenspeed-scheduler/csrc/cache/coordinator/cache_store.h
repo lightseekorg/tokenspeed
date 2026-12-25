@@ -49,6 +49,7 @@
 #include "cache/core/block_pool.h"
 #include "cache/prefix/boundary_tree.h"
 #include "cache/prefix/checkpoint_tree.h"
+#include "cache/prefix/prefix_mutation.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -94,7 +95,7 @@ public:
     // candidates for the write-back policy.
     CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool, BlockPool* host_pool,
                BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
-               std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins);
+               std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound);
     CacheStore(const CacheStore&) = delete;
     ~CacheStore() { ClearGroups(); }
     CacheStore& operator=(const CacheStore&) = delete;
@@ -138,8 +139,12 @@ public:
     }
     const PrefixCacheEvictionConfig& EvictionConfig() const { return eviction_config_; }
     bool WritesBackEvictions() const { return write_back_evictions_; }
+    bool UsesDevicePinnedEntryBound() const noexcept {
+        return use_pinned_entry_bound_ && boundary_tree_.RanksDeviceSegments();
+    }
     bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
     GdsRankWorker* GdsRanker() const noexcept { return gds_ranker_.get(); }
+    PrefixMutationSink* PrefixMutations() const noexcept { return checkpoints_.PrefixMutations(); }
 
     class GdsPlanningRoundGuard {
     public:
@@ -390,7 +395,7 @@ public:
     void ClearGroups() {
         // Shut down the async ranker first so tearing down checkpoints/groups
         // never pushes into a dying worker or races with background reads.
-        checkpoints_.SetGdsRanker(nullptr);
+        checkpoints_.SetPrefixMutationSink(nullptr);
         if (gds_ranker_) {
             gds_ranker_->Shutdown();
         }
@@ -465,6 +470,7 @@ private:
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
     GdsEvictionStats gds_stats_;
     bool write_back_evictions_;
+    const bool use_pinned_entry_bound_;
     PrefixCacheEvictionConfig eviction_config_{PrefixCacheEvictionConfig::Lru()};
     BlockPool& pool_;
     BlockPool* const host_pool_;

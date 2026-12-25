@@ -27,9 +27,9 @@ squared-ReLU block (``moe_architecture`` ``nemotron_latent_relu2``).
 from __future__ import annotations
 
 import dataclasses
+from typing import TYPE_CHECKING
 
 import torch
-from transformers import LlamaConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -38,6 +38,10 @@ from tokenspeed.runtime.models.nemotron_h import (
     expert_checkpoint_loader,
     load_weight,
 )
+
+if TYPE_CHECKING:
+    from transformers import LlamaConfig
+
 
 __all__ = [
     "LatentMoEConfig",

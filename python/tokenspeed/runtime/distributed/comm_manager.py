@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 
@@ -31,9 +31,15 @@ from tokenspeed.runtime.distributed.comm_ops import (
     token_reduce_scatter,
 )
 from tokenspeed.runtime.distributed.mapping import Group, Mapping
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
+    is_breakable_capture_active,
+)
 from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan, scatter_count
 from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
+
+IRIS_PREFILL_TWO_SHOT_MIN_ROWS = 384
 
 
 def gather_sampled_rows(
@@ -341,6 +347,8 @@ class CommManager:
         self.input_layernorm = input_layernorm
         self.post_attn_layernorm = post_attn_layernorm
         self.query_sharded = query_sharded
+        self.prefill_all_reduce: Callable[[torch.Tensor], torch.Tensor] | None = None
+        self.prefill_all_reduce_max_rows = 0
         # utils.env imports server_args, which imports this package: resolve
         # the launch options lazily, as the fusion predicates below do.
         from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -774,8 +782,27 @@ class CommManager:
             and global_server_args_dict.get("enable_allreduce_fusion", False)
         )
 
-    def should_fuse(self, num_tokens: int) -> bool:
-        """Whether this layer's all-reduces fuse with the following norm.
+    def should_use_prefill_two_shot(
+        self, num_tokens: int, ctx: ForwardContext | None
+    ) -> bool:
+        return (
+            self.prefill_all_reduce is not None
+            and IRIS_PREFILL_TWO_SHOT_MIN_ROWS
+            <= num_tokens
+            <= self.prefill_all_reduce_max_rows
+            and ctx is not None
+            and ctx.forward_mode == ForwardMode.EXTEND
+            and not quantized_allreduce_selected(num_tokens)
+            and not is_breakable_capture_active()
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
+    def reduce_prefill(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        assert self.prefill_all_reduce is not None
+        return self.prefill_all_reduce(hidden_states)
+
+    def should_fuse(self, num_tokens: int, *, ctx: ForwardContext | None) -> bool:
+        """Whether this layer's all-reduces run at the following norm.
 
         They fuse after attention, after the MLP (``post_mlp_fused`` then leaves
         the reduction to the next layer's input norm) and at the final norm.
@@ -784,12 +811,12 @@ class CommManager:
         veto, not only in ``resolve_numerics``: the unfused boundary norm needs
         the bf16 ``hidden + residual`` materialized first, and the slot-order
         MoE combine returns complete rows a fused all-reduce would sum
-        ``tp_size`` times. Rows past ``--comm-fusion-max-num-tokens`` fuse
-        only with ``--allreduce-quantization`` (``quantized_allreduce_selected``).
+        ``tp_size`` times. Past the fusion limit, a prepared prefill two-shot
+        or selected communication quantization can still defer the reduction.
         """
-        return self._should_fuse(num_tokens, is_moe=self.is_moe)
+        return self._should_fuse(num_tokens, is_moe=self.is_moe, ctx=ctx)
 
-    def should_fuse_input(self, num_tokens: int) -> bool:
+    def should_fuse_input(self, num_tokens: int, *, ctx: ForwardContext | None) -> bool:
         """Whether the input norm completes the producer's pending all-reduce.
 
         The producer decided by its own layout: the previous layer in
@@ -798,9 +825,11 @@ class CommManager:
         first layer's producer is the embedding, which asks this predicate.
         """
         producer_is_moe = self.prev_is_moe if self.layer_id > 0 else self.is_moe
-        return self._should_fuse(num_tokens, is_moe=producer_is_moe)
+        return self._should_fuse(num_tokens, is_moe=producer_is_moe, ctx=ctx)
 
-    def _should_fuse(self, num_tokens: int, *, is_moe: bool) -> bool:
+    def _should_fuse(
+        self, num_tokens: int, *, is_moe: bool, ctx: ForwardContext | None
+    ) -> bool:
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
         if self.layer_boundary_norm == "unfused" or self.moe_combine_order == "slot":
@@ -811,6 +840,7 @@ class CommManager:
             and (
                 num_tokens <= global_server_args_dict["comm_fusion_max_num_tokens"]
                 or quantized_allreduce_selected(num_tokens)
+                or self.should_use_prefill_two_shot(num_tokens, ctx)
             )
         )
 
@@ -821,10 +851,17 @@ class CommManager:
         residual: torch.Tensor,
         *,
         fuse_all_reduce: bool,
+        ctx: ForwardContext | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Add the residual and normalize in one kernel (the fp32 sum feeds
         the norm), fused with the pending all-reduce when ``fuse_all_reduce``."""
-        if fuse_all_reduce:
+        if (
+            fuse_all_reduce
+            and residual is not None
+            and self.should_use_prefill_two_shot(hidden_states.shape[0], ctx)
+        ):
+            hidden_states, residual = norm(self.reduce_prefill(hidden_states), residual)
+        elif fuse_all_reduce:
             hidden_states, residual, *_ = norm.forward_with_allreduce_fusion(
                 self.mapping.attn.tp_rank,
                 self.mapping.attn.tp_group,
@@ -855,6 +892,7 @@ class CommManager:
         residual: torch.Tensor,
         *,
         fuse_all_reduce: bool,
+        ctx: ForwardContext | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The fused all-reduce + residual add + norm of a MoE output whose
         finalize was deferred to it (``DeepseekV3DecoderLayer.defers_moe_combine``,
@@ -862,6 +900,10 @@ class CommManager:
         reduces and normalizes where it serves the group; otherwise the
         finalize runs first and the add + norm follow as for a combined
         output at this boundary (``fuse_all_reduce``, the caller's predicate)."""
+        if fuse_all_reduce and self.should_use_prefill_two_shot(
+            deferred.num_tokens, ctx
+        ):
+            return norm(self.reduce_prefill(deferred.finalize()), residual)
         fused = norm.forward_with_moe_combine_allreduce_fusion(
             self.mapping.attn.tp_rank,
             self.mapping.attn.tp_group,
@@ -873,13 +915,19 @@ class CommManager:
         if fused is not None:
             return fused
         return self._fused_add_norm(
-            norm, deferred.finalize(), residual, fuse_all_reduce=fuse_all_reduce
+            norm,
+            deferred.finalize(),
+            residual,
+            fuse_all_reduce=fuse_all_reduce,
+            ctx=None,
         )
 
     def input_reduce_norm(
         self,
         hidden_states: torch.Tensor | DeferredMoECombine,
         residual: torch.Tensor | None,
+        *,
+        ctx: ForwardContext | None,
     ):
         """The norm that opens a physical layer, consuming the previous
         layer's output (``--layer-boundary-norm``)."""
@@ -888,7 +936,10 @@ class CommManager:
                 self.input_layernorm,
                 hidden_states,
                 residual,
-                fuse_all_reduce=self.should_fuse_input(hidden_states.num_tokens),
+                fuse_all_reduce=self.should_fuse_input(
+                    hidden_states.num_tokens, ctx=ctx
+                ),
+                ctx=ctx,
             )
         if residual is None:
             residual = hidden_states
@@ -902,7 +953,8 @@ class CommManager:
                 self.input_layernorm,
                 hidden_states,
                 residual,
-                fuse_all_reduce=self.should_fuse_input(hidden_states.shape[0]),
+                fuse_all_reduce=self.should_fuse_input(hidden_states.shape[0], ctx=ctx),
+                ctx=ctx,
             )
         return hidden_states, residual
 
@@ -910,18 +962,35 @@ class CommManager:
         self,
         hidden_states: torch.Tensor | DeferredMoECombine,
         residual: torch.Tensor | None,
+        *,
+        ctx: ForwardContext | None,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """``input_reduce_norm`` for a layer whose first projection takes rows
         its producer quantized (``takes_group_fp8_rows``): a fused all-reduce
         + norm also returns the normalized rows as E4M3 codes and FP32
         per-128-column scales.
 
-        Returns ``(hidden_states, residual, (codes, scales))``, with None in
-        place of the pair where no fused kernel ran (the first layer, an
-        unfused boundary, a launch past the fusion's token limit, a
-        one-rank group); the projection then quantizes the BF16 rows.
+        A prefill two-shot uses the same group quantizer after RMSNorm.
+        Returns ``(hidden_states, residual, (codes, scales))``. When the pair
+        is None, the projection quantizes the BF16 rows.
         """
         norm = self.input_layernorm
+        rows = (
+            hidden_states.num_tokens
+            if isinstance(hidden_states, DeferredMoECombine)
+            else hidden_states.shape[0]
+        )
+        if (
+            residual is not None
+            and self.should_use_prefill_two_shot(rows, ctx)
+            and self.should_fuse_input(rows, ctx=ctx)
+        ):
+            from tokenspeed.runtime.layers.layernorm import quantize_norm_group_fp8
+
+            if isinstance(hidden_states, DeferredMoECombine):
+                hidden_states = hidden_states.finalize()
+            hidden_states, residual = norm(self.reduce_prefill(hidden_states), residual)
+            return hidden_states, residual, quantize_norm_group_fp8(hidden_states)
         if isinstance(hidden_states, DeferredMoECombine):
             fused = norm.forward_with_moe_combine_allreduce_fusion_group_fp8(
                 self.mapping.attn.tp_rank,
@@ -935,10 +1004,10 @@ class CommManager:
                 return fused
             hidden_states = hidden_states.finalize()
         elif residual is None or self.layer_boundary_norm == "unfused":
-            return (*self.input_reduce_norm(hidden_states, residual), None)
+            return (*self.input_reduce_norm(hidden_states, residual, ctx=ctx), None)
         # Like input_reduce_norm: the producer's layout decided whether its
         # all-reduce is still pending here.
-        if self.should_fuse_input(hidden_states.shape[0]):
+        if self.should_fuse_input(hidden_states.shape[0], ctx=ctx):
             return norm.forward_with_allreduce_fusion_group_fp8(
                 self.mapping.attn.tp_rank,
                 self.mapping.attn.tp_group,
@@ -956,22 +1025,22 @@ class CommManager:
             self.input_layernorm,
             hidden_states,
             residual,
-            fuse_all_reduce=self.should_fuse(hidden_states.shape[0]),
+            fuse_all_reduce=self.should_fuse(hidden_states.shape[0], ctx=None),
+            ctx=None,
         )
 
     def post_attn_reduce_norm(
         self, hidden_states: torch.Tensor, residual: torch.Tensor, ctx: ForwardContext
     ):
-        if self.should_fuse(hidden_states.shape[0]):
+        if self.should_fuse(hidden_states.shape[0], ctx=ctx):
             # An RSAG -> AR switch: post_attn_comm would gather the residual too.
             residual = self.gather_residual(residual, ctx)
-            hidden_states, residual, *_ = (
-                self.post_attn_layernorm.forward_with_allreduce_fusion(
-                    self.mapping.attn.tp_rank,
-                    self.mapping.attn.tp_group,
-                    hidden_states,
-                    residual,
-                )
+            hidden_states, residual = self._fused_add_norm(
+                self.post_attn_layernorm,
+                hidden_states,
+                residual,
+                fuse_all_reduce=True,
+                ctx=ctx,
             )
         else:
             hidden_states, residual = self.post_attn_comm(hidden_states, residual, ctx)
@@ -981,9 +1050,28 @@ class CommManager:
     def post_mlp_fused(
         self, hidden_states: torch.Tensor, residual: torch.Tensor, ctx: ForwardContext
     ):
-        if not self.should_fuse(hidden_states.shape[0]):
+        if not self.should_fuse(hidden_states.shape[0], ctx=ctx):
             hidden_states, residual = self.post_mlp_comm(hidden_states, residual, ctx)
         return hidden_states, residual
+
+    def complete_output(
+        self,
+        hidden_states: torch.Tensor | DeferredMoECombine,
+        residual: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> torch.Tensor:
+        """Add the residual for a consumer that reads before the next norm."""
+        if isinstance(hidden_states, DeferredMoECombine):
+            hidden_states = hidden_states.finalize()
+        rows = hidden_states.shape[0]
+        if self.should_fuse(rows, ctx=ctx):
+            if self.should_use_prefill_two_shot(rows, ctx):
+                hidden_states = self.reduce_prefill(hidden_states)
+            else:
+                hidden_states, residual = self.post_mlp_comm(
+                    hidden_states, residual, ctx
+                )
+        return hidden_states + residual
 
     def final_norm(
         self,
@@ -1000,7 +1088,8 @@ class CommManager:
                 norm,
                 hidden_states,
                 residual,
-                fuse_all_reduce=self.should_fuse(hidden_states.num_tokens),
+                fuse_all_reduce=self.should_fuse(hidden_states.num_tokens, ctx=ctx),
+                ctx=ctx,
             )
 
         if self.layer_boundary_norm == "unfused":
@@ -1008,12 +1097,13 @@ class CommManager:
                 norm, hidden_states, residual
             )
             hidden_states, _ = self.post_final_norm_comm(hidden_states, residual, ctx)
-        elif self.should_fuse(hidden_states.shape[0]):
-            hidden_states, residual_out, *_ = norm.forward_with_allreduce_fusion(
-                self.mapping.attn.tp_rank,
-                self.mapping.attn.tp_group,
+        elif self.should_fuse(hidden_states.shape[0], ctx=ctx):
+            hidden_states, residual_out = self._fused_add_norm(
+                norm,
                 hidden_states,
                 residual,
+                fuse_all_reduce=True,
+                ctx=ctx,
             )
         else:
             hidden_states, residual_out = norm(hidden_states, residual)

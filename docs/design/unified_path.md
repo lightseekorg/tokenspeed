@@ -150,6 +150,25 @@ can never see a silently-defaulted one. This is deliberate — a `= False`
 default once hid `extend_with_prefix` being swallowed by a composite's
 `**kwargs`, and FlashMLA planned a ragged prefill for a prefix-cached batch.
 
+With replicated KV, a long sparse prefill can exchange Q across attention TP.
+Each rank attends its own rows with all heads and returns the local heads
+of every row. Only Q and the result move. The selection and KV stay local.
+On gfx950 this requires the BF16 Gluon core and fewer 16-head tiles across
+the group. Each platform has its own minimum row count.
+
+A GLM Loop repeat on this gfx950 path exchanges the prefill queries once.
+The row owner attends the saved history and the causal window separately.
+It merges the two states before it returns the heads. Decode rows stay
+local. The model joins the results before one value projection.
+
+Under KVP a GLM Loop repeat reads the first visit's history as that visit
+does: extend rows from the gathered pages, decode rows from each owner's
+share. Every rank keeps the whole causal window (`GlmLoopRecipe.groups`) and
+attends it with its own heads. The window's output and LSE enter the merge
+as the `local_partial` of `forward_sparse_prefill` and
+`forward_sparse_decode`. The head owner adds them once, beside the owners'
+partials, so no window token counts twice.
+
 Where the leaf prefills over gathered histories (`dsa_kvp_history_prefill`:
 on AMD, and on NVIDIA where the registry's sparse prefill core declares
 `row_shard`), it plans a pure KVP extend from the same host mirror instead:
@@ -1007,6 +1026,30 @@ own warmup counts. Eager warmups can issue collectives, so prefill and
 fused workers compare the effective count across ranks before capture.
 The full plan check includes this count. Other fused workers compare only
 the count, with zero for a disabled prefill graph.
+
+With [prefill graph archives](../configuration/scheduler-memory.md#experimental-prefill-graph-archives),
+only the initial serving capture uses the startup archive. Reload and
+rollback recapture in memory. The worker reserves addresses before process
+group setup. Before the first warmup it verifies the selected archive
+against the model and input layouts, capture plan, allocation cursor and
+live ranges. Saved pointers must remain valid at their original addresses.
+
+Save and load visit variants in capture order. The last warmup establishes
+handoffs and the ordered eager calls. Save preserves empty segment positions
+and publishes only after every smoke replay succeeds. Load binds tensor
+views to mapped storage and callbacks to the current worker's layers and
+forward context. The ordinary replay loop owns the restored graphs after
+the loader releases its build state.
+
+TP ranks agree on the save ID, plan, warmup count and restore boundary
+before starting collective forwards. All ranks recapture through the last
+incompatible variant to preserve allocation order. Captured NCCL kernels,
+events, unverified peer or symmetric-memory accesses and mismatched MNNVL
+workspace addresses require recapture. Restored
+MNNVL kernels use the current peer table at the recorded address. A shared
+NCCL sum can instead run between segments using the live communicator and
+the same tensor address. Restoring a variant without a captured collective
+requires a recorded sum and a matching warmup.
 
 An eager break returns a tensor or a fixed plain-tuple structure of tensors
 and optional `None` leaves. Each tensor lands in stable handoff storage before
@@ -2048,7 +2091,7 @@ summarizes what each layer can and cannot access:
 | Layer | Sees | Never sees |
 | --- | --- | --- |
 | C++ scheduler | per-group `BlockTable`s: rows in `block_granularity` logical index, entries are `CacheBlock` ids | kernel pages, backends |
-| bridge (`CacheBatchMetadata`) | contract-ordered group ids; `{gid: [bs, W_g]}` views over one packed int32 table, uploaded once as each row's span from the scheduler (its released prefix's null holes and its padding stay behind) and rebuilt on the device | pages, backends |
+| bridge (`CacheBatchMetadata`) | contract-ordered group IDs, dense views over one packed int32 table and any explicitly requested compact windows, delivered in one upload | pages, backends |
 | **`CacheGroupRouter`** | attention group geometry (`CacheGroupGeometry`), each leaf's `kernel_page_size`, expansion, padding, and KV write-location slot math | kernel calls |
 | `QSAIndexerBackend` | its raw compressed/recent group tables, query lengths, full-KV address view, and private verify workspace | MHA leaf metadata, persistent cache allocation |
 | `Qwen4ExpPLEBackend` | its PLE state table, input/output state blocks, and verify workspace | Mamba metadata and verify context, persistent cache allocation |
@@ -2304,7 +2347,13 @@ gather scratch use the memory saver's workspace region.
 On Ascend 950, V4.1 DSpark and its target project the shared BF16 vocabulary
 weights directly into FP32 logits with the registered GEMM when the numerics
 envelope allows it. The draft Markov walk consumes those FP32 logits.
-DFlash2 retains a replicated head for its rank-local candidate selector.
+The regular DFlash2 path also shares cross-DP head shards: it gathers proposal
+hidden rows across the head's TP group (with eager idle ranks participating),
+selects per-shard top-k pairs (or exchanges full logits when the shard geometry
+does not qualify), exchanges those pairs back to owning DP ranks, and merges
+them locally. The monokernel drafter path does not use this cross-DP exchange
+and keeps the existing replication fallback branch when `monokernel_state` is
+present.
 
 Draft heads with uniform, unpadded vocabulary shards select shard-local
 value/ID pairs through the shared `vocab_shard_topk` sampling entry before
@@ -3066,7 +3115,10 @@ ordinary TP and TP1 attention DP. It reserves no Prefill graph buckets and never
 captures an extend-shaped graph, even if a Prefill graph limit was supplied.
 Remote admission and snapshot restore do not execute local Prefill. Prefill
 workers and aggregated engines retain their extend warmup; disabling autotune
-disables tactic profiling, not the role's warmup traversal.
+disables tactic profiling, not the role's warmup traversal. An aggregated
+engine without a drafter also warms eager decode at its maximum decode batch,
+so that eager decode compiles no kernel variant while serving. That step
+profiles no tactic, because an attention TP peer can receive no rows.
 
 Eager only: the history gather runs in the attention break, so the GPU DSA
 backend declares `CudaGraphSupport(prefill_graph=False)` under a query shard

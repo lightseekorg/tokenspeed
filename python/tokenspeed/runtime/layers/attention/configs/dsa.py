@@ -330,6 +330,8 @@ class DSAConfig(MLAConfig):
     index_kpool: int | None = None
     # The DSA leaf admits breakable prefill graphs (dsa_padded_prefill_replay).
     padded_prefill_replay: bool = False
+    # Registry features the decode top-k leaf must declare.
+    indexer_topk_features: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         # None is a DSA configure-attention hook that named no plane.

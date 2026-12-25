@@ -1607,6 +1607,91 @@ export const recipes: Recipe[] = [
     ]
   },
   {
+    id: "glm-5-4",
+    family: "GLM",
+    name: "GLM-5.4",
+    page: "glm-5-4",
+    variants: [
+      {
+        id: "b300",
+        platforms: ["gb300"],
+        topology: "4 GPUs",
+        weights: "MXFP8",
+        bin: "ts serve",
+        model: "zai-org/GLM-5.4",
+        args: [
+          "--data-parallel-size 4",
+          "--ep-size 4",
+          "--dist-init-addr 127.0.0.1:29500",
+          "--moe-backend mega_moe",
+          "--kv-cache-dtype bfloat16",
+          "--max-model-len 65536",
+          "--max-num-seqs 32",
+          "--gpu-memory-utilization 0.88",
+          "--speculative-algorithm MTP",
+          "--speculative-eagle-topk 1",
+          "--speculative-num-steps 3",
+          "--speculative-num-draft-tokens 4"
+        ],
+        verify: readiness
+      },
+      {
+        id: "amd",
+        platforms: ["mi355x"],
+        topology: "8 GPUs",
+        weights: "MXFP8",
+        bin: "ts serve",
+        env: ["HSA_NO_SCRATCH_RECLAIM=1"],
+        model: "zai-org/GLM-5.4",
+        args: [
+          "--trust-remote-code",
+          "--tensor-parallel-size 8",
+          "--ep-size 1",
+          "--decode-monokernel",
+          "--max-model-len 65536",
+          "--max-num-seqs 32",
+          "--chunked-prefill-size 8192",
+          "--max-prefill-tokens 8192",
+          "--gpu-memory-utilization 0.92",
+          "--disable-prefix-caching",
+          "--disable-kvstore",
+          "--enable-startup-requests",
+          "--sampling-backend triton",
+          "--speculative-algorithm MTP",
+          "--speculative-eagle-topk 1",
+          "--speculative-num-steps 3",
+          "--speculative-num-draft-tokens 4"
+        ],
+        options: [
+          {
+            id: "kv",
+            label: "KV cache",
+            default: "standard",
+            choices: [
+              { id: "standard", label: "Standard" },
+              {
+                id: "sharded",
+                label: "Sharded: 16 or more clients with long shared histories",
+                remove: ["--decode-monokernel", "--disable-prefix-caching"],
+                set: [
+                  "--kv-parallel-size 8",
+                  "--decode-context-parallel-size 8",
+                  "--max-model-len 1048576",
+                  "--enable-prefix-caching",
+                  "--max-num-seqs 32",
+                  "--cudagraph-capture-sizes 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32",
+                  "--prefill-decode-interval 24",
+                  "--prefill-decode-min-interval 8"
+                ]
+              }
+            ]
+          }
+        ],
+        verify: readiness
+      }
+    ]
+  },
+  {
     id: "kimi-k2",
     family: "Kimi",
     name: "Kimi K2.5 / K2.6 / K2.7 Code",
