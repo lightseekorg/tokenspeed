@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.sampling import (
@@ -40,7 +41,6 @@ from tokenspeed_kernel.ops.sampling import (
 )
 from tokenspeed_kernel.ops.sampling.triton.candidate_head import gather_dot
 from torch import nn
-from transformers import LlamaConfig
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -63,6 +63,10 @@ from tokenspeed.runtime.models.llama_eagle3 import (
     _draft_window_left,
 )
 from tokenspeed.runtime.utils import add_prefix
+
+if TYPE_CHECKING:
+    from transformers import LlamaConfig
+
 
 # The one MoE an EAGLE-4 draft layer may carry: Nemotron-H's latent squared-ReLU block.
 LATENT_MOE_ARCHITECTURE = "nemotron_latent_relu2"

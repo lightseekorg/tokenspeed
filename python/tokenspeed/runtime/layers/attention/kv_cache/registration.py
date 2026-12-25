@@ -61,6 +61,10 @@ _RECIPES.update(
             "tokenspeed.runtime.layers.attention.kv_cache.recipes.glm53_flash",
             "Glm53FlashRecipe",
         ),
+        "glm_loop": ImportRef(
+            "tokenspeed.runtime.layers.attention.kv_cache.recipes.glm_loop",
+            "GlmLoopRecipe",
+        ),
         "deepseek_v41": ImportRef(
             "tokenspeed.runtime.layers.attention.kv_cache.recipes.deepseek_v41",
             "DeepseekV41Recipe",
@@ -91,6 +95,9 @@ _POOL_FACTORIES: dict[str, Callable] = {
         "tokenspeed.runtime.layers.attention.kv_cache.factory", "_hybrid_kda_pool"
     ),
     "dsa": ImportRef(
+        "tokenspeed.runtime.layers.attention.kv_cache.factory", "_dsa_pool"
+    ),
+    "glm_loop": ImportRef(
         "tokenspeed.runtime.layers.attention.kv_cache.factory", "_dsa_pool"
     ),
     "msa": ImportRef(

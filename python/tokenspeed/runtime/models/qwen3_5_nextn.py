@@ -22,11 +22,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import (
@@ -53,6 +53,10 @@ from tokenspeed.runtime.models.qwen3_5 import (
     Qwen3_5ForCausalLM,
 )
 from tokenspeed.runtime.utils import add_prefix
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +130,9 @@ class Qwen3_5DraftAttentionDecoderLayer(Qwen3_5AttentionDecoderLayer):
     ) -> None:
         """The layer up to its attention prologue: write each row's K/V to ``slots``."""
         # The layer's input norm as forward opens it without a residual.
-        hidden_states, _ = self.comm_manager.input_reduce_norm(hidden_states, None)
+        hidden_states, _ = self.comm_manager.input_reduce_norm(
+            hidden_states, None, ctx=None
+        )
         hidden_states = self.comm_manager.pre_attn_comm(hidden_states, ctx)
         q, k, v, _ = self._project_qkv(hidden_states)
         self.attn.write_kv_at(q, k, v, positions, slots, ctx)

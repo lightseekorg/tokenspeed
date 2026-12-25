@@ -700,6 +700,19 @@ and order a row's selection by position in one extra launch. For more
 information, see the
 [AMD operations documentation](../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
 
+A model whose reference breaks ties as FlashInfer's deterministic top-k does
+passes `required_features={FLASHINFER_TIE_ORDER_FEATURE}` in
+`DSADecodeTopKConfig` and `dsa_prefill_topk`. On gfx950 this selects
+`gluon_dsa_decode_topk_flashinfer_gfx950` and
+`gluon_dsa_prefill_topk_flashinfer_gfx950`. A request that no leaf with the
+feature serves is a `NoKernelFoundError`. Without the feature, these leaves
+have the lowest priority, so the other leaves keep serving every caller.
+
+The decode selection over sharded KV (`dsa_index_candidates`,
+`dsa_select_owned_candidates`) has no such feature. It returns an exact top-k of
+the same scores. Keys tied at the cutoff follow the rank order and then the
+candidate order, so only these keys can differ from the FlashInfer order.
+
 ## Hopper BF16 paged scoring
 
 `dsa_paged_score` takes consecutive `q_len_per_req` query rows per request and
@@ -1054,7 +1067,18 @@ group has multiple ranks, using the cache-parallel topology (`kvp_group` and
 DeepGEMM compacts owned, causally visible pages and maps results back to global
 offsets, masking padding and handling partial tails and empty shards. Query
 quantization and head padding match the unsharded path; portable Triton provides
-the same interface. Query tiling bounds scratch memory, and fixed-shape GPU
+the same interface. On gfx950, BF16 queries with 32 or 64 heads of width 128 and
+an `fp8_scaled` index take `gluon_dsa_index_candidates_bf16_gfx950`, for every
+model. It scores the compact owned pages with the portable scorer's arithmetic,
+so each score has the same bits. Among keys that tie at the cutoff, it can keep
+other keys than the portable leaf. The order of a row's keys and the choice
+among tied keys are fixed: keys ascend by position. So a sum over them does not
+depend on the order in which they arrive. It still depends on which ranks hold
+the pages. The leaf selects with the row-bounded gfx950 top-k and one launch
+that orders the rows, so its cost follows the owned keys of a row and not the
+width of the page table.
+
+Query tiling bounds scratch memory, and fixed-shape GPU
 metadata supports CUDA graph replay without host reads. The runtime bounds
 the candidate exchange by the same budget. Consecutive tiles share one
 all-gather and merge while the gathered records and merge scores,
@@ -1078,7 +1102,7 @@ exchanges, against 27 tiles in 7 exchanges at the table's width.
 Generic candidate calls over the same table can share one compaction.
 `plan_dsa_index_candidates` selects the leaf `dsa_index_candidates` would
 select and compacts the table once when that leaf declares
-`INDEX_CANDIDATE_PAGES_FEATURE` (both DeepGEMM candidate leaves do).
+`INDEX_CANDIDATE_PAGES_FEATURE` (the DeepGEMM and gfx950 candidate leaves do).
 For any other leaf, or for zero rows, it returns `None`. The query, weights
 and cache only supply the selection signature and traits. The result is a
 `DSAIndexCandidatePages`; `rows(start, end)` views a query tile's rows.

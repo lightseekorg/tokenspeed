@@ -107,6 +107,7 @@ export default defineConfig({
           },
           { text: "GLM-5.3", link: "/recipes/glm-5-3" },
           { text: "GLM-5.3-Flash", link: "/recipes/glm-5-3-flash" },
+          { text: "GLM-5.4", link: "/recipes/glm-5-4" },
           { text: "gpt-oss-20b and gpt-oss-120b", link: "/recipes/gpt-oss" },
           { text: "Inkling", link: "/recipes/inkling" },
           { text: "Inkling 2", link: "/recipes/inkling-2" },

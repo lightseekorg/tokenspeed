@@ -43,6 +43,7 @@
 #include "cache/core/prefetch.h"
 #include "cache/prefix/checkpoint_tree.h"
 #include "cache/prefix/flat_pointer_index.h"
+#include "cache/prefix/prefix_mutation.h"
 #include "cache/prefix/tail_table.h"
 #include "utils.h"
 
@@ -394,10 +395,10 @@ public:
         BoundaryTree* tree_;
     };
 
-    void EnableDeviceSegmentRanking(bool reuse_device_pins) {
+    void EnableDeviceSegmentRanking() {
         _assert(node_storage_.empty(), "Device ranking starts before publication");
         _assert(config_.closed_blocks_per_page > 0, "a ranked Device page needs prefix-closed blocks");
-        device_ranking_.emplace(reuse_device_pins);
+        device_ranking_.emplace();
     }
     bool RanksDeviceSegments() const noexcept { return device_ranking_.has_value(); }
     const DeviceOrder& RankedDeviceSegments() const noexcept {
@@ -405,7 +406,6 @@ public:
         static const DeviceOrder empty;
         return empty;
     }
-    bool ReusesDevicePins() const noexcept { return device_ranking_ && device_ranking_->reuse_pins; }
 
     // Borrow one index entry per blocked subtree. Its external owners can
     // change between admissions, so check the live reference on every hit.
@@ -421,7 +421,7 @@ public:
     };
 
     void RememberDevicePin(DevicePin pin) {
-        if (!ReusesDevicePins()) return;
+        if (!device_ranking_) return;
         // A sibling's release or removal can leave a live pin below an
         // expired or missing ancestor. Walk past the initial live entries.
         bool updated = false;
@@ -497,7 +497,9 @@ public:
     CheckpointTree* GdsCheckpoints() const {
         return checkpoints_ && checkpoints_->GdsEnabled() ? checkpoints_ : nullptr;
     }
-    GdsRankWorker* GdsRanker() const { return checkpoints_ ? checkpoints_->GdsRanker() : nullptr; }
+    PrefixMutationSink* PrefixMutations() const noexcept {
+        return checkpoints_ ? checkpoints_->PrefixMutations() : nullptr;
+    }
 
     // Reports Host and Disk history rows and, with a Disk tier, auxiliary
     // rows on all three tiers. Ancestor checkpoint notifications carry only
@@ -1050,9 +1052,9 @@ private:
                 node.tail_tokens = tail_tokens;
                 refreshDeadFlag(node);
                 if (track_routes_) route_changes_.subtrees.insert(node.hash);
-                if (auto* ranker = GdsRanker()) {
-                    ranker->PushEvent(GdsMutationEvent{
-                        .kind = GdsMutationKind::kBoundaryLink,
+                if (auto* sink = PrefixMutations()) {
+                    sink->Emit(PrefixMutationEvent{
+                        .kind = PrefixMutationKind::kBoundaryLink,
                         .hash = node.hash,
                         .parent = node.parent ? node.parent->hash : ContentHash{},
                         .tokens = node.boundary_tokens,
@@ -1125,9 +1127,9 @@ private:
             last_root_ = &node;
         }
         refreshDeadFlag(node);
-        if (auto* ranker = GdsRanker()) {
-            ranker->PushEvent(GdsMutationEvent{
-                .kind = GdsMutationKind::kBoundaryLink,
+        if (auto* sink = PrefixMutations()) {
+            sink->Emit(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kBoundaryLink,
                 .hash = node.hash,
                 .parent = parent ? parent->hash : ContentHash{},
                 .tokens = node.boundary_tokens,
@@ -1240,8 +1242,8 @@ private:
             (node.prev_sibling != nullptr ? node.prev_sibling->next_sibling : first_root_) = node.next_sibling;
             (node.next_sibling != nullptr ? node.next_sibling->prev_sibling : last_root_) = node.prev_sibling;
         }
-        if (auto* ranker = GdsRanker()) {
-            ranker->PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kBoundaryErase, .hash = node.hash});
+        if (auto* sink = PrefixMutations()) {
+            sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kBoundaryErase, .hash = node.hash});
         }
         // Erase by iterator: the node's own key must not be read after the
         // node is gone.
@@ -1272,8 +1274,10 @@ private:
     // configured page width, so nodes and member arrays reuse two size classes.
     // The order and all its segments must die before the backing resource.
     struct DeviceRanking {
-        explicit DeviceRanking(bool reuse_device_pins) : reuse_pins{reuse_device_pins} {}
-        const bool reuse_pins;
+        // Clang 18 needs a user-provided constructor for optional::emplace
+        // to recognize this nested type while BoundaryTree is incomplete.
+        DeviceRanking() {}
+
         std::pmr::unsynchronized_pool_resource memory;
         DeviceOrder order{&memory};
         // A hit refreshes consecutive boundaries in the same access epoch.

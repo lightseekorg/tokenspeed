@@ -113,7 +113,9 @@ from tokenspeed.runtime.engine.logprobs import LogprobServability
 from tokenspeed.runtime.engine.memory_occupation import memory_regions
 from tokenspeed.runtime.engine.profiler import Profiler
 from tokenspeed.runtime.engine.rank_setup import (
+    configured_archive,
     init_distributed,
+    initialize_archive,
     load_model_config,
     maybe_warm_cupti_for_graph_capture,
     rank_process_title,
@@ -1816,12 +1818,21 @@ class HostBootstrap:
                         )
 
                 before_memory_profile = prepare_npu_memory
+            # Only this boot owns the archive. A forward reload records fresh graphs.
+            prefill_archive = configured_archive(
+                rank=global_rank if mapping.world_size > 1 else None
+            )
             min_per_gpu_mem = init_distributed(
                 server_args,
                 port_args,
                 gpu_id=gpu_id,
                 global_rank=global_rank,
                 hidden_size=model_config.hidden_size,
+                before_process_group=(
+                    functools.partial(initialize_archive, prefill_archive, server_args)
+                    if prefill_archive is not None
+                    else None
+                ),
                 before_memory_profile=before_memory_profile,
             )
             overlap_schedule_depth = int(
@@ -1850,6 +1861,7 @@ class HostBootstrap:
             )
             device = build_device_side(
                 server_args=server_args,
+                prefill_archive=prefill_archive,
                 model_config=model_config,
                 draft_model_config=draft_model_config,
                 gpu_id=gpu_id,

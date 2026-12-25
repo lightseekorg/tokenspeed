@@ -515,13 +515,16 @@ def test_nextn_rejects_an_update_whose_partner_never_arrived(nextn):
 
 
 def test_fp8_qkv_a_pad_keeps_the_loader_attributes_for_live_updates():
+    from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
     from tokenspeed.runtime.layers.linear import ReplicatedLinear
+    from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
     from tokenspeed.runtime.models.glm5 import (
         pad_fused_qkv_a_proj_weight_for_fp8_blockscale,
     )
 
     n, k = 2624, 16  # GLM-5.1's unaligned N (q_lora + kv_lora + rope)
     proj = nn.Module()
+    proj.quant_method = Fp8LinearMethod(Fp8Config(is_checkpoint_fp8_serialized=True))
     proj.weight = nn.Parameter(
         torch.ones(n, k).to(torch.float8_e4m3fn), requires_grad=False
     )

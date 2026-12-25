@@ -22,9 +22,10 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -37,6 +38,9 @@ from tokenspeed.runtime.models.base.aux_capture import (  # noqa: F401 (re-expor
 )
 from tokenspeed.runtime.models.base.decoder_layer import BaseDecoderLayer
 from tokenspeed.runtime.utils import add_prefix, make_layers
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
 
 
 class BaseTransformerModel(AuxCaptureModelMixin, nn.Module):
@@ -121,7 +125,9 @@ class BaseTransformerModel(AuxCaptureModelMixin, nn.Module):
             first_layer = self.layers[0]
             fuse_embed_reduce = (
                 self.embed_tokens.tp_size > 1
-                and first_layer.comm_manager.should_fuse_input(input_ids.shape[0])
+                and first_layer.comm_manager.should_fuse_input(
+                    input_ids.shape[0], ctx=None
+                )
             )
             # A query-sharded forward (LongCat) embeds only this rank's rows.
             hidden_states = self.embed_tokens(

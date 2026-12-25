@@ -27,7 +27,7 @@ use tokio::time::{timeout_at, Instant};
 use tracing::{debug, info};
 use ts_wire::{
     decode_bytes, encode_frames,
-    handshake::{STATUS_HELLO, STATUS_READY},
+    handshake::{EncoderCapacity, EncoderInit, EncoderReady, STATUS_HELLO, STATUS_READY},
     Dict, EngineCoreReadyResponse, HandshakeAddresses, HandshakeInitMessage, ReadyMessage,
 };
 use zeromq::{PullSocket, RouterSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
@@ -53,13 +53,13 @@ pub(crate) struct Bound {
     handshake: RouterSocket,
     input: RouterSocket,
     output: PullSocket,
-    /// The INIT message sent to every engine.
-    init: Vec<Bytes>,
+    addresses: HandshakeAddresses,
     expected: BTreeSet<u16>,
 }
 
 /// Bound sockets with every expected engine registered.
 pub(crate) struct Connected {
+    pub encoder_capacity: Option<EncoderCapacity>,
     pub engines: Vec<EngineInfo>,
     pub input: RouterSocket,
     pub output: PullSocket,
@@ -90,38 +90,51 @@ pub(crate) async fn bind(config: &ClientConfig) -> Result<Bound> {
         "frontend sockets bound"
     );
 
-    let init = encode_frames(&HandshakeInitMessage {
-        addresses: HandshakeAddresses {
-            inputs: vec![input_address],
-            outputs: vec![output_address],
-            coordinator_input: None,
-            coordinator_output: None,
-            frontend_stats_publish_address: None,
-        },
-        parallel_config: Dict::default(),
-    });
+    let addresses = HandshakeAddresses {
+        inputs: vec![input_address],
+        outputs: vec![output_address],
+        coordinator_input: None,
+        coordinator_output: None,
+        frontend_stats_publish_address: None,
+    };
     Ok(Bound {
         handshake_address,
         handshake,
         input,
         output,
-        init,
+        addresses,
         expected,
     })
 }
 
 /// Complete the handshake with every expected engine.
-pub(crate) async fn accept(bound: Bound, config: &ClientConfig) -> Result<Connected> {
+pub(crate) async fn accept(
+    bound: Bound,
+    config: &ClientConfig,
+    reserve_inputs: bool,
+) -> Result<Connected> {
     let deadline = Instant::now() + config.handshake_timeout;
     let Bound {
         mut handshake,
         mut input,
         output,
-        init,
+        addresses,
         expected,
         ..
     } = bound;
 
+    let init = if reserve_inputs {
+        encode_frames(&EncoderInit {
+            addresses,
+            encode_input_window_v1: true,
+        })
+    } else {
+        encode_frames(&HandshakeInitMessage {
+            addresses,
+            parallel_config: Dict::default(),
+        })
+    };
+    let mut encoder_capacity = None;
     // HELLO, then INIT from us, then READY, per engine; engines interleave.
     let mut awaiting_hello = expected.clone();
     let mut awaiting_ready = expected.clone();
@@ -147,6 +160,10 @@ pub(crate) async fn accept(bound: Bound, config: &ClientConfig) -> Result<Connec
                     return Err(Error::Handshake(format!(
                         "engine {index} sent READY out of order"
                     )));
+                }
+                if reserve_inputs {
+                    let ready: EncoderReady = decode_bytes(&payload)?;
+                    encoder_capacity = ready.encode_input_window_v1;
                 }
                 debug!(engine = index, "engine READY");
             }
@@ -177,6 +194,7 @@ pub(crate) async fn accept(bound: Bound, config: &ClientConfig) -> Result<Connec
     info!(engines = registered.len(), "all engines registered");
 
     Ok(Connected {
+        encoder_capacity,
         engines: registered
             .into_iter()
             .map(|(index, ready)| EngineInfo { index, ready })

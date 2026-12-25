@@ -147,24 +147,33 @@ def test_swa_and_global_thresholds(tokens, minimum, swa_minimum, has_global, exp
     )
 
 
-@pytest.mark.parametrize("tokens", [2, 8, 13, 1031])
+@pytest.mark.parametrize(
+    "tokens,world,padded",
+    [(2, 4, 16), (8, 4, 16), (13, 4, 16), (1031, 4, 16), (19, 8, 24)],
+)
 @pytest.mark.parametrize("dim", [64, 6])
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
 def test_row_exchange_pads_every_rank_heads_and_hands_them_back(
-    monkeypatch, tokens, dim, dtype
+    monkeypatch, tokens, world, padded, dim, dtype
 ):
-    # Four ranks with three heads each; the core pads to 16 heads. The query
+    # Four ranks with padding or eight without padding. The query
     # exchange lands rank i's heads of my rows at heads 3i.., zeros after; the
     # inverse hands each rank its heads of every row back, bit for bit. Two
     # rows leave two ranks without rows, which still join both exchanges.
-    world, heads, padded = 4, 3, 16
+    heads = 3
     # Global ranks other than the group indices: the exchange takes the index.
     group = tuple(range(4, 4 + world))
     counts = scatter_count(tokens, world)
     starts = [sum(counts[:rank]) for rank in range(world)]
     full = torch.randn(tokens, world * heads, dim).to(dtype)
     blocks = [full[:, r * heads : (r + 1) * heads].contiguous() for r in range(world)]
-    out = torch.randn(tokens, world * heads, 5).to(torch.bfloat16)
+    out = (
+        torch.arange(tokens * world * heads * 5, dtype=torch.int16)
+        .view(torch.bfloat16)
+        .reshape(tokens, world * heads, 5)
+        if world == 8
+        else torch.randn(tokens, world * heads, 5).to(torch.bfloat16)
+    )
 
     def own(tensor, rank):
         return tensor[starts[rank] : starts[rank] + counts[rank]]
@@ -221,7 +230,7 @@ def test_row_exchange_pads_every_rank_heads_and_hands_them_back(
 
 
 def test_the_row_exchange_connects_with_a_byte_per_peer(monkeypatch):
-    group = (4, 5, 6, 7)
+    group = tuple(range(4, 12))
     calls = []
 
     def record(output, value, actual_group, **splits):
@@ -231,10 +240,10 @@ def test_the_row_exchange_connects_with_a_byte_per_peer(monkeypatch):
     exchange.connect_row_exchange(group, "cpu")
     assert calls == [
         (
-            (4,),
+            (8,),
             torch.uint8,
             group,
-            {"output_split_sizes": [1] * 4, "input_split_sizes": [1] * 4},
+            {"output_split_sizes": [1] * 8, "input_split_sizes": [1] * 8},
         )
     ]
 
