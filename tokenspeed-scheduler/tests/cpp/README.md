@@ -11,6 +11,12 @@ algorithms as the scheduler. Only builds with
 these counters. The standalone wheel and embedded scheduler use the
 uninstrumented versions.
 
+CI runs `tokenspeed-scheduler/tests/check_scheduler_instrumentation.py` on the
+existing CMake build directories. It checks the compile definitions and the
+core archive before linking can discard unused counters. The GCC test build
+must contain both counter specializations so a rename cannot silently disable
+the production checks.
+
 ## Benchmark admission with a full prefix cache
 
 The `tokenspeed_scheduler_full_cache_benchmark` target measures a batch of

@@ -116,6 +116,11 @@ jobs:
           python -m pip install --no-deps dist/tokenspeed_engine-*.whl
           cd /tmp && python -c 'import os, tokenspeed_engine; from tokenspeed_engine._host import run_host; assert os.access(tokenspeed_engine.host_binary(), os.X_OK)'
 
+      - name: Check embedded scheduler instrumentation
+        run: |
+          time python ../tokenspeed-scheduler/tests/check_scheduler_instrumentation.py \
+            embedded "${CARGO_TARGET_DIR:-target}"/release/build/tokenspeed-scheduler-*/out/build
+
       - name: Check the wheel license
         run: |
           python - <<'PY'
