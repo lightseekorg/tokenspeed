@@ -213,6 +213,103 @@ def _copy_page_table_kernel(
         tl.store(out + col, value, col < out_cols)
 
 
+@triton.jit
+def _copy_page_table_part(
+    source,
+    out,
+    row,
+    live,
+    source_cols,
+    source_stride,
+    out_rows,
+    out_cols,
+    out_stride,
+    BLOCK: tl.constexpr,
+):
+    """:func:`_copy_page_table_kernel`'s program on one table of a batch."""
+    if row < out_rows:
+        source = source + row.to(tl.int64) * source_stride
+        out = out + row.to(tl.int64) * out_stride
+        for block in range(
+            tl.program_id(1), tl.cdiv(out_cols, BLOCK), tl.num_programs(1)
+        ):
+            col = block * BLOCK + tl.arange(0, BLOCK)
+            value = tl.load(source + col, live & (col < source_cols), other=0)
+            tl.store(out + col, value, col < out_cols)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "live_rows",
+        "sc0", "ss0", "or0", "oc0", "os0",
+        "sc1", "ss1", "or1", "oc1", "os1",
+        "sc2", "ss2", "or2", "oc2", "os2",
+        "sc3", "ss3", "or3", "oc3", "os3",
+    ],  # fmt: skip
+    do_not_specialize_on_alignment=["S0", "S1", "S2", "S3"],
+)
+def _copy_page_tables_kernel(S0, O0, sc0, ss0, or0, oc0, os0, S1, O1, sc1, ss1, or1, oc1, os1, S2, O2, sc2, ss2, or2, oc2, os2, S3, O3, sc3, ss3, or3, oc3, os3, live_rows, BLOCK: tl.constexpr,):  # fmt: skip
+    row = tl.program_id(0)
+    live = row < live_rows
+    table = tl.program_id(2)
+    if table == 0:
+        _copy_page_table_part(S0, O0, row, live, sc0, ss0, or0, oc0, os0, BLOCK)
+    elif table == 1:
+        _copy_page_table_part(S1, O1, row, live, sc1, ss1, or1, oc1, os1, BLOCK)
+    elif table == 2:
+        _copy_page_table_part(S2, O2, row, live, sc2, ss2, or2, oc2, os2, BLOCK)
+    else:
+        _copy_page_table_part(S3, O3, row, live, sc3, ss3, or3, oc3, os3, BLOCK)
+
+
+def copy_page_tables(
+    pairs: list[tuple[torch.Tensor, torch.Tensor]], live_rows: int
+) -> None:
+    """:func:`copy_page_table` of up to four (source, out) pairs, the same
+    live rows, in one launch on a GPU (one copy each elsewhere)."""
+    if not 0 < len(pairs) <= 4:
+        raise ValueError("copy_page_tables takes one to four tables")
+    out0 = pairs[0][1]
+    ascend = out0.device.type == "npu" and current_platform().is_ascend_950
+    for source, out in pairs:
+        if source.dtype != torch.int32 or out.dtype != torch.int32:
+            raise ValueError("page tables must be int32")
+        if source.stride(1) != 1 or out.stride(1) != 1:
+            raise ValueError("page table columns must be contiguous")
+        if (
+            not 0 <= live_rows <= min(source.shape[0], out.shape[0])
+            or source.shape[1] > out.shape[1]
+        ):
+            raise ValueError("page table copy exceeds capacity")
+    if ascend or not all(
+        out.is_cuda and source.device == out.device for source, out in pairs
+    ):
+        for source, out in pairs:
+            copy_page_table(source, out, live_rows)
+        return
+    pairs = [(s, o) for s, o in pairs if o.numel()]
+    if not pairs:
+        return
+    rows = max(out.shape[0] for _, out in pairs)
+    blocks = max(triton.cdiv(out.shape[1], _COPY_BLOCK) for _, out in pairs)
+    programs = min(blocks, max(1, triton.cdiv(_COPY_PROGRAMS, rows)))
+    args = []
+    for i in range(4):
+        source, out = pairs[min(i, len(pairs) - 1)]
+        args += [
+            source if source.numel() else out,
+            out,
+            source.shape[1],
+            source.stride(0),
+            out.shape[0],
+            out.shape[1],
+            out.stride(0),
+        ]
+    _copy_page_tables_kernel[(rows, programs, len(pairs))](
+        *args, live_rows, BLOCK=_COPY_BLOCK
+    )
+
+
 def copy_page_table(source: torch.Tensor, out: torch.Tensor, live_rows: int) -> None:
     """Copy live rows into a persistent table, clearing padding and unused columns.
 

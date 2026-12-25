@@ -456,6 +456,9 @@ class Envs:
     TOKENSPEED_DSV41_DECODE_RANDOM_MEGA_GATE = EnvBool(False)
     TOKENSPEED_DSV41_ASCEND_DECODE_MEGA_ATTN = EnvBool(False)
     TOKENSPEED_DSV41_ASCEND_DECODE_FUSED_OUTPUT = EnvBool(False)
+    # Rows a step (requests x tokens) up to which --decode-monokernel runs a
+    # TP4 decode; wider steps run the regular path.
+    TOKENSPEED_DSV41_MONOKERNEL_MAX_ROWS = EnvInt(36)
     # Tokens per request each speculative verify step keeps, on average, in
     # place of what verification accepted. A raw string so malformed input
     # fails at startup instead of silently turning the simulation off.

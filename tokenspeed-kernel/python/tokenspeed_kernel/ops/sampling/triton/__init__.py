@@ -108,6 +108,7 @@ from tokenspeed_kernel.ops.sampling.triton.topp import (
 )
 from tokenspeed_kernel.ops.sampling.triton.tree_verify import verify_tree
 from tokenspeed_kernel.ops.sampling.triton.verify import (
+    verify_chain_greedy_finish,
     verify_chain_row_decisions,
     verify_chain_target_sampled,
 )
@@ -160,6 +161,7 @@ __all__ = [
     "accumulate_counts_inplace",
     "selected_token_logprobs",
     "verify_chain_row_decisions",
+    "verify_chain_greedy_finish",
     "verify_chain_target_sampled",
     "verify_rows_no_filter_from_pools",
     "verify_rows_no_filter_scratch_shape",

@@ -158,6 +158,22 @@ def iris_symmetric_heap(group: dist.ProcessGroup, rank: int, device: torch.devic
     return context, IrisGroup(context, group, rank, device)
 
 
+def uncached_symmetric_zeros(
+    numel: int,
+    dtype: torch.dtype,
+    group: dist.ProcessGroup,
+    rank: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A zeroed buffer in uncached device memory on every rank of ``group``
+    and the ranks' buffer addresses (``IrisGroup.bases``' form)."""
+    from tokenspeed_kernel.ops.communication._iris import (
+        uncached_symmetric_zeros as zeros,
+    )
+
+    return zeros(numel, dtype, group, rank, device)
+
+
 def iris_maps_world() -> bool | None:
     """``discover_iris_world``'s cached answer, or None before it ran."""
     from tokenspeed_kernel.ops.communication._iris import maps_world

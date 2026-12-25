@@ -39,7 +39,11 @@ from types import SimpleNamespace
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import rope_inplace
-from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
+from tokenspeed_kernel.ops.gemm import (
+    MV_FP8_WEIGHT_MAX_M,
+    dsv4_linear_fp32,
+    mv_fp8_weight,
+)
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 from typing_extensions import override
@@ -56,11 +60,13 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
 from tokenspeed.runtime.models.deepseek_v41 import (
     DeepseekV41ForCausalLM,
     DeepseekV41Model,
+    V41HCJoined,
     _merged,
     _norm,
     _replicated,
     _use_ascend_fp32_vocab_projection,
     _v41_hc_input,
+    v41_fp8_rows,
     v41_hc_pre,
     v41_mxfp8_config,
     v41_quantize_fp8,
@@ -118,11 +124,39 @@ def _write_window_rows(
     window[page, row] = torch.where(valid, values.to(window.dtype), window[page, row])
 
 
+def _fp8_window(window: torch.Tensor) -> torch.Tensor:
+    """Return a DSpark window field's FP8 SWA-record view.
+
+    Under the decode monokernel a stage's window holds the target's SWA
+    records instead of BF16 rows: uint8 ``[pages, 64, 528]`` (a page's
+    ``[64, 512]`` E4M3 codes, then its ``[64, 16]`` E8M0 scales) in the first
+    bytes of each BF16 page.
+    """
+    raw = window.view(torch.uint8)
+    return raw.as_strided(
+        (window.shape[0], window.shape[1], 528), (raw.stride(0), 528, 1)
+    )
+
+
 class _WindowAttention:
-    """Borrow one stage's LCM window pages for one forward; no state survives."""
+    """Borrow one stage's LCM window pages for one forward; no state survives.
+
+    With ``fp8_window`` the window holds FP8 SWA records (:func:`_fp8_window`).
+    With ``draft_core`` (the block rows' int64 write slots on the window's
+    null page, every row's int32 ``[history, block]`` read slots and their
+    lengths) a decode monokernel launches the stage's layer.
+    """
 
     def __init__(
-        self, positions, window, history_slots, block_size, selection, request_indices
+        self,
+        positions,
+        window,
+        history_slots,
+        block_size,
+        selection,
+        request_indices,
+        fp8_window=None,
+        draft_core=None,
     ):
         self.meta = SimpleNamespace(
             positions=positions, request_indices=request_indices
@@ -131,6 +165,15 @@ class _WindowAttention:
         self.history_slots = history_slots
         self.block_size = block_size
         self.selection: _WindowSelection = selection
+        self.fp8_window = fp8_window
+        self.draft_core = draft_core
+        self.cache_pool = SimpleNamespace(swa=lambda layer_id: fp8_window)
+
+    def decode_swa_slots(self, positions, request_indices, forward_mode):
+        return self.draft_core[0]
+
+    def decode_core_inputs(self, layer_id, positions, request_indices, forward_mode):
+        return (*self.draft_core[1:], None, None, None)
 
     def query_metadata(self, mode):
         return self.meta
@@ -180,6 +223,21 @@ class _WindowAttention:
         the target writes its own SWA rows.
         """
         batch, block = self.history_slots.shape[0], self.block_size
+        if self.fp8_window is not None:
+            history = dsv41.cache_gather(
+                self.fp8_window, self.history_slots, "swa", None
+            )
+            rows = dsv41.dspark_rows(
+                swa,
+                swa_norm_weight,
+                swa_norm_eps if swa_norm_weight is not None else None,
+                positions if swa_rope_cache is not None else None,
+                swa_rope_cache,
+                None,
+                None,
+                torch.empty_like(swa),
+            )
+            return torch.cat((history, rows.view(batch, block, -1)), dim=1)
         if swa.device.type in ("cuda", "npu") and swa.shape[-1] == 512:
             return dsv41.dspark_workspace(
                 swa,
@@ -322,13 +380,16 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         self,
         hidden_states: torch.Tensor,
         head: torch.Tensor,
+        fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Compute public FP32 base logits from the local vocabulary shard.
 
         ``head`` is the target's BF16 shard shared with the draft. BF16
         products are exact in FP32, so accumulating them in FP32 reproduces
         the reference's FP32 head GEMM up to summation order without keeping
-        an FP32 copy of the head.
+        an FP32 copy of the head. With ``fp8`` (an E4M3 copy of ``head`` and
+        its row scales) up to ``MV_FP8_WEIGHT_MAX_M`` rows read the copy
+        instead (``mv_fp8_weight``, FP32 sums and output): half the bytes.
         """
 
         if head.ndim != 2 or head.dtype != hidden_states.dtype:
@@ -341,6 +402,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             flat.is_cuda and current_platform().is_cdna5
         ):
             logits = dsv4_linear_fp32(flat, head, override=None, solution=None)
+        elif flat.is_cuda and fp8 is not None and flat.shape[0] <= MV_FP8_WEIGHT_MAX_M:
+            logits = flat.new_empty(flat.shape[0], head.shape[0], dtype=torch.float32)
+            mv_fp8_weight(flat, fp8[0], fp8[1], logits)
         elif flat.is_cuda:
             # dsv4_linear_fp32's NVIDIA kernels are router GEMMs sized for
             # expert counts, not a vocabulary shard.
@@ -471,6 +535,20 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         """
         if captured_hidden_states.numel() == 0:
             return
+        monokernel = getattr(self, "monokernel", None)
+        if self.config.decode_monokernel and monokernel is not None:
+            # One launch writes every stage's records (the chain below).
+            windows = tuple(
+                _fp8_window(cache_pool.dspark_kv(stage))
+                for stage in range(len(self.layers))
+            )
+            if monokernel.draft_context(
+                captured_hidden_states.reshape(-1, captured_hidden_states.shape[-1]),
+                positions.reshape(-1),
+                slots.reshape(-1),
+                windows,
+            ):
+                return
         main_x = self._main_input(captured_hidden_states)
         kv, _ = self.context_wkv(main_x, block_scale=None, output_dtype=None)
         positions = positions.reshape(-1)
@@ -479,7 +557,22 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         for stage, layer in enumerate(self.layers):
             window = cache_pool.dspark_kv(stage)
             stage_kv = kv[:, stage * head_dim : (stage + 1) * head_dim]
-            if kv.device.type in ("cuda", "npu") and head_dim == 512:
+            if self.config.decode_monokernel:
+                # The target's SWA records (its own row chain).
+                rotary = layer.attn.rotary_emb
+                rotary._prepare_cache(kv.device)
+                dsv41.swa_rope_scatter(
+                    stage_kv,
+                    positions,
+                    rotary.cos_sin_cache,
+                    _fp8_window(window),
+                    slots,
+                    "swa",
+                    None,
+                    layer.attn.kv_norm.weight,
+                    layer.attn.kv_norm.variance_epsilon,
+                )
+            elif kv.device.type in ("cuda", "npu") and head_dim == 512:
                 rotary = layer.attn.rotary_emb
                 if kv.device.type == "npu":
                     rope_table = rotary.prepare_prefill_table(kv.device)
@@ -523,6 +616,23 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         block_size = ctx.output_layout.decode_width
         if not 1 <= block_size <= self.block_size:
             raise ValueError("DSpark proposal count exceeds the trained block")
+        monokernel = self.monokernel
+        core = (
+            monokernel is not None
+            and block_size == monokernel.draft_block
+            and batch * block_size in monokernel.rows
+        )
+        # The monokernel's cache reads: every row reads its request's
+        # history, then its block rows (written with the block's inputs).
+        reads = (
+            torch.empty(
+                (batch * block_size, history_slots.shape[1] + block_size),
+                dtype=torch.int32,
+                device=history_slots.device,
+            )
+            if core
+            else None
+        )
         # Every stage's window field shares the SWA page geometry, so the
         # history addressing and the workspace selection are built once.
         ids, positions, pre_mix, request_indices, page, row, indices = (
@@ -534,6 +644,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 cache_pool.dspark_kv(0).shape[1],
                 self.config.hc_mult,
                 block_size,
+                reads=reads,
             )
         )
         selection = _WindowSelection(page, row, indices)
@@ -543,17 +654,36 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             # anchor, whereas a filler request has no valid slot at all.
             valid = (history_slots >= 0).any(dim=1).repeat_interleave(block_size)
             gate_rows = self._make_gate_rows(valid, random=True)
-        h = self.embed_tokens(ids)
-        h = h[:, None, :].repeat(1, self.config.hc_mult, 1)
+        h = None
+        if self.config.decode_monokernel and self.monokernel is not None:
+            # Every row read from its owner's shard, repeated a stream.
+            h = self.monokernel.embed(ids, self.config.hc_mult)
+        if h is None:
+            h = self.embed_tokens(ids)
+            h = h[:, None, :].repeat(1, self.config.hc_mult, 1)
         pending_post = None
+        draft_core = None
+        if core:
+            slots, _, lens = (
+                t[: batch * block_size] for t in monokernel.draft_geometry
+            )
+            draft_core = (slots, reads, lens)
+            monokernel.start_step()
+        fp8 = self.config.decode_monokernel
+        # The last launch ends with the final norm, unless the confidence head
+        # reads the features before it.
+        join_last = draft_core is not None and confidence_hidden_out is None
         for stage, layer in enumerate(self.layers):
+            window = cache_pool.dspark_kv(stage)
             backend = _WindowAttention(
                 positions,
-                cache_pool.dspark_kv(stage),
+                window,
                 history_slots,
                 block_size,
                 selection,
                 request_indices,
+                _fp8_window(window) if fp8 else None,
+                draft_core,
             )
             h, pre_mix, pending_post, _, _ = layer(
                 h,
@@ -562,12 +692,17 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 image_mask=None,
                 ctx=replace(ctx, attn_backend=backend),
                 pending_post=pending_post,
-                allow_ffn_reduce_fusion=stage + 1 < len(self.layers),
+                allow_ffn_reduce_fusion=stage + 1 < len(self.layers) or join_last,
                 capture_input=False,
                 # The draft has no Engram layers.
                 engram_prefetch=None,
                 **({"gate_rows": gate_rows} if gate_rows is not None else {}),
             )
+        if draft_core is not None:
+            monokernel.finish_step()
+        if isinstance(pending_post, V41HCJoined):
+            # The last launch ended with the final norm.
+            return pending_post.x.reshape(batch, block_size, -1)
         if pending_post is not None:
             h = pending_post.finish(h)
         if confidence_hidden_out is None:
@@ -618,6 +753,8 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
     # Match the target-only blacklist: proposals stay unmasked; target verify
     # still rejects them through the target's masked distribution.
     logits_processor_cls = LogitsProcessor
+    # Its head's E4M3 copy comes with the target's head (set_embed_and_head).
+    fp8_head = False
 
     supports_draft_eplb = True
 
@@ -668,6 +805,10 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
     def set_embed_and_head(self, embed, head) -> None:
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
+        if current_platform().is_amd:
+            # The block logits stream the head shard every step: an E4M3 copy
+            # with a scale a row halves the bytes (local_base_logits).
+            self.lm_head.fp8_weight, self.lm_head.fp8_scale = v41_fp8_rows(head)
 
     def checkpoint_weight_name_filter(self, name: str) -> bool:
         return name.removeprefix("model.").startswith("mtp.")

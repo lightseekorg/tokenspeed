@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.ops.metadata.synthetic_lengths import draw_synthetic_lengths
 from tokenspeed_kernel.ops.sampling import (
     sample_synthetic_targets,
     write_synthetic_verify_outputs,
@@ -289,6 +290,12 @@ class SamplingBackend(ABC):
             if not self._synthetic_is_integer:
                 self._synthetic_coins = torch.empty(
                     (config.max_bs,), device=config.device
+                )
+                # On CUDA one launch draws a step's lengths
+                # (draw_synthetic_lengths), keyed by the seed and this counter.
+                self._synthetic_seed = config.random_seed
+                self._synthetic_step = torch.zeros(
+                    (1,), dtype=torch.int32, device=config.device
                 )
 
         # The admission whose sampling state was prepared in each slot.
@@ -794,6 +801,9 @@ class SamplingBackend(ABC):
         synthetic_state = (
             synthetic_generator.get_state() if synthetic_generator is not None else None
         )
+        synthetic_step = (
+            None if self._synthetic_is_integer else self._synthetic_step.clone()
+        )
         try:
             self._prepare_synthetic_acceptance()
             if self._prefill_state is not None:
@@ -806,6 +816,8 @@ class SamplingBackend(ABC):
         finally:
             if synthetic_state is not None:
                 synthetic_generator.set_state(synthetic_state)
+            if synthetic_step is not None:
+                self._synthetic_step.copy_(synthetic_step)
 
     def _prepare_synthetic_acceptance(self) -> None:
         if self._synthetic_lengths is None:
@@ -814,6 +826,16 @@ class SamplingBackend(ABC):
             self._synthetic_lengths.fill_(self._synthetic_floor)
             return
         # Refill outside capture, like the rejection sampler's coin buffers.
+        if self._synthetic_lengths.is_cuda:
+            # One launch, keyed by a device step counter: no host state.
+            draw_synthetic_lengths(
+                self._synthetic_lengths,
+                self._synthetic_step,
+                self._synthetic_seed,
+                self._synthetic_frac,
+                self._synthetic_floor,
+            )
+            return
         # A private device generator avoids host copies and global RNG state.
         self._synthetic_coins.uniform_(generator=self._synthetic_generator)
         torch.lt(

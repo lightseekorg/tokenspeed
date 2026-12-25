@@ -3938,6 +3938,7 @@ def _dspark_block_kernel(
     HC_P2: tl.constexpr,
     WIDTH_P2: tl.constexpr,
     enable_pdl: tl.constexpr,
+    READS=None,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
@@ -3969,13 +3970,22 @@ def _dspark_block_kernel(
     column = tl.arange(0, WIDTH_P2)
     history = column < WINDOW
     in_width = column < WIDTH
-    hidden = tl.load(HISTORY + request * H0 + column, history, -1) < 0
+    history_slot = tl.load(HISTORY + request * H0 + column, history, -1)
+    hidden = history_slot < 0
     value = tl.where(history & hidden, -1, request * WIDTH + column).to(tl.int32)
     tl.store(
         INDICES + token[:, None] * WIDTH + column[None, :],
         tl.broadcast_to(value[None, :], (BLOCK_P2, WIDTH_P2)),
         in_block[:, None] & in_width[None, :],
     )
+    if READS is not None:
+        # Cache reads: the request's history slots, then its block rows.
+        read = tl.where(history, history_slot, request * BLOCK + column - WINDOW)
+        tl.store(
+            READS + token[:, None] * WIDTH + column[None, :],
+            tl.broadcast_to(read.to(tl.int32)[None, :], (BLOCK_P2, WIDTH_P2)),
+            in_block[:, None] & in_width[None, :],
+        )
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -3991,7 +4001,14 @@ def _dspark_block_kernel(
     priority=Priority.PORTABLE,
 )
 def triton_dsv41_dspark_block(
-    bonus, start_pos, history_slots, noise_token, rows_per_page, hc_mult, block_size
+    bonus,
+    start_pos,
+    history_slots,
+    noise_token,
+    rows_per_page,
+    hc_mult,
+    block_size,
+    reads=None,
 ):
     requests, window = history_slots.shape
     device = bonus.device
@@ -4034,6 +4051,7 @@ def triton_dsv41_dspark_block(
             HC_P2=triton.next_power_of_2(hc_mult),
             WIDTH_P2=triton.next_power_of_2(window + block_size),
             enable_pdl=enable_pdl,
+            READS=reads,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )

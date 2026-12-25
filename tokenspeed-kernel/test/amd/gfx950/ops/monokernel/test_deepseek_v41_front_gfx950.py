@@ -232,13 +232,10 @@ class _Front:
         entry_ops=None,
         iq_scale=0.0,
         compress_dims=(0, 0.0, 0.0),
+        rank=0,
     ):
         scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
-        layer.launch_gluon_deepseek_v41_front_gfx950(
-            plan,
-            scratch,
-            torch.full((1,), STEP, dtype=torch.int32, device="cuda"),
-            LAYER,
+        front_args = layer.FrontArgs(
             (
                 self.x8,
                 self.x8s,
@@ -256,17 +253,28 @@ class _Front:
                 self.qc,
                 self.qs,
             ),
-            index_ops,
-            select[0],
-            compress,
-            entry_ops,
             self.swa.stride(0),
             PAGES,
             EPS,
             EPS,
+            index_ops,
+            select[0],
+            compress,
+            entry_ops,
+            None,
             iq_scale,
             select[1],
             compress_dims,
+        )
+        layer.launch_gluon_deepseek_v41_layer_gfx950(
+            plan,
+            scratch,
+            torch.full((1,), STEP, dtype=torch.int32, device="cuda"),
+            LAYER,
+            None,
+            0,
+            rank,
+            front_args,
             None,
             None,
         )
@@ -372,29 +380,34 @@ def _check_index_query(f, x, weights, out, scale):
 # KV sources pick from their own rows (full, ratio 2), the candidate
 # source also its candidate blocks (produce), a Reindex source from them.
 @pytest.mark.parametrize(
-    "kind,rows,group",
+    "kind,rows,group,owners,rank,vis",
     [
-        ("full", 1, 1),
-        ("full", 6, 6),
-        ("full", 24, 6),
-        ("full", 48, 6),
-        ("produce", 6, 6),
-        ("produce", 48, 6),
-        ("reindex", 1, 1),
-        ("reindex", 24, 6),
-        ("reindex", 48, 6),
+        ("full", 1, 1, 1, 0, 20000),
+        ("full", 6, 6, 1, 0, 20000),
+        ("full", 24, 6, 1, 0, 20000),
+        ("full", 48, 6, 1, 0, 20000),
+        ("produce", 6, 6, 1, 0, 20000),
+        ("produce", 48, 6, 1, 0, 20000),
+        ("reindex", 1, 1, 1, 0, 20000),
+        ("reindex", 24, 6, 1, 0, 20000),
+        ("reindex", 48, 6, 1, 0, 20000),
+        ("full", 24, 6, 4, 2, 280000),
+        ("full", 48, 6, 4, 1, 280000),
+        ("produce", 48, 6, 4, 3, 280000),
     ],
 )
-def test_index_front_matches_regular_selection(kind, rows, group):
+def test_index_front_matches_regular_selection(kind, rows, group, owners, rank, vis):
     """Check an index front against the regular selection.
 
     iqb, iqw and the selection (isc, isl, ibm, ibs, imr) against the
     regular indexer query and index_topk (the gfx950 CSA2 scorer, its
-    selects and the global slots) from the launch's own query.
+    selects and the global slots) from the launch's own query. With
+    ``owners`` > 1, rank ``rank``'s share of a split selection (its
+    requests' rows); past 8192 scored keys a chunk, a chunk's select runs
+    from memory.
     """
     g = torch.Generator().manual_seed(23 + rows)
     ratio = 2 if kind == "full" else 1
-    vis = 20000
     # The index cache: random MXFP4 rows, exponents near 1 (page-planar: a
     # page's 64 rows of codes, then their exponents).
     W = (vis + 63) // 64 + 8
@@ -447,10 +460,11 @@ def test_index_front_matches_regular_selection(kind, rows, group):
     scale = 128**-0.5 * 32**-0.5
     iq, iqs, iqw = out
     f.launch(
-        layer.front_plan(FLASH_TP4, rows, group, kind, 0, False, False),
+        layer.front_plan(FLASH_TP4, rows, group, kind, 0, False, False, owners),
         index_ops=(x, *weights, iq, iqs.view(torch.uint8), iqw),
-        select=monokernel_gluon._select_ops(select, out, rows),
+        select=monokernel_gluon._select_ops(select, out, rows, rows // owners),
         iq_scale=scale,
+        rank=rank,
     )
     _check_index_query(f, x, weights, out, scale)
     want = (
@@ -478,8 +492,16 @@ def test_index_front_matches_regular_selection(kind, rows, group):
         None,
         slots=SelectionSlots(want_slots, positions, requests, block_table, ratio, P),
     )
-    assert torch.equal(select.lens_out, want[1])
-    for r in range(rows):
+    run = min(group, rows // owners)
+    own = torch.tensor(
+        [r for r in range(rows) if r // run % owners == rank], dtype=torch.long
+    )
+    other = torch.tensor(
+        [r for r in range(rows) if r // run % owners != rank], dtype=torch.long
+    )
+    assert torch.equal(select.lens_out[own], want[1][own])
+    assert bool((select.lens_out[other] == -7).all())
+    for r in own.tolist():
         n = int(want[1][r])
         got_rows = select.rows_out[r, :n]
         # Position-sorted, as the regular selection.
@@ -488,13 +510,18 @@ def test_index_front_matches_regular_selection(kind, rows, group):
         assert bool((select.rows_out[r, n:] == -1).all())
     # The slots of the rows both picked.
     got_slots = dict(
-        zip(select.rows_out.flatten().tolist(), select.slots_out.flatten().tolist())
+        zip(
+            select.rows_out[own].flatten().tolist(),
+            select.slots_out[own].flatten().tolist(),
+        )
     )
-    want_by_row = dict(zip(want[0].flatten().tolist(), want_slots.flatten().tolist()))
+    want_by_row = dict(
+        zip(want[0][own].flatten().tolist(), want_slots[own].flatten().tolist())
+    )
     assert all(want_by_row[k] == v for k, v in got_slots.items() if k >= 0)
     if kind == "produce":
-        assert torch.equal(select.block_lens, want[3])
-        for r in range(rows):
+        assert torch.equal(select.block_lens[own], want[3][own])
+        for r in own.tolist():
             n = int(want[3][r])
             assert set(select.blocks_out[r, :n].tolist()) == set(
                 want[2][r, :n].tolist()

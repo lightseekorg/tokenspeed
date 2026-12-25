@@ -196,6 +196,132 @@ def fused_decode_input_prep(
     )
 
 
+@triton.jit(
+    do_not_specialize=[
+        "mrope_stride",
+        "batch_size",
+        "uniform_input_length",
+        "max_tokens",
+        "max_bs",
+        "state_pad",
+    ]
+)
+def fused_decode_stage_kernel(
+    # Inputs
+    req_pool_indices_ptr,  # [max_bs], tail 0
+    valid_cache_lengths_ptr,  # [req_pool_size+1]
+    # Outputs
+    positions_ptr,  # [max_tokens]
+    seq_lens_ptr,  # [max_bs]
+    state_write_ptr,  # [max_bs]
+    input_lengths_ptr,  # [max_tokens]
+    input_ids_ptr,  # [max_tokens]
+    mrope_ptr,  # [3, max_tokens]
+    mrope_stride,
+    # Scalars
+    batch_size,
+    uniform_input_length,
+    max_tokens,
+    max_bs,
+    state_pad,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """fused_decode_input_prep_kernel's positions and seq_lens, the state
+    write rows and input lengths of a uniform decode, and the padding tails
+    of every buffer the step's tape scrubs, in one launch.
+
+    Program p covers elements [p BLOCK_SIZE, (p + 1) BLOCK_SIZE) of the
+    token buffers (max_tokens) and of the request buffers (max_bs).
+    """
+    offs = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    total = batch_size * uniform_input_length
+    tokens = offs < max_tokens
+    active = offs < total
+    row = offs // uniform_input_length
+    pool_idx = tl.load(req_pool_indices_ptr + row, mask=active, other=0)
+    cache_start = tl.load(valid_cache_lengths_ptr + pool_idx, mask=active, other=0)
+    positions = tl.where(active, cache_start + offs - row * uniform_input_length, 0)
+    tl.store(
+        positions_ptr + offs,
+        positions.to(positions_ptr.dtype.element_ty),
+        mask=tokens,
+    )
+    pad = tokens & (offs >= total)
+    tl.store(
+        input_ids_ptr + offs,
+        tl.full([BLOCK_SIZE], 1, input_ids_ptr.dtype.element_ty),
+        mask=pad,
+    )
+    for k in tl.static_range(3):
+        tl.store(
+            mrope_ptr + k * mrope_stride + offs,
+            tl.zeros([BLOCK_SIZE], mrope_ptr.dtype.element_ty),
+            mask=pad,
+        )
+    lengths = tl.where(offs < batch_size, uniform_input_length, 0)
+    tl.store(
+        input_lengths_ptr + offs,
+        lengths.to(input_lengths_ptr.dtype.element_ty),
+        mask=tokens,
+    )
+    rows = offs < max_bs
+    live = offs < batch_size
+    pool_row = tl.load(req_pool_indices_ptr + offs, mask=live, other=0)
+    row_start = tl.load(valid_cache_lengths_ptr + pool_row, mask=live, other=0)
+    seq_lens = tl.where(live, row_start + uniform_input_length, 1)
+    tl.store(seq_lens_ptr + offs, seq_lens.to(seq_lens_ptr.dtype.element_ty), mask=rows)
+    state_rows = tl.where(live, pool_row, state_pad)
+    tl.store(
+        state_write_ptr + offs,
+        state_rows.to(state_write_ptr.dtype.element_ty),
+        mask=rows,
+    )
+
+
+def fused_decode_stage(
+    req_pool_indices: torch.Tensor,  # [max_bs], tail 0
+    valid_cache_lengths: torch.Tensor,  # [req_pool_size+1]
+    positions: torch.Tensor,  # [max_tokens]
+    seq_lens: torch.Tensor,  # [max_bs]
+    state_write_req_pool_indices: torch.Tensor,  # [max_bs]
+    input_lengths: torch.Tensor,  # [max_tokens]
+    input_ids: torch.Tensor,  # [max_tokens]
+    mrope_positions: torch.Tensor,  # [3, max_tokens]
+    batch_size: int,
+    uniform_input_length: int,
+    state_pad: int,
+) -> None:
+    """A uniform decode's input prep in one launch: positions and seq_lens
+    (fused_decode_input_prep), each row's state write row and input length,
+    and the padding tails past the live rows (input_ids 1, positions and
+    M-RoPE positions 0, input lengths 0, seq_lens 1, state write rows
+    state_pad). Graph-safe.
+    """
+    max_tokens = positions.shape[0]
+    max_bs = seq_lens.shape[0]
+    if batch_size <= 0 or batch_size * uniform_input_length > max_tokens:
+        raise ValueError("a decode stage needs live rows within the buffers")
+    BLOCK_SIZE = 1024
+    grid = (triton.cdiv(max(max_tokens, max_bs), BLOCK_SIZE),)
+    fused_decode_stage_kernel[grid](
+        req_pool_indices,
+        valid_cache_lengths,
+        positions,
+        seq_lens,
+        state_write_req_pool_indices,
+        input_lengths,
+        input_ids,
+        mrope_positions,
+        mrope_positions.stride(0),
+        batch_size,
+        uniform_input_length,
+        max_tokens,
+        max_bs,
+        state_pad,
+        BLOCK_SIZE=BLOCK_SIZE,
+    )
+
+
 @triton.jit(do_not_specialize=["max_draft_prefix"])
 def dflash_prepare_decode_kernel(
     output_tokens_ptr,

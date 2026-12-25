@@ -36,14 +36,18 @@ from tokenspeed_kernel.signature import format_signatures
 if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     # The package defines its dataclasses before it imports this module.
     from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import CompressorWrite
-    from tokenspeed_kernel_amd._extern import extern_compile_options
-    from tokenspeed_kernel_amd._triton import compile_ahead
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
         _extract_gluon_raw_s,
         _extract_gluon_raw_w,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        context as _dsv41_context,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
         dims as _dsv41_dims,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        embed as _dsv41_embed,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
         front as _dsv41_front,
@@ -58,7 +62,13 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         layer as _dsv41_layer,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        plain as _dsv41_plain,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
         seam as _dsv41_seam,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+        walk as _dsv41_walk,
     )
 
     _GFX950 = CapabilityRequirement(
@@ -76,9 +86,11 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         "routed_scale": _dsv41_dims.ROUTED_SCALE,
         # Plain SwiGLU: the MoE layer leaves alpha and beta unset.
         "swiglu": (None, _dsv41_dims.SWIGLU_LIMIT, None),
-        "top_k": _dsv41_dims.TOP_K,
         "hash_routing": False,
     }
+    # The routed experts and the routes a row: the target's, or its DSpark
+    # draft's.
+    _ROUTING = ((_dsv41_dims.EXPERTS, _dsv41_dims.TOP_K), (128, 3))
 
     @dataclass(frozen=True)
     class _Weights:
@@ -108,7 +120,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         # wkv_s, qw, kw) and its epsilon, or None.
         engram: tuple | None
         engram_eps: float
-        # The output projections (woa, wob, wob_s), or None.
+        # The output projections (woa E4M3 codes and UE8M0 exponents, wob,
+        # wob_s), or None.
         head: tuple | None
 
     @dataclass(frozen=True)
@@ -131,6 +144,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         blocks_out: torch.Tensor
         block_lens: torch.Tensor
         group: int
+        split: bool = False
 
     def _require(cond: bool, what: str) -> None:
         if not cond:
@@ -145,7 +159,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         w13, s13, w2, s2 = t["shared"]
         H = norm.shape[0]
         inter = w13.shape[0] // 2
-        E = _dsv41_dims.EXPERTS
+        E = gate.shape[0]
+        top_k = t["constants"]["top_k"]
+        _require((E, top_k) in _ROUTING, f"{E} routed experts, top {top_k}")
         _require(fn.dtype == torch.float32 and fn.shape == (24, 4 * H), "hc_fn")
         _require(scale.dtype == torch.float32 and scale.shape == (3,), "hc_scale")
         _require(base.dtype == torch.float32 and base.shape == (24,), "hc_base")
@@ -214,7 +230,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                     "the attention entry's mixes",
                 )
         return _Weights(
-            dims=_dsv41_dims.Dims(hidden=H, inter=inter, world=world),
+            dims=_dsv41_dims.Dims(
+                hidden=H, inter=inter, world=world, experts=E, top_k=top_k
+            ),
             hc=(fn, scale, base),
             norm_ops=(norm,),
             router_ops=(gate, bias),
@@ -433,7 +451,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             norm,
             wk,
             k_norm,
-            torch.empty(rows, 512 * ratio, dtype=torch.float32, device=x.device),
+            # cpj's K split planes (compress.KSPLIT).
+            torch.empty(5 * rows, 512 * ratio, dtype=torch.float32, device=x.device),
             comp.active.view(torch.uint8),
             comp.pair_positions,
             comp.pair_requests,
@@ -458,11 +477,15 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             comp.idx.stride(0),
         )
 
-    def _select_ops(select, index_out, rows: int) -> tuple[tuple, tuple]:
+    def _select_ops(
+        select, index_out, rows: int, own: int | None = None
+    ) -> tuple[tuple, tuple]:
         """Return index.SelectOps's fields for an IndexSelection.
 
         ``index.SelectOps``'s fields (its constants apart) for an
-        ``IndexSelection``, with fresh scratch.
+        ``IndexSelection``, with fresh scratch. ``own``: the rows a rank
+        selects (the rows a chunk count, ``index.chunks``, comes from;
+        ``rows`` when None).
         """
         _require(
             select.kind in ("full", "produce", "reindex")
@@ -513,7 +536,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             width = cand.shape[1] * 8
         else:
             width = table.shape[1] * 64
-        c = _dsv41_index.chunks(rows)
+        c = _dsv41_index.chunks(rows if own is None else own)
         produce = select.kind == "produce"
         blocks = select.blocks_out
         ops = (
@@ -569,7 +592,32 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             and all(t.is_contiguous() for t in (woa, wob, wob_s)),
             "output projections",
         )
-        return (woa, wob, wob_s)
+        return (*_e4m3_groups(woa), wob, wob_s)
+
+    def _e4m3_groups(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return BF16 ``w [..., K]`` as E4M3 codes and UE8M0 exponents.
+
+        Group-32 E4M3 codes ``[..., K]`` and UE8M0 exponents ``[..., K /
+        32]`` of BF16 ``w`` that dequantize to it exactly: a group's
+        exponent is the smallest whose scale brings the group's largest
+        magnitude within 448. A checkpoint's FP8 weights, dequantized by
+        power-of-two scales, come back exactly.
+
+        Raises:
+            ValueError: A weight is no E4M3 code times its group's scale.
+        """
+        x = w.float().view(*w.shape[:-1], w.shape[-1] // 32, 32)
+        amax = x.abs().amax(dim=-1)
+        bits = (amax / 448.0).view(torch.int32)
+        e = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+        e = torch.where(amax > 0, e, torch.full_like(e, 127))
+        scale = (e << 23).view(torch.float32)
+        codes = (x / scale[..., None]).to(torch.float8_e4m3fn)
+        _require(
+            torch.equal((codes.float() * scale[..., None]).bfloat16(), w.view_as(x)),
+            "wo_a's BF16 weights are not E4M3 codes of group-32 power-of-two scales",
+        )
+        return codes.view(w.shape).contiguous(), e.to(torch.uint8).contiguous()
 
     def _core_ops(core: tuple) -> tuple[tuple, tuple[int, int]]:
         """Return core.CoreOps's fields and the core's widths.
@@ -670,166 +718,60 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         are res'', the next attention mixes and input."""
         return (residual_out, *w.tail, *outs)
 
-    @register_kernel(
-        "monokernel",
-        "deepseek_v41_ffn_prepare",
-        name="gluon_deepseek_v41_ffn_prepare_gfx950",
-        solution="gluon",
-        capability=_GFX950,
-        signatures=_SIGNATURES,
-        priority=Priority.SPECIALIZED,
-        traits=_TRAITS,
-    )
-    def gluon_deepseek_v41_ffn_prepare_gfx950(
-        tensors: dict[str, Any], max_rows: int, world: int
-    ) -> tuple[_Weights, int, int, int]:
-        """Check and pack a layer's FFN weights for the gfx950 launch.
-
-        Args:
-            tensors: The layer's weights by role (see prepare_deepseek_v41_ffn).
-            max_rows: The most token rows a launch will serve.
-            world: Ranks of the tensor-parallel group.
-
-        Returns:
-            The packed weights (the weights are referenced, not copied), the
-            int64 mailbox pairs the widest FFN launch needs, those of the
-            widest attention front (0 without one), and the most rows of a
-            launch that writes the next layer's Engram.
-
-        Raises:
-            ValueError: A weight or model constant does not match the kernel.
-        """
-        weights = _pack(tensors, world)
-        # Every row count lays the mailbox out alike; the widest needs the most.
-        proj = weights.head is not None
-        plan = _dsv41_layer.ffn_plan(
-            weights.dims, max_rows, 1, weights.tail is not None, proj, None, False
-        )
-        # Every FFN plan lays the mailbox out alike (``ffn_plan``).
-        front_pairs = 0
-        if weights.front is not None:
-            # An index source's front has the selection's regions too.
-            front_pairs = _dsv41_layer.front_plan(
-                weights.dims,
-                max_rows,
-                1,
-                "produce" if weights.index is not None else None,
-                weights.compress_dims[0],
-                weights.entry is not None,
-                False,
-            ).scratch_pairs
-        return weights, plan.scratch_pairs, front_pairs, _dsv41_layer.ENGRAM_MAX_ROWS
-
-    @register_kernel(
-        "monokernel",
-        "deepseek_v41_ffn_decode",
-        name="gluon_deepseek_v41_ffn_gfx950",
-        solution="gluon",
-        capability=_GFX950,
-        signatures=_SIGNATURES,
-        priority=Priority.SPECIALIZED,
-        traits=_TRAITS,
-    )
-    def gluon_deepseek_v41_ffn_gfx950(
+    def _ffn_args(
         weights: _Weights,
         attn_part: torch.Tensor,
         residual: torch.Tensor,
         post: torch.Tensor,
         comb: torch.Tensor,
         pre: torch.Tensor,
-        residual_out: torch.Tensor,
-        pre_out: torch.Tensor,
-        post_out: torch.Tensor,
-        comb_out: torch.Tensor,
+        outs: tuple,
         out: torch.Tensor,
-        scratch: torch.Tensor,
-        step: torch.Tensor,
-        layer_index: int,
-        parity: int,
-        bases: torch.Tensor,
-        rank: int,
         proj: bool,
         core: tuple | None,
-        tail_outputs: tuple | None = None,
-        engram: tuple | None = None,
-    ) -> None:
-        """Launch the FFN half of one layer for one decode step on this rank.
+        tail_outputs: tuple | None,
+        engram: tuple | None,
+    ) -> tuple[tuple, Any]:
+        """Check a launch's FFN operands.
 
-        The arguments are those of deepseek_v41_ffn_decode, with the packed
-        weights in place of the layer. The launch writes residual_out,
-        pre_out, post_out, comb_out and out (or, with tail_outputs, the next
-        layer's attention boundary), and it exchanges partials with the other
-        ranks through scratch. With proj, attn_part is the attention output
-        and the launch runs wo_a and wo_b first; with core as well, the
-        launch starts with the attention core from the rotated query.
+        Returns the FFN plan's (tail, core widths, Engram tail) and the
+        launch's ``FfnArgs``; ``outs`` are residual_out, pre_out, post_out
+        and comb_out.
         """
         tail = tail_outputs is not None
         _require(not tail or weights.tail is not None, "no next layer's boundary")
         _require(not proj or weights.head is not None, "no output projections")
         _require(core is None or proj, "the attention core feeds the projections")
-        core_ops = None
-        widths = None
-        if core is not None:
-            core_ops, widths = _core_ops(core)
         _require(
             engram is None or (tail and weights.engram is not None),
             "the next layer's Engram write",
         )
-        plan = _dsv41_layer.ffn_plan(
-            weights.dims,
-            attn_part.shape[0],
-            1,
-            tail,
-            proj=proj,
-            core_widths=widths,
-            engram_tail=engram is not None,
-        )
+        core_ops = None
+        widths = None
+        if core is not None:
+            core_ops, widths = _core_ops(core)
         head_ops = None
         if proj:
             head_ops = (attn_part, attn_part.stride(0), *weights.head)
-        _dsv41_layer.launch_gluon_deepseek_v41_ffn_gfx950(
-            plan,
-            scratch=scratch,
-            step=step,
-            layer=layer_index,
-            bases=bases,
-            parity=parity,
-            rank=rank,
-            seam_ops=_seam_ops(
-                weights,
-                attn_part,
-                residual,
-                post,
-                comb,
-                pre,
-                (residual_out, pre_out, post_out, comb_out),
-            ),
-            norm_ops=weights.norm_ops,
-            router_ops=weights.router_ops,
-            shared_ops=weights.shared_ops,
-            expert_ops=_expert_ops(weights, out),
-            trace_buf=None,
-            tail_ops=(_tail_ops(weights, residual_out, tail_outputs) if tail else None),
-            head_ops=head_ops,
-            core_ops=core_ops,
-            engram_ops=(
+        residual_out = outs[0]
+        args = _dsv41_layer.FfnArgs(
+            _seam_ops(weights, attn_part, residual, post, comb, pre, outs),
+            weights.norm_ops,
+            weights.router_ops,
+            weights.shared_ops,
+            _expert_ops(weights, out),
+            _tail_ops(weights, residual_out, tail_outputs) if tail else None,
+            head_ops,
+            core_ops,
+            (
                 None
                 if engram is None
                 else _engram_ops(weights, engram, residual_out, attn_part.shape[0])
             ),
         )
+        return (tail, widths, engram is not None), args
 
-    @register_kernel(
-        "monokernel",
-        "deepseek_v41_front_decode",
-        name="gluon_deepseek_v41_front_gfx950",
-        solution="gluon",
-        capability=_GFX950,
-        signatures=_SIGNATURES,
-        priority=Priority.SPECIALIZED,
-        traits=_TRAITS,
-    )
-    def gluon_deepseek_v41_front_gfx950(
+    def _front_args(
         weights: _Weights,
         x8: torch.Tensor,
         x8s: torch.Tensor,
@@ -839,26 +781,18 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         q_out: torch.Tensor,
         qc_out: torch.Tensor,
         qs_out: torch.Tensor,
-        scratch: torch.Tensor,
-        step: torch.Tensor,
-        layer_index: int,
         x: torch.Tensor | None,
         index_out: tuple | None,
         select: Any,
         compress: Any,
         entry: tuple | None,
         mixes: tuple | None,
-    ) -> None:
-        """Launch one layer's attention front for one decode step.
+        swa_null_page: bool = True,
+    ) -> tuple[tuple, Any]:
+        """Check a launch's front operands.
 
-        Launch one layer's attention front for one decode step on this
-        rank: the rotated query to q_out, its normed latent's E4M3 codes and
-        exponents to qc_out and qs_out, and the rows' SWA records into swa;
-        with index_out, the indexer's packed query and head weights from the
-        BF16 input x, and the select's top-k selection; with entry, x8 and
-        x8s (and x) from the residual streams first. The arguments are those
-        of deepseek_v41_front_decode, with the packed weights in place of the
-        layer.
+        Returns the front plan's (chain, selection kind, compressor ratio,
+        entered, mixes) and the launch's ``FrontArgs``.
         """
         _require(entry is None or weights.entry is not None, "no attention entry")
         _require(weights.front is not None, "no attention front")
@@ -873,15 +807,6 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         wqkv, wqkv_s, q_norm, kv_norm, wqb, wqb_s, cos_sin = weights.front
         rows = x8.shape[0]
         chain = 1 if select is None or rows % select.group else select.group
-        plan = _dsv41_layer.front_plan(
-            weights.dims,
-            rows,
-            chain,
-            None if select is None else select.kind,
-            0 if compress is None else weights.compress_dims[0],
-            entry is not None,
-            mixes is not None,
-        )
         index_ops = None
         select_ops, select_dims = None, (-1, 1)
         compress_ops = None
@@ -942,14 +867,26 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 "the indexer query's operands",
             )
             index_ops = (x, *weights.index, iq, iqs.view(torch.uint8), iqw)
-            select_ops, select_dims = _select_ops(select, index_out, rows)
+            # A split selection's rank selects its requests' rows: its
+            # chunks a row are those of that count (index.stages).
+            owners = (
+                _dsv41_index.split_owners(rows, chain, weights.dims.world)
+                if select.split
+                else 1
+            )
+            select_ops, select_dims = _select_ops(
+                select, index_out, rows, rows // owners
+            )
             if compress is not None:
                 compress_ops = _compress_ops(weights, compress, x, rows)
-        _dsv41_layer.launch_gluon_deepseek_v41_front_gfx950(
-            plan,
-            scratch,
-            step,
-            layer_index,
+        plan_args = (
+            chain,
+            None if select is None else select.kind,
+            0 if compress is None else weights.compress_dims[0],
+            entry is not None,
+            mixes is not None,
+        )
+        args = _dsv41_layer.FrontArgs(
             (
                 x8,
                 x8s,
@@ -967,19 +904,310 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 qc_out,
                 qs_out,
             ),
+            swa.stride(0),
+            swa.shape[0] if swa_null_page else -swa.shape[0],
+            *weights.front_eps,
             index_ops,
             select_ops,
             compress_ops,
             entry_ops,
-            swa.stride(0),
-            swa.shape[0],
-            *weights.front_eps,
+            mixes,
             weights.index_scale,
             select_dims,
             weights.compress_dims,
-            None,
-            mixes,
         )
+        return plan_args, args
+
+    @register_kernel(
+        "monokernel",
+        "deepseek_v41_ffn_prepare",
+        name="gluon_deepseek_v41_ffn_prepare_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits=_TRAITS,
+    )
+    def gluon_deepseek_v41_ffn_prepare_gfx950(
+        tensors: dict[str, Any], max_rows: int, world: int
+    ) -> tuple[_Weights, int, int]:
+        """Check and pack a layer's weights for the gfx950 launches.
+
+        Args:
+            tensors: The layer's weights by role (see prepare_deepseek_v41_ffn).
+            max_rows: The most token rows a launch will serve.
+            world: Ranks of the tensor-parallel group.
+
+        Returns:
+            The packed weights (the weights are referenced, not copied), the
+            int64 mailbox pairs the widest launch needs, and the most rows
+            of a launch that writes the next layer's Engram.
+
+        Raises:
+            ValueError: A weight or model constant does not match the kernel.
+        """
+        weights = _pack(tensors, world)
+        # Every plan lays the mailbox out alike (``ffn_plan``, also a
+        # layer's); the widest needs the most.
+        proj = weights.head is not None
+        plan = _dsv41_layer.ffn_plan(
+            weights.dims, max_rows, 1, weights.tail is not None, proj, None, False
+        )
+        return weights, plan.scratch_pairs, _dsv41_layer.ENGRAM_MAX_ROWS
+
+    @register_kernel(
+        "monokernel",
+        "deepseek_v41_ffn_decode",
+        name="gluon_deepseek_v41_ffn_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits=_TRAITS,
+    )
+    def gluon_deepseek_v41_ffn_gfx950(
+        weights: _Weights,
+        attn_part: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        pre: torch.Tensor,
+        residual_out: torch.Tensor,
+        pre_out: torch.Tensor,
+        post_out: torch.Tensor,
+        comb_out: torch.Tensor,
+        out: torch.Tensor,
+        scratch: torch.Tensor,
+        step: torch.Tensor,
+        layer_index: int,
+        parity: int,
+        bases: torch.Tensor,
+        rank: int,
+        proj: bool,
+        core: tuple | None,
+        tail_outputs: tuple | None = None,
+        engram: tuple | None = None,
+        warmup: bool = False,
+    ) -> None:
+        """Launch the FFN half of one layer for one decode step on this rank.
+
+        The arguments are those of deepseek_v41_ffn_decode, with the packed
+        weights in place of the layer. The launch writes residual_out,
+        pre_out, post_out, comb_out and out (or, with tail_outputs, the next
+        layer's attention boundary), and it exchanges partials with the other
+        ranks through scratch. With proj, attn_part is the attention output
+        and the launch runs wo_a and wo_b first; with core as well, the
+        launch starts with the attention core from the rotated query. With
+        warmup, it only compiles and loads the launch's binary.
+        """
+        (tail, widths, engram_tail), args = _ffn_args(
+            weights,
+            attn_part,
+            residual,
+            post,
+            comb,
+            pre,
+            (residual_out, pre_out, post_out, comb_out),
+            out,
+            proj,
+            core,
+            tail_outputs,
+            engram,
+        )
+        plan = _dsv41_layer.ffn_plan(
+            weights.dims,
+            attn_part.shape[0],
+            1,
+            tail,
+            proj=proj,
+            core_widths=widths,
+            engram_tail=engram_tail,
+        )
+        _dsv41_layer.launch_gluon_deepseek_v41_layer_gfx950(
+            plan,
+            scratch,
+            step,
+            layer_index,
+            bases,
+            parity,
+            rank,
+            None,
+            args,
+            None,
+            warmup,
+        )
+
+    @register_kernel(
+        "monokernel",
+        "deepseek_v41_layer_decode",
+        name="gluon_deepseek_v41_layer_decode_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits=_TRAITS,
+    )
+    def gluon_deepseek_v41_layer_decode_gfx950(
+        weights: _Weights,
+        x8: torch.Tensor,
+        x8s: torch.Tensor,
+        positions: torch.Tensor,
+        slots: torch.Tensor,
+        swa: torch.Tensor,
+        q_out: torch.Tensor,
+        qc_out: torch.Tensor,
+        qs_out: torch.Tensor,
+        x: torch.Tensor | None,
+        index_out: tuple | None,
+        select: Any,
+        compress: Any,
+        entry: tuple | None,
+        mixes: tuple | None,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        pre: torch.Tensor,
+        residual_out: torch.Tensor,
+        pre_out: torch.Tensor,
+        post_out: torch.Tensor,
+        comb_out: torch.Tensor,
+        out: torch.Tensor,
+        core: tuple,
+        scratch: torch.Tensor,
+        step: torch.Tensor,
+        layer_index: int,
+        parity: int,
+        bases: torch.Tensor,
+        rank: int,
+        tail_outputs: tuple | None = None,
+        engram: tuple | None = None,
+        warmup: bool = False,
+        fold: tuple[bool, bool] = (False, False),
+        swa_null_page: bool = True,
+        token: tuple[bool, bool, int] = (False, False, 0),
+        advance: bool = False,
+    ) -> bool:
+        """Launch one decoder layer for one decode step on this rank.
+
+        The arguments are those of deepseek_v41_layer_decode, with the
+        packed weights in place of the layer: the front's, then the FFN
+        launch's from the rotated query (q_out, core's first operand). With
+        warmup, it only compiles and loads the launch's binary.
+        """
+        _require(
+            core[0].data_ptr() == q_out.data_ptr(),
+            "the attention core reads the front's rotated query",
+        )
+        (chain, kind, ratio, entered, with_mixes), front_args = _front_args(
+            weights,
+            x8,
+            x8s,
+            positions,
+            slots,
+            swa,
+            q_out,
+            qc_out,
+            qs_out,
+            x,
+            index_out,
+            select,
+            compress,
+            entry,
+            mixes,
+            swa_null_page,
+        )
+        (tail, widths, engram_tail), ffn_args = _ffn_args(
+            weights,
+            q_out,
+            residual,
+            post,
+            comb,
+            pre,
+            (residual_out, pre_out, post_out, comb_out),
+            out,
+            True,
+            core,
+            tail_outputs,
+            engram,
+        )
+        plan = _dsv41_layer.layer_plan(
+            weights.dims,
+            q_out.shape[0],
+            chain,
+            kind,
+            ratio,
+            entered,
+            with_mixes,
+            tail,
+            engram_tail,
+            widths,
+            select is not None and select.split,
+            *token,
+        )
+        # A plain layer (no selection, compressor, entry or Engram write; the
+        # next boundary in the launch) runs the plain layer's own kernel.
+        plain = kind is None and ratio == 0 and not entered and tail and not engram_tail
+        if any(fold):
+            # An entered launch folds out only (its front starts from the
+            # residual, not a folded boundary).
+            _require(
+                not engram_tail and not (entered and fold[0]) and (tail or not fold[1]),
+                "an Engram-writing launch does not fold its attention norm, "
+                "nor an entered one in",
+            )
+            plan = _dsv41_layer.fold_plan(plan, *fold)
+        # A plain layer's launch moves the step on as it ends.
+        advanced = advance and plain
+        if advanced:
+            plan = _dsv41_layer.advance_plan(plan)
+        _dsv41_layer.launch_gluon_deepseek_v41_layer_gfx950(
+            plan,
+            scratch,
+            step,
+            layer_index,
+            bases,
+            parity,
+            rank,
+            front_args,
+            ffn_args,
+            None,
+            warmup,
+            _dsv41_plain.gluon_deepseek_v41_plain_gfx950 if plain else None,
+        )
+        return advanced
+
+    def _ffn_placeholders(weights: _Weights, rows: int, device, tail, engram_tail):
+        """Placeholder FFN operands of a launch of ``rows`` rows: the
+        residual, post, comb, pre, the outputs and ``out``, the tail outputs
+        and the Engram inputs (or None)."""
+        H = weights.dims.hidden
+        bf16 = {"dtype": torch.bfloat16, "device": device}
+        f32 = {"dtype": torch.float32, "device": device}
+        res = torch.empty(rows, 4, H, **bf16)
+        mix = torch.empty(rows, 4, **f32)
+        comb = torch.empty(rows, 4, 4, **f32)
+        part = torch.empty(rows, H, **bf16)
+        tail_outputs = None
+        if tail:
+            tail_outputs = (
+                res,
+                mix,
+                mix,
+                comb,
+                part,
+                torch.empty(rows, H, dtype=torch.float8_e4m3fn, device=device),
+                torch.empty(rows, H // 32, dtype=torch.uint8, device=device),
+                part,
+                torch.empty(rows * (H // 32) * 26, **f32),
+            )
+        engram = None
+        if engram_tail:
+            _require(tail and weights.engram is not None, "no next layer's Engram")
+            engram = (
+                torch.empty(rows, 24, dtype=torch.int64, device=device),
+                torch.empty(rows, dtype=torch.bool, device=device),
+            )
+        return (res, mix, comb, mix, res, mix, mix, comb, part), tail_outputs, engram
 
     @register_kernel(
         "monokernel",
@@ -997,11 +1225,10 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         device: torch.device,
         rank: int,
         tail: bool,
-        proj: bool,
-        core_widths: tuple[int, int] | None,
         engram_tail: bool,
     ) -> None:
-        """Compile the launch for rows token rows on rank without running it.
+        """Compile the FFN launch from the attention output partial for
+        rows token rows on rank without running it.
 
         The kernel is compiled from placeholder tensors of the launch's
         dtypes and shapes, so no device memory the launch uses is touched.
@@ -1013,301 +1240,401 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             rank: This rank in the tensor-parallel group.
             tail: Whether the launch ends with the next layer's attention
                 boundary.
-            proj: Whether the launch starts from the attention output.
-            core_widths: The attention core's (window, top-k) widths, for a
-                launch that starts from the rotated query; else None.
             engram_tail: Whether the launch writes the next layer's Engram
                 before its boundary (needs ``tail``, a layer packed with
                 ``engram`` and at most ``_dsv41_layer.ENGRAM_MAX_ROWS``
-                rows); False for every other launch.
+                rows).
         """
-        H = weights.dims.hidden
-        part = torch.empty(rows, H, dtype=torch.bfloat16, device=device)
-        res = torch.empty(rows, 4, H, dtype=torch.bfloat16, device=device)
-        mix = torch.empty(rows, 4, dtype=torch.float32, device=device)
-        comb = torch.empty(rows, 4, 4, dtype=torch.float32, device=device)
-        plan = _dsv41_layer.ffn_plan(
-            weights.dims,
-            rows,
-            1,
-            tail,
-            proj=proj,
-            core_widths=core_widths,
-            engram_tail=engram_tail,
+        ffn, tail_outputs, engram = _ffn_placeholders(
+            weights, rows, device, tail, engram_tail
         )
-        seam_ops = _seam_ops(weights, part, res, mix, comb, mix, (res, mix, mix, comb))
-        core_ops, core_dims = (torch.empty(16, dtype=torch.int64, device=device),), (
-            0,
-            0,
-            0.0,
-        )
-        if core_widths is not None:
-            # Placeholders that specialize as the serving operands do: the
-            # caches' page strides and capacities are multiples of 16.
-            heads = _dsv41_front.local_heads(weights.dims.world)
-            i32 = {"dtype": torch.int32, "device": device}
-            swa = torch.empty(1, 64, 528, dtype=torch.uint8, device=device)
-            glb = torch.empty(1, 64, 288, dtype=torch.uint8, device=device)
-            f32 = torch.empty(64, 64, dtype=torch.float32, device=device)
-            core_ops, _ = _core_ops(
-                (
-                    torch.empty(rows, heads, 512, dtype=torch.bfloat16, device=device),
-                    swa,
-                    torch.empty(rows, core_widths[0], **i32),
-                    torch.empty(rows, **i32),
-                    glb,
-                    torch.empty(rows, core_widths[1], **i32),
-                    torch.empty(rows, **i32),
-                    f32[0],
-                    torch.empty(rows, dtype=torch.int64, device=device),
-                    f32,
-                    512**-0.5,
-                )
-            )
-            core_ops, core_dims = core_ops[:-3], core_ops[-3:]
-        head_ops = _dsv41_layer.unread_head_ops(seam_ops)
-        if proj:
-            heads = _dsv41_front.local_heads(weights.dims.world)
-            attn = torch.empty(rows, heads, 512, dtype=torch.bfloat16, device=device)
-            head_ops = (attn, attn.stride(0), *weights.head)
-        if tail:
-            fn, scale, base = weights.hc
-            tail_ops = (
-                *(res, fn, scale, base, weights.norm_ops[0], res, mix, mix, comb),
-                part,
-                torch.empty(rows, H, dtype=torch.float8_e4m3fn, device=device),
-                torch.empty(rows, H // 32, dtype=torch.uint8, device=device),
-                part,
-                torch.empty(rows * (H // 32) * 26, dtype=torch.float32, device=device),
-            )
-        else:
-            tail_ops = _dsv41_layer.unread_tail_ops(seam_ops, weights.norm_ops)
-        engram_ops, engram_eps = (
-            torch.empty(16, dtype=torch.int64, device=device),
-        ), 0.0
-        if engram_tail:
-            _require(tail and weights.engram is not None, "no next layer's Engram")
-            engram_ops = _engram_ops(
-                weights,
-                (
-                    torch.empty(rows, 24, dtype=torch.int64, device=device),
-                    torch.empty(rows, dtype=torch.bool, device=device),
-                ),
-                res,
-                rows,
-            )
-            engram_ops, engram_eps = engram_ops[:-1], engram_ops[-1]
-        compile_ahead(
-            _dsv41_layer.gluon_deepseek_v41_ffn_gfx950,
+        gluon_deepseek_v41_ffn_gfx950(
+            weights,
+            ffn[-1],
+            *ffn,
             torch.empty(16, dtype=torch.int64, device=device),
             torch.zeros(1, dtype=torch.int32, device=device),
             0,
-            torch.zeros(weights.dims.world, dtype=torch.int64, device=device),
             0,
-            seam_ops,
-            weights.norm_ops,
-            weights.router_ops,
-            weights.shared_ops,
-            _expert_ops(weights, part),
-            tail_ops,
-            head_ops,
-            core_ops,
-            engram_ops,
-            None,
-            plan.key,
+            torch.zeros(weights.dims.world, dtype=torch.int64, device=device),
             rank,
-            _dsv41_layer.RMS_EPS,
-            _dsv41_layer.HC_EPS,
-            core_dims,
-            engram_eps,
-            num_warps=_dsv41_layer.NUM_WARPS,
-            **extern_compile_options(),
+            False,
+            None,
+            tail_outputs,
+            engram,
+            True,
         )
 
     @register_kernel(
         "monokernel",
-        "deepseek_v41_front_compile",
-        name="gluon_deepseek_v41_front_compile_gfx950",
+        "deepseek_v41_layer_compile",
+        name="gluon_deepseek_v41_layer_compile_gfx950",
         solution="gluon",
         capability=_GFX950,
         signatures=_SIGNATURES,
         priority=Priority.SPECIALIZED,
         traits=_TRAITS,
     )
-    def gluon_deepseek_v41_front_compile_gfx950(
+    def gluon_deepseek_v41_layer_compile_gfx950(
         weights: _Weights,
         rows: int,
         device: torch.device,
+        rank: int,
         select: str | None,
         select_shapes: tuple[int, ...],
         entered: bool,
         mixes: bool,
+        tail: bool,
+        core_widths: tuple[int, int],
+        engram_tail: bool,
+        fold: tuple[bool, bool] = (False, False),
+        token: tuple[bool, bool, int] = (False, False, 0),
+        advance: bool = False,
     ) -> None:
-        """Compile the attention front for rows token rows without running it.
+        """Compile a decoder layer's launch for rows token rows without
+        running it (from placeholders, as the FFN compile).
 
         Args:
             weights: The packed weights from the prepare entry point.
             rows: The launch's token rows.
             device: The device to compile for.
+            rank: This rank in the tensor-parallel group.
             select: None, or the selection kind the front runs.
             select_shapes: With select, the index table's pages, the
                 candidate blocks a Reindex row, the candidate capacity, the
                 global cache's ratio and the group: the rows of a request
                 (1 for decode, k + 1 for a verify of k; the selection's
                 IndexSelection.group). The plan chains the rows by the group
-                when it divides rows, else row by row (chain 1).
+                when it divides rows, else row by row (chain 1). An optional
+                sixth, IndexSelection.split.
             entered: Whether the front starts from the residual streams.
             mixes: Whether the front computes the layer's attention mixes
                 from the previous launch's join partials first.
+            tail: Whether the launch ends with the next layer's attention
+                boundary.
+            core_widths: The attention core's (window, top-k) widths.
+            engram_tail: Whether the launch writes the next layer's Engram
+                before its boundary.
+            fold: As the decode's (a plain layer's attention norm folds).
+            token: As the decode's (token parallel, its input from the last
+                launch's owners, and its exit).
+            advance: As the decode's (the forward's last launch).
         """
         _require(not entered or weights.entry is not None, "no attention entry")
         index = select is not None
         _require(not index or weights.index is not None, "no indexer query")
         H = weights.dims.hidden
         heads = _dsv41_front.local_heads(weights.dims.world)
+        u8 = {"dtype": torch.uint8, "device": device}
+        i32 = {"dtype": torch.int32, "device": device}
+        i64 = {"dtype": torch.int64, "device": device}
+        f32 = {"dtype": torch.float32, "device": device}
         x8 = torch.empty(rows, H, dtype=torch.float8_e4m3fn, device=device)
-        x8s = torch.empty(rows, H // 32, dtype=torch.uint8, device=device)
-        rows_i64 = torch.empty(rows, dtype=torch.int64, device=device)
-        swa = torch.empty(1, 64, 528, dtype=torch.uint8, device=device)
-        wqkv, wqkv_s, q_norm, kv_norm, wqb, wqb_s, cos_sin = weights.front
-        c_ratio = weights.compress_dims[0] if index else 0
-        group = select_shapes[4] if index else 1
-        chain = 1 if rows % group else group
-        plan = _dsv41_layer.front_plan(
-            weights.dims, rows, chain, select, c_ratio, entered, mixes
-        )
-        index_ops = (torch.empty(16, dtype=torch.int64, device=device),)
-        select_ops, select_dims = index_ops, (-1, 1)
-        compress_ops = index_ops
+        x8s = torch.empty(rows, H // 32, **u8)
+        positions = torch.empty(rows, **i64)
+        swa = torch.empty(1, 64, 528, **u8)
+        q = torch.empty(rows, heads, 512, dtype=torch.bfloat16, device=device)
+        x = torch.empty(rows, H, dtype=torch.bfloat16, device=device)
+        index_out = select_shape = compress = None
         if index:
-            u8 = {"dtype": torch.uint8, "device": device}
-            i32 = {"dtype": torch.int32, "device": device}
-            f32 = {"dtype": torch.float32, "device": device}
             index_out = (
                 torch.empty(rows, 32, 64, **u8),
                 torch.empty(rows, 32, **i32),
-                torch.empty(rows, 32, dtype=torch.float32, device=device),
-            )
-            index_ops = (
-                torch.empty(rows, H, dtype=torch.bfloat16, device=device),
-                *weights.index,
-                index_out[0],
-                index_out[1].view(torch.uint8),
-                index_out[2],
+                torch.empty(rows, 32, **f32),
             )
             # Placeholders that specialize as the serving operands do.
-            pages, cand_blocks, capacity, ratio, group = select_shapes
+            pages, cand_blocks, capacity, ratio, group = select_shapes[:5]
             produce = select == "produce"
-            select_ops, select_dims = _select_ops(
-                _IndexSelectionShape(
-                    kind=select,
-                    cache=torch.empty(32, 64, 68, **u8),
-                    table=torch.empty(rows, pages, **i32),
-                    visible=torch.empty(rows, **i32),
-                    candidates=(
-                        torch.empty(rows, cand_blocks, **i32)
-                        if select == "reindex"
-                        else None
-                    ),
-                    slot_table=torch.empty(48, pages, **i32),
-                    ratio=ratio,
-                    slot_pages=33,
-                    positions=rows_i64,
-                    requests=rows_i64,
-                    rows_out=torch.empty(rows, 512, **i32),
-                    lens_out=torch.empty(rows, **i32),
-                    slots_out=torch.empty(rows, 512, **i32),
-                    blocks_out=torch.empty(rows, capacity if produce else 0, **i32),
-                    block_lens=torch.empty(rows, **i32),
-                    group=group,
+            select_shape = _IndexSelectionShape(
+                kind=select,
+                cache=torch.empty(32, 64, 68, **u8),
+                table=torch.empty(rows, pages, **i32),
+                visible=torch.empty(rows, **i32),
+                candidates=(
+                    torch.empty(rows, cand_blocks, **i32)
+                    if select == "reindex"
+                    else None
                 ),
-                index_out,
-                rows,
+                slot_table=torch.empty(48, pages, **i32),
+                ratio=ratio,
+                slot_pages=33,
+                positions=positions,
+                requests=positions,
+                rows_out=torch.empty(rows, 512, **i32),
+                lens_out=torch.empty(rows, **i32),
+                slots_out=torch.empty(rows, 512, **i32),
+                blocks_out=torch.empty(rows, capacity if produce else 0, **i32),
+                block_lens=torch.empty(rows, **i32),
+                group=group,
+                split=len(select_shapes) > 5 and bool(select_shapes[5]),
             )
+            c_ratio = weights.compress_dims[0]
             if c_ratio:
-                i64 = {"dtype": torch.int64, "device": device}
                 pairs = [torch.empty(rows, **i64) for _ in range(7)]
-                compress_ops = _compress_ops(
-                    weights,
-                    CompressorWrite(
-                        active=torch.empty(rows, dtype=torch.bool, device=device),
-                        pair_positions=pairs[0],
-                        pair_requests=pairs[1],
-                        previous=pairs[2],
-                        read_slots=pairs[3],
-                        write_slots=pairs[4],
-                        tail=(
-                            torch.empty(32, 2, 2, 512, **f32) if c_ratio == 2 else None
-                        ),
-                        positions=pairs[5],
-                        requests=pairs[6],
-                        table=torch.empty(48, pages, **i32),
-                        pages=33,
-                        glb=torch.empty(32, 64, 288, **u8),
-                        idx=torch.empty(32, 64, 68, **u8),
-                    ),
-                    index_ops[0],
-                    rows,
+                compress = CompressorWrite(
+                    active=torch.empty(rows, dtype=torch.bool, device=device),
+                    pair_positions=pairs[0],
+                    pair_requests=pairs[1],
+                    previous=pairs[2],
+                    read_slots=pairs[3],
+                    write_slots=pairs[4],
+                    tail=torch.empty(32, 2, 2, 512, **f32) if c_ratio == 2 else None,
+                    positions=pairs[5],
+                    requests=pairs[6],
+                    table=torch.empty(48, pages, **i32),
+                    pages=33,
+                    glb=torch.empty(32, 64, 288, **u8),
+                    idx=torch.empty(32, 64, 68, **u8),
                 )
-        entry_ops = (torch.empty(16, dtype=torch.int64, device=device),)
+        ffn, tail_outputs, engram = _ffn_placeholders(
+            weights, rows, device, tail, engram_tail
+        )
+        res, mix, comb = ffn[0], ffn[1], ffn[2]
+        entry = None
         if entered:
-            f32 = {"dtype": torch.float32, "device": device}
-            entry_ops = (
-                torch.empty(rows, 4, H, dtype=torch.bfloat16, device=device),
-                torch.empty(rows, 4, **f32),
-                *weights.entry,
-                torch.empty(rows, 4, **f32),
-                torch.empty(rows, 4, **f32),
-                torch.empty(rows, 4, 4, **f32),
-                torch.empty(rows, H, dtype=torch.bfloat16, device=device),
-                x8,
-                x8s,
+            entry = (res, mix, mix, mix, comb, x)
+        mixes_ops = None
+        if mixes:
+            mixes_ops = (
+                torch.empty(3, **f32),
+                torch.empty(24, **f32),
+                mix,
+                mix,
+                comb,
+                torch.empty(rows * (H // 32) * int(_dsv41_seam.SP), **f32),
             )
-        compile_ahead(
-            _dsv41_layer.gluon_deepseek_v41_front_gfx950,
-            torch.empty(16, dtype=torch.int64, device=device),
-            torch.zeros(1, dtype=torch.int32, device=device),
+        core = (
+            q,
+            swa,
+            torch.empty(rows, core_widths[0], **i32),
+            torch.empty(rows, **i32),
+            torch.empty(1, 64, 288, **u8),
+            torch.empty(rows, core_widths[1], **i32),
+            torch.empty(rows, **i32),
+            torch.empty(heads, **f32),
+            positions,
+            torch.empty(64, 64, **f32),
+            512**-0.5,
+        )
+        gluon_deepseek_v41_layer_decode_gfx950(
+            weights,
+            x8,
+            x8s,
+            positions,
+            positions,
+            swa,
+            q,
+            torch.empty(rows, 1280, dtype=torch.float8_e4m3fn, device=device),
+            torch.empty(rows, 40, **u8),
+            x if index else None,
+            index_out,
+            select_shape,
+            compress,
+            entry,
+            mixes_ops,
+            *ffn[:-1],
+            ffn[-1],
+            core,
+            torch.empty(16, **i64),
+            torch.zeros(1, **i32),
             0,
-            (
-                x8,
-                x8s,
-                wqkv,
-                wqkv_s,
-                q_norm,
-                kv_norm,
-                wqb,
-                wqb_s,
-                rows_i64,
-                cos_sin,
-                rows_i64,
-                swa,
-                torch.empty(rows, heads, 512, dtype=torch.bfloat16, device=device),
-                torch.empty(rows, 1280, dtype=torch.float8_e4m3fn, device=device),
-                torch.empty(rows, 40, dtype=torch.uint8, device=device),
+            0,
+            torch.zeros(weights.dims.world, **i64),
+            rank,
+            tail_outputs,
+            engram,
+            True,
+            fold,
+            True,
+            token,
+            advance,
+        )
+
+    # A walk's requests are the MFMA's rows.
+    _WALK_TRAITS = {"rows": frozenset(range(1, _dsv41_walk.MAX_REQUESTS.value + 1))}
+
+    @register_kernel(
+        "monokernel",
+        "deepseek_v41_draft_walk_prepare",
+        name="gluon_deepseek_v41_draft_walk_prepare_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits=_WALK_TRAITS,
+    )
+    def gluon_deepseek_v41_draft_walk_prepare_gfx950(
+        max_requests: int, local_vocab: int, block: int, world: int
+    ) -> int:
+        """The int64 mailbox pairs of the widest walk."""
+        return _dsv41_walk.walk_pairs(max_requests, local_vocab, block, world)
+
+    @register_kernel(
+        "monokernel",
+        "deepseek_v41_draft_walk",
+        name="gluon_deepseek_v41_draft_walk_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits=_WALK_TRAITS,
+    )
+    def gluon_deepseek_v41_draft_walk_gfx950(
+        logits: torch.Tensor,
+        anchors: torch.Tensor,
+        embedding: torch.Tensor,
+        projection: torch.Tensor,
+        vocab_start: int,
+        num_valid: int,
+        out: torch.Tensor,
+        scratch: torch.Tensor,
+        counter: torch.Tensor,
+        bases: torch.Tensor | None,
+        rank: int,
+        world: int,
+        warmup: bool = False,
+    ) -> None:
+        """Launch deepseek_v41_draft_walk on this rank."""
+        _require(
+            logits.dtype == torch.float32
+            and logits.ndim == 3
+            and logits.stride(2) == 1
+            and logits.stride(1) == logits.shape[2],
+            "walk logits layout",
+        )
+        _require(
+            embedding.dtype == torch.bfloat16
+            and projection.dtype == torch.bfloat16
+            and embedding.is_contiguous()
+            and projection.is_contiguous()
+            and embedding.shape[1] == projection.shape[1],
+            "walk Markov tables",
+        )
+        _require(out.dtype == torch.int32 and out.stride(1) == 1, "walk output layout")
+        _dsv41_walk.launch_dspark_walk_gfx950(
+            scratch,
+            counter,
+            bases,
+            rank,
+            world,
+            logits,
+            anchors,
+            embedding,
+            projection,
+            vocab_start,
+            num_valid,
+            out,
+            warmup,
+        )
+
+    _CONTEXT_TRAITS = {"rows": frozenset(range(1, _dsv41_context.MAX_ROWS + 1))}
+
+    @register_kernel(
+        "monokernel",
+        "deepseek_v41_peer_embed",
+        name="gluon_deepseek_v41_peer_embed_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits={"rows": frozenset(range(1, 1025))},
+    )
+    def gluon_deepseek_v41_peer_embed_gfx950(
+        ids: torch.Tensor,
+        out: torch.Tensor,
+        weight: torch.Tensor,
+        bases: torch.Tensor | None,
+        rank: int,
+        world: int,
+        vocab: int,
+        warmup: bool = False,
+    ) -> None:
+        """Launch deepseek_v41_peer_embed on this rank."""
+        _require(
+            out.dtype == torch.bfloat16
+            and out.is_contiguous()
+            and weight.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and out.shape[2] == weight.shape[1],
+            "peer embedding layout",
+        )
+        _dsv41_embed.launch_peer_embed_gfx950(
+            ids, out, weight, bases, rank, world, vocab, warmup
+        )
+
+    @register_kernel(
+        "monokernel",
+        "deepseek_v41_draft_context_prepare",
+        name="gluon_deepseek_v41_draft_context_prepare_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits=_CONTEXT_TRAITS,
+    )
+    def gluon_deepseek_v41_draft_context_prepare_gfx950(
+        max_rows: int, hidden: int, taps: int, world: int = 1
+    ) -> int:
+        """The int64 mailbox pairs of the widest context write."""
+        return _dsv41_context.context_pairs(max_rows, hidden, taps, world)
+
+    @register_kernel(
+        "monokernel",
+        "deepseek_v41_draft_context",
+        name="gluon_deepseek_v41_draft_context_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits=_CONTEXT_TRAITS,
+    )
+    def gluon_deepseek_v41_draft_context_gfx950(
+        taps: torch.Tensor,
+        main_proj: tuple[torch.Tensor, torch.Tensor],
+        main_norm: tuple[torch.Tensor, float],
+        context_wkv: tuple[torch.Tensor, torch.Tensor],
+        positions: torch.Tensor,
+        slots: torch.Tensor,
+        kv_norms: tuple[torch.Tensor, ...],
+        kv_eps: float,
+        cos_sins: tuple[torch.Tensor, ...],
+        windows: tuple[torch.Tensor, ...],
+        scratch: torch.Tensor,
+        counter: torch.Tensor,
+        warmup: bool = False,
+        bases: torch.Tensor | None = None,
+        rank: int = 0,
+        world: int = 1,
+    ) -> None:
+        """Launch deepseek_v41_draft_context on this rank."""
+        _require(
+            taps.dtype == torch.bfloat16 and taps.ndim == 2 and taps.stride(1) == 1,
+            "context taps layout",
+        )
+        _require(
+            all(
+                w.dtype == torch.uint8
+                and w.stride(0) == windows[0].stride(0)
+                and w.shape[0] == windows[0].shape[0]
+                for w in windows
             ),
-            index_ops,
-            select_ops,
-            compress_ops,
-            entry_ops,
-            (
-                (
-                    *(torch.empty(24, dtype=torch.float32, device=device),) * 2,
-                    *(torch.empty(rows, 16, dtype=torch.float32, device=device),) * 3,
-                    torch.empty(
-                        rows * (H // 32) * 26, dtype=torch.float32, device=device
-                    ),
-                )
-                if mixes
-                else index_ops
-            ),
-            swa.stride(0),
-            swa.shape[0],
-            None,
-            plan.key,
-            *weights.front_eps,
-            weights.index_scale,
-            select_dims,
-            weights.compress_dims,
-            num_warps=_dsv41_layer.NUM_WARPS,
-            **extern_compile_options(),
+            "context windows share one page geometry",
+        )
+        _dsv41_context.launch_dspark_context_gfx950(
+            scratch,
+            counter,
+            taps,
+            main_proj,
+            main_norm,
+            context_wkv,
+            positions,
+            slots,
+            kv_norms,
+            kv_eps,
+            cos_sins,
+            windows,
+            warmup,
+            bases,
+            rank,
+            world,
         )

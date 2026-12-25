@@ -603,6 +603,11 @@ class AutoBackend(CommBackend):
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         return self._iris.try_word_max(words, group)
 
+    def vocab_argmax(
+        self, logits: torch.Tensor, group: Group, vocab_offset: int
+    ) -> torch.Tensor | None:
+        return self._iris.vocab_argmax(logits, group, vocab_offset)
+
     def prepare_word_max(self, group: Group, max_rows: int) -> bool:
         if not self.can_prepare_all_reduce_buffers(group, torch.bfloat16):
             return False
@@ -1127,6 +1132,15 @@ class AutoBackend(CommBackend):
         # Pure data movement over symmetric memory; the NCCL-only switch keeps NCCL.
         if group in self._broadcasts:
             return self._broadcasts[group].cap_bytes >= cap_bytes
+        if (
+            current_platform().is_cdna4
+            and len(group) in (4, 8)
+            and not self._group_spans_nodes(group)
+            and not self._force_deterministic_rsag()
+        ):
+            # One launch on the group's prepared Iris heap
+            # (broadcast_from_first_rank takes it).
+            return self._iris.prepare_broadcast(group, cap_bytes)
         if len(group) < 2 or not current_platform().is_nvidia:
             return False
         from tokenspeed_kernel.ops.communication.cute_dsl import (

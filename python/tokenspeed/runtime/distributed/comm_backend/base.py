@@ -106,6 +106,16 @@ class CommBackend(ABC):
         the same path."""
         return False
 
+    def vocab_argmax(
+        self, logits: torch.Tensor, group: Group, vocab_offset: int
+    ) -> torch.Tensor | None:
+        """Each row's argmax over ``group``'s vocabulary shards of ``logits``
+        (``[rows, shard]``, this rank's from global index ``vocab_offset``) in
+        one launch, as int64 ``[rows]``, where the group's prepared word MAX
+        serves it; None lets the caller pack keys and reduce them. Only
+        group-wide facts decide, so every rank takes the same path."""
+        return None
+
     def prepare_word_max(self, group: Group, max_rows: int) -> bool:
         """Prepare ``group``'s word MAX (``try_word_max``) for calls of up to
         ``max_rows`` words, unless one is prepared already.

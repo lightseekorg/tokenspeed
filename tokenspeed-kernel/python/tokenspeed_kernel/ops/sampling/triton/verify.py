@@ -275,6 +275,108 @@ def verify_chain_target_sampled(
     )
 
 
+@triton.jit
+def _verify_chain_greedy_finish_kernel(
+    predicts_ptr,
+    accept_index_ptr,
+    accept_length_ptr,
+    candidates_ptr,
+    targets_ptr,
+    lengths_ptr,
+    candidates_stride,
+    targets_stride,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    SYNTHETIC: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    live = col < WIDTH
+    base = row * WIDTH
+    if SYNTHETIC:
+        # write_synthetic_outputs over the verify's outputs: the forced
+        # prefix of drafts, then the target at the cutoff.
+        length = tl.minimum(tl.load(lengths_ptr + row).to(tl.int32), WIDTH)
+        target = tl.load(targets_ptr + row * targets_stride + length - 1)
+        prefix = col < length - 1
+        draft = tl.load(candidates_ptr + row * candidates_stride + col + 1, prefix, 0)
+        token = tl.where(prefix, draft, tl.where(col == length - 1, target, 0))
+        index = tl.where(col < length, base + col, -1)
+        accepted = length
+    else:
+        # verify_chain_target_sampled (rejected targets written): every
+        # target in place, the longest matching draft prefix accepted.
+        token = tl.load(targets_ptr + row * targets_stride + col, live, 0).to(tl.int32)
+        chained = col < WIDTH - 1
+        draft = tl.load(candidates_ptr + row * candidates_stride + col + 1, chained, 0)
+        miss = chained & (draft != token)
+        accepted = tl.min(tl.where(miss, col, WIDTH - 1), axis=0) + 1
+        index = tl.where(col < accepted, base + col, -1)
+    tl.store(predicts_ptr + base + col, token.to(predicts_ptr.dtype.element_ty), live)
+    tl.store(
+        accept_index_ptr + base + col,
+        index.to(accept_index_ptr.dtype.element_ty),
+        live,
+    )
+    tl.store(accept_length_ptr + row, accepted.to(accept_length_ptr.dtype.element_ty))
+
+
+def verify_chain_greedy_finish(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_length: torch.Tensor,
+    candidates: torch.Tensor,
+    target_predict: torch.Tensor,
+    synthetic_lengths: torch.Tensor | None = None,
+) -> None:
+    """A greedy chain's verify outputs with the bonus counted, in one launch.
+
+    Without ``synthetic_lengths``: what :func:`verify_chain_target_sampled`
+    (rejected targets written) and then ``accept_length += 1`` write. With
+    them: what the forced-acceptance ``write_synthetic_outputs`` writes over
+    the verify's outputs, then ``accept_length += 1``.
+
+    Args:
+        predicts: int32 ``[>= bs x N]`` flat outputs.
+        accept_index: int32 ``[bs, N]`` contiguous.
+        accept_length: int32 ``[>= bs]``: accepted drafts plus the bonus.
+        candidates: int32 ``[bs, N]``, unit column stride: the anchor, then
+            the drafts.
+        target_predict: int32 or int64 ``[bs, N]``, unit column stride.
+        synthetic_lengths: Optional ``[bs]`` forced lengths (past ``N`` count
+            as ``N``).
+    """
+    _check_chain_inputs(
+        predicts, accept_index, accept_length, candidates, target_predict
+    )
+    bs, width = candidates.shape
+    if bs == 0:
+        return
+    targets = target_predict.reshape(bs, width)
+    if (
+        not accept_index.is_contiguous()
+        or candidates.stride(1) != 1
+        or targets.stride(1) != 1
+        or predicts.stride(0) != 1
+        or accept_length.stride(0) != 1
+    ):
+        raise ValueError("fused chain verify needs unit inner strides")
+    _verify_chain_greedy_finish_kernel[(bs,)](
+        predicts,
+        accept_index,
+        accept_length,
+        candidates,
+        targets,
+        synthetic_lengths,
+        candidates.stride(0),
+        targets.stride(0),
+        WIDTH=width,
+        BLOCK=triton.next_power_of_2(width),
+        SYNTHETIC=synthetic_lengths is not None,
+        num_warps=1,
+    )
+
+
 def verify_chain_row_decisions(
     *,
     predicts: torch.Tensor,

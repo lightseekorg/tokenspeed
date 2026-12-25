@@ -122,6 +122,23 @@ class IrisBackend(CommBackend):
             raise RuntimeError("cannot replace a prepared Iris all-gather")
         self._gathers[key] = state
 
+    def prepare_broadcast(self, group: Group, cap_bytes: int) -> bool:
+        """Install a broadcast from group rank zero on ``group``'s prepared
+        heap, with a tile a 64 words of payloads up to ``cap_bytes`` (larger
+        ones stream through the tiles). Collective over ``group``, before
+        graph capture; False where the group has no prepared all-reduce (the
+        caller keeps its collective)."""
+        if group in self._broadcasts:
+            return True
+        state = self.state(group, torch.bfloat16)
+        if state is None or len(group) not in (4, 8):
+            return False
+        from tokenspeed_kernel.ops.communication._iris.broadcast import IrisBroadcast
+
+        self._broadcasts[group] = IrisBroadcast(state.peers, max(1, cap_bytes // 4))
+        state.peers.finish_prepare()
+        return True
+
     def install_broadcast(self, group: Group, state: "IrisBroadcast") -> None:
         """Bind a prepared broadcast without replacing captured mailboxes."""
         previous = self._broadcasts.get(group)
@@ -321,6 +338,15 @@ class IrisBackend(CommBackend):
             )
             self.install_word_max(group, state)
         return state.max_rows >= max_rows
+
+    def vocab_argmax(
+        self, logits: torch.Tensor, group: Group, vocab_offset: int
+    ) -> torch.Tensor | None:
+        state = self._word_maxes.get(group)
+        if state is None or not state.can_argmax(logits):
+            return None
+        out = torch.empty(logits.shape[0], dtype=torch.int64, device=logits.device)
+        return state.argmax(logits, vocab_offset, out)
 
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         state = self._word_maxes.get(group)

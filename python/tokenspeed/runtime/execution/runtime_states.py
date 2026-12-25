@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.metadata import (
     PrefillAdmission,
     apply_stop_conditions,
     bind_stop_rows,
+    commit_drafted_rows,
     fuses_admission_rows,
     reset_request_rows,
 )
@@ -782,13 +783,22 @@ class RuntimeStates:
     def publish_draft_window(
         self, slots: torch.Tensor, window: torch.Tensor, *, proposed: bool
     ) -> None:
-        """Publish to the slots captured before the draft tail released the stream."""
-        ids = window.to(torch.int32)
-        if proposed and self.point_proposals:
-            self.record_draft_samples(slots, ids[:, 1:], step=0)
-        self.future_input_map[slots] = ids
-        if proposed:
-            self.mark_spec_candidates_drafted(slots)
+        """Publish to the slots captured before the draft tail released the stream.
+
+        One launch on a GPU: the window bounded to the output vocabulary (a
+        point proposal's draws stay unbounded so validation sees invalid IDs),
+        written to ``future_input_map``; a proposed window also records its
+        draws and marks the slots' candidates real.
+        """
+        commit_drafted_rows(
+            window,
+            slots,
+            self.future_input_map,
+            self.spec_candidates_ready if proposed else None,
+            self.draft_sample_ids if proposed and self.point_proposals else None,
+            self.vocab_size,
+            bound_draws=not self.point_proposals,
+        )
 
     def mark_spec_candidates_drafted(self, req_pool_indices: torch.Tensor) -> None:
         """The drafter wrote these slots' next-step rows: their candidates are real.

@@ -28,6 +28,7 @@ from tokenspeed_kernel.ops.sampling.cuda import (
     verify_chain_greedy as _verify_chain_greedy_cuda,
 )
 from tokenspeed_kernel.ops.sampling.triton import (
+    verify_chain_greedy_finish,
     verify_chain_target_sampled,
     verify_tree,
 )
@@ -440,28 +441,43 @@ class GreedySamplingBackend(SamplingBackend):
         else:
             if self.config.enable_output_logprobs and num_tokens_per_req > 1:
                 predict.copy_(target_predict.reshape(-1))
-            _verify_chain_greedy(
-                predicts=predict,
-                accept_index=accept_index,
-                accept_token_num=accept_length,
-                candidates=candidates.to(torch.int32),
-                target_predict=target_predict,
-                batch_size=bs,
-                num_draft_tokens=num_tokens_per_req,
-            )
-            # Retain normal verification cost before forcing benchmark acceptance.
+            synthetic = None
             if self.config.synthetic_acceptance_length is not None:
                 row_offset = sampling_info.batch_row_offset
-                self.write_synthetic_outputs(
-                    candidates,
-                    target_predict,
-                    self._synthetic_lengths[row_offset : row_offset + bs],
+                synthetic = self._synthetic_lengths[row_offset : row_offset + bs]
+            if candidates.is_cuda and _verify_chain_greedy_cuda is error_fn:
+                # The verify, the forced acceptance and the bonus in one launch
+                # (the same work as the real verify).
+                verify_chain_greedy_finish(
                     predict,
                     accept_index,
                     accept_length,
+                    candidates.to(torch.int32),
+                    target_predict,
+                    synthetic,
                 )
+            else:
+                _verify_chain_greedy(
+                    predicts=predict,
+                    accept_index=accept_index,
+                    accept_token_num=accept_length,
+                    candidates=candidates.to(torch.int32),
+                    target_predict=target_predict,
+                    batch_size=bs,
+                    num_draft_tokens=num_tokens_per_req,
+                )
+                # Retain normal verification cost before forcing benchmark acceptance.
+                if synthetic is not None:
+                    self.write_synthetic_outputs(
+                        candidates,
+                        target_predict,
+                        synthetic,
+                        predict,
+                        accept_index,
+                        accept_length,
+                    )
 
-            accept_length += 1
+                accept_length += 1
 
         # TP-rank sync on the full verify-output triple, mirrors
         # FlashInferSamplingBackend.verify. Per-rank argmax / accept-length

@@ -1506,7 +1506,8 @@ def launch_gluon_gemv_a16w8_gfx950(
         weight: Contiguous ``[N, K]`` ``float8_e4m3fn`` weight.
         weight_scale: Contiguous FP32 ``[N]`` (or ``[N, 1]``) scale of each
             weight row.
-        out: ``[M, N]`` destination in ``x``'s dtype with unit inner stride.
+        out: ``[M, N]`` destination in ``x``'s dtype or FP32 with unit inner
+            stride.
 
     Returns:
         ``out``.
@@ -1517,8 +1518,8 @@ def launch_gluon_gemv_a16w8_gfx950(
         raise ValueError("decode GEMV expects fp16/bf16 GPU activations")
     if weight.dtype != torch.float8_e4m3fn or weight.device != x.device:
         raise ValueError("weight must be float8_e4m3fn on x's device")
-    if out.dtype != x.dtype or out.device != x.device:
-        raise ValueError("out must match x's dtype and device")
+    if out.dtype not in (x.dtype, torch.float32) or out.device != x.device:
+        raise ValueError("out must be in x's dtype or FP32 on x's device")
     m, k = x.shape
     n, k_w = weight.shape
     if k_w != k or not weight.is_contiguous():

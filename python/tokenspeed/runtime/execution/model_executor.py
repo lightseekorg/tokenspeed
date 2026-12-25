@@ -466,6 +466,13 @@ def drafter_accept_lengths(
     Returns:
         A new ``[bs]`` tensor.
     """
+    if decode_requests.indices(accept_lengths.shape[0]) == (
+        0,
+        accept_lengths.shape[0],
+        1,
+    ):
+        # All decode rows: one launch.
+        return accept_lengths.clamp(min=1)
     lengths = accept_lengths.clone()
     lengths[decode_requests].clamp_(min=1)
     return lengths
@@ -2619,7 +2626,11 @@ class ModelExecutor:
                 indices = self.forward_step.draft_overlap.snapshot(indices)
             draft_accept_lengths = accept_lengths
             preserve_zero_commits = ctx.adaptive_verify_layout is not None
-            if ctx.output_layout.num_decodes and not preserve_zero_commits:
+            if (
+                ctx.output_layout.num_decodes
+                and not preserve_zero_commits
+                and not self.drafter.clamps_accept_lengths
+            ):
                 draft_accept_lengths = drafter_accept_lengths(
                     accept_lengths, ctx.output_layout.decode_request_slice
                 )

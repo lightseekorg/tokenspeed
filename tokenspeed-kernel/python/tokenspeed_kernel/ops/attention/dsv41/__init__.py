@@ -2188,6 +2188,7 @@ def dspark_block(
     rows_per_page: int,
     hc_mult: int,
     block_size: int,
+    reads: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Expand per-request anchors into one draft block's inputs and addressing.
 
@@ -2199,7 +2200,9 @@ def dspark_block(
     [n*block, hc_mult], int64 request_indices [n*block], int64 page/row
     [n, window] resolving clamped slots with ``rows_per_page`` rows, and
     int32 workspace indices [n*block, window+block] selecting each request's
-    history rows (-1 where absent) and its own block rows.
+    history rows (-1 where absent) and its own block rows. Optional ``reads``
+    (int32 [n*block, window+block], GPU only) receives each row's cache reads:
+    its request's history slots, then ``request*block + j`` for block row j.
     """
     if (
         history_slots.ndim != 2
@@ -2237,8 +2240,33 @@ def dspark_block(
             slots % rows_per_page,
             indices,
         )
+    if reads is None:
+        return _kernel("dspark_block", history_slots)(
+            bonus,
+            start_pos,
+            history_slots,
+            noise_token,
+            rows_per_page,
+            hc_mult,
+            block_size,
+        )
+    n, window = history_slots.shape
+    if (
+        reads.shape != (n * block_size, window + block_size)
+        or reads.dtype != torch.int32
+        or not reads.is_contiguous()
+        or reads.device != history_slots.device
+    ):
+        raise ValueError("DSpark block reads must be int32 [n*block, window+block]")
     return _kernel("dspark_block", history_slots)(
-        bonus, start_pos, history_slots, noise_token, rows_per_page, hc_mult, block_size
+        bonus,
+        start_pos,
+        history_slots,
+        noise_token,
+        rows_per_page,
+        hc_mult,
+        block_size,
+        reads=reads,
     )
 
 
@@ -2338,6 +2366,8 @@ def decode_rows(
         ):
             raise ValueError("invalid decode address tables or output buffers")
     ascend = positions.device.type == "npu" and current_platform().is_ascend_950
+    # Ascend and AMD GPUs resolve the cache addresses in the rows' launch.
+    fused = ascend or (positions.is_cuda and current_platform().is_amd)
     # The verify-layout producer bounds the counts before publishing the CSR.
     # Inspecting its device values during capture would synchronize the stream.
     if (
@@ -2395,9 +2425,9 @@ def decode_rows(
             num_extends,
             width,
             query_start_loc,
-            cache_addresses=cache_addresses if ascend else None,
+            cache_addresses=cache_addresses if fused else None,
         )
-    if cache_addresses is not None and not ascend:
+    if cache_addresses is not None and not fused:
         compressor_metadata(
             positions, requests, plan.tail_table, plan.tail_pages, *plan.compressor
         )

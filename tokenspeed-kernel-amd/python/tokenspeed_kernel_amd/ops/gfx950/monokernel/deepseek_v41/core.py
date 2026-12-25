@@ -31,11 +31,15 @@ row at small batches.
   window's tiles, then the top-k global rows' tiles), every head of the
   rank, 16 heads at a time: the tile's softmax from an empty state (its max,
   sum and unnormalized ``P V``). Stores them as words under one flag a task
-  (``atp``, ``atf``).
-* atc, ``rows x heads / 16 x 8`` tasks: 16 heads and 64 dims of a row: the
-  tiles' states merged with the sink, normalized, rounded to BF16 and, in
-  dims 448.., rotated back (the inverse RoPE). Stores the BF16 output as
-  words under one flag a task (``xo``, ``xof``), wo_a's input.
+  (``atp``, ``atf``). Past one round of tasks (:func:`paired`) a task runs
+  two tiles, the second's state folded into the first's.
+* atc, ``rows x heads / 16 x 8`` tasks (``x 4`` paired): 16 heads and 64
+  dims (128 paired) of a row: the tiles' states merged with the sink,
+  normalized, rounded to BF16 and, in dims 448.., rotated back (the inverse
+  RoPE). Stores the BF16 output as
+  words (``xo``) and, as the reference rounds the output before wo_a, its
+  group-32 E4M3 codes and UE8M0 exponents (``xo8``, wo_a's input), under
+  one flag a task (``xof``).
 
 The tiles' partial softmax states merge as the regular reduce merges its
 splits. The output matches the regular one within the selected attention
@@ -46,8 +50,8 @@ splits and the sums' order differ).
 from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, tl, triton
-from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, mx, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import index, moe_input
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
 cdna4 = gl.amd.cdna4
@@ -58,6 +62,8 @@ TILE = gl.constexpr(64)  # keys of an att task
 BLOCK_H = gl.constexpr(16)  # heads of an MFMA tile
 DIM_BLOCK = gl.constexpr(64)  # dims of an atc task
 DIM_BLOCKS = gl.constexpr(8)  # HEAD_DIM / DIM_BLOCK
+# Pairs of a wo_a group (8 heads) in ``xo8p``: code words, then exponents.
+XO8P_GROUP = gl.constexpr(8 * 512 // 4 + 8 * 512 // 32)
 # Key tiles a row at most: the 128-row window and the 512 top-k rows.
 MAX_TILES = 10
 
@@ -81,27 +87,45 @@ def unit_words(world: int) -> int:
     return heads * int(HEAD_DIM) + 2 * heads
 
 
+def xo8_bytes(world: int) -> int:
+    """Bytes of a row's ``xo8``: the codes, then an exponent a 32-group."""
+    width = local_heads(world) * int(HEAD_DIM)
+    return width + width // 32
+
+
 def regions(world: int, nt: int) -> tuple[tuple[str, int], ...]:
     heads = local_heads(world)
     return (
         ("atp", nt * unit_words(world) // 2),  # words: the tiles' states
         ("atf", nt),  # a flag a tile
         ("xo", heads * int(HEAD_DIM) // 2),  # words: BF16 [heads, 512]
+        # E4M3 [heads, 512], then a UE8M0 byte a 32-group [heads, 16]
+        ("xo8", xo8_bytes(world) // 8),
         ("xof", heads // int(BLOCK_H) * int(DIM_BLOCKS)),  # a flag an atc task
+        # Up to 8 rows ``xo8`` as tagged pairs, a wo_a group (8 heads) after
+        # another: its code words, then an exponent a word (wo_a polls them).
+        ("xo8p", heads // 8 * int(XO8P_GROUP)),
     )
+
+
+def paired(rows: int, nt: int) -> bool:
+    """Whether an att task runs two key tiles and an atc task 128 dims: when
+    a tile a task would take more than one round of 256 tasks."""
+    return rows * nt > 256 and nt % 2 == 0
 
 
 def stages(bases: dict[str, int], rows: int, world: int, nt: int) -> tuple[Stage, ...]:
     att, atc = placement(bases, ("att", "atc"))
     heads = local_heads(world)
+    pair = paired(rows, nt)
     return (
-        Stage("att", rows * nt, att, writes=("atp", "atf")),
+        Stage("att", rows * (nt // 2 if pair else nt), att, writes=("atp", "atf")),
         Stage(
             "atc",
-            rows * heads // int(BLOCK_H) * int(DIM_BLOCKS),
+            rows * heads // int(BLOCK_H) * (4 if pair else int(DIM_BLOCKS)),
             atc,
             reads=("atp", "atf"),
-            writes=("xo", "xof"),
+            writes=("xo", "xo8", "xof", "xo8p"),
         ),
     )
 
@@ -138,24 +162,52 @@ def _mfma(num_warps):
 
 
 @gluon.jit
-def _tile_slots(slots, slot_row, tile_idx, length, width, capacity, TILE_K, LAYOUT):
-    """Return (clamped slot, valid) for one tile of a query row's selections."""
+def _tile_slots(
+    slots,
+    slot_row,
+    tile_idx,
+    length,
+    width,
+    capacity,
+    TILE_K,
+    LAYOUT,
+    CACHE: gl.constexpr = "",
+):
+    """Return (clamped slot, valid) for one tile of a query row's selections.
+
+    With ``CACHE`` (``.cv``) the slots load past the caches: a producer in
+    the same launch wrote them through.
+    """
     positions = tile_idx * TILE_K + gl.arange(0, TILE_K, layout=LAYOUT)
     in_range = (positions < length) & (positions < width)
-    slot = gl.amd.cdna4.buffer_load(
-        slots + slot_row, positions, mask=in_range, other=-1
-    )
+    if CACHE == "":
+        slot = gl.amd.cdna4.buffer_load(
+            slots + slot_row, positions, mask=in_range, other=-1
+        )
+    else:
+        slot = gl.amd.cdna4.buffer_load(
+            slots + slot_row, positions, mask=in_range, other=-1, cache=CACHE
+        )
     valid = in_range & (slot >= 0) & (slot < capacity)
     return gl.where(valid, slot, 0), valid
 
 
 @gluon.jit
-def _load_swa_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr):
+def _load_swa_rows(
+    cache,
+    slot,
+    valid,
+    page_stride,
+    RAW_LAYOUT: gl.constexpr,
+    CACHE: gl.constexpr = "",
+):
     """Load SWA rows: E4M3 bytes [TILE_K, 32, 16] and E8M0 scales [TILE_K, 32].
 
     A lane owns 16 contiguous value bytes of a row (one dwordx4). Chunk ``c``
     covers dims ``16c..16c+15``, whose E8M0 scale is byte ``c // 2``. Invalid
-    rows (clamped to slot 0) load zero values.
+    rows (clamped to slot 0) load zero values. With ``CACHE`` (``.cv``: rows
+    written in the same launch) they are vector buffer loads past the caches
+    (a ``.cv`` pointer load is volatile, one element at a time).
     """
     scale_layout: gl.constexpr = gl.SliceLayout(2, RAW_LAYOUT)
     page_base = (slot // 64).to(tl.int64) * page_stride
@@ -168,8 +220,18 @@ def _load_swa_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr):
         + lanes[None, None, :]
     )
     scale_offsets = (page_base + 64 * 512 + row * 16)[:, None] + (chunks // 2)[None, :]
-    values = gl.load(cache + value_offsets, mask=valid[:, None, None], other=0)
-    return values, gl.load(cache + scale_offsets)
+    if CACHE == "":
+        values = gl.load(cache + value_offsets, mask=valid[:, None, None], other=0)
+        return values, gl.load(cache + scale_offsets)
+    values = gl.amd.cdna4.buffer_load(
+        cache,
+        value_offsets.to(gl.int32),
+        mask=valid[:, None, None],
+        cache=CACHE,
+    )
+    return values, gl.amd.cdna4.buffer_load(
+        cache, scale_offsets.to(gl.int32), cache=CACHE
+    )
 
 
 @gluon.jit
@@ -183,12 +245,21 @@ def _dequant_swa_rows(values, scales):
 
 
 @gluon.jit
-def _load_global_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr):
+def _load_global_rows(
+    cache,
+    slot,
+    valid,
+    page_stride,
+    RAW_LAYOUT: gl.constexpr,
+    CACHE: gl.constexpr = "",
+):
     """Load global rows: E2M1 words [TILE_K, 16, 2, 2], E4M3 scales [TILE_K, 16, 2].
 
     A lane owns 16 contiguous packed bytes (32 dims) of a row: chunk ``c``,
     scale group ``g`` of 16 dims (scale byte ``2c + g``), and word ``w``.
-    Invalid rows (clamped to slot 0) get zero words and zero scales.
+    Invalid rows (clamped to slot 0) get zero words and zero scales. With
+    ``CACHE`` (``.cv``: rows written in the same launch) they are vector
+    buffer loads past the caches.
     """
     scale_layout: gl.constexpr = gl.SliceLayout(3, RAW_LAYOUT)
     chunk_layout: gl.constexpr = gl.SliceLayout(0, scale_layout)
@@ -211,8 +282,16 @@ def _load_global_rows(cache, slot, valid, page_stride, RAW_LAYOUT: gl.constexpr)
         None, :, :
     ]
     keep = gl.where(valid, -1, 0)
-    values = gl.load(cache.to(gl.pointer_type(gl.int32)) + word_offsets)
-    scales = gl.load(cache + scale_offsets).to(gl.int32)
+    if CACHE == "":
+        values = gl.load(cache.to(gl.pointer_type(gl.int32)) + word_offsets)
+        scales = gl.load(cache + scale_offsets).to(gl.int32)
+    else:
+        values = gl.amd.cdna4.buffer_load(
+            cache.to(gl.pointer_type(gl.int32)), word_offsets.to(gl.int32), cache=CACHE
+        )
+        scales = gl.amd.cdna4.buffer_load(
+            cache, scale_offsets.to(gl.int32), cache=CACHE
+        ).to(gl.int32)
     return values & keep[:, None, None, None], (scales & keep[:, None, None]).to(
         gl.uint8
     )
@@ -261,11 +340,20 @@ def _dequant_global_rows(values, scales):
 
 
 @gluon.jit
-def _swa_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr):
+def _swa_tile(
+    ops,
+    row,
+    tile,
+    kv_shared,
+    RAW: gl.constexpr,
+    SCORE: gl.constexpr,
+    CACHE: gl.constexpr,
+):
     """Load a tile of a row's SWA window into LDS.
 
     Tile ``tile`` of row ``row``'s SWA window, dequantized into
-    ``kv_shared``; returns the keys' validity in the score layout.
+    ``kv_shared``; returns the keys' validity in the score layout. ``CACHE``
+    is the rows' cache modifier (``.cv`` past the launch's own SWA writes).
     """
     length = gl.minimum(gl.maximum(gl.load(ops.swa_lens + row), 0), ops.SWA_W)
     slot_row = row.to(tl.int64) * ops.SWA_W
@@ -290,19 +378,62 @@ def _swa_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr)
         TILE,
         SCORE,
     )
-    values, scales = _load_swa_rows(ops.swa, slot, valid, ops.swa_page_stride, RAW)
+    values, scales = _load_swa_rows(
+        ops.swa, slot, valid, ops.swa_page_stride, RAW, CACHE
+    )
     kv_shared.store(_dequant_swa_rows(values, scales))
     return score_valid
 
 
 @gluon.jit
-def _glb_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr):
-    """Load a tile of a row's top-k global rows into LDS.
+def _swa_raw(
+    ops, row, tile, RAW: gl.constexpr, SCORE: gl.constexpr, CACHE: gl.constexpr
+):
+    """:func:`_swa_tile`'s loads: the tile's rows as loaded and the keys'
+    validity in the score layout (nothing in LDS yet)."""
+    length = gl.minimum(gl.maximum(gl.load(ops.swa_lens + row), 0), ops.SWA_W)
+    slot_row = row.to(tl.int64) * ops.SWA_W
+    rows_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, RAW))
+    slot, valid = _tile_slots(
+        ops.swa_slots,
+        slot_row,
+        tile,
+        length,
+        ops.SWA_W,
+        ops.swa_capacity,
+        TILE,
+        rows_layout,
+    )
+    _, score_valid = _tile_slots(
+        ops.swa_slots,
+        slot_row,
+        tile,
+        length,
+        ops.SWA_W,
+        ops.swa_capacity,
+        TILE,
+        SCORE,
+    )
+    values, scales = _load_swa_rows(
+        ops.swa, slot, valid, ops.swa_page_stride, RAW, CACHE
+    )
+    return values, scales, score_valid
 
-    Tile ``tile`` of row ``row``'s top-k global rows, dequantized into
-    ``kv_shared``; returns the keys' validity in the score layout.
-    """
-    length = gl.minimum(gl.maximum(gl.load(ops.glb_lens + row), 0), ops.GLB_W)
+
+@gluon.jit
+def _glb_raw(
+    ops,
+    row,
+    tile,
+    RAW: gl.constexpr,
+    SCORE: gl.constexpr,
+    SLOTS: gl.constexpr,
+    ROWS: gl.constexpr,
+):
+    """:func:`_glb_tile`'s loads: the tile's rows as loaded and the keys'
+    validity in the score layout (nothing in LDS yet)."""
+    length = gl.load(ops.glb_lens + row, cache_modifier=SLOTS)
+    length = gl.minimum(gl.maximum(length, 0), ops.GLB_W)
     slot_row = row.to(tl.int64) * ops.GLB_W
     rows_layout: gl.constexpr = gl.SliceLayout(
         1, gl.SliceLayout(2, gl.SliceLayout(3, RAW))
@@ -316,6 +447,7 @@ def _glb_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr)
         ops.glb_capacity,
         TILE,
         rows_layout,
+        SLOTS,
     )
     _, score_valid = _tile_slots(
         ops.glb_slots,
@@ -326,14 +458,293 @@ def _glb_tile(ops, row, tile, kv_shared, RAW: gl.constexpr, SCORE: gl.constexpr)
         ops.glb_capacity,
         TILE,
         SCORE,
+        SLOTS,
     )
-    values, scales = _load_global_rows(ops.glb, slot, valid, ops.glb_page_stride, RAW)
+    values, scales = _load_global_rows(
+        ops.glb, slot, valid, ops.glb_page_stride, RAW, ROWS
+    )
+    return values, scales, score_valid
+
+
+@gluon.jit
+def _att_two(
+    mb, ops, row, slot, kv_shared, qs, va, sa, oka, vb, sb, okb, SWA: gl.constexpr
+):
+    """Two key tiles' softmax state of row ``row`` (rows as loaded: ``va``,
+    ``vb``): the first's in LDS and scored while the second's land, the
+    second's folded into it (online), stored as att task ``slot``'s."""
+    NW: gl.constexpr = gl.num_warps()
+    HEADS: gl.constexpr = 64 // schedule.world(mb.plan)
+    UW: gl.constexpr = HEADS * HEAD_DIM + 2 * HEADS
+    mfma: gl.constexpr = _mfma(NW)
+    q_dot: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=8)
+    k_dot: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=8)
+    head_layout: gl.constexpr = gl.SliceLayout(1, mfma)
+    if SWA:
+        kv_shared.store(_dequant_swa_rows(va, sa))
+    else:
+        kv_shared.store(_dequant_global_rows(va, sa))
+    v_dot = kv_shared.load(k_dot)
+    k_tile = kv_shared.permute([1, 0]).load(k_dot)
+    ms = ()
+    totals = ()
+    accs = ()
+    for hb in gl.static_range(HEADS // BLOCK_H):
+        scores = cdna4.mfma(qs[hb], k_tile, gl.zeros([BLOCK_H, TILE], gl.float32, mfma))
+        scores = gl.where(oka[None, :], scores * ops.SCALE, -float("inf"))
+        m = gl.max(scores, axis=1)
+        safe = gl.where(m > -float("inf"), m, 0.0)
+        p = gl.exp(scores - safe[:, None])
+        totals += (gl.sum(p, axis=1),)
+        ms += (m,)
+        p_dot = gl.convert_layout(p.to(gl.bfloat16), q_dot)
+        accs += (
+            cdna4.mfma(p_dot, v_dot, gl.zeros([BLOCK_H, HEAD_DIM], gl.float32, mfma)),
+        )
+    if SWA:
+        kv_shared.store(_dequant_swa_rows(vb, sb))
+    else:
+        kv_shared.store(_dequant_global_rows(vb, sb))
+    v_dot = kv_shared.load(k_dot)
+    k_tile = kv_shared.permute([1, 0]).load(k_dot)
+    out_layout: gl.constexpr = gl.BlockedLayout([1, 4], [2, 32], [NW, 1], [1, 0])
+    oh = gl.arange(0, BLOCK_H, gl.SliceLayout(1, out_layout))
+    od = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, out_layout))
+    base = 2 * mb.row_offset(row) + slot * UW
+    for hb in gl.static_range(HEADS // BLOCK_H):
+        scores = cdna4.mfma(qs[hb], k_tile, gl.zeros([BLOCK_H, TILE], gl.float32, mfma))
+        scores = gl.where(okb[None, :], scores * ops.SCALE, -float("inf"))
+        m = gl.maximum(ms[hb], gl.max(scores, axis=1))
+        safe = gl.where(m > -float("inf"), m, 0.0)
+        alpha = gl.where(ms[hb] > -float("inf"), gl.exp(ms[hb] - safe), 0.0)
+        p = gl.exp(scores - safe[:, None])
+        total = totals[hb] * alpha + gl.sum(p, axis=1)
+        p_dot = gl.convert_layout(p.to(gl.bfloat16), q_dot)
+        acc = cdna4.mfma(p_dot, v_dot, accs[hb] * alpha[:, None])
+        acc = gl.convert_layout(acc, out_layout)
+        mb.store_words(
+            "atp",
+            base + ((hb * BLOCK_H + oh) * HEAD_DIM)[:, None] + od[None, :],
+            acc,
+        )
+        sh = hb * BLOCK_H + gl.arange(0, BLOCK_H, head_layout)
+        stat = base + HEADS * HEAD_DIM + 2 * sh
+        mb.store_words("atp", stat, m)
+        mb.store_words("atp", stat + 1, total)
+
+
+@gluon.jit
+def _att_pair_stage(mb, task, ops, STAGE: gl.constexpr):
+    """Task ``task`` of att, two key tiles a task (:func:`paired`): tiles
+    ``2 (task % N)`` and the next of row ``task // N`` (``N`` tasks a row),
+    both tiles' rows issued at once."""
+    mb.stamp(STAGE, trace.START)
+    NW: gl.constexpr = gl.num_warps()
+    R: gl.constexpr = schedule.rows(mb.plan)
+    NT: gl.constexpr = schedule.stage_tasks(mb.plan, "att") // R
+    ST: gl.constexpr = (ops.SWA_W + TILE - 1) // TILE
+    gl.static_assert(ST % 2 == 0, "a pair of tiles is the window's or the global rows'")
+    HEADS: gl.constexpr = 64 // schedule.world(mb.plan)
+    row = task // NT
+    slot = task % NT
+    t0 = 2 * slot
+    mfma: gl.constexpr = _mfma(NW)
+    q_dot: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=8)
+    score_rows: gl.constexpr = gl.SliceLayout(0, mfma)
+    swa_raw: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 16], [2, 32, 1], [NW, 1, 1], [2, 1, 0]
+    )
+    glb_raw: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 2, 2], [4, 16, 1, 1], [NW, 1, 1, 1], [3, 2, 1, 0]
+    )
+    shared_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[512, 16]], [TILE, HEAD_DIM], [1, 0]
+    )
+    kv_shared = gl.allocate_shared_memory(
+        gl.bfloat16, [TILE, HEAD_DIM], layout=shared_layout
+    )
+    FRONT: gl.constexpr = schedule.has_stage(mb.plan, "wqb")
+    SELECT: gl.constexpr = schedule.has_stage(mb.plan, "imr")
+    COMPRESS: gl.constexpr = schedule.has_stage(mb.plan, "cwr")
+    Q_CACHE: gl.constexpr = ".cv" if FRONT else ""
+    SLOTS: gl.constexpr = ".cv" if SELECT or index.may_split(mb.plan) else ""
+    ROWS: gl.constexpr = ".cv" if COMPRESS else ""
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    # Up to 24 rows the key rows issue before the query's poll (past that
+    # their registers would spill).
+    EARLY_KV: gl.constexpr = R <= 24
+    if ops.GLB_W == 0 or t0 < ST:
+        if FRONT:
+            RP: gl.constexpr = triton.next_power_of_2(R)
+            mb.poll_flags(
+                "kvf", mb.row_offset(gl.minimum(gl.arange(0, RP, lanes), R - 1))
+            )
+            gl.barrier()
+        if EARLY_KV:
+            # The window's rows load while the query's poll waits for wqb.
+            va, sa, oka = _swa_raw(ops, row, t0, swa_raw, score_rows, Q_CACHE)
+            vb, sb, okb = _swa_raw(ops, row, t0 + 1, swa_raw, score_rows, Q_CACHE)
+            if FRONT:
+                qs = _query_pairs(mb, row, HEADS, q_dot)
+            else:
+                qs = _query(ops, row, HEADS, q_dot, Q_CACHE)
+        else:
+            if FRONT:
+                qs = _query_pairs(mb, row, HEADS, q_dot)
+            else:
+                qs = _query(ops, row, HEADS, q_dot, Q_CACHE)
+            va, sa, oka = _swa_raw(ops, row, t0, swa_raw, score_rows, Q_CACHE)
+            vb, sb, okb = _swa_raw(ops, row, t0 + 1, swa_raw, score_rows, Q_CACHE)
+        mb.stamp(STAGE, trace.READY)
+        _att_two(mb, ops, row, slot, kv_shared, qs, va, sa, oka, vb, sb, okb, True)
+    else:
+        if SELECT:
+            mb.poll_flags("imf", mb.row_offset(row + gl.arange(0, 1, lanes)))
+            gl.barrier()
+        # (Names apart from the window's: their layouts differ.)
+        if EARLY_KV:
+            # The rows load while the query's poll waits for wqb.
+            ga, gsa, goka = _glb_raw(
+                ops, row, t0 - ST, glb_raw, score_rows, SLOTS, ROWS
+            )
+            gb, gsb, gokb = _glb_raw(
+                ops, row, t0 + 1 - ST, glb_raw, score_rows, SLOTS, ROWS
+            )
+            if FRONT:
+                qs = _query_pairs(mb, row, HEADS, q_dot)
+            else:
+                qs = _query(ops, row, HEADS, q_dot, Q_CACHE)
+        else:
+            if FRONT:
+                qs = _query_pairs(mb, row, HEADS, q_dot)
+            else:
+                qs = _query(ops, row, HEADS, q_dot, Q_CACHE)
+            ga, gsa, goka = _glb_raw(
+                ops, row, t0 - ST, glb_raw, score_rows, SLOTS, ROWS
+            )
+            gb, gsb, gokb = _glb_raw(
+                ops, row, t0 + 1 - ST, glb_raw, score_rows, SLOTS, ROWS
+            )
+        mb.stamp(STAGE, trace.READY)
+        _att_two(mb, ops, row, slot, kv_shared, qs, ga, gsa, goka, gb, gsb, gokb, False)
+    mb.raise_flag("atf", mb.row_offset(row) + slot)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _glb_tile(
+    ops,
+    row,
+    tile,
+    kv_shared,
+    RAW: gl.constexpr,
+    SCORE: gl.constexpr,
+    SLOTS: gl.constexpr,
+    ROWS: gl.constexpr,
+):
+    """Load a tile of a row's top-k global rows into LDS.
+
+    Tile ``tile`` of row ``row``'s top-k global rows, dequantized into
+    ``kv_shared``; returns the keys' validity in the score layout.
+    ``SLOTS`` is the selection's cache modifier (``.cv``: the launch's own
+    selection), ``ROWS`` the global rows' (``.cv``: the launch also
+    compresses rows into the cache).
+    """
+    length = gl.load(ops.glb_lens + row, cache_modifier=SLOTS)
+    length = gl.minimum(gl.maximum(length, 0), ops.GLB_W)
+    slot_row = row.to(tl.int64) * ops.GLB_W
+    rows_layout: gl.constexpr = gl.SliceLayout(
+        1, gl.SliceLayout(2, gl.SliceLayout(3, RAW))
+    )
+    slot, valid = _tile_slots(
+        ops.glb_slots,
+        slot_row,
+        tile,
+        length,
+        ops.GLB_W,
+        ops.glb_capacity,
+        TILE,
+        rows_layout,
+        SLOTS,
+    )
+    _, score_valid = _tile_slots(
+        ops.glb_slots,
+        slot_row,
+        tile,
+        length,
+        ops.GLB_W,
+        ops.glb_capacity,
+        TILE,
+        SCORE,
+        SLOTS,
+    )
+    values, scales = _load_global_rows(
+        ops.glb, slot, valid, ops.glb_page_stride, RAW, ROWS
+    )
     kv_shared.store(_dequant_global_rows(values, scales))
     return score_valid
 
 
 @gluon.jit
+def _query(ops, row, HEADS: gl.constexpr, q_dot: gl.constexpr, CACHE: gl.constexpr):
+    """Row ``row``'s query, every head, as MFMA operands of 16 heads each."""
+    qd = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, q_dot))
+    qs = ()
+    for hb in gl.static_range(HEADS // BLOCK_H):
+        qh = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(1, q_dot))
+        at = (qh * HEAD_DIM)[:, None] + qd[None, :]
+        q_row = ops.q + row.to(tl.int64) * (HEADS * HEAD_DIM)
+        if CACHE == "":
+            qs = qs + (gl.load(q_row + at),)
+        else:
+            # Vector buffer loads past the caches (a .cv pointer load is
+            # volatile, one element at a time).
+            qs = qs + (gl.amd.cdna4.buffer_load(q_row, at, cache=CACHE),)
+    return qs
+
+
+@gluon.jit
+def _query_pairs(mb, row, HEADS: gl.constexpr, q_dot: gl.constexpr):
+    """:func:`_query` from wqb's tagged pairs (``qp``): one poll, no load."""
+    NW: gl.constexpr = gl.num_warps()
+    HALF: gl.constexpr = HEAD_DIM // 4  # pairs a half head
+    ql: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [4, NW // 4], [1, 0])
+    # The poll a pair a lane, 64 consecutive pairs a load (coalesced), then
+    # into ql.
+    pc: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0])
+    qh0 = gl.arange(0, BLOCK_H, gl.SliceLayout(1, pc))[:, None]
+    qp = gl.arange(0, HALF, gl.SliceLayout(0, pc))[None, :]
+    qs = ()
+    for hb in gl.static_range(HEADS // BLOCK_H):
+        at = mb.row_offset(row) + (hb * BLOCK_H + qh0) * (HEAD_DIM // 2) + qp
+        parts = mb.poll_many(("qp", "qp"), (at, at + HALF))
+        halves = ()
+        for k in gl.static_range(2):
+            w = gl.convert_layout(parts[k], ql)
+            even = (w << 16).to(gl.float32, bitcast=True)
+            odd = (w & -65536).to(gl.float32, bitcast=True)
+            halves += (gl.reshape(gl.join(even, odd), [BLOCK_H, 2 * HALF]),)
+        q = gl.reshape(
+            gl.permute(gl.join(halves[0], halves[1]), [0, 2, 1]), [BLOCK_H, HEAD_DIM]
+        )
+        qs = qs + (gl.convert_layout(q.to(gl.bfloat16), q_dot),)
+    return qs
+
+
+@gluon.jit
 def att_stage(mb, task, ops, STAGE: gl.constexpr):
+    """Task ``task`` of att: a key tile a task, or two (:func:`paired`)."""
+    TILES: gl.constexpr = (ops.SWA_W + TILE - 1) // TILE + (
+        ops.GLB_W + TILE - 1
+    ) // TILE
+    if schedule.stage_tasks(mb.plan, "att") // schedule.rows(mb.plan) < TILES:
+        _att_pair_stage(mb, task, ops, STAGE)
+    else:
+        _att_one_stage(mb, task, ops, STAGE)
+
+
+@gluon.jit
+def _att_one_stage(mb, task, ops, STAGE: gl.constexpr):
     """Task ``task`` of att: tile ``task % tiles`` of row ``task // tiles``."""
     mb.stamp(STAGE, trace.START)
     NW: gl.constexpr = gl.num_warps()
@@ -361,26 +772,41 @@ def att_stage(mb, task, ops, STAGE: gl.constexpr):
     kv_shared = gl.allocate_shared_memory(
         gl.bfloat16, [TILE, HEAD_DIM], layout=shared_layout
     )
-    # The query does not depend on the keys: its loads go first.
-    qd = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, q_dot))
-    qs = ()
-    for hb in gl.static_range(HEADS // BLOCK_H):
-        qh = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(1, q_dot))
-        qs = qs + (
-            gl.load(
-                ops.q
-                + row.to(tl.int64) * (HEADS * HEAD_DIM)
-                + (qh * HEAD_DIM)[:, None]
-                + qd[None, :]
-            ),
-        )
-    if ops.GLB_W == 0:
-        # A window-only layer: every tile is the window's.
-        valid = _swa_tile(ops, row, tile, kv_shared, swa_raw, score_rows)
-    elif tile < ST:
-        valid = _swa_tile(ops, row, tile, kv_shared, swa_raw, score_rows)
+    # In a layer's launch the front produces the query, this step's SWA
+    # records and (an index source) the selection: the core polls their
+    # flags and loads them past the caches. The key tile goes first there
+    # (a global tile of a layer without the selection waits on nothing),
+    # the query after its wait; otherwise the query, which does not depend
+    # on the keys, goes first.
+    FRONT: gl.constexpr = schedule.has_stage(mb.plan, "wqb")
+    SELECT: gl.constexpr = schedule.has_stage(mb.plan, "imr")
+    COMPRESS: gl.constexpr = schedule.has_stage(mb.plan, "cwr")
+    Q_CACHE: gl.constexpr = ".cv" if FRONT else ""
+    # A selection peer ranks may have written (index.split_owners) loads
+    # past the caches too.
+    SLOTS: gl.constexpr = ".cv" if SELECT or index.may_split(mb.plan) else ""
+    ROWS: gl.constexpr = ".cv" if COMPRESS else ""
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    if not FRONT:
+        qs = _query(ops, row, HEADS, q_dot, Q_CACHE)
+    if ops.GLB_W == 0 or tile < ST:
+        if FRONT:
+            RP: gl.constexpr = triton.next_power_of_2(R)
+            mb.poll_flags(
+                "kvf", mb.row_offset(gl.minimum(gl.arange(0, RP, lanes), R - 1))
+            )
+            gl.barrier()
+        valid = _swa_tile(ops, row, tile, kv_shared, swa_raw, score_rows, Q_CACHE)
     else:
-        valid = _glb_tile(ops, row, tile - ST, kv_shared, glb_raw, score_rows)
+        if SELECT:
+            mb.poll_flags("imf", mb.row_offset(row + gl.arange(0, 1, lanes)))
+            gl.barrier()
+        valid = _glb_tile(
+            ops, row, tile - ST, kv_shared, glb_raw, score_rows, SLOTS, ROWS
+        )
+    if FRONT:
+        qs = _query_pairs(mb, row, HEADS, q_dot)
+    mb.stamp(STAGE, trace.READY)
     v_dot = kv_shared.load(k_dot)
     k_tile = kv_shared.permute([1, 0]).load(k_dot)
     out_layout: gl.constexpr = gl.BlockedLayout([1, 4], [2, 32], [NW, 1], [1, 0])
@@ -411,6 +837,20 @@ def att_stage(mb, task, ops, STAGE: gl.constexpr):
 
 
 @gluon.jit
+def _inverse_rope_apply(values, dims, rows, cosine, sine, rope, dim_base):
+    """``selected._inverse_rope`` with its table (``cosine``, ``sine`` where
+    ``rope``) loaded."""
+    value = values.to(gl.float32)
+    partner = gl.gather(
+        value, ((dims - dim_base) ^ 1)[None, :] + rows[:, None] * 0, axis=1
+    )
+    first = value * cosine[None, :]
+    second = partner * sine[None, :]
+    rotated = gl.where(((dims & 1) != 0)[None, :], first + second, first - second)
+    return gl.where(rope[None, :], rotated, value).to(gl.bfloat16)
+
+
+@gluon.jit
 def atc_stage(mb, task, ops, STAGE: gl.constexpr):
     """Run task ``task`` of atc.
 
@@ -425,21 +865,36 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
     HEADS: gl.constexpr = 64 // schedule.world(mb.plan)
     HB: gl.constexpr = HEADS // BLOCK_H
     UW: gl.constexpr = HEADS * HEAD_DIM + 2 * HEADS
-    row = task // (HB * DIM_BLOCKS)
-    hb = task // DIM_BLOCKS % HB
-    db = task % DIM_BLOCKS
+    # Dim blocks a head block: DIM_BLOCKS, or 4 (paired).
+    DB: gl.constexpr = schedule.stage_tasks(mb.plan, "atc") // (R * HB)
+    DIM_B: gl.constexpr = HEAD_DIM // DB
+    row = task // (HB * DB)
+    hb = task // DB % HB
+    db = task % DB
     lanes: gl.constexpr = mailbox.lane_layout(NW)
-    flags = gl.minimum(gl.arange(0, 64 * NW, lanes), NT - 1)
-    mb.poll_flags("atf", mb.row_offset(row) + flags)
-    gl.barrier()
-    mb.stamp(STAGE, trace.READY)
     layout: gl.constexpr = gl.BlockedLayout(
         [1, 1, 4], [1, 4, 16], [2, NW // 2, 1], [2, 1, 0]
     )
     stat_layout: gl.constexpr = gl.SliceLayout(2, layout)
     out_layout: gl.constexpr = gl.SliceLayout(0, layout)
+    layout2: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [NW, 1], [1, 0])
     splits = gl.arange(0, NTP, gl.SliceLayout(1, stat_layout))
     heads = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(0, stat_layout))
+    # Loads that do not wait for the poll issue before it: the sinks and the
+    # inverse RoPE table of the last dim block.
+    sink = gl.load(ops.sink + heads)
+    dims = db * DIM_B + gl.arange(0, DIM_B, gl.SliceLayout(0, out_layout))
+    rope_row = (
+        ops.rope + gl.maximum(gl.load(ops.positions + row), 0).to(tl.int64) * ROPE_DIM
+    )
+    rope = (dims >= HEAD_DIM - ROPE_DIM) & (db == DB - 1)
+    pair = gl.where(rope, (dims - (HEAD_DIM - ROPE_DIM)) // 2, 0)
+    cosine = gl.load(rope_row + pair, mask=rope, other=1.0)
+    sine = gl.load(rope_row + ROPE_DIM // 2 + pair, mask=rope, other=0.0)
+    flags = gl.minimum(gl.arange(0, 64 * NW, lanes), NT - 1)
+    mb.poll_flags("atf", mb.row_offset(row) + flags)
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
     smask = (splits < NT)[:, None] & (heads < HEADS)[None, :]
     base = 2 * mb.row_offset(row)
     stat = base + splits[:, None] * UW + HEADS * HEAD_DIM + 2 * heads[None, :]
@@ -458,13 +913,12 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
         other=0.0,
         cache=".cv",
     )
-    sink = gl.load(ops.sink + heads)
     frame = gl.maximum(gl.max(smax, axis=0), sink)
     frame = gl.where(frame > -float("inf"), frame, 0.0)
     weight = gl.exp(smax - frame[None, :])
     total = gl.exp(sink - frame) + gl.sum(ssum * weight, axis=0)
-    dims3 = db * DIM_BLOCK + gl.arange(
-        0, DIM_BLOCK, gl.SliceLayout(0, gl.SliceLayout(1, layout))
+    dims3 = db * DIM_B + gl.arange(
+        0, DIM_B, gl.SliceLayout(0, gl.SliceLayout(1, layout))
     )
     values = cdna4.buffer_load(
         words.to(gl.pointer_type(gl.float32), bitcast=True),
@@ -480,15 +934,9 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
     )
     result = (merged * scale[:, None]).to(gl.bfloat16)
     out_heads = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(1, out_layout))
-    dims = db * DIM_BLOCK + gl.arange(0, DIM_BLOCK, gl.SliceLayout(0, out_layout))
-    if db == DIM_BLOCKS - 1:
-        rope_row = (
-            ops.rope
-            + gl.maximum(gl.load(ops.positions + row), 0).to(tl.int64) * ROPE_DIM
-        )
-        cosine, sine = selected._rope_tables(rope_row, dims, ROPE_DIM)
-        result = selected._inverse_rope(
-            result, dims, out_heads, cosine, sine, db * DIM_BLOCK, ROPE_DIM
+    if db == DB - 1:
+        result = _inverse_rope_apply(
+            result, dims, out_heads, cosine, sine, rope, db * DIM_B
         )
     xo = mb._words("xo").to(gl.pointer_type(gl.bfloat16), bitcast=True)
     cdna4.buffer_store(
@@ -497,7 +945,65 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
         4 * mb.row_offset(row) + (out_heads * HEAD_DIM)[:, None] + dims[None, :],
         cache=".wt",
     )
-    mb.raise_flag("xof", mb.row_offset(row) + hb * DIM_BLOCKS + db)
+    # wo_a's input: each head's two 32-groups of these dims as E4M3 codes
+    # and UE8M0 exponents (head h's group j at byte width + 16 h + j).
+    gq: gl.constexpr = moe_input._group_layout(NW)
+    G: gl.constexpr = DIM_B // 32
+    q = gl.convert_layout(
+        gl.reshape(gl.convert_layout(result, layout2), [G * BLOCK_H, 32]), gq
+    )
+    codes, e = moe_input._quantize_e4m3(q.to(gl.float32))
+    gr = gl.arange(0, G * BLOCK_H, gl.SliceLayout(1, gq))
+    gk = gl.arange(0, 32, gl.SliceLayout(0, gq))
+    q_head = hb * BLOCK_H + gr // G
+    q_dim = db * DIM_B + (gr % G) * 32
+    if R <= 8:
+        # Tagged pairs (wo_a polls them): no wait for the stores; the flag
+        # only throttles wo_a's poll.
+        words = mx.pack_bytes(codes)  # [G BLOCK_H, 8]
+        wl: gl.constexpr = words.type.layout
+        wg = gl.arange(0, G * BLOCK_H, gl.SliceLayout(1, wl))
+        wj = gl.arange(0, 8, gl.SliceLayout(0, wl))
+        wh = hb * BLOCK_H + wg // G
+        wd = db * DIM_B + (wg % G) * 32
+        slot = (wh // 8) * XO8P_GROUP + ((wh % 8) * HEAD_DIM + wd) // 4
+        mb.put("xo8p", (mb.row_offset(row) + slot)[:, None] + wj[None, :], words)
+        el: gl.constexpr = e.type.layout
+        eg = gl.arange(0, G * BLOCK_H, el)
+        eh = hb * BLOCK_H + eg // G
+        ed = db * DIM_B + (eg % G) * 32
+        mb.put(
+            "xo8p",
+            mb.row_offset(row)
+            + (eh // 8) * XO8P_GROUP
+            + 8 * HEAD_DIM // 4
+            + (eh % 8) * (HEAD_DIM // 32)
+            + ed // 32,
+            e,
+        )
+        fl = gl.arange(0, 64 * NW, lanes)
+        mb.put(
+            "xof",
+            mb.row_offset(row) + hb * DB + db + fl * 0,
+            gl.full(fl.shape, 1, gl.int32, lanes),
+            mask=fl == 0,
+        )
+    else:
+        x8 = mb._words("xo8").to(gl.pointer_type(gl.uint8), bitcast=True)
+        row_byte = 8 * mb.row_offset(row)
+        cdna4.buffer_store(
+            codes.to(gl.uint8, bitcast=True),
+            x8,
+            row_byte + (q_head * HEAD_DIM + q_dim)[:, None] + gk[None, :],
+            cache=".wt",
+        )
+        cdna4.buffer_store(
+            e.to(gl.uint8),
+            x8,
+            row_byte + HEADS * HEAD_DIM + q_head * (HEAD_DIM // 32) + q_dim // 32,
+            cache=".wt",
+        )
+        mb.raise_flag("xof", mb.row_offset(row) + hb * DB + db)
     mb.stamp(STAGE, trace.END)
 
 
@@ -505,7 +1011,7 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
 def wait_output(mb, R: gl.constexpr, HEADS: gl.constexpr):
     """Wait until every atc task of every row has published (wo_a's input)."""
     NW: gl.constexpr = gl.num_warps()
-    PER: gl.constexpr = HEADS // BLOCK_H * DIM_BLOCKS
+    PER: gl.constexpr = schedule.stage_tasks(mb.plan, "atc") // R
     RP: gl.constexpr = triton.next_power_of_2(R)
     layout: gl.constexpr = gl.BlockedLayout([1, 1], [64 // PER, PER], [NW, 1], [1, 0])
     r = gl.arange(0, RP, gl.SliceLayout(1, layout))

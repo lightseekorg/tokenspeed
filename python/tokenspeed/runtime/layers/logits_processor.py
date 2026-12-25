@@ -34,7 +34,9 @@ from tokenspeed_kernel.ops.communication.triton import (
     all_gather_inner,
     create_state,
 )
+from tokenspeed_kernel.ops.gemm import MV_FP8_WEIGHT_MAX_M
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+from tokenspeed_kernel.ops.gemm import mv_fp8_weight
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling.cute_dsl import (
     DistArgmaxState,
@@ -226,6 +228,12 @@ class VocabParallelArgmax:
         self.vocab_offset = vocab_offset
 
     def __call__(self, logits: torch.Tensor) -> torch.Tensor:
+        # One launch where the group's prepared word MAX serves the rows.
+        ids = get_global_backend().vocab_argmax(
+            logits, self.tp_group, self.vocab_offset
+        )
+        if ids is not None:
+            return ids
         keys = torch.empty(logits.shape[0], dtype=torch.int64, device=logits.device)
         vocab_parallel_argmax_keys(logits, vocab_offset=self.vocab_offset, out=keys)
         if not get_global_backend().try_word_max(keys, self.tp_group):
@@ -1518,6 +1526,14 @@ class LogitsProcessor(nn.Module):
             )
         cast_hidden = hidden_states.to(lm_head.weight.dtype)
         if current_platform().is_amd:
+            fp8 = getattr(lm_head, "fp8_weight", None)
+            if (
+                fp8 is not None
+                and fp8.shape[0] == lm_head.weight.shape[0]
+                and cast_hidden.shape[0] <= MV_FP8_WEIGHT_MAX_M
+            ):
+                # A head with an E4M3 copy (a scale a row): half the bytes.
+                return mv_fp8_weight(cast_hidden, fp8, lm_head.fp8_scale)
             return kernel_mm(cast_hidden, lm_head.weight)
         if self._use_fused_lm_head:
             return _lm_head_matmul(cast_hidden, lm_head.weight)

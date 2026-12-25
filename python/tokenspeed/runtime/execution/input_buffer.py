@@ -35,7 +35,10 @@ from tokenspeed_kernel.ops.metadata import (
 )
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
 
-from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
+from tokenspeed.runtime.execution.cache_loc_kernel import (
+    fused_decode_input_prep,
+    fused_decode_stage,
+)
 from tokenspeed.runtime.execution.forward_batch_info import compute_position_triton
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.types import NGramInputs
@@ -83,6 +86,7 @@ class InputBuffers:
         # The last staged batch's request pool rows, on the host.
         self.req_pool_indices_host: tuple[int, ...] = ()
         self.ngram_previous_tokens_buf: torch.Tensor | None = None
+        self.ngram_raw_ids_buf: torch.Tensor | None = None
         self.ngram_token_mask_buf: torch.Tensor | None = None
         self.ngram_seed_buf: torch.Tensor | None = None
         self.ngram_prefix_buf: torch.Tensor | None = None
@@ -243,6 +247,9 @@ class InputBuffers:
         self.ngram_seed_buf = torch.empty(
             self.max_bs * (context_len + 4), dtype=torch.int64, device=self.device
         )
+        # A decode step's raw ids: the n-gram launch hashes them and writes
+        # the bounded ids into input_ids_buf.
+        self.ngram_raw_ids_buf = torch.empty_like(self.input_ids_buf)
         self.ngram_prefix_buf = torch.full(
             (self.max_bs, context_len), -1, dtype=torch.int64, device=self.device
         )
@@ -516,6 +523,16 @@ class InputBuffers:
             compress(execution_slots, forward_op.execution_slot_fresh)
         )
         packed_extend = num_extends > 0 and stages_packed_prefill_inputs(self.device)
+        # A uniform decode with the padding tape preps in one launch
+        # (fused_decode_stage): the state write rows, the input lengths and
+        # the tape's tails come from the uploaded request rows.
+        fused_stage = (
+            num_extends == 0
+            and batch_size > 0
+            and self._pad_tape is not None
+            and last_token_rows is None
+            and not runtime_states.has_request_token_history
+        )
         if not packed_extend:
             row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
                 (3 * self.max_bs, torch.int64),
@@ -527,16 +544,19 @@ class InputBuffers:
                 execution_slots,
                 req_pool_indices,
             )
-            input_lengths_cpu.copy_(torch.as_tensor(input_lengths, dtype=torch.int32))
-            self.state_write_req_pool_indices_buf[:batch_size].copy_(
-                req_pool_indices_cpu,
-                non_blocking=True,
-            )
+            if not fused_stage:
+                input_lengths_cpu.copy_(
+                    torch.as_tensor(input_lengths, dtype=torch.int32)
+                )
+                self.state_write_req_pool_indices_buf[:batch_size].copy_(
+                    req_pool_indices_cpu,
+                    non_blocking=True,
+                )
 
-            self.input_lengths_buf[:batch_size].copy_(
-                input_lengths_cpu,
-                non_blocking=True,
-            )
+                self.input_lengths_buf[:batch_size].copy_(
+                    input_lengths_cpu,
+                    non_blocking=True,
+                )
             if last_token_rows is not None:
                 torch.cumsum(
                     self.input_lengths_buf[:batch_size],
@@ -635,6 +655,21 @@ class InputBuffers:
                 )
 
             valid_cache_lengths = None
+        elif fused_stage:
+            fused_decode_stage(
+                self.req_pool_indices_buf,
+                runtime_states.valid_cache_lengths,
+                self.positions_buf,
+                self.seq_lens_buf,
+                self.state_write_req_pool_indices_buf,
+                self.input_lengths_buf,
+                self.input_ids_buf,
+                self.mrope_positions_buf,
+                batch_size,
+                total_tokens // batch_size,
+                self.state_write_padding_pool_index,
+            )
+            valid_cache_lengths = None
         elif num_extends == 0 and batch_size > 0:
             fused_decode_input_prep(
                 positions_ptr=self.positions_buf[:total_tokens],
@@ -731,6 +766,9 @@ class InputBuffers:
         # execution-slot tail needs none: _stage_row_slots uploads it.
         if packed_extend:
             return decode_input_ids, rebound_slots
+        if fused_stage:
+            # fused_decode_stage scrubbed the tails.
+            return decode_input_ids, None
         if self._pad_tape is not None:
             self._pad_tape.run({Reg.TOKENS: total_tokens, Reg.BS: batch_size})
         else:
@@ -877,6 +915,19 @@ class InputBuffers:
             torch.zeros((1,), dtype=torch.int64, device=device),
             valid_cache_lengths,
             1,
+        )
+        fused_decode_stage(
+            torch.zeros((1,), dtype=torch.int64, device=device),
+            valid_cache_lengths,
+            positions_scratch,
+            seq_lens_scratch,
+            torch.zeros((1,), dtype=torch.int64, device=device),
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            torch.zeros((3, 1), dtype=torch.int64, device=device),
+            1,
+            1,
+            0,
         )
         compute_position_triton(
             torch.zeros((0,), dtype=torch.int32, device=device),
@@ -1043,11 +1094,22 @@ class InputBuffers:
                 )
         else:
             width = runtime_states.future_input_map.shape[1]
+            # With n-gram inputs, the raw ids go to their scratch and the
+            # n-gram launch writes the bounded ids (no separate clamp).
+            bound_in_ngram = (
+                raw_ids is None
+                and self.ngram_raw_ids_buf is not None
+                and runtime_states.vocab_size >= runtime_states.input_vocab_size
+            )
+            if bound_in_ngram:
+                raw_ids = self.ngram_raw_ids_buf[:total_tokens]
             torch.index_select(
                 runtime_states.future_input_map,
                 0,
                 req_pool_indices_device,
-                out=self.input_ids_buf[:total_tokens].view(-1, width),
+                out=(self.input_ids_buf if raw_ids is None else raw_ids)[
+                    :total_tokens
+                ].view(-1, width),
             )
 
         width = runtime_states.future_input_map.shape[1]
