@@ -472,10 +472,14 @@ blocks per page, evicting any Device block at a boundary removes the same
 subtree. `selectClosedSegments` ranks each boundary by its earliest block
 in LRU order. Request reclaims and lone-request recovery use the block walk.
 Only ranked trees pool segment storage and retain it until teardown.
-Protected hits block ancestors for one admission. After each attempt,
-`BoundaryTree` remembers one pin per blocked Device subtree, rechecks it
-on reuse, and clears the path on removal. Peer-enabled schedulers continue
-to recheck pins on each scan.
+Protected hits block ancestors for one admission. A live pin blocks every
+Device ancestor. When the scan finds a pin it can reuse, it skips ancestors
+that come next in rank order without recording a visit. It marks all other
+Device ancestors as blocked.
+`BoundaryTree` can remember one borrowed pin per blocked Device subtree.
+It rechecks the reference count on reuse and clears the path on removal.
+A peer CLOSE releases the offer under the scheduler lock. The next scan
+can evict the subtree once no other owner holds its blocks.
 
 Set both parameters to enable proactive eviction or omit both to keep it
 disabled. For example,
@@ -2424,8 +2428,13 @@ capacity bound may reject an impossible admission. It overestimates removable
 cache entries and credits this step's releasable State input and newly expired
 window slots, never the live history or State output. Expired slots may still
 be shared or null. The bound ignores bucket and segment constraints.
-It counts unpinned entries when pin reuse is enabled and uses the available
-order otherwise.
+Ranked Device eviction counts unpinned entries for this bound only when
+peer sharing is off. Peer-enabled schedulers keep the available-order
+bound. During a ranked scan they use the unpinned count only to decide
+whether to reuse subtree pins. If even evicting every unpinned entry
+would leave too little space, the usual scan runs while the request waits
+for a release. This matters because the fused no-progress limit counts
+empty plans.
 The bound counts the allocator's unreclaimed expired-slot range; the full
 pass filters that same range by ownership. State inputs use the same
 release-eligibility check in both passes, so the bound cannot fall below the

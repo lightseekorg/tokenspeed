@@ -311,11 +311,11 @@ BRANCHES PAGES_PER_BRANCH QUERY_PAGES OPS_PER_SAMPLE WARMUPS REPEATS hit_reacqui
   paired Host recency refresh with zero evictions.
 - `all_pinned_reject` uses write-back and keeps every setup handle alive so
   100% of Device capacity is pinned. With one prefix-closed write-back group,
-  Device segment ranking with pin reuse is active, so steady-state rejected
-  admissions guard the O(groups) pinned-counter short-circuit
+  peer sharing is off and Device segment ranking is active. Steady-state
+  rejections guard the O(groups) pinned-counter short-circuit
   (`NumEntries - NumPinnedEntries == 0`) and protect against walking ranked
   segments.
-- `all_pinned_reject_write_through` uses write-through (pin reuse disabled) and
+- `all_pinned_reject_write_through` uses write-through and
   keeps every setup handle alive so 100% of Device capacity is pinned. Sample 1
   lazily suspends every pinned entry out of `available_order`, and steady-state
   rejected admissions guard O(groups) rejection via
