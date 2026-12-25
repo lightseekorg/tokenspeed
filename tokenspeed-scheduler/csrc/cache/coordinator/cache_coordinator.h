@@ -125,7 +125,7 @@ public:
     RecoveryMetadata TrackRecoveryMetadata(const PromptPrefix& prompt, std::int32_t boundary_tokens);
     GdsEvictionStats GdsStats() const { return evictor_.GdsStats(); }
     GdsEvictionStats LatestGdsStats() const { return evictor_.LatestGdsStats(); }
-    CacheEvictor::PlanningRoundGuard BeginPlanningRound(bool flush_on_end) const noexcept {
+    CacheEvictor::PlanningRoundGuard BeginPlanningRound(bool flush_on_end) noexcept {
         return evictor_.BeginPlanningRound(flush_on_end);
     }
     std::vector<CacheReleaseStats> ReleaseStats() const { return store_.ReleaseStats(); }

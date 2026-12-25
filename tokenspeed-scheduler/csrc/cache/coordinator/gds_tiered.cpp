@@ -101,6 +101,7 @@ public:
         }
         stats_.watermark = store_.Checkpoints().Watermark();
         stats_.host_watermark = store_.Checkpoints().HostWatermark();
+        _assert(!store_.UsesGds() || ranker_ != nullptr, "GDS tiered planning requires a live GdsRankWorker");
         if (ranker_ != nullptr) {
             snapshot_ = ranker_->CurrentSnapshot();
         }
@@ -2256,6 +2257,7 @@ TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, GdsRankWo
 void VisitGdsHostCleaningCandidates(const CacheStore& store, GdsRankWorker* ranker,
                                     const std::function<bool(HostCleaningCandidate)>& visit) {
     ProfileSpan profile_span{"Gds::CleaningAttempt"};
+    _assert(!store.UsesGds() || ranker != nullptr, "GDS cleaning requires a live GdsRankWorker");
     if (!ranker || !store.HostPool() || !store.DiskPool()) return;
     const auto snapshot = ranker->CurrentSnapshot();
     if (!snapshot) return;

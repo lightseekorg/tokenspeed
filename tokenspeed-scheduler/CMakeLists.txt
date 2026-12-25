@@ -77,7 +77,6 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/cache/coordinator/cache_evictor.cpp
     csrc/cache/coordinator/admission_history.cpp
     csrc/cache/coordinator/host_cache.cpp
-    csrc/cache/coordinator/disk_eviction_planner.cpp
     csrc/cache/coordinator/disk_cache.cpp
     csrc/cache/coordinator/prefix_prober.cpp
     csrc/cache/coordinator/storage_queries.cpp

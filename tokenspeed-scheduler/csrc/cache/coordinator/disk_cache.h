@@ -47,7 +47,7 @@
 
 namespace tokenspeed {
 
-class DiskEvictionPlanner;
+class GdsDiskEvictionIndex;
 
 class DiskCache {
 public:
@@ -58,8 +58,8 @@ public:
     DiskCache(DiskCache&&) = delete;
     DiskCache& operator=(DiskCache&&) = delete;
 
-    // Binds or clears the synchronous Disk eviction planner and its BoundaryTree
-    // observer to match store_.UsesGds().
+    // Binds or clears the synchronous Disk GDS eviction index and its
+    // BoundaryTree observer to match store_.UsesGds().
     void ConfigureEviction();
 
     // Whether there is a Disk tier at all.
@@ -118,7 +118,7 @@ private:
     CacheEvictor& evictor_;
     AdmissionHistory& history_;
     const PrefixProber& prober_;
-    std::unique_ptr<DiskEvictionPlanner> eviction_planner_;
+    std::unique_ptr<GdsDiskEvictionIndex> gds_eviction_;
 };
 
 }  // namespace tokenspeed

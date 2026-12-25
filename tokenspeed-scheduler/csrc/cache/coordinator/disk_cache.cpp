@@ -28,7 +28,7 @@
 #include <span>
 #include <vector>
 
-#include "cache/coordinator/disk_eviction_planner.h"
+#include "cache/coordinator/gds_disk_eviction.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "utils.h"
 
@@ -43,26 +43,26 @@ DiskCache::~DiskCache() {
 
 void DiskCache::ConfigureEviction() {
     store_.Boundaries().SetDiskGdsObserver({});
-    eviction_planner_.reset();
+    gds_eviction_.reset();
     if (!store_.UsesGds() || store_.DiskPool() == nullptr) {
         return;
     }
-    eviction_planner_ = std::make_unique<DiskEvictionPlanner>(store_);
+    gds_eviction_ = std::make_unique<GdsDiskEvictionIndex>(store_);
     store_.Boundaries().SetDiskGdsObserver([this](const BoundaryTree::Node& node, bool state_removed) {
         if (state_removed) {
-            eviction_planner_->OnDiskStateRemoved(node.hash);
+            gds_eviction_->OnDiskStateRemoved(node.hash);
         } else {
-            eviction_planner_->ObserveDiskCheckpoint(node);
+            gds_eviction_->ObserveDiskCheckpoint(node);
         }
     });
 }
 
 std::size_t DiskCache::GdsTrackedLeaves() const noexcept {
-    return eviction_planner_ ? eviction_planner_->TrackedLeaves() : 0;
+    return gds_eviction_ ? gds_eviction_->TrackedLeaves() : 0;
 }
 
 std::size_t DiskCache::GdsHeapSize() const noexcept {
-    return eviction_planner_ ? eviction_planner_->HeapSize() : 0;
+    return gds_eviction_ ? gds_eviction_->HeapSize() : 0;
 }
 
 DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocks(std::span<const std::uint32_t> group_ids,
@@ -151,12 +151,13 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(std::span<cons
         std::vector<TierEvictionPlanner::VictimSet> victims;
         std::vector<std::size_t> accepted;
         bool skipped_any = false;
-        const bool use_gds_disk = eviction_planner_ != nullptr && store_.UsesGds() && store_.NumStateGroups() > 0 &&
-                                  store_.EvictionConfig().prefill_cost.has_value();
+        const bool use_gds_disk =
+            store_.UsesGds() && store_.NumStateGroups() > 0 && store_.EvictionConfig().prefill_cost.has_value();
         if (use_gds_disk) {
-            std::vector<DiskEvictionPlanner::VictimMember> gds_victims;
-            eviction_planner_->PlanPrefix(pool, group_ids, buckets, first_miss, avoid_victim, gds_victims, accepted,
-                                          skipped_any);
+            _assert(gds_eviction_ != nullptr, "GDS Disk eviction requires an initialized Disk GDS eviction index");
+            std::vector<GdsDiskEvictionIndex::VictimMember> gds_victims;
+            gds_eviction_->PlanPrefix(pool, group_ids, buckets, first_miss, avoid_victim, gds_victims, accepted,
+                                      skipped_any);
             if (!gds_victims.empty()) {
                 TierEvictionPlanner::VictimSet set;
                 set.members.reserve(gds_victims.size());
@@ -246,8 +247,9 @@ void DiskCache::CacheDiskBlock(CacheBlockRef& block_ref, const CacheKey& key,
         _assert(node != nullptr, "an indexed checkpoint has a tree node");
         node->latest_state_access_epoch =
             std::max({node->latest_state_access_epoch, metadata.eviction.last_access_epoch, metadata.max_access_epoch});
-        if (eviction_planner_ != nullptr) {
-            eviction_planner_->ObserveDiskCheckpoint(*node);
+        if (store_.UsesGds()) {
+            _assert(gds_eviction_ != nullptr, "GDS Disk eviction requires an initialized Disk GDS eviction index");
+            gds_eviction_->ObserveDiskCheckpoint(*node);
         }
     }
 }
@@ -269,8 +271,8 @@ CacheBlockRef DiskCache::AcquireDiskCachedBlock(const CacheKey& key) const {
 }
 
 void DiskCache::InvalidateAll() {
-    if (eviction_planner_ != nullptr) {
-        eviction_planner_->Clear();
+    if (gds_eviction_ != nullptr) {
+        gds_eviction_->Clear();
     }
     evictor_.InvalidateDiskEntries();
 }
@@ -280,10 +282,11 @@ bool DiskCache::DropUnreadableEntry(const CacheKey& key) {
         return false;
     }
     const bool dropped = evictor_.InvalidateDiskEntry(key);
-    if (dropped && eviction_planner_ != nullptr && store_.GroupIsState(key.group_id)) {
+    if (dropped && store_.UsesGds() && store_.GroupIsState(key.group_id)) {
+        _assert(gds_eviction_ != nullptr, "GDS Disk eviction requires an initialized Disk GDS eviction index");
         if (const auto rp = store_.Checkpoints().FindRecoveryPoint(key.content_hash); rp && rp->parent) {
             if (const auto* pnode = store_.Boundaries().Find(*rp->parent)) {
-                eviction_planner_->ObserveDiskCheckpoint(*pnode);
+                gds_eviction_->ObserveDiskCheckpoint(*pnode);
             }
         }
     }

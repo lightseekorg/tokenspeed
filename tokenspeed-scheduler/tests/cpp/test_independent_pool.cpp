@@ -1513,7 +1513,7 @@ TEST(IndependentPoolTest, CacheStoreRejectsHostTierAndTailCheckpointPolicyWithL1
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     PrefixCacheEvictionConfig tail_first = PrefixCacheEvictionConfig::Lru();
     tail_first.evict_host_tail_checkpoints_first = true;
-    EXPECT_THROW(coordinator.Store().ConfigureEviction(tail_first), std::invalid_argument);
+    EXPECT_THROW(coordinator.ConfigureEviction(tail_first), std::invalid_argument);
 }
 
 TEST(IndependentPoolTest, EffectiveAvailableAndAdmissionCurveReflectL1MappedHostBottleneck) {

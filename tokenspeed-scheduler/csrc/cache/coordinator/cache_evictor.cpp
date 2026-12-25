@@ -139,6 +139,8 @@ GdsEvictionStats buildGdsStats(const GdsEvictionStats& committed, const CacheSto
         stats.disk_route_losses = snap->disk_route_losses;
         stats.broken_units = snap->broken_units;
         stats.dependency_points = snap->total_checkpoints;
+        // After converging RecoveryIndex onto BoundaryTree, both legacy range/leaf
+        // counters report the live BoundaryTree node count.
         stats.dependency_ranges = snap->total_boundary_nodes;
         stats.dependency_leaves = snap->total_boundary_nodes;
     }
@@ -146,11 +148,6 @@ GdsEvictionStats buildGdsStats(const GdsEvictionStats& committed, const CacheSto
 }
 
 }  // namespace
-
-struct CacheEvictor::GdsRuntime {
-    explicit GdsRuntime(GdsRankConfig config) : worker{std::move(config)} {}
-    GdsRankWorker worker;
-};
 
 CacheEvictor::CacheEvictor(CacheStore& store) : store_{store} {}
 
@@ -160,9 +157,9 @@ CacheEvictor::~CacheEvictor() {
 
 void CacheEvictor::Shutdown() noexcept {
     store_.Checkpoints().SetPrefixMutationSink(nullptr);
-    if (gds_runtime_) {
-        gds_runtime_->worker.Shutdown();
-        gds_runtime_.reset();
+    if (gds_ranker_) {
+        gds_ranker_->Shutdown();
+        gds_ranker_.reset();
     }
 }
 
@@ -225,28 +222,28 @@ void CacheEvictor::ConfigureEviction() {
         }
     }
 
-    gds_runtime_ = std::make_unique<GdsRuntime>(std::move(cfg));
-    store_.Checkpoints().SetPrefixMutationSink(&gds_runtime_->worker);
+    gds_ranker_ = std::make_unique<GdsRankWorker>(std::move(cfg));
+    store_.Checkpoints().SetPrefixMutationSink(gds_ranker_.get());
 }
 
 GdsRankWorker* CacheEvictor::GdsRanker() const noexcept {
-    return gds_runtime_ ? &gds_runtime_->worker : nullptr;
+    return gds_ranker_.get();
 }
 
 GdsEvictionStats CacheEvictor::GdsStats() const {
-    return buildGdsStats(gds_stats_, store_, gds_runtime_ ? gds_runtime_->worker.CurrentSnapshot() : nullptr);
+    return buildGdsStats(gds_stats_, store_, gds_ranker_ ? gds_ranker_->CurrentSnapshot() : nullptr);
 }
 
 GdsEvictionStats CacheEvictor::LatestGdsStats() const {
-    return buildGdsStats(gds_stats_, store_, gds_runtime_ ? gds_runtime_->worker.LatestSnapshot() : nullptr);
+    return buildGdsStats(gds_stats_, store_, gds_ranker_ ? gds_ranker_->LatestSnapshot() : nullptr);
 }
 
-void CacheEvictor::PlanningRoundGuard::beginRound(GdsRuntime* runtime) noexcept {
-    runtime->worker.BeginRound();
+void CacheEvictor::PlanningRoundGuard::beginRound(GdsRankWorker* worker) noexcept {
+    worker->BeginRound();
 }
 
-void CacheEvictor::PlanningRoundGuard::endRound(GdsRuntime* runtime, bool flush_on_end) noexcept {
-    runtime->worker.EndRound(flush_on_end);
+void CacheEvictor::PlanningRoundGuard::endRound(GdsRankWorker* worker, bool flush_on_end) noexcept {
+    worker->EndRound(flush_on_end);
 }
 
 CacheEvictor::PendingHostStore::PendingHostStore(CacheEvictor& evictor, BoundaryTree::Node& node, const CacheKey& key,

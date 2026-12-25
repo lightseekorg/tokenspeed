@@ -101,22 +101,6 @@ public:
     CacheStore(CacheStore&&) = delete;
     CacheStore& operator=(CacheStore&&) = delete;
 
-    void ConfigureEviction(PrefixCacheEvictionConfig config) {
-        _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
-        config.Validate();
-        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && pool_.HasL1MappedHostGroups())
-            throw std::invalid_argument("GDS eviction is not supported with L1 mapped host pools");
-        if (config.evict_host_tail_checkpoints_first && pool_.HasL1MappedHostGroups())
-            throw std::invalid_argument(
-                "--kvstore-evict-tail-checkpoints-first is not supported with L1 mapped host pools");
-        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
-            (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
-            throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");
-        _assert(config.policy != PrefixCacheEvictionConfig::Policy::kGds || NumStateGroups() > 0,
-                "GDS requires at least one State cache group");
-        eviction_config_ = std::move(config);
-        checkpoints_.SetGdsEnabled(UsesGds());
-    }
     std::vector<CacheReleaseStats> ReleaseStats() const {
         std::vector<CacheReleaseStats> result;
         for (std::size_t group = 0; group < Groups().size(); ++group) {
@@ -409,7 +393,25 @@ private:
     // its page's chain hash below the full pages, the tail hash from there on.
     CacheKey historyBlockKey(std::size_t group_index, const CompletedPages& completed, std::int32_t block) const;
 
+    friend class CacheCoordinator;
     friend class CacheEvictor;
+    // Coordinator-only entry so store, evictor, and disk stay configured together.
+    void ConfigureEviction(PrefixCacheEvictionConfig config) {
+        _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
+        config.Validate();
+        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && pool_.HasL1MappedHostGroups())
+            throw std::invalid_argument("GDS eviction is not supported with L1 mapped host pools");
+        if (config.evict_host_tail_checkpoints_first && pool_.HasL1MappedHostGroups())
+            throw std::invalid_argument(
+                "--kvstore-evict-tail-checkpoints-first is not supported with L1 mapped host pools");
+        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
+            (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
+            throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");
+        _assert(config.policy != PrefixCacheEvictionConfig::Policy::kGds || NumStateGroups() > 0,
+                "GDS requires at least one State cache group");
+        eviction_config_ = std::move(config);
+        checkpoints_.SetGdsEnabled(UsesGds());
+    }
     std::unordered_set<CacheKey, CacheKeyHash> pending_host_keys_;
     std::uint64_t pending_host_key_settlements_{0};
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
