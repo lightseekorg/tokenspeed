@@ -29,6 +29,7 @@ the bits of the separate BF16 tensor ops; other devices run those ops.
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.layernorm import rmsnorm
 from tokenspeed_kernel.platform import CapabilityRequirement
@@ -172,7 +173,13 @@ def torch_gated_blend_rmsnorm(
     blend = x + residual
     if entry is not None:
         blend = entry + logits.sigmoid() * (blend - entry)
-    return rmsnorm(blend, weight, eps), blend, blend.clone()
+    if not blend.shape[0]:
+        normed = torch.empty_like(blend)
+    elif blend.is_cuda:
+        normed = rmsnorm(blend, weight, eps)
+    else:
+        normed = F.rms_norm(blend, weight.shape, weight, eps)
+    return normed, blend, blend.clone()
 
 
 @register_kernel(

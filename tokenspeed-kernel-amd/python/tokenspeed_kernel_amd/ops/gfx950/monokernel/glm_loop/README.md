@@ -73,10 +73,11 @@ BF16 `fold[tokens, 6144]`.
 
 * Each up tile publishes its 32 decoded intermediate columns as 16 tagged
   words per route, by expert ordinal and compact row. The tag travels with
-  the values, so the handoff needs no flag and no release. Like every launch
-  tag, it repeats after 2^26 launches of one buffer. A CTA starts its first
-  down weight copy in the free ring slot before consuming its last up block.
-  CTAs without up work start the copy after scanning the expert counts.
+  the values, so the handoff needs no flag and no release. The kernel counts
+  its own launches, so the tag repeats only after 2^32 - 1 of them. A CTA
+  starts its first down weight copy in the free ring slot before consuming its
+  last up block. CTAs without up work start the copy after scanning the expert
+  counts.
 * Each live expert has 96 down tiles of 16 routes by 64 columns, each
   spanning K=256. A CTA serves one expert, and the CTAs of an expert split
   its tiles evenly. Up to eight rows no CTA has a second up tile, and a CTA

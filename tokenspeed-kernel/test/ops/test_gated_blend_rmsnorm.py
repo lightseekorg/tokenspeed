@@ -75,6 +75,28 @@ def test_matches_the_separate_ops(rows):
         _check(x, residual, weight, None, None)
 
 
+@pytest.mark.parametrize("rows", [0, 3])
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=requires_gpu, id="cuda")]
+)
+def test_portable_kernel_takes_cpu_tensors_and_no_rows(device, rows):
+    generator = torch.Generator().manual_seed(rows)
+    x, residual, entry = (
+        torch.randn((rows, 64), generator=generator).bfloat16().to(device)
+        for _ in range(3)
+    )
+    logits = torch.randn((rows, 1), generator=generator).bfloat16().to(device)
+    weight = torch.randn(64, generator=generator).bfloat16().to(device)
+    normed, blend, copy = gated_blend.torch_gated_blend_rmsnorm(
+        x, residual, weight, EPS, entry, logits
+    )
+    expected = entry + logits.sigmoid() * (x + residual - entry)
+    assert torch.equal(blend, expected) and torch.equal(copy, expected)
+    assert normed.shape == x.shape and normed.dtype == x.dtype
+    norm = torch.nn.functional.rms_norm(expected.float(), (64,), weight.float(), EPS)
+    torch.testing.assert_close(normed.float(), norm, rtol=2**-6, atol=1e-6)
+
+
 @requires_gpu
 def test_gate_matches_torch_for_every_bf16_logit():
     logits = torch.arange(-(2**15), 2**15, device="cuda").to(torch.int16)

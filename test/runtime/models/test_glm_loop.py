@@ -751,7 +751,6 @@ def test_prefill_staging_skips_expert_parallelism(monkeypatch):
 
 @pytest.mark.parametrize("fused", [False, True])
 def test_loop_boundaries_reduce_pending_layer_outputs(monkeypatch, fused):
-    from tokenspeed_kernel.ops.residual import gated_blend
     from torch.nn import functional as F
 
     from tokenspeed.runtime.layers import deferred_moe_combine
@@ -764,12 +763,6 @@ def test_loop_boundaries_reduce_pending_layer_outputs(monkeypatch, fused):
 
     # The finalize kernel needs a GPU.
     monkeypatch.setattr(deferred_moe_combine, "moe_finalize_add_shared", finalize)
-
-    def rmsnorm(x, weight, eps):
-        return F.rms_norm(x, (4,), weight, eps)
-
-    # So does the AMD norm.
-    monkeypatch.setattr(gated_blend, "rmsnorm", rmsnorm)
 
     class Comm:
         reduce_output = CommManager.reduce_output
@@ -824,7 +817,7 @@ def test_loop_boundaries_reduce_pending_layer_outputs(monkeypatch, fused):
 
         def forward_normed(self, positions, hidden_states, ctx, residual):
             norm = self.input_layernorm
-            expected = rmsnorm(residual, norm.weight, norm.variance_epsilon)
+            expected = F.rms_norm(residual, (4,), norm.weight, norm.variance_epsilon)
             assert torch.equal(hidden_states, expected)
             normed_visits.append(self.layer_id)
             # A layer may update its residual in place.

@@ -187,8 +187,7 @@ def _shared_dot(
     UP: gl.constexpr,
     R: gl.constexpr,
 ):
-    # Reuse just the activation ring. Slot zero of the weight ring
-    # already holds the first routed down tile.
+    # Reuse just the activation ring: the weight ring belongs to the routed tiles.
     slots = x.reinterpret(
         gl.float8e4nv, [8, _BM, 128], gl.SwizzledSharedLayout(16, 1, 8, [1, 0])
     )
