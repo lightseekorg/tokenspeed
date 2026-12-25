@@ -146,6 +146,26 @@ def test_top_p_underflow_keeps_only_the_first_ranked_token(device) -> None:
     assert kept[0].nonzero().flatten().tolist() == [5]
 
 
+@pytest.mark.parametrize("best", [1.0, 2.0**23])
+def test_top_p_underflow_beside_a_nan_keeps_the_first_ranked_token(
+    best, device
+) -> None:
+    """The NaN sends every row to a rare path, where a target of zero would be
+    reached before any token."""
+    rows = topp_threshold._MAX_RARE_ROWS + 1
+    logits = torch.zeros((rows, 8192), device=device)
+    logits[:, 5:7] = best
+    logits[:, 4000] = float("nan")
+    top_p = torch.full((rows,), 1.0e-50, device=device, dtype=torch.float32)
+    thresholds = _Thresholds(rows, logits.shape[1], device)
+    kept = thresholds.kept(logits, torch.ones(rows, device=device), top_p)
+    assert set(thresholds.rare.tolist()) == {
+        topp_threshold._RARE_HISTOGRAM,
+        topp_threshold._RARE_SEARCH,
+    }
+    assert kept.nonzero()[:, 1].tolist() == [5] * rows
+
+
 def test_only_rows_past_the_candidates_take_the_rare_path(device) -> None:
     rows = 4
     logits = torch.cat([_rows("peaked", 2, device), _rows("flat", 2, device)])

@@ -129,7 +129,10 @@ def _fixed_mass(s, row_max):
 @triton.jit
 def _fixed_target(top_p, total):
     """The nucleus mass, ``top_p`` of a row's fixed-point ``total``, in fp64."""
-    return top_p.to(tl.float64) * total.to(tl.float64)
+    target = top_p.to(tl.float64) * total.to(tl.float64)
+    # A positive top_p can round to zero in the fp32 request pool. Its nucleus
+    # still holds the highest-ranked token, whose mass is at least one unit.
+    return tl.where(total > 0, tl.maximum(target, 1.0), target)
 
 
 @triton.jit
