@@ -258,4 +258,22 @@ def test_block_scaled_route_input_backing(capacity, row_bytes):
     assert scales.shape == (capacity * scale_cols // 4,)
     storage_rows = max(capacity, -(-128 * 1024 // row_bytes))
     assert values.untyped_storage().nbytes() == storage_rows * row_bytes
-    assert scales.untyped_storage().nbytes() >= storage_rows * scale_cols
+    # The scales are tiled in blocks of 128 rows.
+    scale_rows = -(-storage_rows // 128) * 128
+    assert scales.untyped_storage().nbytes() == scale_rows * scale_cols
+
+
+@pytest.mark.parametrize("nvfp4", [True, False])
+@pytest.mark.parametrize("capacity,width", [(128, 768), (128, 2048), (512, 768)])
+def test_block_scaled_second_input_backing(capacity, width, nvfp4):
+    from tokenspeed_kernel.ops.moe._flashinfer.block_scaled import _second_input
+
+    values, scales, amax = _second_input(capacity, width, nvfp4, torch.device("cpu"))
+    row_bytes, scale_cols = (width // 2, width // 16) if nvfp4 else (width, width // 32)
+    assert values.shape == (capacity, row_bytes)
+    assert scales.shape == (capacity, scale_cols)
+    assert (amax is not None) is nvfp4
+    value_bytes = values.untyped_storage().nbytes()
+    assert value_bytes >= max(128 * 1024, capacity * row_bytes)
+    scale_rows = -(-value_bytes // row_bytes // 128) * 128
+    assert scales.untyped_storage().nbytes() == scale_rows * scale_cols

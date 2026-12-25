@@ -114,6 +114,21 @@ def flashinfer_trtllm_block_scaled_route_tensor(
         data.copy_(interleaved.view(data.shape))
 
 
+def _second_input(
+    capacity: int, width: int, nvfp4: bool, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """``_quantized_buffers`` of ``capacity`` rows, with storage for the padded
+    rows of ``allocate_native_fc2_operand`` in whole 128-row scale tiles."""
+    row_bytes = width // 2 if nvfp4 else width
+    rows = max(capacity, -(-1024 // row_bytes) * 128)
+    values, scales, amax = _block_scaled._quantized_buffers(rows, width, nvfp4, device)
+    return (
+        values[:capacity],
+        scales[:capacity],
+        None if amax is None else amax[:capacity],
+    )
+
+
 @register_kernel(
     "moe",
     "block_scaled_routes",
@@ -247,13 +262,9 @@ def flashinfer_trtllm_block_scaled_moe_routes(
     # The SwiGLU rows stay in route order until the second GEMM's tiled rows
     # are gathered back over them, or folded per token.
     output = torch.empty((route_count, hidden), device=x.device, dtype=torch.bfloat16)
-    # TMA boxes of the GEMM may touch the first 128 KiB of its input
-    # (allocate_native_fc2_operand).
-    row_bytes = intermediate // 2 if nvfp4[1] else intermediate
-    second, second_scale, second_amax = _block_scaled._quantized_buffers(
-        max(capacity, -(-128 * 1024 // row_bytes)), intermediate, nvfp4[1], x.device
+    second, second_scale, second_amax = _second_input(
+        capacity, intermediate, nvfp4[1], x.device
     )
-    second = second[:capacity]
     _block_scaled._swiglu_quantize_routes(
         gate_up,
         weights,
