@@ -841,16 +841,28 @@ _PREFILL_REQUESTS = {
 }
 
 
-@pytest.mark.parametrize("requests", _PREFILL_REQUESTS)
+# (heads, query dtype, head weight dtype, page padding)
+_PREFILL_FORMATS = (
+    (32, torch.bfloat16, torch.float32, 0),
+    (32, torch.bfloat16, torch.bfloat16, 512),
+    (64, torch.bfloat16, torch.float32, 0),
+    (32, torch.float8_e4m3fn, torch.float32, 0),
+    (64, torch.float8_e4m3fn, torch.bfloat16, 512),
+)
+
+
 @pytest.mark.parametrize(
-    ("heads", "q_dtype", "weight_dtype", "page_pad", "far_pages"),
+    ("requests", "heads", "q_dtype", "weight_dtype", "page_pad", "far_pages"),
     (
-        (32, torch.bfloat16, torch.float32, 0, False),
-        (32, torch.bfloat16, torch.bfloat16, 512, False),
-        (64, torch.bfloat16, torch.float32, 0, False),
-        (32, torch.float8_e4m3fn, torch.float32, 0, False),
-        (64, torch.float8_e4m3fn, torch.bfloat16, 512, False),
-        (32, torch.bfloat16, torch.float32, 512, True),
+        *(
+            (requests, *query_format, False)
+            for requests in _PREFILL_REQUESTS
+            if requests != "wide_chunk"
+            for query_format in _PREFILL_FORMATS
+        ),
+        # One case for each buffer over 2 GiB: the wide chunk alone needs over 8 GiB.
+        ("wide_chunk", 32, torch.bfloat16, torch.float32, 0, False),
+        ("two_histories", 32, torch.bfloat16, torch.float32, 512, True),
     ),
 )
 def test_prefill_scores_and_picks_equal_the_one_row_scorer(
@@ -955,8 +967,10 @@ def test_prefill_scores_and_picks_equal_the_one_row_scorer(
             )
         ]
     )
-    # One launch, and tiles of three rows.
-    for max_logits_bytes in (None, 3 * base * 4):
+    del expected
+    # One launch, and tiles of three rows. The wide chunk is for the one launch.
+    tiles = (None,) if requests == "wide_chunk" else (None, 3 * base * 4)
+    for max_logits_bytes in tiles:
         positions, lens = (
             flashinfer_topk.launch_gluon_dsa_prefill_topk_flashinfer_gfx950(
                 q,
