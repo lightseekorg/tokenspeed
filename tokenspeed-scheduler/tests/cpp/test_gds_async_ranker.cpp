@@ -33,6 +33,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "cache/coordinator/gds_planner.h"
 #include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/gds_tiered.h"
 #include "cache/coordinator/recovery_route.h"
@@ -4418,6 +4419,37 @@ TEST(GdsAsyncRankerTest, PlanningRoundFlushOnEndAndLatestStatsSemantics) {
     }
     EXPECT_FALSE(worker->HasPendingEvents());
     EXPECT_EQ(cache.GdsStats().dependency_points, 2u);
+}
+
+TEST(GdsAsyncRankerTest, GdsPlannersFailExplicitlyOnNullRanker) {
+    const auto specs = HybridSpecs();
+    BlockPool device{8, {1, 1}};
+    BlockPool host{8, {1, 1}};
+    BlockPool disk{8, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false,
+                                 /*write_back_evictions=*/true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    const CacheStore& store = cache.Store();
+
+    std::pmr::monotonic_buffer_resource arena;
+    AdmissionCandidateConstraints constraints{&arena};
+    auto demands = EmptyBlockDemands(store);
+    demands[0].any_bucket_blocks = 1;
+    EXPECT_THROW((void)PlanTieredDeviceEviction(store, nullptr, constraints, demands, &arena), std::runtime_error);
+    CacheEvictionPlan capacity{device, store.Groups()};
+    EXPECT_THROW((void)PlanGdsEviction(store, nullptr, constraints, demands, capacity, &arena), std::runtime_error);
+
+    auto host_pins = DrainEmptyBlocks(host);
+    const std::array<std::uint32_t, 1> host_groups{0};
+    const std::array<std::int32_t, 1> host_buckets{0};
+    const std::array<std::size_t, 1> segment_ends{1};
+    EXPECT_THROW((void)PlanTieredHostAllocation(store, nullptr, host_groups, host_buckets, segment_ends,
+                                                /*allow_logical_loss=*/true, /*prefix=*/true),
+                 std::runtime_error);
+    host_pins.clear();
+
+    EXPECT_THROW(VisitGdsHostCleaningCandidates(store, nullptr, [](HostCleaningCandidate) { return true; }),
+                 std::runtime_error);
 }
 
 }  // namespace
