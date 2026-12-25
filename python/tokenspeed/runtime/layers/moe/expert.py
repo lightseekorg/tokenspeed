@@ -136,7 +136,7 @@ class MoELayer(torch.nn.Module):
         swiglu_beta: float | None = None,
         w13_input_layout: str = "concatenated",
         with_bias=False,
-        routing_config: dict = {},
+        routing_config: dict | None = None,
         routing_mode: str | None = None,
         requires_deferred_finalize: bool = False,
         internal_activation_dtype_override: str | None = None,
@@ -254,6 +254,8 @@ class MoELayer(torch.nn.Module):
         )
 
         # Routing config
+        if routing_config is None:
+            routing_config = {}
         self.routing_config = routing_config
         self._correction_bias = routing_config.get("correction_bias", None)
         self._routing_method_type = routing_config.get(

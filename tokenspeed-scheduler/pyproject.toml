@@ -32,8 +32,9 @@ wheel.packages = ["python/tokenspeed_scheduler"]
 wheel.py-api = "cp312"
 
 [tool.ruff]
+extend = "../ruff.toml"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "W"]
+extend-select = ["E", "F", "W"]
 ignore = ["E501"]

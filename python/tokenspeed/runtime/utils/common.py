@@ -544,10 +544,10 @@ def get_nvgpu_memory_capacity():
         # Return the minimum memory value
         return min(memory_values)
 
-    except FileNotFoundError:
+    except FileNotFoundError as error:
         raise RuntimeError(
             "nvidia-smi not found. Ensure NVIDIA drivers are installed and accessible."
-        )
+        ) from error
 
 
 def crash_on_warnings():
@@ -760,7 +760,7 @@ def lru_cache_frozenset(maxsize=128):
             ):
                 return tuple(_to_hashable(v) for v in o)
             else:
-                raise TypeError(f"Cannot make hashable: {type(o)}")
+                raise TypeError(f"Cannot make hashable: {type(o)}") from None
 
     def decorator(func):
         cache = OrderedDict()
