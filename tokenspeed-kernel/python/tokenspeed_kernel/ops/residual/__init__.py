@@ -1703,6 +1703,7 @@ def mhc_fused_hc(
 # isort: off
 import tokenspeed_kernel.ops.residual.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._cute_dsl.gated_boundary  # noqa: E402,F401
+import tokenspeed_kernel.ops.residual._triton.ergo_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary_fp8  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.wide_residual  # noqa: E402,F401
@@ -1714,6 +1715,9 @@ import tokenspeed_kernel.ops.residual.torch  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.triton  # noqa: E402,F401
 from tokenspeed_kernel.ops.residual.cute_fused import (  # noqa: E402
     set_gated_residual_workspace_region,
+)
+from tokenspeed_kernel.ops.residual.ergo_boundary import (  # noqa: E402
+    ergo_residual_norm,
 )
 from tokenspeed_kernel.ops.residual.gated_boundary import (  # noqa: E402
     boundary_gathers_mailbox,
@@ -1737,6 +1741,7 @@ __all__ = [
     "attn_res_fwd",
     "attn_res_fwd_available",
     "boundary_gathers_mailbox",
+    "ergo_residual_norm",
     "gated_residual_combine",
     "gated_residual_finalize_combine_norm",
     "gated_residual_mix",
