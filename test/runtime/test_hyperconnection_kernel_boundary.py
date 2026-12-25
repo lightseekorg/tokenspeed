@@ -545,8 +545,11 @@ class _TailFusionLayer(torch.nn.Module, _Qwen4ExpDecoderMixin):
             get_num_tokens=lambda ctx: (ctx.input_num_tokens, ctx.input_num_tokens),
         )
 
-    def forward(self, positions, hidden_states, residual, ctx, input_ids):
+    def forward(
+        self, positions, hidden_states, residual, ctx, input_ids, aux_hidden_states
+    ):
         del positions
+        assert aux_hidden_states is None
         mixed, residuals = self._prepare_attention(
             hidden_states, residual, input_ids, ctx
         )
@@ -572,6 +575,7 @@ def _tail_fusion_model(
     )
     model = Qwen4ExpModel.__new__(Qwen4ExpModel)
     torch.nn.Module.__init__(model)
+    model.init_aux_capture()
     model.config = config
     model.hidden_size = config.hidden_size
     model.embed_tokens = torch.nn.Embedding(32, config.hidden_size)
