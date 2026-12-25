@@ -528,6 +528,7 @@ class Glm53FlashMoE(MoEBlock):
                 MoEBlockFusion.FINALIZE_ADD_SHARED,
                 MoEBlockFusion.ROUTER_TOPK,
                 MoEBlockFusion.SHARED_EXPERT_IN_ROUTED,
+                MoEBlockFusion.SHARED_ADD_IN_ALLREDUCE,
             ),
         )
 
@@ -1831,6 +1832,15 @@ class Glm53FlashDecoderLayer(nn.Module):
             ctx,
         )
         hidden_states = self.comm_manager.pre_mlp_comm(hidden_states, ctx)
+        if self.defers_moe_combine(hidden_states.shape[0], ctx):
+            # The fused all-reduce + norm that consumes the layer's output
+            # (the next input norm or the final norm) combines it.
+            return (
+                self.mlp.forward_deferred_combine(
+                    hidden_states, num_global_tokens, max_num_tokens_per_gpu
+                ),
+                residual,
+            )
         if self.is_moe_layer:
             hidden_states = self.mlp(
                 hidden_states,
@@ -1845,6 +1855,15 @@ class Glm53FlashDecoderLayer(nn.Module):
             ctx,
         )
         return hidden_states, residual
+
+    def defers_moe_combine(self, num_tokens: int, ctx: ForwardContext) -> bool:
+        """Whether this layer returns its MoE output uncombined, for the
+        fused all-reduce after it to combine (``MoEBlock.defers_combine``)."""
+        return (
+            self.is_moe_layer
+            and self.mlp.defers_combine(num_tokens)
+            and self.comm_manager.should_fuse(num_tokens, ctx=ctx)
+        )
 
 
 class Glm53FlashMonokernelDecoderLayer(
