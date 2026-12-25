@@ -953,11 +953,9 @@ def gluon_glm_loop_attn_front_gfx950(
     # Every wave must see the old counter before lane zero writes it.
     wait_vmem()
     gl.barrier()
-    gl.store(counter, (step + 1).to(gl.int32), cache_modifier=".wt")
+    gl.store(counter, mailbox.next_count(step).to(gl.int32), cache_modifier=".wt")
     stamps = trace.allocate(ticks)
-    mb = mailbox.Mailbox(
-        scratch, step * mailbox.LAYER_SLOTS + 1, PLAN, stamps, None, stuck
-    )
+    mb = mailbox.Mailbox(scratch, mailbox.count_tag(step), PLAN, stamps, None, stuck)
     if not schedule.has_stage(PLAN, "index_q"):
         # Give the quantization stores a head start on the three weight streams.
         schedule.head_sleep(PLAN, "attn_quant", "qkv_norm", 64)

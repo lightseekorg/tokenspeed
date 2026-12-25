@@ -773,7 +773,13 @@ def test_dsa_prefill_topk_warmup_covers_long_histories() -> None:
         ),
         lambda: run((16, 4096, 0), warm_variants=True),
         run,
-        ((40, 98304, 1), (cus + 8, 65536, 0), (4, 102400, 0), (37, 60011, 1)),
+        (
+            (40, 98304, 1),
+            (cus + 8, 4096, 0),
+            (cus + 8, 65536, 0),
+            (4, 102400, 0),
+            (37, 60011, 1),
+        ),
     )
 
 

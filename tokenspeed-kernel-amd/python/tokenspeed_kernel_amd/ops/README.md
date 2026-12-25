@@ -5453,6 +5453,33 @@ activations on 32x128 output tiles with 128-wide K blocks. The results are
 bit-identical to the 16x64 decode tiles, and at 848 tokens over 256 experts
 both expert GEMMs take 0.53 ms instead of 0.76 ms.
 
+#### Row-range kernels for one MXFP8 bank
+
+A tiled MXFP8 bank of 256 experts, 6144 hidden and 256 intermediate columns at
+top-8 takes two more kernels in the row ranges where they were timed. Other
+banks keep the kernel above.
+
+- `gluon_mxfp8_moe_routes_prefill_mm_gfx950` (down from 2048 tokens, gate/up
+  from 4096) uses 128-row scaled MFMA tiles and issues each K block's loads
+  one block ahead. The down projection has two K blocks: its activation tile
+  stays in registers for six output tiles. Gate/up has only four output tiles
+  an expert, so each XCD takes a run of consecutive tiles and the row blocks
+  of one expert read its weights from one L2.
+- `gluon_mxfp8_moe_routes_decode_mm_gfx950` (down from 32 to 128 tokens,
+  gate/up from 64) keeps the BF16 activations of 16 routes in LDS for a strip
+  of output tiles: twelve for the down projection, four for gate/up. Weights
+  stream through three LDS slots, one in use, one ready and one refilling.
+  `scaled_upcast` turns their codes and exponents into BF16.
+
+The GEMMs and the quantizers around them change variants with the row count.
+During startup, the caller compiles every variant for each bank, up to the
+largest row count that startup runs.
+
+Both kernels take whole tiles only and run two programs per CU. The prefill
+kernel needs 248 of the 256 VGPRs that this allows. It spills with 1024
+experts, so a new bank shape needs a register check and a time measurement
+before the selection may include it.
+
 ### gfx950 group-32 UE8M0 FP8 activations
 
 #### Contract
