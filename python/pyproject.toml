@@ -87,7 +87,6 @@ ts = "tokenspeed.cli:main"
 [project.optional-dependencies]
 ascend-memory-saver = ["tokenspeed-torch-memory-saver-npu==0.1.7.post20261203"]
 modelscope = ["modelscope"]
-peft = ["peft"]
 runai = ["runai-model-streamer>=0.16.1"]
 
 [tool.setuptools.packages.find]
