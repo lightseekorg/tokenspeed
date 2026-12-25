@@ -1026,7 +1026,7 @@ no caller-side fence to remember.)
 
 <a id="matched-prefix-exchange"></a>
 
-**Matched prefix exchange.** In an ordinary prefill with raw Host L2,
+**Matched prefix exchange.** In a local prefill (plain or PD Prefill) with raw Host L2,
 a large eviction and a load can name the same local Device block in the
 same group. That block is already protected by the load: the scheduler
 never zeroes a load destination, and consumers wait for its layer. The
@@ -1041,8 +1041,14 @@ of their respective streams, including any unmatched rows.
 
 The exchange requires CUDA batch copy support and disjoint Host input and
 output blocks. Siblings may share a parent only within one group. Small transfers, plans with block copies, snapshots or
-restores, pinned writes, cooperative forwards, peer transfers and observed
-cache operations retain the ordinary ordering below.
+restores, pinned writes, cooperative forwards, peer prefix sharing and
+observed cache operations retain the ordinary ordering below.
+
+On a PD Prefill rank, the layer wait also protects Host hits that Decode
+needs from Prefill. Layerwise sends follow the producer step for that
+layer. Without streaming, the host publishes after the result fence.
+The final chunk still carries the sampled rows for Decode. PD Decode
+receives keep their separate landing fences.
 
 Each op says how the scheduler guards its Device sources
 (`source_pinned`, see `scheduler.md` §2). A pinned op's sources stay cached
