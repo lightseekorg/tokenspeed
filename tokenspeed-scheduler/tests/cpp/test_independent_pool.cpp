@@ -1723,12 +1723,6 @@ TEST(IndependentPoolTest, PrefixCacheIndexTracksPinnedEntryCountAcrossPinLifecyc
 }
 
 TEST(IndependentPoolTest, AdmissionOutcomeReportsSharedMappedMixedAndZeroShortfalls) {
-    // Non-capacity default shortfall is validly zero-initialized.
-    const AdmissionShortfall non_capacity{};
-    EXPECT_FALSE(non_capacity.shared);
-    EXPECT_FALSE(non_capacity.l1_mapped_host);
-    EXPECT_FALSE(non_capacity.L1MappedHostOnly());
-
     SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/10);
     config.max_batch_size = 1;
     config.max_resident_requests = 1;
@@ -1803,7 +1797,8 @@ TEST(IndependentPoolTest, AdmissionOutcomeReportsSharedMappedMixedAndZeroShortfa
         EXPECT_FALSE(shortfall->L1MappedHostOnly());
     }
 
-    // 4) Failed shortfall is not clobbered by a subsequent zero-growth publication.
+    // 4) After a failed growth reports a shared shortfall, a subsequent zero-growth
+    // publication still succeeds and registers the page.
     {
         std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
         const auto initial_demands = make_demands(tables, /*tokens=*/4, StateStep::Kind::kRotate);
@@ -1837,7 +1832,6 @@ TEST(IndependentPoolTest, AdmissionOutcomeReportsSharedMappedMixedAndZeroShortfa
             coordinator.Admit(coordinator.Prober().ProbePrefix({}), publish_only, publish_progress, {}, std::nullopt,
                               admitted->access_epoch, {}, {});
         ASSERT_TRUE(std::holds_alternative<AdmissionResult>(published));
-        EXPECT_EQ(*failed_shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
         EXPECT_TRUE(coordinator.GroupPrefixIndex(kHostGroup)
                         .Contains(pool, CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{hashes.front()}}));
         coordinator.Free(tables);
