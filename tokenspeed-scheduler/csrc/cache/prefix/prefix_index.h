@@ -1490,7 +1490,7 @@ public:
 
 private:
     struct CacheEntry {
-        explicit CacheEntry(CacheKey key) : key{std::move(key)} {}
+        explicit CacheEntry(const CacheKey& key) : key{key} {}
         ~CacheEntry() {
             if (ranked_device_member) boundary.node().DetachDeviceMember(block_ref);
         }

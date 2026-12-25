@@ -39,8 +39,8 @@ namespace tokenspeed {
 class CapacityModel {
 public:
     // Validates the sizing inputs (SchedulerConfig::ValidateCapacityInputs)
-    // and stores its own config, so a model outlives the config it was built from.
-    explicit CapacityModel(SchedulerConfig config);
+    // and copies the config, so a model outlives the config it was built from.
+    explicit CapacityModel(const SchedulerConfig& config);
 
     std::int32_t NumGroups() const { return static_cast<std::int32_t>(groups_.size()); }
 

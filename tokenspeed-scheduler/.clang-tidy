@@ -27,8 +27,10 @@
 # misc-definitions-in-headers, misc-redundant-expression: catch ODR violations
 # in headers and copy-paste redundant expressions.
 #
-# modernize-pass-by-value, modernize-use-override: move owned constructor
-# arguments cleanly and require explicit override on virtual overrides.
+# modernize-pass-by-value (ValuesOnly: true), modernize-use-override: move
+# by-value constructor arguments instead of copying them (without forcing
+# lvalue-only const-ref constructors into extra moves) and require explicit
+# override on virtual overrides.
 #
 # readability-*:
 # - container-size-empty, duplicate-include, redundant-control-flow: simple
@@ -87,5 +89,6 @@ WarningsAsErrors: '*'
 HeaderFilterRegex: 'tokenspeed-scheduler/(csrc|bindings|tests)/'
 CheckOptions:
   cppcoreguidelines-pro-type-member-init.IgnoreArrays: true
+  modernize-pass-by-value.ValuesOnly: true
   performance-move-const-arg.CheckTriviallyCopyableMove: false
 ...
