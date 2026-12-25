@@ -28,9 +28,11 @@ import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.sampling.draft import (
     DRAFT_SAMPLE_BLOCK,
+    DraftGreedyWorkspace,
     DraftSampleWorkspace,
 )
 from tokenspeed_kernel.ops.sampling.triton.rejection import DRAFT_SAMPLE_OFFSET_SALT
+from tokenspeed_kernel.ops.sampling.triton.vocab_topk import _ordered_key32
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -409,5 +411,186 @@ def triton_draft_sample_and_record(
         sentinel,
         V_RECORD=q.shape[2],
         BLOCK=DRAFT_SAMPLE_BLOCK,
+    )
+    return out
+
+
+@triton.jit(
+    do_not_specialize=[
+        "row_stride",
+        "col_stride",
+        "bias_row_stride",
+        "bias_col_stride",
+        "out_stride",
+        "vocab_start",
+    ]
+)
+def _draft_greedy_step(
+    logits,
+    bias,
+    keys,
+    arrivals,
+    out,
+    key_out,
+    row_stride,
+    col_stride,
+    bias_row_stride,
+    bias_col_stride,
+    out_stride,
+    vocab_start,
+    embedding,
+    RANK: tl.constexpr,
+    V: tl.constexpr,
+    TILES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """The greedy draw of ``_draft_sample_partials`` and ``_draft_sample_reduce`` in one launch.
+
+    Each tile packs its best score and lowest best id (``vocab_start`` plus
+    the column) into one key and raises the row's key; the row's last tile to
+    arrive reads it and re-arms the row for the next step. It then writes the
+    token and the next Markov embedding, or with ``key_out`` the key itself,
+    for the pick over every vocabulary shard.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
+    columns = tile * BLOCK + tl.arange(0, BLOCK)
+    mask = columns < V
+    values = _draft_logits(
+        logits,
+        bias,
+        row,
+        columns,
+        mask,
+        row_stride,
+        col_stride,
+        bias_row_stride,
+        bias_col_stride,
+    )
+    eligible = mask & (values == values)
+    scores = tl.where(eligible, values, float("-inf"))
+    score = tl.max(scores, 0)
+    best_ids = eligible & (scores == score)
+    token = tl.min(tl.where(best_ids, columns + vocab_start, 2147483647), 0)
+    # Signed zeros tie as the two-launch reduce's compare does.
+    score = tl.where(score == 0.0, 0.0, score)
+    key = (_ordered_key32(score).to(tl.uint64) << 32) | (2147483647 - token).to(
+        tl.uint64
+    )
+    # One thread raises the key and then arrives, so the release orders the two.
+    tl.atomic_max(keys + row, key, sem="relaxed", scope="gpu")
+    arrived = tl.atomic_add(arrivals + row, 1, sem="acq_rel", scope="gpu")
+    if arrived == TILES - 1:
+        best = tl.atomic_xchg(keys + row, 0, sem="relaxed", scope="gpu")
+        tl.atomic_xchg(arrivals + row, 0, sem="relaxed", scope="gpu")
+        if key_out is not None:
+            tl.store(key_out + row, best.to(tl.int64, bitcast=True))
+        else:
+            token = 2147483647 - (best & 0xFFFFFFFF).to(tl.int32)
+            token = tl.where(token == 2147483647, 0, tl.minimum(token, V - 1))
+            tl.store(out + row * out_stride, token)
+            if embedding is not None:
+                _gather_embedding(token, row, embedding, RANK)
+
+
+def _launch_greedy_step(logits, workspace, bias, out, key_out, vocab_start, embedding):
+    rows, vocab = logits.shape
+    _draft_greedy_step[(rows, triton.cdiv(vocab, DRAFT_SAMPLE_BLOCK))](
+        logits,
+        bias,
+        workspace.keys,
+        workspace.arrivals,
+        out,
+        key_out,
+        logits.stride(0),
+        logits.stride(1),
+        0 if bias is None else bias.stride(0),
+        0 if bias is None else bias.stride(1),
+        0 if out is None else out.stride(0),
+        vocab_start,
+        _embedding_args(*embedding) if embedding is not None else None,
+        RANK=embedding[0].shape[1] if embedding is not None else 0,
+        V=vocab,
+        TILES=triton.cdiv(vocab, DRAFT_SAMPLE_BLOCK),
+        BLOCK=DRAFT_SAMPLE_BLOCK,
+    )
+
+
+@register_kernel(
+    "sampling",
+    "draft_greedy_step",
+    name="triton_draft_greedy_step",
+    solution="triton",
+    priority=Priority.PORTABLE,
+    signatures=frozenset(
+        format_signature(logits=dense_tensor_format(dtype))
+        for dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ),
+)
+def triton_draft_greedy_step(
+    logits, workspace: DraftGreedyWorkspace, *, bias, out, next_embedding
+):
+    _launch_greedy_step(logits, workspace, bias, out, None, 0, next_embedding)
+    return out
+
+
+@register_kernel(
+    "sampling",
+    "draft_greedy_shard_keys",
+    name="triton_draft_greedy_shard_keys",
+    solution="triton",
+    priority=Priority.PORTABLE,
+    signatures=frozenset(
+        format_signature(logits=dense_tensor_format(dtype))
+        for dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ),
+)
+def triton_draft_greedy_shard_keys(
+    logits, workspace: DraftGreedyWorkspace, *, bias, vocab_start, out
+):
+    _launch_greedy_step(logits, workspace, bias, None, out, vocab_start, None)
+    return out
+
+
+@triton.jit(do_not_specialize=["shard_stride", "out_stride"])
+def _draft_greedy_pick(
+    keys,
+    out,
+    shard_stride,
+    out_stride,
+    embedding,
+    RANK: tl.constexpr,
+    SHARDS: tl.constexpr,
+):
+    """A row's largest key over every shard, decoded to its token (0 for none)."""
+    row = tl.program_id(0).to(tl.int64)
+    shards = tl.arange(0, triton.next_power_of_2(SHARDS)).to(tl.int64)
+    shard_keys = tl.load(keys + shards * shard_stride + row, shards < SHARDS, 0)
+    best = tl.max(shard_keys.to(tl.uint64, bitcast=True), 0)
+    token = 2147483647 - (best & 0xFFFFFFFF).to(tl.int32)
+    token = tl.where(token == 2147483647, 0, token)
+    tl.store(out + row * out_stride, token)
+    if embedding is not None:
+        _gather_embedding(token, row, embedding, RANK)
+
+
+@register_kernel(
+    "sampling",
+    "draft_greedy_pick",
+    name="triton_draft_greedy_pick",
+    solution="triton",
+    priority=Priority.PORTABLE,
+    signatures=frozenset({format_signature(keys=dense_tensor_format(torch.int64))}),
+)
+def triton_draft_greedy_pick(keys, *, out, next_embedding):
+    shards, rows = keys.shape
+    _draft_greedy_pick[(rows,)](
+        keys,
+        out,
+        keys.stride(0),
+        out.stride(0),
+        _embedding_args(*next_embedding) if next_embedding is not None else None,
+        RANK=next_embedding[0].shape[1] if next_embedding is not None else 0,
+        SHARDS=shards,
     )
     return out

@@ -49,6 +49,7 @@
 #include "cache/core/block_pool.h"
 #include "cache/prefix/boundary_tree.h"
 #include "cache/prefix/checkpoint_tree.h"
+#include "cache/prefix/prefix_mutation.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -140,6 +141,7 @@ public:
     bool WritesBackEvictions() const { return write_back_evictions_; }
     bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
     GdsRankWorker* GdsRanker() const noexcept { return gds_ranker_.get(); }
+    PrefixMutationSink* PrefixMutations() const noexcept { return checkpoints_.PrefixMutations(); }
 
     class GdsPlanningRoundGuard {
     public:
@@ -390,7 +392,7 @@ public:
     void ClearGroups() {
         // Shut down the async ranker first so tearing down checkpoints/groups
         // never pushes into a dying worker or races with background reads.
-        checkpoints_.SetGdsRanker(nullptr);
+        checkpoints_.SetPrefixMutationSink(nullptr);
         if (gds_ranker_) {
             gds_ranker_->Shutdown();
         }

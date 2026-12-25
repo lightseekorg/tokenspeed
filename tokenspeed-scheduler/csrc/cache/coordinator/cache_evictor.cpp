@@ -34,8 +34,9 @@
 #include <vector>
 
 #include "cache/coordinator/flat_hash_map.h"
-#include "utils.h"
 #include "cache/coordinator/gds_tiered.h"
+#include "cache/prefix/prefix_mutation.h"
+#include "utils.h"
 
 namespace tokenspeed {
 
@@ -134,8 +135,8 @@ CacheEvictor::PendingHostStore::PendingHostStore(CacheEvictor& evictor, Boundary
     node_ = evictor.store_.Boundaries().HoldPendingStore(node, checkpoint);
     key_ = &*key_it;
     if (reserved && ++evictor.store_.reserved_host_keys_[key] == 1) {
-        if (auto* ranker = evictor.store_.GdsRanker()) {
-            ranker->PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kHostPromise, .flag = true, .key = key});
+        if (auto* sink = evictor.store_.PrefixMutations()) {
+            sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kHostPromise, .flag = true, .key = key});
         }
     }
 }
@@ -144,8 +145,8 @@ void CacheEvictor::releasePendingKey(const CacheKey& key, bool reserved) noexcep
     if (reserved) {
         const auto it = store_.reserved_host_keys_.find(key);
         if (--it->second == 0) {
-            if (auto* ranker = store_.GdsRanker()) {
-                ranker->PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kHostPromise, .flag = false, .key = key});
+            if (auto* sink = store_.PrefixMutations()) {
+                sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kHostPromise, .flag = false, .key = key});
             }
             store_.reserved_host_keys_.erase(it);
         }

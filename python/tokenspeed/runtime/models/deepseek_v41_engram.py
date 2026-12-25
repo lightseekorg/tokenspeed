@@ -39,6 +39,8 @@ Integration contract:
   GPU-resident tables are row-sharded across attention TP and all-reduced.
   With an Engram group, every process maps all packed row shards and reads its
   own query rows directly. Only the local shard is loaded from the checkpoint.
+  When every reader uses MXFP8, each owner canonicalizes its rows in place
+  before the group publishes the table.
   Host tables keep one packed [codes | scales] row per entry in host memory
   and gather through UVA. ``shared`` tables live in host-NUMA cuMem memory,
   which GPUs map with 2 MiB pages rather than a tmpfs file's 4-64 KiB base
@@ -79,6 +81,7 @@ import sys
 import tempfile
 import time
 import weakref
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TypeAlias
@@ -827,10 +830,25 @@ class EngramGroup:
             self._fail(exc)
             raise
 
-    def publish_loaded(self) -> None:
-        """Make completed checkpoint writes visible before any engine can serve."""
+    def publish_loaded(
+        self, *, mxfp8_tables: Iterable[RowShardedEngramEmbedding]
+    ) -> None:
+        """Publish the final checkpoint rows once all owners have finished writing.
+
+        Args:
+            mxfp8_tables: Tables this engine reads exclusively as MXFP8. A table
+                keeps its checkpoint bytes if any peer needs BF16 lookups.
+        """
         if not self.ready:
             try:
+                # The activation amax floor can change checkpoint values. Agree
+                # on all eligible layers before any owner rewrites its shard.
+                tables = {table.layer_id: table for table in mxfp8_tables}
+                common = set(tables)
+                for peer in self.exchange("mxfp8", json.dumps(list(tables)).encode()):
+                    common.intersection_update(json.loads(peer))
+                for layer in common:
+                    tables[layer]._canonicalize_group_shard()
                 torch.cuda.synchronize(self.device)
                 self.exchange("loaded", b"")
             except Exception as exc:
@@ -1179,12 +1197,10 @@ class RowShardedEngramEmbedding(nn.Module):
         """
         if parameter_name not in ("weight", "scale") or chunk_rows < 1:
             raise ValueError("Expected weight/scale and a positive row chunk size")
-        # Clear on every rank, including followers that skip the host copy:
-        # this prevents followers from serving canonical gathers over the
-        # writer's freshly copied, not-yet-canonicalized rows across a reload
-        # and keeps sync=True callers entering any shared barrier in lockstep.
-        self._mxfp8_canonical = False
+        # Writers invalidate the canonical layout in _copy_rows, after the
+        # immutability check. Shared-host followers skip that copy.
         if not self._shared_writer:
+            self._mxfp8_canonical = False
             return
         param = getattr(self, parameter_name)
         if tuple(tensor_slice.get_shape()) != (self.num_embeddings, param.shape[1]):
@@ -1195,6 +1211,19 @@ class RowShardedEngramEmbedding(nn.Module):
             if rows.device.type != "cpu":
                 raise ValueError("Open Engram safetensors on CPU before slicing")
             self._copy_rows(param, rows, start - self.row_start)
+
+    def _canonicalize_group_shard(self) -> None:
+        """Rewrite only this owner's interval in the global FABRIC mapping."""
+        assert self.group is not None and not self.group.ready
+        assert self.packed is not None
+        host_gather.canonicalize_mxfp8_table(
+            self.packed,
+            start_row=self.row_start,
+            end_row=self.row_end,
+            device=self.group.device,
+        )
+        # Empty owners also read canonical rows from peers after publication.
+        self._mxfp8_canonical = True
 
     def prepare_mxfp8_rows(self, *, device: torch.device, sync: bool) -> bool:
         """Canonicalize packed host rows in place once after loading.
@@ -1315,7 +1344,7 @@ class RowShardedEngramEmbedding(nn.Module):
         """
         if self._mxfp8_canonical:
             raise RuntimeError(
-                f"Engram layer {self.layer_id}: host table was canonicalized "
+                f"Engram layer {self.layer_id}: packed table was canonicalized "
                 "in place for MXFP8 gathers (1e-4 amax floor) and cannot serve "
                 "the BF16 dequantization path; call mxfp8_rows() with 2D CUDA "
                 "indices instead"
@@ -1497,6 +1526,15 @@ class DeepseekV41Engram(nn.Module):
                     "armed; the Engram embedding reduce falls back to NCCL"
                 )
 
+    @property
+    def uses_mxfp8_rows(self) -> bool:
+        """Whether the CUDA WKV path reads the full table as MXFP8."""
+        return (
+            self.embed.has_full_packed_table
+            and isinstance(self.wkv.quant_method, Fp8LinearMethod)
+            and self.wkv.weight.dtype == torch.float8_e4m3fn
+        )
+
     def prepare_mxfp8_rows(self, *, sync: bool) -> bool:
         """Canonicalize a GPU-registered host table in place for MXFP8 gathers.
 
@@ -1515,9 +1553,7 @@ class DeepseekV41Engram(nn.Module):
         """
         if (
             self.embed.group is None
-            and self.embed.has_full_packed_table
-            and isinstance(self.wkv.quant_method, Fp8LinearMethod)
-            and self.wkv.weight.dtype == torch.float8_e4m3fn
+            and self.uses_mxfp8_rows
             and torch.cuda.is_available()
             and self.embed._host_gpu_registered
         ):
@@ -1534,13 +1570,7 @@ class DeepseekV41Engram(nn.Module):
         gather them ahead with mxfp8_rows() and pass them to forward() as
         ``prefetched``. No collective runs on this path.
         """
-        return (
-            hash_ids.is_cuda
-            and hash_ids.ndim == 2
-            and self.embed.has_full_packed_table
-            and isinstance(self.wkv.quant_method, Fp8LinearMethod)
-            and self.wkv.weight.dtype == torch.float8_e4m3fn
-        )
+        return hash_ids.is_cuda and hash_ids.ndim == 2 and self.uses_mxfp8_rows
 
     def wkv_scale_layout(self) -> str:
         """The group-32 scale layout of the MXFP8 rows wkv reads.

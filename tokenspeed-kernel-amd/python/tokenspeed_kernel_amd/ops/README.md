@@ -2895,6 +2895,11 @@ increasing order rather than by score.
      increasing column order (ties keep the smaller id, like the portable
      selection).
 
+  When the live prefix fits in `topk`, a single prefix sum compacts eligible
+  column ids and pads the tail with `-1`, skipping the histogram and ranking.
+  Longer prefixes that fit in the ranking tile (`max(4096, 2 * topk)`
+  columns) start at step 3 with the scores in registers and their column
+  offsets as ids. The first radix pass counts eligible scores for padding.
   Rows whose candidates overflow the list (many equal scores) take four
   8-bit radix passes over the whole row instead. `-inf` and NaN scores are
   never selected. Supplied per-row lengths bound every load; columns beyond
@@ -2926,7 +2931,7 @@ increasing order rather than by score.
   - The one-program kernel then takes, for rows longer than 32768 columns,
     the chunks' candidates concatenated in chunk order as its list (the same
     list step 2 builds), and continues with steps 3 and 4 or the recovery;
-    shorter rows of the same call run steps 1 and 2 themselves. The selected
+    shorter rows of the same call run the one-program selection. The selected
     ids, their order and ties are those of the one-program selection (bit
     for bit on every dumped decode selection and the test rows).
   No atomics and no zero-filled buffer: per call, the bands (8 KB per chunk),
@@ -2946,11 +2951,20 @@ increasing order rather than by score.
   and one program per row fills more of the GPU (512 rows: two chunks a row
   measured 8% slower).
 - `launch_gluon_qsa_block_topk_stream_gfx950` (the `qsa_block_topk_stream`
-  registration) scores and selects row chunks whose FP32 scores fit
-  `max_partial_bytes`, reusing one scratch buffer, so it selects exactly what
-  the two kernels above select over all rows. A budget below one row of
-  scores is an error. Larger budgets mean fewer, fuller launches; the
-  `logits` path, which scores all rows at once, is the limiting case.
+  registration) scores and selects row chunks in one reusable buffer bounded
+  by `max_partial_bytes`. The budget must cover at least one FP32 row.
+  Large batches with long rows can store just the high 16 bits of each
+  nonnegative score's magnitude, giving zeros and invalid scores distinct
+  codes. This fits up to twice as many rows in the same budget.
+  - Each prefix covers a disjoint score interval. The group maxima and
+    radix passes find the interval containing the last selected score.
+    Only an interval taken in part needs the remaining 15 bits. The
+    selector recomputes those scores with the same MFMA and head reduction.
+  - If the shared candidate list overflows, the selector reuses the
+    score row for the low bits. The output IDs and tie order match full
+    FP32 selection in both cases. Many equal or nearly equal positive
+    scores at the cutoff can require rescoring the entire row and make
+    streaming slower. Zeros and infinities need no refinement.
 
 ### gfx1250 MLA decode
 
@@ -3591,6 +3605,26 @@ state's latency instead of following it. State writes (non-ReplaySSM
 verify) replay the tokens on the FP32 state in a blocked
 layout; the ReplaySSM verify writes none.
 
+### gfx950 retained GDN verification
+
+For request-major chains of one to four tokens with 128 keys per head,
+`gluon_gdn_decode_mtp_retained_gfx950` reads the K-last checkpoint and
+appends candidates to the FP32 record arena. It accepts packed projections,
+grouped value heads, and FP16, BF16 or FP32 checkpoints with a page stride.
+
+On small grids, each wave projects the queries and keys against eight
+checkpoint rows and the current keys together. The launcher widens the
+checkpoint tile to 16 rows when that grid has more than six waves per
+compute unit and each key head serves at least 64 value channels.
+`gluon_gdn_decode_mtp_retained_products_gfx950` then computes the Gram
+matrices and products with the first 16 accepted keys once per key head.
+Temporary storage is 1,312 FP32 words per request and key head, independent
+of history capacity. Both schedules apply history in tiles of 16 records
+and solve the same short causal system in registers. Startup warmup
+compiles both schedules whenever the head shape can share products.
+The checkpoint is read-only. A negative page index produces zero output.
+Neither a negative page index nor a reserved slot writes candidate records.
+
 ### gfx950 GDN chunked prefill
 
 `gluon_gdn_chunk_prefill_gfx950` serves `gdn_chunk_prefill` in place of the
@@ -4179,6 +4213,86 @@ selected logits come back exactly from the key bits, so no second gather is
 needed. The ids and weights collect in registers and leave with one buffer
 store each.
 
+### gfx950 squared-ReLU expert routes and per-expert norm
+
+`gluon_relu2_moe_routes_gfx950` (`moe/mxfp4/relu2_routes.py`) serves
+`relu2_moe_routes` for MXFP4 expert weights whose hidden and intermediate widths
+are multiples of 128 (BF16 weights keep the Triton kernel), and
+`gluon_expert_norm_combine_gfx950` (`moe/expert_norm_combine.py`) serves
+`expert_norm_combine`. Both return the bits of the portable Triton kernels in
+`tokenspeed_kernel/ops/moe/_triton/relu2.py`.
+
+#### Contract
+
+- Routes: contiguous BF16 `x [tokens, H]`, int32 or int64 global expert ids
+  `[tokens, top_k]`, packed E2M1 weights `up [E, I, H / 2]`,
+  `down [E, H, I / 2]` with E8M0 scales `[E, I, H / 32]`, `[E, H, I / 32]`.
+  Returns `[tokens * top_k, H]` in BF16 or FP32, with zero rows for routes to
+  other ranks' experts. `x` must be smaller than 2 GiB (its row copies use
+  32-bit buffer offsets from its base; `relu2_moe_routes` passes
+  `buffer_offsets_fit_int32` and takes the Triton kernel for a larger `x`);
+  the BF16 intermediate and an expert-major weight bank may exceed it.
+- The up projection rounds to BF16 before squaring its positive part in FP32
+  and rounds back to BF16 for the down projection.
+- Combine: BF16 or FP32 routes `[tokens * top_k, H]`, ids and BF16 or FP32
+  weights `[tokens, top_k]`, FP32 gains `[E, H]`; FP32 `[tokens, H]` out, bit
+  for bit the Triton kernel's.
+- Token and route counts are runtime values: the grids follow them, and only
+  the row-tile height and the plan's counting step, bucketed by the route
+  count, are compile-time.
+
+#### Algorithm
+
+Three launches. The plan (`gluon_relu2_moe_routes_plan_gfx950`,
+`moe/mxfp4/relu2_routes_plan.py`) zeroes the output rows of nonlocal routes and
+places the local routes, sorted by expert and then by route, with each
+expert's start and its exclusive end in the grid of row tiles; every placing
+program histograms all route ids, so programs need no communication.
+
+Each projection launches a static grid bound of row tiles times output column
+blocks, tile-major, so active tiles dispatch first and the trailing programs
+exit after reading the tile ends. A program owns `BLOCK_M` routes of one
+expert (16 rows up to 3072 routes, 32 up to 4096, else 64) and `BLOCK_N`
+output columns, and streams K in `BLOCK_K` blocks: the packed weights, their
+E8M0 scales and the gathered input rows go straight to LDS (`buffer_load ...
+lds`, `STAGES` blocks in flight), into the padded operand layouts of
+`compute_efficient_padded_shared_layout`; each wave's copy fills one
+contiguous KiB of them. Each block upcasts the weights with
+`v_cvt_scalef32_pk_bf16_fp4` into the A operand of a transposed BF16 MFMA
+(16x16x32 for 16- and 32-row tiles, 32x32x16 for 64-row tiles, warps along
+the output columns) whose B operand is the input tile, so the accumulator is
+`[BLOCK_N, BLOCK_M]` and route columns never mix; the K order of the
+accumulation is the Triton kernel's, hence identical sums. Masked copies read
+out of bounds, which the buffer loads turn into zeros; absent routes feed only
+accumulator columns that are never stored. The up projection gathers each
+route's token row of `x` and stores its activations in plan order; the down
+projection reads a tile's rows from one int64 base, so the intermediate has
+no 32-bit bound, and stores each output row by route.
+
+The row-tile bounds count every route in `topk_ids`; on any EP layout a local
+expert averages `routes / num_experts` of them. The router's expert count is
+not an input, so the bounds are 12 and 16 routes an expert of a 256-expert
+router. Other routers get the same results, since every tile height
+accumulates in the same K order, at a tile height that may be slower.
+
+Three details keep the copies pipelined. The expert index and the tile's
+first row go through `readfirstlane`, since buffer descriptors built from a
+value the compiler cannot prove wave-uniform turn every load into a waterfall
+loop. Every
+operand, the scales included, travels as a direct-to-LDS copy, and the loop
+peels its last `STAGES - 1` blocks instead of skipping copies conditionally:
+a register load or a conditional copy among the copies makes each
+`wait_group` wait for all of them. A step starts its successor's copies before
+reading its own stage from LDS.
+
+The combine runs one program per token over its `top_k` slots in order:
+BF16 rounding, the RMS reduction in the Triton kernel's per-lane layout, the
+gain, BF16 rounding and the weighted FP32 sum, with `enable_fp_fusion=False`.
+It loads the token's ids and routing weights together before the first slot
+(every thread holds all of them and picks a slot's in registers; the expert
+goes through `wave_uniform_i32` for the gain's buffer base), so the slots do
+not each wait on a scalar load.
+
 ### MXFP4 sorted experts
 
 The gfx950 block-sorted path uses native scaled matrix instructions for MXFP4
@@ -4456,9 +4570,12 @@ performance choice by batch size and expert width.
   non-temporally (`.cg`): every touched expert's weights are read from memory
   once, all in flight together, and the activation loads are issued right
   behind them so nothing waits for a later weight load. Experts narrow enough
-  to keep their gate/up weights in registers (such as Qwen3.8) do so; wider
-  experts (such as GLM-5.3) stream them in 16-route blocks and move to the
-  block stages beyond five routes per expert.
+  to keep their gate/up weights in registers (such as Qwen3.8) do so.
+  Small grids use two waves per 32-column gate/up tile when all tiles,
+  including those of the shared expert, fit one per compute unit. This
+  distributes the same weight loads over twice as many workgroups. Wider
+  experts (such as GLM-5.3) stream their weights in 16-route blocks and
+  move to the block stages beyond five routes per expert.
 - **Block stages** (prefill). Routes run in blocks of 32 or 64 rows of one
   expert, taller when experts have more routes. Waves share activations
   staged through an LDS ring, and each block's programs stay on one XCD so L2

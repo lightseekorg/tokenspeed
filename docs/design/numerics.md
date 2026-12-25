@@ -663,11 +663,15 @@ Standard chain verification keeps the second normalization for residual
 sampling, as do bitwise envelopes for every verification method.
 
 Sampled DSpark drafts can record greedy and unfiltered proposals directly
-when the fused filter skips those rows. Aligned vector reads can change
-the FP32 summation order for the per-block draw masses. The Philox counters
-are unchanged, but a draw near a cumulative probability boundary can pick
-a different token and change later Markov steps. Bitwise envelopes keep
-the original scatter reduction and draw from the filtered workspace.
+when the fused filter skips those rows. With direct recording on the CUDA
+matrix-multiply path, aligned vector reads in the first Markov stage can
+change the FP32 summation order within each softmax block. The recorded
+proposal probabilities can therefore round differently. Vectorized reads
+can also change the summation order for the per-block draw masses. The
+Philox counters are unchanged, but a draw near a cumulative probability
+boundary can pick a different token and change later Markov steps. Bitwise
+envelopes and drafts without fused filtering keep the original first-stage
+and scatter reductions and draw from the filtered workspace.
 
 Greedy verification keeps the selected canonical argmax and applies its chain
 result only to GPU rows whose top-k is one. The shared chain verifier accepts

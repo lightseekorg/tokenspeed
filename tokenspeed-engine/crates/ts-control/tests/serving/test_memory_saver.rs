@@ -655,15 +655,25 @@ fn coordinated_nccl_memory_cycles_support_split_and_full_wake() {
             4,
             budget(2),
         ))));
+        let (tx, watches) = std::sync::mpsc::channel();
         let ranks = run_memory_scripted(
             layout,
             true,
             Setup {
                 nccl_suspendable: true,
+                resume_observations: Some(tx),
                 ..Setup::default()
             },
             scripts,
         );
+        let mut phases = vec![vec![]; ranks.len()];
+        for (rank, rx) in watches.try_iter() {
+            phases[rank].push(rx.try_iter().collect::<Vec<_>>());
+        }
+        for observed in phases {
+            let timed = vec![Some("all_rank_gate"), Some("finish_memory_resume")];
+            assert_eq!(observed, [vec![], timed.clone(), timed]);
+        }
         assert_scripted_tokens(&ranks[0], "split-wake", 2);
         assert_scripted_tokens(&ranks[0], "full-wake", 2);
         for (rank, observed) in ranks.into_iter().enumerate() {
