@@ -25,12 +25,12 @@
 
 namespace tokenspeed {
 
-std::optional<PlannedEviction> PlanGdsEviction(const CacheStore& store,
+std::optional<PlannedEviction> PlanGdsEviction(const CacheStore& store, GdsRankWorker* ranker,
                                                const AdmissionCandidateConstraints& constraints,
                                                std::span<const BlockPlacementDemand> demands,
                                                CacheEvictionPlan& capacity, std::pmr::memory_resource* resource) {
     ProfileSpan profile_span{"Gds::PlanAttempt"};
-    auto result = PlanTieredDeviceEviction(store, constraints, demands, resource);
+    auto result = PlanTieredDeviceEviction(store, ranker, constraints, demands, resource);
     if (!result) return std::nullopt;
     for (const auto& set : result->victims) {
         for (const auto& member : set.members) {

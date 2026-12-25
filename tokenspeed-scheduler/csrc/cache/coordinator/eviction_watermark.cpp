@@ -115,7 +115,8 @@ void CacheCoordinator::reclaimPoolCapacity(bool mapped) {
 
     std::pmr::monotonic_buffer_resource members;
     DeviceEvictionSelection selection{store_, &members};
-    const DeviceEvictionPlanner planner{store_, history_.CheckpointAgingFor(CacheTier::kDevice), write_back_evictions_};
+    const DeviceEvictionPlanner planner{store_, evictor_.GdsRanker(), history_.CheckpointAgingFor(CacheTier::kDevice),
+                                        write_back_evictions_};
     if (!mapped) {
         // The largest group supplies the units of the common scale. Count
         // existing holes in their own buckets and share each empty parent once.

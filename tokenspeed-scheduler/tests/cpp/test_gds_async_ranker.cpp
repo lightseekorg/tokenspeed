@@ -33,6 +33,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "cache/coordinator/gds_planner.h"
 #include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/gds_tiered.h"
 #include "cache/coordinator/recovery_route.h"
@@ -165,7 +166,7 @@ TEST(GdsAsyncRankerTest, UnifiedReplicaAwareOrderingHostDiskUnbacked) {
     CopyChainToDisk(cache, disk, disk_backed);
 
     auto& store = CacheCoordinatorTestAccess::Store(cache);
-    auto snap = store.GdsRanker()->SyncAndSnapshot();
+    auto snap = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap);
     ASSERT_EQ(snap->device_ranked.size(), 3u);
 
@@ -186,7 +187,7 @@ TEST(GdsAsyncRankerTest, UnifiedReplicaAwareOrderingHostDiskUnbacked) {
     AdmissionCandidateConstraints constraints{&arena};
     auto demands = EmptyBlockDemands(store);
     demands[0].any_bucket_blocks = 2;
-    auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
     ASSERT_TRUE(plan->gds && plan->gds->tiered);
     EXPECT_DOUBLE_EQ(plan->gds->tiered->stats.watermark, 0.0);
@@ -215,8 +216,7 @@ TEST(GdsAsyncRankerTest, UnifiedQueueHotBackedCanOutrankCheapColdUnbacked) {
     PublishChain(cache, long_host_backed);
     CopyChainToHost(cache, host, long_host_backed);
 
-    auto& store = CacheCoordinatorTestAccess::Store(cache);
-    auto snap = store.GdsRanker()->SyncAndSnapshot();
+    auto snap = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap);
     ASSERT_EQ(snap->device_ranked.size(), 2u);
 
@@ -256,10 +256,10 @@ TEST(GdsAsyncRankerTest, StaleSnapshotInterceptsPinLostHostCopyAndNewSharedBranc
 
     auto& store = CacheCoordinatorTestAccess::Store(cache);
     // Flush & publish the clean snapshot BEFORE entering the frozen round.
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
 
     // Pin the round to the snapshot BEFORE live mutations happen!
-    const auto round_guard = store.BeginGdsPlanningRound(/*flush_on_end=*/true);
+    const auto round_guard = cache.BeginPlanningRound(/*flush_on_end=*/true);
 
     // 1. Live mutation: pin chain_a's State & KV blocks on Device.
     auto pin_a_state = store.Groups()[1].Index().Find(device, CacheKey{.group_id = 1, .content_hash = chain_a.Hash()});
@@ -289,7 +289,7 @@ TEST(GdsAsyncRankerTest, StaleSnapshotInterceptsPinLostHostCopyAndNewSharedBranc
 
     auto demands = EmptyBlockDemands(store);
     demands[0].any_bucket_blocks = 2;
-    auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
 
     // Collect every victim location planned on Device.
@@ -363,20 +363,20 @@ TEST(GdsAsyncRankerTest, MirroredRanksPinExactEpochDeterministically) {
     auto& store1 = CacheCoordinatorTestAccess::Store(rank1);
 
     // Flush the same logical epoch on both ranks.
-    const std::uint64_t target_epoch = store0.GdsRanker()->FlushAsync();
-    ASSERT_EQ(store1.GdsRanker()->FlushAsync(), target_epoch);
+    const std::uint64_t target_epoch = rank0.Evictor().GdsRanker()->FlushAsync();
+    ASSERT_EQ(rank1.Evictor().GdsRanker()->FlushAsync(), target_epoch);
 
     // Intentionally push rank0 ahead with an extra mutation batch and wait for it to finish,
     // while keeping target_epoch inside rank0's ring buffer.
     const auto extra_chain = TestChain::Make(900, 2);
     PublishChain(rank0, extra_chain);
-    const auto newer_epoch = store0.GdsRanker()->SyncAndSnapshot()->epoch;
+    const auto newer_epoch = rank0.Evictor().GdsRanker()->SyncAndSnapshot()->epoch;
     ASSERT_GT(newer_epoch, target_epoch);
 
     // SnapshotAt(target_epoch) on both ranks must return bit-identical rankings despite rank0
     // having already completed newer_epoch!
-    auto snap0 = store0.GdsRanker()->SnapshotAt(target_epoch);
-    auto snap1 = store1.GdsRanker()->SnapshotAt(target_epoch);
+    auto snap0 = rank0.Evictor().GdsRanker()->SnapshotAt(target_epoch);
+    auto snap1 = rank1.Evictor().GdsRanker()->SnapshotAt(target_epoch);
     ASSERT_TRUE(snap0 && snap1);
     EXPECT_EQ(snap0->epoch, target_epoch);
     EXPECT_EQ(snap1->epoch, target_epoch);
@@ -390,21 +390,21 @@ TEST(GdsAsyncRankerTest, MirroredRanksPinExactEpochDeterministically) {
 
     // Now synchronize extra_chain onto rank1 as well, and verify full BeginRound/Plan/Commit matches bit-for-bit.
     PublishChain(rank1, extra_chain);
-    ASSERT_EQ(store1.GdsRanker()->SyncAndSnapshot()->epoch, newer_epoch);
+    ASSERT_EQ(rank1.Evictor().GdsRanker()->SyncAndSnapshot()->epoch, newer_epoch);
 
     auto pins0 = DrainEmptyBlocks(dev0);
     auto pins1 = DrainEmptyBlocks(dev1);
     {
-        const auto g0 = store0.BeginGdsPlanningRound(/*flush_on_end=*/true);
-        const auto g1 = store1.BeginGdsPlanningRound(/*flush_on_end=*/true);
+        const auto g0 = rank0.BeginPlanningRound(/*flush_on_end=*/true);
+        const auto g1 = rank1.BeginPlanningRound(/*flush_on_end=*/true);
         std::pmr::monotonic_buffer_resource a0, a1;
         AdmissionCandidateConstraints c0{&a0}, c1{&a1};
         auto d0 = EmptyBlockDemands(store0);
         auto d1 = EmptyBlockDemands(store1);
         d0[0].any_bucket_blocks = 5;
         d1[0].any_bucket_blocks = 5;
-        auto p0 = PlanTieredDeviceEviction(store0, c0, d0, &a0);
-        auto p1 = PlanTieredDeviceEviction(store1, c1, d1, &a1);
+        auto p0 = PlanTieredDeviceEviction(store0, rank0.Evictor().GdsRanker(), c0, d0, &a0);
+        auto p1 = PlanTieredDeviceEviction(store1, rank1.Evictor().GdsRanker(), c1, d1, &a1);
         ASSERT_TRUE(p0.has_value() && p1.has_value());
         ASSERT_EQ(p0->gds->tiered->device_removals.size(), p1->gds->tiered->device_removals.size());
         for (std::size_t i = 0; i < p0->gds->tiered->device_removals.size(); ++i) {
@@ -434,7 +434,7 @@ TEST(GdsAsyncRankerTest, LeafEvictionPromotesParentIntoUnifiedHeap) {
     PublishChain(cache, chain_full);
 
     auto& store = CacheCoordinatorTestAccess::Store(cache);
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
 
     auto pins = DrainEmptyBlocks(device);
     // Demand 4 KV blocks: R2 only owns 2 exclusive KV pages, so the planner MUST drop R2,
@@ -443,7 +443,7 @@ TEST(GdsAsyncRankerTest, LeafEvictionPromotesParentIntoUnifiedHeap) {
     AdmissionCandidateConstraints constraints{&arena};
     auto demands = EmptyBlockDemands(store);
     demands[0].any_bucket_blocks = 4;
-    auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
     ASSERT_TRUE(plan->gds && plan->gds->tiered);
     EXPECT_EQ(plan->gds->tiered->stats.fallback_blocks, 0u);
@@ -460,10 +460,9 @@ TEST(GdsAsyncRankerTest, PlanTieredHostAllocationSyncRetryPreviewMatchesCommit) 
         MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, /*write_back_evictions=*/true, 0);
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
 
-    auto& store = CacheCoordinatorTestAccess::Store(cache);
     // Establish an empty initial snapshot, then enter a round so snapshot lags behind newly cached Host blocks.
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
-    const auto round_guard = store.BeginGdsPlanningRound(/*flush_on_end=*/true);
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
+    const auto round_guard = cache.BeginPlanningRound(/*flush_on_end=*/true);
 
     // Publish 3 independent 3-page chains and copy them to Host (filling all 12 Host blocks!).
     for (int i = 0; i < 3; ++i) {
@@ -522,7 +521,7 @@ TEST(GdsAsyncRankerTest, BoundaryRecoveryReflectsEvictionsAndGdsStats) {
     EXPECT_FALSE(r2.ready);
     EXPECT_FALSE(r2.device_ready);
 
-    const auto stats = store.GdsStats();
+    const auto stats = cache.GdsStats();
     EXPECT_EQ(stats.ready_units, 1u);
     EXPECT_EQ(stats.device_ready_units, 0u);
     EXPECT_EQ(stats.broken_units, 1u);
@@ -562,7 +561,7 @@ TEST(GdsAsyncRankerTest, PromotedNonStrictLeafParentDoesNotBreakLowerTierChildOn
     auto dev_pins = DrainEmptyBlocks(device);
 
     auto& store = CacheCoordinatorTestAccess::Store(cache);
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
 
     // Request 4 KV blocks on Device:
     // 1. C's kHostBacked releases C's State + pages 2,3 (2 KV blocks) and promotes P as a non-strict-leaf.
@@ -573,7 +572,7 @@ TEST(GdsAsyncRankerTest, PromotedNonStrictLeafParentDoesNotBreakLowerTierChildOn
     AdmissionCandidateConstraints constraints{&arena};
     auto demands = EmptyBlockDemands(store);
     demands[0].any_bucket_blocks = 4;
-    auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
 
@@ -617,7 +616,7 @@ TEST(GdsAsyncRankerTest, PostDropHostCleanupPreservesLiveLowerTierDescendantHost
         }
     }
 
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
     auto dev_pins = DrainEmptyBlocks(device);
 
     // Demand 1 State block on Device to logically drop P (Device-only State).
@@ -625,7 +624,7 @@ TEST(GdsAsyncRankerTest, PostDropHostCleanupPreservesLiveLowerTierDescendantHost
     AdmissionCandidateConstraints constraints{&arena};
     auto demands = EmptyBlockDemands(store);
     demands[1].any_bucket_blocks = 1;
-    auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
 
@@ -658,7 +657,7 @@ TEST(GdsAsyncRankerTest, ConsumeUnbackedUnitDoesNotPartiallyEvictPageWithPinnedG
     PublishChain(cache, chain_b);
 
     auto& store = CacheCoordinatorTestAccess::Store(cache);
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
 
     // Protect group 1 on chain A's leaf page (page 1), leaving group 0 on page 1 and both groups on page 0
     // unprotected. Neither group 0 on page 1 nor either group on page 0 may be removed from Device.
@@ -673,7 +672,7 @@ TEST(GdsAsyncRankerTest, ConsumeUnbackedUnitDoesNotPartiallyEvictPageWithPinnedG
 
     auto demands = EmptyBlockDemands(store);
     demands[0].any_bucket_blocks = 2;
-    auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
 
@@ -736,14 +735,14 @@ TEST(GdsAsyncRankerTest, HostRollbackRestoresPromotedHostHeapAndTrace) {
     // slots, and call rollbackHostState()!
     const auto chain_dev_big = TestChain::Make(500, 6);
     PublishChain(cache, chain_dev_big);
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
 
     auto dev_pins = DrainEmptyBlocks(device);
     std::pmr::monotonic_buffer_resource arena;
     AdmissionCandidateConstraints constraints{&arena};
     auto demands = EmptyBlockDemands(store);
     demands[0].any_bucket_blocks = 6;
-    auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
     ASSERT_TRUE(plan->gds && plan->gds->tiered);
 
@@ -764,12 +763,12 @@ TEST(GdsAsyncRankerTest, HostRollbackRestoresPromotedHostHeapAndTrace) {
     // Segment 0 asks for 6 Host rows (exceeds the 5 evictable Host blocks -> pops HC, promotes HP into
     // promoted_host_, pops HP, fails, and rolls back). Segment 1 (prefix = false) then asks for 2 Host
     // rows -> must pop HC cleanly (NOT a stale promoted HP while HC is live!) and leave HP intact!
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
     const std::vector<std::uint32_t> groups{0, 0, 0, 0, 0, 0, 0, 0};
     const std::vector<std::int32_t> buckets{0, 0, 0, 0, 0, 0, 0, 0};
     const std::vector<std::size_t> segment_ends{6, 8};
-    auto host_alloc =
-        PlanTieredHostAllocation(store, groups, buckets, segment_ends, /*allow_logical_loss=*/true, /*prefix=*/false);
+    auto host_alloc = PlanTieredHostAllocation(store, cache.Evictor().GdsRanker(), groups, buckets, segment_ends,
+                                               /*allow_logical_loss=*/true, /*prefix=*/false);
     ASSERT_TRUE(host_alloc.plan);
     EXPECT_EQ(host_alloc.accepted_segments, 1u);
     EXPECT_FALSE(host_alloc.accepted[0]);
@@ -809,7 +808,7 @@ TEST(GdsAsyncRankerTest, MirrorStateRecyclesAndCompactsErasedBoundaryNodes) {
         PublishChain(cache, c);
         evict_chain(c);
     }
-    auto snap1 = store.GdsRanker()->SyncAndSnapshot();
+    auto snap1 = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap1);
     EXPECT_EQ(snap1->total_boundary_nodes, 0u);
     EXPECT_LT(snap1->bnode_table_size, 64u);
@@ -822,14 +821,14 @@ TEST(GdsAsyncRankerTest, MirrorStateRecyclesAndCompactsErasedBoundaryNodes) {
         spike.push_back(TestChain::Make(500000 + i * 100, 2));
         PublishChain(cache, spike.back());
     }
-    auto snap_peak = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_peak = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_peak);
     EXPECT_EQ(snap_peak->total_boundary_nodes, 1300u);
 
     for (std::size_t i = 1; i < spike.size(); ++i) {
         evict_chain(spike[i]);
     }
-    auto snap_after = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_after = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_after);
     EXPECT_EQ(snap_after->total_boundary_nodes, 2u);
     EXPECT_LT(snap_after->bnode_table_size, 64u);
@@ -876,7 +875,7 @@ TEST(GdsAsyncRankerTest, SlidingWindowGroupRouteAvailabilityAndHostUsage) {
     ASSERT_TRUE(swa_dev_p3.has_value());
     ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *swa_dev_p3));
 
-    auto snap_a = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_a = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_a);
     const auto meta_a = snap_a->ckpt_meta.find(chain.Hash());
     ASSERT_NE(meta_a, snap_a->ckpt_meta.end());
@@ -895,7 +894,7 @@ TEST(GdsAsyncRankerTest, SlidingWindowGroupRouteAvailabilityAndHostUsage) {
     // Case B: Now also evict the SWA block (group 1) at page 3 from Host -> route is completely broken!
     ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(
         cache, CacheKey{.group_id = 1, .content_hash = ContentHash{chain.hashes[3]}}));
-    auto snap_b = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_b = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_b);
     const auto meta_b = snap_b->ckpt_meta.find(chain.Hash());
     ASSERT_NE(meta_b, snap_b->ckpt_meta.end());
@@ -934,12 +933,12 @@ TEST(GdsAsyncRankerTest, VisitGdsHostCleaningCandidatesSkipsCheckpointEvictedInS
             ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv));
         }
     }
-    auto snap = store.GdsRanker()->SyncAndSnapshot();
+    auto snap = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap);
     ASSERT_EQ(snap->cleaning_ranked.size(), 2u);
 
     // Pin the planning round to the snapshot where BOTH c1 and c2 are in cleaning_ranked.
-    const auto round_guard = store.BeginGdsPlanningRound(/*flush_on_end=*/true);
+    const auto round_guard = cache.BeginPlanningRound(/*flush_on_end=*/true);
 
     // Evict ONLY c1's Host State block (leaving c1's Host KV blocks intact so c1's BoundaryTree::Node
     // remains alive while c1 is removed from CheckpointTree and RecoveryIndex!).
@@ -950,10 +949,11 @@ TEST(GdsAsyncRankerTest, VisitGdsHostCleaningCandidatesSkipsCheckpointEvictedInS
 
     // VisitGdsHostCleaningCandidates must skip c1 without throwing std::out_of_range and yield c2.
     std::vector<ContentHash> visited;
-    EXPECT_NO_THROW(VisitGdsHostCleaningCandidates(store, [&](const HostCleaningCandidate& cand) {
-        visited.push_back(cand.hash);
-        return true;
-    }));
+    EXPECT_NO_THROW(
+        VisitGdsHostCleaningCandidates(store, cache.Evictor().GdsRanker(), [&](const HostCleaningCandidate& cand) {
+            visited.push_back(cand.hash);
+            return true;
+        }));
     ASSERT_EQ(visited.size(), 1u);
     EXPECT_EQ(visited[0], c2.Hash());
 }
@@ -992,12 +992,12 @@ TEST(GdsAsyncRankerTest, ParentDevicePagesWriteBackAfterChildMovedToHostInEarlie
 
     std::size_t total_host_copies = 0;
     for (int step = 0; step < 3; ++step) {
-        ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+        ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
         std::pmr::monotonic_buffer_resource arena;
         AdmissionCandidateConstraints constraints{&arena};
         auto demands = EmptyBlockDemands(store);
         demands[0].any_bucket_blocks = 2;
-        auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+        auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
         ASSERT_TRUE(plan.has_value()) << "step=" << step;
         ASSERT_TRUE(plan->gds && plan->gds->tiered);
         EXPECT_EQ(plan->gds->tiered->stats.fallback_blocks, 0u) << "step=" << step;
@@ -1061,7 +1061,7 @@ TEST(GdsAsyncRankerTest, SlidingWindowSinkBlockRouteAvailabilityAndHostUsage) {
     ASSERT_TRUE(swa_dev_sink.has_value());
     ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *swa_dev_sink));
 
-    auto snap_a = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_a = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_a);
     const auto meta_a = snap_a->ckpt_meta.find(chain.Hash());
     ASSERT_NE(meta_a, snap_a->ckpt_meta.end());
@@ -1080,7 +1080,7 @@ TEST(GdsAsyncRankerTest, SlidingWindowSinkBlockRouteAvailabilityAndHostUsage) {
     // mark the route unavailable and omit the checkpoint from host_ranked!
     ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(
         cache, CacheKey{.group_id = 1, .content_hash = ContentHash{chain.hashes[0]}}));
-    auto snap_b = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_b = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_b);
     const auto meta_b = snap_b->ckpt_meta.find(chain.Hash());
     ASSERT_NE(meta_b, snap_b->ckpt_meta.end());
@@ -1125,7 +1125,7 @@ TEST(GdsAsyncRankerTest, HostDiskBackedStrictlyPrecedesHostUnbacked) {
         }
     }
 
-    auto snap = store.GdsRanker()->SyncAndSnapshot();
+    auto snap = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap);
     ASSERT_EQ(snap->host_backed_ranked.size(), 1u);
     EXPECT_EQ(snap->host_backed_ranked[0].hash, long_disk_backed.Hash());
@@ -1141,7 +1141,8 @@ TEST(GdsAsyncRankerTest, HostDiskBackedStrictlyPrecedesHostUnbacked) {
     const std::array<std::uint32_t, 2> groups{0, 0};
     const std::array<std::int32_t, 2> buckets{0, 0};
     const std::array<std::size_t, 1> ends{2};
-    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_logical_loss=*/true, /*prefix=*/true);
+    auto alloc = PlanTieredHostAllocation(store, cache.Evictor().GdsRanker(), groups, buckets, ends,
+                                          /*allow_logical_loss=*/true, /*prefix=*/true);
     ASSERT_EQ(alloc.accepted_segments, 1u);
     ASSERT_TRUE(alloc.plan);
     EXPECT_EQ(alloc.plan->stats.logical_evictions, 0u);
@@ -1203,7 +1204,8 @@ TEST(GdsAsyncRankerTest, HostDiskBackedParentPromotionAndRollback) {
     const std::vector<std::uint32_t> groups(15, 0u);
     const std::vector<std::int32_t> buckets(15, 0);
     const std::array<std::size_t, 2> ends{10, 15};
-    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_logical_loss=*/false, /*prefix=*/false);
+    auto alloc = PlanTieredHostAllocation(store, cache.Evictor().GdsRanker(), groups, buckets, ends,
+                                          /*allow_logical_loss=*/false, /*prefix=*/false);
     ASSERT_TRUE(alloc.plan);
     EXPECT_EQ(alloc.accepted_segments, 1u);
     for (std::size_t i = 0; i < 10; ++i) EXPECT_FALSE(alloc.accepted[i]);
@@ -1268,13 +1270,13 @@ TEST(GdsAsyncRankerTest, CleaningRankedCoversSharedDirtyAncestorAndSkipsClean) {
         cache.Disk().CacheDiskBlock(st_blk, CacheKey{.group_id = 1, .content_hash = chain.Hash()}, {});
     }
 
-    auto snap_dirty = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_dirty = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_dirty);
     // Both C1 and C2 MUST enter cleaning_ranked because their full recovery suffix still has dirty shared ancestors!
     EXPECT_EQ(snap_dirty->cleaning_ranked.size(), 2u);
 
     std::vector<HostCleaningCandidate> emitted;
-    VisitGdsHostCleaningCandidates(store, [&](HostCleaningCandidate cand) {
+    VisitGdsHostCleaningCandidates(store, cache.Evictor().GdsRanker(), [&](HostCleaningCandidate cand) {
         emitted.push_back(std::move(cand));
         return true;
     });
@@ -1286,7 +1288,7 @@ TEST(GdsAsyncRankerTest, CleaningRankedCoversSharedDirtyAncestorAndSkipsClean) {
 
     // Now copy the shared ancestor pages 0-1 to Disk too -> route_dirty_blocks == 0 -> cleaning_ranked empty!
     CopyChainToDisk(cache, disk, c1.Prefix(2));
-    auto snap_clean = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_clean = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_clean);
     EXPECT_TRUE(snap_clean->cleaning_ranked.empty());
 }
@@ -1368,12 +1370,13 @@ TEST(GdsAsyncRankerTest, MirroredHostDiskBackedAndCleaningDeterminism) {
                 CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv_loc);
             }
         }
-        auto snap = store.GdsRanker()->SyncAndSnapshot();
+        auto snap = cache.Evictor().GdsRanker()->SyncAndSnapshot();
         auto host_pins = DrainEmptyBlocks(host);
         const std::array<std::uint32_t, 3> groups{0, 0, 0};
         const std::array<std::int32_t, 3> buckets{0, 0, 0};
         const std::array<std::size_t, 1> ends{3};
-        auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_logical_loss=*/true, true);
+        auto alloc = PlanTieredHostAllocation(store, cache.Evictor().GdsRanker(), groups, buckets, ends,
+                                              /*allow_logical_loss=*/true, true);
         return std::tuple{snap, alloc.plan};
     };
 
@@ -1430,7 +1433,7 @@ TEST(GdsAsyncRankerTest, ActiveSetProtectsHostAncestorOfDiskOnlyEndpoint) {
         ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv_loc));
     }
 
-    auto snap = store.GdsRanker()->SyncAndSnapshot();
+    auto snap = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap);
     EXPECT_TRUE(snap->host_unused.empty()) << "Host ancestors of a Disk-only endpoint must never become false orphans";
     EXPECT_TRUE(ResolveBoundaryRecovery(store, chain.Hash()).Available());
@@ -1474,7 +1477,7 @@ TEST(GdsAsyncRankerTest, ActiveSetIsolatesDiskOnlyCheckpointsAndCleanReserveIsFa
         CopyChainToHost(cache, host, dirty_c);
     }
 
-    auto snap = store.GdsRanker()->SyncAndSnapshot();
+    auto snap = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap);
     EXPECT_EQ(snap->total_checkpoints, 204u);
     // ckpt_meta must contain ONLY the 4 memory-active checkpoints, NOT the 200 Disk-only ones!
@@ -1782,7 +1785,7 @@ TEST(GdsAsyncRankerTest, HostDiskBackedRanksInteriorAncestorsFirstThenGdsScore) 
     }
 
     // Before Disk backup: all dirty Host routes enter cleaning_ranked ordered by GDS score.
-    auto snap_dirty = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_dirty = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_dirty);
     ASSERT_GE(snap_dirty->cleaning_ranked.size(), 2u);
     EXPECT_LE(snap_dirty->cleaning_ranked[0].score, snap_dirty->cleaning_ranked[1].score);
@@ -1795,7 +1798,7 @@ TEST(GdsAsyncRankerTest, HostDiskBackedRanksInteriorAncestorsFirstThenGdsScore) 
     CopyChainToDisk(cache, disk, older_leaf_a);
     CopyChainToDisk(cache, disk, newer_interior_p);
     CopyChainToDisk(cache, disk, newer_leaf_c);
-    auto snap_backed = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_backed = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_backed);
     ASSERT_EQ(snap_backed->host_backed_ranked.size(), 3u);
     EXPECT_EQ(snap_backed->host_backed_ranked[0].hash, newer_interior_p.Hash());
@@ -1852,7 +1855,8 @@ TEST(GdsAsyncRankerTest, HostCleanEvictsColdestSessionAndMinimizesCollateralDama
     const std::array<std::uint32_t, 2> groups{0, 0};
     const std::array<std::int32_t, 2> buckets{0, 0};
     const std::array<std::size_t, 1> ends{2};
-    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_logical_loss=*/true, /*prefix=*/true);
+    auto alloc = PlanTieredHostAllocation(store, cache.Evictor().GdsRanker(), groups, buckets, ends,
+                                          /*allow_logical_loss=*/true, /*prefix=*/true);
     ASSERT_EQ(alloc.accepted_segments, 1u);
     ASSERT_TRUE(alloc.plan);
     EXPECT_EQ(alloc.plan->stats.logical_evictions, 0u);
@@ -1916,7 +1920,8 @@ TEST(GdsAsyncRankerTest, HostCleanEvictsDeepestFirstAndPreservesRootPrefix) {
     const std::array<std::uint32_t, 4> groups{0, 0, 0, 0};
     const std::array<std::int32_t, 4> buckets{0, 0, 0, 0};
     const std::array<std::size_t, 1> ends{4};
-    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_logical_loss=*/true, /*prefix=*/true);
+    auto alloc = PlanTieredHostAllocation(store, cache.Evictor().GdsRanker(), groups, buckets, ends,
+                                          /*allow_logical_loss=*/true, /*prefix=*/true);
     ASSERT_EQ(alloc.accepted_segments, 1u);
     ASSERT_TRUE(alloc.plan);
     EXPECT_EQ(alloc.plan->stats.logical_evictions, 0u);
@@ -1963,7 +1968,7 @@ TEST(GdsAsyncRankerTest, HostUnusedDoesNotEvictSharedKvPrefixUsedByHostOnlyCheck
     ASSERT_TRUE(t1_dev_st);
     ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *t1_dev_st));
 
-    auto snap = store.GdsRanker()->SyncAndSnapshot();
+    auto snap = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap);
     // Shared KV pages 0 and 1 MUST NOT appear in host_unused while Host-only turn1 depends on them.
     for (int i = 0; i < 2; ++i) {
@@ -2013,7 +2018,8 @@ TEST(GdsAsyncRankerTest, HostCleanEvictsInteriorAncestorsBeforeActiveLeafFrontie
     const std::array<std::uint32_t, 1> groups{1};
     const std::array<std::int32_t, 1> buckets{0};
     const std::array<std::size_t, 1> ends{1};
-    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_logical_loss=*/true, /*prefix=*/true);
+    auto alloc = PlanTieredHostAllocation(store, cache.Evictor().GdsRanker(), groups, buckets, ends,
+                                          /*allow_logical_loss=*/true, /*prefix=*/true);
     ASSERT_EQ(alloc.accepted_segments, 1u);
     ASSERT_TRUE(alloc.plan);
     EXPECT_EQ(alloc.plan->stats.logical_evictions, 0u);
@@ -2035,22 +2041,21 @@ TEST(GdsAsyncRankerTest, LatestSnapshotIsNonBlockingAndDoesNotAdvanceAppliedEpoc
     BlockPool device{32, {1, 1}};
     auto cache = MakeCoordinator(specs, kPage, device, false, nullptr, nullptr, nullptr, false, false, 0);
     cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
-    auto& store = CacheCoordinatorTestAccess::Store(cache);
 
     const auto c1 = TestChain::Make(100, 2);
     PublishChain(cache, c1);
-    auto snap1 = store.GdsRanker()->SyncAndSnapshot();
+    auto snap1 = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap1);
 
     // Publish another chain without calling SyncAndSnapshot(); LatestSnapshot() must return
     // immediately (non-null) without forcing a synchronous drain on the caller thread.
     const auto c2 = TestChain::Make(200, 2);
     PublishChain(cache, c2);
-    auto latest = store.GdsRanker()->LatestSnapshot();
+    auto latest = cache.Evictor().GdsRanker()->LatestSnapshot();
     ASSERT_TRUE(latest);
     EXPECT_GE(latest->epoch, snap1->epoch);
 
-    auto snap2 = store.GdsRanker()->SyncAndSnapshot();
+    auto snap2 = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap2);
     EXPECT_GT(snap2->epoch, snap1->epoch);
     EXPECT_EQ(snap2->total_checkpoints, 2u);
@@ -2216,8 +2221,8 @@ TEST(GdsAsyncRankerTest, EqualEpochWithDifferentBatchTimingIsBitExact) {
         };
         setup_rank(c1, dev1, disk1, s1);
         setup_rank(c2, dev2, disk2, s2);
-        ASSERT_TRUE(s1.GdsRanker()->SyncAndSnapshot());
-        ASSERT_TRUE(s2.GdsRanker()->SyncAndSnapshot());
+        ASSERT_TRUE(c1.Evictor().GdsRanker()->SyncAndSnapshot());
+        ASSERT_TRUE(c2.Evictor().GdsRanker()->SyncAndSnapshot());
 
         // Backlog batch (epoch E2): push identical watermark updates on both ranks without waiting.
         for (int k = 0; k < 2000; ++k) {
@@ -2225,40 +2230,40 @@ TEST(GdsAsyncRankerTest, EqualEpochWithDifferentBatchTimingIsBitExact) {
             ev.kind = PrefixMutationKind::kWatermarkUpdate;
             ev.value1 = static_cast<double>(k) * 1e-4;
             ev.value2 = static_cast<double>(k) * 1e-4;
-            s1.GdsRanker()->PushEvent(ev);
-            s2.GdsRanker()->PushEvent(ev);
+            c1.Evictor().GdsRanker()->PushEvent(ev);
+            c2.Evictor().GdsRanker()->PushEvent(ev);
         }
-        const auto e2_1 = s1.GdsRanker()->FlushAsync();
-        const auto e2_2 = s2.GdsRanker()->FlushAsync();
+        const auto e2_1 = c1.Evictor().GdsRanker()->FlushAsync();
+        const auto e2_2 = c2.Evictor().GdsRanker()->FlushAsync();
         ASSERT_EQ(e2_1, e2_2);
 
         // Epoch E3: Disk-erase B's Page 0 (still present on Device, so route stays alive).
         const CacheKey b_p0{.group_id = 0, .content_hash = ContentHash{chain_b.hashes[0]}};
         ASSERT_TRUE(c1.Disk().DropUnreadableEntry(b_p0));
         ASSERT_TRUE(c2.Disk().DropUnreadableEntry(b_p0));
-        const auto e3_1 = s1.GdsRanker()->FlushAsync();
-        const auto e3_2 = s2.GdsRanker()->FlushAsync();
+        const auto e3_1 = c1.Evictor().GdsRanker()->FlushAsync();
+        const auto e3_2 = c2.Evictor().GdsRanker()->FlushAsync();
         ASSERT_EQ(e3_1, e3_2);
 
         // Rank 1 waits at E3 BEFORE E4 is submitted; Rank 2 immediately submits E4.
-        auto snap3_1 = s1.GdsRanker()->SnapshotAt(e3_1);
+        auto snap3_1 = c1.Evictor().GdsRanker()->SnapshotAt(e3_1);
         ASSERT_TRUE(snap3_1);
         EXPECT_EQ(snap3_1->epoch, e3_1);
 
         // Epoch E4: ordinary publish on both ranks.
         PublishChain(c1, chain_c);
         PublishChain(c2, chain_c);
-        const auto e4_1 = s1.GdsRanker()->FlushAsync();
-        const auto e4_2 = s2.GdsRanker()->FlushAsync();
+        const auto e4_1 = c1.Evictor().GdsRanker()->FlushAsync();
+        const auto e4_2 = c2.Evictor().GdsRanker()->FlushAsync();
         ASSERT_EQ(e4_1, e4_2);
 
-        auto snap3_2 = s2.GdsRanker()->SnapshotAt(e3_2);
+        auto snap3_2 = c2.Evictor().GdsRanker()->SnapshotAt(e3_2);
         ASSERT_TRUE(snap3_2);
         EXPECT_EQ(snap3_2->epoch, e3_2);
         ExpectSnapshotsMatch(*snap3_1, *snap3_2, CkptMetaCompare::kExact);
 
-        auto snap4_1 = s1.GdsRanker()->SnapshotAt(e4_1);
-        auto snap4_2 = s2.GdsRanker()->SnapshotAt(e4_2);
+        auto snap4_1 = c1.Evictor().GdsRanker()->SnapshotAt(e4_1);
+        auto snap4_2 = c2.Evictor().GdsRanker()->SnapshotAt(e4_2);
         ASSERT_TRUE(snap4_1);
         ASSERT_TRUE(snap4_2);
         ExpectSnapshotsMatch(*snap4_1, *snap4_2, CkptMetaCompare::kExact);
@@ -2294,23 +2299,23 @@ TEST(GdsAsyncRankerTest, BrokenDiskOnlyOnLargeTreeUpdatesCountsAndRouteLosses) {
         ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv));
     }
 
-    auto snap_before = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_before = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_before);
     EXPECT_GT(snap_before->total_boundary_nodes, 512u);
     EXPECT_EQ(snap_before->disk_recoverable_units, 1u);
     EXPECT_EQ(snap_before->broken_units, 0u);
     EXPECT_EQ(snap_before->disk_route_losses, 0u);
-    ExpectSnapshotsEquivalent(*snap_before, *store.GdsRanker()->SnapshotFullTreeForTest());
+    ExpectSnapshotsEquivalent(*snap_before, *cache.Evictor().GdsRanker()->SnapshotFullTreeForTest());
 
     ASSERT_TRUE(
         cache.Disk().DropUnreadableEntry(CacheKey{.group_id = 0, .content_hash = ContentHash{small_disk.hashes[0]}}));
 
-    auto snap_after = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_after = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_after);
     EXPECT_EQ(snap_after->disk_recoverable_units, 0u);
     EXPECT_EQ(snap_after->broken_units, 1u);
     EXPECT_EQ(snap_after->disk_route_losses, 1u);
-    ExpectSnapshotsEquivalent(*snap_after, *store.GdsRanker()->SnapshotFullTreeForTest());
+    ExpectSnapshotsEquivalent(*snap_after, *cache.Evictor().GdsRanker()->SnapshotFullTreeForTest());
 }
 
 TEST(GdsAsyncRankerTest, DeviceAncestorOfPureDiskEndpointIsRankedWithoutFallback) {
@@ -2342,9 +2347,9 @@ TEST(GdsAsyncRankerTest, DeviceAncestorOfPureDiskEndpointIsRankedWithoutFallback
         }
     }
 
-    auto snap = store.GdsRanker()->SyncAndSnapshot();
+    auto snap = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap);
-    ExpectSnapshotsEquivalent(*snap, *store.GdsRanker()->SnapshotFullTreeForTest());
+    ExpectSnapshotsEquivalent(*snap, *cache.Evictor().GdsRanker()->SnapshotFullTreeForTest());
     const bool found_endpoint = std::any_of(snap->device_ranked.begin(), snap->device_ranked.end(),
                                             [&](const GdsRankedUnit& u) { return u.hash == chain.Hash(); });
     EXPECT_TRUE(found_endpoint);
@@ -2354,7 +2359,7 @@ TEST(GdsAsyncRankerTest, DeviceAncestorOfPureDiskEndpointIsRankedWithoutFallback
     AdmissionCandidateConstraints constraints{&arena};
     auto demands = EmptyBlockDemands(store);
     demands[0].any_bucket_blocks = 1;
-    auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
     ASSERT_TRUE(plan->gds && plan->gds->tiered);
     EXPECT_EQ(plan->gds->tiered->stats.fallback_blocks, 0u);
@@ -2520,8 +2525,8 @@ TEST(GdsAsyncRankerTest, UnifiedActiveSetMatchesFullTreeOracle) {
             }
         };
         auto check_equiv = [&]() {
-            auto act = store.GdsRanker()->SyncAndSnapshot();
-            auto full = store.GdsRanker()->SnapshotFullTreeForTest();
+            auto act = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+            auto full = cache.Evictor().GdsRanker()->SnapshotFullTreeForTest();
             ASSERT_TRUE(act);
             ASSERT_TRUE(full);
             ExpectSnapshotsEquivalent(*act, *full);
@@ -2632,12 +2637,13 @@ TEST(GdsAsyncRankerTest, TwoHostSegmentsResumesCleanSuffixWithoutLogicalLoss) {
         }
     }
     ASSERT_EQ(host.NumEmptyLcmBlocks(), 0);
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
 
     const std::array<std::uint32_t, 2> groups{0, 0};
     const std::array<std::int32_t, 2> buckets{0, 0};
     const std::array<std::size_t, 2> ends{1, 2};
-    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_logical_loss=*/true, /*prefix=*/true);
+    auto alloc = PlanTieredHostAllocation(store, cache.Evictor().GdsRanker(), groups, buckets, ends,
+                                          /*allow_logical_loss=*/true, /*prefix=*/true);
     ASSERT_EQ(alloc.accepted_segments, 2u);
     ASSERT_TRUE(alloc.plan);
     EXPECT_EQ(alloc.plan->stats.logical_evictions, 0u);
@@ -2697,12 +2703,13 @@ TEST(GdsAsyncRankerTest, DirtyStateCleanKvUsesSharedCleanBeforeLogicalLoss) {
         }
     }
     ASSERT_EQ(host.NumEmptyLcmBlocks(), 0);
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
 
     const std::array<std::uint32_t, 1> groups{0};
     const std::array<std::int32_t, 1> buckets{0};
     const std::array<std::size_t, 1> ends{1};
-    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_logical_loss=*/true, /*prefix=*/true);
+    auto alloc = PlanTieredHostAllocation(store, cache.Evictor().GdsRanker(), groups, buckets, ends,
+                                          /*allow_logical_loss=*/true, /*prefix=*/true);
     ASSERT_EQ(alloc.accepted_segments, 1u);
     ASSERT_TRUE(alloc.plan);
     EXPECT_EQ(alloc.plan->stats.logical_evictions, 0u);
@@ -2884,14 +2891,14 @@ TEST(GdsAsyncRankerTest, DiskRouteLossCountedWhenDeviceCopyIsUnusable) {
             ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv));
         }
     }
-    auto snap_before = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_before = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_before);
     EXPECT_EQ(snap_before->disk_route_losses, 0u);
     EXPECT_EQ(snap_before->broken_units, 0u);
 
     ASSERT_TRUE(
         cache.Disk().DropUnreadableEntry(CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[1]}}));
-    auto snap_after = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_after = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_after);
     EXPECT_EQ(snap_after->broken_units, 1u);
     EXPECT_EQ(snap_after->disk_route_losses, 1u);
@@ -2932,14 +2939,14 @@ TEST(GdsAsyncRankerTest, DeviceOnlyPageZeroWithDiskSuffixMigratesWithoutLogicalL
             ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv));
         }
     }
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
 
     auto dev_pins = DrainEmptyBlocks(device);
     std::pmr::monotonic_buffer_resource arena;
     AdmissionCandidateConstraints constraints{&arena};
     auto demands = EmptyBlockDemands(store);
     demands[0].any_bucket_blocks = 1;
-    auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
     ASSERT_TRUE(plan->gds && plan->gds->tiered);
     EXPECT_EQ(plan->gds->tiered->stats.fallback_blocks, 0u);
@@ -3006,8 +3013,8 @@ TEST(GdsAsyncRankerTest, DiskOnlyTailLogicalAncestorMatchesFullTreeBenefit) {
     // Now publish 8-token full-page child on Device.
     PublishChain(cache, full_chain);
 
-    auto act = store.GdsRanker()->SyncAndSnapshot();
-    auto full = store.GdsRanker()->SnapshotFullTreeForTest();
+    auto act = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+    auto full = cache.Evictor().GdsRanker()->SnapshotFullTreeForTest();
     ASSERT_TRUE(act);
     ASSERT_TRUE(full);
     ExpectSnapshotsEquivalent(*act, *full);
@@ -3051,12 +3058,13 @@ TEST(GdsAsyncRankerTest, HostLosslessMinimizePreservesContiguousPrefix) {
             ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv));
         }
     }
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
 
     const std::array<std::uint32_t, 2> groups{0, 0};
     const std::array<std::int32_t, 2> buckets{0, 0};
     const std::array<std::size_t, 1> ends{2};
-    auto alloc = PlanTieredHostAllocation(store, groups, buckets, ends, /*allow_logical_loss=*/false, /*prefix=*/true);
+    auto alloc = PlanTieredHostAllocation(store, cache.Evictor().GdsRanker(), groups, buckets, ends,
+                                          /*allow_logical_loss=*/false, /*prefix=*/true);
     ASSERT_EQ(alloc.accepted_segments, 1u);
     ASSERT_TRUE(alloc.plan);
 
@@ -3286,12 +3294,12 @@ TEST(GdsAsyncRankerTest, SwaMultiPageDevicePrefixDoesNotFalseMissOnCoveredPages)
     ASSERT_TRUE(direct.Available());
     ASSERT_TRUE(direct.ready);
 
-    auto snap = store.GdsRanker()->SyncAndSnapshot();
+    auto snap = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap);
     EXPECT_EQ(snap->ready_units, 1u);
     EXPECT_EQ(snap->broken_units, 0u);
     EXPECT_TRUE(snap->host_unused.empty());
-    ExpectSnapshotsEquivalent(*snap, *store.GdsRanker()->SnapshotFullTreeForTest());
+    ExpectSnapshotsEquivalent(*snap, *cache.Evictor().GdsRanker()->SnapshotFullTreeForTest());
 
     // Part B: Copy all 4 pages + State to Disk, evict Device + Host so chain is Disk-only
     // with `sink_blocks == 0`, then break and repair page 0's SWA block on Disk to exercise
@@ -3321,16 +3329,16 @@ TEST(GdsAsyncRankerTest, SwaMultiPageDevicePrefixDoesNotFalseMissOnCoveredPages)
     ASSERT_TRUE(
         CacheCoordinatorTestAccess::EvictHostCachedBlock(cache, CacheKey{.group_id = 2, .content_hash = chain.Hash()}));
 
-    auto snap_disk = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_disk = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_disk);
     EXPECT_EQ(snap_disk->disk_recoverable_units, 1u);
     EXPECT_EQ(snap_disk->broken_units, 0u);
     EXPECT_EQ(snap_disk->disk_route_losses, 0u);
-    ExpectSnapshotsEquivalent(*snap_disk, *store.GdsRanker()->SnapshotFullTreeForTest());
+    ExpectSnapshotsEquivalent(*snap_disk, *cache.Evictor().GdsRanker()->SnapshotFullTreeForTest());
 
     ASSERT_TRUE(
         cache.Disk().DropUnreadableEntry(CacheKey{.group_id = 1, .content_hash = ContentHash{chain.hashes[0]}}));
-    auto snap_broken = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_broken = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_broken);
     EXPECT_EQ(snap_broken->broken_units, 1u);
     EXPECT_EQ(snap_broken->disk_route_losses, 1u);
@@ -3338,11 +3346,11 @@ TEST(GdsAsyncRankerTest, SwaMultiPageDevicePrefixDoesNotFalseMissOnCoveredPages)
     auto repaired_blk = disk.AcquireBlock(1);
     cache.Disk().CacheDiskBlock(repaired_blk, CacheKey{.group_id = 1, .content_hash = ContentHash{chain.hashes[0]}},
                                 {});
-    auto snap_repaired = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_repaired = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_repaired);
     EXPECT_EQ(snap_repaired->disk_recoverable_units, 1u);
     EXPECT_EQ(snap_repaired->broken_units, 0u);
-    ExpectSnapshotsEquivalent(*snap_repaired, *store.GdsRanker()->SnapshotFullTreeForTest());
+    ExpectSnapshotsEquivalent(*snap_repaired, *cache.Evictor().GdsRanker()->SnapshotFullTreeForTest());
 }
 
 TEST(GdsAsyncRankerTest, DiskGdsMinimizeNeverRestoresSiblingLeafSharingEvictedPrefix) {
@@ -3593,11 +3601,11 @@ TEST(GdsAsyncRankerTest, DiskKvWriteBeforeStateTransitionsDiskOnlyOkAndCoalesces
         auto blk = disk.AcquireBlock(0);
         cache.Disk().CacheDiskBlock(blk, CacheKey{.group_id = 0, .content_hash = ContentHash{h}}, {});
     }
-    auto snap_no_state = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_no_state = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_no_state);
     EXPECT_EQ(snap_no_state->ready_units, 1u);
     EXPECT_EQ(snap_no_state->disk_recoverable_units, 0u);
-    ExpectSnapshotsEquivalent(*snap_no_state, *store.GdsRanker()->SnapshotFullTreeForTest());
+    ExpectSnapshotsEquivalent(*snap_no_state, *cache.Evictor().GdsRanker()->SnapshotFullTreeForTest());
 
     // Now write tip State to Disk and evict from Device -> checkpoint transitions cleanly to disk_only_ok.
     {
@@ -3614,19 +3622,19 @@ TEST(GdsAsyncRankerTest, DiskKvWriteBeforeStateTransitionsDiskOnlyOkAndCoalesces
             ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv_loc));
         }
     }
-    auto snap_disk = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_disk = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_disk);
     EXPECT_EQ(snap_disk->disk_recoverable_units, 1u);
     EXPECT_EQ(snap_disk->broken_units, 0u);
     EXPECT_EQ(snap_disk->disk_route_losses, 0u);
-    ExpectSnapshotsEquivalent(*snap_disk, *store.GdsRanker()->SnapshotFullTreeForTest());
+    ExpectSnapshotsEquivalent(*snap_disk, *cache.Evictor().GdsRanker()->SnapshotFullTreeForTest());
 
     // Phase 2: Break two Disk KV pages (pages 5 and 10), sync, then repair both in a single batch.
     ASSERT_TRUE(
         cache.Disk().DropUnreadableEntry(CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[5]}}));
     ASSERT_TRUE(
         cache.Disk().DropUnreadableEntry(CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[10]}}));
-    auto snap_broken = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_broken = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_broken);
     EXPECT_EQ(snap_broken->disk_recoverable_units, 0u);
     EXPECT_EQ(snap_broken->broken_units, 1u);
@@ -3636,27 +3644,27 @@ TEST(GdsAsyncRankerTest, DiskKvWriteBeforeStateTransitionsDiskOnlyOkAndCoalesces
         auto blk = disk.AcquireBlock(0);
         cache.Disk().CacheDiskBlock(blk, CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[idx]}}, {});
     }
-    auto snap_repaired = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_repaired = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_repaired);
     EXPECT_EQ(snap_repaired->disk_recoverable_units, 1u);
     EXPECT_EQ(snap_repaired->broken_units, 0u);
-    ExpectSnapshotsEquivalent(*snap_repaired, *store.GdsRanker()->SnapshotFullTreeForTest());
+    ExpectSnapshotsEquivalent(*snap_repaired, *cache.Evictor().GdsRanker()->SnapshotFullTreeForTest());
 
     // Phase 3: Mid-batch flush barrier — repair followed by another erase in the same batch.
     ASSERT_TRUE(
         cache.Disk().DropUnreadableEntry(CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[5]}}));
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
     {
         auto blk = disk.AcquireBlock(0);
         cache.Disk().CacheDiskBlock(blk, CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[5]}}, {});
         ASSERT_TRUE(
             cache.Disk().DropUnreadableEntry(CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[12]}}));
     }
-    auto snap_rebroken = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_rebroken = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_rebroken);
     EXPECT_EQ(snap_rebroken->disk_recoverable_units, 0u);
     EXPECT_EQ(snap_rebroken->broken_units, 1u);
-    ExpectSnapshotsEquivalent(*snap_rebroken, *store.GdsRanker()->SnapshotFullTreeForTest());
+    ExpectSnapshotsEquivalent(*snap_rebroken, *cache.Evictor().GdsRanker()->SnapshotFullTreeForTest());
 }
 
 TEST(GdsAsyncRankerTest, PendingUnitsIncludesPromisePlusDiskRouteAndClearsOnPublish) {
@@ -3695,7 +3703,7 @@ TEST(GdsAsyncRankerTest, PendingUnitsIncludesPromisePlusDiskRouteAndClearsOnPubl
             ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *kv));
         }
     }
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
 
     // Evict page 0 with write-back -> creates a live reserved Host Promise for page 0 while
     // pages 1..2 + State live on Disk only.
@@ -3704,7 +3712,7 @@ TEST(GdsAsyncRankerTest, PendingUnitsIncludesPromisePlusDiskRouteAndClearsOnPubl
     AdmissionCandidateConstraints constraints{&arena};
     auto demands = EmptyBlockDemands(store);
     demands[0].any_bucket_blocks = 1;
-    auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+    auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
 
@@ -3714,13 +3722,13 @@ TEST(GdsAsyncRankerTest, PendingUnitsIncludesPromisePlusDiskRouteAndClearsOnPubl
     EXPECT_TRUE(rec_pending.pending);
     EXPECT_TRUE(rec_pending.disk_recoverable);
 
-    auto snap_pending = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_pending = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_pending);
     EXPECT_EQ(snap_pending->ready_units, 0u);
     EXPECT_EQ(snap_pending->pending_units, 1u);
     EXPECT_EQ(snap_pending->disk_recoverable_units, 1u);
     EXPECT_EQ(snap_pending->broken_units, 0u);
-    ExpectSnapshotsEquivalent(*snap_pending, *store.GdsRanker()->SnapshotFullTreeForTest());
+    ExpectSnapshotsEquivalent(*snap_pending, *cache.Evictor().GdsRanker()->SnapshotFullTreeForTest());
 
     // Publish page 0 on Host and settle the pending write-back -> route no longer needs Promise.
     {
@@ -3736,12 +3744,12 @@ TEST(GdsAsyncRankerTest, PendingUnitsIncludesPromisePlusDiskRouteAndClearsOnPubl
     EXPECT_FALSE(rec_pub.pending);
     EXPECT_TRUE(rec_pub.disk_recoverable);
 
-    auto snap_pub = store.GdsRanker()->SyncAndSnapshot();
+    auto snap_pub = cache.Evictor().GdsRanker()->SyncAndSnapshot();
     ASSERT_TRUE(snap_pub);
     EXPECT_EQ(snap_pub->ready_units, 0u);
     EXPECT_EQ(snap_pub->pending_units, 0u);
     EXPECT_EQ(snap_pub->disk_recoverable_units, 1u);
-    ExpectSnapshotsEquivalent(*snap_pub, *store.GdsRanker()->SnapshotFullTreeForTest());
+    ExpectSnapshotsEquivalent(*snap_pub, *cache.Evictor().GdsRanker()->SnapshotFullTreeForTest());
 
     // Part B: SWA + Promise + Disk route on GdsRankWorker (also verifies that a published Disk
     // copy on the same page prevents false `pending_units`).
@@ -3811,8 +3819,9 @@ TEST(GdsAsyncRankerTest, PendingUnitsIncludesPromisePlusDiskRouteAndClearsOnPubl
 // Rebuilds a fresh GdsRankWorker strictly from live CacheStore state (BoundaryTree,
 // PrefixCacheIndex across configured tiers, reserved PendingHostKeys, CheckpointTree,
 // and watermarks), sharing no MirrorState or mutation history with the live worker.
-std::shared_ptr<const GdsRankSnapshot> BuildLiveStateOracleSnapshot(const CacheStore& store) {
-    GdsRankWorker oracle(store.GdsRanker()->Config());
+std::shared_ptr<const GdsRankSnapshot> BuildLiveStateOracleSnapshot(const CacheCoordinator& cache) {
+    const CacheStore& store = cache.Store();
+    GdsRankWorker oracle(cache.Evictor().GdsRanker()->Config());
 
     oracle.Emit(PrefixMutationEvent{
         .kind = PrefixMutationKind::kWatermarkUpdate,
@@ -3959,8 +3968,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle)
     ASSERT_EQ(store.Checkpoints().FindRecoveryPoint(full.Hash())->parent, mid.Hash());
     ASSERT_EQ(store.Checkpoints().FindRecoveryPoint(mid.Hash())->parent, parent.Hash());
     {
-        auto prod = store.GdsRanker()->SyncAndSnapshot();
-        auto oracle = BuildLiveStateOracleSnapshot(store);
+        auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(cache);
         ASSERT_TRUE(prod && oracle);
         ExpectMatchesOracle(*prod, *oracle, "child-before-parent");
     }
@@ -3972,8 +3981,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle)
         ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *mid_state));
         ASSERT_FALSE(store.Checkpoints().Contains(mid.Hash()));
         ASSERT_EQ(store.Checkpoints().FindRecoveryPoint(full.Hash())->parent, parent.Hash());
-        auto prod = store.GdsRanker()->SyncAndSnapshot();
-        auto oracle = BuildLiveStateOracleSnapshot(store);
+        auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(cache);
         ASSERT_TRUE(prod && oracle);
         ExpectMatchesOracle(*prod, *oracle, "middle-remove-reparent");
     }
@@ -4002,8 +4011,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle)
         EXPECT_DOUBLE_EQ(rp_after_release->stamp, 4.25);
         EXPECT_DOUBLE_EQ(rp_after_release->host_stamp, 1.75);
         {
-            auto prod = store.GdsRanker()->SyncAndSnapshot();
-            auto oracle = BuildLiveStateOracleSnapshot(store);
+            auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+            auto oracle = BuildLiveStateOracleSnapshot(cache);
             ASSERT_TRUE(prod && oracle);
             ExpectMatchesOracle(*prod, *oracle, "last-release-fresh");
         }
@@ -4017,8 +4026,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle)
         ASSERT_TRUE(rp_after_acquire.has_value());
         EXPECT_FALSE(rp_after_acquire->fresh);
         {
-            auto prod = store.GdsRanker()->SyncAndSnapshot();
-            auto oracle = BuildLiveStateOracleSnapshot(store);
+            auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+            auto oracle = BuildLiveStateOracleSnapshot(cache);
             ASSERT_TRUE(prod && oracle);
             ExpectMatchesOracle(*prod, *oracle, "after-acquire-not-fresh");
         }
@@ -4043,8 +4052,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle)
         ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *dev_state));
         ASSERT_TRUE(store.HasReservedHostKey(state_key));
         {
-            auto prod = store.GdsRanker()->SyncAndSnapshot();
-            auto oracle = BuildLiveStateOracleSnapshot(store);
+            auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+            auto oracle = BuildLiveStateOracleSnapshot(cache);
             ASSERT_TRUE(prod && oracle);
             EXPECT_EQ(prod->pending_units, 1u);
             ExpectMatchesOracle(*prod, *oracle, "host-promise-0-to-1");
@@ -4054,8 +4063,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle)
                                           /*reserved=*/true);
         ASSERT_TRUE(store.HasReservedHostKey(state_key));
         {
-            auto prod = store.GdsRanker()->SyncAndSnapshot();
-            auto oracle = BuildLiveStateOracleSnapshot(store);
+            auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+            auto oracle = BuildLiveStateOracleSnapshot(cache);
             ASSERT_TRUE(prod && oracle);
             EXPECT_EQ(prod->pending_units, 1u);
             ExpectMatchesOracle(*prod, *oracle, "host-promise-1-to-2");
@@ -4065,8 +4074,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle)
         ASSERT_TRUE(store.HasReservedHostKey(state_key));
         ASSERT_TRUE(store.Checkpoints().Contains(prom_chain.Hash()));
         {
-            auto prod = store.GdsRanker()->SyncAndSnapshot();
-            auto oracle = BuildLiveStateOracleSnapshot(store);
+            auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+            auto oracle = BuildLiveStateOracleSnapshot(cache);
             ASSERT_TRUE(prod && oracle);
             EXPECT_EQ(prod->pending_units, 1u);
             ExpectMatchesOracle(*prod, *oracle, "host-promise-2-to-1");
@@ -4076,8 +4085,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle)
         ASSERT_FALSE(store.HasReservedHostKey(state_key));
         ASSERT_FALSE(store.Checkpoints().Contains(prom_chain.Hash()));
         {
-            auto prod = store.GdsRanker()->SyncAndSnapshot();
-            auto oracle = BuildLiveStateOracleSnapshot(store);
+            auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+            auto oracle = BuildLiveStateOracleSnapshot(cache);
             ASSERT_TRUE(prod && oracle);
             EXPECT_EQ(prod->pending_units, 0u);
             ExpectMatchesOracle(*prod, *oracle, "host-promise-1-to-0");
@@ -4087,8 +4096,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle)
     // 5. ClearCache clears MirrorState without stopping the worker, and re-publish matches oracle.
     ASSERT_TRUE(cache.ClearCache());
     {
-        auto prod = store.GdsRanker()->SyncAndSnapshot();
-        auto oracle = BuildLiveStateOracleSnapshot(store);
+        auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(cache);
         ASSERT_TRUE(prod && oracle);
         EXPECT_EQ(prod->total_checkpoints, 0u);
         EXPECT_EQ(prod->total_boundary_nodes, 0u);
@@ -4103,8 +4112,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle)
         CopyChainToDisk(cache, disk, repub_child);
         store.Checkpoints().CommitWatermark(2.5);
         store.Checkpoints().CommitHostWatermark(1.25);
-        auto prod = store.GdsRanker()->SyncAndSnapshot();
-        auto oracle = BuildLiveStateOracleSnapshot(store);
+        auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(cache);
         ASSERT_TRUE(prod && oracle);
         EXPECT_EQ(prod->total_checkpoints, 2u);
         ExpectMatchesOracle(*prod, *oracle, "after-republish");
@@ -4114,32 +4123,32 @@ TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle)
     {
         const auto ep_a = TestChain::Make(1100, 3);
         PublishChain(cache, ep_a);
-        const std::uint64_t e1 = store.GdsRanker()->FlushAsync();
-        const auto oracle_e1 = BuildLiveStateOracleSnapshot(store);
+        const std::uint64_t e1 = cache.Evictor().GdsRanker()->FlushAsync();
+        const auto oracle_e1 = BuildLiveStateOracleSnapshot(cache);
 
         const auto ep_b = TestChain::Make(1200, 2);
         PublishChain(cache, ep_b);
         CopyChainToHost(cache, host, ep_a);
         store.Checkpoints().CommitWatermark(5.5);
-        const std::uint64_t e2 = store.GdsRanker()->FlushAsync();
-        const auto oracle_e2 = BuildLiveStateOracleSnapshot(store);
+        const std::uint64_t e2 = cache.Evictor().GdsRanker()->FlushAsync();
+        const auto oracle_e2 = BuildLiveStateOracleSnapshot(cache);
 
         const auto ep_b_state = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = ep_b.Hash()});
         ASSERT_TRUE(ep_b_state.has_value());
         ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *ep_b_state));
         const auto ep_c = TestChain::Make(1300, 5);
         PublishChain(cache, ep_c);
-        const std::uint64_t e3 = store.GdsRanker()->FlushAsync();
-        const auto oracle_e3 = BuildLiveStateOracleSnapshot(store);
+        const std::uint64_t e3 = cache.Evictor().GdsRanker()->FlushAsync();
+        const auto oracle_e3 = BuildLiveStateOracleSnapshot(cache);
 
         ASSERT_LT(e1, e2);
         ASSERT_LT(e2, e3);
         ASSERT_FALSE(SnapshotMismatches(*oracle_e1, *oracle_e2, CkptMetaCompare::kExact).empty());
         ASSERT_FALSE(SnapshotMismatches(*oracle_e2, *oracle_e3, CkptMetaCompare::kExact).empty());
 
-        const auto snap_e3 = store.GdsRanker()->SnapshotAt(e3);
-        const auto snap_e1 = store.GdsRanker()->SnapshotAt(e1);
-        const auto snap_e2 = store.GdsRanker()->SnapshotAt(e2);
+        const auto snap_e3 = cache.Evictor().GdsRanker()->SnapshotAt(e3);
+        const auto snap_e1 = cache.Evictor().GdsRanker()->SnapshotAt(e1);
+        const auto snap_e2 = cache.Evictor().GdsRanker()->SnapshotAt(e2);
         ASSERT_TRUE(snap_e1 && snap_e2 && snap_e3);
         EXPECT_EQ(snap_e1->epoch, e1);
         EXPECT_EQ(snap_e2->epoch, e2);
@@ -4160,7 +4169,7 @@ TEST(GdsAsyncRankerTest, LiveStateOracleDetectsDroppedMutations) {
         cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
         auto& store = CacheCoordinatorTestAccess::Store(cache);
 
-        DroppingPrefixMutationSink dropping_sink(store.GdsRanker(), PrefixMutationKind::kCheckpointReparent);
+        DroppingPrefixMutationSink dropping_sink(cache.Evictor().GdsRanker(), PrefixMutationKind::kCheckpointReparent);
         ScopedPrefixMutationSink guard(store.Checkpoints(), &dropping_sink);
 
         const auto child = TestChain::Make(2000, 4);
@@ -4169,8 +4178,8 @@ TEST(GdsAsyncRankerTest, LiveStateOracleDetectsDroppedMutations) {
         PublishChain(cache, parent);
 
         EXPECT_GE(dropping_sink.DroppedCount(), 1u);
-        auto prod = store.GdsRanker()->SyncAndSnapshot();
-        auto oracle = BuildLiveStateOracleSnapshot(store);
+        auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(cache);
         ASSERT_TRUE(prod && oracle);
         ASSERT_TRUE(oracle->ckpt_meta.contains(child.Hash()));
         EXPECT_EQ(oracle->ckpt_meta.at(child.Hash()).parent_hash, parent.Hash());
@@ -4186,7 +4195,7 @@ TEST(GdsAsyncRankerTest, LiveStateOracleDetectsDroppedMutations) {
         cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
         auto& store = CacheCoordinatorTestAccess::Store(cache);
 
-        DroppingPrefixMutationSink dropping_sink(store.GdsRanker(), PrefixMutationKind::kHostPromise);
+        DroppingPrefixMutationSink dropping_sink(cache.Evictor().GdsRanker(), PrefixMutationKind::kHostPromise);
         ScopedPrefixMutationSink guard(store.Checkpoints(), &dropping_sink);
 
         const auto chain = TestChain::Make(2100, 2);
@@ -4206,13 +4215,241 @@ TEST(GdsAsyncRankerTest, LiveStateOracleDetectsDroppedMutations) {
         ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *dev_state));
 
         EXPECT_EQ(dropping_sink.DroppedCount(), 1u);
-        auto prod = store.GdsRanker()->SyncAndSnapshot();
-        auto oracle = BuildLiveStateOracleSnapshot(store);
+        auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(cache);
         ASSERT_TRUE(prod && oracle);
         EXPECT_EQ(oracle->pending_units, 1u);
         EXPECT_EQ(oracle->broken_units, 0u);
         EXPECT_FALSE(SnapshotMismatches(*prod, *oracle, CkptMetaCompare::kExact).empty());
     }
+}
+
+TEST(GdsAsyncRankerTest, MultiCycleConfigureEvictionLruGdsRoundTrip) {
+    const auto specs = HybridSpecs();
+    BlockPool device{64, {1, 1}};
+    BlockPool host{64, {1, 1}};
+    BlockPool disk{64, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false,
+                                 /*write_back_evictions=*/true, 0);
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    // Initial LRU: no rank worker, no mutation sink, no Disk GDS observer.
+    EXPECT_EQ(cache.Evictor().GdsRanker(), nullptr);
+    EXPECT_EQ(store.Checkpoints().PrefixMutations(), nullptr);
+    EXPECT_EQ(cache.Disk().GdsTrackedLeaves(), 0u);
+    const auto lru_chain_1 = TestChain::Make(3000, 2);
+    PublishChain(cache, lru_chain_1);
+    CopyChainToHost(cache, host, lru_chain_1);
+    CopyChainToDisk(cache, disk, lru_chain_1);
+    EXPECT_EQ(cache.Disk().GdsTrackedLeaves(), 0u);
+    EXPECT_EQ(cache.Disk().GdsHeapSize(), 0u);
+    ASSERT_TRUE(cache.ClearCache());
+
+    const auto gds_cfg = PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01});
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        // LRU -> GDS.
+        cache.ConfigureEviction(gds_cfg);
+        ASSERT_NE(cache.Evictor().GdsRanker(), nullptr);
+        EXPECT_EQ(store.Checkpoints().PrefixMutations(), cache.Evictor().GdsRanker());
+
+        const auto gds_chain = TestChain::Make(3100 + cycle * 100, 3);
+        PublishChain(cache, gds_chain);
+        CopyChainToHost(cache, host, gds_chain);
+        CopyChainToDisk(cache, disk, gds_chain);
+        EXPECT_EQ(cache.Disk().GdsTrackedLeaves(), 1u);
+        auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(cache);
+        ASSERT_TRUE(prod && oracle);
+        EXPECT_EQ(prod->total_checkpoints, 1u);
+        EXPECT_TRUE(SnapshotMismatches(*prod, *oracle, CkptMetaCompare::kExact).empty());
+        ASSERT_TRUE(cache.ClearCache());
+
+        // GDS -> LRU.
+        cache.ConfigureEviction(PrefixCacheEvictionConfig::Lru());
+        EXPECT_EQ(cache.Evictor().GdsRanker(), nullptr);
+        EXPECT_EQ(store.Checkpoints().PrefixMutations(), nullptr);
+        EXPECT_EQ(cache.Disk().GdsTrackedLeaves(), 0u);
+        EXPECT_EQ(cache.Disk().GdsHeapSize(), 0u);
+
+        const auto lru_chain = TestChain::Make(3500 + cycle * 100, 2);
+        PublishChain(cache, lru_chain);
+        CopyChainToHost(cache, host, lru_chain);
+        CopyChainToDisk(cache, disk, lru_chain);
+        EXPECT_EQ(cache.Disk().GdsTrackedLeaves(), 0u);
+        EXPECT_EQ(cache.Disk().GdsHeapSize(), 0u);
+        ASSERT_TRUE(cache.ClearCache());
+    }
+}
+
+TEST(GdsAsyncRankerTest, ClearCacheAndRetainingStorageKeepWorkerAlive) {
+    const auto specs = HybridSpecs();
+    BlockPool device{64, {1, 1}};
+    BlockPool host{64, {1, 1}};
+    BlockPool disk{64, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false,
+                                 /*write_back_evictions=*/true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+    GdsRankWorker* const worker = cache.Evictor().GdsRanker();
+    ASSERT_NE(worker, nullptr);
+
+    const auto chain_a = TestChain::Make(4000, 2);
+    PublishChain(cache, chain_a);
+    CopyChainToHost(cache, host, chain_a);
+    CopyChainToDisk(cache, disk, chain_a);
+    ASSERT_EQ(worker->SyncAndSnapshot()->total_checkpoints, 1u);
+    EXPECT_EQ(cache.GdsStats().dependency_points, 1u);
+
+    ASSERT_TRUE(cache.ClearCache());
+    EXPECT_EQ(cache.Evictor().GdsRanker(), worker);
+    EXPECT_EQ(store.Checkpoints().PrefixMutations(), worker);
+    EXPECT_EQ(worker->SyncAndSnapshot()->total_checkpoints, 0u);
+    EXPECT_EQ(cache.GdsStats().dependency_points, 0u);
+
+    const auto chain_b = TestChain::Make(4100, 3);
+    PublishChain(cache, chain_b);
+    CopyChainToHost(cache, host, chain_b);
+    CopyChainToDisk(cache, disk, chain_b);
+    {
+        auto prod = worker->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(cache);
+        ASSERT_TRUE(prod && oracle);
+        EXPECT_EQ(prod->total_checkpoints, 1u);
+        EXPECT_TRUE(SnapshotMismatches(*prod, *oracle, CkptMetaCompare::kExact).empty());
+    }
+
+    ASSERT_TRUE(cache.CacheIsClearableRetainingStorage({}));
+    cache.ClearCacheRetainingStorage();
+    EXPECT_EQ(cache.Evictor().GdsRanker(), worker);
+    EXPECT_EQ(store.Checkpoints().PrefixMutations(), worker);
+    EXPECT_EQ(worker->SyncAndSnapshot()->total_checkpoints, 0u);
+    EXPECT_EQ(cache.Disk().GdsTrackedLeaves(), 0u);
+
+    const auto chain_c = TestChain::Make(4200, 2);
+    PublishChain(cache, chain_c);
+    CopyChainToHost(cache, host, chain_c);
+    CopyChainToDisk(cache, disk, chain_c);
+    {
+        auto prod = worker->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(cache);
+        ASSERT_TRUE(prod && oracle);
+        EXPECT_EQ(prod->total_checkpoints, 1u);
+        EXPECT_EQ(cache.Disk().GdsTrackedLeaves(), 1u);
+        EXPECT_TRUE(SnapshotMismatches(*prod, *oracle, CkptMetaCompare::kExact).empty());
+    }
+}
+
+TEST(GdsAsyncRankerTest, TeardownWithUndrainedSegmentsAndQueuedEventsIsSafe) {
+    const auto specs = HybridSpecs();
+    for (int iter = 0; iter < 8; ++iter) {
+        std::size_t mutations_during_teardown = 0;
+        bool in_teardown = false;
+        {
+            BlockPool device{64, {1, 1}};
+            BlockPool host{64, {1, 1}};
+            BlockPool disk{64, {1, 1}};
+            auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false,
+                                         /*write_back_evictions=*/true, 0);
+            cache.SetCacheMutationSink([&](const CacheKey&, CacheMutation) {
+                if (in_teardown) ++mutations_during_teardown;
+            });
+            cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+            auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+            const auto chain_a = TestChain::Make(5000 + iter * 100, 3);
+            const auto chain_b = TestChain::Make(5500 + iter * 100, 2);
+            PublishChain(cache, chain_a);
+            CopyChainToHost(cache, host, chain_a);
+            CopyChainToDisk(cache, disk, chain_a);
+            PublishChain(cache, chain_b);
+
+            // Trigger a GDS eviction that records a reserved write-back segment
+            // and leave it undrained while queuing extra async batches.
+            auto pins = DrainEmptyBlocks(device);
+            std::pmr::monotonic_buffer_resource arena;
+            AdmissionCandidateConstraints constraints{&arena};
+            auto demands = EmptyBlockDemands(store);
+            demands[0].any_bucket_blocks = 2;
+            auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
+            ASSERT_TRUE(plan);
+            CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
+            pins.clear();
+
+            for (int k = 0; k < 64; ++k) {
+                cache.Evictor().GdsRanker()->PushEvent(PrefixMutationEvent{
+                    .kind = PrefixMutationKind::kWatermarkUpdate,
+                    .value1 = static_cast<double>(k) * 1e-3,
+                    .value2 = static_cast<double>(k) * 1e-3,
+                });
+                cache.Evictor().GdsRanker()->FlushAsync();
+            }
+            in_teardown = true;
+        }
+        EXPECT_EQ(mutations_during_teardown, 0u);
+    }
+}
+
+TEST(GdsAsyncRankerTest, PlanningRoundFlushOnEndAndLatestStatsSemantics) {
+    const auto specs = HybridSpecs();
+    BlockPool device{64, {1, 1}};
+    BlockPool host{64, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false,
+                                 /*write_back_evictions=*/true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
+    GdsRankWorker* const worker = cache.Evictor().GdsRanker();
+    ASSERT_NE(worker, nullptr);
+
+    // PreparePrefetch path (flush_on_end=false) must not flush pending events.
+    const auto chain_a = TestChain::Make(6000, 2);
+    {
+        const auto guard = cache.BeginPlanningRound(/*flush_on_end=*/false);
+        PublishChain(cache, chain_a);
+    }
+    EXPECT_TRUE(worker->HasPendingEvents());
+    // LatestGdsStats is non-blocking and must not flush pending events.
+    const auto latest_before = cache.LatestGdsStats();
+    EXPECT_EQ(latest_before.dependency_points, 0u);
+    EXPECT_TRUE(worker->HasPendingEvents());
+
+    // NextExecutionPlan path (flush_on_end=true) flushes pending events on exit.
+    {
+        const auto guard = cache.BeginPlanningRound(/*flush_on_end=*/true);
+        const auto chain_b = TestChain::Make(6100, 2);
+        PublishChain(cache, chain_b);
+    }
+    EXPECT_FALSE(worker->HasPendingEvents());
+    EXPECT_EQ(cache.GdsStats().dependency_points, 2u);
+}
+
+TEST(GdsAsyncRankerTest, GdsPlannersFailExplicitlyOnNullRanker) {
+    const auto specs = HybridSpecs();
+    BlockPool device{8, {1, 1}};
+    BlockPool host{8, {1, 1}};
+    BlockPool disk{8, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false,
+                                 /*write_back_evictions=*/true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    const CacheStore& store = cache.Store();
+
+    std::pmr::monotonic_buffer_resource arena;
+    AdmissionCandidateConstraints constraints{&arena};
+    auto demands = EmptyBlockDemands(store);
+    demands[0].any_bucket_blocks = 1;
+    EXPECT_THROW((void)PlanTieredDeviceEviction(store, nullptr, constraints, demands, &arena), std::runtime_error);
+    CacheEvictionPlan capacity{device, store.Groups()};
+    EXPECT_THROW((void)PlanGdsEviction(store, nullptr, constraints, demands, capacity, &arena), std::runtime_error);
+
+    auto host_pins = DrainEmptyBlocks(host);
+    const std::array<std::uint32_t, 1> host_groups{0};
+    const std::array<std::int32_t, 1> host_buckets{0};
+    const std::array<std::size_t, 1> segment_ends{1};
+    EXPECT_THROW((void)PlanTieredHostAllocation(store, nullptr, host_groups, host_buckets, segment_ends,
+                                                /*allow_logical_loss=*/true, /*prefix=*/true),
+                 std::runtime_error);
+    host_pins.clear();
+
+    EXPECT_THROW(VisitGdsHostCleaningCandidates(store, nullptr, [](const HostCleaningCandidate&) { return true; }),
+                 std::runtime_error);
 }
 
 TEST(GdsAsyncRankerTest, BranchingTreePartialClearPreservesSharedDeviceAncestorUntilAllBranchesClear) {
@@ -4252,7 +4489,7 @@ TEST(GdsAsyncRankerTest, BranchingTreePartialClearPreservesSharedDeviceAncestorU
     store.Checkpoints().RecordUse(branch_b.Hash());
     store.Checkpoints().CommitWatermark(20.0);
     store.Checkpoints().RecordUse(root_ckpt.Hash());
-    ASSERT_TRUE(store.GdsRanker()->SyncAndSnapshot());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
 
     const auto* p0 = store.Boundaries().Find(ContentHash{branch_a.hashes[0]});
     const auto* p1 = store.Boundaries().Find(ContentHash{branch_a.hashes[1]});
@@ -4273,7 +4510,7 @@ TEST(GdsAsyncRankerTest, BranchingTreePartialClearPreservesSharedDeviceAncestorU
         auto demands = EmptyBlockDemands(store);
         // Demand 5 blocks: a1(State+KV)=2 + b1(State+KV)+b0(KV)=3 = 5 blocks, without touching p1.
         demands[0].any_bucket_blocks = 5;
-        auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+        auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
         ASSERT_TRUE(plan.has_value());
         ASSERT_TRUE(plan->gds && plan->gds->tiered);
         const auto p1_loc = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = p1->hash});
@@ -4290,7 +4527,7 @@ TEST(GdsAsyncRankerTest, BranchingTreePartialClearPreservesSharedDeviceAncestorU
         AdmissionCandidateConstraints constraints{&arena};
         auto demands = EmptyBlockDemands(store);
         demands[0].any_bucket_blocks = 7;
-        auto plan = PlanTieredDeviceEviction(store, constraints, demands, &arena);
+        auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
         ASSERT_TRUE(plan.has_value());
         ASSERT_TRUE(plan->gds && plan->gds->tiered);
         const auto p1_loc = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = p1->hash});

@@ -483,9 +483,9 @@ protected:
 // The eviction policy determines which victims can fund a shortfall.
 template <typename EvictionPlanner>
 std::optional<AdmissionPlan> planAdmissionWith(
-    CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-    std::optional<std::int32_t> num_computed_tokens, std::optional<std::int32_t> copy_in_point,
-    std::span<const PlannedShape> shapes,
+    CacheStore& store, GdsRankWorker* gds_ranker, CheckpointAging device_aging, PrefixProbe&& prefix,
+    std::span<const GroupDemand> demands, std::optional<std::int32_t> num_computed_tokens,
+    std::optional<std::int32_t> copy_in_point, std::span<const PlannedShape> shapes,
     std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments,
     const CheckpointPublication* publication, CacheCoordinator::AdmissionShortfall* shortfall = nullptr) {
     ProfileSpan profile_span{"planAdmission"};
@@ -494,7 +494,7 @@ std::optional<AdmissionPlan> planAdmissionWith(
     auto member_resource = std::make_unique<std::pmr::monotonic_buffer_resource>();
     const AdmissionPlanner planner{store,  demands, num_computed_tokens,     copy_in_point,
                                    prefix, shapes,  planned_claim_locations, publication};
-    const EvictionPlanner evictions{store, device_aging, evicts_segments};
+    const EvictionPlanner evictions{store, gds_ranker, device_aging, evicts_segments};
     auto [decisions, discovered_pins] = planner.Plan(evictions, member_resource.get(), shortfall);
     // Failed attempts can discover the very pins that will block the next retry.
     for (const auto& pin : discovered_pins) store.Boundaries().RememberDevicePin(pin);
@@ -506,12 +506,12 @@ std::optional<AdmissionPlan> planAdmissionWith(
 }
 
 inline std::optional<AdmissionPlan> planAdmission(
-    CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-    std::optional<std::int32_t> num_computed_tokens, std::optional<std::int32_t> copy_in_point,
-    std::span<const PlannedShape> shapes,
+    CacheStore& store, GdsRankWorker* gds_ranker, CheckpointAging device_aging, PrefixProbe&& prefix,
+    std::span<const GroupDemand> demands, std::optional<std::int32_t> num_computed_tokens,
+    std::optional<std::int32_t> copy_in_point, std::span<const PlannedShape> shapes,
     std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments,
     CacheCoordinator::AdmissionShortfall* shortfall = nullptr) {
-    return planAdmissionWith<DeviceEvictionPlanner>(store, device_aging, std::move(prefix), demands,
+    return planAdmissionWith<DeviceEvictionPlanner>(store, gds_ranker, device_aging, std::move(prefix), demands,
                                                     num_computed_tokens, copy_in_point, shapes, planned_claim_locations,
                                                     evicts_segments, nullptr, shortfall);
 }
@@ -534,7 +534,7 @@ std::optional<AdmissionResult> CacheCoordinator::AdmitWith(PrefixProbe&& prefix,
     // an owner that keeps writing past a tail copies into the blocks it holds
     // for it (copy_in_blocks).
     std::optional<AdmissionPlan> plan = planAdmissionWith<EvictionPlanner>(
-        store_, history_.CheckpointAgingFor(CacheTier::kDevice), std::move(prefix), demands,
+        store_, evictor_.GdsRanker(), history_.CheckpointAgingFor(CacheTier::kDevice), std::move(prefix), demands,
         progress.num_computed_tokens, copy_in_point ? std::optional<std::int32_t>{copy_in_point->tokens} : std::nullopt,
         /*shapes=*/{},
         /*planned_claim_locations=*/{}, write_back_evictions_,

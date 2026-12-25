@@ -823,7 +823,8 @@ def test_later_one_hot_proposal_does_not_affect_first_proposal_verification(spar
     assert pred0_after == pred0_before
     assert qlens_after == qlens_before
     assert (qlens_after[0] >= 2) == (qlens_before[0] >= 2)
-    # Request-wide validity still excludes request 0 from host feedback & calibration.
+    # Earlier valid positions still update online calibration. Row-wide NaN host
+    # feedback excludes request 0 from N-2 host feedback and triggers native fallback.
     assert state.online.has_q[:2].tolist() == [False, True]
     assert torch.isnan(state.online.feedback_logits(2)[0]).all()
     assert torch.isfinite(state.online.feedback_logits(2)[1]).all()

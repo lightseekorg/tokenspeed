@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/gds_rank_worker.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache_test_access.h"
 
@@ -231,7 +232,7 @@ void Run(ChainEvictionMode mode, std::string_view mode_name, std::int32_t chain_
                                          },
                                          older_epoch);
         coordinator.Free(suffix_tables);
-        if (auto* ranker = coordinator.Store().GdsRanker()) {
+        if (auto* ranker = coordinator.Evictor().GdsRanker()) {
             (void)ranker->SyncAndSnapshot();
         }
         Require(device.NumEmptyLcmBlocks() == 0, "restored Device pool must stay full");
@@ -256,7 +257,7 @@ void Run(ChainEvictionMode mode, std::string_view mode_name, std::int32_t chain_
                 "prefix touch must hit every leading page");
         coordinator.Free(hit_tables);
     }
-    if (auto* ranker = coordinator.Store().GdsRanker()) {
+    if (auto* ranker = coordinator.Evictor().GdsRanker()) {
         (void)ranker->SyncAndSnapshot();
     }
 

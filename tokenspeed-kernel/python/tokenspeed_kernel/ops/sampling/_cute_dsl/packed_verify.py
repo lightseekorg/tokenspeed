@@ -20,8 +20,6 @@
 
 """CTA-parallel draws and p/q verification over CSR target rows."""
 
-import math
-
 import cuda.bindings.driver as cuda
 import cutlass
 import torch
@@ -39,7 +37,6 @@ from tokenspeed_kernel.signature import format_signatures
 _THREADS = 256
 _ITEMS = 4
 _TILE = _THREADS * _ITEMS
-_RESIDUAL_SCALE = math.exp(-5e-5)
 
 
 @cute.jit
@@ -166,7 +163,7 @@ def row_argmax(
 def probability(p: cute.Tensor, q: cute.Tensor, token: Int32, residual: Boolean):
     value = Float32(p[token])
     if residual:
-        value = max(value - Float32(_RESIDUAL_SCALE) * Float32(q[token]), Float32(0))
+        value = max(value - Float32(q[token]), Float32(0))
     return value
 
 
