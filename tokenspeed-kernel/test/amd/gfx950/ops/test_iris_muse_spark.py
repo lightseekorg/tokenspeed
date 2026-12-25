@@ -2184,6 +2184,7 @@ def _muse_routed_lamport_worker(rank, world_size, device):
     )
     from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
         iris_fused_lamport_allreduce_routed_rmsnorm_sum,
+        iris_fused_lamport_twoshot_routed_rmsnorm_sum,
         iris_fused_pull_oneshot_allreduce_routed_rmsnorm_sum,
     )
     from tokenspeed_kernel.ops.moe._triton.routed_norm import (
@@ -2215,17 +2216,29 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             num_warps=1,
         )
 
-    # The fused path ends at the one-shot mailbox capacity, or earlier where
-    # TP8's two-shot plus the separate routed norm is faster; above it the
-    # model normalizes locally and reduces through the generic policy.
+    # The fused one-shot path ends at the one-shot mailbox capacity; on TP4
+    # the fused Lamport two-shot extends coverage for multiples of 4 up to 256.
     max_rows = state.routed_lamport_max_rows
-    # This heap prepares the two-shot on 8 ranks only; pin the policy value.
     assert max_rows == (32 if world_size == 8 else 43)
-    probe = torch.zeros((max_rows + 1) * 8, 4096, dtype=torch.bfloat16, device=device)
-    probe_map = torch.zeros((max_rows + 1) * 8, dtype=torch.int32, device=device)
-    probe_weights = torch.zeros(max_rows + 1, 8, device=device)
+    probe_max = 260 if world_size == 4 else max_rows + 1
+    probe = torch.zeros(probe_max * 8, 4096, dtype=torch.bfloat16, device=device)
+    probe_map = torch.zeros(probe_max * 8, dtype=torch.int32, device=device)
+    probe_weights = torch.zeros(probe_max, 8, device=device)
     probe_norm = torch.zeros(4096, dtype=torch.bfloat16, device=device)
-    for count, eligible in ((max_rows, True), (max_rows + 1, False)):
+    if world_size == 4:
+        eligibility = (
+            (max_rows, True),
+            (44, True),
+            (45, False),
+            (48, True),
+            (49, False),
+            (256, True),
+            (257, False),
+            (260, False),
+        )
+    else:
+        eligibility = ((max_rows, True), (max_rows + 1, False))
+    for count, eligible in eligibility:
         assert (
             state.can_all_reduce_routed_rmsnorm_sum(
                 probe[: count * 8],
@@ -2237,7 +2250,7 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                 1.0,
             )
             == eligible
-        )
+        ), (world_size, count, eligible)
 
     state.all_reduce.producer_pull.ready_flags.fill_(-4)
     state.all_reduce.peers.ctx.device_barrier()
@@ -2346,6 +2359,117 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                 reference[0] = 0.0
                 torch.testing.assert_close(output, reference, rtol=0, atol=0)
         dist.barrier()
+
+    if world_size == 4:
+        # TP4 fused Lamport two-shot all-reduce (44..256) and phase-1 owned
+        # reduce-scatter (192..256) with CUDA-graph replay, sleep skew,
+        # no-recompile check, and dynamic row-count switching.
+        seen_modes: set[bool] = set()
+        for idx, (rows, owned_rs) in enumerate(
+            (
+                (44, False),
+                (48, False),
+                (72, False),
+                (168, False),
+                (192, False),
+                (192, True),
+                (240, True),
+            )
+        ):
+            torch.manual_seed(2300 + idx * 300 + rows)
+            values = torch.randn(rows * 8, 4096, device=device).bfloat16()
+            routes = torch.empty_like(values)
+            mapping = torch.empty(rows * 8, dtype=torch.int32, device=device)
+            weights = torch.rand(rows, 8, device=device)
+            weights /= weights.sum(-1, keepdim=True)
+            norm = torch.randn(4096, device=device).bfloat16() * 0.1
+            indices = torch.arange(rows * 8, dtype=torch.int32, device=device)
+            shard = rows // world_size
+
+            def update_ts(phase):
+                owner = (indices + phase) % (
+                    world_size - 1 if phase == 3 else world_size
+                )
+                mapping.copy_(torch.where(owner == rank, indices, -1))
+                routes.copy_(
+                    torch.where(
+                        (owner == rank)[:, None], values * (phase + 1), torch.nan
+                    )
+                )
+
+            def run_ts():
+                if rank == 0:
+                    torch.cuda._sleep(20000)
+                if owned_rs:
+                    actual = state.reduce_scatter_owned_routed_rmsnorm_sum(
+                        routes,
+                        mapping,
+                        rows,
+                        8,
+                        weights,
+                        norm,
+                        1e-5,
+                        1.0,
+                        payload="bf16",
+                        exit_wait=False,
+                    ).clone()
+                else:
+                    actual = state.all_reduce_routed_rmsnorm_sum(
+                        routes, mapping, rows, 8, weights, norm, 1e-5, 1.0
+                    ).clone()
+                local = state.all_reduce.producer.data[: rows * 4096].view(rows, 4096)
+                _launch_routed_input_scale_sum(
+                    routes,
+                    mapping,
+                    row_stride=routes.stride(0),
+                    route_weights=weights,
+                    norm_weight=norm,
+                    output=local,
+                    num_tokens=rows,
+                    topk=8,
+                    eps=1e-5,
+                    weight_offset=1.0,
+                    block=4096,
+                    single_pass=False,
+                    enable_pdl=False,
+                )
+                expected_full = state.reduction.run(
+                    local,
+                    state.gather.output[: rows * 4096].view(rows, 4096),
+                    rows * 4096,
+                ).clone()
+                expected = (
+                    expected_full[rank * shard : (rank + 1) * shard]
+                    if owned_rs
+                    else expected_full
+                )
+                return actual, expected
+
+            update_ts(0)
+            if owned_rs not in seen_modes:
+                seen_modes.add(owned_rs)
+                run_ts()
+            else:
+                with assert_no_triton_compile(
+                    iris_fused_lamport_twoshot_routed_rmsnorm_sum
+                ):
+                    run_ts()
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual, expected = run_ts()
+            for phase in range(4):
+                update_ts(phase)
+                if rank == phase % world_size:
+                    torch.cuda._sleep(20000)
+                graph.replay()
+                torch.cuda.synchronize()
+                assert bool(torch.isfinite(actual).all())
+                torch.testing.assert_close(
+                    actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
+                )
+            dist.barrier()
 
 
 def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
