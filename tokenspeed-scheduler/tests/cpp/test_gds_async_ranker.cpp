@@ -4448,7 +4448,7 @@ TEST(GdsAsyncRankerTest, GdsPlannersFailExplicitlyOnNullRanker) {
                  std::runtime_error);
     host_pins.clear();
 
-    EXPECT_THROW(VisitGdsHostCleaningCandidates(store, nullptr, [](HostCleaningCandidate) { return true; }),
+    EXPECT_THROW(VisitGdsHostCleaningCandidates(store, nullptr, [](const HostCleaningCandidate&) { return true; }),
                  std::runtime_error);
 }
 
