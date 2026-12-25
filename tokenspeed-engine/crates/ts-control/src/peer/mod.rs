@@ -102,11 +102,15 @@ pub struct RegistrationGeometry {
 pub trait Registration: Send {
     /// Retire the old registrations while their memory is still mapped.
     fn release(&mut self) -> Result<(), String>;
-    /// Register the restored arena under a fresh native session.
+    /// Register the restored arena for the next native peer session.
     fn prepare(
         &mut self,
         geometry: RegistrationGeometry,
     ) -> Result<Arc<registered::Replica>, String>;
+    /// Whether the last prepared layout kept its native engine instance.
+    fn reuses_engine(&self) -> bool {
+        false
+    }
 }
 
 type PublishedLayout = Arc<Mutex<Option<(v1::Generation, Arc<registered::Replica>)>>>;

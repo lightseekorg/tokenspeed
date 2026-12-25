@@ -26,7 +26,10 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
     time::Duration,
 };
 
@@ -206,22 +209,37 @@ pub(crate) fn registration_geometry(geometry: &Bound<'_, PyAny>) -> PyResult<Reg
 }
 
 #[derive(Default)]
-struct RemappableReader(RwLock<Option<Arc<ts_mooncake::Engine>>>);
+struct RemappableReader {
+    engine: RwLock<Option<Arc<ts_mooncake::Engine>>>,
+    supports_in_place_session_remap: bool,
+    quarantined: AtomicBool,
+}
+
+impl RemappableReader {
+    fn is_quarantined(&self) -> bool {
+        self.quarantined.load(Ordering::Acquire)
+    }
+}
 
 impl PageReader for RemappableReader {
     fn quarantine(&self) {
-        if let Some(engine) = self.0.read().as_ref() {
+        self.quarantined.store(true, Ordering::Release);
+        if let Some(engine) = self.engine.read().as_ref() {
             engine.quarantine();
         }
     }
 
     fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
-        let engine = self.0.read();
+        let engine = self.engine.read();
         engine
             .as_ref()
             .ok_or("peer cache is not registered")?
             .read(session, &spans.sources, &spans.destinations, &spans.lengths)
             .map_err(|error| error.to_string())
+    }
+
+    fn supports_in_place_session_remap(&self) -> bool {
+        self.supports_in_place_session_remap
     }
 }
 
@@ -236,6 +254,8 @@ struct NativeRegistration {
     push: String,
     accepts_reads: bool,
     cache_owner: Arc<dyn Send + Sync>,
+    retained_engine: Option<Arc<ts_mooncake::Engine>>,
+    prepared_reuses_engine: bool,
 }
 
 // Keep collided listeners alive during selection so the allocator cannot
@@ -260,41 +280,121 @@ fn open_fresh_session<T>(
     ))
 }
 
+impl Drop for NativeRegistration {
+    fn drop(&mut self) {
+        if self.reader.is_quarantined() {
+            if let Some(engine) = self.retained_engine.as_ref() {
+                engine.quarantine();
+            }
+        }
+    }
+}
+
 impl Registration for NativeRegistration {
     fn release(&mut self) -> Result<(), String> {
-        let mut engine = self.reader.0.write();
-        while let Some(&address) = self.regions.last() {
-            engine
+        let mut engine = self.reader.engine.write();
+        if self.reader.is_quarantined() {
+            if let Some(current) = engine.as_ref() {
+                current.quarantine();
+            }
+            if let Some(retained) = self.retained_engine.as_ref() {
+                retained.quarantine();
+            }
+            return Err("cannot release a quarantined peer engine".into());
+        }
+        if engine.is_none() && self.regions.is_empty() {
+            if self
+                .retained_engine
                 .as_ref()
-                .expect("registration owns its engine")
+                .is_some_and(|engine| engine.is_quarantined())
+            {
+                return Err("cannot release a quarantined peer engine".into());
+            }
+            self.prepared_reuses_engine = false;
+            return Ok(());
+        }
+        let current = engine
+            .as_ref()
+            .ok_or("registration has regions but no engine")?;
+        if current.is_quarantined() {
+            return Err("cannot release a quarantined peer engine".into());
+        }
+        while let Some(&address) = self.regions.last() {
+            current
                 .unregister(address)
                 .map_err(|error| error.to_string())?;
             self.regions.pop();
         }
-        engine.take();
+        let detached = engine.take().expect("engine checked above");
+        if self.protocol == "ascend_direct" {
+            self.retained_engine = Some(detached);
+        }
+        self.prepared_reuses_engine = false;
         Ok(())
     }
 
     fn prepare(&mut self, geometry: RegistrationGeometry) -> Result<Arc<Replica>, String> {
-        let mut current = self.reader.0.write();
+        let mut current = self.reader.engine.write();
+        if self.reader.is_quarantined() {
+            if let Some(retained) = self.retained_engine.as_ref() {
+                retained.quarantine();
+            }
+            return Err("cannot reuse a quarantined peer engine".into());
+        }
         if current.is_some() {
             return Err("the previous peer session still owns registered memory".into());
         }
-        let library =
-            ts_mooncake::Library::load(&self.library).map_err(|error| error.to_string())?;
-        let engine = Arc::new(open_fresh_session(
-            &mut self.sessions,
-            || {
-                ts_mooncake::Engine::start(
-                    library.clone(),
-                    &self.local_ip,
-                    &self.protocol,
-                    &self.ib_device,
-                )
-                .map_err(|error| error.to_string())
-            },
-            ts_mooncake::Engine::session_id,
-        )?);
+        let (engine, reused) = if self.protocol == "ascend_direct" {
+            if self
+                .retained_engine
+                .as_ref()
+                .is_some_and(|engine| engine.is_quarantined())
+            {
+                return Err("cannot reuse a quarantined peer engine".into());
+            }
+            match self.retained_engine.as_ref() {
+                Some(engine) => (engine.clone(), true),
+                None => {
+                    let library = ts_mooncake::Library::load(&self.library)
+                        .map_err(|error| error.to_string())?;
+                    (
+                        Arc::new(open_fresh_session(
+                            &mut self.sessions,
+                            || {
+                                ts_mooncake::Engine::start(
+                                    library.clone(),
+                                    &self.local_ip,
+                                    &self.protocol,
+                                    &self.ib_device,
+                                )
+                                .map_err(|error| error.to_string())
+                            },
+                            ts_mooncake::Engine::session_id,
+                        )?),
+                        false,
+                    )
+                }
+            }
+        } else {
+            let library =
+                ts_mooncake::Library::load(&self.library).map_err(|error| error.to_string())?;
+            (
+                Arc::new(open_fresh_session(
+                    &mut self.sessions,
+                    || {
+                        ts_mooncake::Engine::start(
+                            library.clone(),
+                            &self.local_ip,
+                            &self.protocol,
+                            &self.ib_device,
+                        )
+                        .map_err(|error| error.to_string())
+                    },
+                    ts_mooncake::Engine::session_id,
+                )?),
+                false,
+            )
+        };
         let session = engine.session_id().to_owned();
         let member = Member {
             geometry: RankGeometry {
@@ -318,14 +418,33 @@ impl Registration for NativeRegistration {
             self.accepts_reads,
         )
         .ok_or("restored peer cache has an invalid registered layout")?;
-        *current = Some(engine.clone());
+        let mut registered = Vec::with_capacity(geometry.regions.len());
         for (address, length) in geometry.regions {
-            engine
-                .register_owned(address, length, self.cache_owner.clone())
-                .map_err(|error| error.to_string())?;
-            self.regions.push(address);
+            if let Err(error) = engine.register_owned(address, length, self.cache_owner.clone()) {
+                for &registered_addr in registered.iter().rev() {
+                    if engine.unregister(registered_addr).is_err() {
+                        engine.quarantine();
+                        self.reader.quarantined.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                return Err(error.to_string());
+            }
+            registered.push(address);
         }
+        if reused {
+            self.retained_engine
+                .take()
+                .expect("reused engine was retained during layout validation");
+        }
+        self.regions = registered;
+        *current = Some(engine);
+        self.prepared_reuses_engine = reused;
         Ok(Arc::new(layout))
+    }
+
+    fn reuses_engine(&self) -> bool {
+        self.prepared_reuses_engine
     }
 }
 
@@ -523,7 +642,11 @@ pub fn start(
         None
     };
     let (reader, registration): (Arc<dyn PageReader>, Option<NativeRegistration>) = if remappable {
-        let reader = Arc::new(RemappableReader::default());
+        let reader = Arc::new(RemappableReader {
+            engine: RwLock::new(None),
+            supports_in_place_session_remap: settings.protocol == "ascend_direct",
+            quarantined: AtomicBool::new(false),
+        });
         let registration = NativeRegistration {
             reader: reader.clone(),
             library: settings.library,
@@ -535,8 +658,10 @@ pub fn start(
             push: push.name().to_owned(),
             accepts_reads: settings.source_role != "decode",
             cache_owner,
+            retained_engine: None,
+            prepared_reuses_engine: false,
         };
-        *reader.0.write() = Some(engine);
+        *reader.engine.write() = Some(engine);
         (reader, Some(registration))
     } else {
         (Arc::new(EngineReader(engine)), None)
@@ -681,6 +806,7 @@ void ts_mooncake_destroy(void* raw) { free(raw); }
 int ts_mooncake_rpc_port(void* raw) { return *(int*)raw; }
 int ts_mooncake_register(void* raw, void* addr, size_t len) {
     (void)raw; (void)addr; (void)len;
+    if ((uintptr_t)addr == 0xdead) return -9;
     return 0;
 }
 int ts_mooncake_unregister(void* raw, void* addr) {
@@ -792,17 +918,92 @@ int ts_mooncake_read_pages(void* r, const char* t, const int64_t* sp, const int6
             push: "127.0.0.1:9000".into(),
             accepts_reads: true,
             cache_owner: owner.clone(),
+            retained_engine: None,
+            prepared_reuses_engine: false,
         };
-        reg.prepare(make_geometry(0x10000)).unwrap();
+        let first = reg.prepare(make_geometry(0x10000)).unwrap();
+        let first_session = first.members[0].geometry.session.clone();
         // Engine holds a clone of cache_owner in its registered table.
         assert!(Arc::strong_count(&owner) >= 3);
         reg.release().unwrap();
+        assert_eq!(
+            reader.read("detached", &Spans::default()).unwrap_err(),
+            "peer cache is not registered"
+        );
+        let second = reg.prepare(make_geometry(0x10000)).unwrap();
+        assert!(reg.reuses_engine());
+        assert_eq!(second.members[0].geometry.session, first_session);
+        reg.release().unwrap();
+        assert!(reg.release().is_ok());
         // After unregister(), only `owner` + `reg.cache_owner` remain.
         assert_eq!(Arc::strong_count(&owner), 2);
         drop(reg);
         drop(reader);
         drop(owner);
         assert!(dropped.load(Ordering::SeqCst));
+
+        let rdma_reader = Arc::new(RemappableReader::default());
+        let mut rdma = NativeRegistration {
+            reader: rdma_reader,
+            library: lib.clone(),
+            local_ip: "127.0.0.1".into(),
+            protocol: "rdma".into(),
+            ib_device: String::new(),
+            regions: Vec::new(),
+            sessions: HashSet::new(),
+            push: "127.0.0.1:9002".into(),
+            accepts_reads: true,
+            cache_owner: Arc::new(()),
+            retained_engine: None,
+            prepared_reuses_engine: false,
+        };
+        let first = rdma.prepare(make_geometry(0x30000)).unwrap();
+        let first_session = first.members[0].geometry.session.clone();
+        assert!(!rdma.reuses_engine());
+        rdma.release().unwrap();
+        let second = rdma.prepare(make_geometry(0x30000)).unwrap();
+        assert_ne!(second.members[0].geometry.session, first_session);
+        assert!(!rdma.reuses_engine());
+        rdma.release().unwrap();
+
+        let failed_owner: Arc<dyn Send + Sync> = Arc::new(());
+        let failed_reader = Arc::new(RemappableReader::default());
+        let mut failed = NativeRegistration {
+            reader: failed_reader.clone(),
+            library: lib.clone(),
+            local_ip: "127.0.0.1".into(),
+            protocol: "ascend_direct".into(),
+            ib_device: String::new(),
+            regions: Vec::new(),
+            sessions: HashSet::new(),
+            push: "127.0.0.1:9003".into(),
+            accepts_reads: true,
+            cache_owner: failed_owner.clone(),
+            retained_engine: None,
+            prepared_reuses_engine: false,
+        };
+        // Seed an ascend_direct engine first, detach it, then fail on the 2nd region of prepare().
+        let initial_ok = failed.prepare(make_geometry(0x40000)).unwrap();
+        let initial_session = initial_ok.members[0].geometry.session.clone();
+        failed.release().unwrap();
+        let mut failed_geometry = make_geometry(0x40000);
+        failed_geometry.regions.push((0xdead, 4096));
+        assert!(failed.prepare(failed_geometry).is_err());
+        // Failed prepare() must NOT publish a half-registered engine even before release().
+        assert_eq!(
+            failed_reader
+                .read("detached", &Spans::default())
+                .unwrap_err(),
+            "peer cache is not registered"
+        );
+        // Rollback unregistered the 1st region so no extra cache_owner clones remain.
+        assert_eq!(Arc::strong_count(&failed_owner), 2);
+        assert!(failed.release().is_ok());
+        // Subsequent valid prepare() cleanly reuses the intact retained ascend_direct engine.
+        let retried = failed.prepare(make_geometry(0x40000)).unwrap();
+        assert!(failed.reuses_engine());
+        assert_eq!(retried.members[0].geometry.session, initial_session);
+        failed.release().unwrap();
 
         // 2. Quarantined remappable engine retains cache_owner past drop.
         let dropped_q = Arc::new(AtomicBool::new(false));
@@ -819,6 +1020,8 @@ int ts_mooncake_read_pages(void* r, const char* t, const int64_t* sp, const int6
             push: "127.0.0.1:9001".into(),
             accepts_reads: true,
             cache_owner: owner_q.clone(),
+            retained_engine: None,
+            prepared_reuses_engine: false,
         };
         reg_q.prepare(make_geometry(0x20000)).unwrap();
         reader_q.quarantine();
@@ -828,6 +1031,35 @@ int ts_mooncake_read_pages(void* r, const char* t, const int64_t* sp, const int6
         drop(reader_q);
         drop(owner_q);
         assert!(!dropped_q.load(Ordering::SeqCst));
+
+        // 3. Quarantine while detached (after release()) is terminal: prepare() and
+        // subsequent release() both fail closed, and retained_engine is quarantined on drop.
+        let reader_dq = Arc::new(RemappableReader::default());
+        let mut reg_dq = NativeRegistration {
+            reader: reader_dq.clone(),
+            library: lib.clone(),
+            local_ip: "127.0.0.1".into(),
+            protocol: "ascend_direct".into(),
+            ib_device: String::new(),
+            regions: Vec::new(),
+            sessions: HashSet::new(),
+            push: "127.0.0.1:9004".into(),
+            accepts_reads: true,
+            cache_owner: Arc::new(()),
+            retained_engine: None,
+            prepared_reuses_engine: false,
+        };
+        reg_dq.prepare(make_geometry(0x50000)).unwrap();
+        reg_dq.release().unwrap();
+        let retained_ref = reg_dq.retained_engine.clone().unwrap();
+        reader_dq.quarantine();
+        assert!(reg_dq.prepare(make_geometry(0x50000)).is_err());
+        assert!(reg_dq.release().is_err());
+        assert!(retained_ref.is_quarantined());
+        drop(reg_dq);
+        drop(reader_dq);
+        assert!(retained_ref.is_quarantined());
+        drop(retained_ref);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

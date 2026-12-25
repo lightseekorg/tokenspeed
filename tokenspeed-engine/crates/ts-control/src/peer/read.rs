@@ -48,6 +48,11 @@ pub trait PageReader: Send + Sync {
     /// Retain native registrations after an unretired transfer.
     fn quarantine(&self) {}
 
+    /// Whether transport session mappings survive an in-place KV remap.
+    fn supports_in_place_session_remap(&self) -> bool {
+        false
+    }
+
     /// Copy `spans` from the memory registered under `session`; returns once
     /// every copy retired, or the failure. May be called concurrently for
     /// separate jobs, as the transfer engine's entry points allow.
@@ -66,6 +71,10 @@ impl PageReader for EngineReader {
         self.0
             .read(session, &spans.sources, &spans.destinations, &spans.lengths)
             .map_err(|error| error.to_string())
+    }
+
+    fn supports_in_place_session_remap(&self) -> bool {
+        self.0.supports_in_place_session_remap()
     }
 }
 
@@ -508,6 +517,7 @@ pub struct Reads {
     workers: Vec<thread::JoinHandle<()>>,
     /// Owners whose address may already be cached by the current native engine.
     session_owners: Mutex<HashMap<String, Generation>>,
+    allow_same_incarnation_epoch_advance: bool,
     #[cfg(test)]
     clock: Option<Arc<Mutex<Instant>>>,
 }
@@ -535,6 +545,7 @@ impl Reads {
             jobs: Some(jobs),
             workers: Vec::with_capacity(concurrency.get()),
             session_owners: Mutex::new(HashMap::new()),
+            allow_same_incarnation_epoch_advance: reader.supports_in_place_session_remap(),
             #[cfg(test)]
             clock: None,
         };
@@ -572,16 +583,29 @@ impl Reads {
         let mut owners = self.session_owners.lock();
         for (session, _) in batches {
             if let Some(owner) = owners.get(session) {
-                if owner != holder {
+                let same_incarnation =
+                    owner.name == holder.name && owner.incarnation == holder.incarnation;
+                let allowed = owner == holder
+                    || (self.allow_same_incarnation_epoch_advance
+                        && same_incarnation
+                        && holder.epoch >= owner.epoch);
+                if !allowed {
                     tracing::debug!(%session, ?owner, ?holder, "peer transport address reused");
                     return false;
                 }
             }
         }
         for (session, _) in batches {
-            owners
+            let owner = owners
                 .entry(session.clone())
                 .or_insert_with(|| holder.clone());
+            if self.allow_same_incarnation_epoch_advance
+                && owner.name == holder.name
+                && owner.incarnation == holder.incarnation
+                && holder.epoch >= owner.epoch
+            {
+                *owner = holder.clone();
+            }
         }
         true
     }
@@ -1889,5 +1913,63 @@ mod tests {
         ));
         // Because the conflicting claim rolled back atomically, gen3 can claim "sess-b".
         assert!(reads.claim_sessions(&gen3, &[("sess-b".into(), s)]));
+    }
+
+    #[test]
+    fn in_place_session_claims_advance_epochs_but_fence_identity_changes_atomically() {
+        struct InPlaceArena(Arena);
+
+        impl PageReader for InPlaceArena {
+            fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
+                self.0.read(session, spans)
+            }
+
+            fn supports_in_place_session_remap(&self) -> bool {
+                true
+            }
+        }
+
+        let reads = Reads::start(
+            Arc::new(InPlaceArena(Arena::new(64))),
+            Arc::new(NoPushes),
+            NonZeroUsize::MIN,
+            TEST_BOUND,
+        )
+        .unwrap();
+        let generation = |name: &str, incarnation: u64, epoch: u64| Generation {
+            name: name.into(),
+            incarnation,
+            epoch,
+        };
+        let spans = spans(16);
+        assert!(reads.claim_sessions(
+            &generation("holder", 7, 1),
+            &[("session".into(), spans.clone())],
+        ));
+        assert!(reads.claim_sessions(
+            &generation("holder", 7, 2),
+            &[("session".into(), spans.clone())],
+        ));
+        assert!(reads.claim_sessions(
+            &generation("holder", 7, 3),
+            &[("session".into(), spans.clone())],
+        ));
+        assert!(!reads.claim_sessions(
+            &generation("holder", 7, 2),
+            &[("session".into(), spans.clone())],
+        ));
+
+        assert!(!reads.claim_sessions(
+            &generation("other", 7, 4),
+            &[
+                ("new-session".into(), spans.clone()),
+                ("session".into(), spans.clone()),
+            ],
+        ));
+        assert!(reads.claim_sessions(
+            &generation("holder", 7, 4),
+            &[("new-session".into(), spans.clone())],
+        ));
+        assert!(!reads.claim_sessions(&generation("holder", 8, 4), &[("session".into(), spans)],));
     }
 }

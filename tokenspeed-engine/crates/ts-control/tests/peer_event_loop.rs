@@ -2900,3 +2900,275 @@ fn late_release_during_kv_sleep_does_not_panic_install_layout_on_resume() {
     let (resumed_gen, _, _) = discover_holder(&probe, &replies, &holder_name, &callback);
     assert_eq!(resumed_gen.epoch, 2);
 }
+
+#[test]
+fn in_place_remapping_holder_and_reader_reuse_session_and_fence_new_incarnation() {
+    use ts_control::peer::{geometry::Spans, read::PageReader};
+
+    const STRIDE: u64 = 0x10_000;
+    const PAGE_BYTES: u64 = 64;
+    const PAGES: usize = 64;
+
+    struct ReusingRegistration {
+        inner: TestRegistration,
+    }
+
+    impl Registration for ReusingRegistration {
+        fn release(&mut self) -> Result<(), String> {
+            self.inner.release()
+        }
+
+        fn prepare(&mut self, geometry: RegistrationGeometry) -> Result<Arc<Replica>, String> {
+            self.inner.prepare(geometry)
+        }
+
+        fn reuses_engine(&self) -> bool {
+            true
+        }
+    }
+
+    struct InPlaceReader {
+        arena: Arena,
+        reads: mpsc::Sender<(String, Vec<u8>)>,
+    }
+
+    impl PageReader for InPlaceReader {
+        fn supports_in_place_session_remap(&self) -> bool {
+            true
+        }
+
+        fn read(&self, session: &str, spans: &Spans) -> Result<(), String> {
+            self.arena.read(session, spans)?;
+            let bytes = self
+                .arena
+                .read_bytes(spans.destinations[0], spans.lengths[0] as usize);
+            self.reads.send((session.to_owned(), bytes)).unwrap();
+            Ok(())
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = |port,
+                 incarnation,
+                 initial,
+                 layouts: Option<VecDeque<Arc<Replica>>>,
+                 reader: Arc<dyn PageReader>,
+                 rank_stop: Arc<AtomicBool>| {
+        let listener = PeerListener::bind("127.0.0.1", port).unwrap();
+        let bound_port = listener.port();
+        let name = format!("127.0.0.1:{bound_port}");
+        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+            &name,
+            incarnation,
+            "Fused",
+        )));
+        let probe = Arc::new(MemoryProbe::default());
+        let mut peer = Peer::start(
+            PeerSettings {
+                incarnation,
+                ..peer_settings(&name)
+            },
+            0,
+            initial,
+            Some(listener),
+            scheduler.clone(),
+            PeerTransfers {
+                reader,
+                pusher: Arc::new(NoPushes),
+            },
+            300_000,
+        )
+        .unwrap();
+        let memory = layouts.map(|layouts| {
+            peer.enable_memory_transitions(Box::new(ReusingRegistration {
+                inner: TestRegistration {
+                    probe: probe.clone(),
+                    layouts,
+                    fail: false,
+                    wait_for: None,
+                },
+            }));
+            probe.clone()
+        });
+        peer.start_versioned_progress(None).unwrap();
+        let frontend = Arc::new(FrontendState::default());
+        let listener = Listener::bind("127.0.0.1").unwrap();
+        let address = format!("127.0.0.1:{}", listener.port().unwrap());
+        let thread = spawn_rank(
+            0,
+            listener,
+            vec![address],
+            vec![0],
+            None,
+            scheduler.clone(),
+            Some(frontend.clone()),
+            Arc::new(DeviceHooks {
+                peer_fence: Some(peer.fence()),
+                memory,
+                ..DeviceHooks::default()
+            }),
+            Some(peer),
+            None,
+            0,
+            rank_stop,
+        );
+        (
+            MemoryRank {
+                frontend,
+                probe,
+                thread,
+                endpoint: name,
+            },
+            scheduler,
+            bound_port,
+        )
+    };
+
+    let arena = Arena::new(6 * STRIDE as usize);
+    arena.write(STRIDE, &[11; PAGE_BYTES as usize * PAGES]);
+    arena.write(2 * STRIDE, &[22; PAGE_BYTES as usize * PAGES]);
+    arena.write(3 * STRIDE, &[33; PAGE_BYTES as usize * PAGES]);
+    arena.write(4 * STRIDE, &[44; PAGE_BYTES as usize * PAGES]);
+
+    let (native, reads) = mpsc::channel();
+    let (reader, scheduler, _) = start(
+        0,
+        1,
+        test_layout(5 * STRIDE, "adxl-reader"),
+        Some([test_layout(5 * STRIDE, "adxl-reader")].into()),
+        Arc::new(InPlaceReader {
+            arena: arena.clone(),
+            reads: native,
+        }),
+        stop.clone(),
+    );
+
+    let stop_h1 = Arc::new(AtomicBool::new(false));
+    let (holder, _, holder_port) = start(
+        0,
+        1,
+        test_layout(STRIDE, "adxl-holder"),
+        Some(
+            [
+                test_layout(2 * STRIDE, "adxl-holder"),
+                test_layout(3 * STRIDE, "adxl-holder"),
+            ]
+            .into(),
+        ),
+        Arc::new(arena.clone()),
+        stop_h1.clone(),
+    );
+    let holder_endpoint = holder.endpoint.clone();
+
+    let prefix: Vec<_> = (1..=48 * PAGE).collect();
+    let seed = |rank: &MemoryRank, rid| {
+        rank.frontend.push(add_req(rid, prefix.clone(), 1));
+        assert_eq!(rank.frontend.wait_finished(rid), "length");
+    };
+    let cycle = |rank: &MemoryRank, previous_replies| {
+        rank.frontend.push(release_kv());
+        assert!(
+            matches!(&rank.frontend.wait_replies(previous_replies + 1)[previous_replies],
+                         ControlOutput::ReleaseMemoryOccupation(reply) if reply.success)
+        );
+        rank.frontend.push(resume_kv());
+        assert!(
+            matches!(&rank.frontend.wait_replies(previous_replies + 2)[previous_replies + 1],
+                         ControlOutput::ResumeMemoryOccupation(reply) if reply.success)
+        );
+        rank.frontend.push(resume_scheduler());
+        assert!(
+            matches!(&rank.frontend.wait_replies(previous_replies + 3)[previous_replies + 2],
+                         ControlOutput::ResumeScheduler(reply) if reply.success)
+        );
+    };
+    let reader_replies = std::cell::Cell::new(0usize);
+    let try_read = |endpoint: &str, rid: &str| -> (u64, Vec<(String, Vec<u8>)>) {
+        reader.frontend.push(EngineRequest::Control(Box::new(
+            ControlRequest::FlushCache(FlushCacheReqInput {
+                rid: None,
+                http_worker_ipc: None,
+            }),
+        )));
+        let next = reader_replies.get() + 1;
+        reader_replies.set(next);
+        assert!(matches!(&reader.frontend.wait_replies(next)[next - 1],
+                         ControlOutput::FlushCache(reply) if reply.success));
+        let mut tokens = prefix.clone();
+        tokens.push(900);
+        let EngineRequest::Add(mut request) = add_req(rid, tokens, 1) else {
+            unreachable!()
+        };
+        request.peer_holder = Some(endpoint.to_owned());
+        request.peer_expected_tokens = Some(prefix.len() as u64);
+        let before = scheduler.lock().peer_stats().landed_tokens;
+        reader.frontend.push(EngineRequest::Add(request));
+        assert_eq!(reader.frontend.wait_finished(rid), "length");
+        let landed = scheduler.lock().peer_stats().landed_tokens - before;
+        (landed, reads.try_iter().collect())
+    };
+    let check_bytes = |reports: Vec<(String, Vec<u8>)>, session, value| {
+        assert!(!reports.is_empty(), "expected native READ for {session}");
+        for (reported_session, bytes) in reports {
+            assert_eq!(reported_session, session);
+            assert!(!bytes.is_empty());
+            assert!(bytes.iter().all(|&byte| byte == value));
+        }
+    };
+
+    // Round 1 (holder epoch=1): initial read over "adxl-holder".
+    seed(&holder, "seed-r1");
+    let (landed, reports) = try_read(&holder_endpoint, "read-r1");
+    assert_eq!(landed, prefix.len() as u64);
+    check_bytes(reports, "adxl-holder", 11);
+
+    // Round 2 (asymmetric holder-only remap, epoch=2, same session "adxl-holder"):
+    // live reader must rediscover and read fresh post-remap bytes (22).
+    cycle(&holder, 0);
+    seed(&holder, "seed-r2");
+    let (landed, reports) = try_read(&holder_endpoint, "read-r2");
+    assert_eq!(landed, prefix.len() as u64);
+    check_bytes(reports, "adxl-holder", 22);
+
+    // Round 3 (both holder and reader remap, preserving engine & session_owners):
+    // holder epoch=3, reader epoch=2; reader must read fresh bytes (33).
+    cycle(&holder, 3);
+    cycle(&reader, reader_replies.get());
+    reader_replies.set(reader_replies.get() + 3);
+    seed(&holder, "seed-r3");
+    let (landed, reports) = try_read(&holder_endpoint, "read-r3");
+    assert_eq!(landed, prefix.len() as u64);
+    check_bytes(reports, "adxl-holder", 33);
+
+    // Round 4 (holder restarts with incarnation=2 reusing "adxl-holder"):
+    // because reader retained session_owners across its own engine reuse,
+    // cross-incarnation reuse MUST still be fenced with zero native reads.
+    stop_h1.store(true, Ordering::Relaxed);
+    holder.thread.join().unwrap().unwrap();
+    let (restarted, _, _) = start(
+        holder_port,
+        2,
+        test_layout(4 * STRIDE, "adxl-holder"),
+        None,
+        Arc::new(arena),
+        stop.clone(),
+    );
+    seed(&restarted, "seed-r4-restarted");
+    let failed_before = scheduler.lock().peer_stats().failed_landings;
+    for attempt in 0..5 {
+        let (landed, reports) = try_read(&holder_endpoint, &format!("read-r4-fenced-{attempt}"));
+        assert_eq!(landed, 0);
+        assert!(reports.is_empty());
+        if scheduler.lock().peer_stats().failed_landings > failed_before {
+            break;
+        }
+    }
+    assert_eq!(
+        scheduler.lock().peer_stats().failed_landings,
+        failed_before + 1
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    restarted.thread.join().unwrap().unwrap();
+    reader.thread.join().unwrap().unwrap();
+}
