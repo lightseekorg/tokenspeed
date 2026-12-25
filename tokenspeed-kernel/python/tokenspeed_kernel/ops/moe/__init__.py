@@ -3011,14 +3011,14 @@ def moe_plan(
 
 
 def require_ue8m0_expert_scales(w: torch.nn.Module) -> None:
-    """Raise unless the experts' block scales are one-byte UE8M0 exponents.
+    """Raise unless the experts' block scales are UE8M0 exponents in uint8.
 
     The kernel traits name the scale block shape only, so FP32 [1, 32] scales
     select the MXFP8 kernels too. These would read the floats as bytes.
     """
     for name in ("w13_weight_scale_inv", "w2_weight_scale_inv"):
         dtype = getattr(w, name).dtype
-        if dtype not in (torch.uint8, torch.float8_e8m0fnu):
+        if dtype != torch.uint8:
             raise ValueError(f"MXFP8 experts need UE8M0 {name}, got {dtype}")
 
 
