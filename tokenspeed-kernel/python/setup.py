@@ -55,6 +55,7 @@ direction. The cu129 source recipe always rebuilds its in-tree CUDA kernels.
 """
 
 import ctypes
+import hashlib
 import importlib
 import json
 import os
@@ -990,6 +991,16 @@ class CudaKernelBuilder:
                 if build_identity is not None
                 else None
             )
+            # Both groups include the vendored sampling kernels. Source mtimes
+            # alone miss header-only fixes and checkouts with restored timestamps.
+            if group_identity is not None and name in {
+                "sampling_chain",
+                "flashinfer_softmax",
+            }:
+                header = CUDA_CSRC_DIR / "include" / "flashinfer" / "sampling.cuh"
+                group_identity["sampling_cuh_sha256"] = hashlib.sha256(
+                    header.read_bytes()
+                ).hexdigest()
             # The opt-in recipe deliberately rebuilds every time. Other CUDA
             # installs may use mtimes only after matching the actual toolchain:
             # returning from cu129 to cu130 must not reuse the cu129 binary.
