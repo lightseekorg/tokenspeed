@@ -2092,6 +2092,31 @@ Algorithm:
   calls. A slot is rewritten two calls later, after every peer's flags of the
   call in between. No read-modify-write atomics.
 
+### gfx950 DCP partials merge
+
+`GluonDcpPartialsMerge` (`gluon_mla_dcp_merge_gfx950`) exchanges and merges an
+eight-rank KVP group's 512-wide BF16 attention partials in one launch, for
+models whose values project after the merge. It replaces the records dispatch,
+the all-to-all and `combine_dcp_attention_partials`, bit for bit.
+
+- A call may add a ninth partial of the rank's own heads, over keys that no
+  shard holds. It is merged last and not exchanged.
+- Rows up to the prepared `max_rows`, at any row and head stride of whole
+  16-byte runs. Construction is collective over the group's gloo group before
+  graph capture and compiles the rank's two binaries (eight or nine sources)
+  without a launch; every rank then makes the same calls in the same order on
+  one stream.
+- Each rank owns one uncached peer buffer: a control block, then two slots of
+  `8 * heads * max_rows` records, 16.9 MB for 8 heads and 128 rows. Like every
+  peer buffer it lives until the process exits.
+- A program serves four records, one a wave. It stores its records of every
+  peer's heads into that peer's slot, waits for its stores, and writes the call
+  number into its flag on every rank. It then waits for the same program of the
+  seven peers only, and merges from its own slot.
+- Its flag on its own rank gives the next call's number, whose parity picks the
+  slot, so graphs replay with no host state and the row count may change.
+- The wait has no deadline, as in the value tail.
+
 ### gfx950 DSA decode top-k across workgroups
 
 `_dsa_topk_indices` in `dsa/sparse_mla.py` selects the decode top-k of up to

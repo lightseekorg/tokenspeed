@@ -182,6 +182,7 @@ def _prepare_value_tail(attention, heads: int):
         group,
         _GROUP_TIMEOUT_S,
         value_heads=heads,
+        merge_shape=None,
         decode_rows=64,
         float_words=True,
         pull_bytes=0,

@@ -342,14 +342,17 @@ def _run(stack) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     return outputs
 
 
-def _check_value_weight(attention) -> None:
-    """The group's value tail asks for weights of its own width only, so GLM's
-    256-wide ones are not gathered."""
+def _check_prepared_exchange(stack, expected) -> None:
+    """Prepared as the engine prepares it, the group's value tail asks for
+    weights of its own width only, so GLM's 256-wide ones are not gathered, and
+    the one-launch merge serves both visits' decode partials with the bits of
+    the record exchange."""
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
     from tokenspeed.runtime.layers.attention.dcp import comm
 
+    attention = stack[0]
     group = tuple(range(dist.get_world_size()))
     process_group_manager.register_process_group(
         "gloo", group, dist.new_group(backend="gloo")
@@ -358,6 +361,7 @@ def _check_value_weight(attention) -> None:
         group,
         600,
         value_heads=attention.num_local_heads,
+        merge_shape=comm.partials_merge_shape([attention]),
         decode_rows=8 * _WIDTH,
         float_words=False,
         pull_bytes=0,
@@ -368,15 +372,26 @@ def _check_value_weight(attention) -> None:
     assert not comm.takes_group_value_weight(group, weight)
     assert comm.takes_group_value_weight(group, weight[:, :, :128])
 
+    merge = comm._PARTIALS_MERGES[group]
+    outputs = _run(stack)
+    for name, visits in expected.items():
+        for visit, (got, want) in enumerate(zip(outputs[name], visits)):
+            assert torch.equal(got, want), (name, visit)
+    torch.cuda.synchronize()
+    calls = int(merge.peers.bytes[: 4 * len(group)].view(torch.int32)[dist.get_rank()])
+    # Three rounds decode, at both visits; the prefills gather their history.
+    assert calls == 3 * 2, calls
+
 
 def _case(rank: int, directory: str) -> None:
     from tokenspeed_kernel.platform import current_platform
 
     world_size = dist.get_world_size()
-    stack = _stack(directory, rank, world_size, world_size)
-    sharded = _run(stack)
+    sharded = _run(_stack(directory, rank, world_size, world_size))
     if world_size == 8 and current_platform().is_cdna4:
-        _check_value_weight(stack[0])
+        _check_prepared_exchange(
+            _stack(directory, rank, world_size, world_size), sharded
+        )
     whole = _run(_stack(directory, rank, world_size, 1))
     for name, visits in whole.items():
         for visit, (got, expected) in enumerate(zip(sharded[name], visits)):

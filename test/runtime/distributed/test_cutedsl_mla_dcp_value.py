@@ -128,6 +128,7 @@ def _prepare_value_tail(group: tuple[int, ...], rows: int) -> "DcpValueTail":
         group,
         _GROUP_TIMEOUT_S,
         value_heads=_HEADS,
+        merge_shape=None,
         decode_rows=rows,
         float_words=False,
         pull_bytes=0,
