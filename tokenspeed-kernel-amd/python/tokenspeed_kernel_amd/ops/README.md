@@ -2436,8 +2436,11 @@ prefill: request-relative positions ascending), the same set as `"selection"`.
 `gluon_dsa_prefill_topk_flashinfer_gfx950` (`dsa/flashinfer_topk.py`) are for
 a model whose reference selects tied index scores in FlashInfer's order. A
 caller gets them only when it requires the `flashinfer_tie_order` feature.
-Every other caller keeps the leaves above. The scorers, the workspaces and the
-selection kernels are those of the `standard` leaves. The launches set the
+Every other caller keeps the leaves above. The workspaces, the selection
+kernels and the decode scorer are those of the `standard` leaves. Prefill scores
+with `gluon_dsa_prefill_topk_fp8_rows_gfx950`, whose programs share each key tile
+across a block of query rows. Its score bits are those of the `standard` prefill
+scorer where `softmax_scale` is a power of two. The launches set the
 compile-time flag `FLASHINFER_TIES`, which gives each row one result, whatever
 the plan, the batch size or the order in which workgroups arrive:
 

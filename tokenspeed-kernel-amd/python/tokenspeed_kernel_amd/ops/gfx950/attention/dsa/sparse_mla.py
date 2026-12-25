@@ -8018,6 +8018,96 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
     )
 
 
+def _fp8_rows_prefill_logits(
+    q: torch.Tensor,
+    q_scales: torch.Tensor | None,
+    index_k_cache: torch.Tensor,
+    weights: torch.Tensor,
+    kv_workspace_slots: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    *,
+    index_k_format: str,
+    page_size: int,
+    page_stride_bytes: int,
+    softmax_scale: float,
+    logits_width: int,
+    warm_relative: tuple[bool, ...],
+) -> torch.Tensor:
+    """Score the workspace slots of each row, a block of rows per program.
+
+    A ``logits_width`` below the workspace stores each row's scores from its
+    first workspace row. ``warm_relative`` also compiles, without launching,
+    every tile with these values of ``ROW_RELATIVE`` (startup warmup).
+    """
+    rows, workspace_rows = q.shape[0], int(kv_workspace_slots.numel())
+    rows_per_program = _BF16_PREFILL_ROWS[q.shape[1]]
+    block_n, chunk_n = (_BF16_PREFILL_BLOCK_N, _BF16_PREFILL_CHUNK_N)
+    if q_scales is not None:
+        block_n, chunk_n = _FP8_ROWS_PREFILL_TILES.get(q.shape[1], (block_n, chunk_n))
+    tiles = ((rows_per_program, block_n, chunk_n, _BF16_PREFILL_NUM_STAGES),)
+    if index_k_format == "mxfp4":
+        tiles = _MXFP4_PREFILL_TILES.get(q.shape[1], tiles)
+    # The head weights stand in for a BF16 query's unused scales.
+    q_rows_scales = q_scales if q_scales is not None else weights
+    logits = torch.empty((rows, logits_width), dtype=torch.float32, device=q.device)
+    served = (
+        _fp8_rows_prefill_tile(tiles, rows, workspace_rows, q.device),
+        logits_width < workspace_rows,
+    )
+    warmed = {(tile, relative) for tile in tiles for relative in warm_relative}
+    for variant in (served, *sorted(warmed - {served})):
+        (rows_per_program, block_n, chunk_n, num_stages), relative = variant
+        grid = (
+            triton.cdiv(rows, rows_per_program),
+            triton.cdiv(workspace_rows, chunk_n),
+        )
+        launch = (
+            gluon_dsa_prefill_topk_fp8_rows_gfx950[grid]
+            if variant == served
+            else partial(gluon_dsa_prefill_topk_fp8_rows_gfx950.warmup, grid=grid)
+        )
+        launch(
+            q,
+            q_rows_scales,
+            *_scaled_index_k_views(index_k_cache, index_k_format),
+            weights,
+            kv_workspace_slots,
+            row_starts,
+            row_ends,
+            logits,
+            rows,
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            weights.stride(0),
+            weights.stride(1),
+            q_rows_scales.stride(0),
+            q_rows_scales.stride(1),
+            logits.stride(0),
+            float(softmax_scale),
+            workspace_rows,
+            PAGE_SIZE=page_size,
+            PAGE_STRIDE_BYTES=page_stride_bytes,
+            NUM_HEADS=q.shape[1],
+            HEAD_DIM=_rows_head_dim(q),
+            ROWS=rows_per_program,
+            BLOCK_N=block_n,
+            CHUNK_N=chunk_n,
+            WARPS_M=_BF16_PREFILL_NUM_WARPS,
+            WARPS_N=1,
+            NUM_STAGES=num_stages,
+            Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
+            USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
+            USE_BUFFER_STORE=logits.nbytes < 2**31,
+            ROW_RELATIVE=relative,
+            num_warps=_BF16_PREFILL_NUM_WARPS,
+            waves_per_eu=_BF16_PREFILL_WAVES_PER_EU,
+            llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
+        )
+    return logits
+
+
 def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -8096,73 +8186,23 @@ def launch_gluon_dsa_prefill_topk_fp8_rows_gfx950(
         max_query_rows = triton.cdiv(
             q.shape[0], triton.cdiv(q.shape[0], max_query_rows)
         )
-    rows_per_program = _BF16_PREFILL_ROWS[q.shape[1]]
-    block_n, chunk_n = (_BF16_PREFILL_BLOCK_N, _BF16_PREFILL_CHUNK_N)
-    if q_scales is not None:
-        block_n, chunk_n = _FP8_ROWS_PREFILL_TILES.get(q.shape[1], (block_n, chunk_n))
-    tiles = ((rows_per_program, block_n, chunk_n, _BF16_PREFILL_NUM_STAGES),)
-    if index_k_format == "mxfp4":
-        tiles = _MXFP4_PREFILL_TILES.get(q.shape[1], tiles)
-    # The head weights stand in for a BF16 query's unused scales.
-    q_rows_scales = q_scales if q_scales is not None else weights
     for start in range(0, q.shape[0], max_query_rows):
         end = min(start + max_query_rows, q.shape[0])
-        logits = torch.empty(
-            (end - start, logits_width), dtype=torch.float32, device=q.device
+        logits = _fp8_rows_prefill_logits(
+            q[start:end],
+            None if q_scales is None else q_scales[start:end],
+            index_k_cache,
+            weights[start:end],
+            kv_workspace_slots,
+            row_starts[start:end],
+            row_ends[start:end],
+            index_k_format=index_k_format,
+            page_size=int(page_size),
+            page_stride_bytes=page_stride_bytes,
+            softmax_scale=softmax_scale,
+            logits_width=logits_width,
+            warm_relative=(False, True) if warm_variants else (),
         )
-        tile = _fp8_rows_prefill_tile(tiles, end - start, workspace_rows, q.device)
-        variants = ((tile, row_relative),)
-        if warm_variants:
-            variants = tuple((t, r) for t in tiles for r in (False, True))
-        for variant, relative in variants:
-            rows_per_program, block_n, chunk_n, num_stages = variant
-            grid = (
-                triton.cdiv(end - start, rows_per_program),
-                triton.cdiv(workspace_rows, chunk_n),
-            )
-            launch = (
-                gluon_dsa_prefill_topk_fp8_rows_gfx950[grid]
-                if (variant, relative) == (tile, row_relative)
-                else partial(gluon_dsa_prefill_topk_fp8_rows_gfx950.warmup, grid=grid)
-            )
-            launch(
-                q[start:end],
-                q_rows_scales[start:end],
-                *_scaled_index_k_views(index_k_cache, index_k_format),
-                weights[start:end],
-                kv_workspace_slots,
-                row_starts[start:end],
-                row_ends[start:end],
-                logits,
-                end - start,
-                q.stride(0),
-                q.stride(1),
-                q.stride(2),
-                weights.stride(0),
-                weights.stride(1),
-                q_rows_scales.stride(0),
-                q_rows_scales.stride(1),
-                logits.stride(0),
-                float(softmax_scale),
-                workspace_rows,
-                PAGE_SIZE=int(page_size),
-                PAGE_STRIDE_BYTES=page_stride_bytes,
-                NUM_HEADS=q.shape[1],
-                HEAD_DIM=_rows_head_dim(q),
-                ROWS=rows_per_program,
-                BLOCK_N=block_n,
-                CHUNK_N=chunk_n,
-                WARPS_M=_BF16_PREFILL_NUM_WARPS,
-                WARPS_N=1,
-                NUM_STAGES=num_stages,
-                Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
-                USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
-                USE_BUFFER_STORE=logits.nbytes < 2**31,
-                ROW_RELATIVE=relative,
-                num_warps=_BF16_PREFILL_NUM_WARPS,
-                waves_per_eu=_BF16_PREFILL_WAVES_PER_EU,
-                llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
-            )
         _dsa_topk_indices(
             logits,
             topk_starts[start:end],
