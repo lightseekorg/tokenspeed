@@ -55,6 +55,7 @@ from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
     CompressorWrite,
     IndexSelection,
 )
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.workspace import retain_for_capture
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
@@ -5112,7 +5113,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     requests[start:stop],
                     table,
                     ratio,
-                    active_only=mode.is_decode(),
+                    active_only=mode.is_decode()
+                    and not (current_platform().is_amd and stop - start <= 24),
                 )
             # Arbitrary prefill windows may cover a whole prompt. Retaining
             # every replicated table would defeat query tiling's memory bound.
