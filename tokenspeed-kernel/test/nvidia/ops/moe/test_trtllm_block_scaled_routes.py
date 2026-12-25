@@ -244,3 +244,18 @@ def test_graph_replay_and_new_tiles_reuse_the_compiled_kernels(formats):
     ):
         for tokens in (3, 40, 300):
             routes(*_inputs(SMALL, tokens, generator), True)
+
+
+@pytest.mark.parametrize("capacity,row_bytes", [(128, 768), (128, 1536), (512, 768)])
+def test_block_scaled_route_input_backing(capacity, row_bytes):
+    from tokenspeed_kernel.ops.moe._flashinfer.route_tiles import _tiled_input
+
+    scale_cols = row_bytes // 8
+    values, scales = _tiled_input(
+        capacity, row_bytes // 4, scale_cols, torch.device("cpu")
+    )
+    assert values.shape == (capacity, row_bytes // 4)
+    assert scales.shape == (capacity * scale_cols // 4,)
+    storage_rows = max(capacity, -(-128 * 1024 // row_bytes))
+    assert values.untyped_storage().nbytes() == storage_rows * row_bytes
+    assert scales.untyped_storage().nbytes() >= storage_rows * scale_cols
