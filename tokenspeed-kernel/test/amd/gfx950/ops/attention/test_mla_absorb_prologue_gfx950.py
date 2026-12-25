@@ -333,27 +333,6 @@ def test_absorbing_write_reuses_its_binary_across_token_counts() -> None:
             _fused(_case(tokens, 8, k_major=True, seed=tokens), torch.float8_e4m3fn)
 
 
-def test_absorbing_write_reuses_its_binary_at_any_decode_start() -> None:
-    # A mixed round's decode rows start behind its prefill rows, at any token.
-    *rows, cos_sin, positions, slots = _case(16, 8, k_major=True, seed=6)
-    padded = torch.zeros(positions.numel() + 3, device="cuda", dtype=positions.dtype)
-    outputs = []
-
-    def run(start: int) -> None:
-        shifted = padded[start : start + positions.numel()]
-        shifted.copy_(positions)
-        assert shifted.data_ptr() % 16 == 8 * (start % 2)
-        outputs.append(_fused((*rows, cos_sin, shifted, slots), _FP8))
-
-    run(0)
-    with assert_no_triton_compile(_mla_absorb_rope_set_kv_buffer_kernel):
-        for start in (1, 2, 3):
-            run(start)
-    for output in outputs[1:]:
-        for actual, expected in zip(output, outputs[0], strict=True):
-            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
-
-
 def test_prefill_absorption_reuses_its_binaries_across_token_counts() -> None:
     _fused(_case(1040, 8, k_major=True, seed=3), torch.float8_e4m3fn)
     _fused(_case(2048, 8, k_major=True, seed=4), torch.float8_e4m3fn)

@@ -111,7 +111,6 @@ def _mla_absorb_rope_launch_metadata(grid, kernel, args):
 @triton.jit(
     launch_metadata=_mla_absorb_rope_launch_metadata,
     do_not_specialize=["num_tokens"],
-    do_not_specialize_on_alignment=["positions_ptr"],
 )
 def _mla_absorb_rope_set_kv_buffer_kernel(
     q_rope_ptr,

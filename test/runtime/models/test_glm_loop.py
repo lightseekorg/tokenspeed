@@ -913,6 +913,7 @@ def test_replay_gathers_the_new_positions(breakable):
                 memory_saver_adapter=TorchMemorySaverAdapter.create(
                     False, device="cuda"
                 ),
+                run_segments_while_capturing=True,
             )
             with graph:
                 forward(first)
@@ -920,6 +921,8 @@ def test_replay_gathers_the_new_positions(breakable):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool):
                 forward(first)
+        # The next capture finds this graph's values in the pool.
+        graph.replay()
         graphs.append((first, graph))
     # The graphs share a pool, and an eager forward runs between the replays.
     generator = torch.Generator("cuda").manual_seed(0)

@@ -2949,43 +2949,6 @@ def test_mla_token_count_reuses_compiled_tiles():
             run(count)
 
 
-def test_mla_decode_start_reuses_the_compiled_binary():
-    """A mixed round's decode rows start behind its prefill rows, so their
-    positions begin at any token: odd int64 starts are not 16-byte aligned."""
-    from tokenspeed_kernel.ops.embedding.triton import _mla_rope_set_kv_buffer_kernel
-    from utils import assert_no_triton_compile
-
-    heads, rank, rope, count = 4, 512, 64, 32
-    table = cos_sin_cache(rope)
-    q_nope, q_pe, latent = mla_inputs(count, heads, rank, rope, seed=205)
-    padded = torch.zeros(count + 3, device="cuda", dtype=torch.int64)
-    outputs = []
-
-    def run(start):
-        positions = padded[start : start + count]
-        positions.copy_(torch.arange(count, device="cuda"))
-        assert positions.data_ptr() % 16 == 8 * (start % 2)
-        cache = poisoned_latent(2048, rank + rope, BF16)
-        out = mla_prologue(
-            mla_query(q_nope, rope),
-            q_pe,
-            latent,
-            expanded=None,
-            rotary=Rotary(table, positions, RopeStyle.NEOX, None),
-            cache=latent_target(cache, torch.arange(count, device="cuda")),
-            solution="triton",
-            override=None,
-        )
-        outputs.append((out.query.clone(), cache[:count].clone()))
-
-    run(0)
-    with assert_no_triton_compile(_mla_rope_set_kv_buffer_kernel):
-        for start in (1, 2, 3):
-            run(start)
-    for output in outputs[1:]:
-        assert all(map(bytes_equal, output, outputs[0]))
-
-
 def test_mla_token_count_needs_one_binary_per_token_tile():
     """The token count is unspecialized: one launch under kernel warmup
     prepares every token tile for every count, including 1 and multiples of

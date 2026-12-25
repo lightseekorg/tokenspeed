@@ -234,7 +234,9 @@ class GlmLoopRopeRows:
     gathered once from the forward's T/H/W positions, and the table row of
     each token. Slicing the tokens slices ``rows`` only.
 
-    A frozen dataclass: the breakable graph rebinds its tensors.
+    A frozen dataclass: the breakable graph rebinds its tensors. Its breaks index
+    with ``rows``, so a capture must run its segments
+    (``run_segments_while_capturing``).
     """
 
     rows: torch.Tensor
@@ -641,10 +643,13 @@ class GlmLoopModel(GlmMoeDsaModel):
         hidden = self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         residual = None
         idle = ctx.forward_mode.is_idle()
-        num_rows = positions.shape[-1]
-        positions = self.layers[0].self_attn.layer_positions(positions, ctx)
+        # Layer 0 answers for all: ``get_rope`` and ``_glm_loop_rotary`` give
+        # layers of one config the same rotary embeddings.
+        layer_positions = self.layers[0].self_attn.layer_positions(positions, ctx)
         for layer_id in range(self.core_start):
-            hidden, residual = self.layers[layer_id](positions, hidden, ctx, residual)
+            hidden, residual = self.layers[layer_id](
+                layer_positions, hidden, ctx, residual
+            )
 
         selection = []
         entry = None
@@ -667,7 +672,7 @@ class GlmLoopModel(GlmMoeDsaModel):
                     repeat_layer = self.layers[self.core_start].self_attn.loop_attn[0]
                     window = _loop_window(
                         ctx,
-                        num_rows,
+                        positions.shape[-1],
                         topk.prefill,
                         repeat_layer,
                         self.window,
@@ -677,11 +682,11 @@ class GlmLoopModel(GlmMoeDsaModel):
                 normed = not idle and layer_id == self.core_start
                 if cycle == 0:
                     visit = layer.forward_normed if normed else layer
-                    hidden, residual = visit(positions, hidden, ctx, residual)
+                    hidden, residual = visit(layer_positions, hidden, ctx, residual)
                     selection.append((topk.prefill, topk.decode))
                 else:
                     hidden, residual = layer.forward_repeat(
-                        positions,
+                        layer_positions,
                         hidden,
                         ctx,
                         residual,
@@ -693,14 +698,18 @@ class GlmLoopModel(GlmMoeDsaModel):
 
         coda = self.layers[self.core_end]
         if idle:
-            hidden, residual = coda(positions, hidden, ctx, residual)
+            hidden, residual = coda(layer_positions, hidden, ctx, residual)
         else:
             hidden, residual, _ = self._cross_loop_boundary(
                 self.core_end - 1, self.core_end, hidden, residual, ctx, entry, logits
             )
-            hidden, residual = coda.forward_normed(positions, hidden, ctx, residual)
+            hidden, residual = coda.forward_normed(
+                layer_positions, hidden, ctx, residual
+            )
         for layer_id in range(self.core_end + 1, len(self.layers)):
-            hidden, residual = self.layers[layer_id](positions, hidden, ctx, residual)
+            hidden, residual = self.layers[layer_id](
+                layer_positions, hidden, ctx, residual
+            )
         hidden, _ = self.layers[-1].comm_manager.final_norm(
             hidden, residual, ctx, self.norm
         )
