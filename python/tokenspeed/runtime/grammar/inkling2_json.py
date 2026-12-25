@@ -29,8 +29,9 @@ import dataclasses
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from transformers import PreTrainedTokenizerBase
-
+    from tokenspeed.runtime.configs.protocols import (
+        TokenizerLike as PreTrainedTokenizerBase,
+    )
     from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer
 
 _INKLING_CONTROL_TOKENS = (

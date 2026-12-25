@@ -106,7 +106,7 @@ from tokenspeed.runtime.utils.cuda_stream import StreamFork as _StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig as _PretrainedConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as _PretrainedConfig
 
 
 _longcat_logger = get_colorful_logger(__name__)

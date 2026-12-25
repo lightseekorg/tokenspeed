@@ -1889,7 +1889,10 @@ def test_gdp_prefill_chunk_plans_leave_zero_ordinary_bytes_after_release():
 
 
 def _check_gated_residual_workspace_on_cuda():
-    _check_gated_residual_workspace(2048, 256, (1, 33))
+    rows = (
+        (1, 33, 192, 576) if torch.cuda.get_device_capability() == (10, 7) else (1, 33)
+    )
+    _check_gated_residual_workspace(2048, 256, rows)
 
 
 def _check_wide_gated_residual_workspace_on_cuda():

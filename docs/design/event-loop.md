@@ -2228,7 +2228,7 @@ For orientation, one `EventLoop::round`:
    `dispatch_prefetch` (advancing L3/Disk/Peer Host-tier prefetching through
    the same single policy without planning a forward or device cache ops) and
    poll transfers, yielding briefly in `wait_for_head_forward` (opening a peer
-   progress window when copies are clear) when the round produced no other
+   progress window) when the round produced no other
    work. Otherwise plan
    (`next_execution_plan`), count its cache ops, finish the
    requests the plan aborted (`plan.aborts`: a capacity retraction whose
@@ -2267,7 +2267,9 @@ For orientation, one `EventLoop::round`:
    a source may be re-granted and zeroed by this very plan -- or re-granted
    as another group's copy destination, which the arena writes only after
    every pair reading those byte ranges; a destination is never zeroed;
-   no op id, no ACK), then
+   no op id or ACK for private copies, while with peers lone-request
+   compaction destinations are acknowledged by the plan's
+   `state_commit_fence`), then
    page zeroing (the new owner's sanitization of the fresh pages nothing
    fills whole: a copy destination and a block a remote landing fills are
    left out), then the Device-bound copies
@@ -2801,8 +2803,10 @@ KV arrival is measured separately.
 ## Recurrent-state materialization feedback
 
 Retained KDA and GDN histories use scheduler cache operations for retraction
-folds. The data plane records `StateCommitDone` after the fold, and peer
-exports wait on this acknowledgment for the affected State pages.
+folds, and lone-request compaction attaches its relocated Device copy
+destinations to the same plan `state_commit_fence`. The data plane records
+`StateCommitDone` on the execution stream behind the folds and device
+copies, and peer exports wait on this acknowledgment for the affected pages.
 
 For single-round GDN replay, the data plane retires snapshot and abort slots
 before running the corresponding plan. Releases use the same forward queue
@@ -2818,7 +2822,7 @@ the latest issued fence.
 
 A registered TP8/KVP8 replica has a private CPU mesh for peer progress. While the
 control thread waits in forward execution, completion, or attention-DP agreement,
-it can lend the scheduler to the peer worker when device copies are clear. Each
+it can lend the scheduler to the peer worker. Each
 member reports its scheduler round, wait site and forward sequence on that mesh.
 Only a matching window on every member permits a protocol step. The ordinary
 replica round also advances the same state machine and delivers its events to

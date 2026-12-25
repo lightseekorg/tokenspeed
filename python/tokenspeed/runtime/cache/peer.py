@@ -48,10 +48,10 @@ from tokenspeed.runtime.cache.l3.identity import L3_RUNTIME_COMPAT
 
 if TYPE_CHECKING:
     from tokenspeed_engine.scheduler import PeerConfig
-    from transformers import PretrainedConfig
 
     from tokenspeed.runtime.cache.host_storage import HostCacheStorage
     from tokenspeed.runtime.cache.transfer.layout import CacheGroupLayout
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
     from tokenspeed.runtime.plugins.registry import PeerHostRegionPlanner
 
 # Maximum number of offers pinned at once on each holder member.

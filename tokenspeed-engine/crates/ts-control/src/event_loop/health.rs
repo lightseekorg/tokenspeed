@@ -692,7 +692,6 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     }
 
     /// Frozen and cancelled rounds can still owe a peer a padding forward.
-    /// Allowing the gather to unlock is independent of the device copy fence.
     pub(super) fn pad_round(
         &mut self,
         stop: &mut bool,
@@ -704,11 +703,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let padding = dp.as_ref().filter(|dp| resident && dp.idle_forward);
         if let Some(dp) = padding {
             let data_plane = &mut self.data_plane;
-            if self.copies_confirmed_at.is_none() {
-                ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.idle_forward(dp))?;
-            } else {
-                data_plane.idle_forward(dp)?;
-            }
+            ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.idle_forward(dp))?;
         }
         self.note_forward(padding.is_some(), dp.as_ref().is_some_and(|d| d.probe_only))?;
         Ok(padding.is_some())
@@ -735,13 +730,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
     }
 
-    pub(super) fn complete_liveness(&mut self, copies_clear: bool) -> Result<(), LoopError> {
+    pub(super) fn complete_liveness(&mut self) -> Result<(), LoopError> {
         let data_plane = &mut self.data_plane;
-        let completed_at = if copies_clear {
-            ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete_idle_forward())?
-        } else {
-            data_plane.complete_idle_forward()?
-        };
+        let completed_at =
+            ArcMutexGuard::unlocked(&mut self.scheduler, || data_plane.complete_idle_forward())?;
         let h = self.health.as_mut().expect("local liveness intent");
         h.record_step(true, completed_at);
         Ok(())

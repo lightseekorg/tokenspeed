@@ -1239,7 +1239,11 @@ Re-placing within its own parent, whose free or clearable slot is in another
 bucket, keeps the free block there as well, whatever the order. A published
 block's index entry moves onto the copy
 (`PrefixCacheIndex::Relocate`) with its key, epochs, boundary kind, session
-and boundary-tree hold, so no hash, KV event or tree node changes. A page or
+and boundary-tree hold, so no hash, KV event or tree node changes. With peers
+configured, compaction copy destinations join the plan's `state_commit_fence`,
+so `PinPeerOffer` refuses those Device pages until every replica member
+acknowledges `cache::StateCommitDone` on the execution stream behind the
+copies. A page or
 tail block the probe hit moves the same way, and the retry's private copy of a
 moved tail block reads where the block was: the plan's copies compose (§5). At
 most one tail block moves per compaction — two whose copies land on each
@@ -1537,8 +1541,10 @@ split then refuses is aborted, but the publication stands and still needs
 the fold. A block the publication swapped for another request's equal entry
 is left out. Local readers order behind the fold on the device, but a peer
 does not: with peers, the slot-1 blocks this publication put into the index
-for a decoded victim join the plan's `state_commit_fence`, and
-`PinPeerOffer` refuses them until `cache::StateCommitDone`.
+for a decoded victim (alongside any lone-request compaction copy destinations,
+§1.4) join the plan's `state_commit_fence`, and
+`PinPeerOffer` refuses them until `cache::StateCommitDone` acknowledges the
+execution stream behind the folds and device copies.
 
 The split plans the L2 leg before anything is acquired or evicted for it. The
 slots to copy are grouped by boundary (a content hash, with every group's slot
