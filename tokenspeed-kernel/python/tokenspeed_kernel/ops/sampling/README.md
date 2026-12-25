@@ -107,7 +107,7 @@ holds little mass.)
    signs of zero use the same key bits so ties match the sampler's float
    comparison.
 2. Per row: the total mass, then each block's first 4 candidates and, if their
-   mass can reach the target, all 32. Every token above the highest
+   mass cannot reach the target, all 32. Every token above the highest
    last-candidate key of any block is a candidate, so the candidates above
    that key are the row's exact top ranks. A candidate set whose mass cannot
    reach the target is not sorted.
