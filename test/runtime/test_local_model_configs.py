@@ -23,6 +23,8 @@
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
@@ -73,17 +75,49 @@ def test_kimi_configs_use_local_deepseek_v3_text_config():
     assert nested.hidden_size == 128
 
 
-def test_nemotron_config_accepts_legacy_and_current_layer_names():
+def test_nemotron_config_accepts_legacy_and_current_layer_names(tmp_path):
     legacy = NemotronHConfig(hybrid_override_pattern="M*E")
     assert legacy.block_types == ["mamba", "attention", "moe"]
+    assert legacy.layer_types == ["mamba", "attention", "moe"]
     assert legacy.hybrid_override_pattern == "M*E"
     assert legacy.num_hidden_layers == 3
 
     current = NemotronHConfig(
-        layers_block_type=["linear_attention", "full_attention", "mlp"]
+        layers_block_type=["linear_attention", "full_attention", "mlp"],
+        layer_types=["mamba"],
     )
     assert current.block_types == ["mamba", "attention", "mlp"]
+    assert current.layer_types == ["linear_attention", "full_attention", "mlp"]
+    assert "layer_types" not in current.__dict__
     assert current.cache_layer_ids == [0, 1, None]
+
+    current.save_pretrained(tmp_path)
+
+    current.update({"layer_types": ["attention", "mlp"]})
+    assert current.layers_block_type == ["attention", "mlp"]
+    assert current.block_types == ["attention", "mlp"]
+    assert current.num_hidden_layers == 2
+    assert current.cache_layer_ids == [0, None]
+
+
+def test_nemotron_config_rejects_invalid_layer_types():
+    with pytest.raises(ValueError, match="invalid types"):
+        NemotronHConfig(layers_block_type=["mamba", "bogus"])
+
+    with pytest.raises(ValueError, match="invalid types"):
+        NemotronHConfig(
+            num_nextn_predict_layers=1,
+            mtp_layers_block_type=["attention", "bogus"],
+        )
+
+    with pytest.raises(ValueError, match="must be a list"):
+        NemotronHConfig(layers_block_type="M*")
+
+    with pytest.raises(ValueError, match="must be a list"):
+        NemotronHConfig(
+            num_nextn_predict_layers=1,
+            mtp_layers_block_type="*E",
+        )
 
 
 def test_minimax_text_config_maps_legacy_sparse_fields():

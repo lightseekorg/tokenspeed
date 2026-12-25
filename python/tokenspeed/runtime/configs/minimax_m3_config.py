@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: MIT AND Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 LightSeek Foundation
+# SPDX-FileCopyrightText: Copyright 2026 the MiniMax AI Team and HuggingFace Team
+#
 # Copyright (c) 2026 LightSeek Foundation
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -26,7 +30,12 @@ from transformers.configuration_utils import PretrainedConfig
 
 
 class MiniMaxM3VLTextConfig(PretrainedConfig):
-    """MiniMax-M3 text configuration used by the sparse attention model."""
+    """MiniMax-M3 text configuration used by the sparse attention model.
+
+    Subclasses must define an explicit ``__init__`` calling ``super().__init__``;
+    otherwise ``PretrainedConfig.__init_subclass__`` generates a dataclass
+    ``__init__`` that skips ``MiniMaxM3VLTextConfig.__init__`` and its defaults.
+    """
 
     model_type = "minimax_m3_vl_text"
     keys_to_ignore_at_inference = ["past_key_values"]

@@ -33,6 +33,8 @@ from tokenspeed.runtime.configs.deepseek_v3_config import DeepseekV3Config
 class KimiK2Config(DeepseekV3Config):
     model_type = "kimi_k2"
 
+    # PretrainedConfig.__init_subclass__ generates a dataclass __init__ for
+    # subclasses without one, which would skip DeepseekV3Config.__init__.
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
 

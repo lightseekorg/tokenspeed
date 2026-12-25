@@ -18,20 +18,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Type-only protocols for model configuration and tokenizer objects."""
+"""Type aliases for model configuration and tokenizer objects."""
 
-from typing import Any, Protocol
+from typing import Any, TypeAlias
 
+ConfigLike: TypeAlias = Any
+TokenizerLike: TypeAlias = Any
 
-class ConfigLike(Protocol):
-    """Structural type for a model configuration object."""
-
-    model_type: str
-
-    def __getattr__(self, name: str) -> Any: ...
-
-
-class TokenizerLike(Protocol):
-    """Structural type for a tokenizer object."""
-
-    def __getattr__(self, name: str) -> Any: ...
+__all__ = ["ConfigLike", "TokenizerLike"]

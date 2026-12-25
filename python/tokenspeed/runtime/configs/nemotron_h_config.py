@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: MIT AND Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 LightSeek Foundation
+# SPDX-FileCopyrightText: Copyright 2024-2025 NVIDIA Corporation and The HuggingFace Inc. team
+#
 # Copyright (c) 2026 LightSeek Foundation
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -42,10 +46,18 @@ _BLOCK_TYPE_ALIASES = {"linear_attention": "mamba", "full_attention": "attention
 
 
 class NemotronHConfig(PretrainedConfig):
-    """Nemotron-H configuration with dense cache-layer numbering."""
+    """Nemotron-H configuration with dense cache-layer numbering.
+
+    Subclasses must define an explicit ``__init__`` calling ``super().__init__``;
+    otherwise ``PretrainedConfig.__init_subclass__`` generates a dataclass
+    ``__init__`` that skips ``NemotronHConfig.__init__`` and its defaults.
+    """
 
     model_type = "nemotron_h"
-    attribute_map = {"num_local_experts": "n_routed_experts"}
+    attribute_map = {
+        "layer_types": "layers_block_type",
+        "num_local_experts": "n_routed_experts",
+    }
     keys_to_ignore_at_inference = ["past_key_values"]
 
     def __init__(
@@ -126,8 +138,10 @@ class NemotronHConfig(PretrainedConfig):
         if "mamba_chunk_size" in kwargs:
             chunk_size = kwargs.pop("mamba_chunk_size")
 
-        if layers_block_type is None and "layer_types" in kwargs:
-            layers_block_type = kwargs.pop("layer_types")
+        if "layer_types" in kwargs:
+            layer_types = kwargs.pop("layer_types")
+            if layers_block_type is None:
+                layers_block_type = layer_types
         if "hybrid_override_pattern" in kwargs:
             pattern = kwargs.pop("hybrid_override_pattern")
             if layers_block_type is None:
@@ -147,7 +161,9 @@ class NemotronHConfig(PretrainedConfig):
 
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
-        self.layers_block_type = layers_block_type
+        # Assign layers_block_type after super().__init__ so PretrainedConfig.__init__'s
+        # bound validate_layer_type() does not see "mlp" via the layer_types alias.
+        self.layers_block_type = None
         self.tie_word_embeddings = tie_word_embeddings
         self.use_cache = use_cache
         self.num_logits_to_keep = num_logits_to_keep
@@ -201,6 +217,8 @@ class NemotronHConfig(PretrainedConfig):
         self.hidden_dropout = hidden_dropout
         self.rescale_prenorm_residual = rescale_prenorm_residual
         super().__init__(**kwargs)
+        self.layers_block_type = layers_block_type
+        self.validate_layer_type()
 
     @property
     def block_types(self) -> list[str]:
@@ -245,6 +263,13 @@ class NemotronHConfig(PretrainedConfig):
         pattern_mapping = {"M": "mamba", "E": "moe", "*": "attention", "-": "mlp"}
         return [pattern_mapping[char] for char in pattern]
 
+    def validate(self) -> None:
+        self.validate_layer_type()
+        for validator in getattr(PretrainedConfig, "__class_validators__", ()):
+            if validator.__name__ == "validate_layer_type":
+                continue
+            validator(self)
+
     def validate_layer_type(self) -> None:
         if not isinstance(self.layers_block_type, list):
             raise ValueError(
@@ -265,14 +290,20 @@ class NemotronHConfig(PretrainedConfig):
                 f"`layers_block_type` contains invalid types: {invalid}. "
                 f"Must be one of: {valid_types}"
             )
-        if self.num_nextn_predict_layers > 0 and not all(
-            block_type in valid_types for block_type in self.mtp_layers_block_type
-        ):
-            invalid = set(self.mtp_layers_block_type) - valid_types
-            raise ValueError(
-                f"`mtp_layers_block_type` contains invalid types: {invalid}. "
-                f"Must be one of: {valid_types}"
-            )
+        if self.num_nextn_predict_layers > 0:
+            if not isinstance(self.mtp_layers_block_type, list):
+                raise ValueError(
+                    "`mtp_layers_block_type` must be a list of strings. "
+                    f"Got type: {type(self.mtp_layers_block_type)}"
+                )
+            if not all(
+                block_type in valid_types for block_type in self.mtp_layers_block_type
+            ):
+                invalid = set(self.mtp_layers_block_type) - valid_types
+                raise ValueError(
+                    f"`mtp_layers_block_type` contains invalid types: {invalid}. "
+                    f"Must be one of: {valid_types}"
+                )
 
     @property
     def cache_layer_ids(self) -> list[int | None]:

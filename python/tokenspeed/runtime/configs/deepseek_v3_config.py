@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: MIT AND Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 LightSeek Foundation
+# SPDX-FileCopyrightText: Copyright 2025 bzantium and the HuggingFace Inc. team
+#
 # Copyright (c) 2026 LightSeek Foundation
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -24,6 +28,13 @@ from transformers import PretrainedConfig
 
 
 class DeepseekV3Config(PretrainedConfig):
+    """DeepSeek-V3 configuration.
+
+    Subclasses must define an explicit ``__init__`` calling ``super().__init__``;
+    otherwise ``PretrainedConfig.__init_subclass__`` generates a dataclass
+    ``__init__`` that skips ``DeepseekV3Config.__init__`` and its defaults.
+    """
+
     model_type = "deepseek_v3"
     keys_to_ignore_at_inference = ["past_key_values"]
     attribute_map = {
