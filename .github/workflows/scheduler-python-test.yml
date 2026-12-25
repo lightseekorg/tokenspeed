@@ -35,5 +35,10 @@ jobs:
           sudo apt-get install -y cmake ninja-build
           python -m pip install -e 'tokenspeed-scheduler[test]'
 
+      - name: Check standalone scheduler instrumentation
+        run: |
+          time python tokenspeed-scheduler/tests/check_scheduler_instrumentation.py \
+            standalone tokenspeed-scheduler/build/*/
+
       - name: Run scheduler Python tests
         run: python -m pytest tokenspeed-scheduler/python/tests
