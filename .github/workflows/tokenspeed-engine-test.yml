@@ -118,8 +118,11 @@ jobs:
 
       - name: Check embedded scheduler instrumentation
         run: |
+          # Cargo can put the hash under the crate name or append it to the name.
+          shopt -s nullglob
+          build="${CARGO_TARGET_DIR:-target}/release/build"
           time python ../tokenspeed-scheduler/tests/check_scheduler_instrumentation.py \
-            embedded "${CARGO_TARGET_DIR:-target}"/release/build/tokenspeed-scheduler-*/out/build
+            embedded "$build"/tokenspeed-scheduler/*/out/build "$build"/tokenspeed-scheduler-*/out/build
 
       - name: Check the wheel license
         run: |
