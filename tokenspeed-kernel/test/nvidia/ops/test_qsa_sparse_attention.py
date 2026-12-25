@@ -1967,25 +1967,6 @@ def test_qsa_sparse_attention_blackwell_fp8_prefix_ends_at_last_valid_tile(
     assert torch.count_nonzero(output[:, -1]) == 0
 
 
-def test_sm107_fp8_eight_heads_per_kv_limits_small_grid_splits():
-    if current_platform().arch_version != ArchVersion(10, 7):
-        pytest.skip("requires SM107")
-    from tokenspeed_kernel.thirdparty.cute_dsl.qsa_sparse import _configuration
-
-    for kv_heads in (1, 2):
-        config = _configuration(
-            8 // kv_heads,
-            8 * kv_heads,
-            kv_heads,
-            4,
-            False,
-            212,
-            torch.cuda.current_device(),
-            prefill=False,
-        )
-        assert config[2] == 4
-
-
 @pytest.mark.parametrize("kv_heads", [1, 2])
 @pytest.mark.parametrize("cache_dtype", [torch.float8_e4m3fn, torch.bfloat16])
 def test_sm107_qsa_eight_heads_per_kv_decode(device, kv_heads, cache_dtype):
@@ -2573,33 +2554,39 @@ def test_qsa_sparse_attention_blackwell_output_tiling(
 
 
 @pytest.mark.parametrize(
-    ("sm_count", "rows", "expected"),
+    ("sm_count", "rows", "q_heads", "kv_heads", "width", "expected"),
     [
+        # Eight heads per KV head use at most four splits even on tiny grids.
+        (212, 4, 16, 2, 4, (8, 4, 1)),
+        (212, 8, 8, 1, 4, (8, 4, 1)),
         # 212 SMs (SM107). At 32, 64, 128, 256 and 512 rows these are the
         # fastest of tile 8/16, splits 1/2/4/8 and rows/CTA 1/2 measured with
         # 2048 selected slots per row; 105/106 rows straddle the former
         # one-tile-per-SM threshold. 8 rows takes the shared small-grid split
         # (4), 0.9 us behind the former tile 8 with four splits.
-        (212, 8, (16, 4, 1)),
-        (212, 32, (16, 2, 1)),
-        (212, 64, (16, 1, 1)),
-        (212, 105, (16, 1, 1)),
-        (212, 106, (16, 1, 1)),
-        (212, 128, (16, 2, 1)),
-        (212, 256, (16, 1, 1)),
-        (212, 512, (16, 1, 1)),
+        (212, 8, 24, 2, 1, (16, 4, 1)),
+        (212, 32, 24, 2, 1, (16, 2, 1)),
+        (212, 64, 24, 2, 1, (16, 1, 1)),
+        (212, 105, 24, 2, 1, (16, 1, 1)),
+        (212, 106, 24, 2, 1, (16, 1, 1)),
+        (212, 128, 24, 2, 1, (16, 2, 1)),
+        (212, 256, 24, 2, 1, (16, 1, 1)),
+        (212, 512, 24, 2, 1, (16, 1, 1)),
         # 152 SMs (SM100/SM103): tile16 at every size, large grids by waves.
-        (152, 8, (16, 4, 1)),
-        (152, 72, (16, 1, 1)),
-        (152, 288, (16, 1, 1)),
+        (152, 8, 24, 2, 1, (16, 4, 1)),
+        (152, 72, 24, 2, 1, (16, 1, 1)),
+        (152, 288, 24, 2, 1, (16, 1, 1)),
     ],
 )
 def test_qsa_sparse_attention_blackwell_fp8_tile_and_grid(
     sm_count: int,
     rows: int,
+    q_heads: int,
+    kv_heads: int,
+    width: int,
     expected: tuple[int, int, int],
 ) -> None:
-    """24q/2kv FP8 decode picks its head tile, KV splits and rows/CTA by grid size."""
+    """FP8 decode picks its head tile, KV splits and rows/CTA by grid size."""
     if current_platform().arch_version not in (
         ArchVersion(10, 0),
         ArchVersion(10, 3),
@@ -2609,7 +2596,14 @@ def test_qsa_sparse_attention_blackwell_fp8_tile_and_grid(
     import tokenspeed_kernel.thirdparty.cute_dsl.qsa_sparse as sparse_module
 
     head_tile, _, kv_splits, query_rows_per_cta = sparse_module._configuration(
-        rows, 24, 2, 1, False, sm_count, torch.cuda.current_device(), prefill=False
+        rows,
+        q_heads,
+        kv_heads,
+        width,
+        False,
+        sm_count,
+        torch.cuda.current_device(),
+        prefill=False,
     )[:4]
     assert (head_tile, kv_splits, query_rows_per_cta) == expected
 

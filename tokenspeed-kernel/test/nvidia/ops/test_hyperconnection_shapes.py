@@ -182,35 +182,44 @@ def test_sm107_qwen_tiles_follow_one_round_capacity(
 
 
 @pytest.mark.parametrize(
-    "projection_rows,ctas,rows,tactic",
+    "hidden_size,lowrank,projection_rows,ctas,rows,tactic",
     [
         # 212 single CTAs: one streaming token tile takes 48 (324) or 40 (320).
-        (324, 212, 16, (16, 64, 16, 1)),
-        (324, 212, 32, (16, 64, 32, 1)),
-        (324, 212, 64, (16, 64, 64, 1)),
-        (324, 212, 65, (1, 64, 64, 16)),
-        (324, 212, 128, (1, 64, 64, 16)),
-        (324, 212, 192, (1, 64, 64, 16)),
-        (324, 212, 256, (1, 64, 64, 16)),
-        (324, 212, 257, (4, 64, 64, 1)),
-        (320, 212, 64, (16, 64, 64, 1)),
-        (320, 212, 65, (1, 64, 64, 16)),
-        (320, 212, 320, (1, 64, 64, 16)),
-        (320, 212, 321, (4, 64, 64, 1)),
+        (2560, 320, 324, 212, 16, (16, 64, 16, 1)),
+        (2560, 320, 324, 212, 32, (16, 64, 32, 1)),
+        (2560, 320, 324, 212, 64, (16, 64, 64, 1)),
+        (2560, 320, 324, 212, 65, (1, 64, 64, 16)),
+        (2560, 320, 324, 212, 128, (1, 64, 64, 16)),
+        (2560, 320, 324, 212, 192, (1, 64, 64, 16)),
+        (2560, 320, 324, 212, 256, (1, 64, 64, 16)),
+        (2560, 320, 324, 212, 257, (4, 64, 64, 1)),
+        (2560, 320, 320, 212, 64, (16, 64, 64, 1)),
+        (2560, 320, 320, 212, 65, (1, 64, 64, 16)),
+        (2560, 320, 320, 212, 320, (1, 64, 64, 16)),
+        (2560, 320, 320, 212, 321, (4, 64, 64, 1)),
+        # H2048 keeps N16 through 96 rows. Injection costs one more projection tile.
+        (2048, 256, 260, 212, 33, (16, 64, 64, 1)),
+        (2048, 256, 260, 212, 65, (4, 64, 16, 1)),
+        (2048, 256, 260, 212, 96, (4, 64, 16, 1)),
+        (2048, 256, 260, 212, 97, (1, 64, 64, 16)),
+        (2048, 256, 260, 212, 320, (1, 64, 64, 16)),
+        (2048, 256, 260, 212, 321, (4, 64, 64, 1)),
+        (2048, 256, 256, 212, 384, (1, 64, 64, 16)),
+        (2048, 256, 256, 212, 385, (4, 64, 64, 1)),
         # Smaller contexts keep the split-K tiles once streaming needs two rounds.
-        (324, 191, 192, (1, 64, 64, 16)),
-        (324, 191, 193, (4, 64, 64, 1)),
-        (324, 192, 193, (1, 64, 64, 16)),
-        (324, 95, 65, (8, 64, 64, 1)),
-        (324, 96, 65, (1, 64, 64, 16)),
-        (324, 96, 128, (1, 64, 64, 16)),
-        (324, 96, 129, (8, 64, 64, 1)),
-        (320, 79, 65, (8, 64, 64, 1)),
-        (320, 80, 128, (1, 64, 64, 16)),
+        (2560, 320, 324, 191, 192, (1, 64, 64, 16)),
+        (2560, 320, 324, 191, 193, (4, 64, 64, 1)),
+        (2560, 320, 324, 192, 193, (1, 64, 64, 16)),
+        (2560, 320, 324, 95, 65, (8, 64, 64, 1)),
+        (2560, 320, 324, 96, 65, (1, 64, 64, 16)),
+        (2560, 320, 324, 96, 128, (1, 64, 64, 16)),
+        (2560, 320, 324, 96, 129, (8, 64, 64, 1)),
+        (2560, 320, 320, 79, 65, (8, 64, 64, 1)),
+        (2560, 320, 320, 80, 128, (1, 64, 64, 16)),
     ],
 )
-def test_sm107_streaming_needs_two_token_tiles_in_one_round(
-    monkeypatch, projection_rows, ctas, rows, tactic
+def test_sm107_streaming_tile_boundaries(
+    monkeypatch, hidden_size, lowrank, projection_rows, ctas, rows, tactic
 ):
     _on_architecture(monkeypatch, ArchVersion(10, 7))
     monkeypatch.setattr(
@@ -218,31 +227,7 @@ def test_sm107_streaming_needs_two_token_tiles_in_one_round(
         "_cluster_capacity_hint",
         lambda index, stream, split_k: {1: ctas, 8: 22}[split_k],
     )
-    chosen = cute_fused._model_tactic(rows, 4, 2560, 320, projection_rows)
-    assert (*chosen[:3], chosen[9]) == tactic
-
-
-@pytest.mark.parametrize(
-    "projection_rows,rows,tactic",
-    [
-        (260, 33, (16, 64, 64, 1)),
-        (260, 65, (4, 64, 16, 1)),
-        (260, 96, (4, 64, 16, 1)),
-        (260, 97, (1, 64, 64, 16)),
-        (260, 320, (1, 64, 64, 16)),
-        (260, 321, (4, 64, 64, 1)),
-        (256, 384, (1, 64, 64, 16)),
-        (256, 385, (4, 64, 64, 1)),
-    ],
-)
-def test_sm107_h2048_tile_boundaries(monkeypatch, projection_rows, rows, tactic):
-    _on_architecture(monkeypatch, ArchVersion(10, 7))
-    monkeypatch.setattr(
-        cute_fused,
-        "_cluster_capacity_hint",
-        lambda index, stream, split_k: {1: 212, 8: 22}[split_k],
-    )
-    chosen = cute_fused._model_tactic(rows, 4, 2048, 256, projection_rows)
+    chosen = cute_fused._model_tactic(rows, 4, hidden_size, lowrank, projection_rows)
     assert (*chosen[:3], chosen[9]) == tactic
 
 

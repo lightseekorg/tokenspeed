@@ -56,8 +56,10 @@ _WORKSPACE_LOCK = threading.Lock()
 _WORKSPACE_REGION: Callable[[], AbstractContextManager[object]] = nullcontext
 _PROBE_SPLIT_K = 16
 _MAX_AUTO_TOKENS = 256
-# Automatic fused limits from paired SM107 runs with and without injection.
-_SM107_AUTO_TOKENS = {(4, 2560, 320): 448, (4, 2048, 256): 576}
+# (maximum automatic rows, minimum rows for one-round or streaming tiles).
+# At H2048, the generic N16 tile wins through 96 rows.
+_SM107_HC_ROW_LIMITS = {(4, 2560, 320): (448, 65), (4, 2048, 256): (576, 97)}
+_MAX_REGISTERED_ROWS = max(limit for limit, _ in _SM107_HC_ROW_LIMITS.values())
 _MAX_OVERRIDE_TOKENS = 1024
 _MAX_LAYOUT_BYTES = (1 << 31) - 1
 _PLANS = {}
@@ -294,16 +296,16 @@ def _capacity(compiled, kernel, device: torch.device, stream: CUstream):
     return _checked(cuda_driver.cuOccupancyMaxActiveClusters(function, config))
 
 
+_HC_S4_N16 = (4, 64, 16, 1, 1, 5, 32)
+_HC_S8_N32 = (8, 64, 32, 1, 1, 5, 32)
 # (first row, last row, generic tactic, tiles once S8 needs two rounds or None)
 _SM107_HC_ROW_TILES = (
-    (65, 96, (4, 64, 16, 1, 1, 5, 32), None),
+    (65, 96, _HC_S4_N16, None),
     (97, 192, (4, 64, 32, 1, 1, 5, 32), None),
     (193, None, (4, 128, 32, 1, 1, 4, 32), (4, 64, 64, 5)),
 )
 # (split_k, M_proj, B_mma, stages) of the one-round SM107 tiles.
 _SM107_HC_ONE_ROUND_TILES = (8, 64, 64, 5)
-# Generic tactic that SM107 runs as split-K 16 at 17-64 rows.
-_SM107_S16_GENERIC = (8, 64, 32, 1, 1, 5, 32)
 # Streaming (split_k, M_proj, B_mma, max Down stages); 16 groups imply S1 and M64.
 _SM107_HC_STREAM_TILES = (1, 64, 64, 5)
 _SM107_HC_STREAM_GROUPS = 16
@@ -350,9 +352,9 @@ def _tactic(rows: int, projection_rows: int):
     if rows <= 16:
         return 16, 64, 8 if rows <= 8 else 16, 1, 1, 5, 32
     if rows <= 32:
-        return 8, 64, 32, 1, 1, 5, 32
+        return _HC_S8_N32
     if rows <= 96:
-        return 4, 64, 16, 1, 1, 5, 32
+        return _HC_S4_N16
     if rows <= 192:
         return 4, 64, 32, 1, 1, 5, 32
     return 4, 128, 32, 1, 1, 4, 32
@@ -815,48 +817,34 @@ def _model_tactic(
     wide_native = (
         hc_count == 4 and hidden_size == 8192 and lowrank == 1024 and 65 <= rows <= 256
     )
-    split_k, m, n, lp, lb, stages, f = _tactic(rows, projection_rows)
-    dims = (hc_count, hidden_size, lowrank)
-    sm107_tiles = (
-        dims in _SM107_AUTO_TOKENS
-        and current_platform().arch_version == ArchVersion(10, 7)
+    tactic = _tactic(rows, projection_rows)
+    measured_limit, sm107_large_start = _measured_row_limits(
+        hc_count, hidden_size, lowrank
     )
-    if (
-        (dims == (4, 2560, 320) or sm107_tiles)
-        and 32 < rows <= 64
-        and (split_k, m, n, lp, lb, stages, f) == (4, 64, 16, 1, 1, 5, 32)
-    ):
-        # S8/N32 keeps this model's token groups in one resident round.
-        split_k, n = 8, 32
+    # Only replace the generic tactic of a range, preserving forced tactics.
+    if measured_limit is not None and 32 < rows <= 64 and tactic == _HC_S4_N16:
+        tactic = _HC_S8_N32
+    split_k, m, n, lp, lb, stages, f = tactic
     streams = False
-    # For H2048, two streaming tiles cost more than the generic N16 at 65 to 96 rows.
-    if sm107_tiles and not (hidden_size == 2048 and 65 <= rows <= 96):
-        # Only the generic tactic of a range is replaced, not a forced one.
-        generic_tactic = (
-            16 < rows <= 64 and (split_k, m, n, lp, lb, stages, f) == _SM107_S16_GENERIC
-        )
-        if generic_tactic:
-            # Both projections fit in the six resident 16-CTA clusters.
-            split_k, n = 16, 32 if rows <= 32 else 64
+    if sm107_large_start is not None and 16 < rows <= 64 and tactic == _HC_S8_N32:
+        # Both projections fit in the six resident 16-CTA clusters.
+        split_k, n = 16, 32 if rows <= 32 else 64
+    elif sm107_large_start is not None and rows >= sm107_large_start:
         for first, last, generic, otherwise in _SM107_HC_ROW_TILES:
-            if (
-                first <= rows
-                and (last is None or rows <= last)
-                and (split_k, m, n, lp, lb, stages, f) == generic
-            ):
-                generic_tactic = True
-                one_round = _SM107_HC_ONE_ROUND_TILES
-                if rows <= _one_round_rows(projection_rows, *one_round[:3], 1, 1):
-                    split_k, m, n, stages = one_round
-                elif otherwise is not None:
-                    split_k, m, n, stages = otherwise
-                break
-        streams = generic_tactic and _streams_in_one_round(
-            rows, hc_count, hidden_size, lowrank, projection_rows
-        )
-        if streams:
-            # Up then waits per activation K tile instead of one global READY.
-            split_k, m, n, stages = _SM107_HC_STREAM_TILES
+            if rows < first or (last is not None and rows > last) or tactic != generic:
+                continue
+            streams = _streams_in_one_round(
+                rows, hc_count, hidden_size, lowrank, projection_rows
+            )
+            one_round = _SM107_HC_ONE_ROUND_TILES
+            if streams:
+                # Up waits per activation K tile instead of one global READY.
+                split_k, m, n, stages = _SM107_HC_STREAM_TILES
+            elif rows <= _one_round_rows(projection_rows, *one_round[:3], 1, 1):
+                split_k, m, n, stages = one_round
+            elif otherwise is not None:
+                split_k, m, n, stages = otherwise
+            break
     if projection_rows > 6 * m:
         # Four-CTA clusters expose more Up output work at the resident limit.
         # Keep enough independent projection tiles while buffering their K loop.
@@ -1021,12 +1009,22 @@ def _down_tactic(
     return split_k, m, n, lp, lb, down_stages, f, pin, reuse
 
 
-def _automatic_token_limit(hc_count: int, hidden_size: int, lowrank: int) -> int:
+def _measured_row_limits(
+    hc_count: int, hidden_size: int, lowrank: int
+) -> tuple[int | None, int | None]:
+    """Return the measured automatic limit and the first large SM107 tile row."""
+    dims = (hc_count, hidden_size, lowrank)
     if current_platform().arch_version == ArchVersion(10, 7):
-        return _SM107_AUTO_TOKENS.get(
-            (hc_count, hidden_size, lowrank), _MAX_AUTO_TOKENS
-        )
-    return _MAX_AUTO_TOKENS
+        return _SM107_HC_ROW_LIMITS.get(dims, (None, None))
+    if dims == (4, 2560, 320):
+        # Earlier Blackwell parts keep S8/N32 and the original automatic limit.
+        return _MAX_AUTO_TOKENS, None
+    return None, None
+
+
+def _automatic_token_limit(hc_count: int, hidden_size: int, lowrank: int) -> int:
+    limit, _ = _measured_row_limits(hc_count, hidden_size, lowrank)
+    return _MAX_AUTO_TOKENS if limit is None else limit
 
 
 def prefers_fused_hc(
@@ -1049,14 +1047,13 @@ def prefers_fused_hc(
     Returns:
         Whether automatic selection supports this row count and geometry.
     """
-    limit = _automatic_token_limit(hc_count, hidden_size, lowrank)
-    if not 1 <= rows <= limit or not supports_fused_hc_shape(
-        hc_count, hidden_size, lowrank
-    ):
+    if rows < 1 or not supports_fused_hc_shape(hc_count, hidden_size, lowrank):
         return False
-    if limit > _MAX_AUTO_TOKENS or (hc_count, hidden_size, lowrank) == (4, 2560, 320):
-        # Use this geometry's measured tactics throughout the automatic range.
-        return True
+    measured_limit, _ = _measured_row_limits(hc_count, hidden_size, lowrank)
+    if measured_limit is not None:
+        return rows <= measured_limit
+    if rows > _MAX_AUTO_TOKENS:
+        return False
     projection_rows = lowrank + hc_count
     s, m, n, lp, lb, stages, f, pin, reuse, _ = _model_tactic(
         rows, hc_count, hidden_size, lowrank, projection_rows
@@ -1207,7 +1204,7 @@ if _AVAILABLE:
         traits={
             # Batch size selects a CTA tactic, not a separate implementation.
             # Larger batches use the GEMM/Triton path to avoid fused regressions.
-            "num_tokens": frozenset(range(1, max(_SM107_AUTO_TOKENS.values()) + 1)),
+            "num_tokens": frozenset(range(1, _MAX_REGISTERED_ROWS + 1)),
             "fused_shape_supported": frozenset({True}),
             "fused_workload_supported": frozenset({True}),
             "contiguous": frozenset({True}),
