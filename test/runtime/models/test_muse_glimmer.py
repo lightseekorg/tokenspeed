@@ -204,7 +204,12 @@ def reference_logits(
     return cap * torch.tanh(logits / cap)
 
 
-def build_model(raw: dict, device: str):
+def prompt_ids(raw: dict, tokens: int) -> torch.Tensor:
+    vocab = raw["text_config"]["vocab_size"]
+    return torch.randint(vocab, (tokens,), generator=torch.Generator().manual_seed(1))
+
+
+def build_model(raw: dict, device: str, mapping=None):
     from tokenspeed.runtime.configs.muse_glimmer_config import MuseGlimmerConfig
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
@@ -215,35 +220,47 @@ def build_model(raw: dict, device: str):
     config = MuseGlimmerConfig(**copy.deepcopy(raw))
     with set_default_torch_dtype(torch.bfloat16), torch.device(device):
         return MuseGlimmerForConditionalGeneration(
-            config, Mapping(rank=0, world_size=1), quant_config=None
+            config, mapping or Mapping(rank=0, world_size=1), quant_config=None
         )
 
 
 class CachedModel:
-    """The model on one GPU with the attention backend and KV pool it serves with."""
+    """One rank's model with the attention backend and KV pool it serves with.
 
-    def __init__(self, raw: dict, weights: dict[str, torch.Tensor], directory) -> None:
+    ``layout`` holds the parallelism arguments of the launch.
+    """
+
+    def __init__(
+        self,
+        raw: dict,
+        weights: dict[str, torch.Tensor],
+        directory,
+        rank: int = 0,
+        **layout,
+    ) -> None:
         from test.runtime.models.conftest import model_config, server_args
 
         from tokenspeed.runtime.layers.attention.registry import create_attn_components
         from tokenspeed.runtime.layers.paged_attention import bind_cache_groups
 
         (directory / "config.json").write_text(json.dumps(raw))
-        self.model = build_model(raw, "cuda")
-        self.model.load_weights(weights.items())
         # Each of the four cache groups gets its own pages; page 0 is reserved.
         pages = MAX_LEN // PAGE
-        args = server_args(
+        self.args = args = server_args(
             directory,
+            rank=rank,
             device="cuda",
             max_model_len=MAX_LEN,
             max_total_tokens=(1 + 4 * pages) * PAGE,
+            **layout,
         )
+        self.model = build_model(raw, "cuda", args.mapping)
+        self.model.load_weights(weights.items())
         build = create_attn_components(
             args,
             model_config(args),
-            gpu_id=0,
-            rank=0,
+            gpu_id=rank,
+            rank=rank,
             gpu_memory=1 << 30,
             enable_memory_saver=False,
             graph_reserve_bytes=0,
@@ -340,10 +357,7 @@ def weights(raw) -> dict[str, torch.Tensor]:
 
 @pytest.fixture(scope="module")
 def ids(raw) -> torch.Tensor:
-    vocab = raw["text_config"]["vocab_size"]
-    return torch.randint(
-        vocab, (2 * PAGE + 9,), generator=torch.Generator().manual_seed(1)
-    )
+    return prompt_ids(raw, 2 * PAGE + 9)
 
 
 @pytest.fixture(scope="module")
@@ -407,6 +421,30 @@ def test_loading_requires_every_language_tensor(raw, weights):
         model.load_weights({**weights, unknown: torch.zeros(128)}.items())
 
 
+@pytest.mark.parametrize("ranks", [2, 4, 8])
+def test_tensor_parallel_ranks_load_the_heads_they_serve(raw, ranks):
+    """With more ranks than KV heads, the ranks of one head's queries share it."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+
+    raw = copy.deepcopy(raw)
+    raw["text_config"].update(num_attention_heads=8, num_key_value_heads=2)
+    weights = checkpoint_weights(raw)
+    q, k, v, gate = (
+        weights[f"model.language_model.layers.0.self_attn.{name}_proj.weight"]
+        for name in ("q", "k", "v", "gate")
+    )
+    for rank in range(ranks):
+        mapping = Mapping(rank, ranks, attn_tp_size=ranks, dense_tp_size=ranks)
+        model = build_model(raw, "cpu", mapping)
+        model.load_weights(weights.items())
+        attention = model.model.layers[0].self_attn
+        queries = q.chunk(ranks)[rank], gate.chunk(ranks)[rank]
+        # Each KV head serves four consecutive query heads.
+        shared = (part.chunk(2)[2 * rank // ranks] for part in (k, v))
+        want = torch.cat([queries[0], *shared, queries[1]])
+        assert torch.equal(attention.qkv_proj.weight, want)
+
+
 def test_unsupported_launches_are_refused(raw):
     from tokenspeed.runtime.configs.muse_glimmer_config import MuseGlimmerConfig
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -419,8 +457,8 @@ def test_unsupported_launches_are_refused(raw):
     config = MuseGlimmerConfig(**copy.deepcopy(raw))
     one_gpu = Mapping(rank=0, world_size=1)
     with set_default_torch_dtype(torch.bfloat16):
-        with pytest.raises(ValueError, match="one GPU"):
-            MuseGlimmerForConditionalGeneration(config, Mapping(rank=0, world_size=2))
+        with pytest.raises(ValueError, match="not pipeline"):
+            MuseGlimmerForConditionalGeneration(config, Mapping(0, 2, pp_size=2))
         with pytest.raises(ValueError, match="unquantized"):
             MuseGlimmerForConditionalGeneration(config, one_gpu, Mxfp4Config())
     with set_default_torch_dtype(torch.float16):

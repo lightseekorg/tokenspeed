@@ -92,8 +92,8 @@ def checkpoints(tmp_path_factory):
     return {"beam": beam_fixture.write_tiny_checkpoint(root / "beam"), "other": other}
 
 
-def server_args(path, **overrides):
-    """The ServerArgs of one CPU launch of ``path`` (rank 0)."""
+def server_args(path, rank=0, **overrides):
+    """The ServerArgs of one CPU launch of ``path`` on rank ``rank``."""
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
     launch = dict(
@@ -110,7 +110,7 @@ def server_args(path, **overrides):
         seed=0,
     )
     args = ServerArgs(**{**launch, **overrides})
-    args.mapping.rank = 0
+    args.mapping.rank = rank
     return args
 
 

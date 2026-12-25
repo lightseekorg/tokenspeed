@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm
 from torch import nn
 
 from tokenspeed.runtime.configs.muse_glimmer_config import MuseGlimmerConfig
+from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm
@@ -71,7 +72,8 @@ class MuseGlimmerAttention(nn.Module):
     """Grouped-query attention with weightless QK norm and a sigmoid output gate.
 
     Attributes:
-        qkv_proj: Fused query, key, value and output-gate projection.
+        qkv_proj: Fused query, key, value and output-gate projection. With more
+            tensor-parallel ranks than KV heads, several ranks hold the same head.
         attn: Paged attention. Sliding layers rotate queries and keys; full
             layers carry no position embedding.
         o_proj: Output projection, reduced by the layer's communication manager.
@@ -97,7 +99,7 @@ class MuseGlimmerAttention(nn.Module):
             tp_size=tp.tp_size,
             tp_group=tp.tp_group,
         )
-        q_width, kv_width = heads * head_dim, kv_heads * head_dim
+        q_width, kv_width = heads * head_dim, max(kv_heads, tp.tp_size) * head_dim
         self.q_size = q_width // tp.tp_size
         self.kv_size = kv_width // tp.tp_size
         # The gate reads the same rows as Q, K and V, so one GEMM projects all four.
@@ -125,7 +127,7 @@ class MuseGlimmerAttention(nn.Module):
             heads // tp.tp_size,
             head_dim,
             head_dim**-0.5,
-            num_kv_heads=kv_heads // tp.tp_size,
+            num_kv_heads=self.kv_size // head_dim,
             layer_id=layer_id,
             sliding_window_size=(
                 hf_sliding_window_to_window_left(config.sliding_window)
@@ -169,6 +171,15 @@ class MuseGlimmerAttention(nn.Module):
         return output
 
 
+class MuseGlimmerCommManager(CommManager):
+    """Sums a sublayer's output over the ranks before its output norm reads it."""
+
+    def use_all_reduce_norm_fusion(self, is_moe: bool) -> bool:
+        # The fused kernels sum inside the next sublayer's opening norm. The
+        # output norm runs earlier and needs the complete sum.
+        return False
+
+
 class MuseGlimmerDecoderLayer(BaseDecoderLayer[MuseGlimmerConfig]):
     """Attention and a gated MLP, each normalized before and after it runs.
 
@@ -193,6 +204,16 @@ class MuseGlimmerDecoderLayer(BaseDecoderLayer[MuseGlimmerConfig]):
         prefix: str = "",
     ) -> None:
         super().__init__(config, layer_id, mapping, quant_config, prefix)
+        self.comm_manager = MuseGlimmerCommManager(
+            mapping=mapping,
+            layer_id=layer_id,
+            is_moe=False,
+            prev_is_moe=False,
+            dense_batch_invariant=self.dense_batch_invariant,
+            input_layernorm=self.input_layernorm,
+            post_attn_layernorm=self.post_attention_layernorm,
+            query_sharded=False,
+        )
         self.attn_output_layernorm = GemmaRMSNorm(
             config.hidden_size, eps=config.post_norm_eps
         )
@@ -350,10 +371,11 @@ class MuseGlimmerLogitsProcessor(LogitsProcessor):
 
 
 class MuseGlimmerForConditionalGeneration(BaseCausalLM):
-    """Serve the language model of a Muse Glimmer checkpoint on one GPU.
+    """Serve the language model of a Muse Glimmer checkpoint.
 
-    Vision tensors are skipped, and requests with images or videos are refused
-    by the engine because the architecture is not registered as multimodal.
+    Runs under tensor and data parallelism. Vision tensors are skipped, and
+    requests with images or videos are refused by the engine because the
+    architecture is not registered as multimodal.
     """
 
     model_cls = MuseGlimmerModel
@@ -365,9 +387,10 @@ class MuseGlimmerForConditionalGeneration(BaseCausalLM):
         mapping: Mapping,
         quant_config: QuantizationConfig | None = None,
     ) -> None:
-        if mapping.world_size != 1:
+        if mapping.pp_size != 1 or mapping.attn.has_kvp or mapping.attn.has_head_tp:
             raise ValueError(
-                f"Muse Glimmer runs on one GPU, got a world size of {mapping.world_size}"
+                "Muse Glimmer supports tensor and data parallelism, not pipeline "
+                "or context parallelism"
             )
         if quant_config is not None:
             raise ValueError(
@@ -396,6 +419,17 @@ class MuseGlimmerForConditionalGeneration(BaseCausalLM):
         """The token embedding before the model's embedding norm."""
         return self.model.embed_tokens
 
+    def _share_kv_heads(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Repeat each KV head for the tensor-parallel ranks that share it."""
+        heads, ranks = self.config.num_key_value_heads, self.mapping.attn.tp_size
+        if ranks <= heads:
+            return tensor
+        return (
+            tensor.unflatten(0, (heads, -1))
+            .repeat_interleave(ranks // heads, dim=0)
+            .flatten(0, 1)
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load checkpoint tensors, skipping the vision encoder's.
 
@@ -420,6 +454,8 @@ class MuseGlimmerForConditionalGeneration(BaseCausalLM):
                 continue
             if name not in targets:
                 raise ValueError(f"Unexpected Muse Glimmer checkpoint tensor {name!r}")
+            if name.endswith((".k_proj.weight", ".v_proj.weight")):
+                tensor = self._share_kv_heads(tensor)
             parameter, shard = targets[name]
             param = parameters[parameter]
             loader = getattr(param, "weight_loader", default_weight_loader)
