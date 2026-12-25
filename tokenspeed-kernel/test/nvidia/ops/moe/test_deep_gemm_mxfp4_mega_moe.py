@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""MXFP4 MegaMoE numerics, uneven/empty EP owners and CUDA graph replay.
+"""MXFP4 and MXFP8 MegaMoE numerics, uneven/empty EP owners and CUDA graph replay.
 
 Run with pytest for EP1, or torchrun --standalone --nproc-per-node=2 -m pytest.
 The heterogeneous replay case records the actual symmetric-memory tensor and
@@ -78,7 +78,7 @@ def _fp8(x):
 
 
 class Experts(nn.Module):
-    def __init__(self, group):
+    def __init__(self, group, mxfp8):
         super().__init__()
         self.tp_size = 1
         self.num_experts = 8
@@ -88,15 +88,34 @@ class Experts(nn.Module):
         self.swiglu_arg = None
         self._moe_backend_state = None
         torch.manual_seed(731)
+
+        def codes(rows, columns):
+            if mxfp8:
+                return torch.randint(-6, 7, (8, rows, columns), device="cuda").to(
+                    torch.float8_e4m3fn
+                )
+            return torch.randint(
+                0, 256, (8, rows, columns // 2), dtype=torch.uint8, device="cuda"
+            )
+
+        self.dequantize = (
+            partial(dequantize_fp8_groups, group_size=32) if mxfp8 else dequantize_mxfp4
+        )
         self.reference_weights = (
-            torch.randint(0, 256, (8, 512, 256), dtype=torch.uint8, device="cuda"),
+            codes(512, 512),
             torch.randint(120, 123, (8, 512, 16), dtype=torch.uint8, device="cuda"),
-            torch.randint(0, 256, (8, 512, 128), dtype=torch.uint8, device="cuda"),
+            codes(512, 256),
             torch.randint(120, 123, (8, 512, 8), dtype=torch.uint8, device="cuda"),
         )
         start = group.rank() * self.num_local_experts
+        scale_suffix = "_scale_inv" if mxfp8 else "_scale"
         for name, value in zip(
-            ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"),
+            (
+                "w13_weight",
+                f"w13_weight{scale_suffix}",
+                "w2_weight",
+                f"w2_weight{scale_suffix}",
+            ),
             self.reference_weights,
         ):
             self.register_parameter(
@@ -116,7 +135,7 @@ class Experts(nn.Module):
             if not rows.numel():
                 continue
             gate, up = (
-                (xq[rows] @ dequantize_mxfp4(w13[expert], sf13[expert]).T)
+                (xq[rows] @ self.dequantize(w13[expert], sf13[expert]).T)
                 .to(torch.bfloat16)
                 .float()
                 .chunk(2, -1)
@@ -124,15 +143,16 @@ class Experts(nn.Module):
             # DeepGEMM rounds FC1 to BF16 and applies routing weights before
             # quantizing the intermediate activation for FC2.
             inter = _fp8(F.silu(gate) * up * scores[rows, slots, None])
-            value = inter @ dequantize_mxfp4(w2[expert], sf2[expert]).T
+            value = inter @ self.dequantize(w2[expert], sf2[expert]).T
             result.index_add_(0, rows, value)
         return result
 
 
-def test_uneven_empty_and_graph_replay(group):
-    experts = Experts(group)
+@pytest.mark.parametrize("mxfp8", [False, True], ids=["mxfp4", "mxfp8"])
+def test_uneven_empty_and_graph_replay(group, mxfp8):
+    experts = Experts(group, mxfp8)
     plan = moe_plan(
-        "mxfp4",
+        "fp8" if mxfp8 else "mxfp4",
         activation="silu",
         routing_mode="precomputed_topk",
         a2a_backend="none",
@@ -142,6 +162,7 @@ def test_uneven_empty_and_graph_replay(group):
         swiglu_form=None,
         activation_clamped=False,
         expert_id_repeats=False,
+        fp8_scale_block_shape=(1, 32) if mxfp8 else None,
         num_experts=8,
         top_k=2,
         process_group=group,
@@ -240,7 +261,7 @@ def test_heterogeneous_dp_graph_replay_with_shared_expert(group, monkeypatch):
         pytest.skip("launch with torchrun --standalone --nproc-per-node=2")
 
     _trace_symmetric_rendezvous(monkeypatch)
-    experts = Experts(group)
+    experts = Experts(group, mxfp8=False)
     plan = moe_plan(
         "mxfp4",
         activation="silu",

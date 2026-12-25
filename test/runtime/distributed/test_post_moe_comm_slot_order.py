@@ -155,11 +155,11 @@ def test_rank_order_still_reduces_and_slot_order_vetoes_the_fusion(monkeypatch):
     )
     # Under "rank" the fused all-reduce+norm is allowed (post_mlp_fused then
     # leaves the reduction to the next norm) and post_moe_comm reduces.
-    assert rank.should_fuse(6)
+    assert rank.should_fuse(6, ctx=None)
     out, _ = rank.post_moe_comm(rows, None, ctx)
     assert reduced == [(0, 1, 2, 3)] and torch.equal(out, rows * 2)
 
     slot = _manager(monkeypatch, attn_tp_size=4, tp_ep_size=4, tp_ep_rank=1)
-    assert not slot.should_fuse(6)
+    assert not slot.should_fuse(6, ctx=None)
     out, _ = slot.post_moe_comm(rows, None, ctx)
     assert out is rows and len(reduced) == 1

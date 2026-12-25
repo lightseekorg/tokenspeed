@@ -21,11 +21,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <memory_resource>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -36,6 +38,7 @@
 #include "cache/coordinator/recovery_route.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/prefix/prefix_hasher.h"
+#include "cache/prefix/prefix_mutation.h"
 #include "cache_test_access.h"
 
 namespace tokenspeed::test {
@@ -2055,49 +2058,122 @@ TEST(GdsAsyncRankerTest, LatestSnapshotIsNonBlockingAndDoesNotAdvanceAppliedEpoc
 
 namespace {
 
-void ExpectRankedUnitsEqual(const std::vector<GdsRankedUnit>& a, const std::vector<GdsRankedUnit>& b,
-                            const char* label) {
-    ASSERT_EQ(a.size(), b.size()) << label << " size mismatch";
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        EXPECT_EQ(a[i].kind, b[i].kind) << label << "[" << i << "]";
-        EXPECT_EQ(a[i].hash, b[i].hash) << label << "[" << i << "]";
-        EXPECT_EQ(a[i].ordinary, b[i].ordinary) << label << "[" << i << "]";
-        EXPECT_EQ(a[i].fresh, b[i].fresh) << label << "[" << i << "]";
-        EXPECT_EQ(a[i].device_ready, b[i].device_ready) << label << "[" << i << "]";
-        EXPECT_EQ(a[i].is_host_leaf, b[i].is_host_leaf) << label << "[" << i << "]";
-        EXPECT_NEAR(a[i].benefit, b[i].benefit, 1e-9) << label << "[" << i << "]";
-        EXPECT_NEAR(a[i].size_blocks, b[i].size_blocks, 1e-9) << label << "[" << i << "]";
-        EXPECT_NEAR(a[i].score, b[i].score, 1e-9) << label << "[" << i << "]";
+enum class CkptMetaCompare {
+    kExact,
+    // Requires every entry in a.ckpt_meta to match b.ckpt_meta while ignoring
+    // entries present only in b.ckpt_meta, because full-tree reference
+    // snapshots populate ckpt_meta for Disk-only checkpoints that the
+    // active-set production path omits.
+    kOmitFullTreeOnly,
+};
+
+std::vector<std::string> SnapshotMismatches(const GdsRankSnapshot& a, const GdsRankSnapshot& b,
+                                            CkptMetaCompare ckpt_meta_mode) {
+    std::vector<std::string> diffs;
+    const auto near_eq = [](double x, double y) { return x == y || std::abs(x - y) <= 1e-9; };
+    const auto check_eq = [&](const char* name, auto lhs, auto rhs) {
+        if (lhs != rhs) {
+            diffs.push_back(std::string(name) + ": " + std::to_string(lhs) + " != " + std::to_string(rhs));
+        }
+    };
+    check_eq("total_checkpoints", a.total_checkpoints, b.total_checkpoints);
+    check_eq("total_boundary_nodes", a.total_boundary_nodes, b.total_boundary_nodes);
+    check_eq("ready_units", a.ready_units, b.ready_units);
+    check_eq("device_ready_units", a.device_ready_units, b.device_ready_units);
+    check_eq("pending_units", a.pending_units, b.pending_units);
+    check_eq("disk_recoverable_units", a.disk_recoverable_units, b.disk_recoverable_units);
+    check_eq("broken_units", a.broken_units, b.broken_units);
+    check_eq("device_indexed_blocks", a.device_indexed_blocks, b.device_indexed_blocks);
+    check_eq("host_indexed_blocks", a.host_indexed_blocks, b.host_indexed_blocks);
+
+    const auto check_ranked = [&](const char* label, const std::vector<GdsRankedUnit>& lhs,
+                                  const std::vector<GdsRankedUnit>& rhs) {
+        if (lhs.size() != rhs.size()) {
+            diffs.push_back(std::string(label) + ".size: " + std::to_string(lhs.size()) +
+                            " != " + std::to_string(rhs.size()));
+            return;
+        }
+        for (std::size_t i = 0; i < lhs.size(); ++i) {
+            const auto& u = lhs[i];
+            const auto& v = rhs[i];
+            if (u.kind != v.kind || u.hash != v.hash || u.parent_hash != v.parent_hash || u.ordinary != v.ordinary ||
+                u.fresh != v.fresh || u.device_ready != v.device_ready || u.mixed_tier != v.mixed_tier ||
+                u.is_host_leaf != v.is_host_leaf || u.tokens != v.tokens || u.fallback_tokens != v.fallback_tokens ||
+                u.sequence != v.sequence || u.depth_tokens != v.depth_tokens || !near_eq(u.stamp, v.stamp) ||
+                !near_eq(u.host_stamp, v.host_stamp) || !near_eq(u.benefit, v.benefit) ||
+                !near_eq(u.size_blocks, v.size_blocks) || !near_eq(u.score, v.score)) {
+                diffs.push_back(std::string(label) + "[" + std::to_string(i) + "] mismatch for " + u.hash.ToString());
+            }
+        }
+    };
+    check_ranked("device_ranked", a.device_ranked, b.device_ranked);
+    check_ranked("host_backed_ranked", a.host_backed_ranked, b.host_backed_ranked);
+    check_ranked("host_ranked", a.host_ranked, b.host_ranked);
+
+    if (a.cleaning_ranked.size() != b.cleaning_ranked.size()) {
+        diffs.push_back("cleaning_ranked.size mismatch");
+    } else {
+        for (std::size_t i = 0; i < a.cleaning_ranked.size(); ++i) {
+            const auto& u = a.cleaning_ranked[i];
+            const auto& v = b.cleaning_ranked[i];
+            if (u.hash != v.hash || u.sequence != v.sequence || u.tokens != v.tokens || !near_eq(u.score, v.score)) {
+                diffs.push_back("cleaning_ranked[" + std::to_string(i) + "] mismatch");
+            }
+        }
+    }
+
+    if (a.device_orphans != b.device_orphans) {
+        diffs.push_back("device_orphans mismatch");
+    }
+
+    if (a.host_unused.size() != b.host_unused.size()) {
+        diffs.push_back("host_unused.size mismatch");
+    } else {
+        for (std::size_t i = 0; i < a.host_unused.size(); ++i) {
+            const auto& u = a.host_unused[i];
+            const auto& v = b.host_unused[i];
+            if (u.hash != v.hash || u.group_id != v.group_id || u.depth_tokens != v.depth_tokens ||
+                u.dead_orphan != v.dead_orphan) {
+                diffs.push_back("host_unused[" + std::to_string(i) + "] mismatch");
+            }
+        }
+    }
+
+    if (ckpt_meta_mode == CkptMetaCompare::kExact && a.ckpt_meta.size() != b.ckpt_meta.size()) {
+        diffs.push_back("ckpt_meta.size: " + std::to_string(a.ckpt_meta.size()) +
+                        " != " + std::to_string(b.ckpt_meta.size()));
+    } else {
+        for (const auto& [hash, u] : a.ckpt_meta) {
+            const auto it = b.ckpt_meta.find(hash);
+            if (it == b.ckpt_meta.end()) {
+                diffs.push_back("ckpt_meta missing " + hash.ToString());
+                continue;
+            }
+            const auto& v = it->second;
+            if (u.parent_hash != v.parent_hash || u.tokens != v.tokens || u.fallback_tokens != v.fallback_tokens ||
+                !near_eq(u.stamp, v.stamp) || !near_eq(u.host_stamp, v.host_stamp) || !near_eq(u.benefit, v.benefit) ||
+                u.sequence != v.sequence || u.fresh != v.fresh || u.available != v.available ||
+                u.device_ready != v.device_ready) {
+                diffs.push_back("ckpt_meta mismatch for " + hash.ToString());
+            }
+        }
+    }
+    return diffs;
+}
+
+void ExpectSnapshotsMatch(const GdsRankSnapshot& a, const GdsRankSnapshot& b, CkptMetaCompare ckpt_meta_mode) {
+    EXPECT_EQ(a.epoch, b.epoch);
+    EXPECT_EQ(a.disk_route_losses, b.disk_route_losses);
+    const auto diffs = SnapshotMismatches(a, b, ckpt_meta_mode);
+    if (!diffs.empty()) {
+        std::string msg = "snapshots diverged:";
+        for (const auto& d : diffs) msg += "\n  - " + d;
+        ADD_FAILURE() << msg;
     }
 }
 
-void ExpectSnapshotsEquivalent(const GdsRankSnapshot& a, const GdsRankSnapshot& b) {
-    EXPECT_EQ(a.epoch, b.epoch);
-    EXPECT_EQ(a.total_checkpoints, b.total_checkpoints);
-    EXPECT_EQ(a.total_boundary_nodes, b.total_boundary_nodes);
-    EXPECT_EQ(a.ready_units, b.ready_units);
-    EXPECT_EQ(a.device_ready_units, b.device_ready_units);
-    EXPECT_EQ(a.pending_units, b.pending_units);
-    EXPECT_EQ(a.disk_recoverable_units, b.disk_recoverable_units);
-    EXPECT_EQ(a.broken_units, b.broken_units);
-    EXPECT_EQ(a.disk_route_losses, b.disk_route_losses);
-    EXPECT_EQ(a.device_indexed_blocks, b.device_indexed_blocks);
-    EXPECT_EQ(a.host_indexed_blocks, b.host_indexed_blocks);
-    ExpectRankedUnitsEqual(a.device_ranked, b.device_ranked, "device_ranked");
-    ExpectRankedUnitsEqual(a.host_backed_ranked, b.host_backed_ranked, "host_backed_ranked");
-    ExpectRankedUnitsEqual(a.host_ranked, b.host_ranked, "host_ranked");
-    ASSERT_EQ(a.cleaning_ranked.size(), b.cleaning_ranked.size());
-    for (std::size_t i = 0; i < a.cleaning_ranked.size(); ++i) {
-        EXPECT_EQ(a.cleaning_ranked[i].hash, b.cleaning_ranked[i].hash);
-        EXPECT_NEAR(a.cleaning_ranked[i].score, b.cleaning_ranked[i].score, 1e-9);
-    }
-    EXPECT_EQ(a.device_orphans, b.device_orphans);
-    ASSERT_EQ(a.host_unused.size(), b.host_unused.size());
-    for (std::size_t i = 0; i < a.host_unused.size(); ++i) {
-        EXPECT_EQ(a.host_unused[i].hash, b.host_unused[i].hash);
-        EXPECT_EQ(a.host_unused[i].group_id, b.host_unused[i].group_id);
-        EXPECT_EQ(a.host_unused[i].dead_orphan, b.host_unused[i].dead_orphan);
-    }
+void ExpectSnapshotsEquivalent(const GdsRankSnapshot& prod, const GdsRankSnapshot& full_tree) {
+    ExpectSnapshotsMatch(prod, full_tree, CkptMetaCompare::kOmitFullTreeOnly);
 }
 
 }  // namespace
@@ -2145,8 +2221,8 @@ TEST(GdsAsyncRankerTest, EqualEpochWithDifferentBatchTimingIsBitExact) {
 
         // Backlog batch (epoch E2): push identical watermark updates on both ranks without waiting.
         for (int k = 0; k < 2000; ++k) {
-            GdsMutationEvent ev;
-            ev.kind = GdsMutationKind::kWatermarkUpdate;
+            PrefixMutationEvent ev;
+            ev.kind = PrefixMutationKind::kWatermarkUpdate;
             ev.value1 = static_cast<double>(k) * 1e-4;
             ev.value2 = static_cast<double>(k) * 1e-4;
             s1.GdsRanker()->PushEvent(ev);
@@ -2179,13 +2255,13 @@ TEST(GdsAsyncRankerTest, EqualEpochWithDifferentBatchTimingIsBitExact) {
         auto snap3_2 = s2.GdsRanker()->SnapshotAt(e3_2);
         ASSERT_TRUE(snap3_2);
         EXPECT_EQ(snap3_2->epoch, e3_2);
-        ExpectSnapshotsEquivalent(*snap3_1, *snap3_2);
+        ExpectSnapshotsMatch(*snap3_1, *snap3_2, CkptMetaCompare::kExact);
 
         auto snap4_1 = s1.GdsRanker()->SnapshotAt(e4_1);
         auto snap4_2 = s2.GdsRanker()->SnapshotAt(e4_2);
         ASSERT_TRUE(snap4_1);
         ASSERT_TRUE(snap4_2);
-        ExpectSnapshotsEquivalent(*snap4_1, *snap4_2);
+        ExpectSnapshotsMatch(*snap4_1, *snap4_2, CkptMetaCompare::kExact);
     }
 }
 
@@ -2316,15 +2392,15 @@ TEST(GdsAsyncRankerTest, WideWeightDoesNotOverflowCapacityUnits) {
     const ContentHash h{chain.hashes[0]};
 
     worker.PushEvent(
-        GdsMutationEvent{.kind = GdsMutationKind::kBoundaryLink, .hash = h, .tokens = kPage, .tail_tokens = 0});
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
-                                      .tier = CacheTier::kDevice,
-                                      .key = CacheKey{.group_id = 0, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
-                                      .tier = CacheTier::kDevice,
-                                      .key = CacheKey{.group_id = 1, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{
-        .kind = GdsMutationKind::kCheckpointObserve, .flag = false, .hash = h, .tokens = kPage, .sequence = 1});
+        PrefixMutationEvent{.kind = PrefixMutationKind::kBoundaryLink, .hash = h, .tokens = kPage, .tail_tokens = 0});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryRegister,
+                                         .tier = CacheTier::kDevice,
+                                         .key = CacheKey{.group_id = 0, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryRegister,
+                                         .tier = CacheTier::kDevice,
+                                         .key = CacheKey{.group_id = 1, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{
+        .kind = PrefixMutationKind::kCheckpointObserve, .flag = false, .hash = h, .tokens = kPage, .sequence = 1});
 
     auto snap_dev = worker.SyncAndSnapshot();
     ASSERT_TRUE(snap_dev);
@@ -2333,18 +2409,18 @@ TEST(GdsAsyncRankerTest, WideWeightDoesNotOverflowCapacityUnits) {
     EXPECT_GT(snap_dev->device_ranked[0].score, 0.0);
 
     // Move to Host-only and verify 64-bit host_kv_units & host_state_units.
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
-                                      .tier = CacheTier::kHost,
-                                      .key = CacheKey{.group_id = 0, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
-                                      .tier = CacheTier::kHost,
-                                      .key = CacheKey{.group_id = 1, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryErase,
-                                      .tier = CacheTier::kDevice,
-                                      .key = CacheKey{.group_id = 0, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryErase,
-                                      .tier = CacheTier::kDevice,
-                                      .key = CacheKey{.group_id = 1, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryRegister,
+                                         .tier = CacheTier::kHost,
+                                         .key = CacheKey{.group_id = 0, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryRegister,
+                                         .tier = CacheTier::kHost,
+                                         .key = CacheKey{.group_id = 1, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryErase,
+                                         .tier = CacheTier::kDevice,
+                                         .key = CacheKey{.group_id = 0, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryErase,
+                                         .tier = CacheTier::kDevice,
+                                         .key = CacheKey{.group_id = 1, .content_hash = h}});
 
     auto snap_host = worker.SyncAndSnapshot();
     ASSERT_TRUE(snap_host);
@@ -3031,17 +3107,17 @@ TEST(GdsAsyncRankerTest, SwaPromiseReadinessMatchesDirectResolution) {
 
     // Case A: Full KV + State published on Host, SWA KV has Promise ONLY -> pending, NOT ready!
     worker.PushEvent(
-        GdsMutationEvent{.kind = GdsMutationKind::kBoundaryLink, .hash = h, .tokens = kPage, .tail_tokens = 0});
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
-                                      .tier = CacheTier::kHost,
-                                      .key = CacheKey{.group_id = 0, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{
-        .kind = GdsMutationKind::kHostPromise, .flag = true, .key = CacheKey{.group_id = 1, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
-                                      .tier = CacheTier::kHost,
-                                      .key = CacheKey{.group_id = 2, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{
-        .kind = GdsMutationKind::kCheckpointObserve, .flag = false, .hash = h, .tokens = kPage, .sequence = 1});
+        PrefixMutationEvent{.kind = PrefixMutationKind::kBoundaryLink, .hash = h, .tokens = kPage, .tail_tokens = 0});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryRegister,
+                                         .tier = CacheTier::kHost,
+                                         .key = CacheKey{.group_id = 0, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{
+        .kind = PrefixMutationKind::kHostPromise, .flag = true, .key = CacheKey{.group_id = 1, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryRegister,
+                                         .tier = CacheTier::kHost,
+                                         .key = CacheKey{.group_id = 2, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{
+        .kind = PrefixMutationKind::kCheckpointObserve, .flag = false, .hash = h, .tokens = kPage, .sequence = 1});
 
     auto snap_a = worker.SyncAndSnapshot();
     ASSERT_TRUE(snap_a);
@@ -3050,19 +3126,19 @@ TEST(GdsAsyncRankerTest, SwaPromiseReadinessMatchesDirectResolution) {
     ExpectSnapshotsEquivalent(*snap_a, *worker.SnapshotFullTreeForTest());
 
     // Case B: Publish SWA KV on Host, move State to Device + add write-back Promise on State -> ready, NOT pending!
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
-                                      .tier = CacheTier::kHost,
-                                      .key = CacheKey{.group_id = 1, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{
-        .kind = GdsMutationKind::kHostPromise, .flag = false, .key = CacheKey{.group_id = 1, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryErase,
-                                      .tier = CacheTier::kHost,
-                                      .key = CacheKey{.group_id = 2, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
-                                      .tier = CacheTier::kDevice,
-                                      .key = CacheKey{.group_id = 2, .content_hash = h}});
-    worker.PushEvent(GdsMutationEvent{
-        .kind = GdsMutationKind::kHostPromise, .flag = true, .key = CacheKey{.group_id = 2, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryRegister,
+                                         .tier = CacheTier::kHost,
+                                         .key = CacheKey{.group_id = 1, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{
+        .kind = PrefixMutationKind::kHostPromise, .flag = false, .key = CacheKey{.group_id = 1, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryErase,
+                                         .tier = CacheTier::kHost,
+                                         .key = CacheKey{.group_id = 2, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryRegister,
+                                         .tier = CacheTier::kDevice,
+                                         .key = CacheKey{.group_id = 2, .content_hash = h}});
+    worker.PushEvent(PrefixMutationEvent{
+        .kind = PrefixMutationKind::kHostPromise, .flag = true, .key = CacheKey{.group_id = 2, .content_hash = h}});
 
     auto snap_b = worker.SyncAndSnapshot();
     ASSERT_TRUE(snap_b);
@@ -3696,22 +3772,22 @@ TEST(GdsAsyncRankerTest, PendingUnitsIncludesPromisePlusDiskRouteAndClearsOnPubl
     const ContentHash h0{swa_chain.hashes[0]};
     const ContentHash h1{swa_chain.hashes[1]};
     worker.PushEvent(
-        GdsMutationEvent{.kind = GdsMutationKind::kBoundaryLink, .hash = h0, .tokens = kPage, .tail_tokens = 0});
-    worker.PushEvent(GdsMutationEvent{
-        .kind = GdsMutationKind::kBoundaryLink, .hash = h1, .parent = h0, .tokens = 2 * kPage, .tail_tokens = 0});
+        PrefixMutationEvent{.kind = PrefixMutationKind::kBoundaryLink, .hash = h0, .tokens = kPage, .tail_tokens = 0});
+    worker.PushEvent(PrefixMutationEvent{
+        .kind = PrefixMutationKind::kBoundaryLink, .hash = h1, .parent = h0, .tokens = 2 * kPage, .tail_tokens = 0});
     // Page 0: Full KV on Host, SWA KV has Host Promise ONLY. Page 1: Full KV + SWA KV + State on Disk ONLY.
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
-                                      .tier = CacheTier::kHost,
-                                      .key = CacheKey{.group_id = 0, .content_hash = h0}});
-    worker.PushEvent(GdsMutationEvent{
-        .kind = GdsMutationKind::kHostPromise, .flag = true, .key = CacheKey{.group_id = 1, .content_hash = h0}});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryRegister,
+                                         .tier = CacheTier::kHost,
+                                         .key = CacheKey{.group_id = 0, .content_hash = h0}});
+    worker.PushEvent(PrefixMutationEvent{
+        .kind = PrefixMutationKind::kHostPromise, .flag = true, .key = CacheKey{.group_id = 1, .content_hash = h0}});
     for (std::uint32_t g : {0u, 1u, 2u}) {
-        worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
-                                          .tier = CacheTier::kDisk,
-                                          .key = CacheKey{.group_id = g, .content_hash = h1}});
+        worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryRegister,
+                                             .tier = CacheTier::kDisk,
+                                             .key = CacheKey{.group_id = g, .content_hash = h1}});
     }
-    worker.PushEvent(GdsMutationEvent{
-        .kind = GdsMutationKind::kCheckpointObserve, .flag = false, .hash = h1, .tokens = 2 * kPage, .sequence = 1});
+    worker.PushEvent(PrefixMutationEvent{
+        .kind = PrefixMutationKind::kCheckpointObserve, .flag = false, .hash = h1, .tokens = 2 * kPage, .sequence = 1});
 
     auto swa_pending = worker.SyncAndSnapshot();
     ASSERT_TRUE(swa_pending);
@@ -3721,15 +3797,422 @@ TEST(GdsAsyncRankerTest, PendingUnitsIncludesPromisePlusDiskRouteAndClearsOnPubl
     ExpectSnapshotsEquivalent(*swa_pending, *worker.SnapshotFullTreeForTest());
 
     // Add Disk copy of page 0 SWA KV while keeping Host Promise -> published Host|Disk route now exists!
-    worker.PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kEntryRegister,
-                                      .tier = CacheTier::kDisk,
-                                      .key = CacheKey{.group_id = 1, .content_hash = h0}});
+    worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kEntryRegister,
+                                         .tier = CacheTier::kDisk,
+                                         .key = CacheKey{.group_id = 1, .content_hash = h0}});
     auto swa_covered = worker.SyncAndSnapshot();
     ASSERT_TRUE(swa_covered);
     EXPECT_EQ(swa_covered->ready_units, 0u);
     EXPECT_EQ(swa_covered->pending_units, 0u);
     EXPECT_EQ(swa_covered->disk_recoverable_units, 1u);
     ExpectSnapshotsEquivalent(*swa_covered, *worker.SnapshotFullTreeForTest());
+}
+
+// Rebuilds a fresh GdsRankWorker strictly from live CacheStore state (BoundaryTree,
+// PrefixCacheIndex across configured tiers, reserved PendingHostKeys, CheckpointTree,
+// and watermarks), sharing no MirrorState or mutation history with the live worker.
+std::shared_ptr<const GdsRankSnapshot> BuildLiveStateOracleSnapshot(const CacheStore& store) {
+    GdsRankWorker oracle(store.GdsRanker()->Config());
+
+    oracle.Emit(PrefixMutationEvent{
+        .kind = PrefixMutationKind::kWatermarkUpdate,
+        .value1 = store.Checkpoints().Watermark(),
+        .value2 = store.Checkpoints().HostWatermark(),
+    });
+
+    std::vector<const BoundaryTree::Node*> stack;
+    for (const BoundaryTree::Node* root = store.Boundaries().FirstRoot(); root != nullptr; root = root->next_sibling) {
+        stack.push_back(root);
+    }
+    while (!stack.empty()) {
+        const BoundaryTree::Node* node = stack.back();
+        stack.pop_back();
+        oracle.Emit(PrefixMutationEvent{
+            .kind = PrefixMutationKind::kBoundaryLink,
+            .hash = node->hash,
+            .parent = node->parent ? node->parent->hash : ContentHash{},
+            .tokens = node->boundary_tokens,
+            .tail_tokens = node->tail_tokens,
+        });
+        for (const BoundaryTree::Node* child = node->first_child; child != nullptr; child = child->next_sibling) {
+            stack.push_back(child);
+        }
+    }
+
+    const std::array<std::pair<CacheTier, const BlockPool*>, kNumCacheTiers> tiers{{
+        {CacheTier::kDevice, &store.DevicePool()},
+        {CacheTier::kHost, store.HostPool()},
+        {CacheTier::kDisk, store.DiskPool()},
+    }};
+    for (const CacheGroup& group : store.Groups()) {
+        for (const auto& [tier, pool] : tiers) {
+            if (pool == nullptr) continue;
+            group.Index().ForEachEntry(
+                *pool, [&](const CacheKey& key, const PrefixCacheIndex::CachedBlockSnapshot& snap) {
+                    const bool demoted =
+                        tier != CacheTier::kDisk &&
+                        (snap.metadata.demoted || (snap.metadata.session && snap.metadata.session->demoted));
+                    oracle.Emit(PrefixMutationEvent{
+                        .kind = PrefixMutationKind::kEntryRegister,
+                        .tier = tier,
+                        .flag = demoted,
+                        .key = key,
+                    });
+                });
+        }
+    }
+
+    for (const CacheKey& key : store.PendingHostKeys()) {
+        if (store.HasReservedHostKey(key)) {
+            oracle.Emit(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kHostPromise,
+                .flag = true,
+                .key = key,
+            });
+        }
+    }
+
+    // Observe shorter ancestors first so parent links resolve regardless of publication order.
+    auto points = store.Checkpoints().RecoveryPoints();
+    std::ranges::sort(points, [](const CheckpointTree::RecoveryPoint& a, const CheckpointTree::RecoveryPoint& b) {
+        if (a.tokens != b.tokens) return a.tokens < b.tokens;
+        return a.sequence < b.sequence;
+    });
+    for (const auto& pt : points) {
+        oracle.Emit(PrefixMutationEvent{
+            .kind = PrefixMutationKind::kCheckpointObserve,
+            .flag = pt.fresh,
+            .hash = pt.hash,
+            .parent = pt.parent ? *pt.parent : ContentHash{},
+            .tokens = pt.tokens,
+            .sequence = pt.sequence,
+            .value1 = pt.stamp,
+            .value2 = pt.host_stamp,
+        });
+    }
+
+    return oracle.SyncAndSnapshot();
+}
+
+void ExpectMatchesOracle(const GdsRankSnapshot& prod_snap, const GdsRankSnapshot& oracle_snap, const char* stage) {
+    const auto diffs = SnapshotMismatches(prod_snap, oracle_snap, CkptMetaCompare::kExact);
+    if (!diffs.empty()) {
+        std::string msg = std::string(stage) + " diverged from live-state oracle:";
+        for (const auto& d : diffs) msg += "\n  - " + d;
+        ADD_FAILURE() << msg;
+    }
+}
+
+class DroppingPrefixMutationSink final : public PrefixMutationSink {
+public:
+    DroppingPrefixMutationSink(PrefixMutationSink* downstream, PrefixMutationKind dropped_kind) noexcept
+        : downstream_{downstream}, dropped_kind_{dropped_kind} {}
+
+    void Emit(PrefixMutationEvent event) noexcept override {
+        if (event.kind == dropped_kind_) {
+            ++dropped_count_;
+            return;
+        }
+        if (downstream_) downstream_->Emit(std::move(event));
+    }
+
+    std::size_t DroppedCount() const noexcept { return dropped_count_; }
+
+private:
+    PrefixMutationSink* downstream_{nullptr};
+    PrefixMutationKind dropped_kind_;
+    std::size_t dropped_count_{0};
+};
+
+class ScopedPrefixMutationSink {
+public:
+    ScopedPrefixMutationSink(CheckpointTree& checkpoints, PrefixMutationSink* replacement) noexcept
+        : checkpoints_{checkpoints}, previous_{checkpoints.PrefixMutations()} {
+        checkpoints_.SetPrefixMutationSink(replacement);
+    }
+    ScopedPrefixMutationSink(const ScopedPrefixMutationSink&) = delete;
+    ScopedPrefixMutationSink& operator=(const ScopedPrefixMutationSink&) = delete;
+    ~ScopedPrefixMutationSink() { checkpoints_.SetPrefixMutationSink(previous_); }
+
+private:
+    CheckpointTree& checkpoints_;
+    PrefixMutationSink* previous_{nullptr};
+};
+
+TEST(GdsAsyncRankerTest, LiveStateOracleMatchesIncrementalMirrorAcrossLifecycle) {
+    const auto specs = HybridSpecs();
+    BlockPool device{64, {1, 1}};
+    BlockPool host{64, {1, 1}};
+    BlockPool disk{64, {1, 1}};
+    auto cache =
+        MakeCoordinator(specs, kPage, device, false, &host, &disk, nullptr, false, /*write_back_evictions=*/true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}, {0.01, 0.01}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    // 1. Child inserted before parent, then middle checkpoint inserted between them.
+    const auto full = TestChain::Make(100, 6);
+    const auto parent = full.Prefix(2);
+    const auto mid = full.Prefix(4);
+    PublishChain(cache, full);
+    PublishChain(cache, parent);
+    PublishChain(cache, mid);
+    ASSERT_EQ(store.Checkpoints().FindRecoveryPoint(full.Hash())->parent, mid.Hash());
+    ASSERT_EQ(store.Checkpoints().FindRecoveryPoint(mid.Hash())->parent, parent.Hash());
+    {
+        auto prod = store.GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(store);
+        ASSERT_TRUE(prod && oracle);
+        ExpectMatchesOracle(*prod, *oracle, "child-before-parent");
+    }
+
+    // 2. Middle checkpoint removal reparents child directly under parent.
+    {
+        const auto mid_state = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = mid.Hash()});
+        ASSERT_TRUE(mid_state.has_value());
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *mid_state));
+        ASSERT_FALSE(store.Checkpoints().Contains(mid.Hash()));
+        ASSERT_EQ(store.Checkpoints().FindRecoveryPoint(full.Hash())->parent, parent.Hash());
+        auto prod = store.GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(store);
+        ASSERT_TRUE(prod && oracle);
+        ExpectMatchesOracle(*prod, *oracle, "middle-remove-reparent");
+    }
+
+    // 3. Producer last release updates stamps while preserving fresh=true; acquire clears fresh.
+    {
+        const auto fresh_chain = TestChain::Make(500, 2);
+        std::vector<BlockTable> tables(cache.NumGroups());
+        auto admitted = AdmitForTest(cache, tables, static_cast<std::int32_t>(fresh_chain.tokens.size()));
+        ASSERT_TRUE(admitted);
+        cache.CacheCompletedBlocks(
+            tables,
+            RequestProgress{.completed_pages = CompletedPages{.tokens = fresh_chain.tokens,
+                                                              .prefix_hashes = fresh_chain.hashes,
+                                                              .publish_state = true,
+                                                              .boundary_kind = CacheBoundaryKind::kEndpoint},
+                            .num_computed_tokens = static_cast<std::int32_t>(fresh_chain.tokens.size())},
+            admitted->access_epoch);
+        store.Checkpoints().CommitWatermark(4.25);
+        store.Checkpoints().CommitHostWatermark(1.75);
+        cache.Free(tables);
+
+        const auto rp_after_release = store.Checkpoints().FindRecoveryPoint(fresh_chain.Hash());
+        ASSERT_TRUE(rp_after_release.has_value());
+        EXPECT_TRUE(rp_after_release->fresh);
+        EXPECT_DOUBLE_EQ(rp_after_release->stamp, 4.25);
+        EXPECT_DOUBLE_EQ(rp_after_release->host_stamp, 1.75);
+        {
+            auto prod = store.GdsRanker()->SyncAndSnapshot();
+            auto oracle = BuildLiveStateOracleSnapshot(store);
+            ASSERT_TRUE(prod && oracle);
+            ExpectMatchesOracle(*prod, *oracle, "last-release-fresh");
+        }
+
+        const auto acquired = CacheCoordinatorTestAccess::MatchPromptPrefix(
+            cache, PromptPrefix{.prefix_hashes = fresh_chain.hashes,
+                                .tokens = fresh_chain.tokens,
+                                .max_tokens = static_cast<std::int32_t>(fresh_chain.tokens.size())});
+        EXPECT_EQ(acquired.device.num_common_tokens, static_cast<std::int32_t>(fresh_chain.tokens.size()));
+        const auto rp_after_acquire = store.Checkpoints().FindRecoveryPoint(fresh_chain.Hash());
+        ASSERT_TRUE(rp_after_acquire.has_value());
+        EXPECT_FALSE(rp_after_acquire->fresh);
+        {
+            auto prod = store.GdsRanker()->SyncAndSnapshot();
+            auto oracle = BuildLiveStateOracleSnapshot(store);
+            ASSERT_TRUE(prod && oracle);
+            ExpectMatchesOracle(*prod, *oracle, "after-acquire-not-fresh");
+        }
+    }
+
+    // 4. Overlapping reserved PendingHostStore transitions (0 -> 1 -> 2 -> 1 -> 0).
+    {
+        const auto prom_chain = TestChain::Make(700, 2);
+        PublishChain(cache, prom_chain);
+        for (const auto& h : prom_chain.hashes) {
+            auto blk = host.AcquireBlock(0);
+            cache.Host().CacheHostBlock(blk, CacheKey{.group_id = 0, .content_hash = ContentHash{h}}, std::nullopt);
+        }
+        auto* state_node = store.Boundaries().Find(prom_chain.Hash());
+        ASSERT_NE(state_node, nullptr);
+        const CacheKey state_key{.group_id = 1, .content_hash = prom_chain.Hash()};
+
+        CacheEvictor::PendingHostStore p1(cache.Evictor(), *state_node, state_key, /*checkpoint=*/true,
+                                          /*reserved=*/true);
+        const auto dev_state = store.LocationOf(device, 1, state_key);
+        ASSERT_TRUE(dev_state.has_value());
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *dev_state));
+        ASSERT_TRUE(store.HasReservedHostKey(state_key));
+        {
+            auto prod = store.GdsRanker()->SyncAndSnapshot();
+            auto oracle = BuildLiveStateOracleSnapshot(store);
+            ASSERT_TRUE(prod && oracle);
+            EXPECT_EQ(prod->pending_units, 1u);
+            ExpectMatchesOracle(*prod, *oracle, "host-promise-0-to-1");
+        }
+
+        CacheEvictor::PendingHostStore p2(cache.Evictor(), *state_node, state_key, /*checkpoint=*/true,
+                                          /*reserved=*/true);
+        ASSERT_TRUE(store.HasReservedHostKey(state_key));
+        {
+            auto prod = store.GdsRanker()->SyncAndSnapshot();
+            auto oracle = BuildLiveStateOracleSnapshot(store);
+            ASSERT_TRUE(prod && oracle);
+            EXPECT_EQ(prod->pending_units, 1u);
+            ExpectMatchesOracle(*prod, *oracle, "host-promise-1-to-2");
+        }
+
+        p1.reset();
+        ASSERT_TRUE(store.HasReservedHostKey(state_key));
+        ASSERT_TRUE(store.Checkpoints().Contains(prom_chain.Hash()));
+        {
+            auto prod = store.GdsRanker()->SyncAndSnapshot();
+            auto oracle = BuildLiveStateOracleSnapshot(store);
+            ASSERT_TRUE(prod && oracle);
+            EXPECT_EQ(prod->pending_units, 1u);
+            ExpectMatchesOracle(*prod, *oracle, "host-promise-2-to-1");
+        }
+
+        p2.reset();
+        ASSERT_FALSE(store.HasReservedHostKey(state_key));
+        ASSERT_FALSE(store.Checkpoints().Contains(prom_chain.Hash()));
+        {
+            auto prod = store.GdsRanker()->SyncAndSnapshot();
+            auto oracle = BuildLiveStateOracleSnapshot(store);
+            ASSERT_TRUE(prod && oracle);
+            EXPECT_EQ(prod->pending_units, 0u);
+            ExpectMatchesOracle(*prod, *oracle, "host-promise-1-to-0");
+        }
+    }
+
+    // 5. ClearCache clears MirrorState without stopping the worker, and re-publish matches oracle.
+    ASSERT_TRUE(cache.ClearCache());
+    {
+        auto prod = store.GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(store);
+        ASSERT_TRUE(prod && oracle);
+        EXPECT_EQ(prod->total_checkpoints, 0u);
+        EXPECT_EQ(prod->total_boundary_nodes, 0u);
+        ExpectMatchesOracle(*prod, *oracle, "after-clear-cache");
+    }
+    {
+        const auto repub_child = TestChain::Make(900, 4);
+        const auto repub_parent = repub_child.Prefix(2);
+        PublishChain(cache, repub_child);
+        PublishChain(cache, repub_parent);
+        CopyChainToHost(cache, host, repub_parent);
+        CopyChainToDisk(cache, disk, repub_child);
+        store.Checkpoints().CommitWatermark(2.5);
+        store.Checkpoints().CommitHostWatermark(1.25);
+        auto prod = store.GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(store);
+        ASSERT_TRUE(prod && oracle);
+        EXPECT_EQ(prod->total_checkpoints, 2u);
+        ExpectMatchesOracle(*prod, *oracle, "after-republish");
+    }
+
+    // 6. Multi-epoch exact snapshots match live-state oracles captured at each submitted epoch.
+    {
+        const auto ep_a = TestChain::Make(1100, 3);
+        PublishChain(cache, ep_a);
+        const std::uint64_t e1 = store.GdsRanker()->FlushAsync();
+        const auto oracle_e1 = BuildLiveStateOracleSnapshot(store);
+
+        const auto ep_b = TestChain::Make(1200, 2);
+        PublishChain(cache, ep_b);
+        CopyChainToHost(cache, host, ep_a);
+        store.Checkpoints().CommitWatermark(5.5);
+        const std::uint64_t e2 = store.GdsRanker()->FlushAsync();
+        const auto oracle_e2 = BuildLiveStateOracleSnapshot(store);
+
+        const auto ep_b_state = store.LocationOf(device, 1, CacheKey{.group_id = 1, .content_hash = ep_b.Hash()});
+        ASSERT_TRUE(ep_b_state.has_value());
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *ep_b_state));
+        const auto ep_c = TestChain::Make(1300, 5);
+        PublishChain(cache, ep_c);
+        const std::uint64_t e3 = store.GdsRanker()->FlushAsync();
+        const auto oracle_e3 = BuildLiveStateOracleSnapshot(store);
+
+        ASSERT_LT(e1, e2);
+        ASSERT_LT(e2, e3);
+        ASSERT_FALSE(SnapshotMismatches(*oracle_e1, *oracle_e2, CkptMetaCompare::kExact).empty());
+        ASSERT_FALSE(SnapshotMismatches(*oracle_e2, *oracle_e3, CkptMetaCompare::kExact).empty());
+
+        const auto snap_e3 = store.GdsRanker()->SnapshotAt(e3);
+        const auto snap_e1 = store.GdsRanker()->SnapshotAt(e1);
+        const auto snap_e2 = store.GdsRanker()->SnapshotAt(e2);
+        ASSERT_TRUE(snap_e1 && snap_e2 && snap_e3);
+        EXPECT_EQ(snap_e1->epoch, e1);
+        EXPECT_EQ(snap_e2->epoch, e2);
+        EXPECT_EQ(snap_e3->epoch, e3);
+        ExpectMatchesOracle(*snap_e1, *oracle_e1, "multi-epoch-e1");
+        ExpectMatchesOracle(*snap_e2, *oracle_e2, "multi-epoch-e2");
+        ExpectMatchesOracle(*snap_e3, *oracle_e3, "multi-epoch-e3");
+    }
+}
+
+TEST(GdsAsyncRankerTest, LiveStateOracleDetectsDroppedMutations) {
+    const auto specs = HybridSpecs();
+
+    // Case A: Dropping kCheckpointReparent causes parent/fallback/benefit divergence.
+    {
+        BlockPool device{64, {1, 1}};
+        auto cache = MakeCoordinator(specs, kPage, device, false, nullptr, nullptr, nullptr, false, false, 0);
+        cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
+        auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+        DroppingPrefixMutationSink dropping_sink(store.GdsRanker(), PrefixMutationKind::kCheckpointReparent);
+        ScopedPrefixMutationSink guard(store.Checkpoints(), &dropping_sink);
+
+        const auto child = TestChain::Make(2000, 4);
+        const auto parent = child.Prefix(2);
+        PublishChain(cache, child);
+        PublishChain(cache, parent);
+
+        EXPECT_GE(dropping_sink.DroppedCount(), 1u);
+        auto prod = store.GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(store);
+        ASSERT_TRUE(prod && oracle);
+        ASSERT_TRUE(oracle->ckpt_meta.contains(child.Hash()));
+        EXPECT_EQ(oracle->ckpt_meta.at(child.Hash()).parent_hash, parent.Hash());
+        EXPECT_FALSE(SnapshotMismatches(*prod, *oracle, CkptMetaCompare::kExact).empty());
+    }
+
+    // Case B: Dropping kHostPromise causes pending/broken divergence via CacheEvictor::PendingHostStore.
+    {
+        BlockPool device{64, {1, 1}};
+        BlockPool host{64, {1, 1}};
+        auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false,
+                                     /*write_back_evictions=*/true, 0);
+        cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
+        auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+        DroppingPrefixMutationSink dropping_sink(store.GdsRanker(), PrefixMutationKind::kHostPromise);
+        ScopedPrefixMutationSink guard(store.Checkpoints(), &dropping_sink);
+
+        const auto chain = TestChain::Make(2100, 2);
+        PublishChain(cache, chain);
+        for (const auto& h : chain.hashes) {
+            auto blk = host.AcquireBlock(0);
+            cache.Host().CacheHostBlock(blk, CacheKey{.group_id = 0, .content_hash = ContentHash{h}}, std::nullopt);
+        }
+        auto* state_node = store.Boundaries().Find(chain.Hash());
+        ASSERT_NE(state_node, nullptr);
+        const CacheKey state_key{.group_id = 1, .content_hash = chain.Hash()};
+
+        CacheEvictor::PendingHostStore pending(cache.Evictor(), *state_node, state_key, /*checkpoint=*/true,
+                                               /*reserved=*/true);
+        const auto dev_state = store.LocationOf(device, 1, state_key);
+        ASSERT_TRUE(dev_state.has_value());
+        ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *dev_state));
+
+        EXPECT_EQ(dropping_sink.DroppedCount(), 1u);
+        auto prod = store.GdsRanker()->SyncAndSnapshot();
+        auto oracle = BuildLiveStateOracleSnapshot(store);
+        ASSERT_TRUE(prod && oracle);
+        EXPECT_EQ(oracle->pending_units, 1u);
+        EXPECT_EQ(oracle->broken_units, 0u);
+        EXPECT_FALSE(SnapshotMismatches(*prod, *oracle, CkptMetaCompare::kExact).empty());
+    }
 }
 
 }  // namespace

@@ -25,14 +25,13 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Iterable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.ops.attention.prologue import qk_norm_rope
 from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
-from transformers import MiniMaxM3VLTextConfig
 from typing_extensions import override
 
 from tokenspeed.runtime.configs.minimax_m3_config import (
@@ -91,6 +90,10 @@ from tokenspeed.runtime.multimodal.inputs import (
     MultimodalDataItem,
 )
 from tokenspeed.runtime.utils import add_prefix, make_layers
+
+if TYPE_CHECKING:
+    from transformers import MiniMaxM3VLTextConfig
+
 
 logger = logging.getLogger(__name__)
 
@@ -575,7 +578,7 @@ class MiniMaxM3Attention(nn.Module):
         return output
 
 
-class MiniMaxM3DecoderLayer(BaseDecoderLayer[MiniMaxM3VLTextConfig]):
+class MiniMaxM3DecoderLayer(BaseDecoderLayer["MiniMaxM3VLTextConfig"]):
     """Decoder layer selected as dense or MoE by ``mlp_layer_types``."""
 
     def __init__(

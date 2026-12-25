@@ -24,7 +24,9 @@ carry one item; an original HTTP request with multiple images can create
 multiple encode items.
 
 `tokenspeed:encoder_overloaded_requests_total` counts media requests
-refused by the encoder input limits. These requests count towards
+refused by the encoder input limits. A frontend that reserves inputs
+reports local refusals to its caller before the encoder sees them.
+Requests refused by the encoder count towards
 arrivals and image counts and skip cache lookup and encoding. `tokenspeed:encoder_pending_items`
 and `tokenspeed:encoder_pending_bytes` report the first rank's charged
 inputs, including running items and those awaiting forward-thread release.

@@ -728,6 +728,7 @@ class _GreedyWalk:
             self.q_ids,
             self.pos,
             self.slot,
+            point_ids=False,
         )
         return out
 

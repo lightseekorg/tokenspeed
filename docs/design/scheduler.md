@@ -2377,10 +2377,11 @@ establish that the admission is still live. `kCacheEventProtocolVersion` in the
 native sink header lets the host discover this metadata contract before model
 startup; version 1 covers prefix/restore attribution and slot ownership.
 
-**KV-event descriptors.** With `enable_kv_cache_events`, every Device
-publication is a mutation of a boundary that must already have its token
-descriptor (`registerKvEventPrefixPages`), and `DrainKvEvents` drops the
-descriptor of a boundary with no cached child. A boundary is `BlockStored`
+**KV-event descriptors.** With `enable_kv_cache_events`, `KvEventReconciler`
+owns the KV-event descriptors and the `CacheCoordinator` mutation sink: every
+Device publication is a mutation of a boundary that must already have its token
+descriptor (`KvEventReconciler::RegisterPrefixPages`), and `DrainKvEvents`
+drops the descriptor of a boundary with no cached child. A boundary is `BlockStored`
 only while every group holds its child -- the State groups included, whose
 checkpoint exists only at a natural point or the opt-in in-forward
 checkpoint (§1.2) -- so a hybrid model emits `BlockStored` for its prompt

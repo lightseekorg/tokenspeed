@@ -23,7 +23,8 @@
 import logging
 
 from transformers.configuration_utils import PretrainedConfig
-from transformers.modeling_rope_utils import rope_config_validation
+
+from tokenspeed.runtime.configs.utils import rope_config_validation
 
 ALLOWED_LAYER_TYPES = (
     "full_attention",

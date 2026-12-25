@@ -44,7 +44,7 @@ from tokenspeed_kernel.ops.sampling.triton.vocab_logprobs import (
     _vocab_shard_logprob_blocks_kernel,
     _vocab_shard_logprobs_kernel,
 )
-from utils import assert_no_triton_compile
+from utils import assert_warmup_covers
 
 K = 128
 CAP = 30.0
@@ -235,16 +235,17 @@ def test_row_counts_and_tokens_never_recompile(device: str) -> None:
     whole, shards, tokens = _case(
         64, ranks, columns, vocab, torch.float32, CAP, False, 9, device
     )
-    for rows in (16, 7):
-        shards.logprobs(torch.arange(rows, device=device), tokens[:rows])
-    with assert_no_triton_compile(
-        _vocab_shard_logprob_blocks_kernel, _vocab_shard_logprobs_kernel
-    ):
-        for rows in (1, 8, 33, 64):
-            out = shards.logprobs(torch.arange(rows, device=device), tokens[:rows])
-            assert torch.equal(
-                out, selected_token_logprobs(whole[:rows], tokens[:rows])
-            )
+
+    def run(rows: int) -> None:
+        out = shards.logprobs(torch.arange(rows, device=device), tokens[:rows])
+        assert torch.equal(out, selected_token_logprobs(whole[:rows], tokens[:rows]))
+
+    assert_warmup_covers(
+        (_vocab_shard_logprob_blocks_kernel, _vocab_shard_logprobs_kernel),
+        lambda: run(7),
+        run,
+        (1, 8, 16, 33, 64),
+    )
 
 
 def test_far_rows_index_past_int32(device: str) -> None:

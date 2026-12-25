@@ -30,7 +30,6 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -47,6 +46,8 @@ from tokenspeed.runtime.models.base.transformer_model import BaseTransformerMode
 from tokenspeed.runtime.utils import add_prefix
 
 if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+
     from tokenspeed.runtime.layers.moe import MoECheckpointLoader
 
 

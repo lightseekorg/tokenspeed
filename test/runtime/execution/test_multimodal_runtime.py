@@ -81,7 +81,12 @@ def _mm_input(
 
 def _runtime(mrope=True, capacity=64):
     ib = _FakeInputBuffers(capacity)
-    return MultimodalRuntime(model_is_mrope=mrope, input_buffers=ib, device="cpu"), ib
+    return (
+        MultimodalRuntime(
+            model_is_mrope=mrope, input_buffers=ib, device="cpu", draft_uses_mrope=False
+        ),
+        ib,
+    )
 
 
 def test_non_mrope_model_returns_none():
@@ -159,6 +164,21 @@ def test_prefill_adds_a_delta_only_input_to_base_positions():
     assert out.tolist() == [[5, 6, 7]] * 3
 
 
+def test_draft_deltas_cover_fewer_inputs_than_extends():
+    ib = _FakeInputBuffers()
+    ib.mrope_position_deltas_buf = torch.full((4,), 9)
+    rt = MultimodalRuntime(
+        model_is_mrope=True, input_buffers=ib, device="cpu", draft_uses_mrope=True
+    )
+    # A complete prompt with an input, then a text prompt in its first chunk.
+    op = _FakeForwardOp([2, 2], num_extends=2, extend_prefix_lens=[0, 0])
+    op.prefill_lengths = [2, 4]
+    mm = _mm_input(delta_tensor=torch.tensor([5], dtype=torch.int64))
+    out = rt.build_positions_override(op, _FakeMmContext([mm]), 4)
+    assert out.tolist() == [[5, 6, 2, 3]] * 3
+    assert ib.mrope_position_deltas_buf.tolist() == [5, 0, 0, 0]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_prefill_overrides_do_not_synchronize_with_the_device():
     # The forward thread builds these while a step may be in flight: the
@@ -168,7 +188,9 @@ def test_prefill_overrides_do_not_synchronize_with_the_device():
     # the driver stage it through pageable memory and wait.
     chunk = 1 << 17
     ib = _FakeInputBuffers(chunk + 8, device="cuda")
-    rt = MultimodalRuntime(model_is_mrope=True, input_buffers=ib, device="cuda")
+    rt = MultimodalRuntime(
+        model_is_mrope=True, input_buffers=ib, device="cuda", draft_uses_mrope=False
+    )
     table = torch.arange(chunk + 2, dtype=torch.int64).reshape(1, -1).repeat(3, 1)
     mms = [
         _mm_input(positions=table),

@@ -457,6 +457,10 @@ class CommBackend(ABC):
 
         return False
 
+    def can_prepare_all_reduce_buffers(self, group: Group, dtype: torch.dtype) -> bool:
+        """Whether the backend permits preparation of fast all-reduce buffers."""
+        return False
+
     def prepare_all_reduce_buffers(
         self,
         group: Group,

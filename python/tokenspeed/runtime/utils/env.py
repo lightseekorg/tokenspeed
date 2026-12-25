@@ -347,6 +347,8 @@ class Envs:
 
     # Breakable prefill capture
     TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP = EnvBool(False)
+    TOKENSPEED_PREFILL_GRAPH_SAVE = EnvStr(None)
+    TOKENSPEED_PREFILL_GRAPH_LOAD = EnvStr(None)
 
     # Test and debug
     TOKENSPEED_CUDA_COREDUMP = EnvBool(False)

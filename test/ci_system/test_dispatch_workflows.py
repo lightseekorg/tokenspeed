@@ -821,6 +821,53 @@ def test_plan_outputs_match_the_stage_jobs(monkeypatch, name):
         )
 
 
+@pytest.mark.parametrize(
+    "head,excluded,models,share",
+    [
+        ("org/repo", "", True, True),
+        (None, "", True, True),
+        ("fork/repo", "", True, False),
+        ("org/repo", "amd-mi350-1gpu", True, False),
+        ("org/repo", "", False, False),
+    ],
+)
+def test_mi350_wheel_sharing(monkeypatch, head, excluded, models, share):
+    monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", excluded)
+    event = {
+        "pull_request": {
+            "base": {"repo": {"full_name": "org/repo"}},
+            "head": {"repo": {"full_name": head}},
+        }
+    }
+    values = plan.plan(
+        "amd-mi350",
+        ["unit-test", "model-test"],
+        "pull_request" if head else "push",
+        event if head else {},
+        [],
+        True,
+        REPO_ROOT,
+        None,
+        {"unit-test": True, "model-test": models},
+        "exclude",
+    )
+    units = json.loads(values["unit_test_matrix"])["include"]
+    tasks = json.loads(values["model_test_matrix"])["include"]
+    producers = [row["name"] for row in units if row.get("share_engine_wheel")]
+    consumers = [row for row in tasks if row.get("share_engine_wheel")]
+    if share:
+        assert producers == ["ut-runtime-1gpu-part-i"]
+        assert consumers
+        assert consumers == [
+            row
+            for row in tasks
+            if row["type"] == "eval" and row["runner"].startswith("amd-mi350-")
+        ]
+    else:
+        assert not producers
+        assert not consumers
+
+
 def test_kernel_benchmark_task_uses_shared_ci_contract():
     task = load_yaml(REPO_ROOT / "test/ci/perf/kernel-benchmark-amd-gfx950.yaml")
 

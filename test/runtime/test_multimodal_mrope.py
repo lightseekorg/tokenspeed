@@ -52,6 +52,7 @@ def test_text_only_mrope_positions_copy_linear_positions_directly(num_extends):
     )
     mm_runtime = object.__new__(runtime.MultimodalRuntime)
     mm_runtime.model_is_mrope = True
+    mm_runtime.draft_uses_mrope = False
     mm_runtime.input_buffers = SimpleNamespace(
         positions_buf=torch.arange(4, dtype=torch.int64),
         mrope_positions_buf=torch.empty((3, 4), dtype=torch.int64),

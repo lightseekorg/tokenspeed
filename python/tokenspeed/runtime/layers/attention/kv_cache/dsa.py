@@ -122,7 +122,11 @@ class DSATokenToKVPool(MLATokenToKVPool):
     }
 
     def get_kv_size_bytes(self):
-        return super().get_kv_size_bytes() + _get_tensor_size_bytes(self.index_k_buffer)
+        return super().get_kv_size_bytes() + sum(
+            _get_tensor_size_bytes(buffer)
+            for buffer in self.index_k_buffer
+            if buffer is not None
+        )
 
     @property
     def index_k_page_size(self) -> int:

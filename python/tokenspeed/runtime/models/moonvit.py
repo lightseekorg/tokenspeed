@@ -34,22 +34,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers import activations
 
 from tokenspeed.runtime.distributed.mapping import Mapping
-from tokenspeed.runtime.layers.conv import Conv2dLayer
-from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
-
-try:
-    from transformers.activations import PytorchGELUTanh
-except ImportError:
-    from transformers.activations import GELUTanh
-
-    activations.PytorchGELUTanh = GELUTanh
-    PytorchGELUTanh = GELUTanh
-
+from tokenspeed.runtime.layers.activation import get_activation
 from tokenspeed.runtime.layers.attention.mm_encoder_attention import VisionAttention
+from tokenspeed.runtime.layers.conv import Conv2dLayer
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
+from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 
 try:
     from tokenspeed.runtime.layers.quantization.modelslim.modelslim import (
@@ -233,10 +224,8 @@ def _make_vision_norm(norm_type: str, hidden_dim: int) -> nn.Module:
 
 def _get_vision_activation(name: str) -> nn.Module:
     """Resolve the activation name stored in MoonViT configs."""
-    if name == "gelu_pytorch_tanh":
-        return PytorchGELUTanh()
     try:
-        return activations.get_activation(name)
+        return get_activation(name)
     except KeyError as exc:
         raise ValueError(f"Unsupported MoonViT activation: {name}") from exc
 
