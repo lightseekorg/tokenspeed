@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.attention.dsv41._triton.ascend import (
     _ascend_swa_square,
 )
 from tokenspeed_kernel.ops.attention.mla._triton.page_table import resolve_group_slot
+from tokenspeed_kernel.ops.attention.prologue.types import KVCacheFormat, LatentKVCache
 from tokenspeed_kernel.ops.embedding.triton import (
     MLARopeSetKVBufferLaunch,
     _mla_rope_set_kv_buffer_lanes,
@@ -4596,6 +4597,41 @@ def mla_query_absorb_folds(q_nope: torch.Tensor, w_kc: torch.Tensor) -> bool:
     )
 
 
+def mla_write_folds(
+    query_dtype: torch.dtype, num_tokens: int, num_heads: int, cache: LatentKVCache
+) -> bool:
+    """Whether the index-K launch can make the MLA prologue's NoPE write.
+
+    The write is :func:`index_k_layernorm_scatter_and_pack_query`'s
+    ``mla_rope`` (built by ``mla_prologue_write_args``) of ``num_tokens`` rows
+    into ``cache``. It folds where ``mla_prologue`` writes them into a native
+    or FP8 cache with ``triton_mla_prologue``, whose bytes the launch
+    reproduces.
+
+    Args:
+        query_dtype: Activation dtype of the absorbed query.
+        num_tokens: Number of query rows.
+        num_heads: Number of query heads.
+        cache: Latent cache destination of the rows.
+    """
+    from tokenspeed_kernel.ops.attention.prologue import mla_prologue_kernel
+
+    return (
+        cache.format in (KVCacheFormat.NATIVE, KVCacheFormat.FP8)
+        and mla_prologue_kernel(
+            query_dtype,
+            num_tokens,
+            num_heads,
+            expanded=None,
+            rotary=None,
+            cache=cache,
+            solution=None,
+            override=None,
+        )
+        == "triton_mla_prologue"
+    )
+
+
 @register_kernel(
     "attention",
     "dsa_index_pack",
@@ -4640,6 +4676,7 @@ def index_k_layernorm_scatter_and_pack_query(
     query_weights: torch.Tensor | None = None,
     weights_out: torch.Tensor | None = None,
     softmax_scale: float | None = None,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
     mla_rope: MLARopeSetKVBufferLaunch | None = None,
     mla_absorb: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -4669,21 +4706,25 @@ def index_k_layernorm_scatter_and_pack_query(
             ``query_weights`` is provided.
         softmax_scale: Score scale to fold into ``query_weights``; required
             when ``query_weights`` is provided.
+        out: Optional contiguous uint8 ``[tokens, heads, 64]`` codes and
+            int32 ``[tokens, heads]`` scale words to pack into; None
+            allocates them.
         mla_rope: Optional NoPE ``mla_rope_set_kv_buffer_args`` of the same
             tokens, whose MLA query assembly and latent cache write the
             launch then also makes, bit for bit as
-            ``apply_rope_mla_set_kv_buffer_triton`` does. A rotation is
-            refused: its FMA rounding depends on that kernel's compile
-            options, which the index pack does not take.
-        mla_absorb: Optional ``(q_nope, w_kc, out)`` with ``mla_rope``: the
-            launch also stores ``bmm(q_nope.transpose(0, 1), w_kc.transpose(1,
-            2))`` into ``out`` (``[tokens, heads, N]``, unit inner stride),
-            rounded to ``q_nope``'s dtype first, where
+            ``apply_rope_mla_set_kv_buffer_triton`` does, where
+            :func:`mla_write_folds` holds. A rotation is refused: its FMA
+            rounding depends on that kernel's compile options, which the
+            index pack does not take.
+        mla_absorb: Optional ``(q_nope, w_kc, absorbed)`` with ``mla_rope``:
+            the launch also stores ``bmm(q_nope.transpose(0, 1),
+            w_kc.transpose(1, 2))`` into ``absorbed`` (``[tokens, heads, N]``,
+            unit inner stride), rounded to ``q_nope``'s dtype first, where
             :func:`mla_query_absorb_folds` holds.
 
     Returns:
         uint8 ``[tokens, heads, 64]`` E2M1 codes and int32 ``[tokens, heads]``
-        UE8M0 scale words; ``buf`` is written in place.
+        UE8M0 scale words (``out`` where given); ``buf`` is written in place.
     """
     key_args, key_constexprs = _index_k_layernorm_fp8_scatter_args(
         buf,
@@ -4723,7 +4764,7 @@ def index_k_layernorm_scatter_and_pack_query(
     absorb.update(W0=0, W1=0, O0=0, O1=0, ABSORB=False, ABSORB_K=0, ABSORB_N=0)
     absorb_tiles = 0
     if mla_absorb is not None:
-        q_nope, w_kc, out = mla_absorb
+        q_nope, w_kc, absorbed = mla_absorb
         if mla_rope is None or not mla_query_absorb_folds(q_nope, w_kc):
             raise ValueError(
                 "the fused index-K write absorbs with an MLA write, where "
@@ -4734,25 +4775,25 @@ def index_k_layernorm_scatter_and_pack_query(
         if (
             q_nope.shape[0] != tokens
             or q_heads != mla_rope.num_q_heads
-            or out.shape != (tokens, q_heads, n)
-            or out.stride(2) != 1
+            or absorbed.shape != (tokens, q_heads, n)
+            or absorbed.stride(2) != 1
         ):
             raise ValueError(
                 f"absorbing {tuple(q_nope.shape)} by {tuple(w_kc.shape)} into "
-                f"{tuple(out.shape)} does not match the write's {tokens} tokens "
-                f"and {mla_rope.num_q_heads} heads"
+                f"{tuple(absorbed.shape)} does not match the write's {tokens} "
+                f"tokens and {mla_rope.num_q_heads} heads"
             )
         weight = w_kc.transpose(1, 2)
         absorb = dict(
             A=q_nope,
             W=weight,
-            O=out,
+            O=absorbed,
             A0=q_nope.stride(0),
             A1=q_nope.stride(1),
             W0=weight.stride(0),
             W1=weight.stride(1),
-            O0=out.stride(0),
-            O1=out.stride(1),
+            O0=absorbed.stride(0),
+            O1=absorbed.stride(1),
             ABSORB=True,
             ABSORB_K=k,
             ABSORB_N=n,
@@ -4761,8 +4802,28 @@ def index_k_layernorm_scatter_and_pack_query(
         absorb_tiles = (
             triton.cdiv(tokens, _ABSORB_BLOCK_M) * q_heads * (n // _ABSORB_BLOCK_N)
         )
-    data = torch.empty((tokens, heads, 64), dtype=torch.uint8, device=q.device)
-    scales = torch.empty((tokens, heads), dtype=torch.int32, device=q.device)
+    if out is None:
+        data = torch.empty((tokens, heads, 64), dtype=torch.uint8, device=q.device)
+        scales = torch.empty((tokens, heads), dtype=torch.int32, device=q.device)
+    else:
+        data, scales = out
+        if (
+            data.shape != (tokens, heads, 64)
+            or data.dtype != torch.uint8
+            or scales.shape != (tokens, heads)
+            or scales.dtype != torch.int32
+            or not data.is_contiguous()
+            or not scales.is_contiguous()
+            or data.device != q.device
+            or scales.device != q.device
+        ):
+            raise ValueError(
+                f"packing {tokens}x{heads} index queries takes contiguous uint8 "
+                f"[{tokens}, {heads}, 64] codes and int32 [{tokens}, {heads}] "
+                f"scales on {q.device}, got {data.dtype} {tuple(data.shape)} on "
+                f"{data.device} and {scales.dtype} {tuple(scales.shape)} on "
+                f"{scales.device}"
+            )
     if tokens and mla_rope is not None:
         enable_pdl = pdl_enabled()
         programs = absorb_tiles + tokens * (heads + mla_rope.num_q_heads + 1)
@@ -4788,12 +4849,14 @@ def index_k_layernorm_scatter_and_pack_query(
             **({"launch_pdl": True} if enable_pdl else {}),
         )
     elif tokens and heads:
-        # Each CuTe lane reads eight adjacent BF16 channels in a single load.
+        # Each CuTe lane reads eight adjacent BF16 channels in a single load and
+        # stores the codes as 32-bit words.
         aligned = (
             q.stride(2) == 1
             and q.stride(1) % 8 == 0
             and q.stride(0) % 8 == 0
             and q.data_ptr() % 16 == 0
+            and data.data_ptr() % 4 == 0
         )
         kernel = select_kernel(
             "attention",

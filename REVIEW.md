@@ -38,6 +38,9 @@ pre-existing issues from regressions introduced by the PR.
 - Kernel indexing, shapes, dtypes, strides, padding, numerical accuracy, and
   capability-based selection; vendor libraries must remain behind the kernel
   package boundary described in AGENTS.md.
+- Second execution paths: a model-, platform-, or shape-specific branch that
+  bypasses a shared entry or re-derives its decisions (selected kernel, query
+  projection or quantization, launch arguments).
 - Tests that exercise the changed behavior, especially failure paths and
   boundary cases. Identify the missing regression case rather than demanding
   broad coverage without a concrete reason.
