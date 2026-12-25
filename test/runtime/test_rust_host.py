@@ -1037,26 +1037,49 @@ def test_a_failed_host_spawn_reaps_and_cleans_its_live_gauges(tmp_path, monkeypa
     assert not list((metrics / "rust").glob("*/gauge_livemax_*.db"))
 
 
-def test_uses_draft_position_hash_only_for_flashinfer_packed_modes():
-    cases = {
-        ("DFLASH", "triton", True, False),
-        ("DFLASH", "flashinfer", False, False),
-        ("DSPARK", "greedy", False, False),
-        ("DFLASH", "flashinfer", True, True),
-        ("DSPARK", "flashinfer", False, True),
-    }
-    for algorithm, backend, adaptive, expected in cases:
-        assert (
-            rank_setup.uses_draft_position_hash(
-                speculative_algorithm=algorithm,
-                sampling_backend=backend,
-                enable_adaptive_verify=adaptive,
-                enable_dsv41_adaptive_dspark=(
-                    algorithm == "DSPARK" and backend == "flashinfer"
-                ),
-            )
-            is expected
+@pytest.mark.parametrize(
+    "algorithm, backend, adaptive, adaptive_dspark, draft_arch, expected",
+    [
+        ("DFLASH", "triton", True, False, None, False),
+        ("DFLASH", "ascend_full", True, False, None, False),
+        ("DFLASH", "flashinfer", False, False, None, False),
+        ("DFLASH", "flashinfer", True, False, None, True),
+        ("DFLASH", "flashinfer_full", True, False, None, False),
+        ("DFLASH", "sonic", True, False, None, False),
+        ("DSPARK", "greedy", True, True, "DeepseekV41ForCausalLMDSpark", False),
+        ("DSPARK", "flashinfer", True, True, "DeepseekV41ForCausalLMDSpark", True),
+        ("DSPARK", "sonic", True, True, "DeepseekV41ForCausalLMDSpark", True),
+        ("DSPARK", "greedy", False, False, "DeepseekV41ForCausalLMDSpark", False),
+        ("DSPARK", "flashinfer", False, False, "DeepseekV41ForCausalLMDSpark", True),
+        (
+            "DSPARK",
+            "flashinfer_full",
+            False,
+            False,
+            "DeepseekV41ForCausalLMDSpark",
+            True,
+        ),
+        ("DSPARK", "sonic", False, False, "DeepseekV41ForCausalLMDSpark", True),
+        ("DSPARK", "triton", False, False, "DeepseekV41ForCausalLMDSpark", False),
+        ("DSPARK", "flashinfer", False, False, "DSparkDraftModel", False),
+        ("DSPARK", "flashinfer_full", False, False, "DSparkDraftModel", False),
+        ("DSPARK", "sonic", False, False, "DSparkDraftModel", False),
+        ("DSPARK", "flashinfer", False, False, None, False),
+    ],
+)
+def test_uses_draft_position_hash_covers_all_position_keyed_modes(
+    algorithm, backend, adaptive, adaptive_dspark, draft_arch, expected
+):
+    assert (
+        rank_setup.uses_draft_position_hash(
+            speculative_algorithm=algorithm,
+            sampling_backend=backend,
+            enable_adaptive_verify=adaptive,
+            enable_dsv41_adaptive_dspark=adaptive_dspark,
+            draft_architecture=draft_arch,
         )
+        is expected
+    )
 
 
 def test_request_length_limits_only_rejects_position_hashed_modes(monkeypatch):
@@ -1069,8 +1092,124 @@ def test_request_length_limits_only_rejects_position_hashed_modes(monkeypatch):
         prefix_granularity=128,
     )
     assert request_length_limits(**args) == (10_000_019, 10_000_018)
+    assert request_length_limits(
+        context_len=10_000_018,
+        max_single_request_tokens=10_000_018,
+        decode_input_tokens=1,
+        max_kv_page_num=0,
+        prefix_granularity=128,
+        use_draft_position_hash=True,
+    ) == (10_000_018, 10_000_017)
     with pytest.raises(ValueError, match="must be < DRAFT_POS_HASH_MUL"):
         request_length_limits(**args, use_draft_position_hash=True)
+
+
+def test_request_length_limits_fails_closed_when_draft_pos_hash_limit_unavailable(
+    monkeypatch,
+):
+    import builtins
+
+    args = dict(
+        context_len=10_000_019,
+        max_single_request_tokens=10_000_019,
+        decode_input_tokens=1,
+        max_kv_page_num=0,
+        prefix_granularity=128,
+        use_draft_position_hash=True,
+    )
+    monkeypatch.setitem(
+        sys.modules, "tokenspeed_kernel.ops.sampling.packed_verify", None
+    )
+    with pytest.raises(ImportError):
+        request_length_limits(**args)
+
+    real_import = builtins.__import__
+
+    def _raising_import(name, *import_args, **import_kwargs):
+        if name == "tokenspeed_kernel.ops.sampling.packed_verify":
+            raise RuntimeError("kernel unavailable")
+        return real_import(name, *import_args, **import_kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _raising_import)
+    with pytest.raises(RuntimeError, match="kernel unavailable"):
+        request_length_limits(**args)
+
+
+@pytest.mark.parametrize("backend", ["flashinfer", "flashinfer_full", "sonic"])
+def test_bootstrap_rejects_v41_dspark_at_or_above_draft_pos_hash_limit(
+    monkeypatch, backend
+):
+    from types import SimpleNamespace
+
+    args = ServerArgs(
+        model="fake",
+        speculative_algorithm="DSPARK",
+        sampling_backend=backend,
+        enable_memory_saver=False,
+    )
+    args.mapping.rank = 0
+    port_args = PortArgs.init_new(args)
+
+    class _FakeScheduler:
+        def __init__(self, cfg):
+            del cfg
+
+        def max_single_request_tokens(self):
+            return 256
+
+    _patch_bootstrap(
+        monkeypatch,
+        cache_groups=(
+            CacheGroupConfig(
+                group_id="full_attention",
+                block_granularity=16,
+                total_pages=33,
+                attn_kind=AttnKind.Full,
+            ),
+        ),
+        scheduler_cls=_FakeScheduler,
+    )
+
+    def _fake_load_model_config(server_args, model_path, *, draft_of):
+        del server_args, model_path
+        arch = (
+            "DeepseekV41ForCausalLMDSpark"
+            if draft_of is not None
+            else "DeepseekV41ForCausalLM"
+        )
+        return SimpleNamespace(
+            context_len=256,
+            vocab_size=1024,
+            hidden_size=64,
+            dtype=torch.bfloat16,
+            is_multimodal_active=False,
+            requires_request_token_history=False,
+            hf_eos_token_id=(2,),
+            hf_config=SimpleNamespace(model_type="deepseek_v41", architectures=[arch]),
+            hf_text_config=SimpleNamespace(),
+            model_profile=None,
+            tokenizer_kwargs={},
+            dspark_prefix_replay_tokens=0,
+        )
+
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.load_model_config",
+        _fake_load_model_config,
+    )
+    monkeypatch.setattr(rank_setup, "_draft_pos_hash_limit", lambda: 256)
+
+    with pytest.raises(ValueError, match="must be < DRAFT_POS_HASH_MUL"):
+        HostBootstrap(
+            args,
+            port_args,
+            None,
+            None,
+            None,
+            None,
+            peer_outbox=None,
+            shared_l2_handle=None,
+            replica_memory_transitions=False,
+        )
 
 
 def test_request_length_limits_reserve_the_first_decode_window():

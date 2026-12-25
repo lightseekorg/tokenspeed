@@ -58,12 +58,14 @@ from tokenspeed.runtime.utils.startup_timing import startup_phase
 logger = get_colorful_logger(__name__)
 
 
-def _draft_pos_hash_limit() -> int | None:
-    """Return the kernel position span when the optional CUDA package is present."""
-    try:
-        from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
-    except (ImportError, RuntimeError):
-        return None
+_SAMPLED_DSPARK_BACKENDS = frozenset({"flashinfer", "flashinfer_full", "sonic"})
+_DSV41_DSPARK_ARCHITECTURE = "DeepseekV41ForCausalLMDSpark"
+
+
+def _draft_pos_hash_limit() -> int:
+    """Return the kernel position span for position-keyed draft/verify RNG."""
+    from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
+
     return int(DRAFT_POS_HASH_MUL)
 
 
@@ -73,12 +75,20 @@ def uses_draft_position_hash(
     sampling_backend: str | None,
     enable_adaptive_verify: bool,
     enable_dsv41_adaptive_dspark: bool,
+    draft_architecture: str | None = None,
 ) -> bool:
-    """Whether startup can route through the position-hashed CuTe verifier."""
-    return sampling_backend == "flashinfer" and (
-        enable_dsv41_adaptive_dspark
-        or (enable_adaptive_verify and speculative_algorithm == "DFLASH")
+    """Whether startup can route through position-keyed draft or verify RNG."""
+    if (
+        sampling_backend == "flashinfer"
+        and enable_adaptive_verify
+        and speculative_algorithm == "DFLASH"
+    ):
+        return True
+    is_dsv41_dspark = enable_dsv41_adaptive_dspark or (
+        speculative_algorithm == "DSPARK"
+        and draft_architecture == _DSV41_DSPARK_ARCHITECTURE
     )
+    return is_dsv41_dspark and sampling_backend in _SAMPLED_DSPARK_BACKENDS
 
 
 def rank_process_title(mapping) -> str:
@@ -330,7 +340,7 @@ def request_length_limits(
     max_model_len = min(context_len, max_single_request_tokens)
     if use_draft_position_hash:
         limit = _draft_pos_hash_limit()
-        if limit is not None and max_model_len >= limit:
+        if max_model_len >= limit:
             raise ValueError(
                 "max_model_len must be < DRAFT_POS_HASH_MUL "
                 f"({limit}) when position-keyed draft RNG is enabled"
