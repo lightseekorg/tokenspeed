@@ -45,7 +45,7 @@ def test_large_tp8_shards_take_two_subgroups_per_program():
 
     assert column_gather_num_warps(256 * 896 * 2, 8) == 1
     assert column_gather_num_warps(848 * 288 * 2, 8) == 1
-    assert column_gather_num_warps(848 * 512 * 2, 8) == 2
+    assert column_gather_num_warps(128 * 4608 * 2, 8) == 1
     assert column_gather_num_warps(8192 * 896 * 2, 8) == 2
     assert column_gather_num_warps(8192 * 896 * 2, 4) == 1
 
@@ -98,11 +98,12 @@ def _column_gather_worker(rank: int, port: int) -> None:
     gather = IrisAllGather(state.producer)
     state.peers.finish_prepare()
     gen = torch.Generator(device=device)
-    # One and two subgroups per program, including a partial last tile.
+    # One and two subgroups per program, each including a partial last tile.
     for rows, width in (
         (4, 896),
         (256, 896),
         (848, 896),
+        (8191, 896),
         (8192, 896),
         (848, 288),
         (2047, 512),
@@ -170,7 +171,7 @@ def _column_gather_warmup_worker(rank: int, port: int, world_size: int) -> None:
     # TP8 a payload past the two-subgroup switch.
     sweep = [("published", 1), ("plain", 1), ("plain", 2)]
     if world_size == 8:
-        sweep.append(("plain", 848))
+        sweep.append(("plain", 8192))
 
     def run(case) -> None:
         kind, rows = case

@@ -210,8 +210,9 @@ class IrisAllGather:
         compile_registered_variants(iris_pull_allgather_columns, *args, **options)
 
 
-# Measured TP8 BF16: two subgroups per program win from about 768 KiB per shard.
-_COLUMN_GATHER_TWO_SUBGROUP_MIN_BYTES = 768 << 10
+# Measured TP8 BF16, shards 224 to 20480 columns wide: below 7.5 MiB per shard one
+# subgroup per program is not slower at any width.
+_COLUMN_GATHER_TWO_SUBGROUP_MIN_BYTES = 7680 << 10
 
 
 def column_gather_num_warps(local_bytes: int, world_size: int) -> int:
