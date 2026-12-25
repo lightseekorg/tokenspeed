@@ -960,20 +960,22 @@ def test_router_logits_are_fp32_on_both_moe_routes(target, monkeypatch, mega_moe
 @pytest.mark.parametrize("capacity", [None, 8192])
 def test_mega_moe_warms_before_serving(target, capacity):
     target.config.decode_monokernel = False
-    layers = target.model.layers[1:]
-    warmed = []
-    for layer in layers:
-        layer.mlp.experts.plan.update(
-            warmup=lambda plan, experts: warmed.append(experts),
-            persistent_max_num_tokens_per_gpu=capacity,
+    with torch.device("meta"), set_default_torch_dtype(torch.bfloat16):
+        draft = glm_loop.GlmLoopForConditionalGenerationNextN(
+            target.config, target.mapping, target.quant_config
         )
-    experts = [layer.mlp.experts for layer in layers] if capacity else []
-    target.post_quant_warmup()
-    assert warmed == experts
-    warmed.clear()
-    draft = SimpleNamespace(model=target.model)
-    glm_loop.GlmLoopForConditionalGenerationNextN.post_quant_warmup(draft)
-    assert warmed == experts
+    for model, layers in (
+        (target, target.model.layers[1:]),
+        (draft, [draft.model.decoder]),
+    ):
+        warmed = []
+        for layer in layers:
+            layer.mlp.experts.plan.update(
+                warmup=lambda plan, experts: warmed.append(experts),
+                persistent_max_num_tokens_per_gpu=capacity,
+            )
+        model.post_quant_warmup()
+        assert warmed == ([layer.mlp.experts for layer in layers] if capacity else [])
 
 
 def test_prefill_topk_warmup_takes_the_indexer_weight_dtype(target, monkeypatch):
