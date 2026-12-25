@@ -362,7 +362,7 @@ def _check_amd_imports(path, tree):
     if not path.startswith("tokenspeed-kernel-amd/"):
         return []
     errors = []
-    seen = Counter()
+    seen: Counter[str] = Counter()
     for node, module in _imported_modules(tree):
         if module != "tokenspeed_kernel" and not module.startswith(
             "tokenspeed_kernel."
@@ -469,7 +469,7 @@ def _check_runtime_kernel_boundary(path, tree):
     if not path.startswith(RUNTIME_SOURCE_ROOT):
         return []
     errors = []
-    seen = Counter()
+    seen: Counter[str] = Counter()
     for node, module in _imported_modules(tree):
         root_module = module.split(".", 1)[0]
         if root_module not in RUNTIME_FORBIDDEN_KERNEL_IMPORTS:

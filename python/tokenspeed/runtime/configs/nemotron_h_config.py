@@ -223,7 +223,8 @@ class NemotronHConfig(PretrainedConfig):
     @property
     def block_types(self) -> list[str]:
         """Per block: "mamba", "attention", "moe" or "mlp"."""
-        return [_BLOCK_TYPE_ALIASES.get(t, t) for t in self.layers_block_type]
+        layers_block_type = self._checked_layers_block_type()
+        return [_BLOCK_TYPE_ALIASES.get(t, t) for t in layers_block_type]
 
     @property
     def mtp_block_types(self) -> list[str]:
@@ -232,7 +233,7 @@ class NemotronHConfig(PretrainedConfig):
 
     @property
     def num_hidden_layers(self) -> int:
-        return len(self.layers_block_type)
+        return len(self._checked_layers_block_type())
 
     @num_hidden_layers.setter
     def num_hidden_layers(self, value) -> None:
@@ -240,7 +241,11 @@ class NemotronHConfig(PretrainedConfig):
 
     @property
     def hybrid_override_pattern(self) -> str:
-        return self._list_to_pattern(self.layers_block_type)
+        return self._list_to_pattern(self._checked_layers_block_type())
+
+    def _checked_layers_block_type(self) -> list[str]:
+        assert self.layers_block_type is not None
+        return self.layers_block_type
 
     @property
     def mtp_hybrid_override_pattern(self) -> str:
