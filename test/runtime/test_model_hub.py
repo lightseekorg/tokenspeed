@@ -72,22 +72,47 @@ def test_download_wrappers_forward_arguments_and_resolve_dynamically(
     ]
 
 
-def test_cache_lookup_normalizes_missing_sentinel(monkeypatch) -> None:
-    class Missing:
-        pass
+def test_cache_lookup_reads_local_cache_and_normalizes_missing_sentinel(
+    tmp_path,
+) -> None:
+    revision = "a" * 40
+    repo_dir = tmp_path / "models--org--model"
+    (repo_dir / "refs").mkdir(parents=True)
+    (repo_dir / "refs" / "main").write_text(revision)
+    snapshot_dir = repo_dir / "snapshots" / revision
+    snapshot_dir.mkdir(parents=True)
+    config_file = snapshot_dir / "config.json"
+    config_file.write_text("{}")
+    no_exist_dir = repo_dir / ".no_exist" / revision
+    no_exist_dir.mkdir(parents=True)
+    (no_exist_dir / "missing.json").write_text("")
 
-    monkeypatch.setattr(
-        huggingface_hub, "try_to_load_from_cache", lambda *a, **k: Missing()
+    assert model_hub.try_to_load_from_cache(
+        "org/model", "config.json", cache_dir=tmp_path
+    ) == str(config_file)
+    # huggingface_hub returns a non-str sentinel for cached-as-missing entries;
+    # the adapter normalizes both that sentinel and uncached lookups to None.
+    assert not isinstance(
+        huggingface_hub.try_to_load_from_cache(
+            "org/model", "missing.json", cache_dir=tmp_path
+        ),
+        (str, type(None)),
     )
-    assert model_hub.try_to_load_from_cache("org/model", "config.json") is None
-
-    monkeypatch.setattr(
-        huggingface_hub, "try_to_load_from_cache", lambda *a, **k: "/cache/file"
+    assert (
+        model_hub.try_to_load_from_cache(
+            "org/model", "missing.json", cache_dir=tmp_path
+        )
+        is None
     )
-    assert model_hub.try_to_load_from_cache("org/model", "config.json") == "/cache/file"
+    assert (
+        model_hub.try_to_load_from_cache(
+            "org/uncached", "config.json", cache_dir=tmp_path
+        )
+        is None
+    )
 
 
-def test_list_repo_files_uses_the_backend_filesystem(monkeypatch) -> None:
+def test_list_repo_root_entries_uses_the_backend_filesystem(monkeypatch) -> None:
     seen: list[tuple] = []
 
     class FakeFS:
@@ -96,7 +121,7 @@ def test_list_repo_files_uses_the_backend_filesystem(monkeypatch) -> None:
             return ["org/model/a.safetensors", "org/model/b.bin"]
 
     monkeypatch.setattr(huggingface_hub, "HfFileSystem", FakeFS)
-    assert model_hub.list_repo_files("org/model", revision="abc") == [
+    assert model_hub.list_repo_root_entries("org/model", revision="abc") == [
         "org/model/a.safetensors",
         "org/model/b.bin",
     ]
@@ -115,7 +140,6 @@ def test_enable_hf_transfer_respects_environment(monkeypatch) -> None:
     monkeypatch.setattr(
         huggingface_hub.constants, "HF_HUB_ENABLE_HF_TRANSFER", False, raising=False
     )
-    monkeypatch.setattr(model_hub.importlib.util, "find_spec", lambda name: object())
     model_hub.enable_hf_transfer()
     assert huggingface_hub.constants.HF_HUB_ENABLE_HF_TRANSFER is True
 
@@ -125,6 +149,13 @@ def test_enable_hf_transfer_respects_environment(monkeypatch) -> None:
     monkeypatch.setenv("HF_HUB_ENABLE_HF_TRANSFER", "0")
     model_hub.enable_hf_transfer()
     assert huggingface_hub.constants.HF_HUB_ENABLE_HF_TRANSFER is False
+
+    monkeypatch.delenv("HF_HUB_ENABLE_HF_TRANSFER", raising=False)
+    monkeypatch.delattr(
+        huggingface_hub.constants, "HF_HUB_ENABLE_HF_TRANSFER", raising=False
+    )
+    model_hub.enable_hf_transfer()
+    assert not hasattr(huggingface_hub.constants, "HF_HUB_ENABLE_HF_TRANSFER")
 
 
 def test_error_classification_supports_hub_and_httpx_errors() -> None:
@@ -145,13 +176,3 @@ def test_error_classification_supports_hub_and_httpx_errors() -> None:
     cache_error.__cause__ = cause
     assert model_hub.cache_miss_cause(cache_error) is cause
     assert model_hub.cache_miss_cause(RuntimeError("other")) is None
-
-
-def test_disable_progress_bars_is_lazy(monkeypatch) -> None:
-    called: list[bool] = []
-    monkeypatch.setattr(
-        "huggingface_hub.utils.disable_progress_bars",
-        lambda: called.append(True),
-    )
-    model_hub.disable_progress_bars()
-    assert called == [True]

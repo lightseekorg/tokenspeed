@@ -292,7 +292,9 @@ def download_weights_from_hf(
         # Before we download we look at that is available:
         file_list = call_with_hf_rate_limit_retry(
             f"listing weight files of {model_name_or_path}",
-            lambda: model_hub.list_repo_files(model_name_or_path, revision=revision),
+            lambda: model_hub.list_repo_root_entries(
+                model_name_or_path, revision=revision
+            ),
         )
 
         # depending on what is available we download different things

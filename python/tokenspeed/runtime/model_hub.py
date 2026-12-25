@@ -32,8 +32,8 @@ import os
 from typing import Any
 
 import httpx
-import huggingface_hub
-from huggingface_hub.utils import (
+import huggingface_hub  # noqa: TID251
+from huggingface_hub.utils import (  # noqa: TID251
     EntryNotFoundError,
     HfHubHTTPError,
     LocalEntryNotFoundError,
@@ -49,7 +49,7 @@ __all__ = [
     "hf_hub_download",
     "http_response",
     "is_offline",
-    "list_repo_files",
+    "list_repo_root_entries",
     "snapshot_download",
     "try_to_load_from_cache",
 ]
@@ -72,7 +72,7 @@ def enable_hf_transfer() -> None:
 
 def disable_progress_bars() -> None:
     """Disable the backend's download progress bars."""
-    from huggingface_hub.utils import disable_progress_bars as disable
+    from huggingface_hub.utils import disable_progress_bars as disable  # noqa: TID251
 
     disable()
 
@@ -93,8 +93,20 @@ def try_to_load_from_cache(*args: Any, **kwargs: Any) -> str | None:
     return path if isinstance(path, str) else None
 
 
-def list_repo_files(repo_id: str, *, revision: str | None = None) -> list[str]:
-    """List files in a repository at an optional revision."""
+def list_repo_root_entries(repo_id: str, *, revision: str | None = None) -> list[str]:
+    """List root-level entries in a repository at an optional revision.
+
+    This is non-recursive and includes both files and subdirectories directly
+    under the repository root, matching ``HfFileSystem.ls(repo_id, detail=False)``.
+
+    Args:
+        repo_id: Repository identifier (for example ``"org/model"``).
+        revision: Optional branch, tag, or commit hash.
+
+    Returns:
+        Root-level entry paths prefixed with ``repo_id`` (for example
+        ``"org/model/model.safetensors"``).
+    """
     filesystem = huggingface_hub.HfFileSystem()
     return list(filesystem.ls(repo_id, detail=False, revision=revision))
 
