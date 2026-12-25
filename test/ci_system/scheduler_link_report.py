@@ -169,6 +169,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--base")
+    parser.add_argument("--comment-data", type=Path)
     args = parser.parse_args()
     current = scan(Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "release")
     ffi_count = sum(s.startswith("ffi::") for s in current)
@@ -188,6 +189,18 @@ def main() -> None:
             "No matching main build. Only names absent from base sources are shown."
         )
     hints = source_hints(Path.cwd().parent, added)
+    if args.comment_data:
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        args.comment_data.write_text(
+            json.dumps(
+                {
+                    "pr": event["pull_request"]["number"],
+                    "snapshot": args.snapshot.is_file(),
+                    "current": sorted(current),
+                    "added": hints,
+                }
+            )
+        )
     lines = [
         "### Scheduler link report (advisory)",
         f"{len(added)} new candidates. {comparison}",

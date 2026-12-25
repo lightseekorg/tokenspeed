@@ -11,6 +11,9 @@ on:
       - "test/ci_system/test_engine_cache.py"
       - "test/ci_system/scheduler_link_report.py"
       - "test/ci_system/test_scheduler_link_report.py"
+      - "test/ci_system/scheduler_link_comment.py"
+      - "test/ci_system/test_scheduler_link_comment.py"
+      - ".github/workflows/scheduler-link-comment.yml"
       - ".github/workflows/tokenspeed-engine-test.yml"
   pull_request:
     branches: [main]
@@ -22,6 +25,9 @@ on:
       - "test/ci_system/test_engine_cache.py"
       - "test/ci_system/scheduler_link_report.py"
       - "test/ci_system/test_scheduler_link_report.py"
+      - "test/ci_system/scheduler_link_comment.py"
+      - "test/ci_system/test_scheduler_link_comment.py"
+      - ".github/workflows/scheduler-link-comment.yml"
       - ".github/workflows/tokenspeed-engine-test.yml"
   workflow_dispatch:
 
@@ -167,12 +173,25 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           time python ../test/ci_system/scheduler_link_report.py \
-            --snapshot "$RUNNER_TEMP/scheduler-link.json" --base "$BASE"
+            --snapshot "$RUNNER_TEMP/scheduler-link.json" --base "$BASE" \
+            --comment-data "$RUNNER_TEMP/scheduler-link-comment.json"
 
       - name: Test scheduler link report
         id: link-tests
         continue-on-error: true
-        run: time python -m pytest -q ../test/ci_system/test_scheduler_link_report.py
+        run: |
+          time python -m pytest -q ../test/ci_system/test_scheduler_link_report.py \
+            ../test/ci_system/test_scheduler_link_comment.py
+
+      - name: Upload scheduler link comment data
+        if: github.event_name == 'pull_request' && steps.link-report.outcome == 'success' && steps.link-tests.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scheduler-link-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scheduler-link-comment.json
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Save main scheduler link baseline
         if: github.event_name == 'push' && steps.link-report.outcome == 'success' && steps.link-tests.outcome == 'success'

@@ -216,6 +216,14 @@ same reporter, build environment, and base engine and scheduler trees. On a
 cache miss, the report only flags names absent from the base sources, so it
 can miss a removed last caller or a new overload. The report is advisory.
 
+New candidates trigger a single PR comment with a link to the full summary.
+Later reports update that comment and mark it cleared when the candidates
+are gone. An empty first report stays silent. Failed scans leave the comment
+alone. On a cache miss, previously reported definitions still absent from
+the host remain listed. A separate workflow publishes from the default
+branch after the engine job succeeds. It reads only a JSON report from
+the PR build.
+
 ## Migrating the legacy peer holder
 
 The holder APIs added on Git main after the `tokenspeed-scheduler` 0.1.0
