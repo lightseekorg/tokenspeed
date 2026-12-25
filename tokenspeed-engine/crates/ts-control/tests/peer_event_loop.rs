@@ -1301,6 +1301,15 @@ fn mixed_remappable_participation_refuses_memory_and_weight_calls() {
 
 #[test]
 fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() {
+    reused_transport_address_case(true);
+}
+
+#[test]
+fn a_non_remappable_reader_fences_reused_transport_addresses_and_reads_fresh_ones() {
+    reused_transport_address_case(false);
+}
+
+fn reused_transport_address_case(remappable: bool) {
     use ts_control::peer::{geometry::Spans, read::PageReader};
 
     const STRIDE: u64 = 32_768;
@@ -1334,13 +1343,26 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
     }
 
     let stop = Arc::new(AtomicBool::new(false));
-    let start = |initial, layouts, reader: Arc<dyn PageReader>| {
-        let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
-        let name = format!("127.0.0.1:{}", listener.port());
-        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(&name, 1, "Fused")));
+    let start = |port,
+                 incarnation,
+                 initial,
+                 layouts: Option<VecDeque<Arc<Replica>>>,
+                 reader: Arc<dyn PageReader>,
+                 rank_stop: Arc<AtomicBool>| {
+        let listener = PeerListener::bind("127.0.0.1", port).unwrap();
+        let bound_port = listener.port();
+        let name = format!("127.0.0.1:{bound_port}");
+        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+            &name,
+            incarnation,
+            "Fused",
+        )));
         let probe = Arc::new(MemoryProbe::default());
         let mut peer = Peer::start(
-            peer_settings(&name),
+            PeerSettings {
+                incarnation,
+                ..peer_settings(&name)
+            },
             0,
             initial,
             Some(listener),
@@ -1352,12 +1374,15 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
             300_000,
         )
         .unwrap();
-        peer.enable_memory_transitions(Box::new(TestRegistration {
-            probe: probe.clone(),
-            layouts,
-            fail: false,
-            wait_for: None,
-        }));
+        let memory = layouts.map(|layouts| {
+            peer.enable_memory_transitions(Box::new(TestRegistration {
+                probe: probe.clone(),
+                layouts,
+                fail: false,
+                wait_for: None,
+            }));
+            probe.clone()
+        });
         peer.start_versioned_progress(None).unwrap();
         let frontend = Arc::new(FrontendState::default());
         let listener = Listener::bind("127.0.0.1").unwrap();
@@ -1372,13 +1397,13 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
             Some(frontend.clone()),
             Arc::new(DeviceHooks {
                 peer_fence: Some(peer.fence()),
-                memory: Some(probe.clone()),
+                memory,
                 ..DeviceHooks::default()
             }),
             Some(peer),
             None,
             0,
-            stop.clone(),
+            rank_stop,
         );
         (
             MemoryRank {
@@ -1388,35 +1413,25 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
                 endpoint: name,
             },
             scheduler,
+            bound_port,
         )
     };
     let arena = Arena::new(6 * STRIDE as usize);
     for (base, byte) in [(STRIDE, 11), (2 * STRIDE, 22), (3 * STRIDE, 33)] {
         arena.write(base, &[byte; PAGE_BYTES as usize * PAGES]);
     }
-    let (holder_a, _) = start(
-        test_layout(STRIDE, "reused"),
-        [test_layout(2 * STRIDE, "a-new")].into(),
-        Arc::new(arena.clone()),
-    );
-    let (holder_b, _) = start(
-        test_layout(4 * STRIDE, "b-old"),
-        [
-            test_layout(3 * STRIDE, "reused"),
-            test_layout(3 * STRIDE, "b-new"),
-        ]
-        .into(),
-        Arc::new(arena.clone()),
-    );
     let (native, reads) = mpsc::channel();
-    let (reader, scheduler) = start(
+    let (reader, scheduler, _) = start(
+        0,
+        1,
         test_layout(5 * STRIDE, "reader"),
-        VecDeque::new(),
+        remappable.then(VecDeque::new),
         Arc::new(CachingReader {
-            arena,
+            arena: arena.clone(),
             bases: StdMutex::default(),
             reads: native,
         }),
+        stop.clone(),
     );
 
     let prefix: Vec<_> = (1..=48 * PAGE).collect();
@@ -1424,25 +1439,8 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         rank.frontend.push(add_req(rid, prefix.clone(), 1));
         assert_eq!(rank.frontend.wait_finished(rid), "length");
     };
-    let cycle = |rank: &MemoryRank, previous_replies| {
-        rank.frontend.push(release_kv());
-        assert!(
-            matches!(&rank.frontend.wait_replies(previous_replies + 1)[previous_replies],
-                         ControlOutput::ReleaseMemoryOccupation(reply) if reply.success)
-        );
-        rank.frontend.push(resume_kv());
-        assert!(
-            matches!(&rank.frontend.wait_replies(previous_replies + 2)[previous_replies + 1],
-                         ControlOutput::ResumeMemoryOccupation(reply) if reply.success)
-        );
-        rank.frontend.push(resume_scheduler());
-        assert!(
-            matches!(&rank.frontend.wait_replies(previous_replies + 3)[previous_replies + 2],
-                         ControlOutput::ResumeScheduler(reply) if reply.success)
-        );
-    };
     let mut flush_count = 0;
-    let mut read = |endpoint: &str, rid, expected_hits: usize| {
+    let mut try_read = |endpoint: &str, rid: &str| -> (u64, Vec<(String, Vec<u8>)>) {
         reader.frontend.push(EngineRequest::Control(Box::new(
             ControlRequest::FlushCache(FlushCacheReqInput {
                 rid: None,
@@ -1451,7 +1449,7 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         )));
         flush_count += 1;
         assert!(
-            matches!(&reader.frontend.wait_replies(flush_count)[flush_count-1],
+            matches!(&reader.frontend.wait_replies(flush_count)[flush_count - 1],
                          ControlOutput::FlushCache(reply) if reply.success)
         );
         let mut tokens = prefix.clone();
@@ -1467,14 +1465,18 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         let landed = scheduler.lock().peer_stats().landed_tokens - before;
         let outputs = reader.frontend.finished.lock().unwrap();
         let output = &outputs[rid];
-        assert_eq!(landed, expected_hits as u64, "{rid}");
         assert_eq!(output.cached_tokens, landed as i64, "{rid}");
         assert_eq!(output.output_ids.len(), 1, "{rid}");
         eprintln!(
             "{rid}: peer={landed} cached={} output={:?}",
             output.cached_tokens, output.output_ids
         );
-        reads.try_iter().collect::<Vec<_>>()
+        (landed, reads.try_iter().collect())
+    };
+    let mut read = |endpoint: &str, rid, expected_hits: usize| {
+        let (landed, reports) = try_read(endpoint, rid);
+        assert_eq!(landed, expected_hits as u64, "{rid}");
+        reports
     };
     let check_bytes = |reports: Vec<(String, Vec<u8>)>, session, value| {
         assert!(!reports.is_empty(), "no Device READ for {session}");
@@ -1485,53 +1487,178 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         }
     };
 
-    assert!(read(&holder_a.endpoint, "cold", 0).is_empty());
-    seed(&holder_a, "seed-a");
-    check_bytes(
-        read(&holder_a.endpoint, "read-a", prefix.len()),
-        "reused",
-        11,
-    );
-    cycle(&holder_a, 0);
-    seed(&holder_a, "seed-a-recovered");
-    check_bytes(
-        read(&holder_a.endpoint, "first-after-resume", prefix.len()),
-        "a-new",
-        22,
-    );
-
-    {
-        let outputs = reader.frontend.finished.lock().unwrap();
-        assert_eq!(
-            outputs["first-after-resume"].output_ids,
-            outputs["read-a"].output_ids
+    let mut holders = Vec::new();
+    if remappable {
+        let (holder_a, _, _) = start(
+            0,
+            1,
+            test_layout(STRIDE, "reused"),
+            Some([test_layout(2 * STRIDE, "a-new")].into()),
+            Arc::new(arena.clone()),
+            stop.clone(),
         );
+        let (holder_b, _, _) = start(
+            0,
+            1,
+            test_layout(4 * STRIDE, "b-old"),
+            Some(
+                [
+                    test_layout(3 * STRIDE, "reused"),
+                    test_layout(3 * STRIDE, "b-new"),
+                ]
+                .into(),
+            ),
+            Arc::new(arena),
+            stop.clone(),
+        );
+        let cycle = |rank: &MemoryRank, previous_replies| {
+            rank.frontend.push(release_kv());
+            assert!(
+                matches!(&rank.frontend.wait_replies(previous_replies + 1)[previous_replies],
+                             ControlOutput::ReleaseMemoryOccupation(reply) if reply.success)
+            );
+            rank.frontend.push(resume_kv());
+            assert!(
+                matches!(&rank.frontend.wait_replies(previous_replies + 2)[previous_replies + 1],
+                             ControlOutput::ResumeMemoryOccupation(reply) if reply.success)
+            );
+            rank.frontend.push(resume_scheduler());
+            assert!(
+                matches!(&rank.frontend.wait_replies(previous_replies + 3)[previous_replies + 2],
+                             ControlOutput::ResumeScheduler(reply) if reply.success)
+            );
+        };
+
+        assert!(read(&holder_a.endpoint, "cold", 0).is_empty());
+        seed(&holder_a, "seed-a");
+        check_bytes(
+            read(&holder_a.endpoint, "read-a", prefix.len()),
+            "reused",
+            11,
+        );
+        cycle(&holder_a, 0);
+        seed(&holder_a, "seed-a-recovered");
+        check_bytes(
+            read(&holder_a.endpoint, "first-after-resume", prefix.len()),
+            "a-new",
+            22,
+        );
+        {
+            let outputs = reader.frontend.finished.lock().unwrap();
+            assert_eq!(
+                outputs["first-after-resume"].output_ids,
+                outputs["read-a"].output_ids
+            );
+        }
+
+        cycle(&holder_b, 0);
+        seed(&holder_b, "seed-b-reused");
+        let failed = scheduler.lock().peer_stats().failed_landings;
+        assert!(read(&holder_b.endpoint, "reused-address", 0).is_empty());
+        assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
+        cycle(&holder_b, 3);
+        seed(&holder_b, "seed-b-fresh");
+        check_bytes(
+            read(&holder_b.endpoint, "first-b-fresh", prefix.len()),
+            "b-new",
+            33,
+        );
+        // A listener which never serves discovery must fall back under the lookup budget.
+        let unavailable = PeerListener::bind("127.0.0.1", 0).unwrap();
+        assert!(read(
+            &format!("127.0.0.1:{}", unavailable.port()),
+            "unavailable",
+            0
+        )
+        .is_empty());
+        holders.extend([holder_a, holder_b]);
+    } else {
+        // Non-remappable holder restarts on the same endpoint across incarnations
+        // 1 -> 2 (reusing "reused") -> 3 (fresh "a-fresh"), exercising cached
+        // generation mismatch, rediscovery, session fencing, and recovery.
+        let stop_a1 = Arc::new(AtomicBool::new(false));
+        let (holder_a1, _, holder_a_port) = start(
+            0,
+            1,
+            test_layout(STRIDE, "reused"),
+            None,
+            Arc::new(arena.clone()),
+            stop_a1.clone(),
+        );
+        let endpoint_a = holder_a1.endpoint.clone();
+        seed(&holder_a1, "seed-a-1");
+        check_bytes(read(&endpoint_a, "read-a-1", prefix.len()), "reused", 11);
+        stop_a1.store(true, Ordering::Relaxed);
+        holder_a1.thread.join().unwrap().unwrap();
+
+        let stop_a2 = Arc::new(AtomicBool::new(false));
+        let (holder_a2, _, _) = start(
+            holder_a_port,
+            2,
+            test_layout(2 * STRIDE, "reused"),
+            None,
+            Arc::new(arena.clone()),
+            stop_a2.clone(),
+        );
+        seed(&holder_a2, "seed-a-2");
+        // After the holder restarts on the same endpoint, the reader's PUSH
+        // socket reconnects, observes a miss on cached incarnation 1,
+        // rediscovers incarnation 2, and must reject the reused session without
+        // issuing any native read.
+        let failed = scheduler.lock().peer_stats().failed_landings;
+        for attempt in 0..5 {
+            let (landed, reports) = try_read(&endpoint_a, &format!("a-reused-{attempt}"));
+            assert_eq!(landed, 0);
+            assert!(reports.is_empty());
+            if scheduler.lock().peer_stats().failed_landings > failed {
+                break;
+            }
+        }
+        assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
+        stop_a2.store(true, Ordering::Relaxed);
+        holder_a2.thread.join().unwrap().unwrap();
+
+        let (holder_a3, _, _) = start(
+            holder_a_port,
+            3,
+            test_layout(2 * STRIDE, "a-fresh"),
+            None,
+            Arc::new(arena.clone()),
+            stop.clone(),
+        );
+        seed(&holder_a3, "seed-a-3");
+        let mut landed_fresh = Vec::new();
+        for attempt in 0..5 {
+            let (landed, reports) = try_read(&endpoint_a, &format!("a-fresh-{attempt}"));
+            if landed == prefix.len() as u64 {
+                landed_fresh = reports;
+                break;
+            }
+            assert_eq!(landed, 0);
+            assert!(reports.is_empty());
+        }
+        check_bytes(landed_fresh, "a-fresh", 22);
+
+        let (holder_b_reused, _, _) = start(
+            0,
+            1,
+            test_layout(3 * STRIDE, "reused"),
+            None,
+            Arc::new(arena),
+            stop.clone(),
+        );
+        seed(&holder_b_reused, "seed-b-reused");
+        let failed = scheduler.lock().peer_stats().failed_landings;
+        let (landed, reports) = try_read(&holder_b_reused.endpoint, "b-reused-rejected");
+        assert_eq!(landed, 0);
+        assert!(reports.is_empty());
+        assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
+        holders.extend([holder_a3, holder_b_reused]);
     }
 
-    cycle(&holder_b, 0);
-    seed(&holder_b, "seed-b-reused");
-    let failed = scheduler.lock().peer_stats().failed_landings;
-    assert!(read(&holder_b.endpoint, "reused-address", 0).is_empty());
-    assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
-    cycle(&holder_b, 3);
-    seed(&holder_b, "seed-b-fresh");
-    check_bytes(
-        read(&holder_b.endpoint, "first-b-fresh", prefix.len()),
-        "b-new",
-        33,
-    );
-    // A listener which never serves discovery must fall back under the lookup budget.
-    let unavailable = PeerListener::bind("127.0.0.1", 0).unwrap();
-    assert!(read(
-        &format!("127.0.0.1:{}", unavailable.port()),
-        "unavailable",
-        0
-    )
-    .is_empty());
     assert!(reader.probe.events().is_empty());
-
     stop.store(true, Ordering::Relaxed);
-    for rank in [reader, holder_a, holder_b] {
+    for rank in std::iter::once(reader).chain(holders) {
         rank.thread.join().unwrap().unwrap();
     }
 }
