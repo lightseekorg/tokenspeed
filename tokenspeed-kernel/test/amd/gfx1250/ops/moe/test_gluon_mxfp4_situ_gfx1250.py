@@ -1080,6 +1080,11 @@ def test_eight_row_projected_gate_input(monkeypatch: pytest.MonkeyPatch) -> None
         scores, ids = logits.topk(16, dim=1)
         ids[:, 0] = 0
         ids[::2, 1] = 0
+        # Exercise a fully repeated expert and both ends of the slot mask.
+        ids[5] = 0
+        ids[6, -1] = 0
+        ids[3, -1] = 895
+        ids[3, :-1].clamp_max_(894)
         apply = partial(
             kernel_moe_apply,
             plan,

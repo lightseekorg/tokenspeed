@@ -1171,6 +1171,7 @@ def _route_match_slots(
     BLOCK_M: gl.constexpr,
     TOPK: gl.constexpr,
     MATCH_LAYOUT: gl.constexpr,
+    PACK_SLOTS: gl.constexpr = False,
 ):
     tokens = gl.arange(0, BLOCK_M, gl.SliceLayout(1, MATCH_LAYOUT))
     slots = gl.arange(0, TOPK, gl.SliceLayout(0, MATCH_LAYOUT))
@@ -1180,9 +1181,23 @@ def _route_match_slots(
         other=-1,
     )
     match = token_ids == expt_id
-    first_slot = gl.min(gl.where(match, slots[None, :], TOPK), axis=1)
-    repeats = gl.max(gl.sum(match.to(gl.int32), axis=1), axis=0)
-    return tokens, slots, match, first_slot, repeats
+    if PACK_SLOTS:
+        gl.static_assert(TOPK == 16)
+        # One bit per matching slot. The isolated low bit is an exact power
+        # of two in FP32, so its exponent gives the first matching slot.
+        bits = gl.sum(gl.where(match, 1 << slots[None, :], 0), axis=1)
+        low = bits & (-bits)
+        exponent = (low.to(gl.float32).to(gl.int32, bitcast=True) >> 23) - 127
+        first_slot = gl.where(bits != 0, exponent, TOPK)
+        # Clearing that bit leaves a nonzero mask only for repeated experts.
+        remaining = gl.max(bits & (bits - 1), axis=0)
+        matches = bits
+        repeated = remaining != 0
+    else:
+        matches = match
+        first_slot = gl.min(gl.where(match, slots[None, :], TOPK), axis=1)
+        repeated = gl.max(gl.sum(match.to(gl.int32), axis=1), axis=0) > 1
+    return tokens, slots, matches, first_slot, repeated
 
 
 @gluon.jit(do_not_specialize=["T"])
@@ -1355,6 +1370,7 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     MATCH_LAYOUT: gl.constexpr = gl.BlockedLayout(
         [1, 1], [32 // TOPK, TOPK], [NUM_WARPS, 1], [1, 0]
     )
+    PACK_SLOTS: gl.constexpr = PRECAST and TOPK == 16
     RING_ROWS: gl.constexpr = BLOCK_M if PRECAST else X_ROWS
     if PRECAST:
         gl.static_assert(GATHER_ALL_ROWS and X_ROWS == 8 and not X_IN_PLACE)
@@ -1410,7 +1426,7 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
     if PRECAST:
         # All input rows are known. Match output slots while the loads run.
         tokens, slots, match, first_slot, repeats = _route_match_slots(
-            TopkIds, expt_id, T, BLOCK_M, TOPK, MATCH_LAYOUT
+            TopkIds, expt_id, T, BLOCK_M, TOPK, MATCH_LAYOUT, PACK_SLOTS
         )
         x_fp8 = None
     elif X_IN_PLACE:
@@ -1509,12 +1525,15 @@ def gluon_moe_decode_routes_gate_up_gfx1250(
         out,
         mask=(first < TOPK)[:, None] & col_mask,
     )
-    if repeats > 1:
+    if repeats:
         # A token that selected the expert in more than one slot.
         for other in range(TOPK):
-            again = gl.max(
-                gl.where(slots[None, :] == other, match.to(gl.int32), 0), axis=1
-            )
+            if PACK_SLOTS:
+                again = (match >> other) & 1
+            else:
+                again = gl.max(
+                    gl.where(slots[None, :] == other, match.to(gl.int32), 0), axis=1
+                )
             again = gl.convert_layout(again, gl.SliceLayout(1, BLOCKED_LAYOUT_Y))
             gl.store(
                 Y
