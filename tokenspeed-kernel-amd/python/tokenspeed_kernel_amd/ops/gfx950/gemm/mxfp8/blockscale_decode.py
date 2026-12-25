@@ -24,7 +24,11 @@ Computes ``C = A @ B.T`` in BF16 for an E4M3 weight ``B [N, K]`` with one
 FP32 scale per 128x128 block, and activations ``A [M, K]`` that are either
 E4M3 codes with one FP32 scale per row and 128-column group, or BF16 that the
 kernel quantizes itself to exactly those codes and scales, which saves the
-standalone quantization launch. See the ops README for the contract.
+standalone quantization launch. A third form takes a gated MLP's BF16
+``[gate | up]`` rows ``[M, 2K]`` and computes the SwiGLU activation
+``silu(gate) * up`` (optionally clamped) before quantizing it, bitwise the
+standalone ``silu_and_mul`` followed by the BF16 form, which saves that
+launch too. See the ops README for the contract.
 """
 
 from __future__ import annotations
@@ -48,9 +52,11 @@ _GROUP = gl.constexpr(GROUP_K)
 _FP8_MAX = gl.constexpr(448.0)
 # Floor of a group's absolute maximum, as the standalone quantizer uses.
 _AMAX_EPS = gl.constexpr(1e-10)
-# Activation sources: BF16 quantized in the prologue, or E4M3 codes and scales.
+# Activation sources: BF16 quantized in the prologue, E4M3 codes and scales,
+# or BF16 [gate | up] rows whose SwiGLU the prologue computes and quantizes.
 _A_BF16 = gl.constexpr(1)
 _A_FP8 = gl.constexpr(2)
+_A_SWIGLU = gl.constexpr(3)
 # LDS the staged activation rows (codes and scales) may take.
 _MAX_STAGED_BYTES = 144 << 10
 # Row buckets: a launch compiles the configuration of the smallest bucket
@@ -63,6 +69,8 @@ def _launch_metadata(grid, kernel, args):
     m, n, k = args["M"], args["N"], args["K"]
     splits = args["SPLIT_K"]
     fp8_a = args["A_MODE"] == _A_FP8.value
+    # BF16 activations, twice as many for [gate | up] rows.
+    a_bytes = 1 if fp8_a else 4 if args["A_MODE"] == _A_SWIGLU.value else 2
     # Every row tile reads the weight and every column tile the activations;
     # split-K partials are written once and read back once.
     m_tiles = triton.cdiv(m, args["BLOCK_M"])
@@ -70,7 +78,7 @@ def _launch_metadata(grid, kernel, args):
     return {
         "name": f"{kernel.name} [M={m}, N={n}, K={k}, SPLIT_K={splits}]",
         "flops8": 2 * m * n * k,
-        "bytes": n_tiles * m * k * (1 if fp8_a else 2)
+        "bytes": n_tiles * m * k * a_bytes
         + (n_tiles * 4 * m * (k // GROUP_K) if fp8_a else 0)
         + m_tiles * (n * k + 4 * triton.cdiv(n, 128) * (k // GROUP_K))
         + 2 * m * n
@@ -103,6 +111,7 @@ def _load_rows(
     stride_am,
     stride_asm,
     stride_ask,
+    up_offset,
     STEPS: gl.constexpr,
     WARPS: gl.constexpr,
     WARPS_N: gl.constexpr,
@@ -112,10 +121,11 @@ def _load_rows(
     """Issue the loads of activation rows ``[row0, row0 + STAGE_ROWS)`` over
     the workgroup's K slice, which starts at ``k_begin``.
 
-    Returns per step the BF16 values, or the E4M3 codes and their scales.
+    Returns per step the BF16 values, the E4M3 codes and their scales, or
+    the BF16 gate values and the up values ``up_offset`` columns after them.
     Rows past ``M`` load as zeros; the GEMM never stores their outputs.
     """
-    VALUES_PER_LANE: gl.constexpr = 8 if A_MODE == _A_BF16 else 16
+    VALUES_PER_LANE: gl.constexpr = 16 if A_MODE == _A_FP8 else 8
     layout: gl.constexpr = _stage_layout(WARPS, WARPS_N, VALUES_PER_LANE)
     g = gl.arange(0, WARPS, gl.SliceLayout(1, gl.SliceLayout(2, layout)))
     r = gl.arange(0, STAGE_ROWS, gl.SliceLayout(0, gl.SliceLayout(2, layout)))
@@ -141,6 +151,11 @@ def _load_rows(
         )
         if A_MODE == _A_BF16:
             loads = loads + ((values,),)
+        elif A_MODE == _A_SWIGLU:
+            up = cdna4.buffer_load(
+                a_ptr + up_offset + i * (WARPS * _GROUP), offsets, mask=mask, other=0.0
+            )
+            loads = loads + ((values, up),)
         else:
             scales = cdna4.buffer_load(
                 a_scales_ptr + i * WARPS * stride_ask, scale_offsets
@@ -157,16 +172,29 @@ def _stage_rows(
     STEPS: gl.constexpr,
     STAGE_ROWS: gl.constexpr,
     A_MODE: gl.constexpr,
+    SWIGLU_LIMIT: gl.constexpr,
 ):
     """Write the loaded activation rows into LDS as E4M3 codes and scales.
 
     BF16 rows are quantized per 128-column group: the scale is
     ``max(amax, 1e-10) / 448`` and the codes ``clamp(x * (1 / scale))``,
     bit-identical to the standalone token-group quantizer's reciprocal form.
+    ``[gate | up]`` rows first take ``silu_and_mul``'s arithmetic: FP32
+    ``gate * sigmoid(gate) * up`` (gate at most ``SWIGLU_LIMIT`` and up
+    within it when the limit is positive) rounded once to BF16.
     """
     for i in gl.static_range(STEPS):
-        if A_MODE == _A_BF16:
-            x = loads[i][0].to(gl.float32)
+        if A_MODE == _A_BF16 or A_MODE == _A_SWIGLU:
+            if A_MODE == _A_SWIGLU:
+                gate = loads[i][0].to(gl.float32)
+                up = loads[i][1].to(gl.float32)
+                if SWIGLU_LIMIT > 0:
+                    gate = gl.minimum(gate, SWIGLU_LIMIT)
+                    up = gl.minimum(gl.maximum(up, -SWIGLU_LIMIT), SWIGLU_LIMIT)
+                activated = gate * (1.0 / (1.0 + gl.exp(-gate))) * up
+                x = activated.to(gl.bfloat16).to(gl.float32)
+            else:
+                x = loads[i][0].to(gl.float32)
             amax = gl.max(gl.abs(x), axis=2)
             scale = gl.maximum(amax, _AMAX_EPS) / _FP8_MAX
             inverse = 1.0 / scale
@@ -209,6 +237,7 @@ def gluon_mm_fp8_blockscale_decode_gfx950(
     stride_cm,
     partial_ptr,
     counter_ptr,
+    up_offset,
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     WARPS: gl.constexpr,
@@ -217,6 +246,7 @@ def gluon_mm_fp8_blockscale_decode_gfx950(
     A_MODE: gl.constexpr,
     STAGE_ROWS: gl.constexpr,
     SPLIT_K: gl.constexpr,
+    SWIGLU_LIMIT: gl.constexpr,
 ):
     """Block-scale FP8 GEMM for decode-sized and moderate ``M``.
 
@@ -303,6 +333,7 @@ def gluon_mm_fp8_blockscale_decode_gfx950(
         stride_am,
         stride_asm,
         stride_ask,
+        up_offset,
         STEPS,
         WARPS,
         WARPS_N,
@@ -329,7 +360,7 @@ def gluon_mm_fp8_blockscale_decode_gfx950(
     # Rows [STAGE_ROWS, BLOCK_M) of the staging buffers stay unwritten: an
     # MFMA output row depends only on its own A row, and those rows are past
     # M, so the store mask drops whatever they compute.
-    _stage_rows(staged, smem_a, smem_as, STEPS, STAGE_ROWS, A_MODE)
+    _stage_rows(staged, smem_a, smem_as, STEPS, STAGE_ROWS, A_MODE, SWIGLU_LIMIT)
     gl.barrier()
 
     acc = gl.zeros((WARPS, BLOCK_M, BLOCK_N), gl.float32, mfma)
@@ -408,6 +439,18 @@ def gluon_mm_fp8_blockscale_decode_gfx950(
         cm[:, None] * stride_cm + cn[None, :],
         mask=(cm < M)[:, None] & (cn < N)[None, :],
     )
+
+
+class SwiGLU(NamedTuple):
+    """The SwiGLU activation the decode GEMM applies to ``[gate | up]``
+    activation rows before quantizing them (``silu_and_mul``'s arithmetic).
+
+    Attributes:
+        limit: The clamp of a clamped SwiGLU (gate at most ``limit``, up
+            within ``[-limit, limit]``), or None for none.
+    """
+
+    limit: float | None
 
 
 class _Config(NamedTuple):
@@ -587,12 +630,13 @@ def _issue(
     config: _Config,
     bucket: int,
     *,
+    activation: SwiGLU | None,
     compile_only: bool,
 ) -> None:
     """Launch ``config`` for rows of ``bucket``, or with ``compile_only``
-    only compile it."""
-    M, K = A.shape
-    N = B.shape[0]
+    only compile it. With ``activation``, ``A`` holds ``[gate | up]`` rows."""
+    M = A.shape[0]
+    N, K = B.shape
     quantize = A_scales is None
     block_m, block_n, warps, warps_n, depth, split_k = config
     grid = (triton.cdiv(M, block_m) * triton.cdiv(N, block_n) * split_k,)
@@ -616,16 +660,27 @@ def _issue(
         out.stride(0),
         partial,
         counters,
+        # The up half's columns follow the gate's (unread otherwise).
+        K,
     )
+    if activation is not None:
+        a_mode = _A_SWIGLU
+    else:
+        a_mode = _A_BF16 if quantize else _A_FP8
     options = dict(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         WARPS=warps,
         WARPS_N=warps_n,
         DEPTH=depth,
-        A_MODE=(_A_BF16 if quantize else _A_FP8).value,
+        A_MODE=a_mode.value,
         STAGE_ROWS=_staged_row_count(bucket, block_m),
         SPLIT_K=split_k,
+        SWIGLU_LIMIT=(
+            0.0
+            if activation is None or activation.limit is None
+            else float(activation.limit)
+        ),
         num_warps=warps * warps_n,
         **extern_compile_options(),
     )
@@ -690,6 +745,7 @@ def warm_gluon_mm_fp8_blockscale_decode_gfx950(
                 counters,
                 config,
                 bucket,
+                activation=None,
                 compile_only=True,
             )
 
@@ -805,6 +861,7 @@ def launch_gluon_mm_fp8_blockscale_decode_gfx950(
         counters,
         config,
         _bucket(M),
+        activation=None,
         compile_only=False,
     )
     if alpha is not None:
@@ -812,8 +869,142 @@ def launch_gluon_mm_fp8_blockscale_decode_gfx950(
     return out
 
 
+def supports_gluon_swiglu_mm_fp8_blockscale_decode_gfx950(
+    m: int, n: int, k: int
+) -> bool:
+    """Whether the decode GEMM takes ``m`` BF16 ``[gate | up]`` rows of
+    ``2k`` columns for an ``[n, k]`` weight: exactly where it quantizes
+    ``m`` BF16 rows of ``k`` columns itself (a launch with one form serves
+    the other's rows from the same configurations)."""
+    return gluon_mm_fp8_blockscale_decode_quantizes_gfx950(m, n, k)
+
+
+def _check_swiglu_operands(
+    gate_up: torch.Tensor, B: torch.Tensor, B_scales: torch.Tensor
+) -> tuple[int, int, int]:
+    if gate_up.ndim != 2 or B.ndim != 2:
+        raise ValueError("gfx950 SwiGLU decode GEMM requires rank-2 rows and weight")
+    m, two_k = gate_up.shape
+    n, k = B.shape
+    if two_k != 2 * k:
+        raise ValueError(
+            f"gfx950 SwiGLU decode GEMM takes [M, 2K] rows for a [N, K] weight, got "
+            f"{tuple(gate_up.shape)} and {tuple(B.shape)}"
+        )
+    if gate_up.dtype != torch.bfloat16 or B.dtype != torch.float8_e4m3fn:
+        raise TypeError("gfx950 SwiGLU decode GEMM takes BF16 rows and an E4M3 weight")
+    if B_scales.dtype != torch.float32 or tuple(B_scales.shape) != (
+        triton.cdiv(n, 128),
+        k // GROUP_K,
+    ):
+        raise ValueError(
+            f"B_scales must be FP32 {(triton.cdiv(n, 128), k // GROUP_K)}, got "
+            f"{B_scales.dtype} {tuple(B_scales.shape)}"
+        )
+    for name, tensor in (("gate_up", gate_up), ("B", B)):
+        if (
+            tensor.stride(1) != 1
+            or tensor.stride(0) * tensor.element_size() % 16
+            or tensor.data_ptr() % 16
+        ):
+            raise ValueError(
+                f"gfx950 SwiGLU decode GEMM requires {name} with unit inner stride "
+                "and 16-byte aligned rows"
+            )
+    return m, n, k
+
+
+def launch_gluon_swiglu_mm_fp8_blockscale_decode_gfx950(
+    gate_up: torch.Tensor,
+    B: torch.Tensor,
+    B_scales: torch.Tensor,
+    *,
+    activation: SwiGLU,
+    out: torch.Tensor | None,
+) -> torch.Tensor:
+    """``silu_and_mul(gate_up) @ B.T`` with the activation quantized in the
+    GEMM's prologue: bitwise ``silu_and_mul`` (BF16 output) followed by this
+    GEMM taking those BF16 rows (``launch_gluon_mm_fp8_blockscale_decode_gfx950``
+    without ``A_scales``), one launch less.
+
+    Args:
+        gate_up: ``[M, 2K]`` BF16 rows, the gate's K columns then the up's,
+            unit inner stride and 16-byte aligned rows.
+        B: E4M3 weight ``[N, K]`` with unit inner stride and 16-byte aligned
+            rows; ``K`` is a multiple of 128.
+        B_scales: Its FP32 ``[ceil(N/128), K/128]`` block scales.
+        activation: The SwiGLU (its clamp limit, or None).
+        out: Optional ``[M, N]`` BF16 output with unit inner stride.
+
+    Returns:
+        The supplied ``out`` tensor or a newly allocated ``[M, N]`` tensor.
+    """
+    m, n, k = _check_swiglu_operands(gate_up, B, B_scales)
+    if not supports_gluon_swiglu_mm_fp8_blockscale_decode_gfx950(m, n, k):
+        raise ValueError(f"gfx950 SwiGLU decode GEMM does not cover M={m} N={n} K={k}")
+    if out is None:
+        out = torch.empty((m, n), device=gate_up.device, dtype=torch.bfloat16)
+    elif (
+        tuple(out.shape) != (m, n)
+        or out.dtype != torch.bfloat16
+        or out.device != gate_up.device
+        or out.stride(1) != 1
+    ):
+        raise ValueError(
+            "gfx950 SwiGLU decode GEMM out must be a BF16 [M, N] with unit inner stride"
+        )
+    config = _choose_config(m, n, k, True)
+    # The quantizing form never splits K, so no counters or partials.
+    _issue(
+        gate_up,
+        B,
+        None,
+        B_scales,
+        out,
+        out,
+        out,
+        config,
+        _bucket(m),
+        activation=activation,
+        compile_only=False,
+    )
+    return out
+
+
+def warm_gluon_swiglu_mm_fp8_blockscale_decode_gfx950(
+    B: torch.Tensor, B_scales: torch.Tensor, activation: SwiGLU
+) -> None:
+    """Compile, without launching, every row bucket's SwiGLU binary for
+    weight ``B`` (``launch_gluon_swiglu_mm_fp8_blockscale_decode_gfx950``),
+    as ``warm_gluon_mm_fp8_blockscale_decode_gfx950`` does for the other
+    forms."""
+    N, K = B.shape
+    gate_up = torch.empty((1, 2 * K), dtype=torch.bfloat16, device=B.device)
+    out = torch.empty((1, N), dtype=torch.bfloat16, device=B.device)
+    for bucket in M_BUCKETS:
+        if not supports_gluon_swiglu_mm_fp8_blockscale_decode_gfx950(bucket, N, K):
+            continue
+        _issue(
+            gate_up,
+            B,
+            None,
+            B_scales,
+            out,
+            out,
+            out,
+            _choose_config(bucket, N, K, True),
+            bucket,
+            activation=activation,
+            compile_only=True,
+        )
+
+
 __all__ = [
     "M_BUCKETS",
+    "SwiGLU",
+    "supports_gluon_swiglu_mm_fp8_blockscale_decode_gfx950",
+    "launch_gluon_swiglu_mm_fp8_blockscale_decode_gfx950",
+    "warm_gluon_swiglu_mm_fp8_blockscale_decode_gfx950",
     "warm_gluon_mm_fp8_blockscale_decode_gfx950",
     "gluon_mm_fp8_blockscale_decode_num_counters_gfx950",
     "gluon_mm_fp8_blockscale_decode_quantizes_gfx950",
