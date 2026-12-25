@@ -503,7 +503,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
             assert charged
             free[0] -= 1 << 20
 
-        def capture_graphs(self, *, entries, observer):
+        def capture_graphs(self, *, entries, observer, prefill_archive=None):
             raise _ServingCapture
 
     def build(*args, **kwargs):
@@ -872,7 +872,7 @@ def test_startup_releases_unused_allocator_cache(capture_graph):
             self.output = None
             self.cached_before_cleanup = 0
 
-        def capture_graphs(self, *, entries, observer):
+        def capture_graphs(self, *, entries, observer, prefill_archive):
             if self.graph is not None:
                 self.output = self.live + 1
                 torch.cuda.synchronize()
@@ -894,6 +894,7 @@ def test_startup_releases_unused_allocator_cache(capture_graph):
             enforce_eager=not capture_graph,
             disable_prefill_graph=not capture_graph,
         ),
+        prefill_archive=None,
     )
     cached_after_cleanup = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
     assert cached_after_cleanup < executor.cached_before_cleanup
