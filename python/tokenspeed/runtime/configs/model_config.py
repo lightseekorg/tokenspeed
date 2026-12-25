@@ -20,17 +20,19 @@
 
 """Model configuration helpers and derived runtime metadata."""
 
+from __future__ import annotations
+
 import copy
 import json
 import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import yaml
 from tokenspeed_kernel.platform import ArchVersion, current_platform
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.configs.attention import AttentionArch
 from tokenspeed.runtime.configs.inkling2 import Inkling2ModelConfig
@@ -63,6 +65,9 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
     resolve_block_widths,
     validate_block_widths,
 )
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
 
 logger = get_colorful_logger(__name__)
 

@@ -60,7 +60,6 @@ PACKAGE_LIST = [
     "nvidia-ml-py",
     "nvtx",
     "packaging",
-    "peft",
     "pillow",
     "prometheus-client",
     "psutil",
