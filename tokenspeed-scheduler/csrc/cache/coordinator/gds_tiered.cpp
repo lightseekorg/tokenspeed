@@ -85,8 +85,10 @@ struct HostBackedUnitGreater {
 // before committing each victim.
 class GdsAdmissionConsumer {
 public:
-    GdsAdmissionConsumer(const CacheStore& store, const AdmissionCandidateConstraints* constraints)
+    GdsAdmissionConsumer(const CacheStore& store, GdsRankWorker* ranker,
+                         const AdmissionCandidateConstraints* constraints)
         : store_{store},
+          ranker_{ranker},
           constraints_{constraints},
           preview_{constraints ? constraints->publication.get() : nullptr},
           dev_plan_{store.DevicePool(), store.Groups()},
@@ -99,8 +101,9 @@ public:
         }
         stats_.watermark = store_.Checkpoints().Watermark();
         stats_.host_watermark = store_.Checkpoints().HostWatermark();
-        if (auto* ranker = store_.GdsRanker()) {
-            snapshot_ = ranker->CurrentSnapshot();
+        _assert(!store_.UsesGds() || ranker_ != nullptr, "GDS tiered planning requires a live GdsRankWorker");
+        if (ranker_ != nullptr) {
+            snapshot_ = ranker_->CurrentSnapshot();
         }
     }
 
@@ -169,8 +172,8 @@ public:
 
         // Deterministic cold-start / turnover sync: if the round-start snapshot exhausted before
         // fitting and there are pending mutations, sync once and consume newly ranked units.
-        if (auto* ranker = store_.GdsRanker(); ranker && ranker->HasPendingEvents()) {
-            snapshot_ = ranker->SyncAndSnapshot();
+        if (ranker_ != nullptr && ranker_->HasPendingEvents()) {
+            snapshot_ = ranker_->SyncAndSnapshot();
             dev_orphan_cursor_ = 0;
             dev_ranked_cursor_ = 0;
             host_orphan_cursor_ = 0;
@@ -2017,6 +2020,7 @@ private:
     }
 
     const CacheStore& store_;
+    GdsRankWorker* const ranker_{nullptr};
     const AdmissionCandidateConstraints* const constraints_;
     const PublicationPreview* const preview_;
     const std::chrono::steady_clock::time_point started_{std::chrono::steady_clock::now()};
@@ -2086,12 +2090,12 @@ PlannedEviction TieredVictims(std::shared_ptr<const TieredGdsPlan> plan, std::pm
     return result;
 }
 
-std::optional<PlannedEviction> PlanTieredDeviceEviction(const CacheStore& store,
+std::optional<PlannedEviction> PlanTieredDeviceEviction(const CacheStore& store, GdsRankWorker* ranker,
                                                         const AdmissionCandidateConstraints& constraints,
                                                         std::span<const BlockPlacementDemand> demands,
                                                         std::pmr::memory_resource* resource) {
     ProfileSpan profile_span{"Gds::TieredPlanAttempt"};
-    GdsAdmissionConsumer consumer{store, &constraints};
+    GdsAdmissionConsumer consumer{store, ranker, &constraints};
     if (!consumer.FitDevice(demands)) {
         return std::nullopt;
     }
@@ -2153,7 +2157,8 @@ std::optional<PlannedEviction> PlanTieredCompaction(const CacheStore& store,
     return TieredVictims(std::move(plan), resource);
 }
 
-TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, std::span<const std::uint32_t> groups,
+TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, GdsRankWorker* ranker,
+                                              std::span<const std::uint32_t> groups,
                                               std::span<const std::int32_t> buckets,
                                               std::span<const std::size_t> segment_ends, bool allow_logical_loss,
                                               bool prefix) {
@@ -2169,10 +2174,10 @@ TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, std::span
     }
 
     auto run_attempt = [&](bool sync_first) -> TieredHostAllocation {
-        if (sync_first) {
-            if (auto* ranker = store.GdsRanker()) ranker->SyncAndSnapshot();
+        if (sync_first && ranker != nullptr) {
+            ranker->SyncAndSnapshot();
         }
-        GdsAdmissionConsumer consumer{store, nullptr};
+        GdsAdmissionConsumer consumer{store, ranker, nullptr};
         std::vector<bool> accepted(groups.size(), false);
         std::set<std::pair<std::uint32_t, std::int32_t>> failed_rows;
         std::size_t first = 0;
@@ -2202,17 +2207,16 @@ TieredHostAllocation PlanTieredHostAllocation(const CacheStore& store, std::span
     auto result = run_attempt(false);
     // If any segment failed and pending events exist (e.g. retraction right after publishCompletedPrefix),
     // sync once and re-run the whole plan cleanly so preview and commit see the exact same snapshot.
-    if (result.accepted_segments < segment_ends.size()) {
-        if (auto* ranker = store.GdsRanker(); ranker && ranker->HasPendingEvents()) {
-            result = run_attempt(true);
-        }
+    if (result.accepted_segments < segment_ends.size() && ranker != nullptr && ranker->HasPendingEvents()) {
+        result = run_attempt(true);
     }
     return result;
 }
 
-void VisitGdsHostCleaningCandidates(const CacheStore& store, const std::function<bool(HostCleaningCandidate)>& visit) {
+void VisitGdsHostCleaningCandidates(const CacheStore& store, GdsRankWorker* ranker,
+                                    const std::function<bool(HostCleaningCandidate)>& visit) {
     ProfileSpan profile_span{"Gds::CleaningAttempt"};
-    auto* ranker = store.GdsRanker();
+    _assert(!store.UsesGds() || ranker != nullptr, "GDS cleaning requires a live GdsRankWorker");
     if (!ranker || !store.HostPool() || !store.DiskPool()) return;
     const auto snapshot = ranker->CurrentSnapshot();
     if (!snapshot) return;

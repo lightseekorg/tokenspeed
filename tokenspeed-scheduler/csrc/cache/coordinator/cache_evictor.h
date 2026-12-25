@@ -22,17 +22,18 @@
 
 // CacheEvictor: how an entry leaves a tier's index -- on the Device
 // planned victims with their cascades, one entry alone, a tail's blocks
-// together; on the Host and the Disk an entry with its State siblings -- and,
-// under the
-// write-back policy, the records Device evictions leave for the plan's
-// write-back drain (the segments, the keys on their way to the Host), with
-// the eviction counters of both tiers. Choosing the victims stays with the
-// planners (DeviceEvictionPlanner, the Host placement). It works on the
-// CacheStore it is given.
+// together; on the Host and the Disk an entry with its State siblings --
+// together with the write-back records Device evictions leave for the plan's
+// drain (the segments, the keys on their way to the Host), the eviction
+// counters of all tiers, and the GDS rank worker lifecycle (configuration,
+// planning-round synchronization, statistics, and shutdown). Choosing victims
+// stays with the planners (DeviceEvictionPlanner, Host placement, GDS
+// planners). It works on the CacheStore it is given.
 
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -47,6 +48,8 @@
 #include "cache/prefix/prefix_index.h"
 
 namespace tokenspeed {
+
+class GdsRankWorker;
 
 class CacheEvictor {
 public:
@@ -259,12 +262,47 @@ public:
         DiskEvictionCounts flush;
     };
 
-    explicit CacheEvictor(CacheStore& store) : store_{store} {}
+    explicit CacheEvictor(CacheStore& store);
+    ~CacheEvictor();
     // Pending stores and recorded segments point at the evictor.
     CacheEvictor(const CacheEvictor&) = delete;
     CacheEvictor& operator=(const CacheEvictor&) = delete;
     CacheEvictor(CacheEvictor&&) = delete;
     CacheEvictor& operator=(CacheEvictor&&) = delete;
+
+    // Rebuilds or tears down the GDS ranking runtime to match store_.EvictionConfig(),
+    // binding or detaching store_.Checkpoints()'s PrefixMutationSink.
+    void ConfigureEviction();
+    // Detaches PrefixMutationSink and drains/joins the background ranker before
+    // CacheStore tears down groups and trees. Safe to call repeatedly.
+    void Shutdown() noexcept;
+    GdsRankWorker* GdsRanker() const noexcept;
+    GdsEvictionStats GdsStats() const;
+    GdsEvictionStats LatestGdsStats() const;
+
+    class PlanningRoundGuard {
+    public:
+        explicit PlanningRoundGuard(GdsRankWorker* worker, bool flush_on_end) noexcept
+            : worker_{worker}, flush_on_end_{flush_on_end} {
+            if (worker_ != nullptr) beginRound(worker_);
+        }
+        ~PlanningRoundGuard() {
+            if (worker_ != nullptr) endRound(worker_, flush_on_end_);
+        }
+        PlanningRoundGuard(const PlanningRoundGuard&) = delete;
+        PlanningRoundGuard& operator=(const PlanningRoundGuard&) = delete;
+
+    private:
+        static void beginRound(GdsRankWorker* worker) noexcept;
+        static void endRound(GdsRankWorker* worker, bool flush_on_end) noexcept;
+
+        GdsRankWorker* worker_{nullptr};
+        bool flush_on_end_{true};
+    };
+
+    PlanningRoundGuard BeginPlanningRound(bool flush_on_end) noexcept {
+        return PlanningRoundGuard{gds_ranker_.get(), flush_on_end};
+    }
 
     // Evicts planned victims in plan order, each with its cascade
     // (EvictCachedBlock), counted under `reasons`. With write_back each set is
@@ -388,6 +426,8 @@ private:
                                            HostEvictionCounts HostEvictionStats::*reason);
 
     CacheStore& store_;
+    std::unique_ptr<GdsRankWorker> gds_ranker_;
+    GdsEvictionStats gds_stats_;
     // The segments this plan's admissions, restores and compactions recorded
     // (write_back_evictions only), empty outside a build: the plan's drain
     // takes them. A deque, so an eviction keeps pointing at the

@@ -1596,11 +1596,15 @@ Its state lives in components it composes, each behind its own interface:
 `CacheStore` (`cache_store.h`) owns the cache's structure -- the groups, their
 geometry and match order, the boundary and checkpoint trees, the facts the
 group specs fix -- with the group geometry queries over them; `CacheEvictor`
-(`cache_evictor.h`) is how an entry leaves either tier's index, with the
-write-back records Device evictions leave and the eviction counters;
+(`cache_evictor.h`) is how an entry leaves any tier's index, with the
+write-back records Device evictions leave, the eviction counters, and the GDS
+rank worker lifecycle (configuration, planning-round synchronization,
+statistics, and shutdown);
 `HostCache` (`host_cache.h`) is Host L2 -- its allocation and the placement
 plans that choose Host victims, Host publication and queries, the settlement
 of eviction write-backs, the stores queued for the Host;
+`DiskCache` (`disk_cache.h`) is the local SSD tier below Host and owns the
+synchronous Disk GDS eviction index;
 `PrefixProber` (`prefix_prober.h`) is read-only prefix matching over both
 tiers (`ProbePromptPrefix` and the probes below); `StorageQueries`
 (`storage_queries.h`) is the L3 storage side of matching -- the keys to ask
@@ -1609,10 +1613,12 @@ storage for and the Host blocks a storage read lands in;
 admissions checkpoint retention ranks by; `SessionRegistry`
 (`session_registry.h`) keeps each access epoch's cache owner. Callers reach
 the components through the coordinator's accessors (`Store()`,
-`Evictor()`, `Prober()`, `Storage()`, `History()`, `Host()`). The coordinator orchestrates
+`Evictor()`, `Prober()`, `Storage()`, `History()`, `Host()`, `Disk()`).
+`CacheCoordinator::ConfigureEviction` is the single entry that configures the
+store, evictor, and disk tier together. The coordinator orchestrates
 the request-level operations that change the cache -- admit, publish,
 restore, free -- over them, and choosing Device victims stays with the
-planner (`DeviceEvictionPlanner`). The admission vocabulary (`PrefixProbe`,
+planners (`DeviceEvictionPlanner` and the GDS planners). The admission vocabulary (`PrefixProbe`,
 `AdmissionResult`, …) is in `admission_types.h`. A rare path works through the same interfaces:
 `LoneRequestAdmission` (`lone_request_admission.h`, `scheduler.md` §1.4)
 supplies its eviction planner through `CacheCoordinator::AdmitWith` and moves

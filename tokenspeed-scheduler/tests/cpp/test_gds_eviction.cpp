@@ -200,7 +200,7 @@ protected:
         std::array<BlockPlacementDemand, 2> demand{};
         for (auto& group : demand) group.blocks_by_bucket = {0};
         demand[1].any_bucket_blocks = count;
-        return PlanGdsEviction(store, constraints, demand, capacity, &arena);
+        return PlanGdsEviction(store, cache.Evictor().GdsRanker(), constraints, demand, capacity, &arena);
     }
     bool Holds(const Point& point) {
         return cache.GroupPrefixIndex(1).Contains(device, CacheKey{.group_id = 1, .content_hash = point.Hash()});
@@ -418,7 +418,7 @@ TEST_F(GdsEviction, UnpublishedMiddleCheckpointChangesScoringWithoutMutatingTheI
     std::array<BlockPlacementDemand, 2> demand{};
     for (auto& group : demand) group.blocks_by_bucket = {0};
     demand[1].any_bucket_blocks = 1;
-    auto plan = PlanGdsEviction(store, constraints, demand, capacity, &arena);
+    auto plan = PlanGdsEviction(store, cache.Evictor().GdsRanker(), constraints, demand, capacity, &arena);
     ASSERT_TRUE(plan);
     EXPECT_EQ(Blocks(*plan), 3u);
     EXPECT_DOUBLE_EQ(plan->gds->stats.watermark, 2 + 2.0 / 3);
@@ -429,7 +429,7 @@ TEST_F(GdsEviction, UnpublishedMiddleCheckpointChangesScoringWithoutMutatingTheI
         for (const auto& member : set.members) EXPECT_FALSE(constraints.protected_locations.contains(member.location));
     demand[1].any_bucket_blocks = 64;
     CacheEvictionPlan impossible{device, store.Groups()};
-    EXPECT_FALSE(PlanGdsEviction(store, constraints, demand, impossible, &arena));
+    EXPECT_FALSE(PlanGdsEviction(store, cache.Evictor().GdsRanker(), constraints, demand, impossible, &arena));
     EXPECT_EQ(cache.GdsStats().evicted_units, 0u);
     EXPECT_FALSE(Holds(r6));
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
@@ -624,9 +624,9 @@ TEST_F(GdsEviction, ClearDropsRangesAndRepublicationHasNoStaleDependencies) {
     CheckIndexedRoute(cache, point);
     ASSERT_TRUE(cache.ClearCache());
     const auto& store = CacheCoordinatorTestAccess::Store(cache);
-    EXPECT_EQ(store.GdsStats().dependency_points, 0u);
-    EXPECT_EQ(store.GdsStats().dependency_ranges, 0u);
-    EXPECT_EQ(store.GdsStats().dependency_leaves, 0u);
+    EXPECT_EQ(cache.GdsStats().dependency_points, 0u);
+    EXPECT_EQ(cache.GdsStats().dependency_ranges, 0u);
+    EXPECT_EQ(cache.GdsStats().dependency_leaves, 0u);
     Publish(point);
     CheckIndexedRoute(cache, point);
     EXPECT_TRUE(ResolveBoundaryRecovery(store, point.Hash()).device_ready);
@@ -654,7 +654,7 @@ TEST_F(GdsEviction, MultipleBranchVictimsUpdateSharedRangeCapacity) {
     EXPECT_FALSE(Holds(shared));
     EXPECT_FALSE(Holds(left));
     EXPECT_FALSE(Holds(right));
-    EXPECT_EQ(CacheCoordinatorTestAccess::Store(cache).GdsStats().dependency_ranges, 0u);
+    EXPECT_EQ(cache.GdsStats().dependency_ranges, 0u);
 }
 
 class GdsWriteBack : public GdsEviction {
@@ -696,7 +696,7 @@ protected:
         for (auto& group : demand) group.blocks_by_bucket = {0};
         demand[1].any_bucket_blocks = 1;
         CacheEvictionPlan capacity{device, store.Groups()};
-        auto plan = PlanGdsEviction(store, constraints, demand, capacity, &arena);
+        auto plan = PlanGdsEviction(store, cache.Evictor().GdsRanker(), constraints, demand, capacity, &arena);
         ASSERT_TRUE(plan);
         EXPECT_EQ(cache.GdsStats().logical_evictions, 0u);
         EXPECT_EQ(production->fresh_rejected, 0u);
@@ -949,7 +949,7 @@ TEST(PersistentRecovery, SlidingSinkAndPartialTailsMatchKeyBasedRoutes) {
                 CheckIndexedRoute(cache, point);
             }
             ASSERT_TRUE(cache.ClearCache());
-            EXPECT_EQ(CacheCoordinatorTestAccess::Store(cache).GdsStats().dependency_ranges, 0u);
+            EXPECT_EQ(cache.GdsStats().dependency_ranges, 0u);
         }
     }
 }
@@ -1019,7 +1019,7 @@ TEST_F(GdsWriteBack, AdmissionProtectsHostHitsBeforeTheyBecomePins) {
     for (auto& group : demand) group.blocks_by_bucket = {0};
     demand[1].any_bucket_blocks = 1;
     CacheEvictionPlan capacity{device, store.Groups()};
-    auto plan = PlanGdsEviction(store, constraints, demand, capacity, &arena);
+    auto plan = PlanGdsEviction(store, cache.Evictor().GdsRanker(), constraints, demand, capacity, &arena);
     ASSERT_TRUE(plan);
     auto acquired = CacheCoordinatorTestAccess::MatchPrefix(cache, hit.hashes);
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
@@ -1173,13 +1173,13 @@ TEST_F(GdsWriteBack, PhysicalFallbackAccountsForSharedLossesAndPreservesProtecte
     for (auto& group : demand) group.blocks_by_bucket = {0};
     demand[1].any_bucket_blocks = 8;
     CacheEvictionPlan impossible{device, store.Groups()};
-    EXPECT_FALSE(PlanGdsEviction(store, constraints, demand, impossible, &arena));
+    EXPECT_FALSE(PlanGdsEviction(store, cache.Evictor().GdsRanker(), constraints, demand, impossible, &arena));
     EXPECT_EQ(cache.GdsStats().fallback_units, 0u);
     EXPECT_EQ(cache.Prober().ProbePrefix(r8.hashes).device.num_common_tokens, 32);
 
     demand[1].any_bucket_blocks = 7;
     CacheEvictionPlan capacity{device, store.Groups()};
-    auto plan = PlanGdsEviction(store, constraints, demand, capacity, &arena);
+    auto plan = PlanGdsEviction(store, cache.Evictor().GdsRanker(), constraints, demand, capacity, &arena);
     ASSERT_TRUE(plan);
     EXPECT_EQ(cache.GdsStats().fallback_units, 0u);
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
@@ -1414,7 +1414,8 @@ TEST(GdsHostPlacement, SuccessfulSegmentsAndRollbackPreserveDeviceHeldMixedTierS
             const std::array<std::size_t, 3> ends{2, 7, 11};
             // Six copies are redundant. After two successful rows, a five-row
             // segment must roll back. The final four fit unless prefix stops.
-            auto selected = PlanTieredHostAllocation(store, groups, buckets, ends, allow_loss, prefix);
+            auto selected =
+                PlanTieredHostAllocation(store, cache.Evictor().GdsRanker(), groups, buckets, ends, allow_loss, prefix);
             std::vector<bool> expected(groups.size(), !prefix);
             std::fill(expected.begin(), expected.begin() + 2, true);
             std::fill(expected.begin() + 2, expected.begin() + 7, false);
@@ -1583,7 +1584,7 @@ TEST_P(GdsSafeDeviceCopies, ReclaimsExistingRouteBeforeMigrationOrLogicalLoss) {
     std::array<BlockPlacementDemand, 2> demand{};
     for (auto& group : demand) group.blocks_by_bucket = {0};
     demand[1].any_bucket_blocks = 1;
-    auto plan = PlanTieredDeviceEviction(store, constraints, demand, &arena);
+    auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demand, &arena);
     ASSERT_TRUE(plan);
     const auto& result = *plan->gds->tiered;
     EXPECT_TRUE(result.losses.empty());
