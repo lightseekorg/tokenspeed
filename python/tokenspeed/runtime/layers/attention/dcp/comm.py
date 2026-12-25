@@ -71,8 +71,8 @@ if TYPE_CHECKING:
 # exchanges up to 64 rows (eight requests of eight tokens) fit; larger ones,
 # and prefill's, keep the generic collectives, which win from about this size.
 DECODE_EXCHANGE_CAP_BYTES = 1 << 20
-# Largest per-rank gather of float words: the owned decode top-k's scores and
-# query rider at 64 requests of eight tokens.
+# Largest per-rank gather of float words in one call: the owned decode top-k's
+# scores and query rider at 64 requests of eight tokens.
 DECODE_FLOAT_EXCHANGE_CAP_BYTES = 8 << 20
 
 # Each KVP group's fused decode value tail, when prepared: it projects every

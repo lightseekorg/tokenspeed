@@ -330,7 +330,12 @@ gather of 256 KiB per rank or more runs on every SM, a smaller one on 64 CTAs.
 For DSA decode, `cute_dsl_ll_all_gather_with_query` reads separate scores
 and query heads in the same push. It receives scores in rank order and
 query heads in token order, so attention can use them directly. Both
-variants share the float workspace, prepared only for DSA. The owned selection
+variants share the float workspace, prepared only for DSA.
+`AutoBackend.prepare_score_gather` splits a larger score gather and its query
+rider into two such calls of whole rows up to 1.75 times the float capacity and
+keeps NCCL past that: on 8 ranks of 212-SM GPUs over two nodes with an 8 MiB
+capacity, 8.75 MiB per rank took 116 us against NCCL's 167 us (-30%), and two
+calls lose from about 15 MiB. The owned selection
 (`dsa_select_owned_candidates`) runs on SM100 and SM103 only, so on SM107 a
 DSA model under KVP reserves this workspace without using it: 128 MiB per rank
 at KVP 8 (`2 * 8 * 8 MiB`), beside the 32 MiB byte workspace
