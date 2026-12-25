@@ -715,6 +715,14 @@ thread returns it in queue order after the last operation that can still
 hold the pixels. Transfer of the resulting embedding has a separate
 send-slot lifetime.
 
+The encoder advertises the minimum input limits across TP ranks at
+registration. A frontend using [input reservations](../serving/disaggregation.md#reserve-encoder-inputs-at-the-frontend)
+attaches a ticket to each item. Once the forward thread releases its
+input lease, the next TP exchange carries the ticket. The intake rank
+acknowledges the item when every rank has released it. A withdrawal
+can remove a queued item. Work already dispatched retires normally.
+Ordinary encode requests carry no ticket and produce no receipt.
+
 The Rust `EncodeLoop` owns the embedding index, byte budgets, LRU order and
 Host page allocation. Each readiness exchange intersects cache hits for
 items with registered destinations. A hit may reside on different tiers
