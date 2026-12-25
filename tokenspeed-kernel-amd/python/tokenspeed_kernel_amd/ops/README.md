@@ -1152,7 +1152,10 @@ by 32 and has at least 192 such tiles; other accepted `N` uses one warp and a
 `16 x 16` tile. KDA QKVFAB and MLA QKV+gate use the
 one-warp tile, and add3 uses the two-warp tile. All use 256-wide K tiles when
 K is divisible by 256, falling back to 128-wide tiles otherwise. The add3
-epilogue loads `X` and `Y` for the stored tile.
+epilogue adds `X` and `Y` in BF16. For 65 to 128 rows, the partitioned
+64 × 64 latent up tile starts loading both addends with four K tiles left.
+This overlaps the reads with the last matrix multiplies and preserves both
+rounding steps.
 
 The weight stream is latency bound per program: the TDM buffers ahead of the
 WMMAs set the bytes in flight. K3 projections request eight buffers and the

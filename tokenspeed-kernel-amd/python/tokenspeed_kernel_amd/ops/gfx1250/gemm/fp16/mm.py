@@ -308,6 +308,23 @@ def _dense_layouts(block_m, block_n, block_k, warp_bases, partitioned):
 
 
 @gluon.jit
+def _dense_addends(
+    addend_a_ptr, addend_b_ptr, stride_addend_am, stride_addend_bm, tile_m, tile_n, mask
+):
+    addend_a = gl.amd.cdna5.buffer_load(
+        addend_a_ptr,
+        (tile_m[:, None] * stride_addend_am + tile_n[None, :]).to(gl.int32),
+        mask=mask,
+    )
+    addend_b = gl.amd.cdna5.buffer_load(
+        addend_b_ptr,
+        (tile_m[:, None] * stride_addend_bm + tile_n[None, :]).to(gl.int32),
+        mask=mask,
+    )
+    return addend_a, addend_b
+
+
+@gluon.jit
 def _wmma_tdm_dense_tile(
     pid_n,
     pid_split,
@@ -525,7 +542,38 @@ def _wmma_tdm_dense_tile(
             b_lo = next_b_lo
             a_hi = next_a_hi
             b_hi = next_b_hi
+    tile_m = off_m + gl.arange(0, BLOCK_M, gl.SliceLayout(1, wmma_layout))
+    offs_n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, wmma_layout))
+    tile_n = pid_n * BLOCK_N + offs_n
+    mask = tile_m[:, None] < ACTUAL_M
+    if not EVEN_N:
+        mask = mask & (tile_n[None, :] < N)
+
+    # On the partitioned latent up tile, issue the residual loads with four
+    # K tiles left. Keep both additions after the projection rounds to BF16.
+    prefetch_addends: gl.constexpr = (
+        ADD3
+        and PARTITIONED
+        and BLOCK_M == 64
+        and BLOCK_N == 64
+        and BLOCK_K == 128
+        and K == 3584
+        and not ROLLED_K
+    )
+    if prefetch_addends:
+        addend_a = gl.zeros((BLOCK_M, BLOCK_N), gl.bfloat16, wmma_layout)
+        addend_b = gl.zeros((BLOCK_M, BLOCK_N), gl.bfloat16, wmma_layout)
     for tile in gl.static_range(rolled_tiles, num_k_tiles):
+        if prefetch_addends and tile == num_k_tiles - 4:
+            addend_a, addend_b = _dense_addends(
+                addend_a_ptr,
+                addend_b_ptr,
+                stride_addend_am,
+                stride_addend_bm,
+                tile_m,
+                tile_n,
+                mask,
+            )
         if tile + NUM_BUFFERS - 1 < num_k_tiles:
             # This buffer held tile - 1, which is already in registers.
             offset = (k_base + tile + NUM_BUFFERS - 1) * BLOCK_K
@@ -571,12 +619,6 @@ def _wmma_tdm_dense_tile(
     acc = acc + acc_hi
     gl.amd.cdna5.tdm.async_wait(0)
 
-    tile_m = off_m + gl.arange(0, BLOCK_M, gl.SliceLayout(1, wmma_layout))
-    offs_n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, wmma_layout))
-    tile_n = pid_n * BLOCK_N + offs_n
-    mask = tile_m[:, None] < ACTUAL_M
-    if not EVEN_N:
-        mask = mask & (tile_n[None, :] < N)
     if SPLIT_K == 1:
         output_offsets = (tile_m[:, None] * stride_om + tile_n[None, :] * stride_on).to(
             gl.int32
@@ -600,16 +642,16 @@ def _wmma_tdm_dense_tile(
                 )
         if ADD3:
             # Preserve the materialized BF16 projection boundary used by torch.mm.
-            addend_a = gl.amd.cdna5.buffer_load(
-                addend_a_ptr,
-                (tile_m[:, None] * stride_addend_am + tile_n[None, :]).to(gl.int32),
-                mask=mask,
-            )
-            addend_b = gl.amd.cdna5.buffer_load(
-                addend_b_ptr,
-                (tile_m[:, None] * stride_addend_bm + tile_n[None, :]).to(gl.int32),
-                mask=mask,
-            )
+            if not prefetch_addends:
+                addend_a, addend_b = _dense_addends(
+                    addend_a_ptr,
+                    addend_b_ptr,
+                    stride_addend_am,
+                    stride_addend_bm,
+                    tile_m,
+                    tile_n,
+                    mask,
+                )
             result = (result + addend_a + addend_b).to(gl.bfloat16)
         if GATE:
             gate = gl.amd.cdna5.buffer_load(
