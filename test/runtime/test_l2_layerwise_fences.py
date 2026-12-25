@@ -1027,11 +1027,17 @@ def test_duplex_guards_and_failed_submission(host_cache):
     executor.fence_unpaired(
         plan, prerequisite_stream=cache.execution_stream, fence_stream=stream
     )
-    with patch.object(duplex, "copy_batch", fail_load), pytest.raises(
-        RuntimeError, match="injected"
-    ):
-        with executor.duplex_load(plan, prerequisite_stream=stream):
-            cache.pool.layerwise_load_tracker.wait_for_all_layers()
+    previous = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        with patch.object(duplex, "copy_batch", fail_load), pytest.raises(
+            RuntimeError, match="injected H2D failure"
+        ):
+            with executor.duplex_load(plan, prerequisite_stream=stream):
+                cache.pool.layerwise_load_tracker.wait_for_all_layers()
+        assert torch.cuda.get_sync_debug_mode() == 2
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
     torch.cuda.synchronize()
     assert cache.handle.poll_cache_results() == []
     with pytest.raises(RuntimeError, match="failed retirement"):

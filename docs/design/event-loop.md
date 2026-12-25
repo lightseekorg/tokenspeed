@@ -1955,8 +1955,15 @@ For orientation, one `EventLoop::round`:
    thread adapts the plan's cache ops once (`cache_ops_from_plan`), sets the
    storage subset aside and turns the rest into one
    `DeviceHandle.execute(plan, planned, cache_ops=...)`, which submits in an
-   order that is itself a correctness contract for same-round page reuse:
-   the Host-bound stores first --
+   order that is itself a correctness contract for same-round page reuse.
+   A duplex prefix exchange is the exception to the store order below.
+   Only unmatched evictions fence the default stream before zeroing.
+   Matched destinations are never zeroed. After zeroing, each load tile
+   waits for its own store before overwriting the old bytes. Other tiles
+   can proceed concurrently. Layer waits protect the forward. Snapshot
+   stores always keep the ordinary ordering.
+
+   The ordinary plan submits the Host-bound stores first --
    `WriteBackOp` and `SnapshotOp`; the stream-ordered ones, a retraction
    image's two legs (the L2 write-back of the victim's hash-complete pages
    and the snapshot store of its tail pages and slot state) and, under the
@@ -1997,7 +2004,7 @@ For orientation, one `EventLoop::round`:
    fences before issuing CPU-side RDMA work so `ts-forward` can proceed without
    blocking behind the step in flight; memory release flushes `ts-pd-handoff`
    before deregistering the cache so queued handoffs drain first. A
-   store names the victim's request-pool slot, which the scheduler
+   snapshot store names the victim's request-pool slot, which the scheduler
    freed in the same plan build: its next owner first writes it in a
    forward, and every forward is enqueued behind the store fence, so the
    slot-state export reads the victim's bytes; a restore names the resumed
