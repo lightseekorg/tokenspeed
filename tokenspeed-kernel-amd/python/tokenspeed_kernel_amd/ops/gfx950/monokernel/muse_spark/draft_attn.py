@@ -131,6 +131,8 @@ def regions(splits: int) -> tuple[tuple[str, int], ...]:
 
 
 PEERS = ("ared", "ass", "ahin")
+# The regions that hold plain words (Plan.words).
+WORDS = ("apart", "alse")
 
 
 def stages(bases: dict[str, int], splits: int, rows: int) -> tuple[Stage, ...]:

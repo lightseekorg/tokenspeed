@@ -2798,15 +2798,22 @@ class ServerArgs:
             )
 
     def resolve_communication(self):
+        from tokenspeed_kernel.ops.communication.iris_support import (
+            iris_kernels_supported,
+        )
+
         # Auto-enable allreduce fusion on supported single-node TP configurations,
         # and for Beam on Hopper or newer at any node count: across nodes Beam's
         # boundaries fuse only where the attention TP group has an MNNVL
         # workspace and keep the unfused chain otherwise (beam_sandwich_fusion.py).
+        # On AMD the fused all-reduce + norm runs on Iris; on GPUs outside Iris's
+        # architectures it is no faster than the unfused chain, so only GPUs
+        # with Iris kernels qualify.
         platform = current_platform()
         if (
             not self.enable_allreduce_fusion
             and not self.emulate_rank_zero
-            and (current_platform().is_hopper_plus or platform.is_amd)
+            and (platform.is_hopper_plus or iris_kernels_supported(platform))
             and (
                 self.mapping.nnodes == 1
                 or (self._beam_checkpoint and platform.is_hopper_plus)

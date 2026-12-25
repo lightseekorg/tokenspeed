@@ -134,6 +134,7 @@ from tokenspeed_kernel.ops.residual import (
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError
+from tokenspeed_kernel.workspace import persistent_workspace_region
 from torch import nn
 
 from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
@@ -247,6 +248,7 @@ from tokenspeed.runtime.multimodal.inputs import (
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict
+from tokenspeed.runtime.utils.server_args import spec_rope_positions
 
 logger = logging.getLogger(__name__)
 _ROPE_TABLES = WeakValueDictionary()
@@ -712,7 +714,20 @@ class DeepseekV41RotaryEmbedding(nn.Module):
             smooth = 1 - ramp
             freqs = freqs / factor * (1 - smooth) + freqs * smooth
         self.register_buffer("inv_freq", freqs, persistent=False)
-        self.max_positions = config.max_position_embeddings
+        # The kernels index the table by raw position, so it covers the longer of
+        # the checkpoint's context and --max-model-len, plus the positions
+        # speculative decoding writes past it. The frequencies do not depend on
+        # the table length: the added rows continue the same schedule.
+        args = global_server_args_dict
+        context = max(
+            int(config.max_position_embeddings), int(args["max_model_len"] or 0)
+        )
+        verify_width = (
+            int(args["speculative_num_draft_tokens"])
+            if args["speculative_algorithm"] is not None
+            else 0
+        )
+        self.max_positions = spec_rope_positions(context, verify_width)
         self._table_key = (
             self.dim,
             base,
@@ -5441,7 +5456,17 @@ class DeepseekV41Model(nn.Module):
             self.engram_hash = EngramHashState(
                 self.config, tokenizer, self.embed_tokens.weight.device
             )
-        if self.engram_group is not None:
+        if isinstance(self.engram_group, EngramGroup):
+            # Some loaders fill parameters again after post_load_weights.
+            # Only convert immutable shards once those writes are final.
+            self.engram_group.publish_loaded(
+                mxfp8_tables=(
+                    layer.engram.embed
+                    for layer in self.layers
+                    if layer.engram is not None and layer.engram.uses_mxfp8_rows
+                )
+            )
+        elif self.engram_group is not None:
             self.engram_group.publish_loaded()
 
     def forward(
@@ -6272,12 +6297,15 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
         # V4.1 has no logit softcap. Masking this rank's raw head shard covers
         # full-vocab gather, vocab-sharded sampling and distributed argmax alike.
         logits = super()._project_logits(hidden_states, lm_head, embedding_bias)
-        width = logits.shape[-1]
         start = (
             int(lm_head.shard_indices.org_vocab_start_index)
             if isinstance(lm_head, VocabParallelEmbedding)
             else 0
         )
+        return self._mask_logits(logits, start)
+
+    def _mask_logits(self, logits: torch.Tensor, start: int) -> torch.Tensor:
+        width = logits.shape[-1]
         key = (logits.device, width, start)
         if key not in self._blocked_token_indices:
             local_ids = [
@@ -6285,11 +6313,12 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
                 for token_id in self._blocked_token_ids
                 if start <= token_id < start + width
             ]
-            self._blocked_token_indices[key] = (
-                torch.tensor(local_ids, dtype=torch.int64, device=logits.device)
-                if local_ids
-                else None
-            )
+            with persistent_workspace_region():
+                self._blocked_token_indices[key] = (
+                    torch.tensor(local_ids, dtype=torch.int64, device=logits.device)
+                    if local_ids
+                    else None
+                )
         indices = self._blocked_token_indices[key]
         if indices is not None:
             if logits.device.type == "npu":
@@ -6396,6 +6425,20 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     supports_expert_placement = True
     # MegaMoE dispatches rank-local attention rows itself.
     expert_placement_local_rows = True
+
+    @property
+    def rope_positions(self) -> int | None:
+        """Positions every layer's RoPE table covers, which the executor checks
+        the physical context extent against (RopeTableModel); None for an
+        encoder-only model."""
+        return next(
+            (
+                module.max_positions
+                for module in self.modules()
+                if isinstance(module, DeepseekV41RotaryEmbedding)
+            ),
+            None,
+        )
 
     @property
     def routed_experts_weights_of_layer(self):

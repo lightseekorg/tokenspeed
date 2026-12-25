@@ -92,6 +92,34 @@ To send observations to another monitoring system, install and select a
 [metric output plugin](../guides/metrics-plugins.md). Selecting only external outputs
 does not start a Prometheus endpoint.
 
+## Memory resume diagnostics
+
+The host reads `TOKENSPEED_MEMORY_RESUME_DUMP_TIMEOUT_SECS` once at startup.
+The default is 30 seconds per phase. Set it to `0` to disable sampling and
+keep stage timings. Use a non-negative integer in seconds. Invalid values
+such as `30s` fail startup with the variable name in the error.
+
+| Phase | What the rank is doing |
+|---|---|
+| `resume_memory` | Restoring memory regions and any peer registrations |
+| `all_rank_gate` | Waiting for all ranks during a coordinated wake |
+| `finish_memory_resume` | Restoring communication resources and recapturing graphs |
+
+Search for `memory resume stalled` and match the rank and PID with
+`memory resume stack`. Each Python thread reports up to 64 frames.
+Compare the last `memory resume` stage start and end on each rank to find
+which region, communication owner, agreement, DP projection or graph capture
+is still pending. Elapsed times measure host work.
+
+Sampling requires GNU `timeout` on `PATH`. The host looks for `py-spy`
+beside the running Python interpreter first, then on `PATH`. On Linux with
+Yama `ptrace_scope=1`, the rank temporarily designates its sampler process
+and its descendants as the debugger. Linux has a single such slot per
+process. Disable sampling if another debugger needs to retain it.
+Other container or OS restrictions may still prevent inspection.
+A failed sample logs `memory resume stack unavailable` and leaves wake
+handling unchanged.
+
 ## Prometheus metrics
 
 With `--enable-metrics` and the `prometheus` reporter, every engine rank on a

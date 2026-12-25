@@ -1001,9 +1001,11 @@ def packed_block_tables_from_forward_op(
     Preserves absolute page indices, null holes (0), and ragged-row padding
     (-1). Groups listed in ``compact_group_ids`` stay in compact window form
     (``CompactWindowTable``) inside the same single H2D upload rather than
-    being expanded to full absolute column widths; all other groups expand
-    into one shared packed storage as before.
+    being expanded to full absolute column widths. All other groups occupy
+    one shared packed storage.
 
+    When every dense group's window covers its absolute width, the upload
+    already contains the final rows and needs no expansion.
     On Ascend 950, decode uploads compact windows when the transfer savings
     amortize expansion. Ascend uses the absolute upload for host mirrors and
     small savings. Other Ascend devices always use the absolute upload.
@@ -1231,7 +1233,9 @@ def packed_block_tables_from_forward_op(
         staged, compact_offsets = _stage_packed_tables_with_compact(
             packable, compact_items, total, pin_memory=pin_memory
         )
-        packed = staged.to(device, non_blocking=True)
+        # Keep the host mirror independent of in-place state row padding,
+        # even when the destination device is also CPU.
+        packed = staged.to(device, non_blocking=True, copy=host_tables)
         for key, fc_off, win_off, rows, width, columns in compact_offsets:
             compact_out[key] = CompactWindowTable(
                 windows=packed[win_off : win_off + rows * width].view(rows, width),

@@ -759,6 +759,35 @@ def test_plan_standins_are_in_the_key_only_when_set():
     assert two.with_rows(1).standins == two.standins
 
 
+def test_plan_words_are_in_the_key_only_when_set():
+    """The regions of plain words are part of the key only when declared, an
+    empty tuple too, so the plans that do not declare them keep their keys;
+    they change no layout, and slices and row parts keep them."""
+    free = _peer_fixed_plan()
+    none = replace(free, words=())
+    some = replace(free, words=("a",))
+    assert free.words is None
+    assert "words" not in json.loads(free.key)
+    assert json.loads(none.key)["words"] == []
+    assert json.loads(some.key)["words"] == ["a"]
+    assert len({free.key, none.key, some.key}) == 3
+    assert some.offset("a") == free.offset("a")
+    assert some.scratch_pairs == free.scratch_pairs
+    assert some.only(("first", "second", "store", "read")).words == ("a",)
+    assert some.with_rows(1).words == ("a",)
+    # A region has one format; only a fixed region's is known undeclared.
+    assert [p.word_format("a") for p in (free, none, some)] == [None, "pairs", "words"]
+    assert {p.word_format("z") for p in (free, none, some)} == {"zero-sentinel"}
+
+
+# Unknown, a fixed region (zero-sentinel words), or a flag (a tagged pair).
+@pytest.mark.parametrize("change", [{}, {"words": ("z",)}, {"flags": ("a",)}])
+def test_plan_rejects_word_regions_that_cannot_hold_plain_words(change):
+    words = change.get("words", ("a",) if "flags" in change else ("nowhere",))
+    with pytest.raises(ValueError, match="word regions"):
+        _peer_fixed_plan(**{**change, "words": words})
+
+
 # Not sorted, repeated, outside the world, or every rank.
 @pytest.mark.parametrize("standins", [(3, 2), (2, 2), (8,), (-1,), tuple(range(8))])
 def test_plan_rejects_standins_that_are_not_some_of_the_ranks(standins):
