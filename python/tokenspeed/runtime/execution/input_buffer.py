@@ -1148,7 +1148,7 @@ class InputBuffers:
 
     def verify_slots(self, slots: torch.Tensor) -> torch.Tensor:
         """Read the reserved slot for failed rows without changing request ownership."""
-        return slots.masked_fill(self.invalid_drafts_buf[: slots.numel()], 0)
+        return torch.where(self.invalid_drafts_buf[: slots.numel()], 0, slots)
 
     def fill_dummy_decode_buffers(self, batch_size: int, total_tokens: int):
         """Prepare padded decode graph inputs for a rank with no real tokens."""
