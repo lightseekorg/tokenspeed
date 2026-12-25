@@ -199,7 +199,7 @@ def _start(scratch, counter, PLAN: gl.constexpr, stamps, stuck):
     wait_vmem()
     gl.barrier()
     return step, mailbox.Mailbox(
-        scratch, step * mailbox.LAYER_SLOTS + 1, PLAN, stamps, None, stuck
+        scratch, mailbox.count_tag(step), PLAN, stamps, None, stuck
     )
 
 
@@ -387,7 +387,7 @@ def gluon_glm_loop_moe_ffn_gfx950(
     else:
         step, mb = _start(scratch, counter, PLAN, stamps, stuck)
     # The write-through store drains VMEM. Publish logits before it.
-    gl.store(counter, (step + 1).to(gl.int32), cache_modifier=".wt")
+    gl.store(counter, mailbox.next_count(step).to(gl.int32), cache_modifier=".wt")
     rings = routed_mlp._rings()
     shared = moe_mlp._Shared(*weights, *outputs[11:], splits)
     part, projecting = schedule.stage_task(PLAN, "shared_up")

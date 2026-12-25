@@ -51,15 +51,12 @@ class DiskCache {
 public:
     DiskCache(CacheStore& store, CacheEvictor& evictor, AdmissionHistory& history, const PrefixProber& prober)
         : store_{store}, evictor_{evictor}, history_{history}, prober_{prober} {
-        store_.Boundaries().SetDiskGdsObserver([this](const BoundaryTree::Node& node, bool state_removed) {
-            if (state_removed) {
-                gds_eviction_.OnDiskStateRemoved(node.hash);
-            } else {
-                gds_eviction_.ObserveDiskCheckpoint(node);
-            }
-        });
+        if (store_.UsesGds()) {
+            ConfigureEviction();
+        }
     }
     ~DiskCache() { store_.Boundaries().SetDiskGdsObserver({}); }
+    void ConfigureEviction();
     DiskCache(const DiskCache&) = delete;
     DiskCache& operator=(const DiskCache&) = delete;
     DiskCache(DiskCache&&) = delete;

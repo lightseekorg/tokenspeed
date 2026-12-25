@@ -5814,5 +5814,81 @@ TEST(DiskTierTest, CleanReserveStatusTracksHostPinsAndDiskInvalidationInO1) {
     EXPECT_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/1).meets_target);
 }
 
+TEST(DiskTierTest, LruModeHasZeroGdsSideEffectsAndSwitchesCleanlyToGds) {
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 16;
+    limits.max_write_host_blocks = 16;
+    limits.max_blocks_per_operation = 16;
+    DiskTierCache cache(FullAndState(), /*disk_parents=*/16, limits, /*host_parents=*/16);
+    auto& coordinator = cache.coordinator;
+    const BoundaryTree& tree = coordinator.Store().Boundaries();
+
+    const auto expect_lru_isolated = [&] {
+        EXPECT_FALSE(coordinator.UsesGds());
+        EXPECT_FALSE(tree.GdsEnabled());
+        EXPECT_FALSE(tree.HasDiskGdsObserver());
+        EXPECT_EQ(tree.GdsCheckpoints(), nullptr);
+        EXPECT_EQ(tree.PrefixMutations(), nullptr);
+        EXPECT_EQ(tree.FirstDiskOrphan(), nullptr);
+        EXPECT_EQ(coordinator.Disk().GdsTrackedLeaves(), 0u);
+        EXPECT_EQ(coordinator.Disk().GdsHeapSize(), 0u);
+        EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+    };
+
+    expect_lru_isolated();
+
+    // Populate Device, Host, and Disk entries (including State checkpoints and Disk-only KV orphans)
+    // under LRU: zero GDS subtree counters, zero Disk orphan list maintenance, zero GDS observer work.
+    const auto p1 = Prompt(3, 800);
+    const auto keys = cache.OnHostOnly(p1);
+    ASSERT_EQ(keys.size(), 4u);  // 3 Full KV + 1 State checkpoint
+    CopyToDisk(cache, keys);
+    expect_lru_isolated();
+
+    // Evict State from Host and Disk to leave Disk KV orphans while staying in LRU.
+    const CacheKey& state_key = keys.back();
+    ASSERT_TRUE(coordinator.Disk().DropUnreadableEntry(state_key));
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, state_key));
+    expect_lru_isolated();
+
+    // Clear all caches (leaving zero checkpoints so policy reconfiguration is valid),
+    // seed Disk-only KV pages under LRU, and verify switching LRU -> GDS rebuilds
+    // BoundaryTree GDS state (including Disk orphans) and binds DiskGdsObserver.
+    ASSERT_TRUE(coordinator.ClearCache());
+    expect_lru_isolated();
+
+    const auto p_orphan = Prompt(2, 900);
+    for (const auto& h : p_orphan.hashes) {
+        CacheBlockRef kv = cache.disk.AcquireBlock(0);
+        ASSERT_TRUE(kv);
+        coordinator.Disk().CacheDiskBlock(kv, CacheKey{.group_id = 0, .content_hash = ContentHash{h}}, {});
+    }
+    expect_lru_isolated();
+
+    coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Gds(PrefillCost{1.0, 0.0}, {0.01, 0.01}));
+    EXPECT_TRUE(coordinator.UsesGds());
+    EXPECT_TRUE(tree.GdsEnabled());
+    EXPECT_TRUE(tree.HasDiskGdsObserver());
+    EXPECT_NE(tree.GdsCheckpoints(), nullptr);
+    EXPECT_NE(tree.PrefixMutations(), nullptr);
+    EXPECT_NE(tree.FirstDiskOrphan(), nullptr);
+    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+
+    // Publishing a Disk checkpoint under GDS tracks it in DiskCache's GDS index, and
+    // re-running DiskCache::ConfigureEviction rebuilds the tracked leaf from BoundaryTree.
+    const auto p2 = Prompt(2, 950);
+    const auto keys2 = cache.OnHostOnly(p2);
+    CopyToDisk(cache, keys2);
+    EXPECT_EQ(coordinator.Disk().GdsTrackedLeaves(), 1u);
+    coordinator.Disk().ConfigureEviction();
+    EXPECT_EQ(coordinator.Disk().GdsTrackedLeaves(), 1u);
+    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+
+    // Switching back to LRU clears GDS observer, tracked Disk leaves, and BoundaryTree GDS state.
+    ASSERT_TRUE(coordinator.ClearCache());
+    coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Lru());
+    expect_lru_isolated();
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

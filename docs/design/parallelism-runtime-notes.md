@@ -181,6 +181,9 @@ rank's heads of every row. The core then reads each selected KV row once for
 all heads instead of once per rank. The bitwise numerics envelopes keep the
 head shard.
 
+On gfx950 the same split also runs under KV parallelism with BF16 KV, where the
+prefill gathers the whole history on every rank first.
+
 ## Use a fixed NCCL runtime on ARM
 
 On ARM systems, [NCCL

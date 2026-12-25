@@ -350,8 +350,10 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   covers GDS eviction planning (`PlanGdsEviction` on single-chain recovery,
   `RunGdsIntervalsStep` / `PlanTieredDeviceEviction` on 12-group tiered
   write-back and write-through caches, and `RunHybridPolicyStep` /
-  `PlanGdsEviction` on hybrid caches with partial Host mirroring), compact
-  `ForwardBatch` construction (`BuildForwardBatchStep`), fragmented `BlockPool`
+  `PlanGdsEviction` on hybrid caches with partial Host mirroring), write-back
+  LRU eviction of a fixed Hybrid suffix across deep prefix chains
+  (`RunHybridChainEvictionStep` and inclusive `CacheCoordinator::Admit`),
+  compact `ForwardBatch` construction (`BuildForwardBatchStep`), fragmented `BlockPool`
   allocation and release (`RunBlockPoolAcquireStep` and
   `RunBlockPoolReleaseStep`), and sparse `GroupAllocator` steady-state appends
   (`RunGroupAllocatorStep`). Each case runs twice with different sample counts
@@ -375,7 +377,9 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   rescanning them. Single-chain GDS eviction planning must scale at most
   linearly with chain depth, while 12-group tiered GDS planning (write-back
   and write-through) and hybrid GDS admission planning with partial Host
-  mirroring must stay bounded across 4x more checkpoints. `ForwardBatch`
+  mirroring must stay bounded across 4x more checkpoints. Write-back LRU
+  eviction of a fixed Hybrid suffix must not scale per evicted page across a
+  10x deeper chain (15K to 150K tokens). `ForwardBatch`
   construction and steady-state sparse `GroupAllocator` appends must not scale
   with 4x longer released prefixes, and fragmented `BlockPool` acquire/release
   must stay logarithmic across 4x more parents.

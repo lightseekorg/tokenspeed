@@ -263,6 +263,12 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE tokenspeed_scheduler_core)
     target_include_directories(tokenspeed_scheduler_hybrid_policy_benchmark PRIVATE csrc tests/cpp)
 
+    add_executable(tokenspeed_scheduler_hybrid_chain_eviction_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_hybrid_chain_eviction.cpp
+    )
+    target_link_libraries(tokenspeed_scheduler_hybrid_chain_eviction_benchmark PRIVATE tokenspeed_scheduler_core)
+    target_include_directories(tokenspeed_scheduler_hybrid_chain_eviction_benchmark PRIVATE csrc tests/cpp)
+
     add_executable(tokenspeed_scheduler_cache_scan_benchmark
         tests/cpp/benchmark_cache_scans.cpp
     )
