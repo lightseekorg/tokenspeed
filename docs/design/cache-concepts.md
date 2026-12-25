@@ -818,9 +818,11 @@ the GPU workspace. Restore copies the complete dense and convolution states
 and starts the restored slot with an accepted count of zero and an unseeded
 ring, so its first verify reads the restored block. A remote peer
 does not observe stream order: with peers, a plan whose retractions publish
-such an endpoint carries a `state_commit_fence`; the data plane acknowledges
-it on the execution stream right behind the folds, and the scheduler refuses
-peer pins of those blocks until the ACK (RFC 0004, "Pin").
+such an endpoint (or whose lone-request compaction relocates Device pages via
+`pages_to_copy`) carries a `state_commit_fence`; the data plane acknowledges
+it on the execution stream behind the folds and device copies, and
+the scheduler refuses peer pins of those blocks until the ACK (RFC 0004,
+"Pin").
 
 State groups may additionally restrict reusable checkpoints with
 `checkpoint_granularity`: intermediate prefill forwards end on its multiples,

@@ -47,9 +47,9 @@ struct RestoreDone {
     std::uint32_t op_id{};
 };
 
-// Every replica member committed the deferred decode state of the endpoints
-// a plan's retractions published (ExecutionPlan::state_commit_fence): peers
-// may pin those blocks.
+// Every replica member completed the on-device folds and compaction copies
+// covering a plan's peer-withheld pages (ExecutionPlan::state_commit_fence):
+// peers may pin those blocks.
 struct StateCommitDone {
     std::uint32_t op_id{};
 };
