@@ -336,10 +336,10 @@ rider into two such calls of whole rows up to 1.75 times the float capacity and
 keeps NCCL past that: on 8 ranks of 212-SM GPUs over two nodes with an 8 MiB
 capacity, 8.75 MiB per rank took 116 us against NCCL's 167 us (-30%), and two
 calls lose from about 15 MiB. The owned selection
-(`dsa_select_owned_candidates`) runs on SM100 and SM103 only, so on SM107 a
-DSA model under KVP reserves this workspace without using it: 128 MiB per rank
-at KVP 8 (`2 * 8 * 8 MiB`), beside the 32 MiB byte workspace
-(`4 * 8 * 1 MiB`) its exchanges use. On 8 GB300s over two nodes a
+(`dsa_select_owned_candidates`) registers on SM100, SM103 and SM107. A DSA
+model under KVP reserves this workspace: 128 MiB per rank at KVP 8
+(`2 * 8 * 8 MiB`), beside the 32 MiB byte workspace (`4 * 8 * 1 MiB`) its
+exchanges use. On 8 GB300s over two nodes a
 per-rank gather of 120 KiB takes 6.7 us (NCCL 23.6 us), 944 KiB 18.1 us
 (46.3 us), 1.84 MiB 31.5 us (47.7 us), 3.69 MiB 59.4 us (72.2 us), and
 7.38 MiB 124 us (137 us).
