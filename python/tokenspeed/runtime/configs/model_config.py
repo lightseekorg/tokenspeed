@@ -28,7 +28,7 @@ import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import yaml
@@ -806,10 +806,12 @@ class ModelConfig:
         is_draft_worker: bool | None = False,
         server_args: ServerArgs | None = None,
     ) -> None:
+        if server_args is None:
+            raise ValueError("server_args is required")
         # Plugins may register the architecture, its config class and its
         # profile; every resolution below must see them.
         ensure_loaded()
-        if server_args is not None and server_args.speculative_algorithm is not None:
+        if server_args.speculative_algorithm is not None:
             # Post-discovery replacement for the CLI choices= this flag no
             # longer carries: plugins may have added algorithms.
             from tokenspeed.runtime.execution.drafter import (
@@ -823,18 +825,17 @@ class ModelConfig:
         self.is_draft_worker = bool(is_draft_worker)
         self.revision = revision
         self.quantization = quantization
-        assert server_args is not None
         self.mapping = server_args.mapping
 
         # Parse args
-        self.model_override_args = (
-            json.loads(model_override_args) if model_override_args is not None else None
+        self.model_override_args: dict[str, Any] = (
+            json.loads(model_override_args) if model_override_args is not None else {}
         )
         kwargs = {}
         if override_config_file and override_config_file.strip():
             kwargs["_configuration_file"] = override_config_file.strip()
 
-        download_dir = server_args.download_dir if server_args is not None else None
+        download_dir = server_args.download_dir
         self.download_dir = download_dir
         self.hf_config = get_config(
             model_path,
