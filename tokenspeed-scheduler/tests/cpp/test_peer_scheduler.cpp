@@ -2249,6 +2249,11 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
         ASSERT_EQ(p_land.peer_fetches.size(), 1u);
         Send(reader, cache::PeerFetchDone{.request_id = "r-exp", .num_tokens = p_land.peer_fetches[0].end_tokens});
 
+        // A publication during a DP wait timestamps new holds but must not
+        // expire an unrelated reader's existing hold before the regular tick.
+        Send(reader, cache::PeerTick{.now_us = 100, .expire_reader_waits = false});
+        EXPECT_EQ(reader.GetPeerStats().landing_requests, 1u);
+
         // Expire ready hold and evict landed Host blocks while blocker still occupies the slot.
         Send(reader, cache::PeerTick{.now_us = 100});
         EvictHostTokens(reader, prefix);

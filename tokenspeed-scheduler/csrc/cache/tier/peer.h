@@ -177,6 +177,8 @@ namespace cache {
 // The replica's agreed clock advances reader waits and Host ready holds.
 struct PeerTick {
     std::int64_t now_us{0};
+    // A gate publication timestamps new holds without expiring unrelated reader waits.
+    bool expire_reader_waits{true};
 };
 
 // A holder probes the prompt and revalidates the offered checkpoint at PIN.

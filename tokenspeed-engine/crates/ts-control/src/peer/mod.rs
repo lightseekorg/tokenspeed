@@ -189,6 +189,25 @@ pub struct PeerRound {
 }
 
 impl PeerRound {
+    fn only_landings(&self) -> bool {
+        !self.events.is_empty()
+            // A sibling reservation start only updates admission timing. The
+            // gate records it together with these completions after publish.
+            && self.decisions.iter().all(|(_, reason)| *reason == "landing")
+            && self.events.len() == self.landed.len()
+            && self
+                .events
+                .iter()
+                .zip(&self.landed)
+                .all(|(e, (rid, start, end))| {
+                    e.kind == PeerEventKind::FetchDone
+                        && &e.request_id == rid
+                        && *start >= 0
+                        && start < end
+                        && e.num_tokens == *end
+                })
+    }
+
     fn has_feedback(&self) -> bool {
         !self.events.is_empty() || !self.decisions.is_empty() || !self.landed.is_empty()
     }
@@ -485,5 +504,52 @@ mod tests {
             worker.thread().unpark();
             assert_eq!(received.unwrap(), 17);
         });
+    }
+}
+
+#[cfg(test)]
+mod gate_batch_checks {
+    use super::*;
+
+    pub(super) fn done(rid: &str) -> PeerRound {
+        let mut b = PeerRound::default();
+        let mut e = servicer::empty_event();
+        e.kind = PeerEventKind::FetchDone;
+        e.request_id = rid.to_string();
+        e.num_tokens = 8;
+        b.events.push(e);
+        b.landed.push((rid.to_string(), 0, 8));
+        b
+    }
+
+    #[test]
+    fn complete_acks_may_publish_together() {
+        let mut starts = PeerRound::default();
+        assert!(!starts.only_landings());
+        starts.decisions.push(("sibling".to_owned(), "landing"));
+        assert!(!starts.only_landings());
+        let mut b = done("one");
+        assert!(b.only_landings());
+        let mut c = done("two");
+        b.events.append(&mut c.events);
+        b.landed.append(&mut c.landed);
+        assert!(b.only_landings());
+        b.landed.swap(0, 1);
+        assert!(!b.only_landings());
+    }
+
+    #[test]
+    fn mixed_or_failed_batches_stay_at_the_head() {
+        let mut b = done("one");
+        b.decisions.push(("two".to_owned(), "lookup_miss"));
+        assert!(!b.only_landings());
+        b.decisions.clear();
+        b.events[0].num_tokens = 0;
+        assert!(!b.only_landings());
+        b.events[0].num_tokens = 8;
+        b.events[0].kind = PeerEventKind::FetchFrozen;
+        assert!(!b.only_landings());
+        b.events.push(servicer::empty_event());
+        assert!(!b.only_landings());
     }
 }

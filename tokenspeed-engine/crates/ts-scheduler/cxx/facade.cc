@@ -258,6 +258,22 @@ rust::Vec<rust::String> ToRustStrings(const std::vector<std::string>& values) {
 
 }  // namespace
 
+void publish_peer_landings(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events) {
+    // Stamp new holds at publication. Only the regular peer round may run expiry.
+    tokenspeed::ExecutionEvent execution_event;
+    execution_event.With(tokenspeed::cache::PeerTick{.now_us = now_us, .expire_reader_waits = false});
+    for (const PeerEventView& event : events) {
+        if (event.kind != PeerEventKind::FetchDone || event.num_tokens <= 0) {
+            throw std::invalid_argument("expected successful peer landing");
+        }
+        execution_event.With(tokenspeed::cache::PeerFetchDone{.request_id = std::string(event.request_id),
+                                                              .num_tokens = event.num_tokens,
+                                                              .lease = FromView(event.lease),
+                                                              .frozen = false});
+    }
+    scheduler.Advance(execution_event);
+}
+
 void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events) {
     // Reader deadlines are settled before applying this round's feedback.
     tokenspeed::ExecutionEvent execution_event;

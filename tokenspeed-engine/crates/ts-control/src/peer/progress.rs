@@ -37,9 +37,23 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub(crate) enum CacheWait {
+    // Control agreement and batch agreement can occur in the same forward.
+    // Reserve 4 for the query-only wait during pending page copies.
+    ControlGate = 5,
     Execute = 1,
     DataParallel = 2,
     Complete = 3,
+    // A page copy is still unconfirmed. Never acquire pins or touch DMA here.
+    LookupOnly = 4,
+}
+impl CacheWait {
+    pub(crate) fn completion(copies_pending: bool) -> Self {
+        if copies_pending {
+            Self::LookupOnly
+        } else {
+            Self::Complete
+        }
+    }
 }
 
 type Point = [i64; 3];
@@ -60,6 +74,17 @@ pub(super) struct Progress {
 }
 
 impl Progress {
+    #[cfg(test)]
+    pub(super) fn from_results(results: mpsc::Receiver<Result<PeerRound, PeerError>>) -> Self {
+        Self {
+            point: Arc::new(Mutex::new(None)),
+            stop: Arc::new(AtomicBool::new(false)),
+            interrupt: None,
+            thread: None,
+            results,
+        }
+    }
+
     pub fn start(
         mut mesh: Option<(Mesh, Group)>,
         control: Arc<Mutex<Control>>,
@@ -95,7 +120,15 @@ impl Progress {
                             if stopped.load(Ordering::Acquire) {
                                 break;
                             }
-                            if point_worker.lock().is_none() || !control.lock().has_work() {
+                            let pending = *point_worker.lock();
+                            if pending.is_none_or(|p| {
+                                let c = control.lock();
+                                if p[1] == CacheWait::LookupOnly as i64 {
+                                    !c.has_query()
+                                } else {
+                                    !c.has_work()
+                                }
+                            }) {
                                 thread::park();
                                 continue;
                             }
@@ -120,7 +153,12 @@ impl Progress {
                             continue;
                         };
                         let mut c = control.lock();
-                        let report = c.report();
+                        let only_queries = row[1] == CacheWait::LookupOnly as i64;
+                        let report = if only_queries {
+                            c.query_report()
+                        } else {
+                            c.report()
+                        };
                         let reports = if let Some((m, g)) = mesh.as_mut() {
                             m.all_gather(g, &report)?
                         } else {
@@ -131,15 +169,21 @@ impl Progress {
                             now_us: now,
                             ..PeerRound::default()
                         };
-                        let reads = reads.as_ref().map(|r| r.lock());
-                        c.advance(
-                            reports,
-                            cache.as_deref_mut().unwrap(),
-                            reads.as_deref(),
-                            &mut round,
-                        )?;
+                        let scheduler = cache.as_deref_mut().unwrap();
+                        if only_queries {
+                            c.advance_queries(reports, scheduler, &mut round)?;
+                        } else {
+                            let reads = reads.as_ref().map(|r| r.lock());
+                            c.advance(reports, scheduler, reads.as_deref(), &mut round)?;
+                        }
                         if round.has_feedback() && tx.send(Ok(round)).is_err() {
                             break;
+                        }
+                        // A vote produced by this pass is input to the
+                        // next one. Skip the polling delay once, but reacquire the
+                        // scheduler and agree on the window as usual.
+                        if leader && c.has_pending_votes() {
+                            thread::current().unpark();
                         }
                     }
                     Ok(())
@@ -171,6 +215,7 @@ impl Progress {
         loop {
             match self.results.try_recv() {
                 Ok(Ok(result)) => {
+                    round.now_us = round.now_us.max(result.now_us);
                     round.decisions.extend(result.decisions);
                     round.events.extend(result.events);
                     round.landed.extend(result.landed);

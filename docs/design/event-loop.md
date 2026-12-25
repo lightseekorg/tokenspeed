@@ -981,11 +981,15 @@ Consequences:
 
 ## Principle 3: scheduler feedback is explicit and centralized
 
-The scheduler advances at four explicit points in `EventLoop` — never hidden
+The scheduler advances at explicit points in `EventLoop` — never hidden
 inside a subsystem. Helpers RETURN their events, or push them into the round's
 `events` list. Reading `EventLoop` must reveal every point where the
 scheduler's state advances, and why:
 
+* **Peer feedback** — the foreground applies agreed peer events at the head
+  of a round and publishes deferred reader feedback after a matching wait
+  window, including at the attention-DP gate before the next plan. A
+  query-only window does not advance scheduler state.
 * **Head of the round** — completed Host cache ops (`CacheOps::acknowledged`:
   `WriteBackDone`, `LoadBackDone`, `SnapshotDone`, `RestoreDone`, each
   replica-intersected), together with the L3 agreement's storage facts
@@ -2228,7 +2232,8 @@ For orientation, one `EventLoop::round`:
    `dispatch_prefetch` (advancing L3/Disk/Peer Host-tier prefetching through
    the same single policy without planning a forward or device cache ops) and
    poll transfers, yielding briefly in `wait_for_head_forward` (opening a peer
-   progress window when copies are clear) when the round produced no other
+   progress window when copies are clear, or a query-only window while copies
+   are pending) when the round produced no other
    work. Otherwise plan
    (`next_execution_plan`), count its cache ops, finish the
    requests the plan aborted (`plan.aborts`: a capacity retraction whose
@@ -2624,6 +2629,26 @@ the preceding round's releases, even when its inputs arrived earlier.
 Device pins, cache clear and drain wait until every member has completed
 the latest issued fence.
 
+### Peer progress during attention-DP control agreement
+
+A versioned peer can borrow the scheduler during the round-head control
+all-reduce at a distinct wait site. This lets a rank waiting on slower DP
+workers answer peer requests. The extra window is closed during pending
+page copies, cache clear, locally requested weight operations and memory
+transitions. The foreground reacquires the scheduler and closes the window
+before interpreting the collective result. Device fences and lease checks
+remain in force.
+
+An independent asynchronous Host reader can apply a batch of confirmed,
+successful landings after control agreement and before planning. It stamps
+the ready holds with a non-expiring clock update at publication, at least as
+recent as the worker results. Only the ordinary peer round runs lease and
+wait expiration. A timing notification for a sibling Host reservation can
+accompany successful completions. The gate reports it after publication.
+A batch with other decisions or failures stays intact ahead of newer feedback
+for that round. Multi-member readers still deliver feedback together there.
+Earlier visibility leaves the existing prefill admission policy unchanged.
+
 ### Sharded peer lookups during a forward
 
 A registered TP8/KVP8 replica has a private CPU mesh for peer progress. While the
@@ -2638,11 +2663,27 @@ forwards request attribution even when it has no scheduler events or landings.
 Device submission still requires the local plan fence.
 The reader publishes a landing only after member retirement and holder closure.
 
+If a device copy is still awaiting confirmation during forward completion,
+the members can agree on a query-only window. Rank zero drains consecutive
+layout replies and lookup requests from the front of the queue, stopping at
+the first other message. It may answer with a soft offer from cache metadata.
+This window takes no read-state lock and advances no pins, transfers, votes,
+or retirement. Pending proposals stay queued for the next full protocol step,
+where a pin still requires revalidation of the offered pages. The reader uses
+the original receipt time for offers queued during this window. Query rounds
+carry rank zero's pending lookup deadlines and each member's current Disk
+availability. If any member cannot serve Disk, the holder limits new offers
+to Device and Host pages before replying, preserving the usable prefix.
+
 Rank zero timestamps lookup dispatch and receipt on its monotonic clock. The
 receipt must precede the deadline, even if admission happens several rounds
 later. The protocol delivers an explicit miss for unanswered and suppressed
 lookups. This keeps the scheduler from expiring a request while a timely reply
 awaits replica agreement.
+
+After forwarding any scheduler feedback, a leader with a local vote wakes
+itself for the next progress pass. This skips one polling delay. Members
+still need to agree on a window before the vote can be processed.
 
 For a timely offer that extends the local prefix, the reader reports the lease,
 token boundary and encoded offer to the scheduler. The offer records each

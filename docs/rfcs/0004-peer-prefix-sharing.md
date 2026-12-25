@@ -525,7 +525,9 @@ contributes consumption.
 
 `tokenspeed:peer_stage_seconds_count` counts visits by stage and outcome.
 Active stages include `lookup_to_ready` (lookup start through ready or fallback)
-and `admission` (positive lookup reply through fetch dispatch). The proposed
+and `admission` (foreground observation of a positive lookup reply
+through fetch dispatch, which can be the same observation when the worker
+completes both steps during a single wait window). The proposed
 `hard_pin` duration and `tokenspeed:peer_hard_pin_remaining_seconds` series
 have no samples from registered offers. `lookup`, `landing`, and `ready_hold`
 are reserved for finer per-hop breakdown.
