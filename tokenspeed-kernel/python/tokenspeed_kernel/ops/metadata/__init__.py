@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.metadata.block_table_rows import (
     expand_block_table_rows,
     uses_compact_block_table_upload,
 )
+from tokenspeed_kernel.ops.metadata.decode_handoff import prepare_decode_handoff
 from tokenspeed_kernel.ops.metadata.k_row_lengths import (
     expand_k_row_lengths,
     expand_k_row_requests,
@@ -73,6 +74,7 @@ __all__ = [
     "expand_k_row_lengths",
     "expand_k_row_requests",
     "gather_last_accepted_rows",
+    "prepare_decode_handoff",
 ]
 
 
