@@ -187,7 +187,10 @@ def _prepare_value_tail(attention, heads: int):
         pull_bytes=0,
         score_pull_bytes=0,
     )
-    assert comm.takes_group_value_weight(group)
+    weight = attention.owned_decode_value_weight()
+    assert comm.takes_group_value_weight(group, weight)
+    # GLM's values are 256 wide: the tail would refuse the gathered weight.
+    assert not comm.takes_group_value_weight(group, torch.cat((weight, weight), 2))
     attention.group_value_weight = comm.gather_group_value_weight(
         attention.owned_decode_value_weight(), group, None
     )

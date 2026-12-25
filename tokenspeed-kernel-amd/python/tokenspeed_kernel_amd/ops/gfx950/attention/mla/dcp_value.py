@@ -500,7 +500,10 @@ class GluonDcpValueTail:
         slot_bytes: Bytes in each alternating projected-value mailbox slot.
         peers: Owner of this rank's peer-visible control block and slots.
         addresses: Device addresses of every rank's peer allocation.
+        value_dim: Value width of the projecting calls.
     """
+
+    value_dim = VALUE
 
     def __init__(
         self, group, rank: int, device: torch.device, *, heads: int, max_rows: int

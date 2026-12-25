@@ -562,11 +562,12 @@ class GlmDsaSparseAttentionMixin:
 
     ``group_value_weight`` (default None) holds every KVP rank's
     ``owned_decode_value_weight`` heads (``gather_group_value_weight``), set
-    before graph capture where the group's decode value tail projects before
-    it merges. ``group_value_streams`` (default off) is set with it where that
-    tail serves any row count (``streams_group_value_projection``): decode
-    then hands it the value projection with or without an owned top-k, and
-    the sparse prefill projects through it. A re-derived ``w_vc`` refreshes it
+    before graph capture where the group's decode value tail projects values
+    of this width before it merges. ``group_value_streams`` (default off) is
+    set where that tail serves any row count
+    (``streams_group_value_projection``): decode then hands it the value
+    projection with or without an owned top-k, and the sparse prefill
+    projects through it. A re-derived ``w_vc`` refreshes the weight
     in place (``refresh_group_value_weight``).
     """
 

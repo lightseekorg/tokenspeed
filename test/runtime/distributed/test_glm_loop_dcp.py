@@ -342,9 +342,41 @@ def _run(stack) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     return outputs
 
 
+def _check_value_weight(attention) -> None:
+    """The group's value tail asks for weights of its own width only, so GLM's
+    256-wide ones are not gathered."""
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.layers.attention.dcp import comm
+
+    group = tuple(range(dist.get_world_size()))
+    process_group_manager.register_process_group(
+        "gloo", group, dist.new_group(backend="gloo")
+    )
+    comm.prepare_decode_exchange(
+        group,
+        600,
+        value_heads=attention.num_local_heads,
+        decode_rows=8 * _WIDTH,
+        float_words=False,
+        pull_bytes=0,
+        score_pull_bytes=0,
+    )
+    weight = attention.owned_decode_value_weight()
+    assert weight.shape[2] == 256
+    assert not comm.takes_group_value_weight(group, weight)
+    assert comm.takes_group_value_weight(group, weight[:, :, :128])
+
+
 def _case(rank: int, directory: str) -> None:
+    from tokenspeed_kernel.platform import current_platform
+
     world_size = dist.get_world_size()
-    sharded = _run(_stack(directory, rank, world_size, world_size))
+    stack = _stack(directory, rank, world_size, world_size)
+    sharded = _run(stack)
+    if world_size == 8 and current_platform().is_cdna4:
+        _check_value_weight(stack[0])
     whole = _run(_stack(directory, rank, world_size, 1))
     for name, visits in whole.items():
         for visit, (got, expected) in enumerate(zip(sharded[name], visits)):
