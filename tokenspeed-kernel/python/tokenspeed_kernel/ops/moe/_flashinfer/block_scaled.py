@@ -53,6 +53,7 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.thirdparty.flashinfer.trtllm_block_scaled_bmm import (
     BlockScaleMode,
+    allocate_native_fc2_operand,
     load_block_scaled_bmm_module,
 )
 from tokenspeed_kernel.workspace import persistent_workspace_region
@@ -217,6 +218,28 @@ def flashinfer_trtllm_block_scaled_route_tensor(
         data.copy_(interleaved.view(data.shape))
 
 
+def _second_input(
+    capacity: int, width: int, nvfp4: bool, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """``_quantized_buffers`` of ``capacity`` rows, with storage for the padded
+    rows of ``allocate_native_fc2_operand`` in whole 128-row scale tiles."""
+    row_bytes = width // 2 if nvfp4 else width
+    rows = max(capacity, -(-1024 // row_bytes) * 128)
+    values, scales, amax = _block_scaled._quantized_buffers(rows, width, nvfp4, device)
+    return (
+        values[:capacity],
+        scales[:capacity],
+        None if amax is None else amax[:capacity],
+    )
+
+
+def _second_output(capacity: int, hidden: int, device: torch.device) -> torch.Tensor:
+    """``capacity`` BF16 rows, with the padding of ``allocate_native_fc2_operand``."""
+    return allocate_native_fc2_operand(capacity, hidden, torch.bfloat16, device)[
+        :capacity
+    ]
+
+
 @register_kernel(
     "moe",
     "block_scaled_routes",
@@ -350,7 +373,7 @@ def flashinfer_trtllm_block_scaled_moe_routes(
     # The SwiGLU rows stay in route order until the second GEMM's tiled rows
     # are gathered back over them, or folded per token.
     output = torch.empty((route_count, hidden), device=x.device, dtype=torch.bfloat16)
-    second, second_scale, second_amax = _block_scaled._quantized_buffers(
+    second, second_scale, second_amax = _second_input(
         capacity, intermediate, nvfp4[1], x.device
     )
     _block_scaled._swiglu_quantize_routes(
@@ -377,7 +400,7 @@ def flashinfer_trtllm_block_scaled_moe_routes(
     down = (
         gate_up
         if 2 * intermediate == hidden
-        else torch.empty((capacity, hidden), device=x.device, dtype=torch.bfloat16)
+        else _second_output(capacity, hidden, x.device)
     )
     module.block_scaled_bmm(
         second,

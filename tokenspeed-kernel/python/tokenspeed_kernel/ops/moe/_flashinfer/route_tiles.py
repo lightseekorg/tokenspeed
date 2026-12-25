@@ -41,6 +41,9 @@ from tokenspeed_kernel.ops.moe._triton.block_scaled import (
     _trigger_after_stores,
 )
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.flashinfer.trtllm_block_scaled_bmm import (
+    allocate_native_fc2_operand,
+)
 
 
 @triton.jit(do_not_specialize=["route_count", "num_programs", "tile", "layout"])
@@ -165,6 +168,19 @@ class TiledRoutes(NamedTuple):
     tile_limit: torch.Tensor
 
 
+def _tiled_input(
+    capacity: int, words: int, scale_cols: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The int32 values and scales of ``capacity`` tiled rows, with storage for
+    the padded rows of ``allocate_native_fc2_operand``."""
+    values = allocate_native_fc2_operand(capacity, words, torch.int32, device)
+    scale_rows = triton.cdiv(values.shape[0], 128) * 128
+    scales = torch.empty(
+        (scale_rows * scale_cols // 4,), device=device, dtype=torch.int32
+    )
+    return values[:capacity], scales[: capacity * scale_cols // 4]
+
+
 def _tile_routes(
     routes: torch.Tensor,
     counts: torch.Tensor,
@@ -194,11 +210,10 @@ def _tile_routes(
     words = values.shape[1] * values.element_size() // 4
     scale_cols = scales.shape[1]
     tile_count = route_count // tile + experts + 1
+    tiled_values, tiled_scales = _tiled_input(capacity, words, scale_cols, device)
     tiled = TiledRoutes(
-        values=torch.empty((capacity, words), device=device, dtype=torch.int32),
-        scales=torch.empty(
-            (capacity * scale_cols // 4,), device=device, dtype=torch.int32
-        ),
+        values=tiled_values,
+        scales=tiled_scales,
         row_scale=(
             torch.empty(capacity, device=device, dtype=torch.float32) if nvfp4 else None
         ),
@@ -406,11 +421,10 @@ def _route_tile_quantize(
     words = (width // 2 if nvfp4 else width) // 4
     scale_cols = width // (16 if nvfp4 else 32)
     tile_count = route_count // tile + experts + 1
+    tiled_values, tiled_scales = _tiled_input(capacity, words, scale_cols, device)
     tiled = TiledRoutes(
-        values=torch.empty((capacity, words), device=device, dtype=torch.int32),
-        scales=torch.empty(
-            (capacity * scale_cols // 4,), device=device, dtype=torch.int32
-        ),
+        values=tiled_values,
+        scales=tiled_scales,
         row_scale=(
             torch.empty(capacity, device=device, dtype=torch.float32) if nvfp4 else None
         ),

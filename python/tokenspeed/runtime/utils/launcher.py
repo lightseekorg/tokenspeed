@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import logging
 import os
 import re
 import socket
@@ -37,6 +38,8 @@ import psutil
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.distributed.mapping import Mapping
+
+logger = logging.getLogger(__name__)
 
 SLURM_STEP_NUM_NODES = "SLURM_STEP_NUM_NODES"
 SLURM_NODEID = "SLURM_NODEID"
@@ -118,9 +121,10 @@ ROCM_GTT_HOST_MEMORY = ("HSA_USERPTR_FOR_PAGED_MEM", "0")
 # revalidates the whole registered range, stalling the forward pass. Two kernel
 # mechanisms move such pages:
 #
-# * Kernel NUMA balancing migrates them between NUMA nodes. hipHostMalloc
-#   memory is a shared mapping that NUMA balancing skips, so ROCm keeps it while
-#   balancing is on.
+# * Kernel NUMA balancing migrates them between NUMA nodes. ROCm binds
+#   hipHostMalloc memory to the GPU's node with mbind, and NUMA balancing skips
+#   bound pages, so ROCm keeps it while balancing is on. ROCm ignores a denied
+#   mbind (warn_rocm_numa_balancing).
 # * Compaction migrates movable 4 KiB pages whenever an allocation needs
 #   contiguous memory the host lacks, routinely on a host whose memory the page
 #   cache fills. Revalidating a 4 KiB-page range took 20-300 ms per GiB on
@@ -328,6 +332,29 @@ def set_pinned_allocator_default() -> None:
         os.environ["GLIBC_TUNABLES"] = tunables
     if added:
         os.environ[key] = config
+
+
+def warn_rocm_numa_balancing() -> None:
+    """Warn when NUMA balancing can move hipHostMalloc memory (see
+    ``NUMA_BALANCING_SYSCTL``): it is on, and the ``mbind`` that holds the
+    pages is denied, as in a container without ``CAP_SYS_NICE``. GTT memory
+    (``ROCM_GTT_HOST_MEMORY``) needs no ``mbind``.
+    """
+    import torch
+
+    from tokenspeed.runtime.cache.host_allocation import memory_policy_denied
+
+    if (
+        torch.version.hip
+        and os.environ.get(ROCM_GTT_HOST_MEMORY[0]) != ROCM_GTT_HOST_MEMORY[1]
+        and numa_balancing_enabled(NUMA_BALANCING_SYSCTL)
+        and memory_policy_denied()
+    ):
+        logger.warning(
+            "Kernel NUMA balancing is on and this process may not set memory "
+            "policies: page migration can stall the GPUs. Start the container with "
+            "--cap-add SYS_NICE, or set kernel.numa_balancing=0 on the host."
+        )
 
 
 def set_rocm_tool_registration_default() -> None:

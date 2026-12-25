@@ -25,7 +25,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
 
 def get_rope_theta(config, default: float = 10000.0) -> float:

@@ -46,8 +46,7 @@ from tokenspeed.runtime.models.base.transformer_model import BaseTransformerMode
 from tokenspeed.runtime.utils import add_prefix
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig
-
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
     from tokenspeed.runtime.layers.moe import MoECheckpointLoader
 
 

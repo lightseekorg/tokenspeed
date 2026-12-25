@@ -40,7 +40,7 @@ from tokenspeed.runtime.models.base.decoder_layer import BaseDecoderLayer
 from tokenspeed.runtime.utils import add_prefix, make_layers
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
 
 class BaseTransformerModel(AuxCaptureModelMixin, nn.Module):
