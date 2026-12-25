@@ -2747,7 +2747,7 @@ Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan
         .snapshot_stores = std::move(build.snapshot_stores),
         .snapshot_restores = std::move(build.snapshot_restores),
         .blocked_alone = alone ? stuck : nullptr,
-        // A pinned store the scheduler still holds (held_write_backs_) has
+        // A pinned store the scheduler still holds (HeldWriteBacks) has
         // no copy out yet, and it pins exactly the kind of pages a blocked
         // admission or restore waits for (a finish's decode pages, blocks a
         // sliding window let go): such a plan emits every held store,

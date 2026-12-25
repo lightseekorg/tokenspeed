@@ -50,6 +50,7 @@
 #include "scheduler/cache_event_sink.h"
 #include "scheduler/execution_event.h"
 #include "scheduler/execution_plan.h"
+#include "scheduler/held_write_backs.h"
 #include "scheduler/kv_cache_events.h"
 #include "scheduler/kv_event_reconciler.h"
 #include "scheduler/lone_request_recovery.h"
@@ -287,7 +288,7 @@ public:
     // not idle: a held store names Device pages and Host blocks, and only a
     // later plan emits it, so the event loop must keep planning (a plan with
     // no forward emits every held store) and must not release memory under it.
-    bool HasUnplannedWriteBacks() const { return !held_write_backs_.empty(); }
+    bool HasUnplannedWriteBacks() const { return !held_write_backs_.Empty(); }
     struct PeerStats {
         std::size_t leases{0};
         std::size_t pinned_blocks{0};
@@ -622,9 +623,6 @@ private:
     // and one whose finish overtook an overlapped decode settles with that
     // decode's result -- paused or not, plan or no plan.
     void settleFinishedRequests();
-    // Queues a pinned Host store for a later plan's emission
-    // (held_write_backs_), stamping the hold's age and counting its transfers.
-    void holdWriteBack(WriteBackOperation store);
     void publishCompletedPages(Request& request);
     struct SharedL2WriteSources {
         std::int32_t first_store_page{0};
@@ -1061,13 +1059,12 @@ private:
     // Pinned Host stores no plan has carried yet: finishes' stores started
     // between plans and the publications decode-only plans held back
     // (NextExecutionPlan, docs/design/scheduler.md §2). Their tickets are in
-    // flight from the first, so later stores skip their keys and the gates on
-    // pinned stores (maybeRetractForCapacity, lone-request compaction) see
-    // them. held_since_plan_ is the plan_calls_ value when the oldest was
-    // started (empty when nothing is held) and held_blocks_ their transfers.
-    std::vector<WriteBackOperation> held_write_backs_;
-    std::optional<std::int64_t> held_since_plan_{};
-    std::size_t held_blocks_{0};
+    // flight in tier_transfers_ from the first, so later stores skip their
+    // keys and the gates on pinned stores see them.
+    HeldWriteBacks held_write_backs_{
+        config_.HoldsPinnedHostStores() ? *config_.host_store_hold_max_plans : 0,
+        config_.HoldsPinnedHostStores() ? *config_.host_store_hold_max_blocks : 0,
+    };
     // Decoded endpoints of deferred-decode-state groups that a retraction
     // published while peers can pin: gathered while a plan is built, then
     // held under that plan's state_commit_fence until the runtime

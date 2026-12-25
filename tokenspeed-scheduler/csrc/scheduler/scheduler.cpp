@@ -786,11 +786,11 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     ProfileSpan profile_span{"Scheduler::NextExecutionPlan"};
     const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound(/*flush_on_end=*/true);
     // The stream-ordered stores this plan makes (retraction images, eviction
-    // write-backs) go out in it; the pinned ones wait in held_write_backs_
+    // write-backs) go out in it; the pinned ones wait in HeldWriteBacks
     // until a plan emits them (below).
     std::vector<WriteBackOperation> write_back_operations;
     // Held before this plan: the finishes' stores, and what earlier plans held.
-    const std::size_t held_before_plan = held_write_backs_.size();
+    const std::size_t held_before_plan = held_write_backs_.Size();
     // Dropping a finished request drops what it still holds elsewhere -- its
     // session's registration under its access epoch -- with it.
     std::erase_if(requests_, [this](const auto& request) {
@@ -907,48 +907,25 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // forward's critical path.
         if (auto store =
                 tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication)) {
-            holdWriteBack(std::move(*store));
+            held_write_backs_.Hold(std::move(*store), plan_calls_);
         }
     }
-    // The pinned stores go out with this plan, or wait for a later one
-    // (SchedulerConfig::host_store_hold_max_plans). Launching a copy costs a
-    // decode step a fixed amount whatever its size, so a decode-only plan
-    // holds them back, and the next plan that pays for cache work anyway --
-    // an extend, a stream-ordered store, an image, a load-back, a restore or
-    // a state commit -- emits them all in one batch. So does a plan with no
-    // forward (an idle, paused or frozen round), a plan whose build left an admission or a
-    // restore waiting for capacity (BuiltOperations::emit_held_write_backs:
-    // it waits for their ACK), and either cap. A lone request whose
-    // compaction a pinned store refused is such an admission. The decision
-    // reads plan counts and transfer counts only, so every mirrored rank
-    // agrees.
-    // Their tickets were taken when they started: the Device sources stay
-    // pinned and later stores skip their keys, so no transfer repeats in the
-    // plan that emits them.
-    if (!held_write_backs_.empty()) {
-        const bool holds = config_.HoldsPinnedHostStores() && *config_.host_store_hold_max_plans > 0;
-        const bool emit = !holds || !has_forward || builds_extends || built.emit_held_write_backs ||
-                          !write_back_operations.empty() || !built.snapshot_stores.empty() ||
-                          !built.load_backs.empty() || !built.snapshot_restores.empty() ||
-                          !uncommitted_state_pages_.empty() ||
-                          plan_calls_ - *held_since_plan_ >= *config_.host_store_hold_max_plans ||
-                          held_blocks_ >= static_cast<std::size_t>(*config_.host_store_hold_max_blocks);
-        if (emit) {
-            // Those held before the plan go ahead of its stream-ordered stores
-            // and those it started after them, the order every plan used when
-            // nothing was held. Every held store is pinned, so the order adds
-            // no constraint on the copies.
-            const auto started_in_plan = held_write_backs_.begin() + static_cast<std::ptrdiff_t>(held_before_plan);
-            write_back_operations.insert(write_back_operations.begin(),
-                                         std::make_move_iterator(held_write_backs_.begin()),
-                                         std::make_move_iterator(started_in_plan));
-            write_back_operations.insert(write_back_operations.end(), std::make_move_iterator(started_in_plan),
-                                         std::make_move_iterator(held_write_backs_.end()));
-            held_write_backs_.clear();
-            held_since_plan_.reset();
-            held_blocks_ = 0;
-        }
-    }
+    // Emit held pinned stores when this plan already carries non-decode work
+    // or cache operations, has no forward, left an admission/restore blocked
+    // for capacity (so their ACK can land), or reached either hold cap. The
+    // decision reads deterministic plan and transfer counts only, so mirrored
+    // ranks agree.
+    write_back_operations = held_write_backs_.FlushIfReady(
+        std::move(write_back_operations),
+        HeldWriteBacks::FlushContext{
+            .plan_calls = plan_calls_,
+            .held_before_plan = held_before_plan,
+            .has_forward = has_forward,
+            .has_extends = builds_extends,
+            .capacity_blocked = built.emit_held_write_backs,
+            .has_other_cache_work = !built.snapshot_stores.empty() || !built.load_backs.empty() ||
+                                    !built.snapshot_restores.empty() || !uncommitted_state_pages_.empty(),
+        });
 
     if (reclaim && stream_publications) coordinator_.ReclaimDeviceCapacity();
 
