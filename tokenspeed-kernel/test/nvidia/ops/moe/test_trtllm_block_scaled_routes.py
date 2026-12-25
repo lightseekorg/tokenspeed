@@ -277,3 +277,13 @@ def test_block_scaled_second_input_backing(capacity, width, nvfp4):
     assert value_bytes >= max(128 * 1024, capacity * row_bytes)
     scale_rows = -(-value_bytes // row_bytes // 128) * 128
     assert scales.untyped_storage().nbytes() == scale_rows * scale_cols
+
+
+@pytest.mark.parametrize("capacity,hidden", [(128, 256), (128, 1536), (512, 256)])
+def test_block_scaled_second_output_backing(capacity, hidden):
+    from tokenspeed_kernel.ops.moe._flashinfer.block_scaled import _second_output
+
+    rows = _second_output(capacity, hidden, torch.device("cpu"))
+    assert rows.shape == (capacity, hidden)
+    assert rows.dtype == torch.bfloat16
+    assert rows.untyped_storage().nbytes() == max(128 * 1024, 2 * capacity * hidden)

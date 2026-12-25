@@ -47,6 +47,7 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.thirdparty.flashinfer.trtllm_block_scaled_bmm import (
     BlockScaleMode,
+    allocate_native_fc2_operand,
     load_block_scaled_bmm_module,
 )
 
@@ -127,6 +128,13 @@ def _second_input(
         scales[:capacity],
         None if amax is None else amax[:capacity],
     )
+
+
+def _second_output(capacity: int, hidden: int, device: torch.device) -> torch.Tensor:
+    """``capacity`` BF16 rows, with the padding of ``allocate_native_fc2_operand``."""
+    return allocate_native_fc2_operand(capacity, hidden, torch.bfloat16, device)[
+        :capacity
+    ]
 
 
 @register_kernel(
@@ -289,7 +297,7 @@ def flashinfer_trtllm_block_scaled_moe_routes(
     down = (
         gate_up
         if 2 * intermediate == hidden
-        else torch.empty((capacity, hidden), device=x.device, dtype=torch.bfloat16)
+        else _second_output(capacity, hidden, x.device)
     )
     module.block_scaled_bmm(
         second,
