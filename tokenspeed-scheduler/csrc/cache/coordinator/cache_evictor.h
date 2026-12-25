@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -48,7 +49,11 @@
 
 namespace tokenspeed {
 
+class GdsRankWorker;
+
 class CacheEvictor {
+    struct GdsRuntime;
+
 public:
     // The write-back an eviction recorded for one Device entry, from the
     // eviction until its segment settles (HostCache::SettleEvictedSegment). Meanwhile
@@ -259,12 +264,47 @@ public:
         DiskEvictionCounts flush;
     };
 
-    explicit CacheEvictor(CacheStore& store) : store_{store} {}
+    explicit CacheEvictor(CacheStore& store);
+    ~CacheEvictor();
     // Pending stores and recorded segments point at the evictor.
     CacheEvictor(const CacheEvictor&) = delete;
     CacheEvictor& operator=(const CacheEvictor&) = delete;
     CacheEvictor(CacheEvictor&&) = delete;
     CacheEvictor& operator=(CacheEvictor&&) = delete;
+
+    // Rebuilds or tears down the GDS ranking runtime to match store_.EvictionConfig(),
+    // binding or detaching store_.Checkpoints()'s PrefixMutationSink.
+    void ConfigureEviction();
+    // Detaches PrefixMutationSink and drains/joins the background ranker before
+    // CacheStore tears down groups and trees. Safe to call repeatedly.
+    void Shutdown() noexcept;
+    GdsRankWorker* GdsRanker() const noexcept;
+    GdsEvictionStats GdsStats() const;
+    GdsEvictionStats LatestGdsStats() const;
+
+    class PlanningRoundGuard {
+    public:
+        explicit PlanningRoundGuard(GdsRuntime* runtime, bool flush_on_end) noexcept
+            : runtime_{runtime}, flush_on_end_{flush_on_end} {
+            if (runtime_ != nullptr) beginRound(runtime_);
+        }
+        ~PlanningRoundGuard() {
+            if (runtime_ != nullptr) endRound(runtime_, flush_on_end_);
+        }
+        PlanningRoundGuard(const PlanningRoundGuard&) = delete;
+        PlanningRoundGuard& operator=(const PlanningRoundGuard&) = delete;
+
+    private:
+        static void beginRound(GdsRuntime* runtime) noexcept;
+        static void endRound(GdsRuntime* runtime, bool flush_on_end) noexcept;
+
+        GdsRuntime* runtime_{nullptr};
+        bool flush_on_end_{true};
+    };
+
+    PlanningRoundGuard BeginPlanningRound(bool flush_on_end) const noexcept {
+        return PlanningRoundGuard{gds_runtime_.get(), flush_on_end};
+    }
 
     // Evicts planned victims in plan order, each with its cascade
     // (EvictCachedBlock), counted under `reasons`. With write_back each set is
@@ -388,6 +428,8 @@ private:
                                            HostEvictionCounts HostEvictionStats::*reason);
 
     CacheStore& store_;
+    std::unique_ptr<GdsRuntime> gds_runtime_;
+    GdsEvictionStats gds_stats_;
     // The segments this plan's admissions, restores and compactions recorded
     // (write_back_evictions only), empty outside a build: the plan's drain
     // takes them. A deque, so an eviction keeps pointing at the

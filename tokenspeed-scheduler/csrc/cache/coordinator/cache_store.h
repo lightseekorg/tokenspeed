@@ -43,7 +43,6 @@
 #include "cache/cache_group.h"
 #include "cache/coordinator/admission_types.h"
 #include "cache/coordinator/eviction_policy.h"
-#include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/group_geometry.h"
 #include "cache/core/active_parents.h"
 #include "cache/core/block_pool.h"
@@ -117,13 +116,7 @@ public:
                 "GDS requires at least one State cache group");
         eviction_config_ = std::move(config);
         checkpoints_.SetGdsEnabled(UsesGds());
-        initGdsRanker();
     }
-    GdsEvictionStats GdsStats() const { return gdsStatsFrom(gds_ranker_ ? gds_ranker_->CurrentSnapshot() : nullptr); }
-    GdsEvictionStats LatestGdsStats() const {
-        return gdsStatsFrom(gds_ranker_ ? gds_ranker_->LatestSnapshot() : nullptr);
-    }
-    void CommitGdsStats(const GdsEvictionStats& stats) { gds_stats_.Add(stats); }
     std::vector<CacheReleaseStats> ReleaseStats() const {
         std::vector<CacheReleaseStats> result;
         for (std::size_t group = 0; group < Groups().size(); ++group) {
@@ -143,29 +136,7 @@ public:
         return use_pinned_entry_bound_ && boundary_tree_.RanksDeviceSegments();
     }
     bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
-    GdsRankWorker* GdsRanker() const noexcept { return gds_ranker_.get(); }
     PrefixMutationSink* PrefixMutations() const noexcept { return checkpoints_.PrefixMutations(); }
-
-    class GdsPlanningRoundGuard {
-    public:
-        explicit GdsPlanningRoundGuard(GdsRankWorker* ranker, bool flush_on_end) noexcept
-            : ranker_{ranker}, flush_on_end_{flush_on_end} {
-            if (ranker_) ranker_->BeginRound();
-        }
-        ~GdsPlanningRoundGuard() {
-            if (ranker_) ranker_->EndRound(flush_on_end_);
-        }
-        GdsPlanningRoundGuard(const GdsPlanningRoundGuard&) = delete;
-        GdsPlanningRoundGuard& operator=(const GdsPlanningRoundGuard&) = delete;
-
-    private:
-        GdsRankWorker* ranker_{nullptr};
-        bool flush_on_end_{true};
-    };
-
-    GdsPlanningRoundGuard BeginGdsPlanningRound(bool flush_on_end) const noexcept {
-        return GdsPlanningRoundGuard{gds_ranker_.get(), flush_on_end};
-    }
 
     std::vector<CacheGroup>& Groups() { return groups_; }
     const std::vector<CacheGroup>& Groups() const { return groups_; }
@@ -393,40 +364,15 @@ public:
     // Drops every group, and with them the index entries holding the trees'
     // nodes, while whoever their entries point at still exists.
     void ClearGroups() {
-        // Shut down the async ranker first so tearing down checkpoints/groups
-        // never pushes into a dying worker or races with background reads.
+        // Stop observers before destroying checkpoints and groups that their
+        // callbacks read. Entry RAII still releases residency afterward.
         checkpoints_.SetPrefixMutationSink(nullptr);
-        if (gds_ranker_) {
-            gds_ranker_->Shutdown();
-        }
-        // Stop dependency and Disk-GDS observers before destroying matchers/indexes
-        // that their callbacks read. Entry RAII still releases residency afterward.
         boundary_tree_.SetDiskGdsObserver({});
         checkpoints_.Clear();
         groups_.clear();
-        gds_ranker_.reset();
     }
 
 private:
-    GdsEvictionStats gdsStatsFrom(const std::shared_ptr<const GdsRankSnapshot>& snap) const {
-        auto stats = gds_stats_;
-        stats.watermark = checkpoints_.Watermark();
-        stats.host_watermark = checkpoints_.HostWatermark();
-        if (snap) {
-            stats.ready_units = snap->ready_units;
-            stats.device_ready_units = snap->device_ready_units;
-            stats.pending_units = snap->pending_units;
-            stats.disk_recoverable_units = snap->disk_recoverable_units;
-            stats.disk_route_losses = snap->disk_route_losses;
-            stats.broken_units = snap->broken_units;
-            stats.dependency_points = snap->total_checkpoints;
-            // After converging RecoveryIndex onto BoundaryTree, both legacy range/leaf
-            // counters report the live BoundaryTree node count.
-            stats.dependency_ranges = snap->total_boundary_nodes;
-            stats.dependency_leaves = snap->total_boundary_nodes;
-        }
-        return stats;
-    }
     // Derived once from the group specs; publication never changes this geometry.
     struct GroupMetadata {
         std::vector<GroupGeometry> geometry;
@@ -437,7 +383,6 @@ private:
         std::int32_t num_state_groups{0};
     };
     static GroupMetadata buildGroupMetadata(std::span<const CacheGroup> groups, std::int32_t prefix_granularity);
-    void initGdsRanker();
 
     // Reuse the caller's key storage and expand only the selected groups.
     template <typename GroupRange, typename Visit>
@@ -468,7 +413,6 @@ private:
     std::unordered_set<CacheKey, CacheKeyHash> pending_host_keys_;
     std::uint64_t pending_host_key_settlements_{0};
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
-    GdsEvictionStats gds_stats_;
     bool write_back_evictions_;
     const bool use_pinned_entry_bound_;
     PrefixCacheEvictionConfig eviction_config_{PrefixCacheEvictionConfig::Lru()};
@@ -484,7 +428,6 @@ private:
     std::vector<CacheGroup> groups_;
     const GroupMetadata metadata_;
     ActiveParents active_parents_;
-    std::unique_ptr<GdsRankWorker> gds_ranker_;
     CacheMutationSink mutation_sink_;
     std::int32_t disk_cleaning_min_tokens_{0};
     std::uint64_t qualifying_host_inserts_{0};

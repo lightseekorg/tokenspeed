@@ -99,8 +99,10 @@ struct DeviceEvictionSelection {
 // placement demand. Only an admission can reclaim an input from a request.
 class DeviceEvictionPlanner {
 public:
-    DeviceEvictionPlanner(const CacheStore& store, CheckpointAging device_aging, bool evicts_segments)
+    DeviceEvictionPlanner(const CacheStore& store, GdsRankWorker* gds_ranker, CheckpointAging device_aging,
+                          bool evicts_segments)
         : store_{store},
+          gds_ranker_{gds_ranker},
           device_aging_{device_aging},
           groups_{store.Groups()},
           pool_{store.DevicePool()},
@@ -153,8 +155,8 @@ public:
     bool Plan(std::span<const BlockPlacementDemand> block_demands, const AdmissionCandidateConstraints& constraints,
               DeviceEvictionSelection& selection, CacheCoordinator::AdmissionShortfall* admission_shortfall) const {
         if (store_.UsesGds() && store_.NumStateGroups() > 0) {
-            auto eviction =
-                PlanGdsEviction(store_, constraints, block_demands, selection.eviction_plan, selection.member_resource);
+            auto eviction = PlanGdsEviction(store_, gds_ranker_, constraints, block_demands, selection.eviction_plan,
+                                            selection.member_resource);
             if (!eviction) {
                 if (admission_shortfall != nullptr) {
                     *admission_shortfall =
@@ -1037,6 +1039,7 @@ protected:
     }
 
     const CacheStore& store_;
+    GdsRankWorker* const gds_ranker_;
     const CheckpointAging device_aging_;
     const std::vector<CacheGroup>& groups_;
     const BlockPool& pool_;

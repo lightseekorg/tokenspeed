@@ -110,14 +110,13 @@ CacheCoordinator::RecoveryMetadata CacheCoordinator::TrackRecoveryMetadata(const
 }
 
 CacheCoordinator::~CacheCoordinator() {
-    // Dropping the groups releases their Host entries, which the boundary
-    // tree reports to the mutation sink. Its owner (the scheduler) is already
-    // tearing down, so the sink goes first.
+    // Teardown order: detach the external KV sink while the scheduler is
+    // tearing down, drain recorded write-back segments while the rank worker is
+    // still alive, shut down and join the rank worker, then clear groups before
+    // reverse member destruction.
     store_.SetMutationSink(nullptr);
-    // The recorded write-backs and the index entries point at the store's
-    // boundary tree and at the evictor's pending keys: drop them while both
-    // still exist.
     evictor_.ClearSegments();
+    evictor_.Shutdown();
     store_.ClearGroups();
 }
 

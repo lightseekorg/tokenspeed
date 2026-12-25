@@ -650,7 +650,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     if (store_.UsesGds()) {
         std::vector<std::size_t> ends;
         for (const auto& segment : segments) ends.push_back(segment.past_end_row);
-        auto selected = PlanTieredHostAllocation(store_, group_ids, buckets, ends, true, true);
+        auto selected = PlanTieredHostAllocation(store_, evictor_.GdsRanker(), group_ids, buckets, ends, true, true);
         HostPlacementPlan plan;
         plan.num_placed = selected.accepted_segments;
         plan.tiered = std::move(selected.plan);

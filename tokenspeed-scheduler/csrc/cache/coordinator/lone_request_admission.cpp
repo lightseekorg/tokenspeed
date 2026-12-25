@@ -211,8 +211,8 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
         // The aging read for each plan, as an admission reads it: the
         // compaction's evictions can empty the checkpoint tree.
         return planAdmissionWith<LoneRequestEvictionPlanner>(
-                   store, coordinator_.History().CheckpointAgingFor(CacheTier::kDevice), PrefixProbe{prefix}, demands,
-                   progress.num_computed_tokens, reserve_point, /*shapes=*/{},
+                   store, evictor.GdsRanker(), coordinator_.History().CheckpointAgingFor(CacheTier::kDevice),
+                   PrefixProbe{prefix}, demands, progress.num_computed_tokens, reserve_point, /*shapes=*/{},
                    /*planned_claim_locations=*/{}, write_back,
                    progress.completed_pages ? &*progress.completed_pages : nullptr)
             .has_value();
@@ -405,8 +405,8 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
         return std::nullopt;
     }
 
-    const LoneRequestEvictionPlanner evictions{store, coordinator_.History().CheckpointAgingFor(CacheTier::kDevice),
-                                               write_back};
+    const LoneRequestEvictionPlanner evictions{
+        store, evictor.GdsRanker(), coordinator_.History().CheckpointAgingFor(CacheTier::kDevice), write_back};
     DeviceEvictionSelection selection{store, member_resource.get()};
     const AdmissionCandidateConstraints constraints = BuildAdmissionCandidateConstraints(
         store, demands, progress.num_computed_tokens, prefix, /*planned_claim_locations=*/{}, &selection.scratch,

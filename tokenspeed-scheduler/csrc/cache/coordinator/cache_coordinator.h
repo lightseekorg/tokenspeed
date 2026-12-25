@@ -109,7 +109,11 @@ public:
     ~CacheCoordinator();
     bool UsesGds() const { return store_.UsesGds(); }
     std::size_t NumStateGroups() const { return store_.NumStateGroups(); }
-    void ConfigureEviction(PrefixCacheEvictionConfig config) { store_.ConfigureEviction(std::move(config)); }
+    void ConfigureEviction(PrefixCacheEvictionConfig config) {
+        store_.ConfigureEviction(std::move(config));
+        evictor_.ConfigureEviction();
+        disk_.ConfigureEviction();
+    }
     // The reference is one concurrent working set, in child blocks per group.
     // Maintenance grants no pages and leaves request shortfall reporting alone.
     void ConfigureEvictionWatermark(std::span<const std::int64_t> reference, double watermark, double fraction);
@@ -119,8 +123,11 @@ public:
         CheckpointTree::MetadataHold checkpoint;
     };
     RecoveryMetadata TrackRecoveryMetadata(const PromptPrefix& prompt, std::int32_t boundary_tokens);
-    GdsEvictionStats GdsStats() const { return store_.GdsStats(); }
-    GdsEvictionStats LatestGdsStats() const { return store_.LatestGdsStats(); }
+    GdsEvictionStats GdsStats() const { return evictor_.GdsStats(); }
+    GdsEvictionStats LatestGdsStats() const { return evictor_.LatestGdsStats(); }
+    CacheEvictor::PlanningRoundGuard BeginPlanningRound(bool flush_on_end) const noexcept {
+        return evictor_.BeginPlanningRound(flush_on_end);
+    }
     std::vector<CacheReleaseStats> ReleaseStats() const { return store_.ReleaseStats(); }
     double GdsWatermark() const { return store_.Checkpoints().Watermark(); }
     CacheCoordinator(const CacheCoordinator&) = delete;

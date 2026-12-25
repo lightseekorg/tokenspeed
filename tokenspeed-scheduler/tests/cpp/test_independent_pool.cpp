@@ -589,11 +589,11 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
     }
     CountingIndependentPlanner::shortcuts = 0;
     const auto shortcut = planAdmissionWith<CountingIndependentPlanner>(
-        store, CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
-        /*evicts_segments=*/false, nullptr);
+        store, coordinator.Evictor().GdsRanker(), CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands,
+        std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/false, nullptr);
     const auto walk = planAdmissionWith<WalkIndependentPlanner>(
-        store, CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
-        /*evicts_segments=*/false, nullptr);
+        store, coordinator.Evictor().GdsRanker(), CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands,
+        std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/false, nullptr);
     ASSERT_TRUE(shortcut.has_value());
     ASSERT_TRUE(walk.has_value());
     EXPECT_EQ(CountingIndependentPlanner::shortcuts, 1u);
@@ -740,11 +740,11 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
     }
     CountingIndependentPlanner::shortcuts = 0;
     const auto shortcut = planAdmissionWith<CountingIndependentPlanner>(
-        store, CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
-        /*evicts_segments=*/false, nullptr);
+        store, coordinator.Evictor().GdsRanker(), CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands,
+        std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/false, nullptr);
     const auto walk = planAdmissionWith<WalkIndependentPlanner>(
-        store, CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
-        /*evicts_segments=*/false, nullptr);
+        store, coordinator.Evictor().GdsRanker(), CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands,
+        std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/false, nullptr);
     ASSERT_TRUE(shortcut.has_value());
     ASSERT_TRUE(walk.has_value());
     EXPECT_EQ(CountingIndependentPlanner::shortcuts, 1u);
@@ -901,11 +901,11 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
     }
     CountingIndependentPlanner::shortcuts = 0;
     const auto shortcut = planAdmissionWith<CountingIndependentPlanner>(
-        store, CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
-        /*evicts_segments=*/false, nullptr);
+        store, coordinator.Evictor().GdsRanker(), CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands,
+        std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/false, nullptr);
     const auto walk = planAdmissionWith<WalkIndependentPlanner>(
-        store, CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
-        /*evicts_segments=*/false, nullptr);
+        store, coordinator.Evictor().GdsRanker(), CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands,
+        std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/false, nullptr);
     ASSERT_TRUE(shortcut.has_value());
     ASSERT_TRUE(walk.has_value());
     EXPECT_EQ(CountingIndependentPlanner::shortcuts, 1u);
@@ -993,10 +993,11 @@ TEST(IndependentPoolTest, RandomizedMixedPoolParentFitMatchesWalkWithStateAgingA
             const std::optional<std::int32_t> computed =
                 first_chunk ? std::nullopt : std::optional<std::int32_t>{req.computed};
             const auto plan = [&]<typename Planner>(std::optional<std::int32_t> copy_in_point) {
-                return planAdmissionWith<Planner>(
-                    coordinator.Store(), coordinator.History().CheckpointAgingFor(CacheTier::kDevice),
-                    coordinator.Prober().ProbePrefix(probed), demands, computed, copy_in_point, /*shapes=*/{},
-                    /*planned_claim_locations=*/{}, /*evicts_segments=*/false, nullptr);
+                return planAdmissionWith<Planner>(coordinator.Store(), coordinator.Evictor().GdsRanker(),
+                                                  coordinator.History().CheckpointAgingFor(CacheTier::kDevice),
+                                                  coordinator.Prober().ProbePrefix(probed), demands, computed,
+                                                  copy_in_point, /*shapes=*/{},
+                                                  /*planned_claim_locations=*/{}, /*evicts_segments=*/false, nullptr);
             };
             const auto expect_same_plan = [&](std::optional<std::int32_t> copy_in_point) {
                 const auto shortcut = plan.template operator()<CountingIndependentPlanner>(copy_in_point);
