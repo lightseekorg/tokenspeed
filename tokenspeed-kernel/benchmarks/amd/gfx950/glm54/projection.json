@@ -23,16 +23,17 @@
       }
     },
     {
-      "id": "glm54.gemm.mv/c4-full-decode-lm_head",
+      "id": "glm54.gemm.mm/c4-full-decode-lm_head",
       "comparison_epoch": 1,
       "measurement_blocks": 50,
       "definition": {
         "family": "gemm",
-        "mode": "mv",
+        "mode": "mm",
         "parameters": {
           "M": 16,
           "N": 19360,
           "K": 6144,
+          "quant": "none",
           "dtype": "bfloat16"
         },
         "cold_cache": true,
@@ -78,7 +79,9 @@
           "M": 40,
           "N": 256,
           "K": 512,
-          "dtype": "bfloat16"
+          "dtype": "bfloat16",
+          "b_n_stride_one": false,
+          "token_major": true
         },
         "cold_cache": true,
         "seed": 5466
@@ -123,7 +126,9 @@
           "M": 96,
           "N": 256,
           "K": 512,
-          "dtype": "bfloat16"
+          "dtype": "bfloat16",
+          "b_n_stride_one": false,
+          "token_major": true
         },
         "cold_cache": true,
         "seed": 5468

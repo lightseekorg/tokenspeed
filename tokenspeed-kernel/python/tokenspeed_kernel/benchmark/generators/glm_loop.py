@@ -29,7 +29,7 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-from tokenspeed_kernel.benchmark.generators.dsa import _spread_slots, _verify_rows
+from tokenspeed_kernel.benchmark.generators.dsa import spread_slots, verify_rows
 from tokenspeed_kernel.benchmark.graph import PreparedInvocation
 from tokenspeed_kernel.benchmark.harness import (
     BenchmarkCaseError,
@@ -48,12 +48,7 @@ __all__ = [
     "prepare_glm_loop_repeat_attn",
 ]
 
-HIDDEN, Q_LORA, KV_LORA, ROPE, HEADS, VALUE = 6144, 2048, 512, 64, 8, 256
-EXPERTS, INTER = 256, 256
-INDEX_HEADS, INDEX_DIM = 32, 128
-PAGE, TOPK_TOKENS, WINDOW = 64, 2048, 128
-# The model reads fewer keys; this is the sparse core's smallest slot width.
-WINDOW_WIDTH = 512
+PAGE, WINDOW = 64, 128
 _BF16, _FP8 = torch.bfloat16, torch.float8_e4m3fn
 
 
@@ -125,33 +120,39 @@ def prepare_glm_loop_attn_front(
             BenchmarkStatus.INVALID_CASE, "glm_loop_attn_front kind must be Ib or S"
         )
     launch = _launch(monokernel.prepare_glm_loop_attn_front, kind, rows)
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import dims
+
     slots = torch.arange(rows, dtype=torch.int64, device="cuda")
-    axes = torch.zeros(ROPE, dtype=torch.int64, device="cuda")
-    table = _zeros(rows, ROPE, dtype=torch.float32)
-    qkv = KV_LORA + Q_LORA + ROPE
+    axes = torch.zeros(dims.ROPE, dtype=torch.int64, device="cuda")
+    table = _zeros(rows, dims.ROPE, dtype=torch.float32)
+    qkv = dims.KV_LORA + dims.Q_LORA + dims.ROPE
     inputs = dict(
-        hidden=_randn(_generator(request), rows, HIDDEN),
-        **_mxfp8("qkv_a_weight", qkv, HIDDEN),
-        q_norm_weight=_zeros(Q_LORA, dtype=_BF16),
-        kv_norm_weight=_zeros(KV_LORA, dtype=_BF16),
-        **_mxfp8("q_b_weight", Q_LORA, Q_LORA),
-        w_kc=_zeros(HEADS, KV_LORA, 192, dtype=_BF16).transpose(1, 2),
+        hidden=_randn(_generator(request), rows, dims.HIDDEN),
+        **_mxfp8("qkv_a_weight", qkv, dims.HIDDEN),
+        q_norm_weight=_zeros(dims.Q_LORA, dtype=_BF16),
+        kv_norm_weight=_zeros(dims.KV_LORA, dtype=_BF16),
+        **_mxfp8("q_b_weight", dims.Q_LORA, dims.Q_LORA),
+        w_kc=_zeros(dims.HEADS, dims.KV_LORA, dims.NOPE, dtype=_BF16).transpose(1, 2),
         positions=slots.expand(3, rows).contiguous(),
         rope_axes=axes,
         cos_sin_cache=table,
         write_slots=slots,
-        kv_cache=_zeros(1, PAGE, KV_LORA + ROPE, dtype=_BF16),
+        kv_cache=_zeros(1, PAGE, dims.KV_LORA + dims.ROPE, dtype=_BF16),
     )
     if kind == "Ib":
         inputs.update(
-            **_mxfp8("index_q_weight", INDEX_HEADS * INDEX_DIM, Q_LORA),
-            index_wk=_zeros(INDEX_DIM + INDEX_HEADS, HIDDEN, dtype=_BF16),
-            index_norm_weight=_zeros(INDEX_DIM, dtype=torch.float32),
-            index_norm_bias=_zeros(INDEX_DIM, dtype=torch.float32),
+            **_mxfp8(
+                "index_q_weight", dims.INDEX_HEADS * dims.INDEX_HEAD_DIM, dims.Q_LORA
+            ),
+            index_wk=_zeros(
+                dims.INDEX_HEAD_DIM + dims.INDEX_HEADS, dims.HIDDEN, dtype=_BF16
+            ),
+            index_norm_weight=_zeros(dims.INDEX_HEAD_DIM, dtype=torch.float32),
+            index_norm_bias=_zeros(dims.INDEX_HEAD_DIM, dtype=torch.float32),
             index_cos_sin_cache=table,
             index_rope_axes=axes,
             index_write_slots=slots,
-            index_cache=_zeros(1, PAGE * (INDEX_DIM + 4), dtype=torch.uint8),
+            index_cache=_zeros(1, PAGE * (dims.INDEX_HEAD_DIM + 4), dtype=torch.uint8),
         )
     # The launch names a scale after its projection, not after the weight.
     inputs = {k.replace("_weight_scale", "_scale"): v for k, v in inputs.items()}
@@ -160,15 +161,6 @@ def prepare_glm_loop_attn_front(
         return monokernel.glm_loop_attn_front_decode(launch, inputs)
 
     return _prepared(request, launch.decode.name, invoke)
-
-
-def _expert_weights() -> dict[str, torch.Tensor]:
-    return {
-        **_mxfp8("w13", EXPERTS, 2 * INTER, HIDDEN),
-        **_mxfp8("w2", EXPERTS, HIDDEN, INTER),
-        **_mxfp8("shared_w13", 2 * INTER, HIDDEN),
-        **_mxfp8("shared_w2", HIDDEN, INTER),
-    }
 
 
 def prepare_glm_loop_moe_ffn(
@@ -180,12 +172,17 @@ def prepare_glm_loop_moe_ffn(
 
     (rows,) = _integers(request, "rows")
     launch = _launch(monokernel.prepare_glm_loop_moe_ffn, rows)
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import dims
+
     generator = _generator(request)
     inputs = dict(
-        _expert_weights(),
-        hidden=_randn(generator, rows, HIDDEN),
-        router_weight=_randn(generator, EXPERTS, HIDDEN).div_(64),
-        router_bias=_zeros(EXPERTS, dtype=torch.float32),
+        **_mxfp8("w13", dims.EXPERTS, 2 * dims.ROUTED_INTER, dims.HIDDEN),
+        **_mxfp8("w2", dims.EXPERTS, dims.HIDDEN, dims.ROUTED_INTER),
+        **_mxfp8("shared_w13", 2 * dims.SHARED_INTER, dims.HIDDEN),
+        **_mxfp8("shared_w2", dims.HIDDEN, dims.SHARED_INTER),
+        hidden=_randn(generator, rows, dims.HIDDEN),
+        router_weight=_randn(generator, dims.EXPERTS, dims.HIDDEN).div_(64),
+        router_bias=_zeros(dims.EXPERTS, dtype=torch.float32),
     )
 
     def invoke() -> object:
@@ -205,11 +202,6 @@ def prepare_glm_loop_repeat_attn(
     batch, q_len, length = _integers(
         request, "batch", "q_len_per_req", "sequence_length"
     )
-    if length < TOPK_TOKENS:
-        raise BenchmarkCaseError(
-            BenchmarkStatus.INVALID_CASE,
-            f"glm_loop_repeat_attn sequence_length must be at least {TOPK_TOKENS}",
-        )
     load_builtin_kernels()
     signature = format_signature(h=dense_tensor_format(_BF16))
     try:
@@ -222,17 +214,24 @@ def prepare_glm_loop_repeat_attn(
         )
     except NoKernelFoundError as error:
         raise BenchmarkCaseError(BenchmarkStatus.NOT_APPLICABLE, str(error)) from error
-    requests, lens = _verify_rows(batch, q_len, length, device="cuda")
-    history = _spread_slots(
-        lens, requests, topk=TOPK_TOKENS, region_slots=length, device="cuda"
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import dims
+
+    if length < dims.INDEX_TOP_K:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            f"glm_loop_repeat_attn sequence_length must be at least {dims.INDEX_TOP_K}",
+        )
+    requests, lens = verify_rows(batch, q_len, length, device="cuda")
+    history = spread_slots(
+        lens, requests, topk=dims.INDEX_TOP_K, region_slots=length, device="cuda"
     )
     newest = (requests * length + lens).unsqueeze(1)
-    back = WINDOW - torch.arange(WINDOW_WIDTH, dtype=torch.int32, device="cuda")
+    back = WINDOW - torch.arange(dims.WINDOW_SLOTS, dtype=torch.int32, device="cuda")
     recent = torch.where(back > 0, newest - back, -1), torch.full_like(lens, WINDOW)
     generator = _generator(request)
-    cache = _randn(generator, batch * length, KV_LORA + ROPE)
-    query = _randn(generator, batch * q_len, HEADS, KV_LORA + ROPE)
-    weight = _randn(generator, HEADS, VALUE, KV_LORA)
+    cache = _randn(generator, batch * length, dims.KV_LORA + dims.ROPE)
+    query = _randn(generator, batch * q_len, dims.HEADS, dims.KV_LORA + dims.ROPE)
+    weight = _randn(generator, dims.HEADS, dims.VALUE, dims.KV_LORA)
 
     def invoke() -> object:
         return monokernel.glm_loop_repeat_attn_decode(

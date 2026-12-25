@@ -31,13 +31,17 @@ With the split cache a rank scores its share of the history, and attends its
 share of the selected keys for the heads of all ranks (`kvp_size`).
 
 `projection.json` holds the BF16 products: the LM head's TP8 shard, the router,
-the index key and head weights, and the value projection. They select a kernel
-as the model does, so a case follows a kernel that starts or stops serving its
-shape.
+the index key and head weights, and the value projection. Each case uses the
+registry mode that serves its shape in the model. The model calls `mm` for all
+but the value projection, and `mm` hands the LM head at 4 rows and the index key
+to `mv`. When a kernel starts or stops serving such a shape in `mv`, its case
+must change its mode. The value projection has the model's memory layout. The
+first pass over the layers selects it in the registry; the second calls
+`torch.bmm` with the same operands.
 
-The LM head has cases at 4 and 16 rows only. At the other row counts the vendor
-library serves it, and its time differs between two runs of the same code by
-more than a useful budget.
+The LM head has cases at 4 and 16 rows only. The vendor library serves it from
+8 rows up, and at 8, 40 and 96 rows its time differs between two runs of the
+same code by more than a useful budget.
 
 ## Not covered
 

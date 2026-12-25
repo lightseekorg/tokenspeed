@@ -1098,7 +1098,18 @@ def _prepare_dsa_attention(
         # Under KV parallelism a rank holds its share of the history, and
         # attends its share of the selected keys for every rank's heads.
         kvp_size = request.parameters.get("kvp_size", 1)
+        if type(kvp_size) is not int or kvp_size < 1:
+            raise BenchmarkCaseError(
+                BenchmarkStatus.INVALID_CASE,
+                "DSA decode kvp_size must be a positive integer",
+            )
         sequence_length = request.parameters["sequence_length"] // kvp_size
+        if sequence_length < q_len_per_req:
+            raise BenchmarkCaseError(
+                BenchmarkStatus.INVALID_CASE,
+                "DSA decode sequence_length must give every rank at least "
+                "q_len_per_req tokens",
+            )
         # Decode cases do not take a selection parameter: their rows keep
         # the strided selections.
         selection = "strided"
@@ -1155,6 +1166,11 @@ def _prepare_dsa_attention(
         config=config,
         generator=generator,
     )
+    topk_slots, topk_lens = selected.slots, selected.lens
+    if kvp_size > 1:
+        topk_lens = topk_lens.div(kvp_size, rounding_mode="floor")
+        columns = torch.arange(topk_slots.shape[1], device="cuda")
+        topk_slots = topk_slots.masked_fill(columns >= topk_lens.unsqueeze(1), -1)
     kv_cache = _randn(
         (selected.kv_pool_slots, 1, config.qk_head_dim),
         generator=generator,
@@ -1172,8 +1188,8 @@ def _prepare_dsa_attention(
         "q": q,
         "kv_cache": kv_cache,
         "sparse_kv_cache": None,
-        "topk_slots": selected.slots,
-        "topk_lens": selected.lens.div(kvp_size, rounding_mode="floor"),
+        "topk_slots": topk_slots,
+        "topk_lens": topk_lens,
         "max_seqlen_k": sequence_length if prefill else config.max_context,
         "qk_nope_head_dim": config.qk_nope_head_dim,
         "kv_lora_rank": config.kv_lora_rank,
@@ -1443,7 +1459,7 @@ def _kvp_size(request: BenchmarkRequest) -> int:
     return kvp_size
 
 
-def _verify_rows(
+def verify_rows(
     batch: int,
     q_len_per_req: int,
     sequence_length: int,
@@ -1491,7 +1507,7 @@ def _owned_page_table(
     return torch.where(owned, before // kvp_size + 1, -1).to(torch.int32).contiguous()
 
 
-def _spread_slots(
+def spread_slots(
     causal_lens: torch.Tensor,
     requests: torch.Tensor,
     *,
@@ -1681,7 +1697,7 @@ def _owned_candidates(
     per forward for every indexer layer."""
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 
-    requests, causal_lens = _verify_rows(
+    requests, causal_lens = verify_rows(
         batch, q_len_per_req, sequence_length, device="cuda"
     )
     local_table = _owned_page_table(
@@ -1974,10 +1990,10 @@ def prepare_dsa_decode_projected_value(
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 
     generator = _generator(request.seed)
-    requests, causal_lens = _verify_rows(
+    requests, causal_lens = verify_rows(
         batch, q_len_per_req, sequence_length, device="cuda"
     )
-    topk_slots, topk_lens = _spread_slots(
+    topk_slots, topk_lens = spread_slots(
         causal_lens,
         requests,
         topk=config.topk_tokens,

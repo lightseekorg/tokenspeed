@@ -455,6 +455,10 @@ def test_dense_mm_runs_through_harness_with_registered_reference(
         ),
         ({"batch": 0, "M": 1, "N": 512, "K": 128}, "batch"),
         (
+            {"batch": 12, "M": 1, "N": 512, "K": 128, "token_major": 1},
+            "token_major",
+        ),
+        (
             {"batch": 12, "M": 1, "N": 512, "K": 128, "dtype": "float16"},
             "dtype",
         ),
@@ -627,6 +631,66 @@ def test_dense_bmm_uses_registered_reference_for_local_correctness(
         assert result.correctness["passed"] is True
         assert calls["candidate"] == 3
         assert timer.calls == 1
+
+
+@pytest.mark.parametrize(
+    ("layout", "strides"),
+    [
+        ({}, ((24, 8, 1), (32, 1, 4), (12, 4, 1))),
+        (
+            {"b_n_stride_one": False, "token_major": True},
+            ((8, 16, 1), (32, 8, 1), (4, 8, 1)),
+        ),
+    ],
+)
+def test_dense_bmm_operands_take_the_requested_layout(
+    mi350_platform, fresh_registry, monkeypatch, layout, strides
+):
+    _ = fresh_registry
+    dense = dense_tensor_format(torch.bfloat16)
+    spec = KernelSpec(
+        name="unit_layout_bmm",
+        family="gemm",
+        mode="bmm",
+        solution="unit",
+        format_signatures=frozenset({format_signature(a=dense, b=dense)}),
+        traits={"b_n_stride_one": frozenset({layout.get("b_n_stride_one", True)})},
+    )
+    calls = []
+
+    def kernel(**kwargs):
+        calls.append(kwargs)
+        return kwargs["out"]
+
+    KernelRegistry.get().register(spec, kernel)
+    get_generator = gemm_generator.get_input_generator
+    monkeypatch.setattr(
+        gemm_generator,
+        "get_input_generator",
+        lambda *args, **kwargs: get_generator(*args, **{**kwargs, "device": "cpu"}),
+    )
+    monkeypatch.setattr(gemm_generator, "load_builtin_kernels", lambda: None)
+    prepared = gemm_generator.prepare_dense_bmm(
+        BenchmarkRequest(
+            family="gemm",
+            mode="bmm",
+            parameters={"batch": 2, "M": 3, "N": 4, "K": 8, **layout},
+            solution=None,
+            registration=spec.name,
+            cold_cache=True,
+            seed=7,
+        ),
+        mi350_platform,
+    )
+    prepared.invocation.invoke()
+
+    (call,) = calls
+    assert [tuple(call[name].shape) for name in ("A", "B", "out")] == [
+        (2, 3, 8),
+        (2, 4, 8),
+        (2, 3, 4),
+    ]
+    assert tuple(call[name].stride() for name in ("A", "B", "out")) == strides
 
 
 @pytest.mark.parametrize("register_incompatible_reference", [False, True])

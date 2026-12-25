@@ -49,7 +49,7 @@ def _request(mode: str, parameters: dict[str, object]) -> BenchmarkRequest:
         ("glm_loop_attn_front", {"kind": "S", "rows": 0}, "rows"),
         ("glm_loop_attn_front", {"kind": "X", "rows": 1}, "kind"),
         ("glm_loop_moe_ffn", {"rows": True}, "rows"),
-        ("glm_loop_repeat_attn", {**_VERIFY, "sequence_length": 64}, "sequence_length"),
+        ("glm_loop_repeat_attn", {**_VERIFY, "sequence_length": 0}, "sequence_length"),
     ],
 )
 def test_glm_loop_generators_reject_invalid_parameters(mode, parameters, match) -> None:
@@ -68,8 +68,8 @@ def test_glm_loop_generators_reject_invalid_parameters(mode, parameters, match) 
     ],
 )
 def test_monokernel_cases_launch_their_kernel(mode, parameters) -> None:
-    if not current_platform().is_amd:
-        pytest.skip("requires an AMD GPU")
+    if not current_platform().is_cdna4:
+        pytest.skip("GLM-5.4's monokernels require a gfx950 GPU")
     prepared = getattr(glm_loop, f"prepare_{mode}")(
         _request(mode, parameters), current_platform()
     )

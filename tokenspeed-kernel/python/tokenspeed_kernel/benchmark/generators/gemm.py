@@ -116,6 +116,15 @@ def _positive_int(value: object, name: str) -> int:
     return value
 
 
+def _bool(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            f"GEMM parameter {name!r} must be a boolean",
+        )
+    return value
+
+
 def _parse_dtype(value: object) -> torch.dtype:
     dtype = _DTYPE_NAMES.get(value) if isinstance(value, str) else None
     if dtype is None:
@@ -165,6 +174,7 @@ def _bmm_traits(
     N: int,
     K: int,
     out_dtype: torch.dtype,
+    b_n_stride_one: bool,
 ) -> dict[str, object]:
     return {
         "batch": batch,
@@ -172,7 +182,7 @@ def _bmm_traits(
         "n": N,
         "k": K,
         "a_inner_stride_one": True,
-        "b_n_stride_one": True,
+        "b_n_stride_one": b_n_stride_one,
         "out_dtype": out_dtype,
         "out_inner_stride_one": True,
     }
@@ -317,8 +327,13 @@ def _prepare_dense_gemm(
     out_shape: tuple[int, ...],
     normalized_parameters: dict[str, object],
     validation_config: dict[str, float | int] | None,
+    token_major: bool,
 ) -> PreparedBenchmark:
-    """Prepare a dense GEMM benchmark whose registrations write into ``out``."""
+    """Prepare a dense GEMM benchmark whose registrations write into ``out``.
+
+    With ``token_major``, a batched product's ``A`` and ``out`` are views of
+    ``[M, batch, ...]`` buffers.
+    """
 
     signature = format_signature(
         a=dense_tensor_format(dtype),
@@ -338,7 +353,10 @@ def _prepare_dense_gemm(
             device="cuda",
             seed=seed,
         )
-        return generator.generate(**shape)
+        inputs = generator.generate(**shape)
+        if token_major:
+            inputs["A"] = inputs["A"].transpose(0, 1).contiguous().transpose(0, 1)
+        return inputs
 
     def prepare_invocation(
         inputs: dict[str, Any],
@@ -346,6 +364,8 @@ def _prepare_dense_gemm(
         kernel_spec: KernelSpec,
     ) -> Callable[[], torch.Tensor]:
         out = torch.empty(out_shape, dtype=out_dtype, device=inputs["A"].device)
+        if token_major:
+            out = out.transpose(0, 1).contiguous().transpose(0, 1)
         call_kwargs = dict(inputs)
         call_kwargs["out"] = out
         call_kwargs["out_dtype"] = out_dtype
@@ -410,9 +430,23 @@ def prepare_dense_bmm(
     request: BenchmarkRequest,
     platform: PlatformInfo,
 ) -> PreparedBenchmark:
-    """Prepare a dense BF16 batched GEMM registration benchmark."""
+    """Prepare a dense BF16 batched GEMM registration benchmark.
 
-    allowed = {"batch", "M", "N", "K", "dtype", "validation"}
+    ``B`` is contiguous along N, or along K with ``b_n_stride_one`` false.
+    ``token_major`` takes ``A`` and ``out`` as views of ``[M, batch, ...]``
+    buffers, as MLA's per-head projections do.
+    """
+
+    allowed = {
+        "batch",
+        "M",
+        "N",
+        "K",
+        "dtype",
+        "validation",
+        "b_n_stride_one",
+        "token_major",
+    }
     unknown = sorted(set(request.parameters) - allowed)
     if unknown:
         raise BenchmarkCaseError(
@@ -425,6 +459,10 @@ def prepare_dense_bmm(
     N = _positive_int(request.parameters.get("N"), "N")
     K = _positive_int(request.parameters.get("K"), "K")
     dtype = _parse_dtype(request.parameters.get("dtype", "bfloat16"))
+    b_n_stride_one = _bool(
+        request.parameters.get("b_n_stride_one", True), "b_n_stride_one"
+    )
+    token_major = _bool(request.parameters.get("token_major", False), "token_major")
     validation_config = _parse_validation(
         request.parameters.get("validation"),
         dtype=dtype,
@@ -438,7 +476,8 @@ def prepare_dense_bmm(
         "dtype": "bfloat16",
         "a_layout": "BMK",
         "b_layout": "BNK",
-        "b_n_stride_one": True,
+        "b_n_stride_one": b_n_stride_one,
+        "token_major": token_major,
         "out_layout": "BMN",
     }
     if validation_config is not None:
@@ -450,11 +489,12 @@ def prepare_dense_bmm(
         dtype=dtype,
         out_dtype=dtype,
         shape={"batch": batch, "M": M, "N": N, "K": K},
-        traits=_bmm_traits(batch, M, N, K, dtype),
-        input_traits={"b_n_stride_one": frozenset({True})},
+        traits=_bmm_traits(batch, M, N, K, dtype, b_n_stride_one),
+        input_traits={"b_n_stride_one": frozenset({b_n_stride_one})},
         out_shape=(batch, M, N),
         normalized_parameters=normalized_parameters,
         validation_config=validation_config,
+        token_major=token_major,
     )
 
 
@@ -518,6 +558,7 @@ def prepare_dense_mm(
         out_shape=(M, N),
         normalized_parameters=normalized_parameters,
         validation_config=validation_config,
+        token_major=False,
     )
 
 

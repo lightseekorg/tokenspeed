@@ -538,6 +538,22 @@ def test_dsa_prefill_rejects_unimplemented_selections(
         )
 
 
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"kvp_size": 0}, "kvp_size must be a positive integer"),
+        ({"kvp_size": 2.0}, "kvp_size must be a positive integer"),
+        ({"kvp_size": 2048}, "every rank at least q_len_per_req"),
+    ],
+)
+def test_dsa_decode_rejects_invalid_kv_parallel_split(overrides, message) -> None:
+    shape = {"batch": 1, "q_len_per_req": 4, "sequence_length": 4096, **overrides}
+    with pytest.raises(BenchmarkCaseError, match=message):
+        dsa_generator.prepare_dsa_decode(
+            _request("dsa_decode", {**_FULL_GLM53_CONFIG, **shape}), None
+        )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize(
     ("mode", "prepare", "shape", "tokens"),
@@ -659,7 +675,7 @@ def test_indexer_decode_rejects_invalid_verify_shapes(shape) -> None:
 
 
 def test_indexer_verify_rows_follow_each_window_causally() -> None:
-    requests, causal_lens = dsa_generator._verify_rows(2, 3, 100, device="cpu")
+    requests, causal_lens = dsa_generator.verify_rows(2, 3, 100, device="cpu")
 
     assert requests.tolist() == [0, 0, 0, 1, 1, 1]
     assert causal_lens.tolist() == [98, 99, 100, 98, 99, 100]
@@ -688,8 +704,8 @@ def test_indexer_owned_page_table_follows_runtime_cache_placement() -> None:
 
 
 def test_indexer_spread_slots_stay_in_each_rows_history() -> None:
-    requests, causal_lens = dsa_generator._verify_rows(2, 4, 3000, device="cpu")
-    slots, lens = dsa_generator._spread_slots(
+    requests, causal_lens = dsa_generator.verify_rows(2, 4, 3000, device="cpu")
+    slots, lens = dsa_generator.spread_slots(
         causal_lens, requests, topk=2048, region_slots=3000, device="cpu"
     )
 
