@@ -45,7 +45,9 @@ def test_large_tp8_shards_take_two_subgroups_per_program():
 
     assert column_gather_num_warps(256 * 896 * 2, 8) == 1
     assert column_gather_num_warps(848 * 288 * 2, 8) == 1
-    assert column_gather_num_warps(128 * 4608 * 2, 8) == 1
+    # The last row count below the limit at this width, and the first above it.
+    assert column_gather_num_warps(853 * 4608 * 2, 8) == 1
+    assert column_gather_num_warps(854 * 4608 * 2, 8) == 2
     assert column_gather_num_warps(8192 * 896 * 2, 8) == 2
     assert column_gather_num_warps(8192 * 896 * 2, 4) == 1
 
