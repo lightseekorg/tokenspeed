@@ -266,7 +266,7 @@ def _load_executor_module_without_triton(*, force_isolated=False):
     host_transfer = ModuleType("tokenspeed_kernel.ops.kvcache.host_transfer")
     host_transfer.BlockTransferBatch = _StubBlockTransferBatch
     host_transfer.DEFAULT_NPU_STAGING_BYTES = 32 * 1024 * 1024
-    host_transfer.DEFAULT_NPU_LOAD_STAGING_BYTES = 64 * 1024 * 1024
+    host_transfer.DEFAULT_NPU_RING_STAGING_BYTES = 64 * 1024 * 1024
     host_transfer.DEFAULT_NPU_STAGING_RING_SIZE = 8
     host_transfer.HostTransferWorkspace = Mock
     host_transfer.StagingBuffer = Mock
@@ -414,6 +414,9 @@ class TestGroupAwareWireTest:
         executor.attn_tp_rank = 0
         executor._ready_load_acks = []
         executor._completions = _lanes_module().CompletionQueue()
+        executor._write_staging = None
+        executor._load_staging = None
+        executor._write_poisoned = False
         executor._load_poisoned = False
         executor._unretired_write_event = None
         executor._unretired_load_event = None
@@ -547,6 +550,7 @@ class TestGroupAwareWireTest:
         executor._signal_emitter = None
         executor._ack_lock = threading.Lock()
         executor._load_trackers = [(tracker, 1)]
+        executor._load_staging = None
         executor._load_poisoned = False
         executor.layout = SimpleNamespace(groups=(SimpleNamespace(group_id=0),))
         executor.block_owners = _identity_owners()
@@ -650,6 +654,10 @@ class TestGroupAwareWireTest:
         )
         executor.host_storage = SimpleNamespace(host_buffer="host")
         executor.transfer_backend = "auto"
+        executor._write_staging = None
+        executor._load_staging = None
+        executor._write_poisoned = False
+        executor._load_poisoned = False
         executor._unretired_write_event = None
         executor._unretired_load_event = None
         executor._l2_uses_kernel_transfers = True
@@ -1662,7 +1670,7 @@ class TestGroupAwareWireTest:
                             )
                             assert (
                                 staging_kwargs.get("default_bytes")
-                                == executor_module.DEFAULT_NPU_LOAD_STAGING_BYTES
+                                == executor_module.DEFAULT_NPU_RING_STAGING_BYTES
                             )
                             assert "stream_factory" in staging_kwargs
                         assert executor._write_staging is not executor._load_staging
@@ -2972,6 +2980,7 @@ class TestL3FlatKvExecutorTest:
         executor._cache_observations = CompletedObservations(0)
         executor._ack_lock = threading.Lock()
         executor._ready_load_acks = []
+        executor._load_staging = None
         executor._load_poisoned = False
         executor._completions = CompletionQueue()
         executor._load_trackers = [(Mock(), 1)]
@@ -3010,6 +3019,7 @@ class TestL3FlatKvExecutorTest:
         executor._cache_observations = CompletedObservations(0)
         executor._ack_lock = threading.Lock()
         executor._ready_load_acks = []
+        executor._load_staging = None
         executor._load_poisoned = False
         executor._completions = CompletionQueue()
         executor._load_trackers = [(Mock(), 1)]

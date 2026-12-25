@@ -48,15 +48,15 @@ from tokenspeed_kernel.ops.kvcache.triton import (
 from tokenspeed_kernel.platform import current_platform
 
 # Default HBM staging capacities for Ascend NPU staged SDMA transfers.
-# Direct StagingBuffer callers default to 32 MiB, while HostCacheExecutor uses
-# 64 MiB (DEFAULT_NPU_LOAD_STAGING_BYTES) for both write and load staging rings
+# Direct single-stream StagingBuffer callers default to 32 MiB, while
+# ring-backed StagingBuffers default to 64 MiB (DEFAULT_NPU_RING_STAGING_BYTES)
 # so bursty D2H write-backs and progressive H2D loads fit in fewer SDMA rounds;
 # setting TOKENSPEED_NPU_HOST_STAGING_BYTES overrides both.
 _ENV_NPU_STAGING_BYTES = os.environ.get("TOKENSPEED_NPU_HOST_STAGING_BYTES")
 DEFAULT_NPU_STAGING_BYTES = int(
     _ENV_NPU_STAGING_BYTES if _ENV_NPU_STAGING_BYTES is not None else 32 * 1024 * 1024
 )
-DEFAULT_NPU_LOAD_STAGING_BYTES = int(
+DEFAULT_NPU_RING_STAGING_BYTES = int(
     _ENV_NPU_STAGING_BYTES if _ENV_NPU_STAGING_BYTES is not None else 64 * 1024 * 1024
 )
 
@@ -124,7 +124,7 @@ class StagingBuffer:
                 backing HBM staging tensor.
             default_bytes: Floor capacity in bytes for the staging tensor
                 (defaults to ``DEFAULT_NPU_STAGING_BYTES``, 32 MiB; runtime
-                staging rings pass ``DEFAULT_NPU_LOAD_STAGING_BYTES``, 64 MiB).
+                staging rings pass ``DEFAULT_NPU_RING_STAGING_BYTES``, 64 MiB).
             stream_factory: Optional zero-argument callable invoked lazily
                 ``ring_size`` times inside ``device``'s device context on the
                 first :meth:`acquire_ring` call to create ring streams (e.g.,
