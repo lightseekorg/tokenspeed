@@ -27,8 +27,11 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.moe._triton.block_scaled import _trigger_after_stores
 from tokenspeed_kernel.platform import current_platform
 
-# Routes one launch plans; every plan program reads all of them, at int32 offsets.
-MAX_ROUTES = 8192
+# Routes one launch plans: every plan program counts all of them, at int32 offsets,
+# so its cost grows with routes times programs; larger calls keep FlashInfer's routing.
+MAX_ROUTES = 32768
+# Routes a plan program counts per histogram pass.
+_ROUTE_PASS = 8192
 _BLOCK_ROWS = 8
 # Quantized columns per program, whole 32-element scale groups.
 _BLOCK_COLS = 512
@@ -120,19 +123,19 @@ def _route_plan_block(
     its ``EXPERTS_PER_PROGRAM`` experts.
     """
     routes = rows * TOP_K
-    route = tl.arange(0, BLOCK_ROUTES)
-    expert = tl.load(topk_ids + route, mask=route < routes, other=-1) - LOCAL_OFFSET
-    local = (route < routes) & (expert >= 0) & (expert < NUM_LOCAL)
     first_route = block * (BLOCK_TOKENS * TOP_K)
-    # One histogram counts the routes before this program's tokens and those after.
-    halves = tl.reshape(
-        tl.histogram(
+    # Each pass counts its routes before this program's tokens and those after.
+    halves = tl.zeros([2 * BLOCK_LOCAL], dtype=tl.int32)
+    for start in range(0, routes, BLOCK_ROUTES):
+        route = start + tl.arange(0, BLOCK_ROUTES)
+        expert = tl.load(topk_ids + route, mask=route < routes, other=-1) - LOCAL_OFFSET
+        local = (route < routes) & (expert >= 0) & (expert < NUM_LOCAL)
+        halves += tl.histogram(
             expert + tl.where(route < first_route, 0, BLOCK_LOCAL),
             2 * BLOCK_LOCAL,
             mask=local,
-        ),
-        [2, BLOCK_LOCAL],
-    )
+        )
+    halves = tl.reshape(halves, [2, BLOCK_LOCAL])
     earlier = tl.sum(tl.where(tl.arange(0, 2)[:, None] == 0, halves, 0), axis=0)
     count = tl.sum(halves, axis=0)
     ctas = (count + TILE - 1) // TILE
@@ -362,7 +365,7 @@ def triton_mxfp8_quantize_routing(
             hidden, _BLOCK_COLS
         )
     # Route counts in power-of-two buckets; past 256 rows larger token blocks win.
-    block_routes = triton.next_power_of_2(rows * top_k)
+    route_bucket = triton.next_power_of_2(rows * top_k)
     block_tokens = 2 if rows <= 256 else 4
     plan_programs = max(
         triton.cdiv(rows, block_tokens), triton.cdiv(num_experts, _EXPERTS_PER_PROGRAM)
@@ -393,12 +396,12 @@ def triton_mxfp8_quantize_routing(
         BLOCK_LOCAL=triton.next_power_of_2(num_local_experts),
         TILE=tile,
         BLOCK_TOKENS=block_tokens,
-        BLOCK_ROUTES=block_routes,
+        BLOCK_ROUTES=min(route_bucket, _ROUTE_PASS),
         OWN_ROUTES=triton.next_power_of_2(block_tokens * top_k),
         EXPERTS_PER_PROGRAM=_EXPERTS_PER_PROGRAM,
         # CTAs per expert at one route per row; the kernel loops for experts a row repeats.
         MAX_EXPERT_CTAS=triton.next_power_of_2(
-            triton.cdiv(block_routes // top_k, tile)
+            triton.cdiv(route_bucket // top_k, tile)
         ),
         ENABLE_PDL=use_pdl,
         num_warps=8,
