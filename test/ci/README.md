@@ -434,6 +434,14 @@ in the same persistent root as the package cache: an explicit `CI_CACHE_ROOT`,
 the parent of `FLASHINFER_CACHE_DIR`, or `/raid/cache`. An explicit
 `TOKENSPEED_FLASHINFER_AUTOTUNE_CACHE_DIR` takes precedence.
 
+On Linux B200 and B200v2 GitHub Actions runners, the second setup in
+`run-arc` reuses the installed environment. After TERM, setup can end the
+five-second grace period early if `pgrep` finds no matching processes. When
+there are matches, `pidwait` waits for exit and `pgrep` checks again. All
+checks share one deadline. If a required tool is unavailable or a check fails,
+setup keeps the remaining grace period. Initial setup and final cleanup still
+wait the full five seconds. All three passes retain the final KILL scan.
+
 CI runner images are expected to provide `ninja`. Runner setup checks for the
 executable and only refreshes apt metadata and installs `ninja-build` when it is
 missing. This keeps source checkouts independently installable without making
