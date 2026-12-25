@@ -914,6 +914,7 @@ class BeamMoE(DeepseekV3MoE):
             layer_index=layer_id,
             prefix=prefix,
             alt_stream=None,
+            float32_router_logits=False,
         )
         self.gate = BeamRouter(
             config, add_prefix("gate", prefix), self.gate.e_score_correction_bias
@@ -1405,7 +1406,9 @@ class BeamDecoderLayer(BaseDecoderLayer):
     ):
         comm = self.comm_manager
         if not ctx.forward_mode.is_idle():
-            hidden_states, residual = comm.input_reduce_norm(hidden_states, residual)
+            hidden_states, residual = comm.input_reduce_norm(
+                hidden_states, residual, ctx=None
+            )
             if aux_hidden_states is not None:
                 aux_hidden_states.append(comm.gather_residual(residual, ctx).clone())
             hidden_states = comm.pre_attn_comm(hidden_states, ctx)

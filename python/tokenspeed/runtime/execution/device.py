@@ -212,6 +212,8 @@ from tokenspeed.runtime.utils.startup_timing import startup_phase
 logger = get_colorful_logger(__name__)
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.graph_archive import GraphArchive
+
     from tokenspeed.runtime.cache.host_allocation import HostCacheSleep
     from tokenspeed.runtime.cache.host_storage import (
         HostCacheResources,
@@ -1910,7 +1912,10 @@ def _forward_reloader(server_args: ServerArgs, global_rank: int) -> ForwardReloa
 
 
 def _check_prefill_graph_startup(
-    prefill_graph: PrefillGraph, server_args: ServerArgs, model_config: ModelConfig
+    prefill_graph: PrefillGraph,
+    server_args: ServerArgs,
+    model_config: ModelConfig,
+    prefill_archive: GraphArchive | None,
 ) -> None:
     """Choose the collective from instance-wide facts, never a rank's local graph settings."""
     from tokenspeed.runtime.execution.prefill_graph import (
@@ -1920,10 +1925,10 @@ def _check_prefill_graph_startup(
 
     role = server_args.disaggregation_mode
     if role == "prefill" or (role == "null" and model_config.dsa_padded_prefill_replay):
-        check_rank_uniform_prefill_plan(prefill_graph, server_args)
+        check_rank_uniform_prefill_plan(prefill_graph, server_args, prefill_archive)
     elif role == "null" and server_args.mapping.world_size > 1:
         # Even without collectives at eager breaks, warmup forwards can issue them.
-        check_rank_uniform_prefill_warmups(prefill_graph, server_args)
+        check_rank_uniform_prefill_warmups(prefill_graph, server_args, prefill_archive)
 
 
 def _warm_rebound_draft(executor, server_args: ServerArgs, *, has_draft: bool) -> None:
@@ -1939,12 +1944,18 @@ def _warm_rebound_draft(executor, server_args: ServerArgs, *, has_draft: bool) -
             )
 
 
-def _capture_serving_graphs(executor, server_args: ServerArgs) -> None:
-    """Capture serving graphs, release unused startup cache, and reset the generator."""
+def _capture_serving_graphs(
+    executor, server_args: ServerArgs, *, prefill_archive: GraphArchive | None = None
+) -> None:
+    """Capture serving graphs. Only the initial boot supplies an archive."""
     from tokenspeed.runtime.execution.memory_delta import NULL_MEMORY_DELTA_OBSERVER
     from tokenspeed.runtime.utils import set_random_seed
 
-    executor.capture_graphs(entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
+    executor.capture_graphs(
+        entries=None,
+        observer=NULL_MEMORY_DELTA_OBSERVER,
+        prefill_archive=prefill_archive,
+    )
     if executor.drafter is not None:
         with startup_phase("drafter.profile"):
             executor.drafter.profile_startup(executor)
@@ -2214,6 +2225,7 @@ def _uses_cooperative_mega_moe(server_args: ServerArgs) -> bool:
 def build_device_side(
     *,
     server_args,
+    prefill_archive: GraphArchive | None = None,
     model_config,
     draft_model_config,
     gpu_id: int,
@@ -2635,7 +2647,9 @@ def build_device_side(
             draft_attn_backend=attention.draft_attn_backend,
             draft_token_to_kv_pool=views.draft_token_to_kv_pool,
         )
-    _check_prefill_graph_startup(executor.prefill_graph, server_args, model_config)
+    _check_prefill_graph_startup(
+        executor.prefill_graph, server_args, model_config, prefill_archive
+    )
     # Once per process, before the probe: a graph keeps its capture-time tactic.
     with (
         startup_memory.measure("startup"),
@@ -2843,7 +2857,7 @@ def build_device_side(
         )
 
     with startup_phase("graph.capture"):
-        _capture_serving_graphs(executor, server_args)
+        _capture_serving_graphs(executor, server_args, prefill_archive=prefill_archive)
         start_expert_load_window(executor)
 
     # Per-rank GPU memory breakdown (weights by group, KV/graph/non-torch).

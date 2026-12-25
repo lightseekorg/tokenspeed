@@ -34,13 +34,13 @@ from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from typing import Any, Protocol, cast, runtime_checkable
 
-import huggingface_hub
 import torch
 import yaml
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
+from tokenspeed.runtime import model_hub
 from tokenspeed.runtime.configs.device_config import DeviceConfig
 from tokenspeed.runtime.configs.load_config import LoadConfig, LoadFormat
 from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -377,7 +377,7 @@ class DefaultModelLoader(BaseModelLoader):
                 model_path = snapshot_download(
                     model_id=model,
                     cache_dir=self.load_config.download_dir,
-                    local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                    local_files_only=model_hub.is_offline(),
                     revision=revision,
                     ignore_file_pattern=self.load_config.ignore_patterns,
                 )

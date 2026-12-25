@@ -121,7 +121,9 @@ class BaseTransformerModel(AuxCaptureModelMixin, nn.Module):
             first_layer = self.layers[0]
             fuse_embed_reduce = (
                 self.embed_tokens.tp_size > 1
-                and first_layer.comm_manager.should_fuse_input(input_ids.shape[0])
+                and first_layer.comm_manager.should_fuse_input(
+                    input_ids.shape[0], ctx=None
+                )
             )
             # A query-sharded forward (LongCat) embeds only this rank's rows.
             hidden_states = self.embed_tokens(

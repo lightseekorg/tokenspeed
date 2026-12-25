@@ -37,6 +37,11 @@ ARG PYTORCH_ROCM_INDEX=https://download.pytorch.org/whl/rocm7.2
 ENV PIP_BREAK_SYSTEM_PACKAGES=1 \
     PIP_EXTRA_INDEX_URL=${PYTORCH_ROCM_INDEX}
 
+# The gateway decodes a JPEG to Pillow's pixels only with libturbojpeg.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libturbojpeg && \
+    rm -rf /var/lib/apt/lists/*
+
 WORKDIR /workspace
 
 CMD ["/bin/bash"]
