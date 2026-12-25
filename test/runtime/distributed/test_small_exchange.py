@@ -203,7 +203,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             assert torch.equal(out, expected)
 
         # A score gather with its query rider: one call within the float
-        # capacity, two calls of fitting rows up to twice it, NCCL past
+        # capacity, two calls of fitting rows up to 1.75 times it, NCCL past
         # that; bits as NCCL's.
         def score_gather(rows: int, seed: int):
             rider = torch.randint(0, 255, (rows, 48), dtype=torch.uint8, device=device)
@@ -225,20 +225,20 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
 
         row_bytes = 128 * 4 + 48
         fitting = _CAP // row_bytes
-        twice = 2 * fitting
+        bound = 7 * _CAP // 4 // row_bytes
         for rows, seed, ll in (
             (16, 140, 1),
             (fitting, 150, 1),
             (fitting + 1, 160, 2),
-            (twice, 165, 2),
-            (twice + 1, 170, 0),
+            (bound, 165, 2),
+            (bound + 1, 170, 0),
         ):
             local, rider, run = score_gather(rows, seed)
             before, before_ll = float_calls(), calls()
             scores, heads = run()
             assert float_calls() == before + ll and calls() == before_ll
             expect_gathered(local, rider, scores, heads)
-        local, rider, run = score_gather(twice, 180)
+        local, rider, run = score_gather(bound, 180)
         run()
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()

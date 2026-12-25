@@ -1023,7 +1023,7 @@ class AutoBackend(CommBackend):
         rows, width = shape
         row_score_bytes = width * dtype.itemsize
         row_bytes = row_score_bytes + (0 if query is None else query.shape[1])
-        # Two one-hop calls beat NCCL's gather (-30% at 8.75 MiB, 8 ranks); three lose.
+        # Two one-hop calls beat NCCL's gather up to 1.75x the capacity (measured on 8 ranks).
         if (
             state is None
             or query is None
@@ -1031,6 +1031,7 @@ class AutoBackend(CommBackend):
             or query.shape[1] % 16
             or row_score_bytes % 16
             or not state.serves(row_bytes, floats=True)
+            or rows * row_bytes > 7 * state.float_cap_bytes // 4
             or rows > 2 * (state.float_cap_bytes // row_bytes)
         ):
             return super().prepare_score_gather(shape, dtype, like, group, query)
