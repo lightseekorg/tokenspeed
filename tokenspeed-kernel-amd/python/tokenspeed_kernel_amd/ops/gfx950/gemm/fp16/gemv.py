@@ -76,6 +76,8 @@ cdna4 = gl.amd.cdna4
 
 __all__ = [
     "NUM_WARPS",
+    "fma_tile_values",
+    "gemv_a16w16_tiling_gfx950",
     "gluon_gated_norm_gemv_a16w16_gfx950",
     "gluon_gated_norm_gemv_a16w16_tiling_gfx950",
     "gluon_gated_norm_gemv_tile_gfx950",
@@ -86,9 +88,11 @@ __all__ = [
     "launch_gluon_gemv_a16w16_gfx950",
     "launch_gluon_gemv_a16w8_gfx950",
     "launch_gluon_rmsnorm_gemv_a16w16_gfx950",
+    "mfma_tile_values",
     "prefers_gluon_gemv_a16w16_gfx950",
     "prefers_gluon_gemv_a16w8_gfx950",
     "prefers_gluon_rmsnorm_gemv_a16w16_gfx950",
+    "staged_tile_values",
     "supports_gluon_gated_norm_gemv_a16w16_gfx950",
     "supports_gluon_gemv_a16w16_gfx950",
     "supports_gluon_gemv_a16w8_gfx950",
@@ -299,17 +303,20 @@ def _fma_load_chunk(w_ptr, offs, mask, k, chunk, K: gl.constexpr, KC: gl.constex
 
 
 @gluon.jit
-def _fma_tile(
+def fma_tile_values(
     tile,
     x_ptr,
     w_ptr,
-    y_ptr,
     N,
     rows,
     K: gl.constexpr,
     BLOCK_N: gl.constexpr,
     KC: gl.constexpr,
 ):
+    """The M = 1 FMA tile's FP32 sums ``[BLOCK_N]`` of output columns ``col
+    = tile * rows + rn`` (valid where ``rn < rows`` and ``col < N``), before
+    the output rounding: ``(out, rn, col)``. For a caller that reduces the
+    outputs itself; :func:`_fma_tile` stores them."""
     L3: gl.constexpr = _fma_layout(KC, gl.num_warps())
     LW: gl.constexpr = gl.SliceLayout(2, L3)
     LX: gl.constexpr = gl.SliceLayout(0, L3)
@@ -340,6 +347,22 @@ def _fma_tile(
     out = gl.sum(acc, axis=1)
     rn = gl.arange(0, BLOCK_N, gl.SliceLayout(1, LW))
     col = tile * rows + rn
+    return out, rn, col
+
+
+@gluon.jit
+def _fma_tile(
+    tile,
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    N,
+    rows,
+    K: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    KC: gl.constexpr,
+):
+    out, rn, col = fma_tile_values(tile, x_ptr, w_ptr, N, rows, K, BLOCK_N, KC)
     cdna4.buffer_store(
         out.to(y_ptr.dtype.element_ty), y_ptr, col, mask=(rn < rows) & (col < N)
     )
@@ -364,11 +387,10 @@ def _staged_shared_layout(rank: int):
 
 
 @gluon.jit
-def _staged_tile(
+def staged_tile_values(
     tile,
     x_ptr,
     w_ptr,
-    y_ptr,
     N,
     rows,
     K: gl.constexpr,
@@ -378,7 +400,8 @@ def _staged_tile(
     """M = 1 FMA tile whose weights stream through an LDS ring of ``STAGES``
     512-wide chunks filled by direct-to-LDS copies, which keeps more of a
     long share in flight than registers can. Same summation order as the
-    register FMA tile at chunk 512."""
+    register FMA tile at chunk 512. Returns ``(out, rn, col)`` as
+    :func:`fma_tile_values`; :func:`_staged_tile` stores them."""
     CHUNK: gl.constexpr = _STAGED_CHUNK
     CHUNKS: gl.constexpr = (K + CHUNK - 1) // CHUNK
     XCHUNKS: gl.constexpr = _next_power_of_2(CHUNKS)
@@ -443,6 +466,22 @@ def _staged_tile(
     out = gl.sum(acc, axis=1)
     rn = gl.arange(0, BLOCK_N, gl.SliceLayout(1, LW))
     col = tile * rows + rn
+    return out, rn, col
+
+
+@gluon.jit
+def _staged_tile(
+    tile,
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    N,
+    rows,
+    K: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    STAGES: gl.constexpr,
+):
+    out, rn, col = staged_tile_values(tile, x_ptr, w_ptr, N, rows, K, BLOCK_N, STAGES)
     cdna4.buffer_store(
         out.to(y_ptr.dtype.element_ty), y_ptr, col, mask=(rn < rows) & (col < N)
     )
@@ -510,24 +549,27 @@ def _mfma_load_iter(w_ptr, offs, mask, k, it, K: gl.constexpr, KITER: gl.constex
 
 
 @gluon.jit
-def _mfma_tile(
+def mfma_tile_values(
     tile,
     x_ptr,
     w_ptr,
     s_ptr,
-    y_ptr,
     M,
     N,
     rows,
     stride_xm,
-    stride_ym,
     K: gl.constexpr,
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
     W_FP8: gl.constexpr,
 ):
-    """``W_FP8``: the weights are E4M3 with one FP32 scale per output column
+    """The M = 2..16 MFMA tile's FP32 sums ``[BLOCK_M, BLOCK_N]`` before the
+    output rounding: ``(out, o_m, col, col_ok)``, rows ``o_m`` (valid below
+    ``M``) and output columns ``col`` (valid where ``col_ok``).
+    :func:`_mfma_tile` stores them.
+
+    ``W_FP8``: the weights are E4M3 with one FP32 scale per output column
     at ``s_ptr`` (unused otherwise). Each weight upcasts exactly to ``x``'s
     dtype for the 16-bit MFMA, and the column scale multiplies the FP32 sum
     once before the output rounding."""
@@ -577,6 +619,42 @@ def _mfma_tile(
     if W_FP8:
         scale = cdna4.buffer_load(s_ptr, col, mask=col_ok, other=0.0)
         out = out * scale[None, :]
+    return out, o_m, col, col_ok
+
+
+@gluon.jit
+def _mfma_tile(
+    tile,
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    y_ptr,
+    M,
+    N,
+    rows,
+    stride_xm,
+    stride_ym,
+    K: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    W_FP8: gl.constexpr,
+):
+    out, o_m, col, col_ok = mfma_tile_values(
+        tile,
+        x_ptr,
+        w_ptr,
+        s_ptr,
+        M,
+        N,
+        rows,
+        stride_xm,
+        K,
+        BLOCK_M,
+        BLOCK_N,
+        BLOCK_K,
+        W_FP8,
+    )
     cdna4.buffer_store(
         out.to(y_ptr.dtype.element_ty),
         y_ptr,
@@ -1021,10 +1099,15 @@ def _row_bucket(m: int) -> int:
     return 1 if m == 1 else 4 if m <= 4 else 8 if m <= 8 else MAX_M
 
 
-def _config(m: int, n: int, k: int, cus: int) -> tuple[int, int, int, int, int, int]:
+def _config(
+    m: int, n: int, k: int, cus: int, rows: int | None = None
+) -> tuple[int, int, int, int, int, int]:
     """``(rows, BLOCK_M, BLOCK_N, BLOCK_K, STAGES, num_warps)`` of a GEMV
-    with ``n`` outputs on ``cus`` CUs."""
-    measured = _ROWS_PER_PROGRAM.get((n, k), {}).get(_row_bucket(m))
+    with ``n`` outputs on ``cus`` CUs; ``rows`` (None for this GEMV's own
+    choice) sets the output rows a program."""
+    measured = (
+        _ROWS_PER_PROGRAM.get((n, k), {}).get(_row_bucket(m)) if rows is None else rows
+    )
     rows = triton.cdiv(n, cus) if measured is None else measured
     if m == 1:
         if measured is None:
@@ -1059,6 +1142,17 @@ def _config(m: int, n: int, k: int, cus: int) -> tuple[int, int, int, int, int, 
             rows = _MFMA_MAX_BLOCK_N
     block_n = max(triton.next_power_of_2(rows), _MFMA_MIN_BLOCK_N)
     return rows, _MFMA_BLOCK_M, block_n, block_k, 0, num_warps
+
+
+def gemv_a16w16_tiling_gfx950(
+    m: int, n: int, k: int, cus: int, rows: int | None = None
+) -> tuple[int, int, int, int, int, int]:
+    """``(rows, BLOCK_M, BLOCK_N, BLOCK_K, STAGES, num_warps)`` the decode
+    GEMV runs ``m`` rows of an ``[n, k]`` weight with on ``cus`` CUs, or with
+    ``rows`` output rows a program: a kernel that runs its tiles
+    (:func:`fma_tile_values`, :func:`staged_tile_values`,
+    :func:`mfma_tile_values`) with another epilogue takes such a tiling."""
+    return _config(m, n, k, cus, rows)
 
 
 def _a16w8_row_bucket(m: int) -> int:

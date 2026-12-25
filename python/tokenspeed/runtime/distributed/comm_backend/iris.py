@@ -319,6 +319,9 @@ class IrisBackend(CommBackend):
             self.install_word_max(group, state)
         return state.max_rows >= max_rows
 
+    def word_max_state(self, group: Group) -> "LamportWordMax | None":
+        return self._word_maxes.get(group)
+
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         state = self._word_maxes.get(group)
         if state is None:

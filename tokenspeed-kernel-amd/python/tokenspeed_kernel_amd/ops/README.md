@@ -3973,6 +3973,22 @@ by xor butterfly, written as repeated half folds of a reshaped vector, with
 libdevice `exp` and round-to-nearest division. The draft top-k repeats an
 argmax that breaks ties toward the lower slot.
 
+### Fused vocabulary-parallel LM head argmax (`sampling/lm_head_argmax.py`)
+
+`gluon_lm_head_argmax_gfx950` runs the decode GEMV's tiles over a rank's BF16
+LM-head shard (1-16 hidden rows; its FP32 sums rounded to BF16 as the GEMV's
+output is), keys every logit as `vocab_parallel_argmax.argmax_key` does (the
+largest BF16 value, ties to the lowest global id, NaN never wins) and merges
+each program's best key into one of 64 workspace buckets with relaxed atomic
+MAXes. A program arrives at its bucket's count, and the program completing a
+bucket arrives at the launch's count of complete buckets (device-scope
+atomics on one address serialize, and a launch has up to thousands of
+programs). The last program reads every bucket, resets the workspace, runs
+the group's Lamport word MAX on the prepared mailbox (`LamportWordMax`'s
+protocol and call counter) and writes the token ids. `ROWS_PER_PROGRAM` holds
+tile heights measured faster than the GEMV's own for this launch: 26 rows for
+GLM-5.3-Flash's TP4 shard (power-of-2 tile strides camp on memory channels).
+
 ## MoE
 
 ### Packed FP8 routed experts on gfx950

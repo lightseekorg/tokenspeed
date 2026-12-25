@@ -185,6 +185,9 @@ class Glm53FlashForConditionalGenerationNextN(nn.Module):
             attn_tp_size=mapping.attn.tp_size,
             dp_lm_head_tp=False,
         )
+        # Every draft step projects through the BF16 head and takes its
+        # greedy token: one fused kernel where it serves.
+        self.logits_processor.request_fused_head_argmax()
 
     def get_embed_and_head(self) -> tuple[torch.Tensor, torch.Tensor]:
         return self.model.embed_tokens.weight, self.lm_head.weight

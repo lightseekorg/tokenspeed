@@ -170,6 +170,21 @@ have read it, so back-to-back launches need no barrier. Every kernel sharing
 one `DistArgmaxState` follows this band order, so their calls may interleave;
 the group's ranks must issue them in the same order.
 
+## Fused LM head argmax
+
+`lm_head_argmax` runs a rank's BF16 vocabulary-parallel LM-head shard and the
+greedy token over the whole vocabulary in one launch: the head GEMM (logits
+rounded to BF16, optionally returned), the local argmax, the argmax keys and
+the group's Lamport word MAX of the distributed argmax path. The ids are the
+argmax of those BF16 logits (ties to the lowest id, NaN never selected); the
+logits match the regular head's up to the FP32 summation order.
+`prepare_lm_head_argmax` selects the kernel for a shard, a group and the most
+rows a caller takes (selection rejects sizes the kernel does not serve), and
+allocates its persistent merge workspace; in a group it shares the comm
+backend's prepared word MAX, whose mailbox and call counter every word MAX of
+the group advances in the same stream order. gfx950 runs it on the decode
+GEMV's tiles (see `tokenspeed_kernel_amd/ops/README.md`).
+
 ## Fused DSpark Markov step
 
 A greedy DSpark walk proposes block position `k` as the argmax of

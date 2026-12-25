@@ -75,6 +75,13 @@ class LamportWordMax:
         self.calls = torch.zeros((1,), dtype=torch.int32, device=peers.device)
         self._policy = iris_arch_policy()
 
+    @property
+    def peer_store_cache(self) -> str:
+        """The cache modifier of the stores into peers' mailboxes, for a
+        kernel that runs this protocol on these mailboxes (the fused LM head
+        argmax)."""
+        return self._policy.peer_signal_store
+
     def run(self, words: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         """Return every rank's ``words`` reduced with MAX, into ``out``.
 

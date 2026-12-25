@@ -23,7 +23,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 from tokenspeed_kernel.ops.communication import DeferredExpertRows
@@ -105,6 +105,13 @@ class CommBackend(ABC):
         ``all_reduce`` MAX. Only group-wide facts decide, so every rank takes
         the same path."""
         return False
+
+    def word_max_state(self, group: Group) -> Any:
+        """The group's prepared word MAX (``prepare_word_max``), for a kernel
+        that runs its protocol on the group's mailboxes itself (the fused LM
+        head argmax, ``tokenspeed_kernel.ops.sampling.lm_head_argmax``), or
+        None when none is prepared. Only group-wide facts decide."""
+        return None
 
     def prepare_word_max(self, group: Group, max_rows: int) -> bool:
         """Prepare ``group``'s word MAX (``try_word_max``) for calls of up to

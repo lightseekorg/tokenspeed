@@ -26,6 +26,7 @@ import torch
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.selection import traits_problem_filter
 from tokenspeed_kernel.signature import format_signatures
 from tokenspeed_kernel.workspace import add_state_region_setter
 
@@ -204,3 +205,117 @@ __all__ = [
     "gluon_eagle4_candidate_tail_gfx950",
     "gluon_eagle4_shard_topk_gfx950",
 ]
+
+
+try:
+    from tokenspeed_kernel_amd.ops.gfx950.sampling import (
+        lm_head_argmax as _lm_head_argmax,
+    )
+except ImportError:
+    _lm_head_argmax = None
+
+if _lm_head_argmax is not None:
+    _LM_HEAD_GFX950 = CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    )
+    _LM_HEAD_SIGNATURES = format_signatures("weight", "dense", {torch.bfloat16})
+
+    def _serves_lm_head_argmax(
+        max_rows: int, vocab_rows: int, hidden: int, world: int
+    ) -> bool:
+        # A caller takes every row count up to max_rows.
+        return all(
+            _lm_head_argmax.supports_gluon_lm_head_argmax_gfx950(
+                rows, vocab_rows, hidden, world
+            )
+            for rows in range(1, max_rows + 1)
+        )
+
+    @register_kernel(
+        "sampling",
+        "lm_head_argmax_prepare",
+        name="gluon_lm_head_argmax_prepare_gfx950",
+        solution="gluon",
+        capability=_LM_HEAD_GFX950,
+        signatures=_LM_HEAD_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits={
+            "problem_filter": frozenset(
+                {
+                    traits_problem_filter(
+                        _serves_lm_head_argmax,
+                        "max_rows",
+                        "vocab_rows",
+                        "hidden",
+                        "world",
+                    )
+                }
+            ),
+        },
+    )
+    def gluon_lm_head_argmax_prepare_gfx950(
+        *,
+        max_rows: int,
+        vocab_rows: int,
+        hidden: int,
+        world: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """The launch's workspace; selection admits only shards and groups
+        whose every row count up to ``max_rows`` the kernel serves."""
+        return _lm_head_argmax.lm_head_argmax_workspace_gfx950(device)
+
+    @register_kernel(
+        "sampling",
+        "lm_head_argmax",
+        name="gluon_lm_head_argmax_gfx950",
+        solution="gluon",
+        capability=_LM_HEAD_GFX950,
+        signatures=_LM_HEAD_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_lm_head_argmax_gfx950(
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        *,
+        vocab_offset: int,
+        workspace: torch.Tensor,
+        word_max,
+        out: torch.Tensor,
+        logits: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """The fused head and greedy ids (``ops.sampling.lm_head_argmax``);
+        ``word_max`` is the group's ``LamportWordMax``, or None for one
+        rank."""
+        if word_max is None:
+            return _lm_head_argmax.launch_gluon_lm_head_argmax_gfx950(
+                hidden,
+                weight,
+                vocab_offset=vocab_offset,
+                workspace=workspace,
+                out=out,
+                logits=logits,
+                mailbox=None,
+                calls=None,
+                heaps=(0,),
+                rank=0,
+                slot_rows=_lm_head_argmax.MAX_ROWS,
+                peer_store_cache=".wt",
+            )
+        peers = word_max.peers
+        return _lm_head_argmax.launch_gluon_lm_head_argmax_gfx950(
+            hidden,
+            weight,
+            vocab_offset=vocab_offset,
+            workspace=workspace,
+            out=out,
+            logits=logits,
+            mailbox=word_max.mailbox,
+            calls=word_max.calls,
+            heaps=tuple(peers.addresses[: peers.world_size]),
+            rank=peers.rank,
+            slot_rows=word_max.max_rows,
+            peer_store_cache=word_max.peer_store_cache,
+        )

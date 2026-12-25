@@ -47,6 +47,11 @@ from tokenspeed_kernel.ops.sampling.cute_dsl import (
     supports_dist_argmax_shape,
     try_create_dist_argmax_state,
 )
+from tokenspeed_kernel.ops.sampling.lm_head_argmax import (
+    LmHeadArgmax,
+    lm_head_argmax,
+    prepare_lm_head_argmax,
+)
 from tokenspeed_kernel.ops.sampling.triton.vocab_parallel_argmax import (
     argmax_key_index,
     vocab_parallel_argmax_keys,
@@ -487,6 +492,10 @@ class LogitsProcessor(nn.Module):
         self._all_gather_state = self._LOGITS_AG_STATE_UNINITIALIZED
         self._dist_argmax_state = self._LOGITS_DIST_ARGMAX_UNINITIALIZED
         self._dist_argmax_binding: tuple[object, ...] | None = None
+        # The fused head + greedy token (request_fused_head_argmax): asked for
+        # by the model, prepared in prepare_communication where it serves.
+        self._fused_head_argmax_requested = False
+        self._fused_head_argmax: LmHeadArgmax | None = None
 
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
@@ -542,6 +551,18 @@ class LogitsProcessor(nn.Module):
     def allow_untransposed_decode_logits(self, enabled: bool = True) -> None:
         """Allow decode LM-head all-to-all to return zero-copy 3-D logits."""
         self._allow_untransposed_decode_logits = bool(enabled)
+
+    def request_fused_head_argmax(self) -> None:
+        """Run the sampled rows' LM-head GEMM and their greedy token as one
+        kernel (``tokenspeed_kernel.ops.sampling.lm_head_argmax``) where it
+        serves: the same BF16 logits (this rank's shard, up to the GEMM's
+        summation order) and the same token ids as the GEMM, the local argmax
+        and the group's word MAX. A ``do_argmax`` processor calls it once
+        after construction; ``prepare_communication`` prepares it, and a
+        head or a step it does not serve keeps the regular path."""
+        if not self.do_argmax:
+            raise ValueError("the fused head argmax serves a do_argmax processor")
+        self._fused_head_argmax_requested = True
 
     def require_full_vocab_logits(self) -> None:
         """Turn the fused draft argmax off so every forward returns full-vocab logits.
@@ -985,6 +1006,112 @@ class LogitsProcessor(nn.Module):
             self._prepare_dist_argmax_states(lm_head) if enabled else None
         )
         self._dist_argmax_binding = binding
+        self._fused_head_argmax = (
+            self._prepare_fused_head_argmax(lm_head)
+            if self._fused_head_argmax_requested and self.do_argmax
+            else None
+        )
+
+    # Hidden rows the fused head argmax takes at most (the decode GEMV's).
+    _FUSED_HEAD_ARGMAX_MAX_ROWS = 16
+
+    def _prepare_fused_head_argmax(
+        self, lm_head: VocabParallelEmbedding
+    ) -> LmHeadArgmax | None:
+        """The fused head + greedy token for this head, or None where the
+        regular path keeps it: the kernel computes the plain BF16 projection
+        of an unscaled, unsoftcapped, unpadded vocabulary sharded over the
+        group, whose logits the regular path keeps sharded for the
+        distributed argmax."""
+        from tokenspeed_kernel.selection import NoKernelFoundError
+
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+            TorchMemorySaverAdapter,
+        )
+
+        weight = lm_head.weight
+        vocab_rows = lm_head.num_embeddings_per_partition
+        if (
+            self.dp_lm_head_tp
+            or self.skip_all_gather
+            or self.dp_sampling_enabled
+            or self.logit_scale is not None
+            or self.final_logit_softcapping
+            or global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+            or should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
+            or type(self)._mask_logits is not LogitsProcessor._mask_logits
+            or weight.dtype != torch.bfloat16
+            or tuple(weight.shape) != (vocab_rows, weight.shape[1])
+            or vocab_rows * self.tp_size != self.config.vocab_size
+            or self._prepared_dist_argmax_state(torch.bfloat16) is None
+        ):
+            return None
+        word_max = (
+            get_global_backend().word_max_state(self.tp_group)
+            if self.tp_size > 1
+            else None
+        )
+        if self.tp_size > 1 and word_max is None:
+            return None
+        # The group's word MAX is prepared for the most rows a step samples
+        # (max_num_seqs times the decode input tokens); no head sees more.
+        max_rows = (
+            self._FUSED_HEAD_ARGMAX_MAX_ROWS
+            if word_max is None
+            else min(self._FUSED_HEAD_ARGMAX_MAX_ROWS, word_max.max_rows)
+        )
+        # The kernel's workspace persists across steps: a weights release
+        # restores it with the runtime states.
+        saver = TorchMemorySaverAdapter.create(
+            enable=weight.is_cuda and global_server_args_dict["enable_memory_saver"],
+            device=weight.device.type,
+        )
+        try:
+            with saver.named_region("runtime_states"):
+                op = prepare_lm_head_argmax(
+                    max_rows=max_rows,
+                    vocab_rows=vocab_rows,
+                    hidden=weight.shape[1],
+                    world=self.tp_size,
+                    word_max=word_max,
+                    device=weight.device,
+                )
+        except NoKernelFoundError as error:
+            logger.info(f"LM head argmax stays unfused: {error}")
+            return None
+        logger.info(
+            f"LM head argmax fused: [{vocab_rows}, {weight.shape[1]}] shard over "
+            f"{self.tp_size} ranks, up to {op.max_rows} rows"
+        )
+        return op
+
+    def _fused_greedy(
+        self, hidden_states: torch.Tensor, lm_head: VocabParallelEmbedding
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """This rank's logits shard and the rows' greedy ids from the fused
+        kernel, or None for rows it does not take."""
+        op = self._fused_head_argmax
+        rows = hidden_states.shape[0]
+        if (
+            op is None
+            or not 1 <= rows <= op.max_rows
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.stride(1) != 1
+        ):
+            return None
+        vocab_rows = lm_head.num_embeddings_per_partition
+        logits = hidden_states.new_empty((rows, vocab_rows))
+        ids = torch.empty(rows, dtype=torch.int64, device=hidden_states.device)
+        lm_head_argmax(
+            op,
+            hidden_states,
+            lm_head.weight,
+            vocab_offset=self.tp_rank * vocab_rows,
+            out=ids,
+            logits=logits,
+        )
+        return logits, ids
 
     def _prepare_dist_argmax_states(
         self, lm_head: VocabParallelEmbedding
@@ -1158,7 +1285,14 @@ class LogitsProcessor(nn.Module):
             logits_layout_plan = self._resolve_logits_layout_plan(
                 pruned_states, logits_metadata
             )
-            if self.do_argmax and self.dp_lm_head_tp:
+            fused = (
+                self._fused_greedy(pruned_states, lm_head)
+                if self._fused_head_argmax is not None and logits_layout_plan is None
+                else None
+            )
+            if fused is not None:
+                sampled_logits, next_token_ids = fused
+            elif self.do_argmax and self.dp_lm_head_tp:
                 sampled_logits, next_token_ids = self._get_dp_greedy_output(
                     pruned_states,
                     lm_head,
