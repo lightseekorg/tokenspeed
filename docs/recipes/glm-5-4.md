@@ -60,13 +60,16 @@ the other requests, because they change the rounding. With the sharded option it
 can also change with what the KV cache holds: the same request can get another
 answer when it is sent again.
 
-The sharded option runs at most 16 of the clients' requests at the same time
-(`--max-num-seqs 16`). The other requests wait in the queue. The two
+The sharded option runs at most 32 of the clients' requests at the same time
+(`--max-num-seqs 32`). The other requests wait in the queue. The two
 `--prefill-decode` flags keep decode steps between the prefill chunks, so that
-a long prompt does not stop the running answers. To run more requests at the
-same time, increase `--max-num-seqs` and add the new batch sizes to
-`--cudagraph-capture-sizes`. Each answer is then slower.
+a long prompt does not stop the running answers. While answers run, at most 24
+decode rounds pass before the next chunk. For faster single answers, decrease
+`--max-num-seqs`; new requests then wait longer when the server is full. For
+more requests at the same time, increase it and add the new batch sizes to
+`--cudagraph-capture-sizes`.
 
 Keep `--sampling-backend triton`. Without it, AMD uses greedy sampling and
 ignores `temperature` and `top_p`. The first start compiles the kernels and
-takes longer than later starts.
+takes longer than later starts. The gateway ends a request after 1,800 seconds.
+For longer answers, set a higher limit with `--request-timeout-secs`.

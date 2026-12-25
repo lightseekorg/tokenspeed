@@ -81,6 +81,7 @@ KV_CACHE_SCALE_SUFFIXES = (
 )
 
 _AUXILIARY_SAFETENSORS_FILES = {"input_scales.safetensors"}
+SAFE_WEIGHTS_INDEX_NAME = "model.safetensors.index.json"
 
 # use system-level temp directory for file locks, so that multiple users
 # can share the same lock without error.

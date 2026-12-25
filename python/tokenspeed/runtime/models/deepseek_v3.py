@@ -28,7 +28,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
@@ -47,7 +47,6 @@ from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm
 from tokenspeed_kernel.ops.gemm.trtllm import dsv3_fused_a_gemm
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
-from transformers import PretrainedConfig
 from typing_extensions import override
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -145,6 +144,10 @@ from tokenspeed.runtime.utils import (
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import initialize_communication
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
+
 
 logger = get_colorful_logger(__name__)
 
@@ -1862,7 +1865,7 @@ class DeepseekV3DraftAttentionMLA(DeepseekV3AttentionMLA):
         return ctx.bs
 
 
-class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
+class DeepseekV3DecoderLayer(BaseDecoderLayer["PretrainedConfig"]):
     @property
     def attention_cls(self) -> type[nn.Module]:
         return DeepseekV3AttentionMLA

@@ -90,6 +90,14 @@ std::optional<AdmissionOutcome> LoneRequestRecovery::compactAndRetry(
     }
     acted_in_plan_ = true;
     RecordAdmittedPages(plan, cache_group_ids_, *compacted);
+    if (config_.peer_config) {
+        for (std::size_t i = 0; i < compacted->pages_to_copy.size(); ++i) {
+            const std::uint32_t group_id = coordinator_.Store().Groups()[i].Id();
+            for (const auto& pair : compacted->pages_to_copy[i]) {
+                compacted_copy_destinations_.emplace_back(group_id, pair.second);
+            }
+        }
+    }
     AdmissionOutcome outcome = retry();
     spdlog::info(
         "[Scheduler] lone-request compaction: request {} ({} tokens) moved {} blocks and evicted {} cache blocks "
