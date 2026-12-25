@@ -1041,6 +1041,7 @@ def test_monokernel_pack_errors(target):
     first, second = target.model.layers[1:]
     first.mlp.gate.float32_logits = False
     first.mlp.router_topk_fused = True
+    first.mlp.topk.simulate_routing = True
     cfg = first.mlp.topk.topk_config
     cfg.top_k = 7
     second.mlp.topk.topk_config.num_expert_group = 2
@@ -1059,6 +1060,7 @@ def test_monokernel_pack_errors(target):
     for reason in (
         "FP32 router logits",
         "router_topk_fused=False",
+        "does not simulate MoE routing",
         "renormalize=True",
         "routed_scaling_factor=2.5",
         "tiled gate/up weights",
