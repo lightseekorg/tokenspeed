@@ -370,6 +370,117 @@ class PtxPdlAuditTest(unittest.TestCase):
                 self.assertEqual(code, expected_code)
                 self.assertIn(expected_label, stdout.getvalue())
 
+    def test_newline_directives_do_not_swallow_following_instructions(self) -> None:
+        source = """
+        .version 9.0
+        .target sm_100a
+        .address_size 64
+        .visible .entry with_loc() {
+            .reg .b32
+                %r1;
+            .shared .align 4 .b32 tmem_addr;
+            .loc 1 42 5
+            tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [tmem_addr], 64;
+            .loc 1 43 5
+            griddepcontrol.wait;
+            ret.uni;
+        }
+        """
+        result = audit_ordering(source, contract="tcgen05-alloc-after-gdc-wait")
+        self.assertEqual(result.status, AuditStatus.WARNING)
+        self.assertEqual([item.line for item in result.violations], [10])
+
+    def test_unpredicated_brx_idx_does_not_fall_through_to_warning(self) -> None:
+        source = """
+        .visible .entry brx_no_fallthrough() {
+            .reg .b32 %r1;
+            brx.idx %r1, TBL;
+        POST_WAIT_JOIN:
+            griddepcontrol.launch_dependents;
+            ret.uni;
+        }
+        """
+        result = audit_ordering(source, contract="pdl-wait-before-release")
+        self.assertEqual(result.status, AuditStatus.INCONCLUSIVE)
+        self.assertEqual(result.warnings, ())
+        self.assertEqual(len(result.reachable_unsupported_cf), 1)
+        self.assertEqual(
+            result.reachable_unsupported_cf[0].instruction.opcode, "brx.idx"
+        )
+
+    def test_forward_declaration_and_extern_do_not_block_definition_selection(
+        self,
+    ) -> None:
+        source = """
+        .extern .func helper();
+        .func my_fn();
+        .visible .entry only_entry() {
+            griddepcontrol.wait;
+            griddepcontrol.launch_dependents;
+            ret.uni;
+        }
+        .func my_fn() {
+            griddepcontrol.wait;
+            griddepcontrol.launch_dependents;
+            ret.uni;
+        }
+        """
+        single_entry_with_extern = """
+        .extern .func helper();
+        .visible .entry only_entry() {
+            griddepcontrol.wait;
+            griddepcontrol.launch_dependents;
+            ret.uni;
+        }
+        """
+        auto = audit_ordering(
+            single_entry_with_extern, contract="pdl-wait-before-release"
+        )
+        self.assertEqual(auto.status, AuditStatus.NO_FINDING)
+
+        by_name = audit_ordering(
+            source, contract="pdl-wait-before-release", function_name="my_fn"
+        )
+        self.assertEqual(by_name.status, AuditStatus.NO_FINDING)
+
+        with self.assertRaisesRegex(ValueError, "has no body"):
+            audit_ordering(
+                source, contract="pdl-wait-before-release", function_name="helper"
+            )
+
+    def test_large_straight_line_block_and_non_cf_predicates_do_not_blow_budget(
+        self,
+    ) -> None:
+        nops = "\n".join("    nop;" for _ in range(20_005))
+        straight = (
+            ".visible .entry big_straight() {\n"
+            f"{nops}\n"
+            "    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [tmem], 64;\n"
+            "    griddepcontrol.wait;\n"
+            "    ret.uni;\n"
+            "}\n"
+        )
+        result_big = audit_ordering(straight, contract="tcgen05-alloc-after-gdc-wait")
+        self.assertEqual(result_big.status, AuditStatus.WARNING)
+
+        # 8 sequential diamonds with non-constraint predicated ALU ops + trailing nops.
+        parts = [".visible .entry diamonds() {"]
+        for i in range(8):
+            parts.extend(
+                [
+                    f"    @%p{i} bra D{i};",
+                    f"    @%p{i} add.u32 %r1, %r1, 1;",
+                    f"    @%p{i} add.u32 %r1, %r1, 2;",
+                    f"D{i}:",
+                ]
+            )
+        parts.extend(["    nop;" for _ in range(100)])
+        parts.extend(["    griddepcontrol.launch_dependents;", "    ret.uni;", "}"])
+        result_diamonds = audit_ordering(
+            "\n".join(parts), contract="pdl-wait-before-release"
+        )
+        self.assertEqual(result_diamonds.status, AuditStatus.WARNING)
+
     def test_cli_list_contracts(self) -> None:
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):

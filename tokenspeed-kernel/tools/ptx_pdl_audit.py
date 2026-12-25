@@ -190,6 +190,34 @@ _FUNCTION = re.compile(r"\.entry\s+([\w.$]+)|\.func(?:\s+\([^)]*\))?\s+([\w.$]+)
 
 _DIRECT_BRANCH_OPS = frozenset({"bra", "bra.uni"})
 _TERMINATOR_OPS = frozenset({"ret", "ret.uni", "exit"})
+# Semicolon-terminated PTX directives that may span multiple lines.
+# Newline-terminated directives (such as .loc, .file, .version, .target,
+# .address_size, .maxntid, .reqntid, .minnctapersm, .maxnreg, .noreturn)
+# must skip only the remainder of the current line.
+_SEMICOLON_DIRECTIVES = frozenset(
+    {
+        ".reg",
+        ".sreg",
+        ".const",
+        ".global",
+        ".local",
+        ".param",
+        ".shared",
+        ".tex",
+        ".surf",
+        ".sampler",
+        ".branchtargets",
+        ".calltargets",
+        ".callprototype",
+        ".pragma",
+        ".extern",
+        ".alias",
+        ".visible",
+        ".common",
+        ".weak",
+        ".section",
+    }
+)
 # Opcodes that do not write to predicate registers in operand 0.
 _NON_PRED_WRITE_PREFIXES = (
     "bra",
@@ -228,25 +256,39 @@ def _select_function(source: str, function_name: str | None) -> str:
             raise ValueError(f"function {function_name!r} not found")
         return stripped
 
-    named = [
-        (match.group(1) or match.group(2), match.start(), match.end())
-        for match in matches
-    ]
+    definitions: list[tuple[str, int, int]] = []
+    declarations: set[str] = set()
+    for match in matches:
+        name = match.group(1) or match.group(2)
+        header_end = match.end()
+        open_brace = stripped.find("{", header_end)
+        if open_brace >= 0 and ";" not in stripped[header_end:open_brace]:
+            definitions.append((name, header_end, open_brace))
+        else:
+            declarations.add(name)
+
     if function_name is None:
-        if len(named) != 1:
+        if len(definitions) == 1:
+            function_name = definitions[0][0]
+        elif len(definitions) > 1:
             raise ValueError("PTX has multiple functions; select one with --function")
-        function_name = named[0][0]
+        else:
+            raise ValueError("PTX has no function definitions")
 
     selected = next(
-        ((start, end) for name, start, end in named if name == function_name), None
+        (
+            (header_end, open_brace)
+            for name, header_end, open_brace in definitions
+            if name == function_name
+        ),
+        None,
     )
     if selected is None:
+        if function_name in declarations:
+            raise ValueError(f"function {function_name!r} has no body")
         raise ValueError(f"function {function_name!r} not found")
 
-    _, header_end = selected
-    open_brace = stripped.find("{", header_end)
-    if open_brace < 0 or ";" in stripped[header_end:open_brace]:
-        raise ValueError(f"function {function_name!r} has no body")
+    _, open_brace = selected
 
     depth = 0
     for position in range(open_brace, len(stripped)):
@@ -328,9 +370,11 @@ def parse_ptx(source: str) -> tuple[list[Instruction], dict[str, int]]:
                     segment = label_match.group(2).strip()
                     continue
                 if segment.startswith("."):
+                    directive = segment.split(None, 1)[0].split(";", 1)[0]
                     semi = segment.find(";")
                     if semi < 0:
-                        skipping_directive = True
+                        if directive in _SEMICOLON_DIRECTIVES:
+                            skipping_directive = True
                         segment = ""
                     else:
                         segment = segment[semi + 1 :].strip()
@@ -508,16 +552,12 @@ def build_cfg(
                     f"unsupported branch instruction {last_op!r} is not modeled",
                 )
             )
-            if next_block is not None:
+            if last.predicated and next_block is not None:
                 edges.append(
                     CfgEdge(
                         target=next_block,
                         kind="fallthrough",
-                        pred_constraint=(
-                            _pred_constraint(last, execute=False)
-                            if last.predicated
-                            else None
-                        ),
+                        pred_constraint=_pred_constraint(last, execute=False),
                     )
                 )
         elif opcode_matches(last_op, "ret"):
@@ -661,13 +701,34 @@ def _find_syntactic_bypass_witness(
     return None
 
 
+def _is_constraint_bearing(
+    instruction: Instruction, wait_opcode: str, release_opcode: str
+) -> bool:
+    """Return True if a predicated instruction constrains control flow, waits, or targets."""
+    op = instruction.opcode
+    return (
+        op in _TERMINATOR_OPS
+        or op == "trap"
+        or opcode_matches(op, "bra")
+        or opcode_matches(op, "brx")
+        or opcode_matches(op, "ret")
+        or opcode_matches(op, wait_opcode)
+        or opcode_matches(op, release_opcode)
+    )
+
+
 def _relevant_predicates(
-    blocks: tuple[BasicBlock, ...], reachable: Iterable[int]
+    blocks: tuple[BasicBlock, ...],
+    reachable: Iterable[int],
+    wait_opcode: str,
+    release_opcode: str,
 ) -> frozenset[str]:
     counts: dict[str, int] = {}
     for block_index in reachable:
         for instruction in blocks[block_index].instructions:
-            if instruction.predicate_name is not None:
+            if instruction.predicate_name is not None and _is_constraint_bearing(
+                instruction, wait_opcode, release_opcode
+            ):
                 counts[instruction.predicate_name] = (
                     counts.get(instruction.predicate_name, 0) + 1
                 )
@@ -727,110 +788,119 @@ def _find_predicate_refined_bypass(
 ) -> tuple[str, tuple[WitnessStep, ...] | None, frozenset[str]]:
     """Check whether a bypass witness survives simple single-predicate tracking.
 
+    Tracks block-entry states ``(block_index, env)`` by stepping through each
+    basic block in a single transition so straight-line blocks do not consume
+    extra budget.
+
     Returns (outcome, witness_path, contradicting_preds) where outcome is one of:
     - "feasible": a bypassing witness with no contradictory unchanged predicates;
     - "contradicted": all syntactic bypasses contradict unchanged predicates;
     - "budget_exceeded": state cap reached before ruling out a feasible bypass.
     """
-    State = tuple[int, int, Env]
-    start: State = (0, 0, ())
+    State = tuple[int, Env]
+    start: State = (0, ())
     visited: set[State] = {start}
-    parent: dict[State, tuple[State | None, WitnessStep | None]] = {start: (None, None)}
+    parent: dict[State, tuple[State | None, tuple[WitnessStep, ...]]] = {
+        start: (None, ())
+    }
     queue = deque([start])
     contradictions: set[str] = set()
 
-    def reconstruct(state: State, final_step: WitnessStep) -> tuple[WitnessStep, ...]:
-        steps: list[WitnessStep] = [final_step]
+    def reconstruct(
+        state: State, extra_steps: tuple[WitnessStep, ...]
+    ) -> tuple[WitnessStep, ...]:
+        chunks: list[tuple[WitnessStep, ...]] = [extra_steps]
         cur: State | None = state
         while cur is not None:
-            prev, step = parent[cur]
-            if step is not None:
-                steps.append(step)
+            prev, steps = parent[cur]
+            if steps:
+                chunks.append(steps)
             cur = prev
-        steps.reverse()
-        return tuple(steps)
+        chunks.reverse()
+        return tuple(step for chunk in chunks for step in chunk)
 
     while queue:
         if len(visited) > _MAX_REFINED_STATES:
             return "budget_exceeded", None, frozenset(contradictions)
         state = queue.popleft()
-        block_index, offset, env = state
+        block_index, env = state
         block = blocks[block_index]
-        instruction = block.instructions[offset]
+        block_steps: list[WitnessStep] = []
+        blocked_by_wait = False
+        last_was_skipped_wait = False
 
-        if block_index == target_block and offset == target_offset:
-            exec_env, contra = _apply_constraint(
-                env, _pred_constraint(instruction, execute=True), relevant_preds
-            )
-            if exec_env is not None:
-                return (
-                    "feasible",
-                    reconstruct(
-                        state,
-                        WitnessStep(
-                            block_index, instruction.line, instruction.text, "target"
-                        ),
-                    ),
-                    frozenset(),
+        for offset, instruction in enumerate(block.instructions):
+            last_was_skipped_wait = False
+            if block_index == target_block and offset == target_offset:
+                exec_env, contra = _apply_constraint(
+                    env, _pred_constraint(instruction, execute=True), relevant_preds
                 )
-            if contra is not None:
-                contradictions.add(contra)
-            # If predicate forbids executing this target, fall through (it is skipped)
-            # only if another occurrence exists downstream.
-
-        is_wait = opcode_matches(instruction.opcode, wait_opcode)
-        transitions: list[tuple[Env, str | None]] = []
-        if is_wait:
-            if instruction.predicated:
-                skip_env, contra = _apply_constraint(
-                    env, _pred_constraint(instruction, execute=False), relevant_preds
-                )
-                if skip_env is not None:
-                    transitions.append((skip_env, "skipped_wait"))
-                elif contra is not None:
+                if exec_env is not None:
+                    final = WitnessStep(
+                        block_index, instruction.line, instruction.text, "target"
+                    )
+                    return (
+                        "feasible",
+                        reconstruct(state, (*block_steps, final)),
+                        frozenset(),
+                    )
+                if contra is not None:
                     contradictions.add(contra)
-            # Executing the wait sets waited=True, so it cannot yield a bypass.
-        else:
-            written = _written_predicates(instruction, relevant_preds)
-            next_env = _drop_preds(env, written) if written else env
-            transitions.append((next_env, None))
 
-        for next_env, wait_tag in transitions:
-            if offset + 1 < len(block.instructions):
-                nxt = (block_index, offset + 1, next_env)
-                if nxt not in visited:
-                    visited.add(nxt)
-                    step = (
-                        WitnessStep(
-                            block_index, instruction.line, instruction.text, wait_tag
-                        )
-                        if wait_tag == "skipped_wait"
-                        else None
+            if opcode_matches(instruction.opcode, wait_opcode):
+                if instruction.predicated:
+                    skip_env, contra = _apply_constraint(
+                        env,
+                        _pred_constraint(instruction, execute=False),
+                        relevant_preds,
                     )
-                    parent[nxt] = (state, step)
-                    queue.append(nxt)
-            else:
-                for edge in block.edges:
-                    edge_env, contra = _apply_constraint(
-                        next_env, edge.pred_constraint, relevant_preds
-                    )
-                    if edge_env is None:
+                    if skip_env is None:
                         if contra is not None:
                             contradictions.add(contra)
-                        continue
-                    nxt = (edge.target, 0, edge_env)
-                    if nxt not in visited:
-                        visited.add(nxt)
-                        step_kind = (
-                            f"{wait_tag}+{edge.kind}"
-                            if wait_tag == "skipped_wait"
-                            else edge.kind
+                        blocked_by_wait = True
+                        break
+                    env = skip_env
+                    if offset + 1 < len(block.instructions):
+                        block_steps.append(
+                            WitnessStep(
+                                block_index,
+                                instruction.line,
+                                instruction.text,
+                                "skipped_wait",
+                            )
                         )
-                        step = WitnessStep(
-                            block_index, instruction.line, instruction.text, step_kind
-                        )
-                        parent[nxt] = (state, step)
-                        queue.append(nxt)
+                    else:
+                        last_was_skipped_wait = True
+                else:
+                    # Executing an unpredicated wait cannot yield a bypass.
+                    blocked_by_wait = True
+                    break
+            else:
+                written = _written_predicates(instruction, relevant_preds)
+                if written:
+                    env = _drop_preds(env, written)
+
+        if blocked_by_wait:
+            continue
+
+        last = block.instructions[-1]
+        for edge in block.edges:
+            edge_env, contra = _apply_constraint(
+                env, edge.pred_constraint, relevant_preds
+            )
+            if edge_env is None:
+                if contra is not None:
+                    contradictions.add(contra)
+                continue
+            nxt = (edge.target, edge_env)
+            if nxt not in visited:
+                visited.add(nxt)
+                step_kind = (
+                    f"skipped_wait+{edge.kind}" if last_was_skipped_wait else edge.kind
+                )
+                edge_step = WitnessStep(block_index, last.line, last.text, step_kind)
+                parent[nxt] = (state, (*block_steps, edge_step))
+                queue.append(nxt)
 
     return "contradicted", None, frozenset(contradictions)
 
@@ -927,7 +997,7 @@ def audit_ordering(
                 incoming[successor] = merged
                 worklist.append(successor)
 
-    relevant_preds = _relevant_predicates(blocks, reachable_blocks)
+    relevant_preds = _relevant_predicates(blocks, reachable_blocks, wait_op, release_op)
     findings: list[AuditFinding] = []
     for (block_index, offset), instruction in sorted(
         bypassed_targets.items(),
