@@ -605,12 +605,20 @@ def _check_managed_metadata_on_cuda():
     rows.publish((5,))
     counts = rows.source_token_counts
     retained = [(table, address, expected), (counts, counts.data_ptr(), counts.cpu())]
-    for count, host_tables in ((1, False), (257, True), (3, False)):
+    # Keep views across growth and transitions between direct uploads and
+    # expansion of windows with reclaimed prefixes.
+    for count, host_tables, first_col in (
+        (1, False, 0),
+        (257, True, 0),
+        (3, False, 7),
+        (3, False, 0),
+    ):
+        columns = first_col + 2
         arrays = np.ones((count, 2), dtype=np.int32)
-        spans = np.tile(np.array([0, 2], dtype=np.int32), (count, 1))
+        spans = np.tile(np.array([first_col, columns], dtype=np.int32), (count, 1))
         forward_op = SimpleNamespace(
-            block_table_windows=lambda arrays=arrays: {
-                group.group_id: (arrays, arrays.shape[1])
+            block_table_windows=lambda arrays=arrays, columns=columns: {
+                group.group_id: (arrays, columns)
             },
             block_table_spans=lambda spans=spans: {group.group_id: spans},
         )
@@ -1048,6 +1056,123 @@ def _check_native_tp_shared_tail_on_cuda():
 )
 def test_native_tp_shared_tail_survives_repeated_memory_release():
     _run_with_cuda_memory_saver(_check_native_tp_shared_tail_on_cuda, timeout=180)
+
+
+@torch.inference_mode()
+def _check_mxfp8_routed_experts(weights_region, released_weights):
+    from test.runtime.layers.test_moe_mxfp8_experts_amd import (
+        EXPERTS,
+        HIDDEN,
+        TOP_K,
+        _checkpoint,
+        _layer,
+        _load_experts,
+    )
+
+    from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+
+    tensors, _ = _checkpoint(torch.Generator().manual_seed(56))
+    with (
+        weights_region,
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        layer = _layer(tp_rank=0, tp_size=1, ep_rank=0, ep_size=1)
+        _load_experts(layer, tensors, ep_rank=0, ep_size=1)
+    assert layer.plan["apply_kernel_name"] == "gluon_mxfp8_precomputed_moe_apply"
+
+    pointers = [tensor.data_ptr() for tensor in layer.parameters()]
+    generator = torch.Generator().manual_seed(57)
+    x = torch.randn((1025, HIDDEN), generator=generator).bfloat16()
+    ids = torch.rand((1025, EXPERTS), generator=generator).topk(TOP_K, dim=1).indices
+    weights = torch.rand((1025, TOP_K), generator=generator)
+
+    def run(rows):
+        return (
+            layer(
+                hidden_states=x[:rows].cuda(),
+                topk_output=StandardTopKOutput(
+                    weights[:rows].cuda(),
+                    ids[:rows].to(device="cuda", dtype=torch.int32),
+                    None,
+                ),
+                num_global_tokens=rows,
+                max_num_tokens_per_gpu=rows,
+                routing_staged=False,
+            )
+            .view(torch.int16)
+            .cpu()
+        )
+
+    expected = {}
+    for rows in (1023, 1024, 1025):
+        expected[rows] = run(rows)
+        torch.cuda.synchronize()
+        with released_weights():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            ordinary_bytes = _ordinary_cuda_bytes()
+            assert ordinary_bytes == 0, ordinary_bytes
+        assert [tensor.data_ptr() for tensor in layer.parameters()] == pointers
+        for active_rows, partial in expected.items():
+            assert run(active_rows).equal(partial)
+
+
+def _check_mxfp8_routed_experts_on_gfx950():
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+
+    @contextmanager
+    def released_weights():
+        saver.pause(tag="weights")
+        try:
+            yield
+        finally:
+            saver.resume(tag="weights")
+
+    _check_mxfp8_routed_experts(
+        saver.region(tag="weights", enable_cpu_backup=True), released_weights
+    )
+
+
+def test_mxfp8_routed_experts_release_and_resume_on_gfx950():
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_cdna4:
+        pytest.skip("The MXFP8 apply requires gfx950")
+    try:
+        _run_with_cuda_memory_saver(_check_mxfp8_routed_experts_on_gfx950, timeout=300)
+    except RuntimeError as error:
+        if "torch_memory_saver: could not detect CUDA runtime" not in str(error):
+            raise
+        # Known limitation: the torch_memory_saver preload hooks detect only the
+        # CUDA runtime. The private-pool test below checks placement on gfx950.
+        pytest.skip("requires ROCm torch_memory_saver hooks; the preload requires CUDA")
+
+
+def _check_mxfp8_routed_experts_placement_on_gfx950():
+    pool = torch.cuda.MemPool()
+    _check_mxfp8_routed_experts(torch.cuda.use_mem_pool(pool), nullcontext)
+
+
+def test_mxfp8_routed_experts_leave_no_ordinary_segments_on_gfx950():
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_cdna4:
+        pytest.skip("The MXFP8 apply requires gfx950")
+    # Private pools test allocation placement without the native unmap hooks.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from test.runtime.test_torch_memory_saver_adapter import "
+            "_check_mxfp8_routed_experts_placement_on_gfx950; "
+            "_check_mxfp8_routed_experts_placement_on_gfx950()",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+        timeout=300,
+    )
 
 
 def _check_retained_gdn_on_cuda(backend="triton"):
@@ -2855,17 +2980,19 @@ def test_forward_cache_tables_use_restorable_pool_when_retained_between_rounds(
             )
 
 
-def _check_sampled_drafting_on_cuda(sparse: bool):
+def _check_sampled_drafting_on_cuda(layout: str):
     """Check the recorded draft q and the sampler's scratch survive a weights release.
 
     The drafter is the real one and binds through its own
     ``bind_sampling_backend``: base DFLASH allocating the dense ``draft_probs``
     rows plus the shared sampler's scratch, or DFlash2 allocating its sparse
-    ``future_draft_q``. Use the greedy sampler's one-hot pools for both
-    layouts so binding requires no external sampling libraries.
+    ``future_draft_q`` or its point walk's private buffers. Use the greedy
+    sampler's one-hot pools for every layout so binding requires no external
+    sampling libraries.
 
     Args:
-        sparse: Bind DFlash2 (sparse q) instead of base DFLASH (dense rows).
+        layout: ``dense-q`` binds base DFLASH; ``dflash2-sparse-q`` and
+            ``dflash2-point-ids`` bind DFlash2.
     """
     from test.runtime.test_mha_query_dtype import _backend as make_target_backend
 
@@ -2880,6 +3007,9 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+
+    sparse = layout == "dflash2-sparse-q"
+    point = layout == "dflash2-point-ids"
 
     class TestVerifier(GreedySamplingBackend):
         def reads_sparse_draft_q(self) -> bool:
@@ -2920,7 +3050,7 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
             )
         )
 
-    drafter_cls = DFlash2 if sparse else DFlash
+    drafter_cls = DFlash2 if sparse or point else DFlash
     drafter = drafter_cls.__new__(drafter_cls)
     drafter._shares_dp_head = False
     BaseDrafter.__init__(
@@ -2938,8 +3068,10 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
         dp_lm_head_tp=False,
         attn_tp_size=1,
     )
-    if sparse:
+    if sparse or point:
         drafter.selector_top_k = top_k
+    if point:
+        drafter.device, drafter.draft_vocab_size = torch.device("cuda"), vocab
     executor.drafter = drafter
     executor._samples_from_vocab_shard = False
     executor._init_sampled_drafting(
@@ -2955,7 +3087,7 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     states = executor.runtime_states
     # Sampling the dense rows needs whole-vocabulary logits, so the bind turns
     # the fused argmax off; the DFlash2 walk reads its selector's top-K instead.
-    assert drafter.logits_processor.do_argmax is sparse
+    assert drafter.logits_processor.do_argmax is (sparse or point)
     if sparse:
         # DFlash2 records no dense rows; its walk writes the sparse tables.
         assert states.draft_probs is None and sampler is None
@@ -2967,6 +3099,26 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
             [7, 8, 9], dtype=torch.int32, device="cuda"
         )
         draft_q.slot[3, :] = 1
+    elif point:
+        # The point walk reads its row indices and pools on every round.
+        assert states.point_proposals and states.draft_probs is None
+        with saver.named_region("runtime_states"):
+            # Distinct candidates per step, and one lattice of edges per row.
+            candidate_ids = torch.rand((max_bs, width - 1, vocab), device="cuda")
+            candidate_ids = candidate_ids.argsort(dim=-1)[..., :top_k].contiguous()
+            scores = torch.randn((max_bs, width - 1, top_k, top_k), device="cuda")
+            anchors = torch.arange(max_bs, device="cuda")
+            window = torch.full((max_bs, width), -1, dtype=torch.int32, device="cuda")
+        drafter._walk(candidate_ids, scores, anchors, window, step=None)
+        proposed = window.cpu()
+        assert (proposed >= 0).all()
+        draft_q, pools = drafter._draft_q, drafter._walk_pools
+        retained = [
+            *(draft_q.q, draft_q.q_ids, draft_q.slot, draft_q.pos),
+            *(pools.temperature, pools.top_k, pools.top_p, pools.seed),
+            drafter._point_rows,
+            *(states.draft_sample_ids, candidate_ids, scores, anchors, window),
+        ]
     else:
         assert states.draft_probs is not None and sampler is not None
         retained = [states.draft_probs, sampler._gumbel_out]
@@ -3021,7 +3173,11 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
         for tensor, pointer, reference in snapshots:
             assert tensor.data_ptr() == pointer
             torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
-        if not sparse:
+        if point:
+            window.fill_(-1)
+            drafter._walk(candidate_ids, scores, anchors, window, step=None)
+            assert torch.equal(window.cpu(), proposed)
+        if layout == "dense-q":
             torch.testing.assert_close(sampler.propose(logits, step=0).cpu(), sampled)
             for rows in (1, 3, max_bs):
                 torch.testing.assert_close(
@@ -3042,8 +3198,8 @@ def _check_sampled_drafting_on_cuda(sparse: bool):
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-@pytest.mark.parametrize("sparse", [False, True], ids=["dense-q", "dflash2-sparse-q"])
-def test_sampled_drafting_state_survives_sleep_with_zero_ordinary_bytes(sparse):
+@pytest.mark.parametrize("layout", ["dense-q", "dflash2-sparse-q", "dflash2-point-ids"])
+def test_sampled_drafting_state_survives_sleep_with_zero_ordinary_bytes(layout):
     memory_saver = pytest.importorskip("torch_memory_saver")
     # Preload hooks must be installed before CUDA initializes in the child.
     with memory_saver.configure_subprocess():
@@ -3053,7 +3209,7 @@ def test_sampled_drafting_state_survives_sleep_with_zero_ordinary_bytes(sparse):
                 "-c",
                 "from test.runtime.test_torch_memory_saver_adapter import "
                 "_check_sampled_drafting_on_cuda; "
-                f"_check_sampled_drafting_on_cuda({sparse})",
+                f"_check_sampled_drafting_on_cuda({layout!r})",
             ],
             cwd=Path(__file__).resolve().parents[2],
             check=True,

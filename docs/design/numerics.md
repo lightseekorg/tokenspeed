@@ -694,7 +694,13 @@ rule: `top_token_logprobs`, beside it, takes a row's `top_k` largest entries
 of that fp32 log-softmax for the prompt rows and the prefill-sampled rows
 alike, so an alternative's value is the token's gathered logprob and, at the
 same `top_k`, a position's alternatives do not depend on which consumer
-scored it.
+scored it. When a sampled row reports a top-k, its sampled logprob is the same
+fp32 log-softmax gathered at the sampled token (`gather_token_logprobs_torch`),
+replacing the value the backend returned, so a position reports one value per
+token from one source: the sampled value is its top-k entry bit for bit, exact
+ties stay ties, and a greedy token is the top-k maximum. The triton backend
+gathers with its own fused kernel, whose last bits can differ from the
+log-softmax; rows without a top-k keep that value.
 
 The TP gather differs in one respect that is not numerics: the sampled rows
 may take the multicast all-gather, whose result is a view of the group's

@@ -418,6 +418,13 @@ build/install elapsed time. Each run prunes wheel directories, orphaned build
 directories, and stale lock files untouched for 14 days; a hit refreshes the
 wheel's timestamp.
 
+In the MI350 workflow, when the plan includes both `ut-runtime-1gpu-part-i`
+and MI350 model evaluations, that unit test uploads its engine wheel as a
+one-day artifact. The evaluations look only in the same workflow run and
+attempt. Each installer recomputes the key before using the wheel. A missing
+artifact, failed transfer or key mismatch leaves the job to build from source.
+Fork PRs and MI355 performance tasks skip this transfer.
+
 The dedicated Rust workflow caches Cargo dependencies and workspace build
 artifacts, with Python/native build inputs included in the key. GPU jobs share
 only the final wheel: CMake build trees contain checkout-specific paths.

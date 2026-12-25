@@ -182,7 +182,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
             self.generation += 1
             events.append(("rebind", self.generation, target, draft))
 
-        def capture_graphs(self, *, entries, observer):
+        def capture_graphs(self, *, entries, observer, prefill_archive=None):
             events.append(("capture", self.generation, entries))
             if entries is None:
                 raise FinalCapture
@@ -239,7 +239,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
     monkeypatch.setattr(
         prefill_graph,
         "check_rank_uniform_prefill_plan",
-        lambda owner, server_args: events.append(("plan-check",)),
+        lambda owner, server_args, prefill_archive: events.append(("plan-check",)),
     )
     monkeypatch.setattr(device, "probe_arena_floor", lambda *args, **kwargs: 1)
     monkeypatch.setattr(

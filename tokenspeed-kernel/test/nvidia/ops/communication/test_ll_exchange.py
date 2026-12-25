@@ -172,18 +172,33 @@ def _graph_replays_fresh_inputs(rank, size, rendezvous):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     float_out = [torch.empty(size * p, dtype=torch.uint8, device=device) for p in payloads]  # fmt: skip
+    # The decode top-k's score gather carries the query rider in its graphs.
+    scores = torch.empty((37, 512), device=device)
+    query = torch.empty((37, 576), dtype=torch.uint8, device=device)
+    scores_out = scores.new_empty((size, *scores.shape))
+    query_out = query.new_empty((37, size, 576))
     with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
         for i in range(len(payloads)):
             cute_dsl_ll_all_gather(state, gather_in[i], gather_out[i])
             cute_dsl_ll_all_to_all(state, a2a_in[i], a2a_out[i])
             cute_dsl_ll_all_gather_floats(state, gather_in[i], float_out[i])
+        cute_dsl_ll_all_gather_with_query(state, scores, query, scores_out, query_out)
     for _ in range(3):
         for tensor in gather_in + a2a_in:
             tensor.random_(0, 256, generator=generator)
+        # No rider word is the float gather's sentinel (0xFFFFFFFF).
+        query.random_(0, 255, generator=generator)
+        scores.normal_(generator=generator)
         torch.cuda.synchronize()
         dist.barrier()
         graph.replay()
         torch.cuda.synchronize()
+        expected = scores.new_empty((size, *scores.shape))
+        dist.all_gather_into_tensor(expected, scores)
+        assert torch.equal(scores_out, expected)
+        heads = query.new_empty((size, *query.shape))
+        dist.all_gather_into_tensor(heads, query)
+        assert torch.equal(query_out, heads.transpose(0, 1))
         for i in range(len(payloads)):
             expected = torch.empty_like(gather_out[i])
             dist.all_gather_into_tensor(expected, gather_in[i])

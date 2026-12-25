@@ -25,7 +25,7 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
@@ -69,7 +69,6 @@ from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed import Mapping
@@ -111,6 +110,7 @@ from tokenspeed.runtime.layers.attention.page_table import (
     build_prefill_kv_workspace_slots,
 )
 from tokenspeed.runtime.layers.dense.fp8 import (
+    Fp8LinearMethod,
     GroupFp8Rows,
     apply_on_rows,
     takes_group_fp8_rows,
@@ -139,6 +139,10 @@ from tokenspeed.runtime.utils import add_prefix, set_weight_attrs
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+
 
 _INDEXER_PREFILL_MAX_LOGITS_MB_ARG = "deepseek_v4_indexer_prefill_max_logits_mb"
 # Fewer rows: the all-gather costs more than split scoring saves (TP8 50K, MI350X).
@@ -411,14 +415,18 @@ class GlmDsaIndexer(nn.Module):
         self.k_norm = LayerNorm(self.index_head_dim, eps=1e-6)
 
         rope_scaling = _glm_dsa_rope_scaling(rope_scaling)
-        self.rotary_emb = get_rope(
-            self.rope_head_dim,
+        self.rotary_emb = self.resolve_rotary_emb(
+            config,
+            head_size=self.rope_head_dim,
             rotary_dim=self.rope_head_dim,
             max_position=max_position_embeddings,
             base=rope_theta,
             rope_scaling=rope_scaling,
             is_neox_style=not getattr(config, "indexer_rope_interleave", False),
         )
+
+    def resolve_rotary_emb(self, config: PretrainedConfig, **kwargs) -> nn.Module:
+        return get_rope(**kwargs)
 
     def set_wk_weights_proj_loaded(self, loaded: bool = True) -> None:
         self._wk_weights_proj_loaded = bool(loaded)
@@ -570,6 +578,10 @@ class GlmDsaSparseAttentionMixin:
     index_k_write_rotates: bool = False
     group_value_weight: torch.Tensor | None = None
     group_value_streams: bool = False
+    # Registry features the prefill top-k leaf must declare.
+    indexer_topk_features: frozenset[str] = frozenset()
+    # The indexer's head-weight dtype, or None for the activation dtype.
+    index_weights_dtype: torch.dtype | None = None
 
     def _scorer_index_query(
         self,
@@ -1380,7 +1392,9 @@ class GlmDsaSparseAttentionMixin:
         query = torch.zeros((1, heads, head_dim), dtype=activation_dtype, device=device)
         # The indexer's head weights are a strided view of its key projection.
         weights = torch.zeros(
-            (1, head_dim + heads), dtype=activation_dtype, device=device
+            (1, head_dim + heads),
+            dtype=self.index_weights_dtype or activation_dtype,
+            device=device,
         )[:, head_dim:]
         candidate_lens_cpu = torch.full((1,), keys, dtype=torch.int32)
         self._score_prefill_topk_rows(
@@ -1494,6 +1508,7 @@ class GlmDsaSparseAttentionMixin:
             lens_out=lens_out,
             index_k_format=index_k_format,
             logits_dtype=self.indexer_logits_dtype,
+            required_features=self.indexer_topk_features,
         )
 
     def _gather_prefill_topk_rows(
@@ -2240,7 +2255,7 @@ class GlmDsaSparseAttentionMixin:
                     decode_query = self.forward_absorb_qkv_proj(
                         q[decode_start:decode_end],
                         latent_cache[decode_start:decode_end],
-                        positions[decode_start:decode_end],
+                        positions[..., decode_start:decode_end],
                         decode_ctx,
                         decode_locs,
                     )
@@ -2474,7 +2489,7 @@ class GlmDsaSparseAttentionMixin:
                     "GLM DSA sparse prefill requires computed top-k indices."
                 )
             self.forward_dsa_sparse_prefill(
-                positions[:num_prefill_tokens],
+                positions[..., :num_prefill_tokens],
                 q[:num_prefill_tokens],
                 latent_cache[:num_prefill_tokens],
                 prefill_ctx,
@@ -2508,7 +2523,7 @@ class GlmDsaSparseAttentionMixin:
                 decode_query = self._absorbing_prologue(
                     q[decode_start:decode_end],
                     latent_cache[decode_start:decode_end],
-                    positions[decode_start:decode_end],
+                    positions[..., decode_start:decode_end],
                     decode_ctx,
                     decode_locs,
                 )
@@ -2516,7 +2531,7 @@ class GlmDsaSparseAttentionMixin:
                 decode_query = self.forward_absorb_qkv_proj(
                     q[decode_start:decode_end],
                     latent_cache[decode_start:decode_end],
-                    positions[decode_start:decode_end],
+                    positions[..., decode_start:decode_end],
                     decode_ctx,
                     decode_locs,
                 )
@@ -2802,6 +2817,7 @@ class GlmDsaSparseAttentionMixin:
 class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
     _RAGGED_PREFILL_BACKENDS = ("trtllm_mla", "tokenspeed_mla", "dsa")
     rope_is_neox_style = False
+    indexer_cls = GlmDsaIndexer
 
     def owned_decode_value_weight(self) -> torch.Tensor | None:
         """The absorbed ``w_vc``: a backend that ``projects_decode_values``
@@ -2887,7 +2903,7 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         if self.skip_indexer_topk and not self.is_nextn:
             self.indexer = None
         else:
-            self.indexer = GlmDsaIndexer(
+            self.indexer = self.indexer_cls(
                 config=config,
                 hidden_size=hidden_size,
                 q_lora_rank=q_lora_rank,
@@ -2925,34 +2941,15 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         where ``takes_group_fp8_rows`` selects producer quantization."""
         return takes_group_fp8_rows(self.fused_qkv_a_proj_with_mqa, rows)
 
-    def forward(
+    def project_dsa_input(
         self,
-        positions: torch.Tensor,
         hidden_states: torch.Tensor,
         ctx: ForwardContext,
         comm_manager: CommManager,
         block_scale: torch.Tensor | None = None,
         hidden_fp8: GroupFp8Rows | None = None,
-    ) -> torch.Tensor:
-        """GLM-5 DSA attention with a NARROW prefill-graph break.
-
-        ``hidden_fp8``: ``hidden_states`` as the input norm quantized them,
-        or None; see
-        :meth:`input_takes_group_fp8_rows`. The indexer still reads the BF16
-        rows.
-
-        The token-shaped projections (the fused q_a/kv_a projection and its
-        pre-attention communication, the q/kv LayerNorms, ``q_b_proj`` and
-        ``o_proj``) stay in the captured prefill graph. Every DSA operation
-        -- the indexer and its index-K write, the data-dependent top-k, the
-        MLA prologue's cache write and the sparse cores -- runs in the eager
-        break :meth:`_sparse_attention`, which narrows a padded replay to its
-        live rows (the contract ``ModelConfig.dsa_padded_prefill_replay``
-        declares); direct calls otherwise (see ``break_point``).
-        """
-        # Empty (idle / DP-idle) batch: explicit skip, like the sibling MLP/MoE forwards.
-        if hidden_states.shape[0] == 0:
-            return hidden_states
+    ) -> tuple[torch.Tensor, torch.Tensor, GroupFp8Rows | None]:
+        """Project and normalize the shared DSA input for either loop visit."""
         if hidden_fp8 is not None and block_scale is not None:
             raise ValueError(
                 "hidden_fp8 and block_scale are exclusive quantized inputs"
@@ -2997,14 +2994,36 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
                 ),
             )
 
+        return q_norm, latent_cache, q_norm_fp8
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        ctx: ForwardContext,
+        comm_manager: CommManager,
+        block_scale: torch.Tensor | None = None,
+        hidden_fp8: GroupFp8Rows | None = None,
+    ) -> torch.Tensor:
+        """Capture the token-shaped projections; run the DSA core at an eager break.
+
+        ``hidden_fp8`` holds the input norm's quantized rows when the producer
+        can supply them. The indexer still reads the BF16 rows.
+        """
+        if hidden_states.shape[0] == 0:
+            return hidden_states
+        q_norm, latent_cache, q_norm_fp8 = self.project_dsa_input(
+            hidden_states, ctx, comm_manager, block_scale, hidden_fp8
+        )
+
         # Token-shaped, so it may run before the eager break.
         projected_q = apply_on_rows(self.q_b_proj, q_norm, q_norm_fp8)
         # The value projection also quantizes o_proj's input.
         output_fp8 = (
             GroupFp8Rows.empty(
-                q_a.shape[0], self.num_local_heads * self.v_head_dim, q_a.device
+                q_norm.shape[0], self.num_local_heads * self.v_head_dim, q_norm.device
             )
-            if takes_group_fp8_rows(self.o_proj, q_a.shape[0])
+            if takes_group_fp8_rows(self.o_proj, q_norm.shape[0])
             else None
         )
         attn_output = self._sparse_attention(
@@ -3130,6 +3149,11 @@ def pad_fused_qkv_a_proj_weight_for_fp8_blockscale(attn) -> None:
     weight = getattr(proj, "weight", None)
     if weight is None or weight.dtype not in fp8_dtypes:
         return
+    if isinstance(
+        proj.quant_method, Fp8LinearMethod
+    ) and proj.quant_method.quant_config.weight_block_size == [1, 32]:
+        # Native MXFP8 uses a scale per row and accepts the original width.
+        return
     n = weight.shape[0]
     if n % 128 == 0:
         return
@@ -3206,12 +3230,14 @@ class GlmMoeDsaForCausalLM(DeepseekV3ForCausalLM):
         mapping: Mapping,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        encoder_only: bool = False,
     ) -> None:
         super().__init__(
             config,
             mapping,
             quant_config=quant_config,
             prefix=prefix,
+            encoder_only=encoder_only,
         )
         self._init_indexer_pairing_state()
 

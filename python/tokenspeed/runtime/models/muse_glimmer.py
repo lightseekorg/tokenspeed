@@ -257,7 +257,9 @@ class MuseGlimmerDecoderLayer(BaseDecoderLayer[MuseGlimmerConfig]):
         aux_hidden_states: list | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         comm = self.comm_manager
-        hidden_states, residual = comm.input_reduce_norm(hidden_states, residual)
+        hidden_states, residual = comm.input_reduce_norm(
+            hidden_states, residual, ctx=None
+        )
         capture_layer_input(comm, residual, ctx, aux_hidden_states)
         hidden_states = comm.pre_attn_comm(hidden_states, ctx)
         hidden_states = self.self_attn(positions, hidden_states, ctx)

@@ -75,6 +75,7 @@ def _dflash2_sample_path_kernel(
     TOP_K_OFF: tl.constexpr,
     TOP_P_ONE: tl.constexpr,
     DRAFT_SALT: tl.constexpr,
+    POINT_IDS: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     pool_idx = tl.load(req_pool_indices_ptr + req).to(tl.int64)
@@ -98,9 +99,10 @@ def _dflash2_sample_path_kernel(
 
     tokens_base = req * tokens_row_stride
     node_base = table_row * (NUM_STEPS + 1)
-    if SINGLE_STEP:
+    if SINGLE_STEP and not POINT_IDS:
         # Carry a non-finite prefix across launches. Later draws still use
         # their own scores, but the whole chain must be invalidated together.
+        # A point step needs no carry: it marks itself with token -1.
         if start_step > 0:
             proposal = proposal & (tl.load(slot_ptr + node_base + start_step) >= 0)
     if (not SINGLE_STEP) or start_step == 0:
@@ -108,8 +110,9 @@ def _dflash2_sample_path_kernel(
         tl.store(
             tokens_ptr + tokens_base, tl.minimum(tl.maximum(anchor, 0), max_token_id)
         )
-        tl.store(pos_ptr + node_base, 0)
-        tl.store(slot_ptr + node_base, -1)
+        if not POINT_IDS:
+            tl.store(pos_ptr + node_base, 0)
+            tl.store(slot_ptr + node_base, -1)
 
     lanes = tl.arange(0, K_PAD)
     lane_ok = lanes < TOP_K
@@ -131,7 +134,11 @@ def _dflash2_sample_path_kernel(
         row_max = tl.max(row, axis=0)
         has_nan = tl.sum(tl.where(lane_ok & (row != row), 1, 0), axis=0) > 0
         finite = (row_max > float("-inf")) & (row_max < float("inf")) & ~has_nan
-        best_lane = tl.min(tl.where(row == row_max, lanes, TOP_K), axis=0)
+        best = row == row_max
+        if POINT_IDS:
+            # Candidate ids are distinct within a step: one lane keeps the tie.
+            best = best & (ids == tl.min(tl.where(best, ids, 2147483647), axis=0))
+        best_lane = tl.min(tl.where(best, lanes, TOP_K), axis=0)
         best_lane = tl.where(best_lane < TOP_K, best_lane, 0)
 
         # A row with no finite distribution proposes nothing for the request.
@@ -160,26 +167,33 @@ def _dflash2_sample_path_kernel(
             lane = best_lane
             q_out = tl.where(lanes == best_lane, 1.0, 0.0)
 
-        tl.store(q_ptr + table_base + lanes, q_out, mask=lane_ok)
-        tl.store(q_ids_ptr + table_base + lanes, ids, mask=lane_ok)
-        tl.store(pos_ptr + table_row * (NUM_STEPS + 1) + step + 1, lane.to(tl.int32))
+        if not POINT_IDS:
+            tl.store(q_ptr + table_base + lanes, q_out, mask=lane_ok)
+            tl.store(q_ids_ptr + table_base + lanes, ids, mask=lane_ok)
+            tl.store(
+                pos_ptr + table_row * (NUM_STEPS + 1) + step + 1, lane.to(tl.int32)
+            )
         token = tl.load(candidate_ids_ptr + step_base + lane).to(tl.int32)
-        tl.store(
-            tokens_ptr + tokens_base + step + 1,
-            tl.minimum(tl.maximum(token, 0), max_token_id),
-        )
+        if POINT_IDS:
+            in_vocab = (token >= 0) & (token <= max_token_id)
+            token = tl.where(finite & in_vocab, token, -1)
+        else:
+            token = tl.minimum(tl.maximum(token, 0), max_token_id)
+        tl.store(tokens_ptr + tokens_base + step + 1, token)
         previous = lane
 
-    if SINGLE_STEP:
-        tl.store(
-            slot_ptr + node_base + start_step + 1, tl.where(proposal, start_step, -1)
-        )
-        if (start_step == NUM_STEPS - 1) & ~proposal:
-            for prior in tl.static_range(NUM_STEPS - 1):
-                tl.store(slot_ptr + node_base + prior + 1, -1)
-    else:
-        for node in tl.static_range(NUM_STEPS):
-            tl.store(slot_ptr + node_base + node + 1, tl.where(proposal, node, -1))
+    if not POINT_IDS:
+        if SINGLE_STEP:
+            tl.store(
+                slot_ptr + node_base + start_step + 1,
+                tl.where(proposal, start_step, -1),
+            )
+            if (start_step == NUM_STEPS - 1) & ~proposal:
+                for prior in tl.static_range(NUM_STEPS - 1):
+                    tl.store(slot_ptr + node_base + prior + 1, -1)
+        else:
+            for node in tl.static_range(NUM_STEPS):
+                tl.store(slot_ptr + node_base + node + 1, tl.where(proposal, node, -1))
 
 
 def _launch_dflash2_sample_path(
@@ -202,6 +216,7 @@ def _launch_dflash2_sample_path(
     slot: torch.Tensor,
     *,
     step: int | None,
+    point_ids: bool,
     api_name: str,
 ) -> torch.Tensor:
     if candidate_ids.ndim != 3:
@@ -317,6 +332,7 @@ def _launch_dflash2_sample_path(
         TOP_K_OFF=TOP_K_DISABLED,
         TOP_P_ONE=1.0 - TOP_P_ONE_EPS,
         DRAFT_SALT=DRAFT_SAMPLE_OFFSET_SALT,
+        POINT_IDS=point_ids,
     )
     return tokens
 
@@ -339,6 +355,8 @@ def dflash2_sample_path(
     q_ids: torch.Tensor,
     pos: torch.Tensor,
     slot: torch.Tensor,
+    *,
+    point_ids: bool,
 ) -> torch.Tensor:
     """Walk the lattice, sampling each step's lane or taking the best one.
 
@@ -381,6 +399,11 @@ def dflash2_sample_path(
         q_ids: ``[rows, L, K]`` int32 table; each step's candidate ids.
         pos: ``[rows, L + 1]`` int32 table; each node's lane (0 for node 0).
         slot: ``[rows, L + 1]`` int32 table; each node's q row, or -1.
+        point_ids: For greedy callers that keep only ``tokens``: the tables
+            are not written. The picks follow ``draft_sample_and_record``: an
+            exact tie goes to the lowest token id instead of the lowest lane,
+            and a step whose scores are not finite or whose pick is outside
+            the vocabulary stores -1 instead of a clamped token.
 
     Returns:
         ``tokens``, filled in place.
@@ -408,6 +431,7 @@ def dflash2_sample_path(
         pos,
         slot,
         step=None,
+        point_ids=point_ids,
         api_name="dflash2_sample_path",
     )
 
@@ -432,6 +456,7 @@ def dflash2_sample_step(
     slot: torch.Tensor,
     *,
     step: int,
+    point_ids: bool,
 ) -> torch.Tensor:
     """Sample one prefix-conditioned step into the sparse draft-q tables.
 
@@ -440,7 +465,8 @@ def dflash2_sample_step(
     conditioned on the realized prefix at ``step``. Call in order from ``0``
     through ``L - 1`` with the same ``tokens`` and tables; chain validity
     (including non-finite score invalidation) carries across launches via
-    ``slot``, and only the completed chain can be verified.
+    ``slot``, and only the completed chain can be verified. With
+    ``point_ids`` nothing is carried: each step stores its own -1 token.
 
     Args:
         candidate_ids: ``[bs, L, K]`` int32/int64 candidate token ids.
@@ -467,6 +493,9 @@ def dflash2_sample_step(
         pos: ``[rows, L + 1]`` int32 table; this step's lane (0 for node 0).
         slot: ``[rows, L + 1]`` int32 table; this step's q row, or -1.
         step: Zero-based step index in ``[0, L)``.
+        point_ids: As for :func:`dflash2_sample_path`: the tables are not
+            read or written, ties go to the lowest token id, and a step
+            without finite scores or with an out-of-vocabulary pick stores -1.
 
     Returns:
         ``tokens``, updated in place for ``step``.
@@ -496,5 +525,6 @@ def dflash2_sample_step(
         pos,
         slot,
         step=step,
+        point_ids=point_ids,
         api_name="dflash2_sample_step",
     )

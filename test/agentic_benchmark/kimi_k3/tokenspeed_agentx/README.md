@@ -111,11 +111,11 @@ mkdir -p "$CLIENT_ROOT"
 git clone https://github.com/SemiAnalysisAI/InferenceX.git "$CLIENT_ROOT/inferencex"
 git -C "$CLIENT_ROOT/inferencex" checkout 8a4399800362674881c466f5e3cd32218d3c9181
 python3 -m pip install 'agentx-harness==1.0.14'
-python3 -m pip install 'prometheus-client==0.26.0'
+python3 -m pip install 'prometheus-client==0.27.0'
 ```
 
 AgentX 1.0.14 declares `prometheus-client~=0.23.1`, while current TokenSpeed
-requires `>=0.26,<0.27`. Retain 0.26.0 for TokenSpeed; `pip check` will report
+requires `>=0.27`. Retain 0.27.0 for TokenSpeed; `pip check` will report
 the AgentX metadata mismatch.
 
 ### Models and trace

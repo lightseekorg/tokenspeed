@@ -107,7 +107,7 @@ def _forward(rank, mapping, layers, x, attn, mlp, norm_weights, fusion):
     )
     hidden, residual = x.clone(), None
     for layer, manager in enumerate(managers):
-        hidden, residual = manager.input_reduce_norm(hidden, residual)
+        hidden, residual = manager.input_reduce_norm(hidden, residual, ctx=None)
         hidden = manager.pre_attn_comm(hidden, ctx)
         # Row-parallel output projection: this rank's partial sum.
         hidden = hidden @ attn[layer][rank]
