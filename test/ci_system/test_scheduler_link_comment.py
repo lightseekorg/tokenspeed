@@ -69,12 +69,14 @@ class FakeGitHub:
     def get_json(self, path):
         if path == f"/repos/{REPO}/pulls/7":
             return self.pr
-        assert path.startswith(f"/repos/{REPO}/issues/7/comments?")
+        if not path.startswith(f"/repos/{REPO}/issues/7/comments?"):
+            raise AssertionError(f"Unexpected GET {path}")
         start = (int(path.split("page=")[-1]) - 1) * 100
         return self.comments[start : start + 100]
 
     def post_json(self, path, payload):
-        assert path == f"/repos/{REPO}/issues/7/comments"
+        if path != f"/repos/{REPO}/issues/7/comments":
+            raise AssertionError(f"Unexpected POST {path}")
         self.comments.append(
             {
                 "id": len(self.comments) + 1,
@@ -84,7 +86,8 @@ class FakeGitHub:
         )
 
     def patch_json(self, path, payload):
-        assert path.startswith(f"/repos/{REPO}/issues/comments/")
+        if not path.startswith(f"/repos/{REPO}/issues/comments/"):
+            raise AssertionError(f"Unexpected PATCH {path}")
         self.comments[int(path.rsplit("/", 1)[1]) - 1]["body"] = payload["body"]
         self.updates += 1
 
@@ -100,17 +103,19 @@ class SchedulerLinkCommentTest(unittest.TestCase):
     def test_silent_then_one_comment_across_pushes_and_cleanup(self):
         client = FakeGitHub()
         publish(client, event(11), report())
-        assert not client.comments
+        self.assertFalse(client.comments)
         publish(client, event(), report("ffi::first"))
-        assert "ffi::first" in client.comments[0]["body"]
+        self.assertIn("ffi::first", client.comments[0]["body"])
         client.pr["head"]["sha"] = "b" * 40
         publish(client, event(13, "b" * 40), report("ffi::second"))
         body = client.comments[0]["body"]
-        assert "ffi::second" in body and "ffi::first" not in body
+        self.assertIn("ffi::second", body)
+        self.assertNotIn("ffi::first", body)
         publish(client, event(14, "b" * 40), report())
         publish(client, event(15, "b" * 40), report())
-        assert "Cleared" in client.comments[0]["body"]
-        assert len(client.comments) == 1 and client.updates == 2
+        self.assertIn("Cleared", client.comments[0]["body"])
+        self.assertEqual(len(client.comments), 1)
+        self.assertEqual(client.updates, 2)
 
     def test_cold_comparison_keeps_unverified_findings_across_partial_updates(self):
         client = FakeGitHub()
@@ -118,12 +123,12 @@ class SchedulerLinkCommentTest(unittest.TestCase):
         publish(
             client, event(13), report("ffi::new", snapshot=False, previous=["ffi::old"])
         )
-        assert "ffi::old" in client.comments[0]["body"]
-        assert "ffi::new" in client.comments[0]["body"]
+        self.assertIn("ffi::old", client.comments[0]["body"])
+        self.assertIn("ffi::new", client.comments[0]["body"])
         publish(client, event(14), report(snapshot=False, previous=["ffi::old"]))
-        assert "Cleared" not in client.comments[0]["body"]
+        self.assertNotIn("Cleared", client.comments[0]["body"])
         publish(client, event(15), report(snapshot=False))
-        assert "Cleared" in client.comments[0]["body"]
+        self.assertIn("Cleared", client.comments[0]["body"])
 
     def test_foreign_comment_is_untouched_and_older_runs_cannot_overwrite(self):
         client = FakeGitHub()
@@ -134,11 +139,11 @@ class SchedulerLinkCommentTest(unittest.TestCase):
         publish(client, event(13, attempt=2), report("ffi::next"))
         publish(client, event(13), report())
         publish(client, event(13, attempt=2), report())
-        assert client.updates == 0
+        self.assertEqual(client.updates, 0)
         publish(client, event(14), report())
-        assert len(client.comments) == 101
-        assert client.comments[0]["body"] == original
-        assert "Cleared" in client.comments[-1]["body"]
+        self.assertEqual(len(client.comments), 101)
+        self.assertEqual(client.comments[0]["body"], original)
+        self.assertIn("Cleared", client.comments[-1]["body"])
 
     def test_only_the_current_open_pr_for_the_triggering_head_is_eligible(self):
         client = FakeGitHub()
@@ -149,13 +154,13 @@ class SchedulerLinkCommentTest(unittest.TestCase):
         trigger["workflow_run"]["pull_requests"] = []
         client.pr["head"]["repo"]["full_name"] = "other/tokenspeed"
         publish(client, trigger, report("ffi::wrong_fork"))
-        assert not client.comments
+        self.assertFalse(client.comments)
         client.pr["head"]["repo"]["full_name"] = "owner/tokenspeed"
         publish(client, trigger, report("ffi::valid_fork"))
-        assert "ffi::valid_fork" in client.comments[0]["body"]
+        self.assertIn("ffi::valid_fork", client.comments[0]["body"])
         client.pr["state"] = "closed"
         publish(client, event(13), report())
-        assert not client.updates
+        self.assertEqual(client.updates, 0)
 
     def test_untrusted_report_is_bounded_and_cannot_add_comment_markup(self):
         client = FakeGitHub()
@@ -163,7 +168,8 @@ class SchedulerLinkCommentTest(unittest.TestCase):
         names[0] = "ffi::a`\n@someone"
         publish(client, event(), read_report(archive(report(*names))))
         body = client.comments[0]["body"]
-        assert "@someone" not in body and body.count("\n- ") == 10
+        self.assertNotIn("@someone", body)
+        self.assertEqual(body.count("\n- "), 10)
         with self.assertRaises(ValueError):
             read_report(archive({**report("ffi::x"), "current": []}))
         with self.assertRaises(ValueError):
