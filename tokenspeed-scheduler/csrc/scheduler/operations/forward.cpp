@@ -768,7 +768,8 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
                                                                   Request* request, std::int32_t remaining,
                                                                   std::int32_t decode_input_tokens,
                                                                   std::int64_t kv_token_limit,
-                                                                  std::int32_t yield_tokens, bool must_complete) {
+                                                                  std::int32_t yield_tokens, bool must_complete,
+                                                                  std::int32_t max_early_tokens) {
     ProfileSpan profile_span{"Scheduler::schedulePrefillFirstChunk"};
     // No admission is possible while slots are full. L3 preparation runs
     // independently before forward scheduling and needs no request slot.
@@ -795,6 +796,9 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
             "a junction lies inside the unmatched prompt");
 
     std::int32_t unscheduled = request->PrefillSize() - hit_tokens;
+    // The ready lease and the vote are estimates. A displaced tail, lost
+    // checkpoint or evicted base can enlarge the actual suffix before admission.
+    if (max_early_tokens > 0 && unscheduled > max_early_tokens) return FirstChunkOutcome{};
     // A first chunk that cannot finish its prompt gives way to the whole
     // prompts carried behind it (prefill_chunk_yield_tokens); unchanged
     // without them.
@@ -921,6 +925,9 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         // quiescent so the cached checkpoint can be evicted to fund slot 1.
         if (!admission && !others_hold_pages && !must_complete && coordinator_.NumStateGroups() > 0 && had_state_hit &&
             !coordinator_.LastAdmissionShortfall().L1MappedHostOnly() && lone_requests_.QuiescentForFirstChunk()) {
+            // Waiting for an ordinary window is not a capacity failure. Never
+            // drop the prefix to fund an over-budget cold start on an early vote.
+            if (max_early_tokens > 0 && request->PrefillSize() > max_early_tokens) return FirstChunkOutcome{};
             if (std::optional<ColdFirstChunkAdmission> cold_admission = tryAdmitLoneFirstChunkWithoutPrefixHit(
                     plan, *request, source, tables, unyielded_budget, decode_input_tokens, kv_token_limit, yield_tokens,
                     headroom, state_checkpoint)) {
@@ -1451,12 +1458,13 @@ DecodeOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::Sc
     return operation;
 }
 
-std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(ExecutionPlan& plan, AdmissionFeedback& feedback,
+std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(PlanBuild& build, AdmissionFeedback& feedback,
                                                                     Request* request, std::int32_t token_budget,
                                                                     std::int32_t decode_reserve,
                                                                     std::vector<LoadBackOperation>& load_backs,
                                                                     std::int32_t kv_page_budget,
                                                                     std::int32_t yield_tokens, bool must_complete) {
+    auto& plan = build.plan;
     const std::int64_t kv_token_limit = config_.max_kv_page_num == 0 || config_.role == Role::kD
                                             ? std::numeric_limits<std::int64_t>::max()
                                             : static_cast<std::int64_t>(kv_page_budget) * config_.prefix_granularity;
@@ -1468,8 +1476,9 @@ std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(ExecutionPla
         }
         return std::nullopt;
     }
-    FirstChunkOutcome outcome = schedulePrefillFirstChunk(plan, feedback, request, token_budget, decode_reserve,
-                                                          kv_token_limit, yield_tokens, must_complete);
+    FirstChunkOutcome outcome =
+        schedulePrefillFirstChunk(plan, feedback, request, token_budget, decode_reserve, kv_token_limit, yield_tokens,
+                                  must_complete, build.options.max_early_tokens);
     if (outcome.event) {
         const auto* reason = std::exchange(request->peer_local_reason, nullptr);
         if (reason) plan.peer_local_choices.emplace_back(request->Id(), reason);
@@ -2085,10 +2094,9 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
             // retracts.
             const std::int32_t budget = remote_grant ? blocker->PrefillSize() : build.token_budget;
             const bool first_admission = blocker->Is<fsm::Submitted>();
-            if (auto admitted =
-                    schedulePrefillCandidate(build.plan, feedback, blocker, budget, config_.decode_input_tokens,
-                                             build.load_backs, build.kv_page_budget, /*yield_tokens=*/0,
-                                             /*must_complete=*/false)) {
+            if (auto admitted = schedulePrefillCandidate(build, feedback, blocker, budget, config_.decode_input_tokens,
+                                                         build.load_backs, build.kv_page_budget, /*yield_tokens=*/0,
+                                                         /*must_complete=*/false)) {
                 if (remote_grant) {
                     // The blocker is now RemotePrefilling: the peer's prefill
                     // is out against its pages (pdTransferInFlight).
@@ -2514,7 +2522,7 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
                 continue;
             }
             feedback.admission_failed = false;
-            if (auto admitted = schedulePrefillCandidate(build.plan, feedback, request, request->PrefillSize(),
+            if (auto admitted = schedulePrefillCandidate(build, feedback, request, request->PrefillSize(),
                                                          config_.decode_input_tokens, build.load_backs,
                                                          build.kv_page_budget, /*yield_tokens=*/0,
                                                          /*must_complete=*/false)) {

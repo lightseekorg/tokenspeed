@@ -115,3 +115,69 @@ def test_engine_rejects_the_gateway_prefill_policy_flag(policy, capsys):
         prepare_server_args(["--model", "x", "--prefill-policy", policy])
     assert error.value.code == 2
     assert "unrecognized arguments: --prefill-policy" in capsys.readouterr().err
+
+
+def test_prefill_delay_help_groups_gate_and_window_options(capsys):
+    with pytest.raises(SystemExit) as result:
+        prepare_server_args(["--help"])
+    assert result.value.code == 0
+    help_text = capsys.readouterr().out
+    group = help_text.split("\nPrefill Delay:\n", 1)[1]
+    assert "--prefill-attempt-interval" in group
+    assert "--prefill-any-attempt-interval" in group
+    assert "--prefill-single-round" in group
+    assert "--prefill-delay-min-tokens" in group
+    assert "--prefill-delay-release-window" in group
+    assert "--prefill-delay-peer-" not in help_text
+    assert "--peer-prefill-" not in help_text
+
+
+def test_short_prefill_defaults_off_and_needs_no_peer_service():
+    args = ServerArgs(model="x")
+    assert args.prefill_delay is None
+    assert (args.prefill_delay_min_tokens, args.prefill_delay_release_window) == (0, 0)
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--data-parallel-size",
+            "2",
+            "--prefill-attempt-interval",
+            "4",
+            "--prefill-any-attempt-interval",
+            "8",
+            "--prefill-delay-min-tokens",
+            "512",
+            "--prefill-delay-release-window",
+            "6",
+        ]
+    )
+    assert args.prefill_delay == (4, 8, False)
+    assert (args.prefill_delay_min_tokens, args.prefill_delay_release_window) == (
+        512,
+        6,
+    )
+
+
+@pytest.mark.parametrize(
+    "minimum,window,dp,gate,message",
+    [
+        (512, 0, 2, False, "requires --prefill-attempt-interval"),
+        (512, 0, 1, True, "requires attention DP"),
+        (0, 1, 2, True, "requires --prefill-delay-min-tokens"),
+        (1, 0, 2, True, "requires --prefill-delay-min-tokens"),
+        (512, 8, 2, True, "smaller than the ANY interval"),
+        (512, -1, 2, True, "non-negative"),
+        (-1, 0, 2, True, "non-negative"),
+    ],
+)
+def test_short_prefill_rejects_ineffective_settings(minimum, window, dp, gate, message):
+    with pytest.raises(ValueError, match=message):
+        ServerArgs(
+            model="x",
+            data_parallel_size=dp,
+            prefill_attempt_interval=4 if gate else None,
+            prefill_any_attempt_interval=8 if gate else None,
+            prefill_delay_min_tokens=minimum,
+            prefill_delay_release_window=window,
+        )

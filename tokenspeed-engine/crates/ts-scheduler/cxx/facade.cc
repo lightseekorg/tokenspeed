@@ -328,10 +328,10 @@ PeerStatsView peer_stats(const tokenspeed::Scheduler& scheduler) {
 }
 
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler, bool allow_prefill,
-                                                            bool apply_prefill_watermark) {
+                                                            bool apply_prefill_watermark, std::int32_t max_early_tokens) {
     return std::make_unique<tokenspeed::ExecutionPlan>(
         scheduler.NextExecutionPlan(tokenspeed::Scheduler::PlanOptions{
-            .allow_prefill = allow_prefill, .apply_prefill_watermark = apply_prefill_watermark}));
+            .allow_prefill = allow_prefill, .apply_prefill_watermark = apply_prefill_watermark, .max_early_tokens = max_early_tokens}));
 }
 
 std::unique_ptr<tokenspeed::ExecutionPlan> prepare_prefetch(tokenspeed::Scheduler& scheduler) {
@@ -539,6 +539,13 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler) { return scheduler.HostPoolPinnedBlocks(); }
 
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler) { return scheduler.EffectiveActiveLcmBlocks(); }
+
+std::uint64_t sole_local_prefill(const tokenspeed::Scheduler& scheduler, std::int32_t max_suffix_tokens, bool recheck) {
+    return scheduler.SoleLocalPrefill(max_suffix_tokens, recheck);
+}
+std::uint64_t sole_peer_prefill(const tokenspeed::Scheduler& scheduler, std::int32_t max_suffix_tokens) {
+    return scheduler.SolePeerPrefill(max_suffix_tokens);
+}
 
 PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler) {
     const tokenspeed::Scheduler::PrefillGateProbe probe = scheduler.ProbePrefillGate();

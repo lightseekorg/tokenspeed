@@ -2114,6 +2114,7 @@ struct Setup {
     device_pages: Option<usize>,
     /// Batch prefill in windows, with pressure checks for fresh admissions.
     prefill_delay: Option<PrefillDelay>,
+    short_prefill: (i32, u64),
     /// PD, prefill: admit without waiting for the decode allocation.
     deferred_allocation: bool,
     /// Override periodic debug retraction when a test requires a snapshot.
@@ -2633,7 +2634,8 @@ fn run_rank<F: Frontend>(
             shared_l2: pool,
             peer: None,
         },
-    );
+    )
+    .with_short_prefill(setup.short_prefill.0, setup.short_prefill.1)?;
     if let Some(timeout) = setup.local_clear_drain_timeout {
         event_loop.set_local_clear_drain_timeout(timeout);
     }
@@ -4714,6 +4716,102 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                 Some("length")
             );
         }
+    }
+}
+
+#[test]
+fn short_prefill_rejects_invalid_settings_on_every_rank() {
+    let gate = Some(PrefillDelay {
+        attempt_interval: 4,
+        any_interval: 8,
+        single_round: true,
+    });
+    let dp = Layout::Dp(2);
+    for (layout, prefill_delay, short_prefill, expected) in [
+        (Layout::Single, gate, (18, 0), "attention DP"),
+        (dp, None, (18, 0), "ALL and ANY intervals"),
+        (dp, gate, (1, 0), "threshold"),
+        (dp, gate, (0, 1), "threshold"),
+        (dp, gate, (18, 8), "release window"),
+    ] {
+        let (world, _, engines) = layout.sizes();
+        let ranks = run_scripted(
+            layout,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                prefill_delay,
+                short_prefill,
+                ..Setup::default()
+            },
+            (0..engines).map(|_| vec![vec![]]).collect(),
+            no_reaction,
+        );
+        assert_eq!(ranks.len(), world);
+        for rank in ranks {
+            let error = rank.outcome.unwrap_err();
+            assert!(
+                error.contains(expected),
+                "{layout:?} {short_prefill:?}: {error}"
+            );
+        }
+    }
+}
+
+// Drive arrivals by scheduler turn, independently of the frontend socket and wall clock.
+fn short_prefill_script(
+    min_tokens: i32,
+    release_window: u64,
+    len: i32,
+    arrival: usize,
+) -> Vec<PrefillRow> {
+    let mut scripts: Vec<Script> = (0..2)
+        .map(|_| (0..30).map(|_| Vec::new()).collect())
+        .collect();
+    scripts[0][0].push(add("busy", 1, 33, 22));
+    scripts[1][arrival].push(add("short", 100, len, 1));
+    if arrival == 1 {
+        scripts[1][6].push(add("long", 200, 40, 1));
+    }
+    let ranks = run_scripted(
+        Layout::Dp(2),
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            prefill_delay: Some(PrefillDelay {
+                attempt_interval: 4,
+                any_interval: 8,
+                single_round: true,
+            }),
+            short_prefill: (min_tokens, release_window),
+            ..Setup::default()
+        },
+        scripts,
+        no_reaction,
+    );
+    for rank in &ranks {
+        assert_eq!(rank.outcome, Ok(()));
+    }
+    ranks[1].prefixes.clone()
+}
+
+#[test]
+fn short_prefill_on_an_idle_replica_preserves_the_regular_deadline() {
+    for (min_tokens, len, expected) in [(0, 17, 9), (18, 17, 5), (18, 18, 9)] {
+        assert_eq!(
+            short_prefill_script(min_tokens, 0, len, 1),
+            [(expected, "short".into(), 0), (9, "long".into(), 0)]
+        );
+    }
+}
+
+#[test]
+fn short_prefill_window_catches_a_late_arrival_after_an_empty_vote() {
+    for (window, expected) in [(0, 13), (6, 11)] {
+        assert_eq!(
+            short_prefill_script(18, window, 17, 10),
+            [(expected, "short".into(), 0)]
+        );
     }
 }
 

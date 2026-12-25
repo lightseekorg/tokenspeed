@@ -23,6 +23,9 @@ same few rounds. The gate is the control-plane half of the mechanism; the
 scheduler half is `Scheduler::PlanOptions::allow_prefill` and
 `Scheduler::ProbePrefillGate`.
 
+For gate settings and defaults, see the
+[scheduler and memory parameters](../configuration/scheduler-memory.md#scheduler-and-memory-parameters).
+
 <a id="1-the-two-attempt-points"></a>
 <a id="_1-the-two-attempt-points"></a>
 ## The two attempt points
@@ -163,3 +166,50 @@ is `--max-num-seqs` divided by the attention-DP size, and a full batch
 already defers prefill silently (`PlanBuild::Full`). A deployment that wants
 the gate to choose *when* to prefill, rather than have a full batch choose
 for it, must leave slots free.
+
+## Optional early window for a short prompt
+
+With fused attention DP and Prefill Delay enabled, an idle replica can
+ask to start one short prefill while other replicas decode. The ordinary
+ALL and ANY votes, capacity checks and local scheduling policy take
+precedence. Only a single submitted prompt below the watermark qualifies.
+
+- For an ordinary prompt, count the remaining tokens after the cached
+  prefix. The vote uses the submission estimate. If admission depends on
+  cached pages, the scheduler probes them again at plan time with the same
+  replay and prompt-logprob limits. A cancelled request cannot pass its
+  vote to another admission, even if its public request ID is reused.
+  A holder hint that settled on local computation follows this same path.
+  A pending transfer never counts as a local hit.
+- A prompt with a peer landing must still have a matching live Host lease.
+  The suffix starts at the confirmed Host boundary. A short prompt cannot
+  bypass a missing or expired lease by claiming a local hit.
+
+The estimate only nominates a candidate. Admission checks the bound on
+the uncached suffix after matching the live prefix. The threshold counts
+new prompt tokens. It excludes replay of cached tokens needed to rebuild
+model state. For example, a 128-token replay window can add up to 128
+tokens to the first forward. The ordinary chunk budget still covers replay. A displaced tail or a
+cold fallback that would exceed the limit must wait for a regular window.
+
+In the existing demand word, 0 means no demand, 1 means regular demand
+and 2 plus the replica leader's global rank identifies a short candidate.
+The admission ID or lease stays local. At a closed ALL point exactly one
+replica may advance a prompt. All its TP members must vote for that
+replica and no other demand may be present. Each member rechecks its own
+candidate at plan time. No extra collective or device allocation is needed.
+
+`--prefill-delay-release-window` also permits a vote in the first N
+scheduling rounds after an ANY point with no prefill demand. For example,
+6 covers offsets 1 through 6. It does not impose a minimum gap between
+prefills. Set it below the ANY interval. With zero, only closed ALL points
+can grant an extra attempt.
+
+A successful extra prefill resets the ordinary age on every rank. This
+can shift the next ALL point for other prompts. All ranks carry the previous ANY deadline until it passes, a normal prefill
+runs or the group becomes idle. This deadline still requires a gathered
+demand vote. With single-round mode, a supplemental admission immediately
+before ANY is skipped to avoid consecutive prefill rounds during decode.
+Rejected or unused votes never consume the window. An extra
+slot may move a mixed round earlier and split requests that would have
+batched. Check decode throughput and first-token latency before enabling it.

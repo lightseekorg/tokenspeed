@@ -440,6 +440,8 @@ struct HostConfig {
     /// any_interval)` in rounds plus `--prefill-single-round`, when
     /// `--prefill-attempt-interval` is set.
     prefill_delay: Option<PrefillDelay>,
+    prefill_delay_min_tokens: i32,
+    prefill_delay_release_window: u64,
 }
 
 /// `rust_host.HostConfig.eplb`.
@@ -802,6 +804,10 @@ impl HostConfig {
                     })
                 }
             },
+            prefill_delay_min_tokens: config.getattr("prefill_delay_min_tokens")?.extract()?,
+            prefill_delay_release_window: config
+                .getattr("prefill_delay_release_window")?
+                .extract()?,
             batch_log: BatchLogConfig {
                 enabled: config.getattr("batch_log")?.extract()?,
                 decode_log_interval: config.getattr("decode_log_interval")?.extract()?,
@@ -1299,7 +1305,11 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             disk,
             peer,
         },
-    );
+    )
+    .with_short_prefill(
+        config.prefill_delay_min_tokens,
+        config.prefill_delay_release_window,
+    )?;
     // The engine registers only once its own requests ran: no client
     // request can reach it before then.
     let registered = (|| -> Result<bool, HostError> {
