@@ -813,7 +813,7 @@ if platform.is_amd:
     # a group-maximum bound and an LDS rank count replace its bitonic top-k
     # over 1024 keys.
     _KIMI3_ROWS_CDNA5 = {
-        "tokens": range(2, 513),
+        "tokens": range(1, 513),
         "experts": frozenset({896}),
         "topk": frozenset({16}),
     }

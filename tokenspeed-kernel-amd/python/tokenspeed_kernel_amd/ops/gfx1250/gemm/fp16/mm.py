@@ -2020,7 +2020,7 @@ def use_gluon_wmma_dense_silu_and_mul_gfx1250(m: int, n: int, k: int) -> bool:
     ``[gate | up]`` projection whose ``gluon_wmma_tdm_dense_gfx1250`` GEMV
     splits K, so that its reduction can apply the activation."""
     return (
-        2 <= m < _DENSE_M64_MIN_M
+        1 <= m < _DENSE_M64_MIN_M
         and n % 8 == 0
         and use_gluon_wmma_dense_gfx1250(m, k, n)
         and _dense_m16_launch(k, n)[3] > 1
@@ -2372,7 +2372,7 @@ def use_gluon_wmma_rmsnorm_dense_gfx1250(m: int, n: int, k: int) -> bool:
     """Return whether the RMSNorm dense kernel takes this shape: 2-16 rows
     whose ``gluon_wmma_tdm_dense_gfx1250`` GEMV runs unsplit, with the rows
     fitting in LDS beside two weight stages."""
-    if not (2 <= m <= 16 and use_gluon_wmma_dense_gfx1250(m, k, n)):
+    if not (1 <= m <= 16 and use_gluon_wmma_dense_gfx1250(m, k, n)):
         return False
     return _dense_m16_launch(k, n)[3] == 1 and _rmsnorm_dense_buffers(n, k) > 0
 

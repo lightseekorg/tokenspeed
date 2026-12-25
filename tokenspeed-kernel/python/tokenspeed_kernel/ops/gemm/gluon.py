@@ -2364,10 +2364,10 @@ def _gfx1250_wmma_dense_problem(m: int, n: int, k: int) -> bool:
         }
     ),
     traits={
-        "m": frozenset(range(2, 512)),
+        "m": frozenset(range(1, 512)),
         "mnk_problem_filter": frozenset({_gfx1250_wmma_dense_problem}),
     },
-    priority=Priority.SPECIALIZED,
+    priority=Priority.SPECIALIZED + 1,
 )
 def gluon_wmma_dense_gemv_gfx1250(
     x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None

@@ -709,7 +709,9 @@ def gluon_kda_fused_paged_verify_wmma_gfx1250(
         else:
             for back in range(start.to(gl.int32)):
                 record = start.to(gl.int32) - 1 - back
-                decayed_key = history_keys.index(record).load(score_channels) * record_decay
+                decayed_key = (
+                    history_keys.index(record).load(score_channels) * record_decay
+                )
                 history_scores.index(record).store(
                     gl.sum(window_score_rows * decayed_key[None, :], axis=1)
                 )

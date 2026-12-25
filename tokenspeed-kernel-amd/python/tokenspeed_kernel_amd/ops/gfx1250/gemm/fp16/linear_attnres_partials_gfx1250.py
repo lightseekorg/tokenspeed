@@ -23,17 +23,113 @@
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx1250.gemm.fp16.mm import (
+    _WARP_BASES_4,
+    _wmma_tdm_dense_tile,
+)
 
 _INPUT_SIZE = gl.constexpr(7168)
-_BLOCK_N_SIZE = 16
-_BLOCK_N = gl.constexpr(_BLOCK_N_SIZE)
-_BLOCK_K = gl.constexpr(512)
-_NUM_WARPS = gl.constexpr(8)
-_LANES = gl.constexpr(32)
-_PARTIAL_BLOCK = gl.constexpr(8192)
+_INPUT_PAIRS = gl.constexpr(3584)
+_PARTIAL_PAIRS = gl.constexpr(4096)
+_WORDS_PER_LANE = gl.constexpr(4)
+_BLOCK_M_SIZE = 32
+_BLOCK_N_SIZE = 32
+_BLOCK_K_SIZE = 256
+_NUM_BUFFERS = 8
+_NUM_WARPS = 4
+_NUM_XCDS = 8
 _KIMI3_MLA_OUTPUT_SIZE = 3648
 _KIMI3_KDA_OUTPUT_SIZE = 6288
+
+
+@gluon.jit
+def _add_pair(a0, a1, b0, b1):
+    return a0 + b0, a1 + b1
+
+
+@gluon.jit
+def _unpack_bf16_pairs(words):
+    even = (words << 16).to(gl.float32, bitcast=True)
+    odd = (words & -65536).to(gl.float32, bitcast=True)
+    return even, odd
+
+
+@gluon.jit
+def _attnres_online_single(
+    blocks_ptr,
+    score_weight_ptr,
+    max_ptr,
+    sum_ptr,
+    accumulator_ptr,
+    num_blocks,
+    block_stride,
+    eps,
+    NUM_WARPS: gl.constexpr,
+):
+    pair_layout: gl.constexpr = gl.BlockedLayout(
+        [_WORDS_PER_LANE], [32], [NUM_WARPS], [0]
+    )
+    out_layout: gl.constexpr = gl.BlockedLayout(
+        [_WORDS_PER_LANE * 2], [32], [NUM_WARPS], [0]
+    )
+    pairs = gl.arange(0, _PARTIAL_PAIRS, layout=pair_layout)
+    pair_mask = pairs < _INPUT_PAIRS
+    blocks_i32 = blocks_ptr.to(gl.pointer_type(gl.int32))
+    stride_pairs = block_stride.to(gl.int64) // 2
+
+    score_words = gl.amd.cdna5.buffer_load(
+        score_weight_ptr.to(gl.pointer_type(gl.int32)),
+        pairs.to(gl.int32),
+        mask=pair_mask,
+        other=0,
+    )
+    score_even, score_odd = _unpack_bf16_pairs(score_words)
+
+    acc_even = gl.zeros([_PARTIAL_PAIRS], gl.float32, pair_layout)
+    acc_odd = gl.zeros([_PARTIAL_PAIRS], gl.float32, pair_layout)
+    running_max = gl.full((), -float("inf"), gl.float32)
+    running_sum = gl.full((), 0.0, gl.float32)
+    block = 0
+    while block < num_blocks:
+        val_words = gl.amd.cdna5.buffer_load(
+            blocks_i32 + block.to(gl.int64) * stride_pairs,
+            pairs.to(gl.int32),
+            mask=pair_mask,
+            other=0,
+        )
+        val_even, val_odd = _unpack_bf16_pairs(val_words)
+        sq, dot = gl.reduce(
+            (
+                val_even * val_even + val_odd * val_odd,
+                val_even * score_even + val_odd * score_odd,
+            ),
+            0,
+            _add_pair,
+        )
+        logit = dot * gl.rsqrt(sq * (1.0 / _INPUT_SIZE) + eps)
+        next_max = gl.maximum(running_max, logit)
+        correction = gl.exp(running_max - next_max)
+        weight = gl.exp(logit - next_max)
+        acc_even = acc_even * correction + val_even * weight
+        acc_odd = acc_odd * correction + val_odd * weight
+        running_sum = running_sum * correction + weight
+        running_max = next_max
+        block += 1
+
+    out_offsets = gl.arange(0, _PARTIAL_PAIRS * 2, layout=out_layout)
+    out_mask = out_offsets < _INPUT_SIZE
+    interleaved = gl.join(acc_even, acc_odd)
+    flat = gl.convert_layout(
+        gl.reshape(interleaved, [_PARTIAL_PAIRS * 2]),
+        out_layout,
+        assert_trivial=True,
+    )
+    gl.amd.cdna5.buffer_store(
+        flat, accumulator_ptr, out_offsets.to(gl.int32), mask=out_mask
+    )
+    gl.store(max_ptr, running_max)
+    gl.store(sum_ptr, running_sum)
 
 
 @gluon.jit
@@ -53,113 +149,93 @@ def gluon_linear_attnres_partials_gfx1250(
     num_blocks,
     block_stride,
     eps,
-    attnres_program_offset: gl.constexpr,
+    N: gl.constexpr,
+    PROJECTION_PROGRAMS: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    WARP_BASES: gl.constexpr,
+    NUM_XCDS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
 ):
-    """Run shared-weight projection CTAs and one dual-AttnRes CTA per token."""
+    """Run TDM projection CTAs and two split AttnRes partial CTAs for M=1."""
     pid = gl.program_id(0)
-    is_attnres = (pid >= attnres_program_offset) & (pid < attnres_program_offset + 1)
-    projection_pid = pid if pid < attnres_program_offset else pid - 1
-    if not is_attnres:
-        layout: gl.constexpr = gl.BlockedLayout(
-            [1, _BLOCK_K // _LANES],
-            [1, _LANES],
-            [gl.num_warps(), 1],
-            [1, 0],
+    if pid < PROJECTION_PROGRAMS:
+        _wmma_tdm_dense_tile(
+            pid,
+            pid - pid,
+            pid - pid,
+            PROJECTION_PROGRAMS,
+            1,
+            hidden_ptr,
+            weight_ptr,
+            output_ptr,
+            _INPUT_SIZE,
+            1,
+            _INPUT_SIZE,
+            1,
+            N,
+            1,
+            output_ptr,
+            N,
+            1,
+            None,
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            None,
+            0,
+            None,
+            0,
+            0,
+            0,
+            ACTUAL_M=1,
+            N=N,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            BLOCK_K=BLOCK_K,
+            NUM_BUFFERS=NUM_BUFFERS,
+            K=7168,
+            SPLIT_K=1,
+            WARP_BASES=WARP_BASES,
+            EVEN_N=(N % BLOCK_N == 0),
+            ADD3=False,
+            GROUPS=1,
+            GATE=False,
+            NUM_XCDS=NUM_XCDS,
+            PARTITIONED=False,
+            SIGMOID_COLUMNS=False,
+            B_CACHE_MODIFIER=".cs",
+            ROLLED_K=False,
         )
-        output_layout: gl.constexpr = gl.SliceLayout(1, layout)
-        input_layout: gl.constexpr = gl.SliceLayout(0, layout)
-        output_offsets = projection_pid * _BLOCK_N + gl.arange(
-            0, _BLOCK_N, layout=output_layout
-        )
-        accumulator = gl.zeros([_BLOCK_N], gl.float32, output_layout)
-        for input_start in range(0, _INPUT_SIZE, _BLOCK_K):
-            input_offsets = input_start + gl.arange(0, _BLOCK_K, layout=input_layout)
-            hidden = gl.amd.cdna5.buffer_load(
-                hidden_ptr,
-                input_offsets.to(gl.int32),
-            ).to(gl.float32)
-            weight = gl.amd.cdna5.buffer_load(
-                weight_ptr,
-                (
-                    output_offsets[:, None].to(gl.int64) * _INPUT_SIZE
-                    + input_offsets[None, :].to(gl.int64)
-                ).to(gl.int32),
-            ).to(gl.float32)
-            hidden = gl.convert_layout(hidden[None, :], layout)
-            accumulator += gl.sum(weight * hidden, axis=1)
-        gl.store(output_ptr + output_offsets, accumulator)
-        return
-
-    partial_layout: gl.constexpr = gl.BlockedLayout(
-        [_PARTIAL_BLOCK // (_LANES * gl.num_warps())],
-        [_LANES],
-        [gl.num_warps()],
-        [0],
-    )
-    offsets = gl.arange(0, _PARTIAL_BLOCK, layout=partial_layout)
-    mask = offsets < _INPUT_SIZE
-    score_weight_a = gl.amd.cdna5.buffer_load(
-        score_weight_a_ptr,
-        offsets.to(gl.int32),
-        mask=mask,
-        other=0.0,
-    ).to(gl.float32)
-    score_weight_b = gl.amd.cdna5.buffer_load(
-        score_weight_b_ptr,
-        offsets.to(gl.int32),
-        mask=mask,
-        other=0.0,
-    ).to(gl.float32)
-    accumulator_a = gl.zeros([_PARTIAL_BLOCK], gl.float32, partial_layout)
-    accumulator_b = gl.zeros([_PARTIAL_BLOCK], gl.float32, partial_layout)
-    max_a = gl.full((), -float("inf"), gl.float32)
-    sum_a = gl.full((), 0.0, gl.float32)
-    max_b = gl.full((), -float("inf"), gl.float32)
-    sum_b = gl.full((), 0.0, gl.float32)
-    block = 0
-    while block < num_blocks:
-        block_offset = block.to(gl.int64) * block_stride
-        value = gl.amd.cdna5.buffer_load(
+    elif pid == PROJECTION_PROGRAMS:
+        _attnres_online_single(
             blocks_ptr,
-            (block_offset + offsets).to(gl.int32),
-            mask=mask,
-            other=0.0,
-        ).to(gl.float32)
-        inverse_rms = gl.rsqrt(gl.sum(value * value, axis=0) / _INPUT_SIZE + eps)
-
-        logit_a = gl.sum(value * score_weight_a, axis=0) * inverse_rms
-        next_max_a = gl.maximum(max_a, logit_a)
-        correction_a = gl.exp(max_a - next_max_a)
-        weight_a = gl.exp(logit_a - next_max_a)
-        accumulator_a = accumulator_a * correction_a + value * weight_a
-        sum_a = sum_a * correction_a + weight_a
-        max_a = next_max_a
-
-        logit_b = gl.sum(value * score_weight_b, axis=0) * inverse_rms
-        next_max_b = gl.maximum(max_b, logit_b)
-        correction_b = gl.exp(max_b - next_max_b)
-        weight_b = gl.exp(logit_b - next_max_b)
-        accumulator_b = accumulator_b * correction_b + value * weight_b
-        sum_b = sum_b * correction_b + weight_b
-        max_b = next_max_b
-        block += 1
-
-    gl.amd.cdna5.buffer_store(
-        accumulator_a,
-        accumulator_a_ptr,
-        offsets.to(gl.int32),
-        mask=mask,
-    )
-    gl.amd.cdna5.buffer_store(
-        accumulator_b,
-        accumulator_b_ptr,
-        offsets.to(gl.int32),
-        mask=mask,
-    )
-    gl.store(max_a_ptr, max_a)
-    gl.store(sum_a_ptr, sum_a)
-    gl.store(max_b_ptr, max_b)
-    gl.store(sum_b_ptr, sum_b)
+            score_weight_a_ptr,
+            max_a_ptr,
+            sum_a_ptr,
+            accumulator_a_ptr,
+            num_blocks,
+            block_stride,
+            eps,
+            NUM_WARPS,
+        )
+    else:
+        _attnres_online_single(
+            blocks_ptr,
+            score_weight_b_ptr,
+            max_b_ptr,
+            sum_b_ptr,
+            accumulator_b_ptr,
+            num_blocks,
+            block_stride,
+            eps,
+            NUM_WARPS,
+        )
 
 
 def launch_gluon_linear_attnres_partials_gfx1250(
@@ -183,8 +259,6 @@ def launch_gluon_linear_attnres_partials_gfx1250(
         raise ValueError(
             f"output size must be one of {_KIMI3_MLA_OUTPUT_SIZE, _KIMI3_KDA_OUTPUT_SIZE}"
         )
-    if output_size % _BLOCK_N_SIZE != 0:
-        raise ValueError(f"output size must be divisible by {_BLOCK_N_SIZE}")
     expected = (
         (hidden_states, (num_tokens, 7168), "hidden states"),
         (weight, (output_size, 7168), "weight"),
@@ -233,21 +307,33 @@ def launch_gluon_linear_attnres_partials_gfx1250(
     if eps <= 0.0:
         raise ValueError("AttnRes epsilon must be positive")
 
-    projection_programs = output_size // _BLOCK_N_SIZE
-    gluon_linear_attnres_partials_gfx1250[(projection_programs + num_tokens,)](
+    projection_programs = triton.cdiv(output_size, _BLOCK_N_SIZE)
+    gluon_linear_attnres_partials_gfx1250[(projection_programs + 2,)](
         hidden_states,
         weight,
         out,
         blocks,
         score_weight_a,
         score_weight_b,
-        *scratch_a,
-        *scratch_b,
+        scratch_a[0],
+        scratch_a[1],
+        scratch_a[2],
+        scratch_b[0],
+        scratch_b[1],
+        scratch_b[2],
         blocks.shape[0],
         blocks.stride(0),
         float(eps),
-        projection_programs,
-        num_warps=_NUM_WARPS.value,
+        N=output_size,
+        PROJECTION_PROGRAMS=projection_programs,
+        BLOCK_M=_BLOCK_M_SIZE,
+        BLOCK_N=_BLOCK_N_SIZE,
+        BLOCK_K=_BLOCK_K_SIZE,
+        NUM_BUFFERS=_NUM_BUFFERS,
+        WARP_BASES=_WARP_BASES_4,
+        NUM_XCDS=_NUM_XCDS,
+        NUM_WARPS=_NUM_WARPS,
+        num_warps=_NUM_WARPS,
         num_stages=1,
         waves_per_eu=1,
     )

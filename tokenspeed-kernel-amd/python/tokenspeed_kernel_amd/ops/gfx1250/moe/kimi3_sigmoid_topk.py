@@ -299,7 +299,7 @@ def kimi3_sigmoid_bias_topk_gfx1250(
 #: Rows of the fused launch: from two, where the decode router is the regular
 #: path's kernel, through the largest batch that routes and projects in one
 #: launch.
-_SHARED_DOWN_ROWS = (2, 288)
+_SHARED_DOWN_ROWS = (1, 288)
 
 
 @gluon.jit(do_not_specialize=["tokens"])
