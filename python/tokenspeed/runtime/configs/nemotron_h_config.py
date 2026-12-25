@@ -265,7 +265,7 @@ class NemotronHConfig(PretrainedConfig):
 
     def validate(self) -> None:
         self.validate_layer_type()
-        for validator in getattr(PretrainedConfig, "__class_validators__", ()):
+        for validator in PretrainedConfig.__class_validators__:
             if validator.__name__ == "validate_layer_type":
                 continue
             validator(self)
