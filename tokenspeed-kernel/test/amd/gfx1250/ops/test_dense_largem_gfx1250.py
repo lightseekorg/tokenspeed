@@ -240,18 +240,23 @@ def test_largem_warp_pipeline_row_counts_reuse_compilation():
             torch.testing.assert_close(actual, a[:rows] @ b.T, atol=1e-2, rtol=1e-2)
 
 
-def test_largem_attention_projection_reuses_compilation_across_row_groups():
+def test_largem_projection_reuses_compilation_across_row_groups():
+    for k in (768, 1536, 3584):
+        _check_largem_projection_row_groups(k)
+
+
+def _check_largem_projection_row_groups(k):
     torch.manual_seed(31)
-    a = torch.randn(8193, 1536, device="cuda", dtype=torch.bfloat16)
-    b = torch.randn(7168, 1536, device="cuda", dtype=torch.bfloat16) / 1536**0.5
+    a = torch.randn(8193, k, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(7168, k, device="cuda", dtype=torch.bfloat16) / k**0.5
     kernel = _wmma_tdm_dense_largem_warp_pipeline_kernel
     kernel.device_caches.clear()
     _project(a, b)
     assert kernel.device_caches
     with assert_no_triton_compile(kernel):
         for rows in (7936, 8137, 8192):
-            assert mm_mod._largem_row_plan(rows, 7168, 1536) == (False, (2, 2), rows)
-            assert mm_mod._largem_warp_pipeline_bulk_n(rows, 7168, 1536, (2, 2)) == 7168
+            assert mm_mod._largem_row_plan(rows, 7168, k) == (False, (2, 2), rows)
+            assert mm_mod._largem_warp_pipeline_bulk_n(rows, 7168, k, (2, 2)) == 7168
             actual = _project(a[:rows], b)
             expected = torch.mm(a[:rows].float(), b.float().T).to(torch.bfloat16)
             torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)

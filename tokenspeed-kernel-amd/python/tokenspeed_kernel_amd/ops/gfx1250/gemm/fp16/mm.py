@@ -3774,10 +3774,11 @@ def _wmma_tdm_dense_largem_warp_pipeline_kernel(
         and a_ptr.dtype.element_ty == gl.bfloat16
         and out_ptr.dtype.element_ty == gl.bfloat16
     ):
-        # For the short K projection, let each XCD pair finish one row of
+        # For these projections, let each XCD pair finish one row of
         # clusters before moving on. Each XCD reuses one A panel across
         # seven columns. Keep the row count out of the compilation key.
-        if (grid_m == 16) & (N == 7168) & (K == 1536):
+        grouped_k = (K == 768) | (K == 1536) | (K == 3584)
+        if (grid_m == 16) & (N == 7168) & grouped_k:
             xcd = pid % NUM_XCDS
             local = pid // NUM_XCDS
             pid_m = (local // 7) * 4 + xcd // 2

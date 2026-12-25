@@ -1280,10 +1280,10 @@ Wide problems (at least 4096 rows and 1536 columns) run
   zeros and the output, staged in the freed operand LDS, is written by one
   clipped TDM store. Edge clusters run whole, so ragged shapes need no special
   path and every cluster barrier completes.
-- Clusters that share operands use the same XCD's L2. For the 1,536 to 7,168
-  projection on a 16 by 14 cluster grid, each pair of XCDs works across one
-  row of clusters at a time. Each XCD reuses its input panel for seven
-  column tiles. Other grids keep contiguous runs of grouped tiles per XCD.
+- On a 16 by 14 cluster grid, BF16 projections from 768, 1,536 or 3,584
+  inputs to 7,168 outputs assign each pair of XCDs one row of clusters at
+  a time. Each XCD reuses its input panel for seven column tiles. Other
+  shapes keep contiguous runs of grouped tiles per XCD.
 
 Narrower or shorter problems keep `_wmma_tdm_dense_largem_kernel` and its
 own tile choice. The general BF16 GEMM's large-M route
