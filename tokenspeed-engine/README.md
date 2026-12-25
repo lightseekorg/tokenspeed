@@ -203,6 +203,28 @@ timestamps from the default UTC (`...Z`) to the machine's local time with
 an explicit UTC offset (`...+08:00`); truthy values are `1`, `true`, `on`
 and `yes`, case-insensitive, matching dynamo's `DYN_LOG_USE_LOCAL_TZ`.
 
+### Scheduler link report
+
+The Rust test workflow compares scheduler core and generated CXX definitions
+with the final release host. Its job summary lists newly absent symbols and
+hints about Rust wrappers and test calls. An archive member can be omitted
+entirely or discarded by linker garbage collection. Check other consumers,
+including the standalone Python module, before removing an API.
+
+Only main publishes a reference snapshot. Pull requests compare against the
+same reporter, build environment, and base engine and scheduler trees. On a
+cache miss, the report only flags names absent from the base sources, so it
+can miss a removed last caller or a new overload. The report is advisory.
+
+New candidates trigger a single PR comment with a link to the full summary.
+Later reports update that comment and mark it cleared when the candidates
+are gone. An empty first report stays silent. Failed scans leave the comment
+alone. On a cache miss, previously reported definitions still absent from
+the host remain listed. A separate workflow publishes from the default
+branch after the engine job succeeds. It tests the trusted publisher before
+writing and reads only a JSON report from the PR build. Publishing failures
+are visible in that workflow without blocking the PR.
+
 ## Migrating the legacy peer holder
 
 The holder APIs added on Git main after the `tokenspeed-scheduler` 0.1.0
