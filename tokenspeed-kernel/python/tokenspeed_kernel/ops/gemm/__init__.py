@@ -1162,6 +1162,7 @@ def mm(
             warm_gluon_mm_a16w16_pipelined(A, B)
             warm_gluon_mm_a16w16_decode(A, B)
             warm_gluon_gemv_a16w16(A, B)
+            _warm_rowcta_bf16_gemv(A, B)
         # Let the registry check the small-N policy's layout/alignment traits.
         small_n = prefer_bf16_small_n_splitk(M, N, K, enable_pdl=enable_pdl)
         if (
@@ -2746,6 +2747,59 @@ def _select_mv(
 on_hipblaslt_replay_change(_select_mv.cache_clear)
 
 
+# Most rows mm hands mv (the decode kernels' row bound).
+_MV_MAX_M = 16
+
+
+def _warm_rowcta_bf16_gemv(x: torch.Tensor, weight: torch.Tensor) -> None:
+    """Compile, during startup kernel warmup, every gfx950 row-CTA GEMV
+    binary ``mm`` can route ``weight``'s rows to.
+
+    ``mm`` sends a single row of a measured shape
+    (``prefers_gluon_rowcta_bf16_gemv_gfx950``), and rows that ``mv``'s
+    selection gives the row-CTA GEMV, to that GEMV. Startup forwards and
+    captured graphs need not run those row counts (an eager MTP draft step
+    that accepted nothing projects one row), so warming them on any GEMM that
+    meets the weight keeps compilation out of serving. Like the other BF16
+    warms, it does nothing outside
+    :func:`~tokenspeed_kernel.ops.tuning.kernel_warmup`, while the current
+    stream is capturing, off gfx950, or for a weight none of whose rows go
+    there.
+
+    Args:
+        x: Activations of the encountered GEMM; only their dtype is used.
+        weight: ``[N, K]`` weight of the encountered GEMM.
+    """
+    if not is_warming_up() or not current_platform().is_cdna4:
+        return
+    if (
+        x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or weight.ndim != 2
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    row_counts = _rowcta_row_counts(*weight.shape)
+    if row_counts:
+        compile_gluon_rowcta_bf16_gemv_gfx950(weight.detach(), row_counts)
+
+
+@lru_cache(maxsize=None)
+def _rowcta_row_counts(n: int, k: int) -> tuple[int, ...]:
+    """Row counts ``mm`` routes to the gfx950 row-CTA GEMV for contiguous,
+    aligned BF16 rows of an ``[N, K]`` weight (``_use_mv``)."""
+    rowcta = KernelRegistry.get().get_impl("gluon_rowcta_bf16_gemv_gfx950")
+    return tuple(
+        m
+        for m in range(1, _MV_MAX_M + 1)
+        if (m >= 2 or prefers_gluon_rowcta_bf16_gemv_gfx950(n, k))
+        and _select_mv(m, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True)
+        is rowcta
+    )
+
+
 def _use_mv(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -3703,6 +3757,7 @@ def linear_attnres_partials(
 
 if _platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.decode_gemv import (
+        compile_gluon_rowcta_bf16_gemv_gfx950,
         prefers_gluon_rowcta_bf16_gemv_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
@@ -3744,6 +3799,13 @@ else:
 
     def prefers_gluon_rowcta_bf16_gemv_gfx950(n: int, k: int) -> bool:
         return False
+
+    def compile_gluon_rowcta_bf16_gemv_gfx950(
+        weight: torch.Tensor, row_counts: tuple[int, ...]
+    ) -> None:
+        raise ImportError(
+            "compile_gluon_rowcta_bf16_gemv_gfx950 requires tokenspeed-kernel-amd"
+        )
 
 
 # FP8 storage dtypes served by the w8a8 projection branch (matches the
