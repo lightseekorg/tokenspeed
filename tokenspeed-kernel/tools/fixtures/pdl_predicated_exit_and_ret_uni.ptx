@@ -1,0 +1,29 @@
+.version 9.0
+.target sm_100a
+.address_size 64
+
+.visible .entry predicated_exit_fallthrough() {
+    .reg .pred %p;
+    @%p exit;
+    griddepcontrol.launch_dependents;
+    ret;
+}
+
+.visible .entry predicated_ret_uni_fallthrough() {
+    .reg .pred %p;
+    @%p ret.uni;
+    griddepcontrol.launch_dependents;
+    ret.uni;
+}
+
+.visible .entry ret_uni_hides_unreachable_cf() {
+    griddepcontrol.wait;
+    griddepcontrol.launch_dependents;
+    ret.uni;
+DEAD:
+    call.uni helper_fn;
+    brx.idx %r1, UNDEFINED_TABLE;
+    bra MISSING_LABEL;
+    griddepcontrol.launch_dependents;
+    ret;
+}

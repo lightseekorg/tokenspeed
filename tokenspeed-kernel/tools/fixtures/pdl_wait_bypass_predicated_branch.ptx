@@ -1,0 +1,15 @@
+.version 8.0
+.target sm_100
+.address_size 64
+
+.visible .entry pdl_wait_bypass_predicated_branch(.param .u32 exit_early) {
+    .reg .pred %p;
+    setp.ne.u32 %p, %r1, 0;
+    @%p bra EXIT_EARLY;
+    griddepcontrol.wait;
+    griddepcontrol.launch_dependents;
+    ret;
+EXIT_EARLY:
+    griddepcontrol.launch_dependents;
+    ret;
+}
