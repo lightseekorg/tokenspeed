@@ -736,6 +736,7 @@ class DeviceHandle:
         fence = execution_plan.state_commit_fence
         peer = self._kv_transfer
         remote_prefill = execution_plan.remote_prefill
+        pd_prefill = self._role is DeviceRole.PD_PREFILL
         if (
             cache_ops
             or copies
@@ -771,7 +772,10 @@ class DeviceHandle:
             l2 is not None
             and cache_ops
             and planned is not None
-            and self._role is DeviceRole.PLAIN
+            and (
+                self._role is DeviceRole.PLAIN
+                or (pd_prefill and self._forward_device.type == "cuda")
+            )
             and self._peer_outbox is None
             and remote_prefill is None
             and not copies
@@ -801,7 +805,11 @@ class DeviceHandle:
                     with l2.duplex_load(
                         duplex, prerequisite_stream=executor.default_stream
                     ):
-                        return self._launch_forward(planned)
+                        # P publishes behind layer readiness or the result fence.
+                        # Keep the same bootstrap payload as a regular P chunk.
+                        return self._launch_forward(
+                            planned, capture_next_input_ids=pd_prefill
+                        )
 
         if l2 is not None and cache_ops:
             # Ahead of the zeroing: a stream-ordered store's sources may be
@@ -870,7 +878,7 @@ class DeviceHandle:
 
         if planned is None:
             result = None
-        elif self._role is DeviceRole.PD_PREFILL:
+        elif pd_prefill:
             # A prefill chunk; the host armed its layerwise KV streaming, if
             # on, when it handed this plan over.
             result = self._launch_forward(planned, capture_next_input_ids=True)
