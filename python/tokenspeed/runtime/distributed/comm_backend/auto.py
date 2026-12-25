@@ -476,7 +476,7 @@ class AutoBackend(CommBackend):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        addends: tuple[torch.Tensor, torch.Tensor],
+        addends: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> torch.Tensor:
         prepared = self._token_rsag_states(
             Collective.TOKEN_ALL_GATHER, tensor, group, max(scattered_num_tokens)
@@ -485,9 +485,12 @@ class AutoBackend(CommBackend):
             from tokenspeed_kernel.ops.activation.triton import add3
 
             # add3 keeps the multicast FP32 order; -0.0 may arrive as +0.0.
+            rows = tensor if addends is None else add3(tensor, *addends)
             return self._one_shot_token_all_gather(
-                prepared.gather, add3(tensor, *addends), scattered_num_tokens
+                prepared.gather, rows, scattered_num_tokens
             )
+        if addends is None:
+            return self.token_all_gather(tensor, group, scattered_num_tokens)
         state = self._direct_token_rsag_state(tensor, group, sum(scattered_num_tokens))
         if state is None:
             return super().token_add3_all_gather(
@@ -1229,20 +1232,24 @@ class AutoBackend(CommBackend):
             or not current_platform().is_nvidia
             or world_size not in (2, 4, 8, 16)
             or width % 128
-            or max_rows < 1
-            or world_size * world_size * max_rows * width * 2 >= 2**31 - 2**21
-            or not self._multicast_reachable(group)
         ):
             return False
-        prepared = self._token_rsag.get((group, width))
-        if prepared is not None:
-            # Growing would move scratch that captured graphs hold.
-            return prepared.reduction.max_rows >= max_rows
         from tokenspeed_kernel.ops.communication.trtllm import (
             TrtllmAllGatherState,
             TrtllmReduceScatterState,
         )
         from tokenspeed_kernel.workspace import persistent_workspace_region
+
+        # Rows past the kernel's int32 reach keep the ordinary token collectives.
+        max_rows = min(
+            max_rows, TrtllmReduceScatterState.max_rows_for(world_size, width)
+        )
+        if max_rows < 1 or not self._multicast_reachable(group):
+            return False
+        prepared = self._token_rsag.get((group, width))
+        if prepared is not None:
+            # Growing would move scratch that captured graphs hold.
+            return prepared.reduction.max_rows >= max_rows
 
         device_group = pg_manager.get_device_process_group(group)
         device = torch.device("cuda", torch.cuda.current_device())

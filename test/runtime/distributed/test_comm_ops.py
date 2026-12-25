@@ -37,7 +37,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from tokenspeed_kernel.platform import ArchVersion
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 from tokenspeed.runtime.distributed.comm_ops import all_to_all_single
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -244,10 +244,17 @@ class TestAutoBackendTopology:
     @pytest.mark.parametrize("deterministic", [False, True])
     @pytest.mark.parametrize("rows", [4, 5])
     @pytest.mark.parametrize(
-        "method", ["token_add3_all_gather", "token_reduce_scatter", "token_all_gather"]
+        "method, addends",
+        [
+            ("token_add3_all_gather", "pair"),
+            # Eager decode and serial captures gather the fused add3 output.
+            ("token_add3_all_gather", "none"),
+            ("token_reduce_scatter", "omitted"),
+            ("token_all_gather", "omitted"),
+        ],
     )
     def test_prepared_one_shot_token_ops_serve_up_to_their_capacity(
-        self, backend, monkeypatch, method, rows, deterministic
+        self, backend, monkeypatch, method, addends, rows, deterministic
     ):
         from tokenspeed.runtime.distributed.comm_backend.auto import (
             AutoBackend,
@@ -267,13 +274,15 @@ class TestAutoBackendTopology:
             monkeypatch.setattr(AutoBackend, kernel, staticmethod(one_shot))
         backend._rsag.token_state.return_value = None
         tensor = torch.empty(rows, 256, dtype=torch.bfloat16)
-        addends = ((tensor, tensor),) if method == "token_add3_all_gather" else ()
+        args = {"pair": ((tensor, tensor),), "none": (None,), "omitted": ()}[addends]
 
-        getattr(backend, method)(tensor, group, [rows] * 4, *addends)
+        result = getattr(backend, method)(tensor, group, [rows] * 4, *args)
 
         # Plain gathers move bytes, and the one-shot gather may send -0.0 as +0.0.
         expected = method != "token_all_gather" and rows <= 4 and not deterministic
         assert one_shot.called == expected
+        if addends == "none" and not expected:
+            assert result is backend.token_all_gather(tensor, group, [rows] * 4)
 
     @pytest.mark.parametrize(
         "flag", ["force_deterministic_rsag", "batch_invariant_collectives"]
@@ -297,6 +306,54 @@ class TestAutoBackendTopology:
         assert not backend.prepare_token_rsag((0, 1, 2, 3), 256, 4)
         assert backend._token_rsag == {}
         built.assert_not_called()
+
+    @pytest.mark.skipif(
+        not current_platform().is_nvidia, reason="the one-shot states are NVIDIA's"
+    )
+    @pytest.mark.parametrize(
+        "world_size, width, requested, capped",
+        [
+            (4, 7168, 256, 256),
+            (8, 7168, 2000, 1170),
+            (16, 7168, 300, 292),
+            (16, 2**22, 1, None),
+        ],
+    )
+    def test_prepare_token_rsag_caps_rows_where_the_kernel_offsets_stay_int32(
+        self, backend, monkeypatch, world_size, width, requested, capped
+    ):
+        import tokenspeed_kernel.ops.communication.trtllm as trtllm
+
+        import tokenspeed.runtime.distributed.comm_backend.auto as auto
+
+        bound = trtllm.TrtllmReduceScatterState.max_rows_for
+        built: list[int] = []
+
+        class States:
+            max_rows_for = staticmethod(bound)
+
+            def __init__(self, group, max_rows, *args):
+                self.max_rows = max_rows
+                built.append(max_rows)
+
+        monkeypatch.setattr(
+            auto, "current_platform", lambda: SimpleNamespace(is_nvidia=True)
+        )
+        monkeypatch.setattr(backend, "_multicast_reachable", lambda group: True)
+        monkeypatch.setattr(
+            auto.pg_manager, "get_device_process_group", lambda group: group
+        )
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(trtllm, "TrtllmReduceScatterState", States)
+        monkeypatch.setattr(trtllm, "TrtllmAllGatherState", States)
+
+        group = tuple(range(world_size))
+        assert backend.prepare_token_rsag(group, width, requested) is bool(capped)
+        assert built == ([capped, capped] if capped else [])
+        # Each prepared Lamport slot stays below 2**30 bytes.
+        for rows in built:
+            assert world_size**2 * rows * width * 2 < 2**30
+            assert world_size**2 * (bound(world_size, width) + 1) * width * 2 >= 2**30
 
     @pytest.mark.parametrize("method", ["token_all_gather", "token_reduce_scatter"])
     def test_node_local_token_ops_use_rsag(self, backend, method):
@@ -1127,7 +1184,7 @@ def _test_decode_rsag(rank, world_size, device, group, ref_group, *, one_shot=Fa
     from tokenspeed.runtime.distributed.comm_ops import (
         acquire_token_reduce_scatter_input,
         prepare_token_rsag,
-        token_all_gather,
+        token_add3_all_gather,
         token_all_gather_rows,
         token_reduce_scatter,
     )
@@ -1177,7 +1234,12 @@ def _test_decode_rsag(rank, world_size, device, group, ref_group, *, one_shot=Fa
             negative = torch.full((2, 256), -0.0, device=device, dtype=torch.bfloat16)
         gathered = token_all_gather_rows(negative, group, [2] * world_size, backend)
         assert (gathered.view(torch.int16) == -32768).all()
-        del owned, reduced, gathered, rows_sum, expected
+        # Eager decode's fused add3 output takes the one-shot gather, which sends +0.0.
+        activations = token_add3_all_gather(
+            negative, group, [2] * world_size, None, backend
+        )
+        assert (activations.view(torch.int16) == 0).all()
+        del owned, reduced, gathered, activations, rows_sum, expected
     # Hidden-dimension gather and token RS can first select RSAG while serving.
     previous = torch.cuda.get_sync_debug_mode()
     try:
@@ -1200,12 +1262,12 @@ def _test_decode_rsag(rank, world_size, device, group, ref_group, *, one_shot=Fa
             rs_input = acquire_token_reduce_scatter_input(residual, group, backend)
             rs_input.fill_(rank + 1)
             shared = token_reduce_scatter(rs_input, group, counts, backend)
-            residual = token_all_gather(
+            residual = token_add3_all_gather(
                 residual.narrow(0, start, rows),
                 group,
                 counts,
+                (projected, shared),
                 backend,
-                addends=(projected, shared),
             )
             residual.add_(1)  # The next AttnRes updates the gathered rows in place.
         return residual

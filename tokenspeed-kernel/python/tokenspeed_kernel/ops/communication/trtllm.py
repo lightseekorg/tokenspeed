@@ -2305,9 +2305,7 @@ if current_platform().is_nvidia:
                 raise ValueError(
                     "Lamport BF16 TRT-LLM reduction width must be divisible by 8"
                 )
-            # Bound allocation and prevent the native wrapper silently selecting
-            # two-shot on inputs larger than its signed-int32 Lamport address space.
-            if self.tp_size * self.tp_size * max_rows * hidden * 2 >= 2**31 - 2**21:
+            if max_rows > self.max_rows_for(self.tp_size, hidden):
                 raise ValueError("TRT-LLM reduction exceeds one-shot Lamport capacity")
             self.group = group
             self.max_rows = max_rows
@@ -2329,6 +2327,15 @@ if current_platform().is_nvidia:
             # The native helper's destroy routine frees shared IPC allocations,
             # but not the separately allocated local ring-control flags.
             self.control_ptr = self.workspace[-1].item()
+
+        @staticmethod
+        def max_rows_for(tp_size: int, hidden: int) -> int:
+            """Most rows per rank of a state the kernel addresses in int32.
+
+            A Lamport slot holds ``tp_size**2 * rows * hidden`` BF16 values, and the
+            kernel offsets its third slot by twice that in signed 32-bit bytes.
+            """
+            return (2**30 - 1) // (tp_size * tp_size * hidden * 2)
 
         def input_buffer(self, rows: int) -> torch.Tensor:
             """Borrow a local GEMM destination; peers never read this buffer."""

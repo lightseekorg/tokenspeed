@@ -135,7 +135,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     can_acquire_all_reduce_outputs,
     prepare_token_rsag,
     reduce_scatter,
-    token_all_gather,
+    token_add3_all_gather,
     token_reduce_scatter,
 )
 from tokenspeed.runtime.distributed.mapping import DenseLayerMapping, Mapping
@@ -4154,7 +4154,7 @@ class KimiLinearMoE(nn.Module):
                 eps=None,
             )
         if self.mapping.attn.tp_size > 1:
-            output = token_all_gather(output, tp_group, replica_slices, addends=addends)
+            output = token_add3_all_gather(output, tp_group, replica_slices, addends)
         return output
 
     def forward(

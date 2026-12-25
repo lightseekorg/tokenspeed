@@ -630,8 +630,21 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             return (value * tp_size)[own]
 
         replica_rows_out = torch.zeros_like(hidden)
+        # Whether each tail gather passed addends.
+        tail_addends: list[bool] = []
 
-        def gather_rows(value, group, scattered, dp_rank=dp_rank, out=replica_rows_out):
+        def gather_rows(
+            value,
+            group,
+            scattered,
+            addends,
+            dp_rank=dp_rank,
+            out=replica_rows_out,
+            calls=tail_addends,
+        ):
+            calls.append(addends is not None)
+            if addends is not None:
+                value = value + addends[0] + addends[1]
             gathered[dp_rank].append(value.clone())
             out[own].copy_(value)
             return out.clone()
@@ -643,7 +656,12 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             lambda like, group: replica_rows_out,
         )
         monkeypatch.setattr(backend, "token_reduce_scatter", reduce_scatter_rows)
-        monkeypatch.setattr(backend, "token_all_gather", gather_rows)
+        monkeypatch.setattr(backend, "token_add3_all_gather", gather_rows)
+        monkeypatch.setattr(
+            backend,
+            "token_all_gather",
+            mock.Mock(side_effect=AssertionError("the tail took a byte gather")),
+        )
         topk = mock.Mock(
             side_effect=lambda value, logits, **_: StandardTopKOutput(
                 torch.full((value.shape[0], 2), 0.5),
@@ -713,6 +731,9 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             "serial_capture": [],
         }[mode]
         assert standalone_rows == (expected_rows if own_rows else [])
+        # Every mode gathers through the activation entry; split graphs add there.
+        split = mode in {"warmup", "capture"}
+        assert tail_addends == ([split] if hidden.shape[0] else [])
 
         # AttnRes may update the returned residual in place before the next
         # shared-expert reduce-scatter reuses the collective's storage.
