@@ -19,6 +19,11 @@ weighted sum.
 
 ## Original block-scaled expert rows
 
+The shared Triton route table stores route IDs and expert counts as signed
+32-bit integers. The routing launch rejects more than `2**31 - 1` routes.
+The legacy Triton BF16 and block-FP8 projections and combine use 64-bit
+row bases for token and route buffers.
+
 `block_scaled_moe_routes` consumes original NVFP4 or MXFP8 weights and returns
 BF16 `[tokens, top_k, hidden]` rows, gamma already applied inside each expert.
 `block_scaled_moe_routes_plan` fixes the implementation for a layer's formats
@@ -90,9 +95,23 @@ first expert projection, which waits first. The one-launch quantizer waits
 first too; the two launches of the decode-sized NVFP4 quantizer trigger
 first, so the second projection prefetches across both.
 
-The explicit `torch` solution supplies a CPU numerical oracle. The portable
-`triton` solution reuses the common route grouping; it does not assert
-cross-vendor bitwise GEMM equivalence. Different FP32 reduction
+On gfx950, `gluon_mxfp8_precomputed_moe_apply` runs `moe_apply` for E4M3
+experts with UE8M0 [1, 32] scales through these routes. The plan must specify
+the `fp8` weight dtype and the `(1, 32)` scale block. The preprocessor
+interleaves each expert's gate and up rows with their scale rows. It selects
+`gluon_block_scaled_moe_routes_gfx950` on gfx950 and the `torch` oracle on
+CPU. The apply takes precomputed top-k and returns the folded `[tokens,
+hidden]` partial of the rank's EP expert range and MoE TP intermediate shard.
+The caller reduces it over the MoE TP-EP group. The hidden width and each
+intermediate shard width must be multiples of 32. On gfx950, use
+`--moe-backend auto` or `--moe-backend gluon` for this apply kernel.
+Both projections round their outputs to BF16 before the next operation. The
+apply kernel lacks qualification for
+`batch_invariant`.
+
+The explicit `torch` route solution supplies a CPU numerical oracle. The
+portable `triton` route solution reuses the common route grouping. It is
+available through `block_scaled_moe_routes_plan`. Different FP32 reduction
 associations remain observable near cancellation and must be checked against
 native operator and model references before qualification.
 
@@ -1210,6 +1229,10 @@ continue to share stable workspace addresses. Kimi K3 writes packed activations
 and routes directly into views of this full-capacity symmetric allocation.
 
 ## DeepSeek V4 MegaMoE shared expert (`deep_gemm.py`)
+
+DeepGEMM also runs MXFP8 routed experts with E4M3 weights and 1x32 UE8M0
+scales. The two formats reuse the same staging kernel and weight-scale
+layout, with separate symmetric workspaces keyed by their MMA type.
 
 DeepGEMM's MXFP4 MegaMoE can run one MXFP8 shared expert of the routed
 experts' intermediate size inside the same launch. The MoE plan exposes this

@@ -70,6 +70,7 @@ from tokenspeed.runtime.configs import (
 from tokenspeed.runtime.configs.beam_config import BeamConfig
 from tokenspeed.runtime.configs.ergo_config import ErgoConfig
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashConfig
+from tokenspeed.runtime.configs.glm_loop_config import GlmLoopConfig
 from tokenspeed.runtime.configs.nemotron_h_config import NemotronHConfig
 from tokenspeed.runtime.configs.qwen4_exp_config import (
     QWEN4_ARCHITECTURES,
@@ -110,6 +111,7 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
     Inkling2MTPConfig.model_type: Inkling2MTPConfig,
     Inkling2VisionConfig.model_type: Inkling2VisionConfig,
     Glm53FlashConfig.model_type: Glm53FlashConfig,
+    GlmLoopConfig.model_type: GlmLoopConfig,
     NemotronHConfig.model_type: NemotronHConfig,
     MuseSparkConfig.model_type: MuseSparkConfig,
     "glm5_next": Glm53FlashConfig,
@@ -705,6 +707,8 @@ def get_config(
         "Glm53FlashForConditionalGeneration",
         "Glm53FlashForConditionalGenerationNextN",
         "Glm53FlashConfig",
+        "GlmLoopForConditionalGeneration",
+        "GlmLoopForConditionalGenerationNextN",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeForConditionalGenerationNextN",
         "Qwen3_5MoeConfig",

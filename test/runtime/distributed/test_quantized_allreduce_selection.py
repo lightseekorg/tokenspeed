@@ -57,10 +57,10 @@ def _manager(monkeypatch, quantization: str, **switches) -> CommManager:
 
 def test_off_keeps_large_rows_unfused(monkeypatch):
     manager = _manager(monkeypatch, "none")
-    assert manager.should_fuse(MAX_FUSED)
+    assert manager.should_fuse(MAX_FUSED, ctx=None)
     for rows in (MAX_FUSED + 1, 8192):
         assert not quantized_allreduce_selected(rows)
-        assert not manager.should_fuse(rows)
+        assert not manager.should_fuse(rows, ctx=None)
 
 
 @pytest.mark.parametrize("quantization", ["int8", "fp8"])
@@ -69,11 +69,11 @@ def test_only_rows_past_the_exact_kernels_are_quantized(monkeypatch, quantizatio
     for rows in (1, 64, MAX_FUSED):
         # The exact fused kernels keep their rows.
         assert not quantized_allreduce_selected(rows)
-        assert manager.should_fuse(rows)
+        assert manager.should_fuse(rows, ctx=None)
     for rows in (MAX_FUSED + 1, 8192):
         assert quantized_allreduce_selected(rows)
-        assert manager.should_fuse(rows)
-    assert not manager.should_fuse(0)
+        assert manager.should_fuse(rows, ctx=None)
+    assert not manager.should_fuse(0, ctx=None)
 
 
 @pytest.mark.parametrize(
@@ -86,7 +86,7 @@ def test_only_rows_past_the_exact_kernels_are_quantized(monkeypatch, quantizatio
 )
 def test_vetoes_of_the_fusion_apply_to_quantized_rows(monkeypatch, switch):
     manager = _manager(monkeypatch, "int8", **switch)
-    assert not manager.should_fuse(8192)
+    assert not manager.should_fuse(8192, ctx=None)
 
 
 @pytest.mark.skipif(

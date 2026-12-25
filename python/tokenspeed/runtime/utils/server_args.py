@@ -222,6 +222,7 @@ DECODE_MONOKERNEL_ARCHITECTURES = (
     # GLM-5.3-Flash, under its own name and its checkpoints' legacy one.
     "Glm53FlashForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
+    "GlmLoopForConditionalGeneration",
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
@@ -7163,7 +7164,10 @@ class ServerArgs:
             "--comm-fusion-max-num-tokens",
             type=int,
             default=ServerArgs.comm_fusion_max_num_tokens,
-            help="Max num tokens for communication fusion workspace",
+            help=(
+                "Maximum tokens for the communication fusion workspace. "
+                "A value of 0 also disables the staged Iris prefill reduction."
+            ),
         )
         parser.add_argument(
             "--allreduce-quantization",

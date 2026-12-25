@@ -80,6 +80,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.hybrid_glm53_flash import (
     HybridGlm53FlashTokenToKVPool,
 )
 from tokenspeed.runtime.layers.attention.mm_encoder_attention import VisionAttention
+from tokenspeed.runtime.layers.conv import Conv2dLayer, Conv3dLayer
 from tokenspeed.runtime.layers.dense.fp8 import (
     GroupFp8Rows,
     apply_on_rows,
@@ -157,7 +158,7 @@ class Glm53FlashVisionPatchEmbed(nn.Module):
             self.patch_size,
             self.patch_size,
         )
-        self.proj = nn.Conv3d(
+        self.proj = Conv3dLayer(
             config.in_channels,
             config.hidden_size,
             kernel_size=kernel_size,
@@ -314,11 +315,12 @@ class Glm53FlashVision(nn.Module):
             config.hidden_size,
             eps=config.rms_norm_eps,
         )
-        self.downsample = nn.Conv2d(
+        self.downsample = Conv2dLayer(
             config.hidden_size,
             config.out_hidden_size,
             kernel_size=config.spatial_merge_size,
             stride=config.spatial_merge_size,
+            disable_linear=False,
         )
         self.merger = Glm53FlashVisionPatchMerger(config)
 
@@ -394,6 +396,21 @@ class Glm53FlashVision(nn.Module):
         hidden_states = self.downsample(hidden_states).flatten(1)
         return self.merger(hidden_states)
 
+    def make_warmup_items(self) -> list[MultimodalDataItem]:
+        """Build one image on the tower's native grid."""
+        side = self.config.image_size // self.config.patch_size
+        return [
+            MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=torch.zeros(
+                    side * side,
+                    self.patch_embed.proj.weight[0].numel(),
+                    dtype=self.dtype,
+                ),
+                model_specific_data={"image_grid_thw": torch.tensor([[1, side, side]])},
+            )
+        ]
+
     def embed_media(self, items: list[MultimodalDataItem]) -> torch.Tensor:
         if not items:
             return torch.empty(
@@ -449,7 +466,10 @@ class Glm53FlashMoE(MoEBlock):
                 f"EP size {mapping.moe.ep_size} is greater than the number of "
                 f"experts {config.n_routed_experts}."
             )
-        gate = MoEGate(config=config, prefix=add_prefix("gate", prefix))
+        # BF16 logits, as in the fused router and the decode monokernel.
+        gate = MoEGate(
+            config=config, prefix=add_prefix("gate", prefix), float32_logits=False
+        )
         experts = MoELayer(
             top_k=config.num_experts_per_tok,
             num_experts=config.n_routed_experts,
@@ -1800,6 +1820,7 @@ class Glm53FlashDecoderLayer(nn.Module):
         hidden_states, residual = self.comm_manager.input_reduce_norm(
             hidden_states,
             residual,
+            ctx=None,
         )
         hidden_states = self._attention(positions, hidden_states, None, ctx, None)
         if ctx.draft_narrowing is not None:

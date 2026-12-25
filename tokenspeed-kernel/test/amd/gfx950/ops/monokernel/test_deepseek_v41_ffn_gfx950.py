@@ -59,6 +59,7 @@ from tokenspeed_kernel.ops.residual import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
     gluon_mm_mxfp8_decode_num_counters_gfx950,
+    gluon_mm_mxfp8_decode_partial_scratch_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe import (  # noqa: E402
@@ -206,6 +207,7 @@ def _mm8(a, a_s, b, b_s):
         counters=counters,
         out=None,
         B_preshuffled=None,
+        allocate_partials=gluon_mm_mxfp8_decode_partial_scratch_gfx950,
     )
 
 

@@ -159,6 +159,7 @@ def _plan(tokens, heads, topk=2048):
         max_seqlen_k=topk,
         is_fp8=True,
         native_fp8=True,
+        split_bf16=False,
         qk_rope_head_dim=_ROPE,
         is_prefill=False,
     )

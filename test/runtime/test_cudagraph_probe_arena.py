@@ -69,6 +69,64 @@ def _glm53_flash_recipe():
     return _recipe(tp_size=8, mla_cache_dtype=torch.bfloat16)
 
 
+def _glm_loop_recipe():
+    from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+    from tokenspeed.runtime.layers.attention.configs.glm_loop import (
+        GlmLoopAttentionConfig,
+    )
+
+    layer_types = ("full_attention",) * 3 + ("sliding_attention",)
+    dsa = GlmLoopAttentionConfig(
+        backend_name="dsa",
+        num_attention_heads=64,
+        num_kv_heads=64,
+        head_dim=256,
+        attn_tp_size=8,
+        cache_layer_types=layer_types,
+        sliding_window_tokens=128,
+        kv_lora_rank=512,
+        qk_nope_head_dim=192,
+        qk_rope_head_dim=64,
+        v_head_dim=256,
+        scaling=256**-0.5,
+        kv_cache_dim=576,
+        index_topk=2048,
+        index_head_dim=128,
+        index_n_heads=32,
+        index_k_format="fp8_scaled",
+        indexer_logits_dtype=torch.float32,
+    )
+    return setup.cache_recipe(
+        "glm_loop",
+        server_args=SimpleNamespace(
+            kv_offload_config=None,
+            max_total_tokens=None,
+            chunked_prefill_size=8192,
+            disaggregation_mode="null",
+            enable_prefix_caching=True,
+            speculative_algorithm=None,
+            speculative_num_draft_tokens=None,
+        ),
+        model_config=SimpleNamespace(num_attention_layers=len(layer_types)),
+        attn_config=AttnConfig(
+            device="cpu",
+            dtype=torch.bfloat16,
+            kv_cache_dtype=torch.bfloat16,
+            kv_cache_quant_method="none",
+            context_len=4096,
+            max_bs=16,
+            max_resident_requests=16,
+            components=(dsa,),
+        ),
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=1 << 34,
+        probe_batch_rows=None,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+
+
 def _deepseek_v41_recipe():
     from test.runtime.test_deepseek_v41_cache import _recipe
 
@@ -79,6 +137,7 @@ def _deepseek_v41_recipe():
 _RECIPES = {
     "kimi_k3": _kimi_k3_recipe,
     "glm53_flash": _glm53_flash_recipe,
+    "glm_loop": _glm_loop_recipe,
     "deepseek_v41": _deepseek_v41_recipe,
 }
 _NO_FIXTURE = {

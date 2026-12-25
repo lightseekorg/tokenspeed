@@ -421,6 +421,27 @@ the ordinary reductions, sized by the largest forward.
 Pipeline, weight-sharing and named groups keep their separate communication
 lifecycles.
 
+On gfx950, GLM Loop TP8 without expert parallelism prepares a staged Iris
+pull two-shot before the KV memory profile. It serves eager prefill from
+384 rows through the configured chunk limit, inclusive. The backend must
+permit Iris. Selected quantized payloads take precedence. Staging, partition
+scratch and epochs use the existing communication heap. The target and draft
+share this state when they use the same group and width.
+The two-shot uses the row-owned kernel's FP32 rank order and BF16 rounding.
+Each rank must use the same tensor shape and collective order.
+Use the same stream for the staging copy and reduction on each rank.
+Keep calls that share staging buffers in stream order.
+Startup warms the draft boundaries with the draft's norm and expert geometry.
+Startup also warms the eager row classes outside the available prefill
+graph range when a staged full-chunk forward can skip the row-owned kernels.
+The next norm or loop gate completes any pending layer reduction.
+The loop gate adds the residual before its own norm.
+The norm uses the standard residual add and RMSNorm, then quantizes the BF16
+result if the first projection consumes group FP8.
+A value of 0 for `--comm-fusion-max-num-tokens` also disables the staged
+prefill reduction. The same option limits row-owned fusion, which serves
+eligible batches outside the staged path, including decode and graph capture.
+
 The transfer itself is the host's (`ts-pd`): the routes between unequal rank
 sets, the block manifests read off each plan's block tables, the layerwise
 chunks and the copies are planned there, over the cache transfer contract the
