@@ -506,14 +506,15 @@ def test_gfx950_timed_bank_kernels_keep_the_bits(monkeypatch, routing):
 
 @gfx950
 @pytest.mark.parametrize(
-    ("experts", "local", "hidden", "ispp"),
+    ("experts", "local", "hidden", "ispp", "top_k"),
     [
-        pytest.param(256, 256, 6144, 256, id="timed"),
-        pytest.param(16, 16, 512, 512, id="tiled"),
-        pytest.param(16, 4, 160, 64, id="ep-untiled"),
+        pytest.param(16, 16, 768, 512, 2, id="two-routes"),
+        pytest.param(256, 256, 6144, 256, 8, id="timed"),
+        pytest.param(16, 16, 512, 512, 8, id="tiled"),
+        pytest.param(16, 4, 160, 64, 8, id="ep-untiled"),
     ],
 )
-def test_gfx950_startup_compiles_every_row_class(experts, local, hidden, ispp):
+def test_gfx950_startup_compiles_every_row_class(experts, local, hidden, ispp, top_k):
     from tokenspeed_kernel.ops.moe._triton.block_scaled import (
         _route_and_block_quantize,
         _swiglu_quantize,
@@ -524,7 +525,7 @@ def test_gfx950_startup_compiles_every_row_class(experts, local, hidden, ispp):
     generator = torch.Generator(device="cuda").manual_seed(32)
     _, rank, plan = _gpu_rank(experts, local, hidden, ispp, 0, generator)
     x = torch.randn((8192, hidden), generator=generator, device="cuda").bfloat16()
-    weights, ids = _routing(8192, experts, 8, "cuda", generator)
+    weights, ids = _routing(8192, experts, top_k, "cuda", generator)
 
     def run(rows):
         _apply(plan, rank, x[:rows], weights[:rows], ids[:rows])

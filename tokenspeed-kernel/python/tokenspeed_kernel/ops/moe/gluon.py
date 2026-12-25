@@ -194,8 +194,9 @@ if platform.is_amd:
     # token of the bank on which the prefill and decode GEMMs were timed.
     _TIMED_MXFP8_BANK = (256, 512, 6144, 256, 8)
     # Together these row counts compile every GEMM that _block_scaled_route_matmuls
-    # selects and every variant of the quantizers around it, for any bank.
-    _ROUTE_WARMUP_ROWS = (1, 64, 128, 512, 1024, 2048, 4096)
+    # selects and every variant of the quantizers around it, for any bank. 513, not
+    # 512: at two routes per token, 1024 routes do not yet take row programs.
+    _ROUTE_WARMUP_ROWS = (1, 64, 128, 513, 1024, 2048, 4096)
     # The largest row count that startup ran, by device and compiled bank.
     _warmed_route_rows: dict[tuple, int] = {}
 
@@ -329,6 +330,8 @@ if platform.is_amd:
                 w13.shape,
                 w2.shape,
                 ids.shape[1],
+                ids.dtype,
+                weights.dtype,
                 w13_tiled,
                 gate_cap,
                 up_cap,
