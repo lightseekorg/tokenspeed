@@ -104,17 +104,19 @@ def test_stale_exit_scan_diagnostic_is_not_an_empty_result(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("scan", "waiter", "empty"),
+    ("scan_status", "wait_status", "empty"),
     [
-        ("false", None, True),  # No targets, even on images without pidwait.
-        ("true", None, False),  # A target remains and pidwait is missing.
-        ("true", "true", False),  # A match remains after an exit notification.
+        (1, None, True),  # No targets, even on images without pidwait.
+        (0, None, False),  # A target remains and pidwait is missing.
+        (0, 0, False),  # A match remains after an exit notification.
     ],
 )
-def test_stale_exit_requires_empty_scan(tmp_path, scan, waiter, empty):
-    (tmp_path / "pgrep").symlink_to(f"/usr/bin/{scan}")
-    if waiter:
-        (tmp_path / "pidwait").symlink_to(f"/usr/bin/{waiter}")
+def test_stale_exit_requires_empty_scan(tmp_path, scan_status, wait_status, empty):
+    for name, status in (("pgrep", scan_status), ("pidwait", wait_status)):
+        if status is not None:
+            tool = tmp_path / name
+            tool.write_text(f"#!/bin/sh\nexit {status}\n")
+            tool.chmod(0o700)
     result = pipeline._wait_for_stale_exit(
         ["worker"], {"PATH": str(tmp_path)}, tmp_path, time.monotonic() + 1
     )
