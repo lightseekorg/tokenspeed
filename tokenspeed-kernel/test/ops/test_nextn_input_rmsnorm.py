@@ -126,6 +126,45 @@ def test_strided_hidden_rows_and_out_of_range_ids(device):
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
 
 
+@pytest.mark.parametrize("rows", [1, 6, 16])
+def test_gathered_embedding_rows(rows, device):
+    """Without ids the table is the rows' embeddings (a vocab-parallel
+    lookup's reduced rows): the same bits as their norms and concatenation,
+    the embedding rows strided as a column slice may be."""
+    hidden, vocab = 4096, 50
+    table, ids, _, hidden_states, enorm, hnorm = _inputs(
+        rows, hidden, vocab, device, seed=rows
+    )
+    wide = torch.zeros(rows, 2 * hidden, device=device, dtype=table.dtype)
+    wide[:, :hidden] = table[ids]
+    embeds = wide[:, :hidden]
+    out = nextn_input_rmsnorm(
+        embeds,
+        None,
+        None,
+        hidden_states,
+        enorm,
+        hnorm,
+        EPS,
+        column_start=0,
+        width=2 * hidden,
+    )
+    expected = _reference(table, ids, None, hidden_states, enorm, hnorm)
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+    with pytest.raises(ValueError, match="holds the"):
+        nextn_input_rmsnorm(
+            table,
+            None,
+            None,
+            hidden_states,
+            enorm,
+            hnorm,
+            EPS,
+            column_start=0,
+            width=2 * hidden,
+        )
+
+
 def test_row_counts_do_not_recompile(device):
     hidden, vocab, width = 512, 300, 256
     table, ids, positions, hidden_states, enorm, hnorm = _inputs(

@@ -151,6 +151,9 @@ _ROWS_PER_PROGRAM: dict[tuple[int, int], dict[int, int]] = {
     # Qwen4-35B-A3B TP1 GDN in_proj: whole 64-row blocks (193 programs) beat
     # 49 rows a CU in a half-masked block by 9-10% at 5-16 rows.
     (12352, 2048): {8: 64, 16: 64},
+    # GLM-5.3-Flash's MTP eh_proj on one rank at one row: 20-row programs
+    # 13.2 us against 16.6 us for 16 rows on MI355X (even on MI350X).
+    (4096, 8192): {1: 20},
 }
 # Outputs wider than _MFMA_MAX_BLOCK_N columns a CU (N above 8192 on 256 CUs)
 # with no measured tile height in _ROWS_PER_PROGRAM split into 32-column
@@ -1135,7 +1138,15 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (7168, 3584): frozenset({4, 16}),
     (7168, 4224): frozenset({4, 16}),
     # GLM 5.3 Flash attention TP4.
-    (160, 4096): frozenset({4}),
+    # The DSA indexer's merged wk | weights_proj (2-16 rows) and the KPool
+    # compression gate (also the MTP layer's; 1-16 rows). MI350X, against
+    # hipBLASLt: 3.3 vs 6.3 us at 1 row, 4.4-5.0 vs 6.2-6.5 at 2-4 rows,
+    # 5.2-7.1 vs 8.4-9.0 at 6-16 rows.
+    (160, 4096): frozenset({4, 16}),
+    (128, 4096): frozenset({1, 4, 16}),
+    # GLM-5.3-Flash's MTP eh_proj on one rank (its TP shards are 4096x2048):
+    # 29%, 35% and 31% faster than hipBLASLt at 1, 2-4 and 8 rows on MI355X.
+    (4096, 8192): frozenset({1, 4, 16}),
     (288, 4096): frozenset({4, 16}),  # MoE router gate
     (4096, 1536): frozenset({4, 16}),
     # KDA o_proj, fused q|k|v|beta|f_a|g_a projection and output-gate up

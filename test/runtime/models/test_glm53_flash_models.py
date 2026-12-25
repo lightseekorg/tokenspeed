@@ -510,6 +510,69 @@ def test_text_and_nextn_model_hierarchies(monkeypatch) -> None:
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("rows", [0, 1, 3])
+def test_nextn_projects_normed_embedding_and_hidden(monkeypatch, rows) -> None:
+    """eh_proj of the concatenated enorm(embed(ids)), hnorm(hidden), the
+    draft's own whole token table gathered in the norm's launch (one rank:
+    the whole window)."""
+    mapping = Mapping(rank=0, world_size=1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "attention_backend", "dsa")
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    model = Glm53FlashForConditionalGenerationNextN(_tiny_config(), mapping).model
+    generator = torch.Generator().manual_seed(rows)
+    for module in (model.embed_tokens, model.enorm, model.hnorm, model.eh_proj):
+        module.to(device="cuda", dtype=torch.bfloat16)
+        for param in module.parameters():
+            param.data.copy_(torch.randn(param.shape, generator=generator) / 4 + 1)
+    vocab, hidden = model.embed_tokens.weight.shape
+    ids = torch.randint(0, vocab, (rows,), generator=generator).cuda()
+    # The captured hidden states as a row-strided view.
+    captured = torch.randn(rows, 3 * hidden, generator=generator).bfloat16().cuda()
+    captured = captured[:, hidden : 2 * hidden]
+
+    got, residual = model.project_embedding_and_hidden(ids, captured, ctx=None)
+    assert residual is None
+
+    embeds = model.embed_tokens.weight[ids]
+    normed = torch.cat((model.enorm(embeds), model.hnorm(captured)), dim=-1)
+    want = torch.nn.functional.linear(normed, model.eh_proj.weight)
+    assert got.shape == (rows, hidden) and got.dtype == torch.bfloat16
+    torch.testing.assert_close(got, want, rtol=2**-6, atol=2**-9)
+
+
+def test_nextn_keeps_its_whole_token_table_and_shares_the_head(monkeypatch) -> None:
+    """The draft loads the checkpoint's token table whole and shares only the
+    target's head."""
+    mapping = Mapping(rank=0, world_size=1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "attention_backend", "dsa")
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    draft = Glm53FlashForConditionalGenerationNextN(_tiny_config(), mapping)
+    assert draft.checkpoint_weight_name_filter(
+        "model.language_model.embed_tokens.weight"
+    )
+    assert draft.checkpoint_weight_name_filter(
+        "model.language_model.layers.4.eh_proj.weight"
+    )
+    assert not draft.checkpoint_weight_name_filter(
+        "model.language_model.layers.3.mlp.gate.weight"
+    )
+    own_embed = draft.model.embed_tokens.weight
+    vocab = draft.config.vocab_size
+    table = torch.randn(
+        vocab, own_embed.shape[1], generator=torch.Generator().manual_seed(0)
+    )
+    draft.load_weights([("model.language_model.embed_tokens.weight", table)])
+    assert torch.equal(own_embed[:vocab], table.to(own_embed.dtype))
+    target_embed = torch.zeros(2, own_embed.shape[1])
+    target_head = torch.nn.Parameter(torch.zeros_like(draft.lm_head.weight))
+    draft.set_embed_and_head(target_embed, target_head)
+    assert draft.model.embed_tokens.weight is own_embed
+    assert draft.lm_head.weight is target_head
+
+
 @pytest.mark.parametrize(
     "share_indices", [None, False, True], ids=["absent", "off", "on"]
 )
