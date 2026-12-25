@@ -394,6 +394,8 @@ def _check_index_query(f, x, weights, out, scale):
         ("full", 24, 6, 4, 2, 280000),
         ("full", 48, 6, 4, 1, 280000),
         ("produce", 48, 6, 4, 3, 280000),
+        ("full", 6, 6, 3, 2, 280000),
+        ("full", 36, 6, 1, 1, 280000),
     ],
 )
 def test_index_front_matches_regular_selection(kind, rows, group, owners, rank, vis):
@@ -494,10 +496,12 @@ def test_index_front_matches_regular_selection(kind, rows, group, owners, rank, 
     )
     run = min(group, rows // owners)
     own = torch.tensor(
-        [r for r in range(rows) if r // run % owners == rank], dtype=torch.long
+        [r for r in range(rows) if owners == 1 or r // run % owners == rank],
+        dtype=torch.long,
     )
     other = torch.tensor(
-        [r for r in range(rows) if r // run % owners != rank], dtype=torch.long
+        [r for r in range(rows) if owners > 1 and r // run % owners != rank],
+        dtype=torch.long,
     )
     assert torch.equal(select.lens_out[own], want[1][own])
     assert bool((select.lens_out[other] == -7).all())

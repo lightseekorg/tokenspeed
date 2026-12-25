@@ -124,7 +124,8 @@ def selects(plan, rank):
     p = plan.plan
     if not p.has_stage("imr"):
         return True
-    return int(rank) < p.rows // p.stage("imr").tasks
+    owners = p.rows // p.stage("imr").tasks
+    return owners == 1 or int(rank) < owners
 
 
 @gluon.constexpr_function
