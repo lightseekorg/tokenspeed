@@ -57,8 +57,11 @@ such pages:
   collapse them.
 - **Kernel NUMA balancing** (`/proc/sys/kernel/numa_balancing` nonzero)
   migrates pages between NUMA nodes, huge pages included, so ROCm keeps the
-  serial `hipHostMalloc` default on such hosts; `hipHostMalloc` memory is a
-  shared mapping that NUMA balancing skips. To keep parallel registration on
+  serial `hipHostMalloc` default on such hosts; ROCm binds `hipHostMalloc`
+  memory to the GPU's node with `mbind`, and NUMA balancing skips bound pages.
+  In a container, add `--cap-add SYS_NICE` to `docker run` (`--privileged`
+  includes it): Docker otherwise denies `mbind`, and the stalls can occur with
+  `hipHostMalloc` too. The launcher warns then. To keep parallel registration on
   such a host, disable NUMA balancing (`sysctl kernel.numa_balancing=0`);
   setting the registration options explicitly on a host that keeps NUMA
   balancing brings the stalls back.
