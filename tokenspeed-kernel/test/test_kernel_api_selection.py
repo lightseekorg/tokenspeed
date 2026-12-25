@@ -103,6 +103,7 @@ import tokenspeed_kernel.ops.residual._triton.wide_residual as _residual_triton_
 import tokenspeed_kernel.ops.residual.cuda as _residual_cuda
 import tokenspeed_kernel.ops.residual.cute_fused as _residual_cute_fused
 import tokenspeed_kernel.ops.residual.deep_gemm as _residual_deep_gemm
+import tokenspeed_kernel.ops.residual.gated_blend as _residual_gated_blend
 import tokenspeed_kernel.ops.residual.gluon as _residual_gluon
 import tokenspeed_kernel.ops.residual.torch as _residual_torch
 import tokenspeed_kernel.ops.residual.triton as _residual_triton
@@ -209,6 +210,7 @@ _RELOAD_MODULES = [
     _gemm_trtllm,
     _gemm_pkg,
     # Residual registration modules.
+    _residual_gated_blend,
     _residual_gated_prefill,
     _residual_triton_wide_residual,
     _residual_cuda,
@@ -320,6 +322,7 @@ def test_residual_family_exports_and_modes():
         "attn_res_fwd",
         "attn_res_fwd_available",
         "boundary_gathers_mailbox",
+        "gated_blend_rmsnorm",
         "gated_residual_combine",
         "gated_residual_finalize_combine_norm",
         "gated_residual_mix",
@@ -358,6 +361,7 @@ def test_residual_family_exports_and_modes():
     }
     assert residual_modes == {
         "attn_res_fwd",
+        "gated_blend_rmsnorm",
         "gated_residual_prefill",
         "hyperconnection_combine",
         "hyperconnection_finalize_combine_norm",

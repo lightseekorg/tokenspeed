@@ -25,12 +25,35 @@ from tokenspeed_kernel_amd._triton import gl, gluon, tl
 
 
 @gluon.jit
-def dense_codes(values):
-    """Encode FP32 groups of 32 with the regular dense rule."""
+def _inverse_scale(exponent):
+    """1 / 2^(exponent - 127) without a division. The reserved byte 255 gives 0."""
+    # The FP32 bits of the result have exponent 254 - exponent. For 254 the
+    # result 2^-127 is subnormal.
+    bits = gl.where(exponent == 254, 1 << 22, (254 - exponent) << 23)
+    return gl.where(exponent == 255, 0, bits).to(gl.float32, bitcast=True)
+
+
+@gluon.jit
+def _dense_exponent(values):
     amax = gl.maximum(gl.max(gl.abs(values), 1), 1.0e-4)
     bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
-    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+    return ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+
+
+@gluon.jit
+def dense_codes(values):
+    """Encode FP32 groups of 32 with the regular dense rule."""
+    exponent = _dense_exponent(values)
     inverse = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+    return (values * inverse[:, None]).to(gl.float8e4nv), exponent.to(gl.uint8)
+
+
+@gluon.jit
+def dense_codes_no_div(values):
+    """The bits of dense_codes without its division. The attention front keeps
+    dense_codes: it was not timed with this one."""
+    exponent = _dense_exponent(values)
+    inverse = _inverse_scale(exponent)
     return (values * inverse[:, None]).to(gl.float8e4nv), exponent.to(gl.uint8)
 
 
@@ -41,10 +64,7 @@ def routed_codes(values):
     exponent = ((raw.to(gl.int32, bitcast=True) + 0x007FFFFF) & 0x7F800000) >> 23
     exponent = gl.where(raw <= 2.0**-127, 0, gl.minimum(exponent, 254))
     exponent = gl.where(raw != raw, 255, exponent)
-    scale = gl.maximum((exponent << 23).to(gl.float32, bitcast=True), 2.0**-127)
-    inverse = gl.where(exponent == 0, 2.0**127, gl.div_rn(1.0, scale))
-    inverse = gl.where(exponent == 255, 0.0, inverse)
-    scaled = values * inverse[:, None]
+    scaled = values * _inverse_scale(exponent)[:, None]
     clamped = gl.minimum(
         gl.maximum(scaled, -448.0, propagate_nan=tl.PropagateNan.ALL),
         448.0,

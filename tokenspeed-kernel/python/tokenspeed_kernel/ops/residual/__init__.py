@@ -1715,6 +1715,9 @@ import tokenspeed_kernel.ops.residual.triton  # noqa: E402,F401
 from tokenspeed_kernel.ops.residual.cute_fused import (  # noqa: E402
     set_gated_residual_workspace_region,
 )
+from tokenspeed_kernel.ops.residual.gated_blend import (  # noqa: E402
+    gated_blend_rmsnorm,
+)
 from tokenspeed_kernel.ops.residual.gated_boundary import (  # noqa: E402
     boundary_gathers_mailbox,
     post_norm_residual_pre_norm,
@@ -1737,6 +1740,7 @@ __all__ = [
     "attn_res_fwd",
     "attn_res_fwd_available",
     "boundary_gathers_mailbox",
+    "gated_blend_rmsnorm",
     "gated_residual_combine",
     "gated_residual_finalize_combine_norm",
     "gated_residual_mix",

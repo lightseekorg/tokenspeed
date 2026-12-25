@@ -1054,13 +1054,14 @@ class CommManager:
             hidden_states, residual = self.post_mlp_comm(hidden_states, residual, ctx)
         return hidden_states, residual
 
-    def complete_output(
+    def reduce_output(
         self,
         hidden_states: torch.Tensor | DeferredMoECombine,
         residual: torch.Tensor,
         ctx: ForwardContext,
-    ) -> torch.Tensor:
-        """Add the residual for a consumer that reads before the next norm."""
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Finish the reduction that a layer left to the next norm, for a
+        consumer that adds the residual before that norm."""
         if isinstance(hidden_states, DeferredMoECombine):
             hidden_states = hidden_states.finalize()
         rows = hidden_states.shape[0]
@@ -1071,7 +1072,7 @@ class CommManager:
                 hidden_states, residual = self.post_mlp_comm(
                     hidden_states, residual, ctx
                 )
-        return hidden_states + residual
+        return hidden_states, residual
 
     def final_norm(
         self,

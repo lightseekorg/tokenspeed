@@ -254,6 +254,7 @@ DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES = (
 # draft, a Muse Spark target's other drafts) keeps its regular layers.
 DRAFT_MONOKERNEL_TARGETS = {
     "DFlash2DraftModel": ("MuseSparkForConditionalGeneration",),
+    "GlmLoopForConditionalGenerationNextN": ("GlmLoopForConditionalGeneration",),
     # The MTP draft of a Qwen3.8 target (hf_transformers_utils renames the
     # draft's architecture to it).
     "Qwen4ExpForCausalLMNextN": (

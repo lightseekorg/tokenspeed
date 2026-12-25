@@ -43,6 +43,7 @@ from tokenspeed_kernel.ops.metadata.stop_conditions import (
     REQUEST_ENDED,
     apply_stop_conditions,
 )
+from tokenspeed_kernel.ops.metadata.window_slots import causal_window_slots
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import select_kernel
@@ -68,6 +69,7 @@ __all__ = [
     "advance_accepted_frontier",
     "apply_stop_conditions",
     "broadcast_block_lengths",
+    "causal_window_slots",
     "expand_block_table_rows",
     "uses_compact_block_table_upload",
     "expand_k_row_lengths",
