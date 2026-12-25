@@ -219,7 +219,9 @@ def _check_mxfp8_dispatch(rank, world, top_k, hidden, experts):
         assert recv[0].shape == (world * capacity, hidden)
         assert recv[1].shape == (world * capacity, hidden // 32)
         _mxfp4_situ_prequantized_input(recv, hidden)
-        received = ((recv_ids >= rank * local) & (recv_ids < (rank + 1) * local)).any(-1)
+        received = ((recv_ids >= rank * local) & (recv_ids < (rank + 1) * local)).any(
+            -1
+        )
         for source in range(world):
             src_data, src_scales = _mxfp8_rows(source, counts[source], hidden)
             src_ids = routes(source)
@@ -227,7 +229,9 @@ def _check_mxfp8_dispatch(rank, world, top_k, hidden, experts):
             # A source's tokens for this rank arrive in token order within its block.
             block = received[source * capacity : (source + 1) * capacity]
             rows = source * capacity + torch.nonzero(block).flatten()
-            assert torch.equal(recv_ids[rows], src_ids[mine])
+            # The fence protocol marks experts of other ranks invalid on receipt.
+            ours = (src_ids[mine] >= rank * local) & (src_ids[mine] < (rank + 1) * local)
+            assert torch.equal(recv_ids[rows][ours], src_ids[mine][ours])
             assert torch.equal(
                 recv[0][rows].view(torch.uint8), src_data[mine].view(torch.uint8)
             )
