@@ -141,6 +141,17 @@ def _aligned(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.clone() if tensor.data_ptr() % 16 else tensor
 
 
+def _one_hop_score_rows(rows: int, row_bytes: int, float_cap_bytes: int) -> int:
+    """Rows per one-hop call of a score gather, or 0 where NCCL's gather is faster."""
+    if not 0 < row_bytes <= float_cap_bytes:
+        return 0
+    chunk = min(rows, float_cap_bytes // row_bytes)
+    # Two one-hop calls beat NCCL's gather up to 1.75x the capacity (8 ranks).
+    if rows > 2 * chunk or rows * row_bytes > 7 * float_cap_bytes // 4:
+        return 0
+    return chunk
+
+
 class AutoBackend(CommBackend):
     """Composite backend that selects the best strategy per call."""
 
@@ -1133,14 +1144,19 @@ class AutoBackend(CommBackend):
     ) -> tuple[torch.Tensor, ScoreGather]:
         state = self._small_exchanges.get(group)
         rows, width = shape
-        score_bytes = rows * width * dtype.itemsize
+        row_score_bytes = width * dtype.itemsize
         if (
             state is None
             or query is None
             or query.shape[1] % 16
-            or score_bytes % 16
-            or not state.serves(score_bytes + query.nbytes, floats=True)
+            or rows * row_score_bytes % 16
         ):
+            return super().prepare_score_gather(shape, dtype, like, group, query)
+        chunk = _one_hop_score_rows(
+            rows, row_score_bytes + query.shape[1], state.float_cap_bytes
+        )
+        # Chunked calls start scores at a row boundary, which must be 16-byte aligned.
+        if chunk == 0 or (chunk < rows and row_score_bytes % 16):
             return super().prepare_score_gather(shape, dtype, like, group, query)
 
         from tokenspeed_kernel.ops.communication.cute_dsl import (
@@ -1152,9 +1168,21 @@ class AutoBackend(CommBackend):
         def gather():
             scores = local.new_empty((len(group), *shape))
             heads = query.new_empty((rows, len(group), query.shape[1]))
-            cute_dsl_ll_all_gather_with_query(
-                state, local, _aligned(query), scores, heads
-            )
+            aligned = _aligned(query)
+            if chunk == rows:
+                cute_dsl_ll_all_gather_with_query(state, local, aligned, scores, heads)
+                return scores, heads.transpose(0, 1)
+            for start in range(0, rows, chunk):
+                stop = min(rows, start + chunk)
+                landed = local.new_empty((len(group), stop - start, width))
+                cute_dsl_ll_all_gather_with_query(
+                    state,
+                    local[start:stop],
+                    aligned[start:stop],
+                    landed,
+                    heads[start:stop],
+                )
+                scores[:, start:stop].copy_(landed)
             return scores, heads.transpose(0, 1)
 
         return local, gather
