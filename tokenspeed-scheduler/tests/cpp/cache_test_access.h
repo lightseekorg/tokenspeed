@@ -29,6 +29,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -233,6 +234,101 @@ struct CacheCoordinatorTestAccess {
         }
         if (tracked_checkpoints != checkpoints.Size()) {
             mismatches.push_back("the checkpoint tree tracks a checkpoint without a boundary node");
+        }
+        if (!tree.GdsEnabled()) {
+            if (tree.FirstDiskOrphan() != nullptr) {
+                mismatches.push_back("non-null FirstDiskOrphan while GDS is disabled");
+            }
+            std::vector<const BoundaryTree::Node*> stack;
+            for (const BoundaryTree::Node* root = tree.FirstRoot(); root != nullptr; root = root->next_sibling) {
+                stack.push_back(root);
+            }
+            while (!stack.empty()) {
+                const BoundaryTree::Node* node = stack.back();
+                stack.pop_back();
+                if (node->AnyTierCheckpointsInSubtree() != 0 || node->LowerTierCheckpointsInSubtree() != 0 ||
+                    node->ChildrenWithDevCkpt() != 0 || node->prev_disk_orphan != nullptr ||
+                    node->next_disk_orphan != nullptr) {
+                    mismatches.push_back("non-zero GDS field on " + node->hash.ToString() + " while GDS is disabled");
+                }
+                for (const BoundaryTree::Node* child = node->first_child; child != nullptr;
+                     child = child->next_sibling) {
+                    stack.push_back(child);
+                }
+            }
+        } else {
+            // Post-order brute-force recomputation of all four GDS trackers.
+            std::vector<std::pair<const BoundaryTree::Node*, bool>> stack;
+            for (const BoundaryTree::Node* root = tree.FirstRoot(); root != nullptr; root = root->next_sibling) {
+                stack.emplace_back(root, false);
+            }
+            std::unordered_map<const BoundaryTree::Node*, std::int32_t> exp_any;
+            std::unordered_map<const BoundaryTree::Node*, std::int32_t> exp_lower;
+            std::unordered_map<const BoundaryTree::Node*, bool> exp_has_dev;
+            std::unordered_set<const BoundaryTree::Node*> exp_orphans;
+            while (!stack.empty()) {
+                const auto [node, visited] = stack.back();
+                stack.pop_back();
+                if (!visited) {
+                    stack.emplace_back(node, true);
+                    for (const BoundaryTree::Node* child = node->first_child; child != nullptr;
+                         child = child->next_sibling) {
+                        stack.emplace_back(child, false);
+                    }
+                    continue;
+                }
+                std::int32_t any =
+                    (node->HasCheckpoint(BoundaryTree::kDevice) || node->HasCheckpoint(BoundaryTree::kHost) ||
+                     node->HasCheckpoint(BoundaryTree::kDisk))
+                        ? 1
+                        : 0;
+                std::int32_t lower =
+                    (node->HasCheckpoint(BoundaryTree::kHost) || node->HasCheckpoint(BoundaryTree::kDisk)) ? 1 : 0;
+                std::int32_t children_dev = 0;
+                for (const BoundaryTree::Node* child = node->first_child; child != nullptr;
+                     child = child->next_sibling) {
+                    any += exp_any.at(child);
+                    lower += exp_lower.at(child);
+                    if (exp_has_dev.at(child)) ++children_dev;
+                }
+                exp_any.emplace(node, any);
+                exp_lower.emplace(node, lower);
+                const bool has_dev = (node->OnDevice() && any > 0) || children_dev > 0;
+                exp_has_dev.emplace(node, has_dev);
+                if (node->OnDisk() && any == 0) {
+                    exp_orphans.insert(node);
+                } else if (node->prev_disk_orphan != nullptr || node->next_disk_orphan != nullptr) {
+                    mismatches.push_back("non-orphan retains disk_orphan pointers on " + node->hash.ToString());
+                }
+                if (node->AnyTierCheckpointsInSubtree() != any) {
+                    mismatches.push_back("any_tier_checkpoints_in_subtree mismatch on " + node->hash.ToString());
+                }
+                if (node->LowerTierCheckpointsInSubtree() != lower) {
+                    mismatches.push_back("lower_tier_checkpoints_in_subtree mismatch on " + node->hash.ToString());
+                }
+                if (node->ChildrenWithDevCkpt() != children_dev) {
+                    mismatches.push_back("children_with_dev_ckpt mismatch on " + node->hash.ToString());
+                }
+                if (node->HasDevCkptInSubtree() != has_dev) {
+                    mismatches.push_back("HasDevCkptInSubtree mismatch on " + node->hash.ToString());
+                }
+            }
+            std::unordered_set<const BoundaryTree::Node*> seen_orphans;
+            const BoundaryTree::Node* prev = nullptr;
+            for (const BoundaryTree::Node* cur = tree.FirstDiskOrphan(); cur != nullptr; cur = cur->next_disk_orphan) {
+                if (cur->prev_disk_orphan != prev) {
+                    mismatches.push_back("broken prev_disk_orphan link on " + cur->hash.ToString());
+                    break;
+                }
+                if (!seen_orphans.insert(cur).second || seen_orphans.size() > tree.Size()) {
+                    mismatches.push_back("cycle in disk_orphan list");
+                    break;
+                }
+                prev = cur;
+            }
+            if (seen_orphans != exp_orphans) {
+                mismatches.push_back("disk_orphan list disagrees with brute-force set");
+            }
         }
         return mismatches;
     }

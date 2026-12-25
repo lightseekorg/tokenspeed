@@ -57,6 +57,7 @@ HIT_AND_PINNED = "tokenspeed_scheduler_hit_and_pinned_benchmark"
 GDS_RECOVERY = "tokenspeed_scheduler_gds_benchmark"
 GDS_INTERVALS = "tokenspeed_scheduler_gds_intervals_benchmark"
 HYBRID_POLICY = "tokenspeed_scheduler_hybrid_policy_benchmark"
+HYBRID_CHAIN_EVICTION = "tokenspeed_scheduler_hybrid_chain_eviction_benchmark"
 FORWARD_BATCH = "tokenspeed_scheduler_forward_batch_benchmark"
 BLOCK_POOL = "tokenspeed_scheduler_block_pool_benchmark"
 GROUP_ALLOCATOR = "tokenspeed_scheduler_group_allocator_benchmark"
@@ -93,6 +94,9 @@ GDS_TIERED_EVICTION_FUNCTION = "tokenspeed::PlanTieredDeviceEviction("
 GDS_RECOVERY_FUNCTIONS = (GDS_EVICTION_FUNCTION,)
 GDS_INTERVALS_FUNCTIONS = ("tokenspeed::benchmark::RunGdsIntervalsStep(",)
 HYBRID_POLICY_FUNCTIONS = ("tokenspeed::benchmark::RunHybridPolicyStep(",)
+HYBRID_CHAIN_EVICTION_FUNCTIONS = (
+    "tokenspeed::benchmark::RunHybridChainEvictionStep(",
+)
 FORWARD_BATCH_FUNCTIONS = ("tokenspeed::benchmark::BuildForwardBatchStep(",)
 BLOCK_POOL_ACQUIRE_FUNCTION = "tokenspeed::benchmark::RunBlockPoolAcquireStep("
 BLOCK_POOL_RELEASE_FUNCTION = "tokenspeed::benchmark::RunBlockPoolReleaseStep("
@@ -127,6 +131,10 @@ GDS_INTERVALS_METRICS: tuple[tuple[str, str | None], ...] = (
 HYBRID_POLICY_METRICS: tuple[tuple[str, str | None], ...] = (
     ("step", None),
     ("gds", GDS_EVICTION_FUNCTION),
+)
+HYBRID_CHAIN_EVICTION_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("step", None),
+    ("admit", ADMIT_FUNCTION),
 )
 FORWARD_BATCH_METRICS: tuple[tuple[str, str | None], ...] = (("build", None),)
 BLOCK_POOL_METRICS: tuple[tuple[str, str | None], ...] = (
@@ -242,6 +250,9 @@ class InstructionCase:
                 str(samples),
                 kv_blocks,
             ]
+        if self.binary == HYBRID_CHAIN_EVICTION:
+            # MODE CHAIN_PAGES EVICT_PAGES WARMUPS REPEATS.
+            return [str(bin_dir / self.binary), *self.args, "0", str(samples)]
         if self.binary in (FORWARD_BATCH, BLOCK_POOL, GROUP_ALLOCATOR):
             # Fixed workload args followed by sample/repeat count.
             return [str(bin_dir / self.binary), *self.args, str(samples)]
@@ -505,6 +516,24 @@ INSTRUCTION_CASES = (
         HYBRID_POLICY_METRICS,
     ),
     InstructionCase(
+        "hybrid_chain_eviction_lru_15k",
+        HYBRID_CHAIN_EVICTION,
+        ("hybrid_lru", "240", "200"),
+        1,
+        6,
+        HYBRID_CHAIN_EVICTION_FUNCTIONS,
+        HYBRID_CHAIN_EVICTION_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_chain_eviction_lru_150k",
+        HYBRID_CHAIN_EVICTION,
+        ("hybrid_lru", "2400", "200"),
+        1,
+        6,
+        HYBRID_CHAIN_EVICTION_FUNCTIONS,
+        HYBRID_CHAIN_EVICTION_METRICS,
+    ),
+    InstructionCase(
         "forward_batch_4k",
         FORWARD_BATCH,
         ("64", "4096"),
@@ -709,6 +738,14 @@ SCALING_CHECKS = (
         "hybrid_gds_partial_512",
         1.25,
         "hybrid GDS admission planning with partial Host mirroring stays bounded as checkpoints grow 4x",
+    ),
+    ScalingCheck(
+        "hybrid_chain_eviction_lru_vs_depth",
+        "admit",
+        "hybrid_chain_eviction_lru_15k",
+        "hybrid_chain_eviction_lru_150k",
+        1.50,
+        "write-back LRU eviction of a fixed Hybrid suffix must not scale per evicted page with chain depth",
     ),
     ScalingCheck(
         "forward_batch_vs_released_prefix",

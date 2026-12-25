@@ -32,6 +32,39 @@
 
 namespace tokenspeed {
 
+void DiskCache::ConfigureEviction() {
+    if (!store_.UsesGds() || store_.DiskPool() == nullptr) {
+        store_.Boundaries().SetDiskGdsObserver({});
+        gds_eviction_.Clear();
+        return;
+    }
+    store_.Boundaries().SetDiskGdsObserver([this](const BoundaryTree::Node& node, bool state_removed) {
+        if (state_removed) {
+            gds_eviction_.OnDiskStateRemoved(node.hash);
+        } else {
+            gds_eviction_.ObserveDiskCheckpoint(node);
+        }
+    });
+    gds_eviction_.Clear();
+    if (store_.NumStateGroups() == 0) {
+        return;
+    }
+    std::vector<const BoundaryTree::Node*> stack;
+    for (const BoundaryTree::Node* root = store_.Boundaries().FirstRoot(); root != nullptr; root = root->next_sibling) {
+        stack.push_back(root);
+    }
+    while (!stack.empty()) {
+        const BoundaryTree::Node* node = stack.back();
+        stack.pop_back();
+        if (node->StateEntries(BoundaryTree::kDisk) > 0) {
+            gds_eviction_.ObserveDiskCheckpoint(*node);
+        }
+        for (const BoundaryTree::Node* child = node->first_child; child != nullptr; child = child->next_sibling) {
+            stack.push_back(child);
+        }
+    }
+}
+
 DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocks(std::span<const std::uint32_t> group_ids,
                                                             std::span<const std::int32_t> buckets) {
     _assert(store_.DiskPool() != nullptr, "AcquireDiskBlocks requires a Disk pool");
