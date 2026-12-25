@@ -1152,6 +1152,45 @@ class TestFragmentedDuplexPlanning:
             assert (cache.executor.plan_duplex([store, load]) is None) == mapped
 
 
+@pytest.mark.parametrize("io_backend", ["kernel"])
+@pytest.mark.parametrize("host_cache", [("inkling", "kvconv", 832)], indirect=True)
+def test_duplex_density_on_mixed_layout(host_cache):
+    """Only loaded groups contribute to the density of a matched exchange."""
+    duplex = pytest.importorskip("tokenspeed_kernel.ops.kvcache.duplex")
+    cache = host_cache
+    executor = cache.executor
+    if (
+        not duplex.supports_duplex(cache.arena.buffer.device)
+        or not executor._l2_uses_kernel_transfers
+    ):
+        pytest.skip("requires CUDA batch copy and mapped Host access")
+
+    groups = executor.layout.groups
+    full = [g.group_id for g in groups].index("full_attention")
+    conv = cache.group
+
+    def exchange(group, count, parent_offset):
+        # Each group gets disjoint parents on both tiers. Host packs the
+        # checkpoints more tightly than Device, so use each tier's stride.
+        d = parent_offset * groups[group].cache_blocks_per_lcm_block + 1
+        h = parent_offset * executor.host_group_packing[group] + 1
+        store = cache.WriteBackOp(10 + group, [group] * count, d, h + count)
+        load = cache.LoadBackOp(20 + group, [group] * count, h, d)
+        store.src_pages = load.dst_pages = [list(range(d, d + count))]
+        store.dst_pages = [list(range(h + count, h + 2 * count))]
+        load.src_pages = [list(range(h, h + count))]
+        return [store, load]
+
+    # Both groups alone reach 96 MiB per direction, with 128 and 3 KiB
+    # per field respectively. Put the sparse load first in mixed plans.
+    dense = exchange(full, 192, 0)
+    sparse = exchange(conv, 8192, 384)
+    assert executor.plan_duplex(sparse) is None
+    assert executor.plan_duplex(dense) is not None
+    assert executor.plan_duplex(exchange(conv, 192, 384) + dense) is not None
+    assert executor.plan_duplex(sparse + dense) is None
+
+
 def test_duplex_density_counts_transferred_fields_in_both_directions():
     from tokenspeed.runtime.cache.l2.executor import _dense_enough_for_duplex
     from tokenspeed.runtime.cache.transfer.layout import CacheField, CacheGroupLayout
