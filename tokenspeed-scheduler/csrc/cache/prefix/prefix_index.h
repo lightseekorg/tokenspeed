@@ -1490,7 +1490,7 @@ public:
 
 private:
     struct CacheEntry {
-        explicit CacheEntry(const CacheKey& key) : key{key} {}
+        explicit CacheEntry(CacheKey key) : key{std::move(key)} {}
         ~CacheEntry() {
             if (ranked_device_member) boundary.node().DetachDeviceMember(block_ref);
         }
@@ -1827,7 +1827,12 @@ private:
         return *cache_entries_by_pool_.emplace_back(&pool, std::move(entries)).second;
     }
     CacheEntries* findCacheEntries(const BlockPool& pool) {
-        return const_cast<CacheEntries*>(std::as_const(*this).findCacheEntries(pool));
+        for (const auto& [owner, cache_index] : cache_entries_by_pool_) {
+            if (owner == &pool) {
+                return cache_index.get();
+            }
+        }
+        return nullptr;
     }
     const CacheEntries* findCacheEntries(const BlockPool& pool) const {
         for (const auto& [owner, cache_index] : cache_entries_by_pool_) {

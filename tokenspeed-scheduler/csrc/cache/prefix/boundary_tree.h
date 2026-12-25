@@ -185,8 +185,8 @@ public:
     using DeviceOrder = std::pmr::map<DeviceRank, DeviceSegment>;
 
     struct Node {
-        Node(const ContentHash& hash, BoundaryTree& tree)
-            : hash{hash},
+        Node(ContentHash hash, BoundaryTree& tree)
+            : hash{std::move(hash)},
               device_segment_{tree.device_ranking_ ? tree.device_ranking_->order.end() : DeviceOrder::iterator{}},
               tree_{&tree} {}
 

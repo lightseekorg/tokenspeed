@@ -337,7 +337,7 @@ struct GdsRankWorker::MirrorState {
     std::uint64_t disk_route_losses{0};
     std::size_t disk_only_broken_count{0};
 
-    explicit MirrorState(const GdsRankConfig& config) : cfg{config} {
+    explicit MirrorState(GdsRankConfig config) : cfg{std::move(config)} {
         _assert(cfg.group_is_state.size() == cfg.num_groups, "GdsRankConfig::group_is_state size mismatch");
         _assert(cfg.group_is_prefix_closed.size() == cfg.num_groups,
                 "GdsRankConfig::group_is_prefix_closed size mismatch");

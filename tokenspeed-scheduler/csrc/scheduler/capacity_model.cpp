@@ -25,6 +25,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 #include "cache/coordinator/cache_coordinator.h"
 #include "cache/prefix/prefix_matcher.h"
@@ -48,7 +49,7 @@ constexpr std::int64_t kStateLiveBlocksPerRequest = 1;
 
 }  // namespace
 
-CapacityModel::CapacityModel(const SchedulerConfig& config) : config_{config} {
+CapacityModel::CapacityModel(SchedulerConfig config) : config_{std::move(config)} {
     config_.ValidateCapacityInputs();
     const std::vector<CacheGroupSpec> specs = MakeSpecsFromConfig(config_);
     groups_.reserve(specs.size());

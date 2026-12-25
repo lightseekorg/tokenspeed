@@ -18,14 +18,25 @@
 # google-*: the Google style checks that catch bugs or ambiguity, not layout
 # (clang-format owns layout, and the code base does not brace every if).
 #
+# cppcoreguidelines-pro-type-const-cast: disallow casting away const.
+#
 # cppcoreguidelines-pro-type-member-init: require constructors and local
 # aggregate objects to initialize scalar and pointer members (IgnoreArrays: true
 # avoids forcing zero-fill on large C-style stack and member scratch arrays).
 #
-# readability-isolate-declaration: keep one variable per declaration in
-# production code (csrc/ and bindings/) so type qualifiers, pointers, and
-# initializers stay unambiguous. Enforces function-scope declarations; tests
-# opt out in tests/.clang-tidy.
+# misc-definitions-in-headers, misc-redundant-expression: catch ODR violations
+# in headers and copy-paste redundant expressions.
+#
+# modernize-pass-by-value, modernize-use-override: move owned constructor
+# arguments cleanly and require explicit override on virtual overrides.
+#
+# readability-*:
+# - container-size-empty, duplicate-include, redundant-control-flow: simple
+#   idiom and dead-code cleanups with zero false positives.
+# - isolate-declaration: keep one variable per declaration in production code
+#   (csrc/ and bindings/) so type qualifiers, pointers, and initializers stay
+#   unambiguous. Enforces function-scope declarations; tests opt out in
+#   tests/.clang-tidy.
 #
 # performance-*: catch accidental copies and defeated moves on hot scheduler
 # and cache paths, minus checks that add layout or formatting noise:
@@ -47,12 +58,20 @@ Checks: >-
   -bugprone-narrowing-conversions,
   -bugprone-exception-escape,
   -bugprone-branch-clone,
+  cppcoreguidelines-pro-type-const-cast,
   cppcoreguidelines-pro-type-member-init,
+  misc-definitions-in-headers,
+  misc-redundant-expression,
+  modernize-pass-by-value,
+  modernize-use-override,
   performance-*,
   -performance-avoid-endl,
   -performance-enum-size,
   -performance-inefficient-string-concatenation,
+  readability-container-size-empty,
+  readability-duplicate-include,
   readability-isolate-declaration,
+  readability-redundant-control-flow,
   google-build-explicit-make-pair,
   google-build-namespaces,
   google-build-using-namespace,
