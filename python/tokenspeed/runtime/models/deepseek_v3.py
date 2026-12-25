@@ -2119,7 +2119,10 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer["PretrainedConfig"]):
         if self.defers_moe_combine(hidden_states.shape[0], ctx):
             hidden_states = self.comm_manager.pre_mlp_comm(hidden_states, ctx)
             return self.mlp.forward_deferred_combine(
-                hidden_states, num_global_tokens, max_num_tokens_per_gpu
+                hidden_states,
+                num_global_tokens,
+                max_num_tokens_per_gpu,
+                shared_input_fp8=input_fp8,
             )
         return super().forward_mlp(
             hidden_states,

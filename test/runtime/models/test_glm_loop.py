@@ -71,6 +71,7 @@ from tokenspeed.runtime.layers.attention.registry import (
     _resolve_attn_side,
     _resolve_cache_family,
 )
+from tokenspeed.runtime.layers.deferred_moe_combine import DeferredMoECombine
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.layers.quantization.fp8 import Mxfp8Config
 from tokenspeed.runtime.layers.quantization.utils import block_dequant
@@ -2552,14 +2553,24 @@ def test_draft_attention_matches_the_regular_block(
         )
 
 
+def _combined(hidden):
+    """The rows of an MLP output, whose routes the tests keep at zero."""
+    return hidden.shared_outputs if isinstance(hidden, DeferredMoECombine) else hidden
+
+
 class _Group32Comm:
-    """Norms whose fused form also hands over quantized rows."""
+    """Norms whose fused form also hands over quantized rows and combines the
+    routes a MoE block left to it."""
 
     def __init__(self, fused: bool, keeps_rows: bool = True):
         self.fused = fused
         self.keeps_rows = keeps_rows
 
+    def should_fuse(self, rows, *, ctx):
+        return self.fused
+
     def input_reduce_norm(self, hidden, residual, *, ctx):
+        hidden = _combined(hidden)
         return hidden + 1, hidden
 
     def post_attn_reduce_norm(self, hidden, residual, ctx):
@@ -2586,6 +2597,74 @@ class _Group32Comm:
         return 1, 1
 
 
+def _decode_ctx():
+    return SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        attn_backend=SimpleNamespace(
+            sparse_topk=SimpleNamespace(prefill=None, decode=None)
+        ),
+        draft_narrowing=None,
+    )
+
+
+def _no_ffn_launches(monkeypatch):
+    from tokenspeed.runtime.models import glm_loop_monokernel as mk
+
+    monkeypatch.setattr(
+        mk.GlmLoopMonokernelDecoderLayer, "ffn_serves", lambda *args: False
+    )
+
+
+def _stub_step(monkeypatch, model, layers, fused, *, cycles):
+    """Leave of ``model``'s step and ``layers`` the loop, the layers and the
+    MLPs. Returns two lists a step fills: the (rows, scales) each gate/up
+    projection reads, and one entry for each monokernel FFN launch."""
+    from tokenspeed.runtime.models import glm_loop_monokernel as mk
+
+    reads, launches = [], []
+
+    def gate_up(rows, block_scale=None, output_dtype=None):
+        reads.append((rows, block_scale))
+        return rows, None
+
+    def experts(hidden_states, defer_topk_reduce=False, **_):
+        if not defer_topk_reduce:
+            return 0
+        return hidden_states.new_zeros(len(hidden_states) * 8, 2)
+
+    def attend(attn, positions=None, hidden_states=None, *_, **__):
+        return hidden_states * 2
+
+    layer_cls = mk.GlmLoopMonokernelDecoderLayer
+    monkeypatch.setattr(
+        layer_cls, "launch_ffn", lambda self, rows: launches.append(1) or rows
+    )
+    attn_cls = mk.GlmLoopMonokernelAttention
+    monkeypatch.setattr(attn_cls, "forward", attend)
+    monkeypatch.setattr(attn_cls, "forward_repeat", attend)
+    monkeypatch.setattr(
+        glm_loop.GlmLoopModel,
+        "_cross_loop_boundary",
+        lambda self, producer, consumer, hidden, *_: (_combined(hidden),) * 3,
+    )
+    monkeypatch.setattr(glm_loop, "_loop_window", lambda *args: None)
+    model.loop_gates = torch.nn.ModuleList(
+        torch.nn.Linear(2, 1, bias=False, dtype=torch.bfloat16) for _ in range(cycles)
+    )
+    for layer in layers:
+        layer.comm_manager = _Group32Comm(fused)
+        mlp = layer.mlp
+        if layer.is_moe_layer:
+            monkeypatch.setattr(mlp, "route", lambda rows: (None, None))
+            monkeypatch.setattr(mlp.experts, "forward", experts)
+            mlp = mlp.shared_experts
+        monkeypatch.setattr(mlp.gate_up_proj, "forward", gate_up)
+        monkeypatch.setattr(
+            mlp.down_proj, "forward_with_activation", lambda x, act: (x, None)
+        )
+    return reads, launches
+
+
 @pytest.mark.skipif(not current_platform().is_cdna4, reason="selected on gfx950")
 @pytest.mark.parametrize("fused", [True, False])
 @pytest.mark.parametrize("monokernel", [True, False])
@@ -2597,67 +2676,61 @@ def test_gate_up_takes_the_norms_rows_on_every_visit(
     and MLPs. Every visit's (shared expert's) gate/up projection reads the rows
     its norm quantized, unless a monokernel launch runs the MoE block or no
     fused norm ran."""
-    from tokenspeed.runtime.models import glm_loop_monokernel as mk
-
     target.post_quant_warmup()
-    model = target.model
-    reads, launches = [], []
-
-    def gate_up(rows, block_scale=None, output_dtype=None):
-        reads.append((rows, block_scale))
-        return rows, None
-
-    def attend(attn, positions=None, hidden_states=None, *_, **__):
-        return hidden_states * 2
-
-    layer_cls = mk.GlmLoopMonokernelDecoderLayer
     if not monokernel:
-        monkeypatch.setattr(layer_cls, "ffn_serves", lambda *args: False)
-    monkeypatch.setattr(
-        layer_cls, "launch_ffn", lambda self, rows: launches.append(1) or rows
-    )
-    attn_cls = mk.GlmLoopMonokernelAttention
-    monkeypatch.setattr(attn_cls, "forward", attend)
-    monkeypatch.setattr(attn_cls, "forward_repeat", attend)
-    monkeypatch.setattr(
-        glm_loop.GlmLoopModel,
-        "_cross_loop_boundary",
-        lambda self, producer, consumer, hidden, *_: (hidden, hidden, hidden),
-    )
-    monkeypatch.setattr(glm_loop, "_loop_window", lambda *args: None)
-    model.loop_gates = torch.nn.ModuleList(
-        torch.nn.Linear(2, 1, bias=False) for _ in range(3)
-    )
-    for layer in model.layers:
-        layer.comm_manager = _Group32Comm(fused)
-        mlp = layer.mlp
-        if layer.is_moe_layer:
-            monkeypatch.setattr(mlp, "route", lambda rows: (None, None))
-            monkeypatch.setattr(mlp.experts, "forward", lambda hidden_states, **_: 0)
-            mlp = mlp.shared_experts
-        monkeypatch.setattr(mlp.gate_up_proj, "forward", gate_up)
-        monkeypatch.setattr(
-            mlp.down_proj, "forward_with_activation", lambda x, act: (x, None)
-        )
+        _no_ffn_launches(monkeypatch)
+    model = target.model
+    reads, launches = _stub_step(monkeypatch, model, [*model.layers], fused, cycles=3)
 
     dense, moe = 1, 3 + 1  # the prelude; three passes of the core and the coda
     for requests in range(1, 33):
         rows = 4 * requests
-        ctx = SimpleNamespace(
-            forward_mode=ForwardMode.DECODE,
-            attn_backend=SimpleNamespace(
-                sparse_topk=SimpleNamespace(prefill=None, decode=None)
-            ),
-            draft_narrowing=None,
-        )
         reads.clear()
         launches.clear()
-        hidden = torch.randn(rows, 2)
-        model(None, torch.zeros(rows), ctx, input_embeds=hidden)
+        hidden = torch.randn(rows, 2, dtype=torch.bfloat16)
+        model(None, torch.zeros(rows), _decode_ctx(), input_embeds=hidden)
         launched = moe if monokernel and rows <= 16 else 0
         assert len(launches) == launched
         assert len(reads) == dense + moe - launched
         assert all((scale is not None) == fused for _, scale in reads)
+
+
+@pytest.mark.skipif(not current_platform().is_cdna4, reason="selected on gfx950")
+@pytest.mark.parametrize("rows", [4, 64, 128])
+@torch.no_grad()
+def test_a_whole_step_leaves_no_gate_up_quantization(target, draft, monkeypatch, rows):
+    """The checkpoint's layer counts without monokernel launches: 106 target
+    visits, 103 of them MoE blocks that leave their combine to the next norm,
+    and three draft steps. No gate/up projection quantizes its rows itself."""
+    target.post_quant_warmup()
+    _no_ffn_launches(monkeypatch)
+    model, draft_layer = target.model, draft[1].model.decoder
+    dense, core, coda = model.layers
+    layers = [dense, core, coda, draft_layer]
+    reads, launches = _stub_step(monkeypatch, model, layers, True, cycles=2)
+    model.layers = torch.nn.ModuleList(
+        [dense] * 3 + [core] * 23 + [core] * 28 + [coda] * 24
+    )
+    model.core_start, model.core_end = 26, 54
+
+    ctx, deferred = _decode_ctx(), 0
+    serve = type(core.mlp).forward_deferred_combine
+
+    def forward_deferred_combine(*args, **kwargs):
+        nonlocal deferred
+        deferred += 1
+        return serve(*args, **kwargs)
+
+    monkeypatch.setattr(
+        type(core.mlp), "forward_deferred_combine", forward_deferred_combine
+    )
+    hidden = torch.randn(rows, 2, dtype=torch.bfloat16)
+    model(None, torch.zeros(rows), ctx, input_embeds=hidden)
+    for _ in range(3):
+        draft_layer.norm_and_mlp(hidden, hidden, ctx)
+    assert not launches and deferred == 103 + 3
+    assert len(reads) == 106 + 3
+    assert sum(scales is None for _, scales in reads) == 0
 
 
 @pytest.mark.skipif(not current_platform().is_cdna4, reason="selected on gfx950")
