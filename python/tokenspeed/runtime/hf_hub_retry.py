@@ -18,11 +18,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Retry helper for Hugging Face Hub rate limits, server errors and connect timeouts.
+"""Retry helper for model Hub rate limits, server errors and connect timeouts.
 
-Keep this module free of tokenspeed imports and heavy dependencies so every
-entry point (CLI, scheduler, config/tokenizer loading, tests) can use it
-without pulling in the runtime stack.
+Keep this module free of the runtime stack and heavy dependencies; it imports
+only ``httpx`` and the lightweight model Hub adapter, so CLI, scheduler,
+config/tokenizer loading, and tests can use it everywhere.
 """
 
 import logging
@@ -32,7 +32,8 @@ from collections.abc import Callable
 from typing import TypeVar
 
 import httpx
-from huggingface_hub.utils import HfHubHTTPError, LocalEntryNotFoundError
+
+from tokenspeed.runtime import model_hub
 
 logger = logging.getLogger(__name__)
 
@@ -69,27 +70,24 @@ def call_with_hf_rate_limit_retry(description: str, call: Callable[[], _T]) -> _
         _T: The result of ``call``.
 
     Raises:
-        HfHubHTTPError: Immediately for a non-retryable hub error, or once
-            waiting again would exceed ``HF_RATE_LIMIT_RETRY_BUDGET_S``.
-        httpx.ConnectTimeout: Once the retry budget is exhausted.
-        LocalEntryNotFoundError: Immediately if the file is not cached and no
-            retryable error caused the lookup to fail, or once the retry
-            budget is exhausted.
+        The original error immediately for a non-retryable hub failure, or
+        once waiting again would exceed ``HF_RATE_LIMIT_RETRY_BUDGET_S``.
     """
     waited_s = 0.0
     attempt = 0
     while True:
         try:
             return call()
-        except (HfHubHTTPError, LocalEntryNotFoundError, httpx.ConnectTimeout) as exc:
-            # On a cache miss, hf_hub_download and snapshot_download wrap the
-            # network error in LocalEntryNotFoundError. Classify its cause.
-            error = exc.__cause__ if isinstance(exc, LocalEntryNotFoundError) else exc
+        except Exception as exc:
+            # On a cache miss, download helpers wrap the network error in a
+            # cache-miss error. Classify its cause, and accept both the current
+            # backend's error types and plain httpx errors.
+            error = model_hub.cache_miss_cause(exc) or exc
             if isinstance(error, httpx.ConnectTimeout):
                 reason = "connection timeout"
                 retry_after_s = None
-            elif isinstance(error, HfHubHTTPError):
-                response = error.response
+            else:
+                response = model_hub.http_response(error)
                 if response is None or response.status_code not in (
                     429,
                     500,
@@ -100,8 +98,6 @@ def call_with_hf_rate_limit_retry(description: str, call: Callable[[], _T]) -> _
                     raise
                 reason = str(response.status_code)
                 retry_after_s = _retry_after_s(response)
-            else:
-                raise
             delay_s = (
                 retry_after_s
                 if retry_after_s is not None
