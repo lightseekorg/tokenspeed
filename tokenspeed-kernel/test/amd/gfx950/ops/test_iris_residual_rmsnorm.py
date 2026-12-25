@@ -259,6 +259,68 @@ def _moe_combine(route_outputs, route_weights, shared_outputs):
     )
 
 
+def _weighted_routes(rank, rows, nonfinite, device):
+    """Route rows that carry their weights, and a shared expert's rows: random
+    values beside the zeros of both signs, denormals and exact cancellations
+    whose sign a second rounding could change. Rank 1 adds nothing, and the
+    first row of the others has no local route. ``nonfinite`` puts NaN and
+    infinities of both signs into the last row."""
+    g = torch.Generator(device=device).manual_seed(1000 * rank + rows)
+    # Zeros, the smallest and largest denormal, the smallest normal, 1, 2**-24.
+    bits = [0x0000, 0x0001, 0x007F, 0x0080, 0x3F80, 0x3380]
+    special = torch.tensor(bits + [b - 0x8000 for b in bits], device=device)
+    special = special.to(torch.int16).view(torch.bfloat16)
+
+    def draw(count):
+        shape = (count, MOE_HIDDEN)
+        values = torch.randn(shape, device=device, generator=g).bfloat16()
+        picks = torch.randint(len(special), shape, device=device, generator=g)
+        # Three of four columns, so that some sums hold only special values.
+        return torch.where(
+            torch.arange(MOE_HIDDEN, device=device) % 4 > 0, special[picks], values
+        )
+
+    routes, shared = draw(rows * MOE_TOP_K), draw(rows)
+    routes[:MOE_TOP_K] = 0
+    if rank == 1:
+        routes.zero_()
+        shared.zero_()
+    if nonfinite:
+        # Alone, in two slots, against the shared expert and across ranks.
+        last = routes[-MOE_TOP_K:]
+        last[2, 0::64] = torch.nan
+        last[3, 1::64] = torch.inf
+        last[5, 2::64] = -torch.inf
+        last[3, 3::64], last[5, 3::64] = torch.inf, -torch.inf
+        last[7, 4::64], shared[-1, 4::64] = -torch.inf, torch.inf
+        shared[-1, 5::64] = torch.nan
+        last[0, 6::64] = torch.inf if rank % 2 else -torch.inf
+    return routes, torch.ones(rows, MOE_TOP_K, device=device), shared
+
+
+def _assert_same_bits(got, want):
+    """Equal bits, and NaN in the same places (their payloads may differ)."""
+    nan = want.isnan()
+    assert torch.equal(got.isnan(), nan)
+    assert torch.equal(got.view(torch.int16)[~nan], want.view(torch.int16)[~nan])
+
+
+def _fold_and_add(route_outputs, shared_outputs):
+    """The two launches that the fused combine of weighted rows replaces."""
+    from tokenspeed_kernel.ops.moe._triton.block_scaled import _fold_routes
+
+    rows = shared_outputs.shape[0]
+    folded = _fold_routes(
+        route_outputs,
+        None,
+        torch.zeros((rows, MOE_TOP_K), device=route_outputs.device, dtype=torch.int32),
+        expert_start=0,
+        num_experts=1,
+        fold_into=None,
+    )
+    return torch.add(folded.squeeze(1), shared_outputs)
+
+
 def _check_moe_combine_across_gpus(rank, world_size, device):
     """The folded finalize on real peers: bitwise the finalize launch, then
     the plain fused reduction, with every mailbox word restored."""
@@ -287,6 +349,21 @@ def _check_moe_combine_across_gpus(rank, world_size, device):
             unfused = state.run(_moe_combine(*routes), residual, weight, EPS)
             for got, want in zip(fused, unfused, strict=True):
                 assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    for rows in range(1, MAX_ROWS + 1):
+        nonfinite = rows % 2 == 0
+        routes, unit, shared = _weighted_routes(rank, rows, nonfinite, device)
+        partial = _fold_and_add(routes, shared)
+        assert bool(partial.isnan().any()) == nonfinite
+        # A loop boundary finalizes in one launch of its own.
+        _assert_same_bits(_moe_combine(routes, unit, shared), partial)
+        for scale in (1.0, 0.0):
+            residual = scale * torch.randn(rows, MOE_HIDDEN, device=device)
+            residual = residual.bfloat16()
+            dist.broadcast(residual, 0)
+            fused = state.run_moe_combine(routes, unit, shared, residual, weight, EPS)
+            unfused = state.run(partial, residual, weight, EPS)
+            for got, want in zip(fused, unfused, strict=True):
+                _assert_same_bits(got, want)
     torch.cuda.synchronize()
     for mailbox in (state.scatter, state.gather):
         assert torch.all(mailbox.view(torch.int32) == -(1 << 31))

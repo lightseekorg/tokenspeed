@@ -1234,6 +1234,14 @@ def target(monkeypatch):
     return model
 
 
+def test_decode_rows_leave_the_moe_combine_to_the_next_norm(target):
+    mlp = target.model.layers[1].mlp
+    assert mlp.shared_experts is not None
+    # Four verify rows for each of 32 requests is the largest decode batch.
+    served = [mlp.defers_combine(rows) for rows in (0, 1, 128, 129)]
+    assert served == [False, True, True, False]
+
+
 @pytest.mark.parametrize("mega_moe", [False, True])
 def test_router_logits_are_fp32_on_both_moe_routes(target, monkeypatch, mega_moe):
     layer = target.model.layers[1]
@@ -2556,6 +2564,9 @@ class CpuComm:
 
     def pre_mlp_comm(self, x, ctx):
         return x + 1
+
+    def should_fuse(self, num_tokens, *, ctx):
+        return False
 
     def post_mlp_fused(self, x, residual, ctx):
         return x + 3, residual

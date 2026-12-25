@@ -48,6 +48,10 @@ from tokenspeed.runtime.layers.moe.topk import (
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
+# Largest batch whose weighted slot rows go to the fused all-reduce: one launch
+# of its row-owned kernel. Larger batches keep the experts' own fold.
+_SLOT_ROWS_MAX_TOKENS = 128
+
 
 class MoEBlockFusion(enum.Enum):
     """A kernel that fuses steps of the MoE block."""
@@ -121,19 +125,25 @@ class MoEBlock(nn.Module):
         # which also drops ``shared_experts``.
         self.shared_expert_fused = False
         self.combine_in_allreduce = MoEBlockFusion.COMBINE_IN_ALLREDUCE in fusions
-        # The unit weights of the one-route combine that adds a separate
-        # shared expert in the fused all-reduce, for the rows that fusion
-        # takes (``--comm-fusion-max-num-tokens``); None without it.
-        shared_add_rows = global_server_args_dict["comm_fusion_max_num_tokens"]
+        # Whether the experts leave their weighted slot rows to that kernel.
+        self.defers_slot_rows = (
+            self.combine_in_allreduce and experts.supports_defer_topk_reduce
+        )
+        # The unit weights of a combine whose routes already carry theirs, for
+        # the rows it takes: the experts' slot rows, or their finalized output
+        # as one route beside a separate shared expert (the rows of
+        # ``--comm-fusion-max-num-tokens``). None without either.
+        unit_shape = (0, 1)
+        if self.defers_slot_rows:
+            unit_shape = (_SLOT_ROWS_MAX_TOKENS, experts.top_k)
+        elif (
+            MoEBlockFusion.SHARED_ADD_IN_ALLREDUCE in fusions
+            and shared_experts is not None
+        ):
+            unit_shape = (global_server_args_dict["comm_fusion_max_num_tokens"], 1)
         self.register_buffer(
             "unit_route_weights",
-            (
-                torch.ones((shared_add_rows, 1), dtype=torch.float32)
-                if MoEBlockFusion.SHARED_ADD_IN_ALLREDUCE in fusions
-                and shared_experts is not None
-                and shared_add_rows > 0
-                else None
-            ),
+            torch.ones(unit_shape, dtype=torch.float32) if unit_shape[0] > 0 else None,
             persistent=False,
         )
 
@@ -251,11 +261,13 @@ class MoEBlock(nn.Module):
         (``MoELayer.deferred_finalize_is_slot_sum``), and needs the shared
         expert, if any, inside the routed launch. A separate shared expert's
         add runs there instead (``SHARED_ADD_IN_ALLREDUCE``) where the block
-        adds it to the routed output itself, not in a fused finalize.
+        adds it to the routed output itself, not in a fused finalize. Experts
+        that leave weighted slot rows (``MoELayer.supports_defer_topk_reduce``)
+        defer with or without a separate shared expert, at decode batch sizes.
         """
         if num_tokens <= 0:
             return False
-        if self.shared_experts is not None:
+        if self.defers_slot_rows or self.shared_experts is not None:
             return (
                 self.unit_route_weights is not None
                 and num_tokens <= self.unit_route_weights.shape[0]
@@ -289,8 +301,8 @@ class MoEBlock(nn.Module):
         finalizes the experts' deferred routes as it reads them. Requires
         ``defers_combine``.
         """
-        if self.shared_experts is not None:
-            return self._deferred_shared_add(
+        if self.unit_route_weights is not None:
+            return self._deferred_unit_routes(
                 hidden_states, num_global_tokens, max_num_tokens_per_gpu
             )
         topk_output, routing_prepared = self.route(hidden_states)
@@ -318,16 +330,25 @@ class MoEBlock(nn.Module):
             ),
         )
 
-    def _deferred_shared_add(
+    def _deferred_unit_routes(
         self,
         hidden_states: torch.Tensor,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
     ) -> DeferredMoECombine:
-        """The routed experts' finalized output and the separate shared
-        expert's, for the fused all-reduce to add as one route of weight 1:
-        ``BF16(routed * 1)`` is the routed row, and adding the shared row in
-        FP32 and rounding once is the block's own BF16 add."""
+        """Routed rows that need no weight and the separate shared expert's,
+        if any, for the fused all-reduce to add with weight 1.
+
+        ``BF16(row * 1)`` is the row. The experts' slot rows sum to their own
+        fold, rounded once before the shared row; their finalized output is
+        one route. Adding the shared row in FP32 and rounding once is the
+        block's own BF16 add.
+        """
+        finalize = (
+            {"defer_topk_reduce": True}
+            if self.defers_slot_rows
+            else {"do_finalize": True, "out": None}
+        )
         with self.stream_fork.scope(
             enable=get_is_cuda_graph_phase(), overlap=get_is_capture_mode()
         ) as fork:
@@ -337,13 +358,14 @@ class MoEBlock(nn.Module):
                 topk_output=topk_output,
                 num_global_tokens=num_global_tokens,
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
-                do_finalize=True,
                 routing_prepared=routing_prepared,
-                out=None,
                 routing_staged=False,
+                **finalize,
             )
+            shared_output = None
             with fork.branch():
-                shared_output = self.shared_experts(hidden_states)
+                if self.shared_experts is not None:
+                    shared_output = self.shared_experts(hidden_states)
         return DeferredMoECombine(
             route_outputs=routed_output,
             route_weights=self.unit_route_weights[: hidden_states.shape[0]],
