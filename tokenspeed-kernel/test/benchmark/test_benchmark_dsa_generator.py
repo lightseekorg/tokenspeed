@@ -618,7 +618,7 @@ def test_indexer_config_derives_kimi_k31_geometry() -> None:
     [
         ({"model_profile": "glm53_flash_tp4"}, "model_profile"),
         ({"index_k_format": "bf16"}, "index_k_format"),
-        ({"kv_cache_dtype": "bfloat16"}, "kv_cache_dtype"),
+        ({"kv_cache_dtype": "float16"}, "kv_cache_dtype"),
         ({"validation": {"runs": 1}}, "not implemented"),
     ],
 )
@@ -705,7 +705,7 @@ def test_indexer_spread_slots_stay_in_each_rows_history() -> None:
 def _capture_generator_selection(monkeypatch, mode, prepare, config, shape):
     captured = {}
 
-    def capture(_request, _platform, selected_mode, signature, traits):
+    def capture(_request, _platform, selected_mode, signature, traits, *_features):
         captured.update(mode=selected_mode, signature=signature, traits=traits)
         raise RuntimeError("selection captured")
 

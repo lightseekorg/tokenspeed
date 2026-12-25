@@ -300,6 +300,7 @@ def _dense_mm_traits(
         "k": K,
         "a_inner_stride_one": True,
         "b_inner_stride_one": True,
+        "b_layout": "NK",
         "out_dtype": out_dtype,
     }
 
@@ -309,6 +310,7 @@ def _prepare_dense_gemm(
     platform: PlatformInfo,
     *,
     dtype: torch.dtype,
+    out_dtype: torch.dtype,
     shape: dict[str, int],
     traits: dict[str, object],
     input_traits: dict[str, object],
@@ -343,9 +345,10 @@ def _prepare_dense_gemm(
         kernel: Callable[..., object],
         kernel_spec: KernelSpec,
     ) -> Callable[[], torch.Tensor]:
-        out = torch.empty(out_shape, dtype=dtype, device=inputs["A"].device)
+        out = torch.empty(out_shape, dtype=out_dtype, device=inputs["A"].device)
         call_kwargs = dict(inputs)
         call_kwargs["out"] = out
+        call_kwargs["out_dtype"] = out_dtype
 
         def invoke() -> torch.Tensor:
             result = kernel(**call_kwargs)
@@ -445,6 +448,7 @@ def prepare_dense_bmm(
         request,
         platform,
         dtype=dtype,
+        out_dtype=dtype,
         shape={"batch": batch, "M": M, "N": N, "K": K},
         traits=_bmm_traits(batch, M, N, K, dtype),
         input_traits={"b_n_stride_one": frozenset({True})},
@@ -461,10 +465,11 @@ def prepare_dense_mm(
     """Prepare a dense BF16 GEMM registration benchmark.
 
     The case computes ``A @ B.T`` from K-contiguous ``A[M, K]`` and
-    ``B[N, K]`` into a caller-owned ``out[M, N]``.
+    ``B[N, K]`` into a caller-owned ``out[M, N]`` of ``out_dtype``, which is
+    ``dtype`` unless the case names ``"float32"``.
     """
 
-    allowed = {"M", "N", "K", "quant", "dtype", "validation"}
+    allowed = {"M", "N", "K", "quant", "dtype", "out_dtype", "validation"}
     unknown = sorted(set(request.parameters) - allowed)
     if unknown:
         raise BenchmarkCaseError(
@@ -481,6 +486,8 @@ def prepare_dense_mm(
             "Dense gemm.mm requires quant='none'",
         )
     dtype = _parse_dtype(request.parameters.get("dtype"))
+    out_name = request.parameters.get("out_dtype", "bfloat16")
+    out_dtype = torch.float32 if out_name == "float32" else _parse_dtype(out_name)
     validation_config = _parse_validation(
         request.parameters.get("validation"),
         dtype=dtype,
@@ -492,6 +499,7 @@ def prepare_dense_mm(
         "K": K,
         "quant": "none",
         "dtype": "bfloat16",
+        "out_dtype": out_name,
         "a_layout": "MK",
         "b_layout": "NK",
         "out_layout": "MN",
@@ -503,8 +511,9 @@ def prepare_dense_mm(
         request,
         platform,
         dtype=dtype,
+        out_dtype=out_dtype,
         shape={"M": M, "N": N, "K": K},
-        traits=_dense_mm_traits(M, N, K, dtype),
+        traits=_dense_mm_traits(M, N, K, out_dtype),
         input_traits={"a_layout": "MK", "b_layout": "NK"},
         out_shape=(M, N),
         normalized_parameters=normalized_parameters,

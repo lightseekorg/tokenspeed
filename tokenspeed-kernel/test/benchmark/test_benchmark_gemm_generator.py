@@ -359,10 +359,12 @@ def test_mm_requires_explicit_quant(mi350_platform):
     assert raised.value.status is BenchmarkStatus.INVALID_CASE
 
 
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
 def test_dense_mm_runs_through_harness_with_registered_reference(
     mi350_platform,
     fresh_registry,
     monkeypatch,
+    out_dtype,
 ):
     _ = fresh_registry
     signature = format_signature(
@@ -379,7 +381,8 @@ def test_dense_mm_runs_through_harness_with_registered_reference(
             "mnk_problem_filter": frozenset({lambda m, n, k: m % 4 == 0}),
             "a_inner_stride_one": frozenset({True}),
             "b_inner_stride_one": frozenset({True}),
-            "out_dtype": frozenset({torch.bfloat16}),
+            "b_layout": frozenset({"NK"}),
+            "out_dtype": frozenset({out_dtype}),
         },
     )
     reference_spec = KernelSpec(
@@ -389,10 +392,11 @@ def test_dense_mm_runs_through_harness_with_registered_reference(
         solution="torch",
         format_signatures=frozenset({signature}),
     )
-    out_shapes: list[tuple[int, ...]] = []
+    outs: set[tuple[tuple[int, ...], torch.dtype]] = set()
 
     def kernel(**kwargs):
-        out_shapes.append(tuple(kwargs["out"].shape))
+        assert kwargs["out_dtype"] == kwargs["out"].dtype
+        outs.add((tuple(kwargs["out"].shape), kwargs["out"].dtype))
         kwargs["out"].copy_(kwargs["A"] @ kwargs["B"].T)
         return kwargs["out"]
 
@@ -427,6 +431,7 @@ def test_dense_mm_runs_through_harness_with_registered_reference(
                 M=4,
                 N=3,
                 K=8,
+                out_dtype=str(out_dtype).removeprefix("torch."),
                 validation={"runs": 1, "atol": 0.0, "rtol": 0.0},
             ),
             registration="unit_candidate_mm",
@@ -438,7 +443,7 @@ def test_dense_mm_runs_through_harness_with_registered_reference(
     assert result.registration_name == "unit_candidate_mm"
     assert result.correctness is not None
     assert result.correctness["passed"] is True
-    assert set(out_shapes) == {(4, 3)}
+    assert outs == {((4, 3), out_dtype)}
 
 
 @pytest.mark.parametrize(
