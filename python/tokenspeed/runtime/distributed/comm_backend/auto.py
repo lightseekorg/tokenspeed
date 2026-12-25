@@ -1037,13 +1037,14 @@ class AutoBackend(CommBackend):
             state is None
             or query is None
             or query.shape[1] % 16
-            or row_score_bytes % 16
+            or rows * row_score_bytes % 16
         ):
             return super().prepare_score_gather(shape, dtype, like, group, query)
         chunk = _one_hop_score_rows(
             rows, row_score_bytes + query.shape[1], state.float_cap_bytes
         )
-        if chunk == 0:
+        # Chunked calls start scores at a row boundary, which must be 16-byte aligned.
+        if chunk == 0 or (chunk < rows and row_score_bytes % 16):
             return super().prepare_score_gather(shape, dtype, like, group, query)
 
         from tokenspeed_kernel.ops.communication.cute_dsl import (
