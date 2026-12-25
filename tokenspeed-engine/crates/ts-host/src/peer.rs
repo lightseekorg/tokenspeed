@@ -23,6 +23,8 @@
 //! bootstrap's `PeerSharingSettings` (`cache/peer.py`), and the outbox the
 //! data plane reports each plan's landing fence through.
 
+mod preconnect;
+
 use std::{
     collections::HashSet,
     path::PathBuf,
@@ -96,6 +98,7 @@ pub struct Settings {
     host_bounds: Vec<i64>,
     semantic_id: Vec<u8>,
     source_role: String,
+    preconnect: bool,
 }
 
 fn micros(seconds: f64) -> i64 {
@@ -153,6 +156,7 @@ impl Settings {
             host_bounds,
             semantic_id: semantic.into(),
             source_role: settings.getattr("source_role")?.extract()?,
+            preconnect: settings.getattr("preconnect")?.extract()?,
             device,
             host,
         }))
@@ -233,6 +237,7 @@ struct NativeRegistration {
     ib_device: String,
     regions: Vec<usize>,
     sessions: HashSet<String>,
+    preconnect: bool,
     push: String,
     accepts_reads: bool,
     cache_owner: Arc<dyn Send + Sync>,
@@ -261,6 +266,10 @@ fn open_fresh_session<T>(
 }
 
 impl Registration for NativeRegistration {
+    fn preconnect(&mut self, mesh: &mut Mesh, domain: &Group) -> Result<(), String> {
+        preconnect::warm(self, mesh, domain)
+    }
+
     fn release(&mut self) -> Result<(), String> {
         let mut engine = self.reader.0.write();
         while let Some(&address) = self.regions.last() {
@@ -532,6 +541,7 @@ pub fn start(
             ib_device: settings.ib_device,
             regions: settings.regions.iter().map(|&(a, _)| a).collect(),
             sessions: HashSet::from([engine.session_id().to_owned()]),
+            preconnect: settings.preconnect,
             push: push.name().to_owned(),
             accepts_reads: settings.source_role != "decode",
             cache_owner,
@@ -789,6 +799,7 @@ int ts_mooncake_read_pages(void* r, const char* t, const int64_t* sp, const int6
             ib_device: String::new(),
             regions: Vec::new(),
             sessions: HashSet::new(),
+            preconnect: false,
             push: "127.0.0.1:9000".into(),
             accepts_reads: true,
             cache_owner: owner.clone(),
@@ -816,6 +827,7 @@ int ts_mooncake_read_pages(void* r, const char* t, const int64_t* sp, const int6
             ib_device: String::new(),
             regions: Vec::new(),
             sessions: HashSet::new(),
+            preconnect: false,
             push: "127.0.0.1:9001".into(),
             accepts_reads: true,
             cache_owner: owner_q.clone(),
