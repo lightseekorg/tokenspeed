@@ -21,17 +21,20 @@
 """Kimi K2 model configuration.
 
 Kimi K2 checkpoints (and their Eagle3 drafts) ship a custom ``model_type`` of
-``kimi_k2`` without an ``auto_map`` entry, so ``transformers`` cannot resolve
-the config on its own. Structurally the model matches DeepSeek-V3 (MLA + MoE
-with ``sigmoid`` / ``noaux_tc`` routing), so we expose a thin subclass that
-inherits ``DeepseekV3Config`` and only overrides the registered ``model_type``.
+``kimi_k2`` without an ``auto_map`` entry. Structurally the model matches
+DeepSeek-V3 (MLA + MoE with ``sigmoid`` / ``noaux_tc`` routing), so we expose a
+thin subclass of the in-tree DeepSeek-V3 config that only overrides the
+registered ``model_type``.
 """
 
-from transformers import DeepseekV3Config
+from tokenspeed.runtime.configs.deepseek_v3_config import DeepseekV3Config
 
 
 class KimiK2Config(DeepseekV3Config):
     model_type = "kimi_k2"
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
 
 
 __all__ = ["KimiK2Config"]

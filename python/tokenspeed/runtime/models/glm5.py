@@ -141,7 +141,7 @@ from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
 
 _INDEXER_PREFILL_MAX_LOGITS_MB_ARG = "deepseek_v4_indexer_prefill_max_logits_mb"

@@ -63,7 +63,7 @@ from tokenspeed.runtime.models.llama import LlamaAttention as BaseLlamaAttention
 from tokenspeed.runtime.utils import add_prefix, get_colorful_logger
 
 if TYPE_CHECKING:
-    from transformers import LlamaConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as LlamaConfig
 
 
 logger = get_colorful_logger(__name__)
