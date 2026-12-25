@@ -196,7 +196,9 @@ def _check_mxfp8_dispatch(rank, world, top_k, hidden, experts):
     )
     local = experts // world
     for capacity in (4, 128, 300):
-        counts = [capacity if r == world - 1 else r % (capacity + 1) for r in range(world)]
+        counts = [
+            capacity if r == world - 1 else r % (capacity + 1) for r in range(world)
+        ]
 
         def routes(source):
             tokens = torch.arange(counts[source], device="cuda", dtype=torch.int32)
@@ -205,7 +207,7 @@ def _check_mxfp8_dispatch(rank, world, top_k, hidden, experts):
 
         def route_weights(source):
             row = torch.arange(1, top_k + 1, device="cuda", dtype=torch.float32)
-            bf16 = (row[None, :].expand(counts[source], top_k) / (136 + source))
+            bf16 = row[None, :].expand(counts[source], top_k) / (136 + source)
             return bf16.to(torch.bfloat16).contiguous()
 
         data, scales = _mxfp8_rows(rank, counts[rank], hidden)
@@ -217,11 +219,15 @@ def _check_mxfp8_dispatch(rank, world, top_k, hidden, experts):
         assert recv[0].shape == (world * capacity, hidden)
         assert recv[1].shape == (world * capacity, hidden // 32)
         _mxfp4_situ_prequantized_input(recv, hidden)
+        received = ((recv_ids >= rank * local) & (recv_ids < (rank + 1) * local)).any(-1)
         for source in range(world):
             src_data, src_scales = _mxfp8_rows(source, counts[source], hidden)
             src_ids = routes(source)
             mine = ((src_ids >= rank * local) & (src_ids < (rank + 1) * local)).any(-1)
-            rows = source * capacity + torch.nonzero(mine).flatten()
+            # A source's tokens for this rank arrive in token order within its block.
+            block = received[source * capacity : (source + 1) * capacity]
+            rows = source * capacity + torch.nonzero(block).flatten()
+            assert torch.equal(recv_ids[rows], src_ids[mine])
             assert torch.equal(
                 recv[0][rows].view(torch.uint8), src_data[mine].view(torch.uint8)
             )

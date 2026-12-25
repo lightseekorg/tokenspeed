@@ -538,7 +538,8 @@ def test_situ_experts_read_the_same_bytes_from_a_dispatched_pair(
 def test_padded_experts_keep_taking_bf16_rows(hidden, padded):
     """A quantized pair of the padded width would not match the moved rows."""
     w = torch.nn.Module()
-    w.hidden_size, w.hidden_size_padded = hidden, padded
+    w.hidden_size = hidden
+    w.w2_weight_scale = torch.empty(1, padded, 1, dtype=torch.uint8)
     quantizer = flashinfer_moe._mxfp4_situ_input_quantizer({}, w)
     if hidden == padded:
         assert quantizer.format == "MXFP8"
@@ -556,7 +557,9 @@ def test_situ_input_quantize_warmup_covers_every_row_count():
         flashinfer_moe._mxfp8_quantize_situ_rows(x, 3584, False)
     with assert_no_cute_compile():
         for rows in (1, 7, 585, 586, 4096):
-            flashinfer_moe._mxfp8_quantize_situ_rows(x[:1].expand(rows, -1).contiguous(), 3584, False)
+            flashinfer_moe._mxfp8_quantize_situ_rows(
+                x[:1].expand(rows, -1).contiguous(), 3584, False
+            )
 
 
 def test_situ_input_quantize_of_no_rows_is_an_empty_pair(k3_experts):
