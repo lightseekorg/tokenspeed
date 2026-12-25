@@ -126,6 +126,17 @@ def _aligned(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.clone() if tensor.data_ptr() % 16 else tensor
 
 
+def _one_hop_score_rows(rows: int, row_bytes: int, float_cap_bytes: int) -> int:
+    """Rows per one-hop call of a score gather, or 0 where NCCL's gather is faster."""
+    if not 0 < row_bytes <= float_cap_bytes:
+        return 0
+    chunk = min(rows, float_cap_bytes // row_bytes)
+    # Two one-hop calls beat NCCL's gather up to 1.75x the capacity (8 ranks).
+    if rows > 2 * chunk or rows * row_bytes > 7 * float_cap_bytes // 4:
+        return 0
+    return chunk
+
+
 class AutoBackend(CommBackend):
     """Composite backend that selects the best strategy per call."""
 
@@ -1022,18 +1033,17 @@ class AutoBackend(CommBackend):
         state = self._small_exchanges.get(group)
         rows, width = shape
         row_score_bytes = width * dtype.itemsize
-        row_bytes = row_score_bytes + (0 if query is None else query.shape[1])
-        # Two one-hop calls beat NCCL's gather up to 1.75x the capacity (measured on 8 ranks).
         if (
             state is None
             or query is None
-            or rows == 0
             or query.shape[1] % 16
             or row_score_bytes % 16
-            or not state.serves(row_bytes, floats=True)
-            or rows * row_bytes > 7 * state.float_cap_bytes // 4
-            or rows > 2 * (state.float_cap_bytes // row_bytes)
         ):
+            return super().prepare_score_gather(shape, dtype, like, group, query)
+        chunk = _one_hop_score_rows(
+            rows, row_score_bytes + query.shape[1], state.float_cap_bytes
+        )
+        if chunk == 0:
             return super().prepare_score_gather(shape, dtype, like, group, query)
 
         from tokenspeed_kernel.ops.communication.cute_dsl import (
@@ -1041,8 +1051,6 @@ class AutoBackend(CommBackend):
         )
 
         local = like.new_empty(shape, dtype=dtype)
-        # Rows one call carries; a larger gather takes two one-hop calls.
-        chunk = min(rows, state.float_cap_bytes // row_bytes)
 
         def gather():
             scores = local.new_empty((len(group), *shape))
