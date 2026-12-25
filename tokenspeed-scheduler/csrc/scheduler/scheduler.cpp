@@ -850,6 +850,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         });
         plan.With(ForwardBatch{std::move(built.forward)});
     }
+    for (const auto& page : lone_requests_.CompactedCopyDestinations()) {
+        uncommitted_state_pages_.insert(page);
+    }
     for (auto& [request, grant] : local_candidates) {
         if (request->Is<fsm::Submitted>()) {
             request->Apply(fsm::StartPeerLookupEvent{grant->lookup.lease, grant->lookup.deadline_us});
@@ -939,8 +942,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     if (!built.snapshot_stores.empty()) {
         plan.With(CacheOperation{SnapshotStoreBatch{built.snapshot_stores}});
     }
-    // The endpoints this plan's retractions published wait for the runtime's
-    // commit, which it acknowledges under one fence for the whole plan.
+    // Published pages whose Device bytes are written asynchronously by this
+    // plan (retraction state folds and lone-request compaction copies) wait
+    // for the runtime's commit, acknowledged under one fence for the whole plan.
     if (!uncommitted_state_pages_.empty()) {
         plan.state_commit_fence = next_state_commit_fence_++;
         state_commit_fences_.emplace(*plan.state_commit_fence, std::exchange(uncommitted_state_pages_, {}));

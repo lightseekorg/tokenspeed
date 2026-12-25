@@ -25,17 +25,19 @@
 
 from __future__ import annotations
 
-from typing import Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.layers.quantization import QuantizationConfig as Q
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
 
 def capture_layer_input(
@@ -63,7 +65,7 @@ def capture_layer_input(
     aux_hidden_states.append(comm_manager.gather_residual(residual, ctx).clone())
 
 
-_C = TypeVar("_C", bound=PretrainedConfig)
+_C = TypeVar("_C", bound="PretrainedConfig")
 
 
 class BaseDecoderLayer(nn.Module, Generic[_C]):

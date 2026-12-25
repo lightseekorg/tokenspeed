@@ -654,8 +654,8 @@ private:
     // being built is acknowledged. A duplicate the index kept from another
     // request holds committed state and stays readable.
     void withholdUncommittedState(const Request& request, std::int32_t state_slot, const StateCommitPages& candidates);
-    // Whether `page` of `group` is a published endpoint whose deferred decode
-    // state the runtime has not acknowledged committing yet.
+    // Whether `page` of `group` awaits an on-device fold or compaction copy
+    // acknowledged by cache::StateCommitDone.
     bool peerPagesReady(std::span<const PeerPage> pages) const;
     bool awaitsStateCommit(std::uint32_t group, std::int32_t page) const;
     // The dead checkpoints SchedulerConfig::state_checkpoint_in_forward skips
@@ -1065,11 +1065,10 @@ private:
         config_.HoldsPinnedHostStores() ? *config_.host_store_hold_max_plans : 0,
         config_.HoldsPinnedHostStores() ? *config_.host_store_hold_max_blocks : 0,
     };
-    // Decoded endpoints of deferred-decode-state groups that a retraction
-    // published while peers can pin: gathered while a plan is built, then
-    // held under that plan's state_commit_fence until the runtime
-    // acknowledges the commit (cache::StateCommitDone). No PIN exports any of
-    // them (peerPagesReady).
+    // Device pages made peer-visible by a plan's retraction state folds or
+    // lone-request compaction copies while peers can pin: gathered during
+    // planning, then held under state_commit_fence until cache::StateCommitDone.
+    // No PIN exports any of them (peerPagesReady).
     StateCommitPages uncommitted_state_pages_;
     std::map<std::uint32_t, StateCommitPages> state_commit_fences_;
     std::uint32_t next_state_commit_fence_{0};
