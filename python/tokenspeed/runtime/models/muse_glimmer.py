@@ -18,16 +18,18 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Inference for the Muse Glimmer language model.
+"""Inference for the Muse Glimmer language model and its image and video encoder.
 
 A dense decoder that mixes sliding-window layers with rotary embeddings and
 full-attention layers without position embeddings. Attention outputs pass a
 sigmoid gate, and every sublayer is normalized both before and after it runs.
+The vision tower and its adapter have Muse Spark's architecture.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
+from functools import partial
 
 import torch
 
@@ -64,7 +66,14 @@ from tokenspeed.runtime.models.base import (
     BaseTransformerModel,
 )
 from tokenspeed.runtime.models.base.decoder_layer import capture_layer_input
+from tokenspeed.runtime.models.muse_spark_vision import MuseSparkVisionTower
 from tokenspeed.runtime.models.utils import validate_attention_partition
+from tokenspeed.runtime.multimodal.embedder import EncoderSpec, MultimodalEmbedder
+from tokenspeed.runtime.multimodal.inputs import (
+    Modality,
+    MultimodalDataItem,
+    MultimodalForwardContext,
+)
 from tokenspeed.runtime.utils import add_prefix
 
 
@@ -298,7 +307,8 @@ class MuseGlimmerModel(BaseTransformerModel):
         input_deepstack_embeds: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
         # The prefill graph looks embeddings up outside the model and passes them
-        # in, so the embedding norm applies to both sources here.
+        # in, and encoder outputs arrive that way too. One norm serves tokens,
+        # images and videos, so it applies to every source here.
         if input_embeds is None:
             input_embeds = self.embed_tokens(input_ids)
         return super().forward(
@@ -326,11 +336,7 @@ _LAYER_CHECKPOINT_TENSORS = {
     "post_attention_layernorm.weight": ("pre_feedforward_layernorm.weight",),
     "mlp_output_layernorm.weight": ("post_feedforward_layernorm.weight",),
 }
-_VISION_PREFIXES = (
-    "model.vision_tower.",
-    "model.vision_adapter.",
-    "model.vision_projection.",
-)
+_VISION_PREFIX = "model.vision_"
 
 
 def checkpoint_tensors(parameter: str) -> tuple[str, ...]:
@@ -339,6 +345,13 @@ def checkpoint_tensors(parameter: str) -> tuple[str, ...]:
     Args:
         parameter: A parameter name of ``MuseGlimmerForConditionalGeneration``.
     """
+    if parameter.startswith("vision_"):
+        name = parameter.replace("vision_tower.adapter.", "vision_adapter.")
+        if ".qkv_proj." not in name:
+            return (f"model.{name}",)
+        return tuple(
+            f"model.{name.replace('.qkv_proj.', f'.{part}_proj.')}" for part in "qkv"
+        )
     if not parameter.startswith("model."):
         return (parameter,)
     name = parameter.removeprefix("model.")
@@ -373,11 +386,13 @@ class MuseGlimmerLogitsProcessor(LogitsProcessor):
 
 
 class MuseGlimmerForConditionalGeneration(BaseCausalLM):
-    """Serve the language model of a Muse Glimmer checkpoint.
+    """Serve a Muse Glimmer checkpoint under tensor and data parallelism.
 
-    Runs under tensor and data parallelism. Vision tensors are skipped, and
-    requests with images or videos are refused by the engine because the
-    architecture is not registered as multimodal.
+    Attributes:
+        vision_tower: Image and video encoder with its adapter, or None with
+            ``--language-model-only``.
+        vision_projection: Maps the adapter's rows to the decoder's width.
+        multimodal_embedder: Places encoder rows at their prompt placeholders.
     """
 
     model_cls = MuseGlimmerModel
@@ -387,7 +402,9 @@ class MuseGlimmerForConditionalGeneration(BaseCausalLM):
         self,
         config: MuseGlimmerConfig,
         mapping: Mapping,
-        quant_config: QuantizationConfig | None = None,
+        quant_config: QuantizationConfig | None,
+        is_multimodal_active: bool,
+        mm_attention_backend: str | None,
     ) -> None:
         if mapping.pp_size != 1 or mapping.attn.has_kvp or mapping.attn.has_head_tp:
             raise ValueError(
@@ -401,7 +418,100 @@ class MuseGlimmerForConditionalGeneration(BaseCausalLM):
             )
         if torch.get_default_dtype() != torch.bfloat16:
             raise ValueError("Muse Glimmer requires --dtype bfloat16")
+        if getattr(config, "encoder_only", False):
+            raise ValueError("Muse Glimmer has no encoder-only role")
         super().__init__(config=config, mapping=mapping, quant_config=quant_config)
+        self.is_multimodal_active = is_multimodal_active
+        self.vision_tower: MuseSparkVisionTower | None = None
+        self.vision_projection: RowParallelLinear | None = None
+        self.multimodal_embedder: MultimodalEmbedder | None = None
+        if not is_multimodal_active:
+            return
+        vision = mapping.vision
+        self.vision_tower = MuseSparkVisionTower(
+            raw_config=config.vision_config,
+            out_hidden_size=config.out_hidden_size,
+            projector_hidden_size=config.projector_hidden_size,
+            mapping=mapping,
+            prefix="vision_tower",
+            mm_attention_backend=mm_attention_backend,
+        )
+        self.vision_projection = RowParallelLinear(
+            config.projector_hidden_size,
+            config.hidden_size,
+            bias=False,
+            input_is_parallel=False,
+            prefix="vision_projection",
+            tp_rank=vision.tp_rank,
+            tp_size=vision.tp_size,
+            tp_group=vision.tp_group,
+        )
+        self.multimodal_embedder = MultimodalEmbedder(encoder_mapping=vision)
+
+    def encode_vision(self, items: list[MultimodalDataItem]) -> torch.Tensor:
+        """Encode images or videos into rows for the decoder's embedding norm."""
+        rows, _ = self.vision_projection(self.vision_tower(items))
+        return rows
+
+    def get_multimodal_encoder_specs(self) -> dict[Modality, EncoderSpec]:
+        if self.vision_tower is None:
+            return {}
+        return {
+            modality: EncoderSpec(
+                fn=self.encode_vision,
+                make_warmup_items=partial(
+                    self.vision_tower.make_warmup_items, modality
+                ),
+            )
+            for modality in (Modality.IMAGE, Modality.VIDEO)
+        }
+
+    @torch.no_grad()
+    def multimodal_input_embeds(
+        self,
+        input_ids: torch.Tensor,
+        ctx: ForwardContext,
+        multimodal_context: MultimodalForwardContext | None,
+    ) -> torch.Tensor | None:
+        """Token embeddings with encoder rows at their placeholders.
+
+        Returns:
+            The rows before the embedding norm, or None for a forward without
+            images or videos.
+        """
+        if (
+            multimodal_context is None
+            or not multimodal_context.has_extend_inputs()
+            or ctx.forward_mode.is_decode_or_idle()
+        ):
+            return None
+        if self.multimodal_embedder is None:
+            raise RuntimeError(
+                "Muse Glimmer received an image or video while its encoder is disabled"
+            )
+        # No encoder returns deepstack features, so there are no model kwargs.
+        input_embeds, _ = self.multimodal_embedder.apply(
+            input_ids=input_ids,
+            text_embedding=self.model.embed_tokens,
+            ctx=multimodal_context,
+            encoders=self.get_multimodal_encoder_specs(),
+            multimodal_model=self,
+        )
+        return input_embeds
+
+    def forward(
+        self,
+        ctx: ForwardContext,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        input_embeds = self.multimodal_input_embeds(
+            input_ids, ctx, kwargs.pop("multimodal_context", None)
+        )
+        if input_embeds is not None:
+            kwargs["input_embeds"] = input_embeds
+        return super().forward(ctx, input_ids, positions, **kwargs)
 
     def resolve_logits_processor(self, config: MuseGlimmerConfig) -> LogitsProcessor:
         attn, lm_head = self.mapping.attn, self.mapping.lm_head
@@ -433,7 +543,7 @@ class MuseGlimmerForConditionalGeneration(BaseCausalLM):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Load checkpoint tensors, skipping the vision encoder's.
+        """Load checkpoint tensors, skipping the encoder's when it is disabled.
 
         Args:
             weights: Tensors by checkpoint name. Outside a weight-update
@@ -443,22 +553,26 @@ class MuseGlimmerForConditionalGeneration(BaseCausalLM):
             The names of the parameters that received data.
         """
         parameters = dict(self.named_parameters())
-        # Checkpoint tensor -> parameter and position in a fused parameter.
-        targets: dict[str, tuple[str, int | None]] = {}
+        # Checkpoint tensor -> parameter and shard of a fused parameter. The
+        # encoder's QKV projection names its shards, the decoder's numbers them.
+        targets: dict[str, tuple[str, int | str | None]] = {}
         for parameter in parameters:
             tensors = checkpoint_tensors(parameter)
-            for index, tensor in enumerate(tensors):
-                targets[tensor] = (parameter, index if len(tensors) > 1 else None)
+            shards = "qkv" if parameter.startswith("vision_") else range(len(tensors))
+            for tensor, shard in zip(tensors, shards):
+                targets[tensor] = (parameter, shard if len(tensors) > 1 else None)
         loaded: set[str] = set()
         missing = set(targets)
         for name, tensor in weights:
-            if name.startswith(_VISION_PREFIXES):
+            if self.vision_tower is None and name.startswith(_VISION_PREFIX):
                 continue
             if name not in targets:
                 raise ValueError(f"Unexpected Muse Glimmer checkpoint tensor {name!r}")
-            if name.endswith((".k_proj.weight", ".v_proj.weight")):
-                tensor = self._share_kv_heads(tensor)
             parameter, shard = targets[name]
+            if parameter.startswith("model.") and name.endswith(
+                (".k_proj.weight", ".v_proj.weight")
+            ):
+                tensor = self._share_kv_heads(tensor)
             param = parameters[parameter]
             loader = getattr(param, "weight_loader", default_weight_loader)
             if shard is None:

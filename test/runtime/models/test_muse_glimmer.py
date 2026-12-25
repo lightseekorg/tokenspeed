@@ -41,6 +41,7 @@ PAGE = 64
 WINDOW = 13
 MAX_LEN = 3 * PAGE
 SLIDING, FULL = "sliding_attention", "full_attention"
+IMAGE, VIDEO = 126, 127
 
 
 def checkpoint_config() -> dict:
@@ -50,8 +51,11 @@ def checkpoint_config() -> dict:
         "architectures": ["MuseGlimmerForConditionalGeneration"],
         "model_type": "muse_glimmer",
         "dtype": "bfloat16",
-        "image_token_id": 126,
-        "video_token_id": 127,
+        "image_token_id": IMAGE,
+        "video_token_id": VIDEO,
+        "out_hidden_size": 128,
+        "projector_hidden_size": 64,
+        "projector_hidden_act": "gelu",
         "text_config": {
             "model_type": "muse_glimmer_text",
             "vocab_size": 128,
@@ -79,7 +83,25 @@ def checkpoint_config() -> dict:
             "eos_token_id": 1,
             "pad_token_id": 2,
         },
-        "vision_config": {"hidden_size": 32},
+        "vision_config": {
+            "model_type": "muse_glimmer_vision",
+            "hidden_size": 32,
+            "intermediate_size": 48,
+            "num_attention_heads": 2,
+            "num_hidden_layers": 2,
+            "layer_types": ["window_attention", "full_attention"],
+            "layer_norm_eps": 1e-5,
+            "hidden_act": "gelu",
+            "merge_size": 2,
+            "patch_size": 2,
+            "patch_temporal": 2,
+            "pos_emb_height": 4,
+            "pos_emb_width": 4,
+            "max_position_embeddings": 16,
+            "use_ij_pos_encoding": True,
+            "video_compression_ratio": 4,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+        },
     }
 
 
@@ -130,12 +152,63 @@ def checkpoint_weights(raw: dict) -> dict[str, torch.Tensor]:
     return weights
 
 
+def vision_weights(raw: dict) -> dict[str, torch.Tensor]:
+    """Random BF16 encoder tensors under their checkpoint names."""
+    v = raw["vision_config"]
+    rng = torch.Generator().manual_seed(2)
+    hidden, wide = v["hidden_size"], v["intermediate_size"]
+    adapter = raw["projector_hidden_size"]
+    patch = 3 * v["patch_temporal"] * v["patch_size"] ** 2
+
+    def rand(*shape: int, scale: float) -> torch.Tensor:
+        return (scale * torch.randn(shape, generator=rng)).bfloat16()
+
+    def projection(rows: int, columns: int) -> torch.Tensor:
+        return rand(rows, columns, scale=1 / math.sqrt(columns))
+
+    tower = "model.vision_tower."
+    embedder = f"{tower}patch_embedder."
+    weights = {
+        f"{embedder}patch_embedding.weight": projection(hidden, patch),
+        f"{embedder}position_embedding_table.weight": rand(
+            v["max_position_embeddings"], hidden, scale=1.0
+        ),
+        "model.vision_adapter.fc1.weight": projection(adapter, raw["out_hidden_size"]),
+        "model.vision_adapter.fc2.weight": projection(adapter, adapter),
+        "model.vision_projection.weight": projection(
+            raw["text_config"]["hidden_size"], adapter
+        ),
+    }
+    norms = [f"{tower}ln_pre", f"{tower}ln_post"]
+    for i in range(v["num_hidden_layers"]):
+        layer = f"{tower}layers.{i}."
+        norms += [f"{layer}norm1", f"{layer}norm2"]
+        for name, rows, columns in (
+            ("attn.q_proj", hidden, hidden),
+            ("attn.k_proj", hidden, hidden),
+            ("attn.v_proj", hidden, hidden),
+            ("attn.proj", hidden, hidden),
+            ("mlp.fc1", wide, hidden),
+            ("mlp.fc2", hidden, wide),
+        ):
+            weights[f"{layer}{name}.weight"] = projection(rows, columns)
+            weights[f"{layer}{name}.bias"] = rand(rows, scale=0.1)
+    for norm in norms:
+        weights[f"{norm}.weight"] = 1 + rand(hidden, scale=0.1)
+        weights[f"{norm}.bias"] = rand(hidden, scale=0.1)
+    return weights
+
+
 def reference_logits(
-    raw: dict, weights: dict[str, torch.Tensor], ids: torch.Tensor
+    raw: dict,
+    weights: dict[str, torch.Tensor],
+    ids: torch.Tensor,
+    encoder_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """FP32 logits of every position, computed on CPU without a cache.
 
     BF16 rounds the rows where the checkpoint's modules hand them over.
+    ``encoder_rows`` take the places of the image and video placeholders.
     """
     t = raw["text_config"]
     heads, kv_heads, dim = (
@@ -161,9 +234,10 @@ def reference_logits(
         turned = torch.cat((-second, first), dim=-1)
         return (x.float() * angle.cos() + turned * angle.sin()).bfloat16()
 
-    x = rms(
-        weights["model.language_model.embed_tokens.weight"][ids], 1, t["rms_norm_eps"]
-    )
+    x = weights["model.language_model.embed_tokens.weight"][ids]
+    if encoder_rows is not None:
+        x[(ids == IMAGE) | (ids == VIDEO)] = encoder_rows
+    x = rms(x, 1, t["rms_norm_eps"])
     for i, layer_type in enumerate(t["layer_types"]):
         layer = f"model.language_model.layers.{i}."
 
@@ -209,7 +283,7 @@ def prompt_ids(raw: dict, tokens: int) -> torch.Tensor:
     return torch.randint(vocab, (tokens,), generator=torch.Generator().manual_seed(1))
 
 
-def build_model(raw: dict, device: str, mapping=None):
+def build_model(raw: dict, device: str, mapping=None, multimodal: bool = False):
     from tokenspeed.runtime.configs.muse_glimmer_config import MuseGlimmerConfig
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
@@ -220,7 +294,11 @@ def build_model(raw: dict, device: str, mapping=None):
     config = MuseGlimmerConfig(**copy.deepcopy(raw))
     with set_default_torch_dtype(torch.bfloat16), torch.device(device):
         return MuseGlimmerForConditionalGeneration(
-            config, mapping or Mapping(rank=0, world_size=1), quant_config=None
+            config,
+            mapping or Mapping(rank=0, world_size=1),
+            quant_config=None,
+            is_multimodal_active=multimodal,
+            mm_attention_backend=None,
         )
 
 
@@ -236,6 +314,7 @@ class CachedModel:
         weights: dict[str, torch.Tensor],
         directory,
         rank: int = 0,
+        multimodal: bool = False,
         **layout,
     ) -> None:
         from test.runtime.models.conftest import model_config, server_args
@@ -254,7 +333,7 @@ class CachedModel:
             max_total_tokens=(1 + 4 * pages) * PAGE,
             **layout,
         )
-        self.model = build_model(raw, "cuda", args.mapping)
+        self.model = build_model(raw, "cuda", args.mapping, multimodal)
         self.model.load_weights(weights.items())
         build = create_attn_components(
             args,
@@ -405,11 +484,91 @@ def test_supplied_embeddings_pass_the_embedding_norm(cached, weights, ids):
     assert torch.equal(got, cached.forward(ids, 0, length))
 
 
-def test_loading_requires_every_language_tensor(raw, weights):
+def media_item(raw: dict, modality, grid: list[int], runs, seed: int):
+    """An image or a clip of random patches whose rows fill ``runs`` of the prompt."""
+    from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
+
+    v = raw["vision_config"]
+    key = "image_grid_thw" if modality is Modality.IMAGE else "video_grid_thw"
+    patch = 3 * v["patch_temporal"] * v["patch_size"] ** 2
+    pixels = torch.rand(
+        (math.prod(grid), patch), generator=torch.Generator().manual_seed(seed)
+    )
+    return MultimodalDataItem(
+        modality=modality,
+        feature=(2 * pixels - 1).bfloat16().cuda(),
+        model_specific_data={key: torch.tensor([grid])},
+        offsets=runs,
+    )
+
+
+@requires_gpu
+def test_images_and_clips_take_their_places_in_the_prompt(
+    raw, weights, tmp_path_factory
+):
+    """Encoder rows replace the placeholders and pass the embedding norm once, in
+    one prefill and in chunks that cut an image and a clip."""
+    from tokenspeed.runtime.multimodal.inputs import (
+        Modality,
+        MultimodalForwardContext,
+        MultimodalInputs,
+    )
+
+    cached = CachedModel(
+        raw,
+        {**weights, **vision_weights(raw)},
+        tmp_path_factory.mktemp("glimmer_media"),
+        multimodal=True,
+    )
+    ids = prompt_ids(raw, 2 * PAGE).clamp(max=IMAGE - 1)
+    # An image of 3 x 5 rows, and a clip of two frame pairs of 2 x 3 rows each: a
+    # row is 2 x 2 patches of an image and 4 x 4 of a clip.
+    ids[10:25], ids[70:76], ids[78:84] = IMAGE, VIDEO, VIDEO
+
+    def media():
+        return [
+            media_item(raw, Modality.IMAGE, [1, 6, 10], [(10, 24)], seed=3),
+            media_item(raw, Modality.VIDEO, [2, 8, 12], [(70, 75), (78, 83)], seed=4),
+        ]
+
+    with torch.inference_mode():
+        rows = torch.cat([cached.model.encode_vision([item]) for item in media()])
+    assert rows.shape == (27, raw["text_config"]["hidden_size"])
+    expected = reference_logits(raw, weights, ids, rows.cpu())
+
+    for stops in ([128], [17, 73, 80, 128]):
+        inputs = MultimodalInputs(mm_items=media())
+        got, start = [], 0
+        for stop in stops:
+            context = MultimodalForwardContext(
+                mm_inputs=[inputs],
+                extend_prefix_lens=[start],
+                extend_seq_lens=[stop - start],
+                max_encoder_tokens=MAX_LEN,
+            )
+            got.append(cached.forward(ids, start, stop, multimodal_context=context))
+            start = stop
+        assert_logits_match(got, expected[[stop - 1 for stop in stops]])
+
+
+def test_loading_requires_every_tensor(raw, weights):
+    # The encoder's tensors are skipped with --language-model-only.
     model = build_model(raw, "cpu")
-    # The vision encoder is not served; its tensors are skipped.
-    vision = {"model.vision_tower.ln_pre.weight": torch.zeros(4)}
+    vision = vision_weights(raw)
     model.load_weights({**weights, **vision}.items())
+
+    whole = build_model(raw, "cpu", multimodal=True)
+    whole.load_weights({**weights, **vision}.items())
+    attention = whole.vision_tower.layers[1].attn
+    source = "model.vision_tower.layers.1.attn.{}_proj.weight"
+    assert torch.equal(
+        attention.qkv_proj.weight, torch.cat([vision[source.format(p)] for p in "qkv"])
+    )
+    adapter = whole.vision_tower.adapter.fc2.weight
+    assert torch.equal(adapter, vision["model.vision_adapter.fc2.weight"])
+    with pytest.raises(ValueError, match=r"Missing .*vision_projection"):
+        del vision["model.vision_projection.weight"]
+        whole.load_weights({**weights, **vision}.items())
 
     gate = "model.language_model.layers.2.self_attn.gate_proj.weight"
     partial = {name: tensor for name, tensor in weights.items() if name != gate}
@@ -456,14 +615,18 @@ def test_unsupported_launches_are_refused(raw):
 
     config = MuseGlimmerConfig(**copy.deepcopy(raw))
     one_gpu = Mapping(rank=0, world_size=1)
+
+    def launch(mapping, quant_config=None):
+        MuseGlimmerForConditionalGeneration(config, mapping, quant_config, False, None)
+
     with set_default_torch_dtype(torch.bfloat16):
         with pytest.raises(ValueError, match="not pipeline"):
-            MuseGlimmerForConditionalGeneration(config, Mapping(0, 2, pp_size=2))
+            launch(Mapping(0, 2, pp_size=2))
         with pytest.raises(ValueError, match="unquantized"):
-            MuseGlimmerForConditionalGeneration(config, one_gpu, Mxfp4Config())
+            launch(one_gpu, Mxfp4Config())
     with set_default_torch_dtype(torch.float16):
         with pytest.raises(ValueError, match="bfloat16"):
-            MuseGlimmerForConditionalGeneration(config, one_gpu)
+            launch(one_gpu)
 
 
 def test_config_rejects_rope_that_disagrees_with_the_layer_types(raw):
@@ -473,3 +636,12 @@ def test_config_rejects_rope_that_disagrees_with_the_layer_types(raw):
     broken["text_config"]["layer_rope_theta"][3] = 10000.0
     with pytest.raises(ValueError, match="layer 3 is full_attention"):
         MuseGlimmerConfig(**broken)
+
+
+def test_the_gateway_learns_that_positions_are_one_dimensional(raw):
+    from tokenspeed.runtime.configs.muse_glimmer_config import MuseGlimmerConfig
+    from tokenspeed.runtime.multimodal.mrope_facts import mrope_facts
+
+    # Without this fact it refuses every image and video.
+    config = MuseGlimmerConfig(**copy.deepcopy(raw))
+    assert mrope_facts(config)["mrope_positions"] is False

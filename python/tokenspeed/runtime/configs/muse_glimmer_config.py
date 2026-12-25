@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Configuration for the Muse Glimmer language model."""
+"""Configuration for the Muse Glimmer language and vision models."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ SLIDING_ATTENTION = "sliding_attention"
 
 
 class MuseGlimmerConfig(PretrainedConfig):
-    """Decoder settings of a Muse Glimmer checkpoint, read from its ``text_config``.
+    """Settings of a Muse Glimmer checkpoint, with its ``text_config`` at the top level.
 
     Attributes:
         layer_types: ``sliding_attention`` or ``full_attention`` per layer. Only
@@ -46,12 +46,27 @@ class MuseGlimmerConfig(PretrainedConfig):
         qk_scale_factor: Multiplier of the normalized queries.
         output_multiplier: Multiplier of the logits before their soft cap.
         final_logit_softcapping: ``c`` of the soft cap ``c * tanh(logits / c)``.
+        vision_config: Settings of the image and video encoder.
+        out_hidden_size: Width of the encoder's pixel-shuffled output rows.
+        projector_hidden_size: Width of the adapter between encoder and decoder.
+        image_token_id: Placeholder of each image row in the prompt.
+        video_token_id: Placeholder of each video row in the prompt.
     """
 
     model_type = "muse_glimmer"
     has_no_defaults_at_init = True
 
-    def __init__(self, text_config: dict[str, Any], **kwargs: Any) -> None:
+    def __init__(
+        self,
+        text_config: dict[str, Any],
+        vision_config: dict[str, Any],
+        out_hidden_size: int,
+        projector_hidden_size: int,
+        projector_hidden_act: str,
+        image_token_id: int,
+        video_token_id: int,
+        **kwargs: Any,
+    ) -> None:
         text = dict(text_config)
         self.vocab_size = int(text["vocab_size"])
         self.hidden_size = int(text["hidden_size"])
@@ -67,11 +82,13 @@ class MuseGlimmerConfig(PretrainedConfig):
         self.output_multiplier = float(text["output_multiplier"])
         self.final_logit_softcapping = float(text["final_logit_softcapping"])
         self.hidden_act = text["hidden_activation"]
-        self.rope_theta = float(text["rope_parameters"]["rope_theta"])
+        # The engine also tells the gateway from these that positions are 1-D.
+        self.rope_parameters = dict(text["rope_parameters"])
+        self.rope_theta = float(self.rope_parameters["rope_theta"])
         self.sliding_window = int(text["sliding_window"])
         self.layer_types = list(text["layer_types"])
 
-        if text["rope_parameters"]["rope_type"] != "default":
+        if self.rope_parameters["rope_type"] != "default":
             raise ValueError("Muse Glimmer requires unscaled RoPE")
         if text["attention_bias"] or text["tie_word_embeddings"]:
             raise ValueError(
@@ -98,6 +115,21 @@ class MuseGlimmerConfig(PretrainedConfig):
                     f"expected {expected_theta[layer_type]}"
                 )
         self.cache_layer_types = balanced_sliding_cache_groups(self.layer_types)
+
+        if projector_hidden_act != "gelu":
+            raise ValueError("Muse Glimmer projects vision features through GELU")
+        vision = dict(vision_config)
+        vision_rope = dict(vision["rope_parameters"])
+        if vision_rope["rope_type"] not in ("default", "axial"):
+            raise ValueError("Muse Glimmer vision attention rotates axially")
+        # The checkpoint calls the encoder's unscaled axial RoPE "default".
+        vision["rope_parameters"] = {**vision_rope, "rope_type": "axial"}
+        self.vision_config = vision
+        self.out_hidden_size = int(out_hidden_size)
+        self.projector_hidden_size = int(projector_hidden_size)
+        self.projector_hidden_act = projector_hidden_act
+        self.image_token_id = int(image_token_id)
+        self.video_token_id = int(video_token_id)
 
         kwargs["architectures"] = ["MuseGlimmerForConditionalGeneration"]
         kwargs["tie_word_embeddings"] = False
