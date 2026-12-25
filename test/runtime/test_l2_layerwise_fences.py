@@ -1082,6 +1082,53 @@ def test_duplex_guards_and_failed_submission(host_cache, fail_drain):
             pytest.fail("reused a partially overwritten cache")
 
 
+@pytest.mark.parametrize(
+    "io_backend,mapped",
+    [("kernel", True), ("direct", False), ("unmapped", False)],
+    indirect=["io_backend"],
+)
+@pytest.mark.parametrize(
+    "host_cache", [("mla_per_token_head", "full_attention", 3600)], indirect=True
+)
+class TestFragmentedDuplexPlanning:
+    @pytest.fixture
+    def io_backend(self, request, monkeypatch):
+        if request.param == "unmapped":
+            from tokenspeed_kernel.ops.kvcache import host_transfer
+
+            def unavailable(*args, **kwargs):
+                raise host_transfer._MappedHostUnavailable("mapping disabled for test")
+
+            monkeypatch.setattr(
+                host_transfer.HostTransferWorkspace, "bind_addresses", unavailable
+            )
+            return "kernel"
+        return request.param
+
+    @pytest.mark.filterwarnings(
+        "ignore:Mapped Host access is unavailable:RuntimeWarning"
+    )
+    def test_resolved_transport(self, host_cache, mapped):
+        duplex = pytest.importorskip("tokenspeed_kernel.ops.kvcache.duplex")
+        cache = host_cache
+        if not duplex.supports_duplex(cache.arena.buffer.device):
+            pytest.skip("requires CUDA batch copy")
+        if mapped and not cache.executor._l2_uses_kernel_transfers:
+            pytest.skip("requires mapped Host access")
+        block = cache.executor.host_storage.host_cache_block_bytes[cache.group]
+        # Exercise the size gate first, then the density gate above 96 MiB.
+        for size in (8 << 20, 96 << 20):
+            n = (size + block - 1) // block
+            assert 2 * n < 3600
+            store = cache.WriteBackOp(10, [cache.group], 1, n + 1)
+            load = cache.LoadBackOp(11, [cache.group], 1, 1)
+            store.src_pages = [list(range(1, n + 1))]
+            store.dst_pages = [list(range(n + 1, 2 * n + 1))]
+            load.src_pages = load.dst_pages = [list(range(1, n + 1))]
+            store.group_ids = load.group_ids = [[cache.group] * n]
+            assert (cache.executor.plan_duplex([store, load]) is None) == mapped
+
+
 def test_duplex_density_counts_transferred_fields_in_both_directions():
     from tokenspeed.runtime.cache.l2.executor import _dense_enough_for_duplex
     from tokenspeed.runtime.cache.transfer.layout import CacheField, CacheGroupLayout
