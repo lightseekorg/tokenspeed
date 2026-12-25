@@ -116,6 +116,12 @@ class CommBackend(ABC):
         """
         return False
 
+    def prepare_token_rsag(self, group: Group, width: int, max_rows: int) -> bool:
+        """Collectively prepare one-shot states for token reduce-scatters and
+        activation all-gathers of ``width``-wide rows, up to ``max_rows`` rows
+        per rank; False keeps the backend's ordinary token collectives."""
+        return False
+
     def prepare_shard_exchange(
         self, group: Group, channels: int, max_rows: int, dtype: torch.dtype
     ) -> bool:
@@ -717,9 +723,15 @@ class CommBackend(ABC):
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
-        addends: tuple[torch.Tensor, torch.Tensor],
+        addends: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> torch.Tensor:
-        """Add the three local contributions before gathering the rows."""
+        """Gather activation rows, adding the two local addends first when given.
+
+        A zero may arrive with either sign; rows that must keep their bytes
+        travel through ``token_all_gather``.
+        """
+        if addends is None:
+            return self.token_all_gather(tensor, group, scattered_num_tokens)
         from tokenspeed_kernel.ops.activation import add3
 
         return self.token_all_gather(
