@@ -274,7 +274,7 @@ def _mxfp8_quantize_routing_kernel(
 
 
 def triton_mxfp8_quantize_routing(
-    x: torch.Tensor,
+    x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     topk_ids: torch.Tensor,
     *,
     num_experts: int,
@@ -291,7 +291,9 @@ def triton_mxfp8_quantize_routing(
 
     Args:
         x: BF16 or FP16 activations ``[rows, hidden]`` with unit inner stride
-            and ``hidden`` a multiple of 32.
+            and ``hidden`` a multiple of 32, or their quantization: contiguous
+            E4M3 rows and E8M0 scale bytes ``[rows, hidden // 32]``, whose
+            routes alone the launch then plans.
         topk_ids: Contiguous INT32 global expert ids ``[rows, top_k]``, with
             ``rows * top_k`` at most ``MAX_ROUTES``; ids off this rank's
             experts are not routed here.
@@ -310,13 +312,26 @@ def triton_mxfp8_quantize_routing(
 
     Returns:
         ``(x_fp8, x_scale)``: FP8 E4M3 ``[rows, hidden]`` and E8M0 scale bytes
-        ``[rows, hidden // 32]``.
+        ``[rows, hidden // 32]``; for a quantized ``x``, its own tensors.
     """
-    rows, hidden = x.shape
+    prequantized = isinstance(x, tuple)
+    source = x[0] if prequantized else x
+    rows, hidden = source.shape
     top_k = topk_ids.shape[1]
+    if prequantized and (
+        source.dtype != torch.float8_e4m3fn
+        or not source.is_contiguous()
+        or x[1].shape != (rows, hidden // 32)
+        or x[1].dtype not in (torch.uint8, torch.float8_e4m3fn)
+        or not x[1].is_contiguous()
+    ):
+        raise ValueError(
+            "quantized MXFP8 routing input takes contiguous E4M3 rows and "
+            "E8M0 scale bytes [rows, hidden // 32]"
+        )
     if (
-        x.dtype not in (torch.bfloat16, torch.float16)
-        or x.stride(1) != 1
+        (not prequantized and source.dtype not in (torch.bfloat16, torch.float16))
+        or source.stride(1) != 1
         or hidden % 32
         or topk_ids.shape[0] != rows
         or topk_ids.dtype != torch.int32
@@ -336,19 +351,26 @@ def triton_mxfp8_quantize_routing(
     ):
         raise ValueError("the routing slot must hold these routes and every expert")
     tile = routing.tile_n
-    x_fp8 = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
-    x_scale = torch.empty((rows, hidden // 32), dtype=torch.uint8, device=x.device)
+    if prequantized:
+        x_fp8, x_scale = source, x[1].view(torch.uint8)
+        # No program quantizes, so none reads ``source`` as activations.
+        quant_programs = 0
+    else:
+        x_fp8 = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=x.device)
+        x_scale = torch.empty((rows, hidden // 32), dtype=torch.uint8, device=x.device)
+        quant_programs = triton.cdiv(rows, _BLOCK_ROWS) * triton.cdiv(
+            hidden, _BLOCK_COLS
+        )
     # Route counts in power-of-two buckets; past 256 rows larger token blocks win.
     block_routes = triton.next_power_of_2(rows * top_k)
     block_tokens = 2 if rows <= 256 else 4
-    quant_programs = triton.cdiv(rows, _BLOCK_ROWS) * triton.cdiv(hidden, _BLOCK_COLS)
     plan_programs = max(
         triton.cdiv(rows, block_tokens), triton.cdiv(num_experts, _EXPERTS_PER_PROGRAM)
     )
     use_pdl = enable_pdl and current_platform().is_nvidia
     _mxfp8_quantize_routing_kernel[(quant_programs + plan_programs,)](
-        x,
-        x.stride(0),
+        source,
+        source.stride(0),
         x_fp8,
         x_scale,
         topk_ids,

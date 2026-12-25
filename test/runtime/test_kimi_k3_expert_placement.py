@@ -89,6 +89,7 @@ def test_k3_moe_builds_physical_slots_and_a_static_router_map(
             self.plan = {"a2a_backend": "none"}
             self.topk_weights_dtype = torch.float32
             self.sorted_route_rows: frozenset[int] = frozenset()
+            self.input_quantizer = None
 
     for key, value in [
         ("ep_dispatch_algorithm", "static"),

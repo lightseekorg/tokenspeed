@@ -38,6 +38,7 @@ def get_flashinfer_moe_alltoall(
     top_k: int,
     num_experts: int,
     dtype: torch.dtype,
+    dispatch_format: str | None,
 ) -> FlashInferMoeAlltoAll | None:
     """Create one workspace per model/group, or return None without a shared NVLink fabric.
 
@@ -49,6 +50,8 @@ def get_flashinfer_moe_alltoall(
         top_k: Number of selected experts per token.
         num_experts: Global expert count.
         dtype: Routed activation/output dtype.
+        dispatch_format: FlashInfer ``QuantFormat`` name of the dispatched
+            (values, scales) pairs, or None for ``dtype`` rows.
 
     Returns:
         A shared transport for sequential layers of this model, or None for the AG/RS fallback.
@@ -57,10 +60,11 @@ def get_flashinfer_moe_alltoall(
     if not current_platform().is_nvidia or not group_has_fabric(ranks):
         return None
     transport = FlashInferMoeAlltoAll(
-        group, max_tokens, hidden_size, top_k, num_experts, dtype
+        group, max_tokens, hidden_size, top_k, num_experts, dtype, dispatch_format
     )
     logger.info(
         f"K3 MoE communication: FlashInfer NVLink one-sided all-to-all scope={model_scope!s} ep="
-        f"{group.size():d} capacity={max_tokens:d} width={hidden_size:d}",
+        f"{group.size():d} capacity={max_tokens:d} width={hidden_size:d} "
+        f"format={dispatch_format or dtype}",
     )
     return transport

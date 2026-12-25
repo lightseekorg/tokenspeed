@@ -45,6 +45,7 @@ def main() -> None:
         top_k=top_k,
         num_experts=experts,
         dtype=torch.bfloat16,
+        dispatch_format=None,
     )
     print(f"rank={rank} transport initialized", flush=True)
 
@@ -152,10 +153,86 @@ def main() -> None:
                 flush=True,
             )
 
+    _check_mxfp8_dispatch(rank, world, top_k, hidden, experts)
+
     dist.barrier()
     if rank == 0:
         print("ALLTOALL_ROUNDTRIP_PASSED", flush=True)
     dist.destroy_process_group()
+
+
+def _mxfp8_rows(source, count, hidden):
+    """A source rank's MXFP8 pair, which every rank can rebuild."""
+    from flashinfer import mxfp8_quantize
+
+    if count == 0:
+        return (
+            torch.empty(0, hidden, dtype=torch.float8_e4m3fn, device="cuda"),
+            torch.empty(0, hidden // 32, dtype=torch.uint8, device="cuda"),
+        )
+    rows = torch.arange(count * hidden, device="cuda", dtype=torch.float32)
+    x = ((rows + source * 101) % 29 / 7 - 2).reshape(count, hidden).to(torch.bfloat16)
+    data, scales = mxfp8_quantize(x, False, alignment=hidden)
+    return data.reshape(count, hidden), scales.view(torch.uint8).reshape(count, -1)
+
+
+def _dequantize(data, scales):
+    return data.float() * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
+
+
+def _check_mxfp8_dispatch(rank, world, top_k, hidden, experts):
+    """MXFP8 pairs and FP32 weights, the attention-DP decode payload, below and
+    above the sentinel protocol's 256 tokens per rank."""
+    from tokenspeed_kernel.ops.moe.flashinfer import _mxfp4_situ_prequantized_input
+
+    transport = FlashInferMoeAlltoAll(
+        group=dist.group.WORLD,
+        max_tokens=320,
+        hidden_size=hidden,
+        top_k=top_k,
+        num_experts=experts,
+        dtype=torch.bfloat16,
+        dispatch_format="MXFP8",
+    )
+    local = experts // world
+    for capacity in (4, 128, 300):
+        counts = [
+            capacity if r == world - 1 else r % (capacity + 1) for r in range(world)
+        ]
+
+        def routes(source):
+            tokens = torch.arange(counts[source], device="cuda", dtype=torch.int32)
+            ids = torch.arange(top_k, device="cuda", dtype=torch.int32)[None, :]
+            return ((ids + source * 53 + tokens[:, None] * 137) % experts).contiguous()
+
+        def route_weights(source):
+            row = torch.arange(1, top_k + 1, device="cuda", dtype=torch.float32)
+            bf16 = row[None, :].expand(counts[source], top_k) / (136 + source)
+            return bf16.to(torch.bfloat16).contiguous()
+
+        data, scales = _mxfp8_rows(rank, counts[rank], hidden)
+        ids, weights = routes(rank), route_weights(rank)
+        recv, recv_ids, recv_weights = transport.dispatch(
+            (data, scales), ids, weights.float(), capacity
+        )
+        assert recv[0].dtype == torch.float8_e4m3fn and recv[1].dtype == torch.uint8
+        assert recv[0].shape == (world * capacity, hidden)
+        assert recv[1].shape == (world * capacity, hidden // 32)
+        _mxfp4_situ_prequantized_input(recv, hidden)
+        # Combine below depends on every routed row's E4M3 bytes, scales and FP32 weight.
+        mask = (recv_ids >= rank * local) & (recv_ids < (rank + 1) * local)
+        factor = torch.where(mask, recv_weights, 0).sum(-1, keepdim=True) * (rank + 1)
+        partial = (_dequantize(*recv) * factor).to(torch.bfloat16)
+        actual = transport.combine(partial)
+        x = _dequantize(data, scales)
+        expected = torch.zeros_like(x)
+        for owner in range(world):
+            owned = (ids >= owner * local) & (ids < (owner + 1) * local)
+            weight = torch.where(owned, weights.float(), 0).sum(-1, keepdim=True)
+            expected += (x * weight * (owner + 1)).to(torch.bfloat16).float()
+        torch.testing.assert_close(actual, expected.to(torch.bfloat16), rtol=0, atol=0)
+        dist.barrier()
+        print(f"rank={rank} mxfp8 capacity={capacity} passed", flush=True)
 
 
 if __name__ == "__main__":
