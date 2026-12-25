@@ -71,8 +71,8 @@ public:
 private:
     bool shouldEmit(bool has_stream_ordered, const FlushContext& context) const;
 
-    std::int32_t max_plans_{0};
-    std::int32_t max_blocks_{0};
+    const std::int32_t max_plans_{0};
+    const std::int32_t max_blocks_{0};
     std::vector<WriteBackOperation> ops_;
     std::optional<std::int64_t> held_since_plan_{};
     std::size_t held_blocks_{0};
