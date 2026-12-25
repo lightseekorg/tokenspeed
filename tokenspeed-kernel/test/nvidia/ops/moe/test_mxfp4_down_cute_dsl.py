@@ -547,6 +547,9 @@ def test_startup_warmup_compiles_every_selectable_down_variant() -> None:
         _apply(w, *_routes(16, 3, num_experts=NUM_EXPERTS))
     variants = {}
     for tile_n in (8, 16, 32, 64):
+        # 64-row route tiles keep the fused FC2; none of their variants is selectable.
+        if not moe_flashinfer._mxfp4_down_outruns_fused(tile_n):
+            continue
         candidates = moe_flashinfer._mxfp4_down_candidates(w, HIDDEN, tile_n, situ)
         for config in fc2_tile_configs(tile_n, device):
             kernel = moe_flashinfer._mxfp4_down_kernel(
@@ -554,7 +557,7 @@ def test_startup_warmup_compiles_every_selectable_down_variant() -> None:
             )
             if kernel is not None:
                 variants[(tile_n, kernel.mma_k)] = kernel
-    assert {tile_n for tile_n, _ in variants} == {8, 16, 32, 64}, variants
+    assert {tile_n for tile_n, _ in variants} == {8, 16, 32}, variants
     num_tiles = 5
     with assert_no_cute_compile():
         for (tile_n, mma_k), kernel in variants.items():

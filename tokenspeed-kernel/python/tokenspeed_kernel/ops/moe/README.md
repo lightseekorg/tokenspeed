@@ -660,9 +660,10 @@ rows, R8c4 input scales, an FC2 config that keeps K in one CTA, and hidden and
 intermediate sizes that are multiples of 128. It walks (route tile, 128-row
 hidden tile) units in persistent CTAs through one TMA ring of 128-wide K
 stages, so each unit's weights stream while the previous units finish. The
-startup warm-up compiles every variant a layer can select (each route tile and
-MMA K that some trtllm-gen FC2 config of the device maps to) by launching it on
-zero route tiles, so the serving path uses the precompiled kernels.
+startup warm-up compiles every variant a layer can select (each route tile of
+up to 32 rows and MMA K that some trtllm-gen FC2 config of the device maps to)
+by launching it on zero route tiles, so the serving path uses the precompiled
+kernels.
 
 **Numerics.** It reads the trtllm-gen layouts as they are (shuffled W2,
 R128c4 weight scales, R8c4 FC1 scales, the routing slot's tile tables) and
