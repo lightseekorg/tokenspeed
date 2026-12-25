@@ -1039,6 +1039,25 @@ def test_router_logits_are_fp32_on_both_moe_routes(target, monkeypatch, mega_moe
     assert ("mega_moe_capacity" in built) == mega_moe
 
 
+@pytest.mark.parametrize("capacity", [None, 8192])
+def test_mega_moe_warms_before_serving(target, capacity):
+    target.config.decode_monokernel = False
+    layers = target.model.layers[1:]
+    warmed = []
+    for layer in layers:
+        layer.mlp.experts.plan.update(
+            warmup=lambda plan, experts: warmed.append(experts),
+            persistent_max_num_tokens_per_gpu=capacity,
+        )
+    experts = [layer.mlp.experts for layer in layers] if capacity else []
+    target.post_quant_warmup()
+    assert warmed == experts
+    warmed.clear()
+    draft = SimpleNamespace(model=target.model)
+    glm_loop.GlmLoopForConditionalGenerationNextN.post_quant_warmup(draft)
+    assert warmed == experts
+
+
 def test_prefill_topk_warmup_takes_the_indexer_weight_dtype(target, monkeypatch):
     attn = target.model.layers[0].self_attn
     rows = torch.zeros((1, 32, 128), dtype=torch.bfloat16)

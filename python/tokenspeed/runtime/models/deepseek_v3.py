@@ -483,6 +483,13 @@ class DeepseekV3MoE(MoEBlock):
         )
         self.use_mega_moe = use_mega_moe
 
+    def warmup(self) -> None:
+        """Reserve and warm the persistent MegaMoE backend before serving."""
+        plan = self.experts.plan
+        warmup = plan.get("warmup")
+        if warmup is not None and plan["persistent_max_num_tokens_per_gpu"] is not None:
+            warmup(plan, self.experts)
+
 
 class DeepseekV3FusedQkvAProjWithMqa(ReplicatedLinear):
     def __init__(

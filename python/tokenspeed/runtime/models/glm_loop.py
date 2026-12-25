@@ -631,6 +631,12 @@ class GlmLoopModel(GlmMoeDsaModel):
         return hidden, None
 
 
+def _warmup_mega_moe(model: nn.Module) -> None:
+    for module in model.modules():
+        if isinstance(module, DeepseekV3MoE):
+            module.warmup()
+
+
 class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
     model_cls = GlmLoopModel
     # The loop forward collects no taps for EAGLE3 or DFLASH drafts.
@@ -773,6 +779,7 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
                 self.post_load_weights()
             else:
                 prepare_fp8_linear_weight_scales(self.model)
+            _warmup_mega_moe(self.model)
             if self.config.decode_monokernel:
                 from tokenspeed.runtime.models.glm_loop_monokernel import (
                     pack_monokernels,
@@ -826,6 +833,9 @@ class GlmLoopForConditionalGenerationNextN(GlmMoeDsaForCausalLMNextN):
         return super()._map_checkpoint_name(
             raw_name.replace("model.language_model.", "model.", 1)
         )
+
+    def post_quant_warmup(self) -> None:
+        _warmup_mega_moe(self.model)
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         return _prepare_prefill_all_reduce(
