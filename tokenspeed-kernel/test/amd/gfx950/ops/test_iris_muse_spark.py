@@ -1168,6 +1168,60 @@ def test_routed_lamport_polling_codegen(rank):
     assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
 
 
+@pytest.mark.parametrize("reduce_scatter_only", [False, True])
+def test_routed_lamport_twoshot_polling_codegen(reduce_scatter_only):
+    """Both mailbox waits of the TP4 two-shot reread system scope on a retry.
+
+    Compile without launching. The owner's wait rereads all three peers'
+    parts together; the other ranks' wait for the reduced row is one read a
+    lane, and exists only when the rows are gathered.
+    """
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import iris_arch_policy
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
+        iris_fused_lamport_twoshot_routed_rmsnorm_sum as fn,
+    )
+
+    policy = iris_arch_policy(ArchVersion(9, 5))
+    kernel = _compile_gfx950(
+        fn,
+        {
+            "routes": "*bf16",
+            "route_map": "*i32",
+            "route_weights": "*fp32",
+            "norm_weight": "*bf16",
+            "output": "*bf16",
+            "region": "*bf16",
+            "epochs": "*i32",
+            "regions": ("i64",) * 4,
+            "num_tokens": "i32",
+            "row_stride": "i32",
+            "eps": "fp32",
+        },
+        {
+            "RANK": 1,
+            "WORLD_SIZE": 4,
+            "WIDTH": 4096,
+            "MAX_SHARD_ROWS": 64,
+            "WEIGHT_OFFSET": 1.0,
+            "REDUCE_SCATTER_ONLY": reduce_scatter_only,
+            "PEER_SIGNAL_STORE_CACHE": policy.peer_signal_store,
+            "WAIT_STORES": policy.wait_stores,
+        },
+        num_warps=8,
+        unspecialized=("num_tokens", "row_stride", "eps"),
+    )
+    polls = [
+        cycle
+        for cycle in polling_cycles(kernel.asm["amdgcn"])
+        if any("_load" in line for line in cycle)
+        and not any("_store" in line for line in cycle)
+    ]
+    assert len(polls) == (1 if reduce_scatter_only else 2)
+    assert sum(_batched_peer_reads(cycle, 3) for cycle in polls) == 1
+    assert sum(_batched_peer_reads(cycle, 1) for cycle in polls) == len(polls) - 1
+    assert all(votes_with_subgroup_mask(cycle) for cycle in polls)
+
+
 def test_routed_pull_stores_reach_l2_before_release():
     """Every subgroup's routed sum reaches L2 before the readiness release.
 
