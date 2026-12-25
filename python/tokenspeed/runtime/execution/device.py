@@ -691,7 +691,7 @@ class DeviceHandle:
         (``state_folds``: the pages a retraction publishes and, unless its
         image is refused, images; with peers, ``state_commit_fence`` is
         acknowledged behind the folds, so a peer pins those pages only then),
-        then the Host-bound stores
+        then the Host-bound stores (except matched tiles described below)
         (``WriteBackOp`` and ``SnapshotOp``: the
         stream-ordered ones -- a retraction image's two legs (the L2
         write-back of the victim's hash-complete pages, the snapshot store of
@@ -720,7 +720,13 @@ class DeviceHandle:
         publish on the control thread off the forward queue.) The loop hands
         the round over and does not branch on it.
 
-        A store's ``request_pool_index`` names the victim's slot, which the
+        In a duplex prefix exchange, only unmatched evictions fence the
+        default stream before zeroing. Matched destinations are never
+        zeroed. After zeroing, each load tile waits for its own store before
+        overwriting the old bytes. The forward waits at the layer consumers.
+        Snapshot stores always keep the original fence.
+
+        A snapshot store's ``request_pool_index`` names the victim's slot, which the
         scheduler frees in the same plan build: the slot's next owner first
         writes it in a forward, and every forward of this plan is enqueued
         behind the store fence, so the slot-state export reads the victim's

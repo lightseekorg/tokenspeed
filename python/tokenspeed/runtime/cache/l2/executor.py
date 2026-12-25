@@ -129,6 +129,7 @@ from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
 from tokenspeed.runtime.execution.forward_step import get_is_capture_mode
 from tokenspeed.runtime.execution.slot_state import SlotStateExporter, SlotStateLayout
 from tokenspeed.runtime.utils import get_colorful_logger, get_device_module
+from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.pinned_host_observation import (
     trace_pinned_host_allocation,
 )
@@ -1254,6 +1255,14 @@ class HostCacheExecutor:
                 "cannot start duplex transfer after failed retirement or during capture"
             )
         rows, write_ids, load_ids = plan
+        if self.attn_tp_rank == 0:
+            matched = sum(map(len, rows.write_hosts))
+            logger.info(
+                f"[L2] duplex started: write_operations={len(write_ids)} "
+                f"write_blocks={matched + len(rows.ordered)} "
+                f"load_operations={len(load_ids)} load_blocks={len(rows.loads)} "
+                f"matched_blocks={matched}"
+            )
         if self._duplex_worker is None:
             self._duplex_worker = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="l2-duplex"
@@ -1310,9 +1319,10 @@ class HostCacheExecutor:
             # No successful ACK for a partially overwritten plan. A failed
             # submission can leave D2H reads beyond the last recorded tile.
             self._load_poisoned = True
-            self.write_stream.synchronize()
-            self.load_stream.synchronize()
-            self._retire_failed_load(active, None, error, fence_load_stream=False)
+            with allow_host_sync("drain both streams after a failed duplex exchange"):
+                self.write_stream.synchronize()
+                self.load_stream.synchronize()
+                self._retire_failed_load(active, None, error, fence_load_stream=False)
             raise
         finally:
             for current, _ in active:
