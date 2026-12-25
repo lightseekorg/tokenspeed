@@ -94,5 +94,6 @@ runai = ["runai-model-streamer>=0.16.1"]
 include = ["tokenspeed*"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
+"huggingface_hub" = { msg = "Use tokenspeed.runtime.model_hub instead." }
 "triton" = { msg = "Use tokenspeed_triton instead." }
 "torch.compile" = { msg = "Write the fused kernel directly in Triton instead." }

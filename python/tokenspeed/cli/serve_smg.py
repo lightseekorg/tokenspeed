@@ -506,7 +506,7 @@ def _declares_response_template(tokenizer: str | None) -> bool:
     tokenizer_dir = tokenizer
     if not os.path.isdir(tokenizer_dir):
         try:
-            from huggingface_hub import try_to_load_from_cache
+            from tokenspeed.runtime.model_hub import try_to_load_from_cache
 
             cached = try_to_load_from_cache(tokenizer, "tokenizer_config.json")
         except Exception:  # noqa: BLE001 - missing package, invalid repo id
@@ -774,7 +774,7 @@ def _prewarm_hf_tokenizer(model_id: str) -> None:
     if is_object_store_uri(model_id):
         return
     try:
-        from huggingface_hub import snapshot_download
+        from tokenspeed.runtime.model_hub import snapshot_download
     except ImportError:
         return
     try:
