@@ -42,9 +42,10 @@
 
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{mpsc, Arc, Condvar, Mutex, MutexGuard},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -54,7 +55,7 @@ use pyo3::{
 };
 use ts_control::eplb::{ExpertLoad, SlotMoves};
 use ts_control::{
-    event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound},
+    event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound, ResumeWatch},
     ingress::Admission,
     output::{ForwardResult, HistorySeeds, LogprobPlan, NgramWindows},
 };
@@ -65,6 +66,7 @@ use ts_wire::{control::ProfileReq, ControlRequest, Wire};
 use crate::{cache_events::CacheEvents, pd::Streams, shared_l2, LAUNCHER_FAILURE};
 
 mod result_buffers;
+mod resume_watch;
 
 /// A forward the forward thread launched, by launch order.
 pub type ForwardId = u64;
@@ -311,6 +313,7 @@ impl Drop for ExitNotice {
 pub struct PythonDataPlane {
     /// The Python `HostDataPlane`.
     plane: Py<PyAny>,
+    resume_sampler: Option<(Duration, PathBuf)>,
     /// The rank's shared L2 handle: the loads of a rank that joined a pool
     /// are acknowledged from there.
     shared_l2_handle: Py<shared_l2::Handle>,
@@ -337,16 +340,29 @@ impl PythonDataPlane {
         replay_retirement: bool,
         shared_l2_handle: Py<shared_l2::Handle>,
     ) -> Result<Self, String> {
-        let guard = Python::attach(|py| {
-            plane
+        let resume_timeout =
+            resume_watch::resolve_timeout(std::env::var(resume_watch::TIMEOUT_ENV))?;
+        let (guard, plane_control, resume_sampler) = Python::attach(|py| {
+            let guard = plane
                 .call_method0(py, "control_thread_guard")
                 .and_then(|guard| guard.call_method0(py, "__enter__").map(|_| guard))
-                .map_err(|error| describe(py, &error))
+                .map_err(|error| describe(py, &error))?;
+            // Resolve while Python is available. A stalled forward may hold the GIL.
+            let resume_sampler = resume_timeout.map(|timeout| {
+                let executable = py
+                    .import("sys")
+                    .and_then(|sys| sys.getattr("executable"))
+                    .and_then(|value| value.extract::<PathBuf>())
+                    .ok();
+                (timeout, resume_watch::sampler(executable.as_deref()))
+            });
+            Ok::<_, String>((guard, plane.clone_ref(py), resume_sampler))
         })?;
         let (ops, queue) = mpsc::channel();
         let shared = Arc::new(Shared::default());
         let mut data_plane = Self {
-            plane: Python::attach(|py| plane.clone_ref(py)),
+            plane: plane_control,
+            resume_sampler,
             shared_l2_handle,
             guard: Some(guard),
             ops: Some(ops),
@@ -627,6 +643,11 @@ impl DataPlane for PythonDataPlane {
     fn release_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError> {
         let tags = tags.to_vec();
         self.ask(|reply| Op::ReleaseMemory { tags, reply })
+    }
+
+    fn watch_memory_resume(&self, rank: usize) -> Option<ResumeWatch> {
+        let (timeout, sampler) = self.resume_sampler.as_ref()?;
+        resume_watch::start(rank, sampler.clone(), *timeout)
     }
 
     fn resume_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError> {
