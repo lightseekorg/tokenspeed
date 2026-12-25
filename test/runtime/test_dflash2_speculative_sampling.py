@@ -295,8 +295,12 @@ def test_triton_reads_the_sparse_q_except_under_block_verification(
     assert off.reads_sparse_draft_q() is True
 
 
-def test_dflash2_refuses_a_dense_verifier_without_dense_rows():
-    # FlashInfer reads dense rows only; binding without allocated draft_probs fails.
+def test_dflash2_refuses_a_dense_verifier_without_dense_rows(monkeypatch):
+    # Block verification reads dense rows only; binding without allocated
+    # draft_probs fails.
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "block"
+    )
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
         enable_speculative_sampling=True,
@@ -313,12 +317,26 @@ def test_dflash2_refuses_a_dense_verifier_without_dense_rows():
         _dflash2(_states()).bind_sampling_backend(FlashInferSamplingBackend(config))
 
 
-def test_the_executor_allocates_dense_rows_for_dflash2_with_flashinfer(monkeypatch):
+@pytest.mark.parametrize(
+    ("rejection_method", "drafter_cls", "allocates_dense"),
+    [
+        ("standard", DFlash2, False),
+        ("block", DFlash2, True),
+        ("standard", DFlash, True),
+    ],
+)
+def test_the_executor_draft_prob_allocation_with_flashinfer(
+    monkeypatch, rejection_method, drafter_cls, allocates_dense
+):
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_nvidia and rejection_method == "standard":
+        allocates_dense = True
     monkeypatch.setitem(
-        global_server_args_dict, "speculative_rejection_sample_method", "standard"
+        global_server_args_dict, "speculative_rejection_sample_method", rejection_method
     )
     executor = ModelExecutor.__new__(ModelExecutor)
-    executor.drafter = DFlash2.__new__(DFlash2)
+    executor.drafter = drafter_cls.__new__(drafter_cls)
     executor.runtime_states = RuntimeStates(
         req_pool_size=POOL,
         input_vocab_size=VOCAB,
@@ -333,45 +351,87 @@ def test_the_executor_allocates_dense_rows_for_dflash2_with_flashinfer(monkeypat
 
     executor._init_draft_probs(_executor_config("DFLASH"), N)
 
-    assert executor.runtime_states.draft_probs.shape == (POOL + 1, N, VOCAB)
+    if allocates_dense:
+        assert executor.runtime_states.draft_probs.shape == (POOL + 1, N, VOCAB)
+    else:
+        assert executor.runtime_states.draft_probs is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_dflash2_standard_flashinfer_uses_dense_conditional_proposals(monkeypatch):
+def test_dflash2_standard_flashinfer_uses_canonical_sparse_proposals(monkeypatch):
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"
     )
-    executor = ModelExecutor.__new__(ModelExecutor)
-    states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cuda")
-    executor.runtime_states = states
-    executor._samples_from_vocab_shard = False
-    drafter = executor.drafter = _dflash2(states)
-    drafter.device, drafter.draft_vocab_size = "cuda", VOCAB
-    drafter.input_buffers = InputBuffers(MAX_BS, MAX_BS * N, POOL, "cuda")
-    drafter._shares_dp_head = False
-    drafter.logits_processor = LogitsProcessor(
-        SimpleNamespace(vocab_size=VOCAB),
-        do_argmax=True,
-        dp_lm_head_tp=False,
-        attn_tp_size=1,
-    )
-    backend = executor.sampling_backend = FlashInferSamplingBackend(
-        _triton_backend(enable_speculative_sampling=True, device="cuda").config
-    )
-    executor._init_draft_probs(_executor_config("DFLASH"), N)
-    drafter.bind_sampling_backend(backend)
-    assert states.draft_probs is not None
-    assert states.future_draft_q is None
-    assert isinstance(drafter.draft_sampler, DraftProposalSampler)
+    monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
+
+    def _build_drafter(*, force_dense: bool):
+        executor = ModelExecutor.__new__(ModelExecutor)
+        states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cuda")
+        executor.runtime_states = states
+        executor._samples_from_vocab_shard = False
+        drafter = executor.drafter = _dflash2(states)
+        drafter.device, drafter.draft_vocab_size = "cuda", VOCAB
+        drafter.input_buffers = InputBuffers(MAX_BS, MAX_BS * N, POOL, "cuda")
+        drafter._shares_dp_head = False
+        drafter.logits_processor = LogitsProcessor(
+            SimpleNamespace(vocab_size=VOCAB),
+            do_argmax=True,
+            dp_lm_head_tp=False,
+            attn_tp_size=1,
+        )
+        config = SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            enable_speculative_sampling=True,
+            sampling_stream="per-request",
+            logprob_order="torch",
+            max_bs=MAX_BS,
+            max_draft_tokens_per_req=N,
+            max_req_pool_size=POOL,
+            vocab_size=VOCAB,
+            device="cuda",
+            enable_packed_verify=False,
+        )
+        backend = executor.sampling_backend = FlashInferSamplingBackend(config)
+        if force_dense:
+            states.init_draft_probs(spec_num_tokens=N, reject_threshold=2.0)
+        else:
+            executor._init_draft_probs(_executor_config("DFLASH"), N)
+        drafter.bind_sampling_backend(backend)
+        return drafter, states, backend
+
+    drafter, states, backend = _build_drafter(force_dense=False)
+    assert states.draft_probs is None
+    assert states.future_draft_q is not None
+    assert drafter.draft_sampler is None
+    assert drafter._canonical_sparse_q is True
+
+    ref_drafter, ref_states, ref_backend = _build_drafter(force_dense=True)
+    assert ref_states.draft_probs is not None
+    assert isinstance(ref_drafter.draft_sampler, DraftProposalSampler)
 
     slots = torch.tensor([2, 1], device="cuda")
-    drafter.input_buffers.req_pool_indices_buf[:2] = slots
-    drafter.input_buffers.state_write_req_pool_indices_buf[:2] = slots
-    params = [SamplingParams(temperature=0.7, top_p=0.9, seed=7)]
-    params.append(SamplingParams(temperature=0))
+    params = [
+        SamplingParams(temperature=0.7, top_p=0.9, seed=7),
+        SamplingParams(temperature=0),
+    ]
     for p in params:
         p.normalize(None)
-    backend.prepare_step([2, 1], [2, 1], params, N)
+    accept_lengths = torch.tensor([2, 1], dtype=torch.int32, device="cuda")
+    for d, st, b in (
+        (drafter, states, backend),
+        (ref_drafter, ref_states, ref_backend),
+    ):
+        d.input_buffers.req_pool_indices_buf[:2] = slots
+        d.input_buffers.state_write_req_pool_indices_buf[:2] = slots
+        d.input_buffers.seq_lens_buf[:2] = torch.tensor([16, 20], device="cuda")
+        st.valid_cache_lengths[2] = 10
+        st.valid_cache_lengths[1] = 14
+        b.prepare_step([2, 1], [2, 1], params, N)
+        d._prepare_proposal_sampling(accept_lengths, num_extends=0)
+
     candidate_ids, scores, anchors = _lattice()
     out = torch.zeros(2, N, dtype=torch.int32, device="cuda")
     rows = torch.arange(2, device="cuda")
@@ -382,32 +442,62 @@ def test_dflash2_standard_flashinfer_uses_dense_conditional_proposals(monkeypatc
         )
         lanes = (candidate_ids[:, step] == tokens.view(-1, 1)).int().argmax(dim=1)
 
-    assert out[:, 0].tolist() == anchors.tolist()
-    # Independently verify recorded q against the realized predecessor's edges.
-    lanes = torch.zeros(2, dtype=torch.int64, device="cuda")
-    for step in range(STEPS):
-        ids = candidate_ids[:, step]
-        edges = torch.full((2, VOCAB), float("-inf"), device="cuda")
-        edges.scatter_(1, ids, scores[rows, step, lanes])
-        q = states.draft_probs[:, step]
-        # Slot 2 samples under top-p alone: q is softmax(edges / T) over the K
-        # candidates and zero elsewhere.
-        expected_q = torch.softmax(edges[0] / 0.7, dim=-1)
-        torch.testing.assert_close(q[2], expected_q)
-        assert int((q[2] > 0).sum()) == K
-        assert int((q[2] == 0).sum()) == VOCAB - K
-        # Slot 1 is greedy: best edge and one-hot point mass.
-        assert out[1, step + 1] == edges[1].argmax()
-        assert torch.equal(q[1], F.one_hot(edges[1].argmax(), VOCAB).float())
-        lanes = (ids == out[:, step + 1 : step + 2].long()).int().argmax(dim=1)
-        assert torch.equal(ids[rows, lanes], out[:, step + 1].long())
+    dq = states.future_draft_q
+    step_q = dq.q.clone()
+    step_q_ids = dq.q_ids.clone()
+    step_slot = dq.slot.clone()
+    step_pos = dq.pos.clone()
 
-    step_probs = states.draft_probs.clone()
-    states.draft_probs[:, :-1].fill_(states.draft_probs_sentinel)
-    expected = torch.zeros_like(out)
-    drafter._sample_dense(candidate_ids, scores, anchors, expected)
-    assert torch.equal(out, expected)
-    assert torch.equal(states.draft_probs, step_probs)
+    # Full single-launch walk must match incremental _sample_candidate_step bit-for-bit.
+    walk_out = torch.zeros_like(out)
+    drafter._walk(candidate_ids, scores, anchors, walk_out)
+    assert torch.equal(walk_out, out)
+    assert torch.equal(dq.q, step_q)
+    assert torch.equal(dq.q_ids, step_q_ids)
+    assert torch.equal(dq.slot, step_slot)
+    assert torch.equal(dq.pos, step_pos)
+    assert dq.slot[2].tolist() == [-1, 0, 1, 2]
+    assert dq.slot[1].tolist() == [-1, 0, 1, 2]
+
+    # Dense DraftProposalSampler reference must match sparse canonical walk bit-for-bit.
+    ref_out = torch.zeros_like(out)
+    ref_drafter._sample_dense(candidate_ids, scores, anchors, ref_out)
+    assert torch.equal(out, ref_out)
+
+    scattered = torch.zeros((2, STEPS, VOCAB), dtype=torch.float32, device="cuda")
+    scattered.scatter_(2, dq.q_ids[slots].long(), dq.q[slots])
+    assert torch.equal(
+        scattered.view(torch.int32),
+        ref_states.draft_probs[slots, :-1].view(torch.int32),
+    )
+
+    # Verify with FlashInfer must match bit-for-bit between sparse and dense q.
+    gen = torch.Generator(device="cuda").manual_seed(99)
+    target_logits = torch.randn(2 * N, VOCAB, generator=gen, device="cuda") * 2.0
+    info_sparse = SamplingBatchInfo(
+        req_pool_indices=slots,
+        valid_cache_lengths=states.valid_cache_lengths,
+        draft_q=dq,
+    )
+    info_dense = SamplingBatchInfo(
+        req_pool_indices=slots,
+        valid_cache_lengths=ref_states.valid_cache_lengths,
+        draft_probs=ref_states.draft_probs,
+    )
+    pred_sp, acc_sp = backend.verify(
+        LogitsProcessorOutput(next_token_logits=target_logits.clone()),
+        info_sparse,
+        out,
+        tree=None,
+    )
+    pred_ref, acc_ref = ref_backend.verify(
+        LogitsProcessorOutput(next_token_logits=target_logits.clone()),
+        info_dense,
+        ref_out,
+        tree=None,
+    )
+    assert torch.equal(pred_sp, pred_ref)
+    assert torch.equal(acc_sp, acc_ref)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

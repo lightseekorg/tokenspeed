@@ -296,33 +296,41 @@ under [block verification](#block-verification-experimental)) verifiers. The
 DFlash2 walk picks one of the selector's `K` candidates per draft step, and
 storage follows what the configured verifier reads:
 
-#### Sparse path (token-wise `triton`)
+#### Sparse path (token-wise `triton`, and standard CUDA `flashinfer` / `flashinfer_full`)
 
-Under `--sampling-backend triton` with standard token-wise verification, a
-sampling request draws each step's candidate from `q = softmax(scores / T)`
-over the `K` edges out of the previous pick, with noise keyed by the request's
-seed, the round, and the drawn token id, so every TP rank draws the same token.
-Greedy requests keep the best edge. Requests with top-k disabled and
-`top_p < 1` also keep it (see the Routes entry in the following list), as does
-a step whose scores are not finite. None of these three records a proposal. The
-walk records `q` and the candidate ids per step, which is `K` entries instead
-of a vocabulary row. Verify accepts draft `x` with probability
+Under `--sampling-backend triton`, `flashinfer` (the NVIDIA default), or
+`flashinfer_full` with standard token-wise verification, a sampling request
+draws each step's candidate from `q = softmax(scores / T)` over the `K` edges
+out of the previous pick, with noise keyed by the request's seed, the round,
+and the drawn token id, so every TP rank draws the same token. The walk records
+`q` and the candidate ids per step (`K` entries instead of a vocabulary row) in
+`RuntimeStates.future_draft_q`. Verify accepts draft `x` with probability
 `min(1, p'(x) / q(x))` and on rejection samples from `norm(max(p' - q, 0))`,
 where `p'` is the target distribution after the request's temperature, top-k,
-and top-p, the one the Triton backend serves.
+and top-p.
+
+- On `flashinfer` / `flashinfer_full` (NVIDIA), the canonical sparse walk and
+  two-stage tiled sparse verifier preserve the exact dense FlashInfer softmax,
+  Philox Gumbel-max, and residual-sampling reduction order (including under
+  `--numerics rl-bitwise`). Requests with top-p only (top-k disabled,
+  `top_p < 1`) also sample proposals on this path, greedy requests record a
+  one-hot `q` with canonical lowest-id tie breaking, and fresh admissions or PD
+  landings (`slot = -1`) reject and draw from the full target distribution.
+- On `triton`, greedy requests keep the best edge without recording a proposal,
+  as do top-p-only requests (see Routes below) and non-finite rows.
 
 - Memory: `q` reuses the draft-tree q tables (`RuntimeStates.future_draft_q`),
   `(C + 2) x (num_draft_tokens - 1) x K x 8` bytes, where `C` is the rank-local
   resident capacity, plus two int32 rows of `num_draft_tokens` per slot. That
   is under 1 MB at 512 slots, 8 draft tokens and `K = 16`. No dense per-vocab
   rows, no gather buffer, and the draft head keeps its shard-local top-K.
-- No proposal: a fresh admission, a PD landing, and a forced single-token
-  verify record no `q`. Their drafts are checked by the target-only rule,
-  which keeps a draft exactly when it equals the target's own draw at that
-  position. So a landed request's first verify can still accept drafts,
-  unlike the step drafters' sentinel, which always rejects.
+- No proposal (`triton`): a fresh admission, a PD landing, and a forced
+  single-token verify record no `q`. Their drafts are checked by the
+  target-only rule, which keeps a draft exactly when it equals the target's own
+  draw at that position. So a landed request's first verify can still accept
+  drafts, unlike the step drafters' sentinel, which always rejects.
   `--spec-reject-draft-prob-threshold` has no effect here.
-- Routes: the Triton backend picks one sampling route per batch. The
+- Routes (`triton`): the Triton backend picks one sampling route per batch. The
   rejection rule runs on batches with no filter (top-k disabled, `top_p = 1`)
   and on batches where every request has a finite top-k, with any `top_p`.
   Under the flag those top-k batches always use the two-stage top-k kernel,
@@ -333,10 +341,10 @@ and top-p, the one the Triton backend serves.
   draft's `p(argmax q)`. Keep sampling parameters uniform across a batch for
   the best acceptance.
 
-#### Dense path (`flashinfer`, `flashinfer_full`, `sonic`, or block verification)
+#### Dense path (`sonic`, non-NVIDIA `flashinfer`, or block verification)
 
-With `--sampling-backend flashinfer` (the NVIDIA default), `flashinfer_full`,
-or `sonic` under standard verification, or with
+With `--sampling-backend sonic` under standard verification, non-NVIDIA
+`flashinfer` / `flashinfer_full`, or with
 `--speculative-rejection-sample-method block` on `flashinfer` or `triton`, the
 walk records a dense `q` instead: each step draws through the shared proposal
 sampler over a whole-vocabulary logit row holding the `K` edges' scores at
@@ -345,11 +353,10 @@ their candidates and `-inf` elsewhere, recording `q` as a whole-vocabulary row
 only (top-k disabled, `top_p < 1`) also sample proposals on this path rather
 than falling back to the greedy best edge, and
 `--spec-reject-draft-prob-threshold` applies (fresh admissions and PD landings
-hold the sentinel and reject on their first verify). `flashinfer`,
-`flashinfer_full`, and block verification evaluate the exact filtered target
-distribution over the full vocabulary; `sonic` applies the draft-probability
-rule over its top-128 target candidates (with `top_p` taken over those
-candidates' mass).
+hold the sentinel and reject on their first verify). Block verification
+evaluates the exact filtered target distribution over the full vocabulary;
+`sonic` applies the draft-probability rule over its top-128 target candidates
+(with `top_p` taken over those candidates' mass).
 
 - Memory: the same persistent full-vocabulary proposal table as the step
   drafters, `(C + 2) x num_draft_tokens x vocab_size x 4` bytes per rank (about

@@ -133,3 +133,80 @@ def softmax_batch_invariant(
             out=output[tile],
         )
     return output
+
+
+def sparse_softmax_batch_invariant(
+    ids: torch.Tensor,
+    scores: torch.Tensor,
+    *,
+    vocab_size: int,
+    temperature: Optional[Union[float, torch.Tensor]] = None,
+    enable_pdl: bool | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Normalize sparse candidate rows with the exact reduction order of
+    :func:`softmax_batch_invariant`.
+
+    Args:
+        ids: Contiguous CUDA ``[rows, K]`` int32 global token IDs (distinct
+            within each row).
+        scores: Contiguous CUDA ``[rows, K]`` fp32 scores at ``ids`` (off-support
+            entries are implicitly ``-inf``).
+        vocab_size: Full vocabulary width ``V`` whose slice topology to reproduce.
+        temperature: Scalar or contiguous ``[rows]`` / ``[rows, 1]`` fp32 per-row
+            temperatures.
+        enable_pdl: Programmatic dependent launch; ``None`` takes the platform
+            default.
+        out: Optional contiguous ``[rows, K]`` fp32 destination.
+
+    Returns:
+        Contiguous ``[rows, K]`` fp32 probabilities matching
+        ``softmax_batch_invariant(dense, temperature=temperature).gather(1, ids)``
+        bit-for-bit.
+    """
+    enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
+    assert ids.is_contiguous() and ids.is_cuda and ids.dim() == 2
+    assert ids.dtype == torch.int32
+    assert scores.is_contiguous() and scores.is_cuda and scores.dim() == 2
+    assert scores.dtype == torch.float32
+    assert ids.shape == scores.shape and ids.device == scores.device
+    assert vocab_size > 0
+
+    if isinstance(temperature, torch.Tensor):
+        assert temperature.is_contiguous() and temperature.dtype == torch.float32
+        temp_arr: Optional[torch.Tensor] = temperature.view(-1)
+        temp_val = 0.0
+    else:
+        temp_arr = None
+        temp_val = 1.0 if temperature is None else float(temperature)
+
+    if out is not None:
+        assert (
+            out.is_contiguous()
+            and out.is_cuda
+            and out.dtype == torch.float32
+            and out.shape == scores.shape
+            and out.device == scores.device
+        )
+    output = torch.empty_like(scores, dtype=torch.float32) if out is None else out
+    rows = scores.shape[0]
+    if rows == 0 or scores.shape[1] == 0:
+        return output
+    num_slices = (vocab_size + 8191) // 8192 if vocab_size >= 24576 else 1
+    needed = rows * num_slices * 8 + 64
+    workspace = (
+        _get_workspace(scores.device)
+        if needed <= _WORKSPACE_BYTES
+        else torch.empty(needed, dtype=torch.uint8, device=scores.device)
+    )
+    _load_module().sparse_softmax(
+        workspace,
+        ids,
+        scores,
+        output,
+        temp_arr,
+        float(temp_val),
+        int(vocab_size),
+        enable_pdl,
+    )
+    return output

@@ -37,5 +37,15 @@ void chain_speculative_sampling_target_only(
     Optional<TensorView> draft_pool_indices
 );
 
+void chain_speculative_sampling_sparse_q(
+    TensorView predicts, TensorView accept_index, TensorView accept_token_num,
+    TensorView candidates, TensorView uniform_samples, TensorView uniform_samples_for_final_sampling,
+    TensorView target_probs, TensorView draft_q, TensorView draft_q_ids,
+    TensorView draft_q_slot, TensorView draft_q_pos,
+    Optional<TensorView> draft_pool_indices, TensorView scratch,
+    bool deterministic, bool enable_pdl
+);
+
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(verify_chain_greedy, verify_chain_greedy);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(chain_speculative_sampling_target_only, chain_speculative_sampling_target_only);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(chain_speculative_sampling_sparse_q, chain_speculative_sampling_sparse_q);

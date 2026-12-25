@@ -26,14 +26,16 @@ candidate per step. Greedy requests take the best edge (lowest index on ties).
 Under ``--enable-speculative-sampling`` a sampling request instead draws each
 step's candidate from ``q = softmax(scores / T)`` over the ``K`` edges out of
 the previously drawn one. When the verifier reads sparse tables (token-wise
-``triton``), the walk records ``q`` per step in ``RuntimeStates.future_draft_q``
-(a sparse q: ``K`` entries per step, not the vocabulary). When paired with a
-dense verifier (``flashinfer``, ``flashinfer_full``, ``sonic``) or under block
-verification, each step's draw goes through the shared proposal sampler over a
-vocabulary row holding the edges' scores at their candidates and ``-inf``
-elsewhere, recording ``q`` as a whole-vocabulary row (zero off the candidates)
-in ``RuntimeStates.draft_probs``. Requests served by top-p alone also sample
-proposals on the dense path, where the sparse verify falls back to exact match.
+``triton`` and standard CUDA ``flashinfer`` / ``flashinfer_full``), the walk
+records ``q`` per step in ``RuntimeStates.future_draft_q`` (a sparse q: ``K``
+entries per step, not the vocabulary). On ``flashinfer`` / ``flashinfer_full``
+the canonical sparse walk preserves the exact dense ``softmax_batch_invariant``
+and Philox Gumbel-max reduction order while keeping proposals sparse, including
+for top-p-only requests. When paired with a dense-only verifier (``sonic``,
+non-NVIDIA ``flashinfer``) or under block verification, each step's draw goes
+through the shared proposal sampler over a vocabulary row holding the edges'
+scores at their candidates and ``-inf`` elsewhere, recording ``q`` as a
+whole-vocabulary row (zero off the candidates) in ``RuntimeStates.draft_probs``.
 ``flashinfer``, ``flashinfer_full``, and block verification check ``q`` against
 the exact filtered target law; ``sonic`` applies the draft-probability rule
 over its top-128 target candidates (with ``top_p`` over those candidates' mass).
@@ -51,7 +53,11 @@ from tokenspeed_kernel.ops.sampling import (
     vocab_topk_merge,
     vocab_topk_merge_supports,
 )
-from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path
+from tokenspeed_kernel.ops.sampling.triton import (
+    DRAFT_SAMPLE_OFFSET_SALT,
+    dflash2_sample_path,
+    dflash2_sample_path_canonical,
+)
 from typing_extensions import override
 
 from tokenspeed.runtime.distributed.comm_manager import dp_group_row_counts
@@ -84,6 +90,8 @@ class DFlash2(DFlash):
     candidate_topk: VocabParallelTopK | None = None
     _shares_dp_head: bool = False
     _use_dp_shared_topk: bool = False
+    _canonical_sparse_q: bool = False
+    _round_offsets: torch.Tensor | None = None
     # The walk samples each step from the selector's q and records it.
     supports_speculative_sampling = True
 
@@ -142,6 +150,16 @@ class DFlash2(DFlash):
         # step's candidates; allocated by bind_sampling_backend for dense
         # verifiers.
         self._pick_logits: torch.Tensor | None = None
+        # Canonical sparse-q scratch, allocated when paired with FlashInfer.
+        self._canonical_sparse_q = False
+        self._round_offsets: torch.Tensor | None = None
+        self._canonical_stage_scores: torch.Tensor | None = None
+        self._canonical_stage_probs: torch.Tensor | None = None
+        self._canonical_stage_ids: torch.Tensor | None = None
+        self._canonical_stage_temps: torch.Tensor | None = None
+        self._canonical_stage_valid: torch.Tensor | None = None
+        self._canonical_stage_greedy: torch.Tensor | None = None
+        self._canonical_stage_lane: torch.Tensor | None = None
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
@@ -191,6 +209,63 @@ class DFlash2(DFlash):
             num_candidates=self.selector_top_k,
         )
         self._draft_q = self.runtime_states.future_draft_q
+        self._canonical_sparse_q = sampling_backend.uses_canonical_sparse_draft_q()
+        if self._canonical_sparse_q:
+            input_buffers = getattr(self, "input_buffers", None)
+            max_bs = (
+                input_buffers.max_bs
+                if input_buffers is not None
+                else sampling_backend.config.max_bs
+            )
+            max_rows = max_bs * max(self.spec_num_tokens - 1, 1)
+            top_k = self.selector_top_k
+            device = getattr(self, "device", None) or self.runtime_states.device
+            self._canonical_stage_scores = torch.empty(
+                (max_rows, top_k), dtype=torch.float32, device=device
+            )
+            self._canonical_stage_probs = torch.empty(
+                (max_rows, top_k), dtype=torch.float32, device=device
+            )
+            self._canonical_stage_ids = torch.empty(
+                (max_rows, top_k), dtype=torch.int32, device=device
+            )
+            self._canonical_stage_temps = torch.empty(
+                (max_rows,), dtype=torch.float32, device=device
+            )
+            self._canonical_stage_valid = torch.empty(
+                (max_rows,), dtype=torch.int32, device=device
+            )
+            self._canonical_stage_greedy = torch.empty(
+                (max_rows,), dtype=torch.int32, device=device
+            )
+            self._canonical_stage_lane = torch.empty(
+                (max_rows,), dtype=torch.int32, device=device
+            )
+            if sampling_backend.config.sampling_stream == "per-request":
+                self._round_offsets = torch.zeros(
+                    max_bs, dtype=torch.int64, device=device
+                )
+
+    @override
+    def _prepare_proposal_sampling(
+        self, accept_lengths: torch.Tensor, *, num_extends: int
+    ) -> None:
+        if self.draft_sampler is not None:
+            super()._prepare_proposal_sampling(accept_lengths, num_extends=num_extends)
+            return
+        round_offsets = self._round_offsets
+        if round_offsets is None:
+            return
+        bs = accept_lengths.numel()
+        offsets = round_offsets[:bs]
+        offsets[:num_extends].copy_(self.input_buffers.seq_lens_buf[:num_extends])
+        if num_extends < bs:
+            decode_slots = self.input_buffers.req_pool_indices_buf[num_extends:bs]
+            offsets[num_extends:].copy_(
+                self.runtime_states.valid_cache_lengths[decode_slots]
+            )
+            offsets[num_extends:].add_(accept_lengths[num_extends:])
+        offsets.mul_(self.spec_num_tokens).add_(DRAFT_SAMPLE_OFFSET_SALT)
 
     @override
     def prepare_communication(self) -> None:
@@ -643,6 +718,36 @@ class DFlash2(DFlash):
             table_rows = self.input_buffers.state_write_req_pool_indices_buf[:bs]
             tables = draft_q
         pools = self._walk_pools
+        if self._canonical_sparse_q and draft_q is not None:
+            dflash2_sample_path_canonical(
+                candidate_ids,
+                scores,
+                anchor_token_ids,
+                pool_indices,
+                pools.temperature,
+                pools.top_k,
+                pools.seed,
+                self.runtime_states.valid_cache_lengths,
+                self._round_offsets,
+                self.spec_num_tokens,
+                self.runtime_states.vocab_size,
+                out,
+                table_rows,
+                tables.q,
+                tables.q_ids,
+                tables.pos,
+                tables.slot,
+                self._canonical_stage_scores,
+                self._canonical_stage_ids,
+                self._canonical_stage_temps,
+                self._canonical_stage_valid,
+                self._canonical_stage_greedy,
+                self._canonical_stage_lane,
+                stage_probs=self._canonical_stage_probs,
+                draft_vocab_size=self.draft_vocab_size,
+                step=step,
+            )
+            return
         # The sparse walk keys its noise by the pre-round valid cache length
         # times the draft width, plus DRAFT_SAMPLE_OFFSET_SALT + step. The step
         # sampler uses this base for the batch stream and the post-round

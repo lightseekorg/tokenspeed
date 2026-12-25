@@ -29,6 +29,7 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import (
     softmax,
     softmax_batch_invariant,
+    sparse_softmax_batch_invariant,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -179,3 +180,89 @@ def test_softmax_skips_greedy_rows(
     stream.synchronize()
     assert torch.equal(actual[computed], expected[computed])
     assert (actual[~computed] == 7.0).all()
+
+
+@pytest.mark.parametrize("vocab", [128, 4097, 16384, 24576, 40001, 163840])
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_sparse_softmax_batch_invariant_matches_dense(
+    vocab: int, enable_pdl: bool, device: str
+) -> None:
+    """Sparse softmax matches dense softmax_batch_invariant bit-for-bit."""
+    generator = torch.Generator(device=device).manual_seed(vocab)
+    rows, top_k = 12, 16
+    ids = torch.stack(
+        [
+            torch.randperm(vocab, generator=generator, device=device)[:top_k]
+            for _ in range(rows)
+        ]
+    ).to(torch.int32)
+    scores = torch.randn(rows, top_k, generator=generator, device=device) * 3.0
+    # Include high-magnitude rows to verify max-shift stability without overflow.
+    scores[0] = scores[0] * 100.0 + 1e4
+    scores[1] = scores[1] * 100.0 - 1e4
+    temperature = torch.linspace(0.5, 1.5, rows, device=device)
+    dense = torch.full((rows, vocab), float("-inf"), device=device, dtype=torch.float32)
+    dense.scatter_(1, ids.long(), scores)
+    expected = softmax_batch_invariant(
+        dense, temperature=temperature, enable_pdl=enable_pdl
+    ).gather(1, ids.long())
+    actual = sparse_softmax_batch_invariant(
+        ids, scores, vocab_size=vocab, temperature=temperature, enable_pdl=enable_pdl
+    )
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+def test_sparse_softmax_batch_invariant_graph_replay(device: str) -> None:
+    """Sparse softmax replays cleanly inside a CUDA Graph with updated inputs."""
+    vocab, rows, top_k = 163840, 8, 16
+    generator = torch.Generator(device=device).manual_seed(7)
+    ids = torch.stack(
+        [
+            torch.randperm(vocab, generator=generator, device=device)[:top_k]
+            for _ in range(rows)
+        ]
+    ).to(torch.int32)
+    scores = torch.randn(rows, top_k, generator=generator, device=device) * 2.5
+    temperature = torch.linspace(0.6, 1.4, rows, device=device)
+    out = torch.empty_like(scores)
+
+    def run() -> torch.Tensor:
+        return sparse_softmax_batch_invariant(
+            ids,
+            scores,
+            vocab_size=vocab,
+            temperature=temperature,
+            enable_pdl=True,
+            out=out,
+        )
+
+    stream = torch.cuda.Stream(device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run()
+    stream.synchronize()
+
+    for step in range(3):
+        new_ids = torch.stack(
+            [
+                torch.randperm(vocab, generator=generator, device=device)[:top_k]
+                for _ in range(rows)
+            ]
+        ).to(torch.int32)
+        new_scores = torch.randn(rows, top_k, generator=generator, device=device) * 2.5
+        new_temp = torch.linspace(0.5 + 0.1 * step, 1.5, rows, device=device)
+        ids.copy_(new_ids)
+        scores.copy_(new_scores)
+        temperature.copy_(new_temp)
+        graph.replay()
+        dense = torch.full(
+            (rows, vocab), float("-inf"), device=device, dtype=torch.float32
+        )
+        dense.scatter_(1, ids.long(), scores)
+        expected = softmax_batch_invariant(
+            dense, temperature=temperature, enable_pdl=True
+        ).gather(1, ids.long())
+        assert torch.equal(out.view(torch.int32), expected.view(torch.int32))

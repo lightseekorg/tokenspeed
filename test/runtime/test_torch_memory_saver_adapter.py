@@ -2646,6 +2646,8 @@ def _check_sampled_drafting_on_cuda(sparse: bool, *, dflash2: bool | None = None
             enable_speculative_sampling=True, sampling_stream="batch"
         ),
         reads_sparse_draft_q=lambda: sparse,
+        reads_dense_draft_q=lambda: not sparse,
+        uses_canonical_sparse_draft_q=lambda: False,
         speculative_sampling_pools=lambda: pools,
     )
     executor._samples_from_vocab_shard = False
