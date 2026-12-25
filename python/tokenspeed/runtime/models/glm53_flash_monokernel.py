@@ -124,8 +124,9 @@ class Glm53FlashMonokernel:
             monokernel layer class.
         mapping: The parallel mapping: attention TP and MoE TP must be one
             group, with MoE EP 1, no attention DP and one pipeline stage.
-        tokens_per_request: A decode step's tokens a request (the MTP draft
-            tokens plus one, or 1).
+        tokens_per_request: A decode step's tokens a request: the text
+            config's ``decode_tokens_per_request`` (a speculative verify's
+            draft tokens, or 1).
     """
 
     def __init__(self, model, mapping, tokens_per_request: int) -> None:
@@ -145,6 +146,7 @@ class Glm53FlashMonokernel:
         self.rank = mapping.attn.tp_rank
         self.world = mapping.attn.tp_size
         self.tokens_per_request = tokens_per_request
+        # The whole-request row counts; pack() drops those a launch refuses.
         self.rows = served_rows(tokens_per_request)
         if not self.rows:
             raise RuntimeError(
@@ -176,14 +178,18 @@ class Glm53FlashMonokernel:
         self.pending: tuple | None = None
 
     def pack(self) -> None:
-        """Pack every MoE layer from the loaded weights.
+        """Pack every MoE layer from the loaded weights and keep the row
+        counts every layer's launch serves: a step launches every MoE layer
+        or none, so a row count one launch refuses keeps the regular path.
 
         Raises:
             ValueError: A layer cannot be packed; the error names every such
                 layer with its reasons.
+            RuntimeError: The launches refuse every whole-request row count.
         """
         config = self.model.config
         layers = self.model.layers
+        request_rows = served_rows(self.tokens_per_request)
         unserved: dict[int, list[str]] = {}
         self.layers = {}
         for position, i in enumerate(self.layer_ids):
@@ -231,12 +237,29 @@ class Glm53FlashMonokernel:
                             self.tokens_per_request
                         )
                 self.layers[i] = prepare_glm53_flash_ffn(
-                    max(self.rows), tensors, self.world
+                    max(request_rows), tensors, self.world
                 )
             except (NoKernelFoundError, ValueError) as error:
                 unserved[i] = [str(error)]
         if unserved:
             raise ValueError(unserved_error(type(self.model).__name__, unserved))
+        refused = {
+            rows: reason
+            for packed in self.layers.values()
+            for rows, reason in packed.refusals.items()
+            if rows in request_rows
+        }
+        for rows, reason in sorted(refused.items()):
+            logger.info(
+                f"Decode monokernel: steps of {rows} rows keep the regular path "
+                f"({reason})"
+            )
+        self.rows = tuple(rows for rows in request_rows if rows not in refused)
+        if not self.rows:
+            raise RuntimeError(
+                "--decode-monokernel: the launches serve no decode step of "
+                f"requests of {self.tokens_per_request} tokens"
+            )
 
     def prepare_communication(self, device: torch.device) -> None:
         """Allocate the launches' mailbox on the attention TP group's Iris heap
@@ -291,7 +314,8 @@ class Glm53FlashMonokernel:
         self.model.monokernel = self
         logger.info(
             f"Decode monokernel: GLM-5.3-Flash MoE layers {self.layer_ids[0]}-"
-            f"{self.layer_ids[-1]}, steps of {', '.join(map(str, self.rows))} rows"
+            f"{self.layer_ids[-1]}, steps of {', '.join(map(str, self.rows))} rows "
+            f"of {self.tokens_per_request}-token requests"
         )
 
     def start_step(self) -> None:
@@ -467,12 +491,6 @@ class Glm53FlashFfnMonokernelLayer(MonokernelLayer):
         )
 
 
-def tokens_per_request() -> int:
-    """A decode step's tokens a request: the MTP verify's draft tokens plus
-    one, or 1."""
-    return global_server_args_dict["speculative_num_draft_tokens"] or 1
-
-
 __all__ = [
     "MAX_ROWS",
     "Glm53FlashFfnMonokernelLayer",
@@ -480,5 +498,4 @@ __all__ = [
     "monokernel_layer_ids",
     "served_rows",
     "takes_monokernel",
-    "tokens_per_request",
 ]

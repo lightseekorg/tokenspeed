@@ -69,6 +69,10 @@ class Glm53FlashFfnLayer:
             boundary (its launches may end with it).
         dsa: Whether the layer was packed with the next layer's DSA
             attention front (its launches with a tail run it).
+        refusals: Why its launches refuse some row counts below
+            ``max_rows``, by row count: the regular path runs another tile
+            there, which the launch does not reproduce (a DSA front's
+            indexer query on one row). Empty when every count launches.
     """
 
     decode: Any
@@ -79,6 +83,7 @@ class Glm53FlashFfnLayer:
     max_rows: int
     tail: bool
     dsa: bool
+    refusals: dict[int, str]
 
 
 @dataclass(frozen=True)
@@ -220,7 +225,9 @@ def prepare_glm53_flash_ffn(
             is not the one the kernel supports.
     """
     prepare = _select("glm53_flash_ffn_prepare", max_rows)
-    weights, scratch_pairs = prepare(tensors=tensors, max_rows=max_rows, world=world)
+    weights, scratch_pairs, refusals = prepare(
+        tensors=tensors, max_rows=max_rows, world=world
+    )
     return Glm53FlashFfnLayer(
         decode=_select("glm53_flash_ffn_decode", max_rows),
         compile=_select("glm53_flash_ffn_compile", max_rows),
@@ -230,6 +237,7 @@ def prepare_glm53_flash_ffn(
         max_rows=max_rows,
         tail="tail" in tensors,
         dsa="dsa" in tensors,
+        refusals=refusals,
     )
 
 

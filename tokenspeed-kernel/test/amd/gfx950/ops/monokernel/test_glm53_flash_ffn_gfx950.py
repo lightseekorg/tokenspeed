@@ -586,9 +586,18 @@ def test_glm53_flash_ffn_plans():
         layer.ffn_plan(
             FLASH_TP4, rows, True, dsa.DsaDims(**{**DSA.__dict__, "tokens": t})
         ).row_pairs
-        for rows, t in ((6, 6), (12, 6), (12, 4))
+        for rows, t in (
+            (6, 6),
+            (12, 6),
+            (12, 4),
+            *((r, 1) for r in range(2, dsa.MAX_ROWS + 1)),
+        )
     }
     assert len(pairs) == 1
+    # A DSA tail of one row (one plain-decode request) does not reproduce the
+    # regular indexer query, whose GEMV runs another tile on one row.
+    with pytest.raises(ValueError, match="decode GEMV runs the indexer query"):
+        layer.ffn_plan(FLASH_TP4, 1, True, dsa.DsaDims(**{**DSA.__dict__, "tokens": 1}))
     big = layer.ffn_plan(FLASH_TP4, layer.MAX_ROWS, True, None)
     # The kernel's mailbox byte offsets are 32-bit: the largest plan fits.
     assert big.scratch_pairs * 8 < 1 << 31
@@ -889,8 +898,9 @@ def _dsa_worker(rank, port, rows, tokens):
         dist.destroy_process_group()
 
 
-# (rows, tokens): one and two MTP-5 verifies, three MTP-3 verifies.
-DSA_CASES = [(6, 6), (12, 6), (12, 4)]
+# (rows, tokens): one and two MTP-5 verifies, three MTP-3 verifies, and two
+# and twelve plain-decode requests.
+DSA_CASES = [(6, 6), (12, 6), (12, 4), (2, 1), (12, 1)]
 
 
 @pytest.mark.parametrize("rows,tokens", DSA_CASES)

@@ -78,7 +78,13 @@ writes), and the DSA layer runs its top-k selection, sparse core and
 indexer runs between its. Its three dense layers keep the regular code, so
 the first launch starts from layer 2's output and the regular attention
 pre-mapping. Its launches serve steps of up to 12 rows: past them the
-regular kernels' expert scheduling streams the weights faster.
+regular kernels' expert scheduling streams the weights faster. A step's rows
+are whole requests of one token in plain decode or of a verify's draft
+tokens under speculation (the text config's `decode_tokens_per_request`,
+which `ModelConfig` sets from the speculative algorithm: without one,
+`--speculative-num-draft-tokens` still holds a default count). A row count
+a packed launch refuses (`refusals`: a DSA front on one row) keeps the
+regular path, since a step launches every MoE layer or none.
 
 A model whose regular layers already hand over a complete boundary that is
 not a hidden state, such as a residual state of pending terms, may launch a
