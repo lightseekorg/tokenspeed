@@ -333,5 +333,57 @@ def test_cli_reports_violations_and_returns_failure(tmp_path, capsys):
     assert "cache.py:1" in output
 
 
+def test_runtime_rejects_vendor_kernel_imports_but_allows_public_kernel_api(tmp_path):
+    runtime = "python/tokenspeed/runtime/layers/example.py"
+    write_source(
+        tmp_path,
+        "python/tokenspeed/runtime/layers/allowed.py",
+        "from tokenspeed_kernel.platform import current_platform\n",
+    )
+    write_source(
+        tmp_path,
+        runtime,
+        "import triton\nfrom tokenspeed_kernel_amd.ops import gemm\n",
+    )
+
+    errors = invariants.check_repository(tmp_path)
+
+    assert len(errors) == 2
+    assert all("runtime-kernel-boundary" in error for error in errors)
+    assert all(runtime in error for error in errors)
+
+
+def test_runtime_kernel_import_baseline_only_allows_existing_count(tmp_path):
+    path = "python/tokenspeed/runtime/layers/attention/dcp/comm.py"
+    write_source(tmp_path, path, "from tokenspeed_kernel_amd.ops import dcp_value\n")
+    assert invariants.check_repository(tmp_path) == []
+
+    write_source(
+        tmp_path,
+        path,
+        "from tokenspeed_kernel_amd.ops import dcp_value\n"
+        "from tokenspeed_kernel_amd.ops import other\n",
+    )
+    errors = invariants.check_repository(tmp_path)
+    assert len(errors) == 1
+    assert f"{path}:2: runtime-kernel-boundary:" in errors[0]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        invariants.KERNEL_SOURCE_ROOT + "ops/gemm/example.py",
+        "tokenspeed-kernel/test/ops/test_example.py",
+    ],
+)
+def test_kernel_packages_and_tests_reject_runtime_imports(tmp_path, path):
+    write_source(tmp_path, path, "from tokenspeed.runtime import engine\n")
+
+    errors = invariants.check_repository(tmp_path)
+
+    assert len(errors) == 1
+    assert "kernel-runtime-boundary" in errors[0]
+
+
 def test_repository_has_no_unapproved_invariant_violations():
     assert invariants.check_repository(REPO_ROOT) == []
