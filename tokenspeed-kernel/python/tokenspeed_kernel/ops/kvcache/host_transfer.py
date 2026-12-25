@@ -47,10 +47,11 @@ from tokenspeed_kernel.ops.kvcache.triton import (
 )
 from tokenspeed_kernel.platform import current_platform
 
-# Default HBM staging capacities for Ascend NPU staged SDMA transfers. Write
-# staging stays at 32 MiB while load staging defaults to 64 MiB so multi-layer
-# progressive chunks fit in fewer SDMA rounds; setting
-# TOKENSPEED_NPU_HOST_STAGING_BYTES overrides both.
+# Default HBM staging capacities for Ascend NPU staged SDMA transfers.
+# Direct StagingBuffer callers default to 32 MiB, while HostCacheExecutor uses
+# 64 MiB (DEFAULT_NPU_LOAD_STAGING_BYTES) for both write and load staging rings
+# so bursty D2H write-backs and progressive H2D loads fit in fewer SDMA rounds;
+# setting TOKENSPEED_NPU_HOST_STAGING_BYTES overrides both.
 _ENV_NPU_STAGING_BYTES = os.environ.get("TOKENSPEED_NPU_HOST_STAGING_BYTES")
 DEFAULT_NPU_STAGING_BYTES = int(
     _ENV_NPU_STAGING_BYTES if _ENV_NPU_STAGING_BYTES is not None else 32 * 1024 * 1024
@@ -60,7 +61,7 @@ DEFAULT_NPU_LOAD_STAGING_BYTES = int(
 )
 
 # Ascend NPU streams cap hardware submission queues at 2048 entries. Every
-# staged path (both single-stream writes and ring-backed loads) bounds each
+# staged path (both single-stream and ring-backed transfers) bounds each
 # chunk by descriptor count (blocks * spans <= _STAGED_MAX_CHUNK_DESCRIPTORS);
 # StagingBuffer.with_stream_ring additionally spreads chunks across a private
 # stream ring while preserving strict FIFO order on the shared HBM buffer.
@@ -122,8 +123,8 @@ class StagingBuffer:
             allocator: Optional ``(nbytes, device) -> Tensor`` callback for the
                 backing HBM staging tensor.
             default_bytes: Floor capacity in bytes for the staging tensor
-                (defaults to ``DEFAULT_NPU_STAGING_BYTES``, 32 MiB; callers
-                sizing load staging pass ``DEFAULT_NPU_LOAD_STAGING_BYTES``).
+                (defaults to ``DEFAULT_NPU_STAGING_BYTES``, 32 MiB; runtime
+                staging rings pass ``DEFAULT_NPU_LOAD_STAGING_BYTES``, 64 MiB).
             stream_factory: Optional zero-argument callable invoked lazily
                 ``ring_size`` times inside ``device``'s device context on the
                 first :meth:`acquire_ring` call to create ring streams (e.g.,

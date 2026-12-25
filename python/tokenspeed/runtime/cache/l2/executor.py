@@ -65,7 +65,6 @@ from tokenspeed_engine.scheduler import Cache
 from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.ops.kvcache.host_transfer import (
     DEFAULT_NPU_LOAD_STAGING_BYTES,
-    DEFAULT_NPU_STAGING_BYTES,
     DEFAULT_NPU_STAGING_RING_SIZE,
     BlockTransferBatch,
     StagingBuffer,
@@ -326,7 +325,9 @@ class HostCacheExecutor:
     """Execute group-aware D2H/H2D operations against the two compact Host tiers."""
 
     _signal_emitter: Any = None
+    _write_staging: StagingBuffer | None = None
     _load_staging: StagingBuffer | None = None
+    _write_poisoned: bool = False
 
     def __init__(
         self,
@@ -835,9 +836,11 @@ class HostCacheExecutor:
                 ):
                     return torch.empty(nbytes, dtype=torch.uint8, device=target_device)
 
-            self._write_staging = StagingBuffer(
+            self._write_staging = StagingBuffer.with_stream_ring(
+                ring_size=DEFAULT_NPU_STAGING_RING_SIZE,
                 allocator=_allocate_npu_staging,
-                default_bytes=DEFAULT_NPU_STAGING_BYTES,
+                default_bytes=DEFAULT_NPU_LOAD_STAGING_BYTES,
+                stream_factory=lambda: new_cache_stream(None),
             )
             self._load_staging = StagingBuffer.with_stream_ring(
                 ring_size=DEFAULT_NPU_STAGING_RING_SIZE,
@@ -904,6 +907,7 @@ class HostCacheExecutor:
         self._completions = CompletionQueue()
         self._signal_emitter = None
         self._ack_lock = threading.Lock()
+        self._write_poisoned = False
         self._load_poisoned = False
         self._ready_load_acks: list[_Ack] = []
         self._unretired_write_event: Any = None
@@ -970,6 +974,7 @@ class HostCacheExecutor:
                 default=1,
             )
             self._write_staging.acquire(min_staging_bytes, device)
+            self._write_staging.acquire_ring(device)
             self._load_staging.acquire(min_staging_bytes, device)
             self._load_staging.acquire_ring(device)
 
@@ -1103,6 +1108,7 @@ class HostCacheExecutor:
                 -- the one the plan's Device-to-Device copies and page zeroing
                 run on next.
         """
+        self._raise_if_write_poisoned()
         num_groups = len(self.layout.groups)
         ordered_op_ids: list[int] = []
         ordered_transfers = _BlockTransferAccumulator(num_groups)
@@ -1143,7 +1149,15 @@ class HostCacheExecutor:
                     snapshot_transfers,
                     prerequisite_stream=prerequisite_stream,
                 )
-        except BaseException:
+        except BaseException as original_error:
+            if self._write_ring_unhealthy():
+                self._poison_write_executor(
+                    original_error,
+                    "Host-write retirement failed; executor poisoned: "
+                    "write staging stream ring is unhealthy after failed "
+                    "producer stream synchronization",
+                )
+                raise
             # Whatever of the two legs launched is in flight on the write
             # stream without its event (an exporter raised mid-export, a lane
             # failed); fence the stream's tail anyway, or the plan's zeroing
@@ -1164,7 +1178,15 @@ class HostCacheExecutor:
                 lane=self._pinned_write_lane,
                 prerequisite_stream=prerequisite_stream,
             )
-        except BaseException:
+        except BaseException as original_error:
+            if self._write_ring_unhealthy():
+                self._poison_write_executor(
+                    original_error,
+                    "Pinned Host-write retirement failed; executor poisoned: "
+                    "write staging stream ring is unhealthy after failed "
+                    "producer stream synchronization",
+                )
+                raise
             # Pinned sources stay valid, so zeroing needs no immediate fence,
             # but any partially enqueued D2H kernel must still be fenced before
             # the next cooperative all-SM forward.
@@ -1179,6 +1201,27 @@ class HostCacheExecutor:
             and self._l2_uses_kernel_transfers
         ):
             self._unretired_write_event = pinned_finish
+
+    def _write_ring_unhealthy(self) -> bool:
+        return self._write_staging is not None and self._write_staging.ring_unhealthy
+
+    def _raise_if_write_poisoned(self) -> None:
+        if self._write_poisoned or self._write_ring_unhealthy():
+            self._write_poisoned = True
+            self._unretired_write_event = None
+            raise RuntimeError(
+                "L2 cache executor is poisoned after failed Host-write retirement"
+            )
+
+    def _poison_write_executor(self, original_error, note: str) -> None:
+        self._write_poisoned = True
+        self._unretired_write_event = None
+        add_note = getattr(original_error, "add_note", None)
+        if add_note is not None:
+            try:
+                add_note(note)
+            except BaseException:
+                pass
 
     def _load_ring_unhealthy(self) -> bool:
         return self._load_staging is not None and self._load_staging.ring_unhealthy
@@ -1215,6 +1258,7 @@ class HostCacheExecutor:
                 and load completion events before launching a cooperative
                 all-SM forward.
         """
+        self._raise_if_write_poisoned()
         self._raise_if_load_poisoned()
         if self._unretired_write_event is not None:
             fence_stream.wait_event(self._unretired_write_event)
@@ -1697,6 +1741,7 @@ class HostCacheExecutor:
         exports; the victim's req-pool slot is reused only behind the fence,
         so the export reads its bytes. The ops were validated at collection.
         """
+        self._raise_if_write_poisoned()
         if self.attn_tp_rank == 0:
             logger.info(
                 f"[snapshot] store started: operations={len(ops):d} blocks="
@@ -1864,6 +1909,7 @@ class HostCacheExecutor:
             The batch's completion event, or None when the lane has no ops
             this round.
         """
+        self._raise_if_write_poisoned()
         if not op_ids:
             return None
         op_ids = _ordered_unique(op_ids)

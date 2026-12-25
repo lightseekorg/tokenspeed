@@ -212,9 +212,10 @@ snapshot transfers on Ascend NPU without mapped-Host zero-copy kernels:
   cache group in `(geometry_offset, num_geometry_rows)`, `HostTransferGeometry`
   merges contiguous Host field intervals into minimal disjoint spans once per
   slice. On D2H, `stage_cache_blocks` gathers a chunk of scattered Device
-  fields into a bounded HBM `StagingBuffer` (default 32 MiB for write staging
-  and 64 MiB for load staging — 96 MiB of staging HBM per rank by default —
-  both overridable via `TOKENSPEED_NPU_HOST_STAGING_BYTES`, grown only if a
+  fields into a bounded HBM `StagingBuffer` (default 64 MiB each for write
+  and load staging in `HostCacheExecutor` — 128 MiB of staging HBM per rank by
+  default, with direct `StagingBuffer()` defaulting to 32 MiB — all
+  overridable via `TOKENSPEED_NPU_HOST_STAGING_BYTES`, grown only if a
   single block exceeds that floor) in the exact compact Host block layout, then
   submits one batched SDMA copy (`aclrtMemcpyBatchAsync` via `libascendcl.so`,
   chunked to 4096 entries with `aclrtMemcpyAsync` fallback when the batch
@@ -259,11 +260,13 @@ snapshot transfers on Ascend NPU without mapped-Host zero-copy kernels:
   resolved on the host per geometry slice so the hot path has no inner-loop
   alignment branch and varying batch sizes, layer slices, or cache recipes do
   not trigger recompilation after startup warmup.
-* In `HostCacheExecutor`, write transfers use a single-stream 32 MiB
-  `StagingBuffer` on `write_stream`, while load and restore transfers share a
-  64 MiB `StagingBuffer.with_stream_ring(ring_size=8)` (pre-warmed at startup
-  with `load_stream_priority()` streams and ordered with `load_stream` via
-  ring events). Both buffers are allocated inside
+* In `HostCacheExecutor`, write and snapshot-store transfers share a 64 MiB
+  `StagingBuffer.with_stream_ring(ring_size=8)` (pre-warmed at startup with
+  default-priority streams and ordered with `write_stream` via ring events),
+  and load and restore transfers share a 64 MiB
+  `StagingBuffer.with_stream_ring(ring_size=8)` (pre-warmed at startup with
+  `load_stream_priority()` streams and ordered with `load_stream` via ring
+  events). Both buffers are allocated inside
   `memory_saver_adapter.region(tag="kv_cache", enable_cpu_backup=False)` so
   colocated RL `pause("kv_cache")` releases staging HBM without CPU backup,
   while static geometry and block-ID metadata remain in

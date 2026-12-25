@@ -1307,6 +1307,71 @@ class TestGroupAwareWireTest:
                     prerequisite_stream=object(),
                 )
 
+    def test_unhealthy_write_staging_ring_poisons_executor_and_blocks_fence_and_writes(
+        self,
+    ):
+        executor_module = self._executor_module()
+        for pinned in (False, True):
+            executor, _ = self._make_write_executor(executor_module)
+            executor._write_staging = SimpleNamespace(ring_unhealthy=False)
+            executor._write_poisoned = False
+            executor._transfer_timing = Mock(return_value=None)
+            original_error = RuntimeError("write ring drain failed")
+
+            def fail_write_and_poison_ring(*args, **kwargs):
+                executor._write_staging.ring_unhealthy = True
+                raise original_error
+
+            executor._prefix.write_back = Mock(side_effect=fail_write_and_poison_ring)
+            tail_event = Mock()
+            fence_stream = Mock()
+
+            class WriteBackOp:
+                def __init__(self):
+                    self.op_ids = [1]
+                    self.group_ids = [[0]]
+                    self.src_pages = [[2]]
+                    self.dst_pages = [[1]]
+                    self.source_pinned = [pinned]
+                    self.content_hashes = [["h"]]
+                    self.page_offsets = [[0]]
+
+            with (
+                patch.object(
+                    executor_module.Cache, "WriteBackOp", WriteBackOp, create=True
+                ),
+                patch.object(
+                    executor_module.device_module,
+                    "Event",
+                    return_value=tail_event,
+                ),
+            ):
+                with pytest.raises(RuntimeError) as raised:
+                    executor.submit_write_backs(
+                        [WriteBackOp()],
+                        prerequisite_stream=object(),
+                        fence_stream=fence_stream,
+                    )
+
+                assert raised.value is original_error
+                assert executor._write_poisoned
+                assert executor._unretired_write_event is None
+                tail_event.record.assert_not_called()
+                fence_stream.wait_event.assert_not_called()
+                notes = getattr(raised.value, "__notes__", ())
+                assert any("stream ring is unhealthy" in note for note in notes)
+
+                with pytest.raises(RuntimeError, match="poisoned"):
+                    executor.submit_write_backs(
+                        [],
+                        prerequisite_stream=object(),
+                        fence_stream=fence_stream,
+                    )
+                with pytest.raises(RuntimeError, match="poisoned"):
+                    executor._start_snapshot_store([], [], prerequisite_stream=object())
+                with pytest.raises(RuntimeError, match="poisoned"):
+                    executor.fence_pending_transfers(fence_stream)
+
     def test_kernel_init_builds_consumer_ordered_static_geometry_once(self):
         executor_module = self._executor_module()
         lanes_module = _lanes_module()
@@ -1533,6 +1598,7 @@ class TestGroupAwareWireTest:
                 side_effect=_make_unbound_geometry,
             ) as build_geometry,
         ):
+            staging_cls.with_stream_ring.side_effect = lambda **_kw: Mock()
             for io_backend, device_type, expect_bound in (
                 ("direct", "cuda", False),
                 ("direct", "npu", False),
@@ -1581,23 +1647,28 @@ class TestGroupAwareWireTest:
                     )
                     if expect_bound:
                         assert (executor._transfer_geometry) is (bound_geometry)
-                        staging_cls.assert_called_once()
-                        assert (
-                            staging_cls.call_args.kwargs.get("default_bytes")
-                            == executor_module.DEFAULT_NPU_STAGING_BYTES
+                        staging_cls.assert_not_called()
+                        assert staging_cls.with_stream_ring.call_count == 2
+                        write_kwargs = staging_cls.with_stream_ring.call_args_list[
+                            0
+                        ].kwargs
+                        load_kwargs = staging_cls.with_stream_ring.call_args_list[
+                            1
+                        ].kwargs
+                        for staging_kwargs in (write_kwargs, load_kwargs):
+                            assert (
+                                staging_kwargs.get("ring_size")
+                                == executor_module.DEFAULT_NPU_STAGING_RING_SIZE
+                            )
+                            assert (
+                                staging_kwargs.get("default_bytes")
+                                == executor_module.DEFAULT_NPU_LOAD_STAGING_BYTES
+                            )
+                            assert "stream_factory" in staging_kwargs
+                        assert executor._write_staging is not executor._load_staging
+                        executor._write_staging.acquire_ring.assert_called_once_with(
+                            device
                         )
-                        staging_cls.with_stream_ring.assert_called_once()
-                        load_kwargs = staging_cls.with_stream_ring.call_args.kwargs
-                        assert (
-                            load_kwargs.get("ring_size")
-                            == executor_module.DEFAULT_NPU_STAGING_RING_SIZE
-                        )
-                        assert (
-                            load_kwargs.get("default_bytes")
-                            == executor_module.DEFAULT_NPU_LOAD_STAGING_BYTES
-                        )
-                        assert "stream_factory" in load_kwargs
-                        executor._write_staging.acquire_ring.assert_not_called()
                         executor._load_staging.acquire_ring.assert_called_once_with(
                             device
                         )
