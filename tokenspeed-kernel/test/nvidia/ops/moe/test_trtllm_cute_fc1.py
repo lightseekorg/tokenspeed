@@ -780,6 +780,21 @@ def test_native_fc2_small_operand_backing(rows, width):
     assert output.untyped_storage().nbytes() >= max(128 * 1024, rows * width * 2)
 
 
+@pytest.mark.parametrize("capacity,row_bytes", [(128, 768), (128, 1536), (512, 768)])
+def test_block_scaled_route_input_backing(capacity, row_bytes):
+    from tokenspeed_kernel.ops.moe._flashinfer.route_tiles import _tiled_input
+
+    scale_cols = row_bytes // 8
+    values, scales = _tiled_input(
+        capacity, row_bytes // 4, scale_cols, torch.device("cpu")
+    )
+    assert values.shape == (capacity, row_bytes // 4)
+    assert scales.shape == (capacity * scale_cols // 4,)
+    storage_rows = max(capacity, -(-128 * 1024 // row_bytes))
+    assert values.untyped_storage().nbytes() == storage_rows * row_bytes
+    assert scales.untyped_storage().nbytes() >= storage_rows * scale_cols
+
+
 def test_fc1_int32_layout_limits():
     from tokenspeed_kernel.thirdparty.flashinfer.cute_dsl_trtllm_fc1 import (
         allocate_fc1_output,

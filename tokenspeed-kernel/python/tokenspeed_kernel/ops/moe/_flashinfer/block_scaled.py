@@ -247,9 +247,13 @@ def flashinfer_trtllm_block_scaled_moe_routes(
     # The SwiGLU rows stay in route order until the second GEMM's tiled rows
     # are gathered back over them, or folded per token.
     output = torch.empty((route_count, hidden), device=x.device, dtype=torch.bfloat16)
+    # TMA boxes of the GEMM may touch the first 128 KiB of its input
+    # (allocate_native_fc2_operand).
+    row_bytes = intermediate // 2 if nvfp4[1] else intermediate
     second, second_scale, second_amax = _block_scaled._quantized_buffers(
-        capacity, intermediate, nvfp4[1], x.device
+        max(capacity, -(-128 * 1024 // row_bytes)), intermediate, nvfp4[1], x.device
     )
+    second = second[:capacity]
     _block_scaled._swiglu_quantize_routes(
         gate_up,
         weights,
