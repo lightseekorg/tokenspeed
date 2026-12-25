@@ -16,7 +16,8 @@ thread's role and ownership:
 | Thread | Runs | Holds |
 | --- | --- | --- |
 | control (`ts-host` main) | `ts_control::event_loop::EventLoop` handles the frontend wire, rank collectives, scheduling, commits, control operations, cache events and the blocking shared L2 admission lookup | the scheduler, every request's state and the collective mesh. On CUDA/NPU, replay retirements and EPD releases use pinned host signal words. Cache acknowledgments do too unless Python must collect cache observations or report Host overflow slots. |
-| forward (`ts-forward`) | the Python `HostDataPlane`'s operations, one at a time in queue order: everything that touches CUDA | the `DeviceHandle`, behind it the executor, models, KV pools, CUDA graphs; takes the GIL per operation |
+| forward (`ts-forward`) | the Python `HostDataPlane`'s operations, one at a time in queue order, delegating matched prefix exchange submissions to the worker below | the `DeviceHandle`, behind it the executor, models, KV pools, CUDA graphs; takes the GIL per operation |
+| matched prefix exchange (`l2-duplex`) | submits batched CUDA copies and records events while the forward runs | one worker per active Host cache executor, joined by `ts-forward` before the next plan may reuse its streams |
 | completion (`ts-complete`) | `HostDataPlane.complete` (`results.sync()` and result extraction) for launched forwards in FIFO order | binds the rank's CUDA device, takes the GIL only while syncing/extracting completed results, and signals `ts-host` when a forward is ready to commit |
 
 Peripheral threads stay off the round: the wire's Tokio runtime
@@ -305,7 +306,11 @@ also receive its error and can be retried with fresh ids.
 ## Principle 1: the loop runs no GPU work, and cannot reach any
 
 The event loop is the **control plane**. The forward thread is the **data
-plane**: one thread per rank, FIFO, everything that touches CUDA. A
+plane** entry point: one thread per rank, FIFO. During a
+[matched prefix exchange](./cache-concepts.md#matched-prefix-exchange),
+`ts-forward` delegates CUDA copy and event submission to `l2-duplex`.
+It joins the submission task before `DeviceHandle.execute` returns.
+GPU completion is ordered separately by the stream events. A
 control-plane round is microseconds, so the cross-rank collectives that keep
 the redundant schedulers aligned always find every rank promptly, however
 deep the GPUs are in queued work — a stage's launch-queue backpressure stalls
@@ -2220,7 +2225,7 @@ For orientation, one `EventLoop::round`:
    storage subset aside and turns the rest into one
    `DeviceHandle.execute(plan, planned, cache_ops=...)`, which submits in an
    order that is itself a correctness contract for same-round page reuse.
-   A duplex prefix exchange is the exception to the store order below.
+   A matched prefix exchange is the exception to the store order below.
    Only unmatched evictions fence the default stream before zeroing.
    Matched destinations are never zeroed. After zeroing, each load tile
    waits for its own store before overwriting the old bytes. Other tiles

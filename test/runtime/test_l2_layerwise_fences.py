@@ -994,7 +994,8 @@ def test_duplex_preserves_the_evicted_page_and_loads_its_replacement(host_cache)
 
 @pytest.mark.parametrize("io_backend", ["direct"])
 @pytest.mark.parametrize("host_cache", [("mha", "full_attention", 96)], indirect=True)
-def test_duplex_guards_and_failed_submission(host_cache):
+@pytest.mark.parametrize("fail_drain", [False, True])
+def test_duplex_guards_and_failed_submission(host_cache, fail_drain):
     """An error after a partial submission must wake consumers and never ACK."""
     duplex = pytest.importorskip("tokenspeed_kernel.ops.kvcache.duplex")
     cache = host_cache
@@ -1029,14 +1030,47 @@ def test_duplex_guards_and_failed_submission(host_cache):
     executor.fence_unpaired(
         plan, prerequisite_stream=cache.execution_stream, fence_stream=stream
     )
+    drained = []
+
+    def drain(name, synchronize):
+        def run():
+            synchronize()
+            drained.append(name)
+            if fail_drain:
+                raise RuntimeError(f"injected {name} drain failure")
+
+        return run
+
     previous = torch.cuda.get_sync_debug_mode()
     try:
         torch.cuda.set_sync_debug_mode("error")
-        with patch.object(duplex, "copy_batch", fail_load), pytest.raises(
-            RuntimeError, match="injected H2D failure"
+        with (
+            patch.object(duplex, "copy_batch", fail_load),
+            patch.object(
+                executor.write_stream,
+                "synchronize",
+                drain("write", executor.write_stream.synchronize),
+            ),
+            patch.object(
+                executor.load_stream,
+                "synchronize",
+                drain("load", executor.load_stream.synchronize),
+            ),
+            patch.object(
+                executor, "_retire_failed_load", wraps=executor._retire_failed_load
+            ) as retire,
+            pytest.raises(RuntimeError, match="injected H2D failure") as failure,
         ):
             with executor.duplex_load(plan, prerequisite_stream=stream):
                 cache.pool.layerwise_load_tracker.wait_for_all_layers()
+        assert drained == ["write", "load"]
+        retire.assert_called_once()
+        if fail_drain:
+            for name in drained:
+                assert any(
+                    f"injected {name} drain failure" in note
+                    for note in failure.value.__notes__
+                )
         assert torch.cuda.get_sync_debug_mode() == 2
     finally:
         torch.cuda.set_sync_debug_mode(previous)
