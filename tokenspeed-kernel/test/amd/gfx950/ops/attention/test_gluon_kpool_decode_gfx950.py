@@ -20,12 +20,14 @@
 
 """GFX950 KPool decode selection: balanced page runs, top-k and expansion.
 
-The scorer splits the batch's index pages, request after request, into one
-equal run per program and scores each page once for all of its request's rows.
+The scorer splits each request's index pages into runs of one batch-wide
+length, never across requests, and scores each page once for all of its
+request's rows.
 These tests check every row's pool scores against an FP64 oracle over ragged
 batches, that nothing is written past a row's visible pools, that scores do
-not depend on the program count, that context splits partition a request's
-pools, the far end of a cache plane and of a logits buffer past 2**31 bytes,
+not depend on the program count or on how requests split into runs, that
+context splits partition a request's pools, the far end of a cache plane (also
+split over programs) and of a logits buffer past 2**31 bytes,
 the public selection against the PyTorch reference across every top-k plan,
 and that per-batch values never recompile a kernel.
 """
@@ -308,6 +310,55 @@ def test_scores_do_not_depend_on_the_program_count() -> None:
         assert torch.equal(results[0], other)
 
 
+@pytest.mark.parametrize("q_len", (1, 6))
+def test_scores_do_not_depend_on_the_request_runs(q_len) -> None:
+    # Programs take runs of whole tiles that never cross a request, so the
+    # grid decides how each request's pages split: from fewer programs than
+    # nonempty requests (programs stride over one run a request) to several
+    # programs a request, every split scores each pool to the same bits, and
+    # those bits are the oracle's scores.
+    generator = _generator(400 + q_len)
+    seq_lens_list = [0, 9000, 3, 70001, 1, 640, 0, 33333, _KV_PAGE * 16 + 5]
+    plane, keys = _plane(_num_pages(seq_lens_list), generator)
+    seq_lens = torch.tensor(seq_lens_list, device=_DEVICE, dtype=torch.int32)
+    width = 1200
+    table = _block_table(seq_lens_list, width, plane.shape[0], generator)
+    tokens = len(seq_lens_list) * q_len
+    q = _query(tokens, generator)
+    weights = _weights(tokens, generator)
+    max_pools = width * _PAGE
+    results = []
+    for programs in (1, 2, 5, 7, 64, 256, 512):
+        logits = torch.full((tokens, max_pools), float("nan"), device=_DEVICE)
+        row_pools = torch.empty(tokens, device=_DEVICE, dtype=torch.int32)
+        _launch_scorer(
+            q,
+            weights,
+            plane,
+            seq_lens,
+            table,
+            logits,
+            row_pools,
+            q_len,
+            max_pools,
+            programs=programs,
+        )
+        results.append(logits)
+    torch.cuda.synchronize()
+    for other in results[1:]:
+        assert torch.equal(results[0].isnan(), other.isnan())
+        assert torch.equal(results[0].nan_to_num(), other.nan_to_num())
+    for request, length in enumerate(seq_lens_list):
+        for j in range(q_len):
+            row = request * q_len + j
+            end = _row_visible(length, q_len, j, max_pools)
+            expected = _expected_scores(
+                q[row], weights[row], keys, table, request, 0, end
+            )
+            _assert_scores(results[0][row, :end], expected)
+            assert results[0][row, end:].isnan().all()
+
+
 @pytest.mark.parametrize("split_count", (2, 3, 4))
 def test_parts_partition_each_request(split_count: int) -> None:
     # Part p scores index pages p, p + n, ...: its pools, in order, are a
@@ -393,6 +444,53 @@ def test_reads_pages_past_two_gigabytes() -> None:
         end = _row_visible(3 * _KV_PAGE - 5, 2, j, max_pools)
         expected = _expected_scores(q[j], weights[j], keys, table, 0, 0, end)
         _assert_scores(logits[j, :end], expected)
+
+
+def test_requests_split_over_programs_read_pages_past_two_gigabytes() -> None:
+    # Three six-row requests whose pages all start past 2**31 bytes, each
+    # split into runs over several programs (the GLM-5.3-Flash verify shape).
+    generator = _generator(95)
+    seq_lens_list = [12 * _KV_PAGE - 5, 11 * _KV_PAGE, 7 * _KV_PAGE + 3]
+    far = sum(-(-n // _KV_PAGE) for n in seq_lens_list)
+    num_pages = (1 << 31) // _PAGE_STRIDE + far
+    backing = torch.empty((num_pages, _PAGE_STRIDE), device=_DEVICE, dtype=torch.uint8)
+    plane = backing[:, :_PAGE_BYTES]
+    first = num_pages - far
+    far_keys = _fill_pages(plane[first:], generator)
+    local_table = _block_table(seq_lens_list, 12, far, generator)
+    table = local_table + first
+    seq_lens = torch.tensor(seq_lens_list, device=_DEVICE, dtype=torch.int32)
+    q_len = 6
+    tokens = len(seq_lens_list) * q_len
+    q = _query(tokens, generator)
+    weights = _weights(tokens, generator)
+    max_pools = 12 * _PAGE
+    logits = torch.full((tokens, max_pools), float("nan"), device=_DEVICE)
+    row_pools = torch.empty(tokens, device=_DEVICE, dtype=torch.int32)
+
+    _launch_scorer(
+        q,
+        weights,
+        plane,
+        seq_lens,
+        table,
+        logits,
+        row_pools,
+        q_len,
+        max_pools,
+        programs=9,
+    )
+    torch.cuda.synchronize()
+
+    for request, length in enumerate(seq_lens_list):
+        for j in range(q_len):
+            row = request * q_len + j
+            end = _row_visible(length, q_len, j, max_pools)
+            expected = _expected_scores(
+                q[row], weights[row], far_keys, local_table, request, 0, end
+            )
+            _assert_scores(logits[row, :end], expected)
+            assert logits[row, end:].isnan().all()
 
 
 def test_writes_logits_past_two_gigabytes() -> None:
