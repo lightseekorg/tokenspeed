@@ -57,7 +57,7 @@ from tokenspeed.runtime.models.glm5 import (
 )
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
 
 class GlmMoeDsaModelNextN(DeepseekModelNextN):

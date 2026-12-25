@@ -25,7 +25,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 from tokenspeed_kernel.ops.attention.prologue import qk_norm_rope
@@ -37,6 +37,7 @@ from typing_extensions import override
 from tokenspeed.runtime.configs.minimax_m3_config import (
     MiniMaxM3Config,
     MiniMaxM3VisionConfig,
+    MiniMaxM3VLTextConfig,
 )
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.distributed.utils import divide
@@ -90,10 +91,6 @@ from tokenspeed.runtime.multimodal.inputs import (
     MultimodalDataItem,
 )
 from tokenspeed.runtime.utils import add_prefix, make_layers
-
-if TYPE_CHECKING:
-    from transformers import MiniMaxM3VLTextConfig
-
 
 logger = logging.getLogger(__name__)
 

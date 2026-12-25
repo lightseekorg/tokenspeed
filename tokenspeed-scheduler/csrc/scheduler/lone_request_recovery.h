@@ -38,6 +38,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
@@ -76,12 +77,21 @@ public:
     LoneRequestRecovery& operator=(const LoneRequestRecovery&) = delete;
 
     // A plan build starts: nothing has acted in it yet.
-    void StartPlan() { acted_in_plan_ = false; }
+    void StartPlan() {
+        acted_in_plan_ = false;
+        compacted_copy_destinations_.clear();
+    }
     // Whether a compaction ran, or a request's completed pages were published
     // first, in this plan build: the plan then admits nothing more, retracts
     // no request whose blocks its copies fill, and is never the no-progress
     // abort's. At most one compaction runs per plan.
     bool ActedInPlan() const { return acted_in_plan_; }
+    // (group_id, block_id) destinations of this plan's compaction copies,
+    // populated when peer sharing is configured so peers wait behind the plan's
+    // commit fence.
+    std::span<const std::pair<std::uint32_t, std::int32_t>> CompactedCopyDestinations() const {
+        return compacted_copy_destinations_;
+    }
     // Whether no Device-pinning transfer or compaction is in flight against a
     // lone first chunk's pages: a failed admission then cannot become
     // admissible merely by waiting for an in-flight transfer ACK or compaction.
@@ -135,6 +145,7 @@ private:
     // The coordinator's side of it.
     LoneRequestAdmission admission_;
     bool acted_in_plan_{false};
+    std::vector<std::pair<std::uint32_t, std::int32_t>> compacted_copy_destinations_;
 };
 
 }  // namespace tokenspeed

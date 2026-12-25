@@ -46,7 +46,7 @@ from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard

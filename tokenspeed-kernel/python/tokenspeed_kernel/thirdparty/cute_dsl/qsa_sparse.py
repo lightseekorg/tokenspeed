@@ -42,7 +42,11 @@ from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.common import (
     _SMALL_MAX_CLUSTERS,
     _can_group_six_queries,
     _head_tile_for_geometry,
-    _num_splits,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.common import (
+    _num_splits as _num_splits,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.common import (
     _scalar,
     _select_launch_config,
     _sm_count,
@@ -151,6 +155,7 @@ def _configuration(
             if rows * head_tiles_per_row <= _SMALL_MAX_CLUSTERS
             else 0
         ),
+        heads_per_kv=heads_per_kv,
     )
     if prefill and not _fp8_tail_geometry(
         bf16_kv, heads_per_kv, kv_heads, kv_splits, query_rows_per_cta

@@ -72,6 +72,7 @@ from tokenspeed.runtime.utils.launcher import (
     prepare_worker_start_context,
     set_pinned_allocator_default,
     set_rocm_tool_registration_default,
+    warn_rocm_numa_balancing,
 )
 from tokenspeed.runtime.utils.network import split_host_port
 from tokenspeed.runtime.utils.process import (
@@ -126,6 +127,7 @@ def _set_envs_and_config(server_args: ServerArgs):
     if server_args.device == "cuda":
         set_pinned_allocator_default()
         set_rocm_tool_registration_default()
+        warn_rocm_numa_balancing()
     os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
     if server_args.disable_symm_mem:
         os.environ.setdefault("NCCL_CUMEM_ENABLE", "0")

@@ -994,8 +994,8 @@ def test_a_peer_pins_the_retracted_endpoints_only_behind_their_commit(wire_ops):
 
     assert trace[:3] == [
         ("fold", {"state": [[30, 1]]}, "execution-stream"),
-        ("commit recorded", "execution-stream"),
         "stores",
+        ("commit recorded", "execution-stream"),
     ]
     assert handle.poll_cache_results() == []
     committed = True
@@ -1005,6 +1005,86 @@ def test_a_peer_pins_the_retracted_endpoints_only_behind_their_commit(wire_ops):
         "op_id": 11,
     }
     assert handle.poll_cache_results() == []
+
+
+def test_state_commit_fence_orders_behind_copy_cache_pages_without_forward(wire_ops):
+    """A copies-only plan carrying ``state_commit_fence`` (such as lone-request
+    compaction with peers) records the fence on ``execution_stream`` strictly
+    after ``copy_cache_pages`` — which orders ``execution_stream`` behind the
+    D2D copy — and emits ``StateCommitDoneEvent`` with no forward and no L2
+    executor, on both the CUDA-event fallback and the host-signal lane."""
+    # Fallback CUDA-event path with L2 disabled (host_cache_executor=None).
+    trace: list = []
+    committed = False
+
+    class _Event:
+        def record(self, stream):
+            trace.append(("commit recorded", stream))
+
+        def query(self):
+            return committed
+
+    plan = _plan(
+        pages_to_copy={"kv": [(44, 13)]},
+        pages_to_zero=[7],
+        state_commit_fence=19,
+    )
+    handle = _handle(
+        trace,
+        host_cache_executor=None,
+        fence_l2_transfers_before_forward=False,
+    )
+    handle._executor.device_module = SimpleNamespace(Event=_Event)
+    handle._executor.copy_cache_pages = lambda copies: trace.append(
+        ("copy", {g: pairs.tolist() for g, pairs in copies.items()})
+    )
+    handle._executor.zero_cache_pages = lambda pages: trace.append(
+        ("zero", dict(pages))
+    )
+
+    assert _execute(handle, plan, None) is None
+    assert trace == [
+        ("copy", {"kv": [[44, 13]]}),
+        ("commit recorded", "execution-stream"),
+        ("zero", {"kv": [7]}),
+    ]
+    assert handle.poll_cache_results() == []
+    committed = True
+    [ack] = handle.poll_cache_results()
+    assert scheduler_utils_module.cache_event_to_payload(ack) == {
+        "kind": "StateCommitDoneEvent",
+        "op_id": 19,
+    }
+    assert handle.poll_cache_results() == []
+
+    # HostSignalEmitter cache-lane path.
+    lane_trace: list = []
+    emitter = SimpleNamespace(
+        cache_lanes=True,
+        emit_cache_op=lambda lane, kind, op_ids, *, stream: lane_trace.append(
+            ("emit", lane, kind, list(op_ids), stream)
+        ),
+    )
+    lane_handle = _handle(
+        lane_trace,
+        host_cache_executor=None,
+        fence_l2_transfers_before_forward=False,
+    )
+    lane_handle._signal_emitter = emitter
+    lane_handle._executor.copy_cache_pages = lambda copies: lane_trace.append(
+        ("copy", {g: pairs.tolist() for g, pairs in copies.items()})
+    )
+    lane_handle._executor.zero_cache_pages = lambda pages: lane_trace.append(
+        ("zero", dict(pages))
+    )
+
+    assert _execute(lane_handle, plan, None) is None
+    assert lane_trace == [
+        ("copy", {"kv": [[44, 13]]}),
+        ("emit", 2, "StateCommitDoneEvent", [19], "execution-stream"),
+        ("zero", {"kv": [7]}),
+    ]
+    assert lane_handle.poll_cache_results() == []
 
 
 def test_a_victims_slot_regranted_in_the_same_plan_is_read_behind_the_fence(
