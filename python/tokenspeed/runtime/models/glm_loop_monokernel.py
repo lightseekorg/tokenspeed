@@ -76,6 +76,8 @@ def _weights(layer: GlmLoopDecoderLayer) -> dict[str, torch.Tensor]:
         reasons.append("requires FP32 router logits")
     if mlp.router_topk_fused:
         reasons.append("requires router_topk_fused=False")
+    if mlp.topk.simulate_routing:
+        reasons.append("does not simulate MoE routing")
     if not cfg.uses_sigmoid_bias_topk or cfg.top_k != 8:
         reasons.append("requires sigmoid-bias top-8")
     if cfg.renormalize is not True:
