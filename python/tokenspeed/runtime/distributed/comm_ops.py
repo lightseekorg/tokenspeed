@@ -555,8 +555,11 @@ def prepare_token_rsag(
 
     Collective: every rank of ``group`` calls in the same order with the same
     arguments, before cache planning and graph capture. ``token_reduce_scatter``,
-    ``token_all_gather`` and ``acquire_token_reduce_scatter_input`` then take
-    the states for calls of at most ``max_rows`` rows per rank.
+    ``acquire_token_reduce_scatter_input`` and ``token_all_gather`` with addends
+    then take the states for calls of at most ``max_rows`` rows per rank. The
+    one-shot gather may send -0.0 as +0.0, so plain gathers, which move bytes,
+    keep their routes; deterministic and batch-invariant collectives prepare
+    nothing.
 
     Args:
         group: Global ranks of the collectives.

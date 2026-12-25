@@ -243,7 +243,9 @@ class TestAutoBackendTopology:
 
     @pytest.mark.parametrize("deterministic", [False, True])
     @pytest.mark.parametrize("rows", [4, 5])
-    @pytest.mark.parametrize("method", ["token_all_gather", "token_reduce_scatter"])
+    @pytest.mark.parametrize(
+        "method", ["token_add3_all_gather", "token_reduce_scatter", "token_all_gather"]
+    )
     def test_prepared_one_shot_token_ops_serve_up_to_their_capacity(
         self, backend, monkeypatch, method, rows, deterministic
     ):
@@ -261,25 +263,40 @@ class TestAutoBackendTopology:
             Mock(max_rows=4), Mock(max_rows=4)
         )
         one_shot = Mock(return_value="one-shot-result")
-        kernel = (
-            "_one_shot_token_all_gather"
-            if method == "token_all_gather"
-            else "_one_shot_token_reduce_scatter"
-        )
-        monkeypatch.setattr(AutoBackend, kernel, staticmethod(one_shot))
-        getattr(backend._rsag, method).return_value = "rsag-result"
-        getattr(backend._nccl, method).return_value = "nccl-result"
+        for kernel in ("_one_shot_token_all_gather", "_one_shot_token_reduce_scatter"):
+            monkeypatch.setattr(AutoBackend, kernel, staticmethod(one_shot))
+        backend._rsag.token_state.return_value = None
         tensor = torch.empty(rows, 256, dtype=torch.bfloat16)
+        addends = ((tensor, tensor),) if method == "token_add3_all_gather" else ()
 
-        result = getattr(backend, method)(tensor, group, [rows] * 4)
+        getattr(backend, method)(tensor, group, [rows] * 4, *addends)
 
-        if deterministic:
-            assert result == "nccl-result"
-        elif rows <= 4:
-            assert result == "one-shot-result"
-        else:
-            assert result == "rsag-result"
-        assert one_shot.called == (rows <= 4 and not deterministic)
+        # Plain gathers move bytes, and the one-shot gather may send -0.0 as +0.0.
+        expected = method != "token_all_gather" and rows <= 4 and not deterministic
+        assert one_shot.called == expected
+
+    @pytest.mark.parametrize(
+        "flag", ["force_deterministic_rsag", "batch_invariant_collectives"]
+    )
+    def test_prepare_token_rsag_builds_nothing_for_routes_that_never_take_it(
+        self, backend, monkeypatch, flag
+    ):
+        import tokenspeed_kernel.ops.communication.trtllm as trtllm
+
+        import tokenspeed.runtime.distributed.comm_backend.auto as auto
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        monkeypatch.setitem(global_server_args_dict, flag, True)
+        monkeypatch.setattr(
+            auto, "current_platform", lambda: SimpleNamespace(is_nvidia=True)
+        )
+        built = Mock(side_effect=AssertionError("IPC workspace built"))
+        monkeypatch.setattr(trtllm, "TrtllmReduceScatterState", built, raising=False)
+        monkeypatch.setattr(trtllm, "TrtllmAllGatherState", built, raising=False)
+
+        assert not backend.prepare_token_rsag((0, 1, 2, 3), 256, 4)
+        assert backend._token_rsag == {}
+        built.assert_not_called()
 
     @pytest.mark.parametrize("method", ["token_all_gather", "token_reduce_scatter"])
     def test_node_local_token_ops_use_rsag(self, backend, method):
@@ -1111,6 +1128,7 @@ def _test_decode_rsag(rank, world_size, device, group, ref_group, *, one_shot=Fa
         acquire_token_reduce_scatter_input,
         prepare_token_rsag,
         token_all_gather,
+        token_all_gather_rows,
         token_reduce_scatter,
     )
     from tokenspeed.runtime.distributed.process_group_manager import (
@@ -1143,7 +1161,23 @@ def _test_decode_rsag(rank, world_size, device, group, ref_group, *, one_shot=Fa
         borrowed.fill_(rank + 1)
         owned = token_reduce_scatter(borrowed, group, [2] * world_size, backend)
         assert (owned == world_size * (world_size + 1) // 2).all()
-        del owned
+        # Uneven counts that still divide evenly re-lay the borrowed rows out.
+        uneven = [1] + [2 * world_size - 1] + [0] * (world_size - 2)
+        borrowed = acquire_token_reduce_scatter_input(even, group, backend)
+        borrowed.copy_(torch.arange(2 * world_size, device=device)[:, None] + rank)
+        reduced = token_reduce_scatter(borrowed, group, uneven, backend)
+        first = sum(uneven[:rank])
+        rows_sum = torch.arange(first, first + uneven[rank], device=device)
+        expected = world_size * rows_sum + world_size * (world_size - 1) // 2
+        assert torch.equal(
+            reduced.float(), expected[:, None].float().expand_as(reduced)
+        )
+        # Plain gathers stay byte-preserving: -0.0 arrives as -0.0.
+        with saver.named_region("runtime_states"):
+            negative = torch.full((2, 256), -0.0, device=device, dtype=torch.bfloat16)
+        gathered = token_all_gather_rows(negative, group, [2] * world_size, backend)
+        assert (gathered.view(torch.int16) == -32768).all()
+        del owned, reduced, gathered, rows_sum, expected
     # Hidden-dimension gather and token RS can first select RSAG while serving.
     previous = torch.cuda.get_sync_debug_mode()
     try:

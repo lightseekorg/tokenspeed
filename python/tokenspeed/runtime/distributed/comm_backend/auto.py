@@ -405,12 +405,14 @@ class AutoBackend(CommBackend):
 
         rows = max(scattered_num_tokens)
         partial = reduction.input_buffer(rows)
-        if partial.data_ptr() != tensor.data_ptr():
+        borrowed = partial.data_ptr() == tensor.data_ptr()
+        if not borrowed or any(count != rows for count in scattered_num_tokens):
             # Rank r's rows start at r * rows of the padded partial.
+            source = tensor.clone() if borrowed else tensor
             start = 0
             for rank, count in enumerate(scattered_num_tokens):
                 partial[rank * rows : rank * rows + count].copy_(
-                    tensor[start : start + count]
+                    source[start : start + count]
                 )
                 start += count
         owned = trtllm_reduce_scatter(reduction, partial, rows)
@@ -482,7 +484,7 @@ class AutoBackend(CommBackend):
         if prepared is not None:
             from tokenspeed_kernel.ops.activation.triton import add3
 
-            # add3 sums in the multicast gather's FP32 order, so the rows match it.
+            # add3 keeps the multicast FP32 order; -0.0 may arrive as +0.0.
             return self._one_shot_token_all_gather(
                 prepared.gather, add3(tensor, *addends), scattered_num_tokens
             )
@@ -503,13 +505,6 @@ class AutoBackend(CommBackend):
         group: Group,
         scattered_num_tokens: list[int],
     ) -> torch.Tensor:
-        prepared = self._token_rsag_states(
-            Collective.TOKEN_ALL_GATHER, tensor, group, max(scattered_num_tokens)
-        )
-        if prepared is not None:
-            return self._one_shot_token_all_gather(
-                prepared.gather, tensor, scattered_num_tokens
-            )
         if self.route(Collective.TOKEN_ALL_GATHER, tensor, group) is Route.MULTIMEM:
             return self._rsag.token_all_gather(tensor, group, scattered_num_tokens)
         return self._nccl.token_all_gather(tensor, group, scattered_num_tokens)
@@ -1229,7 +1224,9 @@ class AutoBackend(CommBackend):
         # The one-shot Lamport RS/AG: 2.4-3.2x the multicast pair at TP4 decode sizes.
         world_size = len(group)
         if (
-            not current_platform().is_nvidia
+            self._force_deterministic_rsag()
+            or self._batch_invariant_collectives()
+            or not current_platform().is_nvidia
             or world_size not in (2, 4, 8, 16)
             or width % 128
             or max_rows < 1
