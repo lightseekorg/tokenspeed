@@ -3903,10 +3903,10 @@ if __name__ == "__main__":
     def parse_comma_separated_ints(s: str):
         try:
             return tuple(int(x.strip()) for x in s.split(","))
-        except ValueError:
+        except ValueError as error:
             raise argparse.ArgumentTypeError(
                 "Invalid format. Expected comma-separated integers."
-            )
+            ) from error
 
     def parse_nested_comma_separated_ints(s: str):
         try:
@@ -3938,11 +3938,13 @@ if __name__ == "__main__":
 
         except ValueError as e:
             if str(e) == "Mismatched parentheses":
-                raise argparse.ArgumentTypeError("Mismatched parentheses in input")
+                raise argparse.ArgumentTypeError(
+                    "Mismatched parentheses in input"
+                ) from e
             else:
                 raise argparse.ArgumentTypeError(
                     "Invalid format. Expected comma-separated integers with optional parentheses for nested tuple."
-                )
+                ) from e
 
     parser = argparse.ArgumentParser(description="Example of FMHA on Blackwell.")
 

@@ -280,6 +280,7 @@ class EnvField:
         self.set(value)
         yield
         if backup_present:
+            assert backup_value is not None
             os.environ[self.name] = backup_value
         else:
             os.environ.pop(self.name, None)
@@ -323,16 +324,16 @@ class EnvInt(EnvField):
     def parse(self, value: str) -> int:
         try:
             return int(value)
-        except ValueError:
-            raise ValueError(f'"{value}" is not a valid integer value')
+        except ValueError as error:
+            raise ValueError(f'"{value}" is not a valid integer value') from error
 
 
 class EnvFloat(EnvField):
     def parse(self, value: str) -> float:
         try:
             return float(value)
-        except ValueError:
-            raise ValueError(f'"{value}" is not a valid float value')
+        except ValueError as error:
+            raise ValueError(f'"{value}" is not a valid float value') from error
 
 
 class Envs:
@@ -347,6 +348,8 @@ class Envs:
 
     # Breakable prefill capture
     TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP = EnvBool(False)
+    TOKENSPEED_PREFILL_GRAPH_SAVE = EnvStr(None)
+    TOKENSPEED_PREFILL_GRAPH_LOAD = EnvStr(None)
 
     # Test and debug
     TOKENSPEED_CUDA_COREDUMP = EnvBool(False)

@@ -366,9 +366,9 @@ KERNEL_GROUPS = [
         ],
         [],
         # -I marlin_moe/include first: the vendored Marlin GEMM only needs a
-        # tiny scalar_type.hpp + dtype-alias prelude (a trimmed drop-in), not
-        # the full sgl_kernel stack. -std=c++20 for scalar_type's constexpr;
-        # nvcc keeps the last -std, overriding the global c++17.
+        # tiny scalar_type.hpp + dtype-alias prelude (a trimmed drop-in).
+        # -std=c++20 is for scalar_type's constexpr; nvcc keeps the last -std,
+        # overriding the global c++17.
         [
             f"-I{CUDA_CSRC_DIR / 'marlin_moe' / 'include'}",
             "-std=c++20",

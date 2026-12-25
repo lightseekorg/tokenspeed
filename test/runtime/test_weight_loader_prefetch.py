@@ -19,15 +19,20 @@
 # SOFTWARE.
 
 import argparse
+import errno
+import mmap
 import os
 import sys
 import tempfile
 import threading
 import time
 from collections import Counter
+from contextlib import closing
 from unittest import mock
 
 import pytest
+import safetensors.torch
+import torch
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -167,6 +172,82 @@ class TestWeightLoaderPrefetch:
                 assert _wait_until(lambda: read_order == files)
                 prefetcher.wait_file(3)
 
+    @pytest.mark.skipif(sys.platform != "linux", reason="Linux page tables")
+    def test_prefetch_populates_mapping_before_first_tensor_access(self, tmp_path):
+        path = tmp_path / "model.safetensors"
+        size = 8 * 1024**2
+        safetensors.torch.save_file(
+            {"weight": torch.zeros(size, dtype=torch.uint8)}, path
+        )
+        # Probe the kernel independently of the loader under test.
+        with (
+            path.open("rb") as file,
+            mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as mapping,
+        ):
+            try:
+                mapping.madvise(22)  # Linux MADV_POPULATE_READ
+            except OSError as exc:
+                if exc.errno in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                    pytest.skip("MADV_POPULATE_READ is unavailable")
+                raise
+
+        def middle_page_present(*, prefetch):
+            weights = weight_utils.safetensors_weights_iterator(
+                [str(path)], prefetch=prefetch, local_rank=0, local_world_size=1
+            )
+            with closing(weights):
+                _, tensor = next(weights)
+                # Inspect the PTE without touching data or faulting the page in.
+                page = (tensor.data_ptr() + size // 2) // mmap.PAGESIZE
+                with open("/proc/self/pagemap", "rb", buffering=0) as pagemap:
+                    entry = os.pread(pagemap.fileno(), 8, page * 8)
+                return bool(int.from_bytes(entry, sys.byteorder) & (1 << 63))
+
+        try:
+            if middle_page_present(prefetch=False):
+                pytest.skip("Storage is already populated without prefetch")
+        except (FileNotFoundError, PermissionError):
+            pytest.skip("Cannot inspect this process's page tables")
+        assert middle_page_present(prefetch=True)
+
+    def test_populate_only_complete_local_reads(self, tmp_path):
+        paths = [tmp_path / name for name in ("local", "peer", "failed")]
+        for path in paths:
+            path.write_bytes(b"weights")
+        reader = CheckpointPrefetcher(
+            [str(path) for path in paths], local_rank=0, local_world_size=2
+        )
+        # Lose a file between discovery and reading. Its consumer still proceeds.
+        paths[2].unlink()
+        reader.start()
+        try:
+            for idx, expected in enumerate((True, False, False)):
+                reader.wait_file(idx)
+                assert reader.can_populate_mapping(idx) is expected
+                reader.advance(idx)
+        finally:
+            reader.close()
+
+    def test_replica_claim_does_not_prefault_peer_mapping(self, tmp_path):
+        path = tmp_path / "model.safetensors"
+        path.write_bytes(b"weights")
+        claims = tmp_path / "claims"
+        claims.mkdir()
+        for owns_read in (True, False):
+            reader = CheckpointPrefetcher(
+                [str(path)],
+                local_rank=0,
+                local_world_size=1,
+                prefetch_run_dir=str(claims),
+            )
+            reader.start()
+            try:
+                reader.wait_file(0)
+                assert reader.can_populate_mapping(0) is owns_read
+                reader.advance(0)
+            finally:
+                reader.close()
+
     def test_oversized_shard_still_prefetched_alone(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             files = self._make_files(tmpdir, count=2, size=100)
@@ -188,6 +269,7 @@ class TestWeightLoaderPrefetch:
                 prefetcher.wait_file(0)
                 prefetcher.advance(0)
                 prefetcher.wait_file(1)
+                assert not prefetcher.can_populate_mapping(1)
                 assert (read_order) == (files)
 
     def test_parallel_ranges_cover_shard_and_wait_for_every_range(self):
@@ -225,6 +307,7 @@ class TestWeightLoaderPrefetch:
                     release.set()
                     prefetcher.close()
                 assert prefetcher._ready[0].is_set()
+                assert prefetcher.can_populate_mapping(0)
             ranges.sort()
             assert (ranges[0][0]) == (0)
             assert (ranges[-1][1]) == (261)

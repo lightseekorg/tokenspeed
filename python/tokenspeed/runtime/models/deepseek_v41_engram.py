@@ -1318,6 +1318,13 @@ class RowShardedEngramEmbedding(nn.Module):
         if self.group is not None and not self.group.ready:
             raise RuntimeError("Engram group weights are not ready")
         if self._mxfp8_canonical:
+            if self.group is not None:
+                return host_gather.group_mxfp8_row_gather(
+                    self.packed,
+                    indices,
+                    host=self.group.host,
+                    scale_layout=scale_layout,
+                )
             return host_gather.canonical_mxfp8_row_gather(
                 self.packed, indices, None, None, scale_layout=scale_layout
             )

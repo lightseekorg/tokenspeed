@@ -61,8 +61,9 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 __all__ = ["merge_all_ranks", "merge_proton_viztracer", "main"]
 
@@ -196,6 +197,8 @@ def _link_viztracer_to_proton_cpu(
         ):
             continue
         scope_id = event.get("id")
+        if not isinstance(scope_id, int) or isinstance(scope_id, bool):
+            continue
         proton_cpu_event = proton_cpu_scopes.get(scope_id)
         if proton_cpu_event is None:
             continue

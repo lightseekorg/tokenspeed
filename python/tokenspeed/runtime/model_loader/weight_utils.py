@@ -22,6 +22,7 @@
 """Utilities for downloading and initializing model weights."""
 
 import ctypes
+import errno
 import fnmatch
 import glob
 import hashlib
@@ -81,6 +82,7 @@ KV_CACHE_SCALE_SUFFIXES = (
 )
 
 _AUXILIARY_SAFETENSORS_FILES = {"input_scales.safetensors"}
+SAFE_WEIGHTS_INDEX_NAME = "model.safetensors.index.json"
 
 # use system-level temp directory for file locks, so that multiple users
 # can share the same lock without error.
@@ -635,6 +637,7 @@ class CheckpointPrefetcher:
         self._num_threads = max(1, num_threads)
         self._range_sizes = []
         self._ranges_remaining = []
+        self._prefetched_bytes = [0] * len(self._files)
         for size in self._sizes:
             readers = min(
                 self._num_threads,
@@ -716,14 +719,16 @@ class CheckpointPrefetcher:
                         self._next_offset = 0
                     break
             try:
-                self._read_range(self._files[idx], start, end)
+                read_bytes = self._read_range(self._files[idx], start, end)
             except Exception:
+                read_bytes = 0
                 logger.warning(
                     f"Failed to prefetch checkpoint shard {self._files[idx]}; "
                     f"the consumer will fall back to demand paging for it.",
                     exc_info=True,
                 )
             with self._cond:
+                self._prefetched_bytes[idx] += read_bytes
                 self._ranges_remaining[idx] -= 1
                 if self._ranges_remaining[idx]:
                     continue
@@ -743,6 +748,11 @@ class CheckpointPrefetcher:
         """Wait for window admission and this rank's read, if it owns the shard."""
         self._ready[idx].wait()
 
+    def can_populate_mapping(self, idx: int) -> bool:
+        """After wait_file, only prefault a complete local read within the window."""
+        size = self._sizes[idx]
+        return 0 < size <= self._window_bytes and self._prefetched_bytes[idx] == size
+
     def advance(self, idx: int) -> None:
         """Tell the prefetcher shard ``idx`` has been consumed, freeing window budget."""
         with self._cond:
@@ -750,8 +760,14 @@ class CheckpointPrefetcher:
             self._cond.notify_all()
 
 
-def _madvise_sequential(tensors: Iterable[torch.Tensor]) -> None:
-    """Keep consumed file-backed storages from acquiring mmap reuse protection."""
+# Linux 5.14+. Python's mmap does not always expose this advice.
+_MADV_POPULATE_READ = 22
+
+
+def _advise_checkpoint_mapping(
+    tensors: Iterable[torch.Tensor], *, populate: bool
+) -> None:
+    """Mark mappings for sequential use and optionally populate their page tables."""
     if sys.platform != "linux":
         return
     ranges = []
@@ -774,11 +790,31 @@ def _madvise_sequential(tensors: Iterable[torch.Tensor]) -> None:
     madvise = libc.madvise
     madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     madvise.restype = ctypes.c_int
+    # Range reads warm the file cache, but the consumer has a new mapping.
+    # Faulting its pages during a large host-to-device copy can stall the transfer.
+    advice = (
+        (mmap.MADV_SEQUENTIAL, _MADV_POPULATE_READ)
+        if populate
+        else (mmap.MADV_SEQUENTIAL,)
+    )
     for start, end in merged:
-        if madvise(start, end - start, mmap.MADV_SEQUENTIAL):
-            logger.debug(
-                f"Could not advise checkpoint mapping: {os.strerror(ctypes.get_errno())}"
-            )
+        for hint in advice:
+            if madvise(start, end - start, hint) == 0:
+                continue
+            error = ctypes.get_errno()
+            # Older kernels reject POPULATE_READ with EINVAL. Keep demand paging
+            # available, but surface unexpected failures such as memory pressure.
+            if hint == _MADV_POPULATE_READ and error not in (
+                errno.EINVAL,
+                errno.ENOSYS,
+                errno.EOPNOTSUPP,
+            ):
+                logger.warning(
+                    f"MADV_POPULATE_READ failed for {end - start} checkpoint bytes "
+                    f"({os.strerror(error)}). Continuing with demand paging."
+                )
+            else:
+                logger.debug(f"Checkpoint madvise({hint}) failed: {os.strerror(error)}")
 
 
 def safetensors_weights_iterator(
@@ -836,7 +872,9 @@ def safetensors_weights_iterator(
                 prefetcher.wait_file(file_idx)
             result = safetensors.torch.load_file(st_file, device="cpu")
             if prefetcher is not None:
-                _madvise_sequential(result.values())
+                _advise_checkpoint_mapping(
+                    result.values(), populate=prefetcher.can_populate_mapping(file_idx)
+                )
             yield from result.items()
             if prefetcher is not None:
                 prefetcher.advance(file_idx)

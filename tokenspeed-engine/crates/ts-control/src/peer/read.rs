@@ -576,9 +576,12 @@ impl Reads {
                     tracing::debug!(%session, ?owner, ?holder, "peer transport address reused");
                     return false;
                 }
-            } else {
-                owners.insert(session.clone(), holder.clone());
             }
+        }
+        for (session, _) in batches {
+            owners
+                .entry(session.clone())
+                .or_insert_with(|| holder.clone());
         }
         true
     }
@@ -1849,5 +1852,42 @@ mod tests {
             saw_failed_read_metric,
             "expected failed physical read histogram sample after mid-batch abort"
         );
+    }
+
+    #[test]
+    fn claim_sessions_is_atomic_across_multi_batch_plans() {
+        let reads = Reads::start(
+            Arc::new(Arena::new(64)),
+            Arc::new(NoPushes),
+            NonZeroUsize::MIN,
+            TEST_BOUND,
+        )
+        .unwrap();
+        let gen1 = Generation {
+            name: "h1".into(),
+            incarnation: 1,
+            epoch: 1,
+        };
+        let gen2 = Generation {
+            name: "h1".into(),
+            incarnation: 1,
+            epoch: 2,
+        };
+        let gen3 = Generation {
+            name: "h2".into(),
+            incarnation: 2,
+            epoch: 1,
+        };
+        let s = spans(16);
+        assert!(reads.claim_sessions(&gen1, &[("sess-a".into(), s.clone())]));
+        // Same generation may re-claim its own session.
+        assert!(reads.claim_sessions(&gen1, &[("sess-a".into(), s.clone())]));
+        // Conflict on the second batch must not leave the first batch claimed.
+        assert!(!reads.claim_sessions(
+            &gen2,
+            &[("sess-b".into(), s.clone()), ("sess-a".into(), s.clone())],
+        ));
+        // Because the conflicting claim rolled back atomically, gen3 can claim "sess-b".
+        assert!(reads.claim_sessions(&gen3, &[("sess-b".into(), s)]));
     }
 }

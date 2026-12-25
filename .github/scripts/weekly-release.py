@@ -252,11 +252,14 @@ def source_sha(package, version, workflow):
 
 def read_version(package):
     if package == "tokenspeed-kernel":
-        return re.search(
+        match = re.search(
             r'^BASE_VERSION = "([^"]+)"$',
             Path("tokenspeed-kernel/python/setup.py").read_text(),
             re.M,
-        )[1]
+        )
+        if match is None:
+            raise RuntimeError("tokenspeed-kernel BASE_VERSION not found")
+        return match[1]
     return tomllib.loads(Path(PROJECTS[package]).read_text())["project"]["version"]
 
 
@@ -607,7 +610,7 @@ class Release:
                             REPO,
                             "--failed",
                         )
-                    except subprocess.CalledProcessError:
+                    except subprocess.CalledProcessError as error:
                         current = api(f"actions/runs/{record['id']}")
                         if (
                             current["run_attempt"] <= retry["attempt"]
@@ -615,7 +618,7 @@ class Release:
                         ):
                             raise RuntimeError(
                                 "CI retry outcome is unknown; inspect the recorded run"
-                            )
+                            ) from error
                     retry["requested"] = True
                     self.save()
                 elif not retry["requested"]:
@@ -1631,8 +1634,17 @@ class ComponentRelease(Release):
     package: str
     stages: tuple[str, ...]
 
-    def branch(self, stage, version):
+    def branch(self, stage, version):  # type: ignore[override]
         return f"bot/{self.package.removeprefix('tokenspeed-')}-release-{version}"
+
+    def available(self, version):
+        raise NotImplementedError
+
+    def files(self):
+        raise NotImplementedError
+
+    def publish(self):
+        raise NotImplementedError
 
     def pr_branch(self, stage, version):
         return f"bot/{stage}-{version}"
@@ -1928,6 +1940,7 @@ def main():
     if args.check_only:
         print(json.dumps(preflight(), indent=2))
         return
+    controller: type[Release]
     if args.stage in SCHEDULER_STAGES:
         controller = SchedulerRelease
     elif args.stage in MLA_STAGES:

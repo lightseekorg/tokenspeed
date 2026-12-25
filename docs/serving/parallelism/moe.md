@@ -123,8 +123,9 @@ Kimi-K3.1 sparse MLA (DSA) supports the same QKV and output projection settings.
 
 Empty ranks still join collectives when peers have work. Uneven batches pad to
 the subgroup's largest physical token count. Native collectives cover the
-configured decode batch bound including speculative tokens; larger batches
-retain NCCL. Place each subgroup on a CUDA-IPC-accessible node to use the
+configured decode batch bound including speculative tokens, up to the one-shot
+kernel's row limit, which shrinks with the square of the subgroup size and with
+the hidden width; batches above either bound use NCCL. Place each subgroup on a CUDA-IPC-accessible node to use the
 optimized paths. For collective data flow, buffer reuse, and routed/shared
 ordering, see [Kimi-K3 subgroup communication and fusion
 layouts](../../design/parallelism-runtime-notes.md#kimi-k3-subgroup-communication-and-fusion-layouts).

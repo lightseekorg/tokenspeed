@@ -336,12 +336,12 @@ class Qwen4MoeConfig(Qwen4ExpConfig):
         super().__init__(text_config=text_config, vision_config=vision_config, **kwargs)
 
 
-QWEN4_MOE_CONFIGS = {
+QWEN4_MOE_CONFIGS: dict[str, type[PretrainedConfig]] = {
     Qwen4MoeConfig.model_type: Qwen4MoeConfig,
     Qwen4MoeTextConfig.model_type: Qwen4MoeTextConfig,
 }
 
-QWEN4_MOE_ARCHITECTURE_CONFIGS = {
+QWEN4_MOE_ARCHITECTURE_CONFIGS: dict[str, type[PretrainedConfig]] = {
     "Qwen4MoeForConditionalGeneration": Qwen4MoeConfig,
     "Qwen4MoeForCausalLM": Qwen4MoeTextConfig,
 }

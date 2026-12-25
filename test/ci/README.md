@@ -418,6 +418,13 @@ build/install elapsed time. Each run prunes wheel directories, orphaned build
 directories, and stale lock files untouched for 14 days; a hit refreshes the
 wheel's timestamp.
 
+In the MI350 workflow, when the plan includes both `ut-runtime-1gpu-part-i`
+and MI350 model evaluations, that unit test uploads its engine wheel as a
+one-day artifact. The evaluations look only in the same workflow run and
+attempt. Each installer recomputes the key before using the wheel. A missing
+artifact, failed transfer or key mismatch leaves the job to build from source.
+Fork PRs and MI355 performance tasks skip this transfer.
+
 The dedicated Rust workflow caches Cargo dependencies and workspace build
 artifacts, with Python/native build inputs included in the key. GPU jobs share
 only the final wheel: CMake build trees contain checkout-specific paths.
@@ -426,6 +433,14 @@ B200v2 CI stores FlashInfer tactics under `tokenspeed/flashinfer-autotune`
 in the same persistent root as the package cache: an explicit `CI_CACHE_ROOT`,
 the parent of `FLASHINFER_CACHE_DIR`, or `/raid/cache`. An explicit
 `TOKENSPEED_FLASHINFER_AUTOTUNE_CACHE_DIR` takes precedence.
+
+On Linux B200 and B200v2 GitHub Actions runners, the second setup in
+`run-arc` reuses the installed environment. After TERM, setup can end the
+five-second grace period early if `pgrep` finds no matching processes. When
+there are matches, `pidwait` waits for exit and `pgrep` checks again. All
+checks share one deadline. If a required tool is unavailable or a check fails,
+setup keeps the remaining grace period. Initial setup and final cleanup still
+wait the full five seconds. All three passes retain the final KILL scan.
 
 CI runner images are expected to provide `ninja`. Runner setup checks for the
 executable and only refreshes apt metadata and installs `ninja-build` when it is
@@ -614,6 +629,24 @@ between them without changing its imports. Put a new test in the narrowest
 directory whose gate matches its module-level skip. A mixed test belongs at
 the top level rather than in either vendor subtree.
 
+## NVIDIA CI dependencies
+
+Keep `bash test/ci_system/install_deps.sh` as the job entry point. A CPU
+image build can source `test/ci_system/install_cuda_deps.sh` to reuse the
+build tools, FlashInfer JIT cache sync and `cuda.txt` install. Keep
+`flashinfer_jit_cache_installer.py` beside the helper for JIT cache targets.
+The helper resolves that directory when sourced, so callers can change
+directories before installing. The `cuda.txt` install respects the image's
+pip configuration for externally managed Python environments.
+
+Platform dispatch, nightly wheel staging, source builds and final verification
+stay in the job. A preinstalled image never skips those checks.
+
+An image can set `TOKENSPEED_CI_TORCH_CUDA` to its Torch CUDA runtime
+(`major.minor`, e.g. `13.0`). The index must match the imported Torch runtime
+even if nvcc is newer. Leave it unset on existing images to preserve the
+current cu129/cu130 selection.
+
 ## Registration-level kernel benchmarks
 
 The `kernel-benchmark-amd-gfx950` performance task compares exact kernel
@@ -688,8 +721,11 @@ merge commit, with independent concurrency per PR; newer runs supersede that
 PR's previous run, and closing the PR cancels it. Fork PRs remain manual-only
 after review, matching the other Slurm workflows.
 Turn off `split_tests` in the Actions UI to run the original combined suite in
-one allocation, or pass `-f split_tests=false` to `gh workflow run`. Scheduled
-runs and matching PRs use the split mode. Each part uploads its own report artifact.
+one allocation, or pass `-f split_tests=false` to `gh workflow run`. Pass
+`-f container_image=<image>@sha256:<digest>` to qualify an immutable
+`ghcr.io/lightseekorg/tokenspeed-runner` image override instead of the pinned
+default. Scheduled runs and matching PRs use the pinned image and split mode.
+Each part uploads its own report artifact.
 Direct dispatch of `ut-tokenspeed-kernel-nvidia-arm.yaml` keeps the combined
 suite unless `TOKENSPEED_KERNEL_TEST_PART` is explicitly set to `i` or `ii`.
 

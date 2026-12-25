@@ -407,11 +407,13 @@ def snapshot(repo: Path, artifact_root: Path, commit: str) -> Path:
         try:
             # Never replace an inode that another NFS client may be reading.
             os.link(temporary, target)
-        except FileExistsError:
+        except FileExistsError as error:
             if not stat.S_ISREG(target.lstat().st_mode) or not filecmp.cmp(
                 temporary, target, shallow=False
             ):
-                raise ValueError(f"Existing snapshot does not match {commit}: {target}")
+                raise ValueError(
+                    f"Existing snapshot does not match {commit}: {target}"
+                ) from error
     finally:
         temporary.unlink(missing_ok=True)
     return target

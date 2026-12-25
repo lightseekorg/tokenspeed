@@ -102,7 +102,7 @@ public:
                      bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool,
                      bool stream_device_cache_to_host, bool write_back_evictions,
                      std::int64_t checkpoint_retention_requests, std::int32_t checkpoint_retention_leaf_distance,
-                     bool reuse_device_pins);
+                     bool use_pinned_entry_bound);
     // Index entries and recorded write-backs point at the store's boundary
     // tree and at the evictor, so the coordinator stays where it was built,
     // and its destructor drops them before those members go.
@@ -794,9 +794,9 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                  BlockPool* snapshot_pool, bool stream_device_cache_to_host, bool write_back_evictions,
                                  std::int64_t checkpoint_retention_requests,
-                                 std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins);
+                                 std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound);
 
-// Standalone coordinators use the ranked planner's pin reuse.
+// Standalone coordinators use the pinned-entry bound for ranked Device segments.
 inline CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int32_t prefix_granularity,
                                         BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool,
                                         BlockPool* disk_pool, BlockPool* snapshot_pool,
@@ -805,6 +805,6 @@ inline CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, s
                                         std::int32_t checkpoint_retention_leaf_distance = 0) {
     return MakeCoordinator(specs, prefix_granularity, pool, enable_l3_storage, host_pool, disk_pool, snapshot_pool,
                            stream_device_cache_to_host, write_back_evictions, checkpoint_retention_requests,
-                           checkpoint_retention_leaf_distance, /*reuse_device_pins=*/true);
+                           checkpoint_retention_leaf_distance, /*use_pinned_entry_bound=*/true);
 }
 }  // namespace tokenspeed

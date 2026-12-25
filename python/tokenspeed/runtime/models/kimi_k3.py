@@ -133,8 +133,9 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather,
     all_reduce,
     can_acquire_all_reduce_outputs,
+    prepare_token_rsag,
     reduce_scatter,
-    token_all_gather,
+    token_add3_all_gather,
     token_reduce_scatter,
 )
 from tokenspeed.runtime.distributed.mapping import DenseLayerMapping, Mapping
@@ -3028,6 +3029,11 @@ class KimiLinearMoE(nn.Module):
                     top_k=self.top_k,
                     num_experts=self.num_physical_experts,
                     dtype=self.gate.weight.dtype,
+                    dispatch_format=(
+                        None
+                        if self.experts.input_quantizer is None
+                        else self.experts.input_quantizer.format
+                    ),
                 )
                 if (
                     self.moe_alltoall is None
@@ -4006,6 +4012,12 @@ class KimiLinearMoE(nn.Module):
                             (0, self.routed_hidden // 16), dtype=torch.uint8
                         ),
                     )
+            elif (
+                self.moe_alltoall is not None
+                and (quantizer := self.experts.input_quantizer) is not None
+            ):
+                # Send the experts' quantized input: fewer bytes, one quantize per row.
+                routed_input = quantizer.quantize(routed_input, pdl_enabled())
 
             if shared_communication is not None:
                 # Never overlap shared AG with routed communication, including
@@ -4015,9 +4027,11 @@ class KimiLinearMoE(nn.Module):
             if self.execution_plan.owns_ep_communication:
                 pass
             elif self.moe_alltoall is not None:
-                routed_input, topk_ids, topk_weights = self.moe_alltoall.dispatch(
-                    routed_input, topk_ids, topk_weights, max_tokens
+                # FP32 weights take the sentinel protocol; BF16 round-trips exactly.
+                routed_input, topk_ids, received_weights = self.moe_alltoall.dispatch(
+                    routed_input, topk_ids, topk_weights.float(), max_tokens
                 )
+                topk_weights = received_weights.to(topk_weights.dtype)
             else:
                 prequantized = isinstance(routed_input, tuple)
                 payloads = (
@@ -4153,7 +4167,7 @@ class KimiLinearMoE(nn.Module):
                 eps=None,
             )
         if self.mapping.attn.tp_size > 1:
-            output = token_all_gather(output, tp_group, replica_slices, addends=addends)
+            output = token_add3_all_gather(output, tp_group, replica_slices, addends)
         return output
 
     def forward(
@@ -6242,6 +6256,23 @@ class KimiLinearForCausalLM(BaseCausalLM):
             )
             prepared = (
                 attn_comm.prepare_attnres_junction(min(max_num_tokens, decode_rows))
+                or prepared
+            )
+        if self.mapping.attn.has_dp and self.mapping.attn.tp_size > 1:
+            # The attention-DP MoE tail moves decode rows over attention TP.
+            decode_rows = (
+                global_server_args_dict["max_num_seqs"]
+                // self.mapping.attn.dp_size
+                * _decode_verify_width()
+            )
+            prepared = (
+                prepare_token_rsag(
+                    self.mapping.attn.tp_group,
+                    self.config.hidden_size,
+                    ceil_div(
+                        min(max_num_tokens, decode_rows), self.mapping.attn.tp_size
+                    ),
+                )
                 or prepared
             )
         prepared = self._prepare_decode_chain() or prepared

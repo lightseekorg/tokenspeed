@@ -73,7 +73,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-time_infos = {}
+time_infos: dict[str, float] = {}
 
 
 _warned_bool_env_var_keys = set()
@@ -544,10 +544,10 @@ def get_nvgpu_memory_capacity():
         # Return the minimum memory value
         return min(memory_values)
 
-    except FileNotFoundError:
+    except FileNotFoundError as error:
         raise RuntimeError(
             "nvidia-smi not found. Ensure NVIDIA drivers are installed and accessible."
-        )
+        ) from error
 
 
 def crash_on_warnings():
@@ -597,7 +597,7 @@ def dataclass_to_string_truncated(
             half_length = max_length // 2
             shown = list(data[:half_length]) + ["..."] + list(data[-half_length:])
         else:
-            shown = data
+            shown = list(data)
         inner = ", ".join(
             (
                 "..."
@@ -698,7 +698,7 @@ def round_up(x: int, y: int) -> int:
     return ((x - 1) // y + 1) * y
 
 
-def add_prefix(name: str, prefix: str) -> str:
+def add_prefix(name: str | int, prefix: str) -> str:
     """Add a weight path prefix to a module name.
 
     Args:
@@ -708,7 +708,7 @@ def add_prefix(name: str, prefix: str) -> str:
     Returns:
         The string `prefix.name` if prefix is non-empty, otherwise just `name`.
     """
-    return name if not prefix else f"{prefix}.{name}"
+    return str(name) if not prefix else f"{prefix}.{name}"
 
 
 # Can be more general if it is used in multiple places (keep it simple and thus not general now)
@@ -724,7 +724,7 @@ T = TypeVar("T")
 
 class LazyValue:
     def __init__(self, creator: Callable):
-        self._creator = creator
+        self._creator: Callable | None = creator
         self._value = None
 
     @property
@@ -760,10 +760,10 @@ def lru_cache_frozenset(maxsize=128):
             ):
                 return tuple(_to_hashable(v) for v in o)
             else:
-                raise TypeError(f"Cannot make hashable: {type(o)}")
+                raise TypeError(f"Cannot make hashable: {type(o)}") from None
 
     def decorator(func):
-        cache = OrderedDict()
+        cache: OrderedDict[Any, Any] = OrderedDict()
 
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
@@ -781,13 +781,13 @@ def lru_cache_frozenset(maxsize=128):
                 cache.popitem(last=False)
             return result
 
-        wrapper.cache_clear = cache.clear  # For manual cache clearing
+        wrapper.cache_clear = cache.clear  # type: ignore[attr-defined]
         return wrapper
 
     return decorator
 
 
-LOG_PREFIX = None
+LOG_PREFIX: str | None = None
 LOG_LEVEL = "INFO"
 
 

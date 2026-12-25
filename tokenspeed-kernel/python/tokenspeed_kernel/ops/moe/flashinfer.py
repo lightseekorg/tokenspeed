@@ -30,6 +30,7 @@ from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.ops.moe.types import MoEInputQuantizer
 from tokenspeed_kernel.ops.tuning import (
     autotune,
     get_autotune_max_num_tokens,
@@ -3117,12 +3118,124 @@ if platform.is_nvidia:
             topk_ids, topk_weights, num_experts=num_experts, tile_n=tile
         )
 
+    # Warmup row counts reaching both of the cute-dsl quantize's small- and large-batch kernels.
+    _SITU_QUANTIZE_WARM_ROWS = (1, 8192)
+    _warmed_situ_quantize: set[tuple] = set()
+
+    def _warm_situ_quantize(
+        device: torch.device, hidden_padded: int, enable_pdl: bool
+    ) -> None:
+        """Compile the quantize for any row count serving may bring."""
+        key = (device, hidden_padded, enable_pdl)
+        if key in _warmed_situ_quantize:
+            return
+        for rows in _SITU_QUANTIZE_WARM_ROWS:
+            mxfp8_quantize(
+                torch.zeros(rows, hidden_padded, dtype=torch.bfloat16, device=device),
+                False,
+                enable_pdl=enable_pdl,
+                alignment=hidden_padded,
+                backend="cute-dsl",
+            )
+        _warmed_situ_quantize.add(key)
+
+    def _mxfp8_scale_bytes(hidden: int) -> int:
+        """Linear E8M0 scale bytes per row: one per 32 elements, rounded up."""
+        return -(-hidden // 32)
+
+    def _mxfp8_quantize_situ_rows(
+        x: torch.Tensor, hidden_padded: int, enable_pdl: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize BF16 rows of the padded width as the SiTU experts read them.
+
+        Returns:
+            E4M3 rows ``[rows, hidden_padded]`` and their linear E8M0 scale
+            bytes ``[rows, _mxfp8_scale_bytes(hidden_padded)]``.
+        """
+        if is_warming_up() and not torch.cuda.is_current_stream_capturing():
+            _warm_situ_quantize(x.device, hidden_padded, enable_pdl)
+        # cute-dsl wins under CUDA-graph replay.
+        x_fp8, x_scale = mxfp8_quantize(
+            x, False, enable_pdl=enable_pdl, alignment=hidden_padded, backend="cute-dsl"
+        )
+        scale_bytes = _mxfp8_scale_bytes(hidden_padded)
+        return x_fp8, x_scale.view(torch.uint8).reshape(x.shape[0], scale_bytes)
+
+    def _mxfp4_situ_prequantized_input(
+        pair: tuple[torch.Tensor, torch.Tensor], hidden_padded: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Validate a quantized input pair; return its rows and scale bytes."""
+        data, scales = pair
+        rows = data.shape[0]
+        scale_bytes = _mxfp8_scale_bytes(hidden_padded)
+        if (
+            data.dtype != torch.float8_e4m3fn
+            or scales.dtype not in (torch.uint8, torch.float8_e4m3fn)
+            or data.shape != (rows, hidden_padded)
+            or scales.shape != (rows, scale_bytes)
+            or not data.is_contiguous()
+            or not scales.is_contiguous()
+        ):
+            raise ValueError(
+                "Prequantized MXFP4 SiTU input requires contiguous E4M3 rows "
+                f"[rows, {hidden_padded}] and linear E8M0 scale bytes "
+                f"[rows, {scale_bytes}]"
+            )
+        return data, scales.view(torch.uint8)
+
+    def _quantize_mxfp4_situ_input(
+        w: torch.nn.Module, x: torch.Tensor, enable_pdl: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize BF16 rows as ``flashinfer_trtllm_mxfp4_situ_moe_apply`` would.
+
+        A caller that moves the rows first (expert-parallel dispatch) sends
+        this pair instead, half the BF16 bytes. The apply takes the pair,
+        row-permuted or not, as its prequantized input, and the experts read
+        the same bytes as when the apply quantizes the BF16 rows itself.
+
+        Args:
+            w: The expert weight module, whose padded width is its input width.
+            x: BF16 rows ``[rows, hidden]``.
+            enable_pdl: Launch the quantize with programmatic dependent launch.
+
+        Returns:
+            E4M3 rows ``[rows, hidden]`` and their linear E8M0 scale bytes
+            ``[rows, _mxfp8_scale_bytes(hidden)]``.
+        """
+        hidden = w.hidden_size
+        if x.dtype != torch.bfloat16 or x.ndim != 2 or x.shape[1] != hidden:
+            raise ValueError(
+                f"MXFP4 SiTU input quantize takes BF16 rows of {hidden} columns"
+            )
+        if x.shape[0] == 0:
+            return (
+                x.new_empty((0, hidden), dtype=torch.float8_e4m3fn),
+                x.new_empty((0, _mxfp8_scale_bytes(hidden)), dtype=torch.uint8),
+            )
+        return _mxfp8_quantize_situ_rows(x, hidden, enable_pdl)
+
+    def _mxfp4_situ_input_quantizer(
+        plan: dict, w: torch.nn.Module
+    ) -> MoEInputQuantizer | None:
+        """The experts' input quantize, when their input needs no padding.
+
+        Padded experts keep taking BF16 rows: a quantized pair of the padded
+        width would no longer match the rows the caller moves.
+        """
+        hidden_padded = getattr(w, "hidden_size_padded", w.w2_weight_scale.shape[1])
+        if hidden_padded != w.hidden_size:
+            return None
+        return MoEInputQuantizer(
+            "MXFP8", functools.partial(_quantize_mxfp4_situ_input, w)
+        )
+
     def _quantize_routed_input(w, x, topk_ids, routing, enable_pdl):
         num_experts, local_experts, local_expert_offset = _local_expert_range(w)
+        data = x[0] if isinstance(x, tuple) else x
         quantize_routing = select_kernel(
             "moe",
             "mxfp8_quantize_routing",
-            format_signature(x=dense_tensor_format(x.dtype)),
+            format_signature(x=dense_tensor_format(data.dtype)),
         )
         return quantize_routing(
             x,
@@ -3264,7 +3377,7 @@ if platform.is_nvidia:
     )
     def flashinfer_trtllm_mxfp4_situ_moe_apply(
         plan: dict,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         w: torch.nn.Module,
         router_logits: torch.Tensor,
         topk_weights: torch.Tensor | None = None,
@@ -3284,16 +3397,19 @@ if platform.is_nvidia:
         use_precomputed_topk = has_topk_weights
         if not use_precomputed_topk and router_logits is None:
             raise ValueError("kernel_routing plan requires router_logits")
-        if x.dtype != torch.bfloat16:
-            raise TypeError("FlashInfer MXFP4 SiTU requires bf16 input")
 
         hidden_padded = getattr(w, "hidden_size_padded", w.w2_weight_scale.shape[1])
         hidden_original = getattr(w, "hidden_size_original", hidden_padded)
+        prequantized = isinstance(x, tuple)
+        if prequantized:
+            x, x_scale = _mxfp4_situ_prequantized_input(x, hidden_padded)
+        elif x.dtype != torch.bfloat16:
+            raise TypeError("FlashInfer MXFP4 SiTU requires bf16 input")
         if x.shape[0] == 0:
             if do_finalize:
-                return x.new_empty((0, hidden_original))
+                return x.new_empty((0, hidden_original), dtype=torch.bfloat16)
             return (
-                x.new_empty((0, hidden_padded)),
+                x.new_empty((0, hidden_padded), dtype=torch.bfloat16),
                 x.new_empty((0, getattr(w, "top_k")), dtype=torch.bfloat16),
                 x.new_empty((0,), dtype=torch.int32),
             )
@@ -3331,17 +3447,13 @@ if platform.is_nvidia:
             routing = _mxfp4_routing_slot(
                 w, x, topk_ids, topk_weights, output, do_finalize, ActivationType.Situ
             )
-        if routing is None:
-            # cute-dsl wins under CUDA-graph replay.
-            x, x_scale = mxfp8_quantize(
-                x,
-                False,
-                enable_pdl=enable_pdl,
-                alignment=hidden_padded,
-                backend="cute-dsl",
+        if routing is not None:
+            # A prequantized pair only has its routes planned.
+            x, x_scale = _quantize_routed_input(
+                w, (x, x_scale) if prequantized else x, topk_ids, routing, enable_pdl
             )
-        else:
-            x, x_scale = _quantize_routed_input(w, x, topk_ids, routing, enable_pdl)
+        elif not prequantized:
+            x, x_scale = _mxfp8_quantize_situ_rows(x, hidden_padded, enable_pdl)
         hidden_states_scale = x_scale.view(torch.float8_e4m3fn).reshape(x.shape[0], -1)
 
         if is_autotuning():
@@ -3374,6 +3486,10 @@ if platform.is_nvidia:
         if hidden_original != hidden_padded:
             return result[:, :hidden_original].contiguous()
         return result
+
+    flashinfer_trtllm_mxfp4_situ_moe_apply._tokenspeed_quantize_input = (  # type: ignore[attr-defined]
+        _mxfp4_situ_input_quantizer
+    )
 
 
 # ===-----------------------------------------------------------------------===#

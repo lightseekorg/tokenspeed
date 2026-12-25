@@ -132,6 +132,8 @@ def _resolve_registered_config(
     first ``architectures`` entry.
     """
     model_type = raw_config.get("model_type")
+    if not isinstance(model_type, str):
+        model_type = ""
     if model_type in _CONFIG_REGISTRY:
         return _CONFIG_REGISTRY[model_type]
     architectures = raw_config.get("architectures") or ()
@@ -502,15 +504,15 @@ def get_config(
                 if _is_speculators_dspark_config(raw):
                     return _convert_speculators_dspark_config(raw), True
                 return raw, False
-        except FileNotFoundError:
+        except FileNotFoundError as error:
             raise RuntimeError(
                 f"Config file not found in {model}. Please check the path."
-            )
-        except json.JSONDecodeError:
+            ) from error
+        except json.JSONDecodeError as error:
             raise RuntimeError(
                 f"Failed to decode JSON from config file in {model}. "
                 "Please ensure the file is valid JSON."
-            )
+            ) from error
 
     config = None
     raw_config = None
@@ -585,6 +587,7 @@ def get_config(
                         "Remote-code sibling imports may fail in this layout.",
                     )
     else:
+        assert resolved_dir is not None
         model_path = resolved_dir
 
     if raw_config is None:
@@ -878,7 +881,7 @@ def _wrap_deepseek_tokenizer(
     # changes Engram's compressed token map and therefore its n-gram hashes.
     tokenizer_vocab_size = len(tokenizer)
 
-    class _DeepseekTokenizer(tokenizer.__class__):  # type: ignore
+    class _DeepseekTokenizer(tokenizer.__class__):  # type: ignore[name-defined]
         def apply_chat_template(
             self,
             messages: list[dict[str, Any]],

@@ -38,11 +38,12 @@ Shared GPU tests compare the kernels with the CPU equations.
 
 ## Gated residual decode
 
-On SM107, the (4, 2560, 320) geometry selects the fused CuTe mixer
-through 448 token rows. Paired measurements regressed from 449 through
-512 rows with injection, so larger calls retain GEMM/Triton. Other
-geometries retain their limits. Selection uses actual token
-rows, independently of eager/graph execution or injection rows.
+On SM107 the fused CuTe mixer covers up to 448 token rows for
+(4, 2560, 320) and 576 for (4, 2048, 256). Both use split-K 16 at 17–64
+rows and stream larger batches when the token tiles fit one resident
+round. At width 2048, rows 65–96 keep the faster generic 16-row tile.
+Larger calls beyond each limit use GEMM/Triton. Selection uses actual
+token rows, independently of eager/graph execution or injection rows.
 Diagnostic overrides support up to 1,024 rows.
 
 Warmup prepares eligible plans and workspaces on the execution stream

@@ -215,8 +215,8 @@ def test_capture_hands_both_owners_the_entries_and_the_drafter_its_window(
     executor.prefill_graph = SimpleNamespace(
         disable=False,
         capture_buckets=[16],
-        capture=lambda wrapper, *, entries, observer: seen.append(
-            ("prefill", entries, observer, wrapper)
+        capture=lambda wrapper, *, entries, observer, prefill_archive: seen.append(
+            ("prefill", entries, observer, wrapper, prefill_archive)
         ),
     )
     executor.drafter = SimpleNamespace(
@@ -235,7 +235,7 @@ def test_capture_hands_both_owners_the_entries_and_the_drafter_its_window(
 
     assert seen == [
         ("decode", 3, observer),
-        ("prefill", 3, observer, executor.forward_step),
+        ("prefill", 3, observer, executor.forward_step, None),
         ("drafter", "stream", "window:prefill:drafter"),
     ]
 

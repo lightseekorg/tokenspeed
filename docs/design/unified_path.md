@@ -1008,6 +1008,30 @@ fused workers compare the effective count across ranks before capture.
 The full plan check includes this count. Other fused workers compare only
 the count, with zero for a disabled prefill graph.
 
+With [prefill graph archives](../configuration/scheduler-memory.md#experimental-prefill-graph-archives),
+only the initial serving capture uses the startup archive. Reload and
+rollback recapture in memory. The worker reserves addresses before process
+group setup. Before the first warmup it verifies the selected archive
+against the model and input layouts, capture plan, allocation cursor and
+live ranges. Saved pointers must remain valid at their original addresses.
+
+Save and load visit variants in capture order. The last warmup establishes
+handoffs and the ordered eager calls. Save preserves empty segment positions
+and publishes only after every smoke replay succeeds. Load binds tensor
+views to mapped storage and callbacks to the current worker's layers and
+forward context. The ordinary replay loop owns the restored graphs after
+the loader releases its build state.
+
+TP ranks agree on the save ID, plan, warmup count and restore boundary
+before starting collective forwards. All ranks recapture through the last
+incompatible variant to preserve allocation order. Captured NCCL kernels,
+events, unverified peer or symmetric-memory accesses and mismatched MNNVL
+workspace addresses require recapture. Restored
+MNNVL kernels use the current peer table at the recorded address. A shared
+NCCL sum can instead run between segments using the live communicator and
+the same tensor address. Restoring a variant without a captured collective
+requires a recorded sum and a matching warmup.
+
 An eager break returns a tensor or a fixed plain-tuple structure of tensors
 and optional `None` leaves. Each tensor lands in stable handoff storage before
 the next segment runs; same-shaped leaves that are live together have separate

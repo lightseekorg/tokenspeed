@@ -395,10 +395,10 @@ public:
         BoundaryTree* tree_;
     };
 
-    void EnableDeviceSegmentRanking(bool reuse_device_pins) {
+    void EnableDeviceSegmentRanking() {
         _assert(node_storage_.empty(), "Device ranking starts before publication");
         _assert(config_.closed_blocks_per_page > 0, "a ranked Device page needs prefix-closed blocks");
-        device_ranking_.emplace(reuse_device_pins);
+        device_ranking_.emplace();
     }
     bool RanksDeviceSegments() const noexcept { return device_ranking_.has_value(); }
     const DeviceOrder& RankedDeviceSegments() const noexcept {
@@ -406,7 +406,6 @@ public:
         static const DeviceOrder empty;
         return empty;
     }
-    bool ReusesDevicePins() const noexcept { return device_ranking_ && device_ranking_->reuse_pins; }
 
     // Borrow one index entry per blocked subtree. Its external owners can
     // change between admissions, so check the live reference on every hit.
@@ -422,7 +421,7 @@ public:
     };
 
     void RememberDevicePin(DevicePin pin) {
-        if (!ReusesDevicePins()) return;
+        if (!device_ranking_) return;
         // A sibling's release or removal can leave a live pin below an
         // expired or missing ancestor. Walk past the initial live entries.
         bool updated = false;
@@ -1275,8 +1274,10 @@ private:
     // configured page width, so nodes and member arrays reuse two size classes.
     // The order and all its segments must die before the backing resource.
     struct DeviceRanking {
-        explicit DeviceRanking(bool reuse_device_pins) : reuse_pins{reuse_device_pins} {}
-        const bool reuse_pins;
+        // Clang 18 needs a user-provided constructor for optional::emplace
+        // to recognize this nested type while BoundaryTree is incomplete.
+        DeviceRanking() {}
+
         std::pmr::unsynchronized_pool_resource memory;
         DeviceOrder order{&memory};
         // A hit refreshes consecutive boundaries in the same access epoch.

@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import logging
 import os
 import re
 import socket
 import subprocess
 import sys
 from collections.abc import Callable
+from collections.abc import Mapping as EnvironmentMapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -37,6 +39,8 @@ import psutil
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.distributed.mapping import Mapping
+
+logger = logging.getLogger(__name__)
 
 SLURM_STEP_NUM_NODES = "SLURM_STEP_NUM_NODES"
 SLURM_NODEID = "SLURM_NODEID"
@@ -118,9 +122,10 @@ ROCM_GTT_HOST_MEMORY = ("HSA_USERPTR_FOR_PAGED_MEM", "0")
 # revalidates the whole registered range, stalling the forward pass. Two kernel
 # mechanisms move such pages:
 #
-# * Kernel NUMA balancing migrates them between NUMA nodes. hipHostMalloc
-#   memory is a shared mapping that NUMA balancing skips, so ROCm keeps it while
-#   balancing is on.
+# * Kernel NUMA balancing migrates them between NUMA nodes. ROCm binds
+#   hipHostMalloc memory to the GPU's node with mbind, and NUMA balancing skips
+#   bound pages, so ROCm keeps it while balancing is on. ROCm ignores a denied
+#   mbind (warn_rocm_numa_balancing).
 # * Compaction migrates movable 4 KiB pages whenever an allocation needs
 #   contiguous memory the host lacks, routinely on a host whose memory the page
 #   cache fills. Revalidating a 4 KiB-page range took 20-300 ms per GiB on
@@ -330,6 +335,29 @@ def set_pinned_allocator_default() -> None:
         os.environ[key] = config
 
 
+def warn_rocm_numa_balancing() -> None:
+    """Warn when NUMA balancing can move hipHostMalloc memory (see
+    ``NUMA_BALANCING_SYSCTL``): it is on, and the ``mbind`` that holds the
+    pages is denied, as in a container without ``CAP_SYS_NICE``. GTT memory
+    (``ROCM_GTT_HOST_MEMORY``) needs no ``mbind``.
+    """
+    import torch
+
+    from tokenspeed.runtime.cache.host_allocation import memory_policy_denied
+
+    if (
+        torch.version.hip
+        and os.environ.get(ROCM_GTT_HOST_MEMORY[0]) != ROCM_GTT_HOST_MEMORY[1]
+        and numa_balancing_enabled(NUMA_BALANCING_SYSCTL)
+        and memory_policy_denied()
+    ):
+        logger.warning(
+            "Kernel NUMA balancing is on and this process may not set memory "
+            "policies: page migration can stall the GPUs. Start the container with "
+            "--cap-add SYS_NICE, or set kernel.numa_balancing=0 on the host."
+        )
+
+
 def set_rocm_tool_registration_default() -> None:
     """Default ROCm worker processes to no profiler-tool registration with ROCr.
 
@@ -419,7 +447,7 @@ def _interface_ipv4(iface: str) -> str | None:
     return None
 
 
-def _local_routable_ipv4(env: dict[str, str]) -> str | None:
+def _local_routable_ipv4(env: EnvironmentMapping[str, str]) -> str | None:
     """Return this node's own routable IPv4 address, or ``None``."""
     iface = env.get("NCCL_SOCKET_IFNAME")
     if iface:
@@ -468,7 +496,9 @@ def interface_for_host(host: str) -> str | None:
     return None
 
 
-def _resolve_head_ipv4(host: str, node_rank: int, env: dict[str, str]) -> str:
+def _resolve_head_ipv4(
+    host: str, node_rank: int, env: EnvironmentMapping[str, str]
+) -> str:
     try:
         address = socket.gethostbyname(host)
     except OSError as exc:
@@ -484,13 +514,14 @@ def _resolve_head_ipv4(host: str, node_rank: int, env: dict[str, str]) -> str:
                 "node, so it cannot be reached; pass --dist-init-addr "
                 "<host>:<port> explicitly"
             )
-        address = _local_routable_ipv4(env)
-        if address is None:
+        routable = _local_routable_ipv4(env)
+        if routable is None:
             raise ValueError(
                 f"the head node {host!r} resolves to loopback and no routable "
                 "local address was found; set NCCL_SOCKET_IFNAME or pass "
                 "--dist-init-addr <host>:<port> explicitly"
             )
+        address = routable
 
     if node_rank == 0 and address not in local_ipv4_addresses():
         raise ValueError(
@@ -546,7 +577,7 @@ class LauncherTopology:
         return f"{self.head_host}:{self.dist_init_port}"
 
 
-def _require_int(env: dict[str, str], name: str) -> int:
+def _require_int(env: EnvironmentMapping[str, str], name: str) -> int:
     raw = env.get(name)
     if raw is None:
         raise ValueError(
@@ -559,7 +590,9 @@ def _require_int(env: dict[str, str], name: str) -> int:
         raise ValueError(f"{name}={raw!r} is not an integer") from exc
 
 
-def detect_topology(env: dict[str, str] | None = None) -> LauncherTopology | None:
+def detect_topology(
+    env: EnvironmentMapping[str, str] | None = None,
+) -> LauncherTopology | None:
     """Derive the multi-node topology from the launcher environment.
 
     Args:
