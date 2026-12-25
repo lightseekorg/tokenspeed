@@ -35,7 +35,6 @@ KERNEL_STOCK_TRITON_INTEROP = frozenset(
         KERNEL_SOURCE_ROOT + "thirdparty/msa/cute/src/common/cute_dsl_utils.py",
     }
 )
-KERNEL_STOCK_TRITON_ROOT = KERNEL_SOURCE_ROOT + "thirdparty/gluon_petit/"
 SCHEDULER_FORBIDDEN_IDENTIFIERS = re.compile(
     r"\b(?:page_size|rows_per_page|entry_stride_tokens)\b"
 )
@@ -80,69 +79,14 @@ MIT_LICENSE_BODY = (
     "SOFTWARE."
 )
 
-# These counters are ratchets: removing legacy imports is allowed, adding any
-# occurrence beyond the recorded count for the same file and module is not.
-RELATIVE_IMPORT_BASELINE = {
-    "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/attention/dsa/__init__.py": {
-        (1, "attention"): 1,
-    },
-    "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/gemm/fp16/__init__.py": {
-        (1, "linear_attnres_partials_gfx1250"): 1,
-        (1, "mm"): 1,
-    },
-    "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/rmha/_cute_dsl/cu_blocks_kernels.py": {
-        (1, "fmha_bias_helper"): 1,
-    },
-    "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/rmha/_cute_dsl/flash_fwd_combine.py": {
-        (1, None): 1,
-    },
-    "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/rmha/_cute_dsl/flash_fwd_sm100_bias.py": {
-        (1, "fmha_bias_helper"): 1,
-    },
-    "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/rmha/_cute_dsl/rel_decode.py": {
-        (1, "flash_fwd_combine"): 1,
-        (1, "flash_fwd_sm100_bias"): 1,
-    },
-    "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/rmha/_cute_dsl/rel_decode_v2.py": {
-        (1, "flash_fwd_sm100_bias_decode"): 2,
-    },
-    "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/rmha/_cute_dsl/rel_extend.py": {
-        (1, "cu_blocks_kernels"): 1,
-        (1, "flash_fwd_sm100_bias"): 1,
-        (1, "shearing_bias"): 1,
-    },
-    "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/rmha/_cute_dsl/shearing_bias.py": {
-        (1, "fmha_bias_helper"): 1,
-    },
-    "tokenspeed-kernel/python/tokenspeed_kernel/ops/sampling/triton/__init__.py": {
-        (1, "common"): 1,
-        (1, "generic"): 1,
-        (1, "gumbel"): 1,
-        (1, "logprobs"): 1,
-        (1, "min_p"): 1,
-        (1, "penalties"): 1,
-        (1, "probability"): 1,
-        (1, "spec_path"): 1,
-        (1, "topk_topp"): 1,
-        (1, "topp"): 1,
-        (1, "verify"): 1,
-    },
-    "tokenspeed-kernel/python/tokenspeed_kernel/ops/sampling/triton/min_p.py": {
-        (1, "gumbel"): 1,
-    },
-}
+# These counters are ratchets: removing legacy occurrences is allowed, adding
+# any occurrence beyond the recorded count is not.
 AMD_IMPORT_BASELINE = {
     "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/attention/dsv41/selected.py": {
         "tokenspeed_kernel.ops.attention.dsv41": 1,
     },
-    "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/attention/kda/prefill.py": {
-        "tokenspeed_kernel.ops.attention.gdn.triton": 1,
-    },
     "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/dsv41/selected.py": {
         "tokenspeed_kernel.ops.attention.dsv41": 1,
-    },
-    "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/kda/prefill.py": {
-        "tokenspeed_kernel.ops.attention.gdn.triton": 1,
     },
 }
 SCHEDULER_IDENTIFIER_BASELINE = {
@@ -155,7 +99,6 @@ SCHEDULER_IDENTIFIER_BASELINE = {
 }
 MIT_HEADER_EXCEPTIONS = frozenset(
     {
-        "python/tokenspeed/runtime/engine/zmq_msgpack.py",
         "python/tokenspeed/runtime/execution/drafter/dflash.py",
         "python/tokenspeed/runtime/execution/drafter/dspark.py",
         "python/tokenspeed/runtime/layers/attention/kv_cache/recipes/spec.py",
@@ -184,61 +127,13 @@ MIT_HEADER_EXCEPTIONS = frozenset(
         "tokenspeed-kernel/python/tokenspeed_kernel/ops/layernorm/flashinfer.py",
         "tokenspeed-kernel/python/tokenspeed_kernel/ops/quantization/__init__.py",
         "tokenspeed-kernel/python/tokenspeed_kernel/ops/quantization/cuda.py",
-        "tokenspeed-kernel/python/tokenspeed_kernel/ops/quantization/flashinfer.py",
         "tokenspeed-kernel/python/tokenspeed_kernel/ops/quantization/triton.py",
         "tokenspeed-kernel/python/tokenspeed_kernel/ops/sampling/cuda.py",
-        "tokenspeed-kernel/python/tokenspeed_kernel/ops/sampling/flashinfer.py",
         "tokenspeed-kernel/test/nvidia/ops/test_attention_rel_bias_fused.py",
         "tokenspeed-kernel/test/nvidia/ops/test_mxfp8_attention.py",
-        "tokenspeed-kernel/test/ops/test_attention_dsv4.py",
         "tokenspeed-kernel/test/ops/test_attention_gdn.py",
         "tokenspeed-kernel/test/ops/test_store_sf_interleaved.py",
         "tokenspeed-mla/scripts/bench_k3_mla_decode.py",
-        "python/tokenspeed/runtime/engine/zmq_wire.py",
-        "python/tokenspeed/runtime/layers/attention/kv_cache/msa.py",
-        "python/tokenspeed/runtime/models/deepseek_v41_dspark_heads.py",
-        "test/ci_system/ci_utils.py",
-        "test/runtime/distributed/test_multimodal_encoder_parallelism.py",
-        "test/runtime/distributed/test_multimodal_shm_multinode.py",
-        "test/runtime/test_ascend_dsa_verify.py",
-        "test/runtime/test_async_llm_load_snapshot.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/attention/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/attention/dsa/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/attention/kda/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/attention/mha/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/attention/mla/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/attention/mla/_common.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/attention/mla/extend.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/moe/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/moe/mxfp4/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx1250/moe/mxfp4/routing.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/dsa/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/kda/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/mha/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/mla/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/mla/normalize_project_query.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/mla/reduce_project_value.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/rmha/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/fp16/__init__.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/moe/mxfp4/latent_shared_decode.py",
-        "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/sampling/__init__.py",
-        "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/kda/triton.py",
-        "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/msa/cuda.py",
-        "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/msa/cute_dsl.py",
-        "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/msa/triton.py",
-        "tokenspeed-kernel/test/amd/ops/attention/test_gluon_dsa_amd.py",
-        "tokenspeed-kernel/test/amd/ops/attention/test_gluon_kda_prefill_gfx950.py",
-        "tokenspeed-kernel/test/amd/ops/attention/test_gluon_mla_decode_gfx950.py",
-        "tokenspeed-kernel/test/amd/ops/test_kimi3_projection_gfx1250.py",
-        "tokenspeed-kernel/test/amd/ops/test_kimi3_projection_gfx950.py",
-        "tokenspeed-kernel/test/ops/moe/test_latent_input.py",
-        "tokenspeed-kernel/test/ops/test_attention_msa.py",
-        "tokenspeed-kernel/test/ops/test_communication_policy.py",
-        "tokenspeed-kernel/test/test_kimi_prefill_ops.py",
     }
 )
 VENDOR_TEST_PATH_EXCEPTIONS = frozenset(
@@ -294,7 +189,11 @@ def _imported_modules(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 yield node, alias.name
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module is not None
+        ):
             yield node, node.module
 
 
@@ -302,22 +201,17 @@ def _check_relative_imports(path, tree):
     if _is_vendored(path):
         return []
     errors = []
-    seen = Counter()
     for node in ast.walk(tree):
         if not isinstance(node, ast.ImportFrom) or node.level == 0:
             continue
-        key = (node.level, node.module)
-        seen[key] += 1
-        allowed = RELATIVE_IMPORT_BASELINE.get(path, {}).get(key, 0)
-        if seen[key] > allowed:
-            errors.append(
-                _error(
-                    path,
-                    node.lineno,
-                    "absolute-imports",
-                    "first-party Python must use absolute imports",
-                )
+        errors.append(
+            _error(
+                path,
+                node.lineno,
+                "absolute-imports",
+                "first-party Python must use absolute imports",
             )
+        )
     return errors
 
 
@@ -378,11 +272,7 @@ def _check_kernel_boundaries(path, tree):
     if not path.startswith(KERNEL_SOURCE_ROOT):
         return []
     errors = []
-    if (
-        path != KERNEL_TRITON_ADAPTER
-        and path not in KERNEL_STOCK_TRITON_INTEROP
-        and not path.startswith(KERNEL_STOCK_TRITON_ROOT)
-    ):
+    if path != KERNEL_TRITON_ADAPTER and path not in KERNEL_STOCK_TRITON_INTEROP:
         for node, module in _imported_modules(tree):
             root_module = module.split(".", 1)[0]
             if root_module in {"triton", "tokenspeed_triton"}:
@@ -395,8 +285,9 @@ def _check_kernel_boundaries(path, tree):
                     )
                 )
 
+    nodes = list(ast.walk(tree))
     torch_aliases = {"torch"}
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "torch":
@@ -410,7 +301,11 @@ def _check_kernel_boundaries(path, tree):
                             "use an explicit fused kernel instead of torch.compile",
                         )
                     )
-        elif isinstance(node, ast.ImportFrom) and node.module == "torch":
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module == "torch"
+        ):
             for alias in node.names:
                 if alias.name == "compile":
                     errors.append(
@@ -421,7 +316,8 @@ def _check_kernel_boundaries(path, tree):
                             "use an explicit fused kernel instead of torch.compile",
                         )
                     )
-        elif (
+    for node in nodes:
+        if (
             isinstance(node, ast.Attribute)
             and node.attr == "compile"
             and isinstance(node.value, ast.Name)

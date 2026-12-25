@@ -72,19 +72,22 @@ def test_first_party_relative_import_fails_but_vendored_import_is_allowed(tmp_pa
     assert "absolute-imports" in errors[0]
 
 
-def test_relative_import_baseline_only_allows_existing_count(tmp_path):
-    path = "tokenspeed-kernel/python/tokenspeed_kernel/ops/sampling/triton/min_p.py"
-    write_source(tmp_path, path, "from .gumbel import sample\n")
+def test_amd_import_baseline_only_allows_existing_count(tmp_path):
+    path = "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/dsv41/selected.py"
+    write_source(
+        tmp_path, path, "from tokenspeed_kernel.ops.attention.dsv41 import x\n"
+    )
     assert invariants.check_repository(tmp_path) == []
 
     write_source(
         tmp_path,
         path,
-        "from .gumbel import sample\nfrom .gumbel import other\n",
+        "from tokenspeed_kernel.ops.attention.dsv41 import x\n"
+        "from tokenspeed_kernel.ops.attention.dsv41 import y\n",
     )
     errors = invariants.check_repository(tmp_path)
     assert len(errors) == 1
-    assert ":2: absolute-imports:" in errors[0]
+    assert ":2: amd-kernel-independence:" in errors[0]
 
 
 @pytest.mark.parametrize(
@@ -149,8 +152,8 @@ def test_scheduler_allows_explicit_token_quantity_names(tmp_path):
             0,
         ),
         (
-            invariants.KERNEL_STOCK_TRITON_ROOT + "lib/example.py",
-            "import triton\n",
+            invariants.KERNEL_SOURCE_ROOT + "thirdparty/example/module.py",
+            "from .triton import helper\n",
             0,
         ),
         ("tokenspeed-kernel/test/test_triton_adapter.py", "import triton\n", 0),
@@ -175,6 +178,7 @@ def test_kernel_triton_import_boundary_and_exact_exceptions(
         "from torch import compile\n",
         "import torch.compile\n",
         "import torch as th\nth.compile(kernel)\n",
+        "if True:\n    if True:\n        import torch as th\n@th.compile\ndef kernel(): pass\n",
     ],
 )
 def test_kernel_rejects_torch_compile(tmp_path, source):
