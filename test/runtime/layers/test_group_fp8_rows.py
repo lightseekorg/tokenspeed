@@ -125,6 +125,29 @@ def test_norm_output_rows_feed_the_gemm_without_a_quantize_launch(monkeypatch, m
     )
 
 
+@pytest.mark.parametrize("m", [1, 4, 64, 128])
+def test_norm_group32_rows_equal_the_two_launches(monkeypatch, m):
+    from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows, apply_on_rows
+    from tokenspeed.runtime.layers.layernorm import FusedRMSNorm, RMSNorm
+
+    # GLM-5.4's q latent feeds q_b and the indexer's wq_b from one quantization.
+    layer = _linear(monkeypatch, 2048, 2048, ue8m0=True)
+    float32_layer = _linear(monkeypatch, 256, 2048)
+    norm = FusedRMSNorm(RMSNorm(2048).cuda(), RMSNorm(512).cuda())
+    q_a = torch.randn(m, 2048, device="cuda").bfloat16()
+    kv_a = torch.randn(m, 512, device="cuda").bfloat16()
+    rows = torch.empty_like(q_a)
+    fp8 = GroupFp8Rows.for_layer(layer, m)
+    assert fp8.feeds(layer) and not fp8.feeds(float32_layer)
+    norm(
+        input_q_a=q_a,
+        input_kv_a=kv_a,
+        output_q_a=rows,
+        group_fp8_out_q_a=(fp8.codes, fp8.scales),
+    )
+    assert torch.equal(apply_on_rows(layer, rows, fp8), layer(rows)[0])
+
+
 def _group_rows(rows: torch.Tensor):
     """``rows``' reciprocal-form group-128 codes and scales (``GroupFp8Rows``)."""
     from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows

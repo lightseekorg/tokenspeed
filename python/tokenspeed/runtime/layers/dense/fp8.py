@@ -614,11 +614,12 @@ def warmup_mxfp8_linear_decode(model: torch.nn.Module) -> None:
 class GroupFp8Rows:
     """Activation rows a producer quantized for a block-FP8 linear.
 
-    E4M3 ``codes [rows, K]`` and FP32 ``scales [rows, K / 128]`` (K-major),
-    bit for bit what ``quantize_fp8(granularity="token_group", group_size=128,
-    scale_encoding="float32")``'s reciprocal form writes for the producer's
-    BF16 rows. A producer that writes them saves the GEMM's separate
-    quantization launch.
+    E4M3 ``codes [rows, K]`` and K-major scales, bit for bit what
+    ``quantize_fp8(granularity="token_group")`` writes for the producer's BF16
+    rows: FP32 ``[rows, K / 128]`` (``group_size=128``, the reciprocal form)
+    for a [128, 128] weight, or UE8M0 bytes ``[rows, K / 32]``
+    (``group_size=32``) for a [1, 32] weight. A producer that writes them
+    saves the GEMM's separate quantization launch.
     """
 
     codes: torch.Tensor
@@ -630,6 +631,27 @@ class GroupFp8Rows:
             torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=device),
             torch.empty((rows, cols // 128), dtype=torch.float32, device=device),
         )
+
+    @classmethod
+    def for_layer(cls, layer: torch.nn.Module, rows: int) -> GroupFp8Rows | None:
+        """Buffers for ``layer``'s ``rows``-row input in the groups its GEMM
+        reads, or None where its producer should not quantize them."""
+        group32 = takes_group32_fp8_rows(layer)
+        if not group32 and not takes_group_fp8_rows(layer, rows):
+            return None
+        cols, device = layer.weight.shape[1], layer.weight.device
+        if group32:
+            return cls(
+                torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=device),
+                torch.empty((rows, cols // 32), dtype=torch.uint8, device=device),
+            )
+        return cls.empty(rows, cols, device)
+
+    def feeds(self, layer: torch.nn.Module) -> bool:
+        """Whether ``layer``'s GEMM reads these rows' groups."""
+        if self.scales.dtype == torch.uint8:
+            return takes_group32_fp8_rows(layer)
+        return takes_group_fp8_rows(layer, self.codes.shape[0])
 
     def head(self, rows: int) -> GroupFp8Rows:
         """The leading ``rows`` rows."""

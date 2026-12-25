@@ -716,9 +716,9 @@ class FusedRMSNorm(nn.Module):
         Args:
             input_q_a: Q tensor to normalize
             input_kv_a: KV tensor to normalize
-            group_fp8_out_q_a: Optional E4M3 codes and FP32 scales the
-                normalized Q rows are also written to, quantized per 128
-                columns (``GroupFp8Rows``); AMD only.
+            group_fp8_out_q_a: Optional E4M3 codes and scales the normalized
+                Q rows are also written to, quantized per 128 or 32 columns
+                (``GroupFp8Rows``); AMD only.
 
         Returns:
             Tuple of (normalized_q_a, normalized_kv_a)

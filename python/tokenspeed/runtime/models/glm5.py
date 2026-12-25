@@ -443,7 +443,11 @@ class GlmDsaIndexer(nn.Module):
         index_q = apply_on_rows(
             self.wq_b,
             q_lora,
-            (q_lora_fp8 if takes_group_fp8_rows(self.wq_b, q_lora.shape[0]) else None),
+            (
+                q_lora_fp8
+                if q_lora_fp8 is not None and q_lora_fp8.feeds(self.wq_b)
+                else None
+            ),
         )
         index_q = index_q.view(-1, self.index_n_heads, self.index_head_dim)
         if self._wk_weights_proj_loaded:
@@ -2978,11 +2982,7 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         kv_a = latent_cache[..., : self.kv_lora_rank]
         q_norm = torch.empty_like(q_a)
         # The q latent's norm quantizes it once for q_b_proj and wq_b.
-        q_norm_fp8 = (
-            GroupFp8Rows.empty(q_a.shape[0], self.q_lora_rank, q_a.device)
-            if takes_group_fp8_rows(self.q_b_proj, q_a.shape[0])
-            else None
-        )
+        q_norm_fp8 = GroupFp8Rows.for_layer(self.q_b_proj, q_a.shape[0])
         if q_a.size(0) > 0:
             self.fused_qk_layernorm(
                 input_q_a=q_a,
