@@ -85,11 +85,12 @@ protected:
             GroupDemand{.table = &tables[kFull], .extent = DenseGrowth{num_tokens}},
             GroupDemand{.table = &tables[kState], .extent = StateStep{StateStep::Kind::kRotate}},
         };
-        const std::optional<AdmissionResult> admitted =
+        const AdmissionOutcome outcome =
             coordinator_.Admit(coordinator_.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
                                /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                                /*session_id=*/{}, /*cache_group_id=*/{});
-        ASSERT_TRUE(admitted);
+        const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+        ASSERT_NE(admitted, nullptr);
         const std::vector<std::string> hashes = PageHashes(tokens);
         coordinator_.CacheCompletedBlocks(
             tables,

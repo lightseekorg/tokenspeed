@@ -28,9 +28,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "utils.h"
@@ -112,16 +115,66 @@ void CacheCoordinator::ReleaseStateInputs(std::span<BlockTable> tables) {
     }
 }
 
-std::optional<AdmissionResult> CacheCoordinator::Admit(PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-                                                       const RequestProgress& progress,
-                                                       std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-                                                       std::optional<CopyInPoint> copy_in_point,
-                                                       std::optional<std::uint64_t> request_access_epoch,
-                                                       const std::string& session_id,
-                                                       const std::string& cache_group_id) {
+AdmissionPlanOutcome planAdmissionWith(
+    CacheStore& store, const DeviceEvictionPlanner& evictions, PrefixProbe&& prefix,
+    std::span<const GroupDemand> demands, std::optional<std::int32_t> num_computed_tokens,
+    std::optional<std::int32_t> copy_in_point, std::span<const PlannedShape> shapes,
+    std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations,
+    const CheckpointPublication* publication) {
+    ProfileSpan profile_span{"planAdmission"};
+    _assert(demands.size() == store.Groups().size(), "demands/groups size mismatch");
+
+    auto member_resource = std::make_unique<std::pmr::monotonic_buffer_resource>();
+    const AdmissionPlanner planner{store,  demands, num_computed_tokens,     copy_in_point,
+                                   prefix, shapes,  planned_claim_locations, publication};
+    AdmissionShortfall shortfall{};
+    auto [decisions, discovered_pins] = planner.Plan(evictions, member_resource.get(), &shortfall);
+    // Failed attempts can discover the very pins that will block the next retry.
+    for (const auto& pin : discovered_pins) store.Boundaries().RememberDevicePin(pin);
+    if (!decisions) return shortfall;
+    return AdmissionPlan{.prefix = std::move(prefix),
+                         .member_resource = std::move(member_resource),
+                         .eviction = std::move(decisions->eviction),
+                         .copy_ins = std::move(decisions->copy_ins)};
+}
+
+AdmissionOutcome CacheCoordinator::Admit(PrefixProbe&& prefix, std::span<const GroupDemand> demands,
+                                         const RequestProgress& progress,
+                                         std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                                         std::optional<CopyInPoint> copy_in_point,
+                                         std::optional<std::uint64_t> request_access_epoch,
+                                         const std::string& session_id, const std::string& cache_group_id) {
     ProfileSpan profile_span{"CacheCoordinator::Admit"};
-    return AdmitWith<DeviceEvictionPlanner>(std::move(prefix), demands, progress, copy_in_blocks, copy_in_point,
-                                            request_access_epoch, session_id, cache_group_id);
+    const DeviceEvictionPlanner evictions{store_, history_.CheckpointAgingFor(CacheTier::kDevice),
+                                          write_back_evictions_};
+    return AdmitWith(evictions, std::move(prefix), demands, progress, copy_in_blocks, copy_in_point,
+                     request_access_epoch, session_id, cache_group_id);
+}
+
+AdmissionOutcome CacheCoordinator::AdmitWith(const DeviceEvictionPlanner& evictions, PrefixProbe&& prefix,
+                                             std::span<const GroupDemand> demands, const RequestProgress& progress,
+                                             std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                                             std::optional<CopyInPoint> copy_in_point,
+                                             std::optional<std::uint64_t> request_access_epoch,
+                                             const std::string& session_id, const std::string& cache_group_id) {
+    const std::vector<GroupDemand> replayed =
+        prepareAdmission(prefix, demands, progress, copy_in_blocks, copy_in_point);
+    if (!replayed.empty()) {
+        demands = replayed;
+    }
+    // The publication this admission carries needs no block beyond the plan's:
+    // an owner that keeps writing past a tail copies into the blocks it holds
+    // for it (copy_in_blocks).
+    AdmissionPlanOutcome plan = planAdmissionWith(
+        store_, evictions, std::move(prefix), demands, progress.num_computed_tokens,
+        copy_in_point ? std::optional<std::int32_t>{copy_in_point->tokens} : std::nullopt,
+        /*shapes=*/{},
+        /*planned_claim_locations=*/{}, progress.completed_pages ? &*progress.completed_pages : nullptr);
+    if (const auto* shortfall = std::get_if<AdmissionShortfall>(&plan)) {
+        return *shortfall;
+    }
+    return commitAdmission(std::get<AdmissionPlan>(std::move(plan)), demands, progress, copy_in_blocks, copy_in_point,
+                           request_access_epoch, session_id, cache_group_id);
 }
 
 std::vector<GroupDemand> CacheCoordinator::prepareAdmission(const PrefixProbe& prefix,
@@ -466,27 +519,24 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
     return result;
 }
 
-std::optional<AdmissionResult> CacheCoordinator::Restore(const RetractionImage& image,
-                                                         std::span<const GroupDemand> demands,
-                                                         std::optional<CopyInPoint> copy_in_point,
-                                                         std::uint64_t request_access_epoch) {
+AdmissionOutcome CacheCoordinator::Restore(const RetractionImage& image, std::span<const GroupDemand> demands,
+                                           std::optional<CopyInPoint> copy_in_point,
+                                           std::uint64_t request_access_epoch) {
     // Under segment eviction the claims can pin the only evictable cache.
     return restore(image, demands, copy_in_point, request_access_epoch,
                    /*plan_without_claims_if_unfit=*/write_back_evictions_);
 }
 
-std::optional<AdmissionResult> CacheCoordinator::RestoreWithoutClaimsIfUnfit(const RetractionImage& image,
-                                                                             std::span<const GroupDemand> demands,
-                                                                             std::optional<CopyInPoint> copy_in_point,
-                                                                             std::uint64_t request_access_epoch) {
+AdmissionOutcome CacheCoordinator::RestoreWithoutClaimsIfUnfit(const RetractionImage& image,
+                                                               std::span<const GroupDemand> demands,
+                                                               std::optional<CopyInPoint> copy_in_point,
+                                                               std::uint64_t request_access_epoch) {
     return restore(image, demands, copy_in_point, request_access_epoch, /*plan_without_claims_if_unfit=*/true);
 }
 
-std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& image,
-                                                         std::span<const GroupDemand> demands,
-                                                         std::optional<CopyInPoint> copy_in_point,
-                                                         std::uint64_t request_access_epoch,
-                                                         bool plan_without_claims_if_unfit) {
+AdmissionOutcome CacheCoordinator::restore(const RetractionImage& image, std::span<const GroupDemand> demands,
+                                           std::optional<CopyInPoint> copy_in_point, std::uint64_t request_access_epoch,
+                                           bool plan_without_claims_if_unfit) {
     _assert(demands.size() == store_.Groups().size(), "demands/groups size mismatch");
     _assert(image.tables.size() == store_.Groups().size(), "image/groups size mismatch");
     _assert(request_access_epoch > 0 && request_access_epoch <= history_.LatestAccessEpoch(),
@@ -533,7 +583,7 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
     // slot republished at its ACK (docs/design/cache-concepts.md,
     // AdmissionPlanner).
     bool claim_cached_slots = true;
-    std::optional<AdmissionPlan> candidate;
+    AdmissionPlanOutcome candidate{AdmissionShortfall{}};
     for (const bool claim : {true, false}) {
         claim_cached_slots = claim;
         std::vector<PlannedShape> shapes(store_.Groups().size());
@@ -559,19 +609,19 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
                 ++shapes[i].blocks_by_bucket[static_cast<std::size_t>(allocator.BucketOf(slot.block->Location()))];
             }
         }
-        last_admission_shortfall_ = {};
-        candidate =
-            planAdmission(store_, history_.CheckpointAgingFor(CacheTier::kDevice), prober_.ProbePrefix({}), demands,
-                          /*num_computed_tokens=*/std::nullopt,
-                          copy_in_point ? std::optional<std::int32_t>{copy_in_point->tokens} : std::nullopt, shapes,
-                          planned_claim_locations, write_back_evictions_, &last_admission_shortfall_);
-        if (candidate || planned_claim_locations.empty() || !plan_without_claims_if_unfit) {
+        candidate = planAdmission(store_, history_.CheckpointAgingFor(CacheTier::kDevice), prober_.ProbePrefix({}),
+                                  demands, /*num_computed_tokens=*/std::nullopt,
+                                  copy_in_point ? std::optional<std::int32_t>{copy_in_point->tokens} : std::nullopt,
+                                  shapes, planned_claim_locations, write_back_evictions_);
+        if (std::holds_alternative<AdmissionPlan>(candidate) || planned_claim_locations.empty() ||
+            !plan_without_claims_if_unfit) {
             break;
         }
     }
-    if (!candidate) {
-        return std::nullopt;
+    if (const auto* shortfall = std::get_if<AdmissionShortfall>(&candidate)) {
+        return *shortfall;
     }
+    AdmissionPlan plan = std::get<AdmissionPlan>(std::move(candidate));
     // Claim before evicting, as Admit does: a claimed entry is pinned, so a
     // victim's eviction cascade (a tail's companions, a page's state
     // checkpoints) cannot take a block the image is about to resume on.
@@ -599,7 +649,7 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
     // checkpoint an earlier victim's cascade already took). Under the
     // write-back policy each set is recorded whole as one segment for this
     // plan's drain, as Admit does.
-    for (const VictimSet& set : candidate->eviction.victims) {
+    for (const VictimSet& set : plan.eviction.victims) {
         _assert(std::ranges::none_of(set.members, &VictimSet::Member::is_request_reclaim),
                 "a restore rebuilds empty tables and reclaims nothing of its own");
     }
@@ -607,7 +657,7 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
                                                       .stranded_suffix = &CacheEvictor::DeviceEvictionStats::restore,
                                                       .request_reclaim = &CacheEvictor::DeviceEvictionStats::restore};
     for (const CacheEvictor::UnevictedVictim& victim :
-         evictor_.EvictPlanned(candidate->eviction, write_back_evictions_, restore_reasons)) {
+         evictor_.EvictPlanned(plan.eviction, write_back_evictions_, restore_reasons)) {
         FatalCheck(!store_.DevicePool().IsOccupied(victim.location), "restore victim changed before acquisition");
     }
     // A set whose every block was dropped records nothing: this restore's
@@ -661,8 +711,8 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
         if (copy_in_point) {
             const CacheStore::BlockRange slots = store_.CopyInSlots(i, copy_in_point->tokens);
             result.copy_in_blocks[i].resize(static_cast<std::size_t>(slots.past_end - slots.first));
-            paired = acquireCopyIns(store_.DevicePool(), store_.Groups()[i].Id(), allocator, table,
-                                    candidate->copy_ins[i], slots.first, result.copy_in_blocks[i]);
+            paired = acquireCopyIns(store_.DevicePool(), store_.Groups()[i].Id(), allocator, table, plan.copy_ins[i],
+                                    slots.first, result.copy_in_blocks[i]);
         }
         // Only the reserve appended beyond the imaged shape is fresh, unfilled
         // Device memory for the plan to zero.

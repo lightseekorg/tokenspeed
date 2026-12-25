@@ -60,6 +60,8 @@ namespace tokenspeed {
 struct CacheCoordinatorTestAccess;
 // What the admission planner hands the commit (admission_planner.h).
 struct AdmissionPlan;
+// Device victim selection rules passed to AdmitWith (device_eviction_planner.h).
+class DeviceEvictionPlanner;
 
 // num_common_tokens is in tokens, a multiple of the shared prefix
 // granularity. per_group[i] is group i's PrefixMatch at exactly that length.
@@ -261,22 +263,18 @@ public:
     // of cache victims is recorded
     // for the plan's drain (TakeEvictedSegments); each call erases the records
     // it added that ended up empty.
-    std::optional<AdmissionResult> Admit(PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-                                         const RequestProgress& progress,
-                                         std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-                                         std::optional<CopyInPoint> copy_in_point,
-                                         std::optional<std::uint64_t> request_access_epoch,
-                                         const std::string& session_id, const std::string& cache_group_id);
+    AdmissionOutcome Admit(PrefixProbe&& prefix, std::span<const GroupDemand> demands, const RequestProgress& progress,
+                           std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                           std::optional<CopyInPoint> copy_in_point, std::optional<std::uint64_t> request_access_epoch,
+                           const std::string& session_id, const std::string& cache_group_id);
     // The eviction planner supplies the victim selection rules for this
     // admission. Lone-request recovery can continue past whole segments.
-    // Defined in admission_planner.h.
-    template <typename EvictionPlanner>
-    std::optional<AdmissionResult> AdmitWith(PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-                                             const RequestProgress& progress,
-                                             std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-                                             std::optional<CopyInPoint> copy_in_point,
-                                             std::optional<std::uint64_t> request_access_epoch,
-                                             const std::string& session_id, const std::string& cache_group_id);
+    AdmissionOutcome AdmitWith(const DeviceEvictionPlanner& evictions, PrefixProbe&& prefix,
+                               std::span<const GroupDemand> demands, const RequestProgress& progress,
+                               std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                               std::optional<CopyInPoint> copy_in_point,
+                               std::optional<std::uint64_t> request_access_epoch, const std::string& session_id,
+                               const std::string& cache_group_id);
 
     // The data slots of a retracted request are the non-null slots covering
     // [0, num_tokens) in every group -- the unaligned tail block included;
@@ -352,16 +350,14 @@ public:
     // holds is claimed instead of copied; when the claims leave no plan, the
     // restore plans once more claiming nothing under write_back_evictions
     // (docs/design/scheduler.md §4).
-    std::optional<AdmissionResult> Restore(const RetractionImage& snapshot, std::span<const GroupDemand> demands,
-                                           std::optional<CopyInPoint> copy_in_point,
-                                           std::uint64_t request_access_epoch);
+    AdmissionOutcome Restore(const RetractionImage& snapshot, std::span<const GroupDemand> demands,
+                             std::optional<CopyInPoint> copy_in_point, std::uint64_t request_access_epoch);
     // Restore that, whatever the eviction policy, plans once more claiming
     // nothing when the claims leave no plan: every imaged slot then a copy.
     // After a failed Restore it is the same as having called it instead.
-    std::optional<AdmissionResult> RestoreWithoutClaimsIfUnfit(const RetractionImage& snapshot,
-                                                               std::span<const GroupDemand> demands,
-                                                               std::optional<CopyInPoint> copy_in_point,
-                                                               std::uint64_t request_access_epoch);
+    AdmissionOutcome RestoreWithoutClaimsIfUnfit(const RetractionImage& snapshot, std::span<const GroupDemand> demands,
+                                                 std::optional<CopyInPoint> copy_in_point,
+                                                 std::uint64_t request_access_epoch);
     // The coordinator's components, for what works on the cache beside it
     // through their own interfaces (the scheduler, the tier managers,
     // LoneRequestAdmission).
@@ -384,16 +380,6 @@ public:
     std::int32_t NumFreeSnapshotLcmBlocks() const {
         return store_.SnapshotPool() == nullptr ? 0 : store_.SnapshotPool()->NumEmptyLcmBlocks();
     }
-    // Which physical pools lacked capacity on the most recent failed Admit /
-    // AdmitWith / Restore attempt (both false after a successful admission).
-    struct AdmissionShortfall {
-        bool shared{false};
-        bool l1_mapped_host{false};
-
-        bool L1MappedHostOnly() const noexcept { return l1_mapped_host && !shared; }
-    };
-    AdmissionShortfall LastAdmissionShortfall() const noexcept { return last_admission_shortfall_; }
-    void RestoreLastAdmissionShortfall(AdmissionShortfall shortfall) noexcept { last_admission_shortfall_ = shortfall; }
 
     // Capacity views for scheduling code. The counts are opaque capacity units
     // to the scheduler: all packing/geometry arithmetic stays behind these
@@ -685,9 +671,9 @@ private:
     std::size_t demoteOwners(const SessionRegistry::DemotedOwners& demoted);
     // Restore and RestoreWithoutClaimsIfUnfit: whether claims that leave no plan are
     // dropped for a second plan claiming nothing.
-    std::optional<AdmissionResult> restore(const RetractionImage& snapshot, std::span<const GroupDemand> demands,
-                                           std::optional<CopyInPoint> copy_in_point, std::uint64_t request_access_epoch,
-                                           bool plan_without_claims_if_unfit);
+    AdmissionOutcome restore(const RetractionImage& snapshot, std::span<const GroupDemand> demands,
+                             std::optional<CopyInPoint> copy_in_point, std::uint64_t request_access_epoch,
+                             bool plan_without_claims_if_unfit);
     template <CacheTier Tier>
     CoordinatorMatch acquireTierWithKeys(std::span<const std::vector<CacheKey>> group_keys, std::int32_t floor_tokens,
                                          PrefixProbe::Tier&& probe, std::uint64_t access_epoch);
@@ -741,7 +727,7 @@ private:
     // Device eviction and the write-back records it leaves.
     CacheEvictor evictor_{store_};
     // Read-only prefix matching over both tiers.
-    PrefixProber prober_{store_, evictor_};
+    PrefixProber prober_{store_};
     bool stream_device_cache_to_host_{false};
     // An admission or a restore evicts Device cache by segments: a checkpoint
     // boundary with the pages only it depends on and everything under them, so
@@ -765,7 +751,6 @@ private:
     // SetDeviceHitCollection.
     bool collects_device_hits_{false};
     std::vector<CacheKey> device_hits_;
-    AdmissionShortfall last_admission_shortfall_{};
 
     struct EvictionWatermark {
         struct Backoff {

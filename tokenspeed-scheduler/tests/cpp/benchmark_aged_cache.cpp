@@ -142,8 +142,8 @@ public:
 
     // Marked noinline so Callgrind can collect only the measured eviction
     // admission without counting FillUp()'s refill admissions.
-    [[gnu::noinline]] std::optional<AdmissionResult> RunAdmitStep(std::span<const std::string> probed,
-                                                                  std::span<const GroupDemand> demands) {
+    [[gnu::noinline]] AdmissionOutcome RunAdmitStep(std::span<const std::string> probed,
+                                                    std::span<const GroupDemand> demands) {
         return Coordinator().Admit(Coordinator().Prober().ProbePrefix(probed), demands, RequestProgress{}, {},
                                    std::nullopt, std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
     }
@@ -158,9 +158,9 @@ public:
         const std::vector<GroupDemand> demands = Demands(tables, config_.chunk_tokens, /*cached_only=*/false);
         AgedSample sample;
         const auto evictions = Coordinator().DeviceEvictions().admission.blocks;
-        std::optional<AdmissionResult> result;
+        AdmissionOutcome result{AdmissionShortfall{}};
         sample.admit = Measure([&] { result = RunAdmitStep(probed, demands); });
-        Require(result.has_value(), "the chunk's admission failed");
+        Require(std::holds_alternative<AdmissionResult>(result), "the chunk's admission failed");
         sample.evicted_blocks = Coordinator().DeviceEvictions().admission.blocks - evictions;
         Require(sample.evicted_blocks > 0, "the chunk must evict from a full cache");
         tables.clear();
@@ -209,10 +209,11 @@ private:
             std::vector<BlockTable> tables(static_cast<std::size_t>(Coordinator().NumGroups()));
             const std::vector<GroupDemand> demands = Demands(tables, config_.history_tokens, /*cached_only=*/true);
             const auto evictions = Coordinator().DeviceEvictions().admission.blocks;
-            const auto result = Coordinator().Admit(Coordinator().Prober().ProbePrefix(hashes), demands,
-                                                    RequestProgress{}, {}, std::nullopt, std::nullopt,
-                                                    /*session_id=*/{}, /*cache_group_id=*/{});
-            Require(result.has_value() && Coordinator().DeviceEvictions().admission.blocks == evictions,
+            const AdmissionOutcome outcome = Coordinator().Admit(Coordinator().Prober().ProbePrefix(hashes), demands,
+                                                                 RequestProgress{}, {}, std::nullopt, std::nullopt,
+                                                                 /*session_id=*/{}, /*cache_group_id=*/{});
+            const auto* result = std::get_if<AdmissionResult>(&outcome);
+            Require(result != nullptr && Coordinator().DeviceEvictions().admission.blocks == evictions,
                     "a fill admits without eviction");
             CacheCompletedBlocksForTest(Coordinator(), tables, hashes, result->access_epoch, 0, config_.history_tokens,
                                         CacheBoundaryKind::kEndpoint,

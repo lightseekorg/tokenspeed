@@ -182,9 +182,11 @@ public:
             const std::vector<GroupDemand> demands{
                 GroupDemand{.table = &tables[0], .extent = DenseGrowth{branch_tokens}, .reserve_tokens = 0},
             };
-            const auto result = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
-                                                  std::nullopt, std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
-            Require(result.has_value(), "setup branch admission must fit without eviction");
+            const AdmissionOutcome outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                               RequestProgress{}, {}, std::nullopt, std::nullopt,
+                                                               /*session_id=*/{}, /*cache_group_id=*/{});
+            const auto* result = std::get_if<AdmissionResult>(&outcome);
+            Require(result != nullptr, "setup branch admission must fit without eviction");
             CacheCompletedBlocksForTest(coordinator, tables, hashes, result->access_epoch,
                                         /*first_new_prefix_page=*/0, branch_tokens, CacheBoundaryKind::kEndpoint,
                                         /*stream_completed_to_host=*/false, /*publish_state=*/false);
@@ -247,9 +249,11 @@ public:
         };
         const auto evictions_before = coordinator.DeviceEvictions().admission.blocks;
         auto probe = coordinator.Prober().ProbePrefix(query);
-        const auto result = coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt,
-                                              std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
-        Require(result.has_value(), "hit_reacquire admission must succeed without eviction");
+        const AdmissionOutcome outcome = coordinator.Admit(std::move(probe), demands, RequestProgress{}, {},
+                                                           std::nullopt, std::nullopt, /*session_id=*/{},
+                                                           /*cache_group_id=*/{});
+        const auto* result = std::get_if<AdmissionResult>(&outcome);
+        Require(result != nullptr, "hit_reacquire admission must succeed without eviction");
         Require(result->device_prefix_tokens == query_tokens, "hit_reacquire must hit every queried page on Device");
         Require(coordinator.DeviceEvictions().admission.blocks == evictions_before,
                 "hit_reacquire must not evict cached pages");
@@ -355,9 +359,10 @@ private:
         };
         const auto evictions_before = coordinator.DeviceEvictions().admission.blocks;
         auto probe = coordinator.Prober().ProbePrefix(miss_hashes_);
-        const auto result = coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt,
-                                              std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
-        Require(!result.has_value(), admit_fail_msg);
+        const AdmissionOutcome result = coordinator.Admit(std::move(probe), demands, RequestProgress{}, {},
+                                                          std::nullopt, std::nullopt, /*session_id=*/{},
+                                                          /*cache_group_id=*/{});
+        Require(std::holds_alternative<AdmissionShortfall>(result), admit_fail_msg);
         Require(tables[0].NumBlocks() == 0, no_alloc_msg);
         Require(coordinator.DeviceEvictions().admission.blocks == evictions_before, no_evict_msg);
         return 1U;

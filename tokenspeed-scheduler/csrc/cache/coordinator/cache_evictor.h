@@ -329,9 +329,6 @@ public:
     bool HasSegments() const { return !evicted_segments_.empty(); }
     // Drops every recorded segment, releasing its members' pending stores.
     void ClearSegments() { evicted_segments_.clear(); }
-    // The keys of the recorded write-backs, from recording through
-    // settlement: probes take them as keys the Host holds.
-    const std::unordered_set<CacheKey, CacheKeyHash>& PendingKeys() const { return store_.PendingHostKeys(); }
 
     // Demoted entries (SetCheckpointDemotion) are never written back.
     void SetCheckpointDemotion(bool enabled) { demotes_checkpoints_ = enabled; }

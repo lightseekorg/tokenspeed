@@ -53,19 +53,16 @@ public:
     // instead. Only the last attempt of a step calls it: what the step may
     // drop instead (an in-forward State checkpoint's block) never pays for
     // such an eviction.
-    std::optional<AdmissionResult> Admit(PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-                                         const RequestProgress& progress,
-                                         std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-                                         std::optional<CopyInPoint> copy_in_point,
-                                         std::optional<std::uint64_t> request_access_epoch,
-                                         const std::string& session_id, const std::string& cache_group_id);
+    AdmissionOutcome Admit(PrefixProbe&& prefix, std::span<const GroupDemand> demands, const RequestProgress& progress,
+                           std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                           std::optional<CopyInPoint> copy_in_point, std::optional<std::uint64_t> request_access_epoch,
+                           const std::string& session_id, const std::string& cache_group_id);
     // CacheCoordinator::Restore for a request no other one holds pages beside: when the claims
     // leave no plan, it plans once more claiming nothing under either
     // policy, since no release will come (docs/design/scheduler.md §1.4).
     // After a failed Restore it is the same as having called it instead.
-    std::optional<AdmissionResult> Restore(const RetractionImage& snapshot, std::span<const GroupDemand> demands,
-                                           std::optional<CopyInPoint> copy_in_point,
-                                           std::uint64_t request_access_epoch);
+    AdmissionOutcome Restore(const RetractionImage& snapshot, std::span<const GroupDemand> demands,
+                             std::optional<CopyInPoint> copy_in_point, std::uint64_t request_access_epoch);
 
     // Lone-request compaction, the last means for a request no other one
     // holds pages beside, whose Admit just failed although the

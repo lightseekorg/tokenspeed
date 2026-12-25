@@ -36,9 +36,10 @@ using namespace tokenspeed;  // NOLINT(google-build-using-namespace): a standalo
 namespace tokenspeed::benchmark {
 [[gnu::noinline]] std::uint64_t RunHybridPolicyStep(CacheStore& store, const PrefixProber& prober,
                                                     std::span<const GroupDemand> demand, bool write_back) {
-    auto plan = planAdmission(store, CheckpointAging{}, prober.ProbePrefix({}), demand, std::nullopt, std::nullopt, {},
-                              {}, write_back);
-    FatalCheck(plan.has_value(), "benchmark pressure plan fits");
+    auto outcome = planAdmission(store, CheckpointAging{}, prober.ProbePrefix({}), demand, std::nullopt, std::nullopt,
+                                 {}, {}, write_back);
+    const auto* plan = std::get_if<AdmissionPlan>(&outcome);
+    FatalCheck(plan != nullptr, "benchmark pressure plan fits");
     std::uint64_t count = 0;
     for (const auto& set : plan->eviction.victims) count += set.members.size();
     return count;

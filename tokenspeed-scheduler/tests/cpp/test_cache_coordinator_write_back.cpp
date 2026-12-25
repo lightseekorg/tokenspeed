@@ -875,6 +875,28 @@ TEST_F(WriteBackTransactionTest, PendingKeysExtendOnlyAUsableCheckpointWithinThe
     EXPECT_FALSE(coordinator_.Prober().EvictionStoresExtendPrefix(prompt, landed));
 }
 
+TEST_F(WriteBackTransactionTest, StandalonePrefixProberReadsPendingHostKeysFromStoreDirectly) {
+    const PrefixProber standalone_prober{coordinator_.Store()};
+    const std::vector<std::int32_t> tokens = MakeTokens(18);
+    std::vector<BlockTable> tables(4);
+    PublishFinal(tables, tokens);
+    coordinator_.Free(tables);
+
+    const PromptPrefix prompt{.prefix_hashes = hashes_, .tokens = tokens, .max_tokens = 18};
+    EXPECT_FALSE(standalone_prober.EvictionStoresExtendPrefix(prompt, standalone_prober.ProbePromptPrefix(prompt)));
+
+    const auto store = EvictOldestAndDrain();
+    ASSERT_TRUE(store);
+    const auto visible = standalone_prober.ProbePromptPrefix(prompt);
+    EXPECT_EQ(std::max(visible.device.num_common_tokens, visible.host.num_common_tokens), 0);
+    EXPECT_TRUE(standalone_prober.EvictionStoresExtendPrefix(prompt, visible));
+
+    transfers_.CompleteWriteBack(store->op_id);
+    const auto landed = standalone_prober.ProbePromptPrefix(prompt);
+    EXPECT_EQ(landed.host.num_common_tokens, 18);
+    EXPECT_FALSE(standalone_prober.EvictionStoresExtendPrefix(prompt, landed));
+}
+
 TEST_F(WriteBackTransactionTest, PendingPrefixRemainsPendingUntilEveryBorrowedCopyLands) {
     for (const bool own_op_first : {true, false}) {
         SCOPED_TRACE(own_op_first);

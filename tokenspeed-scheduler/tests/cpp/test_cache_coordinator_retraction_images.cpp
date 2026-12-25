@@ -65,9 +65,10 @@ TEST(RetractionImageTest, ARestoreReservesTheCopyInBlockOfThePointItResumesAt) {
 
     std::vector<BlockTable> restored(1);
     std::vector<GroupDemand> demands{{.table = &restored[0], .extent = DenseGrowth{0}, .reserve_tokens = 1}};
-    const auto restore = coordinator.Restore(image->image, demands, CopyInPoint{.tokens = 5},
-                                             CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
-    ASSERT_TRUE(restore);
+    const AdmissionOutcome outcome = coordinator.Restore(image->image, demands, CopyInPoint{.tokens = 5},
+                                                         CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
+    const auto* restore = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(restore, nullptr);
     ASSERT_EQ(restore->copy_in_blocks.size(), 1u);
     ASSERT_EQ(restore->copy_in_blocks[0].size(), 1u);
     const GroupAllocator& allocator = coordinator.Allocator(0);
@@ -105,9 +106,10 @@ TEST(RetractionImageTest, AMidPromptRestoreReservesTheCopyInBlockOfTheBlockItGro
     // The rest of the prompt and its decode slot: four tokens, two blocks.
     std::vector<BlockTable> restored(1);
     std::vector<GroupDemand> demands{{.table = &restored[0], .extent = DenseGrowth{0}, .reserve_tokens = 4}};
-    const auto restore = coordinator.Restore(image->image, demands, CopyInPoint{.tokens = 5},
-                                             CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
-    ASSERT_TRUE(restore);
+    const AdmissionOutcome outcome = coordinator.Restore(image->image, demands, CopyInPoint{.tokens = 5},
+                                                         CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
+    const auto* restore = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(restore, nullptr);
     ASSERT_EQ(restored[0].NumBlocks(), 3);
     ASSERT_EQ(restore->copy_in_blocks.size(), 1u);
     ASSERT_EQ(restore->copy_in_blocks[0].size(), 1u);
@@ -440,11 +442,14 @@ TEST(RetractionImageTest, ALoneRestoreDropsClaimsThatBindTooManyParents) {
             GroupDemand{.table = &restored[1], .extent = DenseGrowth{0}, .reserve_tokens = 1},
         };
         const std::uint64_t epoch = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
-        auto restore = alone_variant
-                           ? lone.Restore(image->image, demands, /*copy_in_point=*/std::nullopt, epoch)
-                           : coordinator.Restore(image->image, demands, /*copy_in_point=*/std::nullopt, epoch);
+        AdmissionOutcome outcome =
+            alone_variant ? lone.Restore(image->image, demands, /*copy_in_point=*/std::nullopt, epoch)
+                          : coordinator.Restore(image->image, demands, /*copy_in_point=*/std::nullopt, epoch);
         if (!alone_variant) {
-            EXPECT_FALSE(restore) << "the claimed layout needs thirteen parents";
+            const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
+            ASSERT_NE(shortfall, nullptr) << "the claimed layout needs thirteen parents";
+            EXPECT_TRUE(shortfall->shared);
+            EXPECT_FALSE(shortfall->l1_mapped_host);
             EXPECT_EQ(restored[0].NumBlocks(), 0);
             EXPECT_EQ(restored[1].NumBlocks(), 0);
             EXPECT_EQ(coordinator.DeviceEvictions().restore.blocks, 0u);
@@ -452,7 +457,8 @@ TEST(RetractionImageTest, ALoneRestoreDropsClaimsThatBindTooManyParents) {
             EXPECT_EQ(coordinator.GroupPrefixIndex(1).NumEntries(pool), 6);
             continue;
         }
-        ASSERT_TRUE(restore) << "a dense layout of the image needs eleven";
+        auto* restore = std::get_if<AdmissionResult>(&outcome);
+        ASSERT_NE(restore, nullptr) << "a dense layout of the image needs eleven";
         EXPECT_EQ(paged.BlockTablePageIds(restored[0]), (std::vector<std::int32_t>{1, 23, 24, 19, 20, 21, 22}));
         EXPECT_EQ(single.BlockTablePageIds(restored[1]), (std::vector<std::int32_t>{9, 4, 8, 3, 7, 2, 6}));
         EXPECT_TRUE(restore->new_page_ids[0].empty() && restore->new_page_ids[1].empty())
@@ -2329,6 +2335,97 @@ TEST_F(ImageWriteBackTransactionTest, RestoreOnlyPlansPublishEachSegmentOnceAtIt
     EXPECT_EQ(coordinator_.Host().NumPinnedHostCachedBlocks(), 0);
     EXPECT_FALSE(transfers_.HasAnyInFlight());
     EXPECT_TRUE(coordinator_.ClearCache());
+}
+
+TEST(RetractionImageTest, TwoRoundRestoreReportsRoundTwoShortfallWhenNoClaimsStillUnfit) {
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
+    };
+    BlockPool pool(12, {2, 1});
+    BlockPool host_pool(16, {2, 1});
+    BlockPool snapshot_pool(4, {2, 1});
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, 2, pool, /*enable_l3_storage=*/false, &host_pool, /*disk_pool=*/nullptr, &snapshot_pool,
+                        /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
+                        /*checkpoint_retention_requests=*/0);
+    LoneRequestAdmission lone{coordinator};
+    const std::vector<std::string> hashes = ContentHashes({{1, 2}, {3, 4}, {5, 6}, {7, 8}, {9, 10}, {11, 12}});
+
+    std::vector<BlockTable> victim(2);
+    ASSERT_TRUE(AdmitForTest(coordinator, victim, /*num_tokens=*/13));
+    CacheFullBlocksForTest(coordinator, victim, hashes);
+    std::vector<std::vector<ImageSlot>> host_slots = coordinator.PublishedDataSlots(victim, /*num_tokens=*/13);
+    for (std::vector<ImageSlot>& slots : host_slots) {
+        for (ImageSlot& slot : slots) {
+            CacheBlockRef host_block = coordinator.Host().AcquireHostBlock(slot.key.group_id, /*bucket=*/0);
+            coordinator.Host().CacheHostBlock(host_block, slot.key, std::nullopt);
+            slot.block = std::move(host_block);
+        }
+    }
+    auto image = coordinator.TakeImage(victim, /*num_tokens=*/13, host_slots);
+    ASSERT_TRUE(image);
+    image->store_pairs.clear();
+    host_slots.clear();
+    coordinator.Free(victim);
+    ASSERT_TRUE(coordinator.ClearDeviceCache());
+
+    // Scatter the six claimable group-0 pages across six separate parents beside cached entries.
+    std::vector<CacheBlockRef> holes;
+    for (std::int32_t k = 0; k < 6; ++k) {
+        std::vector<CacheBlockRef> pair = pool.AcquireBlocks(0, 2);
+        ASSERT_EQ(pair.size(), 2u);
+        coordinator.GroupPrefixIndex(0).Register(pool, pair[0], Key("other-" + std::to_string(k), 0),
+                                                 CacheCoordinatorTestAccess::NextAccessEpoch(coordinator),
+                                                 /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
+                                                 /*newly_cached=*/nullptr, /*session=*/nullptr);
+        holes.push_back(std::move(pair[1]));
+    }
+    holes.clear();
+    std::vector<BlockTable> later(2);
+    ASSERT_TRUE(AdmitForTest(coordinator, later, /*num_tokens=*/12));
+    CacheFullBlocksForTest(coordinator, later, hashes);
+    coordinator.Free(later);
+    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+
+    // Pin two cached group-1 parents so both round 1 (claiming: 13 parents) and
+    // round 2 (no claims: 11 parents > 10 unpinned) fail.
+    std::vector<CacheBlockRef> extra_pins;
+    extra_pins.push_back(coordinator.GroupPrefixIndex(1).Find(pool, Key(hashes[0], 1)));
+    extra_pins.push_back(coordinator.GroupPrefixIndex(1).Find(pool, Key(hashes[1], 1)));
+    ASSERT_TRUE(extra_pins[0]);
+    ASSERT_TRUE(extra_pins[1]);
+
+    std::vector<BlockTable> restored(2);
+    std::vector<GroupDemand> demands{
+        GroupDemand{.table = &restored[0], .extent = DenseGrowth{0}, .reserve_tokens = 1},
+        GroupDemand{.table = &restored[1], .extent = DenseGrowth{0}, .reserve_tokens = 1},
+    };
+    const std::uint64_t epoch = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
+
+    const AdmissionOutcome both_rounds_fail =
+        coordinator.RestoreWithoutClaimsIfUnfit(image->image, demands, /*copy_in_point=*/std::nullopt, epoch);
+    const auto* round2_shortfall = std::get_if<AdmissionShortfall>(&both_rounds_fail);
+    ASSERT_NE(round2_shortfall, nullptr);
+    EXPECT_EQ(*round2_shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+    EXPECT_EQ(restored[0].NumBlocks(), 0);
+    EXPECT_EQ(restored[1].NumBlocks(), 0);
+    EXPECT_EQ(coordinator.DeviceEvictions().restore.blocks, 0u);
+
+    // Releasing the extra pins keeps round 1 unfit (13 > 12) while round 2 fits (11 <= 12).
+    extra_pins.clear();
+    const AdmissionOutcome single_round =
+        coordinator.Restore(image->image, demands, /*copy_in_point=*/std::nullopt, epoch);
+    const auto* round1_shortfall = std::get_if<AdmissionShortfall>(&single_round);
+    ASSERT_NE(round1_shortfall, nullptr);
+    EXPECT_EQ(*round1_shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+
+    const AdmissionOutcome second_round_fits =
+        lone.Restore(image->image, demands, /*copy_in_point=*/std::nullopt, epoch);
+    const auto* result = std::get_if<AdmissionResult>(&second_round_fits);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->load_pairs.size(), 12u);
+    coordinator.Free(restored);
 }
 
 }  // namespace tokenspeed::test
