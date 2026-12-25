@@ -827,6 +827,7 @@ def _matmul(
     W_KPLANE_ROWS: gl.constexpr = 0,
     W_CACHE_MODIFIER: gl.constexpr = "",
     GATHER_SHIFT: gl.constexpr = 0,
+    DRAIN_THREE_TILES: gl.constexpr = False,
 ):
     gl.static_assert(RAGGED_DIMENSION is None or RAGGED_DIMENSION == "M")
     gl.static_assert(
@@ -1064,7 +1065,30 @@ def _matmul(
             if PINGPONG:
                 acc = pgm.warp_pipeline(loop_k)
             else:
-                acc = pgm.pipeline(loop_k)
+                if DRAIN_THREE_TILES:
+                    gl.static_assert(
+                        BLOCK_K == 128 and BLOCK_N == 256 and BLOCK_M == 64
+                    )
+                    gl.static_assert(
+                        NUM_BUFFERS == 3 and SCHEDULE == "baseline" and not PARTIAL_TDM
+                    )
+                    gl.static_assert(N_EXPTS_TOT == 896 and GatherIndx is None)
+                    # All three K tiles fit in flight. Drain them in order without
+                    # issuing two more predicated-off transfers at the tail.
+                    cursor = 0
+                    for q in gl.static_range(3):
+                        cursor = pgm.issue_global_loads(cursor)
+                    acc = gl.zeros(
+                        (cfg.BLOCK_M, cfg.BLOCK_N),
+                        dtype=gl.float32,
+                        layout=cfg.acc_layout,
+                    )
+                    for q in gl.static_range(3):
+                        pgm.async_wait(2 - q)
+                        tile_x, tile_w, sx, sw = pgm.issue_local_loads(q)
+                        acc = pgm.wmma(tile_x, sx, tile_w, sw, acc)
+                else:
+                    acc = pgm.pipeline(loop_k)
             if XGlobalScale is not None and not cfg.WITH_X_MX_SCALE:
                 acc *= gl.load(XGlobalScale).to(gl.float32)
 
@@ -2029,6 +2053,17 @@ def _launch_prefill_matmul(
         NUM_WARPS=num_warps,
         PARTIAL_TDM=False,
         W_KPLANE_ROWS=weight.kplane_rows,
+        DRAIN_THREE_TILES=(
+            M >= _PREFILL_GATHER_SHIFT_MIN_ROWS
+            and (K, N) == (384, 3584)
+            and scatter_indx is not None
+            and gather_indx is None
+            and n_slices == 896
+            and (block_m, block_n, block_k, num_warps, num_buffers)
+            == (64, 256, 128, 4, 3)
+            and weight.kplane_rows == N
+            and x.dtype == torch.float8_e4m3fn
+        ),
         num_warps=num_warps,
         **({"W_CACHE_MODIFIER": w_cache_modifier} if w_cache_modifier else {}),
         **({"GATHER_SHIFT": gather_shift} if gather_shift else {}),

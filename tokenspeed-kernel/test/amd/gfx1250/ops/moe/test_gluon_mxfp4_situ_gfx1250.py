@@ -604,13 +604,14 @@ def test_kimi_k3_tp_situ_cached_prefill_launch_matches_matmul_gfx1250(
     torch.testing.assert_close(cached, generic, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("tokens", [2048, 4096])
 def test_kimi_k3_tp_situ_prefill_expert_tails_gfx1250(
     monkeypatch: pytest.MonkeyPatch,
+    tokens: int,
 ) -> None:
     # Route a group of 16 experts to each side of both tile boundaries.
     # A second set of tails starts at a nonzero offset within the expert.
     counts = [1, 31, 32, 33, 63, 64, 65, 95, 96, 97]
-    tokens = 2048
     counts.append(tokens - sum(counts))
     generator = torch.Generator(device="cuda").manual_seed(153)
     module, raw = _make_mxfp4_module(
@@ -646,7 +647,12 @@ def test_kimi_k3_tp_situ_prefill_expert_tails_gfx1250(
     with monkeypatch.context() as patch:
         patch.setattr(fused, "_PREFILL_FP8_SHAPE_TILES", {})
         expected = apply()
-    actual = apply()
+    with monkeypatch.context() as patch:
+        launches = _record_matmul_launches(patch)
+        actual = apply()
+    assert len(launches) == 2
+    assert not launches[0][2].get("DRAIN_THREE_TILES", False)
+    assert launches[1][2]["DRAIN_THREE_TILES"] == (tokens == 4096)
     assert torch.isfinite(expected).all() and torch.count_nonzero(expected) > 0
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
