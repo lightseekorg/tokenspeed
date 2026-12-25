@@ -950,6 +950,18 @@ projection.
   norm, q-latent norm and value projection, see the runtime's
   `takes_group_fp8_rows`) hands those instead; measured no slower than the
   in-kernel quantization at any row count.
+- A third form takes BF16 `[gate | up]` rows `[M, 2K]` and applies SwiGLU
+  before quantizing them: FP32 `gate * sigmoid(gate) * up` (gate at most the
+  limit and up within it when a limit is given) rounded to BF16, the bits of
+  the Triton `silu_and_mul`, then the BF16 form's quantization. It serves
+  where the kernel quantizes `M` BF16 rows of `K` columns
+  (`supports_gluon_swiglu_mm_fp8_blockscale_decode_gfx950`), through
+  `swiglu_mm_fp8_blockscale` (registered
+  `gluon_swiglu_mm_fp8_blockscale_decode_gfx950`), which block-FP8 linear
+  layers behind a `SiluAndMul` use to drop the activation launch. The limit
+  is a compile-time constant of the binary; under kernel warmup the
+  registered op compiles every bucket the weight takes
+  (`warm_gluon_swiglu_mm_fp8_blockscale_decode_gfx950`).
 - Split-K FP32 partials are per-stream scratch cached across launches
   (`tokenspeed_kernel_amd._scratch.stream_scratch`), allocated inside the
   region the runtime registers with `tokenspeed_kernel.workspace`
@@ -975,7 +987,8 @@ a workgroup on (nearly) every CU.
 A prologue stages the activation rows in LDS once per workgroup. Their loads
 are issued before the first weight steps, so the in-order load counter lets
 the prologue run while the weight is in flight. BF16 rows are quantized on
-the way: each lane holds 8 values of one row, a 16-lane reduction gives the
+the way: each lane holds 8 values of one row (and for SwiGLU rows the 8 up
+values `K` columns later, combined first), a 16-lane reduction gives the
 group maximum, and only the row bucket's rows are processed. E4M3 rows and
 their scales are copied with 16-byte loads.
 
@@ -2436,8 +2449,11 @@ prefill: request-relative positions ascending), the same set as `"selection"`.
 `gluon_dsa_prefill_topk_flashinfer_gfx950` (`dsa/flashinfer_topk.py`) are for
 a model whose reference selects tied index scores in FlashInfer's order. A
 caller gets them only when it requires the `flashinfer_tie_order` feature.
-Every other caller keeps the leaves above. The scorers, the workspaces and the
-selection kernels are those of the `standard` leaves. The launches set the
+Every other caller keeps the leaves above. The workspaces, the selection
+kernels and the decode scorer are those of the `standard` leaves. Prefill scores
+with `gluon_dsa_prefill_topk_fp8_rows_gfx950`, whose programs share each key tile
+across a block of query rows. Its score bits are those of the `standard` prefill
+scorer where `softmax_scale` is a power of two. The launches set the
 compile-time flag `FLASHINFER_TIES`, which gives each row one result, whatever
 the plan, the batch size or the order in which workgroups arrive:
 

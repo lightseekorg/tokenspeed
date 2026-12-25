@@ -244,10 +244,12 @@ def prepare_decode_exchange(
     return prepared or pulled
 
 
-def takes_group_value_weight(group: tuple[int, ...]) -> bool:
+def takes_group_value_weight(group: tuple[int, ...], weight: torch.Tensor) -> bool:
     """Whether the KVP group's prepared value tail projects every source
-    before the merge, through ``gather_group_value_weight``'s weight."""
-    return group in _VALUE_TAILS
+    before the merge, through ``gather_group_value_weight``'s gather of
+    ``weight``, this rank's ``[heads, 512, value_dim]`` ``w_vc``."""
+    tail = _VALUE_TAILS.get(group)
+    return tail is not None and weight.shape[2] == tail.value_dim
 
 
 def streams_group_value_projection(group: tuple[int, ...]) -> bool:

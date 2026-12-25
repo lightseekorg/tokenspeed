@@ -29,6 +29,7 @@ from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel.ops.gemm import (
+    has_swiglu_mm_fp8_blockscale,
     mm,
     mm_activation_scale_layout,
     mxfp8_decode_warmup,
@@ -36,6 +37,7 @@ from tokenspeed_kernel.ops.gemm import (
     prepare_mxfp8_decode_weight,
     prepare_mxfp8_weight_scales,
     prepare_shuffled_mxfp8_weight_scales,
+    swiglu_mm_fp8_blockscale,
 )
 from tokenspeed_kernel.ops.gemm.deepgemm import prepare_deepgemm_fp8_weight
 from tokenspeed_kernel.ops.quantization import (
@@ -416,9 +418,23 @@ class Fp8LinearMethod(LinearMethodBase):
         activation: torch.nn.Module,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """SwiGLU before this linear; where the layer takes producer-quantized
-        rows (``takes_group_fp8_rows``), one kernel computes the activation and
-        its group-128 codes, the bits the separate kernels produce."""
+        """SwiGLU before this linear, with the bits of the separate kernels.
+
+        Where a [128, 128] FP32 block-scale GEMM quantizes the BF16 rows
+        itself (``has_swiglu_mm_fp8_blockscale``), it applies the SwiGLU to
+        them too, one kernel in all. Otherwise, where the layer takes
+        producer-quantized rows (``takes_group_fp8_rows``), one kernel
+        computes the activation and its group-128 codes."""
+        if (
+            isinstance(activation, SiluAndMul)
+            and bias is None
+            and x.dtype == torch.bfloat16
+            and _has_fp32_block_scales(layer)
+            and has_swiglu_mm_fp8_blockscale(x, layer.weight)
+        ):
+            return swiglu_mm_fp8_blockscale(
+                x, layer.weight, layer.weight_scale_inv, activation.swiglu_limit
+            )
         if (
             isinstance(activation, SiluAndMul)
             and x.ndim == 2
@@ -635,6 +651,18 @@ def _refresh_weight_scales(
     return cached
 
 
+def _has_fp32_block_scales(layer: torch.nn.Module) -> bool:
+    """Whether ``layer`` is a [128, 128] block-FP8 linear with FP32 weight
+    scales, as the group-128 activation paths require."""
+    method = layer.quant_method
+    return (
+        isinstance(method, Fp8LinearMethod)
+        and method.block_quant
+        and list(method.quant_config.weight_block_size) == [128, 128]
+        and layer.weight_scale_inv.dtype == torch.float32
+    )
+
+
 def takes_group_fp8_rows(layer: torch.nn.Module, rows: int) -> bool:
     """Whether ``layer``'s producer should quantize its ``rows``-row input
     (``GroupFp8Rows``).
@@ -644,13 +672,9 @@ def takes_group_fp8_rows(layer: torch.nn.Module, rows: int) -> bool:
     GEMMs read E4M3 rows with K-major FP32 group scales, from 8 rows on
     (``_PRODUCER_FP8_MIN_ROWS``).
     """
-    method = layer.quant_method
     return (
         rows >= _PRODUCER_FP8_MIN_ROWS
-        and isinstance(method, Fp8LinearMethod)
-        and method.block_quant
-        and list(method.quant_config.weight_block_size) == [128, 128]
-        and layer.weight_scale_inv.dtype == torch.float32
+        and _has_fp32_block_scales(layer)
         and current_platform().is_cdna4
     )
 

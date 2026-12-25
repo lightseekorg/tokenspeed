@@ -138,7 +138,7 @@ def _group_rows(rows: torch.Tensor):
     )
 
 
-@pytest.mark.parametrize("m", [4, 8, 96])
+@pytest.mark.parametrize("m", [1, 4, 8, 16, 96])
 def test_swiglu_rows_feed_the_down_projection_in_one_launch(monkeypatch, m):
     from tokenspeed_kernel.ops.activation import silu_and_mul
 
@@ -154,12 +154,16 @@ def test_swiglu_rows_feed_the_down_projection_in_one_launch(monkeypatch, m):
         actual, _ = layer.forward_with_activation(gate_up, activation)
         torch.cuda.synchronize()
     launched = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
-    # From 8 rows one kernel computes the SwiGLU and its codes; below, the
-    # decode GEMM quantizes the separate SwiGLU's BF16 rows itself.
-    fused = m >= 8
-    assert any("silu_and_mul_fp8_group128" in name for name in launched) == fused
+    # Where the decode GEMM quantizes BF16 rows itself it also computes their
+    # SwiGLU; from there on one kernel computes the SwiGLU and its codes.
+    in_gemm = m <= 16
+    assert any("silu_and_mul" in name for name in launched) != in_gemm, launched
+    assert any("silu_and_mul_fp8_group128" in name for name in launched) != in_gemm
     assert not any("quantize" in name for name in launched), launched
     activated = silu_and_mul(gate_up, None, limit=10.0)
+    if in_gemm:
+        # The bits of the separate SwiGLU and the GEMM on its BF16 rows.
+        assert torch.equal(actual, apply_on_rows(layer, activated, None))
     expected = apply_on_rows(layer, activated, _group_rows(activated))
     assert torch.equal(actual, expected)
 

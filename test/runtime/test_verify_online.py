@@ -532,3 +532,13 @@ def test_per_position_causal_validity_keeps_earlier_features_and_scores_unchange
     assert model.has_q[:2].tolist() == [False, True]
     assert torch.isnan(model.feedback_logits(2)[0]).all()
     torch.testing.assert_close(model.feedback_logits(2)[1], model.logits[1])
+
+
+def test_missing_later_proposal_does_not_censor_earlier_feedback():
+    model = OnlineVerifyCalibration(1, 4, "cpu")
+    feature = torch.zeros((1, 3))
+    surprise = torch.zeros_like(feature)
+    has_q = torch.tensor([[True, False, False]])
+    model.predict(feature, surprise, has_q)
+    model.observe_step(torch.tensor([4]), torch.tensor([False]), torch.tensor([4]))
+    assert model.counts.tolist() == [1.0, 0.0, 0.0]

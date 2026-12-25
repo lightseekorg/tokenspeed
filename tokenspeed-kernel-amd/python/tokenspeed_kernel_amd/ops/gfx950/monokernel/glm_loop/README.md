@@ -8,14 +8,18 @@ run these launches (see [Serving](#serving)):
 | Attention front | `attn_layer.py` | QKV, norms, MLA prologue, index query |
 | Repeat attention | `repeat_attn.py`, `repeat_value.py` | History and loop window |
 | MoE FFN | `moe_ffn.py` | Router, routed and shared experts, rank sum |
+| Draft MoE | `draft_moe.py` | Routed and shared experts, rank sum |
 
-`routed_up.py`, `routed_mlp.py` and `moe_mlp.py` hold stages of the MoE FFN
-launch. They have no launch of their own. The plans follow the
+`routed_up.py`, `routed_mlp.py` and `moe_mlp.py` hold stages of the two MoE
+launches. They have no launch of their own. The plans follow the
 [monokernel design](../../../../../../../docs/design/monokernel.md).
 
 The projections read the regular row-major E4M3 weights and UE8M0 scales in
 place. Mailbox regions of codes hold tagged words of four bytes in column
-order, the code bytes first and the scale bytes next.
+order, the code bytes first and the scale bytes next. The attention front
+transposes each 4 × 4 block of its input scales: the scale of group `i` is byte
+`i // 16 * 16 + i % 4 * 4 + i // 4 % 4`. One word then holds the scales that one
+lane needs for four K128 MFMAs.
 
 ## Repeat visit attention
 
@@ -44,21 +48,22 @@ four waves.
   After issuing the first weight loads, the CTA compacts the expert's
   picks in token order. CTA zero writes counts. The first column tile
   writes the valid prefix of each expert's route list.
-* The depth-two ring streams K in 24 consecutive blocks of 256. The
+* The ring streams K in 24 consecutive blocks of 256. Up to four rows the
+  third weight slot keeps one more weight block in flight. The
   activation slots receive BF16 hidden rows. The CTA quantizes groups of
   32 and replaces them in LDS with their BF16 decodes before the regular
   BF16 weight upcast and K32 MFMAs. This repeats quantization locally
   so no task waits for the globally visible input copy.
 * Each tile stores 32 adjacent gate/up pairs rounded to BF16. It uses
   those rounded values for FP32 SwiGLU and route weighting, rounds to
-  BF16 again, and writes one group of intermediate codes, scale and
-  BF16 decodes per route. The highest 24 CTAs per token also materialize
-  the quantized input once, one 256-column chunk each, after their tiles.
+  BF16 again, quantizes the products and publishes their BF16 decodes
+  as tagged pairs in the mailbox. The highest 24 CTAs per token also
+  materialize the quantized input once, one 256-column chunk each, after
+  their tiles.
 
-The stage writes nine contiguous outputs. The input copies are in token
-order. Gate/up and intermediate results are in token then pick order.
-Only `routes[e, :counts[e]]` is defined. The regular down projection can
-consume the route metadata and decoded intermediate directly.
+The stage writes six contiguous outputs. The input copies are in token
+order. Gate/up results are in token then pick order. Only
+`routes[e, :counts[e]]` is defined.
 
 ## Routed MLP
 
@@ -66,37 +71,35 @@ The `down` and `fold` stages take the regular E4M3 `w2` bank and its group-32
 `w2_scale`. They write BF16 `down[8 * tokens, 6144]` in original pick order and
 BF16 `fold[tokens, 6144]`.
 
-* Each up tile publishes its 32 decoded intermediate columns under a
-  flag for its live expert and column group. A CTA starts its first down
-  weight copy in the free ring slot before consuming its last up block.
-  CTAs without up work start the copy after scanning the expert counts.
+* Each up tile publishes its 32 decoded intermediate columns as 16 tagged
+  words per route, by expert ordinal and compact row. The tag travels with
+  the values, so the handoff needs no flag and no release. The kernel counts
+  its own launches, so the tag repeats only after 2^32 - 1 of them. A CTA
+  starts its first down weight copy in the free ring slot before consuming its
+  last up block. CTAs without up work start the copy after scanning the expert
+  counts.
 * Each live expert has 96 down tiles of 16 routes by 64 columns, each
-  spanning K=256. The grid divides this expert-major sequence into
-  contiguous chunks that differ by at most one tile. Low CTA ids may
-  execute a second up tile, so they take the final experts in reverse
-  chunk order. On entering an expert the CTA waits for its eight flags
-  and copies its decoded rows into activation slot zero once. Three
-  weight slots let the next two tiles load during the current tile's
-  eight BF16 K32 MFMAs. The up projection still uses two slots.
+  spanning K=256. A CTA serves one expert, and the CTAs of an expert split
+  its tiles evenly. Up to eight rows no CTA has a second up tile, and a CTA
+  with an up tile stays on that expert, so it reuses the route list. Above
+  eight rows the low CTAs can have a second up tile and take the last
+  experts. The CTA polls its expert's rows into activation slot zero once.
+  Three weight slots let the next two tiles load during the current tile's
+  eight BF16 K32 MFMAs.
 * A CTA writes the BF16 rows of each down tile through the caches.
-  At the end of each expert's part of the chunk it releases the stores
-  once and raises one flag per column tile for that expert. A chunk
-  has at most 24 tiles, so it spans at most two experts and needs at
-  most two releases.
-* CTAs 416 through 511 have the shortest down chunks and
-  the fewest up tiles. Each folds one column tile after its chunk,
-  waiting for all live experts and summing picks 0 through 7 in FP32
-  from positive zero before rounding once to BF16.
+  After its last tile it releases the stores once and raises one flag per
+  column tile.
+* CTAs 416 through 511 have the fewest up tiles. Each folds one column tile
+  after its chunk, waiting for all live experts and summing picks 0 through 7
+  in FP32 from positive zero before rounding once to BF16.
 
 Run the 512 four-wave CTAs together, two per CU, on an exclusive GPU.
 Every CTA finishes up before polling for down and finishes down before
-polling for fold. Both handoffs use write-through stores, a CTA release
+polling for fold. The fold handoff uses write-through stores, a CTA release
 before publishing flags and cache-bypassing loads after the poll.
 Reuse `MoeFfnBuffers` on one stream. All waves read the CTA's counter
 before it advances inside the launch. Replay needs no scratch clear.
-The optional trace records the last expert's readiness for a chunk
-that spans two experts. The optional stuck buffer uses the framework
-record layout.
+The optional stuck buffer uses the framework record layout.
 
 ## MoE MLP
 
@@ -107,19 +110,19 @@ weights as `shared_w13` (256 gate rows followed by 256 up rows) and
 shared input codes and scales, gate/up, SiLU product, down input codes and
 scales, down projection and BF16 `partial`.
 
-* After routed up and the input copy, CTAs 448–511 each process one
-  64-column tile and one of eight K splits. They quantize hidden rows
-  locally and reuse the activation ring for E4M3, leaving the prefetched
-  routed down weights intact. Each split accumulates six scaled K128
-  MFMAs in FP32. Only column tile zero writes `suq` and `suq_scales`.
-* CTAs 504–511 wait on the eight `su_part` flags of their column tile.
+* CTAs 344–407 each process one 64-column tile and one of eight K
+  splits while top-k waits for the logits. They quantize hidden rows
+  locally and use the activation ring for E4M3. Each split accumulates six
+  scaled K128 MFMAs in FP32. Only column tile zero writes `suq` and
+  `suq_scales`.
+* CTAs 408–415 wait on the eight `su_part` flags of their column tile.
   Each starts with split zero, adds splits 1 through 7 in order, rounds
   to BF16 and publishes `su` under one `su_ready` flag.
 * CTAs 416–511 load shared down weights before waiting for all eight
   gate/up tiles. Each computes the SiLU product, rounds it to BF16,
   quantizes it and accumulates two scaled K128 MFMAs. Tile zero writes
   `silu`, `sdq` and `sdq_scales`. Each CTA writes its BF16 `sd` tile and
-  keeps it through its routed down chunk. That CTA folds the same
+  keeps it through its routed stages. That CTA folds the same
   columns, adds the rounded fold and shared down values in FP32 and
   rounds once to BF16 for `partial`.
 
@@ -161,8 +164,11 @@ The launcher requires `renormalize=True` and `routed_scaling_factor=2.5`. Reuse
 The FFN now issues the router loads before the step counter read. The
 router order stays fixed at `ROUTER_FP32_DEPTH = 24 + 6 + 2 = 32`.
 Starting at CTA 256, each top-k task handles four rows, one per wave.
-Each wave polls only its row of logits, selects eight experts and
-stores that row of `logits`, `ids` and `gamma`.
+Each wave polls only its row of logits and selects eight experts.
+
+`moe_ffn_plan(..., test_outputs=...)` selects what a launch writes. The
+runtime passes False: the launch has no stage `act`, and only `partial` is
+valid. With True it also stores the other outputs, which only tests read.
 
 Each wave publishes eight interleaved id and gamma pairs in `choice`,
 with a tag on each value. After their producer tasks, all CTAs poll
@@ -192,6 +198,8 @@ The three projection stages use separate CTAs and issue their weight loads
 before polling. In kind S, CTAs without input quantization or Q/K norm
 tasks wait 4096 clocks at entry. This gives the code and scale stores
 time to reach memory before the weight streams compete with them.
+Each projection issues its weight scales before its weights and packs
+them into words while the weights arrive.
 The largest projection holds the first 16 weight tiles in LDS and the
 last eight in registers. The launch requires 256 compute
 units with two resident CTAs each on the benchmark GPU.
@@ -247,4 +255,11 @@ decode and MTP verification with 1–16 token rows.
 
 Startup checks every TP8 EP1 shard and binds the weights in place.
 Visits on the same stream share buffers per launch kind and row count.
-Dense FFNs, NextN and all other forward shapes keep their regular code.
+Dense FFNs and all other forward shapes keep their regular code.
+
+The MTP draft layer runs the regular router and top-k, then one `draft_moe`
+launch for the routed and shared experts. The router stage of `moe_ffn` sums in
+another order than the BLAS library, so it could change the draft's bits. For
+the same reason, its first pass (2 to 16 rows) runs the regular index head
+weights and front kind `I`, not `Ib`. The later passes reuse the first pass's
+top-k and run kind `S`.

@@ -22,7 +22,7 @@
 
 from collections.abc import Iterable
 from dataclasses import replace
-from functools import cache
+from functools import cache, partial
 
 import torch
 import torch.nn.functional as F
@@ -34,6 +34,8 @@ from tokenspeed_kernel.ops.attention.prologue import RopeStyle, Rotary
 from tokenspeed_kernel.ops.communication import prepare_iris_prefill_all_reduce
 from tokenspeed_kernel.ops.embedding import apply_rope
 from tokenspeed_kernel.ops.gemm import mm
+from tokenspeed_kernel.ops.metadata import causal_window_slots
+from tokenspeed_kernel.ops.residual import gated_blend_rmsnorm
 from tokenspeed_kernel.ops.transform import hadamard_transform
 from tokenspeed_kernel.ops.tuning import extra_warmup_forward_rows
 from torch import nn
@@ -128,26 +130,6 @@ def _prepare_prefill_all_reduce(
     return True
 
 
-def window_slots(
-    page_table: torch.Tensor,
-    request_rows: torch.Tensor,
-    positions: torch.Tensor,
-    page_size: int,
-    window: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Map each query's causal window to cache slots, valid entries first."""
-    # The sparse MLA kernel's smallest registered width is 512.
-    width = max(window, 512)
-    offsets = torch.arange(width, device=positions.device)
-    starts = (positions + 1 - window).clamp_min(0)
-    lengths = (positions + 1).clamp_max(window).to(torch.int32)
-    valid = offsets < lengths[:, None]
-    columns = torch.where(valid, starts[:, None] + offsets, 0)
-    pages = page_table[request_rows[:, None], columns // page_size]
-    slots = pages * page_size + columns % page_size
-    return slots.masked_fill(~valid, -1).to(torch.int32), lengths
-
-
 def _loop_window(
     ctx: ForwardContext,
     num_tokens: int,
@@ -155,35 +137,37 @@ def _loop_window(
     repeat_layer: PagedAttention,
     window: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """The slots of each query row's window in the repeat layer's cache, and
+    their counts. A window counts logical tokens, never MRoPE coordinates."""
     group = ctx.attn_backend.group_view(repeat_layer.group_id, ctx.bs)
+    # The sparse MLA kernel's smallest registered width is 512.
+    slots = partial(
+        causal_window_slots,
+        page_size=group.kernel_page_size,
+        window=window,
+        width=max(window, 512),
+    )
     num_prefill = 0 if prefill is None else prefill.topk_slots.shape[0]
     banks = []
     if prefill is not None:
         banks.append(
-            window_slots(
+            slots(
                 group.page_table,
-                prefill.row_requests,
-                prefill.kv_seq_lens - 1,
-                group.kernel_page_size,
-                window,
+                prefill.kv_seq_lens,
+                k=1,
+                row_requests=prefill.row_requests,
             )
         )
     num_decode = num_tokens - num_prefill
     if num_decode:
-        lens = ctx.attn_backend.forward_decode_metadata.seq_lens_k[
-            ctx.num_extends : ctx.bs
-        ]
-        width = num_decode // lens.numel()
-        rows = torch.arange(ctx.num_extends, ctx.bs, device=lens.device)
-        # A window is addressed by logical token offsets, never MRoPE coordinates.
-        positions = lens[:, None] - width + torch.arange(width, device=lens.device)
+        decode = slice(ctx.num_extends, ctx.bs)
+        lengths = ctx.attn_backend.forward_decode_metadata.seq_lens_k[decode]
         banks.append(
-            window_slots(
-                group.page_table,
-                rows.repeat_interleave(width, output_size=num_decode),
-                positions.flatten().clamp_min(0),
-                group.kernel_page_size,
-                window,
+            slots(
+                group.page_table[decode],
+                lengths,
+                k=num_decode // lengths.numel(),
+                row_requests=None,
             )
         )
     if len(banks) == 1:
@@ -260,10 +244,11 @@ class GlmLoopIndexer(GlmDsaIndexer):
             index,
             query=hadamard_transform(index.query, scale=scale),
             key=hadamard_transform(index.key, scale=scale),
-            weights=mm(
-                hidden_states, self.weights_proj.weight, out_dtype=torch.float32
-            ),
+            weights=self.head_weights(hidden_states),
         )
+
+    def head_weights(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return mm(hidden_states, self.weights_proj.weight, out_dtype=torch.float32)
 
     def merge_wk_weights_proj(self) -> None:
         """Fill the merged projection if the loader skipped ``load_weights``."""
@@ -510,21 +495,43 @@ class GlmLoopDecoderLayer(GlmMoeDsaDecoderLayer):
             hidden_states, residual, ctx, num_global_tokens, max_num_tokens_per_gpu
         )
 
-    def complete_output(self, hidden_states, residual, ctx) -> torch.Tensor:
-        """Return the complete layer output for a loop gate or blend.
-
-        The loop reads the output before the next layer's input norm.
-        """
-        return self.comm_manager.complete_output(hidden_states, residual, ctx)
+    def forward_normed(self, positions, hidden_states, ctx, residual):
+        """``forward`` for rows that the loop boundary already normalized."""
+        comm = self.comm_manager
+        hidden_states = self.self_attn(
+            positions=positions,
+            hidden_states=hidden_states,
+            ctx=ctx,
+            comm_manager=comm,
+        )
+        hidden_states, residual = comm.post_attn_reduce_norm(
+            hidden_states, residual, ctx
+        )
+        hidden_states = self.forward_mlp(
+            hidden_states, residual, ctx, *comm.get_num_tokens(ctx)
+        )
+        return hidden_states, residual
 
     def forward_repeat(
-        self, positions, hidden_states, ctx, residual, repeat, selection, window
+        self,
+        positions,
+        hidden_states,
+        ctx,
+        residual,
+        repeat,
+        selection,
+        window,
+        *,
+        normed: bool,
     ):
+        """Run repeat visit ``repeat``. ``normed``: the loop boundary already
+        normalized the rows."""
         comm = self.comm_manager
         if not ctx.forward_mode.is_idle():
-            hidden_states, residual = comm.input_reduce_norm(
-                hidden_states, residual, ctx=ctx
-            )
+            if not normed:
+                hidden_states, residual = comm.input_reduce_norm(
+                    hidden_states, residual, ctx=ctx
+                )
             hidden_states = self.self_attn.forward_repeat(
                 positions, hidden_states, ctx, comm, repeat, *selection, window
             )
@@ -565,6 +572,8 @@ class GlmLoopModel(GlmMoeDsaModel):
         super().__init__(config, mapping, quant_config, prefix)
         self.core_start = config.loop_prelude_layers
         self.core_end = self.core_start + config.loop_layers
+        if not 0 < self.core_start < self.core_end < len(self.layers):
+            raise ValueError("a GLM Loop core needs a layer before and after it")
         self.window = config.loop_swa_window
         self.loop_gates = nn.ModuleList(
             nn.Linear(config.hidden_size, 1) for _ in range(config.loop_cycles)
@@ -578,10 +587,22 @@ class GlmLoopModel(GlmMoeDsaModel):
             hidden, residual = self.layers[layer_id](positions, hidden, ctx, residual)
 
         selection = []
+        entry = None
         topk = ctx.attn_backend.sparse_topk
         window = None
+        logits = None
         for cycle, gate in enumerate(self.loop_gates):
             if not idle:
+                hidden, residual, entry = self._cross_loop_boundary(
+                    self.core_end - 1 if cycle else self.core_start - 1,
+                    self.core_start,
+                    hidden,
+                    residual,
+                    ctx,
+                    entry,
+                    logits,
+                )
+                logits = gate(F.rms_norm(entry, (entry.shape[-1],)))
                 if cycle == 1:
                     repeat_layer = self.layers[self.core_start].self_attn.loop_attn[0]
                     window = _loop_window(
@@ -591,17 +612,12 @@ class GlmLoopModel(GlmMoeDsaModel):
                         repeat_layer,
                         self.window,
                     )
-                if residual is not None:
-                    hidden = self.layers[self.core_start - 1].complete_output(
-                        hidden, residual, ctx
-                    )
-                entry = hidden.clone()
-                beta = gate(F.rms_norm(entry, (entry.shape[-1],))).sigmoid()
-                residual = None
             for layer_id in range(self.core_start, self.core_end):
                 layer = self.layers[layer_id]
+                normed = not idle and layer_id == self.core_start
                 if cycle == 0:
-                    hidden, residual = layer(positions, hidden, ctx, residual)
+                    visit = layer.forward_normed if normed else layer
+                    hidden, residual = visit(positions, hidden, ctx, residual)
                     selection.append((topk.prefill, topk.decode))
                 else:
                     hidden, residual = layer.forward_repeat(
@@ -612,20 +628,42 @@ class GlmLoopModel(GlmMoeDsaModel):
                         cycle - 1,
                         selection[layer_id - self.core_start],
                         window,
+                        normed=normed,
                     )
-            if not idle:
-                loop_out = self.layers[self.core_end - 1].complete_output(
-                    hidden, residual, ctx
-                )
-                hidden = entry + beta * (loop_out - entry)
-                residual = None
 
-        for layer_id in range(self.core_end, len(self.layers)):
+        coda = self.layers[self.core_end]
+        if idle:
+            hidden, residual = coda(positions, hidden, ctx, residual)
+        else:
+            hidden, residual, _ = self._cross_loop_boundary(
+                self.core_end - 1, self.core_end, hidden, residual, ctx, entry, logits
+            )
+            hidden, residual = coda.forward_normed(positions, hidden, ctx, residual)
+        for layer_id in range(self.core_end + 1, len(self.layers)):
             hidden, residual = self.layers[layer_id](positions, hidden, ctx, residual)
         hidden, _ = self.layers[-1].comm_manager.final_norm(
             hidden, residual, ctx, self.norm
         )
         return hidden, None
+
+    def _cross_loop_boundary(
+        self, producer, consumer, hidden, residual, ctx, entry, logits
+    ):
+        """Complete layer ``producer``'s output and blend it with the pass's
+        ``entry``, if any. Return layer ``consumer``'s normalized input, its
+        residual, and the rows as the next pass's entry."""
+        hidden, residual = self.layers[producer].comm_manager.reduce_output(
+            hidden, residual, ctx
+        )
+        norm = self.layers[consumer].input_layernorm
+        return gated_blend_rmsnorm(
+            hidden,
+            residual,
+            norm.weight,
+            norm.variance_epsilon,
+            entry=entry,
+            logits=logits,
+        )
 
 
 def _warmup_mega_moe(model: nn.Module) -> None:
@@ -813,6 +851,15 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
 class GlmLoopModelNextN(GlmMoeDsaModelNextN):
     decoder_cls = GlmLoopDecoderLayer
 
+    def __init__(self, config, mapping, quant_config=None) -> None:
+        if config.decode_monokernel:
+            from tokenspeed.runtime.models.glm_loop_monokernel import (
+                GlmLoopMonokernelDraftDecoderLayer,
+            )
+
+            self.decoder_cls = GlmLoopMonokernelDraftDecoderLayer
+        super().__init__(config, mapping, quant_config)
+
 
 class GlmLoopForConditionalGenerationNextN(GlmMoeDsaForCausalLMNextN):
     model_cls = GlmLoopModelNextN
@@ -823,13 +870,26 @@ class GlmLoopForConditionalGenerationNextN(GlmMoeDsaForCausalLMNextN):
     ) -> None:
         super().__init__(get_hf_text_config(config), mapping, quant_config)
 
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        self.model.decoder.self_attn.indexer.merge_wk_weights_proj()
+
+    def post_quant_warmup(self) -> None:
+        # As in the target: sharded loading never calls post_load_weights.
+        if self.model.decoder.self_attn.w_kc is None:
+            self.post_load_weights()
+        _warmup_mega_moe(self.model)
+        if self.config.decode_monokernel:
+            from tokenspeed.runtime.models.glm_loop_monokernel import (
+                pack_draft_monokernels,
+            )
+
+            initialize_communication(lambda: pack_draft_monokernels(self.model.decoder))
+
     def _map_checkpoint_name(self, raw_name: str) -> str | None:
         return super()._map_checkpoint_name(
             raw_name.replace("model.language_model.", "model.", 1)
         )
-
-    def post_quant_warmup(self) -> None:
-        _warmup_mega_moe(self.model)
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         return _prepare_prefill_all_reduce(

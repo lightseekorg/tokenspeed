@@ -44,12 +44,12 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
     _check_standard_scorer_inputs,
     _check_topk_contract,
     _dsa_topk_plan,
+    _fp8_rows_prefill_logits,
     _launch_dsa_topk_plan,
     _multi_cta_tiles_log2,
     _oneblock_launch_plan,
     _sort_topk_rows,
     _standard_decode_logits,
-    _standard_prefill_logits,
     _TopKLaunchPlan,
     _warm_prefill_topk,
     _whole_page_rows,
@@ -386,7 +386,9 @@ def launch_gluon_dsa_prefill_topk_flashinfer_gfx950(
     ``slot_order`` is ``"selection"`` or ``"sorted"``. Both give each row's
     ids in ascending order. ``warm_variants`` also compiles, without
     launching, the selection kernels other prefill batches pick (startup
-    warmup).
+    warmup). The multi-row scorer applies ``softmax_scale`` before the key
+    scale and the ``standard`` leaf after it, so the two give the same score
+    bits only where ``softmax_scale`` is a power of two, as it is for GLM-5.4.
     """
     del index_k_fp8, index_k_scale
     _check_slot_order(slot_order)
@@ -394,7 +396,7 @@ def launch_gluon_dsa_prefill_topk_flashinfer_gfx950(
     _check_topk_contract(topk)
     if index_k_cache is None or page_size is None:
         raise RuntimeError("standard-cache DSA scorer requires cache and page_size")
-    _, page_stride_bytes, q_is_fp8 = _check_standard_scorer_inputs(
+    _, page_stride_bytes, _ = _check_standard_scorer_inputs(
         q, q_scales, weights, index_k_cache, int(page_size)
     )
     _check_standard_prefill_metadata(q, kv_workspace_slots, row_starts, row_ends)
@@ -419,7 +421,7 @@ def launch_gluon_dsa_prefill_topk_flashinfer_gfx950(
         max_query_rows = max(1, int(max_logits_bytes) // (max(workspace_rows, 1) * 4))
     for start in range(0, q.shape[0], max_query_rows):
         end = min(start + max_query_rows, q.shape[0])
-        logits = _standard_prefill_logits(
+        logits = _fp8_rows_prefill_logits(
             q[start:end],
             None if q_scales is None else q_scales[start:end],
             index_k_cache,
@@ -427,10 +429,12 @@ def launch_gluon_dsa_prefill_topk_flashinfer_gfx950(
             kv_workspace_slots,
             row_starts[start:end],
             row_ends[start:end],
+            index_k_format="fp8_scaled",
             page_size=int(page_size),
             page_stride_bytes=page_stride_bytes,
-            q_is_fp8=q_is_fp8,
             softmax_scale=softmax_scale,
+            logits_width=workspace_rows,
+            warm_relative=(),
         )
         _dsa_topk_indices(
             logits,

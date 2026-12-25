@@ -109,6 +109,8 @@ __all__ = [
     "prepare_grouped_mxfp8_projection",
     "warmup_grouped_mxfp8_projection",
     "mm_mxfp8_swiglu_quantize_fp8",
+    "has_swiglu_mm_fp8_blockscale",
+    "swiglu_mm_fp8_blockscale",
     "plan_fp8_projection",
     "plan_grouped_fp8_output_projection",
     "fp8_projection",
@@ -1162,6 +1164,7 @@ def mm(
             warm_gluon_mm_a16w16_pipelined(A, B)
             warm_gluon_mm_a16w16_decode(A, B)
             warm_gluon_gemv_a16w16(A, B)
+            _warm_rowcta_bf16_gemv(A, B)
         # Let the registry check the small-N policy's layout/alignment traits.
         small_n = prefer_bf16_small_n_splitk(M, N, K, enable_pdl=enable_pdl)
         if (
@@ -1806,6 +1809,88 @@ def mm_mxfp8_swiglu_quantize_fp8(
     except NoKernelFoundError:
         return None
     return kernel(x, x_scales, weight, weight_scales, swiglu_limit, decode_weight)
+
+
+def _rows_16b_aligned(value: torch.Tensor) -> bool:
+    return (
+        value.dim() == 2
+        and value.stride(1) == 1
+        and value.stride(0) * value.element_size() % 16 == 0
+        and value.data_ptr() % 16 == 0
+    )
+
+
+def _swiglu_mm_fp8_blockscale_kernel(
+    gate_up: torch.Tensor, weight: torch.Tensor
+) -> SelectedKernel:
+    return select_kernel(
+        "gemm",
+        "swiglu_mm_fp8_blockscale",
+        dense_format_signature(("gate_up", "weight"), (gate_up.dtype, weight.dtype)),
+        traits={
+            "m": gate_up.shape[0],
+            "n": weight.shape[0],
+            "k": weight.shape[1],
+            "inputs_aligned": _rows_16b_aligned(gate_up) and _rows_16b_aligned(weight),
+        },
+    )
+
+
+def has_swiglu_mm_fp8_blockscale(gate_up: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether ``swiglu_mm_fp8_blockscale`` serves these operands.
+
+    Args:
+        gate_up: The ``[M, 2K]`` SwiGLU input rows of the call.
+        weight: The ``[N, K]`` weight of the call.
+    """
+    if gate_up.dim() != 2 or weight.dim() != 2:
+        return False
+    if gate_up.shape[1] != 2 * weight.shape[1]:
+        return False
+    try:
+        _swiglu_mm_fp8_blockscale_kernel(gate_up, weight)
+    except NoKernelFoundError:
+        return False
+    return True
+
+
+def swiglu_mm_fp8_blockscale(
+    gate_up: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    swiglu_limit: float | None,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """SwiGLU then a block-FP8 linear: ``silu_and_mul(gate_up) @ weight.T``.
+
+    Bit for bit ``silu_and_mul`` (BF16 output) followed by ``mm`` with the
+    weight's [128, 128] FP32 block scales on those BF16 rows (group-128 E4M3
+    activation codes), in one kernel. Check ``has_swiglu_mm_fp8_blockscale``
+    first; a call it rejects raises.
+
+    Args:
+        gate_up: BF16 ``[M, 2K]`` rows, the gate's K columns then the up's.
+        weight: E4M3 ``[N, K]`` weight.
+        weight_scales: Its FP32 ``[ceil(N/128), K/128]`` block scales.
+        swiglu_limit: Optional SwiGLU limit (gate at most it, up within
+            ``[-limit, limit]``), as ``silu_and_mul``'s ``limit``.
+        out: Optional BF16 ``[M, N]`` destination with unit inner stride.
+
+    Returns:
+        BF16 ``[M, N]``; ``out`` when provided.
+    """
+    if (
+        gate_up.dim() != 2
+        or weight.dim() != 2
+        or gate_up.shape[1] != 2 * weight.shape[1]
+    ):
+        raise ValueError(
+            "swiglu_mm_fp8_blockscale takes [M, 2K] rows and an [N, K] weight, got "
+            f"{tuple(gate_up.shape)} and {tuple(weight.shape)}"
+        )
+    kernel = _swiglu_mm_fp8_blockscale_kernel(gate_up, weight)
+    return kernel(gate_up, weight, weight_scales, swiglu_limit, out=out)
 
 
 def _grouped_mxfp8_projection_kernel(
@@ -2744,6 +2829,59 @@ def _select_mv(
 # Some mv choices depend on which GEMMs replay a tuned BLAS solution
 # (gluon._gemv_a16w16_filter): choose again once that changes.
 on_hipblaslt_replay_change(_select_mv.cache_clear)
+
+
+# Most rows mm hands mv (the decode kernels' row bound).
+_MV_MAX_M = 16
+
+
+def _warm_rowcta_bf16_gemv(x: torch.Tensor, weight: torch.Tensor) -> None:
+    """Compile, during startup kernel warmup, every gfx950 row-CTA GEMV
+    binary ``mm`` can route ``weight``'s rows to.
+
+    ``mm`` sends a single row of a measured shape
+    (``prefers_gluon_rowcta_bf16_gemv_gfx950``), and rows that ``mv``'s
+    selection gives the row-CTA GEMV, to that GEMV. Startup forwards and
+    captured graphs need not run those row counts (an eager MTP draft step
+    that accepted nothing projects one row), so warming them on any GEMM that
+    meets the weight keeps compilation out of serving. Like the other BF16
+    warms, it does nothing outside
+    :func:`~tokenspeed_kernel.ops.tuning.kernel_warmup`, while the current
+    stream is capturing, off gfx950, or for a weight none of whose rows go
+    there.
+
+    Args:
+        x: Activations of the encountered GEMM; only their dtype is used.
+        weight: ``[N, K]`` weight of the encountered GEMM.
+    """
+    if not is_warming_up() or not current_platform().is_cdna4:
+        return
+    if (
+        x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or weight.ndim != 2
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    row_counts = _rowcta_row_counts(*weight.shape)
+    if row_counts:
+        compile_gluon_rowcta_bf16_gemv_gfx950(weight.detach(), row_counts)
+
+
+@lru_cache(maxsize=None)
+def _rowcta_row_counts(n: int, k: int) -> tuple[int, ...]:
+    """Row counts ``mm`` routes to the gfx950 row-CTA GEMV for contiguous,
+    aligned BF16 rows of an ``[N, K]`` weight (``_use_mv``)."""
+    rowcta = KernelRegistry.get().get_impl("gluon_rowcta_bf16_gemv_gfx950")
+    return tuple(
+        m
+        for m in range(1, _MV_MAX_M + 1)
+        if (m >= 2 or prefers_gluon_rowcta_bf16_gemv_gfx950(n, k))
+        and _select_mv(m, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True)
+        is rowcta
+    )
 
 
 def _use_mv(
@@ -3703,6 +3841,7 @@ def linear_attnres_partials(
 
 if _platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.decode_gemv import (
+        compile_gluon_rowcta_bf16_gemv_gfx950,
         prefers_gluon_rowcta_bf16_gemv_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
@@ -3744,6 +3883,13 @@ else:
 
     def prefers_gluon_rowcta_bf16_gemv_gfx950(n: int, k: int) -> bool:
         return False
+
+    def compile_gluon_rowcta_bf16_gemv_gfx950(
+        weight: torch.Tensor, row_counts: tuple[int, ...]
+    ) -> None:
+        raise ImportError(
+            "compile_gluon_rowcta_bf16_gemv_gfx950 requires tokenspeed-kernel-amd"
+        )
 
 
 # FP8 storage dtypes served by the w8a8 projection branch (matches the

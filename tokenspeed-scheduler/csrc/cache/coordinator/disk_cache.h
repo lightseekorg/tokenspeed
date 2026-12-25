@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -39,7 +40,6 @@
 #include "cache/coordinator/admission_types.h"
 #include "cache/coordinator/cache_evictor.h"
 #include "cache/coordinator/cache_store.h"
-#include "cache/coordinator/gds_disk_eviction.h"
 #include "cache/coordinator/prefix_prober.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
@@ -47,20 +47,20 @@
 
 namespace tokenspeed {
 
+class GdsDiskEvictionIndex;
+
 class DiskCache {
 public:
-    DiskCache(CacheStore& store, CacheEvictor& evictor, AdmissionHistory& history, const PrefixProber& prober)
-        : store_{store}, evictor_{evictor}, history_{history}, prober_{prober} {
-        if (store_.UsesGds()) {
-            ConfigureEviction();
-        }
-    }
-    ~DiskCache() { store_.Boundaries().SetDiskGdsObserver({}); }
-    void ConfigureEviction();
+    DiskCache(CacheStore& store, CacheEvictor& evictor, AdmissionHistory& history, const PrefixProber& prober);
+    ~DiskCache();
     DiskCache(const DiskCache&) = delete;
     DiskCache& operator=(const DiskCache&) = delete;
     DiskCache(DiskCache&&) = delete;
     DiskCache& operator=(DiskCache&&) = delete;
+
+    // Binds or clears the synchronous Disk GDS eviction index and its
+    // BoundaryTree observer to match store_.UsesGds().
+    void ConfigureEviction();
 
     // Whether there is a Disk tier at all.
     bool HasPool() const { return store_.DiskPool() != nullptr; }
@@ -105,8 +105,8 @@ public:
     std::int32_t NumFreeLcmBlocks() const {
         return store_.DiskPool() == nullptr ? 0 : store_.DiskPool()->NumEmptyLcmBlocks();
     }
-    std::size_t GdsTrackedLeaves() const noexcept { return gds_eviction_.TrackedLeaves(); }
-    std::size_t GdsHeapSize() const noexcept { return gds_eviction_.HeapSize(); }
+    std::size_t GdsTrackedLeaves() const noexcept;
+    std::size_t GdsHeapSize() const noexcept;
     // The keys of the prompt's prefix up to its max_tokens the Disk holds:
     // every group's page keys and the keys of each published tail the
     // prompt's own tokens reach. A prefetch's Host-suffix probe takes them as
@@ -118,7 +118,7 @@ private:
     CacheEvictor& evictor_;
     AdmissionHistory& history_;
     const PrefixProber& prober_;
-    GdsDiskEvictionIndex gds_eviction_{store_};
+    std::unique_ptr<GdsDiskEvictionIndex> gds_eviction_;
 };
 
 }  // namespace tokenspeed

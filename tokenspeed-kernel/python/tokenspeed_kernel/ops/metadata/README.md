@@ -82,6 +82,14 @@ each of the request's entries; a block-causal draft's entry `e` of `n` gets
 `n - 1 - e` fewer tokens. CUDA runs one Triton launch for both; other devices
 run a clamp and a copy or subtraction.
 
+## Causal window slots
+
+`causal_window_slots` maps each query row's last `window` tokens to cache slots
+through its request's page table, for a sliding-window read that takes explicit
+slots. A `k`-token verify passes request lengths; prefill rows pass their own
+lengths and page-table rows. AMD GPUs run one Triton launch with one program per
+row; other devices run the same integer arithmetic as tensor ops.
+
 ## Decode tables and write locations
 
 `prepare_decode_tables` refreshes page tables and write locations once per batch.
@@ -123,3 +131,13 @@ only for changed owners. Decode rows retain their committed lengths. Each
 upload owns its pinned source until the asynchronous copy completes.
 Engram reads the raw IDs for lookbacks and hashes. The same operation writes
 the bounded IDs used by the embedding to separate storage.
+
+## Eagle chain draft step
+
+`advance_draft_chain_step` ends one Eagle chain draft step in one launch: it
+writes the step's ids (mapped through `hot_token_ids` when the draft has its
+own vocabulary) into the verify window's column and, before another step,
+moves every request's draft position and draft sequence length one token on.
+CUDA and ROCm run one Triton kernel over the requests; the column, the batch
+and whether a step follows are runtime arguments. Other devices run the copy
+and the two adds it replaces.
