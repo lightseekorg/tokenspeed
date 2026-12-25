@@ -79,7 +79,7 @@ jobs:
           unset SBATCH_GPUS_PER_NODE SLURM_GPUS_PER_NODE
           export TS_CI_ARTIFACT_ROOT="$HOME/tokenspeed-native-library-slurm"
           export TS_CI_CACHE_DIR="$HOME/tokenspeed-native-library-cache"
-          container_image="${CONTAINER_IMAGE:-ghcr.io/lightseekorg/tokenspeed-runner:cu134-torch-2.14.0-flashinfer-0.7.8@sha256:ad8d12e2723de0ab12038a94c7cdc9f7be5092cc9df9e8ca46d9a36369964af1}"
+          container_image="${CONTAINER_IMAGE:-ghcr.io/lightseekorg/tokenspeed-runner:ci-validation-cu134-arm64-51777791301-1@sha256:a07b7d8e8efec03476e1ac51e5bbdefa96d570c644824fc194c3d46e586c035d}"
           [[ "$container_image" =~ ^ghcr\.io/lightseekorg/tokenspeed-runner:[A-Za-z0-9_][A-Za-z0-9._-]{0,127}@sha256:[0-9a-f]{64}$ ]] || {
             echo "container_image must be an immutable ghcr.io/lightseekorg/tokenspeed-runner image" >&2
             exit 2
