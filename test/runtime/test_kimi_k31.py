@@ -1157,6 +1157,13 @@ def test_k31_layers_take_the_attention_iris_state(
         "prepare_communication_runtime",
         lambda self, max_num_tokens: True,
     )
+    # The decode top-k workspaces are sized on the device; this test binds state only.
+    sized = []
+    monkeypatch.setattr(
+        kimi_k31.KimiK31ForConditionalGeneration,
+        "_prepare_decode_topk_workspaces",
+        lambda self, max_num_tokens: sized.append(max_num_tokens),
+    )
     attention = object.__new__(kimi_k31.KimiK31SparseMLAAttention)
     other = SimpleNamespace()
     state = object()
@@ -1178,6 +1185,7 @@ def test_k31_layers_take_the_attention_iris_state(
     assert model.prepare_communication_runtime(8192) is True
     assert attention.topk_iris_state is state
     assert not hasattr(other, "topk_iris_state")
+    assert sized == [8192]
 
 
 @requires_gpu
