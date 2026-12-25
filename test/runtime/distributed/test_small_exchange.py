@@ -24,7 +24,8 @@
 calls that fit the prepared capacity run the backend's LL exchange, a rank's
 unaligned or strided operands staged locally; larger and uneven calls keep
 NCCL. Both must move every bit unchanged, eager and under CUDA graph replay
-with new inputs; the NCCL-only switch keeps NCCL.
+with new inputs; the NCCL-only switch keeps NCCL. A score gather with its
+query rider past the float capacity takes one-hop calls of the rows that fit.
 """
 
 import gc
@@ -68,6 +69,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         all_gather_float_words_single,
         all_gather_single,
         all_to_all_single,
+        prepare_score_gather,
         prepare_small_exchange,
     )
     from tokenspeed.runtime.distributed.process_group_manager import (
@@ -199,6 +201,60 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             if fits:
                 expected[expected == -1] = 0x7FFFFFFF
             assert torch.equal(out, expected)
+
+        # A score gather with its query rider: one call within the float
+        # capacity, two calls of fitting rows up to twice it, NCCL past
+        # that; bits as NCCL's.
+        def score_gather(rows: int, seed: int):
+            rider = torch.randint(0, 255, (rows, 48), dtype=torch.uint8, device=device)
+            local, run = prepare_score_gather(
+                (rows, 128), torch.float32, rider, group, rider
+            )
+            generator = torch.Generator(device=device).manual_seed(seed + rank)
+            local.copy_(torch.randn(local.shape, device=device, generator=generator))
+            return local, rider, run
+
+        def expect_gathered(local, rider, scores, heads) -> None:
+            want = torch.empty((degree, *local.shape), device=device)
+            nccl.all_gather_single(want.flatten(), local, group)
+            want_heads = torch.empty(
+                (degree, *rider.shape), dtype=torch.uint8, device=device
+            )
+            nccl.all_gather_single(want_heads.flatten(), rider, group)
+            assert torch.equal(scores, want) and torch.equal(heads, want_heads)
+
+        row_bytes = 128 * 4 + 48
+        fitting = _CAP // row_bytes
+        twice = 2 * fitting
+        for rows, seed, ll in (
+            (16, 140, 1),
+            (fitting, 150, 1),
+            (fitting + 1, 160, 2),
+            (twice, 165, 2),
+            (twice + 1, 170, 0),
+        ):
+            local, rider, run = score_gather(rows, seed)
+            before, before_ll = float_calls(), calls()
+            scores, heads = run()
+            assert float_calls() == before + ll and calls() == before_ll
+            expect_gathered(local, rider, scores, heads)
+        local, rider, run = score_gather(twice, 180)
+        run()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            scores, heads = run()
+        for seed in (190, 200):
+            generator = torch.Generator(device=device).manual_seed(seed + rank)
+            local.copy_(torch.randn(local.shape, device=device, generator=generator))
+            rider.random_(0, 255)
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize()
+            expect_gathered(local, rider, scores, heads)
+        dist.barrier()
+        graph.reset()
 
         # Graph replays of the exchange with new inputs.
         payload = _bits(1024, 80 + rank, device)

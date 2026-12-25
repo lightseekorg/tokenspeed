@@ -1021,13 +1021,17 @@ class AutoBackend(CommBackend):
     ) -> tuple[torch.Tensor, ScoreGather]:
         state = self._small_exchanges.get(group)
         rows, width = shape
-        score_bytes = rows * width * dtype.itemsize
+        row_score_bytes = width * dtype.itemsize
+        row_bytes = row_score_bytes + (0 if query is None else query.shape[1])
+        # Two one-hop calls beat NCCL's gather (-30% at 8.75 MiB, 8 ranks); three lose.
         if (
             state is None
             or query is None
+            or rows == 0
             or query.shape[1] % 16
-            or score_bytes % 16
-            or not state.serves(score_bytes + query.nbytes, floats=True)
+            or row_score_bytes % 16
+            or not state.serves(row_bytes, floats=True)
+            or rows > 2 * (state.float_cap_bytes // row_bytes)
         ):
             return super().prepare_score_gather(shape, dtype, like, group, query)
 
@@ -1036,13 +1040,27 @@ class AutoBackend(CommBackend):
         )
 
         local = like.new_empty(shape, dtype=dtype)
+        # Rows one call carries; a larger gather takes two one-hop calls.
+        chunk = min(rows, state.float_cap_bytes // row_bytes)
 
         def gather():
             scores = local.new_empty((len(group), *shape))
             heads = query.new_empty((rows, len(group), query.shape[1]))
-            cute_dsl_ll_all_gather_with_query(
-                state, local, _aligned(query), scores, heads
-            )
+            aligned = _aligned(query)
+            if chunk == rows:
+                cute_dsl_ll_all_gather_with_query(state, local, aligned, scores, heads)
+                return scores, heads.transpose(0, 1)
+            for start in range(0, rows, chunk):
+                stop = min(rows, start + chunk)
+                landed = local.new_empty((len(group), stop - start, width))
+                cute_dsl_ll_all_gather_with_query(
+                    state,
+                    local[start:stop],
+                    aligned[start:stop],
+                    landed,
+                    heads[start:stop],
+                )
+                scores[:, start:stop].copy_(landed)
             return scores, heads.transpose(0, 1)
 
         return local, gather
