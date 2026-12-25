@@ -61,8 +61,9 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 __all__ = ["merge_all_ranks", "merge_proton_viztracer", "main"]
 

@@ -564,7 +564,7 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         else:
             # Find the quant_scheme
-            scheme = self._get_scheme_from_parts(  # type: ignore
+            scheme = self._get_scheme_from_parts(  # type: ignore[call-arg]
                 weight_quant=weight_quant,
                 input_quant=input_quant,
             )

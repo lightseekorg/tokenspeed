@@ -500,15 +500,15 @@ def get_config(
                 if _is_speculators_dspark_config(raw):
                     return _convert_speculators_dspark_config(raw), True
                 return raw, False
-        except FileNotFoundError:
+        except FileNotFoundError as error:
             raise RuntimeError(
                 f"Config file not found in {model}. Please check the path."
-            )
-        except json.JSONDecodeError:
+            ) from error
+        except json.JSONDecodeError as error:
             raise RuntimeError(
                 f"Failed to decode JSON from config file in {model}. "
                 "Please ensure the file is valid JSON."
-            )
+            ) from error
 
     config = None
     raw_config = None
@@ -874,7 +874,7 @@ def _wrap_deepseek_tokenizer(
     # changes Engram's compressed token map and therefore its n-gram hashes.
     tokenizer_vocab_size = len(tokenizer)
 
-    class _DeepseekTokenizer(tokenizer.__class__):  # type: ignore
+    class _DeepseekTokenizer(tokenizer.__class__):  # type: ignore[valid-type]
         def apply_chat_template(
             self,
             messages: list[dict[str, Any]],

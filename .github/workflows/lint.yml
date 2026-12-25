@@ -90,7 +90,7 @@ jobs:
 
       - name: Install pre-commit hook
         run: |
-          python -m pip install pre-commit ruff "nanobind>=3.1.0" tokenspeed-spdlog==1.17.0
+          python -m pip install pre-commit "ruff==0.17.0" "nanobind>=3.1.0" tokenspeed-spdlog==1.17.0
           pre-commit install
 
       - name: Linting
@@ -98,16 +98,13 @@ jobs:
           SKIP: ${{ needs.changes.outputs.pre_commit_skip }}
         run: pre-commit run --all-files
 
-      - name: Lint runtime Python with ruff
-        run: |
-          python -m ruff check \
-            --select F401,F841,F821,F823,F811,F541,TID251,UP035,UP006,UP007,UP045 \
-            python/tokenspeed/runtime
+      - name: Lint Python with ruff
+        run: python -m ruff check .
 
       - name: Check release orchestration
         run: |
           python -m pip install "pytest>=9" packaging cryptography pyyaml
-          python -m pytest -q test/ci_system/test_weekly_release.py test/ci_system/test_engine_release.py test/ci_system/test_nightly_release.py
+          python -m pytest -q test/ci_system/test_repository_invariants.py test/ci_system/test_weekly_release.py test/ci_system/test_engine_release.py test/ci_system/test_nightly_release.py
 
       - name: Check CI path filter and MI450 report digest
         run: python -m pytest -q test/ci_system/test_ci_path_filter.py test/ci_system/test_mi450_sim_report_digest.py
@@ -120,7 +117,6 @@ jobs:
 
       - name: Lint scheduler Python and file starts
         run: |
-          python -m ruff check tokenspeed-scheduler
           python -m pytest -q tokenspeed-scheduler/tests/test_check_cpp_architecture.py
           python - <<'PY'
           import subprocess
@@ -129,23 +125,15 @@ jobs:
           suffixes = {".py", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}
           files = subprocess.check_output(["git", "ls-files", "tokenspeed-scheduler"], text=True).splitlines()
           blank_starts = []
-          relative_imports = []
           for name in files:
               path = Path(name)
               if path.suffix in suffixes and path.read_bytes().startswith((b"\n", b"\r\n")):
                   blank_starts.append(name)
-              if path.suffix == ".py":
-                  for line_no, line in enumerate(path.read_text().splitlines(), 1):
-                      if line.startswith(("from .", "import .")):
-                          relative_imports.append(f"{name}:{line_no}: {line}")
 
-          errors = []
           if blank_starts:
-              errors.append("files must not start with a blank line:\n" + "\n".join(blank_starts))
-          if relative_imports:
-              errors.append("scheduler Python must use absolute imports:\n" + "\n".join(relative_imports))
-          if errors:
-              raise SystemExit("\n\n".join(errors))
+              raise SystemExit(
+                  "files must not start with a blank line:\n" + "\n".join(blank_starts)
+              )
           PY
 
   scheduler-cpp:

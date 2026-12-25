@@ -94,6 +94,23 @@ runai = ["runai-model-streamer>=0.16.1"]
 [tool.setuptools.packages.find]
 include = ["tokenspeed*"]
 
+[tool.ruff]
+extend = "../ruff.toml"
+
+[tool.ruff.lint]
+extend-select = [
+    "F401",
+    "F811",
+    "F821",
+    "F823",
+    "F841",
+    "F541",
+    "UP006",
+    "UP007",
+    "UP035",
+    "UP045",
+]
+
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "triton" = { msg = "Use tokenspeed_triton instead." }
 "torch.compile" = { msg = "Write the fused kernel directly in Triton instead." }

@@ -607,7 +607,7 @@ class Release:
                             REPO,
                             "--failed",
                         )
-                    except subprocess.CalledProcessError:
+                    except subprocess.CalledProcessError as error:
                         current = api(f"actions/runs/{record['id']}")
                         if (
                             current["run_attempt"] <= retry["attempt"]
@@ -615,7 +615,7 @@ class Release:
                         ):
                             raise RuntimeError(
                                 "CI retry outcome is unknown; inspect the recorded run"
-                            )
+                            ) from error
                     retry["requested"] = True
                     self.save()
                 elif not retry["requested"]:
