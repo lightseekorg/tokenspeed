@@ -616,13 +616,14 @@ def _count_digits(hist, keys, mask, shift):
 def _radix_digits(hist_smem, keys, live, topk, num_warps: gl.constexpr):
     # Resolve the threshold key of the topk smallest live keys, 8 bits at a
     # time, stopping once the bucket holding the topk-th key is taken whole.
-    # Returns the threshold's resolved high bits, their shift, and how many
-    # keys equal to them are taken.
+    # Returns the threshold's resolved high bits, their shift, the number
+    # of ties to keep and the total number of winners.
     hist = hist_smem.slice(0, 256)
     _count_digits(hist, keys, live, 24)
     digit, before, bucket, total = _pick_digit(hist, topk, 256, num_warps)
     prefix = digit.to(gl.uint32)
-    remaining = gl.minimum(total, topk) - before
+    selected = gl.minimum(total, topk)
+    remaining = selected - before
     shift = gl.to_tensor(24).to(gl.uint32)
     for p in gl.static_range(1, 4):
         if bucket > remaining:
@@ -638,7 +639,7 @@ def _radix_digits(hist_smem, keys, live, topk, num_warps: gl.constexpr):
             prefix = (prefix << 8) | digit.to(gl.uint32)
             remaining -= before
             shift = gl.to_tensor(24 - 8 * p).to(gl.uint32)
-    return prefix, shift, remaining
+    return prefix, shift, remaining, selected
 
 
 @gluon.jit
@@ -922,6 +923,16 @@ def gluon_qsa_block_topk_select_gfx950(
     # Columns are 32-bit; the row fits the descriptor's 32-bit byte range.
     row_desc = cdna4.buffer.make_buffer_descriptor(row_ptr, n_cols * 4)
 
+    if n_cols <= TOPK:
+        # Every eligible score fits. Write its ID from the front and each
+        # skipped column's padding from the back, covering the output once.
+        cols = gl.arange(0, TOPK, layout=out_layout)
+        keep = _chunk_scores(row_desc, 0, cols, n_cols) >= _FP32_LOWEST
+        kept = gl.cumsum(keep.to(gl.int32), axis=0)
+        pos = gl.where(keep, kept - 1, TOPK - 1 - cols + kept)
+        gl.store(out_row + pos, gl.where(keep, cols, -1))
+        return
+
     smem_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     # The group histogram's BINS bins, then eight 256-bin histograms for the
     # 8-bit radix passes. The lists hold LIST_CAP entries and 64 spare slots
@@ -941,7 +952,11 @@ def gluon_qsa_block_topk_select_gfx950(
     )
     group_hist = hist_smem.slice(0, BINS)
 
-    if CHUNKED:
+    direct = n_cols <= CAP
+    if direct:
+        # The whole row fits in the tile used to rank candidates.
+        listed = gl.to_tensor(0)
+    elif CHUNKED:
         if n_cols > chunk_min_cols:
             # The chunk starts reuse the group histogram's storage.
             listed = _list_chunk_candidates(
@@ -991,24 +1006,33 @@ def gluon_qsa_block_topk_select_gfx950(
         )
 
     if listed <= LIST_CAP:
-        # 3. Resolve the threshold on the list.
+        # 3. Rank the row directly or use the compacted candidate list.
         shape: gl.constexpr = [THREADS, LIST_VEC]
-        keys = _select_key(
-            list_scores.reshape(shape).load(list_layout).to(gl.float32, bitcast=True)
-        )
         list_lane = gl.arange(0, THREADS, layout=gl.SliceLayout(1, list_layout))
         index = (
             list_lane[:, None] * LIST_VEC
             + gl.arange(0, LIST_VEC, layout=gl.SliceLayout(0, list_layout))[None, :]
         )
-        live = index < listed
-        prefix, shift, remaining = _radix_digits(
+        if direct:
+            ids = index
+            values = _chunk_scores(row_desc, 0, index, n_cols)
+            live = values >= _FP32_LOWEST
+        else:
+            ids = list_cols.reshape(shape).load(list_layout)
+            values = (
+                list_scores.reshape(shape)
+                .load(list_layout)
+                .to(gl.float32, bitcast=True)
+            )
+            live = index < listed
+        keys = _select_key(values)
+        prefix, shift, remaining, selected = _radix_digits(
             hist_smem.slice(GROUP_REGION, 8 * 256), keys, live, TOPK, num_warps
         )
         # 4. Write the selection in column order.
         _write_selected(
             out_row,
-            list_cols.reshape(shape).load(list_layout),
+            ids,
             keys >> shift,
             live,
             prefix,
@@ -1017,7 +1041,6 @@ def gluon_qsa_block_topk_select_gfx950(
             0,
             num_warps,
         )
-        selected = gl.minimum(listed, TOPK)
     else:
         selected = _select_full_rows(
             out_row,
@@ -1318,6 +1341,13 @@ def _span_bytes(tensor: torch.Tensor) -> int:
     return (span + 1) * tensor.element_size()
 
 
+def _head_dim_pad(head_dim: int) -> int:
+    # The MFMA reduces 32 elements per step; padded dims load zeros. The
+    # scorer and the streamed prefix rescoring share it, so rescored
+    # suffixes extend the stored prefixes of the same FP32 scores.
+    return max(32, triton.next_power_of_2(head_dim))
+
+
 def _launch_block_scores(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -1386,8 +1416,7 @@ def _launch_block_scores(
         NUM_HEADS=num_heads,
         HEADS_PAD=heads_pad,
         HEAD_DIM=head_dim,
-        # The MFMA reduces 32 elements per step; padded dims load zeros.
-        HEAD_DIM_PAD=max(32, triton.next_power_of_2(head_dim)),
+        HEAD_DIM_PAD=_head_dim_pad(head_dim),
         BLOCK_Q=block_q,
         BLOCK_N=_SCORE_BLOCK_N,
         NUM_STAGES=_SCORE_STAGES,
@@ -1832,6 +1861,8 @@ def gluon_qsa_block_topk_stream_gfx950(
                 cdna4.buffer_store(
                     refined.to(gl.uint16), ptr, start + cols, mask=start + cols < size
                 )
+            # Orders the refined prefixes stored through ptr before their
+            # reloads through desc below; each lane reloads only its own.
             gl.barrier()
             cut, left, _, _ = _prefix_threshold(suffix_hist, None, desc, size, TOPK, W)
         written = gl.to_tensor(0)
@@ -1944,7 +1975,7 @@ def launch_gluon_qsa_block_topk_stream_gfx950(
                 HEADS=query.shape[1],
                 HEADS_PAD=tile["heads_pad"],
                 DIM=query.shape[2],
-                DIM_PAD=max(32, triton.next_power_of_2(query.shape[2])),
+                DIM_PAD=_head_dim_pad(query.shape[2]),
                 TOPK=block_topk,
                 GROUP=min(_SELECT_LIST // block_topk, _SELECT_MAX_GROUP),
                 CAP=_SELECT_LIST,

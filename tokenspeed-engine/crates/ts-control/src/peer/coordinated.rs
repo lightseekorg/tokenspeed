@@ -303,6 +303,11 @@ impl Control {
         self.admission = false;
         self.known.clear();
         self.rediscover.clear();
+        // Drop unpinned soft offers and queued proposals so a late Release
+        // during KV sleep cannot reopen a soft record into Phase::Closing
+        // after memory_drained() already observed active_count() == 0.
+        self.offers.clear_soft();
+        self.proposals.clear();
         for a in self.attempts.values_mut() {
             a.invalidate();
         }

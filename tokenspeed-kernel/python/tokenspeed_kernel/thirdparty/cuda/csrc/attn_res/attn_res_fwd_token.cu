@@ -1587,6 +1587,311 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) rows_gather_kernel(
 #endif
 }
 
+// Multicasts a row's slices of this thread into every rank's copy, its -0.0 halves cleared for the Lamport poll.
+__device__ __forceinline__ void multicast_row(long long row_multicast, const int (&column)[SLICES],
+                                              const Row& row, bool even_lane) {
+#pragma unroll
+  for (int si = 0; si < SLICES - 1; si++) {
+    store_multicast(row_multicast + column[si] * 2,
+                    clear_negative_zero(*reinterpret_cast<const uint4*>(&row.pair[si * 4])));
+  }
+  const uint4 tail = pair_tail(*reinterpret_cast<const uint2*>(&row.pair[12]));
+  if (even_lane) store_multicast(row_multicast + column[SLICES - 1] * 2, clear_negative_zero(tail));
+}
+
+// The mailbox junction with row owners: only the owner of a consecutive share mixes its rows, and every rank collects them.
+template <int N, bool HAS_DELTA>
+__global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_owned_kernel(
+    const bf16_t* __restrict__ partial, bf16_t* recv, const long long* __restrict__ recv_peers,
+    bf16_t* gather, long long gather_multicast, int rank, int T, int recv_rows,
+    const bf16_t* __restrict__ block_res, bf16_t* __restrict__ layer_res,
+    const bf16_t* __restrict__ res_w, const bf16_t* __restrict__ rms_w,
+    bf16_t* __restrict__ output, int block_stride_m, int block_stride_r, float rms_eps,
+    const bf16_t* __restrict__ output_norm_weight, float output_norm_eps, bf16_t* reduced,
+    const long long* __restrict__ column_peers, bf16_t* column_rows, bf16_t* __restrict__ columns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
+  static_assert(N >= 1 && N <= 12);
+  constexpr int THREADS = JUNCTION_THREADS;
+  constexpr int NUM_GROUPS = (N + GROUP - 1) / GROUP;
+  __shared__ Exchange exchange;
+  extern __shared__ __align__(16) char staged[];
+  auto slot = [&](int n) { return Slot<THREADS>{staged + n * Slot<THREADS>::BYTES}; };
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int comp_wid = tid >> 5;
+  const int group = comp_wid >= 4 ? 1 : 0;
+  const int thread_in_group = tid & (THREADS_PER_GROUP - 1);
+  const bool even_lane = (lane & 1) == 0;
+  int column[SLICES];
+#pragma unroll
+  for (int si = 0; si < SLICES; si++) {
+    column[si] = slice_column(si, group, thread_in_group);
+  }
+  // Rank r owns the consecutive rows [r * share, ...), its residual rows at layer_res.
+  const int share = (T + JUNCTION_RANKS - 1) / JUNCTION_RANKS;
+  const int first_row = rank * share < T ? rank * share : T;
+  const int owned = T - first_row < share ? T - first_row : share;
+
+  float q[PAIRS * 2];
+  {
+    const Row rms = load_row(rms_w, column);
+    const Row res = load_row(res_w, column);
+#pragma unroll
+    for (int p = 0; p < PAIRS; p++) {
+      float2 product = float2_mul_ftz(widen(rms.pair[p]), widen(res.pair[p]));
+      q[2 * p] = product.x;
+      q[2 * p + 1] = product.y;
+    }
+  }
+  const Row out_weight = load_row(output_norm_weight, column);
+  float eps_cache;
+  asm volatile("mov.b32 %0, %1;" : "=f"(eps_cache) : "f"(rms_eps));
+
+  constexpr int STAGED = HAS_DELTA ? N : N - 1;
+  auto arm = [&]() {
+    if (tid == 0) {
+#pragma unroll
+      for (int g = 0; g < NUM_GROUPS; g++) {
+        const int last = N - g * GROUP < GROUP ? N : (g + 1) * GROUP;
+        const int rows = (last < STAGED ? last : STAGED) - g * GROUP;
+        mbarrier_arm(&exchange.loaded[g], rows * Slot<THREADS>::BYTES);
+      }
+      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+  };
+  auto stage = [&](int local) {
+    if (tid < 32) {
+      const int token = first_row + local;
+      for (int copy = lane; copy < 4 * STAGED; copy += 32) {
+        const int n = copy >> 2;
+        const int piece = copy & 3;
+        const bf16_t* row = n < N - 1 ? block_res + static_cast<long long>(token) * block_stride_m +
+                                            static_cast<long long>(n) * block_stride_r
+                                      : layer_res + static_cast<long long>(local) * H;
+        slot(n).stage(row, piece, slice_column(piece, 0, 0), &exchange.loaded[n / GROUP]);
+      }
+    }
+  };
+
+  arm();
+  cudaGridDependencySynchronize();
+  // Dependents launch only once every CTA here triggered, so all of this grid is resident first.
+  cudaTriggerProgrammaticLaunchCompletion();
+  if (static_cast<int>(blockIdx.x) < owned) stage(blockIdx.x);
+
+  const int threads = gridDim.x * THREADS;
+  const int thread = blockIdx.x * THREADS + tid;
+  // Publish every partial fragment into its row owner's receive slot for this rank.
+  const int fragments = T * ROW_FRAGMENTS;
+  for (int base = thread; base < fragments; base += PUBLISH_DEPTH * threads) {
+    uint4 value[PUBLISH_DEPTH];
+#pragma unroll
+    for (int k = 0; k < PUBLISH_DEPTH; k++) {
+      const int i = base + k * threads;
+      if (i < fragments) value[k] = reinterpret_cast<const uint4*>(partial)[i];
+    }
+#pragma unroll
+    for (int k = 0; k < PUBLISH_DEPTH; k++) {
+      const int i = base + k * threads;
+      if (i < fragments) {
+        const int token = i / ROW_FRAGMENTS;
+        const int fragment = i - token * ROW_FRAGMENTS;
+        const int owner = token / share;
+        const long long offset =
+            static_cast<long long>(rank * recv_rows + token - owner * share) * H + fragment * 8;
+        store_peer(recv_peers[owner] + offset * 2, clear_negative_zero(value[k]));
+      }
+    }
+  }
+  // Reduce every owned fragment in rank order into this rank's Lamport row of it.
+  const long long slot_stride = static_cast<long long>(recv_rows) * H;
+  for (int i = thread; i < owned * ROW_FRAGMENTS; i += threads) {
+    const int local = i / ROW_FRAGMENTS;
+    const int fragment = i - local * ROW_FRAGMENTS;
+    bf16_t* mailbox = recv + static_cast<long long>(local) * H + fragment * 8;
+    uint4 value[JUNCTION_RANKS];
+    bool pending = true;
+    while (pending) {
+      pending = false;
+#pragma unroll
+      for (int r = 0; r < JUNCTION_RANKS; r++) {
+        value[r] = load_volatile(mailbox + r * slot_stride);
+        pending |= has_negative_zero(value[r]);
+      }
+    }
+    float sum[8] = {};
+#pragma unroll
+    for (int r = 0; r < JUNCTION_RANKS; r++) {
+      const uint32_t* words = reinterpret_cast<const uint32_t*>(&value[r]);
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const float2 x = widen(words[j]);
+        sum[2 * j] = add_rn(sum[2 * j], x.x);
+        sum[2 * j + 1] = add_rn(sum[2 * j + 1], x.y);
+      }
+    }
+    uint4 total;
+    uint32_t* words = reinterpret_cast<uint32_t*>(&total);
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const __nv_bfloat162 pair = __floats2bfloat162_rn(sum[2 * j], sum[2 * j + 1]);
+      words[j] = clear_negative_zero(*reinterpret_cast<const uint32_t*>(&pair));
+    }
+    *reinterpret_cast<uint4*>(reduced + static_cast<long long>(local) * H + fragment * 8) = total;
+#pragma unroll
+    for (int r = 0; r < JUNCTION_RANKS; r++) {
+      *reinterpret_cast<uint4*>(mailbox + r * slot_stride) =
+          make_uint4(LAMPORT_EMPTY, LAMPORT_EMPTY, LAMPORT_EMPTY, LAMPORT_EMPTY);
+    }
+  }
+  // The owner mixes and multicasts each of its rows.
+  for (int local = blockIdx.x; local < owned; local += gridDim.x) {
+    if (local != static_cast<int>(blockIdx.x)) {
+      __syncthreads();
+      arm();
+      stage(local);
+    }
+    const Row update = poll_row(reduced + static_cast<long long>(local) * H, column);
+    const Row result = mix_staged_row<N, HAS_DELTA>(exchange, staged, update,
+                                                    layer_res + static_cast<long long>(local) * H,
+                                                    column, q, out_weight, eps_cache, output_norm_eps);
+    const long long row = first_row + local;
+    if (column_peers != nullptr) {
+      const Row residual = HAS_DELTA ? slot(N - 1).read(tid) : update;
+#pragma unroll
+      for (int si = 0; si < SLICES; si++) {
+        const int block = column[si] / COLUMN_BLOCK;
+        const long long address =
+            column_peers[block] + (row * COLUMN_BLOCK + column[si] - block * COLUMN_BLOCK) * 2;
+        if (si < SLICES - 1) {
+          store_peer(address,
+                     clear_negative_zero(*reinterpret_cast<const uint4*>(&residual.pair[si * 4])));
+        } else {
+          const uint2 tail = *reinterpret_cast<const uint2*>(&residual.pair[12]);
+          asm volatile("st.global.v2.u32 [%0], {%1,%2};" ::"l"(address),
+                       "r"(clear_negative_zero(tail.x)), "r"(clear_negative_zero(tail.y))
+                       : "memory");
+        }
+      }
+    }
+    multicast_row(gather_multicast + row * H * 2, column, result, even_lane);
+  }
+  // Every rank collects every mixed row, and its column block of the residual.
+  for (int token = blockIdx.x; token < T; token += gridDim.x) {
+    if (column_peers != nullptr && tid < COLUMN_BLOCK / 8) {
+      bf16_t* mailbox = column_rows + static_cast<long long>(token) * COLUMN_BLOCK + tid * 8;
+      uint4 value = load_volatile(mailbox);
+      while (has_negative_zero(value)) value = load_volatile(mailbox);
+      *reinterpret_cast<uint4*>(mailbox) =
+          make_uint4(LAMPORT_EMPTY, LAMPORT_EMPTY, LAMPORT_EMPTY, LAMPORT_EMPTY);
+      *reinterpret_cast<uint4*>(columns + static_cast<long long>(token) * COLUMN_BLOCK + tid * 8) = value;
+    }
+    const Row mixed = poll_row(gather + static_cast<long long>(token) * H, column);
+    store_row(output + static_cast<long long>(token) * H, column, mixed);
+  }
+#endif
+}
+
+// Every rank's consecutive owned rows of a T-row tensor, multicast by their owner and collected by every rank.
+__global__ void __launch_bounds__(JUNCTION_THREADS) owned_rows_gather_kernel(
+    const bf16_t* __restrict__ owned_rows, bf16_t* gather, long long gather_multicast, int rank,
+    int T, bf16_t* __restrict__ output) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
+  const int tid = threadIdx.x;
+  const int comp_wid = tid >> 5;
+  const int group = comp_wid >= 4 ? 1 : 0;
+  const int thread_in_group = tid & (THREADS_PER_GROUP - 1);
+  const bool even_lane = (tid & 1) == 0;
+  int column[SLICES];
+#pragma unroll
+  for (int si = 0; si < SLICES; si++) {
+    column[si] = slice_column(si, group, thread_in_group);
+  }
+  const int share = (T + JUNCTION_RANKS - 1) / JUNCTION_RANKS;
+  const int first_row = rank * share < T ? rank * share : T;
+  const int owned = T - first_row < share ? T - first_row : share;
+  cudaGridDependencySynchronize();
+  cudaTriggerProgrammaticLaunchCompletion();
+  for (int local = blockIdx.x; local < owned; local += gridDim.x) {
+    const Row row = load_row(owned_rows + static_cast<long long>(local) * H, column);
+    multicast_row(gather_multicast + static_cast<long long>(first_row + local) * H * 2, column, row,
+                  even_lane);
+  }
+  for (int token = blockIdx.x; token < T; token += gridDim.x) {
+    const Row row = poll_row(gather + static_cast<long long>(token) * H, column);
+    store_row(output + static_cast<long long>(token) * H, column, row);
+  }
+#endif
+}
+
+template <int N, bool HAS_DELTA>
+struct OwnedJunction {
+  static constexpr int SMEM_BYTES = N * Slot<JUNCTION_THREADS>::BYTES;
+
+  static auto kernel() { return attn_res_junction_owned_kernel<N, HAS_DELTA>; }
+
+  // CTAs device ``dev`` keeps resident at once, cached per device.
+  static cudaError_t resident_ctas(int dev, int* ctas) {
+    static int cached[64] = {};
+    if (dev >= 0 && dev < 64 && cached[dev] > 0) {
+      *ctas = cached[dev];
+      return cudaSuccess;
+    }
+    DeviceScope scope(dev);
+    cudaError_t status = scope.status();
+    if (status == cudaSuccess) {
+      status = cudaFuncSetAttribute(kernel(), cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    SMEM_BYTES);
+    }
+    int blocks = 0;
+    int num_sm = 0;
+    if (status == cudaSuccess) {
+      status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel(), JUNCTION_THREADS,
+                                                             SMEM_BYTES);
+    }
+    if (status == cudaSuccess) {
+      status = cudaDeviceGetAttribute(&num_sm, cudaDevAttrMultiProcessorCount, dev);
+    }
+    if (status != cudaSuccess) {
+      return status;
+    }
+    *ctas = blocks * num_sm;
+    if (dev >= 0 && dev < 64) {
+      cached[dev] = *ctas;
+    }
+    return cudaSuccess;
+  }
+
+  // Launches on the current device ``dev``: one CTA per row collected, at most a resident grid.
+  static cudaError_t launch(const JunctionArgs& a, bf16_t* reduced, const long long* column_peers,
+                            bf16_t* column_rows, bf16_t* columns, int dev, cudaStream_t stream,
+                            bool enable_pdl) {
+    int ctas = 0;
+    cudaError_t status = resident_ctas(dev, &ctas);
+    if (status != cudaSuccess) {
+      return status;
+    }
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(a.T < ctas ? a.T : ctas, 1, 1);
+    config.blockDim = dim3(JUNCTION_THREADS, 1, 1);
+    config.dynamicSmemBytes = SMEM_BYTES;
+    config.stream = stream;
+    cudaLaunchAttribute attrs[1];
+    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[0].val.programmaticStreamSerializationAllowed = 1;
+    config.attrs = attrs;
+    config.numAttrs = enable_pdl ? 1 : 0;
+    return cudaLaunchKernelEx(&config, kernel(), a.partial, a.recv, a.recv_peers, a.gather,
+                              a.gather_multicast, a.rank, a.T, a.recv_rows, a.block_residual,
+                              a.layer_residual, a.res_weight, a.rms_weight, a.output,
+                              a.block_stride_m, a.block_stride_r, a.rms_eps,
+                              a.output_norm_weight, a.rms_eps, reduced, column_peers, column_rows,
+                              columns);
+  }
+};
+
 template <int N, bool HAS_DELTA>
 struct RowsJunction {
   static constexpr int SMEM_BYTES = N * Slot<JUNCTION_THREADS>::BYTES;
@@ -1665,6 +1970,39 @@ cudaError_t run_attn_res_junction(const JunctionArgs& args, int N, bool has_delt
     status = decltype(variant)::launch(args, dev, stream, enable_pdl);
   });
   return status;
+}
+
+cudaError_t run_attn_res_junction_owned(const JunctionArgs& args, bf16_t* reduced,
+                                        const long long* column_peers, bf16_t* column_rows,
+                                        bf16_t* columns, int N, bool has_delta, int dev,
+                                        cudaStream_t stream, bool enable_pdl) {
+  cudaError_t status = cudaErrorInvalidValue;
+  attn_res_token::with_junction<attn_res_token::OwnedJunction>(N, has_delta, [&](auto variant) {
+    status = decltype(variant)::launch(args, reduced, column_peers, column_rows, columns, dev,
+                                       stream, enable_pdl);
+  });
+  return status;
+}
+
+cudaError_t run_owned_rows_gather(const bf16_t* owned, bf16_t* gather, long long gather_multicast,
+                                  int rank, int T, bf16_t* output, int dev, cudaStream_t stream,
+                                  bool enable_pdl) {
+  int ctas = 0;
+  const cudaError_t status = attn_res_token::OwnedJunction<1, true>::resident_ctas(dev, &ctas);
+  if (status != cudaSuccess) {
+    return status;
+  }
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(T < ctas ? T : ctas, 1, 1);
+  config.blockDim = dim3(attn_res_token::JUNCTION_THREADS, 1, 1);
+  config.stream = stream;
+  cudaLaunchAttribute attrs[1];
+  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[0].val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = attrs;
+  config.numAttrs = enable_pdl ? 1 : 0;
+  return cudaLaunchKernelEx(&config, attn_res_token::owned_rows_gather_kernel, owned, gather,
+                            gather_multicast, rank, T, output);
 }
 
 cudaError_t run_attn_res_rows_junction(const RowsJunctionArgs& args, int N, bool has_delta,
