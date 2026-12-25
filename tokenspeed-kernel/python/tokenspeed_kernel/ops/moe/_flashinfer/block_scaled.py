@@ -36,8 +36,14 @@ import torch
 from flashinfer import block_scale_interleave
 from flashinfer.fused_moe.core import get_w2_permute_indices_with_cache
 from tokenspeed_kernel.ops.communication.mailbox import MailboxTarget
+from tokenspeed_kernel.ops.moe import require_ue8m0_expert_scales
 from tokenspeed_kernel.ops.moe._flashinfer import route_tiles
 from tokenspeed_kernel.ops.moe._triton import block_scaled as _block_scaled
+from tokenspeed_kernel.ops.moe.block_scaled import (
+    block_scaled_moe_routes,
+    block_scaled_moe_routes_plan,
+    block_scaled_moe_routes_process_tensor,
+)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -47,8 +53,105 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.thirdparty.flashinfer.trtllm_block_scaled_bmm import (
     BlockScaleMode,
+    allocate_native_fc2_operand,
     load_block_scaled_bmm_module,
 )
+from tokenspeed_kernel.workspace import persistent_workspace_region
+
+
+def _prepare_mxfp8_moe(plan: dict, w: torch.nn.Module) -> None:
+    require_ue8m0_expert_scales(w)
+    routes = block_scaled_moe_routes_plan(
+        formats=("mxfp8", "mxfp8"),
+        hidden=w.w2_weight.shape[1],
+        intermediate=w.w2_weight.shape[2],
+        device=w.w2_weight.device,
+        solution="flashinfer_trtllm",
+    )
+    for role, tensor in (
+        ("w13_weight", w.w13_weight),
+        ("w13_scale", w.w13_weight_scale_inv),
+        ("w2_weight", w.w2_weight),
+        ("w2_scale", w.w2_weight_scale_inv),
+    ):
+        if role.startswith("w13_"):
+            # The expert loader stacks gate and up; SwiGLU reads adjacent pairs.
+            for expert in tensor.view(torch.uint8).unbind():
+                pairs = expert.unflatten(0, (2, -1)).transpose(0, 1)
+                expert.copy_(pairs.contiguous().view_as(expert))
+        block_scaled_moe_routes_process_tensor(routes, tensor, role=role)
+    plan["block_scaled_routes"] = routes
+
+
+@register_kernel(
+    "moe",
+    "apply",
+    name="flashinfer_trtllm_mxfp8_moe_apply",
+    solution="flashinfer_trtllm",
+    capability=CapabilityRequirement(
+        vendors=frozenset({"nvidia"}),
+        min_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 3),
+    ),
+    signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+    traits={
+        "weight_dtype": frozenset({"fp8"}),
+        "activation": frozenset({"silu", "swiglu"}),
+        "swiglu_form": frozenset({"standard"}),
+        "activation_clamped": frozenset({False}),
+        "routing_mode": frozenset({"precomputed_topk"}),
+        "supports_deferred_finalize": frozenset({False}),
+        "supports_ep": frozenset({True}),
+        "supports_all_to_all_ep": frozenset({False}),
+        "ispp_alignment": frozenset({256}),
+        "hidden_alignment": frozenset({256}),
+        "internal_activation_dtype": frozenset({"input"}),
+        "fp8_scale_block_shape": frozenset({(1, 32)}),
+        # Legacy FP8 plans can omit the scale block.
+        "problem_filter": frozenset({lambda traits: "fp8_scale_block_shape" in traits}),
+        "supports_bias": frozenset({False}),
+    },
+    priority=Priority.SPECIALIZED,
+    weight_preprocessor=_prepare_mxfp8_moe,
+)
+def flashinfer_trtllm_mxfp8_moe_apply(
+    plan: dict,
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    router_logits: torch.Tensor,
+    topk_weights: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
+    num_tokens_global: int | None = None,
+    max_num_tokens_per_gpu: int | None = None,
+    do_finalize: bool = True,
+    enable_pdl: bool = False,
+) -> torch.Tensor:
+    """Run this EP rank's expert contributions using the block-scaled route kernel."""
+    if not do_finalize:
+        raise ValueError("TRT-LLM MXFP8 experts finalize their routes")
+    if x.shape[0] == 0:
+        return x
+    return block_scaled_moe_routes(
+        plan["block_scaled_routes"],
+        x.contiguous(),
+        w.w13_weight,
+        w.w13_weight_scale_inv,
+        None,
+        None,
+        w.w2_weight,
+        w.w2_weight_scale_inv,
+        None,
+        None,
+        topk_weights.float().contiguous(),
+        topk_ids.contiguous(),
+        experts=w.num_experts,
+        expert_start=w.ep_rank * w.num_local_experts,
+        gate_cap=0.0,
+        up_cap=0.0,
+        zero_remote_routes=False,
+        fold_slots=True,
+        fold_into=None,
+    ).squeeze(1)
 
 
 def _block_scaled_bmm_tile(routes: int, experts: int) -> int:
@@ -85,7 +188,8 @@ def _block_scaled_bmm_launch(
 def _unit_scales(device: torch.device, experts: int) -> torch.Tensor:
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("run the batched expert GEMMs before graph capture")
-    return torch.ones(experts, device=device, dtype=torch.float32)
+    with persistent_workspace_region():
+        return torch.ones(experts, device=device, dtype=torch.float32)
 
 
 def flashinfer_trtllm_block_scaled_route_tensor(
@@ -112,6 +216,28 @@ def flashinfer_trtllm_block_scaled_route_tensor(
         if interleaved.numel() != data.numel():
             raise ValueError("block scales need 128-row and 4-column multiples")
         data.copy_(interleaved.view(data.shape))
+
+
+def _second_input(
+    capacity: int, width: int, nvfp4: bool, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """``_quantized_buffers`` of ``capacity`` rows, with storage for the padded
+    rows of ``allocate_native_fc2_operand`` in whole 128-row scale tiles."""
+    row_bytes = width // 2 if nvfp4 else width
+    rows = max(capacity, -(-1024 // row_bytes) * 128)
+    values, scales, amax = _block_scaled._quantized_buffers(rows, width, nvfp4, device)
+    return (
+        values[:capacity],
+        scales[:capacity],
+        None if amax is None else amax[:capacity],
+    )
+
+
+def _second_output(capacity: int, hidden: int, device: torch.device) -> torch.Tensor:
+    """``capacity`` BF16 rows, with the padding of ``allocate_native_fc2_operand``."""
+    return allocate_native_fc2_operand(capacity, hidden, torch.bfloat16, device)[
+        :capacity
+    ]
 
 
 @register_kernel(
@@ -247,7 +373,7 @@ def flashinfer_trtllm_block_scaled_moe_routes(
     # The SwiGLU rows stay in route order until the second GEMM's tiled rows
     # are gathered back over them, or folded per token.
     output = torch.empty((route_count, hidden), device=x.device, dtype=torch.bfloat16)
-    second, second_scale, second_amax = _block_scaled._quantized_buffers(
+    second, second_scale, second_amax = _second_input(
         capacity, intermediate, nvfp4[1], x.device
     )
     _block_scaled._swiglu_quantize_routes(
@@ -274,7 +400,7 @@ def flashinfer_trtllm_block_scaled_moe_routes(
     down = (
         gate_up
         if 2 * intermediate == hidden
-        else torch.empty((capacity, hidden), device=x.device, dtype=torch.bfloat16)
+        else _second_output(capacity, hidden, x.device)
     )
     module.block_scaled_bmm(
         second,

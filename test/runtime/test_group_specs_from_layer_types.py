@@ -29,6 +29,7 @@ from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import pytest
+from transformers import GlmMoeDsaConfig
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -135,6 +136,14 @@ class TestGroupSpecsFromLayerTypesTest:
         assert (specs[0].group_id) == ("full_attention")
         assert (specs[0].attn_kind) == ("full_history")
         assert (specs[0].sliding_window_tokens) is None
+
+    def test_glm_dsa_config_yields_single_full_history_group(self):
+        specs = _specs(
+            layer_types=GlmMoeDsaConfig(num_hidden_layers=2).layer_types,
+            sliding_window_tokens=None,
+            prefix_granularity=16,
+        )
+        assert [s.attn_kind for s in specs] == ["full_history"]
 
     def test_group_order_is_first_appearance(self):
         specs = _specs(

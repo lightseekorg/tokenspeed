@@ -147,6 +147,8 @@ change.
   what triggers retraction in each engine role, and the recovery protocol.
 * `docs/design/prefill-delay.md` — the fused prefill gate: attention-DP
   agreement, ALL/ANY windows, live admission watermarks, and resident progress.
+* `docs/design/adaptive-verify.md` — adaptive target query geometry, policy
+  feedback, and accepted-prefix semantics.
 * `docs/design/unified_path.md` — the unified decode path: one
   refresh-in-place metadata contract for eager and CUDA-graph decode, the
   padding contract, buffer sizing, and what stays graph-only.
@@ -180,6 +182,13 @@ change.
   same-repository branches receive repository secrets such as `HF_TOKEN`
   (higher Hugging Face rate limits), get the automated Claude code review, and
   run CI jobs that skip fork pull requests.
+* Open pull requests as drafts (`gh pr create --draft`) unless the change is
+  ready to merge: complete, self-reviewed, and passing the relevant tests you
+  can run locally. Per-commit GPU tests skip drafts, but every push to a ready
+  pull request starts them again.
+* Mark a draft ready (`gh pr ready`) only when no more changes are planned. If
+  it then needs more than a small fix, convert it back to a draft
+  (`gh pr ready --undo`) before pushing further iterations.
 
 ## Dependency boundaries
 
@@ -194,6 +203,8 @@ change.
   kernel interface.
 * Third-party kernel libraries belong under `tokenspeed-kernel`; avoid direct
   runtime dependencies or imports that bypass it.
+* Model Hub access belongs behind `tokenspeed.runtime.model_hub`; avoid direct
+  `huggingface_hub` imports elsewhere under `python/tokenspeed/`.
 * Runtime code (`python/tokenspeed/`) should dispatch kernels across hardware
   platforms through the `tokenspeed-kernel` registry (`select_kernel`,
   `KernelPlan.select()`, or the family-level ops built on them) rather than

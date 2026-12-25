@@ -33,7 +33,7 @@ from tokenspeed_kernel.signature import format_signatures
     solution="cute_dsl",
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     signatures=format_signatures("x", "dense", {torch.bfloat16}),
@@ -107,7 +107,7 @@ def cute_dsl_quantize_fp8_group128_packed(
     capability=CapabilityRequirement(
         vendors=frozenset({"nvidia"}),
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
     ),
     signatures=format_signatures("x", "dense", {torch.bfloat16}),
     priority=Priority.PERFORMANT,

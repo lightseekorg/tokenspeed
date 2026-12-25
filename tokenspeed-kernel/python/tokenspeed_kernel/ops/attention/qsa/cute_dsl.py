@@ -46,9 +46,6 @@ if _IS_NVIDIA_BLACKWELL:
         warmup as _warmup_sparse,
     )
     from tokenspeed_kernel.thirdparty.cute_dsl.qsa_stream_topk import (
-        _configuration,
-    )
-    from tokenspeed_kernel.thirdparty.cute_dsl.qsa_stream_topk import (
         kernel as _cute_dsl_qsa_stream_block_topk,
     )
     from tokenspeed_kernel.thirdparty.cute_dsl.qsa_stream_topk import (
@@ -57,6 +54,13 @@ if _IS_NVIDIA_BLACKWELL:
 
 _HEAD_DIM = 256
 _SELECTED_WIDTH = 2051
+_DECODE_Q_HEADS = frozenset({6, 12, 24})
+_DECODE_KV_HEADS = frozenset({1, 2, 4})
+_DECODE_HEADS_PER_KV = frozenset({3, 6, 12, 24})
+if _PLATFORM.arch_version == ArchVersion(10, 7):
+    # The extra head counts are for one full eight-column tile per KV head.
+    _DECODE_Q_HEADS |= {8, 16}
+    _DECODE_HEADS_PER_KV |= {8}
 
 
 def can_use_cute_dsl_tma_gather_qsa(
@@ -379,7 +383,11 @@ def can_use_cute_dsl_qwen4_exp_qsa_block_topk_geometry(
     queries_per_request: int | None,
     max_partial_bytes: int,
 ) -> bool:
-    """Check the tensor-independent stream geometry before graph planning."""
+    """Check geometry before graph planning, independently of the scratch budget.
+
+    Both key formats support grouped streaming with zero scratch. The caller's
+    budget affects algorithm selection once the actual keys are known.
+    """
     if not _IS_NVIDIA_BLACKWELL:
         return False
     if (
@@ -392,19 +400,10 @@ def can_use_cute_dsl_qwen4_exp_qsa_block_topk_geometry(
         or block_topk != 512
         or num_blocks % page_size
         or not 0 < num_blocks // page_size <= 2048
-        or queries_per_request is not None
-        and (queries_per_request < 1 or rows % queries_per_request)
     ):
         return False
-    return (
-        _configuration(
-            rows,
-            num_blocks,
-            queries_per_request,
-            max_partial_bytes,
-            _PLATFORM.sm_count,
-        )
-        is not None
+    return queries_per_request is None or (
+        queries_per_request > 0 and rows % queries_per_request == 0
     )
 
 
@@ -437,7 +436,10 @@ def _supported_stream_topk_tensors(
         return False
     if page_size != 64 or block_topk != 512 or not 0 < page_table.shape[1] <= 2048:
         return False
-    if query.dtype is not torch.bfloat16 or key_cache.dtype is not torch.bfloat16:
+    if query.dtype is not torch.bfloat16 or key_cache.dtype not in (
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+    ):
         return False
     if page_table.dtype is not torch.int32:
         return False
@@ -513,11 +515,11 @@ def _warmup_qsa_sparse_attention(q, k, v, selected, *, max_rows):
         or selected.ndim != 2
         or not q.is_cuda
         or any(tensor.device != q.device for tensor in (k, v, selected))
-        or q.shape[1] not in (6, 12, 24)
-        or k.shape[1] not in (1, 2, 4)
+        or q.shape[1] not in _DECODE_Q_HEADS
+        or k.shape[1] not in _DECODE_KV_HEADS
         or k.shape[0] < 2
-        or q.shape[1] <= k.shape[1]
         or q.shape[1] % k.shape[1]
+        or q.shape[1] // k.shape[1] not in _DECODE_HEADS_PER_KV
         or q.shape[2] != _HEAD_DIM
         or k.shape[2] != _HEAD_DIM
         or v.shape != k.shape
@@ -549,7 +551,7 @@ def can_use_cute_dsl_qwen4_exp_qsa_block_topk(
 
     Args:
         query: Candidate BF16 query tensor shaped ``[rows, 4, 128]``.
-        key_cache: Candidate contiguous BF16 key cache shaped
+        key_cache: Candidate contiguous BF16 or E4M3 key cache shaped
             ``[slots, 1, 128]``.
         page_table: Candidate int32 page table with contiguous columns.
         request_indices: Candidate contiguous request id per query row.
@@ -605,7 +607,7 @@ def cute_dsl_qwen4_exp_qsa_block_topk(
 
     Args:
         query: Aligned BF16 queries shaped ``[rows, 4, 128]``.
-        key_cache: Contiguous BF16 keys shaped ``[slots, 1, 128]``.
+        key_cache: Contiguous BF16 or E4M3 keys shaped ``[slots, 1, 128]``.
         page_table: Aligned int32 physical pages shaped ``[requests, max_pages]``
             with contiguous columns and a runtime row stride.
         request_indices: Int32 or int64 request id per query row.
@@ -652,8 +654,9 @@ if _IS_NVIDIA_BLACKWELL:
             {
                 format_signature(
                     query=dense_tensor_format(torch.bfloat16),
-                    key_cache=dense_tensor_format(torch.bfloat16),
-                ),
+                    key_cache=dense_tensor_format(dtype),
+                )
+                for dtype in (torch.bfloat16, torch.float8_e4m3fn)
             }
         ),
         traits={
@@ -685,7 +688,8 @@ def cute_dsl_blackwell_qsa_sparse_attention(
 
     Args:
         q: BF16 query tensor shaped [tokens, query_heads, 256], with 6,
-            12 or 24 query heads, divisible by the KV-head count.
+            12 or 24 query heads, divisible by the KV-head count. SM107
+            also supports 8 Q / 1 KV and 16 Q / 2 KV heads.
         k_cache: BF16 or FP8 E4M3 key cache shaped [slots, kv_heads, 256],
             with 1, 2 or 4 KV heads.
         v_cache: Value cache with the same shape and dtype as k_cache.
@@ -1008,8 +1012,9 @@ if _IS_NVIDIA_BLACKWELL:
             }
         ),
         traits={
-            "num_q_heads": frozenset({6, 12, 24}),
-            "num_kv_heads": frozenset({1, 2, 4}),
+            "num_q_heads": _DECODE_Q_HEADS,
+            "num_kv_heads": _DECODE_KV_HEADS,
+            "q_heads_per_kv": _DECODE_HEADS_PER_KV,
             "head_dim": frozenset({_HEAD_DIM}),
             "value_head_dim": frozenset({_HEAD_DIM}),
             "selected_width": frozenset({_SELECTED_WIDTH}),

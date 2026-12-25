@@ -51,6 +51,7 @@ struct SchedulerTestAccess {
         scheduler.findRequest(id)->submitted_at_ -= std::chrono::seconds(seconds);
     }
     static CacheCoordinator& Coordinator(Scheduler& scheduler) { return scheduler.coordinator_; }
+    static const CacheCoordinator& Coordinator(const Scheduler& scheduler) { return scheduler.coordinator_; }
     static StorageTransferManager& Storage(Scheduler& scheduler) { return *scheduler.storage_transfers_; }
     static const BlockPool& Pool(const Scheduler& scheduler) { return scheduler.block_pool_; }
     static BlockPool& Pool(Scheduler& scheduler) { return scheduler.block_pool_; }
@@ -58,7 +59,7 @@ struct SchedulerTestAccess {
     // publication before the coordinator notifies the event sink.
     static void RegisterKvEventPages(Scheduler& scheduler, Request& request, std::span<const std::string> hashes,
                                      std::int32_t first_page) {
-        scheduler.registerKvEventPrefixPages(request, hashes, first_page, static_cast<std::int32_t>(hashes.size()));
+        scheduler.kv_events_.RegisterPrefixPages(request, hashes, first_page, static_cast<std::int32_t>(hashes.size()));
     }
     static void RecordAdmittedPages(Scheduler& scheduler, ExecutionPlan& plan, const AdmissionResult& result) {
         scheduler.recordAdmittedPages(plan, result);

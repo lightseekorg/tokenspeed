@@ -57,9 +57,10 @@ from tokenspeed.runtime.utils import get_colorful_logger
 if TYPE_CHECKING:
     from torch import device, nn
     from torch.distributed import ProcessGroup
-    from transformers import PretrainedConfig
 
+    from tokenspeed.runtime.cache.host_storage import HostL2Allocator
     from tokenspeed.runtime.configs.model_config import AttentionArch, ModelConfig
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -99,6 +100,11 @@ __all__ = [
     "PostModelInitHook",
     "register_post_model_init_hook",
     "get_post_model_init_hooks",
+    "register_host_l2_allocator",
+    "create_host_l2_allocator",
+    "PostProfileReserveHook",
+    "register_post_profile_reserve_hook",
+    "get_post_profile_reserve_hooks",
     "PeerHostRegionPlanner",
     "register_peer_host_region_planner",
     "get_peer_host_region_planner",
@@ -295,6 +301,69 @@ def get_post_model_init_hooks() -> tuple[PostModelInitHook, ...]:
     """Return an immutable snapshot of the hooks in deterministic name order."""
     return tuple(
         _POST_MODEL_INIT_HOOKS[name] for name in sorted(_POST_MODEL_INIT_HOOKS)
+    )
+
+
+HostL2AllocatorFactory = Callable[["ServerArgs"], "HostL2Allocator | None"]
+_HOST_L2_ALLOCATORS: dict[str, HostL2AllocatorFactory] = {}
+
+
+def register_host_l2_allocator(
+    device: str, factory: HostL2AllocatorFactory, *, override: bool = False
+) -> None:
+    """Register a local Host L2 factory that runs before device initialization.
+
+    Select the same allocator type or None on every rank from launch arguments
+    alone. Report a missing local pool from available_bytes via OSError.
+    """
+    _put(
+        _HOST_L2_ALLOCATORS,
+        device,
+        factory,
+        kind="Host L2 allocator",
+        override=override,
+    )
+
+
+def create_host_l2_allocator(server_args: ServerArgs) -> HostL2Allocator | None:
+    """A missing factory or a factory returning None selects the built-in allocator."""
+    factory = _HOST_L2_ALLOCATORS.get(server_args.device)
+    return factory(server_args) if factory is not None else None
+
+
+PostProfileReserveHook = Callable[["ServerArgs", int], int]
+_POST_PROFILE_RESERVE_HOOKS: dict[str, PostProfileReserveHook] = {}
+
+
+def register_post_profile_reserve_hook(name: str, hook: PostProfileReserveHook) -> None:
+    """Register a synchronous callback returning extra post-profile bytes to reserve."""
+    if not name or name != name.strip():
+        raise ValueError(
+            "Post-profile reserve hook name must be nonempty without surrounding whitespace"
+        )
+    if not callable(hook):
+        raise TypeError("Post-profile reserve hook must be callable")
+    for target in (hook, hook.__call__):
+        if (
+            inspect.iscoroutinefunction(target)
+            or inspect.isasyncgenfunction(target)
+            or inspect.isgeneratorfunction(target)
+        ):
+            raise TypeError("Post-profile reserve hook must be synchronous")
+    _put(
+        _POST_PROFILE_RESERVE_HOOKS,
+        name,
+        hook,
+        kind="post_profile_reserve",
+        override=False,
+    )
+
+
+def get_post_profile_reserve_hooks() -> tuple[tuple[str, PostProfileReserveHook], ...]:
+    """Return an immutable snapshot of (name, hook) pairs in deterministic name order."""
+    return tuple(
+        (name, _POST_PROFILE_RESERVE_HOOKS[name])
+        for name in sorted(_POST_PROFILE_RESERVE_HOOKS)
     )
 
 

@@ -151,7 +151,6 @@ private:
     };
     template <bool TrackStats>
     KvEventBatch applyMutationsImpl(std::span<const KvEventMutation> mutations, ApplyStats* stats);
-    KvEventBatch applyMutationsForTest(std::span<const KvEventMutation> mutations, ApplyStats& stats);
 
     struct Node {
         std::uint64_t hash{0};

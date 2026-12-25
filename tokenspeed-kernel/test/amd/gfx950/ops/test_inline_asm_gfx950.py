@@ -601,6 +601,7 @@ def _dsa_persistent_topk():
     constexprs = dict(
         out_stride=2048, page_size=64, q_len_per_req=1, IS_DECODE=True,
         EMIT_POSITIONS=False, TOPK=2048, BLOCK_N=sparse_mla._PERSISTENT_BLOCK_N,
+        FLASHINFER_TIES=False,
     )  # fmt: skip
     return _compile_gfx950(
         sparse_mla._dsa_persistent_radix_topk_kernel,
@@ -930,6 +931,13 @@ INLINE_ASM = {
         "reuses the tagged poll's lane selection and ordered stuck-record stores",
         "a Gluon ballot (wave vote) op that links no extern library",
     ),
+    "_poll_mixed": (
+        _MONO + "mailbox:_poll_mixed",
+        "a loop of uncached loads of tagged pairs and zero-sentinel words that"
+        " retries only the late lanes",
+        "a volatile load that a loop keeps, a Gluon ballot (wave vote) op, and"
+        " a not-equal poll",
+    ),
     "code_pointer": (
         _MONO + "code_warm:code_pointer",
         "reads the program counter (s_getpc_b64)",
@@ -954,6 +962,16 @@ INLINE_ASM = {
         _MONO + "muse_spark.moe_experts:_ballot_slots2",
         "the picks' slots by lane reads and ballots (128 picks)",
         "compiler lowering matching the measured asm code size",
+    ),
+    "_ballot_slots_bits": (
+        _MONO + "muse_spark.moe_experts:_ballot_slots_bits",
+        "the picks' slots by id-bit ballots and lane masks (8 rows, 64 picks)",
+        "compiler lowering matching the measured asm code size",
+    ),
+    "_slot_expert_ballot": (
+        _MONO + "muse_spark.moe_experts:_slot_expert_ballot",
+        "a slot's expert by a ballot, s_ff1 and v_readlane (8 rows)",
+        "a Gluon ballot (wave vote) op and a lane read at a scalar lane",
     ),
     # The Kimi-K3 MoE tail's two empty type bridges (no instruction).
     "wave_pending": (

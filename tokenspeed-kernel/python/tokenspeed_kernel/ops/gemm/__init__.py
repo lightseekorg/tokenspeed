@@ -167,6 +167,8 @@ __all__ = [
     "prepare_mxfp8_weight_scales",
     "prepare_shuffled_mxfp8_weight_scales",
     "prepare_mxfp8_decode_weight",
+    "mxfp8_decode_warmup",
+    "mxfp8_decode_warmup_rows",
     "prepare_nvfp4_a16_weights",
 ]
 
@@ -728,6 +730,17 @@ def _mm_traits(
         "out_inner_stride_one": out is None or out.stride(-1) == 1,
         "pdl_enabled": enable_pdl,
     }
+    if (
+        quant == "mxfp8"
+        and block_size is not None
+        and tuple(block_size) == (1, 32)
+        and current_platform().is_cdna4
+    ):
+        traits["value_rows_aligned_16"] = (
+            (online_contiguous_a or (A.data_ptr() % 16 == 0 and A.stride(0) % 16 == 0))
+            and B.data_ptr() % 16 == 0
+            and B.stride(0) % 16 == 0
+        )
     if quant == "fp8" or (
         quant == "mxfp8" and block_size is not None and tuple(block_size) == (128, 128)
     ):
@@ -5313,6 +5326,8 @@ if has_flashinfer_mxfp8():
     )
 from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
     MXFP4_LINEAR_MFMA_LAYOUT,
+    mxfp8_decode_warmup,
+    mxfp8_decode_warmup_rows,
     prepare_mxfp4_linear_mfma_weight,
     warm_gluon_gemv_a16w16,
     warm_gluon_mm_a16w16_decode,

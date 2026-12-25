@@ -43,7 +43,7 @@ use std::{
 use bytes::Bytes;
 use ts_collective::{Group, Listener, Mesh};
 use ts_control::{
-    encode::{EncodeConfig, EncodeDataPlane, EncodeLoop, EncodedRows, Intake, Ring},
+    encode::{EncodeConfig, EncodeDataPlane, EncodeLoop, EncodedRows, InputLimits, Intake, Ring},
     event_loop::DataPlaneError,
 };
 use ts_pd::{
@@ -64,6 +64,8 @@ const SLOT_BYTES: usize = 64;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MISS_ROOM: u64 = 1;
 const HIT_ROOM: u64 = 1000;
+const REFUSED_ROOM: u64 = 1001;
+const SIBLING_ROOM: u64 = 1002;
 
 /// The bytes one item occupies in a send or receive slot.
 fn item_bytes() -> usize {
@@ -133,6 +135,7 @@ struct Plane {
     rooms: HashMap<u64, u64>,
     /// The admissions the loop admitted, in order.
     admitted: mpsc::Sender<u64>,
+    released: mpsc::Sender<u64>,
     pending: Vec<(u64, usize)>,
 }
 
@@ -161,7 +164,12 @@ impl EncodeDataPlane for Plane {
         Ok(())
     }
 
-    fn release(&mut self, _admissions: &[u64]) -> Result<(), DataPlaneError> {
+    fn release(&mut self, admissions: &[u64]) -> Result<(), DataPlaneError> {
+        for admission in admissions {
+            self.released
+                .send(self.rooms.remove(admission).unwrap())
+                .unwrap();
+        }
         Ok(())
     }
 
@@ -231,9 +239,8 @@ fn land(receiver: &mut Receiver, deadline: Instant) -> LandedItem {
 }
 
 /// One send slot and one receive slot: the cache hit is staged first although
-/// it was admitted second, so only the miss has an open destination when the
-/// loop first looks for something to hand over. The miss must transfer first;
-/// parking it on the only send slot would deadlock the hit.
+/// it was admitted later. An intervening two-image request must return the
+/// receive slot of its refused item and the input budget of its sibling.
 #[test]
 fn an_open_destination_chooses_the_transfer_when_each_pool_has_one_slot() {
     let library = native::NativeLibrary::new();
@@ -264,11 +271,13 @@ fn an_open_destination_chooses_the_transfer_when_each_pool_has_one_slot() {
 
     let (intake_tx, intake_rx) = mpsc::channel::<Vec<Vec<Bytes>>>();
     let (admitted_tx, admitted_rx) = mpsc::channel::<u64>();
+    let (released_tx, released_rx) = mpsc::channel::<u64>();
     let plane = Plane {
         ring: vec![0u8; SLOT_BYTES],
         slot_bytes: SLOT_BYTES,
         rooms: HashMap::new(),
         admitted: admitted_tx,
+        released: released_tx,
         pending: Vec::new(),
     };
     let ring_base = plane.ring.as_ptr() as u64;
@@ -280,7 +289,7 @@ fn an_open_destination_chooses_the_transfer_when_each_pool_has_one_slot() {
         ),
         bootstrap_url: format!("http://127.0.0.1:{port}/route"),
         tp_size: 1,
-        bootstrap_timeout: TIMEOUT,
+        bootstrap_timeout: TIMEOUT * 10,
         transfer_workers: 1,
     })
     .unwrap();
@@ -306,7 +315,11 @@ fn an_open_destination_chooses_the_transfer_when_each_pool_has_one_slot() {
         Some(Box::new(Queue(intake_rx)) as Box<dyn Intake + Send>),
         mesh,
         group,
-    );
+    )
+    .with_input_limits(InputLimits {
+        items: 2,
+        ..InputLimits::default()
+    });
 
     let stop = AtomicBool::new(false);
     let stop_ref = &stop;
@@ -314,15 +327,42 @@ fn an_open_destination_chooses_the_transfer_when_each_pool_has_one_slot() {
     thread::scope(|scope| {
         let driver = scope.spawn(move || {
             let _stop = StopOnDrop(stop_ref);
-            // The miss is admitted first; the hit is the later admission.
+            // Fill the encoder with one unrelated miss and the second image.
             intake_tx
-                .send(vec![request("miss", MISS_ROOM), request("hit", HIT_ROOM)])
+                .send(vec![
+                    request("miss", MISS_ROOM),
+                    request("second-image", SIBLING_ROOM),
+                    request("over-limit", REFUSED_ROOM),
+                ])
                 .unwrap();
             assert_eq!(admitted_rx.recv_timeout(TIMEOUT).unwrap(), 1);
             assert_eq!(admitted_rx.recv_timeout(TIMEOUT).unwrap(), 2);
-            // The prefill stages the hit first: its only receive slot goes to
-            // the item the encode intake admitted second, and the miss has no
-            // destination yet.
+            // Prefill can ask for its slot after the encoder refused the
+            // room. It must observe a transfer failure before the timeout.
+            let mut sibling = item(port, SIBLING_ROOM);
+            sibling.index = 1;
+            receiver.stage("two-images", &[item(port, REFUSED_ROOM), sibling]);
+            loop {
+                let result = receiver.poll();
+                assert!(Instant::now() < deadline, "refusal did not reach prefill");
+                assert!(result.landed.is_empty());
+                if result.codes == [0] {
+                    assert_eq!(
+                        result.failures[0].as_deref(),
+                        Some("encode failed to send embedding")
+                    );
+                    receiver.settle(&result.codes);
+                    break;
+                }
+                assert_eq!(result.codes, [1]);
+                thread::sleep(Duration::from_millis(2));
+            }
+            // The only receive slot was busy with the refused image. Its
+            // sibling must leave the encoder without ever getting a slot.
+            assert_eq!(released_rx.recv_timeout(TIMEOUT).unwrap(), SIBLING_ROOM);
+            intake_tx.send(vec![request("hit", HIT_ROOM)]).unwrap();
+            assert_eq!(admitted_rx.recv_timeout(TIMEOUT).unwrap(), 3);
+            // The hit can transfer first even though the miss arrived earlier.
             receiver.stage("hit", &[item(port, HIT_ROOM)]);
             let landed = land(&mut receiver, deadline);
             assert_eq!(

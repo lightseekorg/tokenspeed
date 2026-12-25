@@ -182,7 +182,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
             self.generation += 1
             events.append(("rebind", self.generation, target, draft))
 
-        def capture_graphs(self, *, entries, observer):
+        def capture_graphs(self, *, entries, observer, prefill_archive=None):
             events.append(("capture", self.generation, entries))
             if entries is None:
                 raise FinalCapture
@@ -239,7 +239,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
     monkeypatch.setattr(
         prefill_graph,
         "check_rank_uniform_prefill_plan",
-        lambda owner, server_args: events.append(("plan-check",)),
+        lambda owner, server_args, prefill_archive: events.append(("plan-check",)),
     )
     monkeypatch.setattr(device, "probe_arena_floor", lambda *args, **kwargs: 1)
     monkeypatch.setattr(
@@ -308,6 +308,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
             kv_transfer_builder=functools.partial(build_host_peer, outbox=None),
             peer_outbox=None,
             shared_l2_handle=None,
+            host_l2_allocator=None,
         )
     # Once, before tuning and capture, only where the checkpoint declares the contract.
     assert events.count(("plan-check",)) == int(declares_padded_replay)
@@ -993,8 +994,8 @@ def test_a_peer_pins_the_retracted_endpoints_only_behind_their_commit(wire_ops):
 
     assert trace[:3] == [
         ("fold", {"state": [[30, 1]]}, "execution-stream"),
-        ("commit recorded", "execution-stream"),
         "stores",
+        ("commit recorded", "execution-stream"),
     ]
     assert handle.poll_cache_results() == []
     committed = True
@@ -1004,6 +1005,86 @@ def test_a_peer_pins_the_retracted_endpoints_only_behind_their_commit(wire_ops):
         "op_id": 11,
     }
     assert handle.poll_cache_results() == []
+
+
+def test_state_commit_fence_orders_behind_copy_cache_pages_without_forward(wire_ops):
+    """A copies-only plan carrying ``state_commit_fence`` (such as lone-request
+    compaction with peers) records the fence on ``execution_stream`` strictly
+    after ``copy_cache_pages`` — which orders ``execution_stream`` behind the
+    D2D copy — and emits ``StateCommitDoneEvent`` with no forward and no L2
+    executor, on both the CUDA-event fallback and the host-signal lane."""
+    # Fallback CUDA-event path with L2 disabled (host_cache_executor=None).
+    trace: list = []
+    committed = False
+
+    class _Event:
+        def record(self, stream):
+            trace.append(("commit recorded", stream))
+
+        def query(self):
+            return committed
+
+    plan = _plan(
+        pages_to_copy={"kv": [(44, 13)]},
+        pages_to_zero=[7],
+        state_commit_fence=19,
+    )
+    handle = _handle(
+        trace,
+        host_cache_executor=None,
+        fence_l2_transfers_before_forward=False,
+    )
+    handle._executor.device_module = SimpleNamespace(Event=_Event)
+    handle._executor.copy_cache_pages = lambda copies: trace.append(
+        ("copy", {g: pairs.tolist() for g, pairs in copies.items()})
+    )
+    handle._executor.zero_cache_pages = lambda pages: trace.append(
+        ("zero", dict(pages))
+    )
+
+    assert _execute(handle, plan, None) is None
+    assert trace == [
+        ("copy", {"kv": [[44, 13]]}),
+        ("commit recorded", "execution-stream"),
+        ("zero", {"kv": [7]}),
+    ]
+    assert handle.poll_cache_results() == []
+    committed = True
+    [ack] = handle.poll_cache_results()
+    assert scheduler_utils_module.cache_event_to_payload(ack) == {
+        "kind": "StateCommitDoneEvent",
+        "op_id": 19,
+    }
+    assert handle.poll_cache_results() == []
+
+    # HostSignalEmitter cache-lane path.
+    lane_trace: list = []
+    emitter = SimpleNamespace(
+        cache_lanes=True,
+        emit_cache_op=lambda lane, kind, op_ids, *, stream: lane_trace.append(
+            ("emit", lane, kind, list(op_ids), stream)
+        ),
+    )
+    lane_handle = _handle(
+        lane_trace,
+        host_cache_executor=None,
+        fence_l2_transfers_before_forward=False,
+    )
+    lane_handle._signal_emitter = emitter
+    lane_handle._executor.copy_cache_pages = lambda copies: lane_trace.append(
+        ("copy", {g: pairs.tolist() for g, pairs in copies.items()})
+    )
+    lane_handle._executor.zero_cache_pages = lambda pages: lane_trace.append(
+        ("zero", dict(pages))
+    )
+
+    assert _execute(lane_handle, plan, None) is None
+    assert lane_trace == [
+        ("copy", {"kv": [[44, 13]]}),
+        ("emit", 2, "StateCommitDoneEvent", [19], "execution-stream"),
+        ("zero", {"kv": [7]}),
+    ]
+    assert lane_handle.poll_cache_results() == []
 
 
 def test_a_victims_slot_regranted_in_the_same_plan_is_read_behind_the_fence(
@@ -2817,6 +2898,7 @@ def test_communication_owner_release_failure(
     monkeypatch.setattr(torch.random, "fork_rng", lambda **kw: nullcontext())
     votes = []
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
     monkeypatch.setattr(
         "tokenspeed.runtime.distributed.process_group_manager.process_group_manager",
@@ -2851,7 +2933,11 @@ def test_communication_owner_release_failure(
         unregister_comm_lifecycle_owner(owner)
 
 
-def test_communication_owner_multiple_failures():
+def test_communication_owner_multiple_failures(monkeypatch, caplog):
+    from tokenspeed.runtime.execution import device as device_module
+
+    monkeypatch.setattr(device_module.logger, "handlers", [caplog.handler])
+    caplog.set_level("INFO", logger=device_module.logger.name)
     trace = []
     handle = _projection_handle(trace, trace.append)
 
@@ -2877,6 +2963,16 @@ def test_communication_owner_multiple_failures():
                 transition()
             assert [str(error) for error in exc.value.exceptions] == ["first", "second"]
         assert trace == ["dispose"]
+        messages = [m for m in caplog.messages if "memory resume rank=" in m]
+        for stage in (
+            "owner[0].SimpleNamespace",
+            "owner[1].SimpleNamespace",
+            "owner_agreement",
+        ):
+            events = [m for m in messages if f"pid={os.getpid()} stage={stage} " in m]
+            assert len(events) == 2
+            assert events[0].endswith(" start")
+            assert "end success=False elapsed_ms=" in events[1]
     finally:
         for owner in owners:
             unregister_comm_lifecycle_owner(owner)

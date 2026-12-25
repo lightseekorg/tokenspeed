@@ -190,6 +190,9 @@ Beam heading). Keep them when you edit this list. -->
   from the base checkpoint.
 - <a id="glm-5-3-flash"></a>[GLM-5.3-Flash](glm-5-3-flash.md): Serve on NVIDIA
   or AMD with MTP and optional multimodal requests.
+- <a id="glm-5-4"></a>[GLM-5.4](glm-5-4.md): Serve the MXFP8 checkpoint
+  with native MTP on four B300 GPUs using attention DP4 and MegaMoE EP4,
+  or on eight AMD GPUs.
 
 ### gpt-oss
 
@@ -244,7 +247,7 @@ Beam heading). Keep them when you edit this list. -->
 To adapt a command to your deployment, change its settings in the following
 order:
 
-1. Set the model ID, trust policy, tokenizer mode, and served model name.
+1. Set the model ID, trust policy, and served model name.
 2. Set the context length and KV cache dtype.
 3. Set tensor, data, and expert parallelism to match the node topology.
 4. Set the scheduler budgets: `--chunked-prefill-size`, `--max-num-seqs`, and

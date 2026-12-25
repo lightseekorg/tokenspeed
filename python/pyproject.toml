@@ -44,31 +44,22 @@ dependencies = [
     "compressed-tensors",
     "dill",
     "einops",
-    "fastapi",
+    "fastapi>=0.165.2",
     "hf_transfer",
     "httpx",
     "huggingface_hub",
-    "modelscope",
     "msgspec",
     "ninja",
     "numpy",
-    "openai>=2.24.1",
-    "openai-harmony",
-    "opentelemetry-api<1.46",
-    "orjson",
     "packaging",
-    "partial-json-parser",
-    "peft",
     "pillow",
     # Weighted histogram updates use internals covered by the reporter tests.
-    "prometheus-client>=0.26.0,<0.27",
+    "prometheus-client>=0.27.0",
     "psutil",
-    "pybind11",
     "pydantic",
     "py-spy",
     "pytest>=9",
     "pytest-asyncio",
-    "python-multipart",
     "pyzmq",
     "requests",
     "setproctitle",
@@ -77,12 +68,10 @@ dependencies = [
     "torchvision",
     "tokenspeed-kernel>=0.1.5.dev0",
     "tokenspeed-engine>=0.1.1.dev0",
-    "tokenspeed-smg==1.17.1.post20261217",
-    "tokenspeed-smg-grpc-proto==0.8.0.post20261217",
-    "tokenspeed-smg-grpc-servicer==0.18.1.post20261217",
+    "tokenspeed-smg==1.18.0.post20261224",
     "tokenspeed-xgrammar==0.2.9.post20261125",
     "tqdm",
-    "transformers==5.12.0",
+    "transformers>=5.12.0",
     "uv",
     "uvicorn",
     "viztracer",
@@ -97,11 +86,13 @@ ts = "tokenspeed.cli:main"
 
 [project.optional-dependencies]
 ascend-memory-saver = ["tokenspeed-torch-memory-saver-npu==0.1.7.post20261203"]
+modelscope = ["modelscope"]
 runai = ["runai-model-streamer>=0.16.1"]
 
 [tool.setuptools.packages.find]
 include = ["tokenspeed*"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
+"huggingface_hub" = { msg = "Use tokenspeed.runtime.model_hub instead." }
 "triton" = { msg = "Use tokenspeed_triton instead." }
 "torch.compile" = { msg = "Write the fused kernel directly in Triton instead." }

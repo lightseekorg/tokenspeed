@@ -51,7 +51,7 @@ use ts_control::{
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, SlotMoves},
     event_loop::{
         DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, PrefillDelay, Ranks, SpeculativeLanding, Subsystems,
+        LoopError, PrefillDelay, Ranks, ResumeWatch, SpeculativeLanding, Subsystems,
     },
     grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     ingress::{Admission, IngressLimits, LogprobServability},
@@ -366,6 +366,8 @@ type ExecutedPlan = (usize, Vec<String>, Vec<CacheOpView>);
 /// One prefill row as a rank ran it: its plan's index, its request and the
 /// prefix it started behind.
 type PrefillRow = (usize, String, i32);
+type ResumeObservations =
+    std::sync::mpsc::Sender<(usize, std::sync::mpsc::Receiver<Option<&'static str>>)>;
 
 /// Stands in for the device: results are ready when the forward returns,
 /// and a cache op is acknowledged once, on the first poll after it ran or
@@ -441,6 +443,7 @@ struct FakeDevice {
     fail_memory_release: bool,
     /// Inject a device error after wake was admitted.
     fail_memory_resume: bool,
+    resume_observations: Option<ResumeObservations>,
     /// Count prerequisite checks while a queued load yields to cache I/O.
     weight_load_checks: Arc<AtomicUsize>,
     /// EPLB: this rank's EP rank, which skews the load it counts.
@@ -1375,6 +1378,13 @@ impl DataPlane for FakeDevice {
         Ok((!self.fail_weight_update, "reloaded".to_owned()))
     }
 
+    fn watch_memory_resume(&self, rank: usize) -> Option<ResumeWatch> {
+        let observations = self.resume_observations.as_ref()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        observations.send((rank, rx)).unwrap();
+        Some(tx)
+    }
+
     fn resume_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError> {
         self.device_ops
             .lock()
@@ -2229,6 +2239,7 @@ struct Setup {
     memory_release_failure_rank: Option<usize>,
     /// A rank that fails after memory resume begins.
     memory_resume_failure_rank: Option<usize>,
+    resume_observations: Option<ResumeObservations>,
     /// The requests each engine serves itself before its frontend attaches,
     /// [`STARTUP_OUTPUT_TOKENS`] each.
     startup: Vec<startup::Phase>,
@@ -2697,6 +2708,7 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
         discard_memory: setup.discard_memory_rank == Some(rank),
         fail_memory_release: setup.memory_release_failure_rank == Some(rank),
         fail_memory_resume: setup.memory_resume_failure_rank == Some(rank),
+        resume_observations: setup.resume_observations.clone(),
         // The trivial initial placement: slot p holds expert p % 4.
         placement: Arc::new(Mutex::new(vec![vec![0, 1, 2, 3, 0, 1]; 2])),
         ..Default::default()
@@ -11587,11 +11599,13 @@ fn dp_memory_resume_waits_for_every_rank_and_region_before_forwarding() {
             3,
             budget(40),
         ))));
+        let (tx, watches) = std::sync::mpsc::channel();
         let ranks = run_scripted(
             Layout::Dp(2),
             0,
             Tiers::DeviceOnly,
             Setup {
+                resume_observations: Some(tx),
                 nccl_suspendable: nccl,
                 ..Setup::default()
             },
@@ -11602,7 +11616,29 @@ fn dp_memory_resume_waits_for_every_rank_and_region_before_forwarding() {
             assert!(rank.outcome.is_ok(), "{:?}", rank.outcome);
             assert!(outcome(rank.replies.clone()).iter().all(|(_, ok)| *ok));
         }
+        // A staggered peer may stay asleep indefinitely. Suspend the timer
+        // at the gate and rearm it only for the actual rebuild.
+        let mut observed = [Vec::new(), Vec::new()];
+        for (rank, rx) in watches.try_iter() {
+            observed[rank].push(rx.try_iter().collect::<Vec<_>>());
+            assert_eq!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            );
+        }
         for (rank, result) in ranks.iter().enumerate() {
+            let mut phases = vec![vec![]; 1 + usize::from(nccl)];
+            if rank == 0 || wake_peer {
+                let mut last = vec![];
+                if nccl {
+                    last.push(None);
+                    if wake_peer {
+                        last.push(Some("finish_memory_resume"));
+                    }
+                }
+                phases.push(last);
+            }
+            assert_eq!(observed[rank], phases);
             let mut expected = if nccl {
                 vec!["release kv_cache,weights,nccl", "resume nccl"]
             } else {

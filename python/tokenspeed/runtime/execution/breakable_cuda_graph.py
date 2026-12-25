@@ -306,6 +306,7 @@ class BreakableCapture:
         memory_saver_adapter: TorchMemorySaverAdapter,
     ) -> None:
         self.pool = pool
+        self.eager_nccl_sum = False
         self.memory_saver_adapter = memory_saver_adapter
         self._run_segments_while_capturing = run_segments_while_capturing
         self.segments: list[Callable[[], Any]] = []
@@ -381,9 +382,12 @@ class BreakableCapture:
                 gc.enable()
         return False
 
+    def _new_graph(self) -> torch.cuda.CUDAGraph:
+        return torch.cuda.CUDAGraph()
+
     def _begin_segment(self) -> None:
         assert not self._capturing
-        graph = torch.cuda.CUDAGraph()
+        graph = self._new_graph()
         # No segment is capturing here: the saver's public context may collect
         # garbage or synchronize before entering its tagged graph pool.
         # Thread-local capture: CUDA calls on other threads, such as the pinned
@@ -408,13 +412,28 @@ class BreakableCapture:
         assert self._graph_context is not None
         self._graph_context.__exit__(None, None, None)
         self._graph_context = None
-        self.segments.append(self._current_graph.replay)
-        self.segment_waits.append(tuple(self._current_waits.items()))
+        self.append_graph(
+            self._current_graph.replay, tuple(self._current_waits.items())
+        )
         # All segments share one pool so intermediate addresses stay stable.
         if self.pool is None:
             self.pool = self._current_graph.pool()
         self._current_graph = None
         self._capturing = False
+
+    def append_graph(
+        self,
+        replay: Callable[[], Any],
+        waits: tuple[tuple[Callable[[int], None], int], ...],
+    ) -> None:
+        """Register a captured or restored graph and its replay dependencies."""
+        self.segments.append(replay)
+        self.segment_waits.append(waits)
+
+    def append_break(self, fn: Callable[[], Any]) -> None:
+        """Register an eager call for replay without running it."""
+        self.segments.append(fn)
+        self.segment_waits.append(())
 
     def add_eager(self, fn: Callable[[], Any]) -> Any:
         """End the current segment, run ``fn`` eagerly, record it, start a new one.
@@ -429,8 +448,7 @@ class BreakableCapture:
             # The segment just captured recorded its kernels without running them.
             self.segments[-1]()
         result = fn()
-        self.segments.append(fn)
-        self.segment_waits.append(())
+        self.append_break(fn)
         self._begin_segment()
         return result
 
@@ -507,6 +525,37 @@ def run_eager(fn: Callable[[], Any]) -> Any:
     return cap.add_eager(fn)
 
 
+@dataclasses.dataclass(slots=True)
+class EagerBreak:
+    """A recorded call. Only its tensor views need rebinding on graph restore."""
+
+    fn: Callable[..., BreakOutput]
+    args: tuple
+    kwargs: dict
+    captured_ctx: Any
+    resolve_dst: Callable[[BreakOutput], BreakOutput] | None
+    dst: BreakOutput = None
+
+    def __call__(self) -> BreakOutput:
+        live_ctx = current_forward_ctx()
+        captured_ctx = self.captured_ctx
+
+        def sub(a: Any) -> Any:
+            return live_ctx if a is captured_ctx else a
+
+        result = self.fn(
+            *(sub(a) for a in self.args),
+            **{k: sub(v) for k, v in self.kwargs.items()},
+        )
+        if self.resolve_dst is not None:
+            self.dst = self.resolve_dst(result)
+            self.resolve_dst = None
+        _land_in(self.dst, result)
+        if _replay_valid_rows is not None:
+            scrub_padding_tail(_replay_valid_rows, self.dst)
+        return self.dst
+
+
 def _record_break(
     cap: BreakableCapture,
     fn: Callable[..., BreakOutput],
@@ -514,14 +563,14 @@ def _record_break(
     args: tuple,
     kwargs: dict,
 ) -> BreakOutput:
-    """Record ``fn(*args, **kwargs)`` as an eager break on ``cap`` (the one closure
+    """Record ``fn(*args, **kwargs)`` as an eager break on ``cap`` (the call
     builder shared by :func:`break_here` and :func:`break_point`).
 
     Args/kwargs are bound once at capture time, with two live exceptions: (1) CUDA
     tensor args, bare or as the tensor fields of a frozen dataclass, carry live
     values at replay because their addresses are stable: storage owned elsewhere
     (the static input buffers, weights) or graph-pool intermediates the captured
-    segment rewrites before the break on every replay. The closure holds them as
+    segment rewrites before the break on every replay. The call holds them as
     non-owning views (:func:`_weak_ref_arg`), so later segments and later captures
     sharing the pool reuse their blocks; ``fn`` must finish reading them before it
     returns and keep none of them. (2) The
@@ -543,28 +592,13 @@ def _record_break(
     def hold(a: Any) -> Any:
         return a if a is captured_ctx else _weak_ref_arg(a)
 
-    weak_args = tuple(hold(a) for a in args)
-    weak_kwargs = {k: hold(v) for k, v in kwargs.items()}
-    state: dict[str, BreakOutput] = {}
-
-    def replay_fn() -> BreakOutput:
-        live_ctx = current_forward_ctx()
-
-        def sub(a: Any) -> Any:
-            return live_ctx if a is captured_ctx else a
-
-        result = fn(
-            *(sub(a) for a in weak_args),
-            **{k: sub(v) for k, v in weak_kwargs.items()},
-        )
-        if "dst" not in state:
-            state["dst"] = resolve_dst(result)
-        dst = state["dst"]
-        _land_in(dst, result)
-        if _replay_valid_rows is not None:
-            scrub_padding_tail(_replay_valid_rows, dst)
-        return dst
-
+    replay_fn = EagerBreak(
+        fn,
+        tuple(hold(a) for a in args),
+        {k: hold(v) for k, v in kwargs.items()},
+        captured_ctx,
+        resolve_dst,
+    )
     return cap.add_eager(replay_fn)
 
 

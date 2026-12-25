@@ -388,7 +388,7 @@ class MuseSparkMonokernelState(MonokernelState):
 
     Beyond :class:`MonokernelState`, the mailbox scratch lives on the Iris
     symmetric heap (the ranks write each other's), and the state holds the
-    heap bases of the TP8 group, the q | k | v hand-off between launches, the
+    heap bases of the TP8 group, the q | k | v handoff between launches, the
     draft's taps, and the stuck-poll record. Within a step it holds the owned
     residual columns that the last launch wrote, while the next layer
     launches too.
@@ -415,8 +415,10 @@ class MuseSparkMonokernelState(MonokernelState):
 
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
         context, iris_group = iris_symmetric_heap(group, rank, device)
-        # The scratch is on the Iris heap. Nothing clears it: the tags make old
-        # pairs stale.
+        # The scratch is on the Iris heap, zero when made: a zero-sentinel
+        # word (the plan's fixed regions) reads as not yet stored while it is
+        # 0, and the launches zero these words again. Nothing else clears
+        # the scratch: the tags make old pairs stale.
         super().__init__(context.zeros(self.scratch_shape(fused), dtype=torch.int64))
         self.fused = fused
         self.cpu_group = cpu_group

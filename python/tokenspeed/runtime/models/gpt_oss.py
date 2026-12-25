@@ -31,8 +31,8 @@ from typing import Any
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 
+from tokenspeed.runtime.configs.gpt_oss_config import GptOssConfig
 from tokenspeed.runtime.configs.utils import get_rope_theta
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -56,6 +56,7 @@ from tokenspeed.runtime.layers.quantization import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
     BaseCausalLM,
     BaseMoEDecoderLayer,
     BaseTransformerModel,
@@ -368,13 +369,6 @@ class GptOssSparseMoeBlock(nn.Module):
         ]
 
 
-class GptOssConfig(PretrainedConfig):
-    model_type = "gpt_oss"
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-
-
 def get_attention_sliding_window_size(config):
     return hf_sliding_window_to_window_left(config.sliding_window)
 
@@ -465,9 +459,8 @@ class GptOssModel(BaseTransformerModel):
     layer_cls = GptOssDecoderLayer
 
 
-class GptOssForCausalLM(BaseCausalLM):
+class GptOssForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = GptOssModel
-    supports_aux_capture = True
 
     @property
     def routed_experts_weights_of_layer(self) -> dict[int, list[torch.Tensor]]:

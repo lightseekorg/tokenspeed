@@ -421,6 +421,27 @@ the ordinary reductions, sized by the largest forward.
 Pipeline, weight-sharing and named groups keep their separate communication
 lifecycles.
 
+On gfx950, GLM Loop TP8 without expert parallelism prepares a staged Iris
+pull two-shot before the KV memory profile. It serves eager prefill from
+384 rows through the configured chunk limit, inclusive. The backend must
+permit Iris. Selected quantized payloads take precedence. Staging, partition
+scratch and epochs use the existing communication heap. The target and draft
+share this state when they use the same group and width.
+The two-shot uses the row-owned kernel's FP32 rank order and BF16 rounding.
+Each rank must use the same tensor shape and collective order.
+Use the same stream for the staging copy and reduction on each rank.
+Keep calls that share staging buffers in stream order.
+Startup warms the draft boundaries with the draft's norm and expert geometry.
+Startup also warms the eager row classes outside the available prefill
+graph range when a staged full-chunk forward can skip the row-owned kernels.
+The next norm or loop gate completes any pending layer reduction.
+The loop gate adds the residual before its own norm.
+The norm uses the standard residual add and RMSNorm, then quantizes the BF16
+result if the first projection consumes group FP8.
+A value of 0 for `--comm-fusion-max-num-tokens` also disables the staged
+prefill reduction. The same option limits row-owned fusion, which serves
+eligible batches outside the staged path, including decode and graph capture.
+
 The transfer itself is the host's (`ts-pd`): the routes between unequal rank
 sets, the block manifests read off each plan's block tables, the layerwise
 chunks and the copies are planned there, over the cache transfer contract the
@@ -596,10 +617,21 @@ and in noticing a finished copy out, per item; that latency is the price of
 not running a round and its collectives per millisecond.
 `epd_released`, a completion query, reports the slots whose copies finished,
 so the receiver leases them again and the request's remaining items take
-them. A failed request cancels its items' rooms at the encode ranks through
-the resolution each room already went through; retries reuse that address
-from the status thread, so a cancel never resolves again and never waits on a
-connect attempt. The encode rank drops a chunk that is
+them.
+
+When a request fails, prefill cancels each unfinished item. An item still
+waiting for a receive slot has no destination lease. Prefill sends
+`DropPendingEmbedding` with its room and the sender instance ID advertised
+by the encode rank. If the lookup is in flight, the connect thread sends
+the notice when it resolves. The status thread retries once after a second.
+The encoder fences a late input for that room and drops a queued one on
+the next TP exchange. It ignores notices for another sender instance or a
+room with a published destination. Without a sender ID or if both notices
+are lost, the encoder's bootstrap timeout bounds the wait.
+
+For a published destination prefill cancels the exact lease. The status
+thread retries against the original address without another lookup.
+The encode rank drops a chunk that is
 not being written and frees its send slot at once, instead of parking it
 until the bootstrap timeout, and refuses the cancelled room to later asks for
 the rest of the sender's life (its tombstone has no TTL), so a retry must use
@@ -676,17 +708,67 @@ receive slots wait for the data plane's local copy. These rules apply per rank
 under TP and row sharding, with replica-wide agreement on request admission.
 The lease-aware E/P wire requires matching versions.
 
-An EPD encode rank's loop is its own, with the same split. Each round the
-attention-TP group's first rank relays the frontend's requests to the
-others, in one exchange that also agrees on the send-ring slots free on
-every rank, so every rank forms the same vision-tower batches (the tower is
-TP-sharded); a room's send concludes on each rank at its own time and only
-frees its slot. The data plane admits requests on the forward thread: the
-ranks open every pixel-SHM segment of the round behind a CPU-group barrier
-before any consumes one, since consuming unlinks it on cache hits and misses
-alike. It embeds each batch and copies every item's rows into its send slot;
-a completion query on the control thread reports the finished copies, whose
-rows the sender (`ts-pd`'s `epd::sender`) then writes to the prefill ranks.
+An EPD encode rank runs its own loop with the same split. The first
+attention-TP rank relays requests to the others. Each rank maps the shared
+pixels and closes the file descriptor. After a CPU-group barrier, the
+first rank unlinks each name once. Queued mappings keep the pages in
+`/dev/shm` until dispatch or cancellation. Only cache misses copy pixels
+into pinned memory for the vision tower. Hits and cancellations release
+the mappings without reading the pixels.
+
+The socket thread limits each handoff to 1024 units of 64 KiB, rounding
+each message up to at least one unit. A larger message travels alone.
+The control thread holds the units until it has selected the whole relay
+batch. While the ranks exchange that batch, the socket thread can fill
+the next one and hold one more message while waiting for space.
+
+The intake rank checks each shared segment and relays the input size
+or a refusal for missing or invalid pixels. The TP exchange takes the
+minimum free input count and byte budget across ranks. If a single
+input already exceeds the intake rank's available space, only its room
+travels to the other ranks. All ranks spend the shared budget in arrival
+order. A refused input never reaches the data plane. The intake rank
+unlinks encoder segments unless another admission holds the same inode.
+Scheduler-owned names are separate.
+Each sender fails the room only if it acquired it. Each admitted input
+keeps its budget through copy completion or cancellation. The forward
+thread returns it in queue order after the last operation that can still
+hold the pixels. Transfer of the resulting embedding has a separate
+send-slot lifetime.
+
+The encoder advertises the minimum input limits across TP ranks at
+registration. A frontend using [input reservations](../serving/disaggregation.md#reserve-encoder-inputs-at-the-frontend)
+attaches a ticket to each item. Once the forward thread releases its
+input lease, the next TP exchange carries the ticket. The intake rank
+acknowledges the item when every rank has released it. A withdrawal
+can remove a queued item. Work already dispatched retires normally.
+Ordinary encode requests carry no ticket and produce no receipt.
+
+The Rust `EncodeLoop` owns the embedding index, byte budgets, LRU order and
+Host page allocation. Each readiness exchange intersects cache hits for
+items with registered destinations. A hit may reside on different tiers
+on different ranks. One local miss makes every rank charge the item
+against the tower budget. Only items with leased send slots acquire
+cached tensors. Queued items keep their pixels and are checked again
+because residency can change between batches. The forward thread
+copies hits into their send slots before pinning pixels for misses.
+For batches with shared-memory misses, TP ranks check over the CPU group
+that every rank pinned its inputs before entering the tower collectives.
+If any rank fails, all ranks fail the misses and keep the hits.
+The control thread polls completion events and gives ready rows to
+`ts-pd`'s sender. A completed tower output can enter the cache independently
+of its transfer to prefill.
+
+Python owns the device tensors and pinned Host arena. Before recording the
+send-slot event, the forward thread copies cached slices that would otherwise
+keep a larger tower batch alive. Each entry retains only its own bytes.
+A cache plan loads Host hits, retains the requested tensors, then demotes
+device victims.
+All Host reads and writes run in plan order on one copy stream, so a page
+can be reassigned after its last read is queued. The forward stream waits
+on the copy stream before consuming a restored tensor. The send-slot event
+fences a tower output before Rust schedules its first store. No cache copy
+requires a host wait.
 
 The symmetric rule holds on the data plane: **the forward thread never
 synchronizes with the device on the per-round path.** Every host
@@ -933,14 +1015,11 @@ scheduler's state advances, and why:
   updates (`advance_peer`), cache acknowledgments (`advance_head`),
   provisional lookup replies (`prepare_provisional_lookups`) and completed
   PD transfers (`advance`).
-* **Peer holder synchronization** — in coordinated mode, after a lock-release
-  window where `ts-peer-servicer` may have answered `Lookup`/`Pin`/`Release`
-  RPCs (`warm_up`, `gate()` when single-member with no in-flight forward or
-  unconfirmed device copy batch, and `finish_drain`), `sync_peer_holder_changes`
-  drains queued holder events and applies them through `advance_peer` before
-  the next plan or cache clear runs. Single-member replicas in autonomous mode
-  apply holder exports directly on the peer worker thread without using this
-  point.
+* **Peer holder synchronization** — the control loop and peer worker hold
+  the scheduler lock while applying `pin_peer_offer` and `close_peer_offer`.
+  Each member holds the source pages until the protocol allows close.
+  `advance_peer` advances the reader clock and applies reader feedback in
+  the agreed order.
 
 An abort only marks the request's output state when it arrives. On the fused
 and decode roles, a dispatched forward that computes the prompt's end or
@@ -1411,6 +1490,13 @@ Until all regions are restored on every rank, it withholds forward permission
 through the scheduler's storage tick and suppresses idle forwards. This covers
 staggered and partial resumes without building a batch that cannot execute;
 control operations and cache acknowledgments continue to progress.
+
+[Memory resume diagnostics](../configuration/observability.md#memory-resume-diagnostics)
+observe each rank without adding a device synchronization or changing control
+deadlines. Partial wakes stop timing between calls. Only coordinated wakes time
+the all-rank gate, since independent ranks can intentionally stay asleep.
+Both paths time the deferred rebuild. A stalled rank takes at most one
+nonblocking Python stack sample per wake, even across phase changes.
 
 **Coordinated memory transitions (protocol 3)** extend the same control gate
 from 12 columns under protocol 2 to 15. The three added values coordinate
@@ -2159,7 +2245,7 @@ For orientation, one `EventLoop::round`:
    `dispatch_prefetch` (advancing L3/Disk/Peer Host-tier prefetching through
    the same single policy without planning a forward or device cache ops) and
    poll transfers, yielding briefly in `wait_for_head_forward` (opening a peer
-   progress window when copies are clear) when the round produced no other
+   progress window) when the round produced no other
    work. Otherwise plan
    (`next_execution_plan`), count its cache ops, finish the
    requests the plan aborted (`plan.aborts`: a capacity retraction whose
@@ -2198,7 +2284,9 @@ For orientation, one `EventLoop::round`:
    a source may be re-granted and zeroed by this very plan -- or re-granted
    as another group's copy destination, which the arena writes only after
    every pair reading those byte ranges; a destination is never zeroed;
-   no op id, no ACK), then
+   no op id or ACK for private copies, while with peers lone-request
+   compaction destinations are acknowledged by the plan's
+   `state_commit_fence`), then
    page zeroing (the new owner's sanitization of the fresh pages nothing
    fills whole: a copy destination and a block a remote landing fills are
    left out), then the Device-bound copies
@@ -2542,8 +2630,10 @@ KV arrival is measured separately.
 ## Recurrent-state materialization feedback
 
 Retained KDA and GDN histories use scheduler cache operations for retraction
-folds. The data plane records `StateCommitDone` after the fold, and peer
-exports wait on this acknowledgment for the affected State pages.
+folds, and lone-request compaction attaches its relocated Device copy
+destinations to the same plan `state_commit_fence`. The data plane records
+`StateCommitDone` on the execution stream behind the folds and device
+copies, and peer exports wait on this acknowledgment for the affected pages.
 
 For single-round GDN replay, the data plane retires snapshot and abort slots
 before running the corresponding plan. Releases use the same forward queue
@@ -2559,7 +2649,7 @@ the latest issued fence.
 
 A registered TP8/KVP8 replica has a private CPU mesh for peer progress. While the
 control thread waits in forward execution, completion, or attention-DP agreement,
-it can lend the scheduler to the peer worker when device copies are clear. Each
+it can lend the scheduler to the peer worker. Each
 member reports its scheduler round, wait site and forward sequence on that mesh.
 Only a matching window on every member permits a protocol step. The ordinary
 replica round also advances the same state machine and delivers its events to
@@ -2670,8 +2760,7 @@ entries separately. Pinned entries are a subset of cached entries; one parent
 can contain many entries, so entry counts may exceed physical block capacity.
 Neither metric reports process RSS or host-memory residency. These four values
 are sampled together at most once per second, including while idle; each group
-maintains its pinned-entry count in O(1) on `CacheBlockControl` (including
-entries with a deferred peer release pending on the scheduler thread), so
+maintains its pinned-entry count in O(1) on `CacheBlockControl`, so
 sampling sums per-group counts without walking the Host index. They may be up
 to one second old.
 Shared-L2 clients do not export these gauges: their local Host allocators hold

@@ -103,6 +103,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
     BaseCausalLM,
     BaseDecoderLayer,
     BaseTransformerModel,
@@ -913,6 +914,7 @@ class BeamMoE(DeepseekV3MoE):
             layer_index=layer_id,
             prefix=prefix,
             alt_stream=None,
+            float32_router_logits=False,
         )
         self.gate = BeamRouter(
             config, add_prefix("gate", prefix), self.gate.e_score_correction_bias
@@ -1404,7 +1406,9 @@ class BeamDecoderLayer(BaseDecoderLayer):
     ):
         comm = self.comm_manager
         if not ctx.forward_mode.is_idle():
-            hidden_states, residual = comm.input_reduce_norm(hidden_states, residual)
+            hidden_states, residual = comm.input_reduce_norm(
+                hidden_states, residual, ctx=None
+            )
             if aux_hidden_states is not None:
                 aux_hidden_states.append(comm.gather_residual(residual, ctx).clone())
             hidden_states = comm.pre_attn_comm(hidden_states, ctx)
@@ -1536,6 +1540,10 @@ class BeamLogitsProcessor(LogitsProcessor):
     def _get_logits(self, *args, **kwargs):
         return self._capped(super()._get_logits(*args, **kwargs))
 
+    def gathers_shard_projections(self, lm_head: Any) -> bool:
+        # The cap runs on the gathered logits, after the projection.
+        return self.beam_softcap is None and super().gathers_shard_projections(lm_head)
+
     def sampled_shard_dtype(self, lm_head: Any) -> torch.dtype:
         # The cap turns a shard fp32, as it turns whole rows.
         if self.beam_softcap is None:
@@ -1583,9 +1591,8 @@ class BeamDraftEmbedding:
         return rows
 
 
-class BeamForCausalLM(BaseCausalLM):
+class BeamForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = BeamModel
-    supports_aux_capture = True
 
     def __init__(self, config: Any, mapping: Any, quant_config: Any) -> None:
         config.validate()

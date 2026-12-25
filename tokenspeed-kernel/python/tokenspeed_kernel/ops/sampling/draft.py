@@ -111,6 +111,157 @@ def draft_sample_workspace(
     )
 
 
+@dataclass(frozen=True)
+class DraftGreedyWorkspace:
+    keys: torch.Tensor
+    arrivals: torch.Tensor
+
+
+def draft_greedy_workspace(
+    max_rows: int, device: torch.device | str
+) -> DraftGreedyWorkspace:
+    """Allocate the per-row key and arrival counter of :func:`draft_greedy_step`.
+
+    Both start at zero, and every step leaves its rows at zero again.
+    """
+    return DraftGreedyWorkspace(
+        torch.zeros(max_rows, dtype=torch.uint64, device=device),
+        torch.zeros(max_rows, dtype=torch.int32, device=device),
+    )
+
+
+def draft_greedy_step(
+    logits: torch.Tensor,
+    workspace: DraftGreedyWorkspace,
+    *,
+    bias: torch.Tensor | None,
+    out: torch.Tensor,
+    next_embedding: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """The greedy proposal of :func:`draft_sample_and_record`, without recording q.
+
+    For point proposals, where a token ID is the whole distribution. The token
+    is the tiled sampler's greedy draw: the lowest column holding the row's
+    largest non-NaN biased logit, or 0 for a row without one.
+
+    Args:
+        logits: Floating-point ``[B, V]`` logits.
+        workspace: From :func:`draft_greedy_workspace`, with at least ``B`` rows.
+        bias: Optional ``[B, V]`` additive bias, rounded to the logits dtype.
+        out: Int32 or int64 ``[B]`` destination; may be strided.
+        next_embedding: Optional ``([vocab, rank] table, [B, rank] destination)``.
+            Only the embedding lookup clamps the token.
+
+    Returns:
+        ``out``.
+    """
+    if logits.ndim != 2:
+        raise ValueError("greedy draft logits must have shape [B, V]")
+    if bias is not None and bias.shape != logits.shape:
+        raise ValueError("draft bias must have the same shape as logits")
+    bs = logits.shape[0]
+    if tuple(out.shape) != (bs,) or bs > workspace.arrivals.shape[0]:
+        raise ValueError("greedy draft output must be [B] within the workspace rows")
+    if next_embedding is not None:
+        table, dest = next_embedding
+        if dest.shape != (bs, table.shape[1]):
+            raise ValueError("next embedding requires one [rank] row per proposal")
+    if bs == 0:
+        return out
+    return select_kernel(
+        "sampling",
+        "draft_greedy_step",
+        format_signature(logits=dense_tensor_format(logits.dtype)),
+    )(logits, workspace, bias=bias, out=out, next_embedding=next_embedding)
+
+
+def draft_greedy_shard_keys(
+    logits: torch.Tensor,
+    workspace: DraftGreedyWorkspace,
+    *,
+    bias: torch.Tensor | None,
+    vocab_start: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Each row's :func:`draft_greedy_step` key over one vocabulary shard.
+
+    A key orders the row's largest non-NaN biased logit, then its lowest
+    global id; a row without one keeps a key that every other outranks. The
+    largest key over all shards is the greedy draw over their columns, which
+    :func:`draft_greedy_pick` decodes.
+
+    Args:
+        logits: Floating-point ``[B, V]`` logits of the shard.
+        workspace: From :func:`draft_greedy_workspace`, with at least ``B`` rows.
+        bias: Optional ``[B, V]`` additive bias, rounded to the logits dtype.
+        vocab_start: Global id of the shard's column 0.
+        out: Contiguous int64 ``[B]`` destination of the keys' bits.
+
+    Returns:
+        ``out``.
+    """
+    if logits.ndim != 2:
+        raise ValueError("greedy draft logits must have shape [B, V]")
+    if bias is not None and bias.shape != logits.shape:
+        raise ValueError("draft bias must have the same shape as logits")
+    bs = logits.shape[0]
+    if (
+        tuple(out.shape) != (bs,)
+        or out.dtype != torch.int64
+        or not out.is_contiguous()
+        or bs > workspace.arrivals.shape[0]
+    ):
+        raise ValueError(
+            "greedy draft keys must be contiguous int64 [B] within the workspace rows"
+        )
+    if not 0 <= vocab_start <= 2**31 - 1 - logits.shape[1]:
+        raise ValueError("greedy draft ids must fit in int32")
+    if bs == 0:
+        return out
+    return select_kernel(
+        "sampling",
+        "draft_greedy_shard_keys",
+        format_signature(logits=dense_tensor_format(logits.dtype)),
+    )(logits, workspace, bias=bias, vocab_start=vocab_start, out=out)
+
+
+def draft_greedy_pick(
+    keys: torch.Tensor,
+    *,
+    out: torch.Tensor,
+    next_embedding: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """The greedy draw over every shard: the token of each row's largest key.
+
+    Args:
+        keys: Int64 ``[R, B]`` keys of :func:`draft_greedy_shard_keys`, one row
+            per shard, each contiguous.
+        out: Int32 or int64 ``[B]`` destination; may be strided. A row no shard
+            has a non-NaN logit for gets 0.
+        next_embedding: Optional ``([vocab, rank] table, [B, rank] destination)``.
+            Only the embedding lookup clamps the token.
+
+    Returns:
+        ``out``.
+    """
+    if keys.ndim != 2 or keys.dtype != torch.int64 or keys.stride(1) != 1:
+        raise ValueError("greedy draft keys must be int64 [R, B] rows")
+    bs = keys.shape[1]
+    if tuple(out.shape) != (bs,):
+        raise ValueError("greedy draft output must be [B]")
+    if next_embedding is not None:
+        table, dest = next_embedding
+        if dest.shape != (bs, table.shape[1]):
+            raise ValueError("next embedding requires one [rank] row per proposal")
+    if bs == 0:
+        return out
+    return select_kernel(
+        "sampling",
+        "draft_greedy_pick",
+        format_signature(keys=dense_tensor_format(keys.dtype)),
+    )(keys, out=out, next_embedding=next_embedding)
+
+
 def prepare_draft_anchor(
     table: torch.Tensor, anchors: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:
@@ -125,7 +276,7 @@ def prepare_draft_anchor(
     Returns:
         A ``[batch, rank]`` tensor reused by subsequent sampled steps.
     """
-    if table.device.type == "cpu":
+    if table.device.type in ("cpu", "npu"):
         out.copy_(anchors.clamp_min(0))
         return table[out.long().clamp_max(table.shape[0] - 1)]
     from tokenspeed_kernel.ops.sampling.triton.draft import gather_draft_embedding

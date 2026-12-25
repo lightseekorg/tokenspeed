@@ -22,6 +22,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import torch
 from tokenspeed_kernel.ops.activation.triton import silu_and_mul
 from tokenspeed_kernel.ops.gemm import (
@@ -47,7 +50,7 @@ from tokenspeed_kernel.platform import (
     current_platform,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
-from tokenspeed_kernel.selection import traits_problem_filter
+from tokenspeed_kernel.selection import resolve_kernel_override, traits_problem_filter
 from tokenspeed_kernel.signature import (
     ScaleFormat,
     dense_tensor_format,
@@ -1339,25 +1342,46 @@ else:
 # MXFP8: Gluon (AMD gfx950)
 # ===-----------------------------------------------------------------------===#
 
+_mxfp8_decode_warming_up = ContextVar("mxfp8_decode_warming_up", default=False)
+
+
+@contextmanager
+def mxfp8_decode_warmup():
+    """Use temporary scratch for the MXFP8 decode launches in this scope."""
+    token = _mxfp8_decode_warming_up.set(True)
+    try:
+        yield
+    finally:
+        _mxfp8_decode_warming_up.reset(token)
+
 
 if platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
         gluon_mm_mxfp8_decode_num_counters_gfx950 as _mm_mxfp8_decode_counters,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
-        launch_gluon_mm_mxfp8_decode_gfx950 as _mm_mxfp8_decode_impl,
+        gluon_mm_mxfp8_decode_partial_scratch_gfx950 as _mm_mxfp8_decode_partial_scratch,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
-        supports_gluon_mm_mxfp8_decode_gfx950 as _supports_mxfp8_decode_problem,
+        launch_gluon_mm_mxfp8_decode_gfx950 as _mm_mxfp8_decode_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
         is_fp32_blockscale_decode_problem as _is_fp32_blockscale_decode_problem,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
+        is_mxfp8_decode_problem as _is_mxfp8_decode_problem,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
+        is_mxfp8_prefill_problem as _is_mxfp8_prefill_problem,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
         launch_gluon_mm_fp8_blockscale_gfx950 as _mm_fp8_blockscale_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
         launch_gluon_mm_mxfp8_gfx950 as _mm_mxfp8_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
+        mxfp8_decode_warmup_rows_gfx950 as _mxfp8_decode_warmup_rows,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm import (
         quantizes_gluon_mm_fp8_blockscale_gfx950 as _fp8_blockscale_quantizes,
@@ -1382,23 +1406,6 @@ if platform.is_amd:
             )
         }
     )
-
-    def _prefers_mxfp8_large_tiles(m: int, n: int, k: int) -> bool:
-        # Large weights favor the matrix path from 64 rows onward; past 256
-        # rows only the shapes the decode kernel was tuned for stay on it.
-        return (m > 256 and not _supports_mxfp8_decode_problem(m, n, k)) or (
-            m >= 64 and n * k >= 1 << 26
-        )
-
-    def _is_mxfp8_prefill_problem(m: int, n: int, k: int) -> bool:
-        return _supports_mxfp8_gemm_shape(m, n, k) and _prefers_mxfp8_large_tiles(
-            m, n, k
-        )
-
-    def _is_mxfp8_decode_problem(m: int, n: int, k: int) -> bool:
-        return _supports_mxfp8_decode_problem(
-            m, n, k
-        ) and not _prefers_mxfp8_large_tiles(m, n, k)
 
     def _is_fp32_blockscale_problem(m: int, n: int, k: int) -> bool:
         return _supports_mxfp8_gemm_shape(
@@ -1527,6 +1534,7 @@ if platform.is_amd:
         priority=Priority.SPECIALIZED + 1,
         traits={
             "mnk_problem_filter": frozenset({_is_mxfp8_decode_problem}),
+            "value_rows_aligned_16": frozenset({True}),
             "a_inner_stride_one": frozenset({True}),
             "a_scales_inner_stride_one": frozenset({True}),
             "b_inner_stride_one": frozenset({True}),
@@ -1556,17 +1564,19 @@ if platform.is_amd:
             raise ValueError("gfx950 MXFP8 decode GEMM requires both scale tensors")
         if block_size is None:
             raise ValueError("gfx950 MXFP8 decode GEMM requires block_size")
-        counters = zeroed_state(
-            _mm_mxfp8_decode_counters(
-                A.shape[0],
-                B.shape[0],
-                A.shape[1],
-                fp32_scales=False,
-                preshuffled=B_preshuffled is not None,
-            ),
-            dtype=torch.int32,
-            device=A.device,
+        num_counters = _mm_mxfp8_decode_counters(
+            A.shape[0],
+            B.shape[0],
+            A.shape[1],
+            fp32_scales=False,
+            preshuffled=B_preshuffled is not None,
         )
+        if _mxfp8_decode_warming_up.get():
+            counters = torch.zeros((num_counters,), dtype=torch.int32, device=A.device)
+            allocate_partials = _temporary_mxfp8_partials
+        else:
+            counters = zeroed_state(num_counters, dtype=torch.int32, device=A.device)
+            allocate_partials = _mm_mxfp8_decode_partial_scratch
         return _mm_mxfp8_decode_impl(
             A,
             B,
@@ -1578,6 +1588,7 @@ if platform.is_amd:
             counters=counters,
             out=out,
             B_preshuffled=B_preshuffled,
+            allocate_partials=allocate_partials,
         )
 
 else:
@@ -1592,6 +1603,25 @@ else:
 
     def gluon_mm_mxfp8_decode_gfx950(**kwargs):
         raise ImportError("gluon_mm_mxfp8_decode_gfx950 requires tokenspeed-kernel-amd")
+
+
+def _temporary_mxfp8_partials(device: torch.device, numel: int) -> torch.Tensor:
+    return torch.empty((numel,), dtype=torch.float32, device=device)
+
+
+def mxfp8_decode_warmup_rows(weight: torch.Tensor) -> tuple[int, ...]:
+    """Return decode launch rows for the [N, K] E4M3 weight in canonical layout."""
+    if (
+        not platform.is_cdna4
+        or not weight.is_cuda
+        or weight.stride(1) != 1
+        or weight.stride(0) % 16 != 0
+        or weight.data_ptr() % 16 != 0
+        or resolve_kernel_override("gemm", "mm", None)
+        not in (None, "gluon_mm_mxfp8_decode_gfx950")
+    ):
+        return ()
+    return _mxfp8_decode_warmup_rows(*weight.shape)
 
 
 # ===-----------------------------------------------------------------------===#

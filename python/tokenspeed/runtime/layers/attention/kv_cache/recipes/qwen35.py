@@ -56,6 +56,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.server_args import (
     DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY,
+    FLASHINFER_GDN_VERIFY_BACKENDS,
     validate_linear_attn_history_capacity,
 )
 
@@ -119,9 +120,10 @@ class QwenGDNRecipe(CacheRecipe):
         When ``configured`` is ``None``, automatically selects
         ``DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY`` (16) on supported CUDA
         ReplaySSM chain-verify configurations whose verify width is above 1
-        and fits in the default capacity; returns ``None`` for unsupported
-        recipes, non-CUDA devices, disabled ReplaySSM, single-round deferred
-        mode (``--enable-deferred-gdn-state``), prefill-only disaggregation,
+        and fits in the default capacity; returns ``None`` for adaptive
+        verification, unsupported recipes, non-CUDA devices, disabled
+        ReplaySSM, single-round deferred mode
+        (``--enable-deferred-gdn-state``), prefill-only disaggregation,
         verify width 1 (ordinary decode or MTP with
         ``--speculative-num-steps 0``, where no candidates are replayed),
         verify widths wider than the default, or unsupported kernel/runtime
@@ -159,6 +161,7 @@ class QwenGDNRecipe(CacheRecipe):
         if configured is None and (
             device != "cuda"
             or not args.enable_replay_ssm
+            or args.enable_adaptive_verify
             or args.enable_deferred_gdn_state
             or width > DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY
         ):
@@ -580,10 +583,8 @@ class QwenGDNRecipe(CacheRecipe):
             verify_width=self._verify_width,
         )
 
-        if (
-            self.attn_config.component(LinearAttnConfig).gdn_verify_backend
-            == "flashinfer"
-        ):
+        backend = self.attn_config.component(LinearAttnConfig).gdn_verify_backend
+        if backend in FLASHINFER_GDN_VERIFY_BACKENDS:
             from tokenspeed.runtime.layers.attention.backends.state.gdn_fi_history import (
                 fi_history_extra_bytes,
             )
@@ -598,6 +599,7 @@ class QwenGDNRecipe(CacheRecipe):
                 key_dim,
                 value_dim,
                 self._verify_width,
+                paged=backend == "flashinfer_paged",
             )
         return size
 

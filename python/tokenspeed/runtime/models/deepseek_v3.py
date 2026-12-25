@@ -28,7 +28,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
@@ -47,7 +47,6 @@ from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm
 from tokenspeed_kernel.ops.gemm.trtllm import dsv3_fused_a_gemm
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
-from transformers import PretrainedConfig
 from typing_extensions import override
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -127,7 +126,11 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     bind_or_copy,
     default_weight_loader,
 )
-from tokenspeed.runtime.models.base import BaseCausalLM, BaseTransformerModel
+from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
+    BaseCausalLM,
+    BaseTransformerModel,
+)
 from tokenspeed.runtime.models.base.decoder_layer import (
     BaseDecoderLayer,
     capture_layer_input,
@@ -141,6 +144,10 @@ from tokenspeed.runtime.utils import (
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import initialize_communication
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
+
 
 logger = get_colorful_logger(__name__)
 
@@ -195,15 +202,17 @@ def absorb_mla_kv_b_proj(self_attn) -> None:
     w = kv_b_proj.weight
     if w.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
         method = kv_b_proj.quant_method
-        # The absorbed pair carries no scale, so only float block scales are taken.
         if not (
             isinstance(method, Fp8LinearMethod)
             and method.block_quant
-            and kv_b_proj.weight_scale_inv.is_floating_point()
+            and (
+                kv_b_proj.weight_scale_inv.is_floating_point()
+                or method.quant_config.weight_block_size == [1, 32]
+            )
         ):
             raise NotImplementedError(
                 f"MLA weight absorption needs a block-FP8 kv_b_proj with float "
-                f"scales, got {type(method).__name__}"
+                f"or MXFP8 scales, got {type(method).__name__}"
             )
         w = block_dequant(
             w, kv_b_proj.weight_scale_inv, method.quant_config.weight_block_size
@@ -338,7 +347,7 @@ class DeepseekV3MLP(GatedMLP):
 class MoEGate(nn.Module):
     _DSV3_ROUTER_GEMM_HIDDEN = (3072, 6144, 7168)
 
-    def __init__(self, config, prefix: str = ""):
+    def __init__(self, config, prefix: str = "", *, float32_logits: bool):
         super().__init__()
         self.weight = nn.Parameter(
             torch.empty((config.n_routed_experts, config.hidden_size))
@@ -355,6 +364,7 @@ class MoEGate(nn.Module):
             and self.weight.dtype in (torch.bfloat16, torch.float32)
             and config.hidden_size in self._DSV3_ROUTER_GEMM_HIDDEN
         )
+        self.float32_logits = float32_logits
 
     def forward(self, hidden_states):
         if self.use_dsv3_router_gemm and hidden_states.size(0) > 0:
@@ -363,6 +373,10 @@ class MoEGate(nn.Module):
                 self.weight,
                 out_dtype=torch.float32,
             )
+        elif self.float32_logits and _platform.is_amd:
+            logits = mm(hidden_states, self.weight, out_dtype=torch.float32)
+        elif self.float32_logits:
+            logits = F.linear(hidden_states.float(), self.weight.float(), None)
         elif _platform.is_amd:
             logits = mm(hidden_states, self.weight)
         else:
@@ -379,6 +393,9 @@ class DeepseekV3MoE(MoEBlock):
         layer_index: int = -1,
         prefix: str = "",
         alt_stream: torch.cuda.Stream | None = None,
+        *,
+        float32_router_logits: bool,
+        mega_moe_capacity: int | None = None,
     ):
         if mapping.moe.ep_size > config.n_routed_experts:
             raise ValueError(
@@ -389,7 +406,12 @@ class DeepseekV3MoE(MoEBlock):
                 f"Unsupported activation: {config.hidden_act}. Only silu is supported for now."
             )
 
-        gate = MoEGate(config=config, prefix=add_prefix("gate", prefix))
+        use_mega_moe = mega_moe_capacity is not None
+        gate = MoEGate(
+            config=config,
+            prefix=add_prefix("gate", prefix),
+            float32_logits=float32_router_logits,
+        )
 
         shared_experts = None
         if config.n_shared_experts is not None:
@@ -401,7 +423,9 @@ class DeepseekV3MoE(MoEBlock):
                 mapping=mapping,
                 quant_config=quant_config,
                 prefix=add_prefix("shared_experts", prefix),
-                is_shared_expert=True,
+                # MegaMoE feeds rank-local rows; the shared weights are replicated
+                # under dense TP1 instead of sharded over the expert group.
+                is_shared_expert=not use_mega_moe,
                 batch_invariant=False,
             )
 
@@ -417,7 +441,12 @@ class DeepseekV3MoE(MoEBlock):
             tp_size=mapping.moe.tp_size,
             ep_rank=mapping.moe.ep_rank,
             ep_size=mapping.moe.ep_size,
-            routing_mode=getattr(config, "moe_routing_mode", None),
+            routing_mode=(
+                "precomputed_topk"
+                if use_mega_moe
+                else getattr(config, "moe_routing_mode", None)
+            ),
+            persistent_max_num_tokens_per_gpu=mega_moe_capacity,
             routing_config={
                 "n_group": getattr(config, "n_group", 0),
                 "topk_group": getattr(config, "topk_group", 0),
@@ -455,6 +484,14 @@ class DeepseekV3MoE(MoEBlock):
                 MoEBlockFusion.COMBINE_IN_ALLREDUCE,
             ),
         )
+        self.use_mega_moe = use_mega_moe
+
+    def warmup(self) -> None:
+        """Reserve and warm the persistent MegaMoE backend before serving."""
+        plan = self.experts.plan
+        warmup = plan.get("warmup")
+        if warmup is not None and plan["persistent_max_num_tokens_per_gpu"] is not None:
+            warmup(plan, self.experts)
 
 
 class DeepseekV3FusedQkvAProjWithMqa(ReplicatedLinear):
@@ -565,6 +602,7 @@ class DeepseekV3AttentionMLA(nn.Module):
         skip_rope: bool = False,
         q_lora_scale: float | None = None,
         kv_lora_scale: float | None = None,
+        rope_cache_position_count: int | None = None,
     ) -> None:
         """
         Args:
@@ -574,6 +612,10 @@ class DeepseekV3AttentionMLA(nn.Module):
                 such scale or it is folded into ``q_a_layernorm``'s weight.
             kv_lora_scale: Runtime multiplier applied to the latent after
                 ``kv_a_layernorm``; None as above.
+            rope_cache_position_count: Exact row count for a YaRN RoPE table
+                when the caller needs a size other than the native table (for
+                example, a DFlash2 MLA draft covering speculative positions
+                past the target context); None keeps ``get_rope``'s default.
         """
         super().__init__()
         self.mapping = mapping
@@ -731,13 +773,15 @@ class DeepseekV3AttentionMLA(nn.Module):
             )
 
         if not skip_rope:
-            self.rotary_emb = get_rope(
-                qk_rope_head_dim,
+            self.rotary_emb = self.resolve_rotary_emb(
+                config,
+                head_size=qk_rope_head_dim,
                 rotary_dim=qk_rope_head_dim,
                 max_position=max_position_embeddings,
                 base=rope_theta,
                 rope_scaling=rope_scaling,
                 is_neox_style=False,
+                cache_position_count=rope_cache_position_count,
             )
 
             if rope_scaling:
@@ -793,6 +837,9 @@ class DeepseekV3AttentionMLA(nn.Module):
             if global_server_args_dict["numerics"] in BITWISE_ENVELOPES
             else None
         )
+
+    def resolve_rotary_emb(self, config: PretrainedConfig, **kwargs) -> nn.Module:
+        return get_rope(**kwargs)
 
     def _make_qkv_a_projection(
         self, *, quant_config: QuantizationConfig | None, prefix: str
@@ -1818,7 +1865,7 @@ class DeepseekV3DraftAttentionMLA(DeepseekV3AttentionMLA):
         return ctx.bs
 
 
-class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
+class DeepseekV3DecoderLayer(BaseDecoderLayer["PretrainedConfig"]):
     @property
     def attention_cls(self) -> type[nn.Module]:
         return DeepseekV3AttentionMLA
@@ -1896,6 +1943,7 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
                 layer_index=self.layer_id,
                 prefix=add_prefix("mlp", prefix),
                 alt_stream=self.alt_stream,
+                float32_router_logits=False,
             )
         return DeepseekV3MLP(
             hidden_size=config.hidden_size,
@@ -1945,7 +1993,9 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         if self.attention_takes_group_fp8_rows(rows):
             # The input norm also hands the first projection its rows quantized.
             hidden_states, residual, hidden_fp8 = (
-                self.comm_manager.input_reduce_norm_group_fp8(hidden_states, residual)
+                self.comm_manager.input_reduce_norm_group_fp8(
+                    hidden_states, residual, ctx=ctx
+                )
             )
             # A frozen dataclass: the breakable graph rebinds its tensors.
             attn_inputs["hidden_fp8"] = (
@@ -1953,7 +2003,7 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
             )
         else:
             hidden_states, residual = self.comm_manager.input_reduce_norm(
-                hidden_states, residual
+                hidden_states, residual, ctx=ctx
             )
         capture_layer_input(self.comm_manager, residual, ctx, aux_hidden_states)
         # The attention runs its own communication.
@@ -2009,7 +2059,7 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
     ) -> torch.Tensor | DeferredMoECombine:
-        if self.defers_moe_combine(hidden_states.shape[0]):
+        if self.defers_moe_combine(hidden_states.shape[0], ctx):
             hidden_states = self.comm_manager.pre_mlp_comm(hidden_states, ctx)
             return self.mlp.forward_deferred_combine(
                 hidden_states, num_global_tokens, max_num_tokens_per_gpu
@@ -2018,18 +2068,16 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
             hidden_states, residual, ctx, num_global_tokens, max_num_tokens_per_gpu
         )
 
-    def defers_moe_combine(self, num_tokens: int) -> bool:
+    def defers_moe_combine(self, num_tokens: int, ctx: ForwardContext) -> bool:
         """Whether this layer returns its MoE output uncombined.
 
-        Where the output's all-reduce is fused into the next layer's input
-        norm (or the final norm), that kernel combines the routes as it reads
-        them (``CommManager.input_reduce_norm`` / ``final_norm``), which saves
-        the combine launch.
+        The boundary that consumes the MLP output finalizes the routes.
+        The row-owned reduction can do this as it reads them.
         """
         return (
             self.is_moe_layer
             and self.mlp.defers_combine(num_tokens)
-            and self.comm_manager.should_fuse(num_tokens)
+            and self.comm_manager.should_fuse(num_tokens, ctx=ctx)
         )
 
 
@@ -2073,9 +2121,8 @@ class DeepseekV3Model(BaseTransformerModel):
         )
 
 
-class DeepseekV3ForCausalLM(BaseCausalLM):
+class DeepseekV3ForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = DeepseekV3Model
-    supports_aux_capture = True
     # Whether the checkpoint carries routed experts for this model's MoE layers.
     has_routed_experts = True
 
@@ -2568,7 +2615,7 @@ class Eagle3MlaModel(nn.Module):
         )
 
         comm_manager = self.midlayer.comm_manager
-        if comm_manager.should_fuse(hidden_states.size(0)):
+        if comm_manager.should_fuse(hidden_states.size(0), ctx=None):
             hidden_states_to_logits, hidden_states_to_aux, *_ = (
                 self.norm.forward_with_allreduce_fusion(
                     self.mapping.dense.tp_rank,

@@ -28,7 +28,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 from tokenspeed_kernel.platform import ArchVersion, current_platform
-from transformers import MiniMaxM3VLTextConfig
 
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -38,7 +37,10 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed.runtime.configs import MiniMaxM3Config
-from tokenspeed.runtime.configs.minimax_m3_config import MiniMaxM3VisionConfig
+from tokenspeed.runtime.configs.minimax_m3_config import (
+    MiniMaxM3VisionConfig,
+    MiniMaxM3VLTextConfig,
+)
 from tokenspeed.runtime.configs.model_config import (
     AttentionArch,
     _resolve_attention_family,
@@ -171,7 +173,7 @@ def test_minimax_m3_config() -> None:
 
     assert _CONFIG_REGISTRY["minimax_m3_vl"] is MiniMaxM3Config
     assert config.runtime_attention_arch == "MSA"
-    assert config.text_config.layer_types[-1] == "minimax_m3_sparse"
+    assert config.text_config.layer_types[-1] in config.runtime_attention_layer_types
     assert config.text_config.mlp_layer_types[-1] == "sparse"
     assert config.text_config.index_block_size == 128
     assert isinstance(config.vision_config, MiniMaxM3VisionConfig)

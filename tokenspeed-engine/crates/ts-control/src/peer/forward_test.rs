@@ -78,8 +78,8 @@ cfg.host_group_packing = [8]
 cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full", block_granularity=4, total_pages=64, cache_blocks_per_lcm_block=8,
     attn_kind=ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix, shard_count=8)]
-cfg.peer_config = ts.PeerConfig(name=name, incarnation=1, max_leases=8, soft_pin_us=1000000,
-    hard_pin_us=1000000, lookup_timeout_us=timeout_us, min_fetch_tokens=4,
+cfg.peer_config = ts.PeerConfig(name=name, incarnation=1, max_leases=8,
+    lookup_timeout_us=timeout_us, min_fetch_tokens=4,
     landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes=128, host_block_bytes=[1], host_rank_count=8, host_ready_timeout_us=1000000,
     versioned_shards=True)
 result = ts.Scheduler(cfg)
@@ -963,4 +963,240 @@ fn restoring_a_queued_disk_offer_requires_a_disk_capable_holder_descriptor() {
     };
     assert!(Attempt::restore(&fetch, &k.reader, &(k.holder.clone(), disk)).is_some());
     assert!(Attempt::restore(&fetch, &k.reader, &(k.holder.clone(), layout())).is_none());
+}
+
+#[test]
+fn pause_admission_clears_soft_offers_and_proposals_before_kv_resume() {
+    use super::super::net::PeerNet;
+    use ts_scheduler::{ForwardEvent, ForwardEventKind};
+
+    let layout = layout();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let reader_net = PeerNet::start("127.0.0.1", 0, reply_tx).unwrap();
+    let reader_gen = Generation {
+        name: format!("127.0.0.1:{}", reader_net.port()),
+        incarnation: 1,
+        epoch: 1,
+    };
+    let holder_listener = PeerListener::bind("127.0.0.1", 0).unwrap();
+    let holder_gen = Generation {
+        name: format!("127.0.0.1:{}", holder_listener.port()),
+        incarnation: 1,
+        epoch: 1,
+    };
+    let mut leader_ch = Some(holder_listener.versioned_channel());
+
+    let spec = |id: &str, peer: &str| RequestSpec {
+        admission_id: 0,
+        request_id: id.into(),
+        session_id: String::new(),
+        cache_group_id: String::new(),
+        shared_prefix_tokens: vec![],
+        peer_holder: peer.into(),
+        tokens: (1..=133).collect(),
+        max_new_tokens: 4,
+        max_cached_prefix_tokens: i32::MAX,
+    };
+    let event = |kind, id: &str, tokens| ForwardEvent {
+        kind,
+        request_id: id.into(),
+        tokens,
+        spec_candidate_ids: vec![],
+        reserve_num_tokens: 0,
+        bootstrap_token: -1,
+    };
+
+    let caches: Vec<_> = (0..8)
+        .map(|_| {
+            let s = scheduler(&holder_gen.name, Duration::from_secs(1));
+            let mut c = s.lock();
+            c.submit_requests(&[spec("seed", "")]).unwrap();
+            c.advance(&[event(ForwardEventKind::PdBootstrapped, "seed", vec![])])
+                .unwrap();
+            assert!(!c
+                .next_execution_plan(true, false)
+                .forward_batches()
+                .is_empty());
+            c.advance(&[event(ForwardEventKind::ExtendResult, "seed", vec![1])])
+                .unwrap();
+            c.next_execution_plan(true, false);
+            c.advance(&[event(ForwardEventKind::PdSucceeded, "seed", vec![])])
+                .unwrap();
+            drop(c);
+            s
+        })
+        .collect();
+
+    let origin = Instant::now();
+    let mut controls: Vec<_> = (0..8)
+        .map(|rank| {
+            Control::new(
+                origin,
+                layout.clone(),
+                rank,
+                holder_gen.clone(),
+                if rank == 0 { leader_ch.take() } else { None },
+                Arc::default(),
+                Arc::new(NoPush),
+                0,
+                5_000_000,
+                Duration::from_secs(1),
+            )
+            .0
+        })
+        .collect();
+
+    let reader_sched = scheduler(&reader_gen.name, Duration::from_secs(1));
+    let lookups: Vec<_> = {
+        let mut s = reader_sched.lock();
+        s.submit_requests(&[
+            spec("r-installed", &holder_gen.name),
+            spec("r-pinned", &holder_gen.name),
+            spec("r-queued", &holder_gen.name),
+        ])
+        .unwrap();
+        s.advance(&[
+            event(ForwardEventKind::PdBootstrapped, "r-installed", vec![]),
+            event(ForwardEventKind::PdBootstrapped, "r-pinned", vec![]),
+            event(ForwardEventKind::PdBootstrapped, "r-queued", vec![]),
+        ])
+        .unwrap();
+        s.next_execution_plan(true, false);
+        s.take_peer_lookups()
+            .into_iter()
+            .map(|q| {
+                let mut a = Attempt::new(q);
+                let msg = a
+                    .query(&reader_gen, &layout, &holder_gen, layout.clone())
+                    .unwrap();
+                let Message::Lookup(ref key, ..) = msg else {
+                    unreachable!()
+                };
+                (key.clone(), msg)
+            })
+            .collect()
+    };
+    assert_eq!(lookups.len(), 3);
+    let (k_installed, lookup_installed) = lookups[0].clone();
+    let (k_pinned, lookup_pinned) = lookups[1].clone();
+    let (k_queued, lookup_queued) = lookups[2].clone();
+
+    let step_all = |controls: &mut [Control], now_us: i64, inbound: Option<Message>| {
+        let raw: Vec<_> = controls.iter_mut().map(Control::report).collect();
+        for (ctrl, cache) in controls.iter_mut().zip(&caches) {
+            let mut reports = Control::unpack(&raw).unwrap();
+            if let Some(m) = &inbound {
+                reports[0].messages.push((now_us, m.clone()));
+            }
+            let mut round = PeerRound {
+                now_us,
+                ..Default::default()
+            };
+            ctrl.advance(reports, &mut cache.lock(), None, &mut round)
+                .unwrap();
+        }
+    };
+    let recv_reply = || {
+        let frames = reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected reply from leader");
+        Message::decode(&frames[1], true).unwrap()
+    };
+
+    // Round 1: create soft offer for `k_installed` on leader.
+    step_all(&mut controls, 1_000, Some(lookup_installed));
+    let Message::Offered(_, Some((offer_installed, _, _))) = recv_reply() else {
+        panic!("expected offer for k_installed");
+    };
+    // Round 2: followers install `k_installed` as Soft; leader creates `k_pinned`.
+    step_all(&mut controls, 2_000, Some(lookup_pinned));
+    let Message::Offered(_, Some((offer_pinned, _, _))) = recv_reply() else {
+        panic!("expected offer for k_pinned");
+    };
+    // Round 3: followers install `k_pinned` as Soft.
+    step_all(&mut controls, 3_000, None);
+    // Round 4: pin `k_pinned` on all ranks.
+    step_all(
+        &mut controls,
+        4_000,
+        Some(Message::Pin(k_pinned.clone(), offer_pinned.clone())),
+    );
+    // Round 5: tally PINNED votes for `k_pinned` (now Granted with held=true)
+    // and issue `k_queued` so its proposal is still sitting in `controls[0].proposals`.
+    step_all(&mut controls, 5_000, Some(lookup_queued));
+    let (mut offer_queued, mut saw_grant) = (None, false);
+    for _ in 0..2 {
+        match recv_reply() {
+            Message::Offered(k, Some((o, _, _))) if k == k_queued => offer_queued = Some(o),
+            Message::Grant(k, o, true) if k == k_pinned && o == offer_pinned => saw_grant = true,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    let offer_queued = offer_queued.expect("expected offer for k_queued");
+    assert!(saw_grant);
+    assert!(!controls[0].proposals.is_empty());
+
+    // Pause admission across the replica: unpinned Soft offers and queued
+    // proposals must be removed while the active pinned offer remains intact.
+    for ctrl in &mut controls {
+        ctrl.pause_admission();
+        assert!(ctrl.proposals.is_empty());
+        assert!(ctrl.offers.offer_id(&k_installed).is_none());
+        assert!(ctrl.offers.offer_id(&k_queued).is_none());
+        assert_eq!(ctrl.offers.offer_id(&k_pinned), Some(offer_pinned.id));
+        assert_eq!(ctrl.len(), 1);
+    }
+
+    // Drain the active pinned offer to reach memory_drained (`len() == 0`).
+    step_all(
+        &mut controls,
+        6_000,
+        Some(Message::Release(
+            k_pinned.clone(),
+            offer_pinned.id,
+            Disposition::Complete,
+        )),
+    );
+    step_all(&mut controls, 7_000, None);
+    assert_eq!(
+        recv_reply(),
+        Message::Ack(
+            k_pinned,
+            offer_pinned.id,
+            Disposition::Complete,
+            Closure::Closed
+        )
+    );
+    for (ctrl, cache) in controls.iter().zip(&caches) {
+        assert_eq!(ctrl.len(), 0);
+        assert_eq!(cache.lock().peer_stats().pinned_blocks, 0);
+    }
+
+    // Late Release(Abort) messages during KV sleep for previously cleared Soft
+    // offers must answer Closure::Gone without recreating Phase::Closing.
+    for (idx, (key, offer)) in [(k_installed, offer_installed), (k_queued, offer_queued)]
+        .into_iter()
+        .enumerate()
+    {
+        step_all(
+            &mut controls,
+            8_000 + idx as i64 * 1_000,
+            Some(Message::Release(key.clone(), offer.id, Disposition::Abort)),
+        );
+        assert_eq!(
+            recv_reply(),
+            Message::Ack(key, offer.id, Disposition::Abort, Closure::Gone)
+        );
+        for ctrl in &controls {
+            assert_eq!(ctrl.len(), 0);
+            assert!(ctrl.votes.is_empty());
+        }
+    }
+
+    // KV resume installs the new layout cleanly without panicking and bumps epoch.
+    let restored = layout_at(8192, false);
+    for ctrl in &mut controls {
+        ctrl.install_layout(restored.clone());
+        assert_eq!(ctrl.gen.epoch, 2);
+    }
 }

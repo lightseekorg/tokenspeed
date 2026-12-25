@@ -34,9 +34,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig
-
     from tokenspeed.runtime.configs.model_profile import ModelProfile
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
 # Every envelope name, the default first. A model always serves ``auto``.

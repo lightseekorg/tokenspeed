@@ -23,6 +23,7 @@ from __future__ import annotations
 import ctypes
 import math
 import re
+import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from typing import Any
@@ -234,6 +235,21 @@ def assert_no_cute_compile() -> Iterator[None]:
     )
 
 
+@contextmanager
+def file_rendezvous() -> Iterator[str]:
+    """Yield an ``init_method`` for the process group of the ranks a test
+    spawns: a file store in a new directory, removed when the block ends.
+
+    Use it in place of a probed TCP port. A probed port is free only while
+    the probe holds it: rank 0's store binds it later, and another process
+    can take it in between. On a shared host, another test's probe can also
+    return the same port. The ranks then fail in the rendezvous, before any
+    kernel launch. A file in a new directory has no such race.
+    """
+    with tempfile.TemporaryDirectory(prefix="rendezvous-") as directory:
+        yield f"file://{directory}/store"
+
+
 def assert_kpool_selections_match(
     got: tuple[torch.Tensor, torch.Tensor],
     want: tuple[torch.Tensor, torch.Tensor],
@@ -297,6 +313,33 @@ def assert_kpool_selections_match(
                 f"row {row} swaps pool {pool} scoring {float(scores[pool])} "
                 f"away from its threshold {threshold}"
             )
+
+
+def dsa_tie_rule_topk(
+    scores: torch.Tensor, lens: torch.Tensor, topk: int
+) -> torch.Tensor:
+    """The gfx950 DSA top-``topk`` of each row of FP32 ``scores``, ties included.
+
+    Row ``r`` selects among ``scores[r, :lens[r]]`` by the 32-bit order keys
+    of the scores, so ``-0.0`` ranks below ``+0.0``. When more keys equal the
+    ``topk``-th key than places remain, the tied keys of offset ``p`` fill
+    them in ascending ``(p % 1024, p)``. Returns int64 ``[rows, topk]`` offsets
+    in ascending order, ``-1`` past ``min(lens[r], topk)``.
+    """
+    rows, cols = scores.shape
+    assert cols < 1 << 30, "the tie ranks take 30 bits"
+    offsets = torch.arange(cols, device=scores.device).expand(rows, cols)
+    rank = (offsets % 1024) * math.ceil(cols / 1024) + offsets // 1024
+    bits = scores.contiguous().view(torch.int32).long() & 0xFFFFFFFF
+    keys = torch.where(bits >= 1 << 31, bits ^ 0xFFFFFFFF, bits | 1 << 31)
+    order = torch.where(
+        offsets < lens[:, None], (keys << 30) + ((1 << 30) - 1 - rank), -1
+    )
+    picked = torch.sort(order, dim=1, descending=True).indices[:, :topk]
+    picked = torch.cat((picked, picked.new_full((rows, topk - picked.shape[1]), 0)), 1)
+    kept = torch.arange(topk, device=scores.device) < lens.clamp(max=topk)[:, None]
+    ascending = torch.sort(torch.where(kept, picked, cols), dim=1).values
+    return torch.where(kept, ascending, -1)
 
 
 def move_pages_past_int32(

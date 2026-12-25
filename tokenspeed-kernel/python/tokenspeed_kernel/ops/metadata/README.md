@@ -37,11 +37,18 @@ to expand them. The Ascend 950 kernel bounds its reads to each row's stored
 window. Other devices expand spans with tensor operations. The reference is
 `torch_expand_block_table_rows` in `numerics/torch/metadata.py`.
 
+When all groups requiring absolute rows already have full-width windows,
+the bridge uploads their entries directly. This skips the per-row descriptors,
+expansion kernel and separate device allocation for the expanded rows.
+
 On Ascend 950, the scheduler bridge uploads compact spans when the caller
 only needs device tables and the transfer saves at least 2 MiB, including
 span metadata. One kernel expands all groups into their absolute device
 rows. For smaller savings, host mirrors and other Ascend devices, the
 bridge fills the shared pinned host buffer and uploads the absolute rows.
+Groups requested in `compact_group_ids` ride the same upload without
+expansion so decode backends can update persistent tables in place via
+`update_windowed_page_table`.
 
 ## Last accepted rows
 

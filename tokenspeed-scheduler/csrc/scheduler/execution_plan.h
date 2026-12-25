@@ -114,12 +114,13 @@ public:
     // and the victim aborted); blocks swapped for an equal entry are not
     // listed: that entry already holds the complete state. No op id, no ACK.
     std::map<std::string, std::vector<StateFold>> state_folds;
-    // Set when this plan's retractions published decoded endpoints of
-    // deferred-decode-state groups (CacheGroupConfig::deferred_decode_state)
-    // while peers can pin. The runtime commits the victims' state before the
-    // plan's stores, copies and forward, then acknowledges this op id with
-    // cache::StateCommitDone; until then no PIN exports those blocks
-    // (PeerPagesMatch), because a remote read does not observe device order.
+    // Set when this plan makes Device pages visible to peers before the runtime
+    // writes them on-device: deferred-decode-state folds published by
+    // retractions (CacheGroupConfig::deferred_decode_state) or lone-request
+    // compaction copies (pages_to_copy). The runtime emits cache::StateCommitDone
+    // behind both folds and copies on the execution stream; until then no PIN
+    // exports those blocks (PinPeerOffer), because a remote read does not
+    // observe device order.
     std::optional<std::uint32_t> state_commit_fence;
 
     // The plan separates its streams by executor, and the two remote

@@ -137,7 +137,6 @@ cfg.cache_groups = [ts.CacheGroupConfig(group_id="full", block_granularity={PAGE
                                         total_pages=device_pages, attn_kind=ts.AttnKind.Full,
                                         transfer_policy=ts.CacheTransferPolicy.FullSuffix)]
 cfg.peer_config = ts.PeerConfig(name="{name}", incarnation={incarnation}, max_leases=8,
-                                soft_pin_us=1_000_000, hard_pin_us=1_000_000,
                                 lookup_timeout_us=1_000_000, min_fetch_tokens={PAGE},
                                 landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes={HOST_BLOCKS} * {BLOCK_BYTES}, host_block_bytes=[{BLOCK_BYTES}], host_rank_count=1,
                                 host_ready_timeout_us=1_000_000, versioned_shards=True)
@@ -425,6 +424,7 @@ impl Replica {
                         CacheOpKind::LoadBack => CacheEventKind::LoadBackDone,
                         CacheOpKind::SnapshotStore => CacheEventKind::SnapshotDone,
                         CacheOpKind::SnapshotRestore => CacheEventKind::RestoreDone,
+                        CacheOpKind::StateCommit => CacheEventKind::StateCommitDone,
                         _ => unreachable!(),
                     },
                     op_id: op.op_id,

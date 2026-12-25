@@ -242,14 +242,9 @@ tokenspeed::cache::PeerLookup LookupFromView(const PeerEventView& event) {
 }
 
 PeerAnswerView ToView(const tokenspeed::PeerAnswer& answer) {
-    const PeerAnswerKind kind = answer.kind == tokenspeed::PeerAnswerKind::kLookup ? PeerAnswerKind::Lookup
-                                : answer.kind == tokenspeed::PeerAnswerKind::kPin  ? PeerAnswerKind::Pin
-                                                                                    : PeerAnswerKind::Release;
     return PeerAnswerView{.lease = ToView(answer.lease),
-                          .kind = kind,
                           .num_tokens = answer.num_tokens,
-                          .pages = ToView(answer.pages),
-                          .held = answer.held};
+                          .pages = ToView(answer.pages)};
 }
 
 rust::Vec<rust::String> ToRustStrings(const std::vector<std::string>& values) {
@@ -264,60 +259,32 @@ rust::Vec<rust::String> ToRustStrings(const std::vector<std::string>& values) {
 }  // namespace
 
 void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::Slice<const PeerEventView> events) {
-    // Advance peer_now_us_ first (without expiring) so holder events answered
-    // against the pre-tick state (Lookup, Pin, Release) stamp against now_us
-    // and promote/release before PeerExports::Expire sweeps stale leases.
-    // Expire then runs before reader events (LookupAnswered, FetchDone) so
-    // coordinated lookup waits past their deadline still time out before stale
-    // answers are delivered, while FetchDone stamps against now_us.
+    // Reader deadlines are settled before applying this round's feedback.
     tokenspeed::ExecutionEvent execution_event;
-    execution_event.With(tokenspeed::cache::PeerTick{.now_us = now_us, .expire = false});
+    execution_event.With(tokenspeed::cache::PeerTick{.now_us = now_us});
     for (const PeerEventView& event : events) {
         switch (event.kind) {
-            case PeerEventKind::Lookup:
-                execution_event.With(LookupFromView(event));
-                break;
-            case PeerEventKind::Pin:
-                execution_event.With(tokenspeed::cache::PeerPin{
-                    .lease = FromView(event.lease),
-                    .num_tokens = event.num_tokens,
-                    .pages = FromView(rust::Slice<const PeerPageView>(event.pages.data(), event.pages.size()))});
-                break;
-            case PeerEventKind::Release:
-                execution_event.With(
-                    tokenspeed::cache::PeerRelease{.lease = FromView(event.lease), .demote = event.demote});
-                break;
-            case PeerEventKind::LookupAnswered:
-            case PeerEventKind::FetchDone:
-            case PeerEventKind::FetchFrozen:
-            case PeerEventKind::TargetRetired:
-                break;
-        }
-    }
-    execution_event.With(tokenspeed::cache::PeerTick{.now_us = now_us, .expire = true});
-    for (const PeerEventView& event : events) {
-        switch (event.kind) {
-            case PeerEventKind::Lookup:
-            case PeerEventKind::Pin:
-            case PeerEventKind::Release:
-                break;
             case PeerEventKind::LookupAnswered:
                 execution_event.With(tokenspeed::cache::PeerLookupAnswered{
                     .lease = FromView(event.lease),
                     .num_tokens = event.num_tokens,
                     .checkpoint = {event.checkpoint.begin(), event.checkpoint.end()}});
-                break;
+                continue;
             case PeerEventKind::TargetRetired:
                 execution_event.With(tokenspeed::cache::PeerTargetRetired{.lease = FromView(event.lease)});
-                break;
+                continue;
             case PeerEventKind::FetchFrozen:
             case PeerEventKind::FetchDone:
                 execution_event.With(tokenspeed::cache::PeerFetchDone{.request_id = std::string(event.request_id),
                                                                       .num_tokens = event.num_tokens,
                                                                       .lease = FromView(event.lease),
                                                                       .frozen = event.kind == PeerEventKind::FetchFrozen});
+                continue;
+            case PeerEventKind::Lookup:
                 break;
         }
+        // CXX also permits values outside the declared enum variants.
+        throw std::invalid_argument("advance_peer requires reader feedback");
     }
     scheduler.Advance(execution_event);
 }
@@ -325,23 +292,6 @@ void advance_peer(tokenspeed::Scheduler& scheduler, std::int64_t now_us, rust::S
 PeerAnswerView answer_peer_lookup(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup,
                                   std::size_t pending_new_leases, bool include_disk) {
     return ToView(scheduler.AnswerPeerLookup(LookupFromView(lookup), pending_new_leases, include_disk));
-}
-
-bool peer_pages_match(const tokenspeed::Scheduler& scheduler, const PeerEventView& lookup, std::int32_t num_tokens,
-                      rust::Slice<const PeerPageView> pages) {
-    return scheduler.PeerPagesMatch(LookupFromView(lookup), num_tokens, FromView(pages));
-}
-
-bool peer_lease_can_pin(const tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease) {
-    return scheduler.PeerLeaseCanPin(FromView(lease));
-}
-
-bool peer_lease_held(const tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease) {
-    return scheduler.PeerLeaseHeld(FromView(lease));
-}
-
-std::int64_t plan_calls(const tokenspeed::Scheduler& scheduler) {
-    return scheduler.PlanCalls();
 }
 
 bool has_unplanned_write_backs(const tokenspeed::Scheduler& scheduler) {
@@ -359,14 +309,6 @@ rust::Vec<PeerLookupView> take_peer_lookups(tokenspeed::Scheduler& scheduler) {
                                      .tokens = ToRustVec(lookup.tokens),
                                      .max_tokens = lookup.max_tokens,
                                      .local_tokens = lookup.local_tokens});
-    }
-    return out;
-}
-
-rust::Vec<PinSampleView> take_peer_pin_samples(tokenspeed::Scheduler& scheduler) {
-    rust::Vec<PinSampleView> out;
-    for (const auto& sample : scheduler.TakePeerPinSamples()) {
-        out.push_back(PinSampleView{.held_us = sample.held_us, .remaining_us = sample.remaining_us, .expired = sample.expired});
     }
     return out;
 }
@@ -1387,12 +1329,6 @@ static PeerFetchView FetchView(const tokenspeed::PeerFetchOperation& fetch) {
                                     .tokens = ToRustVec(fetch.tokens)};
 }
 
-bool release_peer_pin(const std::shared_ptr<tokenspeed::PeerPinRelease>& handle) { return handle && handle->Release(); }
-
-std::shared_ptr<tokenspeed::PeerPinRelease> peer_release_handle(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease) {
-    return scheduler.PeerReleaseHandle(FromView(lease));
-}
-
 bool enable_async_host_peer(tokenspeed::Scheduler& scheduler) { return scheduler.EnableAsyncHostPeer(); }
 
 rust::Vec<PeerFetchView> reserve_peer_host(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int32_t tokens, bool& retry) {
@@ -1403,33 +1339,13 @@ rust::Vec<PeerFetchView> reserve_peer_host(tokenspeed::Scheduler& scheduler, con
 
 bool pin_peer_offer(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us) {
     auto checkpoint = LookupFromView(event);
-    return scheduler.PinPeerOffer(checkpoint, tokenspeed::cache::PeerPin{
+    return scheduler.PinPeerOffer(checkpoint, tokenspeed::PeerAnswer{
         .lease = checkpoint.lease, .num_tokens = event.num_tokens,
         .pages = FromView(rust::Slice<const PeerPageView>(event.pages.data(), event.pages.size()))}, now_us);
 }
 
 bool close_peer_offer(tokenspeed::Scheduler& scheduler, const PeerLeaseView& lease, std::int64_t now_us) {
     return scheduler.ClosePeerOffer(FromView(lease), now_us);
-}
-
-bool apply_peer_export(tokenspeed::Scheduler& scheduler, const PeerEventView& event, std::int64_t now_us) {
-    switch (event.kind) {
-        case PeerEventKind::Lookup: return scheduler.ApplyPeerExport(LookupFromView(event), now_us);
-        case PeerEventKind::Pin: {
-            std::optional<tokenspeed::cache::PeerLookup> checkpoint;
-            if (event.max_tokens > 0) checkpoint.emplace(LookupFromView(event));
-            scheduler.ApplyPeerExport(tokenspeed::cache::PeerPin{
-            .lease = FromView(event.lease), .num_tokens = event.num_tokens,
-            .pages = FromView(rust::Slice<const PeerPageView>(event.pages.data(), event.pages.size()))}, now_us, checkpoint ? &*checkpoint : nullptr);
-            return scheduler.PeerLeaseHeld(FromView(event.lease));
-        }
-        case PeerEventKind::Release: {
-            const bool held = scheduler.PeerLeaseHeld(FromView(event.lease));
-            scheduler.ApplyPeerExport(tokenspeed::cache::PeerRelease{
-            .lease = FromView(event.lease), .demote = event.demote}, now_us); return held;
-        }
-        default: throw std::invalid_argument("expected holder event");
-    }
 }
 
 rust::Vec<PeerLocalChoice> plan_peer_local_choices(const tokenspeed::ExecutionPlan& plan) {

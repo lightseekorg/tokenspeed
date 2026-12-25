@@ -48,25 +48,19 @@ from tokenspeed.runtime.cache.l3.identity import L3_RUNTIME_COMPAT
 
 if TYPE_CHECKING:
     from tokenspeed_engine.scheduler import PeerConfig
-    from transformers import PretrainedConfig
 
     from tokenspeed.runtime.cache.host_storage import HostCacheStorage
     from tokenspeed.runtime.cache.transfer.layout import CacheGroupLayout
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
     from tokenspeed.runtime.plugins.registry import PeerHostRegionPlanner
 
-# A holder holds at most this many leases (soft and hard pins) at once.
+# Maximum number of offers pinned at once on each holder member.
 MAX_LEASES = 4096
-# How long a lookup's soft pin keeps the holder's blocks warm: long enough
-# for the reader to admit the request and ask for the hard pin.
-SOFT_PIN_S = 2.0
-# How long a hard pin holds the blocks: the reader's reads end, or fail at
-# their deadline, long before.
-HARD_PIN_S = 30.0
 # A reader whose read failed holds the landing's blocks this long before
 # reusing them, so an in-flight READ cannot land in another request's block.
 QUARANTINE_S = 5.0
-# A holder forgets a lease's record this long after its last request.
-RECORD_LIFETIME_S = HARD_PIN_S + 30.0
+# Kept for the engine host's settings API. Registered offers use their own deadlines.
+RECORD_LIFETIME_S = 60.0
 # How long a holder may take to push its Disk pages into a reader's landing
 # (docs/rfcs/0006-disk-tier.md); it posts no write past it, and a reader
 # that stops waiting cancels the push first.
@@ -148,17 +142,11 @@ def peer_scheduler_config(
             f"peer answer_timeout_ms must be positive, got {answer_timeout_ms}"
         )
     answer_timeout_s = answer_timeout_ms / 1000.0
-    soft_pin_s = min(
-        HARD_PIN_S,
-        max(SOFT_PIN_S, (2.0 if is_reader else 4.0) * answer_timeout_s + 2.0),
-    )
     host_ready_s = max(HOST_READY_S, answer_timeout_s + 5.0)
     return PeerConfig(
         name=name,
         incarnation=incarnation,
         max_leases=MAX_LEASES,
-        soft_pin_us=int(soft_pin_s * 1e6),
-        hard_pin_us=int(HARD_PIN_S * 1e6),
         lookup_timeout_us=answer_timeout_ms * 1000,
         min_fetch_tokens=min_fetch_tokens,
         landing_tier=PeerLandingTier.Host if is_reader else PeerLandingTier.Device,
@@ -357,7 +345,7 @@ class PeerSharingSettings:
         answer_timeout_s: How long a landing waits for each answer.
         quarantine_s: How long a failed landing's blocks stay unused.
         push_timeout_s: How long a holder may take to push its Disk pages.
-        record_lifetime_s: How long a holder keeps a lease's record.
+        record_lifetime_s: Legacy value passed to the host for compatibility.
         library: The transfer engine library.
         local_ip: The address the transfer engine starts on.
         push_host: The host other replicas reach this rank's push endpoint

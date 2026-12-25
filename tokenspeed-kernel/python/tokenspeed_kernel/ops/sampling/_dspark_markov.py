@@ -52,6 +52,9 @@ class DsparkMarkovSampleWorkspace:
         rank: Markov bigram embedding rank dimension.
         block_size_v: Vocabulary columns reduced per stage-1 block.
         block_p: Power-of-two padded block count for stage-2 reduction.
+        draw_stats: Optional per-block maximum, mass and first maximum ID
+            for direct recording. The ordinary scatter reuses the softmax
+            partials after normalization.
     """
 
     markov_embed: torch.Tensor
@@ -67,6 +70,7 @@ class DsparkMarkovSampleWorkspace:
     rank: int
     block_size_v: int
     block_p: int
+    draw_stats: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
 
 def dspark_markov_sample_workspace(
@@ -76,6 +80,9 @@ def dspark_markov_sample_workspace(
     rank: int,
     embed_dtype: torch.dtype,
     device: torch.device | str,
+    # Keep ordinary scatter for callers of the original public allocator.
+    # Direct recording requires a filter that skips the same rows as softmax.
+    record_uncut_rows: bool = False,
 ) -> DsparkMarkovSampleWorkspace:
     """Allocate persistent CUDA-graph-safe workspace for sampled DSpark.
 
@@ -85,6 +92,8 @@ def dspark_markov_sample_workspace(
         rank: Markov bigram embedding rank dimension (must be positive).
         embed_dtype: Storage dtype of the Markov embedding rows.
         device: Target device for all workspace buffers.
+        record_uncut_rows: Allocate separate draw statistics when softmax
+            records greedy and unfiltered proposals before filtering.
 
     Returns:
         An allocated ``DsparkMarkovSampleWorkspace`` with fixed buffer
@@ -97,6 +106,16 @@ def dspark_markov_sample_workspace(
         )
     num_blocks = (vocab_size + _DSPARK_MARKOV_BLOCK_V - 1) // _DSPARK_MARKOV_BLOCK_V
     block_p = 1 << (num_blocks - 1).bit_length()
+    # Stage 2 reads all softmax partials in every tile. A tile cannot
+    # overwrite even its own partial until its peers have finished reading.
+    draw_stats = None
+    if record_uncut_rows:
+        shape = (max_rows, block_p)
+        draw_stats = (
+            torch.empty(shape, dtype=torch.float32, device=device),
+            torch.empty(shape, dtype=torch.float32, device=device),
+            torch.empty(shape, dtype=torch.int32, device=device),
+        )
     return DsparkMarkovSampleWorkspace(
         markov_embed=torch.empty((max_rows, rank), dtype=embed_dtype, device=device),
         probs=torch.empty((max_rows, vocab_size), dtype=torch.float32, device=device),
@@ -115,4 +134,5 @@ def dspark_markov_sample_workspace(
         rank=rank,
         block_size_v=_DSPARK_MARKOV_BLOCK_V,
         block_p=block_p,
+        draw_stats=draw_stats,
     )

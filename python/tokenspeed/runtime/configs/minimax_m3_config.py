@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: MIT AND Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 LightSeek Foundation
+# SPDX-FileCopyrightText: Copyright 2026 the MiniMax AI Team and HuggingFace Team
+#
 # Copyright (c) 2026 LightSeek Foundation
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -23,9 +27,124 @@ Minimax M3 Model Configuration.
 """
 
 from transformers.configuration_utils import PretrainedConfig
-from transformers.models.minimax_m3_vl.configuration_minimax_m3_vl import (
-    MiniMaxM3VLTextConfig,
-)
+
+
+class MiniMaxM3VLTextConfig(PretrainedConfig):
+    """MiniMax-M3 text configuration used by the sparse attention model.
+
+    Subclasses must define an explicit ``__init__`` calling ``super().__init__``;
+    otherwise ``PretrainedConfig.__init_subclass__`` generates a dataclass
+    ``__init__`` that skips ``MiniMaxM3VLTextConfig.__init__`` and its defaults.
+    """
+
+    model_type = "minimax_m3_vl_text"
+    keys_to_ignore_at_inference = ["past_key_values"]
+    attribute_map = {"num_experts": "num_local_experts"}
+    default_theta = 5000000.0
+    base_config_key = "text_config"
+
+    def __init__(
+        self,
+        vocab_size: int = 200064,
+        hidden_size: int = 6144,
+        intermediate_size: int = 3072,
+        num_hidden_layers: int = 60,
+        num_attention_heads: int = 64,
+        num_key_value_heads: int = 4,
+        head_dim: int = 128,
+        hidden_act: str = "silu",
+        max_position_embeddings: int = 524288,
+        initializer_range: float = 0.02,
+        rms_norm_eps: float = 1e-6,
+        use_cache: bool = True,
+        pad_token_id: int | None = None,
+        bos_token_id: int | None = 200034,
+        eos_token_id: int | list[int] | None = 200020,
+        tie_word_embeddings: bool = False,
+        attention_dropout: float | int = 0.0,
+        num_experts_per_tok: int = 4,
+        num_local_experts: int = 128,
+        output_router_logits: bool = False,
+        router_aux_loss_coef: float = 0.001,
+        router_jitter_noise: float = 0.0,
+        rope_parameters: dict | None = None,
+        dense_intermediate_size: int = 12288,
+        shared_intermediate_size: int = 3072,
+        routed_scaling_factor: float = 2.0,
+        rotary_dim: int = 64,
+        swiglu_alpha: float = 1.702,
+        swiglu_limit: float = 7.0,
+        mlp_layer_types: list[str] | None = None,
+        index_n_heads: int = 4,
+        index_head_dim: int = 128,
+        index_block_size: int = 128,
+        index_topk_blocks: int = 16,
+        index_local_blocks: int = 1,
+        layer_types: list[str] | None = None,
+        **kwargs,
+    ) -> None:
+        sparse_cfg = kwargs.pop("sparse_attention_config", None) or {}
+        moe_layer_freq = kwargs.pop("moe_layer_freq", None)
+        index_n_heads = sparse_cfg.get("sparse_num_index_heads", index_n_heads)
+        index_head_dim = sparse_cfg.get("sparse_index_dim", index_head_dim)
+        index_block_size = sparse_cfg.get("sparse_block_size", index_block_size)
+        index_topk_blocks = sparse_cfg.get("sparse_topk_blocks", index_topk_blocks)
+        index_local_blocks = sparse_cfg.get("sparse_local_block", index_local_blocks)
+
+        if layer_types is None and "sparse_attention_freq" in sparse_cfg:
+            layer_types = [
+                "minimax_m3_sparse" if f else "full_attention"
+                for f in sparse_cfg["sparse_attention_freq"]
+            ]
+        if layer_types is None:
+            layer_types = ["full_attention"] * num_hidden_layers
+
+        if mlp_layer_types is None and moe_layer_freq is not None:
+            mlp_layer_types = ["sparse" if f else "dense" for f in moe_layer_freq]
+        if mlp_layer_types is None:
+            mlp_layer_types = ["sparse"] * num_hidden_layers
+
+        self.vocab_size = vocab_size
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+        self.num_hidden_layers = num_hidden_layers
+        self.num_attention_heads = num_attention_heads
+        self.num_key_value_heads = num_key_value_heads
+        self.head_dim = head_dim
+        self.hidden_act = "silu"
+        self.max_position_embeddings = max_position_embeddings
+        self.initializer_range = initializer_range
+        self.rms_norm_eps = rms_norm_eps
+        self.use_cache = use_cache
+        self.pad_token_id = pad_token_id
+        self.bos_token_id = bos_token_id
+        self.eos_token_id = eos_token_id
+        self.tie_word_embeddings = tie_word_embeddings
+        self.attention_dropout = attention_dropout
+        self.num_experts_per_tok = num_experts_per_tok
+        self.num_local_experts = num_local_experts
+        self.output_router_logits = output_router_logits
+        self.router_aux_loss_coef = router_aux_loss_coef
+        self.router_jitter_noise = router_jitter_noise
+        self.rope_parameters = rope_parameters
+        self.dense_intermediate_size = dense_intermediate_size
+        self.shared_intermediate_size = shared_intermediate_size
+        self.routed_scaling_factor = routed_scaling_factor
+        self.rotary_dim = rotary_dim
+        self.swiglu_alpha = swiglu_alpha
+        self.swiglu_limit = swiglu_limit
+        self.mlp_layer_types = mlp_layer_types
+        self.index_n_heads = index_n_heads
+        self.index_head_dim = index_head_dim
+        self.index_block_size = index_block_size
+        self.index_topk_blocks = index_topk_blocks
+        self.index_local_blocks = index_local_blocks
+        self.layer_types = layer_types
+        super().__init__(**kwargs)
+
+    @property
+    def index_group_size(self) -> int:
+        return 1
 
 
 class MiniMaxM3VisionConfig(PretrainedConfig):
@@ -151,7 +270,8 @@ class MiniMaxM3Config(PretrainedConfig):
 
     model_type = "minimax_m3_vl"
     runtime_attention_arch = "MSA"
-    runtime_attention_layer_type = "minimax_m3_sparse"
+    # Newer transformers releases rename "minimax_m3_sparse" to "indexed_attention".
+    runtime_attention_layer_types = ("minimax_m3_sparse", "indexed_attention")
     sub_configs = {
         "text_config": MiniMaxM3VLTextConfig,
         "vision_config": MiniMaxM3VisionConfig,
@@ -196,8 +316,8 @@ class MiniMaxM3Config(PretrainedConfig):
             vision_config = MiniMaxM3VisionConfig(**vision_values)
 
         self.text_config = text_config
-        self.text_config.runtime_attention_layer_type = (
-            self.runtime_attention_layer_type
+        self.text_config.runtime_attention_layer_types = (
+            self.runtime_attention_layer_types
         )
         self.vision_config = vision_config
         self.image_token_index = image_token_index
@@ -226,4 +346,4 @@ class MiniMaxM3Config(PretrainedConfig):
         )
 
 
-__all__ = ["MiniMaxM3Config"]
+__all__ = ["MiniMaxM3Config", "MiniMaxM3VLTextConfig"]

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 
@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.moe import (
     _bf16_routes_moe_apply,
     _bf16_routes_moe_warmup,
     packed_projection_weight_view,
+    require_ue8m0_expert_scales,
 )
 from tokenspeed_kernel.ops.quantization import quantize_fp8_with_scale
 from tokenspeed_kernel.ops.tuning import is_warming_up
@@ -222,6 +223,7 @@ if platform.is_amd:
         zero_remote_routes: bool,
         fold_slots: bool,
         fold_into: MailboxTarget | None,
+        w13_tiled: bool = False,
     ) -> torch.Tensor | None:
         """Apply NVFP4 or MXFP8 experts with shared routing and BF16 rounding
         boundaries. On gfx950 this kernel is faster than the portable
@@ -230,9 +232,20 @@ if platform.is_amd:
         del experts  # per-expert tiles need no global count
         # Keep small batches narrow. Prefill reuses each weight tile across more
         # rows. At decode, 64-wide output tiles give more tiles than the 2-per-CU
-        # persistent programs. Prefill upcasts each weight tile once per 64
-        # rows, which halves the w13 time of a 2048-token chunk.
-        tiles = (16, 64, 256) if x.shape[0] < 1024 else (64, 128, 128)
+        # persistent programs. Prefill MXFP8 feeds the codes and scales to
+        # scaled MFMA instead of upcasting each weight tile once per 64 rows.
+        # From 512 MXFP8 rows, 32x128 output tiles are faster than the decode
+        # tile and give the same bits.
+        rows = x.shape[0]
+        prefill = rows >= 1024
+        mxfp8 = formats == ("mxfp8", "mxfp8")
+        mx = prefill and mxfp8
+        if prefill:
+            tiles = (64, 128, 128)
+        elif mxfp8 and rows >= 512:
+            tiles = (32, 128, 128)
+        else:
+            tiles = (16, 64, 256)
         return _block_scaled_moe_routes(
             x,
             w13,
@@ -254,12 +267,155 @@ if platform.is_amd:
             fold_into=fold_into,
             matmul=gluon_block_scaled_moe_routes_mm_gfx950,
             tiles=tiles,
-            # The kernel reads BF16 activations instead of decoding the codes
-            # for every output tile, and streams
-            # whole tiles of either format through its LDS ring.
-            bf16_activations=True,
+            # Other calls read BF16 activations instead of decoding the codes
+            # for every output tile, and stream whole tiles of either format
+            # through the kernel's LDS ring.
+            bf16_activations=not mx,
             matmul_options=GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
+            w13_options={"W_TILED": w13_tiled},
         )
+
+
+def tile_w13(tensor: torch.Tensor) -> None:
+    """Rewrite ``[experts, 2 * ispp, K]`` codes, or their ``K // 32`` scales, in
+    place as 64-row tiles that hold their 256-column blocks one after the other.
+
+    An expert program streams one such tile, so its reads become contiguous.
+    """
+    experts, rows, width = tensor.shape
+    block = 256 if width % 256 == 0 and tensor.dtype == torch.float8_e4m3fn else 8
+    for expert in tensor.view(torch.uint8).unbind():
+        tiles = expert.view(rows // 64, 64, width // block, block)
+        expert.copy_(tiles.transpose(1, 2).contiguous().view(rows, width))
+
+
+def _prepare_gluon_mxfp8_moe(plan: dict, w: torch.nn.Module) -> None:
+    """Plan the layer's block-scaled routes and interleave its gate/up rows.
+
+    The expert loader stacks each expert's gate rows over its up rows. The
+    route SwiGLU reads adjacent gate/up pairs. A row's UE8M0 [1, 32] scales
+    move with it. The gfx950 routes read w13 as :func:`tile_w13` stores it,
+    other routes in the checkpoint's K-major layout.
+    """
+    # Imported on use, so that platforms that never plan these experts keep
+    # their import order of the block-scaled kernels.
+    from tokenspeed_kernel.ops.moe.block_scaled import (
+        block_scaled_moe_routes_plan,
+        block_scaled_moe_routes_process_tensor,
+    )
+
+    require_ue8m0_expert_scales(w)
+    routes = block_scaled_moe_routes_plan(
+        formats=("mxfp8", "mxfp8"),
+        hidden=w.w2_weight.shape[1],
+        intermediate=w.w2_weight.shape[2],
+        device=w.w2_weight.device,
+        solution=None,
+    )
+    # The routes read the tiles in output blocks of up to 128 rows.
+    tiled = (
+        routes.kernel.name == "gluon_block_scaled_moe_routes_gfx950"
+        and w.w13_weight.shape[1] % 128 == 0
+        and w.w13_weight.shape[2] % 256 == 0
+    )
+    for role, tensor in (
+        ("w13_weight", w.w13_weight),
+        ("w13_scale", w.w13_weight_scale_inv),
+        ("w2_weight", w.w2_weight),
+        ("w2_scale", w.w2_weight_scale_inv),
+    ):
+        if role.startswith("w13_"):
+            for expert in tensor.view(torch.uint8).unbind():
+                pairs = expert.unflatten(0, (2, -1)).transpose(0, 1)
+                expert.copy_(pairs.contiguous().view_as(expert))
+        block_scaled_moe_routes_process_tensor(routes, tensor, role=role)
+        if tiled and role.startswith("w13_"):
+            tile_w13(tensor)
+    plan["block_scaled_routes"] = replace(routes, w13_tiled=tiled)
+
+
+@register_kernel(
+    "moe",
+    "apply",
+    name="gluon_mxfp8_precomputed_moe_apply",
+    solution="gluon",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    ),
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    traits={
+        "weight_dtype": frozenset({"fp8"}),
+        "fp8_scale_block_shape": frozenset({(1, 32)}),
+        # Legacy FP8 plans can omit the scale block.
+        "problem_filter": frozenset({lambda traits: "fp8_scale_block_shape" in traits}),
+        "activation": frozenset({"silu", "swiglu"}),
+        "swiglu_form": frozenset({"standard"}),
+        "activation_clamped": frozenset({False}),
+        "routing_mode": frozenset({"precomputed_topk"}),
+        "supports_deferred_finalize": frozenset({False}),
+        "supports_ep": frozenset({True}),
+        "supports_all_to_all_ep": frozenset({False}),
+        "supports_mixed_tp_ep": frozenset({True}),
+        # Whole 32-wide scale groups in both projections.
+        "hidden_alignment": frozenset({32}),
+        "ispp_alignment": frozenset({32}),
+        "internal_activation_dtype": frozenset({"input"}),
+        "supports_bias": frozenset({False}),
+    },
+    priority=Priority.SPECIALIZED,
+    weight_preprocessor=_prepare_gluon_mxfp8_moe,
+)
+def gluon_mxfp8_precomputed_moe_apply(
+    plan: dict,
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    router_logits: torch.Tensor,
+    topk_weights: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
+    num_tokens_global: int | None = None,
+    max_num_tokens_per_gpu: int | None = None,
+    *,
+    do_finalize: bool,
+    enable_pdl: bool,
+) -> torch.Tensor:
+    """MXFP8 experts (E4M3 weights, UE8M0 [1, 32] scales) on the planned
+    block-scaled routes (gfx950: ``gluon_block_scaled_moe_routes_gfx950``).
+
+    The routes quantize the input to MXFP8 per token, apply each route's
+    weight before the SwiGLU output's BF16 rounding and MXFP8 quantization,
+    and sum each token's routes in FP32 slot order. The result is this
+    rank's partial: its EP expert range times its MoE TP intermediate shard.
+    The caller reduces it over the MoE TP-EP group.
+    """
+    if not do_finalize or enable_pdl:
+        raise ValueError(
+            "Gluon MXFP8 experts finalize their routes and run without PDL"
+        )
+    from tokenspeed_kernel.ops.moe.block_scaled import block_scaled_moe_routes
+
+    return block_scaled_moe_routes(
+        plan["block_scaled_routes"],
+        x.contiguous(),
+        w.w13_weight,
+        w.w13_weight_scale_inv,
+        None,
+        None,
+        w.w2_weight,
+        w.w2_weight_scale_inv,
+        None,
+        None,
+        topk_weights.float().contiguous(),
+        topk_ids.contiguous(),
+        experts=w.num_experts,
+        expert_start=w.ep_rank * w.num_local_experts,
+        gate_cap=0.0,
+        up_cap=0.0,
+        zero_remote_routes=False,
+        fold_slots=True,
+        fold_into=None,
+    ).squeeze(1)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -3401,6 +3557,28 @@ def _import_petit_kernel() -> Any:
     return load_petit_kernel()
 
 
+def gluon_petit_live_requests(device: torch.device | str) -> torch.Tensor:
+    """Return the int32 (live, padded) device pair every Petit launch reads.
+
+    Created as (1, 1) on first use and shared by every Petit MegaMoE launch on
+    the device, so it keeps its address for captured graphs. A launch of
+    ``num_tokens`` rows dispatches and combines only its first
+    ``num_tokens * live // padded`` rows, so a padded graph replay that writes
+    its live and padded counts before the replay and (1, 1) after it sends no
+    filler row to an expert. As with DeepGEMM MegaMoE's pair
+    (``deep_gemm.mega_moe_live_requests``), the ratio is right only when the
+    padding rows come last.
+
+    Args:
+        device: The device the pair is created on by the first call; later
+            calls return the existing pair.
+
+    Returns:
+        The shared ``[2]`` int32 tensor ``(live, padded)``.
+    """
+    return _import_petit_kernel().ops.mega_moe_live_rows(device)
+
+
 @dataclass(frozen=True)
 class _Profile:
     name: str
@@ -3799,6 +3977,11 @@ def _build_workspace(
     config = _megamoe_config(profile, world_size, max_tokens_per_rank)
     heap = _import_petit_kernel().create_vmm_symmetric_heap(world_size)
     inputs = config.input_views(heap, max_tokens_per_rank)
+    # Every launch reads the device's (live, padded) pair. Create it here,
+    # eagerly: created by a first launch inside a CUDA graph capture, its
+    # (1, 1) fill would run only on replay and eager launches would read
+    # uninitialized counts.
+    gluon_petit_live_requests(torch.device("cuda", key[0]))
     _workspace_cache[key] = _Workspace(config=config, heap=heap, inputs=inputs)
 
 
@@ -4021,6 +4204,12 @@ def gluon_petit_mxfp4_megamoe_apply(
     if is_warming_up() and not torch.cuda.is_current_stream_capturing():
         _compile_variants(state, workspace)
     inputs = _slice_inputs(workspace.inputs, num_tokens)
+    output = None
+    if do_finalize:
+        output = x.new_empty((num_tokens, profile.model_dim))
+        # Before the launches: a trace then books the zeroing to the routed
+        # experts, ahead of Petit's quantize, and Combine writes the live rows.
+        _zero_filler_rows(output, num_tokens)
     if num_tokens:
         workspace.config.quantize(x.contiguous(), out=inputs)
         inputs.expert_ids.copy_(topk_ids.to(torch.int32))
@@ -4044,8 +4233,8 @@ def gluon_petit_mxfp4_megamoe_apply(
             w2_bias=state.w2_bias,
             inputs=inputs,
         )
+        _zero_filler_rows(routes, num_tokens)
         return routes, topk_weights, None
-    output = x.new_empty((num_tokens, profile.model_dim))
     return workspace.config.run(
         workspace.heap,
         state.w13_weight,
@@ -4058,6 +4247,36 @@ def gluon_petit_mxfp4_megamoe_apply(
         out=output,
         inputs=inputs,
     )
+
+
+def _zero_filler_rows(out: torch.Tensor, num_tokens: int) -> None:
+    """Zero a captured Petit call's filler rows, which its Combine leaves unwritten.
+
+    The finalized output is zeroed before Petit's launches (Combine then
+    writes only the live rows); deferred-finalize routes, which Petit
+    allocates, after them. Muse Spark's attention-DP MoE takes the deferred
+    routes.
+
+    A padded graph replay that writes its (live, padded) pair
+    (``gluon_petit_live_requests``) has Petit dispatch and combine only the
+    first ``num_tokens * live // padded`` rows. The rows after them would
+    otherwise keep whatever the graph pool held, and the filler rows carry
+    them through every later layer, where a non-finite row becomes an
+    out-of-range index (the gfx950 top-k writes ``n_routed_experts`` as every
+    id of such a row). Zeroed, a filler row's routed output is no expert's,
+    as DeepGEMM MegaMoE's is. Eager calls always run at (1, 1), so only a
+    captured call zeroes, in the graph; an eager startup-warmup call launches
+    it too (zeroing nothing at (1, 1)) so the kernel is compiled before any
+    capture.
+    """
+    if num_tokens and (torch.cuda.is_current_stream_capturing() or is_warming_up()):
+        from tokenspeed_kernel.ops.moe._triton.row_mask import zero_padded_rows
+
+        zero_padded_rows(
+            out.view(num_tokens, -1),
+            num_tokens,
+            gluon_petit_live_requests(out.device),
+        )
 
 
 # ===-----------------------------------------------------------------------===#
@@ -4371,4 +4590,89 @@ if platform.is_amd:
             shared_weight=kwargs["shared_weight"],
             routed_out=kwargs["routed_out"],
             shared_out=kwargs["shared_out"],
+        )
+
+
+# ===-----------------------------------------------------------------------===#
+# Squared-ReLU expert routes
+# ===-----------------------------------------------------------------------===#
+
+
+if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.relu2_routes import (
+        launch_gluon_relu2_moe_routes_gfx950,
+    )
+
+    @register_kernel(
+        "moe",
+        "relu2_routes",
+        name="gluon_relu2_moe_routes_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={
+            "weight_dtype": frozenset({"mxfp4"}),
+            # The up projection gathers rows of x with 32-bit buffer offsets.
+            "buffer_offsets_fit_int32": frozenset({True}),
+            # Hidden and per-partition intermediate (ispp) widths divisible by
+            # 128 keep each weight row's K / 32 scale bytes 4-byte aligned.
+            "hidden_alignment": frozenset({128}),
+            "ispp_alignment": frozenset({128}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_relu2_moe_routes_gfx950(
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_start: int,
+        up: torch.Tensor,
+        down: torch.Tensor,
+        up_scale: torch.Tensor,
+        down_scale: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Project MXFP4 expert routes with scaled upcasts into BF16 MFMAs."""
+        return launch_gluon_relu2_moe_routes_gfx950(
+            x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
+        )
+
+
+# ===-----------------------------------------------------------------------===#
+# Per-expert output norm
+# ===-----------------------------------------------------------------------===#
+
+
+if platform.is_amd:
+    from tokenspeed_kernel_amd.ops.gfx950.moe import (
+        launch_gluon_expert_norm_combine_gfx950,
+    )
+
+    @register_kernel(
+        "moe",
+        "expert_norm_combine",
+        name="gluon_expert_norm_combine_gfx950",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+            vendors=frozenset({"amd"}),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16, torch.float32}),
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_expert_norm_combine_gfx950(
+        routes: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        scale: torch.Tensor,
+        expert_start: int,
+        eps: float,
+    ) -> torch.Tensor:
+        """Normalize each local route and sum the weighted rows per token."""
+        return launch_gluon_expert_norm_combine_gfx950(
+            routes, ids, weights, scale, expert_start, eps
         )

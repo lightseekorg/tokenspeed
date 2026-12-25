@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable as _Iterable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -32,7 +33,6 @@ from tokenspeed_kernel.thirdparty.cuda import dsv3_router_gemm as _dsv3_router_g
 from tokenspeed_kernel.thirdparty.cuda import (
     moe_finalize_fuse_shared as _moe_finalize_fuse_shared,
 )
-from transformers import PretrainedConfig as _PretrainedConfig
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.configs.utils import get_rope_theta as _get_rope_theta
@@ -69,6 +69,9 @@ from tokenspeed.runtime.layers.quantization.utils import (
 from tokenspeed.runtime.model_loader.weight_utils import (
     default_weight_loader as _default_weight_loader,
 )
+from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin as _AuxCaptureCausalLMMixin,
+)
 from tokenspeed.runtime.models.base import BaseCausalLM as _BaseCausalLM
 from tokenspeed.runtime.models.base import BaseTransformerModel as _BaseTransformerModel
 from tokenspeed.runtime.models.base.decoder_layer import (
@@ -101,6 +104,10 @@ from tokenspeed.runtime.utils import (
 )
 from tokenspeed.runtime.utils.cuda_stream import StreamFork as _StreamFork
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as _PretrainedConfig
+
 
 _longcat_logger = get_colorful_logger(__name__)
 _longcat_platform = _current_platform()
@@ -822,6 +829,7 @@ class _RuntimeLongcatDecoderLayer(nn.Module):
         hidden_states, residual = self.branch_comm[0].input_reduce_norm(
             hidden_states,
             residual,
+            ctx=None,
         )
         _capture_layer_input(self.branch_comm[0], residual, ctx, aux_hidden_states)
         hidden_states = self.self_attn[0](
@@ -913,9 +921,8 @@ class _RuntimeLongcatModel(_BaseTransformerModel):
         )
 
 
-class LongcatFlashForCausalLM(_BaseCausalLM):
+class LongcatFlashForCausalLM(_AuxCaptureCausalLMMixin, _BaseCausalLM):
     model_cls = _RuntimeLongcatModel
-    supports_aux_capture = True
     # The MoE layers size their slots from the placement and route through
     # its tables; load_weights fills every placed replica.
     supports_expert_placement = True

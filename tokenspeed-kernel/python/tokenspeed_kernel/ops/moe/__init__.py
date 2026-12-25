@@ -2321,7 +2321,16 @@ def relu2_moe_routes(
     if output_dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("Expert projections must return BF16 or FP32")
     kernel = select_kernel(
-        "moe", "relu2_routes", dense_format_signature(("x",), (x.dtype,))
+        "moe",
+        "relu2_routes",
+        dense_format_signature(("x",), (x.dtype,)),
+        traits={
+            "weight_dtype": "unquant" if up_scale is None else "mxfp4",
+            "hidden": hidden,
+            "ispp": intermediate,
+            # Whether every row of x is reachable with 32-bit buffer offsets.
+            "buffer_offsets_fit_int32": x.numel() * x.element_size() < 2**31,
+        },
     )
     return kernel(
         x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
@@ -2805,6 +2814,15 @@ def moe_plan(
         with_bias=with_bias,
         combine_order=combine_order,
     )
+    if (
+        weight_dtype == "fp8"
+        and traits.get("fp8_scale_block_shape") == (1, 32)
+        and current_platform().is_cdna4
+    ):
+        from tokenspeed_kernel.ops.moe.block_scaled import _validate_mxfp8_widths
+
+        _validate_mxfp8_widths(("mxfp8", "mxfp8"), hidden, ispp)
+
     traits["persistent_workspace"] = persistent_max_num_tokens_per_gpu is not None
     traits["locality_domain_weights"] = solution == "flashinfer_dual_domain"
 
@@ -2999,6 +3017,18 @@ def moe_plan(
         "internal_activation_dtype": internal_activation_dtype,
         "fp32_correction_bias": fp32_correction_bias,
     }
+
+
+def require_ue8m0_expert_scales(w: torch.nn.Module) -> None:
+    """Raise unless the experts' block scales are UE8M0 exponents in uint8.
+
+    The kernel traits name the scale block shape only, so FP32 [1, 32] scales
+    select the MXFP8 kernels too. These would read the floats as bytes.
+    """
+    for name in ("w13_weight_scale_inv", "w2_weight_scale_inv"):
+        dtype = getattr(w, name).dtype
+        if dtype != torch.uint8:
+            raise ValueError(f"MXFP8 experts need UE8M0 {name}, got {dtype}")
 
 
 def moe_process_weights(
@@ -3375,6 +3405,9 @@ import tokenspeed_kernel.ops.moe.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.marlin  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.native  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.triton  # noqa: E402,F401
+
+if current_platform().is_nvidia:
+    import tokenspeed_kernel.ops.moe.block_scaled  # noqa: E402,F401
 from tokenspeed_kernel.ops.moe.native import (
     torch_softmax_topk,
     torch_softmax_bias_topk,

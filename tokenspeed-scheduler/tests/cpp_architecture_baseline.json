@@ -1,4 +1,1 @@
-{
-  "layer-include|cache/prefix/checkpoint_tree.h|cache/coordinator/gds_rank_worker.h": 1,
-  "layer-include|cache/prefix/checkpoint_tree.h|cache/coordinator/recovery_index.h": 1
-}
+{}

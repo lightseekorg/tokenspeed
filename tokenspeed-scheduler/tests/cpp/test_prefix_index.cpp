@@ -1117,7 +1117,7 @@ TEST(PrefixCacheIndexDeviceOrderTest, RankTracksTiesRelocationAndRemoval) {
                                            .has_disk_tier = false,
                                            .queue_dead_candidates = false},
                       nullptr};
-    tree.EnableDeviceSegmentRanking(/*reuse_device_pins=*/true);
+    tree.EnableDeviceSegmentRanking();
     PrefixCacheIndex index(kGroupId);
     index.TrackBoundaries(tree, device, /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*state=*/false, /*closed=*/true);
     std::vector<CacheKey> keys;
@@ -1183,7 +1183,7 @@ TEST(PrefixCacheIndexDeviceOrderTest, DestroyingAnIndexDetachesOnlyItsRankedDevi
                                            .has_disk_tier = false,
                                            .queue_dead_candidates = true},
                       nullptr};
-    tree.EnableDeviceSegmentRanking(/*reuse_device_pins=*/true);
+    tree.EnableDeviceSegmentRanking();
     const std::vector<std::string> hashes{"shared"};
     const auto publication = tree.LinkPublication(CompletedPages{.prefix_hashes = hashes, .first_new_prefix_page = 0});
     const auto* node = tree.Find(ContentHash{"shared"});
@@ -2007,63 +2007,6 @@ TEST(PrefixCacheIndexTest, DestructionWithOutlivingRefsUnbindsPinnedCountersClea
     outliving_device.reset();
     EXPECT_EQ(host.NumEmptyLcmBlocks(), 2);
     EXPECT_EQ(device.NumEmptyLcmBlocks(), 2);
-}
-
-TEST(PrefixCacheIndexTest, TracksHostAndDiskPinnedEntriesAcrossPeerPinRelease) {
-    BlockPool device(2, {1});
-    BlockPool host(2, {1});
-    BlockPool disk(2, {1});
-    BoundaryTree tree(BoundaryTree::Config{.prefix_granularity = 8,
-                                           .closed_blocks_per_page = 1,
-                                           .num_state_groups = 0,
-                                           .has_prefix_closed_groups = true,
-                                           .has_host_tier = true,
-                                           .has_disk_tier = true,
-                                           .queue_dead_candidates = true},
-                      /*checkpoints=*/nullptr);
-    PrefixCacheIndex index(0);
-    index.TrackBoundaries(tree, device, &host, &disk, /*state=*/false, /*closed=*/true);
-    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"peer-page"}, .page_offset = 0};
-
-    for (BlockPool* pool : {&host, &disk}) {
-        {
-            CacheBlockRef blk = pool->AcquireBlock(0);
-            index.Register(*pool, blk, key, /*access_epoch=*/1, /*logical_block_index=*/0, CacheBoundaryKind::kChunk,
-                           /*newly_cached=*/nullptr, /*session=*/nullptr);
-            EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
-        }
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
-
-        std::vector<CacheBlockRef> peer_pins{index.Find(*pool, key)};
-        ASSERT_TRUE(peer_pins[0]);
-        const auto* node = tree.Find(key.content_hash);
-        ASSERT_NE(node, nullptr);
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
-        EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
-
-        PeerPinRelease ticket(peer_pins);
-        std::thread peer([&] { EXPECT_TRUE(ticket.Release()); });
-        peer.join();
-        // Still tracked as pinned until Close() drains kPending on scheduler thread.
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
-        EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
-
-        ticket.Close();
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
-        EXPECT_EQ(node->PinnedHostEntries(), 0);
-
-        // Evict while kPending is armed must unbind cleanly without underflow on Close().
-        peer_pins[0] = index.Find(*pool, key);
-        const CacheBlockLocation loc = peer_pins[0]->Location();
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
-        PeerPinRelease ticket2(peer_pins);
-        std::thread peer2([&] { EXPECT_TRUE(ticket2.Release()); });
-        peer2.join();
-        EXPECT_TRUE(index.Evict(*pool, loc).has_value());
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
-        ticket2.Close();
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
-    }
 }
 
 }  // namespace tokenspeed::test

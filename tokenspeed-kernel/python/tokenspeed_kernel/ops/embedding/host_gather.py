@@ -36,6 +36,7 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 __all__ = [
     "canonical_mxfp8_row_gather",
     "canonicalize_mxfp8_table",
+    "group_mxfp8_row_gather",
     "mxfp8_row_gather",
     "uint8_row_gather",
 ]
@@ -307,6 +308,39 @@ def mxfp8_row_gather(
         override=None,
     )
     kernel(table, indices, codes, scales, scale_layout=scale_layout)
+    return codes, scales
+
+
+def group_mxfp8_row_gather(
+    table: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    host: bool,
+    scale_layout: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather canonical MXFP8 rows from peer-mapped Engram shards.
+
+    Args:
+        table: Global GPU mapping of the canonicalized packed shards.
+        indices: CUDA int32/int64 row IDs with shape ``[tokens, columns]``.
+        host: True for host NUMA shards, False for HBM. Both map as CUDA tensors.
+        scale_layout: ``"canonical"`` or ``"packed"``, as for :func:`mxfp8_row_gather`.
+
+    Returns:
+        E4M3 codes and UE8M0 scales as in :func:`canonical_mxfp8_row_gather`.
+    """
+    codes, scales = _prepare_mxfp8_row_gather(table, indices, None, None, scale_layout)
+    kernel = select_kernel(
+        "embedding",
+        "group_mxfp8_row_gather",
+        format_signature(x=dense_tensor_format(torch.uint8)),
+        features=None,
+        platform=None,
+        traits=None,
+        solution=None,
+        override=None,
+    )
+    kernel(table, indices, codes, scales, host=host, scale_layout=scale_layout)
     return codes, scales
 
 
