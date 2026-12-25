@@ -453,6 +453,16 @@ GEMM consumes these packed scales without per-call copies or packing.
 The quantizer and DeepGEMM follow the global PDL setting and work in CUDA
 Graphs and on auxiliary streams. Default FP32-scale dispatch is unchanged.
 
+## Grouped BF16 projection
+
+`grouped_bf16_projection` returns contiguous `[tokens, groups, rows]` output
+so the next projection can flatten the last two dimensions without a copy.
+On gfx950 with a HIP 7.2 PyTorch build, writing a batched product into the
+transposed output can put values in the wrong rows. The PyTorch implementation
+uses a temporary contiguous batch when that view is strided, then copies
+the result into the requested layout. Single-token and single-group products
+still write directly to the output, as do other architectures and HIP builds.
+
 ## Grouped FP8 projection
 
 `grouped_fp8_projection` computes `einsum('tgk,gnk->tgn')` from E4M3

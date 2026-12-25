@@ -169,7 +169,45 @@ def _check_scratch_placement() -> None:
         )
 
 
-def test_split_k_scratch_and_counters_stay_in_the_state_region() -> None:
+def _check_grouped_projection() -> None:
+    from tokenspeed_kernel.ops.gemm import grouped_bf16_projection
+
+    pool = torch.cuda.MemPool()
+    with torch.cuda.use_mem_pool(pool):
+        x = torch.randn(298, 8, 4096, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(8, 1024, 4096, device="cuda", dtype=x.dtype)
+        out = torch.empty(298, 8, 1024, device="cuda", dtype=x.dtype)
+        expected = {m: torch.einsum("tgd,grd->tgr", x[:m], w).cpu() for m in (2, 298)}
+    pointers = [t.data_ptr() for t in (x, w, out)]
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            # Grow the temporary output after a two-token decode.
+            for rows in (2, 298):
+                out.zero_()
+                grouped_bf16_projection(x[:rows], w, out[:rows], "torch")
+                torch.testing.assert_close(
+                    out[:rows].cpu(), expected[rows], rtol=0, atol=0
+                )
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                grouped_bf16_projection(x, w, out, "torch")
+            out.zero_()
+            graph.replay()
+            torch.testing.assert_close(out.cpu(), expected[298], rtol=0, atol=0)
+            # As in the executor, release BLAS workspaces only after dropping
+            # the graph that can still reference their addresses.
+            torch.cuda.synchronize()
+            graph.reset()
+            torch._C._cuda_clearCublasWorkspaces()
+            torch.cuda.empty_cache()
+            assert _ordinary_bytes() == 0
+            assert pointers == [t.data_ptr() for t in (x, w, out)]
+
+
+def _run_in_fresh_process(check: str) -> None:
     # A fresh process, so no earlier test's allocations are counted.
     subprocess.run(
         [
@@ -177,9 +215,17 @@ def test_split_k_scratch_and_counters_stay_in_the_state_region() -> None:
             "-c",
             "import sys; sys.path.insert(0, '.'); "
             "from amd.gfx950.ops.gemm.test_gemm_scratch_memory_gfx950 import "
-            "_check_scratch_placement; _check_scratch_placement()",
+            f"{check}; {check}()",
         ],
         cwd=Path(__file__).resolve().parents[4],
         check=True,
         timeout=600,
     )
+
+
+def test_split_k_scratch_and_counters_stay_in_the_state_region() -> None:
+    _run_in_fresh_process("_check_scratch_placement")
+
+
+def test_grouped_projection_releases_temporary_output() -> None:
+    _run_in_fresh_process("_check_grouped_projection")
