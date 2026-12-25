@@ -66,6 +66,7 @@ GRID = 256
 NUM_WARPS = 8
 # Token rows of a launch at most: 8 requests of an MTP verify of 5 drafts.
 MAX_ROWS = 48
+assert int(seam.MPZ_ROWS) == MAX_ROWS
 
 # Every CTA walks the stages in this order.
 ORDER = ("aput", "seam", "ent", "router", "topk", "up", "down", "cmb", "join")
@@ -162,6 +163,19 @@ def ffn_plan(
         )
     }
     order = ORDER_DSA if dsa_dims is not None else ORDER_TAIL if tail else ORDER
+    fixed = seam.fixed(H)
+    # The fixed regions sit past the rows of the widest launch, so that every
+    # launch sharing the scratch finds them at one offset.
+    row_pairs = Plan(
+        grid=GRID,
+        stages=(),
+        regions=regions,
+        rows=1,
+        chain=1,
+        world=dims.world,
+        peers=tuple(r for r in seam.PEERS if r not in dict(fixed)),
+        flags=seam.FLAGS,
+    ).row_pairs
     plan = Plan(
         grid=GRID,
         stages=tuple(by_name[name] for name in order),
@@ -172,6 +186,8 @@ def ffn_plan(
         peers=seam.PEERS,
         flags=seam.FLAGS,
         dims=dims,
+        fixed=fixed,
+        fixed_base=MAX_ROWS * row_pairs,
     )
     # The kernel's mailbox and workspace offsets are 32-bit byte offsets.
     if plan.scratch_pairs * 8 >= 1 << 31:
