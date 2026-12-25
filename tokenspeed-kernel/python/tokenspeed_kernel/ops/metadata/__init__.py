@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.metadata.block_table_rows import (
     expand_block_table_rows,
     uses_compact_block_table_upload,
 )
+from tokenspeed_kernel.ops.metadata.draft_chain import advance_draft_chain_step
 from tokenspeed_kernel.ops.metadata.k_row_lengths import (
     expand_k_row_lengths,
     expand_k_row_requests,
@@ -66,6 +67,7 @@ __all__ = [
     "REQUEST_ENDED",
     "Reg",
     "advance_accepted_frontier",
+    "advance_draft_chain_step",
     "apply_stop_conditions",
     "broadcast_block_lengths",
     "expand_block_table_rows",
