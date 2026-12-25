@@ -143,7 +143,11 @@ def _compile(monkeypatch, module, name, launch):
             attrs[i,] = [["tt.divisibility", 16]]
         elif isinstance(arg, tuple) and isinstance(arg[0], torch.Tensor):
             signature[arg_name] = tuple(_POINTERS[t.dtype] for t in arg)
-            attrs.update({(i, j): [["tt.divisibility", 16]] for j in range(len(arg))})
+            unhinted = getattr(arg, "__triton_do_not_specialize__", ())
+            fields = getattr(arg, "_fields", range(len(arg)))
+            for j, field in enumerate(fields):
+                if field not in unhinted:
+                    attrs[i, j] = [["tt.divisibility", 16]]
         elif isinstance(arg, int) and not arg_name.isupper():
             signature[arg_name] = "i32"
         else:

@@ -2513,38 +2513,34 @@ class DSABackend(PagedAttentionBackend):
             and self._row_shard_prefill
             and len(self.kvp_group) == 1
             and heads == self.num_local_heads
-            and self._can_shard_prefill(
-                q,
-                layer,
-                topk_slots,
-                kv_cache := token_to_kv_pool.get_key_buffer(layer.layer_id),
-            )
         ):
-            if topk_slots.dim() != 2 or topk_slots.shape[1] <= 0:
-                raise RuntimeError(
-                    "DSA sparse prefill top-k shape mismatch: "
-                    f"indices={tuple(topk_slots.shape)}"
+            kv_cache = token_to_kv_pool.get_key_buffer(layer.layer_id)
+            if self._can_shard_prefill(q, layer, topk_slots, kv_cache):
+                if topk_slots.dim() != 2 or topk_slots.shape[1] <= 0:
+                    raise RuntimeError(
+                        "DSA sparse prefill top-k shape mismatch: "
+                        f"indices={tuple(topk_slots.shape)}"
+                    )
+                if self._gfx950_row_shard and (
+                    topk_slots.dtype != torch.int32 or topk_lens.ndim != 1
+                ):
+                    raise RuntimeError(
+                        "gfx950 sparse prefill requires int32 slots and one length per row"
+                    )
+                out = self._forward_row_shard_sparse_prefill(
+                    q_view=q.view(q.shape[0], heads, layer.head_dim),
+                    layer=layer,
+                    kv_cache=kv_cache,
+                    kv_seq_lens=kv_seq_lens,
+                    topk_slots=topk_slots,
+                    topk_lens=topk_lens,
+                    max_seq_len=max_seq_len,
                 )
-            if self._gfx950_row_shard and (
-                topk_slots.dtype != torch.int32 or topk_lens.ndim != 1
-            ):
-                raise RuntimeError(
-                    "gfx950 sparse prefill requires int32 slots and one length per row"
+                if self.step_counter is not None:
+                    self.step_counter.record_cache()
+                return _projected(
+                    out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
                 )
-            out = self._forward_row_shard_sparse_prefill(
-                q_view=q.view(q.shape[0], heads, layer.head_dim),
-                layer=layer,
-                kv_cache=kv_cache,
-                kv_seq_lens=kv_seq_lens,
-                topk_slots=topk_slots,
-                topk_lens=topk_lens,
-                max_seq_len=max_seq_len,
-            )
-            if self.step_counter is not None:
-                self.step_counter.record_cache()
-            return _projected(
-                out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
-            )
         if self.query_shard_metadata is not None:
             # A rank without rows still joins every group's gather, so the
             # sharded arm runs before the empty-query return.

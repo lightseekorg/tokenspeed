@@ -546,12 +546,15 @@ def _compile_draft_launches(
     The steps after a prefill run eagerly at the number of requests that start
     together, which startup does not otherwise reach.
     """
+    hidden_size, experts_per_token, index_heads = 6144, 8, 32
     for rows, launch in layer.ffn_launches.items():
         inputs = dict(
             layer.ffn_weights,
-            hidden=torch.zeros(rows, 6144, dtype=torch.bfloat16, device=device),
-            ids=torch.zeros(rows, 8, dtype=torch.int32, device=device),
-            gamma=torch.zeros(rows, 8, dtype=torch.float32, device=device),
+            hidden=torch.zeros(rows, hidden_size, dtype=torch.bfloat16, device=device),
+            ids=torch.zeros(rows, experts_per_token, dtype=torch.int32, device=device),
+            gamma=torch.zeros(
+                rows, experts_per_token, dtype=torch.float32, device=device
+            ),
         )
         compile_glm_loop_draft_moe(launch, inputs)
     attn = layer.self_attn
@@ -560,7 +563,9 @@ def _compile_draft_launches(
             slots = torch.zeros(rows, dtype=torch.int64, device=device)
             inputs = dict(
                 attn._weights_of(kind),
-                hidden=torch.zeros(rows, 6144, dtype=torch.bfloat16, device=device),
+                hidden=torch.zeros(
+                    rows, hidden_size, dtype=torch.bfloat16, device=device
+                ),
                 positions=slots,
                 write_slots=slots,
                 kv_cache=torch.zeros(1, 64, 576, dtype=torch.bfloat16, device=device),
@@ -572,7 +577,7 @@ def _compile_draft_launches(
                         1, 64 * 132, dtype=torch.uint8, device=device
                     ),
                     index_head_weights=torch.zeros(
-                        rows, 32, dtype=torch.float32, device=device
+                        rows, index_heads, dtype=torch.float32, device=device
                     ),
                 )
             compile_glm_loop_attn_front(launch, inputs)
