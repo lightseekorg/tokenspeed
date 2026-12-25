@@ -1160,7 +1160,8 @@ class HostCacheExecutor:
             return None
         # A small mapped-Host kernel beats Python address preparation and
         # thread handoff. Direct IO instead pays one dispatch per field.
-        threshold = (4 if self.transfer_backend == "dma" else 96) << 20
+        # Use the resolved mode because auto can fall back to per-field DMA.
+        threshold = (96 if self._l2_uses_kernel_transfers else 4) << 20
         block_bytes = self.host_storage.host_cache_block_bytes
         # Reject small batches before translating their ownership twice.
         max_bytes = max(block_bytes, default=0)
@@ -1237,7 +1238,7 @@ class HostCacheExecutor:
             return None
         # Direct IO already dispatches copies per field. Only mapped-Host
         # kernels can avoid the per-descriptor cost on fragmented layouts.
-        if self.transfer_backend != "dma" and not _dense_enough_for_duplex(
+        if self._l2_uses_kernel_transfers and not _dense_enough_for_duplex(
             self.layout.groups, rows
         ):
             return None
