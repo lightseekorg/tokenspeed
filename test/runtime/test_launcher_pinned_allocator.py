@@ -31,6 +31,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
+from tokenspeed.runtime.cache import host_allocation  # noqa: E402
 from tokenspeed.runtime.utils import launcher  # noqa: E402
 
 register_cuda_ci(est_time=240, suite="runtime-1gpu")
@@ -230,6 +231,39 @@ def test_numa_balancing_keeps_rocm_default_allocation(
     launcher.set_pinned_allocator_default()
     added = (f",{SETTING}" if native_supports_threshold else "") + background_suffix
     assert os.environ.get("PYTORCH_ALLOC_CONF") == (added.lstrip(",") or None)
+
+
+class _Libnuma:
+    """A libnuma whose memory-policy calls return ``result``."""
+
+    def __init__(self, result):
+        self.result = result
+
+    def get_mempolicy(self, *args):
+        return self.result
+
+
+@pytest.mark.parametrize(
+    "hip, mode, numa, warns",
+    [
+        ("7.2", 1, _Libnuma(-1), True),
+        ("7.2", 2, _Libnuma(-1), True),
+        ("7.2", 0, _Libnuma(-1), False),
+        ("7.2", 1, _Libnuma(0), False),
+        ("7.2", 1, None, False),
+        (None, 1, _Libnuma(-1), False),
+    ],
+    ids=["denied", "tiering", "balancing-off", "permitted", "no-libnuma", "cuda"],
+)
+def test_numa_balancing_warns_when_memory_policies_are_denied(
+    monkeypatch, tmp_path, caplog, hip, mode, numa, warns
+):
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr(host_allocation, "_load_libnuma", lambda: numa)
+    _set_numa_balancing(monkeypatch, tmp_path, mode)
+    with caplog.at_level("WARNING", logger=launcher.__name__):
+        launcher.warn_rocm_numa_balancing()
+    assert ("--cap-add SYS_NICE" in caplog.text) is warns
 
 
 @pytest.mark.parametrize("value, registers", [("0", False), ("1", True)])

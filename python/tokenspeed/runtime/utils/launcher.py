@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import logging
 import os
 import re
 import socket
@@ -37,6 +38,8 @@ import psutil
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.distributed.mapping import Mapping
+
+logger = logging.getLogger(__name__)
 
 SLURM_STEP_NUM_NODES = "SLURM_STEP_NUM_NODES"
 SLURM_NODEID = "SLURM_NODEID"
@@ -328,6 +331,30 @@ def set_pinned_allocator_default() -> None:
         os.environ["GLIBC_TUNABLES"] = tunables
     if added:
         os.environ[key] = config
+
+
+def warn_rocm_numa_balancing() -> None:
+    """Warn when NUMA balancing can stall ROCm workers.
+
+    The kernel leaves pages with a fixed memory policy in place. Where the
+    policy calls are denied, as in a container without ``CAP_SYS_NICE``, it
+    may move host pages the GPU uses, and each move suspends the process's GPU
+    queues (see ``NUMA_BALANCING_SYSCTL``).
+    """
+    import torch
+
+    from tokenspeed.runtime.cache.host_allocation import memory_policy_denied
+
+    if (
+        torch.version.hip
+        and numa_balancing_enabled(NUMA_BALANCING_SYSCTL)
+        and memory_policy_denied()
+    ):
+        logger.warning(
+            "Kernel NUMA balancing is on and this process may not set memory "
+            "policies: page migration can stall the GPUs. Start the container with "
+            "--cap-add SYS_NICE, or set kernel.numa_balancing=0 on the host."
+        )
 
 
 def set_rocm_tool_registration_default() -> None:

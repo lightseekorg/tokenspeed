@@ -900,8 +900,16 @@ def numa_binding_available() -> bool:
     the memory-policy calls are permitted, which a container's default seccomp
     profile denies without ``CAP_SYS_NICE``."""
     numa = _load_libnuma()
-    if numa is None:
-        return False
+    return numa is not None and _memory_policy_permitted(numa)
+
+
+def memory_policy_denied() -> bool:
+    """Whether libnuma is present but the memory-policy calls are not permitted."""
+    numa = _load_libnuma()
+    return numa is not None and not _memory_policy_permitted(numa)
+
+
+def _memory_policy_permitted(numa: ctypes.CDLL) -> bool:
     mode = ctypes.c_int()
     return numa.get_mempolicy(ctypes.byref(mode), None, 0, None, 0) == 0
 

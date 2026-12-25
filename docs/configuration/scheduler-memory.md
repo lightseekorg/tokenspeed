@@ -61,7 +61,10 @@ such pages:
   shared mapping that NUMA balancing skips. To keep parallel registration on
   such a host, disable NUMA balancing (`sysctl kernel.numa_balancing=0`);
   setting the registration options explicitly on a host that keeps NUMA
-  balancing brings the stalls back.
+  balancing brings the stalls back. In a container on a host that keeps it,
+  add `--cap-add SYS_NICE` to `docker run` (`--privileged` includes it):
+  Docker otherwise denies the memory-policy calls that keep pages in place,
+  and the stalls can occur with `hipHostMalloc` too. The launcher warns then.
 
 Setting `HSA_USERPTR_FOR_PAGED_MEM=0` keeps `hipHostMalloc` as well: it then
 takes pinned memory from the amdgpu GTT pool, pages the driver allocates itself
