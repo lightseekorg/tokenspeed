@@ -28,8 +28,10 @@ a single kernel with no partials, counters or reduction. Programs of one
 column tile are consecutive and, after the XCD remap, share an XCD, so the
 row tiles of a weight tile meet it in that XCD's L2.
 
-A row's result depends only on K and the config, never on the other rows of
-the launch: every output accumulates its K tiles in order.
+A row's result depends only on K, never on the other rows of the launch or
+on the tiling: every output accumulates its K values in order through the
+same 16x16x32 MFMA, so a weight's row ranges, each with its own config, give
+a row the same bits.
 """
 
 from __future__ import annotations
@@ -226,21 +228,46 @@ class _PipelinedConfig(NamedTuple):
     last_m: int
 
 
-# By (N, K): shapes and row counts measured faster than the other gemm.mv
-# and gemm.mm solutions (hipBLASLt included) inside a captured decode-like
-# graph on MI350X, where every call meets a cold weight after an 84 MB
-# hipBLASLt GEMM and reads an activation an elementwise kernel just wrote.
-_PIPELINED_CONFIGS: dict[tuple[int, int], _PipelinedConfig] = {
+# By (N, K): row ranges, each with its config, measured faster than the
+# other gemm.mv and gemm.mm solutions (hipBLASLt included) inside a captured
+# decode-like graph on MI350X, where every call meets a cold weight (after an
+# 84 MB hipBLASLt GEMM for the Qwen3.8 shapes, from weight copies cycled past
+# the MALL for the GLM-5.3-Flash one) and reads an activation an elementwise
+# kernel just wrote. A shape's ranges do not overlap. Every config sums each
+# output's K values in order through the same 16x16x32 MFMA, so a row's bits
+# do not change between a shape's configs either.
+_PIPELINED_CONFIGS: dict[tuple[int, int], tuple[_PipelinedConfig, ...]] = {
     # Qwen3.8-Flash-Next MoE router gate (512 experts) past the decode GEMM's
     # 64 rows: 2560 / 256 = 10 K tiles over 32 column tiles. Faster than
     # hipBLASLt's split-K at 65-320 rows. At 8-64 rows it ties the decode
     # GEMM, which keeps them.
-    (512, 2560): _PipelinedConfig(32, 16, 256, 2, 1, 3, 8, first_m=65, last_m=320),
+    (512, 2560): (_PipelinedConfig(32, 16, 256, 2, 1, 3, 8, first_m=65, last_m=320),),
     # Qwen3.8-Flash-Next LM head (248320-entry vocabulary) at 49-64 rows
     # (draft steps of 49-64 requests, verify of 13-16), where it beats
     # hipBLASLt; at 48 rows and below hipBLASLt is faster.
-    (248320, 2560): _PipelinedConfig(64, 256, 64, 2, 4, 3, 8, first_m=49, last_m=64),
+    (248320, 2560): (_PipelinedConfig(64, 256, 64, 2, 4, 3, 8, first_m=49, last_m=64),),
+    # GLM-5.3-Flash TP4 KDA o_proj at 17-64 rows (speculative verify of 3-10
+    # requests of six rows); fewer rows take the GEMV. Both ranges measured
+    # faster than hipBLASLt and the decode GEMM's best configs: 16-wide
+    # column tiles (256 programs) at 17-32 rows, and two 32-row tiles of
+    # 32-wide columns with 128-deep K tiles four stages deep at 33-64.
+    (4096, 2048): (
+        _PipelinedConfig(32, 16, 256, 2, 1, 3, 8, first_m=17, last_m=32),
+        _PipelinedConfig(32, 32, 128, 2, 2, 4, 8, first_m=33, last_m=64),
+    ),
 }
+
+
+def _config(M: int, N: int, K: int) -> _PipelinedConfig | None:
+    """The config whose row range holds ``M`` for an ``[N, K]`` weight."""
+    return next(
+        (
+            config
+            for config in _PIPELINED_CONFIGS.get((N, K), ())
+            if config.first_m <= M <= config.last_m
+        ),
+        None,
+    )
 
 
 def supports_gluon_mm_a16w16_pipelined_gfx950(M: int, N: int, K: int) -> bool:
@@ -254,8 +281,7 @@ def supports_gluon_mm_a16w16_pipelined_gfx950(M: int, N: int, K: int) -> bool:
     Returns:
         True when ``(N, K)`` has a config whose row range holds ``M``.
     """
-    config = _PIPELINED_CONFIGS.get((N, K))
-    return config is not None and config.first_m <= M <= config.last_m
+    return _config(M, N, K) is not None
 
 
 def supports_gluon_mm_a16w16_pipelined_weight_gfx950(N: int, K: int) -> bool:
@@ -264,9 +290,8 @@ def supports_gluon_mm_a16w16_pipelined_weight_gfx950(N: int, K: int) -> bool:
 
 
 # The launch and the ahead-of-time compile take their options from this one
-# helper, so they name the same binary.
-def _options(N: int, K: int) -> dict[str, int]:
-    config = _PIPELINED_CONFIGS[(N, K)]
+# helper, so they name the same binaries.
+def _options(N: int, K: int, config: _PipelinedConfig) -> dict[str, int]:
     return dict(
         N=N,
         K=K,
@@ -292,12 +317,13 @@ def _check_aligned(**tensors: torch.Tensor) -> None:
 
 
 def compile_gluon_mm_a16w16_pipelined_gfx950(B: torch.Tensor) -> None:
-    """Compile, without launching, the pipelined GEMM binary for a weight.
+    """Compile, without launching, the pipelined GEMM binaries for a weight.
 
-    The binary depends on the weight's shape only: not the row count, and not
-    where the activation, the weight or the output live (the kernel does not
-    specialize its pointers). After this no launch on an ``[N, K]`` weight
-    compiles.
+    That is one binary per config of the weight's row ranges. They depend on
+    the weight's shape and the range's config only: not the row count, and
+    not where the activation, the weight or the output live (the kernel does
+    not specialize its pointers). After this no launch on an ``[N, K]``
+    weight compiles.
 
     Args:
         B: Contiguous ``[N, K]`` BF16 weight on a GPU;
@@ -313,10 +339,13 @@ def compile_gluon_mm_a16w16_pipelined_gfx950(B: torch.Tensor) -> None:
         raise ValueError(f"pipelined GEMM has no config for N={N}, K={K}")
     if not B.is_contiguous():
         raise ValueError("pipelined GEMM expects a contiguous weight")
-    rows = _PIPELINED_CONFIGS[(N, K)].first_m
-    A = torch.empty((rows, K), dtype=B.dtype, device=B.device)
-    out = torch.empty((rows, N), dtype=B.dtype, device=B.device)
-    compile_ahead(gluon_mm_a16w16_pipelined_gfx950, A, B, out, rows, **_options(N, K))
+    for config in _PIPELINED_CONFIGS[(N, K)]:
+        rows = config.first_m
+        A = torch.empty((rows, K), dtype=B.dtype, device=B.device)
+        out = torch.empty((rows, N), dtype=B.dtype, device=B.device)
+        compile_ahead(
+            gluon_mm_a16w16_pipelined_gfx950, A, B, out, rows, **_options(N, K, config)
+        )
 
 
 def launch_gluon_mm_a16w16_pipelined_gfx950(
@@ -352,7 +381,8 @@ def launch_gluon_mm_a16w16_pipelined_gfx950(
         raise ValueError(
             f"pipelined GEMM expects inputs on one GPU, got {A.device} {B.device}"
         )
-    if not supports_gluon_mm_a16w16_pipelined_gfx950(M, N, K):
+    config = _config(M, N, K)
+    if config is None:
         raise ValueError(f"pipelined GEMM has no config for M={M}, N={N}, K={K}")
     if not A.is_contiguous() or not B.is_contiguous():
         raise ValueError("pipelined GEMM expects contiguous inputs")
@@ -369,7 +399,6 @@ def launch_gluon_mm_a16w16_pipelined_gfx950(
             f"{A.device}"
         )
     _check_aligned(activation=A, weight=B, output=out)
-    config = _PIPELINED_CONFIGS[(N, K)]
     grid = triton.cdiv(M, config.block_m) * triton.cdiv(N, config.block_n)
-    gluon_mm_a16w16_pipelined_gfx950[(grid,)](A, B, out, M, **_options(N, K))
+    gluon_mm_a16w16_pipelined_gfx950[(grid,)](A, B, out, M, **_options(N, K, config))
     return out
