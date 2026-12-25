@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch
+from tokenspeed_kernel.ops.metadata import advance_draft_chain_step
 from tokenspeed_kernel.ops.sampling.triton import logprob_topk
 from typing_extensions import override
 
@@ -753,15 +754,24 @@ class Eagle(HiddenStateDrafter):
             with nvtx_range("draft_sample", color="yellow"):
                 if self.tree_lanes is None:
                     draft_ids = self.sample_draft_step(logits_output, step=i)
-                    # Column 0 holds last_verified_ids; drafter writes step `i` into column `i + 1`.
-                    next_tokens[:, i + 1] = self._map_hot(draft_ids)
+                    # Column 0 holds last_verified_ids; drafter writes step
+                    # `i` into column `i + 1`, and the chain's position (its
+                    # write slot) and seq_lens move on, in one launch.
+                    advance_draft_chain_step(
+                        draft_ids,
+                        self.hot_token_ids,
+                        next_tokens,
+                        i + 1,
+                        positions,
+                        draft_seq_lens,
+                        advance=i + 1 < self.spec_num_steps,
+                    )
                     hidden = logits_output.hidden_states
                 else:
                     draft_ids, hidden = self._expand_tree_lanes(bs, i, logits_output)
-                if i + 1 < self.spec_num_steps:
-                    positions.add_(1)
-                    draft_seq_lens.add_(1)
-                    if self.tree_lanes is not None:
+                    if i + 1 < self.spec_num_steps:
+                        positions.add_(1)
+                        draft_seq_lens.add_(1)
                         slot_starts.add_(lanes)
 
     def _seed_tree_lanes(
