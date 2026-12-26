@@ -403,35 +403,33 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
             and self.server_args.disaggregation_mode == "prefill"
         ):
             return scratch_bytes
-        if (
-            not self.num_draft_layers
-            or self.attn_config.speculative_num_draft_tokens <= 1
-        ):
-            retained_bytes = (
-                self._retained_replay_bytes
-                if self._retained_replay_bytes is not None
-                else 0
-            )
-            return retained_bytes + scratch_bytes
+        # The target stages a multi-token window even when a model-free
+        # DUMMY draft contributes no layers to the cache.
+        width = self._verify_width
+        retained_bytes = self._retained_replay_bytes
+        if width <= 1:
+            return (retained_bytes or 0) + scratch_bytes
         ple_fields = self._ple_fields()
         num_ple_layers = sum(field.field_id.endswith(".conv") for field in ple_fields)
-        verify_bytes = super().workspace_bytes()
-        if self._retained_replay_bytes is not None:
+        if retained_bytes is None:
+            verify_bytes = self._staged_verify_bytes(width)
+        else:
             # The parent's retained GDN budget leaves PLE staging to this recipe.
-            verify_rows = self.attn_config.max_bs * (
-                int(self.attn_config.speculative_num_draft_tokens) + 1
-            )
-            verify_bytes += verify_rows * sum(
+            verify_rows = self.attn_config.max_bs * (width + 1)
+            verify_bytes = retained_bytes + verify_rows * sum(
                 field.payload_bytes for field in ple_fields
             )
         # Source and destination int64 row ids, shared by every batch size.
         # Each layer also keeps an int64 destination element stride.
         ple_commit_bytes = num_ple_layers * (2 * self.attn_config.max_bs + 1) * 8
         return (
-            verify_bytes + ple_commit_bytes + self._qsa_staging_bytes() + scratch_bytes
+            verify_bytes
+            + ple_commit_bytes
+            + self._qsa_staging_bytes(width)
+            + scratch_bytes
         )
 
-    def _qsa_staging_bytes(self) -> int:
+    def _qsa_staging_bytes(self, width: int) -> int:
         """QSA target-verify staging, in closed form.
 
         Mirrors ``QSAVerifyState.preallocate_verify_workspace``: one
@@ -441,8 +439,7 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         plus two uint64 cache addresses per layer for the batched commit.
         """
         layers = self._qsa_target_layers
-        width = int(self.attn_config.speculative_num_draft_tokens)
-        if not layers or not self.num_draft_layers or width <= 1:
+        if not layers:
             return 0
         capacity = int(self.attn_config.max_bs)
         index_dim = layers[0][1]

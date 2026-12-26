@@ -216,12 +216,15 @@ def test_cache_family_preserves_qwen4_without_indexer_or_gdn(
     assert _resolve_cache_family(profile, config) == expected_family
 
 
-@pytest.mark.parametrize("speculative,width", [(False, 1), (True, 1), (True, 3)])
-def test_qwen4_full_attention_keeps_ple_and_qsa_without_gdn(speculative, width) -> None:
+@pytest.mark.parametrize("has_draft_layers", [False, True])
+@pytest.mark.parametrize("width", [1, 3])
+def test_qwen4_full_attention_keeps_ple_and_qsa_without_gdn(
+    has_draft_layers, width
+) -> None:
     recipe = _recipe(
         flat_kv=False,
         layer_types=(FULL_ATTENTION, FULL_ATTENTION),
-        speculative=speculative,
+        speculative=has_draft_layers,
         width=width,
     )
     assert not recipe.replay_ssm
@@ -243,9 +246,9 @@ def test_qwen4_full_attention_keeps_ple_and_qsa_without_gdn(speculative, width) 
         assert qsa_compressed_field(layer_id) in fields
     assert qwen4_exp_ple_context_field(0) in fields
     assert not any(field.endswith(".ssm") for field in fields)
-    if speculative:
+    if has_draft_layers:
         assert qsa_raw_key_field(2) in fields
-    if speculative and width > 1:
+    if width > 1:
         # PLE has eight 64-byte rows, 64 bytes of commit indices and two strides.
         ple_bytes = 8 * 64 + 64 + 2 * 8
         # QSA stages two layers' BF16 keys and shares five int64 values per row:
