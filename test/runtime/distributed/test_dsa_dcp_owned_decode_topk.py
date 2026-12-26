@@ -42,6 +42,8 @@ the scores merged by the Iris gather-merge, the rider riding it, at bs 16.
 On NVIDIA with an owned-score region, bs 64 (256 rows) gathers only each
 rank's best scores and reads the ranks they cannot vouch for in place, with
 the same selection, rider and replays.
+A logits budget that tiles the rows, the last tile one verify window, selects
+and gathers the same.
 """
 
 import sys
@@ -299,7 +301,9 @@ def _worker(
             local_tokens=0,
         )
 
-        def metadata_of(q, weights, plane, table, seq_lens, placement):
+        def metadata_of(
+            q, weights, plane, table, seq_lens, placement, max_logits_bytes=None
+        ):
             requests, causal = _verify_rows(seq_lens)
             return build_dcp_index_metadata(
                 q,
@@ -313,6 +317,7 @@ def _worker(
                 topk=_TOPK,
                 query_group_size=_Q_LEN,
                 logits_dtype=logits_dtype,
+                max_logits_bytes=max_logits_bytes,
             )
 
         def merged(q, q_scales, weights, plane, table, seq_lens, placement):
@@ -447,6 +452,40 @@ def _worker(
                 _assert_same_rows(ridden, expected)
                 torch.testing.assert_close(ridden_counts, counts, rtol=0, atol=0)
                 assert torch.equal(gathered, gathered_riders(rider))
+                if bs == 1:
+                    continue
+
+                # A logits budget that tiles the rows, the last tile one verify window.
+                width = metadata.local_page_table.shape[1] * _PAGE
+                tiled = metadata_of(
+                    query,
+                    weights,
+                    plane,
+                    table,
+                    seq_lens,
+                    placement,
+                    max_logits_bytes=(rows - _Q_LEN) * width * logits_dtype.itemsize,
+                )
+                assert len(tiled.candidate_plans) == 2
+                assert tiled.tile_rows == rows - _Q_LEN
+                assert owned_dsa_topk_fits(
+                    rows, tiled, page_size=_PAGE, topk=_TOPK, rider_bytes=rows * _RIDER
+                )
+                tiled_owned, tiled_counts, tiled_gathered = select_owned_dsa_topk(
+                    query,
+                    weights,
+                    plane,
+                    metadata=tiled,
+                    q_scales=scales,
+                    rider=rider,
+                    rider_ready=None,
+                    out=torch.empty_like(out),
+                    lens_out=torch.empty_like(lens_out),
+                    **kwargs,
+                )
+                _assert_same_rows(tiled_owned, expected)
+                torch.testing.assert_close(tiled_counts, counts, rtol=0, atol=0)
+                assert torch.equal(tiled_gathered, gathered_riders(rider))
 
         # Capture a forward's build and owned selection at the last bs, as a
         # decode graph holds them, its rider riding along, and replay it

@@ -712,6 +712,15 @@ class GlmDsaSparseAttentionMixin:
             score_dtype=self.indexer_logits_dtype,
         )
 
+    def prepare_decode_topk_workspaces(
+        self, max_rows: int, device: torch.device
+    ) -> None:
+        """Allocate the decode top-k workspaces for ``max_rows`` rows before any
+        forward. Grown inside a forward, they could land in a freed transient
+        segment (such as an indexer's logits) and keep all of it reserved."""
+        self._get_decode_topk_workspace(max_rows, self.index_topk, device, None)
+        self._get_decode_topk_lens_workspace(max_rows, device, fill=False)
+
     def _get_decode_topk_workspace(
         self,
         rows: int,
