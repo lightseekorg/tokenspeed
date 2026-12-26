@@ -27,6 +27,12 @@ import threading
 from collections.abc import Sequence
 from typing import Literal
 
+import numpy as np
+
+_POINTER_AND_SIZE_ARE_U64 = (
+    ctypes.sizeof(ctypes.c_void_p) == 8 and ctypes.sizeof(ctypes.c_size_t) == 8
+)
+
 ACL_MEMCPY_HOST_TO_DEVICE = 1
 ACL_MEMCPY_DEVICE_TO_HOST = 2
 
@@ -78,6 +84,7 @@ class _BatchScratch(threading.local):
 _BATCH_SCRATCH = _BatchScratch()
 
 
+_ascendcl_lock = threading.Lock()
 _ascendcl = None
 _batch_async_fn = None
 _memcpy_async_fn = None
@@ -87,38 +94,43 @@ def _load_ascendcl():
     global _ascendcl, _batch_async_fn, _memcpy_async_fn
     if _ascendcl is not None:
         return _ascendcl, _batch_async_fn, _memcpy_async_fn
-    lib = ctypes.CDLL("libascendcl.so")
-    memcpy_async = lib.aclrtMemcpyAsync
-    memcpy_async.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_int32,
-        ctypes.c_void_p,
-    ]
-    memcpy_async.restype = ctypes.c_int32
-
-    batch_async = getattr(lib, "aclrtMemcpyBatchAsync", None)
-    if batch_async is not None:
-        batch_async.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_size_t),
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_size_t),
+    with _ascendcl_lock:
+        if _ascendcl is not None:
+            return _ascendcl, _batch_async_fn, _memcpy_async_fn
+        lib = ctypes.CDLL("libascendcl.so")
+        memcpy_async = lib.aclrtMemcpyAsync
+        memcpy_async.argtypes = [
+            ctypes.c_void_p,
             ctypes.c_size_t,
-            ctypes.POINTER(_AclrtMemcpyBatchAttr),
-            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
             ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        batch_async.restype = ctypes.c_int32
+        memcpy_async.restype = ctypes.c_int32
 
-    _ascendcl = lib
-    _batch_async_fn = batch_async
-    _memcpy_async_fn = memcpy_async
-    return _ascendcl, _batch_async_fn, _memcpy_async_fn
+        batch_async = getattr(lib, "aclrtMemcpyBatchAsync", None)
+        if batch_async is not None:
+            batch_async.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_size_t,
+                ctypes.POINTER(_AclrtMemcpyBatchAttr),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_void_p,
+            ]
+            batch_async.restype = ctypes.c_int32
+
+        # Publish function pointers before _ascendcl so lock-free readers
+        # never observe (lib, None, None).
+        _batch_async_fn = batch_async
+        _memcpy_async_fn = memcpy_async
+        _ascendcl = lib
+        return _ascendcl, _batch_async_fn, _memcpy_async_fn
 
 
 def _check_acl_error(err, *, op_name: str, detail: str = "") -> None:
@@ -130,9 +142,9 @@ def _check_acl_error(err, *, op_name: str, detail: str = "") -> None:
 
 def ascend_memcpy_batch_async(
     *,
-    dst_addrs: Sequence[int],
-    src_addrs: Sequence[int],
-    sizes: Sequence[int],
+    dst_addrs: Sequence[int] | np.ndarray,
+    src_addrs: Sequence[int] | np.ndarray,
+    sizes: Sequence[int] | np.ndarray,
     direction: Literal["d2h", "h2d"],
     device_id: int,
     stream_ptr: int,
@@ -179,6 +191,71 @@ def ascend_memcpy_batch_async(
             attr.dstLoc.id = int(device_id)
             attr.dstLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE
 
+        use_zero_copy_u64 = (
+            _POINTER_AND_SIZE_ARE_U64
+            and isinstance(dst_addrs, np.ndarray)
+            and isinstance(src_addrs, np.ndarray)
+            and isinstance(sizes, np.ndarray)
+            and dst_addrs.ndim == 1
+            and src_addrs.ndim == 1
+            and sizes.ndim == 1
+            and dst_addrs.dtype == np.uint64
+            and src_addrs.dtype == np.uint64
+            and sizes.dtype == np.uint64
+            and dst_addrs.flags.c_contiguous
+            and src_addrs.flags.c_contiguous
+            and sizes.flags.c_contiguous
+            and dst_addrs.flags.aligned
+            and src_addrs.flags.aligned
+            and sizes.flags.aligned
+        )
+        if use_zero_copy_u64:
+            dst_base_ptr = dst_addrs.ctypes.data
+            src_base_ptr = src_addrs.ctypes.data
+            size_base_ptr = sizes.ctypes.data
+            for start in range(0, count, ACL_MEMCPY_BATCH_MAX_COUNT):
+                chunk = min(ACL_MEMCPY_BATCH_MAX_COUNT, count - start)
+                byte_offset = start * 8
+                dst_ptr = ctypes.cast(
+                    dst_base_ptr + byte_offset, ctypes.POINTER(ctypes.c_void_p)
+                )
+                src_ptr = ctypes.cast(
+                    src_base_ptr + byte_offset, ctypes.POINTER(ctypes.c_void_p)
+                )
+                size_ptr = ctypes.cast(
+                    size_base_ptr + byte_offset, ctypes.POINTER(ctypes.c_size_t)
+                )
+                scratch.fail_index.value = _SIZE_MAX
+                err = batch_async(
+                    dst_ptr,
+                    size_ptr,
+                    src_ptr,
+                    size_ptr,
+                    chunk,
+                    scratch.attrs,
+                    scratch.attrs_indexes,
+                    1,
+                    scratch.fail_index_ptr,
+                    stream_arg,
+                )
+                _check_acl_error(
+                    err,
+                    op_name="aclrtMemcpyBatchAsync",
+                    detail=(
+                        f"chunk_start={start}, chunk_size={chunk}, "
+                        f"fail_index={scratch.fail_index.value}"
+                    ),
+                )
+            return
+
+        # Normalize any ndarray inputs to Python ints before assigning into
+        # ctypes pointer/size arrays (NumPy scalars raise TypeError on c_void_p).
+        if isinstance(dst_addrs, np.ndarray):
+            dst_addrs = dst_addrs.tolist()
+        if isinstance(src_addrs, np.ndarray):
+            src_addrs = src_addrs.tolist()
+        if isinstance(sizes, np.ndarray):
+            sizes = sizes.tolist()
         dst_arr = scratch.dst_arr
         src_arr = scratch.src_arr
         size_arr = scratch.size_arr
