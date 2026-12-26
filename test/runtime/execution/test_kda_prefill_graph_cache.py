@@ -73,6 +73,7 @@ def configure_prefill(backend, heads=8):
     backend._prefill_graph_enabled = True
     # As the CuteDSL kernel declares; the metadata tests run on any platform.
     backend._prefill_supports_capacity = True
+    backend._prefill_projects_gate = False
     backend._scan_stores_checkpoints = False
     backend._state_checkpoint_interval = None
     backend._prefill_uses_state_pages = False
@@ -900,6 +901,7 @@ def test_plain_metadata_norms_the_zero_padded_bucket():
     from tokenspeed_kernel.ops.attention.kda import (
         KdaOutputNorm,
         apply_kda_output_norm,
+        kda_paged_prefill_projects_gate,
         kda_recurrent_layout,
     )
 
@@ -932,6 +934,10 @@ def test_plain_metadata_norms_the_zero_padded_bucket():
         kda_backend="auto",
         kda_recurrent_layout=kda_recurrent_layout(),
         _scan_stores_checkpoints=False,
+        # As __init__ probes: gfx950 projects the gate from the f_a rows.
+        _prefill_projects_gate=kda_paged_prefill_projects_gate(
+            torch.bfloat16, solution=None
+        ),
     )
     host = torch.cat((torch.zeros(1, dtype=torch.int64), lengths.cumsum(0)))
     bounds = host.to(device="cuda", dtype=torch.int32)
