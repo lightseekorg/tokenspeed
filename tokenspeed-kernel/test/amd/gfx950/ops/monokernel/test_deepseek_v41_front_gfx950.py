@@ -29,9 +29,14 @@ projection, index_topk and the compressor chain.
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import timedelta
+
 import pytest
 import torch
-from utils import is_cdna4
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -52,6 +57,10 @@ from tokenspeed_kernel.ops.attention.dsv41._inputs import (  # noqa: E402
 from tokenspeed_kernel.ops.attention.mla._triton.page_table import (  # noqa: E402
     bounded_group_slots,
 )
+from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
+    IrisGroup,
+    get_or_create_context,
+)
 from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (  # noqa: E402
     CompressorWrite,
     IndexSelection,
@@ -66,8 +75,10 @@ from tokenspeed_kernel.ops.residual import (  # noqa: E402
     mhc_apply_pre_quantize_fp8,
     mhc_mixes,
 )
+from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
     front,
+    index,
     layer,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
@@ -233,8 +244,11 @@ class _Front:
         iq_scale=0.0,
         compress_dims=(0, 0.0, 0.0),
         rank=0,
+        scratch=None,
+        bases=None,
     ):
-        scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
+        if scratch is None:
+            scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
         front_args = layer.FrontArgs(
             (
                 self.x8,
@@ -271,7 +285,7 @@ class _Front:
             scratch,
             torch.full((1,), STEP, dtype=torch.int32, device="cuda"),
             LAYER,
-            None,
+            bases,
             0,
             rank,
             front_args,
@@ -408,6 +422,23 @@ def test_index_front_matches_regular_selection(kind, rows, group, owners, rank, 
     requests' rows); past 8192 scored keys a chunk, a chunk's select runs
     from memory.
     """
+    _check_index_selection(kind, rows, group, owners, rank, vis)
+
+
+@gluon.jit
+def _past_caches_kernel(src, dst, n):
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
+    i = gl.program_id(0) * 256 + gl.arange(0, 256, lanes)
+    gl.store(dst + i, index.load_cv(src, i, mask=i < n, other=0), mask=i < n)
+
+
+def _past_caches(t):
+    out = torch.empty_like(t)
+    _past_caches_kernel[((t.numel() + 255) // 256,)](t, out, t.numel(), num_warps=4)
+    return out
+
+
+def _check_index_selection(kind, rows, group, owners, rank, vis, heap=None):
     g = torch.Generator().manual_seed(23 + rows)
     ratio = 2 if kind == "full" else 1
     # The index cache: random MXFP4 rows, exponents near 1 (page-planar: a
@@ -441,6 +472,20 @@ def test_index_front_matches_regular_selection(kind, rows, group, owners, rank, 
     x, weights, out = _index_query(f, g)
     i32 = {"dtype": torch.int32, "device": "cuda"}
     cap = 2048 if kind == "produce" else 0
+    if heap is None:
+        scratch = bases = None
+        outs = (
+            torch.empty((rows, 512), **i32),
+            torch.empty(rows, **i32),
+            torch.empty((rows, 512), **i32),
+        )
+    else:
+        plan, scratch, bases, *outs = heap
+    for t in outs:
+        t.fill_(-7)
+    if heap is not None:
+        torch.cuda.synchronize()
+        dist.barrier()
     select = IndexSelection(
         kind=kind,
         cache=cache,
@@ -452,21 +497,33 @@ def test_index_front_matches_regular_selection(kind, rows, group, owners, rank, 
         slot_pages=P,
         positions=positions,
         requests=requests,
-        rows_out=torch.full((rows, 512), -7, **i32),
-        lens_out=torch.full((rows,), -7, **i32),
-        slots_out=torch.full((rows, 512), -7, **i32),
+        rows_out=outs[0],
+        lens_out=outs[1],
+        slots_out=outs[2],
         blocks_out=torch.full((rows, cap), -7, **i32),
         block_lens=torch.full((rows,), -7, **i32),
         group=group,
+        split=heap is not None,
     )
     scale = 128**-0.5 * 32**-0.5
     iq, iqs, iqw = out
     f.launch(
-        layer.front_plan(FLASH_TP4, rows, group, kind, 0, False, False, owners),
+        (
+            layer.front_plan(FLASH_TP4, rows, group, kind, 0, False, False, owners)
+            if heap is None
+            else plan
+        ),
         index_ops=(x, *weights, iq, iqs.view(torch.uint8), iqw),
         select=monokernel_gluon._select_ops(select, out, rows, rows // owners),
         iq_scale=scale,
         rank=rank,
+        scratch=scratch,
+        bases=bases,
+    )
+    if heap is not None:
+        dist.barrier()
+    rows_out, lens_out, slots_out = (
+        outs if heap is None else [_past_caches(t) for t in outs]
     )
     _check_index_query(f, x, weights, out, scale)
     want = (
@@ -495,28 +552,29 @@ def test_index_front_matches_regular_selection(kind, rows, group, owners, rank, 
         slots=SelectionSlots(want_slots, positions, requests, block_table, ratio, P),
     )
     run = min(group, rows // owners)
-    own = torch.tensor(
+    mine = torch.tensor(
         [r for r in range(rows) if owners == 1 or r // run % owners == rank],
         dtype=torch.long,
     )
+    own = torch.arange(rows) if heap is not None else mine
     other = torch.tensor(
-        [r for r in range(rows) if owners > 1 and r // run % owners != rank],
+        [r for r in range(rows) if r not in own.tolist()],
         dtype=torch.long,
     )
-    assert torch.equal(select.lens_out[own], want[1][own])
-    assert bool((select.lens_out[other] == -7).all())
+    assert torch.equal(lens_out[own], want[1][own])
+    assert bool((lens_out[other] == -7).all())
     for r in own.tolist():
         n = int(want[1][r])
-        got_rows = select.rows_out[r, :n]
+        got_rows = rows_out[r, :n]
         # Position-sorted, as the regular selection.
         assert bool((got_rows[1:] > got_rows[:-1]).all())
         assert set(got_rows.tolist()) == set(want[0][r, :n].tolist())
-        assert bool((select.rows_out[r, n:] == -1).all())
+        assert bool((rows_out[r, n:] == -1).all())
     # The slots of the rows both picked.
     got_slots = dict(
         zip(
-            select.rows_out[own].flatten().tolist(),
-            select.slots_out[own].flatten().tolist(),
+            rows_out[own].flatten().tolist(),
+            slots_out[own].flatten().tolist(),
         )
     )
     want_by_row = dict(
@@ -524,12 +582,65 @@ def test_index_front_matches_regular_selection(kind, rows, group, owners, rank, 
     )
     assert all(want_by_row[k] == v for k, v in got_slots.items() if k >= 0)
     if kind == "produce":
-        assert torch.equal(select.block_lens[own], want[3][own])
-        for r in own.tolist():
+        assert torch.equal(select.block_lens[mine], want[3][mine])
+        for r in mine.tolist():
             n = int(want[3][r])
             assert set(select.blocks_out[r, :n].tolist()) == set(
                 want[2][r, :n].tolist()
             )
+
+
+WORLD = 4
+SPLITS = [("full", 6, 6), ("produce", 6, 6), ("reindex", 6, 6)]
+
+
+def _split_worker(rank, init_method, kind, rows, group):
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=WORLD,
+        timeout=timedelta(seconds=300),
+    )
+    try:
+        ctx = get_or_create_context(heap_size=256 << 20)
+        iris = IrisGroup(ctx, dist.group.WORLD, rank, torch.device(f"cuda:{rank}"))
+        owners = index.split_owners(rows, group, WORLD)
+        plan = replace(
+            layer.front_plan(FLASH_TP4, rows, group, kind, 0, False, False, owners),
+            world=WORLD,
+            peers=("imf",),
+            flags=("imf",),
+        )
+        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+        outs = (
+            ctx.zeros((rows, 512), dtype=torch.int32),
+            ctx.zeros((rows,), dtype=torch.int32),
+            ctx.zeros((rows, 512), dtype=torch.int32),
+        )
+        iris.finish_prepare()
+        dist.barrier()
+        _check_index_selection(
+            kind, rows, group, owners, rank, 20000, (plan, scratch, iris.bases, *outs)
+        )
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("kind,rows,group", SPLITS)
+def test_split_selection_reaches_every_rank(kind, rows, group):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    assert index.split_owners(rows, group, WORLD) == 3
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _split_worker,
+            args=(init_method, kind, rows, group),
+            nprocs=WORLD,
+            join=True,
+        )
 
 
 def _rms(x, w, eps):

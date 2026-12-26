@@ -1350,7 +1350,7 @@ def imr_stage(mb, task, ops, RANK: gl.constexpr, STAGE: gl.constexpr):
         # the flag's release waits for them.
         oj = (out + j).to(gl.int32)
         orow = row + one
-        for p in gl.static_range(OWNERS):
+        for p in gl.static_range(schedule.world(mb.plan)):
             cdna4.buffer_store(
                 picked, mb.peers.translate(ops.rows_out, p), oj, cache=".wt"
             )
